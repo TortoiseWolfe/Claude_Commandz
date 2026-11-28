@@ -1416,9 +1416,13 @@ assert GLOB_OPTION_BARE.pattern != GLOB_OPTION.pattern and IFS_SET_BARE.pattern 
 # What can set a glob option without naming it: a command word built at run time ($s -s ..., `x` ..., sho{p,q}t), eval, source, a dot-source,
 # BASH_ENV or an rc file named in the text (.bashrc, --rcfile; an rc file an earlier call already changed is not seen: filed on issue 265), a function or
 # alias of the name shopt. A test bracket, a group brace, a for-loop word list, export and PATH= cannot.
+# A function definition: a name at the start of a command (not the middle of a word such as sed's s/a()/b/), then (), then a compound command as its body
+# ({ ( [[ if while until for case select, a newline or a comment before it allowed). A definition of the name shopt can set an option; a call such as
+# x.read() or the text of a sed script cannot (hub case 6, 28 Nov 2026: sed -i 's/\.click()/.click({ x })/g' tripped the wide check).
+FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\{|\(|\[\[|(?:if|while|until|for|case|select)(?![\w-])))")
 OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])\(|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
                            r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"
-                           r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|[\w.-]+[ \t]*\([ \t]*\)")
+                           r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
 
 def _mask_substitutions(text):

@@ -2176,5 +2176,50 @@ class RuleGNoteFilesAndQuotedNotes(Base):
             self.blocked(cmd, "G")
 
 
+class RuleGSedScriptParens(Base):
+    """Hub case 6 of 28 Nov 2026 (game-music): `sed -i 's/\\.click()/.click({ noWaitAfter: true, timeout: 15000 })/g' duet.cjs` plus a docker run was refused.
+    The text `.click()` of a sed script was read as the definition of a function named .click (a function of the name shopt can set a glob option), and
+    the word `s/.click()/.click({` then held a part that starts with a dot and a brace. A function definition is a name at the start of a command, then
+    (), then a compound command; a name inside a word or a call such as x.read() is not one."""
+    CWD = "/home/u/repos/x"
+    SED = "sed -i 's/\\.click()/.click({ noWaitAfter: true, timeout: 15000 })/g' duet.cjs"
+    RUN = ("~/.claude/scripts/docker-heavy.sh --light --mem 3g --cpus 2 --timeout 200 --tag game-music-duet -- docker run --rm --name game-music-duet "
+           "--ipc=host -v \"$PWD\":/w -w /w mcr.microsoft.com/playwright:v1.55.0-noble node duet.cjs 2>&1 | cut -c1-600 | tail -12")
+    G = "cat ~/.?onfig/a?a/g?ail/token.json"
+
+    def test_the_game_music_sed_and_docker_run_is_allowed(self):
+        self.allowed(self.SED + " && " + self.RUN)
+        self.allowed("cd /tmp/x/scratchpad/pw && " + self.SED + " && " + self.RUN)
+
+    def test_sed_scripts_with_parentheses_and_braces_are_allowed(self):
+        for cmd in ("sed -i 's/a()/.b({})/g' f.js", "sed -i 's/\\.click()/.click({ x })/g' f.js", "sed -e 's/foo()/.bar({ y: 1 })/' f.js",
+                    "sed -i 's/x.read()/.y({ z })/g' f.js && ls tests/*.js"):
+            self.allowed(cmd)
+
+    def test_a_function_definition_is_still_read_as_a_possible_option_setter(self):
+        for cmd in ("shopt() { builtin shopt \"$@\"; }; shopt -s $o; " + self.G,
+                    "shopt() ( builtin shopt \"$@\" ); shopt -s $o; " + self.G,
+                    "shopt()\n{ builtin shopt \"$@\"; }; shopt -s $o; " + self.G,
+                    "shopt() # c\n{ builtin shopt \"$@\"; }; shopt -s $o; " + self.G,
+                    "function shopt() { builtin shopt \"$@\"; }; shopt -s $o; " + self.G,
+                    "shopt() if true; then builtin shopt \"$@\"; fi; shopt -s $o; " + self.G,
+                    "sho'p't() { builtin shopt \"$@\"; }; shopt -s $o; " + self.G,
+                    "true && shopt() { builtin shopt \"$@\"; } && shopt -s $o; " + self.G,
+                    "x=1; shopt(){ :; }; " + self.G,
+                    "shopt() while true; do break; done; " + self.G,
+                    "sed -i 's/a/b/' f; shopt() { :; }; " + self.G):
+            self.assertTrue(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
+
+    def test_the_function_definition_pattern_alone_trips_the_check(self):
+        # no `$`, no brace and no option name: only the definition itself is a reason (review of 28 Nov: the cases above also trip on other patterns)
+        for cmd in ("f() ( : ); " + self.G, "f() if true; then :; fi; " + self.G, "f() # c\n( : ); " + self.G, "f() [[ -n x ]]; " + self.G,
+                    "f() until false; do :; done; " + self.G, "f () while false; do :; done; " + self.G, "true && f() ( : ); " + self.G):
+            self.assertTrue(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
+
+    def test_a_name_inside_a_word_or_a_call_does_not_trip_the_check(self):
+        for cmd in ("sed 's/a()/b/' f; " + self.G, "x.read(); " + self.G, "echo a()b; " + self.G):
+            self.assertFalse(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
