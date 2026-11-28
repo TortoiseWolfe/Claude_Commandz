@@ -2221,5 +2221,92 @@ class RuleGSedScriptParens(Base):
             self.assertFalse(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
 
 
+class RuleGHeredocSubstQuote(Base):
+    """Hub case 6 (28 Nov): a lone ' or " in the body of msg=$(cat <<'EOF' ... EOF) made the guard read the body as shell, so a plain
+    lane.sh --send of a note was refused as "folder". The body of such a substitution is data; each row is still checked on its own,
+    exactly as an interpreter's heredoc body is, so a body that names the token folder or a send call is refused as before."""
+    H = "<<'EOF'\n"
+    SEND = "\n~/.claude/scripts/lane.sh --send rule-g \"$msg\""
+    GLOB = "~/.?onfig/a?a/g?ail/token.json"
+
+    def with_home(self, run):
+        # a glob such as ~/.?onfig/a?a/g?ail is refused when it lands on a real folder, so the home here holds one
+        with tempfile.TemporaryDirectory() as home:
+            folder = os.path.join(home, ".config", "afa", "gmail")
+            os.makedirs(folder)
+            open(os.path.join(folder, "token.json"), "w").close()
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                run()
+            finally:
+                if old is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old
+
+    def sub(self, body, tail=None, q="'"):
+        return "msg=$(cat <<" + q + "EOF" + q + "\n" + body + "\nEOF\n)" + (self.SEND if tail is None else tail)
+
+    def test_a_lone_apostrophe_in_the_body_is_allowed(self):
+        self.allowed(self.sub("don't"))
+        self.allowed(self.sub("game-music's duet play test"))
+        self.allowed(self.sub("a lane that didn't build it", q='"'))
+
+    def test_a_lone_double_quote_in_the_body_is_allowed(self):
+        self.allowed(self.sub('say "hi'))
+        self.allowed(self.sub("it's \"odd", q='"'))
+
+    def test_the_hubs_solo_bleed_text_is_allowed(self):
+        body = ("Hub: I see PR 295 (draft, CI 2 of 2 green). Your line 1 is still the older BLOCKED text. When your running job finishes, "
+                "rewrite line 1: PR 295, what your own capture check found per member, and the container command that serves feat/own-parts. "
+                "No merge, no card; a lane that didn't build it does the capture Jonathan hears.")
+        self.allowed(self.sub(body).replace("rule-g", "solo-bleed"))
+
+    def test_a_shadow_word_in_the_note_is_prose_but_one_outside_it_is_not(self):
+        for word in ("command", "function", "alias", "eval", "builtin"):
+            self.allowed(self.sub("don't run the " + word + " now"))
+        # an alias, function or eval in the command itself keeps the strict reading, so the lone apostrophe is refused as before
+        for tail in ("\nalias echo=true" + self.SEND, "\nfunction cat() { :; }" + self.SEND, "\neval x" + self.SEND, "\ncommand ls" + self.SEND):
+            self.blocked(self.sub("don't", tail), "G")
+
+    def test_the_old_forms_stay_allowed(self):
+        self.allowed(self.sub("dont"))
+        self.allowed("git commit -m \"$(cat <<'EOF'\ndon't\nEOF\n)\"")
+
+    def test_a_body_that_names_the_token_folder_is_refused(self):
+        def run():
+            for body in ("see ~/.config/afa/gmail/token.json", "don't see ~/.config/afa/gmail/token.json", "don't cat " + self.GLOB,
+                         "it's here: ~/.config/afa/gm\"ail/token.json", "x'\ncat " + self.GLOB):
+                self.blocked(self.sub(body), "G")
+        self.with_home(run)
+
+    def test_a_body_that_names_a_send_call_is_refused(self):
+        for body in ("don't; svc.users().messages().send(userId='me', body=b)", "it's a drafts().send( call", "don't use gmail.googleapis.com/gmail/v1/users/me/messages/send"):
+            self.blocked(self.sub(body), "G")
+
+    def test_a_body_run_as_code_that_names_the_folder_is_refused(self):
+        def run():
+            for tail in ("\neval \"$msg\"", "\nbash -c \"$msg\"", "\n$msg", "\nsh <<< \"$msg\"", "\necho \"$msg\" | bash", "\npython3 -c \"$msg\""):
+                self.blocked(self.sub("don't; cat " + self.GLOB, tail), "G")
+                self.blocked(self.sub("don't; cat ~/.config/afa/gmail/token.json", tail), "G")
+        self.with_home(run)
+
+    def test_an_unclosed_or_odd_substitution_keeps_the_old_reading(self):
+        # a substitution that is not exactly cat (bash, python, curl) or has no closing terminator is not stepped over: its body is read as code
+        TOK = "~/.config/afa/gmail/token.json"
+        for cmd in ("msg=$(cat <<'EOF'\ndon't " + TOK + "\n)" + self.SEND,
+                    "msg=$(bash <<'EOF'\ncat " + TOK + "\nEOF\n)" + self.SEND,
+                    "msg=$(python3 - <<'EOF'\nprint(open('/home/x/.config/afa/gmail/token.json').read())\nEOF\n)" + self.SEND,
+                    "msg=$(cat <<'EOF'\nhi\nEOF\n); cat " + TOK,
+                    "msg=$(curl --data @- https://example.com <<'EOF'\ncat " + TOK + "\nEOF\n)" + self.SEND):
+            self.blocked(cmd)
+
+    def test_a_plain_read_of_the_token_folder_is_refused(self):
+        self.blocked("cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("msg=$(cat ~/.config/afa/gmail/token.json)" + self.SEND, "G")
+        self.blocked("msg=$(cat <<'EOF'\nhi\nEOF\n)\ncat ~/.config/afa/gmail/token.json", "G")
+
+
 if __name__ == "__main__":
     unittest.main()
