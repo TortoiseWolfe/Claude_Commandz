@@ -12,13 +12,15 @@ Usage: python3 layout_check.py <url> [--json] [--shot FILE.png]
   LAYOUT_CHECK_IMAGE; the matching playwright-core module is installed once into ~/.cache/layout-check by a throw-away container).
 
 The rule (viewport 1920 wide, 1080 tall; every number comes from text lines, images, canvases, videos and frames that are on the page):
-  span_width     = from the leftmost to the rightmost such thing (px)
-  covered_width  = the width of the union of their left-to-right ranges, so a gap of empty side space is not counted (px)
-  scroll_height  = the height of the whole page (px)
+  span_width       = from the leftmost to the rightmost such thing (px)
+  wide_band_share  = the page is cut into 40 px bands from top to bottom; the share of the bands that hold content (0 to 1) whose content
+                     reaches across at least half the width (from its leftmost to its rightmost thing in that band). A row of cards in a
+                     grid reaches across even when each card is mostly empty space; a column, or a column with a thin rail, does not.
+  scroll_height    = the height of the whole page (px)
   FAIL when span_width < 50% of the viewport width: the content sits in one narrow column, tall or not.
-  FAIL when scroll_height > 2 screens (2160 px) AND covered_width < 50% of the viewport width: the page scrolls past two screens while
-       more than half of its width sits empty (a column plus a thin rail, or a column with wide margins).
-  Exactly half the width and exactly two screens pass. A page with no visible content is an error, not a pass.
+  FAIL when scroll_height > 2 screens (2160 px) AND wide_band_share < 50%: the page scrolls past two screens and most of its rows
+       stay inside a narrow strip (one long column, even with a wide header on top).
+  Exactly half the width, exactly two screens and exactly half the rows wide pass. A page with no visible content is an error, not a pass.
 Reference pages: tests/fixtures/layout_check/grid.html must pass and one_column.html must fail; tests/run_layout_check_smoke.sh runs both
 in the real browser.
 
@@ -35,8 +37,8 @@ from urllib.parse import urlparse
 HERE = Path(__file__).resolve().parent
 VIEWPORT_WIDTH = 1920
 VIEWPORT_HEIGHT = 1080
-MIN_SPAN_RATIO = 0.5       # the content must reach across at least half the width
-MAX_SCREENS = 2            # a page longer than this many screens must also cover at least half the width
+MIN_SPAN_RATIO = 0.5       # the content (and half of its rows) must reach across at least half the width
+MAX_SCREENS = 2            # a page longer than this many screens must also have at least half of its rows reaching across half the width
 PLAYWRIGHT_VERSION = "1.57.0"
 PLAYWRIGHT_IMAGE = os.environ.get("LAYOUT_CHECK_IMAGE", "mcr.microsoft.com/playwright:v%s-noble" % PLAYWRIGHT_VERSION)
 CACHE = Path(os.environ.get("LAYOUT_CHECK_CACHE", str(Path.home() / ".cache" / "layout-check")))
@@ -65,22 +67,22 @@ def needs_check(url):
 
 
 def judge(m):
-    """The rule, from measured numbers (see the header). Returns {passed, problems, span_ratio, covered_ratio, screens, ...}."""
+    """The rule, from measured numbers (see the header). Returns {passed, problems, span_ratio, wide_band_share, screens, ...}."""
     vw, vh = float(m["viewport_width"]), float(m["viewport_height"])
-    span, covered, tall = float(m["span_width"]), float(m["covered_width"]), float(m["scroll_height"])
-    if span <= 0 or covered <= 0 or vw <= 0 or vh <= 0:
+    span, wide, tall = float(m["span_width"]), float(m["wide_band_share"]), float(m["scroll_height"])
+    if span <= 0 or vw <= 0 or vh <= 0 or not 0 <= wide <= 1:
         raise LayoutError("the page has no visible content to measure")
-    span_ratio, covered_ratio, screens = span / vw, covered / vw, tall / vh
+    span_ratio, screens = span / vw, tall / vh
     problems = []
     if span < MIN_SPAN_RATIO * vw:
         problems.append("content spans only %d of %d px (%d%%) across, one narrow column; the page is %d px tall (%.1f screens of %d)"
                         % (span, vw, int(span_ratio * 100), tall, screens, vh))
-    if tall > MAX_SCREENS * vh and covered < MIN_SPAN_RATIO * vw:
-        problems.append("the page scrolls %d px (%.1f screens of %d, more than %d) while content covers only %d of %d px (%d%%) of the width"
-                        % (tall, screens, vh, MAX_SCREENS, covered, vw, int(covered_ratio * 100)))
-    return {"passed": not problems, "problems": problems, "span_ratio": round(span_ratio, 4), "covered_ratio": round(covered_ratio, 4),
+    if tall > MAX_SCREENS * vh and wide < MIN_SPAN_RATIO:
+        problems.append("the page scrolls %d px (%.1f screens of %d, more than %d) while only %d%% of its rows reach across half the %d px width"
+                        % (tall, screens, vh, MAX_SCREENS, int(wide * 100), vw))
+    return {"passed": not problems, "problems": problems, "span_ratio": round(span_ratio, 4), "wide_band_share": round(wide, 4),
             "screens": round(screens, 2), "viewport_width": int(vw), "viewport_height": int(vh), "span_width": span,
-            "covered_width": covered, "scroll_height": tall}
+            "scroll_height": tall}
 
 
 def docker_cmd(url, shot=None):
@@ -111,7 +113,7 @@ def measure(url, shot=None):
         if line.startswith("{"):
             try:
                 m = json.loads(line)
-                if all(k in m for k in ("viewport_width", "viewport_height", "span_width", "covered_width", "scroll_height")):
+                if all(k in m for k in ("viewport_width", "viewport_height", "span_width", "wide_band_share", "scroll_height")):
                     return m
             except ValueError:
                 pass

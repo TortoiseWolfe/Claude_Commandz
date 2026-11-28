@@ -1,6 +1,6 @@
 // usage: layout_check_measure.cjs <url> <width> <height> [screenshot path]
 // Runs inside the Playwright container that layout_check.py starts. Opens the page at width x height, optionally saves a screenshot, and prints
-// ONE json line: {viewport_width, viewport_height, span_width, covered_width, scroll_height}. The rule that judges the numbers lives in
+// ONE json line: {viewport_width, viewport_height, span_width, wide_band_share, scroll_height}. The rule that judges the numbers lives in
 // layout_check.py. What counts as content: the lines of every visible text, and every image, canvas, video, svg and frame, clipped to the
 // screen's width. Nothing here signs in or clicks.
 'use strict'
@@ -29,12 +29,28 @@ function loadPlaywright() {
     await page.waitForTimeout(500)
     if (shot) await page.screenshot({ path: shot, fullPage: false })
     const m = await page.evaluate((vw) => {
-      const spans = []
+      const BAND = 40
+      const bands = new Map() // band number -> [leftmost, rightmost] of the content in that band
+      let minL = Infinity
+      let maxR = -Infinity
       const add = (r) => {
         if (r.width < 1 || r.height < 1) return
         const l = Math.max(0, r.left)
         const rt = Math.min(vw, r.right)
-        if (rt > l) spans.push([l, rt])
+        if (rt <= l) return
+        minL = Math.min(minL, l)
+        maxR = Math.max(maxR, rt)
+        const top = r.top + window.scrollY
+        const first = Math.floor(top / BAND)
+        const last = Math.min(Math.floor((top + r.height - 1) / BAND), first + 400)
+        for (let b = Math.max(0, first); b <= last; b++) {
+          const cur = bands.get(b)
+          if (!cur) bands.set(b, [l, rt])
+          else {
+            cur[0] = Math.min(cur[0], l)
+            cur[1] = Math.max(cur[1], rt)
+          }
+        }
       }
       const shown = (el) => {
         const s = getComputedStyle(el)
@@ -51,22 +67,12 @@ function loadPlaywright() {
           add(n.getBoundingClientRect())
         }
       }
-      spans.sort((a, b) => a[0] - b[0])
-      let covered = 0
-      let curL = null
-      let curR = null
-      for (const [l, r] of spans) {
-        if (curR === null || l > curR) {
-          if (curR !== null) covered += curR - curL
-          curL = l
-          curR = r
-        } else if (r > curR) curR = r
-      }
-      if (curR !== null) covered += curR - curL
-      const span = spans.length ? Math.max(...spans.map((s) => s[1])) - Math.min(...spans.map((s) => s[0])) : 0
+      const span = bands.size ? maxR - minL : 0
+      let wide = 0
+      for (const [l, r] of bands.values()) if (r - l >= vw / 2) wide++
       const de = document.documentElement
       const scroll = Math.max(de.scrollHeight, document.body ? document.body.scrollHeight : 0)
-      return { span_width: Math.round(span), covered_width: Math.round(covered), scroll_height: scroll }
+      return { span_width: Math.round(span), wide_band_share: bands.size ? Math.round((wide / bands.size) * 1000) / 1000 : 0, scroll_height: scroll }
     }, width)
     console.log(JSON.stringify({ viewport_width: width, viewport_height: height, ...m }))
   } finally {
