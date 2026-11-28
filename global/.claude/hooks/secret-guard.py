@@ -1513,16 +1513,18 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|(?:^|[\s;&|(])#")  # a heredoc, a case, an ANSI-C or locale quoted word or a comment: not read here
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, an ANSI-C or locale quoted word, a comment, or a ${..} that holds a paren: not read here
 
 
-def _mask_quoted_substitutions(text):
+def _mask_quoted_substitutions(text, inners=None):
     """text (as typed, quotes and backslashes still in it) with every real $(..) span and backtick span, found the way bash finds them, replaced by $S;
     None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
     span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
-    real $( or backtick opens one."""
+    real $( or backtick opens one. Each masked span's inside (outermost spans only) is appended to inners when a list is given."""
     if _MASK_UNPLACED.search(text):
         return None
+    if inners is None:
+        inners = []
     n = len(text)
 
     def span_end(i):  # index after the ) that closes a $( whose inside starts at i, or None
@@ -1618,6 +1620,7 @@ def _mask_quoted_substitutions(text):
                     if j is None:
                         return None
                     out.append("$S")
+                    inners.append(text[i + (1 if c == "`" else 2):j - 1])
                     i = j
                 else:
                     out.append(c)
@@ -1627,6 +1630,7 @@ def _mask_quoted_substitutions(text):
             if j is None:
                 return None
             out.append("$S")
+            inners.append(text[i + (1 if c == "`" else 2):j - 1])
             i = j
         else:
             out.append(c)
@@ -1634,19 +1638,26 @@ def _mask_quoted_substitutions(text):
     return "".join(out)
 
 
-def _option_setter_hit(text):
+def _option_setter_hit(text, depth=0):
     """OPTION_SETTER over text (as typed) with every real $(..) and backtick span read as one word ($S). Hub case 8b, 28 Nov 2026: in
     l=solo-$(echo $m | tr A-Z a-z) the pattern took l=solo-$(echo for an assignment and $m for the command word after it, so an ordinary assigned
     substitution switched the glob-option check on. A command word that really is built at run time stays a hit: the span itself ($(echo shopt) -s x,
-    `x` -s x) is $S and $s -s x is a variable. What is inside a substitution runs in a subshell and sets nothing here. The spans are found with the
+    `x` -s x) is $S and $s -s x is a variable. Masking only stops a span being taken for an assignment prefix: the inside of each span is read on its
+    own too (recursively), because a setter and the glob can both sit inside one span ($($s -s x; cat */*/token.json)). The spans are found with the
     quotes read first (blind review of the first draft: a ( ) or backtick inside single quotes or after a backslash is text, and masking the
-    quote-stripped text let a setter hide between two of them). Whatever _mask_quoted_substitutions cannot place keeps the old reading of the whole
-    text, and so does the text with its $'..' words decoded when that differs."""
-    for form in (text, gmail_norm(text)):
-        masked = _mask_quoted_substitutions(form)
-        if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", form if masked is None else masked)):
-            return True
-    return False
+    quote-stripped text let a setter hide between two of them). Whatever _mask_quoted_substitutions cannot place (including a ${..} that holds a
+    paren) keeps the old reading of the whole text, and so does the text with its $'..' words decoded when that differs."""
+    if depth > 8:
+        return True  # nested deeper than we read: treat as a hit (the safe side)
+    inners = []
+    masked = _mask_quoted_substitutions(text, inners)
+    if masked is None:  # something not placed (this includes every $'..' word, the only thing gmail_norm decodes): the whole text, plain and decoded
+        # a backtick that opens a span starts a command too (x=`$s -s $o; cat ..`: the old pattern never saw a setter right behind it), so here each one counts as a ;
+        return any(OPTION_SETTER.search(re.sub(r"[\"'\\]", "", t)) or OPTION_SETTER.search(re.sub(r"[\"'\\]", "", t).replace("`", ";"))
+                   for t in (text, gmail_norm(text)))
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", masked)):
+        return True
+    return any(_option_setter_hit(s, depth + 1) for s in inners)
 
 
 def _could_be_dotdot(c):

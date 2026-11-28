@@ -2413,6 +2413,22 @@ class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
                     "cd ~; " + S + "cat <<'E'\n$(\nE\n" + X + "\ncat <<'E'\n)\nE\n" + T):
             self.blocked(cmd, "G")
 
+    def test_a_setter_and_the_glob_inside_one_span_still_refuse(self):
+        """Security review of the second draft: masking a span must not hide a setter that sits in the same span as the glob."""
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=$(" + X + "; " + T + ")",
+                    "cd ~; " + S + "x=`" + X + "; " + T + "`",
+                    "cd ~; " + S + "echo \"$(" + X + "; " + T + ")\"",
+                    "cd ~; " + S + "x=$(echo $(" + X + "; " + T + "))",
+                    "cd ~; " + S + "x=$(l=$(echo $m) " + X + "; " + T + ")"):
+            self.blocked(cmd, "G")
+
+    def test_a_paren_inside_a_brace_expansion_does_not_stretch_a_span_over_a_setter(self):
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=$(echo ${y:-(}); " + X + "; z=$(echo )); " + T,
+                    "cd ~; " + S + "x=$(echo ${y:-)} ; " + X + "; echo a); " + T):
+            self.blocked(cmd, "G")
+
     def test_a_plain_read_of_the_token_folder_is_still_refused_beside_either_case(self):
         self.blocked(self.CASE_8A + "; cat ~/.config/afa/gmail/token.json", "G")
         self.blocked(self.CASE_8B + "; cat ~/.config/afa/gmail/token.json", "G")
