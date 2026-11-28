@@ -1018,14 +1018,114 @@ SUBST_SAFE_COMMANDS = {"mkdir", "rmdir", "touch", "rm", "ls", "cat", "echo", "di
                        "grep", "readlink", "realpath", "stat"}
 
 
+class NoteBody(str):
+    """The body of a quoted data heredoc that a plain `cat > notes.md` or `cat >> notes.txt` writes to a prose file and that nothing else in the
+    command touches (hub case 3, 28 Nov 2026: a memory note that named the token file's path in words). It is text that is stored, not read
+    or run, so the one check that refuses a data body for naming the token folder lets it through. Every other check still sees it."""
+
+
+NOTE_FILE_WRITE = re.compile(r"^\s*cat\s*>>?\s*(?:\"([^\"$`\\*?\[{]+)\"|'([^'\\]+)'|([^\s;&|<>'\"$`\\*?\[{]+))\s*$")
+NOTE_FILE_EXT = (".md", ".txt", ".log")
+
+
+def _note_write_target(seg, op):
+    """The file a heredoc's own command segment `cat > FILE <<'EOF'` writes, when it is a prose file (.md, .txt, .log) named in plain text (no
+    variable, glob, device or proc path); otherwise None."""
+    if seg is None or op not in seg:
+        return None
+    m = NOTE_FILE_WRITE.match(seg.replace(op, "", 1))
+    target = next((g for g in (m.groups() if m else ()) if g), None)
+    if not target or not target.lower().endswith(NOTE_FILE_EXT) or re.search(r"/dev/|/proc/|\.\./|^-", target):
+        return None
+    return target
+
+
+NOTE_INERT_WORDS = {"echo", "ls", "pwd", "date", "wc", "head", "tail", "grep", "true", "cd", "mkdir", "touch"}
+NOTE_CODE_CALLS = re.compile(r"\b(?:exec|eval|compile|__import__|system|popen|subprocess|importlib|runpy|spawn\w*|execv\w*)\b|\bglob\b")
+
+
+def _note_company_is_inert(whole, notes, opaque):
+    """True when nothing else in the command could run or read back a note file, however its path is spelled (blind review, 28 Nov 2026: bash
+    /tmp//n.md, cd /tmp && bash n.md, bash n.m?, python3 /tmp//n.md). Every other command must be another prose-file write of the same kind, a
+    python stdin heredoc (`python3 -`), or one of a few commands that run nothing (echo, ls, cd, grep ...), with no variable, glob, backtick,
+    group or `<` input redirect in it and not a word of it holding a note's file name. A python heredoc body must not call exec, eval,
+    subprocess, glob and the like."""
+    if len(set(notes)) != len(notes):
+        return False  # the same file written twice: the second write could be code
+    names = {os.path.basename(t).lower() for t in notes}
+    for seg in split_segments(whole):
+        text = re.sub(r"<<-?\s*(?:'[^'\n]*'|\"[^\"\n]*\"|\\?\w+)", " ", seg).strip()  # the heredoc operator itself
+        if not text:
+            continue
+        if re.search(r"[$`*?\[\]{}()<~]|\\", re.sub(r"\"[^\"$`\\]*\"|'[^']*'", lambda m: '"' + "x" * len(m.group(0)) + '"', text)):
+            if not NOTE_FILE_WRITE.match(text):
+                return False
+        try:
+            words = shlex.split(text, posix=True)
+        except ValueError:
+            return False
+        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text):
+            return False
+        if NOTE_FILE_WRITE.match(text) or words in (["python3", "-"], ["python", "-"]):
+            continue
+        if not words or words[0] not in NOTE_INERT_WORDS:
+            return False
+    return not any(NOTE_CODE_CALLS.search(str(o)) for o in opaque)
+
+
+RESERVED_WORDS = re.compile(r"\b(?:for|while|until|select|coproc|case|esac|if|then|else|elif|fi|do|done)\b")
+
+
+def _blank_quoted_brackets(cmd):
+    """cmd with every ( ) { } inside a closed quoted span turned into a space (hub case 5, 28 Nov 2026: a tick note in double quotes said
+    "(research + phased estimate)", which read as a subshell and made the python heredoc on the same line a shell body). Inside quotes those
+    characters are text: they cannot open a group or define a function. Returned unchanged, so the strict reading stays, when the text holds
+    a substitution, process substitution, ANSI-C or locale quote, ${..}, a comment, a quote that never closes, or a name-changing word
+    (the caller has already ruled out eval, source, trap, alias and the rest, which could run the quoted text later)."""
+    if re.search(r"\$[('\"{]|[`<>]\(|`", cmd):
+        return cmd
+    out, i, n, q, start = [], 0, len(cmd), None, 0
+    while i < n:
+        c = cmd[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < n:
+                out.append(c + cmd[i + 1])
+                i += 2
+                continue
+            if c == q:
+                q = None
+                inner = RESERVED_WORDS.sub(lambda m: "w" * len(m.group(0)), "".join(out[start:]))  # a quoted for, if, do is text too
+                del out[start:]
+                out.extend([inner, c])
+            else:
+                out.append(" " if c in "(){}" else c)
+        elif c == "\\" and i + 1 < n:
+            out.append(c + cmd[i + 1])
+            i += 2
+            continue
+        elif c in "'\"":
+            q = c
+            out.append(c)
+            start = len(out)
+        elif c == "#" and (not out or out[-1][-1:] in " \t;&|()\n"):
+            return cmd
+        else:
+            out.append(c)
+        i += 1
+    return cmd if q else "".join(out)
+
+
 def _names_cannot_change(cmd):
     """True when no part of the command can redefine a command name: no alias, function, eval, source, builtin toggle, search-path or hash change
     (the ECHO_SHADOW list, plus function definitions and the variables that steer name lookup), and no earlier command that names one of the
     storing tools as an argument or a path (cp /bin/sh ~/.local/bin/cat, ln -s ... cat: a file planted under that name). Searched with quotes and
     backslashes removed too."""
-    flat = re.sub(r"[\"'\\]", "", cmd)
-    plain, flat_plain = SIMPLE_SUBST.sub("$S", cmd), SIMPLE_SUBST.sub("$S", flat)  # a closed plain $(..) is a subshell: it changes no name here
-    if _echo_shadowed(cmd) or NAME_CHANGERS.search(plain) or NAME_CHANGERS.search(flat_plain):
+    if _echo_shadowed(cmd):
+        return False
+    seen = _blank_quoted_brackets(cmd)  # brackets inside a quoted note are text (hub case 5)
+    flat = re.sub(r"[\"'\\]", "", seen)
+    plain, flat_plain = SIMPLE_SUBST.sub("$S", seen), SIMPLE_SUBST.sub("$S", flat)  # a closed plain $(..) is a subshell: it changes no name here
+    if NAME_CHANGERS.search(plain) or NAME_CHANGERS.search(flat_plain):
         return False
     has_subst = "$(" in cmd or "`" in cmd
     for seg in split_segments(cmd):
@@ -1078,7 +1178,7 @@ def split_data_heredocs(cmd):
     Any doubt (an unclosed quote, a substitution, a heredoc with no terminator, $'...') returns (cmd, [], [], cmd), so nothing is loosened."""
     n, i = len(cmd), 0
     code, bodies, line, pending = [], [], [], []
-    opaque, send = [], []
+    opaque, send, notes = [], [], []
     echo_ok = not _echo_shadowed(cmd)
     all_data = [True]  # echo/printf prose is exempt only when EVERY logical line of the command is a data line (security review 27 Nov)
     q = None
@@ -1185,7 +1285,12 @@ def split_data_heredocs(cmd):
                 if not found:
                     return cmd, [], [], cmd
                 if quoted and data_line:
-                    bodies.append("\n".join(body))
+                    note = _note_write_target(_own_heredoc_segment(text, op), op)
+                    if note:
+                        notes.append((len(bodies), note))
+                        bodies.append(NoteBody("\n".join(body)))
+                    else:
+                        bodies.append("\n".join(body))
                 else:
                     text_body = "\n".join(body)
                     # a body a shell may run (or that bash expands, when the heredoc is not quoted and holds a substitution) is also read as one block
@@ -1199,7 +1304,14 @@ def split_data_heredocs(cmd):
         return cmd, [], [], cmd
     last = "".join(line)
     emit(last, echo_ok and _echo_line_is_data(last))
-    return "".join(code), bodies, opaque, "".join(t for t, e in send if not (e and all_data[0]))
+    whole = "".join(code)
+    for at, note in notes:
+        # a note body is trusted only while nothing else in the command could run or read the file it lands in: no name can change, the file's
+        # path is written once (the redirect) and no interpreter body names it, and no other heredoc writes it too
+        if not (_names_cannot_change(whole) and _note_company_is_inert(whole, [t for _, t in notes], opaque)
+                and not any(note in str(o) for o in opaque) and not any(note in str(b) for b in bodies)):
+            bodies[at] = str(bodies[at])
+    return whole, bodies, opaque, "".join(t for t, e in send if not (e and all_data[0]))
 
 
 def _body_rows(body):
@@ -1659,6 +1771,8 @@ def gmail_credential_use(cmd, cwd=None):
     if _glob_option_reaches_folder(cmd, cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
+        if isinstance(body, NoteBody):
+            continue  # prose stored in a notes file that nothing else in the command touches (hub case 3)
         norm = gmail_norm(body)
         if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
             return "folder"
