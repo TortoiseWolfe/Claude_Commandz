@@ -1516,6 +1516,15 @@ def _mask_substitutions(text):
 _MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, an ANSI-C or locale quoted word, a comment, or a ${..} that holds a paren: not read here
 
 
+def _span_inside(text, i, j, c):
+    """The inside of the span that starts at text[i] (c is its first character, a backtick or the $ of $( ) and ends before text[j-1]. A backtick span's
+    inside is what bash runs after it takes one level of escaping off (\\` becomes `, \\\\ becomes \\, \\$ becomes $), so a backtick span nested in it
+    is placed when the inside is read again (security review of PR 282)."""
+    if c == "`":
+        return re.sub(r"\\([`\\$])", r"\1", text[i + 1:j - 1])
+    return text[i + 2:j - 1]
+
+
 def _mask_quoted_substitutions(text, inners=None):
     """text (as typed, quotes and backslashes still in it) with every real $(..) span and backtick span, found the way bash finds them, replaced by $S;
     None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
@@ -1620,7 +1629,7 @@ def _mask_quoted_substitutions(text, inners=None):
                     if j is None:
                         return None
                     out.append("$S")
-                    inners.append(text[i + (1 if c == "`" else 2):j - 1])
+                    inners.append(_span_inside(text, i, j, c))
                     i = j
                 else:
                     out.append(c)
@@ -1630,7 +1639,7 @@ def _mask_quoted_substitutions(text, inners=None):
             if j is None:
                 return None
             out.append("$S")
-            inners.append(text[i + (1 if c == "`" else 2):j - 1])
+            inners.append(_span_inside(text, i, j, c))
             i = j
         else:
             out.append(c)

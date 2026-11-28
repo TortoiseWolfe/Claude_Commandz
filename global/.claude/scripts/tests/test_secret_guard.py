@@ -2423,6 +2423,14 @@ class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
                     "cd ~; " + S + "x=$(l=$(echo $m) " + X + "; " + T + ")"):
             self.blocked(cmd, "G")
 
+    def test_a_backtick_span_nested_in_a_backtick_span_is_read(self):
+        S, T = self.SET, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=`echo \\`$s -s $o; " + T + "\\``",
+                    "cd ~; " + S + "x=`echo \\`$s -s \\$o; " + T + "\\``",
+                    "cd ~; " + S + "x=$(echo `$s -s $o; " + T + "`)",
+                    "cd ~; " + S + "x=`echo \\`echo \\\\\\`$s -s $o; " + T + "\\\\\\`\\``"):
+            self.blocked(cmd, "G")
+
     def test_a_paren_inside_a_brace_expansion_does_not_stretch_a_span_over_a_setter(self):
         S, X, T = self.SET, self.SETTER, self.TOKEN
         for cmd in ("cd ~; " + S + "x=$(echo ${y:-(}); " + X + "; z=$(echo )); " + T,
