@@ -1837,7 +1837,8 @@ def gmail_credential_use(cmd, cwd=None):
     if re.search(r"gmail_api\.py|redact_view\.py", whole) and GMAIL_ENV_INJECT.search(whole):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
     cmd, bodies, opaque, send_cmd = split_data_heredocs(cmd)
-    if _glob_option_reaches_folder(cmd, cwd, wide=True):
+    # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
+    if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):

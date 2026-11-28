@@ -2280,6 +2280,16 @@ class RuleGHeredocSubstQuote(Base):
             self.blocked("msg=$(cat <<'EOF'\nhi\nEOF)\ncat ~/.config/afa/gmail/token.json\nx=$(cat <<'EOF'\nEOF\n)", "G")
         self.with_home(run)
 
+    def test_a_glob_option_set_around_the_note_and_the_note_run_later_is_refused(self):
+        # second blind review: dotglob built from pieces before or after the note, the note's glob run word-split as $msg
+        def run():
+            setter = "s=sho; s+=pt; o=dotg; o+=lob; $s -s $o"
+            body = "cat ~/?config/a?a/g?ail/t*"
+            for text in (setter + "\n" + self.sub(body, "\n$msg"), self.sub(body, "\n" + setter + "\n$msg"),
+                         setter + "\n" + self.sub(body, "\necho $msg"), self.sub(body + "\n" + setter, "\n$msg")):
+                self.blocked(text, "G")
+        self.with_home(run)
+
     def test_a_name_that_may_have_changed_before_the_note_keeps_the_strict_reading(self):
         # cat could be anything here (a function, a PATH change, a hash entry), so the body is read as code and a lone quote is refused as before
         for pre in ("cat() { :; }\n", "PATH=/tmp/x:$PATH\n", "hash -p /tmp/x cat\n", "BASH_CMDS[cat]=/tmp/x\n", "alias cat=x\n"):
