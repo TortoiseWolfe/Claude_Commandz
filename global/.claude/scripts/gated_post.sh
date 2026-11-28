@@ -13,6 +13,9 @@
 # The command runs only if the voice check passes. Everything after `--` is the
 # post command, executed unchanged.
 #
+# The check gets --post: this text is a GitHub post, not an email, so it has no HTML body to check (28 Nov 2026: email drafts now need --html
+# for every recipient except team).
+#
 # Extra flags for the voice check go in VOICE_FLAGS. To rewrite team text without
 # losing a fact or adding an @-mention, point it at the original:
 #
@@ -27,7 +30,7 @@ shift
 
 [ -r "$BODY" ] || { echo "gated_post.sh: cannot read $BODY" >&2; exit 2; }
 
-OUT="$(python3 ~/.claude/scripts/email_voice_check.py --stdin --strict ${VOICE_FLAGS:-} --recipient "$RECIPIENT" < "$BODY" 2>&1)" || true
+OUT="$(python3 ~/.claude/scripts/email_voice_check.py --stdin --strict --post ${VOICE_FLAGS:-} --recipient "$RECIPIENT" < "$BODY" 2>&1)" || true
 printf '%s\n' "$OUT"
 
 VERDICT="$(printf '%s\n' "$OUT" | awk -F': ' '/^Verdict:/{print $2; exit}')"
