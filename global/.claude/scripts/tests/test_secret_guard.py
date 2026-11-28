@@ -2210,6 +2210,16 @@ class RuleGSedScriptParens(Base):
                     "sed -i 's/a/b/' f; shopt() { :; }; " + self.G):
             self.assertTrue(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
 
+    def test_the_function_definition_pattern_alone_trips_the_check(self):
+        # no `$`, no brace and no option name: only the definition itself is a reason (review of 28 Nov: the cases above also trip on other patterns)
+        for cmd in ("f() ( : ); " + self.G, "f() if true; then :; fi; " + self.G, "f() # c\n( : ); " + self.G, "f() [[ -n x ]]; " + self.G,
+                    "f() until false; do :; done; " + self.G, "f () while false; do :; done; " + self.G, "true && f() ( : ); " + self.G):
+            self.assertTrue(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
+
+    def test_a_name_inside_a_word_or_a_call_does_not_trip_the_check(self):
+        for cmd in ("sed 's/a()/b/' f; " + self.G, "x.read(); " + self.G, "echo a()b; " + self.G):
+            self.assertFalse(sg._glob_option_reaches_folder(cmd, self.CWD, wide=True), cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
