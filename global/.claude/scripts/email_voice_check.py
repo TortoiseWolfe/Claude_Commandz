@@ -1325,12 +1325,16 @@ def access_proof_ok(proof):
 # reads the HTML (--html <file>). The quoted part of a reply never counts: lines
 # starting ">", any <blockquote>, and everything from the "On ... wrote:" line down.
 #
+# 28 Nov 2026: this format check is for EVERY outward draft, whatever --recipient says: --recipient picks the voice rules and
+# never turns the format check off (a client email went out with --recipient and no HTML; Jonathan: "didn't get any of the
+# standard formatting we always use"). With no --html it warns, and under --strict it is a hard FAIL (format_unchecked). Only
+# --recipient team, --chat and --post (a GitHub post, which has no HTML body; gated_post.sh passes it) are exempt.
+#
 # Links are a separate, wider rule (Jonathan, 21 Oct 5:40 PM, for ALL mail): anything that
 # can be a clickable link is one, in bold. With an HTML body, every recipient's address or URL
 # must sit in <b><a href="https://...">..</a></b> (link_matches). The Gmail connector still
 # rewrites hrefs into google.com/url redirects (probed 21 Oct), so a lane checks RAW afterwards.
 
-FORMAT_RECIPIENTS = {'greg', 'devops'}
 PLAIN_LETTER_RECIPIENTS = {'greg', 'devops', 'team', 'william'} | CO_OP_RECIPIENTS
 CARD_SOURCE = 'ScriptHammer/supabase/functions/_shared/email-templates.ts'
 
@@ -1677,7 +1681,7 @@ def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explici
         for msg in sender_we_messages(text):
             found.append(('sender_we', msg))
     if html is not None:
-        if not chat and (recipient or '').lower() in FORMAT_RECIPIENTS:
+        if not chat and (recipient or '').lower() != 'team':
             found.extend(format_matches(html))
         if not chat:
             found.extend(link_matches(html))
@@ -1703,7 +1707,7 @@ def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explici
 
 def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
                        recipient_explicit=True, waivers=None, html=None,
-                       access_proof=None, chat=False):
+                       access_proof=None, chat=False, post=False):
     """
     Analyze an email or chat body for AI-ish voice.
 
@@ -1796,9 +1800,12 @@ def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
                                recipient_explicit=recipient_explicit, html=html, chat=chat)
     warnings = []
     rcpt_low = (recipient or '').strip().lower()
-    if not chat and html is None:
-        if rcpt_low in FORMAT_RECIPIENTS:
-            unchecked = ('mail to Greg or the devops list: the HTML format '
+    if not chat and not post and html is None:
+        # `post` (--post, passed by gated_post.sh) says the text is a GitHub post, not an email: there is no HTML body to check.
+        # 28 Nov 2026: the format check is for every outward draft, whatever --recipient says (Jonathan, on a client email a lane
+        # sent with --recipient and no HTML: "didn't get any of the standard formatting we always use"). Only team text is exempt.
+        if rcpt_low != 'team':
+            unchecked = ('mail to a recipient: the HTML format '
                          '(real <h2>, <ul>, bold addresses) was NOT checked. Pass the HTML body with --html <file>')
             if strict:
                 house = list(house) + [('format_unchecked', unchecked)]
@@ -1886,6 +1893,7 @@ def main():
     args = sys.argv[1:]
     strict = "--strict" in args
     chat = "--chat" in args
+    post = "--post" in args
     is_reply = "--reply" in args
     waivers = []
     for i, a in enumerate(args):
@@ -1949,7 +1957,7 @@ def main():
             print(f"ERROR: --keep-facts-from file not found: {facts_path}")
             sys.exit(2)
         facts_original = fp.read_text()
-    skip = {"--strict", "--chat", "--reply", "--only-they-know", "--recipient", recipient, "--html",
+    skip = {"--strict", "--chat", "--post", "--reply", "--only-they-know", "--recipient", recipient, "--html",
             "--keep-facts-from", "--access-proof"}
     for start, reason in waivers:
         skip.add(f'{start}::{reason}')
@@ -1975,7 +1983,8 @@ def main():
             print("  MAJOR FLAG (5+ signals, OR 3+ structural tells)")
             print("\n--strict: zero-tolerance self-gate — ANY signal = FAIL. Use before sending.")
             print("--chat: apply plain-chat voice rules instead of recipient-specific email rules.")
-            print("--recipient <name>: house rules apply to 'greg' (default). Others exempt.")
+            print("--post: the text is a GitHub post, not an email (gated_post.sh passes it): no HTML body exists, so a missing --html is not refused.")
+            print("--recipient <name>: picks the voice rules ('greg' is the default). It never turns the format check off: every recipient except 'team' needs --html.")
             print("--reply: this is a reply, so it must quote the recipient's points with '>'.")
             print("\nHouse rules for greg (each is a hard FAIL, not a flag):")
             print(f"  length  — body over {GREG_WORD_LIMIT} words")
@@ -1983,15 +1992,15 @@ def main():
             print("            Keep a correct term and explain it in that sentence (\", which means ...\");")
             print("            never swap it for a vaguer word.")
             print("  quoting — a reply that never quotes his points back with '>'")
-            print("\n--html <file>: the HTML body. For greg and devops, hard FAIL on the old plain shape (17 Oct rule):")
+            print("\n--html <file>: the HTML body. Every recipient except team (and --chat, --post), hard FAIL on the old plain shape (17 Oct rule):")
             print("  [format_bullets] typed '- ' / '* ' bullets   [format_markdown] '#' or '**'")
             print("  [format_headings] 2+ topic titles as plain lines with no <h2>   [format_links] (every recipient) an address or URL not a bold <a href=\"https://...\"> link")
             print("  For clients outside the plain-letter set (greg, devops, team, william, CO_OP_RECIPIENTS):")
             print("  [format_no_card] HTML must hold a house card (a table or container with an inline style, 480-720 px wide).")
-            print("  Mail lanes pass --html for every client draft; the card is checked only when --html is given. Card source:")
+            print("  Mail lanes pass --html for every outward draft. Card source:")
             print(f"  {CARD_SOURCE}")
             print("  The quoted part ('>' lines, <blockquote>, below 'On ... wrote:') never counts. Without --html a")
-            print("  warning says the format was not checked.")
+            print("  warning says the format was not checked, and under --strict a missing --html is a FAIL (format_unchecked).")
             print("\nUnlinked references (every recipient except --chat): [unlinked_ref] a card, issue, ticket, pull request,")
             print("  message or commit named by its number (card 110, issue #45, PR 12, message 1535, commit abc1234, #123)")
             print("  that is not a link. Every number in a list ('cards 110 ... and 97') needs its own link. In --html a")
@@ -2054,7 +2063,7 @@ def main():
     result = detect_llm_signals(text, strict=strict, recipient=recipient, is_reply=is_reply,
                                recipient_explicit=recipient_explicit,
                                waivers=waivers, html=html,
-                               access_proof=access_proof, chat=chat)
+                               access_proof=access_proof, chat=chat, post=post)
     dropped = dropped_facts(facts_original, text) if facts_original is not None else []
     if dropped:
         result['verdict'] = "FAIL"

@@ -131,7 +131,18 @@ class GatedPost(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.home / "check-stdin.txt").read_text(), self.body.read_text())
         args = (self.home / "check-args.txt").read_text().splitlines()
-        self.assertEqual(args, ["--stdin", "--strict", "--keep-facts-from", str(orig), "--recipient", "team"])
+        self.assertEqual(args, ["--stdin", "--strict", "--post", "--keep-facts-from", str(orig), "--recipient", "team"])
+
+    def test_a_post_to_a_named_recipient_passes_the_real_check_with_no_html(self):
+        # 28 Nov 2026: email_voice_check.py now refuses an outward draft with no --html. A GitHub post has no HTML body, so the gate
+        # passes --post (an explicit "this is not an email"); without it every post to a client name would be blocked.
+        import shutil
+        real = HERE.parent / "email_voice_check.py"
+        shutil.copy(real, self.home / ".claude" / "scripts" / "email_voice_check.py")
+        self.body.write_text("Pat,\nThe change is merged and the page shows the new date.\nJon\n")
+        r = self.run_gate("william", str(self.body), "--", "gh", "pr", "comment", "7", "--body-file", str(self.body))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.called.exists(), r.stdout)
 
 
 if __name__ == "__main__":

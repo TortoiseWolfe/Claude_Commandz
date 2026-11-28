@@ -41,7 +41,7 @@ printf '%s' "$BODY" | python3 ~/.claude/scripts/email_voice_check.py --stdin
 Add `--strict` when it's your OWN outgoing email and you want the zero-tolerance gate (any signal = FAIL):
 ```bash
 printf '%s' "$BODY" | python3 ~/.claude/scripts/email_voice_check.py --stdin --strict
-# Greg or devops list: add --recipient greg --html body.html (the HTML you will stage) to gate the 17 Oct format
+# Every outward email (Greg, the devops list, a client): add --recipient <name> --html body.html (the HTML you will stage) to gate the standard format. --recipient never turns the format check off: with no --html, --strict refuses the draft (format_unchecked). Only --recipient team and --chat skip it.
 ```
 Capture: signal count, structural count, verdict (PASS / FLAG / MAJOR FLAG / FAIL), contraction ratio, mid-sentence dash count, and the per-match list.
 

@@ -134,10 +134,14 @@ class OpenWorkHold(unittest.TestCase):
         return v.parse_waiver(self.WAIVER if value is None else value)[0]
 
     def _cli(self, text, *extra):
-        import subprocess
-        return subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict',
-                               '--recipient', 'gail', *extra],
-                              input=text, capture_output=True, text=True)
+        import subprocess, tempfile
+        # 28 Nov 2026: every outward draft needs its HTML body checked, so these voice tests hand the CLI a plain good one.
+        with tempfile.TemporaryDirectory() as d:
+            html = Path(d) / 'body.html'
+            html.write_text(HOUSE_CARD_BODY)
+            return subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict',
+                                   '--recipient', 'gail', '--html', str(html), *extra],
+                                  input=text, capture_output=True, text=True)
 
     def test_waiver_clears_only_its_own_question(self):
         text = "What name should go on the invoice?\nDoes Resend show the domain as verified?\nJon"
@@ -215,6 +219,10 @@ class OpenWorkHold(unittest.TestCase):
                                    strict=True, recipient='gail')
         self.assertFalse(any(c == 'question_to_reader' for c, _ in res['matches']))
 
+
+# A short good body inside the house card (a container with an inline style, 600 px wide), for the CLI voice tests.
+HOUSE_CARD_BODY = ('<div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; padding: 24px;">'
+                   '<p>Pat,</p><p>Short note.</p><p>Jon</p></div>')
 
 # Synthetic mail only: no real client text lives in this file.
 OLD_SHAPE = ('<div dir="auto">Pat,<br/><br/>One reply.<br/><br/>Widget repairs<br/><br/>'
@@ -299,10 +307,12 @@ class CoopHtmlFormat(unittest.TestCase):
         cats, _ = fmt_cats('<p>Pat,</p><p>Widget repairs</p><p>All fixed.</p><p>Jon</p>')
         self.assertEqual(cats, [])
 
-    def test_other_recipients_get_only_the_link_rule(self):
-        for r in ('william', 'gail', 'schlajo'):
+    def test_every_outward_recipient_gets_the_full_format_check(self):
+        # 28 Nov 2026: --recipient pat_example skipped the standard format on a client email. Every outward draft gets it.
+        for r in ('william', 'gail', 'schlajo', 'pat_example'):
             cats, res = fmt_cats(OLD_SHAPE, recipient=r)
-            self.assertEqual(cats, ['format_links'], r)         # bare address; typed bullets are fine here
+            self.assertEqual(sorted(cats), ['format_bullets', 'format_headings', 'format_links'], r)
+            self.assertEqual(res['verdict'], 'FAIL', r)
             self.assertFalse(any(c == 'format_unchecked' for c, _ in res['warnings']), r)
             cats, _ = fmt_cats(GOOD_SHAPE, recipient=r)
             self.assertEqual(cats, [], r)
@@ -341,7 +351,7 @@ class CoopHtmlFormat(unittest.TestCase):
         self.assertIn('<h2>', ' '.join(m for _, m in res['house']))
         wall = '<p>Greg,</p>' + ''.join('<p>Paragraph %d says a thing.</p>' % i for i in range(8)) + '<p>Jon</p>'
         self.assertIn('format_headings', fmt_cats(wall)[0])
-        self.assertNotIn('format_headings', fmt_cats('<p>Greg,</p>' + pairs + '<p>Jonathan</p>', recipient='gail')[0])
+        self.assertIn('format_headings', fmt_cats('<p>Greg,</p>' + pairs + '<p>Jonathan</p>', recipient='gail')[0])
 
     def test_many_topics_with_headings_or_list_pass(self):
         headed = '<p>Greg,</p>' + ''.join('<h2>Topic %d</h2><blockquote>point %d?</blockquote><p>Answer %d.</p>'
@@ -369,8 +379,51 @@ class CoopHtmlFormat(unittest.TestCase):
             self.assertEqual(res['verdict'], 'FAIL', r)
             self.assertFalse(any(c == 'format_unchecked' for c, _ in res['warnings']), r)
 
-    def test_strict_other_recipients_need_no_html(self):
-        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='gail', strict=True)
+    def test_outward_recipient_without_html_is_refused_under_strict(self):
+        # The miss of 28 Nov: a plain-text body with --recipient <client> passed. It is refused now, as for Greg.
+        for r in ('gail', 'pat_example', 'someone-new', 'william'):
+            res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient=r, strict=True)
+            msgs = [m for c, m in res['house'] if c == 'format_unchecked']
+            self.assertEqual(len(msgs), 1, r)
+            self.assertIn('--html', msgs[0])
+            self.assertEqual(res['verdict'], 'FAIL', r)
+
+    def test_outward_recipient_without_html_warns_when_not_strict(self):
+        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='pat_example')
+        self.assertTrue(any(c == 'format_unchecked' for c, _ in res['warnings']))
+
+    def test_cli_outward_draft_with_recipient_and_plain_body_is_refused(self):
+        # 28 Nov 2026, the email to a client: --strict --recipient <name> with no --html passed. It must exit 2 now.
+        import subprocess
+        for r in ('pat_example', 'gail'):
+            run = subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict', '--recipient', r],
+                                 input="Pat,\nThe invoice is attached.\nJon", capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, (r, run.stdout))
+            self.assertIn('--html', run.stdout)
+            self.assertIn('Verdict: FAIL', run.stdout)
+
+    def test_post_flag_is_the_only_way_to_skip_the_format_check_for_a_non_email(self):
+        # gated_post.sh posts Markdown to GitHub: no HTML body exists. --post says so, explicitly; --recipient never does.
+        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='william', strict=True, post=True)
+        self.assertFalse([c for c, _ in res['house'] if c == 'format_unchecked'])
+        self.assertEqual(res['verdict'], 'PASS')
+        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='william', strict=True)
+        self.assertEqual(res['verdict'], 'FAIL')
+
+    def test_cli_post_flag_skips_only_the_missing_html_refusal(self):
+        import subprocess
+        run = subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict', '--post', '--recipient', 'william'],
+                             input="Pat,\nBody.\nJon", capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        # the voice rules still apply under --post
+        run = subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict', '--post', '--recipient', 'william'],
+                             input="Furthermore, it is worth noting that we leverage a robust solution.\nJon", capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2, run.stdout)
+
+    def test_team_and_chat_need_no_html(self):
+        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='team', strict=True)
+        self.assertFalse([c for c, _ in res['house'] if c == 'format_unchecked'])
+        res = v.detect_llm_signals("the note is ready.", recipient='gail', strict=True, chat=True)
         self.assertFalse([c for c, _ in res['house'] if c == 'format_unchecked'])
 
 
@@ -678,8 +731,10 @@ class FactKeeper(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             orig = Path(d) / 'orig.md'
             orig.write_text("See https://example.com/a for it.\nJon")
+            html = Path(d) / 'body.html'
+            html.write_text(HOUSE_CARD_BODY)
             run = lambda body: subprocess.run(
-                [sys.executable, str(here), '--stdin', '--strict', '--recipient', 'gail',
+                [sys.executable, str(here), '--stdin', '--strict', '--recipient', 'gail', '--html', str(html),
                  '--keep-facts-from', str(orig)], input=body, capture_output=True, text=True)
             ok = run("See https://example.com/a for it.\nJon")
             self.assertEqual(ok.returncode, 0, ok.stdout)
