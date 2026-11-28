@@ -984,8 +984,10 @@ class RuleGQuotedHeredocBodies(Base):
             self.blocked(cmd, "G")
 
     def test_a_body_that_names_the_token_folder_is_still_refused(self):
-        self.blocked("cat > /tmp/notes.md <<'EOF'\nsee %s/token.json\nEOF" % self.D, "G")
-        self.blocked("cat > /tmp/notes.md <<'EOF'\nit's in ~/.config/afa/gmail\nEOF", "G")
+        # (hub case 3, 28 Nov 2026: a plain `cat > notes.md` of prose is now allowed, see RuleGNoteFilesAndQuotedNotes; any other target still refuses)
+        self.blocked("cat > /tmp/notes.sh <<'EOF'\nsee %s/token.json\nEOF" % self.D, "G")
+        self.blocked("cat > /tmp/notes <<'EOF'\nit's in ~/.config/afa/gmail\nEOF", "G")
+        self.blocked("tee /tmp/notes.md <<'EOF'\nsee %s/token.json\nEOF" % self.D, "G")
 
     def test_an_interpreter_or_curl_fed_by_a_heredoc_is_still_checked(self):
         for cmd in ("python3 - <<EOF\nprint(open('%s/token.json').read())\nEOF" % self.D,
@@ -2072,6 +2074,106 @@ class RuleGQuotedDataArguments(Base):
     def test_a_descriptor_redirect_next_to_echo_does_not_hide_a_real_command(self):
         self.allowed('cd ~/repos/x; ls tests 2>&1 | grep -i "source"; ls tests/*.js')
         self.blocked('cd ~/repos/x; ls tests 2>&1 | grep -i "a"; source ./f; ls tests/*.js', "G")
+
+
+class RuleGNoteFilesAndQuotedNotes(Base):
+    """Hub cases 3 and 5 of 28 Nov 2026. Case 3: prose that names the token file's path, written with a plain `cat >> notes.md <<'EOF'` and
+    touched by nothing else in the command, is stored text. Case 5: brackets inside a quoted note on the line before a python heredoc are text
+    too, so the python body is not read as shell (its `.read()` is not a function definition). A real read, run or send still refuses."""
+    D = "~/.config/afa/gmail"
+    NOTE = "/home/turtle_wolfe/.claude/projects/-home-turtle-wolfe-repos/memory/feedback_x.md"
+    EDIT = ("python3 - <<'EOF'\np='/home/turtle_wolfe/.claude/projects/-home-turtle-wolfe-repos/memory/MEMORY.md'\ns=open(p).read()\n"
+            "s=s.replace('- [x](x.md)','- [x](x.md)\\n- [y](feedback_x.md)')\nopen(p,'w').write(s)\nEOF")
+    CASE_5 = ('~/.claude/scripts/muse_poll_record.sh tick "r8925362267642269463" "tower lane took it (research + phased estimate + open questions; '
+              'reply to Hatch as [CC>MUSE] NCC-74656, NX-01 told)" 2>&1 | tail -1; cd ~/.claude/state && python3 - <<\'EOF\'\n'
+              "p='hub-handoff-2026-11-28-1340.md'\ns=open(p).read()\n"
+              's=s.replace("## Done this session\\n","## Done this session\\n- 2:15 PM: note ($75/hr, open questions; his words \\"run it by the hub\\"). Started a lane (tmux session): estimate.md, [CC>MUSE] NCC-1 reply, [NCC-1>NX-01] \'got it\'.\\n",1)\n'
+              "open(p,'w').write(s)\nEOF")
+
+    def test_the_hub_note_write_then_memory_edit_is_allowed(self):
+        self.allowed("cat >> %s <<'EOF'\nThe mail token (%s/token.json) was missing on this machine.\nEOF\n%s" % (self.NOTE, self.D, self.EDIT))
+
+    def test_a_plain_note_write_that_names_the_folder_is_allowed(self):
+        self.allowed("cat > /tmp/notes.md <<'EOF'\nsee %s/token.json\nEOF" % self.D)
+        self.allowed("cat >> '/tmp/notes.txt' <<'EOF'\nit's in %s\nEOF" % self.D)
+        self.allowed('cat > "/tmp/run.log" <<\'EOF\'\nsee %s\nEOF' % self.D)
+
+    def test_a_note_that_could_be_run_or_read_back_is_still_refused(self):
+        for cmd in ("cat > /tmp/notes.sh <<'EOF'\ncat %s/token.json\nEOF\nbash /tmp/notes.sh" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\nbash /tmp/n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\n. /tmp/n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\npython3 - <<'X'\nexec(open('/tmp/n.md').read())\nX" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\nsh < /tmp/n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\ncat /tmp/n.md | sh" % self.D,
+                    "cat > /tmp/n.md <<'EOF' | bash\nsee %s/token.json\nEOF" % self.D,
+                    "alias cat=bash\ncat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF" % self.D,
+                    "cat() { sh; }\ncat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF" % self.D,
+                    "PATH=/tmp/x:$PATH\ncat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\ncat > /tmp/n.md <<'EOF'\nok\nEOF" % self.D,
+                    # other spellings of the same file (blind review): the trust must not depend on how the path is written
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\nbash /tmp//n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\nbash /tmp/n''.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\nbash \"/tmp/n\".md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\nbash /tmp/./n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\ncat %s/token.json\nEOF\ncd /tmp && bash n.md" % self.D,
+                    "cat > n.md <<'EOF'\ncat %s/token.json\nEOF\nbash n.m?" % self.D,
+                    "cat > n.md <<'EOF'\ncat %s/token.json\nEOF\nsh n.m[d]" % self.D,
+                    "cat > ~/n.md <<'EOF'\ncat %s/token.json\nEOF\nbash $HOME/n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\nsh < /tmp//n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\npython3 /tmp//n.md" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\npython3 - <<'X'\nimport glob;exec(open(glob.glob('/tmp/n.m*')[0]).read())\nX" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\ngit add n.md && git commit -m x" % self.D,
+                    "cat > /tmp/n.md <<'EOF'\nsee %s/token.json\nEOF\nxargs -a /tmp/n.md sh" % self.D,
+                    "cat > $T.md <<'EOF'\nsee %s/token.json\nEOF" % self.D,
+                    "cat > /tmp/n.md/../../../dev/fd/3 <<'EOF'\nsee %s/token.json\nEOF" % self.D,
+                    "cat > /proc/self/fd/3 <<'EOF'\nsee %s/token.json\nEOF" % self.D):
+            self.blocked(cmd, "G")
+
+    def test_a_python_edit_next_to_a_note_that_reads_the_folder_is_still_refused(self):
+        self.blocked("cat >> %s <<'EOF'\nnote\nEOF\npython3 - <<'EOF'\nprint(open('%s/token.json').read())\nEOF" % (self.NOTE, self.D), "G")
+        self.blocked("cat >> %s <<'EOF'\nnote\nEOF\ncat %s/token.json" % (self.NOTE, self.D), "G")
+
+    def with_home(self, run):
+        """A home whose token folder really exists, so a glob word has something to reach (in a bare container the folder is missing and the
+        old guard let the hub's command through, which hid the false refusal)."""
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".config", "afa", "gmail"))
+            os.makedirs(os.path.join(home, ".claude", "state"))
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                run()
+            finally:
+                if old is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old
+
+    def test_a_quoted_reserved_word_in_a_note_is_text_too(self):
+        body = "p='x.md'\ns=open(p).read()\nopen(p,'w').write(s)"
+        for note in ("waiting for (Hatch) reply", "do it (now) if you can, then done", "case closed; while we wait until Monday"):
+            cmd = "tick \"%s\" 2>&1 | tail -1; cd ~/.claude/state && python3 - <<'EOF'\n%s\nEOF" % (note, body + "\n# tmux [CC>MUSE] $75/hr")
+            self.with_home(lambda cmd=cmd: self.allowed(cmd))
+
+    def test_the_hub_inbox_tick_and_handoff_edit_is_allowed(self):
+        self.with_home(lambda: self.allowed(self.CASE_5))
+
+    def test_brackets_in_a_quoted_note_are_text_only_when_nothing_can_make_them_code(self):
+        self.with_home(self.check_brackets_in_a_quoted_note)
+
+    def check_brackets_in_a_quoted_note(self):
+        # the python body would be a shell body here, and then read the folder
+        read = "p='x.md'\nprint(open('%s/token.json').read())" % self.D
+        for cmd in ('tick "(a)" 2>&1 | tail -1; cd ~/.claude/state && python3 - <<\'EOF\'\n%s\nEOF' % read,
+                    'tick "(a)" 2>&1 | tail -1; alias python3=bash; python3 - <<\'EOF\'\n%s\nEOF' % read,
+                    'tick "(a)"; python3() { sh; }; python3 - <<\'EOF\'\n%s\nEOF' % read,
+                    'tick "(a)"; eval "alias python3=bash"; python3 - <<\'EOF\'\n%s\nEOF' % read,
+                    'tick "(a)"; trap \'python3() { sh; }\' DEBUG; python3 - <<\'EOF\'\n%s\nEOF' % read,
+                    'tick "(a)" $(true); python3 - <<\'EOF\'\n%s\nEOF' % read,
+                    "tick '(a'; python3 - <<'EOF'\n%s\nEOF" % read,
+                    'tick "(a)" # it\'s\n( python3 - <<\'EOF\'\n%s\nEOF\n)' % read,
+                    'tick "(a)"; python3 - <<\'EOF\' | bash\n%s\nEOF' % read):
+            self.blocked(cmd, "G")
 
 
 if __name__ == "__main__":
