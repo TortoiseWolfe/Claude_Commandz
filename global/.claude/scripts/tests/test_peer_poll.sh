@@ -166,11 +166,21 @@ check "ccseen appends the id once" '[ "$(grep -cxF r789012 "$R/peer-muse-cc-seen
 check "ccseen refuses a bad id" '! rec ccseen "bad id;rm" 2>/dev/null'
 check "ccseen does not touch the processed record" '[ ! -e "$R/peer-notes-processed.txt" ]'
 rec inbox "[MUSE>CC] note unhandled 30+ min (NX-01 may be down): s | g | r789012"
-check "inbox queues the line" 'grep -q "NX-01 may be down" "$R/peer-inbox.md"'
+check "inbox queues the line" 'grep -q "note unhandled 30+ min" "$R/peer-inbox.md"'
+# 28 Nov 2026 (Jonathan: "just sending stuff to the hub doesn't mean it gets duplicated on both towers"): the unhandled line led the tower hub
+# to start NX-01's work while NX-01 was on it. The line now says to ask NX-01 and wait, and no longer says NX-01 may be down.
+check "the unhandled line tells the tower to ask NX-01 with a note" 'grep "r789012" "$R/peer-inbox.md" | grep -q "ask NX-01 with a \[NCC-74656>NX-01\] note"'
+check "the unhandled line says wait and never start the work" 'grep "r789012" "$R/peer-inbox.md" | grep -q "wait for its answer" && grep "r789012" "$R/peer-inbox.md" | grep -q "never start the work"'
+check "the unhandled line says only a confirmed outage hands it over" 'grep "r789012" "$R/peer-inbox.md" | grep -q "confirmed NX-01 outage"'
+check "the unhandled line no longer says NX-01 may be down" '! grep -q "may be down" "$R/peer-inbox.md"'
+check "the note id is still the last field" 'grep "r789012" "$R/peer-inbox.md" | grep -q " | r789012\$"'
+rec inbox "[MUSE>CC] note unhandled 30+ min (NX-01 may be down): $(printf 'x%.0s' $(seq 1 420)) | gist | r424242"
+check "a long subject is cut, never the instruction or the id" 'grep "r424242" "$R/peer-inbox.md" | grep -q "never start the work" && grep "r424242" "$R/peer-inbox.md" | grep -q " | r424242\$"'
 rec inbox "[MUSE>CC] note unhandled 30+ min (NX-01 may be down): s | g | r789012"
 check "the same note id queued twice writes one line" '[ "$(grep -c "| r789012\$" "$R/peer-inbox.md")" = 1 ]'
 check "a repeat says it was already queued" '[ "$(rec inbox "x | y | r789012")" = "already queued: r789012" ]'
 rec inbox "another note | what | r555555"
+check "a line that is not an unhandled-note line is left as written" '! grep "r555555" "$R/peer-inbox.md" | grep -q "NX-01"'
 check "a different id is still queued" '[ "$(grep -c "| r555555\$" "$R/peer-inbox.md")" = 1 ]'
 rec inbox "a line with no id field"
 rec inbox "a line with no id field"
