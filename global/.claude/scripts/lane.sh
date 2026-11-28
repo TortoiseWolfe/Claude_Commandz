@@ -958,6 +958,32 @@ if r and r != w.UNREADABLE:
   return 0
 }
 
+# A lane of more than one item on opencode's google/gemini-3-flash-preview (28 Nov 2026: its free tier is 20 requests a day, and the hub-jobs run of
+# that day used them all before it committed anything; hub item 6). warn_opencode_items <prompt-file> prints ONE warning line on stderr and never refuses.
+# It fires only for --engine opencode when the model the lane will really start on (opencode_model: a missing Gemini key swaps it) is
+# google/gemini-3-flash-preview, and the prompt holds two or more different item numbers: a line that starts with a number and a dot or bracket
+# ("2. ", "3) ", also after "#" or "-"), or with "Item <n>" (also after "#" or "-" or "**"). The same number twice, or one lone line, is one item.
+warn_opencode_items() {  # <prompt-file>
+  local pf="$1" line n count=0 seen=" "
+  local numre='^[[:space:]]*([-*#][[:space:]]*)*\**([0-9]+)[.)][[:space:]]'
+  local itemre='^[[:space:]]*([-*#][[:space:]]*)*\**item[[:space:]]+([0-9]+)([^0-9]|$)'
+  [ "$engine" = opencode ] || return 0
+  [ -r "$pf" ] || return 0
+  [ "$(opencode_model "$model")" = google/gemini-3-flash-preview ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=
+    if [[ $line =~ $numre ]]; then n=${BASH_REMATCH[2]}
+    elif [[ ${line,,} =~ $itemre ]]; then n=${BASH_REMATCH[2]}
+    fi
+    [ -n "$n" ] || continue
+    n=$((10#$n))
+    case "$seen" in *" $n "*) ;; *) seen="$seen$n "; count=$((count + 1)) ;; esac
+  done < "$pf"
+  [ "$count" -ge 2 ] || return 0
+  echo "warning: this prompt lists $count items and goes to opencode on google/gemini-3-flash-preview, whose free tier is 20 requests a day, so a lane of more than one item runs out before it commits; start one lane per item, or pick another engine (--engine agy, codex or copilot) or an opencode/ or openrouter/ model" >&2
+  return 0
+}
+
 guard_external_engine() {
   local client_file="$HOME/repos/hub/client-senders.tsv"
   local repos_file="$HOME/repos/hub/client-repos.txt"
@@ -2948,6 +2974,7 @@ name="$1"; dir="$2"; model="$3"; prompt="$4"
 dir="$(cd "$dir" && pwd -P)"
 prompt="$(cd "$(dirname "$prompt")" && pwd -P)/$(basename "$prompt")"
 warn_hub_search "$prompt"
+warn_opencode_items "$prompt"
 
 if [ -n "$clean_room" ]; then
   no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} || exit 1
