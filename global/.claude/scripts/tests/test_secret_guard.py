@@ -2367,25 +2367,50 @@ class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
         self.allowed("cd /tmp && for m in a b; do l=solo-$(echo $m | tr A-Z a-z); ls $OUT/$l/*.wav; done")
         self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; l=`echo $m`; ls $OUT/*.wav")
 
+    # The option name is built at run time here (s=shopt; o=dotglo; $s -s $o"b"), so nothing in the text names it and only the command-word check
+    # (OPTION_SETTER) can switch the wide check on. A command that spells dotglob would pass these with the new code reverted.
+    SET = 's=shopt; o=dotglo; '
+    SETTER = '$s -s $o"b"'
+    TOKEN = 'cat */*/*/token.json'
+
     def test_a_command_word_built_at_run_time_still_switches_the_check_on(self):
-        for cmd in ("cd ~; x=$(echo $m); $s -s dotglob; cat */*/*/token.json",
-                    "cd ~; l=$(echo $m) $s -s dotglob; cat */*/*/token.json",
-                    "cd ~; $(echo shopt) -s dotglob; cat */*/*/token.json",
-                    "cd ~; `echo shopt` -s dotglob; cat */*/*/token.json",
-                    "cd ~; l=`echo $m` $s -s dotglob; cat */*/*/token.json",
-                    "cd ~; x=$(echo $m) && $s -s dotglob; cat */*/*/token.json",
-                    "cd ~; for m in a; do l=$(echo $m); $s -s dotglob; done; cat */*/*/token.json",
-                    "cd ~; echo $( ; $s -s dotglob; cat */*/*/token.json",
-                    "cd ~; echo `x; $s -s dotglob; cat */*/*/token.json"):
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=$(echo $m); " + X + "; " + T,
+                    "cd ~; " + S + "l=$(echo $m) " + X + "; " + T,
+                    "cd ~; " + S + "$(echo shopt) -s $o\"b\"; " + T,
+                    "cd ~; " + S + "`echo shopt` -s $o\"b\"; " + T,
+                    "cd ~; " + S + "l=`echo $m` " + X + "; " + T,
+                    "cd ~; " + S + "x=$(echo $m) && " + X + "; " + T,
+                    "cd ~; " + S + "for m in a; do l=$(echo $m); " + X + "; done; " + T,
+                    "cd ~; " + S + "echo $( ; " + X + "; " + T,
+                    "cd ~; " + S + "echo ` ; " + X + "; " + T,
+                    "cd ~; " + S + "x=$(echo $(echo a)); " + X + "; " + T):
             self.blocked(cmd, "G")
 
     def test_a_backtick_that_runs_is_never_data(self):
-        for cmd in ("cd ~; grep \"a`source f`b\" x; cat */*/*/token.json",
-                    "cd ~; echo \"`source f`\"; cat */*/*/token.json",
-                    "cd ~; grep 'a`' x; $s -s dotglob; cat */*/*/token.json",
-                    "cd ~; grep 'a' x; `echo shopt` -s dotglob; cat */*/*/token.json",
-                    "cd ~; echo `source f`; cat */*/*/token.json",
-                    "cd ~; grep x `echo y`; $s -s dotglob; cat */*/*/token.json"):
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "grep \"a`source f`b\" x; " + X + "; " + T,
+                    "cd ~; " + S + "echo \"`source f`\"; " + X + "; " + T,
+                    "cd ~; " + S + "grep 'a`' x; " + X + "; " + T,
+                    "cd ~; " + S + "grep 'a' x; `echo shopt` -s $o\"b\"; " + T,
+                    "cd ~; " + S + "echo `source f`; " + X + "; " + T,
+                    "cd ~; " + S + "grep x `echo y`; " + X + "; " + T):
+            self.blocked(cmd, "G")
+
+    def test_a_quoted_or_escaped_paren_or_backtick_is_text_and_hides_no_setter(self):
+        """Blind review of the first draft: masking the quote-stripped text let a setter sit between a quoted $( or backtick (or a quoted or
+        escaped paren) and a later closer. Each of these must still refuse."""
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "sed 's/$(/x/' f; " + X + "; sed 's/)/y/' f; " + T,
+                    "cd ~; " + S + "sed 's/`/x/' f; " + X + "; sed 's/`/y/' f; " + T,
+                    "cd ~; " + S + "x=$(echo '('); " + X + "; y=')'; " + T,
+                    "cd ~; " + S + "x=$(echo \\(); " + X + "; y=\\); " + T,
+                    "cd ~; " + S + "grep -c '$(' f; " + X + "; grep -c ')' f; " + T,
+                    "cd ~; " + S + "grep -c 'a`' f; " + X + "; grep -c '`' f; " + T,
+                    "cd ~; " + S + "echo \\`; " + X + "; echo \\`; " + T,
+                    "cd ~; " + S + "echo $'$(' ; " + X + "; echo ')'; " + T,
+                    "cd ~; " + S + "echo a # $(\n" + X + "\n# )\n" + T,
+                    "cd ~; " + S + "cat <<'E'\n$(\nE\n" + X + "\ncat <<'E'\n)\nE\n" + T):
             self.blocked(cmd, "G")
 
     def test_a_plain_read_of_the_token_folder_is_still_refused_beside_either_case(self):
