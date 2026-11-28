@@ -17,14 +17,15 @@ sys.path.insert(0, str(SCRIPTS))
 import layout_check  # noqa: E402
 
 
-def metrics(span=1900, covered=1800, scroll=1080, width=1920, height=1080):
-    return {"viewport_width": width, "viewport_height": height, "span_width": span, "covered_width": covered, "scroll_height": scroll}
+def metrics(span=1900, wide=0.9, scroll=1080, width=1920, height=1080):
+    """wide = the share of the page's 40 px bands whose content reaches across at least half the width."""
+    return {"viewport_width": width, "viewport_height": height, "span_width": span, "wide_band_share": wide, "scroll_height": scroll}
 
 
 # --- the rule ---------------------------------------------------------------------------------------------------------------------
 
 def test_one_narrow_column_fails_with_the_measured_numbers():
-    r = layout_check.judge(metrics(span=720, covered=700, scroll=5200))
+    r = layout_check.judge(metrics(span=720, wide=0.0, scroll=5200))
     assert r["passed"] is False
     text = " ".join(r["problems"])
     assert "37%" in text            # 720 of 1920 px
@@ -33,35 +34,45 @@ def test_one_narrow_column_fails_with_the_measured_numbers():
 
 
 def test_a_wide_grid_that_fits_one_screen_passes():
-    r = layout_check.judge(metrics(span=1888, covered=1700, scroll=1080))
+    r = layout_check.judge(metrics(span=1888, wide=0.9, scroll=1080))
     assert r["passed"] is True
     assert r["problems"] == []
 
 
-def test_content_spanning_the_width_but_a_long_page_with_empty_side_space_fails():
-    # A left column and a thin right rail: the span is wide, the covered width is small, and the page scrolls past two screens.
-    r = layout_check.judge(metrics(span=1700, covered=900, scroll=3600))
+def test_a_long_page_whose_rows_do_not_reach_across_fails():
+    # A header that spans the width over a column with a thin rail or wide margins: every body row is narrow, the page scrolls past two screens.
+    r = layout_check.judge(metrics(span=1700, wide=0.05, scroll=3600))
     assert r["passed"] is False
     assert any("scroll" in p.lower() for p in r["problems"])
+    assert "5%" in " ".join(r["problems"])
+
+
+def test_a_tall_sparse_grid_passes():
+    # 28 Nov review: a 3-column grid of cards is mostly empty card space (each column's text is about 200 px of 600), and it scrolls past two
+    # screens. Its rows reach across the width, so it is a grid, not a column. The old rule (ink width < 50%) failed it.
+    r = layout_check.judge(metrics(span=1290, wide=0.95, scroll=5400))
+    assert r["passed"] is True, r["problems"]
 
 
 def test_a_long_page_that_fills_the_width_passes():
-    assert layout_check.judge(metrics(span=1850, covered=1500, scroll=3600))["passed"] is True
+    assert layout_check.judge(metrics(span=1850, wide=0.8, scroll=3600))["passed"] is True
 
 
 def test_exact_limits_pass():
-    assert layout_check.judge(metrics(span=960, covered=960, scroll=1080))["passed"] is True     # exactly half the width
-    assert layout_check.judge(metrics(span=1700, covered=900, scroll=2160))["passed"] is True    # exactly two screens
+    assert layout_check.judge(metrics(span=960, wide=1.0, scroll=1080))["passed"] is True     # exactly half the width
+    assert layout_check.judge(metrics(span=1700, wide=0.0, scroll=2160))["passed"] is True    # exactly two screens
+    assert layout_check.judge(metrics(span=1700, wide=0.5, scroll=3600))["passed"] is True    # exactly half the rows wide
 
 
 def test_just_past_the_limits_fails():
-    assert layout_check.judge(metrics(span=959, covered=959, scroll=1080))["passed"] is False
-    assert layout_check.judge(metrics(span=1700, covered=900, scroll=2161))["passed"] is False
+    assert layout_check.judge(metrics(span=959, wide=1.0, scroll=1080))["passed"] is False
+    assert layout_check.judge(metrics(span=1700, wide=0.0, scroll=2161))["passed"] is False
+    assert layout_check.judge(metrics(span=1700, wide=0.49, scroll=3600))["passed"] is False
 
 
 def test_a_blank_page_is_an_error_not_a_pass():
     try:
-        layout_check.judge(metrics(span=0, covered=0))
+        layout_check.judge(metrics(span=0, wide=0))
     except layout_check.LayoutError:
         return
     raise AssertionError("a page with no visible content must not pass")
@@ -109,7 +120,7 @@ def run(tmp_path, bindir, *args):
 
 
 def test_cli_fails_a_column_and_prints_the_numbers(tmp_path):
-    p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=720, covered=700, scroll=5200))), "http://127.0.0.1:8080/")
+    p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=720, wide=0.0, scroll=5200))), "http://127.0.0.1:8080/")
     assert p.returncode == 1, p.stdout + p.stderr
     first = p.stdout.splitlines()[0]
     assert first.startswith("FAIL")
@@ -148,13 +159,13 @@ def test_cli_refuses_a_non_web_address(tmp_path):
 
 
 def test_cli_json_flag_prints_one_json_object_last(tmp_path):
-    p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=720, covered=700, scroll=5200))), "http://127.0.0.1:8080/", "--json")
+    p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=720, wide=0.0, scroll=5200))), "http://127.0.0.1:8080/", "--json")
     assert p.returncode == 1
     obj = json.loads(p.stdout.splitlines()[-1])
     assert obj["passed"] is False and obj["span_ratio"] == 0.375
 
 
-def test_the_two_reference_pages_exist_for_the_smoke_run():
+def test_the_reference_pages_exist_for_the_smoke_run():
     d = SCRIPTS / "tests" / "fixtures" / "layout_check"
-    assert (d / "grid.html").is_file() and (d / "one_column.html").is_file()
+    assert (d / "grid.html").is_file() and (d / "one_column.html").is_file() and (d / "tall_grid.html").is_file()
     assert (SCRIPTS / "tests" / "run_layout_check_smoke.sh").is_file()
