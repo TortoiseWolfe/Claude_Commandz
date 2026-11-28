@@ -402,6 +402,24 @@ class CoopHtmlFormat(unittest.TestCase):
             self.assertIn('--html', run.stdout)
             self.assertIn('Verdict: FAIL', run.stdout)
 
+    def test_post_flag_is_the_only_way_to_skip_the_format_check_for_a_non_email(self):
+        # gated_post.sh posts Markdown to GitHub: no HTML body exists. --post says so, explicitly; --recipient never does.
+        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='william', strict=True, post=True)
+        self.assertFalse([c for c, _ in res['house'] if c == 'format_unchecked'])
+        self.assertEqual(res['verdict'], 'PASS')
+        res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='william', strict=True)
+        self.assertEqual(res['verdict'], 'FAIL')
+
+    def test_cli_post_flag_skips_only_the_missing_html_refusal(self):
+        import subprocess
+        run = subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict', '--post', '--recipient', 'william'],
+                             input="Pat,\nBody.\nJon", capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        # the voice rules still apply under --post
+        run = subprocess.run([sys.executable, str(Path(v.__file__)), '--stdin', '--strict', '--post', '--recipient', 'william'],
+                             input="Furthermore, it is worth noting that we leverage a robust solution.\nJon", capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2, run.stdout)
+
     def test_team_and_chat_need_no_html(self):
         res = v.detect_llm_signals("Pat,\nBody.\nJon", recipient='team', strict=True)
         self.assertFalse([c for c, _ in res['house'] if c == 'format_unchecked'])
