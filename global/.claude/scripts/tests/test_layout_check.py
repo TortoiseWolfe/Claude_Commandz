@@ -15,6 +15,20 @@ SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 
 import layout_check  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tmpdirs import fresh_dir  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture
+def tmp_path():
+    """Replaces pytest's own tmp_path (it leaves a pytest-of-<user> folder behind, which tests/test_no_tmp_leak.py refuses): a
+    fresh_dir folder, removed when the test ends."""
+    import shutil
+    d = fresh_dir()
+    yield Path(d)
+    shutil.rmtree(d, ignore_errors=True)
 
 
 def metrics(span=1900, wide=0.9, scroll=1080, width=1920, height=1080):
