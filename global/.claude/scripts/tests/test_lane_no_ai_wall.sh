@@ -95,4 +95,32 @@ set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" NO_AI_PAT
 [ "$LAST_RC" != 0 ] || fail "with no helper anywhere the launcher must not start ($LAST_OUT)"; ok
 has "$LAST_OUT" "no-ai-wall/no_ai_wall.sh is missing" "the refusal says which file is missing"
 
+# 9. A prompt that asks to search ~/repos/hub as a whole gets one warning line naming the walled path inside it (28 Nov 2026: the hub's own prompt told
+# yusuf-estimate to search ~/repos/hub and the wall refused the lane mid-run). A warning only: the start is not refused. Other list lines are never printed.
+mkdir -p "$HOME_T/repos/hub/private" "$HOME_T/repos/hub/rules"
+HUBLIST="$TMP/hub-paths.txt"; printf '%s\n%s\n' "$WALL" "$HOME_T/repos/hub/private" >"$HUBLIST"
+printf 'Please search ~/repos/hub for the estimate rows.\n' >"$TMP/hs-tilde.md"
+printf 'Use grep -r on %s/repos/hub to find them.\n' "$HOME_T" >"$TMP/hs-abs.md"
+printf 'Find it somewhere in $HOME/repos/hub/ and report.\n' >"$TMP/hs-slash.md"
+printf 'Read ~/repos/hub/rules/engines.md and search ~/repos/hub/rules/ for budgets.\n' >"$TMP/hs-named.md"
+printf 'The hub (~/repos/hub) decides what ships.\n' >"$TMP/hs-noverb.md"
+printf 'Search ~/repos/hub-old for it.\n' >"$TMP/hs-lookalike.md"
+LIST="$HUBLIST" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-tilde.md"
+[ "$LAST_RC" = 0 ] || fail "a hub-search prompt only warns, it does not refuse ($LAST_OUT)"; ok
+has "$LAST_OUT" "warning: this prompt asks to search ~/repos/hub as a whole" "the ~/ form is warned about"
+has "$LAST_OUT" "$HOME_T/repos/hub/private" "the warning names the walled path inside the hub folder"
+hasnt "$LAST_OUT" "$WALL" "the warning prints no other line of the list"
+has "$LAST_OUT" "name the files" "the warning suggests naming the files"
+[ "$(printf '%s\n' "$LAST_OUT" | grep -c '^warning: this prompt asks to search')" = 1 ] || fail "exactly one warning line"; ok
+LIST="$HUBLIST" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-abs.md"; has "$LAST_OUT" "walled path" "the absolute form is warned about"
+LIST="$HUBLIST" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-slash.md"; has "$LAST_OUT" "walled path" "the \$HOME form with a trailing slash is warned about"
+for hs in named noverb lookalike; do
+  LIST="$HUBLIST" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-$hs.md"
+  [ "$LAST_RC" = 0 ] || fail "hs-$hs starts ($LAST_OUT)"; ok
+  hasnt "$LAST_OUT" "warning: this prompt asks to search" "hs-$hs (named files, no search word, or another folder) is not warned about"
+done
+# no walled path inside the hub folder: nothing to warn about; no list at all: nothing either
+LIST="$PF" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-tilde.md"; hasnt "$LAST_OUT" "warning: this prompt asks to search" "a list with nothing inside the hub folder gives no warning"
+LIST="$TMP/absent.txt" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-tilde.md"; hasnt "$LAST_OUT" "warning: this prompt asks to search" "no list gives no warning"
+
 echo "all $checks checks passed"
