@@ -284,7 +284,33 @@ printf 'STEP-FOR-JONATHAN click the other button\n' > "$su_rep"
 su_again "$TMP/su-out6"
 # su_again touches the report after the rewrite, so the new line 1 is the one checked
 if grep -q '^step without URL' "$TMP/su-out6" && [ "$(wc -l < "$SEND_LOG")" = 1 ]; then echo "ok   a rewrite that still has no URL is named again"; else echo "FAIL rewrite not re-checked: $(cat "$TMP/su-out6")"; failures=$((failures + 1)); fi
-rm -rf "$su_dir"; rm -f "$rl_dir"/.stepurl-*
+# 28 Nov 2026: a localhost page served on the tower and opened on its screen is the right link there (album-studio's boss page was sent back twice).
+# On NCC-74656 http://127.0.0.1:<port>/ and http://localhost:<port>/ pass; on NX-01, with no machine file or with an unknown name the https:// rule stands.
+su_machine() { mkdir -p "$rc_home/.config/afa"; if [ -n "$1" ]; then printf '%s\n' "$1" > "$rc_home/.config/afa/machine"; else rm -f "$rc_home/.config/afa/machine"; fi; }
+su_flagged() { grep -q '^step without URL' "$1"; }
+# su_watch writes the report after the watcher starts and assumes no report was there before; here the report is written first, so the watcher sees a changed
+# stamp at its first poll and judges the line (a deleted report would wake the watcher on the missing file and end the run before the new line is read).
+su_try() { rm -f "$rl_dir"/.stepurl-*; printf '%s\nbody line two\n' "$1" > "$su_rep"; su_again "$2"; }
+su_machine NCC-74656
+su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower screen (fleet Chromium), done when the grid shows' "$TMP/su-out7"
+su_try 'STEP-FOR-JONATHAN open http://localhost:8765/boss.html on the tower screen (fleet Chromium), done when the grid shows' "$TMP/su-out8"
+su_try 'STEP-FOR-JONATHAN open http://localhost.example.com/boss.html in your browser' "$TMP/su-out9"
+su_try 'STEP-FOR-JONATHAN open http://192.168.1.20:8765/boss.html in your browser' "$TMP/su-out10"
+su_try 'STEP-FOR-JONATHAN open http://localhost:8765@evil.example/boss.html in your browser' "$TMP/su-out15"   # the real host is what follows the @
+if ! su_flagged "$TMP/su-out7" && ! su_flagged "$TMP/su-out8" && su_flagged "$TMP/su-out9" && su_flagged "$TMP/su-out10" && su_flagged "$TMP/su-out15"; then
+  echo "ok   on NCC-74656 a http://127.0.0.1 or http://localhost page is a good link, a look-alike host, a user-name trick or a LAN address is not"
+else echo "FAIL tower localhost link: 127=$(cat "$TMP/su-out7") localhost=$(cat "$TMP/su-out8") lookalike=$(cat "$TMP/su-out9") lan=$(cat "$TMP/su-out10")"; failures=$((failures + 1)); fi
+su_machine NX-01
+su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower screen' "$TMP/su-out11"
+su_try 'STEP-FOR-JONATHAN open http://localhost:8765/boss.html on the tower screen' "$TMP/su-out12"
+su_try 'STEP-FOR-JONATHAN open https://vercel.com/acme/site and approve' "$TMP/su-out13"
+if su_flagged "$TMP/su-out11" && su_flagged "$TMP/su-out12" && ! su_flagged "$TMP/su-out13"; then
+  echo "ok   on NX-01 a localhost link still has no good URL, an https:// one does"
+else echo "FAIL NX-01 localhost link: 127=$(cat "$TMP/su-out11") localhost=$(cat "$TMP/su-out12") https=$(cat "$TMP/su-out13")"; failures=$((failures + 1)); fi
+su_machine ""
+su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower screen' "$TMP/su-out14"
+if su_flagged "$TMP/su-out14"; then echo "ok   with no machine file a localhost link is not a good URL (the NX-01 rule)"; else echo "FAIL no machine file: $(cat "$TMP/su-out14")"; failures=$((failures + 1)); fi
+rm -rf "$su_dir" "$rc_home/.config/afa"; rm -f "$rl_dir"/.stepurl-*
 
 # 11 Nov 2026: a lane wrote that all 12 of its items were done after 12 minutes when 3 were. A line 1 that says the work is finished (DONE, QUEUE
 # EMPTY, EMPTY) must count its items ("items N") and the report must hold N proof lines under "## Proof" (a "- " line with an https:// link or the
