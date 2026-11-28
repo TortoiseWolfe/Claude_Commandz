@@ -2333,5 +2333,68 @@ class RuleGHeredocSubstQuote(Base):
         self.blocked("msg=$(cat <<'EOF'\nhi\nEOF\n)\ncat ~/.config/afa/gmail/token.json", "G")
 
 
+class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
+    """Hub case 8 of 28 Nov 2026, both refused after PR 276. 8a: a grep pattern in single quotes that holds a backtick and a closing parenthesis
+    (https?://[^ )`"]+) was read as a `)` followed by a command word, so the glob-option check was switched on and a variable's glob made the
+    command refuse. 8b: l=solo-$(echo $m | tr A-Z a-z) was read as an assignment followed by the command word $m, the same switch, and a cd earlier
+    in the command made every relative word with a $ in it a start the guard could not place. A command word really built at run time
+    (a $( ) or backtick span or a variable as the command word) still switches it on, and every mail-token read still refuses."""
+    CASE_8A = ("d=~/.claude/state/lanes/2026-11-27-tower-sshd; grep -hoE 'https?://[^ )`\"]+\\.deb' $d/network-diagnosis.md $d/*.ps1 $d/netdiag-more*.txt "
+               "2>/dev/null | sort -u | head -5; grep -hoE '[0-9a-f]{64}' $d/network-diagnosis.md $d/*.ps1 $d/*.txt 2>/dev/null | sort | uniq -c | "
+               "sort -rn | head -3; echo ===; head -c 1200 ~/.claude/state/lanes/2026-11-28-game-music/report.md")
+    CASE_8B = ("cd /tmp/claude-1000/-home-turtle-wolfe-repos-scripthammer-stage-play/51b57ec4/scratchpad/pw && sed -i 's|await p.screenshot({ path: "
+               "`${OUT}/${label}-during.png` });|await p.screenshot({ path: `${OUT}/${label}-during.png`, timeout: 8000 })"
+               ".catch(() => logs.push(\"during screenshot skipped\"));|' cap.cjs && grep -c \"screenshot skipped\" cap.cjs; "
+               "OUT=/home/turtle_wolfe/.claude/state/lanes/2026-11-28-game-music/captures-pr295; for m in Chops Switch; do l=solo-$(echo $m | tr A-Z a-z); "
+               "~/.claude/scripts/docker-heavy.sh --light --mem 3g --cpus 2 --timeout 300 --tag game-music-owncap-cap -- docker run --rm "
+               "--name game-music-owncap-cap --ipc=host --network host -v \"$PWD\":/w -v $OUT:/out -w /w mcr.microsoft.com/playwright:v1.55.0-noble "
+               "node cap.cjs $l $m 40 > $OUT/$l.log 2>&1; done; ls $OUT/*.wav")
+
+    def test_case_8a_is_allowed(self):
+        self.allowed(self.CASE_8A)
+
+    def test_case_8b_is_allowed(self):
+        self.allowed(self.CASE_8B)
+
+    def test_a_backtick_in_a_single_quoted_grep_pattern_is_text(self):
+        self.allowed("grep -hoE 'https?://[^ )`\"]+\\.deb' /tmp/x")
+        self.allowed("d=~/x; grep -hoE 'a)`b' $d/*.txt")
+        self.allowed("d=~/x; grep -c 'a`b' $d/a.md $d/*.txt; echo 'it`s'")
+
+    def test_an_assigned_substitution_with_a_variable_inside_is_one_word(self):
+        self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; ls $OUT/x.log; l=s-$(echo $m)")
+        self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; l=$(echo $m | tr A-Z a-z); ls $OUT/*.wav")
+        self.allowed("cd /tmp && for m in a b; do l=solo-$(echo $m | tr A-Z a-z); ls $OUT/$l/*.wav; done")
+        self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; l=`echo $m`; ls $OUT/*.wav")
+
+    def test_a_command_word_built_at_run_time_still_switches_the_check_on(self):
+        for cmd in ("cd ~; x=$(echo $m); $s -s dotglob; cat */*/*/token.json",
+                    "cd ~; l=$(echo $m) $s -s dotglob; cat */*/*/token.json",
+                    "cd ~; $(echo shopt) -s dotglob; cat */*/*/token.json",
+                    "cd ~; `echo shopt` -s dotglob; cat */*/*/token.json",
+                    "cd ~; l=`echo $m` $s -s dotglob; cat */*/*/token.json",
+                    "cd ~; x=$(echo $m) && $s -s dotglob; cat */*/*/token.json",
+                    "cd ~; for m in a; do l=$(echo $m); $s -s dotglob; done; cat */*/*/token.json",
+                    "cd ~; echo $( ; $s -s dotglob; cat */*/*/token.json",
+                    "cd ~; echo `x; $s -s dotglob; cat */*/*/token.json"):
+            self.blocked(cmd, "G")
+
+    def test_a_backtick_that_runs_is_never_data(self):
+        for cmd in ("cd ~; grep \"a`source f`b\" x; cat */*/*/token.json",
+                    "cd ~; echo \"`source f`\"; cat */*/*/token.json",
+                    "cd ~; grep 'a`' x; $s -s dotglob; cat */*/*/token.json",
+                    "cd ~; grep 'a' x; `echo shopt` -s dotglob; cat */*/*/token.json",
+                    "cd ~; echo `source f`; cat */*/*/token.json",
+                    "cd ~; grep x `echo y`; $s -s dotglob; cat */*/*/token.json"):
+            self.blocked(cmd, "G")
+
+    def test_a_plain_read_of_the_token_folder_is_still_refused_beside_either_case(self):
+        self.blocked(self.CASE_8A + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked(self.CASE_8B + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("grep -hoE 'https?://[^ )`\"]+\\.deb' ~/.config/afa/gmail/token.json", "G")
+        self.blocked("l=s-$(echo $m); cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("l=s-$(cat ~/.config/afa/gmail/token.json)", "G")
+
+
 if __name__ == "__main__":
     unittest.main()

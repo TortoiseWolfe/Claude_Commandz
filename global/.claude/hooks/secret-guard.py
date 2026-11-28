@@ -1490,8 +1490,9 @@ OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])\(|(?<![\w.-])(?:then|do
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
 
-def _mask_substitutions(text):
-    """text with every $(..) span (nested parentheses counted) and every backtick span replaced by $S, so a word that holds one is not cut at its spaces."""
+def _mask_substitutions(text, strict=False):
+    """text with every $(..) span (nested parentheses counted) and every backtick span replaced by $S, so a word that holds one is not cut at its spaces.
+    With strict, None when a span is not closed (the rest of the text would be hidden inside it)."""
     out, i, n = [], 0, len(text)
     while i < n:
         if text.startswith("$(", i):
@@ -1501,16 +1502,30 @@ def _mask_substitutions(text):
                 if depth == 0:
                     break
                 j += 1
+            if strict and j >= n:
+                return None
             out.append("$S")
             i = j + 1
         elif text[i] == "`":
             j = text.find("`", i + 1)
+            if strict and j < 0:
+                return None
             out.append("$S")
             i = n if j < 0 else j + 1
         else:
             out.append(text[i])
             i += 1
     return "".join(out)
+
+
+def _option_setter_hit(text):
+    """OPTION_SETTER over text with every closed $(..) and backtick span read as one word ($S). Hub case 8b, 28 Nov 2026: in l=solo-$(echo $m | tr A-Z a-z)
+    the pattern took l=solo-$(echo for an assignment and $m for the command word after it, so an ordinary assigned substitution switched the glob-option
+    check on. A command word that really is built at run time stays a hit: the span itself ($(echo shopt) -s dotglob, `x` -s dotglob) is $S and
+    $s -s dotglob is a variable. What is inside a substitution runs in a subshell and sets nothing here. A span that is not closed keeps the old reading
+    of the whole text."""
+    masked = _mask_substitutions(text, strict=True)
+    return bool(OPTION_SETTER.search(text if masked is None else masked))
 
 
 def _could_be_dotdot(c):
@@ -1573,8 +1588,10 @@ def _blank_data_args(cmd):
     command word. The text is read as bash reads it, from the start: a command word is the first word after an unquoted ; & | ( or newline,
     and only a plain word echo or grep counts. A $( ) inside double quotes is read as commands again, with the same rule. None (the caller keeps
     the whole text as it is) for everything the reader cannot place with certainty: a backtick, $' or $" , ${, a heredoc or here-string, a comment,
-    the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell."""
-    if re.search(r"(?<![\w.-])case(?![\w-])|<<|`|\$['\"]|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
+    the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
+    A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
+    quotes, runs a command, so it is None as before."""
+    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
         return None
     n = len(cmd)
     out = []
@@ -1674,6 +1691,8 @@ def _blank_data_args(cmd):
                             return None
                         out.append("__" if blank else cmd[i:i + 2])
                         i += 2
+                    elif c == "`":
+                        return None  # a backtick inside double quotes runs a command
                     elif c == "$" and cmd.startswith("$(", i):
                         out.append("$(")
                         i = scan(i + 2, True)
@@ -1682,6 +1701,8 @@ def _blank_data_args(cmd):
                     else:
                         out.append("_" if blank else c)
                         i += 1
+            elif ch == "`":
+                return None  # a backtick outside single quotes runs a command: the reader does not place it
             else:
                 in_word = True
                 if not (ch.isalnum() or ch in "_-."):
@@ -1725,7 +1746,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     trig_bare, trig_decoded = bare, decoded
     if blanked is not None:
         trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
-    if not (named or (wide and (OPTION_SETTER.search(trig_bare) or OPTION_SETTER.search(trig_decoded)
+    if not (named or (wide and (_option_setter_hit(trig_bare) or _option_setter_hit(trig_decoded)
                                 or ALIAS_DEFINER.search(trig_bare) or ALIAS_DEFINER.search(trig_decoded)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
