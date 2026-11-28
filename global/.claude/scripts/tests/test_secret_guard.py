@@ -2010,5 +2010,69 @@ class RuleGOrdinaryWorkIsNotARead(Base):
             self.blocked(cmd, "G")
 
 
+class RuleGQuotedDataArguments(Base):
+    """Hub cases of 28 Nov 2026 (cases 1 and 2): a word inside the quoted argument of echo or grep is text, not a command. It must not make a
+    cd plus a relative glob look like an alias or a changed glob option. The same words as real commands still refuse."""
+    CASE_2 = ('cd ~/repos/.worktrees/scripthammer-stage-play--studio-snapback; ls tests | grep -i "playback\\|studio\\|soundtab\\|source"; '
+              'grep -n \'"test\\|"lint\' package.json; sed -n 130,160p AGENTS.md; grep -n "playbackEngine" -l tests/*.js | head')
+    CASE_1 = ('cd ~/.claude/state/lanes; for n in game-music band-files; do f=$(ls -td *-"$n"/ 2>/dev/null | head -1); '
+              'echo "== $n ($f) $(stat -c %y "$f/report.md" 2>/dev/null | cut -c1-16)"; head -c 600 "$f/report.md" 2>/dev/null | head -3; echo; done')
+
+    def test_the_game_music_command_is_allowed(self):
+        self.allowed(self.CASE_2)
+
+    def test_the_hub_report_loop_is_allowed(self):
+        self.allowed(self.CASE_1)
+
+    def test_a_word_in_an_echo_or_grep_argument_is_text(self):
+        self.allowed('cd ~/repos/x; ls tests | grep -i "source"; grep -l p tests/*.js')
+        self.allowed("cd ~/repos/x; grep -n 'eval' tests/*.js")
+        self.allowed('cd ~/repos/x; echo "run source venv/bin/activate, then alias it"; ls tests/*.js')
+        self.allowed('cd ~/repos/x; echo "($f) done"; ls tests/*.js')
+        self.allowed('cd ~/repos/x; echo "($f) $(stat -c %y "$f/report.md" | cut -c1-16)"; ls tests/*.js')
+
+    def test_the_same_words_as_real_commands_are_still_refused(self):
+        for cmd in ('cd ~/repos/x; source ./f; ls tests/*.js',
+                    'cd ~/repos/x; grep -n "a" f; alias ls=cat; ls tests/*.js',
+                    'cd ~/repos/x; eval "x=1"; ls tests/*.js',
+                    'cd ~/repos/x; ($f); ls tests/*.js',
+                    'cd ~/repos/x; echo ok; ($f) ; ls tests/*.js',
+                    'cd ~/repos/x; "$x" -s dotglob; ls tests/*.js',
+                    'cd ~/repos/x; $x -s dotglob; ls tests/*.js',
+                    'cd ~/repos/x; echo "a" "b"; $x -s dotglob; grep "source" f; ls tests/*.js'):
+            self.blocked(cmd, "G")
+
+    def test_a_quote_the_reader_could_misplace_is_never_trusted(self):
+        # the first quoted word is one single-quoted string, so the source after it is a real command
+        self.blocked("cd ~/repos/x; echo '; grep \"'; source f; echo '\"'; ls tests/*.js", "G")
+        self.blocked('cd ~/repos/x; echo "$(source f)"; ls tests/*.js', "G")
+        self.blocked('cd ~/repos/x; echo "`source f`"; ls tests/*.js', "G")
+        self.blocked('cd ~/repos/x; echo "$(echo "x"; source f)"; ls tests/*.js', "G")
+        self.blocked('cd ~/repos/x; echo $\'a\'; source f; echo "b"; ls tests/*.js', "G")
+        self.blocked('cd ~/repos/x; echo a # it\'s\nsource f; echo "b"; ls tests/*.js', "G")
+
+    def test_text_fed_to_a_shell_or_a_redefined_echo_is_still_code(self):
+        for cmd in ('cd ~/repos/x; echo "source f; ls tests/*.js" | bash',
+                    'cd ~/repos/x; echo() { "$@"; }; echo "source"; ls tests/*.js',
+                    'cd ~/repos/x; alias echo=eval; echo "source"; ls tests/*.js',
+                    'cd ~/repos/x; grep() { "$@"; }; grep "source" f; ls tests/*.js'):
+            self.blocked(cmd, "G")
+
+    def test_a_redirection_a_process_substitution_or_a_reused_output_is_not_data(self):
+        # blind review of the first draft: each of these was refused before the reader and must stay refused
+        for cmd in ("cd ~; mapfile -c 1 -C >|echo 'source ./f;:' a </etc/hostname; cat */*/*/token.json",
+                    "cd ~; mapfile -c 1 -C >&echo 'source ./f;:' a </etc/hostname; cat */*/*/token.json",
+                    "cd ~; echo 'source ./f; cat */*/*/token.json' > >(bash)",
+                    "cd ~; echo 'source ./f; cat */*/*/token.json' | tee >(bash)",
+                    "cd ~; mapfile -c 1 -C \"$(echo 'source ./f;:')\" a < /etc/hostname; cat */*/*/token.json",
+                    "cd ~; echo 'a[$(source ./f; cat */*/*/token.json >&2)]' | { read -r x; : $((x)); }",
+                    "cd ~; ( echo 'source ./f' ); cat */*/*/token.json"):
+            self.blocked(cmd, "G")
+
+    def test_a_descriptor_redirect_next_to_echo_does_not_hide_a_real_command(self):
+        self.allowed('cd ~/repos/x; ls tests 2>&1 | grep -i "source"; ls tests/*.js')
+        self.blocked('cd ~/repos/x; ls tests 2>&1 | grep -i "a"; source ./f; ls tests/*.js', "G")
+
+
 if __name__ == "__main__":
     unittest.main()

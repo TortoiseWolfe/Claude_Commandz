@@ -1383,6 +1383,147 @@ def _literal_path_vars(bare):
     return result
 
 
+DATA_ARG_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # commands whose quoted arguments are text and never run (not printf, rg --pre, sed or awk: those can run what they are given)
+
+
+def _blank_data_args(cmd):
+    """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
+    so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
+    command word. The text is read as bash reads it, from the start: a command word is the first word after an unquoted ; & | ( or newline,
+    and only a plain word echo or grep counts. A $( ) inside double quotes is read as commands again, with the same rule. None (the caller keeps
+    the whole text as it is) for everything the reader cannot place with certainty: a backtick, $' or $" , ${, a heredoc or here-string, a comment,
+    the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell."""
+    if re.search(r"(?<![\w.-])case(?![\w-])|<<|`|\$['\"]|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
+        return None
+    n = len(cmd)
+    out = []
+
+    def scan(i, nested):
+        """Read commands from i; with nested, up to the ) that closes a $( ). Returns the index after it, or None."""
+        depth = 0
+        first = True       # no word of this simple command has ended yet
+        word = ""          # raw text of the word being read
+        word_ok = True     # the word so far is plain text (no quote, $, \\ or glob)
+        cmd_word = None    # the finished first word of this simple command, when plain
+        in_word = False
+
+        def end_word():
+            nonlocal first, word, word_ok, cmd_word, in_word
+            if in_word:
+                if first:
+                    cmd_word = word if word_ok else ""
+                    first = False
+                word, word_ok, in_word = "", True, False
+
+        def blank_ok():  # a quoted word after the command word of echo or grep (never the command word itself), at the top level only:
+            # inside $( ), ( ) or a block the output can be reused as code (mapfile -C "$(echo ...)", a subscript), so nothing there is blanked
+            return not first and cmd_word in DATA_ARG_COMMANDS and not nested and depth == 0
+
+        while i < n:
+            ch = cmd[i]
+            if ch in " \t":
+                end_word()
+                out.append(ch)
+                i += 1
+            elif ch in "&|" and i and cmd[i - 1] in "<>":
+                # >| and >& (also <&): part of a redirection, the word after it is a file or a descriptor, not a new command
+                in_word, word_ok = True, False
+                word += ch
+                out.append(ch)
+                i += 1
+            elif ch in ";&|\n":
+                end_word()
+                first, cmd_word = True, None
+                out.append(ch)
+                i += 1
+            elif ch == "(":
+                end_word()
+                depth += 1
+                first, cmd_word = True, None
+                out.append(ch)
+                i += 1
+            elif ch == ")":
+                end_word()
+                if depth == 0:
+                    if nested:
+                        out.append(ch)
+                        return i + 1
+                    return None
+                depth -= 1
+                first, cmd_word = True, None
+                out.append(ch)
+                i += 1
+            elif ch == "#" and not in_word:
+                return None
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                in_word, word_ok = True, False
+                out.append(cmd[i:i + 2])
+                i += 2
+            elif ch == "$" and cmd.startswith("$(", i):
+                in_word, word_ok = True, False
+                out.append("$(")
+                i = scan(i + 2, True)
+                if i is None:
+                    return None
+            elif ch == "'":
+                j = cmd.find("'", i + 1)
+                if j < 0:
+                    return None
+                blank = blank_ok()
+                in_word, word_ok = True, False
+                out.append("'" + ("_" * (j - i - 1) if blank else cmd[i + 1:j]) + "'")
+                i = j + 1
+            elif ch == '"':
+                blank = blank_ok()
+                in_word, word_ok = True, False
+                out.append('"')
+                i += 1
+                while True:
+                    if i >= n:
+                        return None
+                    c = cmd[i]
+                    if c == '"':
+                        out.append('"')
+                        i += 1
+                        break
+                    if c == "\\":
+                        if i + 1 >= n:
+                            return None
+                        out.append("__" if blank else cmd[i:i + 2])
+                        i += 2
+                    elif c == "$" and cmd.startswith("$(", i):
+                        out.append("$(")
+                        i = scan(i + 2, True)
+                        if i is None:
+                            return None
+                    else:
+                        out.append("_" if blank else c)
+                        i += 1
+            else:
+                in_word = True
+                if not (ch.isalnum() or ch in "_-."):
+                    word_ok = False
+                word += ch
+                out.append(ch)
+                i += 1
+        end_word()
+        return None if nested or depth else i
+
+    end = scan(0, False)
+    if end is None:
+        return None
+    blanked = "".join(out)
+    # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked)
+            or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
+            # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
+            or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
+        return None
+    return blanked
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -1397,7 +1538,14 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     emptied = re.sub(r"[\"'\\]", "", re.sub(r"\$\{[^{}]*\}|\$\w+", "", cmd))
     # zsh ignores underscores anywhere in an option name (G_LOB_DOTS), so the text without them is read too (no zsh is installed on our machines; this is cheap insurance)
     named = bool(GLOB_OPTION_BARE.search(bare) or GLOB_OPTION_BARE.search(bare.replace("_", "")) or GLOB_OPTION.search(decoded) or GLOB_OPTION_BARE.search(emptied) or GLOB_OPTION.search(cmd))
-    if not (named or (wide and (OPTION_SETTER.search(bare) or OPTION_SETTER.search(decoded) or ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(decoded)))):
+    # what could only make an option possible (a variable command word, a word that can define an alias) is looked for outside the quoted arguments of
+    # echo and grep (hub cases 1 and 2, 28 Nov 2026); what names an option is looked for in the whole text, as before
+    blanked = _blank_data_args(cmd) if wide and not named else None
+    trig_bare, trig_decoded = bare, decoded
+    if blanked is not None:
+        trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
+    if not (named or (wide and (OPTION_SETTER.search(trig_bare) or OPTION_SETTER.search(trig_decoded)
+                                or ALIAS_DEFINER.search(trig_bare) or ALIAS_DEFINER.search(trig_decoded)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
     ifs = bool(IFS_SET.search(cmd) or IFS_SET_BARE.search(bare))  # any character can split a word then: every /... or ~... inside a word is a start of its own
