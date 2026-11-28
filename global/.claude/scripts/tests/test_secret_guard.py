@@ -2356,6 +2356,19 @@ class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
     def test_case_8b_is_allowed(self):
         self.allowed(self.CASE_8B)
 
+    CASE_9 = ("cd ~/repos/Claude_Commandz && git fetch -q origin main && for p in scripts/peer_poll_record.sh scripts/peer_poll.sh scripts/lane.sh "
+              "scripts/session_prime_facts.py; do b=$(basename $p); git show origin/main:$p 2>/dev/null | cmp -s - ~/.claude/scripts/$b && echo \"same $b\" "
+              "|| echo \"DIFF-or-missing $p\"; done; cd ~/repos")
+
+    def test_case_9_is_allowed(self):
+        """Hub case 9, 28 Nov evening: cmp of four installed scripts against origin/main. Same family as 8b (an assigned substitution with a variable
+        inside, after a cd); it reads no token folder."""
+        self.allowed(self.CASE_9)
+
+    def test_case_9_beside_a_token_read_is_still_refused(self):
+        self.blocked(self.CASE_9 + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked(self.CASE_9.replace("~/.claude/scripts/$b", "~/.config/afa/gmail/$b"), "G")
+
     def test_a_backtick_in_a_single_quoted_grep_pattern_is_text(self):
         self.allowed("grep -hoE 'https?://[^ )`\"]+\\.deb' /tmp/x")
         self.allowed("d=~/x; grep -hoE 'a)`b' $d/*.txt")
