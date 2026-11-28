@@ -13,6 +13,8 @@
 #   - a watched lane ends a turn without a new report (see turn_done_time), i.e. it may be asking the hub. Not a turn that only answered a
 #     Monitor progress event and asked nothing (lane.sh --turn says monitor): a lane watching a long download would wake the hub every tick.
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
+#     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 says the work is finished (DONE, QUEUE EMPTY) without "items N" and one proof line per item under
 #     "## Proof" (done_proof_check; the lane is sent for the proof). It counts lines and checks a named file exists; it does not open a link.
 #   - a watched lane's report.md line 1 starts with a status word and a time (WORKING 3:05 PM ...) that is more than 2 minutes ahead of the
@@ -418,6 +420,42 @@ step_url_check() {
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# 28 Nov 2026 (Jonathan: "you should already know I hate the one long column", first said 25 Nov): a page handed to him must use the width of
+# his screen. step_layout_check <lane> (no subshell: it sets hit and other) runs when a report changes: when line 1 is a STEP-FOR-JONATHAN and one of
+# its links is a page on this machine (http(s)://127.0.0.1, localhost or [::1] on the tower NCC-74656, or this machine's own host name on any machine;
+# a link with an @ in it, or a longer name such as localhost.example.com, is not), layout_check.py (its header holds the rule) opens the page at
+# 1920x1080 in a headless browser container. FAIL: the lane is sent back with the measured numbers. ERROR (no browser, no image): the hub is told, the
+# lane is not blamed. PASS: nothing. LAYOUT_CHECK names the helper (the tests set a fake).
+step_layout_check() {
+  local l=$1 rep first machine me u h url="" out rc=0 line
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ "$(line1_class "$first")" = step ] || return 0
+  machine=$(cat "$HOME/.config/afa/machine" 2>/dev/null)
+  me=$(hostname 2>/dev/null | tr 'A-Z' 'a-z')
+  for u in $(printf '%s' "$first" | grep -oE "https?://[^[:space:]<>\"')]+" || true); do
+    u=${u%[.,;:]}
+    h=${u#*://}; h=${h%%[/?#]*}
+    case $h in *@*) continue ;; esac
+    h=$(printf '%s' "${h%:[0-9]*}" | tr 'A-Z' 'a-z')
+    case $h in
+      127.0.0.1|localhost|'[::1]') [ "$machine" = NCC-74656 ] && url=$u ;;
+      *) [ -n "$me" ] && { [ "$h" = "$me" ] || [ "$h" = "$me.local" ]; } && url=$u ;;
+    esac
+    [ -z "$url" ] || break
+  done
+  [ -n "$url" ] || return 0
+  out=$(timeout 240 python3 "${LAYOUT_CHECK:-$HOME/.claude/scripts/layout_check.py}" "$url" 2>&1) || rc=$?
+  line=$(printf '%s\n' "$out" | head -n 1)
+  case $rc in
+    0) return 0 ;;
+    1) echo "layout fail: $l (line 1 of $rep links $url; $line); sent the lane back"
+       "$lane_sh" --send "$l" "Hub: line 1 of your report.md hands Jonathan a page that is one long column. layout_check.py opened $url at 1920x1080 and measured: [$line] He hates one long column (25 and 28 Nov). Rebuild the page as a grid that uses the width (the shared grid page builder is ear_grid_page.py in the 2026-11-22-album-studio lane folder), run python3 ~/.claude/scripts/layout_check.py $url until it says PASS, then rewrite line 1." >/dev/null 2>&1 || true ;;
+    *) echo "layout check could not run: $l (line 1 of $rep links $url; $line)" ;;
+  esac
   hit=1; other=1
 }
 
@@ -1283,6 +1321,7 @@ while :; do
       note=$(stale_note "$l")
       echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
       step_url_check "$l"
+      step_layout_check "$l"
       stamp_ahead_check "$l"
       done_proof_check "$l"
       # a report changes what is in flight: refresh OpenClaw's status digest, detached so the exit is not held up
