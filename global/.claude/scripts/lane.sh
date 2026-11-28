@@ -923,6 +923,41 @@ no_ai_clean_room() {  # <scratch-dir> <prompt-file> [extra folders...]: sets dir
   echo "clean room: the lane works in $cr, away from the folders on the no-AI list"
 }
 
+# A prompt that asks for a search over ~/repos/hub as a whole (28 Nov 2026: the hub's own prompt told yusuf-estimate to search it, and the wall refused
+# the lane mid-run because a walled path sits inside the hub folder). warn_hub_search <prompt-file> prints ONE warning line on stderr naming that walled
+# path and suggesting named files; it never refuses and never changes anything. It fires only when one line of the prompt holds a search word (search,
+# grep, find, rg, scan, sweep, crawl, look through/across/over/in, walk) and the hub folder itself (~/repos/hub, $HOME/repos/hub, ${HOME}/repos/hub,
+# the home path spelled out, or /home/turtle_wolfe/repos/hub, with or without a closing slash or *): a named file or a subfolder (~/repos/hub/rules/) and a
+# look-alike (~/repos/hub-old) do not. The list is read only through the wall's own reader (no_ai_wall.py, imported, not changed), asking one question: which
+# listed path lies inside the hub folder? Only that one path is printed, never another line of the private list. A missing list, an unreadable one or a
+# reader that fails gives no warning (the wall itself still decides at start).
+warn_hub_search() {  # <prompt-file>
+  local pf="$1" line norm hit=0 found
+  local verb='(^|[^[:alnum:]])(search|grep|rg|ripgrep|find|scan|sweep|crawl|walk|look[[:space:]]+(through|across|over|in))([^[:alnum:]]|$)'
+  local hubre='~/repos/hub(/\*{0,2})?([^[:alnum:]_./-]|\.([^[:alnum:]_/-]|$)|$)'
+  [ -r "$pf" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    norm=${line//'${HOME}'/'~'}; norm=${norm//'$HOME'/'~'}
+    [ -z "${HOME:-}" ] || norm=${norm//"$HOME"/'~'}
+    norm=${norm//'/home/turtle_wolfe'/'~'}
+    if [[ $norm =~ $hubre ]] && [[ ${norm,,} =~ $verb ]]; then hit=1; break; fi
+  done < "$pf"
+  [ "$hit" = 1 ] || return 0
+  found=$(python3 -I -c '
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import no_ai_wall as w
+pl = w.load_paths()
+hub = os.path.join(w.home(), "repos", "hub")
+r = pl.contains(hub, hub)
+if r and r != w.UNREADABLE:
+    print(r)
+' "$(dirname "$NO_AI_WALL_SH")" 2>/dev/null) || return 0
+  [ -n "$found" ] || return 0
+  echo "warning: this prompt asks to search ~/repos/hub as a whole, and the walled path $found sits inside it, so the no-AI wall will refuse the lane when it reaches that folder; name the files you need instead of the whole hub folder" >&2
+  return 0
+}
+
 guard_external_engine() {
   local client_file="$HOME/repos/hub/client-senders.tsv"
   local repos_file="$HOME/repos/hub/client-repos.txt"
@@ -2912,6 +2947,7 @@ name="$1"; dir="$2"; model="$3"; prompt="$4"
 [ -r "$prompt" ] || { echo "no such prompt file: $prompt" >&2; exit 1; }
 dir="$(cd "$dir" && pwd -P)"
 prompt="$(cd "$(dirname "$prompt")" && pwd -P)/$(basename "$prompt")"
+warn_hub_search "$prompt"
 
 if [ -n "$clean_room" ]; then
   no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} || exit 1
