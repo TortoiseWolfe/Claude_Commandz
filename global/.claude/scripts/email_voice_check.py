@@ -1325,12 +1325,16 @@ def access_proof_ok(proof):
 # reads the HTML (--html <file>). The quoted part of a reply never counts: lines
 # starting ">", any <blockquote>, and everything from the "On ... wrote:" line down.
 #
+# 28 Nov 2026: this format check is for EVERY outward draft, whatever --recipient says: --recipient picks the voice rules and
+# never turns the format check off (a client email went out with --recipient and no HTML; Jonathan: "didn't get any of the
+# standard formatting we always use"). With no --html it warns, and under --strict it is a hard FAIL (format_unchecked). Only
+# --recipient team and --chat are exempt.
+#
 # Links are a separate, wider rule (Jonathan, 21 Oct 5:40 PM, for ALL mail): anything that
 # can be a clickable link is one, in bold. With an HTML body, every recipient's address or URL
 # must sit in <b><a href="https://...">..</a></b> (link_matches). The Gmail connector still
 # rewrites hrefs into google.com/url redirects (probed 21 Oct), so a lane checks RAW afterwards.
 
-FORMAT_RECIPIENTS = {'greg', 'devops'}
 PLAIN_LETTER_RECIPIENTS = {'greg', 'devops', 'team', 'william'} | CO_OP_RECIPIENTS
 CARD_SOURCE = 'ScriptHammer/supabase/functions/_shared/email-templates.ts'
 
@@ -1677,7 +1681,7 @@ def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explici
         for msg in sender_we_messages(text):
             found.append(('sender_we', msg))
     if html is not None:
-        if not chat and (recipient or '').lower() in FORMAT_RECIPIENTS:
+        if not chat and (recipient or '').lower() != 'team':
             found.extend(format_matches(html))
         if not chat:
             found.extend(link_matches(html))
@@ -1797,8 +1801,10 @@ def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
     warnings = []
     rcpt_low = (recipient or '').strip().lower()
     if not chat and html is None:
-        if rcpt_low in FORMAT_RECIPIENTS:
-            unchecked = ('mail to Greg or the devops list: the HTML format '
+        # 28 Nov 2026: the format check is for every outward draft, whatever --recipient says (Jonathan, on a client email a lane
+        # sent with --recipient and no HTML: "didn't get any of the standard formatting we always use"). Only team text is exempt.
+        if rcpt_low != 'team':
+            unchecked = ('mail to a recipient: the HTML format '
                          '(real <h2>, <ul>, bold addresses) was NOT checked. Pass the HTML body with --html <file>')
             if strict:
                 house = list(house) + [('format_unchecked', unchecked)]
