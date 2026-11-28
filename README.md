@@ -276,6 +276,17 @@ python3 ~/.claude/scripts/lane_brief.py <lane> [--lines N] [--json]   # exit 2 f
 
 It prints line 1 of `report.md` with the file's time and the same report verdict `lane.sh --status` shows (written, stale, or not yet), the engine and model, the context in K against the lane's recycle line, whether the pane is still running claude (`DEAD (pane shows bash)` when not), whether a dialog is waiting (the lane_watch.sh rule) with the dialog's first lines, and the last N (default 12) screen lines joined with `-J`, so a long line is not cut at the screen width. A grey suggestion in an idle input box is marked `(suggestion, not typed)`. A headless lane (agy, codex, copilot, opencode) has no pane: it prints the tail of `out.log` and the time the engine is blocked until, in Eastern time, from `openclaw-dispatch.json`. `--json` prints the same facts as one object with nothing cut.
 
+### Add a stamped note to a lane's report
+
+`global/.claude/scripts/lane_note.py` adds one line to a lane's `report.md` with the time read from the clock at that moment, in place of a `date '+%-I:%M %p'` call followed by a hand-made append (614 date-only calls in the 29 Oct 2026 token study).
+
+```bash
+python3 ~/.claude/scripts/lane_note.py <lane> "text" [--section NAME] [--no-stamp]   # exit 1: no such lane folder, or no report.md yet
+python3 ~/.claude/scripts/lane_note.py --stamp-only                                  # prints 8:01 AM and changes nothing
+```
+
+The line is `H:MM AM/PM: text`. It goes at the end of the file, or at the end of the `## NAME` section (made at the end when missing). It never writes line 1, which is the hub's signal: a `report.md` that does not exist yet is refused, so a note cannot become line 1. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_note.py`.
+
 ### The notes ledger (what state is each open note in, from facts a script can check)
 
 Every Claude session used to read the whole hub list (`~/.claude/state/hub-inbox.md`, about 46,000 tokens at 544 open lines), and a note saying "being built" was relayed as fact. `global/.claude/scripts/notes_ledger.py` gives each open item exactly one state word, set by the script and never by a note or a model: QUEUED (the default), STARTED (a lane folder exists for it, or a pull request or commit it names exists), BLOCKED or DONE (that lane's `report.md` line 1, a merged pull request, or a "done" note), and AT-RISK (still QUEUED with a `due:` deadline closer than the margin: 4 hours when the deadline was set under a day ahead, 24 hours otherwise). The board's format is unchanged and the ledger never writes to it.
