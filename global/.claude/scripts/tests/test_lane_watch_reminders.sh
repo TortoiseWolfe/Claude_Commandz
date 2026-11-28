@@ -296,8 +296,9 @@ su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower scre
 su_try 'STEP-FOR-JONATHAN open http://localhost:8765/boss.html on the tower screen (fleet Chromium), done when the grid shows' "$TMP/su-out8"
 su_try 'STEP-FOR-JONATHAN open http://localhost.example.com/boss.html in your browser' "$TMP/su-out9"
 su_try 'STEP-FOR-JONATHAN open http://192.168.1.20:8765/boss.html in your browser' "$TMP/su-out10"
-if ! su_flagged "$TMP/su-out7" && ! su_flagged "$TMP/su-out8" && su_flagged "$TMP/su-out9" && su_flagged "$TMP/su-out10"; then
-  echo "ok   on NCC-74656 a http://127.0.0.1 or http://localhost page is a good link, a look-alike host or a LAN address is not"
+su_try 'STEP-FOR-JONATHAN open http://localhost:8765@evil.example/boss.html in your browser' "$TMP/su-out15"   # the real host is what follows the @
+if ! su_flagged "$TMP/su-out7" && ! su_flagged "$TMP/su-out8" && su_flagged "$TMP/su-out9" && su_flagged "$TMP/su-out10" && su_flagged "$TMP/su-out15"; then
+  echo "ok   on NCC-74656 a http://127.0.0.1 or http://localhost page is a good link, a look-alike host, a user-name trick or a LAN address is not"
 else echo "FAIL tower localhost link: 127=$(cat "$TMP/su-out7") localhost=$(cat "$TMP/su-out8") lookalike=$(cat "$TMP/su-out9") lan=$(cat "$TMP/su-out10")"; failures=$((failures + 1)); fi
 su_machine NX-01
 su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower screen' "$TMP/su-out11"
