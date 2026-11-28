@@ -42,6 +42,10 @@ printf '## The items\n\n1. **First.** Do the first thing.\n2. **Second.** Do the
 printf 'Queue:\n- Item 5 (line 267): do it.\n- Item 6 (line 268): do that.\n' >"$TMP/itemword.md"
 printf 'Steps:\n1. Read the file.\n1. Read it again.\n' >"$TMP/samenum.md"
 printf 'Notes for the lane.\n\n7. A lone numbered line is one item.\n' >"$TMP/lone.md"
+# One job with plain numbered steps (the done-when list): the blind review found 97 live lane prompts like this; none may warn.
+printf '# Lane: one job\n\n## Done when\n\n1. Write the test.\n2. Make it pass.\n3. Open the pull request.\n' >"$TMP/steps.md"
+# Plain numbers under a heading that says "items" are items.
+printf '## The three items\n\n1. Fix the first thing.\n2. Fix the second thing.\n3. Fix the third.\n\n## Done\n\n1. Report.\n2. Stop.\n' >"$TMP/underhead.md"
 
 # 1. Several items, opencode on its default google/gemini-3-flash-preview: one warning line, the start is not refused.
 lane --dry-run --engine opencode oc1 "$OPEN" sonnet "$TMP/numbered.md"
@@ -60,8 +64,11 @@ has "$LAST_OUT" "$W 3 items" "the model named outright is warned about"
 lane --dry-run --engine opencode oc3 "$OPEN" sonnet "$TMP/itemword.md"
 has "$LAST_OUT" "$W 2 items" "'Item N' lines count"
 
+lane --dry-run --engine opencode oc3b "$OPEN" sonnet "$TMP/underhead.md"
+has "$LAST_OUT" "$W 3 items" "plain numbers under an 'items' heading count, and the next heading ends the section"
+
 # 4. One item, a repeated number, or a lone numbered line: no warning.
-for f in one samenum lone; do
+for f in one samenum lone steps; do
   lane --dry-run --engine opencode "oc4-$f" "$OPEN" sonnet "$TMP/$f.md"
   [ "$LAST_RC" = 0 ] || fail "$f starts ($LAST_OUT)"; ok
   hasnt "$LAST_OUT" "$W" "$f is one item, no warning"
