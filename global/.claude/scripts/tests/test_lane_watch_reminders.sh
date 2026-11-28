@@ -288,8 +288,9 @@ if grep -q '^step without URL' "$TMP/su-out6" && [ "$(wc -l < "$SEND_LOG")" = 1 
 # On NCC-74656 http://127.0.0.1:<port>/ and http://localhost:<port>/ pass; on NX-01, with no machine file or with an unknown name the https:// rule stands.
 su_machine() { mkdir -p "$rc_home/.config/afa"; if [ -n "$1" ]; then printf '%s\n' "$1" > "$rc_home/.config/afa/machine"; else rm -f "$rc_home/.config/afa/machine"; fi; }
 su_flagged() { grep -q '^step without URL' "$1"; }
-# su_watch checks whatever report.md is already there when the watcher starts, so each case starts with no report (the line of the case before would be judged first).
-su_try() { rm -f "$su_rep"; su_watch "$@"; }
+# su_watch writes the report after the watcher starts and assumes no report was there before; here the report is written first, so the watcher sees a changed
+# stamp at its first poll and judges the line (a deleted report would wake the watcher on the missing file and end the run before the new line is read).
+su_try() { rm -f "$rl_dir"/.stepurl-*; printf '%s\nbody line two\n' "$1" > "$su_rep"; su_again "$2"; }
 su_machine NCC-74656
 su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower screen (fleet Chromium), done when the grid shows' "$TMP/su-out7"
 su_try 'STEP-FOR-JONATHAN open http://localhost:8765/boss.html on the tower screen (fleet Chromium), done when the grid shows' "$TMP/su-out8"
