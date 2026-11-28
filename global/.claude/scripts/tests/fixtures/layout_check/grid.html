@@ -1,0 +1,65 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sample yes/no page</title>
+<style>
+/* Shared grid template for every yes/no ear page (Jonathan, 25 and 28 Nov: no long single column).
+   Fits 1920x1080 with no scrolling for 30 clips (6 columns x 5 rows); the status bar with the count and Send is always in view. */
+*{box-sizing:border-box}
+html,body{height:100%}
+body{font:16px/1.35 system-ui,sans-serif;margin:0;background:#181614;color:#eee6d8;display:flex;flex-direction:column}
+header{padding:.5rem 1rem .3rem}
+h1{font-size:1.15rem;margin:0 0 .15rem}
+header p{margin:0;font-size:.9rem;color:#cfc6b4}
+#list{flex:1;min-height:0;overflow:auto;display:grid;gap:.5rem;padding:.4rem 1rem;grid-template-columns:repeat(6,minmax(0,1fr));grid-auto-rows:minmax(8.5rem,1fr)}
+@media (max-width:1500px){#list{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media (max-width:900px){#list{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.card{border:1px solid #4a443a;border-radius:10px;padding:.45rem .6rem;background:#201d1a;display:flex;flex-direction:column;justify-content:space-between;gap:.3rem}
+.card.done{border-color:#6b9b5a}
+.card .top{display:flex;justify-content:space-between;align-items:baseline}
+.card .num{font-weight:700;font-size:1.05rem}
+.card .mark{font-size:.85rem;color:#9fd29f;min-height:1em}
+audio{width:100%;height:2.4rem}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:.4rem}
+button{font:inherit;padding:.45rem .3rem;border-radius:8px;border:2px solid #6a6254;background:#2b2722;color:#eee6d8;cursor:pointer}
+button.sel.yes{background:#2f6b2f;border-color:#7fd07f} button.sel.no{background:#7a2c2c;border-color:#e08080}
+#status{background:#181614;padding:.55rem 1rem;border-top:1px solid #4a443a;display:flex;align-items:center;gap:1rem}
+#status button{padding:.5rem 1.4rem}
+#status button:disabled{opacity:.45;cursor:not-allowed}
+</style></head><body>
+<header><h1>Sample clips</h1>
+<p>Press yes or no on each clip.</p></header>
+<div id="list"></div>
+<div id="status"><span id="msg">Loading...</span> <button id="send" disabled>Send my answers</button></div>
+<script>
+const CLIPS = [{"id": "c1", "file": "clip1.mp3"}, {"id": "c2", "file": "clip2.mp3"}, {"id": "c3", "file": "clip3.mp3"}, {"id": "c4", "file": "clip4.mp3"}, {"id": "c5", "file": "clip5.mp3"}, {"id": "c6", "file": "clip6.mp3"}, {"id": "c7", "file": "clip7.mp3"}, {"id": "c8", "file": "clip8.mp3"}, {"id": "c9", "file": "clip9.mp3"}, {"id": "c10", "file": "clip10.mp3"}, {"id": "c11", "file": "clip11.mp3"}, {"id": "c12", "file": "clip12.mp3"}, {"id": "c13", "file": "clip13.mp3"}, {"id": "c14", "file": "clip14.mp3"}, {"id": "c15", "file": "clip15.mp3"}, {"id": "c16", "file": "clip16.mp3"}, {"id": "c17", "file": "clip17.mp3"}, {"id": "c18", "file": "clip18.mp3"}, {"id": "c19", "file": "clip19.mp3"}, {"id": "c20", "file": "clip20.mp3"}, {"id": "c21", "file": "clip21.mp3"}, {"id": "c22", "file": "clip22.mp3"}, {"id": "c23", "file": "clip23.mp3"}, {"id": "c24", "file": "clip24.mp3"}, {"id": "c25", "file": "clip25.mp3"}, {"id": "c26", "file": "clip26.mp3"}, {"id": "c27", "file": "clip27.mp3"}, {"id": "c28", "file": "clip28.mp3"}, {"id": "c29", "file": "clip29.mp3"}, {"id": "c30", "file": "clip30.mp3"}];
+let answers = {}, sent = false;
+const list = document.getElementById('list'), msg = document.getElementById('msg'), sendBtn = document.getElementById('send');
+const cards = {};
+CLIPS.forEach((c, i) => {
+  const d = document.createElement('div'); d.className = 'card';
+  d.innerHTML = '<div class="top"><span class="num">Clip ' + (i + 1) + '</span><span class="mark"></span></div>' +
+    '<audio controls preload="auto" src="' + c.file + '"></audio>' +
+    '<div class="btns"><button class="yes" data-id="' + c.id + '" data-v="yes">Yes, keep</button>' +
+    '<button class="no" data-id="' + c.id + '" data-v="no">No, close</button></div>';
+  list.appendChild(d); cards[c.id] = d;
+});
+function draw() {
+  CLIPS.forEach(c => {
+    const d = cards[c.id], a = answers[c.id];
+    d.classList.toggle('done', !!a);
+    d.querySelector('button.yes').classList.toggle('sel', a === 'yes');
+    d.querySelector('button.no').classList.toggle('sel', a === 'no');
+    d.querySelector('.mark').textContent = a === 'yes' ? 'kept' : a === 'no' ? 'closed' : '';
+  });
+  const n = Object.keys(answers).length;
+  sendBtn.disabled = n < CLIPS.length;
+  msg.textContent = n + ' of ' + CLIPS.length + ' answered' + (sent ? ' (sent)' : '') + '.';
+}
+async function save(final) {
+  const body = JSON.stringify({answers, sent: !!final || sent, sent_at: final ? new Date().toISOString() : null});
+  try { const r = await fetch('/answers/answers.json', {method: 'PUT', body}); msg.textContent = r.ok ? (final ? 'Sent. Thank you, all saved.' : 'Saved. ' + Object.keys(answers).length + ' of ' + CLIPS.length + ' answered.') : 'NOT saved (' + r.status + ')'; if (r.ok && final) sent = true; } catch (e) { msg.textContent = 'NOT saved (' + e + ')'; }
+}
+list.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; answers[b.dataset.id] = b.dataset.v; draw(); save(false); });
+list.addEventListener('play', e => { list.querySelectorAll('audio').forEach(a => { if (a !== e.target) a.pause(); }); }, true);
+sendBtn.addEventListener('click', () => save(true));
+(async () => { try { const r = await fetch('/answers/answers.json', {cache: 'no-store'}); if (r.ok) { const j = await r.json(); answers = j.answers || {}; sent = !!j.sent; } } catch (e) {} draw(); })();
+</script></body></html>
