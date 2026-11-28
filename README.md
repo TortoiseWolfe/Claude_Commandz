@@ -291,6 +291,21 @@ muse_poll_record.sh risk              # one escalation line per at-risk item; em
 
 `muse_poll_record.sh archive [days]` (already there) moves ticked-done blocks older than the limit into `hub-inbox-archive/YYYY-MM.md`, and now also logs each block moved (id, month file, date; no text) in `hub-inbox-archive/archive.log`. Add `--no-net` to any ledger command to skip the GitHub lookups. The stale rule alone hides few lines (14 of 544 on 7 Nov); the saving comes from reading `order --state ...` or `ledger` instead of the whole list.
 
+### The daily Console key check (one hub-list line when the paid key stops working)
+
+The lane-worker key sat dead from 10 to 28 Nov 2026 with nobody told. `console_probe_watch.py run` runs `console_probe.py` once (one 1-token call) and sorts the answer: `key` (HTTP 401 or 403: new key through `key_from_clip.py`), `limit` (HTTP 400 workspace usage limit: the line carries the reset date and time the API prints), `other` (any other status, no key file, or no answer twice in a row), or `ok` (HTTP 200). The first time a given failure shows up it queues ONE `Job: [console-probe] ...` line with `muse_poll_record.sh inbox`, and writes what it raised to `~/.claude/state/console-probe-state.json`; the same failure on the days after adds nothing. A different failure ticks the old line and raises a new one. A 200 ticks the line and clears the state, so the next failure raises a fresh line. A failed run exits 1 (Task Scheduler's Last Result shows it); each run adds one line to `~/.claude/state/console-probe.log`. `--dry-run` prints what it would do and writes nothing.
+
+The worker key's expiry date cannot be read with the key itself (only a Console admin sees it), so there is no 7-day warning in the script: the hub keeps a calendar reminder.
+
+```bash
+# NX-01 (Windows Task Scheduler, daily 7:45 AM; run after the scripts are installed)
+python3 ~/.claude/scripts/console_probe_task.py install
+# NCC-74656 (the tower), from its own scheduler, daily:
+python3 -I ~/.claude/scripts/console_probe_watch.py run
+```
+
+Tests: `global/.claude/scripts/tests/test_console_probe_watch.py` and `test_console_probe_task.py` (a fake probe and a fake recorder; no key, no network).
+
 ### The hub starts lean too
 
 The hub (`claude` started in `~/repos`) used to carry about 80K tokens before its first reply, against about 47K for a lane. `global/.claude/scripts/hub_lean.py` closes most of that gap with no new flags: it writes a project settings file in `~/repos/.claude/` (untracked, the workspace `.gitignore` is an allowlist) that Claude Code reads whenever a session starts there. The file switches off the plugins in lane.sh's `LANE_PLUGINS_OFF`, withholds the Artifact tools (`LANE_TOOLS_OFF`, via `permissions.deny`) and disconnects every claude.ai connector except Gmail, Google Calendar and Google Drive, the only three the hub called in its 16-19 Oct transcripts. Plugins and tools are read out of lane.sh, so there is one list. The hub keeps its own `CLAUDE.md`, user skills, slash commands and agents.
