@@ -1018,6 +1018,11 @@ SUBST_SAFE_COMMANDS = {"mkdir", "rmdir", "touch", "rm", "ls", "cat", "echo", "di
                        "grep", "readlink", "realpath", "stat"}
 
 
+class SubstBody(str):
+    """The body of a quoted $(cat <<'EOF' ... EOF) note (hub case 6). Checked row by row like an interpreter's body, and, as one block, for a glob option
+    that makes a glob word reach the token folder (blind review of PR for case 6: a body built to run later with bash -c "$msg")."""
+
+
 class NoteBody(str):
     """The body of a quoted data heredoc that a plain `cat > notes.md` or `cat >> notes.txt` writes to a prose file and that nothing else in the
     command touches (hub case 3, 28 Nov 2026: a memory note that named the token file's path in words). It is text that is stored, not read
@@ -1167,7 +1172,50 @@ def _own_heredoc_segment(text, op):
     return segs[0] if len(segs) == 1 else None
 
 
+HEREDOC_SUBST_HEAD = re.compile(r"\$\([ \t]*cat[ \t]+<<[ \t]*(?:'([\w.-]+)'|\"([\w.-]+)\")[ \t]*\n")
+
+
+def _heredoc_subst(cmd, i):
+    """cmd[i:] starts a command substitution that is exactly `$(cat <<'WORD'` + newline + body + newline + WORD + newline + `)`, the word quoted
+    so bash expands nothing in the body: return (index after the closing paren, body text), else None. No <<-, no unquoted or escaped word,
+    no other command in the substitution (a bash, python or curl there runs its body: that stays unsplit and strict), no missing terminator."""
+    m = HEREDOC_SUBST_HEAD.match(cmd, i)
+    if not m:
+        return None
+    word = m.group(1) or m.group(2)
+    rows, j, n = [], m.end(), len(cmd)
+    while j < n:
+        k = cmd.find("\n", j)
+        if k < 0:
+            return None  # the terminator row must be followed by a newline and the closing paren
+        row = cmd[j:k]
+        j = k + 1
+        if row == word:
+            tail = re.match(r"[ \t]*\)", cmd[j:])
+            return (j + tail.end(), "\n".join(rows)) if tail else None
+        if row.startswith(word):
+            return None  # a row such as EOF) ends the substitution in some bash versions: what follows would run, so read the whole thing as code
+        rows.append(row)
+    return None
+
+
 def split_data_heredocs(cmd):
+    """The split described below. An alias, function, eval or the like anywhere in the text makes it strict (the reading of echo and of a
+    # comment could then differ from bash's); the word `command` or `function` in a note is not one. So when the text looks shadowed, the
+    quoted $(cat <<'EOF' ... EOF) notes in it are found first (a probe run that assumes nothing is shadowed) and the shadow test is run again
+    on the command with those notes cut out. A note is data for bash whatever it says; a shadow word outside a note still counts."""
+    if "$(" in cmd and _echo_shadowed(cmd):
+        found = []
+        _split_data_heredocs(cmd, cmd, found)
+        if found:
+            stripped = cmd
+            for a, b in reversed(found):
+                stripped = stripped[:a] + "$(cat)" + stripped[b:]
+            return _split_data_heredocs(cmd, stripped, None)
+    return _split_data_heredocs(cmd, cmd, None)
+
+
+def _split_data_heredocs(cmd, shadow_text, probe):
     """Return (code, bodies, opaque, send_code):
       code      cmd with every heredoc body (and its terminator line) and every comment taken out; this is what is word-split and checked
                 for the token folder;
@@ -1179,7 +1227,7 @@ def split_data_heredocs(cmd):
     n, i = len(cmd), 0
     code, bodies, line, pending = [], [], [], []
     opaque, send, notes = [], [], []
-    echo_ok = not _echo_shadowed(cmd)
+    echo_ok = probe is not None or not _echo_shadowed(shadow_text)  # (a probe run reads as if nothing were shadowed, to find the notes)
     all_data = [True]  # echo/printf prose is exempt only when EVERY logical line of the command is a data line (security review 27 Nov)
     q = None
 
@@ -1208,6 +1256,21 @@ def split_data_heredocs(cmd):
             continue
         if c == "`" or (c == "$" and i + 1 < n and cmd[i + 1] in "('\"{"):
             sub = SIMPLE_SUBST.match(cmd, i) if c == "$" and cmd[i + 1] == "(" else None
+            if not sub and echo_ok and c == "$" and cmd[i + 1] == "(":
+                # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
+                # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
+                # note that names the token folder or a send call is refused exactly as before.
+                # (only when nothing before it could make cat something else: the same gate the ordinary heredoc path uses)
+                hs = _heredoc_subst(cmd, i) if _names_cannot_change("".join(code) + "".join(line)) else None
+                if hs:
+                    end, body = hs
+                    if probe is not None:
+                        probe.append((i, end))
+                    bodies.append(body)
+                    opaque.append(SubstBody(body))
+                    line.append("$(cat)")
+                    i = end
+                    continue
             if not sub or not echo_ok:  # (an alias could stand for case or a quote: the strict reading stays when one can be defined)
                 return cmd, [], [], cmd
             line.append(sub.group(0))  # kept in the code text, so it is still word-split and checked there
@@ -1335,6 +1398,8 @@ def _opaque_use(opaque):
     """"folder", "send" or None for comments and heredoc bodies that are not data: each row on its own (no quote state carries over, so one
     unsplittable row cannot hide the others), and a ShellBody also as one block."""
     for body in opaque:
+        if isinstance(body, SubstBody) and _glob_option_reaches_folder(str(body), None, wide=True):
+            return "folder"
         for row in _body_rows(body):
             for seg in split_segments(row):
                 norm = gmail_norm(seg)
@@ -1772,7 +1837,8 @@ def gmail_credential_use(cmd, cwd=None):
     if re.search(r"gmail_api\.py|redact_view\.py", whole) and GMAIL_ENV_INJECT.search(whole):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
     cmd, bodies, opaque, send_cmd = split_data_heredocs(cmd)
-    if _glob_option_reaches_folder(cmd, cwd, wide=True):
+    # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
+    if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):
