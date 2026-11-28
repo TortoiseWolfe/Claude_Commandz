@@ -411,7 +411,7 @@ step_url_check() {
   # 28 Nov 2026: on the tower (NCC-74656) a page served on localhost and opened on its screen is the right link, so http://127.0.0.1 and
   # http://localhost pass there (the host word must end at a character that is not part of a host name: localhost.example.com does not).
   # NX-01, a missing machine file and any other name keep the https:// rule.
-  if [ "$(cat "$HOME/.config/afa/machine" 2>/dev/null)" = NCC-74656 ] && [[ $first =~ http://(127\.0\.0\.1|localhost)([^A-Za-z0-9._-]|$) ]]; then return 0; fi
+  if [ "$(cat "$HOME/.config/afa/machine" 2>/dev/null)" = NCC-74656 ] && [[ $first =~ http://(127\.0\.0\.1|localhost)(:[0-9]+)?([^A-Za-z0-9._:@-]|$) ]]; then return 0; fi
   sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
   mark="$recycle_dir/.stepurl-$l"
   [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
