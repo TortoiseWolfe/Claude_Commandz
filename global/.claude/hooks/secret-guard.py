@@ -1018,6 +1018,11 @@ SUBST_SAFE_COMMANDS = {"mkdir", "rmdir", "touch", "rm", "ls", "cat", "echo", "di
                        "grep", "readlink", "realpath", "stat"}
 
 
+class SubstBody(str):
+    """The body of a quoted $(cat <<'EOF' ... EOF) note (hub case 6). Checked row by row like an interpreter's body, and, as one block, for a glob option
+    that makes a glob word reach the token folder (blind review of PR for case 6: a body built to run later with bash -c "$msg")."""
+
+
 class NoteBody(str):
     """The body of a quoted data heredoc that a plain `cat > notes.md` or `cat >> notes.txt` writes to a prose file and that nothing else in the
     command touches (hub case 3, 28 Nov 2026: a memory note that named the token file's path in words). It is text that is stored, not read
@@ -1188,6 +1193,8 @@ def _heredoc_subst(cmd, i):
         if row == word:
             tail = re.match(r"[ \t]*\)", cmd[j:])
             return (j + tail.end(), "\n".join(rows)) if tail else None
+        if row.startswith(word):
+            return None  # a row such as EOF) ends the substitution in some bash versions: what follows would run, so read the whole thing as code
         rows.append(row)
     return None
 
@@ -1253,13 +1260,14 @@ def _split_data_heredocs(cmd, shadow_text, probe):
                 # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
                 # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
                 # note that names the token folder or a send call is refused exactly as before.
-                hs = _heredoc_subst(cmd, i)
+                # (only when nothing before it could make cat something else: the same gate the ordinary heredoc path uses)
+                hs = _heredoc_subst(cmd, i) if _names_cannot_change("".join(code) + "".join(line)) else None
                 if hs:
                     end, body = hs
                     if probe is not None:
                         probe.append((i, end))
                     bodies.append(body)
-                    opaque.append(body)
+                    opaque.append(SubstBody(body))
                     line.append("$(cat)")
                     i = end
                     continue
@@ -1390,6 +1398,8 @@ def _opaque_use(opaque):
     """"folder", "send" or None for comments and heredoc bodies that are not data: each row on its own (no quote state carries over, so one
     unsplittable row cannot hide the others), and a ShellBody also as one block."""
     for body in opaque:
+        if isinstance(body, SubstBody) and _glob_option_reaches_folder(str(body), None, wide=True):
+            return "folder"
         for row in _body_rows(body):
             for seg in split_segments(row):
                 norm = gmail_norm(seg)

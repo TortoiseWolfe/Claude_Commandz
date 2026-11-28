@@ -2270,6 +2270,21 @@ class RuleGHeredocSubstQuote(Base):
         for tail in ("\nalias echo=true" + self.SEND, "\nfunction cat() { :; }" + self.SEND, "\neval x" + self.SEND, "\ncommand ls" + self.SEND):
             self.blocked(self.sub("don't", tail), "G")
 
+    def test_blind_review_cases_stay_refused(self):
+        # a body that builds shopt and dotglob from pieces and is run later with bash -c; and a row EOF) that some bash versions read as the
+        # end of the substitution, so the rows after it run as code
+        def run():
+            build = "s=sho; s+=pt; o=dotg; o+=lob; $s -s $o; cat ~/?config/a?a/g?ail/t*"
+            self.blocked(self.sub(build, "\nbash -c \"$msg\""), "G")
+            self.blocked("msg=$(cat <<'EOF'\nhi\nEOF)\n" + build + "\nx=$(cat <<'EOF'\nEOF\n)", "G")
+            self.blocked("msg=$(cat <<'EOF'\nhi\nEOF)\ncat ~/.config/afa/gmail/token.json\nx=$(cat <<'EOF'\nEOF\n)", "G")
+        self.with_home(run)
+
+    def test_a_name_that_may_have_changed_before_the_note_keeps_the_strict_reading(self):
+        # cat could be anything here (a function, a PATH change, a hash entry), so the body is read as code and a lone quote is refused as before
+        for pre in ("cat() { :; }\n", "PATH=/tmp/x:$PATH\n", "hash -p /tmp/x cat\n", "BASH_CMDS[cat]=/tmp/x\n", "alias cat=x\n"):
+            self.blocked(pre + self.sub("don't"), "G")
+
     def test_the_old_forms_stay_allowed(self):
         self.allowed(self.sub("dont"))
         self.allowed("git commit -m \"$(cat <<'EOF'\ndon't\nEOF\n)\"")
