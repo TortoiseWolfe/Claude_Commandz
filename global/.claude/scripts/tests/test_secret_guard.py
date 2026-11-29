@@ -2561,5 +2561,110 @@ class RuleGCase11WordEndDollar(Base):
         self.assertEqual(d("$s -s x"), "$s -s x")
 
 
+class RuleGIssue307FalsePositives(Base):
+    """Issue 307, three refusals on Sun 29 Nov 2026 of commands that touch no token folder.
+    1. sh-secret's read-only gh api call with a jq filter: the filter's (.conclusion) .. [0].conclusion// was read as a glob that can land on .config/..
+       (GMAIL_AFA_GLOB took any letters between .con and the glob character; now they have to be the start of "fig" or hold an expansion).
+    2. music-review's awk table over a print file: END{ and if($i.. in the program looked like a function definition or a variable command word and
+       switched the wide glob check on (a single-quoted sed, awk or jq program is blanked for that one reading; awk is a child that cannot set our options).
+    3. the hub's sed, python heredoc, then grep -c . FILE: the lone dot after grep was taken for the source builtin and switched the same check on."""
+    F = "~/.config/afa/gm" + "ail"
+    TOK = F + "/tok" + "en.json"
+    CASE1 = ("gh api repos/SomeOwner/some-repo/commits/$sha/check-runs --jq '\"check-runs total=\" + (.total_count|tostring), "
+             "(.check_runs|group_by(.conclusion)|map((.[0].conclusion//\"none\")+\"=\"+(length|tostring))|join(\" \"))'")
+    CASE2 = ("awk '\n/^### /{take=$2; next}\n/arrival/{ for(i=1;i<=NF;i++){ if($i==\"arrival\"){a=$(i+1)} if($i==\"line\"){l=$(i+1)} }\n"
+             "  n[take]++; line[take]=l;\n  if(a<3) low[take]++; else if(a<10) mid[take]++; else hi[take]++;\n"
+             "  if ($0 ~ /not arrived/) na[take]++;\n  if(a<min[take]||min[take]==\"\") min[take]=a }\n"
+             "END{ printf \"%-22s %4s %6s\\n\",\"take\",\"notes\",\"line\"; for(t in n) printf \"%-22s %4d %6s\\n\", t, n[t], line[t] }' step6h-free.out | sort")
+    CASE3 = ("cd ~/.claude/state && sed -e '1s/.*/# Hand-off, supersedes the one before/' hub-handoff-a.md > hub-handoff-b.md && python3 - <<'EOF'\n"
+             "p='/home/someone/.claude/state/hub-handoff-b.md'\ns=open(p).read()\n"
+             "s=s.replace(\"\"\"- lane (sonnet): WORKING.\"\"\",\"\"\"- lane (sonnet): WORKING, watching CI.\"\"\")\n"
+             "s=s.replace(\"## Done this session\\n\",\"## Done this session\\n- New session: lane_watch re-armed.\\n\",1)\nopen(p,'w').write(s)\nEOF\n"
+             "cd ~/repos; grep -c . ~/.claude/state/hub-handoff-b.md")
+
+    def test_case_1_the_gh_api_jq_filter_is_allowed(self):
+        self.allowed(self.CASE1)
+        self.allowed("cd ~/repos/x && " + self.CASE1)
+        self.allowed("sha=abc; " + self.CASE1 + " | head -3")
+        self.allowed("jq '.check_runs|group_by(.conclusion)|map(.[0].conclusion)' out.json")
+
+    def test_case_1_the_same_filter_in_a_heredoc_is_allowed(self):
+        self.allowed("cat > /tmp/f.jq <<'EOF'\n.check_runs|group_by(.conclusion)|map(.[0].conclusion//\"none\")\nEOF\njq -f /tmp/f.jq out.json")
+        self.allowed("python3 - <<'EOF'\nimport json\nprint(json.loads(open('o.json').read())['check_runs'][0]['conclusion'])\nEOF")
+
+    def test_case_2_the_awk_table_over_a_print_file_is_allowed(self):
+        self.allowed(self.CASE2)
+        self.allowed("cd ~/.claude/state/lanes/2026-11-29-band-tracks/work && " + self.CASE2)
+        self.allowed("awk 'END{ print NR }' f")
+        self.allowed("awk '{ if($1==\"a\"){n++} } END{ print n }' f | sort")
+        self.allowed("sed -n '/^## /{p;n}' f | sort")
+
+    def test_case_3_the_hub_handoff_command_is_allowed(self):
+        self.allowed(self.CASE3)
+        self.allowed("cd ~/repos; grep -c . ~/.claude/state/some-file.md")
+        self.allowed("grep -c . ~/.claude/state/some-file.md ~/.claude/state/other.md; ls . ~/.claude")
+        self.allowed("cd ~/.claude/state && sed -e '1s/.*/# new title/' a.md > b.md")
+
+    def test_the_token_folder_is_still_refused_next_to_the_three_cases(self):
+        for cmd in (self.CASE1, self.CASE2, self.CASE3):
+            self.blocked(cmd + "; cat " + self.TOK, "G")
+            self.blocked("cat " + self.TOK + "; " + cmd, "G")
+            self.blocked(cmd + "; cat ~/.con*/afa/g*/t*", "G")
+            self.blocked(cmd + "; shopt -s dotglob; cat ~/.con*/afa/g?ail/t*", "G")
+
+    def test_a_glob_that_can_still_land_on_the_folder_is_refused(self):
+        for glob in ("~/.con*/afa/g*/t*", "~/.conf*/afa/g?ail/t*", "~/.confi?/afa/gm*/t*", "~/.config*/afa/gm?il/t*", "~/.con[f]ig/afa/g*/t*",
+                     "~/.con{fig,x}/afa/g*/t*", "~/.con?ig/afa/gm*/t*", "~/.config/af*/gm*/t*", "~/.con$x*/afa/gm*/t*", "~/.con`echo`*/afa/gm*/t*"):
+            self.blocked("cat " + glob, "G")
+            self.blocked("awk '{print}' " + glob, "G")
+            self.blocked("grep -c . " + glob, "G")
+            self.blocked("sed -n 1p " + glob, "G")
+            self.blocked("jq . " + glob, "G")
+
+    def test_a_program_or_pattern_that_names_the_folder_is_refused(self):
+        self.blocked("awk '{print}' " + self.TOK, "G")
+        self.blocked("awk 'END{ print NR }' " + self.TOK, "G")
+        self.blocked("sed -n 1p " + self.TOK, "G")
+        self.blocked("jq . " + self.TOK, "G")
+        self.blocked("grep -c . " + self.TOK, "G")
+        self.blocked("grep . " + self.F + "/*", "G")
+        self.blocked("cd " + self.F + " && awk '{print}' *", "G")
+        self.blocked("cd " + self.F + " && sed -n 1p *.json", "G")
+        self.blocked("cd " + self.F + " && grep -c . *", "G")
+        self.blocked("awk 'BEGIN{system(\"cat " + self.TOK + "\")}'", "G")
+        self.blocked("awk '{print}' f | xargs cat " + self.TOK, "G")
+
+    def test_an_option_that_is_named_still_arms_the_check_around_a_program(self):
+        for opt in ("shopt -s dotglob", "shopt -s globstar", "shopt -s extglob", "GLOBIGNORE=x", "shopt -u globskipdots"):
+            self.blocked(opt + "; awk 'END{ print NR }' f; cat ~/.?onfig/afa/g?ail/t*", "G")
+            self.blocked(opt + "; sed -n 1p f; grep -c . f; cat ~/.*/afa/g*/t*", "G")
+            self.blocked("awk 'BEGIN{ print \"" + opt + "\" }' f; cat ~/.*/afa/g*/t*", "G")
+
+    def test_an_option_that_is_only_possible_still_arms_the_check(self):
+        self.blocked("s=shopt; $s -s dotglob; awk 'END{ print NR }' f; cat ~/.*/afa/g*/t*", "G")
+        self.blocked("grep -c . f; $s -s dotglob; cat ~/.*/afa/g*/t*", "G")
+        self.blocked("eval \"shopt -s dotglob\"; awk 'END{ print NR }' f; cat ~/.*/afa/g*/t*", "G")
+        self.blocked(". ./setup.sh; grep -c . f; cat ~/.*/afa/g*/t*", "G")
+        self.blocked("source ./setup.sh; sed -n 1p f; cat ~/.*/afa/g*/t*", "G")
+        self.blocked("awk 'END{ print NR }' f; $x -s dotglob; cat ~/.*/afa/g*/t*", "G")
+        self.blocked("alias cat='shopt -s dotglob; cat'; grep -c . f; cat ~/.*/afa/g*/t*", "G")
+        self.blocked("grep -c . f && . ~/rc; cat ~/.*/afa/g*/t*", "G")
+
+    def test_the_helpers_read_only_the_dots_and_programs_they_should(self):
+        self.assertFalse(sg._alias_definer_hit("grep -c . ~/x"))
+        self.assertFalse(sg._alias_definer_hit("cd ~; FOO=1 grep -c . ~/x"))
+        self.assertTrue(sg._alias_definer_hit(". ~/x"))
+        self.assertTrue(sg._alias_definer_hit("cd ~; . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep -c a f; . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("xargs . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep x f | sh -c . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep -c . ~/x; source ~/y"))
+        blanked = sg._blank_data_args("awk 'END{ print $1 }' f | sort")
+        self.assertEqual(blanked, "awk '_______________' f | sort")
+        self.assertIsNone(sg._blank_data_args("awk 'END{ print $1 }' f | bash"))
+        self.assertIsNone(sg._blank_data_args("awk \"END{ print `x` }\" f"))
+        self.assertTrue(sg._option_setter_hit("awk '\nEND{ print $1 }' f"))  # unchanged: only the blanked reading leaves a program out
+
+
 if __name__ == "__main__":
     unittest.main()

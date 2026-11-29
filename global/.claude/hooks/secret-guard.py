@@ -319,7 +319,9 @@ GMAIL_QUOTE_WORDS = {"grep", "rg", "git"}  # a quoted mention (a search pattern,
 GMAIL_GIT_QUOTING = {"commit", "tag", "status"}  # git subcommands that take a message and run no pager, diff driver or alias
 GMAIL_ENV_INJECT = re.compile(r"(?<![\w-])(?:PYTHON\w*|LD_\w+|BASH_ENV|GIT_\w+)=")  # variables that make an allowed script load other code
 GMAIL_GLOB = re.compile(r"[*?\[{]")
-GMAIL_AFA_GLOB = re.compile(r"\.con[^\s/]*[*?\[{][^\s/]*/|\.config/[^\s/]*[*?\[{][^\s/]*/|\.config/afa/[^\s]*[*?\[{]|\.config/af[^\s/]*[*?\[{]")  # a glob that can land on ~/.config/afa/gmail
+GMAIL_AFA_GLOB = re.compile(r"\.con(?:(?:f(?:ig?)?)?[*?\[{]|[^\s/]*[$`\\][^\s/]*[*?\[{])[^\s/]*/|\.config/[^\s/]*[*?\[{][^\s/]*/|\.config/afa/[^\s]*[*?\[{]|\.config/af[^\s/]*[*?\[{]")  # a glob that can land on ~/.config/afa/gmail
+# Issue 307 (29 Nov 2026): the text between .con and the first glob character has to be the start of "fig" (.con*/, .conf?/, .con[f]ig/) or hold an expansion (.con$x*/):
+# any other letters there can never be .config, and a jq filter such as (.check_runs|group_by(.conclusion)|map(.[0].conclusion//..)) was refused for its .con...[0]...conclusion/
 ALIAS_DEFINER = re.compile(r"(?<![\w.-])(?:alias|BASH_ALIASES|eval|source|expand_aliases|BASH_ENV)(?![\w-])|(?:^|[\s;&|(])\.\s+(?:--(?![\w-])|-p(?!\w)|-(?![\w-])|[^\s-])|\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zshenv)(?![\w-])")  # a way to put text into the shell's alias table or its input
 # ALIAS_DEFINER is also searched with quotes and backslashes removed (al""ias), and with _echo_shadowed (set -o posix, shopt, builtin, command);
 # a command word that starts with a variable ($a$b x=...) can build the word alias at run time. The dot-source alternative also matches
@@ -618,15 +620,16 @@ def _is_cd_segment(seg):
     return (i < len(words) and os.path.basename(words[i]).lstrip("({!") in ("cd", "pushd")) or bool(re.search(r"(?<![\w.-])(?:cd|pushd)(?![\w.-])", seg))
 
 
-def _feeds_shell(text):
-    """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose."""
+def _feeds_shell(text, ignore=()):
+    """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
+    ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options)."""
     for seg in split_segments(text):
         try:
             words = shlex.split(seg, posix=True)
         except ValueError:
             return True
         i = _command_index(words)
-        if i < len(words) and os.path.basename(words[i]) in SHELLISH:
+        if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
             return True
     return False
 
@@ -1741,6 +1744,11 @@ def _literal_path_vars(bare):
 
 
 DATA_ARG_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # commands whose quoted arguments are text and never run (not printf, rg --pre, sed or awk: those can run what they are given)
+# Issue 307 (Sun 29 Nov 2026): the single-quoted program of sed, awk or jq is blanked too, for this one reading only (the words that could switch a glob option on). A
+# single-quoted word is never read by the shell, and whatever the program runs (awk system(), sed's e) runs in a child that cannot change this shell's options; the
+# program's own END{ or if($i.. looked like a function definition or a variable command word and armed the wide check (the music-review awk table). An option
+# that the text NAMES still arms it, from the whole text, as before; the words of the program are still read once it is armed.
+PROGRAM_ARG_COMMANDS = {"sed", "awk", "gawk", "mawk", "nawk", "jq"}
 
 
 def _blank_data_args(cmd):
@@ -1832,7 +1840,7 @@ def _blank_data_args(cmd):
                 j = cmd.find("'", i + 1)
                 if j < 0:
                     return None
-                blank = blank_ok()
+                blank = blank_ok() or (not first and cmd_word in PROGRAM_ARG_COMMANDS and not nested and depth == 0)
                 in_word, word_ok = True, False
                 out.append("'" + ("_" * (j - i - 1) if blank else cmd[i + 1:j]) + "'")
                 i = j + 1
@@ -1881,12 +1889,32 @@ def _blank_data_args(cmd):
         return None
     blanked = "".join(out)
     # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked)
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=("awk", "gawk"))
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
         return None
     return blanked
+
+
+# Issue 307: a lone dot after one of these commands is its folder or its match-anything pattern (grep -c . FILE, ls . x, du . x), never the source builtin. Only the
+# trigger of the wide glob-option check reads it this way; every other use of ALIAS_DEFINER is unchanged.
+DOT_ARG_COMMANDS = {"grep", "egrep", "fgrep", "rg", "ls", "du", "wc", "stat", "tree", "cat", "head", "tail", "sort", "uniq", "cut", "tr", "diff", "cmp", "file",
+                    "realpath", "basename", "dirname", "readlink"}
+
+
+def _alias_definer_hit(text):
+    """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x): that dot is not a source."""
+    for m in ALIAS_DEFINER.finditer(text):
+        if re.match(r"[\s;&|(]?\.\s", m.group(0)):
+            prefix = text[:m.start()]
+            head = re.split(r"[;&|\n(]", prefix)[-1].split()
+            while head and re.match(r"[A-Za-z_]\w*=", head[0]):
+                head.pop(0)
+            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS:
+                continue
+        return True
+    return False
 
 
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
@@ -1910,7 +1938,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     if blanked is not None:
         trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
     if not (named or (wide and (_option_setter_hit(cmd if blanked is None else blanked)
-                                or ALIAS_DEFINER.search(trig_bare) or ALIAS_DEFINER.search(trig_decoded)))):
+                                or _alias_definer_hit(trig_bare) or _alias_definer_hit(trig_decoded)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
     ifs = bool(IFS_SET.search(cmd) or IFS_SET_BARE.search(bare))  # any character can split a word then: every /... or ~... inside a word is a start of its own
