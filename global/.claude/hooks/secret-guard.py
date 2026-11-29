@@ -887,6 +887,12 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                     return True
                 if GMAIL_GLOB.search(cand) and glob_inside(cand):
                     return True
+                # issue 308: a glob rooted at the home folder (~/ or its absolute path) is also matched part by part against the folder's real parts, as the $HOME form
+                # is through from_bases, so it is seen on a machine where the folder does not exist and not only where the real glob finds a file
+                if GMAIL_GLOB.search(cand) and (cand.startswith("~/") or cand.startswith(home + os.sep)):
+                    tail = cand[2:] if cand.startswith("~/") else cand[len(home) + 1:]
+                    if _pattern_reaches(folder, home, tail, strict):
+                        return True
                 # after a cd (any, a bare cd goes home) a relative path starts wherever the shell then stands: tried from home, every ancestor of it and /
                 if rel and not cand.startswith(("/", "~", "$")) and from_bases(cand, True):
                     return True

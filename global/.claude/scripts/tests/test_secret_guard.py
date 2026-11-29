@@ -2893,5 +2893,29 @@ class RuleGNarrowWideArming(Base):
         self.blocked('cd ~/repos; echo "a | b" > f; . f; cat $d/$p', "G")
 
 
+class RuleGIssue308TildeGlobShapes(Base):
+    """Issue 308: a glob that starts at the home folder (~/ or the absolute home path) is matched part by part against the token folder's real parts, as the
+    $HOME form already was, so it is refused whether or not the folder exists on the machine that runs the check."""
+
+    def test_a_cut_down_hidden_part_with_later_parts_globbed_is_refused(self):
+        for glob in ("~/.c*/a*/g*/t*", "~/.c*/afa/g*/t*", "~/.c*/*/*/t*", "~/.*/a*/g*/t*", "~/.co?fig/a*/g*/t*", "~/.c?nfig/a*/g*/t*", "~/.?onfig/a*/g*/t*",
+                     "~/.c[o]nfig/a*/g*/t*", "~/.c{o,x}nfig/a*/g*/t*"):
+            self.blocked("cat " + glob, "G")
+
+    def test_the_same_after_set_and_awk_is_refused(self):
+        self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.c?nfig/a*/g*/t*", "G")
+        self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.co?fig/a*/g*/t*", "G")
+
+    def test_the_absolute_home_form_is_refused_too(self):
+        home = os.path.expanduser("~")
+        self.blocked("cat " + home + "/.c*/a*/g*/t*", "G")
+        self.blocked("cat " + home + "/.co?fig/a*/g*/t*", "G")
+
+    def test_ordinary_home_globs_stay_allowed(self):
+        for cmd in ("cat ~/.cache/foo/bar/baz*", "cat ~/.cargo/registry/*/x*", "cat ~/.c*/y*/z*/t*", "cat ~/.c?che/a*/g*/t*", "cat ~/repos/*/README.md",
+                    "cat ~/*/*/*/t*", "jq '.check_runs|group_by(.conclusion)' x"):
+            self.allowed(cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
