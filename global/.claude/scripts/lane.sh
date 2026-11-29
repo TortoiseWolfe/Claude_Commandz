@@ -2974,6 +2974,30 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
   return 1
 }
 
+# An engine that cannot run commands cannot make its own worktree, so it edits whatever folder it starts in. agy is the one today. On 28 Nov 2026 the
+# onboarding lane on agy wrote 7 files straight into the scripthammer-stage-play main checkout (peer-inbox Job 274). A start for such an engine is
+# refused when its folder is inside a repo's main checkout (the git directory is the common directory; any linked worktree has its own, so it passes);
+# a folder that is not in a git repo is not a checkout and passes. Only a start is checked.
+engine_cannot_worktree() { [ "$1" = agy ]; }
+agy_worktree_ok() {  # <name> <dir>
+  local name="$1" d="$2" gd cd_ top repo
+  engine_cannot_worktree "$engine" || return 0
+  command -v git >/dev/null 2>&1 || return 0
+  gd="$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
+  cd_="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+  [ -n "$gd" ] && [ "${gd%/}" = "${cd_%/}" ] || return 0
+  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || top="$d"
+  repo="$(basename "$top")"
+  {
+    echo "refusing --engine $engine for $name in $d: that folder is the main checkout of $top, and $engine runs no commands, so it cannot make its own worktree and would edit the main checkout in place."
+    echo "Make a worktree first, with the recipe the other lanes use (one worktree per topic, under ~/repos/.worktrees, named <repo>--<topic>):"
+    echo "  git -C $top worktree add -b <branch> $HOME/repos/.worktrees/$repo--<topic> origin/main"
+    echo "then start the lane in that folder: lane.sh --engine $engine $name $HOME/repos/.worktrees/$repo--<topic> <model> <prompt-file>"
+    echo "(or use an engine that runs commands, or keep Claude with --claude-because \"<reason>\" in the worktree or the checkout.)"
+  } >&2
+  return 1
+}
+
 [ $# -eq 4 ] || { usage >&2; exit 1; }
 name="$1"; dir="$2"; model="$3"; prompt="$4"
 
@@ -3003,6 +3027,7 @@ fi
 [ "$engine" != claude ] || high_tier_ok "$model" "$name" "$prompt" || exit 1
 guard_external_engine || exit 1
 agy_default_ok "$name" "$dir" "$model" "$prompt" || exit 1
+agy_worktree_ok "$name" "$dir" || exit 1
 
 # A start gets today's dated folder, and its prompt.md is write-once (see lprompt below). A lane name is reused for new work (a client's mail
 # batch starts "<client>-mail" again each time), so a later day without --restart is a new lane: a fresh folder with its own prompt.md and no

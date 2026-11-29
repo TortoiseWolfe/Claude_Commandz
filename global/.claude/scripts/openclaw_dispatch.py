@@ -1277,6 +1277,19 @@ def prompt_site_tier(prompt_path, engine, model, name="", mail=False):
     return engine, mail_tier(name, text, engine, model, mail), moved
 
 
+def is_main_checkout(path):
+    """True when path is inside a git repo's main checkout (its git directory is its common directory). A linked worktree, a folder that is not in
+    a repo, and a machine without git all answer False. lane.sh refuses an agy start in a main checkout (agy_worktree_ok) by the same test."""
+    def git(*a):
+        r = subprocess.run(["git", "-C", str(path)] + list(a), capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else None
+    try:
+        gd, cd = git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(gd) and bool(cd) and gd.rstrip("/") == cd.rstrip("/")
+
+
 def choose_engine(path, client, task, workspace=False, mail=False):
     """-> (engine, model, why). Site-model work: Claude Opus (effort high). Client or foreign: Claude, Opus only for client judgment
     (invoice, quote, contract), never for email. Own: agy first (resolve_engine walks on to Codex, Copilot, OpenCode and then Claude Sonnet as each
@@ -1295,6 +1308,8 @@ def choose_engine(path, client, task, workspace=False, mail=False):
         return "claude", "sonnet", "email: Claude with Gmail on"
     if DOCKER_RE.search(task) or any((Path(path) / f).exists() for f in COMPOSE_FILES):
         return "claude", "sonnet", "own repo, needs Docker or wsl.exe"
+    if is_main_checkout(path):  # agy runs no commands, so it cannot make a worktree, and lane.sh refuses it in a main checkout (peer-inbox Job 274)
+        return "codex", "sonnet", "own repo, main checkout: agy cannot make a worktree"
     return "agy", "sonnet", "own repo"  # the model name only has to be a Claude one: lane.sh then maps it to each engine's own default
 
 
