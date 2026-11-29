@@ -4,7 +4,11 @@
 //   python3 ~/repos/hub/scripts/model_quality_report.py --calibrate <pct>@<now, Eastern ISO time>
 // so the dispatcher's budget gates, the hub digest and every lane-start decision read the real figure.
 //
-//   node usage_calibrate.js [--dry-run] [--fixture <page-text-file>] [--calibration-file <path>] [--db <ledger>] [--now <ISO>]
+//   node usage_calibrate.js [--dry-run] [--fixture <page-text-file>] [--calibration-file <path>] [--db <ledger>] [--now <ISO>] [--reader <py>]
+//
+// Order of sources (no --fixture): 1) Claude Code's own sign-in, python3 ~/repos/hub/scripts/usage_from_claude_code.py
+// (or $USAGE_FROM_CLAUDE_CODE, or --reader), which needs no browser and no Playwright; exit 0 there ends the run
+// (the status file still records it). 2) The Usage page in the fleet browser, as below.
 //
 //   --dry-run   read and check the figure, print what would run, change nothing
 //   --fixture   take the page text from a file instead of the browser (tests, rehearsals)
@@ -34,6 +38,7 @@ const HOME = os.homedir();
 const SCRIPTS = path.join(HOME, '.claude/scripts');
 const REPORT = path.join(HOME, 'repos/hub/scripts/model_quality_report.py');
 const DEFAULT_CAL = path.join(HOME, '.config/ledger/limit-calibration.json');
+const DEFAULT_READER = process.env.USAGE_FROM_CLAUDE_CODE || path.join(HOME, 'repos/hub/scripts/usage_from_claude_code.py');
 const USAGE_URL = 'https://claude.ai/settings/usage';
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 
@@ -213,10 +218,23 @@ async function fromBrowser() {
 
 // ---- main ------------------------------------------------------------------------------------------
 
+// First source: Claude Code's own subscription sign-in (no browser, no human check), the same order the hub wrapper
+// usage_calibrate_run.sh uses. A reader that is absent is skipped quietly; one that fails is named, then the browser
+// route runs. Returns 0 when it calibrated (or, with dryRun, would have), else null.
+function fromClaudeCode(args) {
+  if (!fs.existsSync(args.reader)) return null;
+  const r = spawnSync('python3', [args.reader].concat(args.dryRun ? ['--dry-run'] : []), { encoding: 'utf8', timeout: 180000 });
+  const last = String(r.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean).pop() || 'no output';
+  if (r.status === 0) { log('Claude Code reader: ' + last.slice(0, 200)); return 0; }
+  console.error('usage_calibrate: the Claude Code reader failed (exit ' + r.status + '): ' + last.slice(0, 200) + '; trying the browser');
+  return null;
+}
+
 function parseArgs(argv) {
-  const a = { dryRun: false, fixture: null, calFile: DEFAULT_CAL, now: null, db: null };
+  const a = { dryRun: false, fixture: null, calFile: DEFAULT_CAL, now: null, db: null, reader: DEFAULT_READER };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--dry-run') a.dryRun = true;
+    else if (argv[i] === '--reader' && argv[i + 1]) a.reader = argv[++i];
     else if (argv[i] === '--fixture' && argv[i + 1]) a.fixture = argv[++i];
     else if (argv[i] === '--calibration-file' && argv[i + 1]) a.calFile = argv[++i];
     else if (argv[i] === '--db' && argv[i + 1]) a.db = argv[++i];
@@ -237,6 +255,7 @@ async function main(argv) {
     const text = fs.readFileSync(args.fixture, 'utf8');
     page = { text, url: USAGE_URL, state: pageState(text, USAGE_URL) };
   } else {
+    if (fromClaudeCode(args) === 0) return 0;
     const r = await fromBrowser();
     if (r.code) return r.code;
     page = r.page;
