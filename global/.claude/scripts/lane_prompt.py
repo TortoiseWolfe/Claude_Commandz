@@ -7,6 +7,9 @@ reading the whole template, copying it, and hoping no slot is left. This does it
   lane_prompt.py list                                    each template and the slots it has
   lane_prompt.py fill TEMPLATE --slug S [--var k=v ...]  makes <lanes-dir>/<date>-<slug>/prompt.md and prints the folder
   lane_prompt.py fill TEMPLATE --slug S --check          the same checks, nothing written
+  lane_prompt.py repath FILE OLD NEW [--count]           in FILE, replace every mention of the lane folder OLD with NEW; prints how many
+                                                         (--count: only count, write nothing). lane.sh runs it when it copies a prompt out of
+                                                         another lane folder, so the lane never writes report.md to the old one (token study item 6).
 
 TEMPLATE is a name (absorb finds <lanes-dir>/absorb-template.md) or a path to a file.
 {{lane_dir}} (the new folder) and {{date}} (YYYY-MM-DD) are filled by this command unless given. Any other slot needs
@@ -113,6 +116,29 @@ def cmd_fill(a):
     return 0
 
 
+def repath(text, old, new):
+    """-> (text with every mention of the folder `old` replaced by `new`, how many). A mention is the exact string, not the start of a longer
+    folder name (old = .../2026-11-27-foo must leave .../2026-11-27-foo-2 alone). A trailing slash on old or new is ignored."""
+    old, new = old.rstrip("/"), new.rstrip("/")
+    if not old or old == new:
+        return text, 0
+    return re.subn(re.escape(old) + r"(?![A-Za-z0-9_-])", lambda m: new, text)
+
+
+def cmd_repath(a):
+    p = Path(a.file)
+    try:
+        text = p.read_text()
+    except (OSError, UnicodeDecodeError) as e:
+        print("lane_prompt: cannot read %s: %s" % (p, e), file=sys.stderr)
+        return 2
+    out, n = repath(text, a.old, a.new)
+    if n and not a.count:
+        p.write_text(out)
+    print(n)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--lanes-dir")
@@ -124,7 +150,14 @@ def main(argv=None):
     f.add_argument("--var", action="append", default=[])
     f.add_argument("--date")
     f.add_argument("--check", action="store_true")
+    r = sub.add_parser("repath")
+    r.add_argument("file")
+    r.add_argument("old")
+    r.add_argument("new")
+    r.add_argument("--count", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "repath":
+        return cmd_repath(a)
     return cmd_list(a) if a.cmd == "list" else cmd_fill(a)
 
 

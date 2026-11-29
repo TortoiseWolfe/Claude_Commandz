@@ -3044,10 +3044,23 @@ fi
 restart_header() {  # the one line a restart note starts with, so the lane knows where its mission and last hand-off are
   printf 'This lane was restarted. Your original mission is %s and your last hand-off is %s/handoff.md (when it exists): read both first, then continue with the note below.\n\n' "$hprompt" "$hand"
 }
+# A prompt copied out of another lane folder still names that folder (its report.md path, its handoff.md path): 20 results in 11 sessions of the
+# 29 Oct 2026 token study had a lane writing report.md to the old folder. When the prompt file sits in a lane folder (a direct child of the
+# lanes folder) that is not this lane's, every mention of that folder in the copy is replaced by this lane's folder, and the count is printed.
+# repath_copy <file> [--count]: --count only counts (the dry run). Never a reason for a lane not to start.
+repath_copy() {
+  local old n
+  old="$(dirname -- "$prompt")"
+  [ "$old" != "$hand" ] && [ "$(dirname -- "$old")" = "$HOME/.claude/state/lanes" ] || return 0
+  n="$(timeout 20 python3 -I "$SCRIPT_DIR/lane_prompt.py" repath "$1" "$old" "$hand" ${2:+"$2"} 2>/dev/null)" || n=0
+  [ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
+  if [ "${2:-}" = --count ]; then echo "# would replace $n mention(s) of $old with $hand in the copy"
+  else echo "prompt copy: replaced $n mention(s) of $old with $hand"; fi
+}
 if [ "$dry" = 1 ]; then
   echo "mkdir -p $hand"
-  if [ "$restart_note" = 1 ]; then echo "# restart: $hprompt stays as it is; the new prompt is stored as $lprompt"; echo "cp $prompt $lprompt"
-  elif [ "$prompt" != "$hprompt" ]; then echo "cp $prompt $hprompt"; fi
+  if [ "$restart_note" = 1 ]; then echo "# restart: $hprompt stays as it is; the new prompt is stored as $lprompt"; echo "cp $prompt $lprompt"; repath_copy "$prompt" --count
+  elif [ "$prompt" != "$hprompt" ]; then echo "cp $prompt $hprompt"; repath_copy "$prompt" --count; fi
   if ! grep -qF -- '## Tools you already have for this job' "$prompt" 2>/dev/null; then
     echo "# would append to $lprompt (from tools_catalog.py match):"
     timeout 20 python3 -I "$SCRIPT_DIR/tools_catalog.py" match "$prompt" 2>/dev/null || true
@@ -3055,8 +3068,8 @@ if [ "$dry" = 1 ]; then
   [ "$engine" != agy ] || echo "# prepend the agy edit-only header to $lprompt"
 else
   mkdir -p "$hand"
-  if [ "$restart_note" = 1 ]; then { restart_header; cat -- "$prompt"; } >"$lprompt"
-  elif [ "$prompt" != "$hprompt" ]; then cp "$prompt" "$hprompt"; fi
+  if [ "$restart_note" = 1 ]; then { restart_header; cat -- "$prompt"; } >"$lprompt"; repath_copy "$lprompt"
+  elif [ "$prompt" != "$hprompt" ]; then cp "$prompt" "$hprompt"; repath_copy "$hprompt"; fi
   # Once only, and never a reason for a lane not to start: the existing tools for this job (tools_catalog.py), named in the prompt the lane reads.
   if ! grep -qF -- '## Tools you already have for this job' "$lprompt" 2>/dev/null; then
     tools_sec="$(timeout 20 python3 -I "$SCRIPT_DIR/tools_catalog.py" match "$lprompt" 2>/dev/null)" || tools_sec=""
