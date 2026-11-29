@@ -158,6 +158,19 @@ for p3 in "$P_BW" "$P_TURN"; do
   lane --dry-run --allow-low-tier client-work "$REPO" sonnet "$p3"
   assert_exit 0 "$LAST_RC" '--allow-low-tier still overrides'
 done
+# 29 Oct token study item 8: only the task text counts. A prompt that quotes the words in a fenced block, a ">" line or double quotation
+# marks is not 3D work; a task line that names them is, and the refusal names that line.
+P_QUOTED="$TMP/quoted.md"
+printf 'Fix the lint errors in the header component.\n\n> Rule: site-model work runs only on fable or opus.\n\nThe rule says "never run site-model work on sonnet".\n\n```\ngrep -r data/sites/ .\n```\n' >"$P_QUOTED"
+lane --dry-run client-work "$REPO" sonnet "$P_QUOTED"
+assert_exit 0 "$LAST_RC" 'a prompt that only quotes the 3D words (fence, ">" line, quotation marks) starts on sonnet'
+P_TASKLINE="$TMP/taskline.md"
+printf 'Fix the lint errors.\n\n> Rule: site-model work needs fable.\n\nNow update the site-model fitting for the bridge.\n' >"$P_TASKLINE"
+lane --dry-run client-work "$REPO" sonnet "$P_TASKLINE"
+assert_exit 1 "$LAST_RC" 'a task line that names site-model is still refused on sonnet'
+assert_contains "$LAST_OUT" 'line 5: Now update the site-model fitting for the bridge.' 'the refusal names the matching line'
+lane --dry-run client-work "$REPO" opus "$P_TASKLINE"
+assert_exit 0 "$LAST_RC" 'opus still starts on it'
 lane --dry-run --engine codex acme-mail "$REPO" sonnet "$P_CODE"
 assert_not_contains "$LAST_OUT" 'refusing mail model' 'the mail tier applies to Claude lanes only'
 
