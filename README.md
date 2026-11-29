@@ -287,6 +287,7 @@ python3 ~/.claude/scripts/lane_dialog.py <lane> --approve  # show it, then answe
 ```
 
 `--approve` is narrower than the study's wording on purpose: a permission dialog in a lane is approved only on Jonathan's word for that exact action (hub-director.md, "Type into a lane"), so `--approve` answers only the read dialog, and only for a path the `lane.sh read_dialog_answer` rule accepts (the Read(...) line is the dialog's own, the resolved path is under the repos, the state folder, the scripts folder or the Claude temp folder). It reads the screen again right before the key and logs each answer in `~/.claude/state/lanes/recycle.log`. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_dialog.py` (one of them runs the shell function and the Python port on the same screens).
+
 ### Add a stamped note to a lane's report
 
 `global/.claude/scripts/lane_note.py` adds one line to a lane's `report.md` with the time read from the clock at that moment, in place of a `date '+%-I:%M %p'` call followed by a hand-made append (614 date-only calls in the 29 Oct 2026 token study).
