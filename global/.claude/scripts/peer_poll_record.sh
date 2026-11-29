@@ -35,6 +35,17 @@ case "${1:-}" in
         fi
       done
     fi
+    # 28 Nov 2026 (Jonathan: "just sending stuff to the hub doesn't mean it gets duplicated on both towers"): the line for a [MUSE>CC] note
+    # that sat 30+ minutes said "NX-01 may be down", and the tower hub started NX-01's work while NX-01 was on it. The line now tells the
+    # tower to ask NX-01 with a [NCC-74656>NX-01] note and wait; only a confirmed NX-01 outage hands the work over. The instruction goes
+    # in front of the id (the id stays the last field, which the duplicate check reads), and a long subject is cut, never the instruction.
+    if [[ "$line" == "[MUSE>CC] note unhandled"* && "$line" != *"[NCC-74656>NX-01]"* && "$line" == *" | "* && "${line##* | }" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+      mid="ask NX-01 with a [NCC-74656>NX-01] note and wait for its answer; never start the work; only a confirmed NX-01 outage hands it over"
+      id_field="${line##* | }"; body="${line% | *}"
+      body="${body//(NX-01 may be down)/(NX-01 has not answered it yet)}"
+      room=$((400 - ${#mid} - ${#id_field} - 6))
+      line="${body:0:$room} | $mid | $id_field"
+    fi
     printf -- '- [ ] %s | %s\n' "$(date '+%F %H:%M')" "${line:0:400}" >>"$STATE/peer-inbox.md"
     ;;
   files)

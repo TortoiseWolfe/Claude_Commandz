@@ -1513,6 +1513,162 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, an ANSI-C or locale quoted word, a comment, or a ${..} that holds a paren: not read here
+
+
+def _span_inside(text, i, j, c):
+    """The inside of the span that starts at text[i] (c is its first character, a backtick or the $ of $( ) and ends before text[j-1]. A backtick span's
+    inside is what bash runs after it takes one level of escaping off (\\` becomes `, \\\\ becomes \\, \\$ becomes $), so a backtick span nested in it
+    is placed when the inside is read again (security review of PR 282)."""
+    if c == "`":
+        return re.sub(r"\\([`\\$])", r"\1", text[i + 1:j - 1])
+    return text[i + 2:j - 1]
+
+
+def _mask_quoted_substitutions(text, inners=None):
+    """text (as typed, quotes and backslashes still in it) with every real $(..) span and backtick span, found the way bash finds them, replaced by $S;
+    None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
+    span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
+    real $( or backtick opens one. Each masked span's inside (outermost spans only) is appended to inners when a list is given."""
+    if _MASK_UNPLACED.search(text):
+        return None
+    if inners is None:
+        inners = []
+    n = len(text)
+
+    def span_end(i):  # index after the ) that closes a $( whose inside starts at i, or None
+        depth = 1
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = text.find("'", i + 1)
+                if j < 0:
+                    return None
+                i = j + 1
+            elif c == '"':
+                i = dq_end(i + 1)
+                if i is None:
+                    return None
+            elif c == "`":
+                i = bt_end(i + 1)
+                if i is None:
+                    return None
+            elif text.startswith("$(", i):
+                i = span_end(i + 2)
+                if i is None:
+                    return None
+            else:
+                depth += (c == "(") - (c == ")")
+                i += 1
+                if depth == 0:
+                    return i
+        return None
+
+    def bt_end(i):  # index after the backtick that closes a backtick span whose inside starts at i, or None
+        while i < n:
+            c = text[i]
+            if c in "'\"":
+                return None
+            if c == "\\":
+                i += 2
+            elif c == "`":
+                return i + 1
+            else:
+                i += 1
+        return None
+
+    def dq_end(i):  # index after the " that closes a double-quoted word whose inside starts at i, or None
+        while i < n:
+            c = text[i]
+            if c == "\\":
+                i += 2
+            elif c == '"':
+                return i + 1
+            elif c == "`":
+                i = bt_end(i + 1)
+                if i is None:
+                    return None
+            elif text.startswith("$(", i):
+                i = span_end(i + 2)
+                if i is None:
+                    return None
+            else:
+                i += 1
+        return None
+
+    out, i = [], 0
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return None
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == '"':
+            out.append('"')
+            i += 1
+            while True:
+                if i >= n:
+                    return None
+                c = text[i]
+                if c == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                if c == "\\":
+                    out.append(text[i:i + 2])
+                    i += 2
+                elif c == "`" or text.startswith("$(", i):
+                    j = bt_end(i + 1) if c == "`" else span_end(i + 2)
+                    if j is None:
+                        return None
+                    out.append("$S")
+                    inners.append(_span_inside(text, i, j, c))
+                    i = j
+                else:
+                    out.append(c)
+                    i += 1
+        elif c == "`" or text.startswith("$(", i):
+            j = bt_end(i + 1) if c == "`" else span_end(i + 2)
+            if j is None:
+                return None
+            out.append("$S")
+            inners.append(_span_inside(text, i, j, c))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _option_setter_hit(text, depth=0):
+    """OPTION_SETTER over text (as typed) with every real $(..) and backtick span read as one word ($S). Hub case 8b, 28 Nov 2026: in
+    l=solo-$(echo $m | tr A-Z a-z) the pattern took l=solo-$(echo for an assignment and $m for the command word after it, so an ordinary assigned
+    substitution switched the glob-option check on. A command word that really is built at run time stays a hit: the span itself ($(echo shopt) -s x,
+    `x` -s x) is $S and $s -s x is a variable. Masking only stops a span being taken for an assignment prefix: the inside of each span is read on its
+    own too (recursively), because a setter and the glob can both sit inside one span ($($s -s x; cat */*/token.json)). The spans are found with the
+    quotes read first (blind review of the first draft: a ( ) or backtick inside single quotes or after a backslash is text, and masking the
+    quote-stripped text let a setter hide between two of them). Whatever _mask_quoted_substitutions cannot place (including a ${..} that holds a
+    paren) keeps the old reading of the whole text, and so does the text with its $'..' words decoded when that differs."""
+    if depth > 8:
+        return True  # nested deeper than we read: treat as a hit (the safe side)
+    inners = []
+    masked = _mask_quoted_substitutions(text, inners)
+    if masked is None:  # something not placed (this includes every $'..' word, the only thing gmail_norm decodes): the whole text, plain and decoded
+        # a backtick that opens a span starts a command too (x=`$s -s $o; cat ..`: the old pattern never saw a setter right behind it), so here each one counts as a ;
+        return any(OPTION_SETTER.search(re.sub(r"[\"'\\]", "", t)) or OPTION_SETTER.search(re.sub(r"[\"'\\]", "", t).replace("`", ";"))
+                   for t in (text, gmail_norm(text)))
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", masked)):
+        return True
+    return any(_option_setter_hit(s, depth + 1) for s in inners)
+
+
 def _could_be_dotdot(c):
     """True for a path part that is only extglob groups and bracket expressions (no letter or digit outside them) and could match ..: an inside that holds a
     dot, a * ? or [, or a group that starts with !. A part with a literal letter outside (!(keep).log) is an ordinary pattern."""
@@ -1573,8 +1729,10 @@ def _blank_data_args(cmd):
     command word. The text is read as bash reads it, from the start: a command word is the first word after an unquoted ; & | ( or newline,
     and only a plain word echo or grep counts. A $( ) inside double quotes is read as commands again, with the same rule. None (the caller keeps
     the whole text as it is) for everything the reader cannot place with certainty: a backtick, $' or $" , ${, a heredoc or here-string, a comment,
-    the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell."""
-    if re.search(r"(?<![\w.-])case(?![\w-])|<<|`|\$['\"]|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
+    the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
+    A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
+    quotes, runs a command, so it is None as before."""
+    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
         return None
     n = len(cmd)
     out = []
@@ -1674,6 +1832,8 @@ def _blank_data_args(cmd):
                             return None
                         out.append("__" if blank else cmd[i:i + 2])
                         i += 2
+                    elif c == "`":
+                        return None  # a backtick inside double quotes runs a command
                     elif c == "$" and cmd.startswith("$(", i):
                         out.append("$(")
                         i = scan(i + 2, True)
@@ -1682,6 +1842,8 @@ def _blank_data_args(cmd):
                     else:
                         out.append("_" if blank else c)
                         i += 1
+            elif ch == "`":
+                return None  # a backtick outside single quotes runs a command: the reader does not place it
             else:
                 in_word = True
                 if not (ch.isalnum() or ch in "_-."):
@@ -1725,7 +1887,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     trig_bare, trig_decoded = bare, decoded
     if blanked is not None:
         trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
-    if not (named or (wide and (OPTION_SETTER.search(trig_bare) or OPTION_SETTER.search(trig_decoded)
+    if not (named or (wide and (_option_setter_hit(cmd if blanked is None else blanked)
                                 or ALIAS_DEFINER.search(trig_bare) or ALIAS_DEFINER.search(trig_decoded)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
