@@ -132,12 +132,26 @@ check "chatter before the result line is ignored: own note dropped, no handler" 
 
 # Issue item 17 (29 Nov): our own drafts to Hatch with NO colon after the tower name ("[CC>MUSE] NCC-74656 Band Wagon clips check, Nov 29",
 # r4988882884357767501 and r-5738160525422825071) were listed as NEW notes for this machine. They are dropped; real notes from Hatch and NX-01 stay.
-mkdir -p "$T/own5/home/.config/afa"; seed own5 120 40
-run_poll own5 FAKE_CHECK="$(printf 'SUBJECT r4988882884357767501 [CC>MUSE] NCC-74656 Band Wagon clips check, Nov 29\nSUBJECT r-5738160525422825071 [CC>MUSE] NCC-74656 Band Wagon clips: Switch turntable and still check\nSUBJECT r701 [MUSE>NCC-74656] Band Wagon clips: Switch turntable and still check, Nov 29\nSUBJECT r702 [NX-01>NCC-74656] ledger 2026-11-29\nSUBJECT r703 Re: [CC>MUSE] NCC-74656 Band Wagon clips check\nNEW r4988882884357767501 r-5738160525422825071 r701 r702 r703')"
-check "own drafts with no colon: both ids are dropped" '! grep -- "--model sonnet" "$T/own5/calls" | grep -q "r4988882884357767501\|r-5738160525422825071"'
-check "own drafts with no colon: the log names both as skipped" 'grep -q "skipped our own outgoing: r4988882884357767501 r-5738160525422825071" "$T/own5/home/.claude/state/peer-poll.log"'
+mkdir -p "$T/own9/home/.config/afa"; seed own9 120 40
+run_poll own9 FAKE_CHECK="$(printf 'SUBJECT r4988882884357767501 [CC>MUSE] NCC-74656 Band Wagon clips check, Nov 29\nSUBJECT r-5738160525422825071 [CC>MUSE] NCC-74656 Band Wagon clips: Switch turntable and still check\nSUBJECT r701 [MUSE>NCC-74656] Band Wagon clips: Switch turntable and still check, Nov 29\nSUBJECT r702 [NX-01>NCC-74656] ledger 2026-11-29\nSUBJECT r703 Re: [CC>MUSE] NCC-74656 Band Wagon clips check\nNEW r4988882884357767501 r-5738160525422825071 r701 r702 r703')"
+check "own drafts with no colon: both ids are dropped" '! grep -- "--model sonnet" "$T/own9/calls" | grep -q "r4988882884357767501\|r-5738160525422825071"'
+check "own drafts with no colon: the log names both as skipped" 'grep -q "skipped our own outgoing: r4988882884357767501 r-5738160525422825071" "$T/own9/home/.claude/state/peer-poll.log"'
 check "own drafts with no colon: a [MUSE>NCC-74656] note, a [NX-01>NCC-74656] note and a Re: answer from Hatch all stay" \
-  '[ "$(grep -- "--model sonnet" "$T/own5/calls" | grep -c "CHECK RESULT[^:]*: NEW r701 r702 r703 ")" = 1 ]'
+  '[ "$(grep -- "--model sonnet" "$T/own9/calls" | grep -c "CHECK RESULT[^:]*: NEW r701 r702 r703 ")" = 1 ]'
+
+# Line 296 (29 Nov): r4988882884357767501, subject "[CC>MUSE] NCC-74656: ..." (a colon, so the old filter knew it), came back as NEW again because the check
+# printed no SUBJECT line for it and an id with no SUBJECT line stays. The handler records such an id as ours (peer_poll_record.sh own), and the poller
+# drops a recorded id in code, whatever the check printed. The record is not peer-notes-processed.txt: NX-01's sweep deletes from that one.
+mkdir -p "$T/own10/home/.config/afa" "$T/own10/home/.claude/state"; seed own10 120 40
+printf 'r4988882884357767501\n' >"$T/own10/home/.claude/state/peer-own-outgoing.txt"
+run_poll own10 FAKE_CHECK="$(printf 'NEW r4988882884357767501 r701')"
+check "a recorded own id with no SUBJECT line is dropped; a note with none and no record stays" \
+  '[ "$(grep -- "--model sonnet" "$T/own10/calls" | grep -c "CHECK RESULT[^:]*: NEW r701 ")" = 1 ] && ! grep -- "--model sonnet" "$T/own10/calls" | grep -q "r4988882884357767501"'
+check "the log names the dropped id and the id that had no SUBJECT line" \
+  'grep -q "skipped our own outgoing: r4988882884357767501" "$T/own10/home/.claude/state/peer-poll.log" && grep -q "no SUBJECT line for: r701" "$T/own10/home/.claude/state/peer-poll.log"'
+mkdir -p "$T/own11/home/.config/afa"; seed own11 120 40
+run_poll own11 FAKE_CHECK="$(printf 'SUBJECT r-111111 %s\nNEW r-111111' "$OWN")"
+check "an id dropped by its subject is remembered as ours for the next check" 'grep -qxF r-111111 "$T/own11/home/.claude/state/peer-own-outgoing.txt"'
 
 mkdir -p "$T/own4/home/.config/afa"; seed own4 120 40
 run_poll own4 FAKE_CHECK="NEW r-111"
@@ -174,6 +188,10 @@ rec ccseen r789012; rec ccseen r789012
 check "ccseen appends the id once" '[ "$(grep -cxF r789012 "$R/peer-muse-cc-seen.txt")" = 1 ]'
 check "ccseen refuses a bad id" '! rec ccseen "bad id;rm" 2>/dev/null'
 check "ccseen does not touch the processed record" '[ ! -e "$R/peer-notes-processed.txt" ]'
+rec own r4988882884357767501; rec own r4988882884357767501
+check "own appends the id once, to its own file, never to the processed record" \
+  '[ "$(grep -cxF r4988882884357767501 "$R/peer-own-outgoing.txt")" = 1 ] && [ ! -e "$R/peer-notes-processed.txt" ] && [ ! -e "$R/peer-files-waiting.txt" ]'
+check "own refuses a bad id" '! rec own "bad id;rm" 2>/dev/null'
 rec inbox "[MUSE>CC] note unhandled 30+ min (NX-01 may be down): s | g | r789012"
 check "inbox queues the line" 'grep -q "note unhandled 30+ min" "$R/peer-inbox.md"'
 # 28 Nov 2026 (Jonathan: "just sending stuff to the hub doesn't mean it gets duplicated on both towers"): the unhandled line led the tower hub
@@ -210,6 +228,7 @@ need peer_poll.check.prompt 'starts with "[CC>MUSE] NCC-74656" (a colon after it
 check "tower prompts no longer tell it to write [NCC-74656>MUSE]" '! grep -q "\"\[NCC-74656>MUSE\] <topic>\"" "$D/peer_poll.handle.prompt"'
 need peer_poll.handle.prompt 'NEVER answers one' 'handle prompt: never answers a [MUSE>CC] note'
 need peer_poll.handle.prompt 'peer_poll_record.sh ccseen' 'handle prompt: records the cc note as seen'
+need peer_poll.handle.prompt 'peer_poll_record.sh own <id>' 'handle prompt: records our own outgoing draft as ours, never as processed'
 need peer_poll.handle.prompt 'no reply, no draft' 'handle prompt: no reply or draft for cc'
 need peer_poll.handle.prompt 'Never call label_message' 'handle prompt: no labels'
 check "check prompt no longer says to never look for [MUSE>CC]" '! grep -q "Never look for" "$D/peer_poll.check.prompt"'

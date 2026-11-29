@@ -111,7 +111,11 @@ own=""
 if [[ "$check" == NEW* ]]; then
   kept=""
   set -f   # an item is an id, never a glob
+  nosubj=""
   for item in ${check#NEW}; do
+    # 29 Nov (line 296): a recorded own draft is dropped whatever the check printed. The handler records one with peer_poll_record.sh own, and a
+    # drop by subject below records it too, so the next check cannot bring it back when the model leaves out the SUBJECT line.
+    if [[ "$item" != cc:* ]] && grep -qxF "$item" "$STATE/peer-own-outgoing.txt" 2>/dev/null; then own="$own $item"; continue; fi
     # A SUBJECT line is read the way a model may write it: an indent, a list bullet or a backtick in front, tabs or several spaces between the
     # words. The id is compared as a string (awk would compare two number-looking ids as numbers).
     subj=$(printf '%s\n' "$raw" | awk -v id="${item#cc:}" '
@@ -123,15 +127,17 @@ if [[ "$check" == NEW* ]]; then
         if ((tok "") == (id "")) { print rest; exit } }')
     subj=${subj#"${subj%%[![:space:]]*}"}; subj=${subj#[\"\'\`]}
     case "$subj" in
-      "[CC>MUSE] NCC-74656"*|"[NCC-74656>"*) own="$own ${item#cc:}" ;;   # a colon after the tower name or none: "[CC>MUSE] NCC-74656 <topic>" is ours too
-      *) kept="$kept $item" ;;
+      "[CC>MUSE] NCC-74656"*|"[NCC-74656>"*)   # a colon after the tower name or none: "[CC>MUSE] NCC-74656 <topic>" is ours too
+        own="$own ${item#cc:}"
+        [[ "$item" == cc:* ]] || bash "$S/peer_poll_record.sh" own "$item" >>"$LOG" 2>&1 ;;
+      *) kept="$kept $item"; [[ -n "$subj" ]] || nosubj="$nosubj ${item#cc:}" ;;
     esac
   done
   if [[ -n "$own" ]]; then
     [[ -n "$kept" ]] && check="NEW$kept" || check=NONE
   fi
 fi
-echo "$(ts) check ($mode): ${check:-<no output>}${own:+ (skipped our own outgoing:$own)}" >>"$LOG"
+echo "$(ts) check ($mode): ${check:-<no output>}${own:+ (skipped our own outgoing:$own)}${nosubj:+ (no SUBJECT line for:$nosubj)}" >>"$LOG"
 # One heartbeat line a day (fleet review C8): write it, then publish it the way the read record is published, so NX-01's hub page can say
 # whether this tower is idle. It runs on every due poll, not only when a note arrived (the read record block below is reached only then).
 # The write skips a line under 20 hours old; a failure is logged and never stops the poller.

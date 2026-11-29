@@ -451,6 +451,7 @@ class TestNotesPoll(unittest.TestCase):
         q = nc.POLL_DRAFT_QUERIES[2]
         self.put_draft("r-tower", "m-tower", "Re: [CC>MUSE] NCC-74656: ledger", query=q)
         self.put_draft("r-us", "m-us", "Re: [CC>MUSE] ledger", query=q)
+        self.put_draft("r-tower2", "m-tower2", "Re: [CC>MUSE] NCC-74656 Band Wagon clips check", query=q)  # no colon (item 17, review)
         self.assertEqual(self.run_poll()[1], "NEW r-us\n")
 
     def test_handled_ids_and_label_32_are_not_new(self):
