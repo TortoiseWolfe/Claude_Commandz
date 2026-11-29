@@ -2845,8 +2845,14 @@ class RuleGNarrowWideArming(Base):
                        "echo 'perl()'; perl -e \"cat $d/$p\"", 'echo "ruby ()"; ruby -e "cat $d/$p"', 'echo "function perl"; perl -e "cat $d/$p"',
                        'perl -e "cat $d/$p"; perl(){ :; }', 'git rebase -x "cat $d/$p" HEAD~1', 'git filter-branch --tree-filter "cat $d/$p" HEAD', 'gh alias set x "cat $d/$p"'):
             self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        # automated review 3: more shapes, all refused
+        for runner in ('sed "1!e cat $d/$p" x', 'sed "/x/e cat $d/$p" x', 'sed -f prog.sed "$d/$p"', 'git config alias.x "!cat $d/$p"', 'GIT_PAGER=perl git log "$d/$p"', 'git grep -O"cat" x "$d/$p"',
+                       'timeout 5 cat/../perl -e "cat $d/$p"', 'timeout 5 perl/x "$d/$p"',
+                       'if true; then perl(){ :; }; fi; perl -e "cat $d/$p"', 'true && perl(){ :; }; perl -e "cat $d/$p"', 'f(){ perl(){ :; }; }; perl -e "cat $d/$p"',
+                       'perl(){ :; }; unset -f perl; perl -e "cat $d/$p"', 'for i in 1; do perl(){ :; }; done; perl -e "cat $d/$p"', 'function f { perl(){ :; }; }; perl -e "cat $d/$p"'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
         self.assertEqual(sg._protected_expansions('timeout 5 docker run --rm img echo "$a"'), 'timeout 5 docker run --rm img echo "\x01a"')
-        self.assertEqual(sg._protected_expansions('sed -n "1,3p" "$f" | wc -l; sed "s/a/e/" "$f"'), 'sed -n "1,3p" "\x01f" | wc -l; sed "s/a/e/" "\x01f"')
+        self.assertEqual(sg._protected_expansions('sed -n "1,3p" "$f" | wc -l; sed "s/a/b/" "$f"'), 'sed -n "1,3p" "\x01f" | wc -l; sed "s/a/b/" "\x01f"')
         self.assertEqual(sg._protected_expansions('f (){ echo "$1"; }; function g { echo "$1"; }; f "$a"; g "$b"'), 'f (){ echo "\x011"; }; function g { echo "\x011"; }; f "\x01a"; g "\x01b"')
         self.assertIsNone(sg._protected_expansions('mystery "$a"'))
         self.assertIsNone(sg._protected_expansions('echo "$a"; $x "$b"'))

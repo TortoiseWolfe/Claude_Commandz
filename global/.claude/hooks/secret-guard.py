@@ -1974,10 +1974,13 @@ _STATEMENT_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!"
 # s///e flag runs the pattern space. git runs a string after rebase -x / --exec, filter-branch, bisect run, submodule foreach, a worktree hook or a -c alias, and gh runs
 # a shell alias or extension: those words leave every $ unprotected. (A git or gh alias defined in a config file outside the command text cannot be seen at all.)
 _TOOL_RUNS_CODE = re.compile(r"(?<![\w.-])git(?![\w-])[^;&|\n]*?(?<![\w-])(?:rebase|filter-branch|bisect|submodule|difftool|mergetool|--exec|--upload-pack|--receive-pack|--ssh-command|-x)(?![\w-])"
+                             r"|(?<![\w.-])git(?![\w-])[^;&|\n]*?(?<![\w-])(?:config|alias|-O|--open-files-in-pager)(?![\w-])"
+                             r"|(?<![\w])(?:GIT_[A-Z_]+|PAGER|EDITOR|VISUAL|LESSOPEN)="
                              r"|(?<![\w.-])gh(?![\w-])[^;&|\n]*?(?<![\w-])(?:alias|extension)(?![\w-])")
-_TIMEOUT_RUNS_OTHER = re.compile(r"(?<![\w.-])timeout(?![\w-])(?!\s+(?:-{1,2}[\w=.-]+\s+)*[\d.]+[smhd]?\s+(?:cd|ls|pwd|echo|cat|head|tail|wc|sort|uniq|cut|tr|grep|egrep|fgrep|find|git|gh|docker|python3?|cp|mv|rm|mkdir|touch|diff|cmp|stat|du|df|jq|tee|chmod|ln|sleep|date|true|false)(?![\w.-]))")
+_TIMEOUT_RUNS_OTHER = re.compile(r"(?<![\w.-])timeout(?![\w-])(?!\s+(?:-{1,2}[\w=.-]+\s+)*[\d.]+[smhd]?\s+(?:cd|ls|pwd|echo|cat|head|tail|wc|sort|uniq|cut|tr|grep|egrep|fgrep|find|git|gh|docker|python3?|cp|mv|rm|mkdir|touch|diff|cmp|stat|du|df|jq|tee|chmod|ln|sleep|date|true|false)(?=[\s;&|)]|$))")
 _SED = re.compile(r"(?<![\w.-])sed(?![\w-])")
-_SED_RUNS = re.compile(r"(?<![\w.-])s([^\w\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z]*e[a-zA-Z]*(?=['\"\s;}]|$)|(?:^|[\s'\";{])[\d$,]*e(?=[\s'\";}]|$)")
+_SED_RUNS = re.compile(r"(?<![\w.-])s([^\w\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z]*e"
+                       r"|(?<![\w-])[\d$,!]*e(?![\w-])|(?<![\w-])(?:-[a-zA-Z]*f|--file|--expression)(?![\w-])")  # any bare e (a command, a flag after !, /pattern/e) or a script file: fail closed
 _SAFE_COMMANDS = frozenset({
     "cd", "ls", "pwd", "echo", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "sed", "find", "git", "gh", "docker", "timeout",
     "cp", "mv", "rm", "mkdir", "touch", "test", "true", "false", "read", "sleep", "date", "python", "python3", "diff", "cmp", "stat", "basename", "dirname", "du", "df",
@@ -2074,18 +2077,30 @@ def _quote_reading(cmd):
         cmd_word = None  # the plain text of the command word of this simple command, once read
         args_seen = False  # a word after the command word has been read
         fn_keyword = False  # the command word was function: the next plain word is a function name
+        block = 0  # open if / while / until / for / select / case / { words: a function defined inside one is defined only when that code runs
+        cond = False  # after && || | & up to the next ; or newline: the command may not run
         word, assign, in_word, redir = "", False, False, False
 
+        def top_level():
+            return not nested and depth == 0 and block == 0 and not cond
+
         def end_word():
-            nonlocal at_start, cmd_word, word, assign, in_word, redir, args_seen, fn_keyword
+            nonlocal at_start, cmd_word, word, assign, in_word, redir, args_seen, fn_keyword, block
+            if in_word and at_start and not assign and not redir:
+                if word in ("if", "while", "until", "for", "select", "case", "{"):
+                    block += 1
+                elif word in ("fi", "done", "esac", "}"):
+                    block = max(0, block - 1)
             if in_word and at_start and not assign and not redir and word not in _STATEMENT_KEYWORDS:
                 at_start = False
                 cmd_word = word if re.fullmatch(r"[\w.:}-]+", word) else ""
                 commands.append(bool(cmd_word) and cmd_word in _SAFE_COMMANDS or cmd_word in defined and bool(cmd_word))
                 fn_keyword = cmd_word == "function"
             elif in_word and not at_start and not redir and cmd_word is not None:
-                if fn_keyword and not args_seen and re.fullmatch(r"[\w.-]+", word):
+                if fn_keyword and not args_seen and re.fullmatch(r"[\w.-]+", word) and top_level():
                     defined.add(word)
+                if fn_keyword and word == "{":
+                    block += 1
                 args_seen = True
             if in_word:
                 redir = False
@@ -2099,6 +2114,7 @@ def _quote_reading(cmd):
             elif ch in ";&|\n":
                 end_word()
                 at_start, cmd_word, args_seen, fn_keyword = True, None, False, False
+                cond = ch in "&|"  # && || | & make the next command conditional; ; and a newline end that
                 i += 1
             elif ch in "<>":  # a redirect ends the word, and its target is a word of its own that bash globs: never an assignment (x=1<$d/$p)
                 end_word()
@@ -2107,8 +2123,8 @@ def _quote_reading(cmd):
             elif ch == "(":
                 first = word if in_word and at_start and not assign and not redir else cmd_word if not in_word and not args_seen else None
                 end_word()
-                if first and re.fullmatch(r"[\w.-]+", first) and re.match(r"\(\s*\)", cmd[i:]) and commands and first not in _STATEMENT_KEYWORDS:
-                    defined.add(first)  # name() or name (): a function definition; the command word just read is that function, read from the text and not from quoted words
+                if first and re.fullmatch(r"[\w.-]+", first) and re.match(r"\(\s*\)", cmd[i:]) and commands and first not in _STATEMENT_KEYWORDS and top_level():
+                    defined.add(first)  # name() or name (): a function definition run unconditionally at the top; the word just read is that function, read from the text and not from quoted words
                     commands[-1] = True
                 depth += 1
                 at_start, cmd_word, args_seen, fn_keyword = True, None, False, False
@@ -2164,7 +2180,7 @@ def _quote_reading(cmd):
     # automated review of PR 317, fail closed: a quoted $ is read as safe from a glob only when every command in the text is a plain word on a short list of tools that
     # never read a string they are handed as shell code, or a function the text defines itself (name() or function name); any other word (a variable, a path, an
     # interpreter, a wrapper, a shell, a tool not named here) leaves every $ unprotected and the neutral echo text unchanged, as before
-    if not all(commands) or _TOOL_RUNS_CODE.search(cmd) or _TIMEOUT_RUNS_OTHER.search(cmd) or (_SED.search(cmd) and _SED_RUNS.search(cmd)):
+    if (defined and re.search(r"(?<![\w.-])unset(?![\w-])", cmd)) or not all(commands) or _TOOL_RUNS_CODE.search(cmd) or _TIMEOUT_RUNS_OTHER.search(cmd) or (_SED.search(cmd) and _SED_RUNS.search(cmd)):
         return None
     protected, neutral = "".join(out), "".join(neut)
     return (protected, neutral) if len(protected) == n == len(neutral) else None
