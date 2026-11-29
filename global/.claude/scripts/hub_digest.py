@@ -800,10 +800,14 @@ def hub_spend_line(hub):
         parts.append(f"since the weekly reset ${wk.get('usd', 0):.0f} = {wk.get('share', 0) * 100:.0f}% of all use")
         if wk.get("sessions"):
             ctx = f"{wk['sessions']} session{'' if wk['sessions'] == 1 else 's'} typed in"
+            if wk.get("turns"):
+                ctx += f", {wk['turns']:,} turns"
             if wk.get("median_context"):
                 ctx += f", median context per turn {wk['median_context'] / 1000:.0f}K"
                 if wk.get("first_context"):
                     ctx += f" (first turn {wk['first_context'] / 1000:.0f}K)"
+            if wk.get("reread") is not None:
+                ctx += f", re-read {wk['reread'] * 100:.0f}% of the dollars"
             parts.append(ctx)
     return "- Hub (started in ~/repos, not a lane): " + "; ".join(parts)
 
