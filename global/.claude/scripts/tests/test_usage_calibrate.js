@@ -155,21 +155,29 @@ test('a dry run writes no status file', () => {
 // ---- the first source: Claude Code's own sign-in reader (no browser). The tower has no Playwright, so before this
 // the scheduled task died with "Playwright not found" and the gauge went stale. ----
 
-function fakeReader(s, exitCode) {
+// The reader writes the default calibration file, so these runs point HOME at a throwaway folder (the default
+// calibration and status files then live under it) and switch the browser route off.
+function readerEnv(s) { return { HOME: s.dir, USAGE_CALIBRATE_NO_BROWSER: '1' }; }
+const homeStatusFile = (s) => path.join(s.dir, '.config/ledger/usage-calibrate-status.json');
+const readHomeStatus = (s) => JSON.parse(fs.readFileSync(homeStatusFile(s), 'utf8'));
+
+// stdout/stderr: what the fake reader prints. The real reader prints its failures to stderr and nothing to stdout.
+function fakeReader(s, exitCode, out, err) {
   const f = path.join(s.dir, 'fake_reader.py');
   const argsFile = path.join(s.dir, 'reader-args.txt');
   fs.writeFileSync(f, 'import sys\nopen(' + JSON.stringify(argsFile) + ', "w").write(" ".join(sys.argv[1:]))\n' +
-    'print("calibrated 81.0% (fake)")\nsys.exit(' + exitCode + ')\n');
+    (out ? 'print(' + JSON.stringify(out) + ')\n' : '') +
+    (err ? 'print(' + JSON.stringify(err) + ', file=sys.stderr)\n' : '') + 'sys.exit(' + exitCode + ')\n');
   return { f, argsFile };
 }
 
 test('the Claude Code reader succeeding means exit 0 and an ok status file, no browser needed', () => {
   const s = sandbox();
-  const rd = fakeReader(s, 0);
-  const r = run(['--reader', rd.f, '--calibration-file', s.calFile, '--now', '2026-10-27T21:58:00-04:00']);
+  const rd = fakeReader(s, 0, 'calibrated 81.0% (fake)');
+  const r = run(['--reader', rd.f, '--now', '2026-10-27T21:58:00-04:00'], readerEnv(s));
   assert.strictEqual(r.status, 0, r.stderr);
-  assert.match(r.stdout, /Claude Code reader/);
-  const st = readStatus(s);
+  assert.match(r.stdout, /Claude Code reader: calibrated 81\.0%/);
+  const st = readHomeStatus(s);
   assert.strictEqual(st.ok, true);
   assert.strictEqual(st.code, 0);
   assert.strictEqual(st.at, '2026-10-27T21:58:00-04:00');
@@ -178,33 +186,49 @@ test('the Claude Code reader succeeding means exit 0 and an ok status file, no b
 
 test('a dry run hands --dry-run to the reader and writes no status file', () => {
   const s = sandbox();
-  const rd = fakeReader(s, 0);
-  const r = run(['--reader', rd.f, '--dry-run', '--calibration-file', s.calFile]);
+  const rd = fakeReader(s, 0, 'would calibrate 81.0%');
+  const r = run(['--reader', rd.f, '--dry-run'], readerEnv(s));
   assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(fs.readFileSync(rd.argsFile, 'utf8'), '--dry-run');
-  assert.ok(!fs.existsSync(path.join(s.dir, 'usage-calibrate-status.json')));
+  assert.ok(!fs.existsSync(homeStatusFile(s)));
 });
 
-test('a failing reader is named in the log and the browser route is tried next', () => {
+test('a failing reader: its own stderr reason reaches the log and the status file, then the browser route is tried', () => {
   const s = sandbox();
-  const rd = fakeReader(s, 3);
-  const r = run(['--reader', rd.f, '--calibration-file', s.calFile], { PLAYWRIGHT_MODULE: path.join(s.dir, 'no-such-module') });
-  assert.match(r.stderr, /Claude Code reader failed \(exit 3\)/);
-  assert.notStrictEqual(r.status, 0);
-  assert.strictEqual(readStatus(s).ok, false);
+  const rd = fakeReader(s, 3, '', 'claude exited 1: not signed in');
+  const r = run(['--reader', rd.f], readerEnv(s));
+  assert.match(r.stderr, /Claude Code reader failed \(exit 3\): claude exited 1: not signed in/);
+  assert.match(r.stderr, /browser route disabled/);
+  assert.strictEqual(r.status, 1);
+  const st = readHomeStatus(s);
+  assert.strictEqual(st.ok, false);
+  assert.strictEqual(st.code, 1);
+  assert.match(st.reason, /Claude Code reader failed \(exit 3\): claude exited 1: not signed in; browser: browser route disabled/);
 });
 
 test('a missing reader file is skipped quietly and the browser route runs', () => {
   const s = sandbox();
-  const r = run(['--reader', path.join(s.dir, 'absent.py'), '--calibration-file', s.calFile]);
+  const r = run(['--reader', path.join(s.dir, 'absent.py')], readerEnv(s));
   assert.doesNotMatch(r.stderr, /Claude Code reader failed/);
-  assert.notStrictEqual(r.status, 0);
+  assert.match(r.stderr, /browser route disabled/);
+  assert.strictEqual(r.status, 1);
+});
+
+test('the reader is skipped when the calibration file or ledger is not the default one (it only writes the default)', () => {
+  const s = sandbox();
+  const rd = fakeReader(s, 0, 'calibrated 81.0% (fake)');
+  const r = run(['--reader', rd.f, '--calibration-file', s.calFile], readerEnv(s));
+  assert.ok(!fs.existsSync(rd.argsFile));
+  assert.match(r.stderr, /browser route disabled/);
+  const r2 = run(['--reader', rd.f, '--db', path.join(s.dir, 'x.db')], readerEnv(s));
+  assert.ok(!fs.existsSync(rd.argsFile));
+  assert.strictEqual(r2.status, 1);
 });
 
 test('a fixture run never calls the reader', () => {
   const s = sandbox();
-  const rd = fakeReader(s, 0);
-  const r = run(['--reader', rd.f, '--fixture', fxPath('usage_page.txt'), '--dry-run', '--calibration-file', s.calFile, '--now', '2026-10-27T21:58:00-04:00']);
+  const rd = fakeReader(s, 0, 'calibrated 81.0% (fake)');
+  const r = run(['--reader', rd.f, '--fixture', fxPath('usage_page.txt'), '--dry-run', '--now', '2026-10-27T21:58:00-04:00'], readerEnv(s));
   assert.strictEqual(r.status, 0, r.stderr);
   assert.ok(!fs.existsSync(rd.argsFile));
 });
