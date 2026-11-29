@@ -1679,6 +1679,14 @@ if [ "$mode" = status ]; then
 fi
 
 # What a lane's tmux pane is running (empty when the window or pane is gone).
+window_exists() {  # <name>: true when the lane session has a window of that name
+  # The window list is read into a variable first, then searched. `tmux list-windows | grep -qx` under pipefail is a race: grep -q leaves at its
+  # first match, a tmux still writing is hit by SIGPIPE, the pipeline returns 141 and a window that is there is reported missing (28 Nov 2026:
+  # test_lane_recycle.sh failed on a different check each run with "no window named <lane>"; tests/test_lane_window_list.sh).
+  local wl
+  wl="$(tmux list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null)" || return 1
+  command grep -qx -- "$1" <<<"$wl"
+}
 pane_cmd() { tmux display -p -t "$SESSION:$1" '#{pane_current_command}' 2>/dev/null || true; }
 # True when the pane runs Claude Code: its process shows as claude, node, or a version string such as 2.1.40. A bare shell (bash, zsh, sh)
 # or an empty answer is a dead lane: 28 Oct 2026 a lane killed its own claude with pgrep -f and sat at a bash prompt for 3 hours, while
@@ -1709,7 +1717,7 @@ send_to() {  # <name> <text...>
       return 1
     fi
   fi
-  tmux has-session -t "$SESSION" 2>/dev/null && tmux list-windows -t "$SESSION" -F '#{window_name}' | command grep -qx -- "$name" \
+  tmux has-session -t "$SESSION" 2>/dev/null && window_exists "$name" \
     || { echo "no window named $name in $SESSION" >&2; return 1; }
   # Liveness gate: type only into a pane that is running Claude. An out.log in the hand-off folder no longer switches it off: a console
   # --headless lane has one, and its window drops to bash when the run ends, so on 5 Nov 2026 a 9-line brief ran as shell commands (#243).
@@ -1883,7 +1891,7 @@ send_held() {
   case "${b:-subscription}" in codex|copilot|agy|opencode|local) return 1 ;; esac
   [ -n "${rep:-}" ] || return 1
   ! reads_outlog "${b:-}" "$rep" || return 1
-  tmux has-session -t "$SESSION" 2>/dev/null && tmux list-windows -t "$SESSION" -F '#{window_name}' | command grep -qx -- "$name" || return 1
+  tmux has-session -t "$SESSION" 2>/dev/null && window_exists "$name" || return 1
   lockd="$HOME/.claude/state/lanes/.recycle-$name.lock"
   if [ -d "$lockd" ] && [ -z "$(find "$lockd" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then locked=1; fi
   ctxk="?"
@@ -2144,7 +2152,7 @@ if [ "$mode" = recycle ]; then
     echo "  6. append an index row to $INDEX with the lane's new session id, model ${target_model} and recycle line ${rk_next}K"
     exit 0
   fi
-  command -v tmux >/dev/null && tmux has-session -t "$SESSION" 2>/dev/null && tmux list-windows -t "$SESSION" -F '#{window_name}' | command grep -qx -- "$name" \
+  command -v tmux >/dev/null && tmux has-session -t "$SESSION" 2>/dev/null && window_exists "$name" \
     || { echo "no window named $name in $SESSION" >&2; exit 1; }
   # Liveness gate: a pane at a bare shell has no Claude to hand off or clear; typing would land in bash (28 Oct 2026).
   if ! pane_is_claude "$name"; then
@@ -2720,7 +2728,7 @@ if [ "$mode" = update ]; then
   [ -n "${rep:-}" ] && [ "$rep" != - ] || { echo "update refused: $name has no hand-off folder recorded in $INDEX" >&2; exit 1; }
   hand="$(dirname "$rep")"; handoff="$hand/handoff.md"; report_f="$rep"
   [ -d "$dir" ] || { echo "update refused: folder $dir is gone" >&2; exit 1; }
-  command -v tmux >/dev/null && tmux has-session -t "$SESSION" 2>/dev/null && tmux list-windows -t "$SESSION" -F '#{window_name}' | command grep -qx -- "$name" \
+  command -v tmux >/dev/null && tmux has-session -t "$SESSION" 2>/dev/null && window_exists "$name" \
     || { echo "update refused: no window named $name in $SESSION (use --restart for a lane whose window is gone)" >&2; exit 1; }
   pane_is_claude "$name" || { echo "update refused: $name's pane is not running claude (pane shows $(pane_cmd "$name" | sed 's/^$/nothing/'))" >&2; exit 1; }
   inst="$(claude_installed_version)"; [ -n "$inst" ] || { echo "update refused: cannot read the installed version (claude --version)" >&2; exit 1; }
@@ -2885,7 +2893,7 @@ if [ "$mode" = resume ]; then
   if [ "$dry" = 0 ]; then
     command -v tmux >/dev/null || { echo "tmux not installed" >&2; exit 1; }
     if tmux has-session -t "$SESSION" 2>/dev/null \
-       && tmux list-windows -t "$SESSION" -F '#{window_name}' | command grep -qx -- "$name"; then
+       && window_exists "$name"; then
       echo "a window named $name already exists in $SESSION" >&2; exit 1
     fi
   fi
@@ -3035,7 +3043,7 @@ case "$dir/" in "$(cd "$HOME/repos" && pwd -P)/"*) under_repos=1 ;; esac
 if [ "$dry" = 0 ]; then
   command -v tmux >/dev/null || { echo "tmux not installed" >&2; exit 1; }
   if tmux has-session -t "$SESSION" 2>/dev/null \
-     && tmux list-windows -t "$SESSION" -F '#{window_name}' | grep -qx -- "$name"; then
+     && window_exists "$name"; then
     echo "a window named $name already exists in $SESSION; pick another name or kill it first" >&2
     exit 1
   fi
