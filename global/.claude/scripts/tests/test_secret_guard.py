@@ -2840,6 +2840,14 @@ class RuleGNarrowWideArming(Base):
                        'zellij run -- "cat $d/$p"', 'expect -c "cat $d/$p"', '/usr/bin/env sh -c "cat $d/$p"', 'byobu new "cat $d/$p"', 'systemd-run "cat $d/$p"',
                        'ssh2 host "cat $d/$p"', 'm=$d/$p; $x "$m"', 'FOO=1 mystery "cat $d/$p"'):
             self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        # automated review 2: a listed tool that runs another command, a function name written only inside quotes, a function defined after its first use
+        for runner in ('timeout 5 perl -e "cat $d/$p"', 'timeout -k 1 --signal=KILL 5 ruby -e "cat $d/$p"', 'timeout 5 sh -s "$d/$p"', 'sed "s/x/cat $d\\/$p/e"', 'sed -e "1e cat $d/$p"',
+                       "echo 'perl()'; perl -e \"cat $d/$p\"", 'echo "ruby ()"; ruby -e "cat $d/$p"', 'echo "function perl"; perl -e "cat $d/$p"',
+                       'perl -e "cat $d/$p"; perl(){ :; }', 'git rebase -x "cat $d/$p" HEAD~1', 'git filter-branch --tree-filter "cat $d/$p" HEAD', 'gh alias set x "cat $d/$p"'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        self.assertEqual(sg._protected_expansions('timeout 5 docker run --rm img echo "$a"'), 'timeout 5 docker run --rm img echo "\x01a"')
+        self.assertEqual(sg._protected_expansions('sed -n "1,3p" "$f" | wc -l; sed "s/a/e/" "$f"'), 'sed -n "1,3p" "\x01f" | wc -l; sed "s/a/e/" "\x01f"')
+        self.assertEqual(sg._protected_expansions('f (){ echo "$1"; }; function g { echo "$1"; }; f "$a"; g "$b"'), 'f (){ echo "\x011"; }; function g { echo "\x011"; }; f "\x01a"; g "\x01b"')
         self.assertIsNone(sg._protected_expansions('mystery "$a"'))
         self.assertIsNone(sg._protected_expansions('echo "$a"; $x "$b"'))
         self.assertIsNone(sg._protected_expansions('echo "$(mystery "$a")"'))
