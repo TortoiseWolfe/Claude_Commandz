@@ -1497,14 +1497,14 @@ def _mask_substitutions(text):
     """text with every $(..) span (nested parentheses counted) and every backtick span replaced by $S, so a word that holds one is not cut at its spaces."""
     out, i, n = [], 0, len(text)
     while i < n:
-        if text.startswith("$(", i):
+        if text.startswith("$(", i) or text.startswith("\x02(", i):  # (\x02 is how _protected_expansions writes the $ of a $( ) inside double quotes: its span is \x01S)
             depth, j = 0, i + 1
             while j < n:
                 depth += (text[j] == "(") - (text[j] == ")")
                 if depth == 0:
                     break
                 j += 1
-            out.append("$S")
+            out.append("$S" if text[i] == "$" else "\x01S")
             i = j + 1
         elif text[i] == "`":
             j = text.find("`", i + 1)
@@ -1958,6 +1958,175 @@ def _alias_definer_hit(text):
     return False
 
 
+# Item 0 (PR 264's wide reading, issue 255; two false refusals on 29 Nov 2026): when no glob option is NAMED and one is only possible (a function, an alias, a
+# variable command word), a word whose every $ sits inside double quotes, or is the value of a plain assignment (name=$x, name=${y#z}), is never split or globbed
+# by bash, so no glob option can change it, and it is not read as a glob word. _protected_expansions marks those $ characters (as \x01, one for one, so the
+# text keeps its length and its word boundaries). Anything it cannot read with certainty returns None and nothing is protected.
+_PROTECT_BAIL = re.compile(r"<<|`|[<>]\(|\$['\"]|(?:^|[\s;&|(])#|(?<![\w.-])case(?![\w-])")  # a heredoc, a backtick, a process substitution, $'..' or $"..", a comment, a case
+_ASSIGN_START = re.compile(r"[A-Za-z_]\w*=(?!\()")  # name=value (not name+=value, not an array name=(..))
+_STATEMENT_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{"}
+_DOLLAR_EXPANSION = re.compile(r"\$(?=[\w{@*#?!$-])")
+
+
+def _protected_expansions(cmd):
+    """cmd with each $ that bash never splits or globs written as \\x01: a $name or ${..} inside double quotes, and one in the value of an assignment that stands
+    in command position (x=$y, x=${y#z}, x=$HOME/a$b; not declare, export, local, not an array, not an argument such as echo x=$y). A $( ) inside double quotes has
+    its $ written as \\x02. None when the text holds something the reading does not place with certainty (see _PROTECT_BAIL), a quote or a $( ) inside ${..}, or an
+    unclosed quote or bracket."""
+    reading = _quote_reading(cmd)
+    return reading[0] if reading else None
+
+
+# An echo whose double-quoted text holds | ; & ( ) { } or a newline prints them: they start no command. The text used to look for a command word that could stand in
+# for shopt (OPTION_SETTER) has them written as _ inside the double quotes of a top-level echo, unless the command could run what echo prints: a shell, an interpreter,
+# eval, source, xargs (_feeds_shell), a function, an alias or a changed command name (NAME_SHADOW, _echo_shadowed), or text bash reads as code (a let, an
+# arithmetic command, a [[ ]] test, mapfile, declare). The words of every other command, and of every $( ) inside the quotes, are read as before.
+_ECHO_TEXT_BAIL = re.compile(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap|mapfile|readarray|let|declare|typeset|printf)(?![\w-])|\(\(|\[\[")
+
+
+def _neutral_echo_text(cmd):
+    """cmd with the operator characters inside the double quotes of a top-level echo written as _ (see above), or None when that is not safe to say."""
+    reading = _quote_reading(cmd)
+    if reading is None or reading[1] == cmd:
+        return None
+    neutral = reading[1]
+    if _feeds_shell(neutral) or _echo_shadowed(neutral) or NAME_SHADOW.search(neutral) or _ECHO_TEXT_BAIL.search(neutral):
+        return None
+    return neutral
+
+
+def _quote_reading(cmd):
+    """(protected, neutral) for _protected_expansions and _neutral_echo_text, or None. Both keep the length of cmd."""
+    if _PROTECT_BAIL.search(cmd):
+        return None
+    n = len(cmd)
+    out = list(cmd)
+    neut = list(cmd)
+
+    def brace_end(i):  # i is at "${": the index after the matching }, or None when the span holds a quote, a backslash, $( ) or no close
+        depth, j = 0, i
+        while j < n:
+            c = cmd[j]
+            if c in "'\"\\`" or cmd.startswith("$(", j):
+                return None
+            if c == "{" and j and cmd[j - 1] == "$":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        return None
+
+    def protect(a, b):
+        for k in range(a, b):
+            if out[k] == "$" and _DOLLAR_EXPANSION.match(cmd, k):
+                out[k] = "\x01"
+
+    def scan_double(i, echo):  # i is after the opening quote; the index after the closing one, or None. echo: the quoted text is an argument of a top-level echo
+        while i < n:
+            c = cmd[i]
+            if c == '"':
+                return i + 1
+            if c == "\\":
+                i += 2
+            elif cmd.startswith("$(", i):
+                out[i] = "\x02"  # a quoted $( ) is one word that is never split or globbed; the commands inside it are read as their own words
+                i = scan(i + 2, True)
+                if i is None:
+                    return None
+            elif cmd.startswith("${", i):
+                j = brace_end(i)
+                if j is None:
+                    return None
+                protect(i, j)
+                i = j
+            else:
+                protect(i, i + 1)
+                if echo and c in ";&|(){}\n":
+                    neut[i] = "_"
+                i += 1
+        return None
+
+    def scan(i, nested):
+        depth = 0
+        at_start = True  # the next word stands where a command or an assignment can
+        cmd_word = None  # the plain text of the command word of this simple command, once read
+        word, assign, in_word = "", False, False
+
+        def end_word():
+            nonlocal at_start, cmd_word, word, assign, in_word
+            if in_word and at_start and not assign and word not in _STATEMENT_KEYWORDS:
+                at_start = False
+                cmd_word = word if re.fullmatch(r"[\w.-]+", word) else ""
+            word, assign, in_word = "", False, False
+
+        while i < n:
+            ch = cmd[i]
+            if ch in " \t":
+                end_word()
+                i += 1
+            elif ch in ";&|\n":
+                end_word()
+                at_start, cmd_word = True, None
+                i += 1
+            elif ch == "(":
+                end_word()
+                depth += 1
+                at_start, cmd_word = True, None
+                i += 1
+            elif ch == ")":
+                end_word()
+                if depth == 0:
+                    return i + 1 if nested else None
+                depth -= 1
+                at_start, cmd_word = True, None
+                i += 1
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                in_word, word = True, word + "\\"
+                i += 2
+            elif ch == "'":
+                j = cmd.find("'", i + 1)
+                if j < 0:
+                    return None
+                in_word, word = True, word + "'"
+                i = j + 1
+            elif ch == '"':
+                in_word, word = True, word + '"'
+                i = scan_double(i + 1, not at_start and cmd_word == "echo" and not nested and depth == 0)
+                if i is None:
+                    return None
+            elif cmd.startswith("$(", i):
+                in_word, word = True, word + "$"
+                i = scan(i + 2, True)
+                if i is None:
+                    return None
+            elif cmd.startswith("${", i):
+                j = brace_end(i)
+                if j is None:
+                    return None
+                if assign:
+                    protect(i, j)
+                in_word, word = True, word + "$"
+                i = j
+            else:
+                if not in_word:
+                    assign = at_start and bool(_ASSIGN_START.match(cmd, i))
+                elif ch == "$" and assign:
+                    protect(i, i + 1)
+                in_word, word = True, word + ch
+                i += 1
+        end_word()
+        return None if nested or depth else i
+
+    if scan(0, False) is None:
+        return None
+    protected, neutral = "".join(out), "".join(neut)
+    return (protected, neutral) if len(protected) == n == len(neutral) else None
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -1978,7 +2147,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     trig_bare, trig_decoded = bare, decoded
     if blanked is not None:
         trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
-    if not (named or (wide and (_option_setter_hit(cmd if blanked is None else blanked)
+    # item 0: no echo text is read for command words when blanking failed either (the | $inuse | of a quoted echo of a ${..} command is not a pipe into a variable)
+    setter_text = blanked if blanked is not None else ((_neutral_echo_text(cmd) or cmd) if wide and not named else cmd)
+    if not (named or (wide and (_option_setter_hit(setter_text)
                                 or _alias_definer_hit(trig_bare) or _alias_definer_hit(trig_decoded)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
@@ -2011,7 +2182,18 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # variables read as literal paths)
     bare_toks = re.split(r"[\s;&|<>`]+", bare)
     bare_set = set(bare_toks)
-    for tok, from_masked in [(t, False) for t in bare_toks] + ([(t, t not in bare_set) for t in re.split(r"[\s;&|<>`]+", masked)] if masked != bare else []):
+    # item 0: while an option is only possible, the same words read again with every $ that bash never splits or globs marked (_protected_expansions); a word
+    # whose only $ characters are marked and that holds no glob character is not a glob word, and no option can make it one
+    protected = _protected_expansions(cmd) if possible_only else None
+    bare_p = re.sub(r"[\"'\\]", "", protected) if protected is not None else bare
+    masked_toks = re.split(r"[\s;&|<>`]+", masked) if masked != bare else []
+    protected_toks = re.split(r"[\s;&|<>`]+", bare_p)
+    masked_p_toks = re.split(r"[\s;&|<>`]+", _mask_substitutions(bare_p)) if masked_toks else []
+    if len(protected_toks) != len(bare_toks):
+        protected_toks = bare_toks
+    if len(masked_p_toks) != len(masked_toks):
+        masked_p_toks = masked_toks
+    for tok, from_masked, tokq in [(t, False, tq) for t, tq in zip(bare_toks, protected_toks)] + [(t, t not in bare_set, tq) for t, tq in zip(masked_toks, masked_p_toks)]:
         if len(tok) > 2000:
             return True  # one very long word is refused rather than expanded in the hook's time
         # a word after an = or a ( is a word of its own: x=~/?config/..., x=(~/?config/...), declare -a x=(...)
@@ -2022,7 +2204,11 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         budget -= len(tok) * (len(starts) + 1)
         if budget < 0:
             return True
-        for word in {tok} | {tok[i:] for i in starts}:
+        for word, wordq in {(tok, tokq)} | {(tok[i:], tokq[i:]) for i in starts}:
+            if "$" in word and "$" not in wordq:
+                rest_of_word = re.sub(r"\x01\{[^{}]*\}", "", wordq)  # (the inside of a protected ${..} is a parameter pattern, not a glob of this word)
+                if not (GMAIL_GLOB.search(rest_of_word) or EXT_GLOB_GROUP.search(rest_of_word)):
+                    continue  # item 0: every $ of this word is one bash never splits or globs, so with no option named nothing can make it a glob word
             if home_trusted:
                 word = re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", word)  # "$HOME"/repos/*/x is the home folder, as ~ is (unless the command names HOME in some other way)
             # a variable that is assigned once in this command to a literal absolute path ($S/body.md after S=/tmp/x/scratchpad, the hub's body command, PR 261's test)

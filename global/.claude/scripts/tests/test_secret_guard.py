@@ -2744,5 +2744,97 @@ class RuleGIssue307FalsePositives(Base):
         self.allowed("cd ~/repos; grep -c . ~/.claude/state/some-file.md")
 
 
+class RuleGNarrowWideArming(Base):
+    """Issue 255 and PR 264's wide reading, two refusals on Sun 29 Nov 2026 of commands that touch no token folder (made-up paths here).
+    1. a README check: a function definition (run(){ ..; }) could stand in for shopt, so the wide check was on, and the word "$PWD":/app:ro after a cd was
+       refused as a relative word with an expansion in it.
+    2. a worktree triage loop: a | $var | inside a quoted echo looked like a pipe into a variable command word, and name=${wt#.worktrees/} and
+       "worktrees/$name" were refused after a cd.
+    When no option is NAMED and one is only possible, a word whose every expansion sits inside double quotes, or is the value of a plain assignment, is never
+    globbed or split, so no glob option can change it: it is not read. A named option, an unquoted expansion, a glob character, an array, a declare or an
+    export keep every refusal they had."""
+    SH = ('cd ~/repos/x; SP=/tmp/sp; cp README.md $SP/README.fixed; run(){ timeout 120 docker run --rm -v "$PWD":/app:ro -w /app node:20-slim '
+          'node --test t.js 2>&1 | head -20; }; echo "--- fixed"; run; git show HEAD:README.md > README.md; echo "--- old"; run; cp $SP/README.fixed README.md')
+    HUB = ('cd ~/repos && L=~/.claude/state/lanes/x/tidy.txt; sed -n 2,27p $L | while read -r wt rest; do name=${wt#.worktrees/}; repo=${rest#(}; repo=${repo%%,*}; '
+           'p=$HOME/repos/$wt; inuse=no; grep -q "worktrees/$name" $L && inuse=LANE; st=$(git -C $p status --porcelain 2>&1 | wc -l); '
+           'echo "$name | $inuse | dirty=$st | up=$repo"; done')
+    GLOB = "~/*/afa/g*/t*"
+
+    def test_the_readme_check_with_a_function_and_a_quoted_pwd_is_allowed(self):
+        self.allowed(self.SH)
+        self.allowed('run(){ :; }; cd ~/repos/x; docker run --rm -v "$PWD":/app:ro -w /app img true')
+        self.allowed('f() { :; }; cd ~/repos/x; echo "$PWD/sub" "${HOME}/y"')
+
+    def test_the_worktree_triage_loop_is_allowed(self):
+        self.allowed(self.HUB)
+        self.allowed('cd ~/repos; for w in a b; do name=${w#.worktrees/}; echo "$name"; done; run(){ :; }')
+        self.allowed('run(){ :; }; cd ~/repos; x=${y%%,*}; z=$HOME/repos/$x; echo "$z | $x"')
+
+    def test_a_named_option_keeps_every_refusal(self):
+        self.blocked('shopt -s dotglob; cd ~/repos; docker run -v "$PWD":/app:ro x', "G")
+        self.blocked('shopt -s dotglob; cd ~/repos; cat "worktrees/$name"', "G")
+        self.blocked('shopt -s dotglob; cd ~/repos; name=${wt#.worktrees/}; cat $name', "G")
+        self.blocked('shopt -s dotglob; ' + self.SH, "G")
+
+    def test_an_unquoted_expansion_after_a_cd_is_still_refused(self):
+        self.blocked('run(){ :; }; cd ~/repos; cat $d/$p', "G")
+        self.blocked('run(){ :; }; cd ~/repos; cat "$a"$b/c', "G")
+        self.blocked('run(){ :; }; cd ~/repos; x=$a; cat $x/$y', "G")
+        self.blocked('run(){ :; }; cd ~/repos; cat $H/"$q"', "G")
+
+    def test_a_glob_or_dotdot_beside_a_quoted_expansion_is_still_refused(self):
+        self.blocked('run(){ :; }; cd ~/repos; cat "$H"/*/?config/a?a/g?ail/t*', "G")
+        self.blocked('run(){ :; }; cd ~/repos; cat "$a"/../x/$q', "G")
+        self.blocked("run(){ :; }; cd ~/repos; p='*/?config/a?a/g?ail/token.json'; cat $H/$p", "G")
+
+    def test_declare_arrays_and_exports_are_not_plain_assignments(self):
+        self.blocked('run(){ :; }; cd ~/repos; declare p=$H/$q; cat ' + self.GLOB, "G")
+        self.blocked('run(){ :; }; cd ~/repos; p=($H/$q); cat $p', "G")
+
+    def test_a_backtick_or_heredoc_text_is_not_read_this_way(self):
+        self.blocked('run(){ :; }; cd ~/repos; cat "`echo a`"/$p/x', "G")
+        self.assertIsNone(sg._protected_expansions('cat "$a" <<EOF\n$b\nEOF'))
+        self.assertIsNone(sg._protected_expansions('echo "$a" # it\'s "'))
+        self.assertIsNone(sg._protected_expansions('echo "$a" $\'x\''))
+        self.assertIsNone(sg._protected_expansions('echo "unclosed $a'))
+        self.assertIsNone(sg._protected_expansions('echo "${a:-"b"}"'))
+
+    def test_which_dollars_are_protected(self):
+        self.assertEqual(sg._protected_expansions('docker run -v "$PWD":/app:ro -w /app x'), 'docker run -v "\x01PWD":/app:ro -w /app x')
+        self.assertEqual(sg._protected_expansions('x=${y#z}; z=$HOME/a$b; cat $x'), 'x=\x01{y#z}; z=\x01HOME/a\x01b; cat $x')
+        self.assertEqual(sg._protected_expansions('cat "$a"$b/c'), 'cat "\x01a"$b/c')
+        self.assertEqual(sg._protected_expansions('declare p=$H/$q; p=($H/$q); export e=$f; echo x=$y'),
+                         'declare p=$H/$q; p=($H/$q); export e=$f; echo x=$y')
+        self.assertEqual(sg._protected_expansions('do_it() { x=$1; }; if a; then y=$x; fi'), 'do_it() { x=\x011; }; if a; then y=\x01x; fi')
+        self.assertEqual(sg._protected_expansions("echo '$a' \"$(echo $b)\" \"$c\""), "echo '$a' \"\x02(echo $b)\" \"\x01c\"")
+
+    HUB2 = ('cd ~/repos && L=~/.claude/state/lanes/x/tidy.txt; sed -n 2,27p $L | while read -r wt rest; do name=${wt#.worktrees/}; p=$HOME/repos/$wt; inuse=no; '
+            'grep -q "worktrees/$name" $L && inuse=LANE; st=$(git -C $p status --porcelain 2>&1 | wc -l); '
+            'mg=$(git -C $p merge-base --is-ancestor HEAD origin/$(git -C $p symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed \'s@origin/@@\') && echo merged || echo NOTMERGED); '
+            'echo "$name | $inuse | dirty=$st | $mg"; done')
+
+    def test_a_pipe_inside_the_quoted_text_of_an_echo_does_not_arm_the_check(self):
+        self.allowed(self.HUB2)
+        self.allowed('cd ~/repos; inuse=no; echo "$a | $inuse | b"; cat $d/$p')
+        self.allowed('cd ~/repos; echo "x; $s y (z)" ; cat $d/$p')
+        self.assertEqual(sg._neutral_echo_text('echo "a | $b | c"; ls'), 'echo "a _ $b _ c"; ls')
+        self.assertEqual(sg._neutral_echo_text('echo "a\nb"'), 'echo "a_b"')
+        self.assertIsNone(sg._neutral_echo_text('ls "a | b"'))  # not an echo: nothing to say
+
+    def test_echo_text_that_could_run_stays_read_as_before(self):
+        for cmd in ('echo "x | $s -s y" | bash', 'echo "x; $s y" | sh -c .', 'echo "a | b" > f; bash f', 'echo "a | $b" | xargs sh',
+                    'echo "a | $b"; eval "$(echo "$c")"', 'echo "a | $b"; f() { :; }', 'echo "a | $b"; alias x=y', 'echo "a | $b"; (( x ))',
+                    'echo "a | $b"; [[ -n $x ]]', 'echo "a | $b"; mapfile -t x', 'echo "a | $b"; printf -v x y', 'echo "a | $b"; declare -n p=q'):
+            self.assertIsNone(sg._neutral_echo_text(cmd), cmd)
+
+    def test_a_variable_command_word_outside_the_echo_text_still_arms_the_check(self):
+        self.blocked('cd ~/repos; echo "a | b"; $s -s dotglob; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | b" | $s; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | b"; $s; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | $s -s b" | bash; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a"; echo "$(x | $s)"; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | b" > f; . f; cat $d/$p', "G")
+
+
 if __name__ == "__main__":
     unittest.main()
