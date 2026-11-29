@@ -90,6 +90,7 @@ lane2 "" --dry-run --engine copilot lane1 "$WORK" sonnet "$TMP/p.md"
 case "$LAST_OUT" in *"PATH=\$PATH:"*|*"PATH=\\\$PATH:"*) fail "an engine already on PATH needs no extra folder: $LAST_OUT" ;; *) ok ;; esac
 
 # 9. The fallback list in the Claude-lane refusal names only engines this machine has (peer-inbox 285: it offered codex on a machine that could not run it).
+# (The client lists test 8 wrote are needed here too: an own-repo Claude start is only refused once the lists can be read.)
 # Here codex (~/.npm-global/bin) and copilot (PATH) exist; agy and opencode do not (the login profile that named opencode's folder is gone).
 rm -f "$HOME_T/.profile"
 lane2 "" --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
@@ -100,6 +101,11 @@ case "$LAST_OUT" in *"--engine opencode"*) fail "opencode is not installed and m
 case "$LAST_OUT" in *"lane.sh --engine agy lane1"*) fail "agy is not installed and must not be offered as the command to run: $LAST_OUT" ;; *) ok ;; esac
 lane2 "*" --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
 case "$LAST_OUT" in *"lane.sh --engine agy lane1"*"--engine codex, then --engine copilot, then --engine opencode lane1 "*) ok ;; *) fail "with every engine present the whole list is offered, agy first: $LAST_OUT" ;; esac
+# The "needs Docker" refusal names the engine that is up, never one this machine lacks (review: it always named opencode).
+lane2 "" --dry-run --claude-because "needs docker" lane1 "$WORK" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 1 ] || fail "needs docker is refused while codex is up: $LAST_OUT"; ok
+case "$LAST_OUT" in *"lane.sh --engine codex lane1 "*) ok ;; *) fail "the Docker refusal names codex, the engine that is up: $LAST_OUT" ;; esac
+case "$LAST_OUT" in *"--engine opencode"*) fail "the Docker refusal must not name opencode, which is not installed: $LAST_OUT" ;; *) ok ;; esac
 rm -f "$BIN/copilot" "$HOME_T/.npm-global/bin/codex"
 lane2 "" --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
 case "$LAST_OUT" in *"no other code engine is installed here"*) ok ;; *) fail "with no code engine at all the refusal says so: $LAST_OUT" ;; esac

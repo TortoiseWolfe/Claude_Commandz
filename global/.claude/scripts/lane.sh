@@ -2982,11 +2982,20 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     local cb_lower="$(printf '%s' "$claude_because" | tr 'A-Z' 'a-z')"
     case "$cb_lower" in
       *"needs docker"*)
-        if engine_up opencode || engine_up codex; then
+        # Name only an engine that is installed and up here (28 Nov 2026, peer-inbox 285: it named opencode on a machine that has only codex).
+        local oc_up=0 cx_up=0
+        engine_up opencode && oc_up=1
+        engine_up codex && cx_up=1
+        if [ "$oc_up" = 1 ] || [ "$cx_up" = 1 ]; then
           {
             echo "refusing --claude-because \"$claude_because\" for $name in $d: opencode and codex run commands and Docker; only agy cannot."
-            echo "Use: lane.sh --engine opencode $name $d sonnet $pf"
-            echo "(or --engine codex when it has quota; agy is for edit-only work that cannot run commands.)"
+            if [ "$oc_up" = 1 ]; then
+              echo "Use: lane.sh --engine opencode $name $d sonnet $pf"
+              [ "$cx_up" = 0 ] || echo "(or --engine codex when it has quota; agy is for edit-only work that cannot run commands.)"
+            else
+              echo "Use: lane.sh --engine codex $name $d sonnet $pf"
+              echo "(agy is for edit-only work that cannot run commands.)"
+            fi
           } >&2
           return 1
         fi
