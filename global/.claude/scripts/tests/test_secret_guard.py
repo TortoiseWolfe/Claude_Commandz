@@ -2502,5 +2502,64 @@ class RuleGCase10LineContinuation(Base):
         self.blocked("echo a\\\\\ncat " + self.FOLDER + "/x", "G")
 
 
+class RuleGCase11WordEndDollar(Base):
+    """Hub case 11 of 29 Nov 2026: a for-loop over $(git worktree list ... | awk '{print $2}') followed by a quoted grep pattern that ends in a $
+    ('(glb)$', '(^|/)secret-guard\\.py$') was refused as reading the token folder though nothing names it. The $ that ends a quoted word was taken for
+    the start of a $'..' word, so the substitutions went unplaced, and stripping the quotes turned "($'" into "($", a variable as the command word,
+    which switched the wide glob check on. A $ in front of a quote that ends its word is the last character of a quoted word. A glued quote
+    ('a;$'"s -s x", which bash joins into one word) and a real $'..' word are still read as before, and the token folder is still refused."""
+    LOOP = "for w in $(git worktree list --porcelain | awk '/^worktree /{print $2}'); do git -C \"$w\" status --porcelain | wc -l; done"
+    FOLDER = "~/.config/afa/gm" + "ail"
+    HOOK = "~/.claude/hooks/secret-guard.py"
+    CMP = ("git fetch -q origin main; SG=$(git ls-tree -r origin/main --name-only | grep -E '(^|/)secret-guard\\.py$'); "
+           "git show \"origin/main:$SG\" | cmp - " + HOOK)
+
+    def test_the_worktree_loop_with_a_pattern_ending_in_a_dollar_is_allowed(self):
+        self.allowed(self.LOOP + "; echo '($'")
+        self.allowed(self.LOOP + "; grep -E '(glb)$' f")
+        self.allowed("cd ~/repos/x; " + self.LOOP + "; git ls-files | grep -E '\\.(glb)$'")
+        self.allowed("cd ~/repos/x; " + self.LOOP + "; git ls-remote --heads origin some-branch")
+        self.allowed(self.LOOP + "; find . -name '*.glb' | grep -E '(a|b)$'")
+
+    def test_the_cmp_of_the_installed_hook_against_origin_main_is_allowed(self):
+        self.allowed(self.CMP)
+        self.allowed("git ls-files | grep -E '(^|/)x\\.py$'")
+        self.allowed("echo 'a(b)$' | cat")
+
+    def test_a_message_that_quotes_such_a_command_is_allowed(self):
+        quoted = self.CMP.replace('"', '\\"').replace("$", "\\$")
+        self.allowed("~/.claude/scripts/lane.sh --send some-lane \"(a) in the clone: " + quoted + "\"")
+        self.allowed("printf '%s\\n' '" + self.CMP.replace("'", "'\\''") + "' | ~/.claude/scripts/lane.sh --send some-lane -")
+        self.allowed("printf x 'a(^|/)s$'\\'' y' | cat")
+        self.allowed("~/.claude/scripts/lane.sh --send r \"$(cat <<'EOF'\n" + self.CMP + "\nEOF\n)\"")
+
+    def test_the_token_folder_is_still_refused_next_to_the_same_words(self):
+        F = self.FOLDER
+        self.blocked("cat " + F + "/tok" + "en.json", "G")
+        self.blocked(self.LOOP + "; cat " + F + "/tok" + "en.json", "G")
+        self.blocked(self.LOOP + "; grep -E '(glb)$' f; cat " + F + "/tok" + "en.json", "G")
+        self.blocked(self.CMP + "; cat " + F + "/tok" + "en.json", "G")
+        self.blocked(self.LOOP + "; echo $'x'; cat " + F + "/tok" + "en.json", "G")
+        self.blocked("echo $'a'; cat " + F + "/tok" + "en.json", "G")
+        self.blocked(self.LOOP + "; echo 'a;$'\"s -s x\"; cat " + F + "/tok" + "en.json", "G")
+        self.blocked("echo '($' ; cat " + F + "/tok" + "en.json", "G")
+        self.blocked("cd " + F + " && grep -E 'a$' *", "G")
+
+    def test_the_earlier_cases_are_still_refused(self):
+        F = self.FOLDER
+        self.blocked(RuleGCase8BacktickPatternAndAssignedSubstitution.CASE_8B + "; cat " + F + "/tok" + "en.json", "G")
+        self.blocked("T=$(mktemp -d) && \\\n  cat " + F + "/tok" + "en.json", "G")
+        self.blocked("cat ~/.config/afa/gm\\\nail/tok" + "en.json", "G")
+
+    def test_the_helper_drops_only_a_dollar_that_ends_a_word(self):
+        d = sg._drop_word_end_dollar
+        self.assertEqual(d("'(glb)$' x"), "'(glb)' x")
+        self.assertEqual(d("'a$'; b"), "'a'; b")
+        self.assertEqual(d("'a$'\\'' y"), "'a'\\'' y")
+        self.assertEqual(d("'a$'"), "'a'")
+        self.assertEqual(d("'a;$'\"s -s x\""), "'a;$'\"s -s x\"")
+        self.assertEqual(d("$s -s x"), "$s -s x")
+
+
 if __name__ == "__main__":
     unittest.main()
