@@ -2831,6 +2831,14 @@ class RuleGNarrowWideArming(Base):
         self.blocked('run(){ :; }; cd ~/repos; ssh host "cat $d/$p"', "G")
         self.blocked('run(){ :; }; cd ~/repos; trap "cat $d/$p" EXIT', "G")
         self.blocked('run(){ :; }; cd ~/repos; find . -maxdepth 1 -exec sh -c "cat $d/$p" \\;', "G")
+        for runner in ('watch "cat $d/$p"', 'tmux new "cat $d/$p"', 'screen -dm "cat $d/$p"', 'sudo env "cat $d/$p"', 'echo "cat $d/$p" | at now', 'perl -xc "cat $d/$p"',
+                       'env -S "cat $d/$p"', 'echo "cat $d/$p" | batch'):  # automated review of the commit: more tools that read a string as shell code
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+
+    def test_a_redirect_with_an_ampersand_still_judges_its_target_as_a_word(self):  # automated review: >& &> >| <& are redirects, not a place for an assignment
+        for redirect in ('cat >&k=$d/$p', 'cat >|k=$d/$p', 'cat &>k=$d/$p', 'cat 2>&k=$d/$p', 'cat <&k=$d/$p', 'x=1 >&k=$d/$p'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + redirect, "G")
+        self.allowed('run(){ :; }; cd ~/repos; x=$d/$p; echo "$x" 2>&1 | wc -l')
         self.assertIsNone(sg._protected_expansions('eval "cat $d/$p"'))
 
     def test_a_redirect_target_is_a_word_of_its_own_not_an_assignment_value(self):  # blocking 2

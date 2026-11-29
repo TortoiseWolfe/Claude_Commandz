@@ -1965,8 +1965,9 @@ def _alias_definer_hit(text):
 _PROTECT_BAIL = re.compile(r"<<|`|[<>]\(|\$['\"]|(?:^|[\s;&|()<>])#|(?<![\w.-])case(?![\w-])|=\(")  # a heredoc, a backtick, a process substitution, $'..' or $"..", a comment (at any word start), a case, an array =(
 # review of PR 317: a quoted string that bash reads again as code (eval, bash -c, ssh, xargs, find -exec, trap, an interpreter's -c or -e) is expanded first and split or
 # globbed when it runs, so a $ inside it is not safe from a glob: nothing is protected in a command that holds one of these words
-_RUNS_STRING = re.compile(r"(?<![\w.-])(?:eval|source|trap|bash|sh|zsh|dash|ksh|su|ssh|parallel|runuser)(?![\w-])"
-                          r"|(?:^|[\s;&|({])\.\s|(?<![\w-])-(?:c|exec|execdir|ok|okdir)(?![\w-])|--command(?![\w-])")
+_RUNS_STRING = re.compile(r"(?<![\w.-])(?:eval|source|trap|bash|sh|zsh|dash|ksh|su|sudo|doas|ssh|parallel|runuser|watch|tmux|screen|script|env|xargs|nohup|setsid)(?![\w-])"
+                          r"|(?:^|[;&|({\n])\s*(?:at|batch)(?![\w-])"  # at and batch read their commands from the text piped in
+                          r"|(?:^|[\s;&|({])\.\s|(?<![\w-])-(?:[A-Za-z]*c|S|exec|execdir|ok|okdir)(?![\w-])|--(?:command|split-string)(?![\w-])")
 _ASSIGN_START = re.compile(r"[A-Za-z_]\w*=(?!\()")  # name=value (not name+=value, not an array name=(..))
 _STATEMENT_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{"}
 _DOLLAR_EXPANSION = re.compile(r"\$(?=[\w{@*#?!$-])")
