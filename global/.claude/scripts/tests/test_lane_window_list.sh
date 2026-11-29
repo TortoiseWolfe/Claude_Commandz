@@ -32,19 +32,25 @@ assert_contains() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1
 assert_not_contains() { case "$1" in *"$2"*) fail "$3 (unexpected: $2; got: $1)" ;; *) ok ;; esac; }
 lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 
-# --send finds the window (it then stops at the liveness gate because the fake pane runs bash, which proves it got past the window check)
+# The lane has an index row (--recycle and --update stop at "no lane named" without one, before they reach the window check) and a hand-off folder.
+HAND="$HOME_T/.claude/state/lanes/2026-11-28-my"; mkdir -p "$HAND" "$HOME_T/repos/my-app"
+echo 'do the thing' >"$HAND/prompt.md"; : >"$HAND/report.md"
+printf '%s\t%s\t%s\tsonnet\t%s\t%s\t%s\t%s\t-\thigh\toff\n' "$(date +%F)" my-lane "$HOME_T/repos/my-app" subscription "$HAND/prompt.md" "$HAND/report.md" sess-1 \
+  >"$HOME_T/.claude/state/lanes/index.tsv"
+
+# Each command finds the window (it then stops at the liveness gate because the fake pane runs bash: that message proves it got past the window check)
 lane --send my-lane 'hello'
-assert_not_contains "$LAST_OUT" 'no window named' 'a listed window is found even when the list is still being written after grep has its match'
-assert_contains "$LAST_OUT" 'not running claude' 'the send went on to the pane check'
+assert_not_contains "$LAST_OUT" 'no window named' 'send: a listed window is found even when the list is still being written after grep has its match'
+assert_contains "$LAST_OUT" 'not running claude' 'send went on to the pane check'
+lane --recycle my-lane
+assert_not_contains "$LAST_OUT" 'no window named' 'recycle: a listed window is found whatever the write timing'
+assert_contains "$LAST_OUT" 'not running claude' 'recycle went on to the pane check'
+lane --update my-lane
+assert_not_contains "$LAST_OUT" 'no window named' 'update: a listed window is found whatever the write timing'
+assert_contains "$LAST_OUT" "pane is not running claude" 'update went on to the pane check'
 
 # A name that is not in the list is still reported missing
 lane --send absent-lane 'hello'
 assert_contains "$LAST_OUT" 'no window named absent-lane' 'a window that is not listed is still reported missing'
-
-# --recycle and --update use the same check
-lane --recycle my-lane
-assert_not_contains "$LAST_OUT" 'no window named' 'recycle finds a listed window whatever the write timing'
-lane --update my-lane
-assert_not_contains "$LAST_OUT" 'no window named' 'update finds a listed window whatever the write timing'
 
 echo "ok: $checks checks"
