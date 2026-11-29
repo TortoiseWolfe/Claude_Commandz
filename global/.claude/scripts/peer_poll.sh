@@ -105,12 +105,18 @@ check=$(printf '%s\n' "$raw" | grep -E '^(NEW|NONE)( |$)' | tail -1)
 # Issue 249: the model does not reliably skip this machine's own outgoing notes ("[CC>MUSE] NCC-74656: ..." to Hatch, "[NCC-74656>..." to NX-01), so
 # the same five drafts came back as NEW all night and the handler queued a line each time. The check prints "SUBJECT <id> <subject>" for each
 # note it listed; an id whose subject starts that way is dropped here, in code. An id with no SUBJECT line stays (we cannot tell). "Re: [CC>MUSE]
-# NCC-74656: ..." is Hatch answering us and starts with "Re:", so it stays.
+# NCC-74656: ..." is Hatch answering us and starts with "Re:", so it stays. A colon after NCC-74656 is not needed: "[CC>MUSE] NCC-74656 <topic>"
+# (two reply drafts, 29 Nov) is ours as well; a note from Hatch or NX-01 starts "[MUSE>NCC-74656]" or "[NX-01>NCC-74656]" and stays.
 own=""
 if [[ "$check" == NEW* ]]; then
   kept=""
   set -f   # an item is an id, never a glob
+  nosubj=""
   for item in ${check#NEW}; do
+    # 29 Nov (line 296): a recorded own draft is dropped whatever the check printed. Only the handler writes that record (peer_poll_record.sh own,
+    # after it read the draft from Gmail itself): a subject the check typed is never enough to hide an id for good, so the drop by subject below
+    # holds for one round only. An id with no SUBJECT line stays (we cannot tell) and the handler decides.
+    if [[ "$item" != cc:* ]] && grep -qxF "$item" "$STATE/peer-own-outgoing.txt" 2>/dev/null; then own="$own $item"; continue; fi
     # A SUBJECT line is read the way a model may write it: an indent, a list bullet or a backtick in front, tabs or several spaces between the
     # words. The id is compared as a string (awk would compare two number-looking ids as numbers).
     subj=$(printf '%s\n' "$raw" | awk -v id="${item#cc:}" '
@@ -122,15 +128,16 @@ if [[ "$check" == NEW* ]]; then
         if ((tok "") == (id "")) { print rest; exit } }')
     subj=${subj#"${subj%%[![:space:]]*}"}; subj=${subj#[\"\'\`]}
     case "$subj" in
-      "[CC>MUSE] NCC-74656:"*|"[NCC-74656>"*) own="$own ${item#cc:}" ;;
-      *) kept="$kept $item" ;;
+      "[CC>MUSE] NCC-74656"*|"[NCC-74656>"*)   # a colon after the tower name or none: "[CC>MUSE] NCC-74656 <topic>" is ours too
+        own="$own ${item#cc:}" ;;
+      *) kept="$kept $item"; [[ -n "$subj" ]] || nosubj="$nosubj ${item#cc:}" ;;
     esac
   done
   if [[ -n "$own" ]]; then
     [[ -n "$kept" ]] && check="NEW$kept" || check=NONE
   fi
 fi
-echo "$(ts) check ($mode): ${check:-<no output>}${own:+ (skipped our own outgoing:$own)}" >>"$LOG"
+echo "$(ts) check ($mode): ${check:-<no output>}${own:+ (skipped our own outgoing:$own)}${nosubj:+ (no SUBJECT line for:$nosubj)}" >>"$LOG"
 # One heartbeat line a day (fleet review C8): write it, then publish it the way the read record is published, so NX-01's hub page can say
 # whether this tower is idle. It runs on every due poll, not only when a note arrived (the read record block below is reached only then).
 # The write skips a line under 20 hours old; a failure is logged and never stops the poller.

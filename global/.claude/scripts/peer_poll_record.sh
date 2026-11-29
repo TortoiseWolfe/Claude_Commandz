@@ -4,7 +4,8 @@
 #   peer_poll_record.sh files <note-id>       -> a note with attached files: skipped by the next checks, NOT recorded as processed
 #   peer_poll_record.sh inbox "<one line>"    -> queues a line for Jonathan's next Claude session
 #   peer_poll_record.sh ccseen <note-id>     -> an old [MUSE>CC] note was queued for the hub: never queue it twice
-#   peer_poll_record.sh active                -> a note just went out: the poller checks every minute
+#   peer_poll_record.sh own <note-id>         -> a draft this machine wrote itself (to Hatch or NX-01): never listed as a new note again
+#   peer_poll_record.sh active              -> a note just went out: the poller checks every minute
 #                                                again, backing off as the exchange goes quiet
 set -euo pipefail
 STATE=${PEER_STATE:-$HOME/.claude/state}
@@ -67,6 +68,14 @@ case "${1:-}" in
     for other in "$@"; do [ "$other" = "$id" ] && { echo "files"; exit 0; }; done
     echo "no files"; exit 1
     ;;
+  own)
+    # own <id>: a draft or note THIS machine wrote (to Hatch or NX-01). The poller drops a listed id found here. It is NOT peer-notes-processed.txt,
+    # which NX-01's sweep deletes from: an own draft recorded as processed could be deleted before Hatch reads it (29 Nov 2026, lines 291, 292, 296).
+    # The name must not match peer-*processed*.txt, which notes_check.py reads as a processed-ids file.
+    id="${2:?note id}"
+    [[ "$id" =~ ^[A-Za-z0-9_-]{6,40}$ ]] || { echo "bad id" >&2; exit 1; }
+    grep -qxF "$id" "$STATE/peer-own-outgoing.txt" 2>/dev/null || echo "$id" >>"$STATE/peer-own-outgoing.txt"
+    ;;
   ccseen)
     id="${2:?note id}"
     [[ "$id" =~ ^[A-Za-z0-9_-]{6,40}$ ]] || { echo "bad id" >&2; exit 1; }
@@ -75,5 +84,5 @@ case "${1:-}" in
   active)
     touch "$STATE/peer-active.stamp"
     ;;
-  *) echo "usage: $0 processed <id> | files <id> | has-files <id> [ids with attachments] | ccseen <id> | inbox \"<line>\" | active" >&2; exit 2 ;;
+  *) echo "usage: $0 processed <id> | files <id> | has-files <id> [ids with attachments] | ccseen <id> | own <id> | inbox \"<line>\" | active" >&2; exit 2 ;;
 esac

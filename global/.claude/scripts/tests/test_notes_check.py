@@ -436,6 +436,13 @@ class TestNotesPoll(unittest.TestCase):
         self.assertEqual((code, out, err), (0, "NEW r-hatch\n", ""))
         self.assertIn("drop draft r-out", self.log_file.read_text(encoding="utf-8"))
 
+    def test_the_towers_own_draft_with_no_colon_is_dropped_and_real_notes_stay(self):
+        # item 17 (29 Nov): "[CC>MUSE] NCC-74656 <topic>" has no colon after the tower name; it is still ours
+        self.put_draft("r-own", "m-own", "[CC>MUSE] NCC-74656 Band Wagon clips check, Nov 29")
+        self.put_draft("r-hatch", "m-hatch", "[MUSE>NCC-74656] Band Wagon clips: Switch turntable and still check, Nov 29")
+        code, out, err = self.run_poll()
+        self.assertEqual((code, out, err), (0, "NEW r-hatch\n", ""))
+
     def test_a_tower_note_that_quotes_our_tag_later_still_counts(self):
         self.put_draft("r-tower", "m-tower", "[NCC-74656>NX-01] re: [NX-01>NCC-74656] topic")
         self.assertEqual(self.run_poll()[1], "NEW r-tower\n")
@@ -444,6 +451,7 @@ class TestNotesPoll(unittest.TestCase):
         q = nc.POLL_DRAFT_QUERIES[2]
         self.put_draft("r-tower", "m-tower", "Re: [CC>MUSE] NCC-74656: ledger", query=q)
         self.put_draft("r-us", "m-us", "Re: [CC>MUSE] ledger", query=q)
+        self.put_draft("r-tower2", "m-tower2", "Re: [CC>MUSE] NCC-74656 Band Wagon clips check", query=q)  # no colon (item 17, review)
         self.assertEqual(self.run_poll()[1], "NEW r-us\n")
 
     def test_handled_ids_and_label_32_are_not_new(self):
