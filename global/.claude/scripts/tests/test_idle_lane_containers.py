@@ -28,12 +28,14 @@ target=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = "-t" ] && target="${args[$((i + 1))]#*:}"; done
 case "$cmd" in
+  list-windows) for w in $FAKE_WINDOWS; do echo "$w"; done ;;
   display) echo claude ;;
   capture-pane)
     case " $FAKE_WORKING " in *" $target "*) echo "✻ Thinking… (12s · esc to interrupt)" ;; *) echo "> " ;; esac ;;
 esac
 """
-STATS = "studio-box|3.263GiB / 9GiB\nmodel-box|82.61MiB / 10GiB\nlone-box|40.0MiB / 2GiB\nnginx-box|2.5MiB / 128MiB\nstuck-box|1.0GiB / 2GiB\n"
+STATS = ("studio-box|3.263GiB / 9GiB\nmodel-box|82.61MiB / 10GiB\nlone-box|40.0MiB / 2GiB\nnginx-box|2.5MiB / 128MiB\n"
+         "stuck-box|1.0GiB / 2GiB\nopenclaw-desk-1|1.0GiB / 6GiB\njingle-audio-acestep-1|3.2GiB / 9GiB\nold-box|5.0MiB / 1GiB\n")
 
 
 class Units(unittest.TestCase):
@@ -56,13 +58,28 @@ class Units(unittest.TestCase):
     def test_classify(self):
         containers = [("studio-box", 3), ("model-box", 2), ("lone-box", 1), ("stuck-box", 1)]
         texts = {"busy": "uses studio-box", "done": "used studio-box and model-box", "open": "stuck-box is mine"}
-        states = {"busy": ("working", "WORKING"), "done": ("idle", "DONE items 2"), "open": ("idle", "WORKING (a job)")}
+        states = {"busy": ("working", "WORKING"), "done": ("idle", "DONE"), "open": ("idle", "WORKING")}
         by = {r["name"]: r for r in ilc.classify(containers, texts, states)}
         self.assertEqual(by["studio-box"]["verdict"], "KEEP")  # one working lane names it, though a finished lane does too
         self.assertEqual(by["model-box"]["verdict"], "FREE")
         self.assertEqual(by["lone-box"]["verdict"], "UNOWNED")
         self.assertEqual(by["stuck-box"]["verdict"], "ASK")
         self.assertEqual(by["stuck-box"]["unfinished"], ["open"])
+
+    def test_the_hub_services_are_never_free(self):
+        r = ilc.classify([("openclaw-desk-1", 1)], {"done": "openclaw-desk-1"}, {"done": ("idle", "DONE")})[0]
+        self.assertEqual(r["verdict"], "SERVICE")
+
+    def test_a_working_lane_still_keeps_a_service(self):
+        r = ilc.classify([("openclaw-desk-1", 1)], {"w": "openclaw-desk-1"}, {"w": ("working", "WORKING")})[0]
+        self.assertEqual(r["verdict"], "KEEP")
+
+    def test_studio_alias_and_compose_suffix(self):
+        p = ilc.name_pattern("jingle-audio-acestep-1")
+        self.assertTrue(p.search("calls the ACE-Step studio"))
+        self.assertTrue(p.search("restart jingle-audio-acestep"))
+        self.assertTrue(p.search("jingle-audio-acestep-1."))
+        self.assertFalse(ilc.name_pattern("studio-box").search("the studio-box-2 is another"))
 
     def test_queue_empty_counts_as_finished(self):
         r = ilc.classify([("x-box", 1)], {"l": "x-box"}, {"l": ("idle", "QUEUE EMPTY")})[0]
@@ -91,7 +108,9 @@ class Cli(unittest.TestCase):
         rows = []
         for name, body, report in (("busy", "the studio-box is mine", "WORKING (a run)"),
                                    ("done", "model-box was mine and so was studio-box", "DONE items 1"),
-                                   ("open", "stuck-box is mine", "WORKING (waiting)")):
+                                   ("open", "stuck-box is mine", "WORKING (waiting)"),
+                                   ("gone", "old-box was mine; openclaw-desk-1 too", "DONE items 1"),
+                                   ("sung", "the ACE-Step studio is mine", "WORKING (a run)")):
             folder = lanes / ("2026-11-29-" + name)
             folder.mkdir(parents=True)
             (folder / "prompt.md").write_text(body)
@@ -105,7 +124,7 @@ class Cli(unittest.TestCase):
             (bin_ / f).chmod(0o755)
         (root / "stats.txt").write_text(STATS)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(bin_) + os.pathsep + os.environ["PATH"],
-                        FAKE_DOCKER_STATS=str(root / "stats.txt"), FAKE_WORKING="busy")
+                        FAKE_DOCKER_STATS=str(root / "stats.txt"), FAKE_WORKING="busy sung", FAKE_WINDOWS="busy done open sung")  # "gone" has no window: a retired lane
 
     def run_cli(self, *args):
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=60)
@@ -113,12 +132,16 @@ class Cli(unittest.TestCase):
     def test_verdicts_through_the_real_command(self):
         p = self.run_cli("--need-gb", "0")
         self.assertEqual(p.returncode, 0, p.stderr)
-        lines = {ln.split()[2]: ln for ln in p.stdout.splitlines() if "-box" in ln}
+        lines = {ln.split()[3]: ln for ln in p.stdout.splitlines() if ln.split()[0] in ("KEEP", "ASK", "FREE", "SERVICE", "UNOWNED")}
         self.assertTrue(lines["studio-box"].startswith("KEEP"), p.stdout)
         self.assertIn("working: busy", lines["studio-box"])
         self.assertTrue(lines["model-box"].startswith("FREE"), p.stdout)
         self.assertTrue(lines["lone-box"].startswith("UNOWNED"), p.stdout)
         self.assertTrue(lines["stuck-box"].startswith("ASK"), p.stdout)
+        self.assertTrue(lines["old-box"].startswith("UNOWNED"), p.stdout)  # only a retired lane (no window) names it
+        self.assertTrue(lines["openclaw-desk-1"].startswith("SERVICE"), p.stdout)
+        self.assertTrue(lines["jingle-audio-acestep-1"].startswith("KEEP"), p.stdout)  # a working lane says "ACE-Step"
+        self.assertIn("working: sung", lines["jingle-audio-acestep-1"])
 
     def test_exit_one_when_memory_is_short(self):
         p = self.run_cli("--need-gb", "99999")
@@ -129,7 +152,8 @@ class Cli(unittest.TestCase):
     def test_json(self):
         p = self.run_cli("--need-gb", "0", "--json")
         data = json.loads(p.stdout)
-        self.assertEqual({c["name"] for c in data["containers"]}, {"studio-box", "model-box", "lone-box", "nginx-box", "stuck-box"})
+        self.assertEqual({c["name"] for c in data["containers"]}, {"studio-box", "model-box", "lone-box", "nginx-box", "stuck-box", "openclaw-desk-1",
+                                                                        "jingle-audio-acestep-1", "old-box"})
 
     def test_it_never_stops_a_container(self):
         calls = Path(self.home) / "docker-calls.log"
