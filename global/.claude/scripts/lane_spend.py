@@ -115,6 +115,25 @@ def hub_transcript(h, sid):
     return os.path.join(h, ".claude", "projects", ul.slugify(os.path.join(h, "repos")), sid + ".jsonl")
 
 
+def classify_session(h, sid, owner, dirs, names, proj):
+    """-> ("lane", name), ("hub", None) or ("other", None): the three-step mapping lane_spend() and session_report() share. The index and the
+    session map name a session's lane first (`owner`, which a folder-path match adds to); else a transcript in the ~/repos project folder is the
+    hub's; else a transcript in a lane's project folder that quotes the lane's hand-off folder belongs to that lane; else no lane."""
+    n = owner.get(sid)
+    if n is None:
+        if os.path.exists(hub_transcript(h, sid)):
+            return "hub", None
+        for d in dirs:
+            p = os.path.join(proj, ul.slugify(d), sid + ".jsonl")
+            if os.path.exists(p):
+                g = lane_of_transcript(p)
+                if g in names:
+                    owner[sid] = g
+                break
+        n = owner.get(sid)
+    return ("lane", n) if n is not None else ("other", None)
+
+
 def lane_spend(day=None, ingest=True, h=None):
     """-> (lanes, other, hub): lanes = [(name, usd, {family: usd})] most expensive first;
     other = usd outside any lane or hub; hub = {family: usd}."""
@@ -138,28 +157,16 @@ def lane_spend(day=None, ingest=True, h=None):
     proj = os.path.join(h, ".claude", "projects")
     lanes, other, hub = {}, 0.0, {}
     for sid, fams in by_sid.items():
-        n = owner.get(sid)
-        if n is None:
-            # check if it is the hub first
-            if os.path.exists(hub_transcript(h, sid)):
-                for f, v in fams.items():
-                    hub[f] = hub.get(f, 0.0) + v
-                continue
-            # folder-path guess for others
-            for d in dirs:
-                p = os.path.join(proj, ul.slugify(d), sid + ".jsonl")
-                if os.path.exists(p):
-                    n = lane_of_transcript(p)
-                    if n in names:
-                        owner[sid] = n
-                    break
-        n = owner.get(sid)
-        if n is None:
+        kind, n = classify_session(h, sid, owner, dirs, names, proj)
+        if kind == "hub":
+            for f, v in fams.items():
+                hub[f] = hub.get(f, 0.0) + v
+        elif kind == "other":
             other += sum(fams.values())
-            continue
-        d = lanes.setdefault(n, {})
-        for f, v in fams.items():
-            d[f] = d.get(f, 0.0) + v
+        else:
+            d = lanes.setdefault(n, {})
+            for f, v in fams.items():
+                d[f] = d.get(f, 0.0) + v
     out = sorted(((n, sum(f.values()), f) for n, f in lanes.items()), key=lambda x: -x[1])
     return out, other, hub
 
@@ -167,7 +174,8 @@ def lane_spend(day=None, ingest=True, h=None):
 def hub_window(conn, h, lo, hi):
     """The hub's own use in [lo, hi), as lane_spend() counts the hub: a session whose transcript is in the ~/repos project folder and
     that no lane claims (a lane started in ~/repos lands in the same ledger repo, 'repos (hub)', and is left out here).
-    -> {since, usd, total, share, sessions, median_context, first_context}; the last two are None when no typed-in session ran.
+    -> {since, usd, total, share, sessions, turns, reread, median_context, first_context}; turns counts the typed-in sessions' main-chain
+    turns, reread is cache reads' share of the hub's dollars (None with no spend), and the last two are None when no typed-in session ran.
     "total" is everything in the ledger in the window, so "share" is of all use. A session counts as typed in when the ledger saw a
     human prompt in the window; a session begun before `lo` has no first turn here."""
     by_sid = spend_by_session(conn, lo, hi)
@@ -187,8 +195,12 @@ def hub_window(conn, h, lo, hi):
     for sid in list(first):
         if conn.execute("SELECT 1 FROM tokens WHERE session = ? AND sidechain = 0 AND ts < ? LIMIT 1", (sid, lo)).fetchone():
             del first[sid]
+    read_usd = 0.0  # the dollar view of re-reading: what the hub's cache reads cost, as a share of what the hub cost (token study spec 7)
+    for model, r in conn.execute("SELECT model, COALESCE(SUM(cache_read), 0) FROM tokens WHERE session IN (%s) AND ts >= ? AND ts < ? GROUP BY model"
+                                 % ",".join("?" * len(hub)), (*hub, lo, hi)) if hub else ():
+        read_usd += r * ul.price_of(model)["read"] / 1e6
     return {"since": int(lo), "usd": round(usd, 2), "total": round(total, 2), "share": round(usd / total, 4) if total > 0 else 0.0,
-            "sessions": len(typed),
+            "sessions": len(typed), "turns": len(ctx), "reread": round(read_usd / usd, 4) if usd > 0 else None,
             "median_context": int(round(statistics.median(ctx))) if ctx else None,
             "first_context": int(round(statistics.median(first.values()))) if first else None}
 
@@ -204,6 +216,100 @@ def hub_week(since, until=None, h=None):
         return hub_window(conn, h, int(since), int(until if until is not None else time.time()) + 1)
     finally:
         conn.close()
+
+
+def _median(xs):
+    return int(round(statistics.median(xs))) if xs else None
+
+
+def session_report(conn, h, lo, hi, by=None):
+    """One row per session with tokens stamped in [lo, hi), biggest gauge use first (token study spec 7). `by` "lane" or "repo" folds the
+    sessions into one row per lane (the hub is "hub", sessions of no lane "other") or per ledger repo. Each row:
+      name (session id, lane or repo), lane, repo, model (the family with the most gauge units), sessions, turns (main chain), sub_turns
+      (subagent), median_context (main chain: input + cache writes + cache reads), reread (cache reads' share of the dollars: the dollar view),
+      units (what the weekly gauge counts: cache reads weigh 0), startup (the first turn's share of the gauge units; None when the session
+      began before `lo`), usd (API-equivalent)."""
+    owner, dirs, names = lane_owners(h)
+    proj = os.path.join(h, ".claude", "projects")
+    q = ("SELECT session, repo, model, sidechain, COALESCE(input, 0), COALESCE(output, 0), COALESCE(cache_5m, 0), COALESCE(cache_1h, 0), "
+         "COALESCE(cache_read, 0) FROM tokens WHERE ts >= ? AND ts < ? ORDER BY ts")
+    sess = {}
+    for sid, repo, model, side, i, o, w5, w1, r in conn.execute(q, (lo, hi)):
+        s = sess.get(sid)
+        if s is None:
+            s = sess[sid] = {"repo": repo, "usd": 0.0, "read_usd": 0.0, "units": 0, "turns": 0, "sub": 0, "ctx": [], "fam": {}, "first": None}
+        usd = ul.usd_of(model, i, o, w5, w1, r)
+        u = ul.limit_units(model, i, o, w5, w1, r)
+        s["usd"] += usd
+        s["read_usd"] += r * ul.price_of(model)["read"] / 1e6
+        s["units"] += u
+        fam = ul.model_family(model)
+        s["fam"][fam] = s["fam"].get(fam, 0) + u
+        if side:
+            s["sub"] += 1
+        else:
+            s["turns"] += 1
+            s["ctx"].append(i + w5 + w1 + r)
+            if s["first"] is None:
+                s["first"] = u
+    earlier = {r[0] for r in conn.execute("SELECT DISTINCT session FROM tokens WHERE ts < ?", (lo,))} if sess else set()
+    groups = {}
+    for sid, s in sess.items():
+        kind, lane = classify_session(h, sid, owner, dirs, names, proj)
+        lane_name = lane if kind == "lane" else kind
+        key = sid if by is None else (lane_name if by == "lane" else s["repo"] or "-")
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"name": key, "lane": lane_name, "repo": s["repo"], "sessions": 0, "turns": 0, "sub_turns": 0, "ctx": [],
+                               "usd": 0.0, "read_usd": 0.0, "units": 0, "first": 0, "first_known": 0, "fam": {}}
+        g["sessions"] += 1
+        g["turns"] += s["turns"]
+        g["sub_turns"] += s["sub"]
+        g["ctx"] += s["ctx"]
+        g["usd"] += s["usd"]
+        g["read_usd"] += s["read_usd"]
+        g["units"] += s["units"]
+        if sid not in earlier and s["first"] is not None:
+            g["first"] += s["first"]
+            g["first_known"] += s["units"]
+        for f, v in s["fam"].items():
+            g["fam"][f] = g["fam"].get(f, 0) + v
+        if by is not None and g["lane"] != lane_name:
+            g["lane"] = "-"
+        if by is not None and g["repo"] != s["repo"]:
+            g["repo"] = "-"
+    rows = []
+    for g in groups.values():
+        rows.append({"name": g["name"], "lane": g["lane"], "repo": g["repo"], "model": max(g["fam"], key=lambda f: g["fam"][f]) if g["fam"] else "-",
+                     "sessions": g["sessions"], "turns": g["turns"], "sub_turns": g["sub_turns"], "median_context": _median(g["ctx"]),
+                     "reread": round(g["read_usd"] / g["usd"], 4) if g["usd"] > 0 else 0.0, "units": int(round(g["units"])),
+                     "startup": round(g["first"] / g["first_known"], 4) if g["first_known"] > 0 else None, "usd": round(g["usd"], 2)})
+    rows.sort(key=lambda r: (-r["units"], r["name"]))
+    return rows
+
+
+def _k(n):
+    if n is None:
+        return "-"
+    return "%.1fM" % (n / 1e6) if n >= 1e6 else "%.0fK" % (n / 1e3)
+
+
+def render_session_report(rows, by=None):
+    """A fixed-width table, one line per row, then a total line."""
+    first = {"lane": "lane", "repo": "repo"}.get(by, "session")
+    head = [first, "lane" if by is None else "sessions", "model", "turns", "sub", "med ctx", "re-read", "gauge units", "start-up", "usd"]
+    body = []
+    for r in rows:
+        who = r["name"] if by is not None else r["name"][:12]
+        body.append([who, r["lane"] if by is None else str(r["sessions"]), r["model"], str(r["turns"]), str(r["sub_turns"]), _k(r["median_context"]),
+                     "%.0f%%" % (r["reread"] * 100), _k(r["units"]), "-" if r["startup"] is None else "%.0f%%" % (r["startup"] * 100),
+                     "%.2f" % r["usd"]])
+    tot_units, tot_usd = sum(r["units"] for r in rows), sum(r["usd"] for r in rows)
+    body.append(["total", "", "", str(sum(r["turns"] for r in rows)), str(sum(r["sub_turns"] for r in rows)), "", "", _k(tot_units), "",
+                 "%.2f" % tot_usd])
+    widths = [max(len(x[c]) for x in [head] + body) for c in range(len(head))]
+    lines = ["  ".join(x[c].ljust(widths[c]) if c < 3 else x[c].rjust(widths[c]) for c in range(len(head))).rstrip() for x in [head] + body]
+    return "\n".join(lines)
 
 
 def main(argv=None):

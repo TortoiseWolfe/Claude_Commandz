@@ -1113,11 +1113,26 @@ is_claude_model() {
 # fable or opus only; anything else (sonnet, haiku, an unnamed default) is refused unless --allow-low-tier is passed.
 # What counts as 3D work in a prompt: site models, plus Blender character work (the Band Wagon stage and turnaround sheets, 29 Oct 2026).
 SITE_PROMPT_RE='data/sites/|site-model|band-wagon/stage|turnaround'
+# Only the task text counts (token study item 8: 63 refusals in 34 sessions came from lanes that merely quoted a rule): not fenced blocks, not
+# lines starting with ">", not text inside double quotation marks. site_match prints "LINE: text" of the first task line that matches.
+site_match() {  # <prompt-file>
+  local out rc
+  [ -r "${1:-}" ] || return 1
+  out="$(timeout 20 python3 -I "$SCRIPT_DIR/lane_tier.py" taskmatch "$1" "$SITE_PROMPT_RE" 2>/dev/null)"; rc=$?
+  case "$rc" in
+    0) printf '%s\n' "$out"; return 0 ;;
+    1) return 1 ;;
+  esac
+  # The helper could not run: fall back to the whole-file match, so a broken helper never lets a 3D lane through on a low tier.
+  grep -nE -m1 -- "$SITE_PROMPT_RE" "$1" 2>/dev/null | cut -c1-200
+  [ "${PIPESTATUS[0]}" = 0 ]
+}
 site_tier_ok() {  # <model> <prompt-file>
   [ "$allow_low_tier" = 1 ] && return 0
-  grep -qE "$SITE_PROMPT_RE" -- "$2" 2>/dev/null || return 0
+  local hit
+  hit="$(site_match "$2")" || return 0
   case "${1,,}" in *opus*|*fable*) return 0 ;; esac
-  echo "refusing model ${1:-(none)}: the prompt names data/sites/, site-model, band-wagon/stage or turnaround, and 3D fitting, photo matching, Blender character work and site-model work runs only on fable or opus, each at effort high; never Sonnet or Haiku (rule: ~/repos/hub/lane-rules.md, 19 Oct). Pass --allow-low-tier to override." >&2
+  echo "refusing model ${1:-(none)}: line ${hit:0:160} of the prompt names data/sites/, site-model, band-wagon/stage or turnaround, and 3D fitting, photo matching, Blender character work and site-model work runs only on fable or opus, each at effort high; never Sonnet or Haiku (rule: ~/repos/hub/lane-rules.md, 19 Oct). Pass --allow-low-tier to override." >&2
   return 1
 }
 
@@ -1135,7 +1150,7 @@ mail_lane() {  # <name> <prompt-file>
 mail_tier_ok() {  # <model> <name> <prompt-file> [verb]
   case "${1,,}" in *opus*|*fable*) ;; *) return 0 ;; esac
   mail_lane "$2" "${3:-}" || return 0
-  grep -qE "$SITE_PROMPT_RE" -- "${3:-/nonexistent}" 2>/dev/null && return 0
+  site_match "${3:-}" >/dev/null && return 0
   if [ -n "$allow_high_reason" ]; then
     if [ "$dry" = 1 ]; then echo "# would log the mail-tier override for $2 ($1) to $LANE_TIER_LOG"
     else
@@ -1155,7 +1170,7 @@ mail_tier_ok() {  # <model> <name> <prompt-file> [verb]
 # and lane_watch.sh names any live lane on opus or fable with no reason (lane.sh --tier prints "<model> TAB <reason>").
 one_line() { printf '%s' "$1" | tr '\t\n' '  '; }
 is_high_model() { case "${1,,}" in *opus*|*fable*) return 0 ;; *) return 1 ;; esac; }
-site_prompt() { grep -qE "$SITE_PROMPT_RE" -- "${1:-/nonexistent}" 2>/dev/null; }
+site_prompt() { site_match "${1:-}" >/dev/null; }
 high_tier_ok() {  # <model> <name> <prompt-file> [recorded reason]
   is_high_model "$1" || return 0
   [ -z "${4:-}" ] || [ "${4:-}" = - ] || return 0
@@ -3044,10 +3059,23 @@ fi
 restart_header() {  # the one line a restart note starts with, so the lane knows where its mission and last hand-off are
   printf 'This lane was restarted. Your original mission is %s and your last hand-off is %s/handoff.md (when it exists): read both first, then continue with the note below.\n\n' "$hprompt" "$hand"
 }
+# A prompt copied out of another lane folder still names that folder (its report.md path, its handoff.md path): 20 results in 11 sessions of the
+# 29 Oct 2026 token study had a lane writing report.md to the old folder. When the prompt file sits in a lane folder (a direct child of the
+# lanes folder) that is not this lane's, every mention of that folder in the copy is replaced by this lane's folder, and the count is printed.
+# repath_copy <file> [--count]: --count only counts (the dry run). Never a reason for a lane not to start.
+repath_copy() {
+  local old n
+  old="$(dirname -- "$prompt")"
+  [ "$old" != "$hand" ] && [ "$(dirname -- "$old")" = "$HOME/.claude/state/lanes" ] || return 0
+  n="$(timeout 20 python3 -I "$SCRIPT_DIR/lane_prompt.py" repath "$1" "$old" "$hand" ${2:+"$2"} 2>/dev/null)" || n=0
+  [ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
+  if [ "${2:-}" = --count ]; then echo "# would replace $n mention(s) of $old with $hand in the copy"
+  else echo "prompt copy: replaced $n mention(s) of $old with $hand"; fi
+}
 if [ "$dry" = 1 ]; then
   echo "mkdir -p $hand"
-  if [ "$restart_note" = 1 ]; then echo "# restart: $hprompt stays as it is; the new prompt is stored as $lprompt"; echo "cp $prompt $lprompt"
-  elif [ "$prompt" != "$hprompt" ]; then echo "cp $prompt $hprompt"; fi
+  if [ "$restart_note" = 1 ]; then echo "# restart: $hprompt stays as it is; the new prompt is stored as $lprompt"; echo "cp $prompt $lprompt"; repath_copy "$prompt" --count
+  elif [ "$prompt" != "$hprompt" ]; then echo "cp $prompt $hprompt"; repath_copy "$prompt" --count; fi
   if ! grep -qF -- '## Tools you already have for this job' "$prompt" 2>/dev/null; then
     echo "# would append to $lprompt (from tools_catalog.py match):"
     timeout 20 python3 -I "$SCRIPT_DIR/tools_catalog.py" match "$prompt" 2>/dev/null || true
@@ -3055,8 +3083,8 @@ if [ "$dry" = 1 ]; then
   [ "$engine" != agy ] || echo "# prepend the agy edit-only header to $lprompt"
 else
   mkdir -p "$hand"
-  if [ "$restart_note" = 1 ]; then { restart_header; cat -- "$prompt"; } >"$lprompt"
-  elif [ "$prompt" != "$hprompt" ]; then cp "$prompt" "$hprompt"; fi
+  if [ "$restart_note" = 1 ]; then { restart_header; cat -- "$prompt"; } >"$lprompt"; repath_copy "$lprompt"
+  elif [ "$prompt" != "$hprompt" ]; then cp "$prompt" "$hprompt"; repath_copy "$hprompt"; fi
   # Once only, and never a reason for a lane not to start: the existing tools for this job (tools_catalog.py), named in the prompt the lane reads.
   if ! grep -qF -- '## Tools you already have for this job' "$lprompt" 2>/dev/null; then
     tools_sec="$(timeout 20 python3 -I "$SCRIPT_DIR/tools_catalog.py" match "$lprompt" 2>/dev/null)" || tools_sec=""

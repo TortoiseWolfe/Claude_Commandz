@@ -7,6 +7,8 @@
   usage_ledger.py tag SESSION --client NAME      (session-level client override)
   usage_ledger.py untag SESSION
   usage_ledger.py clients                        (repo -> client mapping actually seen, with token totals)
+  usage_ledger.py session-report [--since WHEN] [--until WHEN] [--by lane|repo] [--top N] [--json] [--no-ingest]
+                                                 (one row per session: lane, model, turns, median context, re-read share, gauge units, start-up share)
 
 Reads ~/.claude/projects/**/*.jsonl incrementally into ~/.local/share/ledger/ledger.db (dir mode 700).
 Stores METADATA ONLY (ids, timestamps, token counts, repo names): never message text, never secrets.
@@ -904,7 +906,52 @@ def build_parser():
     p.add_argument("--all", action="store_true", dest="all_tags",
                    help="allow a wildcard-only SESSION (such as %%%%) to remove every tag")
     sub.add_parser("clients", help="repo -> client mapping actually seen, with token totals")
+    p = sub.add_parser("session-report", help="one row per session (or per lane or repo): turns, median context, re-read share, gauge units")
+    p.add_argument("--since", metavar="WHEN", help="epoch seconds, YYYY-MM-DD or 'YYYY-MM-DD HH:MM' (local); default today's midnight")
+    p.add_argument("--until", metavar="WHEN", help="same forms; default now")
+    p.add_argument("--by", choices=["lane", "repo"], help="fold sessions into one row per lane or per ledger repo")
+    p.add_argument("--top", type=int, default=0, help="only the N rows with the most gauge units")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-ingest", action="store_true", help="read the ledger as it is")
     return ap
+
+
+def parse_when(s):
+    """'1795900000', 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' (local time) -> epoch seconds; None when it is none of these."""
+    if re.fullmatch(r"\d{9,11}", s):
+        return int(s)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(time.mktime(time.strptime(s, fmt)))
+        except ValueError:
+            pass
+    return None
+
+
+def cmd_session_report(env, args, out):
+    """usage_ledger.py session-report (token study spec 7). The mapping and the rows live in lane_spend.py, which imports this module,
+    so it is imported here, on use."""
+    import lane_spend
+    now = int(time.time())
+    lo = parse_when(args.since) if args.since else parse_when(local_day(now))
+    hi = parse_when(args.until) if args.until else now + 1
+    if lo is None or hi is None:
+        print("session-report: times must be epoch seconds, YYYY-MM-DD or 'YYYY-MM-DD HH:MM'", file=sys.stderr)
+        return 2
+    if not args.no_ingest:
+        ingest(env)
+    conn = connect(env)
+    try:
+        rows = lane_spend.session_report(conn, env.home, lo, hi, args.by)
+    finally:
+        conn.close()
+    if args.top:
+        rows = rows[:args.top]
+    if args.json:
+        print(json.dumps({"since": lo, "until": hi, "by": args.by, "rows": rows}), file=out)
+    else:
+        print(lane_spend.render_session_report(rows, args.by), file=out)
+    return 0
 
 
 def main(argv=None, env=None, out=None):
@@ -933,6 +980,8 @@ def main(argv=None, env=None, out=None):
         else:
             print(render_report_text(rep, args.since, args.until), file=out)
         return 0
+    if args.cmd == "session-report":
+        return cmd_session_report(env, args, out)
     if args.cmd == "tag":
         msg, rc = cmd_tag(env, args.session, args.client)
     elif args.cmd == "untag":

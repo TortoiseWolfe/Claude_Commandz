@@ -276,6 +276,35 @@ python3 ~/.claude/scripts/lane_brief.py <lane> [--lines N] [--json]   # exit 2 f
 
 It prints line 1 of `report.md` with the file's time and the same report verdict `lane.sh --status` shows (written, stale, or not yet), the engine and model, the context in K against the lane's recycle line, whether the pane is still running claude (`DEAD (pane shows bash)` when not), whether a dialog is waiting (the lane_watch.sh rule) with the dialog's first lines, and the last N (default 12) screen lines joined with `-J`, so a long line is not cut at the screen width. A grey suggestion in an idle input box is marked `(suggestion, not typed)`. A headless lane (agy, codex, copilot, opencode) has no pane: it prints the tail of `out.log` and the time the engine is blocked until, in Eastern time, from `openclaw-dispatch.json`. `--json` prints the same facts as one object with nothing cut.
 
+### Re-prime a lane: its job and its hand-off in one call
+
+`global/.claude/scripts/lane_reprime.sh <lane>` prints the lane's `prompt.md`, a head line, then its `handoff.md` (and `hub-pending.md` when it holds words), each part headed by its path, size and age. It replaces `cat prompt.md; echo ===; cat handoff.md`, which needed the dated folder name first (42 hand-made calls in the 29 Oct 2026 token study). Exit 2 for a lane that is not in `index.tsv`, 1 when the folder holds neither file. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_reprime.py`.
+
+The recycle message that `lane.sh` types into a lane still says "Read the prompt, then the hand-off": a file shown by `cat` is not a read of it for Claude Code's Edit and Write tools, so a lane that re-primed through this script would have to read `handoff.md` again before it could rewrite it at the next recycle. This script is for the hub's hand re-primes and for lanes that only need to read.
+
+### What is the held dialog asking?
+
+`global/.claude/scripts/lane_dialog.py` shows a lane's held dialog in full (long lines joined, never cut at the screen width) with every path and URL it names, in place of the seven hand calls (capture-pane with scrollback, a second capture, a path check, the key, a screen check) the 29 Oct 2026 token study counted for each dialog.
+
+```bash
+python3 ~/.claude/scripts/lane_dialog.py <lane>            # show it; exit 1 when no dialog is held, 2 for no such lane or window
+python3 ~/.claude/scripts/lane_dialog.py <lane> --deny     # show it, then press Escape
+python3 ~/.claude/scripts/lane_dialog.py <lane> --approve  # show it, then answer a "Read outside the working directories" dialog; exit 3 for any other
+```
+
+`--approve` is narrower than the study's wording on purpose: a permission dialog in a lane is approved only on Jonathan's word for that exact action (hub-director.md, "Type into a lane"), so `--approve` answers only the read dialog, and only for a path the `lane.sh read_dialog_answer` rule accepts (the Read(...) line is the dialog's own, the resolved path is under the repos, the state folder, the scripts folder or the Claude temp folder). It reads the screen again right before the key and logs each answer in `~/.claude/state/lanes/recycle.log`. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_dialog.py` (one of them runs the shell function and the Python port on the same screens).
+
+### Add a stamped note to a lane's report
+
+`global/.claude/scripts/lane_note.py` adds one line to a lane's `report.md` with the time read from the clock at that moment, in place of a `date '+%-I:%M %p'` call followed by a hand-made append (614 date-only calls in the 29 Oct 2026 token study).
+
+```bash
+python3 ~/.claude/scripts/lane_note.py <lane> "text" [--section NAME] [--no-stamp]   # exit 1: no such lane folder, or no report.md yet
+python3 ~/.claude/scripts/lane_note.py --stamp-only                                  # prints 8:01 AM and changes nothing
+```
+
+The line is `H:MM AM/PM: text`. It goes at the end of the file, or at the end of the `## NAME` section (made at the end when missing). It never writes line 1, which is the hub's signal: a `report.md` that does not exist yet is refused, so a note cannot become line 1. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_note.py`.
+
 ### The notes ledger (what state is each open note in, from facts a script can check)
 
 Every Claude session used to read the whole hub list (`~/.claude/state/hub-inbox.md`, about 46,000 tokens at 544 open lines), and a note saying "being built" was relayed as fact. `global/.claude/scripts/notes_ledger.py` gives each open item exactly one state word, set by the script and never by a note or a model: QUEUED (the default), STARTED (a lane folder exists for it, or a pull request or commit it names exists), BLOCKED or DONE (that lane's `report.md` line 1, a merged pull request, or a "done" note), and AT-RISK (still QUEUED with a `due:` deadline closer than the margin: 4 hours when the deadline was set under a day ahead, 24 hours otherwise). The board's format is unchanged and the ledger never writes to it.

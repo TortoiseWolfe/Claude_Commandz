@@ -2333,5 +2333,130 @@ class RuleGHeredocSubstQuote(Base):
         self.blocked("msg=$(cat <<'EOF'\nhi\nEOF\n)\ncat ~/.config/afa/gmail/token.json", "G")
 
 
+class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
+    """Hub case 8 of 28 Nov 2026, both refused after PR 276. 8a: a grep pattern in single quotes that holds a backtick and a closing parenthesis
+    (https?://[^ )`"]+) was read as a `)` followed by a command word, so the glob-option check was switched on and a variable's glob made the
+    command refuse. 8b: l=solo-$(echo $m | tr A-Z a-z) was read as an assignment followed by the command word $m, the same switch, and a cd earlier
+    in the command made every relative word with a $ in it a start the guard could not place. A command word really built at run time
+    (a $( ) or backtick span or a variable as the command word) still switches it on, and every mail-token read still refuses."""
+    CASE_8A = ("d=~/.claude/state/lanes/2026-11-27-tower-sshd; grep -hoE 'https?://[^ )`\"]+\\.deb' $d/network-diagnosis.md $d/*.ps1 $d/netdiag-more*.txt "
+               "2>/dev/null | sort -u | head -5; grep -hoE '[0-9a-f]{64}' $d/network-diagnosis.md $d/*.ps1 $d/*.txt 2>/dev/null | sort | uniq -c | "
+               "sort -rn | head -3; echo ===; head -c 1200 ~/.claude/state/lanes/2026-11-28-game-music/report.md")
+    CASE_8B = ("cd /tmp/claude-1000/-home-turtle-wolfe-repos-scripthammer-stage-play/51b57ec4/scratchpad/pw && sed -i 's|await p.screenshot({ path: "
+               "`${OUT}/${label}-during.png` });|await p.screenshot({ path: `${OUT}/${label}-during.png`, timeout: 8000 })"
+               ".catch(() => logs.push(\"during screenshot skipped\"));|' cap.cjs && grep -c \"screenshot skipped\" cap.cjs; "
+               "OUT=/home/turtle_wolfe/.claude/state/lanes/2026-11-28-game-music/captures-pr295; for m in Chops Switch; do l=solo-$(echo $m | tr A-Z a-z); "
+               "~/.claude/scripts/docker-heavy.sh --light --mem 3g --cpus 2 --timeout 300 --tag game-music-owncap-cap -- docker run --rm "
+               "--name game-music-owncap-cap --ipc=host --network host -v \"$PWD\":/w -v $OUT:/out -w /w mcr.microsoft.com/playwright:v1.55.0-noble "
+               "node cap.cjs $l $m 40 > $OUT/$l.log 2>&1; done; ls $OUT/*.wav")
+
+    def test_case_8a_is_allowed(self):
+        self.allowed(self.CASE_8A)
+
+    def test_case_8b_is_allowed(self):
+        self.allowed(self.CASE_8B)
+
+    CASE_9 = ("cd ~/repos/Claude_Commandz && git fetch -q origin main && for p in scripts/peer_poll_record.sh scripts/peer_poll.sh scripts/lane.sh "
+              "scripts/session_prime_facts.py; do b=$(basename $p); git show origin/main:$p 2>/dev/null | cmp -s - ~/.claude/scripts/$b && echo \"same $b\" "
+              "|| echo \"DIFF-or-missing $p\"; done; cd ~/repos")
+
+    def test_case_9_is_allowed(self):
+        """Hub case 9, 28 Nov evening: cmp of four installed scripts against origin/main. Same family as 8b (an assigned substitution with a variable
+        inside, after a cd); it reads no token folder."""
+        self.allowed(self.CASE_9)
+
+    def test_case_9_beside_a_token_read_is_still_refused(self):
+        self.blocked(self.CASE_9 + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked(self.CASE_9.replace("~/.claude/scripts/$b", "~/.config/afa/gmail/$b"), "G")
+
+    def test_a_backtick_in_a_single_quoted_grep_pattern_is_text(self):
+        self.allowed("grep -hoE 'https?://[^ )`\"]+\\.deb' /tmp/x")
+        self.allowed("d=~/x; grep -hoE 'a)`b' $d/*.txt")
+        self.allowed("d=~/x; grep -c 'a`b' $d/a.md $d/*.txt; echo 'it`s'")
+
+    def test_an_assigned_substitution_with_a_variable_inside_is_one_word(self):
+        self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; ls $OUT/x.log; l=s-$(echo $m)")
+        self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; l=$(echo $m | tr A-Z a-z); ls $OUT/*.wav")
+        self.allowed("cd /tmp && for m in a b; do l=solo-$(echo $m | tr A-Z a-z); ls $OUT/$l/*.wav; done")
+        self.allowed("cd /tmp && sed -i 's/a/b/' cap.cjs; l=`echo $m`; ls $OUT/*.wav")
+
+    # The option name is built at run time here (s=shopt; o=dotglo; $s -s $o"b"), so nothing in the text names it and only the command-word check
+    # (OPTION_SETTER) can switch the wide check on. A command that spells dotglob would pass these with the new code reverted.
+    SET = 's=shopt; o=dotglo; '
+    SETTER = '$s -s $o"b"'
+    TOKEN = 'cat */*/*/token.json'
+
+    def test_a_command_word_built_at_run_time_still_switches_the_check_on(self):
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=$(echo $m); " + X + "; " + T,
+                    "cd ~; " + S + "l=$(echo $m) " + X + "; " + T,
+                    "cd ~; " + S + "$(echo shopt) -s $o\"b\"; " + T,
+                    "cd ~; " + S + "`echo shopt` -s $o\"b\"; " + T,
+                    "cd ~; " + S + "l=`echo $m` " + X + "; " + T,
+                    "cd ~; " + S + "x=$(echo $m) && " + X + "; " + T,
+                    "cd ~; " + S + "for m in a; do l=$(echo $m); " + X + "; done; " + T,
+                    "cd ~; " + S + "echo $( ; " + X + "; " + T,
+                    "cd ~; " + S + "echo ` ; " + X + "; " + T,
+                    "cd ~; " + S + "x=$(echo $(echo a)); " + X + "; " + T):
+            self.blocked(cmd, "G")
+
+    def test_a_backtick_that_runs_is_never_data(self):
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "grep \"a`source f`b\" x; " + X + "; " + T,
+                    "cd ~; " + S + "echo \"`source f`\"; " + X + "; " + T,
+                    "cd ~; " + S + "grep 'a`' x; " + X + "; " + T,
+                    "cd ~; " + S + "grep 'a' x; `echo shopt` -s $o\"b\"; " + T,
+                    "cd ~; " + S + "echo `source f`; " + X + "; " + T,
+                    "cd ~; " + S + "grep x `echo y`; " + X + "; " + T):
+            self.blocked(cmd, "G")
+
+    def test_a_quoted_or_escaped_paren_or_backtick_is_text_and_hides_no_setter(self):
+        """Blind review of the first draft: masking the quote-stripped text let a setter sit between a quoted $( or backtick (or a quoted or
+        escaped paren) and a later closer. Each of these must still refuse."""
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "sed 's/$(/x/' f; " + X + "; sed 's/)/y/' f; " + T,
+                    "cd ~; " + S + "sed 's/`/x/' f; " + X + "; sed 's/`/y/' f; " + T,
+                    "cd ~; " + S + "x=$(echo '('); " + X + "; y=')'; " + T,
+                    "cd ~; " + S + "x=$(echo \\(); " + X + "; y=\\); " + T,
+                    "cd ~; " + S + "grep -c '$(' f; " + X + "; grep -c ')' f; " + T,
+                    "cd ~; " + S + "grep -c 'a`' f; " + X + "; grep -c '`' f; " + T,
+                    "cd ~; " + S + "echo \\`; " + X + "; echo \\`; " + T,
+                    "cd ~; " + S + "echo $'$(' ; " + X + "; echo ')'; " + T,
+                    "cd ~; " + S + "echo a # $(\n" + X + "\n# )\n" + T,
+                    "cd ~; " + S + "cat <<'E'\n$(\nE\n" + X + "\ncat <<'E'\n)\nE\n" + T):
+            self.blocked(cmd, "G")
+
+    def test_a_setter_and_the_glob_inside_one_span_still_refuse(self):
+        """Security review of the second draft: masking a span must not hide a setter that sits in the same span as the glob."""
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=$(" + X + "; " + T + ")",
+                    "cd ~; " + S + "x=`" + X + "; " + T + "`",
+                    "cd ~; " + S + "echo \"$(" + X + "; " + T + ")\"",
+                    "cd ~; " + S + "x=$(echo $(" + X + "; " + T + "))",
+                    "cd ~; " + S + "x=$(l=$(echo $m) " + X + "; " + T + ")"):
+            self.blocked(cmd, "G")
+
+    def test_a_backtick_span_nested_in_a_backtick_span_is_read(self):
+        S, T = self.SET, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=`echo \\`$s -s $o; " + T + "\\``",
+                    "cd ~; " + S + "x=`echo \\`$s -s \\$o; " + T + "\\``",
+                    "cd ~; " + S + "x=$(echo `$s -s $o; " + T + "`)",
+                    "cd ~; " + S + "x=`echo \\`echo \\\\\\`$s -s $o; " + T + "\\\\\\`\\``"):
+            self.blocked(cmd, "G")
+
+    def test_a_paren_inside_a_brace_expansion_does_not_stretch_a_span_over_a_setter(self):
+        S, X, T = self.SET, self.SETTER, self.TOKEN
+        for cmd in ("cd ~; " + S + "x=$(echo ${y:-(}); " + X + "; z=$(echo )); " + T,
+                    "cd ~; " + S + "x=$(echo ${y:-)} ; " + X + "; echo a); " + T):
+            self.blocked(cmd, "G")
+
+    def test_a_plain_read_of_the_token_folder_is_still_refused_beside_either_case(self):
+        self.blocked(self.CASE_8A + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked(self.CASE_8B + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("grep -hoE 'https?://[^ )`\"]+\\.deb' ~/.config/afa/gmail/token.json", "G")
+        self.blocked("l=s-$(echo $m); cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("l=s-$(cat ~/.config/afa/gmail/token.json)", "G")
+
+
 if __name__ == "__main__":
     unittest.main()
