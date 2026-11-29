@@ -2703,7 +2703,8 @@ class RuleGIssue307FalsePositives(Base):
         for cmd_word, prog in (("awk", "BEGIN{ f = \"system\"; @f(\"true\") }"), ("gawk", "@load \"x\""), ("gawk", "@include \"x\""),
                                ("sed", "s,x,y,e"), ("sed", "s|x|y|ge"), ("sed", "s#x#y#e"), ("sed", "s,a\\,b,y,e"), ("sed", "s/x/y/;s,a,b,pe"),
                                ("sed", "1s|x|y|e"), ("sed", "1,3s#a#b#ge"), ("sed", "sxaxbxe"), ("sed", "$!s;a;b;e"),
-                               ("sed", "/x/Is|a|b|e"), ("sed", "/x/Ms#a#b#e"), ("sed", "/x/Is,a,b,e")):
+                               ("sed", "/x/Is|a|b|e"), ("sed", "/x/Ms#a#b#e"), ("sed", "/x/Is,a,b,e"),
+                               ("sed", "s/a\\\nb/c/e"), ("sed", "s/a/b\\\nc/e"), ("sed", "s,a\\\nb,c\\\nd,ge")):
             self.assertTrue(sg._program_runs_commands(cmd_word, prog), (cmd_word, prog))
         for cmd_word, prog in (("sed", "s,x,y,g"), ("sed", "s|one|two|"), ("sed", "1s/.*/# Hand-off, supersedes the one before/"), ("sed", "s,a,there,")):
             self.assertFalse(sg._program_runs_commands(cmd_word, prog), (cmd_word, prog))

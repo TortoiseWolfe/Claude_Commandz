@@ -1762,7 +1762,7 @@ def _program_runs_commands(cmd_word, prog):
                               # s with any delimiter: s,x,y,e   s|x|y|ge   s#x#y#e (the first character after s is the delimiter)
                               # (any character but a newline or a backslash, a word character too: sxaxbxe; the s stands after an address or a separator, not inside a word)
                               # fail closed: whatever stands before the s (an address, I or M after it, a letter), an s command whose flag field holds e counts
-                              r"|(?<!\\)s([^\n\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gpiImM]*e", prog))
+                              r"|(?<!\\)s([^\n\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gpiImM]*e", prog, re.S))  # re.S: a delimited part may hold a newline (a backslash-newline inside the pattern or the replacement)
     return False
 
 
