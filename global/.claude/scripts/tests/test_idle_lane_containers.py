@@ -66,6 +66,54 @@ class Units(unittest.TestCase):
         self.assertEqual(by["stuck-box"]["verdict"], "ASK")
         self.assertEqual(by["stuck-box"]["unfinished"], ["open"])
 
+    def fake_brief(self, status="idle", word="DONE", state="written", held=False, headless=False):
+        return {"status": status, "headless": headless, "dialog": {"held": held}, "report": {"line1_word": word, "state": state}}
+
+    def states_with(self, brief):
+        real = ilc.lane_brief.brief
+        ilc.lane_brief.brief = lambda *a, **k: brief if not isinstance(brief, Exception) else (_ for _ in ()).throw(brief)
+        try:
+            return ilc.lane_states(["l"], [])["l"]
+        finally:
+            ilc.lane_brief.brief = real
+
+    def test_a_finished_idle_lane_keeps_its_done_word(self):
+        self.assertEqual(self.states_with(self.fake_brief()), ("idle", "DONE"))
+
+    def test_a_held_dialog_is_mid_turn(self):
+        # review, 29 Nov: no spinner shows at a permission prompt, and last job's DONE is still on line 1
+        self.assertEqual(self.states_with(self.fake_brief(held=True)), ("working", ""))
+
+    def test_a_stale_report_is_not_finished(self):
+        self.assertEqual(self.states_with(self.fake_brief(state="stale")), ("idle", ""))
+        self.assertEqual(self.states_with(self.fake_brief(state="not yet")), ("idle", ""))
+
+    def test_an_unreadable_screen_is_unknown_never_gone(self):
+        self.assertEqual(self.states_with(self.fake_brief(status="no window")), ("unknown", ""))
+        self.assertEqual(self.states_with(RuntimeError("boom")), ("unknown", ""))
+        r = ilc.classify([("x-box", 1)], {"a": "x-box", "b": "x-box"}, {"a": ("unknown", ""), "b": ("idle", "DONE")})[0]
+        self.assertEqual(r["verdict"], "ASK")
+
+    def test_a_headless_lane_with_no_window_keeps_its_status(self):
+        self.assertEqual(self.states_with(self.fake_brief(status="no window", headless=True)), ("no window", "DONE"))
+
+    def test_nothing_is_free_while_a_live_lane_cannot_be_read(self):
+        rows = ilc.classify([("x-box", 1), ("y-box", 1)], {"a": "x-box"}, {"a": ("idle", "DONE")}, blind=["mystery"])
+        by = {r["name"]: r for r in rows}
+        self.assertEqual(by["x-box"]["verdict"], "ASK")
+        self.assertIn("mystery", by["x-box"]["unfinished"][0])
+        self.assertEqual(by["y-box"]["verdict"], "UNOWNED")
+
+    def test_a_short_compose_name_does_not_match_a_plain_word(self):
+        self.assertFalse(ilc.name_pattern("app-1").search("the app is mine"))
+        self.assertTrue(ilc.name_pattern("app-1").search("app-1 is mine"))
+        self.assertTrue(ilc.name_pattern("my-app-1").search("my-app is mine"))
+
+    def test_render_says_when_docker_is_unreadable(self):
+        text = ilc.render(9 * 1024 ** 3, 6 * 1024 ** 3, [], docker_ok=False)
+        self.assertIn("docker: unreadable", text)
+        self.assertIn("not 'nothing to free'", text)
+
     def test_the_hub_services_are_never_free(self):
         r = ilc.classify([("openclaw-desk-1", 1)], {"done": "openclaw-desk-1"}, {"done": ("idle", "DONE")})[0]
         self.assertEqual(r["verdict"], "SERVICE")
@@ -148,6 +196,36 @@ class Cli(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("NOT ENOUGH", p.stdout)
         self.assertIn("studio-box", p.stdout)  # the list prints either way
+
+    def test_a_lane_with_a_window_and_no_files_blocks_every_free(self):
+        lanes = self.home / ".claude" / "state" / "lanes"
+        with open(lanes / "index.tsv", "a") as f:
+            f.write("\t".join(["2026-11-29", "ghost", str(lanes / "2026-11-29-ghost"), "sonnet", "subscription", "-", "-", "-", "-", "high", "off",
+                               "-", "-", "-", "-"]) + "\n")
+        self.env["FAKE_WINDOWS"] += " ghost"
+        p = self.run_cli("--need-gb", "0")
+        self.assertIn("ghost", p.stdout)
+        self.assertEqual([ln for ln in p.stdout.splitlines() if ln.startswith("FREE ") and not ln.startswith("FREE total")], [])
+        self.assertTrue([ln for ln in p.stdout.splitlines() if ln.startswith("ASK") and "model-box" in ln], p.stdout)
+
+    def test_the_hubs_own_window_does_not_block_free(self):
+        self.env["FAKE_WINDOWS"] += " fleet"
+        p = self.run_cli("--need-gb", "0")
+        self.assertTrue([ln for ln in p.stdout.splitlines() if ln.startswith("FREE ") and "model-box" in ln], p.stdout)
+
+    def test_a_held_dialog_keeps_a_container_through_the_real_command(self):
+        stub = Path(self.env["PATH"].split(os.pathsep)[0]) / "tmux"
+        stub.write_text(TMUX_STUB.replace('*) echo "> " ;; esac ;;',
+                                          '*) if [ "$target" = done ]; then echo "Do you want to proceed?"; echo "Esc to cancel"; else echo "> "; fi ;; esac ;;'))
+        p = self.run_cli("--need-gb", "0")
+        line = [ln for ln in p.stdout.splitlines() if "model-box" in ln][0]
+        self.assertTrue(line.startswith("KEEP"), p.stdout)
+
+    def test_docker_unreadable_exits_one_and_says_so(self):
+        (Path(self.env["PATH"].split(os.pathsep)[0]) / "docker").write_text("#!/usr/bin/env bash\nexit 1\n")
+        p = self.run_cli("--need-gb", "0")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("docker: unreadable", p.stdout)
 
     def test_json(self):
         p = self.run_cli("--need-gb", "0", "--json")
