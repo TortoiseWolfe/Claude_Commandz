@@ -1761,7 +1761,8 @@ def _program_runs_commands(cmd_word, prog):
         return bool(re.search(r"(?:^|[\s;{}!0-9$/,])e(?![A-Za-z0-9_-])|/[0-9gpiImM]*e[0-9gpiImM]*\s*(?:[;}\n]|$)"
                               # s with any delimiter: s,x,y,e   s|x|y|ge   s#x#y#e (the first character after s is the delimiter)
                               # (any character but a newline or a backslash, a word character too: sxaxbxe; the s stands after an address or a separator, not inside a word)
-                              r"|(?<![A-Za-z_\\])s([^\n\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gpiImM]*e", prog))
+                              # fail closed: whatever stands before the s (an address, I or M after it, a letter), an s command whose flag field holds e counts
+                              r"|(?<!\\)s([^\n\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gpiImM]*e", prog))
     return False
 
 
