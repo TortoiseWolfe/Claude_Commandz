@@ -163,6 +163,14 @@ class Cli(unittest.TestCase):
         self.assertIn("lane-a", r.stdout)
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("total"))
 
+    def test_runs_under_isolated_mode(self):
+        # python3 -I leaves the script's own folder off the import path; the first live run found session-report failing there (28 Nov 2026)
+        env = dict(os.environ, HOME=self.h)
+        r = subprocess.run([sys.executable, "-I", str(HERE.parent / "usage_ledger.py"), "session-report", "--no-ingest",
+                            "--since", str(WEEK), "--until", str(HI), "--by", "lane"], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("lane"))
+
     def test_json_and_top(self):
         r = self.run_cli("--since", str(WEEK), "--until", str(HI), "--json", "--top", "2")
         d = json.loads(r.stdout)
