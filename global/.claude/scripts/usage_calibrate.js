@@ -4,7 +4,14 @@
 //   python3 ~/repos/hub/scripts/model_quality_report.py --calibrate <pct>@<now, Eastern ISO time>
 // so the dispatcher's budget gates, the hub digest and every lane-start decision read the real figure.
 //
-//   node usage_calibrate.js [--dry-run] [--fixture <page-text-file>] [--calibration-file <path>] [--db <ledger>] [--now <ISO>]
+//   node usage_calibrate.js [--dry-run] [--fixture <page-text-file>] [--calibration-file <path>] [--db <ledger>] [--now <ISO>] [--reader <py>]
+//
+// Order of sources (no --fixture): 1) Claude Code's own sign-in, python3 ~/repos/hub/scripts/usage_from_claude_code.py
+// (or $USAGE_FROM_CLAUDE_CODE, or --reader), which needs no browser and no Playwright; exit 0 there ends the run
+// (the status file still records it). 2) The Usage page in the fleet browser, as below. The reader takes only
+// --dry-run and always writes the default calibration file, so it is skipped when --calibration-file or --db point
+// elsewhere. A failed reader is logged with its own reason and kept in the status file beside the browser's.
+// USAGE_CALIBRATE_NO_BROWSER=1 turns the browser route off (tests).
 //
 //   --dry-run   read and check the figure, print what would run, change nothing
 //   --fixture   take the page text from a file instead of the browser (tests, rehearsals)
@@ -34,6 +41,7 @@ const HOME = os.homedir();
 const SCRIPTS = path.join(HOME, '.claude/scripts');
 const REPORT = path.join(HOME, 'repos/hub/scripts/model_quality_report.py');
 const DEFAULT_CAL = path.join(HOME, '.config/ledger/limit-calibration.json');
+const DEFAULT_READER = process.env.USAGE_FROM_CLAUDE_CODE || path.join(HOME, 'repos/hub/scripts/usage_from_claude_code.py');
 const USAGE_URL = 'https://claude.ai/settings/usage';
 const WEEK_MS = 7 * 24 * 3600 * 1000;
 
@@ -175,6 +183,8 @@ async function readPage(pw, port) {
 }
 
 async function fromBrowser() {
+  // Test switch: the tests must never open a real browser on a machine where Playwright resolves.
+  if (process.env.USAGE_CALIBRATE_NO_BROWSER) { console.error('usage_calibrate: browser route disabled (USAGE_CALIBRATE_NO_BROWSER)'); return { code: 1 }; }
   const pw = loadPlaywright();
   if (!pw) { console.error('usage_calibrate: Playwright not found'); return { code: 1 }; }
   const { exe, profile } = fleet();
@@ -213,10 +223,30 @@ async function fromBrowser() {
 
 // ---- main ------------------------------------------------------------------------------------------
 
+// First source: Claude Code's own subscription sign-in (no browser, no human check), the same order the hub wrapper
+// usage_calibrate_run.sh uses. A reader that is absent is skipped quietly; one that fails is named, then the browser
+// route runs. Returns 0 when it calibrated (or, with dryRun, would have), else null.
+// The reader always writes the default calibration file (it takes only --dry-run), so a run pointed at another
+// calibration file or ledger skips it rather than change the live gauge. Its timeout covers its own worst case
+// (150 s for claude plus 300 s for the calibrate step).
+function lastLine(s) { return String(s || '').split('\n').map((l) => l.trim()).filter(Boolean).pop() || ''; }
+
+function fromClaudeCode(args) {
+  if (args.calFile !== DEFAULT_CAL || args.db) return null;
+  if (!fs.existsSync(args.reader)) return null;
+  const r = spawnSync('python3', [args.reader].concat(args.dryRun ? ['--dry-run'] : []), { encoding: 'utf8', timeout: 480000 });
+  if (r.status === 0) { log('Claude Code reader: ' + (lastLine(r.stdout).slice(0, 200) || 'ok')); return 0; }
+  // The reader prints its failures to stderr; fall back to stdout, and name a timeout.
+  const why = lastLine(r.stderr) || lastLine(r.stdout) || (r.error ? r.error.message : 'no output');
+  console.error('usage_calibrate: the Claude Code reader failed (exit ' + r.status + '): ' + why.slice(0, 200) + '; trying the browser');
+  return null;
+}
+
 function parseArgs(argv) {
-  const a = { dryRun: false, fixture: null, calFile: DEFAULT_CAL, now: null, db: null };
+  const a = { dryRun: false, fixture: null, calFile: DEFAULT_CAL, now: null, db: null, reader: DEFAULT_READER };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--dry-run') a.dryRun = true;
+    else if (argv[i] === '--reader' && argv[i + 1]) a.reader = argv[++i];
     else if (argv[i] === '--fixture' && argv[i + 1]) a.fixture = argv[++i];
     else if (argv[i] === '--calibration-file' && argv[i + 1]) a.calFile = argv[++i];
     else if (argv[i] === '--db' && argv[i + 1]) a.db = argv[++i];
@@ -229,7 +259,7 @@ function parseArgs(argv) {
 async function main(argv) {
   const args = parseArgs(argv);
   if (!args || (args.now && isNaN(args.now))) {
-    console.error('usage: usage_calibrate.js [--dry-run] [--fixture FILE] [--calibration-file FILE] [--db FILE] [--now ISO]');
+    console.error('usage: usage_calibrate.js [--dry-run] [--fixture FILE] [--calibration-file FILE] [--db FILE] [--now ISO] [--reader PY]');
     return 1;
   }
   let page;
@@ -237,6 +267,7 @@ async function main(argv) {
     const text = fs.readFileSync(args.fixture, 'utf8');
     page = { text, url: USAGE_URL, state: pageState(text, USAGE_URL) };
   } else {
+    if (fromClaudeCode(args) === 0) return 0;
     const r = await fromBrowser();
     if (r.code) return r.code;
     page = r.page;
@@ -284,7 +315,12 @@ async function runAndRecord(argv) {
   catch (e) { console.error('usage_calibrate: ' + e.message); code = 1; }
   finally { console.error = realError; }
   if (args && !args.dryRun) {
-    const reason = (lines[lines.length - 1] || 'no message').replace(/^usage_calibrate: /, '').slice(0, 300);
+    const strip = (l) => l.replace(/^usage_calibrate: /, '');
+    let reason = strip(lines[lines.length - 1] || 'no message');
+    // When the browser route also failed, keep the reader's own reason: it is the first thing to fix.
+    const rd = lines.find((l) => /the Claude Code reader failed/.test(l));
+    if (rd && rd !== lines[lines.length - 1]) reason = strip(rd).replace(/; trying the browser$/, '') + '; browser: ' + reason;
+    reason = reason.slice(0, 400);
     try { writeStatus(path.join(path.dirname(args.calFile), 'usage-calibrate-status.json'), code, reason, args.now || new Date()); }
     catch (e) { realError('usage_calibrate: could not write the status file: ' + e.message); }
   }
