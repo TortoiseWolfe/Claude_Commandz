@@ -1,0 +1,146 @@
+"""idle_lane_containers.py names the running containers, the memory each holds and whether the lane behind each is idle (peer-inbox,
+28 Nov: memory ran down to 2 GB available while idle lanes' containers held 8 GB, and a soak test was stopped).
+
+Everything runs against a fake HOME (index, lane folders), a stub docker and a stub tmux first on PATH: no live lane, no live container."""
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+from tmpdirs import fresh_dir  # noqa: E402
+import idle_lane_containers as ilc  # noqa: E402
+
+SCRIPT = SCRIPTS / "idle_lane_containers.py"
+DOCKER_STUB = """#!/usr/bin/env bash
+cat "$FAKE_DOCKER_STATS"
+"""
+TMUX_STUB = """#!/usr/bin/env bash
+# a lane named in FAKE_WORKING shows a spinner; every other window is quiet
+cmd="$1"; shift
+target=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = "-t" ] && target="${args[$((i + 1))]#*:}"; done
+case "$cmd" in
+  display) echo claude ;;
+  capture-pane)
+    case " $FAKE_WORKING " in *" $target "*) echo "✻ Thinking… (12s · esc to interrupt)" ;; *) echo "> " ;; esac ;;
+esac
+"""
+STATS = "studio-box|3.263GiB / 9GiB\nmodel-box|82.61MiB / 10GiB\nlone-box|40.0MiB / 2GiB\nnginx-box|2.5MiB / 128MiB\nstuck-box|1.0GiB / 2GiB\n"
+
+
+class Units(unittest.TestCase):
+    def test_parse_bytes(self):
+        self.assertEqual(ilc.parse_bytes("1GiB"), 1024 ** 3)
+        self.assertEqual(ilc.parse_bytes("217.3MiB"), int(217.3 * 1024 ** 2))
+        self.assertIsNone(ilc.parse_bytes("lots"))
+        self.assertIsNone(ilc.parse_bytes(""))
+
+    def test_parse_stats_biggest_first_and_skips_junk(self):
+        got = ilc.parse_stats("a|1MiB / 2GiB\nb|2GiB / 4GiB\nnonsense\nc|x / y\n")
+        self.assertEqual([n for n, _ in got], ["b", "a"])
+
+    def test_name_pattern_does_not_match_a_longer_name(self):
+        p = ilc.name_pattern("acestep")
+        self.assertTrue(p.search("start acestep now"))
+        self.assertFalse(p.search("jingle-audio-acestep-1"))
+        self.assertFalse(p.search("acestep-2"))
+
+    def test_classify(self):
+        containers = [("studio-box", 3), ("model-box", 2), ("lone-box", 1), ("stuck-box", 1)]
+        texts = {"busy": "uses studio-box", "done": "used studio-box and model-box", "open": "stuck-box is mine"}
+        states = {"busy": ("working", "WORKING"), "done": ("idle", "DONE items 2"), "open": ("idle", "WORKING (a job)")}
+        by = {r["name"]: r for r in ilc.classify(containers, texts, states)}
+        self.assertEqual(by["studio-box"]["verdict"], "KEEP")  # one working lane names it, though a finished lane does too
+        self.assertEqual(by["model-box"]["verdict"], "FREE")
+        self.assertEqual(by["lone-box"]["verdict"], "UNOWNED")
+        self.assertEqual(by["stuck-box"]["verdict"], "ASK")
+        self.assertEqual(by["stuck-box"]["unfinished"], ["open"])
+
+    def test_queue_empty_counts_as_finished(self):
+        r = ilc.classify([("x-box", 1)], {"l": "x-box"}, {"l": ("idle", "QUEUE EMPTY")})[0]
+        self.assertEqual(r["verdict"], "FREE")
+
+    def test_render_names_memory_lanes_and_stops_nothing(self):
+        rows = ilc.classify([("model-box", 6 * 1024 ** 3)], {"done": "model-box"}, {"done": ("idle", "DONE")})
+        text = ilc.render(2 * 1024 ** 3, 6 * 1024 ** 3, rows)
+        self.assertIn("2.0 GB available", text)
+        self.assertIn("NOT ENOUGH", text)
+        self.assertIn("FREE", text)
+        self.assertIn("6.0 GB", text)
+        self.assertIn("model-box", text)
+        self.assertIn("done", text)
+        self.assertIn("stops nothing", text)
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        from tmpdirs import fresh_dir as fd
+        root = Path(fd(self))
+        self.home = root / "home"
+        bin_ = root / "bin"
+        bin_.mkdir()
+        lanes = self.home / ".claude" / "state" / "lanes"
+        rows = []
+        for name, body, report in (("busy", "the studio-box is mine", "WORKING (a run)"),
+                                   ("done", "model-box was mine and so was studio-box", "DONE items 1"),
+                                   ("open", "stuck-box is mine", "WORKING (waiting)")):
+            folder = lanes / ("2026-11-29-" + name)
+            folder.mkdir(parents=True)
+            (folder / "prompt.md").write_text(body)
+            (folder / "report.md").write_text(report + "\n")
+            rows.append("\t".join(["2026-11-29", name, str(folder), "sonnet", "subscription", str(folder / "prompt.md"),
+                                   str(folder / "report.md"), "-", "-", "high", "off", "-", "-", "-", "-"]))
+        (lanes / "index.tsv").write_text("\n".join(rows) + "\n")
+        (bin_ / "docker").write_text(DOCKER_STUB)
+        (bin_ / "tmux").write_text(TMUX_STUB)
+        for f in ("docker", "tmux"):
+            (bin_ / f).chmod(0o755)
+        (root / "stats.txt").write_text(STATS)
+        self.env = dict(os.environ, HOME=str(self.home), PATH=str(bin_) + os.pathsep + os.environ["PATH"],
+                        FAKE_DOCKER_STATS=str(root / "stats.txt"), FAKE_WORKING="busy")
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, env=self.env, timeout=60)
+
+    def test_verdicts_through_the_real_command(self):
+        p = self.run_cli("--need-gb", "0")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = {ln.split()[2]: ln for ln in p.stdout.splitlines() if "-box" in ln}
+        self.assertTrue(lines["studio-box"].startswith("KEEP"), p.stdout)
+        self.assertIn("working: busy", lines["studio-box"])
+        self.assertTrue(lines["model-box"].startswith("FREE"), p.stdout)
+        self.assertTrue(lines["lone-box"].startswith("UNOWNED"), p.stdout)
+        self.assertTrue(lines["stuck-box"].startswith("ASK"), p.stdout)
+
+    def test_exit_one_when_memory_is_short(self):
+        p = self.run_cli("--need-gb", "99999")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("NOT ENOUGH", p.stdout)
+        self.assertIn("studio-box", p.stdout)  # the list prints either way
+
+    def test_json(self):
+        p = self.run_cli("--need-gb", "0", "--json")
+        data = json.loads(p.stdout)
+        self.assertEqual({c["name"] for c in data["containers"]}, {"studio-box", "model-box", "lone-box", "nginx-box", "stuck-box"})
+
+    def test_it_never_stops_a_container(self):
+        calls = Path(self.home) / "docker-calls.log"
+        stub = Path(self.env["PATH"].split(os.pathsep)[0]) / "docker"
+        stub.write_text('#!/usr/bin/env bash\necho "$*" >>"%s"\ncat "$FAKE_DOCKER_STATS"\n' % calls)
+        self.run_cli("--need-gb", "0")
+        seen = calls.read_text()
+        self.assertIn("stats", seen)
+        self.assertNotIn("stop", seen)
+        self.assertNotIn("rm", seen.split())
+
+
+if __name__ == "__main__":
+    unittest.main()
