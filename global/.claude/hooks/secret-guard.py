@@ -1991,8 +1991,26 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     return False
 
 
+_CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+
+
+def _join_continuations(cmd):
+    """cmd with every backslash-newline removed, the way bash joins a continued line before it reads a word. A backslash that is itself escaped
+    (\\\\ then a newline) is a literal backslash and a real line end, so only an odd run of backslashes in front of the newline counts. Hub case 10,
+    29 Nov 2026: the secrets scan in ~/repos/README.md (T=$(mktemp -d) && git checkout-index -a --prefix=$T/ \\<newline> && docker run ...) was refused
+    because the segment with the trailing backslash could not be split into words, and a segment that can't be split is refused. It touches no token
+    folder. Joined first, a word cut by a continuation (~/.con\\<newline>fig/afa/gmail) is read whole as well.
+    Not joined when the command holds a # or a heredoc <<: a comment ends at its newline (a continuation does not carry it onto the next line) and
+    a quoted heredoc's end line can follow a line that ends in a backslash, so there the joined text would read differently from what bash runs.
+    Such a command is read as typed, exactly as before."""
+    if "#" in cmd or "<<" in cmd:
+        return cmd
+    return _CONTINUATION.sub(r"\1", cmd)
+
+
 def gmail_credential_use(cmd, cwd=None):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
+    cmd = _join_continuations(cmd)
     if _glob_option_reaches_folder(cmd, cwd):
         return "folder"
     whole = gmail_norm(cmd)
