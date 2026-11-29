@@ -930,7 +930,8 @@ def parse_when(s):
 
 def cmd_session_report(env, args, out):
     """usage_ledger.py session-report (token study spec 7). The mapping and the rows live in lane_spend.py, which imports this module,
-    so it is imported here, on use."""
+    so it is imported here, on use. python3 -I leaves this script's folder off the path, so it is added first."""
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     import lane_spend
     now = int(time.time())
     lo = parse_when(args.since) if args.since else parse_when(local_day(now))
