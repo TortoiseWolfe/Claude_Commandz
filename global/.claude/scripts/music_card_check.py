@@ -13,18 +13,20 @@ live in the game now through the contest, yes or no?". Jonathan's goal is a pro-
 own, mixed: "move forward correctly, not figure out where to revert to quickly". Keep-live is the fallback, never the recommended pick.
 
 The rule, written so a test can hold it:
-  A card is a music card when its text has a music word (music, song, stem, mix, band, album, audio, jingle, compose, soundtrack).
+  A card is a music card when its text has a music word (music, song, stem, band, album, audio, jingle, soundtrack; not "stems from"; not
+  mix, compose or track, which are everyday words in other cards such as "docker compose").
   Its pick is bad when it has one of: keep / stay / stick / remain / leave within 60 characters of "live"; revert; roll back; go or fall back
   to; "back to the live / old / previous / last / approved"; drop / scrap / abandon / shelve / cancel within 40 characters of build, take,
-  part, stem, track or mix. A pick that also says diagnose, find out why, root cause, rebuild, re-record, re-compose, per member, each member
-  or move forward passes: live music named as the fallback while the new take is fixed is fine.
+  part, stem, track or mix. A pick that also says diagnose, find out why, root cause, per member, each member or move forward passes: live
+  music named as the fallback while the new take is fixed is fine. Words that name the new take (rebuild, re-record, re-compose) are no
+  escape: "Drop the rebuild and keep the live music" is refused.
   Line mode: the pick is the text after the first "card:" or "recommend...:" on line 1; a line with neither marker passes.
 Stdlib only. Tests: tests/test_music_card_check.py.
 """
 import re
 import sys
 
-MUSIC = re.compile(r"\b(?:music|musical|songs?|stems?|mix(?:es|ed|ing)?|bands?|albums?|audio|jingles?|compos\w*|soundtracks?)\b", re.I)
+MUSIC = re.compile(r"\b(?:music|musical|songs?|stems?(?!\s+from\b)|bands?|albums?|audio|jingles?|soundtracks?)\b", re.I)
 BAD = [re.compile(p, re.I) for p in (
     r"\b(?:keep|keeps|keeping|stay|stays|staying|stick|sticks|sticking|remain|remains|remaining|leave|leaves|leaving)\b[^.;\n]{0,60}\blive\b",
     r"\brevert\w*",
@@ -33,7 +35,7 @@ BAD = [re.compile(p, re.I) for p in (
     r"\bback\s+to\s+the\s+(?:live|old|previous|last|approved)\b",
     r"\b(?:drop|drops|dropping|scrap|scraps|scrapping|abandon\w*|shelve\w*|cancel\w*)\b[^.;\n]{0,40}\b(?:builds?|takes?|parts?|stems?|tracks?|mix(?:es)?)\b",
 )]
-FORWARD = re.compile(r"diagnos\w*|find\s+out\s+why|root\s+cause|re-?build\w*|re-?record\w*|re-?compos\w*|per[- ]member|each\s+member|move\s+forward|moving\s+forward", re.I)
+FORWARD = re.compile(r"diagnos\w*|find\s+out\s+why|root\s+cause|per[- ]member|each\s+member|move\s+forward|moving\s+forward", re.I)
 MARKER = re.compile(r"\b(?:card|recommend\w*)\s*:\s*(.*)$", re.I)
 
 MESSAGE = (

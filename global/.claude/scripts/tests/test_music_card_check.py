@@ -52,6 +52,23 @@ class Refusal(unittest.TestCase):
             self.assertIn(words, msg)
 
 
+class ReviewHoles(unittest.TestCase):
+    """Blind review, 29 Nov 2026: a word that names the new take is not a way forward; ordinary cards are not music cards."""
+    def test_a_rebuild_word_that_is_itself_dropped_or_kept_out_is_not_an_escape(self):
+        for line in ("Drop tonight's re-recorded stems and keep the live mix, yes or no?",
+                     "Drop the rebuild and keep the live music, yes or no?",
+                     "Drop the re-composed band music and keep the live track, yes or no?",
+                     "Rebuild each track, or keep live? I'd keep the live music"):
+            with self.subTest(line=line):
+                self.assertTrue(mcc.refusal(line, line))
+
+    def test_ordinary_cards_are_not_music_cards(self):
+        for line in ("Revert the docker compose change, yes or no?", "Revert the change, which stems from the old parser, yes or no?",
+                     "Revert the deploy and keep the live site, we mixed up the configs, yes or no?"):
+            with self.subTest(line=line):
+                self.assertFalse(mcc.refusal(line, line))
+
+
 class Pass(unittest.TestCase):
     def test_move_forward_pick_passes(self):
         pick = "Find out why the latest take sounds worse than the approved one, with numbers, and rebuild each member's track"

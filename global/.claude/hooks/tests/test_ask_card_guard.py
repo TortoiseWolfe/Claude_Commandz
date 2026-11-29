@@ -285,6 +285,12 @@ class MusicCards(Base):
         q = "Drop tonight's Count Me In test build and keep the music that is live in the game now through the contest, yes or no?"
         self.assertIn("move forward correctly", self.refused([card(question=q, labels=(self.HOLD, "Yes", "No"))]))
 
+    def test_a_bare_yes_marked_recommended_carries_the_question_as_the_pick(self):
+        q = "Drop tonight's Count Me In test build and keep the music that is live in the game now through the contest, yes or no?"
+        for yes in ("Yes (Recommended)", "Yes, do it (Recommended)", "Approve (Recommended)"):
+            with self.subTest(yes=yes):
+                self.assertIn("move forward correctly", self.refused([card(question=q, labels=(self.HOLD, yes, "No"))]))
+
     def test_question_with_a_recommended_option_is_not_read_as_the_pick(self):
         q = "Drop tonight's test build and keep the music that is live in the game now through the contest, yes or no?"
         self.allowed([card(question=q, labels=(self.HOLD, "Diagnose the worse take and rebuild each track (Recommended)", "No"))])

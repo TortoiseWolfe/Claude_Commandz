@@ -185,13 +185,20 @@ def music_pick(first):
     """The text of the recommended option(s); with none marked, a question that ends 'yes or no?' is the pick itself."""
     opts = first.get("options")
     picks = []
+    bare_yes = False
     for o in opts if isinstance(opts, list) else []:
-        if isinstance(o, dict) and "(recommended)" in str(o.get("label") or "").lower():
-            picks.append(str(o.get("label") or "") + " " + str(o.get("description") or ""))
+        label = str(o.get("label") or "") if isinstance(o, dict) else ""
+        if "(recommended)" in label.lower():
+            picks.append(label + " " + str(o.get("description") or ""))
+            # "Yes (Recommended)": the pick is whatever the question proposes, so the question counts too
+            bare_yes = bare_yes or bool(re.match(r"\s*(?:yes|yep|ok|okay|approve|go ahead|do it|agreed?)\b[\s,.!]*(?:do it|go ahead)?[\s,.!]*\(recommended\)", label, re.I))
+    question = str(first.get("question") or "").strip()
+    asks_yes_no = bool(re.search(r"yes\s+or\s+no\s*\?\s*$", question, re.I))
+    if picks and bare_yes and asks_yes_no:
+        picks.append(question)
     if picks:
         return " ".join(picks)
-    question = str(first.get("question") or "").strip()
-    return question if re.search(r"yes\s+or\s+no\s*\?\s*$", question, re.I) else ""
+    return question if asks_yes_no else ""
 
 
 def check_music_card(first, text):
