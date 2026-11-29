@@ -113,8 +113,9 @@ if [[ "$check" == NEW* ]]; then
   set -f   # an item is an id, never a glob
   nosubj=""
   for item in ${check#NEW}; do
-    # 29 Nov (line 296): a recorded own draft is dropped whatever the check printed. The handler records one with peer_poll_record.sh own, and a
-    # drop by subject below records it too, so the next check cannot bring it back when the model leaves out the SUBJECT line.
+    # 29 Nov (line 296): a recorded own draft is dropped whatever the check printed. Only the handler writes that record (peer_poll_record.sh own,
+    # after it read the draft from Gmail itself): a subject the check typed is never enough to hide an id for good, so the drop by subject below
+    # holds for one round only. An id with no SUBJECT line stays (we cannot tell) and the handler decides.
     if [[ "$item" != cc:* ]] && grep -qxF "$item" "$STATE/peer-own-outgoing.txt" 2>/dev/null; then own="$own $item"; continue; fi
     # A SUBJECT line is read the way a model may write it: an indent, a list bullet or a backtick in front, tabs or several spaces between the
     # words. The id is compared as a string (awk would compare two number-looking ids as numbers).
@@ -128,8 +129,7 @@ if [[ "$check" == NEW* ]]; then
     subj=${subj#"${subj%%[![:space:]]*}"}; subj=${subj#[\"\'\`]}
     case "$subj" in
       "[CC>MUSE] NCC-74656"*|"[NCC-74656>"*)   # a colon after the tower name or none: "[CC>MUSE] NCC-74656 <topic>" is ours too
-        own="$own ${item#cc:}"
-        [[ "$item" == cc:* ]] || bash "$S/peer_poll_record.sh" own "$item" >>"$LOG" 2>&1 ;;
+        own="$own ${item#cc:}" ;;
       *) kept="$kept $item"; [[ -n "$subj" ]] || nosubj="$nosubj ${item#cc:}" ;;
     esac
   done

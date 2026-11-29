@@ -151,7 +151,11 @@ check "the log names the dropped id and the id that had no SUBJECT line" \
   'grep -q "skipped our own outgoing: r4988882884357767501" "$T/own10/home/.claude/state/peer-poll.log" && grep -q "no SUBJECT line for: r701" "$T/own10/home/.claude/state/peer-poll.log"'
 mkdir -p "$T/own11/home/.config/afa"; seed own11 120 40
 run_poll own11 FAKE_CHECK="$(printf 'SUBJECT r-111111 %s\nNEW r-111111' "$OWN")"
-check "an id dropped by its subject is remembered as ours for the next check" 'grep -qxF r-111111 "$T/own11/home/.claude/state/peer-own-outgoing.txt"'
+check "an id dropped by its subject is NOT written to the own record (only the handler, which read the draft itself, writes it)" '[ ! -e "$T/own11/home/.claude/state/peer-own-outgoing.txt" ]'
+mkdir -p "$T/own12/home/.config/afa"; seed own12 120 40
+run_poll own12 FAKE_CHECK="$(printf 'SUBJECT r444444 Re: [CC>MUSE] NCC-74656: Re game set\nNEW r444444')"
+check "a Hatch answer (Re: [CC>MUSE] NCC-74656:) stays listed and never lands in the own record" \
+  '[ "$(grep -- "--model sonnet" "$T/own12/calls" | grep -c "CHECK RESULT[^:]*: NEW r444444 ")" = 1 ] && [ ! -e "$T/own12/home/.claude/state/peer-own-outgoing.txt" ]'
 
 mkdir -p "$T/own4/home/.config/afa"; seed own4 120 40
 run_poll own4 FAKE_CHECK="NEW r-111"
@@ -229,6 +233,7 @@ check "tower prompts no longer tell it to write [NCC-74656>MUSE]" '! grep -q "\"
 need peer_poll.handle.prompt 'NEVER answers one' 'handle prompt: never answers a [MUSE>CC] note'
 need peer_poll.handle.prompt 'peer_poll_record.sh ccseen' 'handle prompt: records the cc note as seen'
 need peer_poll.handle.prompt 'peer_poll_record.sh own <id>' 'handle prompt: records our own outgoing draft as ours, never as processed'
+need peer_poll.handle.prompt 'is Hatch answering this machine: it is a note for this machine, never own' 'handle prompt: a Re: [CC>MUSE] NCC-74656 answer from Hatch is never recorded as own'
 need peer_poll.handle.prompt 'no reply, no draft' 'handle prompt: no reply or draft for cc'
 need peer_poll.handle.prompt 'Never call label_message' 'handle prompt: no labels'
 check "check prompt no longer says to never look for [MUSE>CC]" '! grep -q "Never look for" "$D/peer_poll.check.prompt"'
