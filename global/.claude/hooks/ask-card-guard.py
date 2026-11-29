@@ -22,6 +22,10 @@ Checks (all failures are collected, so one retry fixes everything):
      pull request, PR 12) need a gh pr call, among the tool calls made since the owner's last
      message. Reads the transcript with unverified-pending.py from the same folder; if the
      transcript or that file cannot be read, only this check is skipped.
+  5. a music card (a music word in it) whose recommended pick keeps the live music, drops the build or reverts is refused with Jonathan's
+     goal: a pro-sounding track per band member, each composable on its own, mixed; "move forward correctly" (29 Nov 2026). The pick is the
+     option marked (Recommended); with none marked, a question that ends "yes or no?" is the pick. The rule lives in music_card_check.py
+     in ~/.claude/scripts (the folder beside the hooks folder); if that file cannot be loaded, only this check is skipped.
 
 Blast Radius cards are the one exception to checks 3 and 4 (the afa-mods plugin's "Run it?" dialog for a held command). Their question
 carries the held command word for word, so the command's own text ("gh pr merge", "#12", "send") is not the model's wording and no
@@ -165,6 +169,43 @@ def check_live_state(payload, text):
         return []
 
 
+def load_music_check():
+    """music_card_check.py from the scripts folder beside the hooks folder (~/.claude/scripts, or global/.claude/scripts in the repo), or None."""
+    try:
+        path = Path(__file__).resolve().parent.parent / "scripts" / "music_card_check.py"
+        spec = importlib.util.spec_from_file_location("music_card_check", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def music_pick(first):
+    """The text of the recommended option(s); with none marked, a question that ends 'yes or no?' is the pick itself."""
+    opts = first.get("options")
+    picks = []
+    for o in opts if isinstance(opts, list) else []:
+        if isinstance(o, dict) and "(recommended)" in str(o.get("label") or "").lower():
+            picks.append(str(o.get("label") or "") + " " + str(o.get("description") or ""))
+    if picks:
+        return " ".join(picks)
+    question = str(first.get("question") or "").strip()
+    return question if re.search(r"yes\s+or\s+no\s*\?\s*$", question, re.I) else ""
+
+
+def check_music_card(first, text):
+    """29 Nov 2026 (hub peer-inbox line 282): a music card may not recommend keep-live, drop the build or revert. Fails open."""
+    mod = load_music_check()
+    if mod is None:
+        return []
+    try:
+        msg = mod.refusal(text, music_pick(first))
+    except Exception:
+        return []
+    return [msg] if msg else []
+
+
 def main():
     if os.environ.get("ASK_CARD_GUARD", "").strip().lower() == "off":
         return 0
@@ -175,7 +216,7 @@ def main():
         questions, first, text = card_parts(payload)
         problems = check_one_question(questions) + check_hold_first(first)
         if not is_blast_card(questions):
-            problems += check_reference(first, text) + check_live_state(payload, text)
+            problems += check_reference(first, text) + check_live_state(payload, text) + check_music_card(first, text)
     except Exception:
         return 0
     if problems:
