@@ -276,6 +276,12 @@ python3 ~/.claude/scripts/lane_brief.py <lane> [--lines N] [--json]   # exit 2 f
 
 It prints line 1 of `report.md` with the file's time and the same report verdict `lane.sh --status` shows (written, stale, or not yet), the engine and model, the context in K against the lane's recycle line, whether the pane is still running claude (`DEAD (pane shows bash)` when not), whether a dialog is waiting (the lane_watch.sh rule) with the dialog's first lines, and the last N (default 12) screen lines joined with `-J`, so a long line is not cut at the screen width. A grey suggestion in an idle input box is marked `(suggestion, not typed)`. A headless lane (agy, codex, copilot, opencode) has no pane: it prints the tail of `out.log` and the time the engine is blocked until, in Eastern time, from `openclaw-dispatch.json`. `--json` prints the same facts as one object with nothing cut.
 
+### Re-prime a lane: its job and its hand-off in one call
+
+`global/.claude/scripts/lane_reprime.sh <lane>` prints the lane's `prompt.md`, a head line, then its `handoff.md` (and `hub-pending.md` when it holds words), each part headed by its path, size and age. It replaces `cat prompt.md; echo ===; cat handoff.md`, which needed the dated folder name first (42 hand-made calls in the 29 Oct 2026 token study). Exit 2 for a lane that is not in `index.tsv`, 1 when the folder holds neither file. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_reprime.py`.
+
+The recycle message that `lane.sh` types into a lane still says "Read the prompt, then the hand-off": a file shown by `cat` is not a read of it for Claude Code's Edit and Write tools, so a lane that re-primed through this script would have to read `handoff.md` again before it could rewrite it at the next recycle. This script is for the hub's hand re-primes and for lanes that only need to read.
+
 ### What is the held dialog asking?
 
 `global/.claude/scripts/lane_dialog.py` shows a lane's held dialog in full (long lines joined, never cut at the screen width) with every path and URL it names, in place of the seven hand calls (capture-pane with scrollback, a second capture, a path check, the key, a screen check) the 29 Oct 2026 token study counted for each dialog.
