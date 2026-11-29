@@ -130,6 +130,15 @@ mkdir -p "$T/own3/home/.config/afa"; seed own3 120 40
 run_poll own3 FAKE_CHECK="$(printf 'Looking at drafts...\nSUBJECT r-111 %s\nNEW r-111' "$OWN")"
 check "chatter before the result line is ignored: own note dropped, no handler" '[ "$(wc -l <"$T/own3/calls")" = 1 ]'
 
+# Issue item 17 (29 Nov): our own drafts to Hatch with NO colon after the tower name ("[CC>MUSE] NCC-74656 Band Wagon clips check, Nov 29",
+# r4988882884357767501 and r-5738160525422825071) were listed as NEW notes for this machine. They are dropped; real notes from Hatch and NX-01 stay.
+mkdir -p "$T/own5/home/.config/afa"; seed own5 120 40
+run_poll own5 FAKE_CHECK="$(printf 'SUBJECT r4988882884357767501 [CC>MUSE] NCC-74656 Band Wagon clips check, Nov 29\nSUBJECT r-5738160525422825071 [CC>MUSE] NCC-74656 Band Wagon clips: Switch turntable and still check\nSUBJECT r701 [MUSE>NCC-74656] Band Wagon clips: Switch turntable and still check, Nov 29\nSUBJECT r702 [NX-01>NCC-74656] ledger 2026-11-29\nSUBJECT r703 Re: [CC>MUSE] NCC-74656 Band Wagon clips check\nNEW r4988882884357767501 r-5738160525422825071 r701 r702 r703')"
+check "own drafts with no colon: both ids are dropped" '! grep -- "--model sonnet" "$T/own5/calls" | grep -q "r4988882884357767501\|r-5738160525422825071"'
+check "own drafts with no colon: the log names both as skipped" 'grep -q "skipped our own outgoing: r4988882884357767501 r-5738160525422825071" "$T/own5/home/.claude/state/peer-poll.log"'
+check "own drafts with no colon: a [MUSE>NCC-74656] note, a [NX-01>NCC-74656] note and a Re: answer from Hatch all stay" \
+  '[ "$(grep -- "--model sonnet" "$T/own5/calls" | grep -c "CHECK RESULT[^:]*: NEW r701 r702 r703 ")" = 1 ]'
+
 mkdir -p "$T/own4/home/.config/afa"; seed own4 120 40
 run_poll own4 FAKE_CHECK="NEW r-111"
 check "no SUBJECT line: the id is kept and handled as before" '[ "$(wc -l <"$T/own4/calls")" = 2 ]'
@@ -197,7 +206,7 @@ need peer_poll.check.prompt 'peer-muse-cc-seen.txt' 'check prompt: skips ones al
 need peer_poll.check.prompt 'cc:<id>' 'check prompt: marks them cc:<id>'
 need peer_poll.check.prompt 'NONE' 'check prompt: NONE verdict kept'
 need peer_poll.handle.prompt '"[CC>MUSE] NCC-74656: <topic>" to Hatch' 'handle prompt: the tower writes to Hatch under the [CC>MUSE] tag (Hatch wakes only on it)'
-need peer_poll.check.prompt 'starts with "[CC>MUSE] NCC-74656:"' 'check prompt: skips its own [CC>MUSE] NCC-74656: notes (step 3 matches them)'
+need peer_poll.check.prompt 'starts with "[CC>MUSE] NCC-74656" (a colon after it or none' 'check prompt: skips its own [CC>MUSE] NCC-74656 notes, colon or not (step 3 matches them)'
 check "tower prompts no longer tell it to write [NCC-74656>MUSE]" '! grep -q "\"\[NCC-74656>MUSE\] <topic>\"" "$D/peer_poll.handle.prompt"'
 need peer_poll.handle.prompt 'NEVER answers one' 'handle prompt: never answers a [MUSE>CC] note'
 need peer_poll.handle.prompt 'peer_poll_record.sh ccseen' 'handle prompt: records the cc note as seen'

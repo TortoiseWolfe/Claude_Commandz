@@ -105,7 +105,8 @@ check=$(printf '%s\n' "$raw" | grep -E '^(NEW|NONE)( |$)' | tail -1)
 # Issue 249: the model does not reliably skip this machine's own outgoing notes ("[CC>MUSE] NCC-74656: ..." to Hatch, "[NCC-74656>..." to NX-01), so
 # the same five drafts came back as NEW all night and the handler queued a line each time. The check prints "SUBJECT <id> <subject>" for each
 # note it listed; an id whose subject starts that way is dropped here, in code. An id with no SUBJECT line stays (we cannot tell). "Re: [CC>MUSE]
-# NCC-74656: ..." is Hatch answering us and starts with "Re:", so it stays.
+# NCC-74656: ..." is Hatch answering us and starts with "Re:", so it stays. A colon after NCC-74656 is not needed: "[CC>MUSE] NCC-74656 <topic>"
+# (two reply drafts, 29 Nov) is ours as well; a note from Hatch or NX-01 starts "[MUSE>NCC-74656]" or "[NX-01>NCC-74656]" and stays.
 own=""
 if [[ "$check" == NEW* ]]; then
   kept=""
@@ -122,7 +123,7 @@ if [[ "$check" == NEW* ]]; then
         if ((tok "") == (id "")) { print rest; exit } }')
     subj=${subj#"${subj%%[![:space:]]*}"}; subj=${subj#[\"\'\`]}
     case "$subj" in
-      "[CC>MUSE] NCC-74656:"*|"[NCC-74656>"*) own="$own ${item#cc:}" ;;
+      "[CC>MUSE] NCC-74656"*|"[NCC-74656>"*) own="$own ${item#cc:}" ;;   # a colon after the tower name or none: "[CC>MUSE] NCC-74656 <topic>" is ours too
       *) kept="$kept $item" ;;
     esac
   done
