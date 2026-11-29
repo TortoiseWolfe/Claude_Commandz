@@ -9,7 +9,7 @@ Idempotently maintain a single rolling GitHub issue (label `next-session`) that 
 
 - **Body** = always-current truth. Changes on every run. You write three fields of it: the active arc, the next 3 sessions, and the "next session should" line.
 - **Comments** = audit trail. Never rewritten; they accumulate. A script writes the facts part of each one.
-- **The facts and the posting are a script's job** (`~/.claude/scripts/session_prime_facts.py`): commits, PRs and issues opened or closed, lanes closed with each report's first line, inbox items ticked, the drift check, the stamp, the updatedAt guard, the body write, the comment and the drift-cache seed. Don't gather those by hand and don't rebuild the stamp or the comment by hand.
+- **The facts and the posting are a script's job** (`~/.claude/scripts/session_prime_facts.py`): commits, PRs and issues opened or closed, lanes reported with each report's first line, inbox items ticked, the drift check, the stamp, the updatedAt guard, the body write, the comment and the drift-cache seed. Don't gather those by hand and don't rebuild the stamp or the comment by hand.
 - **In the hub, /prep no longer reads this issue's body**: it reads the status page `~/.claude/state/hub-digest.md`, which a script builds from this roadmap and other sources. So the fields you write must be short and current; the page quotes the active arc's head and open items, the Next 3 summary and session labels, and the first paragraph of "Next session should".
 
 ## What to do

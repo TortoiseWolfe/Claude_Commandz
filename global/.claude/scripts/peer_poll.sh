@@ -19,8 +19,9 @@
 #
 #   1. A cheap Haiku pass LOOKS for unhandled [NX-01>NCC-74656] or [MUSE>NCC-74656] notes. It also looks for a [MUSE>CC] note that has
 #      sat unhandled for 30 minutes or more (NX-01 handles those and normally answers within one of its own polls, so an old one means
-#      NX-01 may be down). It lists such a note as cc:<id>. Two machines answering one note has caused trouble before, so this tower
-#      NEVER answers a [MUSE>CC] note: the handler only reads it and queues one line in peer-inbox.md for the hub, which is what was
+#      NX-01 has not answered it, which is not proof that it is down). It lists such a note as cc:<id>. Two machines answering one note has caused trouble before, so this tower
+#      NEVER answers a [MUSE>CC] note: the handler only reads it and queues one line in peer-inbox.md for the hub (peer_poll_record.sh adds the standing order: ask NX-01 with a [NCC-74656>NX-01]
+#      note and wait, never start the work; only a confirmed NX-01 outage hands it over, 28 Nov 2026), which is what was
 #      missing on 29 Oct (triage item 99). peer-muse-cc-seen.txt keeps it from queueing the same note twice.
 #   2. Only if there is one, a Sonnet pass HANDLES it: answers read-only with a
 #      [NCC-74656>NX-01] or "[CC>MUSE] NCC-74656: <topic>" (Hatch) draft, records the note (no labels: the hosted connector refuses them on drafts), and queues

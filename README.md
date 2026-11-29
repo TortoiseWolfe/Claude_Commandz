@@ -282,6 +282,29 @@ It prints line 1 of `report.md` with the file's time and the same report verdict
 
 The recycle message that `lane.sh` types into a lane still says "Read the prompt, then the hand-off": a file shown by `cat` is not a read of it for Claude Code's Edit and Write tools, so a lane that re-primed through this script would have to read `handoff.md` again before it could rewrite it at the next recycle. This script is for the hub's hand re-primes and for lanes that only need to read.
 
+### What is the held dialog asking?
+
+`global/.claude/scripts/lane_dialog.py` shows a lane's held dialog in full (long lines joined, never cut at the screen width) with every path and URL it names, in place of the seven hand calls (capture-pane with scrollback, a second capture, a path check, the key, a screen check) the 29 Oct 2026 token study counted for each dialog.
+
+```bash
+python3 ~/.claude/scripts/lane_dialog.py <lane>            # show it; exit 1 when no dialog is held, 2 for no such lane or window
+python3 ~/.claude/scripts/lane_dialog.py <lane> --deny     # show it, then press Escape
+python3 ~/.claude/scripts/lane_dialog.py <lane> --approve  # show it, then answer a "Read outside the working directories" dialog; exit 3 for any other
+```
+
+`--approve` is narrower than the study's wording on purpose: a permission dialog in a lane is approved only on Jonathan's word for that exact action (hub-director.md, "Type into a lane"), so `--approve` answers only the read dialog, and only for a path the `lane.sh read_dialog_answer` rule accepts (the Read(...) line is the dialog's own, the resolved path is under the repos, the state folder, the scripts folder or the Claude temp folder). It reads the screen again right before the key and logs each answer in `~/.claude/state/lanes/recycle.log`. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_dialog.py` (one of them runs the shell function and the Python port on the same screens).
+
+### Add a stamped note to a lane's report
+
+`global/.claude/scripts/lane_note.py` adds one line to a lane's `report.md` with the time read from the clock at that moment, in place of a `date '+%-I:%M %p'` call followed by a hand-made append (614 date-only calls in the 29 Oct 2026 token study).
+
+```bash
+python3 ~/.claude/scripts/lane_note.py <lane> "text" [--section NAME] [--no-stamp]   # exit 1: no such lane folder, or no report.md yet
+python3 ~/.claude/scripts/lane_note.py --stamp-only                                  # prints 8:01 AM and changes nothing
+```
+
+The line is `H:MM AM/PM: text`. It goes at the end of the file, or at the end of the `## NAME` section (made at the end when missing). It never writes line 1, which is the hub's signal: a `report.md` that does not exist yet is refused, so a note cannot become line 1. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_note.py`.
+
 ### The notes ledger (what state is each open note in, from facts a script can check)
 
 Every Claude session used to read the whole hub list (`~/.claude/state/hub-inbox.md`, about 46,000 tokens at 544 open lines), and a note saying "being built" was relayed as fact. `global/.claude/scripts/notes_ledger.py` gives each open item exactly one state word, set by the script and never by a note or a model: QUEUED (the default), STARTED (a lane folder exists for it, or a pull request or commit it names exists), BLOCKED or DONE (that lane's `report.md` line 1, a merged pull request, or a "done" note), and AT-RISK (still QUEUED with a `due:` deadline closer than the margin: 4 hours when the deadline was set under a day ahead, 24 hours otherwise). The board's format is unchanged and the ledger never writes to it.
@@ -296,6 +319,21 @@ muse_poll_record.sh risk              # one escalation line per at-risk item; em
 ```
 
 `muse_poll_record.sh archive [days]` (already there) moves ticked-done blocks older than the limit into `hub-inbox-archive/YYYY-MM.md`, and now also logs each block moved (id, month file, date; no text) in `hub-inbox-archive/archive.log`. Add `--no-net` to any ledger command to skip the GitHub lookups. The stale rule alone hides few lines (14 of 544 on 7 Nov); the saving comes from reading `order --state ...` or `ledger` instead of the whole list.
+
+### The daily Console key check (one hub-list line when the paid key stops working)
+
+The lane-worker key sat dead from 10 to 28 Nov 2026 with nobody told. `console_probe_watch.py run` runs `console_probe.py` once (one 1-token call) and sorts the answer: `key` (HTTP 401 or 403: new key through `key_from_clip.py`), `limit` (HTTP 400 workspace usage limit: the line carries the reset date and time the API prints), `other` (any other status, no key file, or no answer twice in a row), or `ok` (HTTP 200). The first time a given failure shows up it queues ONE `Job: [console-probe] ...` line with `muse_poll_record.sh inbox`, and writes what it raised to `~/.claude/state/console-probe-state.json`; the same failure on the days after adds nothing. A different failure ticks the old line and raises a new one. A 200 ticks the line and clears the state, so the next failure raises a fresh line. A failed run exits 1 (Task Scheduler's Last Result shows it); each run adds one line to `~/.claude/state/console-probe.log`. `--dry-run` prints what it would do and writes nothing.
+
+The worker key's expiry date cannot be read with the key itself (only a Console admin sees it), so there is no 7-day warning in the script: the hub keeps a calendar reminder.
+
+```bash
+# NX-01 (Windows Task Scheduler, daily 7:45 AM; run after the scripts are installed)
+python3 ~/.claude/scripts/console_probe_task.py install
+# NCC-74656 (the tower), from its own scheduler, daily:
+python3 -I ~/.claude/scripts/console_probe_watch.py run
+```
+
+Tests: `global/.claude/scripts/tests/test_console_probe_watch.py` and `test_console_probe_task.py` (a fake probe and a fake recorder; no key, no network).
 
 ### The hub starts lean too
 

@@ -6,7 +6,7 @@ should") and, optionally, a short note. Everything else is done here, by script:
 
   session_prime_facts.py [--repo O/R] [--dir D]
         Print the facts since the rolling issue's last comment (commits, PRs and issues opened or
-        closed, and for the private hub: lanes closed with each report's first line, inbox items
+        closed, and for the private hub: lanes reported with each report's first line, inbox items
         ticked, tidy counts), the drift check and the stamp. Saves the issue's updatedAt (READ_AT) to
         ~/.claude/state/session-prime/ so the post can tell if anyone edited the issue meanwhile.
 
@@ -244,7 +244,8 @@ def lanes_reported(lanes_dir, since, open_names=None):
             if open_names is None:
                 state = "unknown"
             else:
-                state = "open" if name in open_names else "closed"
+                # Only Jonathan closes a lane: one with no running window only reported (28 Nov 2026), so never "closed".
+                state = "open" if name in open_names else "reported"
             out.append((mt, name, report_first_line(p, 150), state))
     out.sort(key=lambda x: x[0])
     return [(n, f, s) for _, n, f, s in out]

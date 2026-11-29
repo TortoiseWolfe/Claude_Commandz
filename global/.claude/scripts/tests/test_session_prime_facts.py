@@ -271,13 +271,18 @@ class Facts(unittest.TestCase):
         got = [t for t, _ in sp.ticked_since(inbox, since)]
         self.assertEqual(got, ["Date only item", "Timed item"])
 
-    def test_lanes_reported_says_open_or_closed_by_the_open_names(self):
+    def test_lanes_reported_says_open_or_reported_by_the_open_names(self):
+        # 28 Nov 2026: a lane with no running window was labelled "(closed)", but only Jonathan closes a lane; it only reported.
         lanes = Path(fresh_dir(self))
         for name in ("2026-10-24-alpha", "2026-10-24-beta"):
             (lanes / name).mkdir()
             (lanes / name / "report.md").write_text(f"# R\n\n{name} finished.\n")
         got = sp.lanes_reported(lanes, self.SINCE, open_names={"alpha"})
-        self.assertEqual(sorted((n, s) for n, _, s in got), [("alpha", "open"), ("beta", "closed")])
+        self.assertEqual(sorted((n, s) for n, _, s in got), [("alpha", "open"), ("beta", "reported")])
+        lines = sp.comment_facts(dict(repo="o/r", branch="main", commits=[], unpushed=0, issues_opened=[], issues_closed=[], prs_opened=[],
+                                      prs_closed=[], lanes=[(n, f, s) for n, f, s in got], inbox=[]))
+        self.assertIn("- beta (reported): 2026-10-24-beta finished.", lines)
+        self.assertNotIn("(closed)", lines)
 
     def test_open_lane_names_reads_the_override(self):
         old = os.environ.get("SESSION_PRIME_OPEN_LANES")
