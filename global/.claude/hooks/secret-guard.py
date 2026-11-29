@@ -1756,10 +1756,15 @@ def _program_runs_commands(cmd_word, prog):
     """True when a single-quoted awk or sed program may run a command (awk system(, getline, popen, a single | or |& to a command; sed's e command or the e flag
     of s///). Such a program is not blanked: a security review of PR 309 asked that what can start a child stays in the trigger reading. jq cannot run one."""
     if cmd_word in AWK_COMMANDS:
-        return bool(re.search(r"system|getline|popen|(?<!\|)\|(?!\|)|\|&", prog))
+        return bool(re.search(r"system|getline|popen|@|(?<!\|)\|(?!\|)|\|&", prog))  # @ is gawk's indirect call (@name(), @load, @include)
     if cmd_word == "sed":
-        return bool(re.search(r"(?:^|[\s;{}!0-9$/,])e(?![A-Za-z0-9_-])|/[0-9gpiImM]*e[0-9gpiImM]*\s*(?:[;}\n]|$)", prog))
+        return bool(re.search(r"(?:^|[\s;{}!0-9$/,])e(?![A-Za-z0-9_-])|/[0-9gpiImM]*e[0-9gpiImM]*\s*(?:[;}\n]|$)"
+                              # s with any delimiter: s,x,y,e   s|x|y|ge   s#x#y#e (the first character after s is the delimiter)
+                              r"|\bs([^\s\\\w])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gpiImM]*e", prog))
     return False
+
+
+AWK_WORD = re.compile(r"(?<![\w.-])(?:[^\s;&|()]*/)?(?:awk|gawk|mawk|nawk)(?![\w-])")
 
 
 def _blank_data_args(cmd):
@@ -1911,7 +1916,7 @@ def _blank_data_args(cmd):
         return None
     blanked = "".join(out)
     # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) else ()))
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and len(AWK_WORD.findall(blanked)) == len(awk_state) else ()))  # an awk behind env, nice or a path is not counted in awk_state, so it drops the exemption
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):

@@ -2699,6 +2699,20 @@ class RuleGIssue307FalsePositives(Base):
         self.assertEqual(sg._blank_data_args("awk 'END{ print $1 }' f | awk '{ print $2 }' | sort"), "awk '_______________' f | awk '____________' | sort")
         self.assertEqual(sg._blank_data_args("cd ~; awk 'END{ print $1 }' f | sort"), "cd ~; awk '_______________' f | sort")
 
+    def test_review_round_2_more_ways_a_program_runs_a_command(self):
+        for cmd_word, prog in (("awk", "BEGIN{ f = \"system\"; @f(\"true\") }"), ("gawk", "@load \"x\""), ("gawk", "@include \"x\""),
+                               ("sed", "s,x,y,e"), ("sed", "s|x|y|ge"), ("sed", "s#x#y#e"), ("sed", "s,a\\,b,y,e"), ("sed", "s/x/y/;s,a,b,pe")):
+            self.assertTrue(sg._program_runs_commands(cmd_word, prog), (cmd_word, prog))
+        for cmd_word, prog in (("sed", "s,x,y,g"), ("sed", "s|one|two|"), ("sed", "1s/.*/# Hand-off, supersedes the one before/"), ("sed", "s,a,there,")):
+            self.assertFalse(sg._program_runs_commands(cmd_word, prog), (cmd_word, prog))
+
+    def test_review_round_2_an_awk_behind_a_wrapper_or_a_path_drops_the_awk_exemption(self):
+        self.assertIsNone(sg._blank_data_args("env awk 'END{ print $1 }' f | bash"))
+        self.assertIsNone(sg._blank_data_args("nice awk '{ print $1 }' f | sh"))
+        self.assertIsNone(sg._blank_data_args("/usr/bin/awk '{ print $1 }' f | bash"))
+        self.assertIsNone(sg._blank_data_args("awk 'END{ print $1 }' f | env awk -f p.awk"))
+        self.assertEqual(sg._blank_data_args("awk 'END{ print $1 }' f | sort"), "awk '_______________' f | sort")
+
     def test_review_2_a_shell_fed_from_an_awk_is_refused_with_a_glob(self):
         self.blocked("awk \"END{ if(\\$1==1){n++} }\" f | bash; cat " + self.GLOB, "G")
         self.blocked("awk -f p.awk f | sh -c 'shopt -s dotglob; cat " + self.GLOB + "'", "G")
