@@ -276,6 +276,18 @@ python3 ~/.claude/scripts/lane_brief.py <lane> [--lines N] [--json]   # exit 2 f
 
 It prints line 1 of `report.md` with the file's time and the same report verdict `lane.sh --status` shows (written, stale, or not yet), the engine and model, the context in K against the lane's recycle line, whether the pane is still running claude (`DEAD (pane shows bash)` when not), whether a dialog is waiting (the lane_watch.sh rule) with the dialog's first lines, and the last N (default 12) screen lines joined with `-J`, so a long line is not cut at the screen width. A grey suggestion in an idle input box is marked `(suggestion, not typed)`. A headless lane (agy, codex, copilot, opencode) has no pane: it prints the tail of `out.log` and the time the engine is blocked until, in Eastern time, from `openclaw-dispatch.json`. `--json` prints the same facts as one object with nothing cut.
 
+### What is the held dialog asking?
+
+`global/.claude/scripts/lane_dialog.py` shows a lane's held dialog in full (long lines joined, never cut at the screen width) with every path and URL it names, in place of the seven hand calls (capture-pane with scrollback, a second capture, a path check, the key, a screen check) the 29 Oct 2026 token study counted for each dialog.
+
+```bash
+python3 ~/.claude/scripts/lane_dialog.py <lane>            # show it; exit 1 when no dialog is held, 2 for no such lane or window
+python3 ~/.claude/scripts/lane_dialog.py <lane> --deny     # show it, then press Escape
+python3 ~/.claude/scripts/lane_dialog.py <lane> --approve  # show it, then answer a "Read outside the working directories" dialog; exit 3 for any other
+```
+
+`--approve` is narrower than the study's wording on purpose: a permission dialog in a lane is approved only on Jonathan's word for that exact action (hub-director.md, "Type into a lane"), so `--approve` answers only the read dialog, and only for a path the `lane.sh read_dialog_answer` rule accepts (the Read(...) line is the dialog's own, the resolved path is under the repos, the state folder, the scripts folder or the Claude temp folder). It reads the screen again right before the key and logs each answer in `~/.claude/state/lanes/recycle.log`. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_dialog.py` (one of them runs the shell function and the Python port on the same screens).
+
 ### Add a stamped note to a lane's report
 
 `global/.claude/scripts/lane_note.py` adds one line to a lane's `report.md` with the time read from the clock at that moment, in place of a `date '+%-I:%M %p'` call followed by a hand-made append (614 date-only calls in the 29 Oct 2026 token study).
