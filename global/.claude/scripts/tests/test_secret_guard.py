@@ -2803,8 +2803,8 @@ class RuleGNarrowWideArming(Base):
         self.assertEqual(sg._protected_expansions('docker run -v "$PWD":/app:ro -w /app x'), 'docker run -v "\x01PWD":/app:ro -w /app x')
         self.assertEqual(sg._protected_expansions('x=${y#z}; z=$HOME/a$b; cat $x'), 'x=\x01{y#z}; z=\x01HOME/a\x01b; cat $x')
         self.assertEqual(sg._protected_expansions('cat "$a"$b/c'), 'cat "\x01a"$b/c')
-        self.assertEqual(sg._protected_expansions('declare p=$H/$q; p=($H/$q); export e=$f; echo x=$y'),
-                         'declare p=$H/$q; p=($H/$q); export e=$f; echo x=$y')
+        self.assertEqual(sg._protected_expansions('declare p=$H/$q; export e=$f; echo x=$y'), 'declare p=$H/$q; export e=$f; echo x=$y')
+        self.assertIsNone(sg._protected_expansions('p=($H/$q); cat x'))
         self.assertEqual(sg._protected_expansions('do_it() { x=$1; }; if a; then y=$x; fi'), 'do_it() { x=\x011; }; if a; then y=\x01x; fi')
         self.assertEqual(sg._protected_expansions("echo '$a' \"$(echo $b)\" \"$c\""), "echo '$a' \"\x02(echo $b)\" \"\x01c\"")
 
@@ -2820,6 +2820,31 @@ class RuleGNarrowWideArming(Base):
         self.assertEqual(sg._neutral_echo_text('echo "a | $b | c"; ls'), 'echo "a _ $b _ c"; ls')
         self.assertEqual(sg._neutral_echo_text('echo "a\nb"'), 'echo "a_b"')
         self.assertIsNone(sg._neutral_echo_text('ls "a | b"'))  # not an echo: nothing to say
+
+    def test_a_loop_of_filename_searches_then_a_hub_question_is_allowed(self):  # the third false refusal of 29 Nov (hub): no token path anywhere (made-up names)
+        self.allowed('for r in alpha beta gamma; do find ~/repos/$r -maxdepth 2 -name "*.md" 2>/dev/null | head -3; done; ls ~; cd ~/repos; python3 hub/scripts/hub-ask.py "which account owns the alpha repo"')
+        self.allowed('for r in alpha beta gamma; do find "$HOME/repos/$r" -name "*access*"; done; ls -la ~; cd ~/repos && python3 hub/scripts/hub-ask.py "access for alpha"')
+
+    def test_quoted_text_that_bash_reads_again_as_code_is_not_protected(self):  # review of PR 317, blocking 1: eval and friends expand, then glob
+        self.blocked('run(){ :; }; cd ~/repos; eval "cat $d/$p"', "G")
+        self.blocked('run(){ :; }; cd ~/repos; bash -c "$s -s $o; cat $d/$p"', "G")
+        self.blocked('run(){ :; }; cd ~/repos; ssh host "cat $d/$p"', "G")
+        self.blocked('run(){ :; }; cd ~/repos; trap "cat $d/$p" EXIT', "G")
+        self.blocked('run(){ :; }; cd ~/repos; find . -maxdepth 1 -exec sh -c "cat $d/$p" \\;', "G")
+        self.assertIsNone(sg._protected_expansions('eval "cat $d/$p"'))
+
+    def test_a_redirect_target_is_a_word_of_its_own_not_an_assignment_value(self):  # blocking 2
+        self.blocked('run(){ :; }; cd ~/repos; x=1<$d/$p cat', "G")
+        self.blocked('run(){ :; }; cd ~/repos; x=1 <$d/$p cat', "G")
+        self.blocked('run(){ :; }; cd ~/repos; x=1>$d/$p', "G")
+
+    def test_array_elements_are_not_assignments(self):  # blocking 3
+        self.blocked('run(){ :; }; cd ~/repos; a=( k=$d/$p ); cat "${a[@]}"', "G")
+        self.assertIsNone(sg._protected_expansions('a=( k=$d/$p ); cat x'))
+
+    def test_a_comment_after_a_paren_does_not_confuse_the_quote_reading(self):  # blocking 4
+        self.blocked('run(){ :; }; cd ~/repos; (:)#"\ncat $d/$p\n(:)#"', "G")
+        self.assertIsNone(sg._protected_expansions('(:)#"\ncat "$d"\n(:)#"'))
 
     def test_echo_text_that_could_run_stays_read_as_before(self):
         for cmd in ('echo "x | $s -s y" | bash', 'echo "x; $s y" | sh -c .', 'echo "a | b" > f; bash f', 'echo "a | $b" | xargs sh',

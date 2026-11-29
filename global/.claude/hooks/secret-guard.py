@@ -1962,7 +1962,11 @@ def _alias_definer_hit(text):
 # variable command word), a word whose every $ sits inside double quotes, or is the value of a plain assignment (name=$x, name=${y#z}), is never split or globbed
 # by bash, so no glob option can change it, and it is not read as a glob word. _protected_expansions marks those $ characters (as \x01, one for one, so the
 # text keeps its length and its word boundaries). Anything it cannot read with certainty returns None and nothing is protected.
-_PROTECT_BAIL = re.compile(r"<<|`|[<>]\(|\$['\"]|(?:^|[\s;&|(])#|(?<![\w.-])case(?![\w-])")  # a heredoc, a backtick, a process substitution, $'..' or $"..", a comment, a case
+_PROTECT_BAIL = re.compile(r"<<|`|[<>]\(|\$['\"]|(?:^|[\s;&|()<>])#|(?<![\w.-])case(?![\w-])|=\(")  # a heredoc, a backtick, a process substitution, $'..' or $"..", a comment (at any word start), a case, an array =(
+# review of PR 317: a quoted string that bash reads again as code (eval, bash -c, ssh, xargs, find -exec, trap, an interpreter's -c or -e) is expanded first and split or
+# globbed when it runs, so a $ inside it is not safe from a glob: nothing is protected in a command that holds one of these words
+_RUNS_STRING = re.compile(r"(?<![\w.-])(?:eval|source|trap|bash|sh|zsh|dash|ksh|su|ssh|parallel|runuser)(?![\w-])"
+                          r"|(?:^|[\s;&|({])\.\s|(?<![\w-])-(?:c|exec|execdir|ok|okdir)(?![\w-])|--command(?![\w-])")
 _ASSIGN_START = re.compile(r"[A-Za-z_]\w*=(?!\()")  # name=value (not name+=value, not an array name=(..))
 _STATEMENT_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{"}
 _DOLLAR_EXPANSION = re.compile(r"\$(?=[\w{@*#?!$-])")
@@ -1997,7 +2001,7 @@ def _neutral_echo_text(cmd):
 
 def _quote_reading(cmd):
     """(protected, neutral) for _protected_expansions and _neutral_echo_text, or None. Both keep the length of cmd."""
-    if _PROTECT_BAIL.search(cmd):
+    if _PROTECT_BAIL.search(cmd) or _RUNS_STRING.search(cmd):
         return None
     n = len(cmd)
     out = list(cmd)
@@ -2052,13 +2056,15 @@ def _quote_reading(cmd):
         depth = 0
         at_start = True  # the next word stands where a command or an assignment can
         cmd_word = None  # the plain text of the command word of this simple command, once read
-        word, assign, in_word = "", False, False
+        word, assign, in_word, redir = "", False, False, False
 
         def end_word():
-            nonlocal at_start, cmd_word, word, assign, in_word
-            if in_word and at_start and not assign and word not in _STATEMENT_KEYWORDS:
+            nonlocal at_start, cmd_word, word, assign, in_word, redir
+            if in_word and at_start and not assign and not redir and word not in _STATEMENT_KEYWORDS:
                 at_start = False
                 cmd_word = word if re.fullmatch(r"[\w.-]+", word) else ""
+            if in_word:
+                redir = False
             word, assign, in_word = "", False, False
 
         while i < n:
@@ -2069,6 +2075,10 @@ def _quote_reading(cmd):
             elif ch in ";&|\n":
                 end_word()
                 at_start, cmd_word = True, None
+                i += 1
+            elif ch in "<>":  # a redirect ends the word, and its target is a word of its own that bash globs: never an assignment (x=1<$d/$p)
+                end_word()
+                redir = True
                 i += 1
             elif ch == "(":
                 end_word()
@@ -2113,7 +2123,7 @@ def _quote_reading(cmd):
                 i = j
             else:
                 if not in_word:
-                    assign = at_start and bool(_ASSIGN_START.match(cmd, i))
+                    assign = at_start and not redir and bool(_ASSIGN_START.match(cmd, i))
                 elif ch == "$" and assign:
                     protect(i, i + 1)
                 in_word, word = True, word + ch
