@@ -2805,7 +2805,7 @@ class RuleGNarrowWideArming(Base):
         self.assertEqual(sg._protected_expansions('cat "$a"$b/c'), 'cat "\x01a"$b/c')
         self.assertEqual(sg._protected_expansions('declare p=$H/$q; export e=$f; echo x=$y'), 'declare p=$H/$q; export e=$f; echo x=$y')
         self.assertIsNone(sg._protected_expansions('p=($H/$q); cat x'))
-        self.assertEqual(sg._protected_expansions('do_it() { x=$1; }; if a; then y=$x; fi'), 'do_it() { x=\x011; }; if a; then y=\x01x; fi')
+        self.assertEqual(sg._protected_expansions('do_it() { x=$1; }; if true; then y=$x; fi'), 'do_it() { x=\x011; }; if true; then y=\x01x; fi')
         self.assertEqual(sg._protected_expansions("echo '$a' \"$(echo $b)\" \"$c\""), "echo '$a' \"\x02(echo $b)\" \"\x01c\"")
 
     HUB2 = ('cd ~/repos && L=~/.claude/state/lanes/x/tidy.txt; sed -n 2,27p $L | while read -r wt rest; do name=${wt#.worktrees/}; p=$HOME/repos/$wt; inuse=no; '
@@ -2834,6 +2834,16 @@ class RuleGNarrowWideArming(Base):
         for runner in ('watch "cat $d/$p"', 'tmux new "cat $d/$p"', 'screen -dm "cat $d/$p"', 'sudo env "cat $d/$p"', 'echo "cat $d/$p" | at now', 'perl -xc "cat $d/$p"',
                        'env -S "cat $d/$p"', 'echo "cat $d/$p" | batch'):  # automated review of the commit: more tools that read a string as shell code
             self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+
+    def test_only_a_short_list_of_plain_commands_keeps_a_quoted_expansion_protected(self):  # automated review: fail closed, not a list of known runners
+        for runner in ('perl -e "cat $d/$p"', 'ruby -e "cat $d/$p"', 'node -e "cat $d/$p"', 'awk "BEGIN{system(\\"cat $d/$p\\")}"', 'busybox sh -c "cat $d/$p"', 'sg grp "cat $d/$p"',
+                       'zellij run -- "cat $d/$p"', 'expect -c "cat $d/$p"', '/usr/bin/env sh -c "cat $d/$p"', 'byobu new "cat $d/$p"', 'systemd-run "cat $d/$p"',
+                       'ssh2 host "cat $d/$p"', 'm=$d/$p; $x "$m"', 'FOO=1 mystery "cat $d/$p"'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        self.assertIsNone(sg._protected_expansions('mystery "$a"'))
+        self.assertIsNone(sg._protected_expansions('echo "$a"; $x "$b"'))
+        self.assertIsNone(sg._protected_expansions('echo "$(mystery "$a")"'))
+        self.assertEqual(sg._protected_expansions('f() { echo "$1"; }; f "$a"'), 'f() { echo "\x011"; }; f "\x01a"')
 
     def test_a_redirect_with_an_ampersand_still_judges_its_target_as_a_word(self):  # automated review: >& &> >| <& are redirects, not a place for an assignment
         for redirect in ('cat >&k=$d/$p', 'cat >|k=$d/$p', 'cat &>k=$d/$p', 'cat 2>&k=$d/$p', 'cat <&k=$d/$p', 'x=1 >&k=$d/$p'):

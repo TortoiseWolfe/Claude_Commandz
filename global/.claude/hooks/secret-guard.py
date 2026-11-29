@@ -1970,6 +1970,10 @@ _RUNS_STRING = re.compile(r"(?<![\w.-])(?:eval|source|trap|bash|sh|zsh|dash|ksh|
                           r"|(?:^|[\s;&|({])\.\s|(?<![\w-])-(?:[A-Za-z]*c|S|exec|execdir|ok|okdir)(?![\w-])|--(?:command|split-string)(?![\w-])")
 _ASSIGN_START = re.compile(r"[A-Za-z_]\w*=(?!\()")  # name=value (not name+=value, not an array name=(..))
 _STATEMENT_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{"}
+_SAFE_COMMANDS = frozenset({
+    "cd", "ls", "pwd", "echo", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "sed", "find", "git", "gh", "docker", "timeout",
+    "cp", "mv", "rm", "mkdir", "touch", "test", "true", "false", "read", "sleep", "date", "python", "python3", "diff", "cmp", "stat", "basename", "dirname", "du", "df",
+    "for", "done", "fi", "esac", "}", ":", "exit", "return", "break", "continue", "shift", "local", "unset", "wait", "jq", "tee", "chmod", "ln", "readlink", "realpath", "declare", "export", "typeset"})
 _DOLLAR_EXPANSION = re.compile(r"\$(?=[\w{@*#?!$-])")
 
 
@@ -2053,6 +2057,8 @@ def _quote_reading(cmd):
                 i += 1
         return None
 
+    commands = []  # the plain text of every command word read ("" when it is not plain: a variable, a path, a quoted or built word)
+
     def scan(i, nested):
         depth = 0
         at_start = True  # the next word stands where a command or an assignment can
@@ -2063,7 +2069,8 @@ def _quote_reading(cmd):
             nonlocal at_start, cmd_word, word, assign, in_word, redir
             if in_word and at_start and not assign and not redir and word not in _STATEMENT_KEYWORDS:
                 at_start = False
-                cmd_word = word if re.fullmatch(r"[\w.-]+", word) else ""
+                cmd_word = word if re.fullmatch(r"[\w.:}-]+", word) else ""
+                commands.append(cmd_word)
             if in_word:
                 redir = False
             word, assign, in_word = "", False, False
@@ -2133,6 +2140,12 @@ def _quote_reading(cmd):
         return None if nested or depth else i
 
     if scan(0, False) is None:
+        return None
+    # automated review of PR 317, fail closed: a quoted $ is read as safe from a glob only when every command in the text is a plain word on a short list of tools that
+    # never read a string they are handed as shell code, or a function the text defines itself (name() or function name); any other word (a variable, a path, an
+    # interpreter, a wrapper, a shell, a tool not named here) leaves every $ unprotected and the neutral echo text unchanged, as before
+    defined = set(re.findall(r"(?<![\w.-])([\w.-]+)\s*\(\s*\)", cmd)) | set(re.findall(r"(?<![\w.-])function\s+([\w.-]+)", cmd))
+    if any(w not in _SAFE_COMMANDS and w not in defined for w in commands):
         return None
     protected, neutral = "".join(out), "".join(neut)
     return (protected, neutral) if len(protected) == n == len(neutral) else None
