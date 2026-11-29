@@ -1513,7 +1513,13 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, an ANSI-C or locale quoted word, a comment, or a ${..} that holds a paren: not read here
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, a comment, or a ${..} that holds a paren: not read here
+# An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
+# a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
+# taken for one, the substitutions of the whole command went unplaced, and a for-loop over $(git worktree list ... awk '{print $2}') followed by that
+# pattern was refused as reading the token folder.
+def _ansi_c_word_at(text, i):
+    return text[i] == "$" and text[i + 1:i + 2] in ("'", '"')
 
 
 def _span_inside(text, i, j, c):
@@ -1559,6 +1565,8 @@ def _mask_quoted_substitutions(text, inners=None):
                 i = span_end(i + 2)
                 if i is None:
                     return None
+            elif _ansi_c_word_at(text, i):
+                return None
             else:
                 depth += (c == "(") - (c == ")")
                 i += 1
@@ -1641,10 +1649,18 @@ def _mask_quoted_substitutions(text, inners=None):
             out.append("$S")
             inners.append(_span_inside(text, i, j, c))
             i = j
+        elif _ansi_c_word_at(text, i):
+            return None
         else:
             out.append(c)
             i += 1
     return "".join(out)
+
+
+def _drop_word_end_dollar(t):
+    """A $ right in front of a quote that ends its word ('(glb)$', then a space, ; & | ) or an escaped quote, or the end) is the last character of a quoted word
+    and not a variable; stripping the quotes would join it to what follows ($'..' words are decoded elsewhere). A glued quote ('a;$'"s -s x") keeps the $."""
+    return re.sub(r"\$(?=['\"](?:[\s;&|)]|\\['\"]|$))", "", t)
 
 
 def _option_setter_hit(text, depth=0):
@@ -1662,9 +1678,13 @@ def _option_setter_hit(text, depth=0):
     masked = _mask_quoted_substitutions(text, inners)
     if masked is None:  # something not placed (this includes every $'..' word, the only thing gmail_norm decodes): the whole text, plain and decoded
         # a backtick that opens a span starts a command too (x=`$s -s $o; cat ..`: the old pattern never saw a setter right behind it), so here each one counts as a ;
+        # (a $ that ends a quoted word is not a variable here either: a heredoc body that holds '(^|/)x\\.py$' was refused, hub case 11)
         return any(OPTION_SETTER.search(re.sub(r"[\"'\\]", "", t)) or OPTION_SETTER.search(re.sub(r"[\"'\\]", "", t).replace("`", ";"))
-                   for t in (text, gmail_norm(text)))
-    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", masked)):
+                   for t in (_drop_word_end_dollar(text), gmail_norm(text)))
+    # Placed text has no $'..' or $".." word outside quotes (the masker returns None for one), so a $ right in front of a quote is the last character of
+    # a quoted word ('(glb)$', a grep pattern) and not a variable: it is dropped before the quotes are, or the quote stripping turns "($'" into "($",
+    # a variable as the command word (hub case 11, 29 Nov 2026: a grep pattern ending in $ after a for-loop over $(..) switched the check on).
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(masked))):
         return True
     return any(_option_setter_hit(s, depth + 1) for s in inners)
 
@@ -1732,8 +1752,8 @@ def _blank_data_args(cmd):
     the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
     A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
     quotes, runs a command, so it is None as before."""
-    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$['\"]|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
-        return None
+    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
+        return None  # ($' and $" are found by the reading below, where the $ stands outside any quote: hub case 11, a $ that ends '(glb)$' is not one)
     n = len(cmd)
     out = []
 
@@ -1806,6 +1826,8 @@ def _blank_data_args(cmd):
                 i = scan(i + 2, True)
                 if i is None:
                     return None
+            elif _ansi_c_word_at(cmd, i):
+                return None
             elif ch == "'":
                 j = cmd.find("'", i + 1)
                 if j < 0:
