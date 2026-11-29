@@ -371,6 +371,22 @@ for dp_form in "DONE items 4: shipped it" "DONE $dp_t | items 4: shipped it" "DO
   dp_watch "${dp_form}${dp_proof4}" "$TMP/dp-out9e"
   dp_quiet "$TMP/dp-out9e" || { dp_ok=0; echo "FAIL four proofs under 'items 4:' must not wake the hub (issue 131): $dp_form out=$(cat "$TMP/dp-out9e") send=$(cat "$SEND_LOG")"; }
 done
+# Only "items N" is a count, never "item N" (peer-inbox line 279): a lane that wrote "DONE item 12" (the twelfth item of a queue) or
+# "DONE item C items 4" was sent back for 12 proof lines. "item 12" is no count (named for "no item count", never "counts 12 items");
+# "item C items 4" counts 4; a plain "DONE items 3" counts 3.
+dp_item_ok=1
+dp_watch "DONE item 12: shipped it${dp_proof4}" "$TMP/dp-out9f"
+if dp_named "$TMP/dp-out9f" && grep -q 'no item count' "$TMP/dp-out9f" && ! grep -q 'counts 12 items' "$TMP/dp-out9f"; then :; else dp_item_ok=0; echo "FAIL 'DONE item 12' must not be read as 12 items: out=$(cat "$TMP/dp-out9f")"; fi
+dp_watch "DONE item C items 4: shipped it${dp_proof4}" "$TMP/dp-out9g"
+dp_quiet "$TMP/dp-out9g" || { dp_item_ok=0; echo "FAIL 'DONE item C items 4' with four proofs must be left alone: out=$(cat "$TMP/dp-out9g") send=$(cat "$SEND_LOG")"; }
+# A number after "item" in front of "items N" (the old code counted 12 here and asked for 12 proofs; the real "item C" line already counted 4).
+dp_watch "DONE item 12 items 4: shipped it${dp_proof4}" "$TMP/dp-out9j"
+dp_quiet "$TMP/dp-out9j" || { dp_item_ok=0; echo "FAIL 'DONE item 12 items 4' with four proofs must be left alone: out=$(cat "$TMP/dp-out9j") send=$(cat "$SEND_LOG")"; }
+dp_watch "DONE items 3: shipped it${nl}${nl}## Proof${nl}- https://example.com/1${nl}- https://example.com/2${nl}- https://example.com/3" "$TMP/dp-out9h"
+dp_quiet "$TMP/dp-out9h" || { dp_item_ok=0; echo "FAIL 'DONE items 3' with three proofs must be left alone: out=$(cat "$TMP/dp-out9h") send=$(cat "$SEND_LOG")"; }
+dp_watch "DONE items 3: shipped it${nl}${nl}## Proof${nl}- https://example.com/1" "$TMP/dp-out9i"
+if dp_named "$TMP/dp-out9i" && grep -q 'line 1 counts 3 items and the report has 1 proof lines' "$TMP/dp-out9i"; then :; else dp_item_ok=0; echo "FAIL 'DONE items 3' with one proof must still be named: out=$(cat "$TMP/dp-out9i")"; fi
+if [ "$dp_item_ok" = 1 ]; then echo "ok   only 'items N' is a count: 'DONE item 12' is no count, 'DONE item C items 4' counts 4, 'DONE items 3' counts 3"; else failures=$((failures + 1)); fi
 dp_watch "DONE BY 5:00 PM | half way" "$TMP/dp-out9b"
 dp_watch2_out="$TMP/dp-out9c"; dp_quiet9b=0; dp_quiet "$TMP/dp-out9b" && dp_quiet9b=1
 dp_watch "DONE $dp_t | by hand" "$dp_watch2_out"

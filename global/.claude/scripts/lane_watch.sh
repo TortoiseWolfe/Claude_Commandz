@@ -459,7 +459,7 @@ step_layout_check() {
   hit=1; other=1
 }
 
-# done_proof_counts <report file>: prints "CLAIMED PROOFS". CLAIMED is the whole number after the word item or items on line 1 (case-insensitive,
+# done_proof_counts <report file>: prints "CLAIMED PROOFS". CLAIMED is the whole number after the word items on line 1 (never "item N": "DONE item 12" is no count, 28 Nov 2026, peer-inbox line 279) (case-insensitive,
 # the word not glued to a letter, digit or underscore before it, the number not followed by a digit; a clock time such as 4:30 is blanked out first, so "items 4:30" is no count while "items 6: done" is 6), or
 # none. PROOFS counts the distinct lines of the first "## Proof" section (up to the next "## " line, at most 500 lines of it) that begin "- " and
 # hold an https:// link or a word that is an existing absolute path (a leading ~/ becomes $HOME by string replacement; at most 3 such words a line
@@ -470,7 +470,7 @@ done_proof_counts() {
   line1=$(head -n 1 "$f" 2>/dev/null); line1=${line1%$'\r'}; low=${line1,,}
   # a clock time (digits, colon, digits) is no count: blank each one out first, so "items 4:30" is none but "items 6: shipped" is 6 (issue 131)
   n=0; while [[ $low =~ ([0-9]+:[0-9]+) ]] && [ "$n" -lt 20 ]; do low=${low//"${BASH_REMATCH[1]}"/_}; n=$((n + 1)); done
-  if [[ $low =~ (^|[^a-z0-9_])items?[\ :]+([0-9]{1,9})([^0-9]|$) ]]; then claimed=$((10#${BASH_REMATCH[2]})); fi
+  if [[ $low =~ (^|[^a-z0-9_])items[\ :]+([0-9]{1,9})([^0-9]|$) ]]; then claimed=$((10#${BASH_REMATCH[2]})); fi
   while IFS= read -r line; do
     line=${line%$'\r'}
     [[ $line == "- "* ]] || continue
