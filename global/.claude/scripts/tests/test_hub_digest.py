@@ -525,6 +525,15 @@ class Page(unittest.TestCase):
         self.assertEqual(lines[1:], ["- acme-mail: $62 (opus)", "- all lanes and the hub together: $400"])
         self.assertIn("a lane past $25 wakes the hub", hd.spend_section(spend)[0])
 
+    def test_hub_spend_line_adds_turns_and_the_reread_share_when_the_json_has_them(self):
+        wk = {"usd": 217.0, "share": 0.4, "sessions": 13, "turns": 1694, "reread": 0.86, "median_context": 168000, "first_context": 61000}
+        self.assertEqual(hd.hub_spend_line({"usd": 5, "week": wk}),
+                         "- Hub (started in ~/repos, not a lane): today $5; since the weekly reset $217 = 40% of all use; "
+                         "13 sessions typed in, 1,694 turns, median context per turn 168K (first turn 61K), re-read 86% of the dollars")
+        no_reread = dict(wk, reread=None, turns=0)
+        self.assertNotIn("re-read", hd.hub_spend_line({"usd": 5, "week": no_reread}))
+        self.assertNotIn("turns,", hd.hub_spend_line({"usd": 5, "week": no_reread}))
+
     def test_hub_spend_line_degrades_to_what_the_json_carries(self):
         self.assertEqual(hd.hub_spend_line({"usd": 4.0, "week": None}), "- Hub (started in ~/repos, not a lane): today $4")
         quiet = {"usd": 0, "week": {"usd": 5.0, "share": 0.0116, "sessions": 0, "median_context": None, "first_context": None}}
