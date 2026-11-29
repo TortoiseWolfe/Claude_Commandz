@@ -71,4 +71,37 @@ printf 'export PATH="%s/extra:$PATH"\n' "$HOME_T" >"$HOME_T/.profile"
 lane2 "" --dry-run --engine opencode lane1 "$WORK" sonnet "$TMP/p.md"
 case "$LAST_OUT" in *"not installed on this machine"*) fail "an engine on the login shell's PATH is found: $LAST_OUT" ;; *) ok ;; esac
 
+# 8. 28 Nov 2026 (peer-inbox 285): codex sits in ~/.npm-global/bin, which is on no shell's PATH, so the check said "present" (the folder fallback) and the
+# lane window then ran a bare `codex` and died on "command not found" (exit 127). The window now gets the folder where the check found the engine,
+# so what the check says and what the window runs agree; an engine found on no route is still refused.
+mkdir -p "$HOME_T/repos/hub"; printf 'id\trepo_dir\nacme\t~/repos/client-app\n' >"$HOME_T/repos/hub/client-senders.tsv"; printf '# Client repositories\n~/repos/listed-app\n' >"$HOME_T/repos/hub/client-repos.txt"   # codex and copilot refuse to start when the client lists cannot be read
+rm -f "$BIN/codex"; mkdir -p "$HOME_T/.npm-global/bin"; printf '#!/usr/bin/env bash\nexit 0\n' >"$HOME_T/.npm-global/bin/codex"; chmod +x "$HOME_T/.npm-global/bin/codex"
+lane2 "" --dry-run --engine codex lane1 "$WORK" sonnet "$TMP/p.md"
+case "$LAST_OUT" in *"not installed on this machine"*) fail "codex in ~/.npm-global/bin is found by the check: $LAST_OUT" ;; *) ok ;; esac
+case "$LAST_OUT" in *"PATH=\$PATH:$HOME_T/.npm-global/bin"*|*"PATH=\\\$PATH:$HOME_T/.npm-global/bin"*) ok ;; *) fail "the window command adds the folder where the engine was found, so a bare codex resolves: $LAST_OUT" ;; esac
+mkdir -p "$HOME_T/.local/bin"; printf '#!/usr/bin/env bash\nexit 0\n' >"$HOME_T/.local/bin/agy"; chmod +x "$HOME_T/.local/bin/agy"
+lane2 "" --dry-run --engine agy lane1 "$WORK" sonnet "$TMP/p.md"
+case "$LAST_OUT" in *"PATH=\$PATH:$HOME_T/.local/bin"*|*"PATH=\\\$PATH:$HOME_T/.local/bin"*) ok ;; *) fail "agy found only in ~/.local/bin gets that folder in the window command too: $LAST_OUT" ;; esac
+rm -f "$HOME_T/.local/bin/agy"
+lane2 "" --dry-run --engine copilot lane1 "$WORK" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 1 ] || fail "an engine found on no route is refused, not started: $LAST_OUT"; ok
+printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/copilot"; chmod +x "$BIN/copilot"
+lane2 "" --dry-run --engine copilot lane1 "$WORK" sonnet "$TMP/p.md"
+case "$LAST_OUT" in *"PATH=\$PATH:"*|*"PATH=\\\$PATH:"*) fail "an engine already on PATH needs no extra folder: $LAST_OUT" ;; *) ok ;; esac
+
+# 9. The fallback list in the Claude-lane refusal names only engines this machine has (peer-inbox 285: it offered codex on a machine that could not run it).
+# Here codex (~/.npm-global/bin) and copilot (PATH) exist; agy and opencode do not (the login profile that named opencode's folder is gone).
+rm -f "$HOME_T/.profile"
+lane2 "" --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 1 ] || fail "an own-repo Claude start is refused: $LAST_OUT"; ok
+case "$LAST_OUT" in *"agy is not installed on this machine"*) ok ;; *) fail "the refusal says agy is missing here: $LAST_OUT" ;; esac
+case "$LAST_OUT" in *"--engine codex, then --engine copilot lane1 "*) ok ;; *) fail "the fallback lists codex then copilot: $LAST_OUT" ;; esac
+case "$LAST_OUT" in *"--engine opencode"*) fail "opencode is not installed and must not be offered: $LAST_OUT" ;; *) ok ;; esac
+case "$LAST_OUT" in *"lane.sh --engine agy lane1"*) fail "agy is not installed and must not be offered as the command to run: $LAST_OUT" ;; *) ok ;; esac
+lane2 "*" --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
+case "$LAST_OUT" in *"lane.sh --engine agy lane1"*"--engine codex, then --engine copilot, then --engine opencode lane1 "*) ok ;; *) fail "with every engine present the whole list is offered, agy first: $LAST_OUT" ;; esac
+rm -f "$BIN/copilot" "$HOME_T/.npm-global/bin/codex"
+lane2 "" --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
+case "$LAST_OUT" in *"no other code engine is installed here"*) ok ;; *) fail "with no code engine at all the refusal says so: $LAST_OUT" ;; esac
+
 printf 'ok: %s checks\n' "$checks"
