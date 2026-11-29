@@ -2458,5 +2458,49 @@ class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
         self.blocked("l=s-$(cat ~/.config/afa/gmail/token.json)", "G")
 
 
+class RuleGCase10LineContinuation(Base):
+    """Hub case 10 of 29 Nov 2026: the pre-push secrets scan in ~/repos/README.md is written over three lines, each ending in a backslash. The
+    segment with the trailing backslash could not be split into words and a segment that can't be split is refused, so the scan was refused though
+    it touches no token folder. Bash joins a backslash-newline before it reads a word, so the guard does too (an odd run of backslashes in front
+    of the newline; an even run is a literal backslash and a real line end). A word cut by a continuation still reads whole, so a token-folder
+    read split across lines is refused."""
+    SCAN = ("T=$(mktemp -d) && git checkout-index -a --prefix=$T/ && \\\n"
+            "  docker run --rm -w /scan -v $T:/scan:ro zricethezav/gitleaks:latest dir . --no-banner --redact && \\\n"
+            "  python3 -I ~/.claude/scripts/known_secrets_scan.py $T\n")
+    FOLDER = "~/.config/afa/gm" + "ail"
+
+    def test_the_readme_scan_is_allowed(self):
+        self.allowed(self.SCAN)
+        self.allowed(self.SCAN.rstrip("\n"))
+
+    def test_a_continuation_after_a_plain_command_is_allowed(self):
+        self.allowed("git checkout-index -a --prefix=/tmp/zz/ \\\n  && echo ok")
+        self.allowed("ls -la \\\n  /tmp")
+
+    def test_a_token_folder_read_is_refused_with_or_without_continuations(self):
+        F = self.FOLDER
+        self.blocked("cat " + F + "/tok" + "en.json", "G")
+        self.blocked("cat ~/.config/afa/gm\\\nail/tok" + "en.json", "G")
+        self.blocked("cat ~/.config/afa/g?\\\nail/*", "G")
+        self.blocked("cd ~/.config/afa/gm\\\nail && cat *", "G")
+        self.blocked("T=$(mktemp -d) && \\\n  cat " + F + "/tok" + "en.json", "G")
+        self.blocked(self.SCAN + "cat " + F + "/tok" + "en.json", "G")
+        self.blocked("git checkout-index -a --prefix=$T/ \\\n && cat " + F + "/x", "G")
+
+    def test_a_command_with_a_comment_or_heredoc_is_read_as_typed(self):
+        # a comment ends at its newline and a quoted heredoc's end line can follow a backslash line: joining there would read differently from bash
+        self.assertEqual(sg._join_continuations("echo hi # c \\\ncat x"), "echo hi # c \\\ncat x")
+        self.assertEqual(sg._join_continuations("cat <<'EOF'\nx\\\nEOF\n"), "cat <<'EOF'\nx\\\nEOF\n")
+        self.blocked("echo hi # c \\\ncat " + self.FOLDER + "/x", "G")
+        self.blocked("cat <<'EOF'\nx\\\nEOF\ncat " + self.FOLDER + "/x", "G")
+        self.blocked("echo hi # c \\\ncd " + self.FOLDER + " && cat x", "G")
+
+    def test_an_escaped_backslash_before_a_newline_is_a_line_end(self):
+        self.assertEqual(sg._join_continuations("a\\\nb"), "ab")
+        self.assertEqual(sg._join_continuations("a\\\\\nb"), "a\\\\\nb")
+        self.assertEqual(sg._join_continuations("a\\\\\\\nb"), "a\\\\b")
+        self.blocked("echo a\\\\\ncat " + self.FOLDER + "/x", "G")
+
+
 if __name__ == "__main__":
     unittest.main()
