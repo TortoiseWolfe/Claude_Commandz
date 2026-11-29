@@ -54,6 +54,15 @@ assert_contains "$LAST_OUT" "git -C $MAIN worktree add -b <branch>" 'the refusal
 assert_contains "$LAST_OUT" '.worktrees/own-app--<topic>' 'the recipe uses the worktree folder naming'
 assert_contains "$LAST_OUT" '--claude-because' 'the refusal names the Claude override'
 assert_not_contains "$LAST_OUT" 'mkdir -p' 'a refused lane makes no hand-off folder'
+# Peer-inbox line 273: agy runs nothing, so live-site, Docker and gh work belongs elsewhere; the refusal says so before the starter tries agy again.
+assert_contains "$LAST_OUT" 'live-site, Docker or gh' 'the refusal names live-site, Docker and gh work as work agy cannot do'
+assert_contains "$LAST_OUT" '--claude-because "needs a live site"' 'the refusal offers the live-site reason'
+assert_contains "$LAST_OUT" '--claude-because "needs gh"' 'the refusal offers the gh reason'
+assert_contains "$LAST_OUT" '"needs Docker" only while opencode and codex are both out' 'the refusal keeps the Docker rule: opencode and codex run Docker'
+lane --help
+assert_contains "$LAST_OUT" 'live-site, Docker or gh' 'the usage names live-site, Docker and gh work up front'
+assert_contains "$LAST_OUT" '--claude-because "needs a live site"' 'the usage names the live-site reason'
+assert_contains "$LAST_OUT" 'needs gh' 'the usage lists the gh reason'
 lane --dry-run --engine agy onboard "$MAIN/src/deep" gemini-3.8-flash-high "$P"
 assert_exit 1 "$LAST_RC" 'agy in a folder inside a main checkout is refused'
 lane --engine agy onboard "$MAIN" gemini-3.8-flash-high "$P"

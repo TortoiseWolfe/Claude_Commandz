@@ -348,7 +348,8 @@ A Claude lane doing mail (name ending -mail, an absorb-template prompt, or a pro
 fable and opus are refused unless --allow-high-tier "<reason>" is given (logged to ~/.claude/state/lanes/tier-overrides.log).
 A Claude lane in one of his own repos (not a client repo, not ~/repos itself) is refused unless --claude-because "<reason>" is given (logged to the same file):
 his own-repo code runs on agy (--engine agy <name> <dir> gemini-3.8-flash-high <prompt-file>) @CODEX_BACK@; with agy out of usage, --engine opencode <name> <dir> sonnet <prompt-file>. Accepted reasons: needs wsl.exe,
-needs a live service, agy out of usage, review or planning (strongest tier), not code. ("needs Docker" is refused when opencode or codex is available: they run Docker.) Mail lanes, site-model prompts and client repos never need one.
+needs a live service (a live site), needs gh, agy out of usage, review or planning (strongest tier), not code. ("needs Docker" is refused when opencode or codex is available: they run Docker.) Mail lanes, site-model prompts and client repos never need one.
+agy runs no commands, so live-site, Docker or gh (GitHub CLI) work cannot be done on it: start that work on --engine opencode or codex, or on Claude with --claude-because "needs a live site", --claude-because "needs gh" or, only while opencode and codex are both out, --claude-because "needs Docker", before agy is tried.
 opus and fable need --allow-high-tier "<reason>" (written to the lane's index row, shown by --tier); --recycle returns a lane without a reason to sonnet.
 --tier <name> prints the lane's model and that reason.
 --model <name> <model> switches a running lane and puts back the user default model that /model would otherwise change.
@@ -2992,7 +2993,7 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM). Use:"
     echo "  lane.sh --engine agy $name $d gemini-3.8-flash-high $pf"
     echo "(agy out of usage: --engine codex, then --engine copilot, then --engine opencode $name $d sonnet $pf, each when it has quota; Claude Sonnet is the last resort.)"
-    echo "or keep Claude and pass --claude-because \"<reason>\" (logged to $LANE_TIER_LOG). Accepted reasons: needs wsl.exe, needs a live service, agy out of usage, review or planning (strongest tier), not code. (The Docker reason is refused while opencode or codex is up: they run Docker.)"
+    echo "or keep Claude and pass --claude-because \"<reason>\" (logged to $LANE_TIER_LOG). Accepted reasons: needs wsl.exe, needs a live service (a live site), needs gh, agy out of usage, review or planning (strongest tier), not code. (The Docker reason is refused while opencode or codex is up: they run Docker.)"
   } >&2
   return 1
 }
@@ -3017,6 +3018,7 @@ agy_worktree_ok() {  # <name> <dir>
     echo "  git -C $top worktree add -b <branch> $HOME/repos/.worktrees/$repo--<topic> origin/main"
     echo "then start the lane in that folder: lane.sh --engine $engine $name $HOME/repos/.worktrees/$repo--<topic> <model> <prompt-file>"
     echo "(or use an engine that runs commands, or keep Claude with --claude-because \"<reason>\" in the worktree or the checkout.)"
+    echo "agy cannot do live-site, Docker or gh work at all (it runs nothing): start that work on opencode or codex, or on Claude with --claude-because \"needs a live site\", --claude-because \"needs gh\" or \"needs Docker\" (\"needs Docker\" only while opencode and codex are both out)."
   } >&2
   return 1
 }
