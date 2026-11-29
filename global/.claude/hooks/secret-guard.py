@@ -1749,6 +1749,17 @@ DATA_ARG_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # commands whose quoted 
 # program's own END{ or if($i.. looked like a function definition or a variable command word and armed the wide check (the music-review awk table). An option
 # that the text NAMES still arms it, from the whole text, as before; the words of the program are still read once it is armed.
 PROGRAM_ARG_COMMANDS = {"sed", "awk", "gawk", "mawk", "nawk", "jq"}
+AWK_COMMANDS = {"awk", "gawk", "mawk", "nawk"}
+
+
+def _program_runs_commands(cmd_word, prog):
+    """True when a single-quoted awk or sed program may run a command (awk system(, getline, popen, a single | or |& to a command; sed's e command or the e flag
+    of s///). Such a program is not blanked: a security review of PR 309 asked that what can start a child stays in the trigger reading. jq cannot run one."""
+    if cmd_word in AWK_COMMANDS:
+        return bool(re.search(r"system|getline|popen|(?<!\|)\|(?!\|)|\|&", prog))
+    if cmd_word == "sed":
+        return bool(re.search(r"(?:^|[\s;{}!0-9$/,])e(?![A-Za-z0-9_-])|/[0-9gpiImM]*e[0-9gpiImM]*\s*(?:[;}\n]|$)", prog))
+    return False
 
 
 def _blank_data_args(cmd):
@@ -1764,6 +1775,7 @@ def _blank_data_args(cmd):
         return None  # ($' and $" are found by the reading below, where the $ stands outside any quote: hub case 11, a $ that ends '(glb)$' is not one)
     n = len(cmd)
     out = []
+    awk_state = []  # one entry per awk command word read: False (no program blanked), True (its single-quoted program blanked), "run" (a program that can run commands)
 
     def scan(i, nested):
         """Read commands from i; with nested, up to the ) that closes a $( ). Returns the index after it, or None."""
@@ -1780,6 +1792,8 @@ def _blank_data_args(cmd):
                 if first:
                     cmd_word = word if word_ok else ""
                     first = False
+                    if cmd_word in AWK_COMMANDS:
+                        awk_state.append(False)
                 word, word_ok, in_word = "", True, False
 
         def blank_ok():  # a quoted word after the command word of echo or grep (never the command word itself), at the top level only:
@@ -1840,7 +1854,15 @@ def _blank_data_args(cmd):
                 j = cmd.find("'", i + 1)
                 if j < 0:
                     return None
-                blank = blank_ok() or (not first and cmd_word in PROGRAM_ARG_COMMANDS and not nested and depth == 0)
+                blank = blank_ok()
+                if not blank and not first and cmd_word in PROGRAM_ARG_COMMANDS and not nested and depth == 0:
+                    if _program_runs_commands(cmd_word, cmd[i + 1:j]):
+                        if cmd_word in AWK_COMMANDS:
+                            awk_state[-1] = "run"
+                    else:
+                        blank = True
+                        if cmd_word in AWK_COMMANDS and awk_state[-1] is False:
+                            awk_state[-1] = True
                 in_word, word_ok = True, False
                 out.append("'" + ("_" * (j - i - 1) if blank else cmd[i + 1:j]) + "'")
                 i = j + 1
@@ -1889,7 +1911,7 @@ def _blank_data_args(cmd):
         return None
     blanked = "".join(out)
     # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=("awk", "gawk"))
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) else ()))
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
@@ -1911,7 +1933,7 @@ def _alias_definer_hit(text):
             head = re.split(r"[;&|\n(]", prefix)[-1].split()
             while head and re.match(r"[A-Za-z_]\w*=", head[0]):
                 head.pop(0)
-            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS:
+            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n(]", prefix)[-1]):
                 continue
         return True
     return False

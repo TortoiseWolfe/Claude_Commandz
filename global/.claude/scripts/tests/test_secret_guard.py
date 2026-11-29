@@ -2665,6 +2665,63 @@ class RuleGIssue307FalsePositives(Base):
         self.assertIsNone(sg._blank_data_args("awk \"END{ print `x` }\" f"))
         self.assertTrue(sg._option_setter_hit("awk '\nEND{ print $1 }' f"))  # unchanged: only the blanked reading leaves a program out
 
+    # Security review of PR 309 (three medium findings). The token-folder globs below are text the guard must refuse; nothing here opens, lists or copies a folder.
+    GLOB = "~/*/afa/g*/t*"  # a glob that lands on the token folder only once dotglob is on
+
+    def test_review_1_a_program_that_can_run_a_command_is_not_blanked(self):
+        for cmd_word, prog in (("awk", 'BEGIN{ system("true") }'), ("awk", 'BEGIN{ "date" | getline d }'), ("awk", '{ print $1 | "sort" }'),
+                               ("awk", '{ print $1 |& "sort" }'), ("gawk", 'BEGIN{ cmd="x"; cmd | getline; close(cmd) }'), ("awk", 'BEGIN{ p = popen("x") }'),
+                               ("sed", "1e echo hi"), ("sed", "s/x/y/e"), ("sed", "s/x/y/ge"), ("sed", "/a/{e echo hi\n}")):
+            self.assertTrue(sg._program_runs_commands(cmd_word, prog), (cmd_word, prog))
+            quoted = cmd_word + " '" + prog + "' f"
+            blanked = sg._blank_data_args(quoted)
+            self.assertTrue(blanked is None or blanked == quoted, (quoted, blanked))  # kept as it is in the trigger reading, or the reader gives up
+        for cmd_word, prog in (("awk", "END{ print $1 }"), ("awk", '{ if($1=="a"||$2=="b"){n++} } END{ print n }'), ("sed", "-n"), ("sed", "1s/.*/new title/"),
+                               ("sed", "s/x/y/g"), ("sed", "/^## /{p;n}"), ("sed", "s/a/b/;s/c/d/ig"), ("jq", ".a|map(.[0].b)")):
+            self.assertFalse(sg._program_runs_commands(cmd_word, prog), (cmd_word, prog))
+        self.assertEqual(sg._blank_data_args("awk 'END{ print $1 }' f | sort"), "awk '_______________' f | sort")
+
+    def test_review_1_a_program_that_runs_a_command_arms_the_check_when_a_glob_follows(self):
+        for prog in ('BEGIN{ system("true") } END{ if($1=="a"){n++} }', 'BEGIN{ "date" | getline d } END{ if($1=="a"){n++} }',
+                     '{ print $1 | "sort" } END{ if($1=="a"){n++} }'):
+            self.blocked("awk '" + prog + "' f; cat " + self.GLOB, "G")
+        self.blocked("sed '1e f(){ :; }' f; cat " + self.GLOB, "G")
+        self.blocked("sed 's/x/y; f(){ :; }/e' f; cat " + self.GLOB, "G")
+        self.blocked("sed -n 1p f; awk 'BEGIN{ system(\"true\") }' f; cat " + self.F + "/*", "G")
+
+    def test_review_2_the_awk_exemption_holds_only_when_every_awk_program_was_blanked(self):
+        self.assertIsNone(sg._blank_data_args("awk \"{print}\" f | bash"))
+        self.assertIsNone(sg._blank_data_args("awk 'END{ print $1 }' f | awk -f p.awk"))
+        self.assertIsNone(sg._blank_data_args("awk -f p.awk f | sh"))
+        self.assertIsNone(sg._blank_data_args("awk 'BEGIN{ system(\"true\") }' f | awk 'END{ print $1 }'"))
+        self.assertIsNone(sg._blank_data_args("awk 'END{ print $1 }' f | awk 'END{ print $1 }' | bash"))
+        self.assertIsNone(sg._blank_data_args("awk 'END{ print $1 }' f | bash"))
+        self.assertEqual(sg._blank_data_args("awk 'END{ print $1 }' f | awk '{ print $2 }' | sort"), "awk '_______________' f | awk '____________' | sort")
+        self.assertEqual(sg._blank_data_args("cd ~; awk 'END{ print $1 }' f | sort"), "cd ~; awk '_______________' f | sort")
+
+    def test_review_2_a_shell_fed_from_an_awk_is_refused_with_a_glob(self):
+        self.blocked("awk \"END{ if(\\$1==1){n++} }\" f | bash; cat " + self.GLOB, "G")
+        self.blocked("awk -f p.awk f | sh -c 'shopt -s dotglob; cat " + self.GLOB + "'", "G")
+        self.blocked("awk 'END{ if($1==1){n++} }' f | bash; cat " + self.GLOB, "G")
+
+    def test_review_3_the_lone_dot_exemption_does_not_hold_after_a_backtick_a_brace_or_a_dollar(self):
+        self.assertFalse(sg._alias_definer_hit("grep -c . ~/x"))
+        self.assertFalse(sg._alias_definer_hit("ls . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep `x` -c . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep $x . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep $(x) . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep ${x} . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep {a,b} . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("cat `x` . ~/x"))
+        self.assertTrue(sg._alias_definer_hit("grep -c . f; grep `x` . ~/x"))
+        self.assertFalse(sg._alias_definer_hit("grep `x` f; grep -c . ~/x"))  # the backtick sits in an earlier command, not before this dot
+
+    def test_review_3_a_dot_after_a_backtick_or_dollar_arms_the_check(self):
+        self.blocked("grep `echo x` . f; cat " + self.GLOB, "G")
+        self.blocked("grep $x . f; cat " + self.GLOB, "G")
+        self.blocked("grep ${x} . f; cat " + self.GLOB, "G")
+        self.allowed("cd ~/repos; grep -c . ~/.claude/state/some-file.md")
+
 
 if __name__ == "__main__":
     unittest.main()
