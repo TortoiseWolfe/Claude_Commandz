@@ -15,6 +15,8 @@
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL (step_url_check; the lane is asked to rewrite it)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
+#   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
+#     keep-live, drop the build or revert (step_music_card_check; music_card_check.py holds the rule; the lane is sent back once per distinct line 1)
 #   - a watched lane's report.md line 1 says the work is finished (DONE, QUEUE EMPTY) without "items N" and one proof line per item under
 #     "## Proof" (done_proof_check; the lane is sent for the proof). It counts lines and checks a named file exists; it does not open a link.
 #   - a watched lane's report.md line 1 starts with a status word and a time (WORKING 3:05 PM ...) that is more than 2 minutes ahead of the
@@ -455,6 +457,31 @@ step_layout_check() {
     1) echo "layout fail: $l (line 1 of $rep links $url; $line); sent the lane back"
        "$lane_sh" --send "$l" "Hub: line 1 of your report.md hands Jonathan a page that is one long column. layout_check.py opened $url at 1920x1080 and measured: [$line] He hates one long column (25 and 28 Nov). Rebuild the page as a grid that uses the width (the shared grid page builder is ear_grid_page.py in the 2026-11-22-album-studio lane folder), run python3 ~/.claude/scripts/layout_check.py $url until it says PASS, then rewrite line 1." >/dev/null 2>&1 || true ;;
     *) echo "layout check could not run: $l (line 1 of $rep links $url; $line)" ;;
+  esac
+  hit=1; other=1
+}
+
+# 29 Nov 2026 (hub peer-inbox line 282): a music card must not recommend keeping the live music, dropping the build or reverting. Jonathan's goal is
+# a pro-sounding track per band member, each composable on its own, mixed: "move forward correctly, not figure out where to revert to quickly".
+# step_music_card_check <lane> (no subshell: it sets hit and other) runs when a report changes, whatever line 1 starts with: music_card_check.py line
+# <report> (its header holds the rule) reads line 1. REFUSE (exit 1): the lane is sent back with the helper's words, once per distinct line 1 (mark
+# .musiccard-<lane>). ERROR (exit 2): the hub is told, the lane is not blamed. PASS: nothing. MUSIC_CARD_CHECK names the helper (the tests set a fake).
+step_music_card_check() {
+  local l=$1 rep first sum mark out rc=0 line
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ -n "$first" ] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.musiccard-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0   # this line 1 was already sent back
+  out=$(timeout 30 python3 "${MUSIC_CARD_CHECK:-$HOME/.claude/scripts/music_card_check.py}" line "$rep" 2>&1) || rc=$?
+  line=$(printf '%s\n' "$out" | head -n 1)
+  case $rc in
+    0) return 0 ;;
+    1) printf '%s' "$sum" > "$mark"
+       echo "music card: $l (line 1 of $rep recommends keeping the live music, dropping the build or reverting); sent the lane back"
+       "$lane_sh" --send "$l" "Hub: line 1 of your report.md puts a music card in front of Jonathan whose recommended pick is wrong. music_card_check.py says: [${line#REFUSE: }] Rewrite line 1 (run python3 ~/.claude/scripts/music_card_check.py line ${rep} until it says PASS)." >/dev/null 2>&1 || true ;;
+    *) echo "music card check could not run: $l (line 1 of $rep; $line)" ;;
   esac
   hit=1; other=1
 }
@@ -1322,6 +1349,7 @@ while :; do
       echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
       step_url_check "$l"
       step_layout_check "$l"
+      step_music_card_check "$l"
       stamp_ahead_check "$l"
       done_proof_check "$l"
       # a report changes what is in flight: refresh OpenClaw's status digest, detached so the exit is not held up

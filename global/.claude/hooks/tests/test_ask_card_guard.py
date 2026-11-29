@@ -253,6 +253,62 @@ class BlastRadiusCards(Base):
         self.assertIn("One decision per card", self.refused(two))
 
 
+class MusicCards(Base):
+    """29 Nov 2026 (hub peer-inbox line 282): a music card whose recommended pick is keep-live, drop the build or revert is refused and
+    sent back with Jonathan's goal: a pro-sounding track per band member, each composable on its own, mixed; move forward correctly."""
+    Q = "Which way should we take the band's new music mix for the contest game this week, given the latest take?"
+    HOLD = "Hold, ask me again"
+
+    def test_recommended_keep_live_is_refused_with_his_goal(self):
+        err = self.refused([card(question=self.Q, labels=(self.HOLD, "Keep the live music (Recommended)", "Rebuild the track"))])
+        for words in ("pro-sounding", "each band member", "move forward correctly", "fallback"):
+            self.assertIn(words, err)
+
+    def test_recommended_revert_or_drop_the_build_is_refused(self):
+        for pick in ("Revert the mix to the approved one (Recommended)", "Drop the test build of the band music (Recommended)",
+                     "Roll back to the previous stems (Recommended)"):
+            with self.subTest(pick=pick):
+                self.refused([card(question=self.Q, labels=(self.HOLD, pick, "Rebuild the track"))])
+
+    def test_the_description_of_the_recommended_option_counts(self):
+        self.refused([card(question=self.Q, labels=(self.HOLD, "Option A (Recommended)", "Option B"),
+                           descs=["", "Keep the live music in the game and stop the new build", ""])])
+
+    def test_recommended_move_forward_passes(self):
+        pick = "Find out why the new take is worse, with numbers, and rebuild each member's track (Recommended)"
+        self.allowed([card(question=self.Q, labels=(self.HOLD, pick, "Keep the live music for now"))])
+
+    def test_keep_live_as_a_plain_option_passes(self):
+        self.allowed([card(question=self.Q, labels=(self.HOLD, "Rebuild each member's track (Recommended)", "Keep the live music"))])
+
+    def test_question_only_card_with_no_recommended_option_is_read_as_the_pick(self):
+        q = "Drop tonight's Count Me In test build and keep the music that is live in the game now through the contest, yes or no?"
+        self.assertIn("move forward correctly", self.refused([card(question=q, labels=(self.HOLD, "Yes", "No"))]))
+
+    def test_a_bare_yes_marked_recommended_carries_the_question_as_the_pick(self):
+        q = "Drop tonight's Count Me In test build and keep the music that is live in the game now through the contest, yes or no?"
+        for yes in ("Yes (Recommended)", "Yes, do it (Recommended)", "Approve (Recommended)"):
+            with self.subTest(yes=yes):
+                self.assertIn("move forward correctly", self.refused([card(question=q, labels=(self.HOLD, yes, "No"))]))
+
+    def test_question_with_a_recommended_option_is_not_read_as_the_pick(self):
+        q = "Drop tonight's test build and keep the music that is live in the game now through the contest, yes or no?"
+        self.allowed([card(question=q, labels=(self.HOLD, "Diagnose the worse take and rebuild each track (Recommended)", "No"))])
+
+    def test_not_a_music_card_passes(self):
+        self.allowed([card(question="Should we revert the deploy and keep the live site while the checkout fix is built?",
+                           labels=(self.HOLD, "Revert it and keep the live site (Recommended)", "Wait"))])
+
+    def test_music_failure_joins_the_other_problems(self):
+        err = self.refused([card(question=self.Q, labels=("Keep the live music (Recommended)", "Hold, ask me again"))])
+        self.assertIn("Option 1", err)
+        self.assertIn("move forward correctly", err)
+
+    def test_kill_switch_turns_it_off(self):
+        self.allowed([card(question=self.Q, labels=(self.HOLD, "Keep the live music (Recommended)", "Rebuild"))],
+                     env={"ASK_CARD_GUARD": "off"})
+
+
 class Allowed(Base):
     def test_kill_switch(self):
         self.allowed([card(), card()], env={"ASK_CARD_GUARD": "off"})
