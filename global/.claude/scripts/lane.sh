@@ -456,20 +456,30 @@ esac
 # The lookup matches what the lane window will see, because lane.sh and the dispatcher run from scheduled tasks whose PATH can lack the
 # user's bin folders while the window resolves the engine through an interactive shell: (1) this PATH, (2) the user's login and interactive
 # shell, (3) the usual install folders. openclaw_dispatch.py engine_installed() applies the same rule; keep the two in step.
+# 28 Nov 2026 (peer-inbox 285): step (3) said "present" for codex in ~/.npm-global/bin, a folder on no shell's PATH on the tower, and the lane
+# window then ran a bare `codex` and died on "command not found" (exit 127). A program found only by step (3) leaves its folder in
+# engine_found_dir, and the start puts that folder on the window command's PATH (launch_path_dir), so what this check says and what the window runs agree.
+engine_found_dir=
 engine_present() {  # <engine>
+  engine_found_dir=
   case ",${AFA_ENGINES_AVAILABLE:-}," in *,"*",*|*,"$1",*) return 0 ;; esac
   command -v "$1" >/dev/null 2>&1 && return 0
   if command -v timeout >/dev/null 2>&1 && [ -n "$(timeout 5 bash -lic 'command -v "$1"' _ "$1" 2>/dev/null </dev/null)" ]; then return 0; fi
   local d
   for d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.opencode/bin" "$HOME/.bun/bin" /usr/local/bin; do
-    [ -x "$d/$1" ] && [ -f "$d/$1" ] && return 0
+    [ -x "$d/$1" ] && [ -f "$d/$1" ] && { engine_found_dir="$d"; return 0; }
   done
   return 1
 }
 engine_program="$engine"; [ "$engine" = local ] && engine_program=opencode  # a local lane is OpenCode pointed at Ollama
-if [ "$mode" = start ] && ! engine_present "$engine_program"; then
-  echo "refusing engine $engine: the program '$engine_program' is not installed on this machine ($(cat "$HOME/.config/afa/machine" 2>/dev/null || hostname)); pick another engine, or install it" >&2
-  exit 1
+launch_path_dir=
+if [ "$mode" = start ]; then
+  if engine_present "$engine_program"; then
+    launch_path_dir="$engine_found_dir"
+  else
+    echo "refusing engine $engine: the program '$engine_program' is not installed on this machine ($(cat "$HOME/.config/afa/machine" 2>/dev/null || hostname)); pick another engine, or install it" >&2
+    exit 1
+  fi
 fi
 
 # An engine that reported itself out of quota with a reset time (lane_fail_report.py wrote engine-out/<engine>.until) is refused until then.
@@ -2972,11 +2982,20 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     local cb_lower="$(printf '%s' "$claude_because" | tr 'A-Z' 'a-z')"
     case "$cb_lower" in
       *"needs docker"*)
-        if engine_up opencode || engine_up codex; then
+        # Name only an engine that is installed and up here (28 Nov 2026, peer-inbox 285: it named opencode on a machine that has only codex).
+        local oc_up=0 cx_up=0
+        engine_up opencode && oc_up=1
+        engine_up codex && cx_up=1
+        if [ "$oc_up" = 1 ] || [ "$cx_up" = 1 ]; then
           {
             echo "refusing --claude-because \"$claude_because\" for $name in $d: opencode and codex run commands and Docker; only agy cannot."
-            echo "Use: lane.sh --engine opencode $name $d sonnet $pf"
-            echo "(or --engine codex when it has quota; agy is for edit-only work that cannot run commands.)"
+            if [ "$oc_up" = 1 ]; then
+              echo "Use: lane.sh --engine opencode $name $d sonnet $pf"
+              [ "$cx_up" = 0 ] || echo "(or --engine codex when it has quota; agy is for edit-only work that cannot run commands.)"
+            else
+              echo "Use: lane.sh --engine codex $name $d sonnet $pf"
+              echo "(agy is for edit-only work that cannot run commands.)"
+            fi
           } >&2
           return 1
         fi
@@ -2989,10 +3008,22 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     fi
     return 0
   fi
+  # An engine whose program this machine does not have is not offered (28 Nov 2026, peer-inbox 285: the offer named codex on the tower and the lane died on "command not found").
+  local fb="" sep="" e agy_ok=0 why="agy out of usage"
+  engine_present agy && agy_ok=1 || why="agy is not installed on this machine"
+  for e in codex copilot opencode; do if engine_present "$e"; then fb+="${sep}--engine $e"; sep=", then "; fi; done
   {
-    echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM). Use:"
-    echo "  lane.sh --engine agy $name $d gemini-3.8-flash-high $pf"
-    echo "(agy out of usage: --engine codex, then --engine copilot, then --engine opencode $name $d sonnet $pf, each when it has quota; Claude Sonnet is the last resort.)"
+    if [ "$agy_ok" = 1 ]; then
+      echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM). Use:"
+      echo "  lane.sh --engine agy $name $d gemini-3.8-flash-high $pf"
+    else
+      echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM), but agy is not installed on this machine."
+    fi
+    if [ -n "$fb" ]; then
+      echo "($why: $fb $name $d sonnet $pf, each when it has quota; Claude Sonnet is the last resort.)"
+    else
+      echo "($why, and no other code engine is installed here: Claude Sonnet is the last resort.)"
+    fi
     echo "or keep Claude and pass --claude-because \"<reason>\" (logged to $LANE_TIER_LOG). Accepted reasons: needs wsl.exe, needs a live service (a live site), needs gh, agy out of usage, review or planning (strongest tier), not code. (The Docker reason is refused while opencode or codex is up: they run Docker.)"
   } >&2
   return 1
@@ -3221,6 +3252,8 @@ if [ "$engine" != claude ]; then
   # mount namespace, drops capabilities and only then starts the engine. If it cannot set that up, the engine does not run. The per-engine denies
   # (opencode_lane.sh, agy_deny.py) stay as a second layer, built from the same list (lane_secret_paths.py).
   # A secret a test needs is granted by name, LANE_SECRET_ENV=NAME[,NAME] (read from ~/.config/afa/secrets/NAME), and reaches the lane as an environment variable.
+  # The engine was found only in an install folder that no shell's PATH holds (engine_present step 3): the window gets that folder, so a bare `codex` resolves.
+  [ -z "$launch_path_dir" ] || cmd="export PATH=\$PATH:$(printf %q "$launch_path_dir"); $cmd"
   hide_roots="$(ad_merge "${ad_start:--}")"; hide_roots="${hide_roots#-}"
   hide_prefix=""; sq="'\\''"  # a single quote inside a single-quoted string
   [ -z "$hide_roots" ] || hide_prefix+="LANE_HIDE_EXTRA_ROOTS=$(printf %q "$hide_roots") "
