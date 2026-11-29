@@ -946,7 +946,10 @@ def _heredoc_line_is_data(line, extra=()):
 ECHO_WORDS = frozenset({"echo", "printf"})
 # a command that defines a function or alias, or toggles builtins, can make echo or printf run anything: then no line counts as echo prose
 ECHO_SHADOW = re.compile(r"\b(?:echo|printf)\s*\(|\bfunction\b|\balias\b|\bunalias\b|\benable\b|\bdeclare\b|\btypeset\b|\bcommand\b|\bbuiltin\b"
-                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|(?:^|[\s;&|({])(?:set|\.)\s")
+                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|(?:^|[\s;&|({])set\s"
+                         # issue 265: the dot is the source command only where a command can stand (start, after ; & | ( { a newline, a keyword, ! or time, or NAME=value words),
+                         # not as an argument (git add . && git commit -F - <<'EOF')
+                         r"|(?:^|[;&|({\n])\s*\.\s|(?<![\w.-])(?:then|do|else|elif|if|while|until|time|!)\s+\.\s|(?<![\w.-])[A-Za-z_]\w*=\S*\s+\.\s")
 
 
 def _echo_shadowed(cmd):
@@ -1202,6 +1205,84 @@ def _heredoc_subst(cmd, i):
     return None
 
 
+_COMPOUND_OPEN = frozenset({"{", "(", "if", "while", "until", "for", "select"})
+_COMPOUND_CLOSE = frozenset({"}", ")", "fi", "done"})
+
+
+def _open_compound(text):
+    """Issue 265, gap 2: True when the lines before a heredoc leave a group, subshell, process substitution or loop open (`{` alone on a line, `(`, `bash < <(`,
+    for ... do), or the count does not come out even or holds a case. What the heredoc prints can then be fed on by a later line (`} | bash`, `) | sh`, `done | bash`),
+    which the line holding the operator does not show, so the heredoc is not read as stored text. Quoted text and ${..} are taken out first."""
+    flat = re.sub(r"\$\{[^{}]*\}", " ", re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text))
+    if re.search(r"(?<![\w.-])case(?![\w.-])", flat):
+        return True
+    depth = 0
+    for tok in re.findall(r"[(){}]|[^\s(){};&|<>]+", flat):
+        depth += (tok in _COMPOUND_OPEN) - (tok in _COMPOUND_CLOSE)
+    return depth != 0
+
+
+PLANT_WRITERS = frozenset({"cp", "mv", "ln", "install", "dd", "tee", "curl", "wget", "rsync", "scp", "touch", "truncate", "tar", "unzip", "chmod"})
+_SYSTEM_BIN = ("/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin")
+
+
+_DYNAMIC = re.compile(r"[$`*?\[{]")
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+
+
+def _could_plant_tool(text):
+    """Issue 265, gap 1: True when a command in text writes a file that could stand under the name of a storing tool in a folder PATH reads, and so be run in its
+    place by the heredoc that follows: a copy, move, link or download (PLANT_WRITERS) or a redirect, tee or install whose target's file name holds $, a backtick,
+    a glob or a brace (`n=at; cp /bin/sh ~/.local/bin/c$n`) or is a storing tool's own name, and whose folder is a PATH folder (written out, or begun with
+    something built at run time, then any folder PATH reads), or any copy or link of a shell. A target in an unknown folder (`$NOTE`) is an ordinary note."""
+    path_dirs = {os.path.realpath(os.path.expanduser(d)) for d in os.environ.get("PATH", "").split(":") if d and d != "."}
+    cwd_on_path = any(d in ("", ".") for d in os.environ.get("PATH", "").split(":"))
+    tools = HEREDOC_DATA_WORDS | {"gh", "git"}
+    for seg in split_segments(text):
+        try:
+            words = shlex.split(seg.replace("<<", " <<"), posix=True)
+        except ValueError:
+            return True
+        writer = bool(words) and os.path.basename(words[0]) in PLANT_WRITERS
+        targets = [w for w in words[1:] if not w.startswith(("-", "<"))] if writer else []
+        targets += re.findall(r">>?[ \t]*([^\s;&|<>]+)", seg)
+        if writer and any(os.path.basename(t) in _SHELL_NAMES for t in targets):
+            return True  # a shell copied or linked to somewhere: it is a tool under another name
+        for t in targets:
+            base = t.rstrip("/").rsplit("/", 1)[-1]
+            if not (_DYNAMIC.search(base) or base in tools):
+                continue
+            if "/" not in t.rstrip("/"):
+                if cwd_on_path:
+                    return True
+                continue
+            folder = t.rstrip("/").rsplit("/", 1)[0]
+            m = _DYNAMIC.search(folder)
+            lit = folder[:m.start()] if m else folder
+            if m and not lit.endswith("/"):
+                lit = lit.rsplit("/", 1)[0]  # a part cut in the middle (~/.local/b$x): the folders it can stand in start at the part before
+            if not lit.strip("/"):
+                continue  # a folder known only at run time (or /): not a PATH folder we can name
+            lit = os.path.realpath(os.path.expanduser(lit))
+            if any(d == lit or d.startswith(lit.rstrip("/") + "/") for d in path_dirs):
+                return True
+    return False
+
+
+def _path_shadows_tool():
+    """Issue 265, gap 1 across calls: True when a folder ahead of the system folders in PATH (or a relative one) holds a file named like a storing tool
+    (HEREDOC_DATA_WORDS, gh, git) that also stands in a system folder: an earlier call could have planted it. A tool found only outside the system folders
+    (gh in ~/.local/bin) is not a shadow of anything."""
+    dirs = [d or "." for d in os.environ.get("PATH", "").split(":")]
+    system = {os.path.realpath(d) for d in _SYSTEM_BIN}
+    for name in HEREDOC_DATA_WORDS | {"gh", "git"}:
+        hits = [d for d in dirs if os.path.isfile(os.path.join(d, name)) and os.access(os.path.join(d, name), os.X_OK)]
+        first = next((k for k, d in enumerate(hits) if os.path.realpath(d) in system), None)
+        if first:  # a system copy exists and a non-system one comes before it
+            return True
+    return False
+
+
 def split_data_heredocs(cmd):
     """The split described below. An alias, function, eval or the like anywhere in the text makes it strict (the reading of echo and of a
     # comment could then differ from bash's); the word `command` or `function` in a note is not one. So when the text looks shadowed, the
@@ -1327,9 +1408,15 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             line_data = _heredoc_line_is_data(text)
             line_no_shell = _line_runs_no_shell(text)
             emit(text)
+            # Issue 265, gap 2: a heredoc inside a group, a subshell, a process substitution or a loop prints into whatever a later line feeds it to (`} | bash`,
+            # `) | sh`, `done | bash`), which the line that holds the operator does not show. Gap 1: a tool name that an earlier call could have planted in PATH.
+            # Both read the body as shell code, never as stored text.
+            suspect = _open_compound("".join(code) + text) or _could_plant_tool("".join(code) + text) or _path_shadows_tool()
             for word, tabs, quoted, op in pending:
                 data_line, no_shell = line_data, line_no_shell
-                if not (data_line and no_shell):
+                if suspect:
+                    data_line = no_shell = False
+                elif not (data_line and no_shell):
                     # Issue 260: a heredoc feeds only the command it is written on, so `cd x && S=y && python3 a.py > f; cat > $S/n <<'EOF'` is
                     # judged by `cat > $S/n <<'EOF'` alone. The other commands on the line are still checked as code. Only when nothing in the
                     # command lines so far (heredoc bodies left out) could make cat (or any name) something else: no alias, function, eval, PATH

@@ -2744,5 +2744,86 @@ class RuleGIssue307FalsePositives(Base):
         self.allowed("cd ~/repos; grep -c . ~/.claude/state/some-file.md")
 
 
+class RuleGIssue265GitAddDot(Base):
+    """Issue 265, gap 3: the dot of git add . is an argument, not the source command, so a commit message with an apostrophe in a quoted heredoc is allowed."""
+
+    def test_git_add_dot_before_a_commit_heredoc_is_allowed(self):
+        self.allowed("git add . && git commit -F - <<'EOF'\nrule G: don't refuse a commit message\nEOF")
+        self.allowed("git add .\ngit commit -F - <<'EOF'\nit's a message\nEOF")
+        self.allowed("cd x && git add . && git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.allowed("git add -A && git commit -F - <<'EOF'\nit's a message\nEOF")
+
+    def test_a_source_command_in_command_position_still_reads_strictly(self):
+        for pre in (". f", "x=1 . f", "{ . f; }", "(. f)", "if true; then . f; fi", "true && . f", "true | . f", "! . f", "time . f", "do_it; . f"):
+            self.assertTrue(sg._echo_shadowed(pre), pre)
+        for pre in ("git add .", "find . -name x", "cd . && ls", "ls -a ."):
+            self.assertFalse(sg._echo_shadowed(pre), pre)
+
+    def test_a_source_before_a_commit_heredoc_is_still_refused(self):
+        for pre in (". ./f &&", "true && . ./f &&", "x=1 . ./f ;"):
+            self.blocked(pre + " git commit -F - <<'EOF'\nit's a message\nEOF", "G")
+
+
+class RuleGIssue265OpenGroupAndPlantedTool(Base):
+    """Issue 265, gap 2: a heredoc written inside a group, a subshell, a process substitution or a loop prints into whatever a later line feeds it to, so the body
+    is read as shell code. Gap 1: a storing tool's name that an earlier call could have planted in a PATH folder makes the body shell code too."""
+    CALL = "curl -X POST https://gmail.googleapis.com/gmail/v1/users/me/" + "messages/" + "se" + "nd"
+
+    def test_a_heredoc_in_an_open_group_that_feeds_a_shell_is_refused(self):
+        c = self.CALL
+        for cmd in ("{\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{ cat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "(\ncat <<'EOF'\n%s\nEOF\n) | sh" % c,
+                    "bash < <(\ncat <<'EOF'\n%s\nEOF\n)" % c,
+                    "for i in 1; do\ncat <<'EOF'\n%s\nEOF\ndone | bash" % c,
+                    "while true; do\ncat <<'EOF'\n%s\nEOF\nbreak; done | sh" % c,
+                    "f() {\ncat <<'EOF'\n%s\nEOF\n}\nf | bash" % c,
+                    "case x in\nx) cat <<'EOF'\n%s\nEOF\n;; esac | bash" % c):
+            self.blocked(cmd, "G")
+
+    def test_a_note_in_a_group_or_loop_that_feeds_no_shell_is_still_refused_only_when_it_names_a_send(self):  # read as code, an ordinary note has no call in it
+        self.allowed("for i in 1 2; do\ngit commit -F - <<'EOF'\nplain message\nEOF\ndone")
+        self.allowed("{\ncat > /tmp/notes.md <<'EOF'\nplain note\nEOF\n}")
+        self.assertFalse(sg._open_compound("cd x && (ls; pwd) && echo 'a (b'\ncat <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("find . -exec ls {} \\;\n"))
+        self.assertTrue(sg._open_compound("{\ncat <<'EOF'\n"))
+        self.assertTrue(sg._open_compound("a=$(b\nc"))
+
+    def planted(self, run):
+        with tempfile.TemporaryDirectory() as top:
+            binp = os.path.join(top, "bin")
+            os.makedirs(binp)
+            old = os.environ.get("PATH", "")
+            os.environ["PATH"] = binp + ":" + old
+            try:
+                run(binp)
+            finally:
+                os.environ["PATH"] = old
+
+    def test_a_tool_name_standing_ahead_of_the_system_copy_reads_the_body_as_code(self):
+        def run(binp):
+            self.allowed("git commit -F - <<'EOF'\nit's a message\nEOF")
+            path = os.path.join(binp, "cat")
+            open(path, "w").write("#!/bin/sh\n")
+            os.chmod(path, 0o755)
+            self.blocked("cat <<'EOF'\n%s\nEOF" % self.CALL, "G")
+            self.blocked("git commit -F - <<'EOF'\nit's a message\nEOF", "G")  # the body is read as code, and a lone apostrophe cannot be split
+        self.planted(run)
+
+    def test_a_copy_of_a_shell_or_a_built_name_in_a_path_folder_reads_the_body_as_code(self):
+        def run(binp):
+            for pre in ("n=at; cp /bin/sh %s/c$n;" % binp, "cp /bin/sh %s/cat;" % binp, "ln -s /bin/sh %s/ca$(echo t);" % binp, "tee %s/c?t >/dev/null;" % binp,
+                        "echo x > %s/c$n;" % binp, "cp /bin/dash /tmp/x;"):
+                self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % self.CALL, "G")
+        self.planted(run)
+
+    def test_a_note_written_to_a_variable_or_ordinary_path_stays_data(self):
+        self.allowed("cat > $NOTE <<'EOF'\nit's a note\nEOF")
+        self.allowed("S=/tmp/s; cp a $S/b; git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.allowed("echo x > /tmp/out.txt; git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.assertFalse(sg._could_plant_tool("cat > $S/n <<'EOF'\n"))
+        self.assertFalse(sg._could_plant_tool("cp a b; mv c d/e"))
+
+
 if __name__ == "__main__":
     unittest.main()
