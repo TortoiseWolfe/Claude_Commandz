@@ -104,6 +104,50 @@ class ArchiveRounds(unittest.TestCase):
         self.assertEqual(bad.returncode, 0)
         self.assertEqual(bad.stdout.strip(), "")
 
+    def test_a_newest_round_with_sub_sections_stays_whole(self):
+        # Issue 311: the newest round is one "# Job N" section with "## " sub-sections and a "## Proof" list. The old rule cut at every
+        # "## ", kept only the last sub-section and moved the rest of the open round to the archive. Now the "# " section stays whole.
+        newest = ("# Job 19 newest\nRead for this.\n\n## The call\ncard text\n\n## Second part\nmore\n\n## Proof\n- a\n")
+        text = "QUEUE EMPTY items 3\ncost line\n\n" + newest
+        d = self.folder(**{"report.md": text})
+        self.assertEqual(lar.archive_folder(d, min_bytes=0), [])
+        self.assertEqual((d / "report.md").read_text(), text)
+        self.assertFalse((d / "report-archive.md").exists())
+
+    def test_older_rounds_above_a_newest_hash_round_move_and_the_hash_round_stays_whole(self):
+        newest = "# Job 19 newest\nRead for this.\n\n## The call\ncard text\n\n## Proof\n- a\n"
+        text = "QUEUE EMPTY items 3\ncost line\n\n## Old note one\nx\n\n## Old note two\ny\n\n" + newest
+        d = self.folder(**{"report.md": text})
+        lar.archive_folder(d, min_bytes=0)
+        kept = (d / "report.md").read_text()
+        self.assertEqual(kept, "QUEUE EMPTY items 3\ncost line\n\n" + newest)
+        arch = (d / "report-archive.md").read_text()
+        self.assertEqual(arch, "## Old note one\nx\n\n## Old note two\ny\n\n")
+
+    def test_older_hash_rounds_move_whole_with_their_own_sub_sections(self):
+        text = ("top\n# Job 12 oldest\nopening twelve\n\n## Proof\n- z\n\n"
+                "# Job 15 older\nopening\n\n## Old call\nold card\n\n"
+                "# Job 19 newest\n\n## The call\ncard text\n\n## Proof\n- a\n")
+        d = self.folder(**{"report.md": text})
+        lar.archive_folder(d, min_bytes=0)
+        self.assertEqual((d / "report.md").read_text(), "top\n# Job 19 newest\n\n## The call\ncard text\n\n## Proof\n- a\n")
+        self.assertEqual((d / "report-archive.md").read_text(),
+                         "# Job 12 oldest\nopening twelve\n\n## Proof\n- z\n\n# Job 15 older\nopening\n\n## Old call\nold card\n\n")
+
+    def test_a_hash_round_with_sub_sections_is_not_split_by_a_title_style_file(self):
+        # A "# " title with "## " sections under it is one round too: nothing in it is archived on its own.
+        text = "top\n# Lane status\n\n" + rounds(4)
+        d = self.folder(**{"status.md": text})
+        self.assertEqual(lar.archive_folder(d, min_bytes=0), [])
+        self.assertEqual((d / "status.md").read_text(), text)
+
+    def test_a_hash_line_inside_a_code_fence_is_not_a_round(self):
+        text = "top\n## Round 1\nold\n\n```\n# comment\n```\n\n## Round 2\nnew\n"
+        d = self.folder(**{"report.md": text})
+        lar.archive_folder(d, min_bytes=0)
+        self.assertEqual((d / "report.md").read_text(), "top\n## Round 2\nnew\n")
+        self.assertIn("# comment", (d / "report-archive.md").read_text())
+
     def test_a_link_in_place_of_the_archive_or_the_notes_file_is_never_written_through(self):
         # A lane can write in its own folder; the hub must not follow a link it left there (security review of issue 128).
         text = "QUEUE EMPTY\n\n" + rounds(4)

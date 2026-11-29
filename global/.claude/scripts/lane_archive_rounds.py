@@ -6,10 +6,12 @@ A lane adds one "## " section to those two files for every round and nothing too
 written handoff.md and before it is cleared, so the fresh session re-reads line 1, the lines above the first round and the open round only.
 
 Rule, the same for both files:
-  - the lines before the first "## " heading stay (line 1 is always among them: it is the word the hub reads);
-  - the last "## " section is the open round and stays;
-  - every earlier section is appended, unchanged, to <name>-archive.md in the same folder, and leaves the file;
-  - a "## " line inside a code fence is not a heading;
+  - a round is a "# " section with every "## " sub-section and "## Proof" list under it (issue 311), or a "## " section above the
+    first "# " heading;
+  - the lines before the first round heading stay (line 1 is always among them: it is the word the hub reads);
+  - the last round is the open round and stays whole;
+  - every earlier round is appended, unchanged and whole, to <name>-archive.md in the same folder, and leaves the file;
+  - a heading line inside a code fence is not a heading;
   - a file under --min-bytes (default 4096) or with fewer than two sections is not touched;
   - the file's modified time is kept, so lane_watch.sh does not read the rewrite as a new report.
 The archive is written first and the notes file is replaced after, so a crash can repeat a section in the archive but never lose one.
@@ -28,14 +30,30 @@ NAMES = ("report.md", "status.md")
 DEFAULT_MIN_BYTES = 4096
 
 
+def _first_hash_heading(lines):
+    """Index of the first "# " heading after line 1 and outside a code fence, or None."""
+    fenced = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif i > 0 and not fenced and line.startswith("# "):
+            return i
+    return None
+
+
 def split_rounds(text):
-    """-> (head, [section, ...]); every piece keeps its own newlines, so head + sections joined is the text."""
+    """-> (head, [section, ...]); every piece keeps its own newlines, so head + sections joined is the text.
+
+    A "# " heading starts a round and keeps every "## " sub-section under it, "## Proof" included. A "## " heading starts a round only
+    above the first "# " heading (issue 311: a "# Job N" round with sub-sections was cut at each "## " and the open round half-moved)."""
     lines = text.splitlines(keepends=True)
+    first_hash = _first_hash_heading(lines)
     heads, sections, fenced = [], [], False
     for i, line in enumerate(lines):
         if line.lstrip().startswith("```"):
             fenced = not fenced
-        if i > 0 and not fenced and line.startswith("## "):
+        starts = line.startswith("# ") or (line.startswith("## ") and (first_hash is None or i < first_hash))
+        if i > 0 and not fenced and starts:
             sections.append([line])
         elif sections:
             sections[-1].append(line)
