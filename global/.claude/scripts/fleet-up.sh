@@ -28,6 +28,10 @@
 #                                 the machine went down, so a retry judges that lane's hand-off against its own outage), the record carries a STEP FOR
 #                                 JONATHAN line ("run: ssh-add"), and every later run retries them quietly (no record, no inbox line) until an agent works.
 #                               - long jobs in ~/.config/afa/services.tsv (see examples/services.tsv.example)
+#                                 A job in a Docker container (columns 6 and 7) counts as up only when it has stayed Running over a minute with its RestartCount
+#                                 not climbing and no empty bind mount; otherwise it is removed and recreated, never `docker start`ed (30 Nov 2026).
+#                               - a lane is not restarted over a scratch folder under /tmp/claude-<uid> that another user (root) owns: the record names it and
+#                                 the chown to run (30 Nov 2026; two folders came back root-owned after the 29 Nov boot, the root writer was not found)
 #                             It adds one line to this machine's inbox (peer-inbox.md off NX-01, hub-inbox.md on NX-01) so /prep shows it.
 #                             The record reaches the other machine only through the notes route, which here makes Gmail drafts and never
 #                             sends, so it cannot run unattended; the other machine reads its peer's heartbeat instead (below).
@@ -311,6 +315,20 @@ if ! [[ "$stop_epoch" =~ ^[0-9]+$ ]]; then stop_epoch=$(iso_epoch "$boot_iso" 2>
 fresh_secs=$(( ${FLEET_HANDOFF_HOURS:-3} * 3600 ))
 mtime() { stat -c %Y -- "$1" 2>/dev/null; }
 
+scratch_not_ours() {  # <lane folder> <hand-off folder>: print the first scratch path under /tmp/claude-<uid> that another user owns, else nothing
+  # Claude names a lane's scratch folder after its working folder with "/", "." and "_" turned into "-". Check the top folder and both candidates,
+  # two levels deep. FLEET_TMP and FLEET_OWNER_UID are test hooks.
+  local root="${FLEET_TMP:-/tmp}/claude-$(id -u)" uid=${FLEET_OWNER_UID:-$(id -u)} d m hit
+  [ -d "$root" ] || return 0
+  hit=$(find "$root" -maxdepth 0 ! -uid "$uid" -print -quit 2>/dev/null)
+  for d in "$1" "$2"; do
+    [ -n "$hit" ] && break
+    m="$root/$(printf '%s' "$d" | tr '/._' '---')"
+    [ -d "$m" ] && hit=$(find "$m" -maxdepth 2 ! -uid "$uid" -print -quit 2>/dev/null)
+  done
+  printf '%s' "$hit"
+}
+
 restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off is fresh
   local name=$1 row dir model billing eff conn recyc rep ent pmcp adirs hand args out ad hm rm_
   row=$(awk -F'\t' -v n="$name" '$2==n{r=$0} END{if(r)print r}' "$LANES/index.tsv" 2>/dev/null)
@@ -330,6 +348,12 @@ restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off 
   fi
   case "$billing" in console|subscription) ;; *) note_back "lane $name: not restarted, it ran on engine $billing (start it by hand)"; return ;; esac
   [ -d "$dir" ] || { note_back "lane $name: not restarted, folder $dir is gone"; return; }
+  # Claude Code keeps a scratch folder a lane under /tmp/claude-<uid>. After the 29 Nov 2026 boot two of them were owned by root (the cause was
+  # not found), and a lane over a root-owned folder cannot write there and stops at its first tool call. Refuse, and say what to run.
+  local bad; bad=$(scratch_not_ours "$dir" "$hand")
+  if [ -n "$bad" ]; then
+    note_back "lane $name: not restarted, $bad is not owned by $(id -un) (Claude Code could not write its scratch files there). Fix, then the next run restarts it: sudo chown -R $(id -un):$(id -gn) $bad"; return
+  fi
   local note; note=$(mktemp "$rec_dir/.restart-note.XXXXXX")
   printf 'The machine restarted at %s after a power or Windows stop. Read your hand-off and carry on from the next step it names.\n' "$(pretty "$now")" >"$note"
   args=(--restart --claude-because "restart after the machine went down; same engine as before")
@@ -381,12 +405,62 @@ else
     || note_back "tmux session $SESSION could not be created"
 fi
 
-if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder, check command, start command
-  while IFS=$'\t' read -r sname senabled sdir scheck sstart; do
+# A service that runs in a Docker container may name it (column 6). "Up" is then not enough: Docker's restart policy can start a container at
+# boot before Docker Desktop has mounted the host folders, and the container crash-loops on an empty bind mount while `docker inspect` still says
+# Running (stream-push-run, 29 Nov 2026: 144 restarts, called "already running"). A container counts as up only when it has been Running for over a
+# minute, its RestartCount has not climbed since the last run (state/fleet-up.restartcounts), and no bind mount is empty inside it while the host
+# folder has files. container_health prints "ok", "absent" (no such container), "down" (not Running) or "bad: <why>".
+CONTAINER_MIN_UP=${FLEET_CONTAINER_MIN_UP:-60}
+restartcounts="$STATE/fleet-up.restartcounts"
+saved_restarts() { awk -F'\t' -v n="$1" '$1==n{print $2}' "$restartcounts" 2>/dev/null | tail -1; }
+save_restarts() {  # <name> <count>: keep one line a container
+  [ "$dry" = 1 ] && return 0
+  { grep -v "^$1"$'\t' "$restartcounts" 2>/dev/null; printf '%s\t%s\n' "$1" "$2"; } | atomic_write "$restartcounts"
+}
+container_health() {  # <container>
+  local c=$1 info running started count was se up mounts src dst first
+  info=$(timeout 20 docker inspect -f '{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}' "$c" 2>/dev/null) || { echo absent; return; }
+  IFS='|' read -r running started count <<<"$info"
+  count=${count:-0}; was=$(saved_restarts "$c"); save_restarts "$c" "$count"
+  [ "$running" = true ] || { echo down; return; }
+  se=$(iso_epoch "$started"); [ -n "$se" ] || se=$now
+  up=$((now - se))
+  if [ "$up" -le "$CONTAINER_MIN_UP" ]; then echo "bad: up only ${up}s (needs over ${CONTAINER_MIN_UP}s), restart count $count"; return; fi
+  if [ -n "$was" ] && [ "$count" -gt "$was" ] 2>/dev/null; then echo "bad: restart count climbed from $was to $count since the last run"; return; fi
+  mounts=$(timeout 20 docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$c" 2>/dev/null)
+  while IFS='|' read -r src dst; do
+    [ -n "$src" ] && [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null | head -1)" ] || continue
+    first=$(timeout 20 docker exec "$c" ls -A "$dst" 2>/dev/null | head -1)
+    if [ -z "$first" ]; then echo "bad: bind mount $src is empty inside the container at $dst (the host folder has files)"; return; fi
+  done <<<"$mounts"
+  echo ok
+}
+
+if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder, check command, start command, [container name or -], [recreate command]
+  while IFS=$'\t' read -r sname senabled sdir scheck sstart scont srecreate; do
     case "$sname" in ''|'#'*) continue ;; esac
     sdir=${sdir/#\~/$HOME}
-    if [ -n "$scheck" ] && (cd "$sdir" 2>/dev/null && bash -c "$scheck" >/dev/null 2>&1 8>&- 9>&-); then note_back "service $sname: already running"; continue; fi
+    chealth=""
+    if [ -n "${scont:-}" ] && [ "$scont" != - ]; then chealth=$(container_health "$scont"); fi
+    if [ -n "$scheck" ] && (cd "$sdir" 2>/dev/null && bash -c "$scheck" >/dev/null 2>&1 8>&- 9>&-); then
+      case "$chealth" in
+        bad:*) ;;   # the check passed but the container is crash-looping or has an empty mount: treat it as down
+        *) note_back "service $sname: already running"; continue ;;
+      esac
+    fi
     if [ "$senabled" != 1 ]; then note_back "service $sname: down, left alone (disabled in services.tsv; it waits for Jonathan's word)"; continue; fi
+    case "$chealth" in bad:*) note_back "service $sname: container $scont is not really up (${chealth#bad: })" ;; esac
+    if [ -n "$chealth" ] && [ "$chealth" != ok ]; then
+      # A container never comes back with `docker start`: that reuses the bind mounts it was created with, empty ones included. Recreate it.
+      if [ -z "${srecreate:-}" ] || [ "$srecreate" = - ]; then
+        note_back "service $sname: container $scont is ${chealth%%:*} and services.tsv has no recreate command (column 7); left alone, because docker start would reuse its mounts"; continue
+      fi
+      if [ "$dry" = 1 ]; then echo "would remove container $scont and recreate service $sname in $sdir: $srecreate"; continue; fi
+      [ "$chealth" = absent ] || timeout 60 docker rm -f "$scont" >>"$LOGF" 2>&1 8>&- 9>&-
+      save_restarts "$scont" 0
+      if (cd "$sdir" 2>&1 && bash -c "$srecreate") >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname: container $scont recreated"; else note_back "service $sname: recreate command failed (see fleet-up.log)"; fi
+      continue
+    fi
     if [ "$dry" = 1 ]; then echo "would start service $sname in $sdir: $sstart"; continue; fi
     if (cd "$sdir" 2>&1 && bash -c "$sstart") >>"$LOGF" 2>&1 8>&- 9>&-; then note_back "service $sname started"; else note_back "service $sname: start command failed (see fleet-up.log)"; fi
   done <"$CONF/services.tsv"
