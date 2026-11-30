@@ -956,11 +956,18 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     lead = os.path.basename(words[0]) if words else ""
     prose = (lead in ECHO_WORDS or lead in HEREDOC_DATA_WORDS or (lead == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH)
              or (lead == "git" and len(words) > 1 and words[1] in GMAIL_GIT_QUOTING)) and not re.search(r"\$|[<>]\(|`", seg) and prose_ok  # any $ expansion (${ cmd; } too), or a shell later in the line that the text could be piped to, ends the prose exemption
+    n_own = len(words)  # the words of the segment itself; the pieces of its spaced words follow them, each spaced word's pieces together (piece_group: which one)
+    piece_group = []
     if not prose:
         # (the same word twice is one word: a row the shell could not split is cut at every quote above, and each cut repeats the words in front of it, so six
         # quoted strings with spaces and a lone apostrophe made 33 of them and passed the cap below; hub job 30 Nov 2026)
         spaced = list(dict.fromkeys(w for w in words if re.search(r"\s", w)))
-        words = words + [piece for w in spaced for piece in re.split(r"[\s;&|]+", w) if piece]
+        n_own = len(words)
+        for gi, w in enumerate(spaced):
+            for piece in re.split(r"[\s;&|]+", w):
+                if piece:
+                    words.append(piece)
+                    piece_group.append(gi)
         # Security review of PR 266: the text of a bash -c word or a here-string is a command line of its own, so its own cd words set the folder for
         # what follows it; it is read again as segments (two levels deep at most, and not past a size that fits the hook's time)
         if spaced and level < 2:
@@ -1055,9 +1062,17 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     # (the archiver is read past NAME=value words and an env wrapper: FOO=1 tar czf o -C $D . and env -i tar czf o -C $D . are the same command as tar czf o -C $D .)
     ai = _archiver_index(words)
     alead = os.path.basename(words[ai]) if ai < len(words) else ""
+    # Blind review of PR 365: a -C is an archiver's only when it and the archiver word stand in the same group of words (the segment's own words, or the pieces of
+    # one spaced word), and never when the command itself is git or make, whose -C runs the command in DIR and reads nothing of it (git -C "$WT" add tools/zip)
+    own_lead = os.path.basename(words[ci]).lstrip("({!") if ci < len(words) else ""
+
+    def word_group(k):
+        return -1 if k < n_own else (piece_group[k - n_own] if k - n_own < len(piece_group) else -2)
     for i, w in enumerate(words):
-        if alead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z"):
+        if alead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z") or own_lead in ("git", "make", "gmake"):
             break
+        if word_group(i) != word_group(ai):
+            continue
         if w in ("-C", "--directory") and i + 1 < len(words):
             start, after, holder = words[i + 1], i + 2, i + 1
         elif w.startswith("--directory="):
@@ -1065,7 +1080,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         else:
             continue
         if "$" in start or "`" in start:
-            if _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
+            # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
+            fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
+            if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
                 continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
             return True  # a folder this text does not say
         base_dir = os.path.expanduser(gmail_norm(start))

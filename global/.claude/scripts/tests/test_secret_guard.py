@@ -3833,6 +3833,21 @@ class RuleGBandTracksGrepWithPython(Base):
                   'git archive HEAD t | tar -x -C $L/w/h'):
             self.allowed('cd /tmp/r; L=/h; ' + c)
 
+    def test_a_c_of_git_or_make_is_not_a_tar_c(self):
+        """Blind review of PR 365: the archiver word is looked for anywhere in the segment, so an archiver NAME in a commit message (a piece of a quoted word) or
+        a path (tools/zip) or an argument (make tar) made git's and make's own -C DIR read as a tar -C and refused; all three were allowed on main."""
+        for c in ('git -C "$WT" commit -m "ship the release zip"', 'git -C "$WT" add tools/zip', 'make -C "$DIR" tar', 'git -C $WT commit -m "tar the logs"',
+                  'make -C "$DIR" zip', 'git -C "$WT" log --oneline -- tools/tar'):
+            self.allowed('cd /tmp/r; WT=/h; DIR=/h; ' + c)
+
+    def test_a_tar_run_by_xargs_parallel_or_find_exec_gets_no_exemption(self):
+        for c in ('echo a.tar | xargs tar -x -C $D', 'ls | xargs -n1 tar -x -C $D', 'find . -name "*.tar" -exec tar -x -C $D {} \\;', 'parallel tar -x -C $D ::: a.tar'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+
+    def test_a_c_in_front_of_an_archiver_wrapper_is_still_refused(self):
+        for c in ('env -C $D tar czf o.tgz .', 'nice -n 5 tar czf o.tgz -C $D .', 'FOO=1 tar czf o.tgz -C $D .', 'env tar czf o.tgz -C $D .'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+
     def test_tar_reading_a_variable_folder_is_still_refused(self):
         for c in ('tar -c -C $D .', 'tar -czf o.tgz -C $D .', 'tar czf o.tgz -C $D .', 'tar -t -C $D', 'tar -d -C $D', 'tar --create -C $D .', 'tar -C $D -cf o.tar x',
                   'tar -r -C $D x', 'tar -u -C $D x', 'tar -C $D', 'tar -xcf o.tar -C $D .', 'tar --diff -C $D'):
