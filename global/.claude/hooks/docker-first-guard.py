@@ -117,8 +117,9 @@ HEREDOC_SUBSTITUTION = re.compile(r"(?<!\\)\$\((.*?)\)|(?<!\\)`([^`]*)`")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # A heredoc operator, found in text whose quoted strings, arithmetic and comments are already masked
 # (a quoted delimiter shows as QQQQQ). The delimiter is the whole shell word after <<, quotes anywhere
-# in it included. <<< (herestring) and 1<<2 are not heredocs.
-HEREDOC_OP = re.compile(r"(?<![<\d])<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
+# in it included. <<< (herestring) is not a heredoc; N<<WORD is (a file number before it, as in 0<<'A'),
+# and so is the 1<<2 of `let x=1<<2`: arithmetic inside $(( )) is blanked by mask first.
+HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
@@ -571,6 +572,8 @@ def strip_substitution_heredocs(command, cwd, exemptions):
             continue
         if re.search(r"\\['\"]", command[:p]):
             continue  # an escaped quote before it: the two readers of quotes could disagree
+        if HEREDOC_OP.search(mask(command[:p])):
+            continue  # a heredoc opened earlier and left in the text (strip_heredocs found no end for it): bash may be inside its body
         if "#" in view[command.rfind("\n", 0, p) + 1:p]:
             continue  # a # earlier on this line may start a comment bash reads, as in (true)#$(cat <<'EOF': the strict reading
         nl = command.find("\n", p)

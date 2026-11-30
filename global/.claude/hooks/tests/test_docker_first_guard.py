@@ -709,6 +709,13 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("case x in a | b ) npm test;; esac")
         self.allowed("case x in a | b ) echo npm;; esac")
 
+    def test_a_heredoc_with_a_file_number_hides_nothing(self):
+        # blind review round 6: 0<<'A' opens a heredoc whose body holds the later $( ; line 5 then runs
+        self.refused("cat 0<<'A'\n\"$(cat <<'EOF'\n\"\nA\nnpm test\nEOF\necho \\)")
+        self.refused("cat 0<<'A'\ncat <<'B'\nA\nnpm test\nB")
+        self.refused("cat 2<<-'A'\n\"$(cat <<'EOF'\n\"\n\tA\nnpm test\nEOF\necho \\)")
+        self.allowed("cat 0<<'A'\nuses npm here\nA")
+
     def test_a_hash_before_the_substitution_on_its_line_keeps_the_strict_reading(self):
         # blind review round 5: (true)#$(cat <<'EOF' is a subshell then a comment, so no heredoc opens and the next line runs
         self.refused("(true)#$(cat <<'EOF'\nnpm test; (\nEOF\n)")
