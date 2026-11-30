@@ -12,7 +12,7 @@
 #   - a watched lane's report.md (newest ~/.claude/state/lanes/<date>-<name>/report.md) is new or changes
 #   - a watched lane ends a turn without a new report (see turn_done_time), i.e. it may be asking the hub. Not a turn that only answered a
 #     Monitor progress event and asked nothing (lane.sh --turn says monitor): a lane watching a long download would wake the hub every tick.
-#   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
@@ -403,7 +403,8 @@ line1_class() {
 
 # A step for Jonathan with no link. step_url_check <lane> (no subshell: it sets hit and other) looks at the lane's report.md: when line 1 starts
 # with STEP-FOR-JONATHAN and holds no https:// URL, it names the lane to the hub ("step without URL: <lane>") and types a note into the lane
-# through lane.sh --send asking it to rewrite line 1 with the URL. Once per distinct line 1, so a lane that rewrites it is checked again.
+# through lane.sh --send asking it to rewrite line 1 with the URL (or, for a step he runs in a terminal, a ! command and the verdict line to
+# read: issue 202, below). Once per distinct line 1, so a lane that rewrites it is checked again.
 # 26 Oct 11:52 AM, Jonathan, after a relayed lane step reached him with no link: "so you are asking me to do something with out givng me the
 # url to do it, again".
 step_url_check() {
@@ -416,12 +417,19 @@ step_url_check() {
   # http://localhost pass there (the host word must end at a character that is not part of a host name: localhost.example.com does not).
   # NX-01, a missing machine file and any other name keep the https:// rule.
   if [ "$(cat "$HOME/.config/afa/machine" 2>/dev/null)" = NCC-74656 ] && [[ $first =~ http://(127\.0\.0\.1|localhost)(:[0-9]+)?([^A-Za-z0-9._:@-]|$) ]]; then return 0; fi
+  # Issue 202 (25 Nov 2026: a terminal step had no page, the lane invented a raw JSON link, Jonathan: "that page is just a wall of json?"): a step that
+  # runs in the terminal passes with no link when it names a command to run, a word starting with ! (as in "run !bash launch.sh", also written
+  # in backticks, quotes or brackets), and, after that command, the verdict to read afterward: capitals, a colon, then a capital word (RESULT: PASS)
+  # or a bare capital PASS, FAIL or OK (what install_scripts.py and install_docker_first_guard.py print). A command alone, a verdict alone, a
+  # verdict before the command and a trailing ! ("run it now!") are sent back.
+  local cmd_re=$'(^|[[:space:](`"\'])![A-Za-z./~]' verdict_re='[A-Z]{3,}:[[:space:]]+[A-Z]{2,}|(^|[^A-Za-z0-9_])(PASS|FAIL|OK)([^A-Za-z0-9_]|$)'
+  if [[ $first =~ $cmd_re ]] && [[ ${first#*"${BASH_REMATCH[0]}"} =~ $verdict_re ]]; then return 0; fi
   sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
   mark="$recycle_dir/.stepurl-$l"
   [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
-  "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL." >/dev/null 2>&1 || true
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL. A step he runs in a terminal has no page: for that one, line 1 names the command to run starting with ! and the verdict line he reads afterward (for example: run !bash ~/.claude/scripts/launch.sh, then read its last line, RESULT: PASS). Never invent a link for a step that has no page." >/dev/null 2>&1 || true
   hit=1; other=1
 }
 

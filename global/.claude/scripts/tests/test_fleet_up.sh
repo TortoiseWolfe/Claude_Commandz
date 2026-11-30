@@ -49,7 +49,8 @@ setup() {  # <machine>
   export POWERSHELL="$T/bin/ps" TMUX_BIN="$T/bin/tmux" LANE_SH="$T/bin/lane.sh"
   S=$HOME/.claude/state
 }
-run() { FLEET_NOW=$NOW bash "$HERE/fleet-up.sh" "$@"; }
+# FLEET_BOOT_EPOCH is when this Linux machine started; by default it is after every fake clock here, so older tests still see a restart
+run() { FLEET_NOW=$NOW FLEET_BOOT_EPOCH=${FLEET_BOOT_EPOCH:-$((NOW + 1))} bash "$HERE/fleet-up.sh" "$@"; }
 NOW=1793200000
 addlane() {  # <name> [with-handoff] [extra folders, colon list: index column 15]
   # Hand-off folders are dated (<date>-<name>); column 7 of the index row names the folder's report.md. A hand-off is written at HAND_AT
@@ -391,6 +392,33 @@ lane_guard_setup; rmdir "$LANE_SCRATCH/sub" "$LANE_SCRATCH"; : >"$FAKE_DIR/lane.
 run
 check "a lane with no scratch folder yet is restarted" 'grep -q -- "--restart.* own " $FAKE_DIR/lane.log'
 unset FLEET_TMP
+
+# 6b. a quiet heartbeat is not an outage when nothing restarted (30 Nov 2026: overload plus IgnoreNew made the stamp late; the machine had been up for hours)
+stall_setup() {
+  setup NCC-74656
+  addlane 2026-10-28-alpha handoff; printf '2026-10-28-alpha\n' >"$S/lanes/live.tsv"; touch "$FAKE_DIR/session"
+  printf '%s\n' "BOOT=2026-10-28T08:00:00" >"$FAKE_WIN"; printf '%s\n' "2026-10-28T08:00:00" >"$S/fleet-up.boot"
+  printf '%s\n' "$((NOW - 1500))" >"$S/heartbeat"
+}
+norec() { [ ! -d "$S/recovery" ] || [ -z "$(ls "$S/recovery")" ]; }
+stall_setup; : >"$FAKE_DIR/lane.log"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "stale heartbeat, machine up since before it: no record" 'norec'
+check "stale heartbeat, machine up since before it: no inbox line" '[ ! -e $S/peer-inbox.md ]'
+check "stale heartbeat, machine up since before it: no lane restarted" '! grep -q -- "--restart" $FAKE_DIR/lane.log 2>/dev/null'
+check "stale heartbeat, machine up since before it: the log says why" 'grep -q "no restart: not an outage" $S/fleet-up.log'
+stall_setup; printf '%s\n' "$((NOW - 1500))" >"$S/heartbeat.gap"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "a gap file from a stall is removed" '[ ! -e $S/heartbeat.gap ] && norec'
+stall_setup
+FLEET_BOOT_EPOCH=$((NOW - 600)) run
+check "stale heartbeat, machine started after it: a record" '! norec'
+stall_setup; rm -f "$FAKE_DIR/session"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "stale heartbeat, lanes session gone: a record" '! norec'
+stall_setup; printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "stale heartbeat, Windows booted since the last run: a record" '! norec'
 
 # 7. bad flag
 bash "$HERE/fleet-up.sh" --nope >/dev/null 2>&1; check "unknown flag exits 2" '[ $? = 2 ]'

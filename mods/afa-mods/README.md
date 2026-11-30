@@ -81,6 +81,12 @@ the volumes of a compose stack; the service of a deploy. When the words cannot s
 `can't tell what this touches: <why>`; it is never empty and never a code fragment. The lines are built in
 `src/touches.ts`; `HELD_KINDS` in `src/lib.ts` lists every rule, and `src/touches.test.ts` fails if a rule has no
 description or a sample command gives no targets.
+A recursive delete sent through `powershell.exe`, `pwsh` or `cmd.exe` from Bash is held under the same `rm -rf` rule (issue 136; 22 Nov a scratch
+delete held as `rm -rf "$S"` ran when sent as `Remove-Item -LiteralPath $s -Recurse -Force`): `Remove-Item` and its aliases `ri`, `rm`, `rmdir`, `rd`, `del`
+with `-Recurse` (or an abbreviation), `rd`/`rmdir`/`del /s`, and `[System.IO.Directory]::Delete(path, $true)`. It passes only when every target is written
+out in full inside a Windows Temp folder (`...\AppData\Local\Temp\x`, `C:\Windows\Temp\x`, `C:\Temp\x`) and, if it has backslashes, was in quotes (bash
+drops the backslashes of an unquoted word). A variable, pattern, relative word, `..`, path outside Temp or a flag the check does not know holds, and an
+unwatched lane is refused with the reason. Tests: `src/windelete.test.ts` and two in `src/hooks.test.ts`.
 An `rm -rf` inside `docker run` or `docker compose run` is read through the container's `-v`, `--volume` and `--mount`
 flags (`src/lib.ts`, `mapRmTargets`). A path under a Docker volume (a named one, an anonymous one, tmpfs) is not a
 host deletion and is not held; the volume's own data is outside this check, so an `rm` of a volume that holds a database
