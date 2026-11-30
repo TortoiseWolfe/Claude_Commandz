@@ -755,6 +755,13 @@ class MessageHeredocInsideASubstitutionIsText(Base):
                      'git config gpg.program sh; git commit -S -m ', 'git tag -s v1 -m ', 'export GIT_EDITOR=sh; git commit -m ',
                      'git config commit.gpgsign true; git commit -m ', 'gh pr create -e --body ', 'gh pr create --web --body '):
             self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (head, body))
+        # security review of round 13: an abbreviated long flag, a flag after the message, a redirection that writes git's config
+        for head in ('git commit --edi -m ', 'git commit --gpg -m ', 'git commit --fix=amend:HEAD -m ', 'git tag --sig v1 -m ',
+                     'echo "[core]\neditor=sh" >> .git/config; git commit -m ', 'git diff --output=x; git commit -m '):
+            self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (head, body))
+        for tail in (' -e', ' --edi', ' --gpg-sign', ' -S', ' --no-verify --edit'):
+            self.refused('git commit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"%s' % (body, tail))
+        self.allowed('git commit --no-verify -m "$(cat <<\'EOF\'\n%s\nEOF\n)" --no-edit && git push' % body)
         self.allowed('git add a b && cd /tmp && git commit --amend --no-edit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.refused('git -c alias.t="$(cat <<\'EOF\'\n!echo %s\nEOF\n)" t' % body)
         # the message forms still read as text

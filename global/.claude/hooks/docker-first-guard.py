@@ -567,16 +567,24 @@ def simple_prefix(text):
 
 
 _HARMLESS_BEFORE = frozenset({"cd", "echo", "true", "ls", "pwd", "git"})
-_GIT_PLAIN = frozenset({"add", "rm", "mv", "status", "diff", "log", "restore", "stash", "show", "branch", "switch", "checkout"})
-# git commit/tag flags that make git run a program on the message: an editor or a signing program (a short-flag cluster too)
-_GIT_RUNS_PROGRAM = re.compile(r"-[A-Za-z]*[eSsu][A-Za-z]*|--(?:edit|fixup|squash|gpg-sign|sign|local-user|no-verify-signatures|template)(?:=.*)?|-S.*|-u.*")
+_GIT_PLAIN = frozenset({"add", "rm", "mv", "status", "restore", "stash", "switch", "checkout"})
+# The only flags a message command may carry (git also accepts any unique prefix of a long flag, --edi, --gpg, so a list of the
+# dangerous ones cannot be complete: every flag that is not named here keeps the strict reading). A word that does not start with - is
+# a value or an operand. An editor (-e) or a signing program (-S, -s, -u) would receive the message and is a program git runs.
+_GIT_FLAGS = frozenset({"-m", "--message", "--message=", "-a", "--all", "--amend", "--no-edit", "--allow-empty", "--no-verify", "-n",
+                        "-q", "--quiet", "--annotate", "-f", "--force"})
+_GH_FLAGS = frozenset({"-t", "--title", "--title=", "-b", "--body", "--body=", "-B", "--base", "--base=", "-H", "--head", "--head=", "-R", "--repo",
+                       "--repo=", "-l", "--label", "--label=", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-d", "--draft"})
 _MESSAGE_FLAGS = frozenset({"-m", "--message", "--message=", "-b", "--body", "--body=", "-t", "--title", "--title="})
 
 
-def message_owner(prefix):
+def message_owner(prefix, after=()):
     """True when the command that owns the `"$(` after prefix takes it as message text, which it never runs: git commit or
     git tag -m/--message, gh pr|issue create|comment|edit with a body or title flag, lane.sh --send NAME. Anything else (bash -c,
-    eval, x=..., git -c alias.t=!..., sudo, xargs, trap) may run its argument, so the body keeps the strict reading."""
+    eval, x=..., git -c alias.t=!..., sudo, xargs, trap) may run its argument, so the body keeps the strict reading.
+    `after` is the words that follow the closing quote of the message: they are flags of the same command and are checked too."""
+    if ">" in prefix:
+        return False  # a redirection can write a git config or a hook before the command runs
     segments = split_segments(prefix)
     tokens = get_tokens(segments[-1]) if segments else []
     if not tokens:
@@ -600,12 +608,11 @@ def message_owner(prefix):
             i += 2  # -C DIR only changes the folder; -c NAME=VALUE can name a program, so it is not skipped
         if not (i < len(tokens) and tokens[i] in ("commit", "tag")):
             return False
-        # an editor (-e, --fixup, --squash) or a signing program (-S, -s, -u) receives the message and is a program git runs
-        return not any(_GIT_RUNS_PROGRAM.fullmatch(t) for t in tokens[i + 1:])
+        return all(not t.startswith("-") or t in _GIT_FLAGS for t in list(tokens[i + 1:]) + list(after))
     if name == "gh":
         if not (len(tokens) >= 4 and tokens[1] in ("pr", "issue") and tokens[2] in ("create", "comment", "edit")):
             return False
-        return not any(t in ("-e", "--editor", "-w", "--web") for t in tokens[3:])
+        return all(not t.startswith("-") or t in _GH_FLAGS for t in list(tokens[3:]) + list(after))
     return False
 
 
@@ -698,6 +705,17 @@ def strip_substitution_heredocs(command, cwd, exemptions):
                 depth -= 1
         if close is None or CASE_WORD.search(mask(rest[:close])):
             continue  # a case pattern's ) would end the count early
+        # What follows the message's closing quote on its line are more words of the same command (-e, --edi, --gpg-sign): they are
+        # held to the same flag list. Anything but a plain separator or word after `)"` keeps the strict reading.
+        if not rest[close + 1:close + 2] == '"':
+            continue
+        line_tail = rest[close + 2:].split("\n", 1)[0]
+        tail_words = []
+        if line_tail.strip() and not SEPARATOR.match(line_tail.lstrip()):
+            tail_segments = split_segments(line_tail)
+            tail_words = get_tokens(tail_segments[0]) if tail_segments else []
+        if not message_owner(command[:p - 1], tail_words):
+            continue
         for text, folder in ((head, cwd), (rest[:close], cwd_after(head, cwd))):
             if text.strip():
                 reason = check_command_text(text, folder, exemptions)
