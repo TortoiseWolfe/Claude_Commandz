@@ -577,6 +577,7 @@ _GH_FLAGS = frozenset({"-t", "--title", "--title=", "-b", "--body", "--body=", "
                        "--repo=", "-l", "--label", "--label=", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-d", "--draft"})
 _GIT_VALUE_FLAGS = frozenset({"-m", "--message"})
 _GH_VALUE_FLAGS = frozenset({"-t", "--title", "-b", "--body", "-B", "--base", "-H", "--head", "-R", "--repo", "-l", "--label", "-a", "-r", "-m", "--milestone"})
+_VALUE_EXPANDS = re.compile(r"[$*?{~`\\]")
 _EXPANDS = re.compile(r"[$*?\[\]{}~`\\]")
 
 
@@ -587,6 +588,8 @@ def _flags_ok(words, allowed, value_flags):
     for t in words:
         if prev in value_flags:
             prev = ""
+            if _VALUE_EXPANDS.search(t):
+                return False  # an unquoted $X as a value is split into words by bash, and a word may be a flag
             continue
         if t.startswith("-"):
             if t not in allowed:
@@ -725,8 +728,8 @@ def strip_substitution_heredocs(command, cwd, exemptions):
                     close = i
                     break
                 depth -= 1
-        if close is None or CASE_WORD.search(mask(rest[:close])):
-            continue  # a case pattern's ) would end the count early
+        if close is None or rest[:close].strip():
+            continue  # the message shape holds only the heredoc: any word between the closing row and the ) (echo $(true)#)"; npm test) keeps the strict reading
         # What follows the message's closing quote on its line are more words of the same command (-e, --edi, --gpg-sign): they are
         # held to the same flag list. Anything but a plain separator or word after `)"` keeps the strict reading.
         if not rest[close + 1:close + 2] == '"':
@@ -738,9 +741,23 @@ def strip_substitution_heredocs(command, cwd, exemptions):
         if re.search(r"""[|<>$`\\'"*?\[\]{}~()&]""", flag_text):
             continue  # a quote, expansion, glob, redirection or continuation among the flag words: the strict reading
         later_text = full_tail[len(flag_text):]
-        # The message must not feed a shell: `git commit -m ... | sh`, `&& git log -1 --format=%B | sh`, `eval`, `source`, `xargs`.
-        if re.search(r"[<>]|(?<!\|)\|(?!\|)|\b(?:eval|source|xargs|sh|bash|zsh|dash|ksh)\b", later_text):
-            continue
+        # Nothing may feed on the message (`| sh`, `&& git log -1 --format=%B | sh`, eval "$(..)"): what follows is either nothing or
+        # plain statements of a short list, with no expansion, pipe or redirection. A list of the ways to run text cannot be complete.
+        if later_text.strip():
+            if re.search(r"[$`<>\\]|(?<!\|)\|(?!\|)", later_text):
+                continue
+            later_ok = True
+            for later_segment in split_segments(later_text):
+                words = get_tokens(later_segment)
+                if not words:
+                    continue
+                first = os.path.basename(words[0])
+                if first not in ("git", "true", "echo", "cd", "ls", "pwd") or (
+                        first == "git" and (len(words) < 2 or words[1] not in _GIT_PLAIN | {"push", "pull", "fetch"})):
+                    later_ok = False
+                    break
+            if not later_ok:
+                continue
         tail_words = flag_text.split()
         if not message_owner(command[:p - 1], tail_words):
             continue

@@ -768,12 +768,21 @@ class MessageHeredocInsideASubstitutionIsText(Base):
                      ' && eval "$(git log -1 --format=%B)"', ' && git log -1 --format=%B | xargs -0 sh -c',
                      ' \\\n-e', ' \\\n--edi', ' $X', ' -$Y', ' --edi*', ' ~/x', ' "-e"', " '-e'", ' -${Z}'):
             self.refused(msg + tail)
+        # round 16 and the security review of it: a # after ) hides the real close of the substitution; the text after the message is a
+        # short list of plain statements; a variable as a flag's value is split into words by bash
+        self.refused('git commit -m "$(cat <<\'EOF\'\nok\nEOF\necho $(true)#)"; npm test; : "\n)"')
+        self.refused('git commit -m "$(cat <<\'EOF\'\n%s\nEOF\necho x\n)"' % body)
+        for tail in (' && python3 x.py', ' && make', ' && git -c core.pager=sh log', ' && git push | cat', ' && echo $(date)', ' && echo `date`'):
+            self.refused(msg + tail)
+        self.refused('gh pr create -a $X --body "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.allowed(msg + ' && git push origin HEAD && echo done')
         self.refused('git commit -a $X -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.refused('git commit "$X" -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.allowed(msg + ' && git push')
         self.allowed(msg + ' || true')
         self.allowed(msg + '\ngit push origin HEAD')
-        self.allowed('gh pr create --title "a $b" --base main --body "$(cat <<\'EOF\'\n%s\nEOF\n)" --draft' % body)
+        self.allowed('gh pr create --title "a b" --base main --body "$(cat <<\'EOF\'\n%s\nEOF\n)" --draft' % body)
+        self.refused('gh pr create --title "a $b" --base main --body "$(cat <<\'EOF\'\n%s\nEOF\n)" --draft' % body)  # accepted false refusal
         self.allowed('git commit --no-verify -m "$(cat <<\'EOF\'\n%s\nEOF\n)" --no-edit && git push' % body)
         self.allowed('git add a b && cd /tmp && git commit --amend --no-edit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.refused('git -c alias.t="$(cat <<\'EOF\'\n!echo %s\nEOF\n)" t' % body)
