@@ -340,6 +340,14 @@ class QuotedMessageText(base.Fixture):
         self.refused("grep -rn needle ~")
         self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "see the note"; grep -rn needle ~')
 
+    def test_a_word_glued_with_a_non_bash_blank_is_not_a_message_command(self):
+        # blind review round 1: bash does not break a word at \x1c, \x0b, \x0c, \r or \xa0, so this is one program word, not `gh issue create`
+        self.put_the_list_under_home()
+        for fs in ("\x1c", "\x1f", "\x0b", "\x0c", "\r", "\xa0"):
+            # the quoted path is the list itself: a program word that only looks like gh must not get it blanked
+            self.refused('gh%sissue%screate%s/cat -b "%s"' % (fs, fs, fs, self.pfile))
+        self.allowed('gh issue create --title "x" --body "grep -rn needle ~"')
+
     def test_a_real_search_rooted_at_the_home_folder_is_still_refused(self):
         self.put_the_list_under_home()
         for real in ("grep -rn needle ~", "grep -rn needle $HOME", "grep -rn needle %s" % self.home, "rg needle ~",

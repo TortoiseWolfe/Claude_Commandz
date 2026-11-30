@@ -1816,6 +1816,8 @@ def _message_spans(command, cmd):
     skel += command[last:cmd["end"]]
     if "\\" in skel or "$" in _HOME_VAR.sub("", skel).replace("_", ""):
         return []  # an escaped or expanded word outside the quotes (only $HOME is known) could be any text: read the whole command as before
+    if re.search(r"[^\S \t]", skel):
+        return []  # bash breaks words only at a space or tab; str.split() also breaks at \x1c-\x1f, \v, \f, \xa0 and more, so `gh<FS>issue<FS>create<FS>/grep` would read as gh
     words = skel.split()
     shell_run = len(words) > 1 and words[0] in ("bash", "sh") and not words[1].startswith("-")
     if shell_run:
