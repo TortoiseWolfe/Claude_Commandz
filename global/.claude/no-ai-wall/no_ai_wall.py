@@ -1677,7 +1677,63 @@ _SHELL_SYNTAX = set("<>|;&()`\n")
 _OPERATOR_CHARS = set(";|&<>()")
 
 
-def _quoted_text_as_text(command):
+_GIT_MESSAGE_COMMANDS = {"commit", "tag", "merge", "revert", "cherry-pick"}  # git subcommands whose -m/--message value is only a message
+_GH_MESSAGE_COMMANDS = {("issue", "create"), ("issue", "comment"), ("issue", "edit"), ("issue", "close"),
+                        ("pr", "create"), ("pr", "comment"), ("pr", "edit"), ("pr", "close"), ("pr", "review")}
+_GIT_MESSAGE_OPTION = re.compile(r"(?:^|\s)(?:-[A-Za-z]*m|--message)(?:=|\s*)$")  # what may stand just before a git message's opening quote
+_GH_MESSAGE_OPTION = re.compile(r"(?:^|\s)(?:-[bt]|--body|--title|--comment|-c)(?:=|\s*)$")  # the same for gh issue/pr text
+_LANE_SH = (".claude", "scripts", "lane.sh")
+
+
+def _message_spans(command, cmd):
+    """The quoted texts of one command (cmd, as _quoted_text_as_text read it) that are only a message: free text a program stores or
+    sends along and never runs or opens as a file (issue: the wall read the `>` that closes `<noreply@anthropic.com>` in a commit message as
+    a redirect, and a path named in a message to a lane as a change to the wall's folder). Three commands carry such text, each only in its plain form:
+      git [-C dir] commit|tag|merge|revert|cherry-pick ... -m|--message TEXT (any other word before the subcommand, such as `-c alias.x=!cmd`, can run
+          a program, so it leaves the text unread as data);
+      gh issue|pr create|comment|edit|close|review ... -b|--body|-t|--title|-c|--comment TEXT;
+      ~/.claude/scripts/lane.sh --send LANE TEXT, run directly or as `bash|sh ~/.claude/scripts/lane.sh ...` (the path must be exactly that file).
+    Everything else (an interpreter, a shell, cp, mv, rm, tee, find, xargs, a path in quotes by itself) keeps its text as it is read today."""
+    if cmd["at"] is None or cmd["end"] is None:
+        return []
+    spans = sorted(s for s in cmd["spans"] if cmd["at"] <= s[0] and s[1] <= cmd["end"])
+    if not spans:
+        return []
+    skel, last, marks = "", cmd["at"], []  # the command's text with each quoted text cut to one `_`; marks: where each span's opening quote sits in it
+    for a, b in spans:
+        skel += command[last:a] + "_"
+        marks.append(len(skel) - 1)
+        last = b
+    skel += command[last:cmd["end"]]
+    if "\\" in skel or "$" in _HOME_VAR.sub("", skel).replace("_", ""):
+        return []  # an escaped or expanded word outside the quotes (only $HOME is known) could be any text: read the whole command as before
+    words = skel.split()
+    shell_run = len(words) > 1 and words[0] in ("bash", "sh") and not words[1].startswith("-")
+    if shell_run:
+        words = words[1:]
+    if not words:
+        return []
+    before = [skel[:m - 1] for m in marks]  # the text before each span's opening quote
+    if words[0] == "git" and not shell_run:
+        i = 1
+        while i + 1 < len(words) and words[i] == "-C" and not words[i + 1].startswith("-"):
+            i += 2  # `git -C dir`: the only option that may stand before the subcommand
+        if i >= len(words) or words[i] not in _GIT_MESSAGE_COMMANDS:
+            return []
+        return [s for s, t in zip(spans, before) if _GIT_MESSAGE_OPTION.search(t)]
+    if words[0] == "gh" and not shell_run:
+        if len(words) < 3 or (words[1], words[2]) not in _GH_MESSAGE_COMMANDS:
+            return []
+        return [s for s, t in zip(spans, before) if _GH_MESSAGE_OPTION.search(t)]
+    if "--send" in words[1:] and "_" not in words[0] and os.path.normpath(expand(words[0])) == os.path.join(home(), *_LANE_SH):
+        send = words.index("--send")
+        lead = 1 if shell_run else 0  # `bash` before the script is one more word in the text before a quote
+        # the words after --send are the lane's name and its text; a quoted word glued to another or standing before --send is not a message
+        return [s for s, t in zip(spans, before) if len(t.split()) - lead > send and t[-1:] in " \t"]
+    return []
+
+
+def _quoted_text_as_text(command, messages_only=False):
     """The command with the text a search or print program was handed taken out of the write check's sight: a `>` inside the quoted
     pattern of `grep -E 'a|=>|b' file`, or in the body of `cat > notes.md <<'EOF'`, is text and writes nothing (issue 71: three false
     refusals in one night). Only two things change, and only in a pipeline where EVERY command is, by its bare first word, one of
@@ -1694,7 +1750,9 @@ def _quoted_text_as_text(command):
     word (`{`, if, then, for, while, do, done, case ...) at the start of a command, because a block's output can be piped as a whole.
     A sort or uniq whose words hold anything the shell could expand (a variable, wildcard or brace) or a `--` word, and a sort with an
     option starting `--c` (--compress-program runs a program on the lines), is not counted as a filter. Words end at bash's blanks only (space, tab,
-    newline), so a program name with a carriage return glued on is not the plain name; `<&` is a redirect, never the end of a command."""
+    newline), so a program name with a carriage return glued on is not the plain name; `<&` is a redirect, never the end of a command.
+    The message text of `git commit -m`, `gh issue|pr create ... --body` and `lane.sh --send LANE TEXT` is blanked whole, in any pipeline
+    (see _message_spans); with messages_only that is all that changes."""
     n = len(command)
     pipelines = []
     cmds = []  # the pipeline being read, one entry per command (see new_command)
@@ -1903,6 +1961,12 @@ def _quoted_text_as_text(command):
                 c["writes"] = c["writes"] or sum(1 for w in words if w == "-" or not w.startswith("-")) > 1
     only_filters = all(c["first"] in _STDIN_FILTERS for c in everything)  # then nothing in this command can run a file it wrote
     out = list(command)
+    for c in everything:  # a message handed to git commit, gh or lane.sh --send is data wherever the command stands: nothing reads it as shell
+        for a, b in _message_spans(command, c):
+            for k in range(a, b):
+                out[k] = " "
+    if messages_only:
+        return "".join(out)
     for p in pipelines:
         if not all(c["first"] in _STDIN_FILTERS for c in p):
             continue
@@ -2425,11 +2489,13 @@ def evaluate(payload, paths=None):
             if r:
                 return deny_root(r[0]) if r[1] == "root" else deny_path(r[0])
             listing = _read_only_listing(command)
-            if any(_is_protected(t, cwd, protected_files()) for t in _command_tokens(command, cwd)) and not listing:
+            # A message handed to git commit, gh or lane.sh --send is text, not a path (a note to a lane that says where to copy a file names the wall's folder and touches nothing).
+            unread = _quoted_text_as_text(command, messages_only=True)
+            if any(_is_protected(t, cwd, protected_files()) for t in _command_tokens(unread, cwd)) and not listing:
                 return deny_protected()
             if bash_writes_guarded(command, cwd):
                 return deny_protected()
-            hit, visited = _list_read_by_relative_name(command, cwd, protected_files()) if not listing else (False, set())
+            hit, visited = _list_read_by_relative_name(unread, cwd, protected_files()) if not listing else (False, set())
             if hit:  # the list read by a relative name after a `cd` or from its own folder (issue 187)
                 return deny_protected()
             if any(reads_content_recursively(g) for g in _command_word_groups(command)):  # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it
