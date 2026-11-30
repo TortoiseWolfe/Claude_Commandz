@@ -403,9 +403,14 @@ def gmail_words(seg):
 LANE_SH = "~/.claude/scripts/lane.sh"  # the installed lane tool: only this file, found by its real path, gets the --send exemption (security review of PR 318: a file named lane.sh anywhere is not it)
 
 
-def _is_lane_send(words):
-    """True when words run the installed lane.sh with --send (a bare name is looked up on PATH and is not trusted)."""
+def _is_lane_send(words, seg):
+    """True when words (split from seg) run the installed lane.sh with --send. A bare name is looked up on PATH and a relative one starts in the shell's folder,
+    not the hook's, so neither is trusted; the command word must be written as ~/... or /... with no quote or backslash in it (bash does not expand a quoted ~)
+    (security review of PR 321)."""
     if len(words) < 3 or words[1] != "--send" or os.path.basename(words[0]) != "lane.sh":
+        return False
+    m = re.match(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(\S+)", seg)
+    if not m or m.group(1) != words[0] or not m.group(1).startswith(("/", "~/")) or re.search(r"[\"'\\$`*?\[\]{}()]", m.group(1)):
         return False
     try:
         return os.path.realpath(os.path.expanduser(words[0])) == os.path.realpath(os.path.expanduser(LANE_SH))
@@ -423,7 +428,7 @@ def gmail_segment_ok(seg):
     if not words:
         return False
     first = os.path.basename(words[0])
-    if _is_lane_send(words):
+    if _is_lane_send(words, seg):
         # lane.sh --send NAME 'text' types the text into another session as a message: it never opens a file the text names. Single-quoted text is data
         # (the '\'' and '"'"' joins are part of it), and so is double-quoted text with no $, backtick or backslash in it (hub case FA2c, 29 Nov 2026);
         # whatever is left outside those quotes must not hold a $, a backtick, a redirect or the folder's name, or it is refused as before
@@ -1160,7 +1165,7 @@ def _note_company_is_inert(whole, notes, opaque):
         shows_back = bool(words) and words[0] in NOTE_SHOW_WORDS and not re.search(r"[<>]", text) and not any(w.startswith("--") for w in words[1:])
         # (lane.sh --send NAME "text" only types the text into another session's window: it opens no file the text names; hub case FA2c, 29 Nov 2026. The quoted text has no $, backtick
         # or backslash here (the check above would have refused the segment), so it is data; the other session's own guard reads whatever it then runs)
-        sends_text = _is_lane_send(words) and not re.search(r"[<>]", re.sub(r"\"[^\"]*\"|'[^']*'", "", text))
+        sends_text = _is_lane_send(words, text) and not re.search(r"[<>]", re.sub(r"\"[^\"]*\"|'[^']*'", "", text))
         if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text:
             return False
         if NOTE_FILE_WRITE.match(text) or sends_text or words in (["python3", "-"], ["python", "-"]):
