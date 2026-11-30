@@ -105,6 +105,11 @@ class QuotedMessageText(base.Fixture):
         self.refused("cd %s && >/dev/null . ./s; find ." % elsewhere, cwd=start)  # a redirect before the dot
         self.refused("cd %s && alias x=cd; find ." % elsewhere, cwd=start)
         self.refused("cd %s && c{d,\\ x} -; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && printf 'c\\144 -\\n' > s && X=\"a b\" . ./s && find ." % elsewhere, cwd=start)  # a quoted value with a space before the dot
+        self.refused("cd %s && printf 'c\\144 -\\n' > s && >\"a b\" . ./s && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && back_home; find ." % elsewhere, cwd=start)  # a name that is no known program may be a function
+        self.refused("cd %s && 'ls' -la; find ." % elsewhere, cwd=start)  # a quoted command name
+        self.allowed("cd %s && python3 run.py; git status; find . -maxdepth 3" % elsewhere, cwd=start)  # programs that run as children
         self.refused("cd %s && if . ./s; then true; fi; find ." % elsewhere, cwd=start)
         self.refused("cd %s && while . ./s; do break; done; find ." % elsewhere, cwd=start)
         self.refused("cd %s && command -p . ./s; find ." % elsewhere, cwd=start)

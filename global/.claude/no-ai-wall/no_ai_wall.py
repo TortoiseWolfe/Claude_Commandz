@@ -1209,6 +1209,12 @@ def _expand_globs(path, limit=20000):
     return out
 
 
+# programs that run as a child of the shell, so none can move the shell's own folder (`time`, `command`, `builtin`, `exec`, `eval`, `source`,
+# `.`, `cd`, `pushd`, `popd` are not here: they run in the shell itself); `echo`, `printf`, `pwd`, `test`, `true` and `false` are builtins that never move it
+_CHILD_PROGRAMS = frozenset(
+    "find ls cat head tail wc grep egrep fgrep rg sort uniq cut tr stat du df diff cmp file basename dirname realpath readlink date echo printf "
+    "pwd test true false git gh python3 python node jq tee sed awk tree md5sum sha256sum sha1sum sleep which mkdir touch cp mv rm ln chmod "
+    "docker curl env timeout xargs".split())
 _LEADING_CD = re.compile(r"[ \t]*cd[ \t]+([A-Za-z0-9_./][A-Za-z0-9_./-]*)[ \t]*(?:&&|;|\n)")
 _MOVES_FOLDER = re.compile(r"\b(?:cd|pushd|popd)\b|OLDPWD|\bPWD\b|\bexec\b|\bchroot\b")
 
@@ -1233,6 +1239,15 @@ def _cwd_after_leading_cd(command, cwd):
     # `c''d -`, `c\d -`, `c${x}d`, `c$'d'` are all `cd` to bash: read the rest as bash would spell it, and give up on a spelling it cannot see
     if _MOVES_FOLDER.search(rest) or _MOVES_FOLDER.search(re.sub(r"[\\'\"]", "", rest)) or re.search(r"\$['\"{(]|`", rest):
         return cwd
+    # the allowlist, the real gate: only a shell builtin, keyword, function or alias can move the shell's own folder, and a program that runs
+    # as a child cannot. Every command that follows must start with a plain unquoted word naming one such program; anything else (a quoted
+    # or built word, a variable, a keyword, `.`, `source`, a function) keeps the start folder. The checks below stay as a second layer.
+    parsed = _shell_commands(rest)
+    if parsed is None:
+        return cwd
+    for words in parsed:
+        if words and not (not words[0][1] and words[0][0] in _CHILD_PROGRAMS):
+            return cwd
     # text that runs text (a substitution can print `cd`, `$(printf '\143d')`; eval, source and a function can hold one) keeps the old reading
     if "\\\n" in rest:  # bash deletes a backslash-newline before it reads words: `c\<NL>d -` is `cd -`
         return cwd
