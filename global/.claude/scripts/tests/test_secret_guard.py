@@ -3055,6 +3055,21 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
         self.assertFalse(sg._open_compound("time -p ls\ngit commit -F - <<'EOF'\n"))
         self.assertFalse(sg._open_compound("coproc cat\ngit commit -F - <<'EOF'\n"))
 
+    def test_a_brace_expansion_is_closed_the_way_bash_closes_it_and_a_coproc_word_closes_nothing(self):  # security review of the third round of PR 319
+        c = self.CALL
+        for cmd in ("(\necho ${x:-'}'}\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "(\necho ${x:-\"}\"}\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "(\necho ${x:-${y}}\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "(\necho ${x:-\\}}\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "echo ${x:-a\n(\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "{ coproc x }\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{ coproc }\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{ coproc x done fi }\ncat <<'EOF'\n%s\nEOF\n} | bash" % c):
+            self.blocked(cmd, "G")
+        self.assertTrue(sg._open_compound("echo ${x\ncat <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("echo ${x:-${y}} ${z:-'}'}\ncat <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("{ coproc x; }\ncat <<'EOF'\n"))
+
     def test_more_plants_are_read_as_code(self):  # third review of PR 319, blocking item 3 (a script file named in the same call is the one accepted gap: its text is not in the command)
         def run(binp):
             top = os.path.dirname(binp)

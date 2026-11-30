@@ -1246,6 +1246,39 @@ def _name_changed_earlier(text):
     return bool(_echo_shadowed(text) or NAME_SHADOW.search(text) or NAME_SHADOW.search(flat) or _NAME_CHANGE_VARS.search(text) or _NAME_CHANGE_VARS.search(flat))
 
 
+def _param_end(text, i):
+    """Index just after the } that closes a ${ whose body starts at i, found the way bash finds it: quotes, backslash pairs and nested ${ are skipped. -1 when it
+    never closes."""
+    depth, n = 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return -1
+            i = j + 1
+            continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if c == "$" and text[i + 1:i + 2] == "{":
+            depth += 1
+            i += 2
+            continue
+        if c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
 def _group_text(text):
     """Text with what cannot open or close a group taken out, read left to right the way bash reads it: a backslash and the character after it (a backslash-newline
     is dropped), single-quoted text, double-quoted text and ${..} become a space. Third review of PR 319: reading the escapes after the quotes let `\\'` open a fake string."""
@@ -1272,11 +1305,14 @@ def _group_text(text):
                 i = j + 1
                 continue
         elif c == "$" and text[i + 1:i + 2] == "{":
-            j = text.find("}", i + 2)
+            j = _param_end(text, i + 2)
             if j >= 0:
                 out.append(" ")
-                i = j + 1
+                i = j
                 continue
+            out.append("(")  # a ${ that never closes: fail closed, as if a group stayed open
+            i = n
+            continue
         out.append(c)
         i += 1
     return "".join(out)
@@ -1320,12 +1356,12 @@ def _open_compound(text):
         elif cmdpos and tok in ("then", "do", "else", "elif", "!", "time", "coproc"):
             kw = tok in ("!", "time")
             if tok == "coproc":
-                grace = 2
+                grace, cmdpos = 2, False  # only the { handled above may open a group here; a closer word after coproc [NAME] is an argument
         else:
             cmdpos = False
         if was_grace and tok not in ("\n", ";", "&", "|", "(", ")"):
             grace = was_grace - 1
-            cmdpos = grace > 0
+            cmdpos = False
     return depth != 0
 
 
