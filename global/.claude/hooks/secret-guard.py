@@ -2126,8 +2126,20 @@ def _dot_names_no_file(text, dot_end):
     return rest == "" or rest[0] in ";|\n)" or (rest[0] == "&" and rest[1:2] != ">")  # a & that starts &> is a redirection with a file word after it
 
 
+def _definer_matches(text):
+    """ALIAS_DEFINER matches in order. Round 5 of PR 328: a dot match swallows the character after the dot's whitespace (a ; & | or a second dot), so a real source glued
+    straight behind an excused dot (git add . ;. ~/f) was never seen. After a dot match the scan restarts just after the dot."""
+    pos = 0
+    while True:
+        m = ALIAS_DEFINER.search(text, pos)
+        if not m:
+            return
+        yield m
+        pos = _dot_pos(m) + 1 if re.match(r"[\s;&|(]?\.\s", m.group(0)) else max(m.end(), pos + 1)
+
+
 def _dot_source_matches(text):
-    return [m for m in ALIAS_DEFINER.finditer(text) if re.match(r"[\s;&|(]?\.\s", m.group(0))]
+    return [m for m in _definer_matches(text) if re.match(r"[\s;&|(]?\.\s", m.group(0))]
 
 
 def _dot_pos(m):
@@ -2167,11 +2179,11 @@ def _alias_definer_hit(text, raw=None, bare=None):
     too, at the dot's own place in raw (the same command as typed, default text itself); _clean_dot_ends says how. bare is the stripped copy when text is a decoded one."""
     raw = text if raw is None else raw
     clean = _clean_dot_ends(text, raw, bare)
-    for m in ALIAS_DEFINER.finditer(text):
+    for m in _definer_matches(text):
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
             if _dot_pos(m) + 1 in clean:
                 continue
-            prefix = text[:m.start()]
+            prefix = text[:_dot_pos(m)]  # round 5: up to the dot, so a glued ";" before it ends the previous command (ls . ;. ~/f)
             head = re.split(r"[;&|\n(]", prefix)[-1].split()
             while head and re.match(r"[A-Za-z_]\w*=", head[0]):
                 head.pop(0)

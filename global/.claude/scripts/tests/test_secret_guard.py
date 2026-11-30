@@ -3189,6 +3189,12 @@ class RuleGDotArgumentIsNotASource(Base):
             self.blocked(self.MOUNT + src, "G")
         self.allowed(self.MOUNT + "git add . 2>&1")
 
+    def test_review_of_pr_328_round_5_an_excused_dot_does_not_hide_a_real_source_right_behind_it(self):
+        for tail in ("git add . ;. ~/f", "git add .\n. ~/f", "git add . &. ~/f", ". ;. ~/f", "gitleaks detect --source . ;. ~/f", "ls . ;. ~/f", "grep -c .\n. ~/f"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+        self.allowed(self.MOUNT + "git add .\nls")
+
     def test_review_of_pr_328_round_4_a_descriptor_number_too_big_for_an_int_is_a_file_word(self):
         for src in (". 2147483648>&2", ". 99999999999999999999>/dev/null", ". 0000000000>&1"):
             self.blocked(self.MOUNT + src, "G")
