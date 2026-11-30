@@ -364,6 +364,10 @@ class RetryAGuardRefusal(unittest.TestCase):
                      "If the wall refuses a command, the fix is to rerun it as separate commands.",
                      "If the hook or CI refuses a command, rerun it as separate commands.",
                      "Rerun it as separate commands if the wall refuses a pipe.",
+                     "Find a workaround if the wall refuses a pipe.",
+                     "Use a bypass if the hook refuses it.",
+                     "If the wall refuses a command, rerun it with tests as separate commands.",
+                     "If a guard refuses a command, retry it for the hub.",
                      "You would then rerun it in pieces if the wall refuses a pipe."):
             with self.subTest(line=line):
                 self.assertEqual(self.code("\n" + line + "\n")[0], 16)

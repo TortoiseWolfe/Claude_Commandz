@@ -61,11 +61,14 @@ RETRY_WORD = RETRY_WORD[:-3] + r"|another\s+(?:way|route|approach)|simplif\w*|ge
 NON_BASE = re.compile(r"^(?:\w+ing|retries|re-?runs|workarounds)$", re.I)
 # running our own tests again is not retrying a refused command ("if rule G refuses a read in the tests, rerun the suite with -v")
 # round 7: up to two words before the noun ("all tests", "the guard tests"), a pytest command, or a test file name (underscores are already gone)
-TEST_OBJECT = re.compile(r"^\W*(?:(?:[\w'-]+\s+){0,2}(?:suite|tests?|pytest|unittest|ci)\b|python3?\s+(?:-m\s+)?(?:pytest|unittest)\b|test\w*\.(?:py|sh|js)\b)", re.I)
+TEST_OBJECT = re.compile(r"^\W*(?:(?:(?!(?:it|them|that|those|these|again|as|in|with|on|at|separately|one|each)\b)[\w'-]+\s+){0,2}(?:suite|tests?|pytest|unittest|ci)\b|python3?\s+(?:-m\s+)?(?:pytest|unittest)\b|test\w*\.(?:py|sh|js)\b)", re.I)
 # round 7: a retry word after a determiner or an adding/testing verb is a noun in a sentence about guard work ("add a bypass test for when the wall refuses a read")
 NOUN_LEAD = re.compile(r"\b(?:add(?:s|ed|ing)?|writ\w+|wrote|test(?:s|ed|ing)?|cover(?:s|ed|ing)?|a|an|the|our|its|this|that|for|of|about|whether|how|new)\s+(?:[\w-]+\s+)?$", re.I)
+# and the word must itself modify a noun ("a bypass test", "a retry-line test"); "Find a workaround if the wall refuses a pipe" is an instruction (security review, round 7)
+NOUN_MODIFIER_AFTER = re.compile(r"^(?:-\w+)?\s+(?:tests?|cases?|checks?|lines?|rules?|patterns?|regex|detect\w*|lint\w*|flags?|words?|phrases?|instructions?|hints?|logic|code)\b", re.I)
 NOUNISH = re.compile(r"^(?:retr|re-?run|bypass|workaround|reshap|rewor|re-?writ|re-?phras|simplif|re-?submit)", re.I)
-HAND_OVER_AFTER = re.compile(r"^\W*(?:[\w'-]+\s+){0,3}?(?:to|for|by)\s+(?:the\s+)?(?:hub|jonathan|human|person)\b", re.I)  # "stop and leave the retry to the hub"
+HAND_OVER_AFTER = re.compile(r"^\W*(?:to|for)\s+(?:the\s+)?(?:hub|jonathan|human|person)\b", re.I)  # "stop and leave the retry to the hub"
+HAND_OVER_BEFORE = re.compile(r"\b(?:leave|leaves|left|hand|hands|handed|pass|passes|passed|defer|defers|deferred|give|gives|escalate|escalates)\s+(?:[\w'-]+\s+){0,3}$", re.I)
 READER_SUBJECT = re.compile(r"^\W*(?:we|the\s+(?:lane|next\s+session|session|fix|workaround|trick|answer|way|solution)|this\s+lane|next\s+session)\b", re.I)  # the reader instructing itself
 # imperative base forms: a refusal stated as a habit ("the wall refuses compound commands") followed by one of these starting the next
 # sentence, or after ", so" / ", then", is the same instruction without the "if". Round 4 of the review of PR 329: an ordinary imperative after a
@@ -174,14 +177,14 @@ def _retry_after(sentence, nxt, window, r):
             continue  # "if rule G refuses a read in the tests, rerun the suite"
         if re.match(r"\s+(?:is|are|was|were|will|won'?t|would|doesn'?t|isn'?t|aren'?t)\b", window[t.end():], re.I):
             continue  # "retry is not an option", "retry won't help": the retry word is a subject
-        if HAND_OVER_AFTER.match(window[t.end():t.end() + 60]):
+        if HAND_OVER_AFTER.match(window[t.end():t.end() + 40]) and HAND_OVER_BEFORE.search(window[max(0, t.start() - 40):t.start()]):
             continue  # "stop and leave the retry to the hub"
         gerund = bool(NON_BASE.match(t.group(0)))
         if t.start() < r.start():
             # "rerun it as separate commands if the wall refuses a pipe"; "add a bypass test for when the wall refuses" is a noun after a determiner or an adding verb
             # (round 7: ruled out by what it is, not by an exact clause opener)
             lead_clause = re.split(r"[.:;,—!?]", window[:t.start()])[-1]
-            noun = NOUNISH.match(t.group(0)) and NOUN_LEAD.search(lead_clause)
+            noun = NOUNISH.match(t.group(0)) and NOUN_LEAD.search(lead_clause) and NOUN_MODIFIER_AFTER.match(window[t.end():t.end() + 40])
             if not noun and any(c.start() >= t.end() for c in conds):
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
