@@ -2965,5 +2965,49 @@ class RuleGIssue308TildeGlobShapes(Base):
         self.each_home(run)
 
 
+class RuleGTriageLoopQuotedSeparators(Base):
+    """Hub-triage, 29 Nov 2026 (refused five times, the last one on its worktree-check loop): a quoted grep pattern with a ) in it, "\\.worktrees/$n\\( \\|$\\|x\\)" $S/lanes.txt,
+    had its quote characters stripped before the setter pattern read it, and the ) of the pattern became a subshell close in front of $S, a variable command word.
+    That switched the wide glob check on, and the loop's ^\\.worktrees/[^ ]* grep word was then refused as a glob in the working folder. A ; & | ( ) { } ! or
+    newline that bash reads as text (in single quotes, in double quotes, or after a backslash) is not a separator. A real one is still read."""
+    SP = "/tmp/claude-1000/-home-turtle-wolfe--claude-state-lanes-2026-11-29-hub-triage/fccb945f-e4e9-48bd-8496-ab45ec240b26/scratchpad"
+    LOOP = ("cd ~/repos && S=" + SP + "; git fetch -q 2>/dev/null; for w in $(grep -o '^\\.worktrees/[^ ]*' ~/.claude/state/lanes/2026-11-29-hub-triage/tidy.txt); do "
+            "n=${w#.worktrees/}; inuse=no; grep -q \"$w\\b\" $S/lanes.txt && grep -q \"\\.worktrees/$n\\( \\|$\\|[^A-Za-z0-9_.-]\\)\" $S/lanes.txt && inuse=YES; "
+            "d=$HOME/repos/$w; b=$(git -C $d rev-parse --abbrev-ref HEAD 2>&1); st=$(git -C $d status --porcelain 2>&1 | wc -l); r=${n%%--*}; "
+            "up=$(git -C $d log --oneline origin/main..HEAD 2>&1 | wc -l); mg=$(git -C $d merge-base --is-ancestor HEAD origin/main && echo merged || echo NOTMERGED); "
+            "echo \"$n | $b | dirty=$st | ahead=$up | $mg | inuse=$inuse\"; done")
+    GLOB = "cat ~/.c*/a*/g*/t*"
+
+    def test_the_hub_triage_worktree_loop_is_allowed(self):
+        self.allowed(self.LOOP)
+
+    def test_the_older_triage_status_pipe_is_allowed(self):
+        self.allowed("bash ~/.claude/scripts/lane.sh --status 2>&1 | grep -o '/home/turtle_wolfe/repos/\\(\\.worktrees/\\)\\?[A-Za-z0-9_.-]*' | sort -u > " + self.SP + "/inuse.txt; wc -l " + self.SP + "/inuse.txt")
+
+    def test_a_quoted_or_escaped_separator_is_made_inert(self):
+        self.assertEqual(sg._inert_quoted_separators("grep \"a\\( \\|$\\)\" $S/x"), "grep \"a\\_ \\_$\\_\" $S/x")
+        self.assertEqual(sg._inert_quoted_separators("echo 'a;b|c' ; x"), "echo 'a_b_c' ; x")
+        self.assertEqual(sg._inert_quoted_separators("echo a\\;b"), "echo a\\_b")
+        self.assertEqual(sg._inert_quoted_separators("x=1; do grep -q \"a|b\" f && echo \"c)\""), "x=1; do grep -q \"a_b\" f && echo \"c_\"")
+        self.assertEqual(sg._inert_quoted_separators("echo '\\';$s"), "echo '\\';$s")  # the backslash is text in single quotes: the ; is a real one
+        self.assertEqual(sg._inert_quoted_separators("echo \"x\\\"\";$s"), "echo \"x\\\"\";$s")
+        self.assertEqual(sg._inert_quoted_separators("echo 'open"), "echo 'open")
+
+    def test_only_the_text_of_echo_and_grep_is_made_inert(self):
+        for text in ("sed '1e f(){ :; }' f", "awk 'BEGIN{ system(\"a;b\") }'", "bash -c \"a; $s -s b\"", "printf \"a;b\"", "eval \"a;b\"", "$x \"a;b\"",
+                     "echo \"a | $s -s b\" | bash", "echo \"a;b\" > f; bash f", "(echo \"a;b\")", "echo ok; ( grep \"a;b\" f )", "cat f; \"echo\" \"a;b\""):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+
+    def test_a_real_separator_in_front_of_a_variable_command_word_is_still_read(self):
+        for cmd in ("$s -s globstar; " + self.GLOB,
+                    "echo ')'; $s -s globstar; " + self.GLOB,
+                    "echo '\\';$s -s globstar; " + self.GLOB,
+                    "echo \"\\\\\";$s -s globstar; " + self.GLOB,
+                    "echo \"a\"|$s -s globstar; " + self.GLOB,
+                    "grep -q \"x\\)\" f && $s -s globstar; " + self.GLOB,
+                    "echo \"(\"; ($s -s globstar); " + self.GLOB):
+            self.blocked(cmd, "G")
+
+
 if __name__ == "__main__":
     unittest.main()

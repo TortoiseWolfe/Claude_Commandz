@@ -1680,6 +1680,102 @@ def _mask_quoted_substitutions(text, inners=None):
     return "".join(out)
 
 
+_INERT_SEPARATORS = ";&|(){}!\n"
+
+
+def _inert_quoted_separators(text):
+    """text (as typed, with the $(..) spans already $S) where every ; & | ( ) { } ! and newline that bash reads as plain text is written as _: the ones
+    inside single quotes, inside double quotes and after a backslash outside quotes. Stripping the quote characters afterwards (OPTION_SETTER's
+    reading) otherwise turns the ) of a quoted grep pattern ("\\.worktrees/$n\\( \\|$\\)" $S/lanes.txt) into a subshell close in front of $S, a variable
+    command word (hub-triage's worktree loop, 29 Nov 2026, refused five times). The quotes are placed the way _mask_quoted_substitutions places them (a
+    \\ skips its next character outside single quotes, a single quote ends at the next single quote); a closing quote that is not found returns text as it was,
+    so the caller reads it the old way.
+    Only the words of echo, grep, egrep and fgrep (DATA_ARG_COMMANDS: the command word is plain text and starts its simple command, outside any ( ) group) are
+    changed: a quoted word of sed, awk, bash -c or eval can be code, and its text keeps every separator. Text that feeds a shell (echo "a; $s -s b" | bash, a
+    bash or source segment anywhere) is returned as it was, as is text with a ( or { that opens a group around such a word."""
+    if _feeds_shell(text):
+        return text
+    out, i, n = [], 0, len(text)
+    first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0
+    prefix = ("do", "then", "else", "elif", "if", "while", "until", "time", "!", "{")
+
+    def end_word():
+        nonlocal first, cmd_word, word, word_ok, in_word
+        if in_word:
+            if first and not (word_ok and (word in prefix or re.match(r"[A-Za-z_]\w*=", word))):
+                cmd_word = word if word_ok else ""
+                first = False
+            word, word_ok, in_word = "", True, False
+
+    def inert():  # the quoted word being read is text of echo or grep at the top level
+        return not first and cmd_word in DATA_ARG_COMMANDS and depth == 0
+
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            end_word()
+            out.append(c)
+            i += 1
+        elif c in ";&|\n" and not (c in "&|" and i and text[i - 1] in "<>"):
+            end_word()
+            first, cmd_word = True, None
+            out.append(c)
+            i += 1
+        elif c == "(":
+            end_word()
+            depth += 1
+            first, cmd_word = True, None
+            out.append(c)
+            i += 1
+        elif c == ")":
+            end_word()
+            depth = max(0, depth - 1)
+            first, cmd_word = True, None
+            out.append(c)
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            in_word, word_ok = True, False
+            out.append(c + ("_" if nxt in _INERT_SEPARATORS and inert() else nxt))
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return text
+            in_word, word_ok = True, False
+            body = text[i + 1:j]
+            out.append("'" + ("".join("_" if ch in _INERT_SEPARATORS else ch for ch in body) if inert() else body) + "'")
+            i = j + 1
+        elif c == '"':
+            make_inert = inert()
+            in_word, word_ok = True, False
+            out.append(c)
+            i += 1
+            while True:
+                if i >= n:
+                    return text
+                c = text[i]
+                if c == '"':
+                    out.append(c)
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    out.append(c + ("_" if make_inert and nxt in _INERT_SEPARATORS else nxt))
+                    i += 2
+                else:
+                    out.append("_" if make_inert and c in _INERT_SEPARATORS else c)
+                    i += 1
+        else:
+            in_word = True
+            if c in "$`*?[<>":
+                word_ok = False  # a variable, a glob or a redirection: not a plain command word
+            word += c
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _drop_word_end_dollar(t):
     """A $ right in front of a quote that ends its word ('(glb)$', then a space, ; & | ) or an escaped quote, or the end) is the last character of a quoted word
     and not a variable; stripping the quotes would join it to what follows ($'..' words are decoded elsewhere). A glued quote ('a;$'"s -s x") keeps the $."""
@@ -1707,7 +1803,7 @@ def _option_setter_hit(text, depth=0):
     # Placed text has no $'..' or $".." word outside quotes (the masker returns None for one), so a $ right in front of a quote is the last character of
     # a quoted word ('(glb)$', a grep pattern) and not a variable: it is dropped before the quotes are, or the quote stripping turns "($'" into "($",
     # a variable as the command word (hub case 11, 29 Nov 2026: a grep pattern ending in $ after a for-loop over $(..) switched the check on).
-    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(masked))):
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(_inert_quoted_separators(masked)))):
         return True
     return any(_option_setter_hit(s, depth + 1) for s in inners)
 
