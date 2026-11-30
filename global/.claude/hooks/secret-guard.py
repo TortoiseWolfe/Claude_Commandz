@@ -669,31 +669,72 @@ def _command_index(words):
     return i
 
 
-def _tar_only_extracts(words, lead):
-    """True when the archiver is tar and its mode is extract alone: x or --extract or --get, none of create, list, append, update, diff or concatenate
-    (c t r u d A, --create --list --append --update --diff --compare --catenate --concatenate). The mode is read from the old-style first word (tar xf a) and from
-    every single-dash cluster; a long option that is not a plain word of this list is not read, so the answer is False. Extraction writes into the -C folder
-    and reads only the archive, which another check names."""
+_command_text = ""  # the whole command being read, set by gmail_credential_use, for the few checks that need more than one segment (TAR_OPTIONS)
+TAR_LONG_OK = {"extract": False, "get": False, "verbose": False, "gzip": False, "bzip2": False, "xz": False, "keep-old-files": False,
+               "no-same-owner": False, "preserve-permissions": False, "same-permissions": False,
+               "directory": True, "file": True, "strip-components": True}  # the long options an extraction may carry (True: takes a value)
+TAR_SHORT_OK = "xvzjJpkm"  # the single letters that stand alone in an extraction; f and C take a value and are read apart
+
+
+def _tar_only_extracts(words, lead, target=None):
+    """True only when the whole tar command is plainly an extraction: a fail-closed allowlist (blind review of PR 362). Every word is read; one that is not on
+    the list gives False, so a create run can never be taken for an extract run.
+    Long options: exactly the names of TAR_LONG_OK, spelled in full (GNU tar accepts any unambiguous prefix, so --cre is create and is not on the list);
+    --extract and --get set the mode, --directory, --file and --strip-components take a value (after = or as the next word).
+    Short letters: x v z j J p k m, and f or C, which take the rest of their cluster, or the next word, as a value and never as mode letters (-fx names the
+    archive x; -f -x names the archive -x). The old-style first word (tar xf a.tar) is read the same way, its values being the words after it. Anything
+    else (c t r u d A T X b g H I K L N V F, a number, a glob, a lone -) gives False. No word other than the -C value (words[target]) may hold a $ or a
+    backtick (a variable could spell an option), and no TAR_OPTIONS anywhere in the command (it adds options of its own).
+    Extraction writes into the -C folder and reads only the archive, which another check names."""
     if lead not in ("tar", "gtar", "bsdtar"):
         return False
-    letters = ""
-    long_extract = False
+    if "TAR_OPTIONS" in _command_text or any("TAR_OPTIONS" in w for w in words):
+        return False
+    for k, w in enumerate(words):
+        if k != target and ("$" in w or "`" in w):
+            return False
+    extract = False
+    owed = 0  # words still to be taken as the value of an option
+    stop = False
     for k, w in enumerate(words[1:], 1):
+        if owed:
+            owed -= 1
+            continue
+        if stop:
+            continue  # after -- only file names are left
         if w == "--":
-            break
-        if w.startswith("--"):
-            name = w[2:].split("=", 1)[0]
-            if name in ("create", "list", "append", "update", "diff", "compare", "catenate", "concatenate", "delete", "test-label", "to-command"):
+            stop = True
+        elif w.startswith("--"):
+            name, eq, _ = w[2:].partition("=")
+            if name not in TAR_LONG_OK or (eq and not TAR_LONG_OK[name]):
                 return False
             if name in ("extract", "get"):
-                long_extract = True
-        elif w.startswith("-") and re.fullmatch(r"-[A-Za-z]+", w):
-            letters += w[1:]
+                extract = True
+            elif TAR_LONG_OK[name] and not eq:
+                owed = 1
+        elif w.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+", w):
+                return False
+            cluster = w[1:]
+            for n, c in enumerate(cluster):
+                if c in TAR_SHORT_OK:
+                    extract = extract or c == "x"
+                elif c in "fC":
+                    if n + 1 == len(cluster):
+                        owed = 1
+                    break  # the rest of the cluster is this letter's value
+                else:
+                    return False
         elif k == 1 and re.fullmatch(r"[A-Za-z]+", w):
-            letters += w
-    if any(c in letters for c in "ctrudA"):
-        return False
-    return "x" in letters or long_extract
+            for c in w:
+                if c in TAR_SHORT_OK:
+                    extract = extract or c == "x"
+                elif c in "fC":
+                    owed += 1
+                else:
+                    return False
+        # any other word is a file name to extract or a value already counted
+    return extract and owed == 0
 
 
 def _is_cd_segment(seg):
@@ -721,7 +762,10 @@ def _runs_script_file(words, i):
 def _inline_head_ok(words, i, segs, ops, k):
     """Hub job, 30 Nov 2026 (band-tracks, 4:09 PM): `python3 [-I -u ..] -c CODE` that stands first in its own command (after a ; & newline or the start, never
     behind a | or |&), with no redirection of its own, reads nothing a grep or echo printed, so a quoted grep pattern earlier in the text is still only text. The
-    code is its own argument and is read as it stands. Anything else (python3 -, -m, -i, a heredoc, a here-string, a pipe in) is not covered."""
+    code is its own argument and is read as it stands. Anything else (python3 -, -m, -i, a heredoc, a here-string, a pipe in) is not covered.
+    Blind review of PR 362: a newline counts only when the text before it does not end in | or a backslash (a pipe or a continuation carries into the next line);
+    nothing that opens a group or a compound command may stand before the python (a { ( do or then, here or in an earlier segment), since a pipe or a < on
+    the enclosing group or loop reaches it; and python can still be handed text through a file written earlier, the same hole the scripts=True exemption has."""
     if words[i] not in ("python", "python3"):
         return False
     j = i + 1
@@ -731,10 +775,25 @@ def _inline_head_ok(words, i, segs, ops, k):
         return False
     if re.search(r"[<>]", segs[k]):  # a redirection of any kind: not read here
         return False
+    if any(w in ("{", "(", "do", "then") or w.startswith(("(", "{")) for w in words[:i]):
+        return False
+    for earlier in segs[:k]:  # an opener in an earlier segment (quoted text removed first: a quoted ( in a grep pattern is only text)
+        bare = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'", "''", earlier)
+        if re.search(r"[({]|(?<![\w.-])(?:do|then)(?![\w.-])", bare):
+            return False
     op = ops[k]
-    if op in ("", ";", "\n"):
+    if op in ("", ";"):
         return True
-    return op == "&" and (segs[k - 1].strip() != "" or ops[k - 1] != "|")
+    if op == "&":
+        return segs[k - 1].strip() != "" or ops[k - 1] != "|"
+    if op == "\n":
+        j = k - 1
+        while j >= 0 and segs[j].strip() == "":  # empty rows between: a | or |& there still feeds the next command
+            if ops[j] == "|":
+                return False
+            j -= 1
+        return j < 0 or not segs[j].rstrip().endswith("\\")
+    return False
 
 
 def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False):
@@ -971,13 +1030,13 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         if lead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z"):
             break
         if w in ("-C", "--directory") and i + 1 < len(words):
-            start, after = words[i + 1], i + 2
+            start, after, holder = words[i + 1], i + 2, i + 1
         elif w.startswith("--directory="):
-            start, after = w.split("=", 1)[1], i + 1
+            start, after, holder = w.split("=", 1)[1], i + 1, i
         else:
             continue
         if "$" in start or "`" in start:
-            if _tar_only_extracts(words, lead) and "`" not in start and "$(" not in start:
+            if _tar_only_extracts(words, lead, holder) and "`" not in start and "$(" not in start:
                 continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
             return True  # a folder this text does not say
         base_dir = os.path.expanduser(gmail_norm(start))
@@ -3276,6 +3335,8 @@ def _join_continuations(cmd):
 def gmail_credential_use(cmd, cwd=None):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     cmd = _join_continuations(cmd)
+    global _command_text
+    _command_text = cmd
     if _glob_option_reaches_folder(cmd, cwd):
         return "folder"
     whole = gmail_norm(cmd)
