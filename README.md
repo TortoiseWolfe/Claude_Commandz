@@ -282,6 +282,10 @@ It prints line 1 of `report.md` with the file's time and the same report verdict
 
 The recycle message that `lane.sh` types into a lane still says "Read the prompt, then the hand-off": a file shown by `cat` is not a read of it for Claude Code's Edit and Write tools, so a lane that re-primed through this script would have to read `handoff.md` again before it could rewrite it at the next recycle. This script is for the hub's hand re-primes and for lanes that only need to read.
 
+### A lane's engine ran out of usage: go on with the next one
+
+`global/.claude/scripts/lane.sh --next-engine <lane> [--at-reset]` picks the next engine after the lane's own in the dispatcher's order (agy, Codex, Copilot, OpenCode, then Claude Sonnet), skipping any that `engine_blocks.py` says is blocked, writes `prompt-<engine>.md` beside the old prompt (a first paragraph saying the old engine stopped and what `handoff.md` lists as done, then the old prompt), and starts the lane again with `--restart` in the same checkout. With `--at-reset` it takes the very next engine even when it is blocked; if that block has not ended it prints the seconds left and exits 4, so the dispatcher can run it again at the reset. `lane_next_engine.py <lane> --dry-run` shows the choice without writing anything, and `engine_blocks.py reset agy|opencode` prints the next daily reset (Gemini 3:00 AM, OpenRouter 8:00 PM Eastern) to record as a block's end. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_next_engine.py`.
+
 ### What is the held dialog asking?
 
 `global/.claude/scripts/lane_dialog.py` shows a lane's held dialog in full (long lines joined, never cut at the screen width) with every path and URL it names, in place of the seven hand calls (capture-pane with scrollback, a second capture, a path check, the key, a screen check) the 29 Oct 2026 token study counted for each dialog.

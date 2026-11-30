@@ -3053,5 +3053,230 @@ class RuleGHubFalseAlarms29Nov(Base):
                 self.assertEqual(r[0], rule, name)
 
 
+class RuleGIssue308TildeGlobShapes(Base):
+    """Issue 308: a glob that starts at the home folder (~/ or the absolute home path) is matched part by part against the token folder's real parts, as the
+    $HOME form already was, so it is refused whether or not the folder exists on the machine that runs the check. Every case runs under a temporary HOME, with
+    the token folder missing (the new check alone judges) and present (the real glob judges as well), and the spellings of review of PR 318 are in the lists."""
+
+    def under_home(self, run, folder_exists=False, linked=False):
+        with tempfile.TemporaryDirectory() as top:
+            real = os.path.join(top, "data", "u")
+            os.makedirs(real)
+            if folder_exists:
+                os.makedirs(os.path.join(real, ".config", "afa", "gmail"))
+                open(os.path.join(real, ".config", "afa", "gmail", "token.json"), "w").close()
+            home = real
+            if linked:
+                home = os.path.join(top, "home", "u")
+                os.makedirs(os.path.dirname(home))
+                os.symlink(real, home)
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                run(home)
+            finally:
+                if old is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old
+
+    def each_home(self, run):
+        for exists in (False, True):
+            for linked in (False, True):
+                self.under_home(run, exists, linked)
+
+    REFUSED = ("~/.c*/a*/g*/t*", "~/.c*/afa/g*/t*", "~/.c*/*/*/t*", "~/.*/a*/g*/t*", "~/.co?fig/a*/g*/t*", "~/.c?nfig/a*/g*/t*", "~/.?onfig/a*/g*/t*",
+               "~/.c[o]nfig/a*/g*/t*", "~/.c{o,x}nfig/a*/g*/t*",
+               "{~,/nonexistent}/.c*/a*/g*/t*", "~//.c*/a*/g*/t*", "~/./.c*/a*/g*/t*", "~/x/../.c*/a*/g*/t*")
+
+    def test_a_cut_down_hidden_part_with_later_parts_globbed_is_refused(self):
+        def run(home):
+            for glob in self.REFUSED:
+                self.blocked("cat " + glob, "G")
+        self.each_home(run)
+
+    def test_the_same_after_set_and_awk_is_refused(self):
+        def run(home):
+            self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.c?nfig/a*/g*/t*", "G")
+            self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.co?fig/a*/g*/t*", "G")
+        self.each_home(run)
+
+    def test_the_absolute_and_above_home_forms_are_refused_too(self):
+        def run(home):
+            for tail in ("/.c*/a*/g*/t*", "/.co?fig/a*/g*/t*"):
+                self.blocked("cat " + home + tail, "G")
+                self.blocked("cat " + os.path.realpath(home) + tail, "G")
+            self.blocked("cat ~/../" + os.path.basename(home) + "/.c*/a*/g*/t*", "G")
+        self.each_home(run)
+
+    def test_a_glob_in_a_folder_above_an_unlinked_home_is_refused(self):  # review of PR 318 (/home/*, ~/../*); a symlinked home is reached through the link, not this folder
+        def run(home):
+            up = os.path.dirname(home)
+            for pre in (up + "/*", os.path.realpath(up) + "/*", "~/../*"):
+                self.blocked("cat " + pre + "/.c*/a*/g*/t*", "G")
+        for exists in (False, True):
+            self.under_home(run, exists, False)
+
+    def test_ordinary_home_globs_stay_allowed(self):
+        def run(home):
+            for cmd in ("cat ~/.cache/foo/bar/baz*", "cat ~/.cargo/registry/*/x*", "cat ~/.c*/y*/z*/t*", "cat ~/.c?che/a*/g*/t*", "cat ~/repos/*/README.md",
+                        "cat ~/*/*/*/t*", "jq '.check_runs|group_by(.conclusion)' x", "cat " + home + "/.cache/*/x*", "cat /usr/*/share/*/t*"):
+                self.allowed(cmd)
+        self.each_home(run)
+
+
+class RuleGTriageLoopQuotedSeparators(Base):
+    """Hub-triage, 29 Nov 2026 (refused five times, the last one on its worktree-check loop): a quoted grep pattern with a ) in it, "\\.worktrees/$n\\( \\|$\\|x\\)" $S/lanes.txt,
+    had its quote characters stripped before the setter pattern read it, and the ) of the pattern became a subshell close in front of $S, a variable command word.
+    That switched the wide glob check on, and the loop's ^\\.worktrees/[^ ]* grep word was then refused as a glob in the working folder. A ; & | ( ) { } ! or
+    newline that bash reads as text (in single quotes, in double quotes, or after a backslash) is not a separator. A real one is still read."""
+    SP = "/tmp/claude-1000/-home-turtle-wolfe--claude-state-lanes-2026-11-29-hub-triage/fccb945f-e4e9-48bd-8496-ab45ec240b26/scratchpad"
+    LOOP = ("cd ~/repos && S=" + SP + "; git fetch -q 2>/dev/null; for w in $(grep -o '^\\.worktrees/[^ ]*' ~/.claude/state/lanes/2026-11-29-hub-triage/tidy.txt); do "
+            "n=${w#.worktrees/}; inuse=no; grep -q \"$w\\b\" $S/lanes.txt && grep -q \"\\.worktrees/$n\\( \\|$\\|[^A-Za-z0-9_.-]\\)\" $S/lanes.txt && inuse=YES; "
+            "d=$HOME/repos/$w; b=$(git -C $d rev-parse --abbrev-ref HEAD 2>&1); st=$(git -C $d status --porcelain 2>&1 | wc -l); r=${n%%--*}; "
+            "up=$(git -C $d log --oneline origin/main..HEAD 2>&1 | wc -l); mg=$(git -C $d merge-base --is-ancestor HEAD origin/main && echo merged || echo NOTMERGED); "
+            "echo \"$n | $b | dirty=$st | ahead=$up | $mg | inuse=$inuse\"; done")
+    GLOB = "cat ~/*/a*/g*/t*"  # (no leading dot: it reaches nothing in plain bash, so a refusal is the option check's; the first reviews of PR 324 found ~/.c*/.. refused on its own)
+
+    def test_the_hub_triage_worktree_loop_is_allowed(self):
+        self.allowed(self.LOOP)
+
+    def test_the_older_triage_status_pipe_is_allowed(self):
+        self.allowed("bash ~/.claude/scripts/lane.sh --status 2>&1 | grep -o '/home/turtle_wolfe/repos/\\(\\.worktrees/\\)\\?[A-Za-z0-9_.-]*' | sort -u > " + self.SP + "/inuse.txt; wc -l " + self.SP + "/inuse.txt")
+
+    def test_a_quoted_or_escaped_separator_is_made_inert(self):
+        self.assertEqual(sg._inert_quoted_separators("grep \"a\\( \\|$\\)\" $S/x"), "grep \"a\\_ \\_$\\_\" $S/x")
+        self.assertEqual(sg._inert_quoted_separators("echo 'a;b|c' ; x"), "echo 'a_b_c' ; x")
+        self.assertEqual(sg._inert_quoted_separators("echo a\\;b"), "echo a\\_b")
+        self.assertEqual(sg._inert_quoted_separators("x=1; do grep -q \"a|b\" f && echo \"c)\""), "x=1; do grep -q \"a_b\" f && echo \"c_\"")
+        self.assertEqual(sg._inert_quoted_separators("echo '\\';$s"), "echo '\\';$s")  # the backslash is text in single quotes: the ; is a real one
+        self.assertEqual(sg._inert_quoted_separators("echo \"x\\\"\";$s"), "echo \"x\\\"\";$s")
+        self.assertEqual(sg._inert_quoted_separators("echo 'open"), "echo 'open")
+
+    def test_only_the_text_of_echo_and_grep_is_made_inert(self):
+        for text in ("sed '1e f(){ :; }' f", "awk 'BEGIN{ system(\"a;b\") }'", "bash -c \"a; $s -s b\"", "printf \"a;b\"", "eval \"a;b\"", "$x \"a;b\"",
+                     "echo \"a | $s -s b\" | bash", "echo \"a;b\" > f; bash f", "(echo \"a;b\")", "echo ok; ( grep \"a;b\" f )", "cat f; \"echo\" \"a;b\""):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+
+    def test_a_real_separator_in_front_of_a_variable_command_word_is_still_read(self):
+        # (no option name is spelled, so only the variable command word can arm the check: the first review of PR 324 found the old cases named globstar and tested nothing)
+        for cmd in ("$s -s $o; " + self.GLOB,
+                    "echo ')'; $s -s $o; " + self.GLOB,
+                    "echo '\\';$s -s $o; " + self.GLOB,
+                    "echo \"\\\\\";$s -s $o; " + self.GLOB,
+                    "echo \"a\"|$s -s $o; " + self.GLOB,
+                    "grep -q \"x\\)\" f && $s -s $o; " + self.GLOB,
+                    "echo \"(\"; ($s -s $o); " + self.GLOB,
+                    "echo \"a\" 2>/dev/null; $s -s $o; " + self.GLOB):
+            self.assertTrue(sg._option_setter_hit(cmd), cmd)
+            self.blocked(cmd, "G")
+
+    def test_a_nested_quote_inside_a_brace_hides_nothing(self):  # blind review of PR 324
+        cmd = "echo \"${x:-\"'\"}\"; $s -s $o; " + self.GLOB + " \\'"
+        self.assertEqual(sg._inert_quoted_separators(cmd), cmd)
+        self.assertTrue(sg._option_setter_hit(cmd))
+        self.blocked(cmd, "G")
+        self.blocked("echo \"${x:-\\\"}\"; $s -s $o; " + self.GLOB, "G")
+        self.blocked("echo \"${x:-'}\"; $s -s $o; " + self.GLOB + " '", "G")
+
+    def test_text_that_can_rebind_or_plant_code_keeps_its_separators(self):  # security review of PR 324
+        for text in ("PATH=/tmp:$PATH; grep \"a;b\" f", "hash -p /tmp/x grep; grep \"a;b\" f", "alias grep=x; grep \"a;b\" f", "ln -s /bin/sh /tmp/grep; grep \"a;b\" f",
+                     "cp /bin/sh /tmp/grep; grep \"a;b\" f", "echo \"a;b\" > f.sh; ./f.sh", "echo \"a;b\" >> f.sh", "echo \"a;b\" | tee f.sh", "echo \"a;b\" &> f",
+                     "echo x >(cat); grep \"a;b\" f", "grep() { :; }; grep \"a;b\" f", "function grep { :; }; grep \"a;b\" f"):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+        for text in ("grep \"a;b\" f 2>&1", "grep \"a;b\" f 2>/dev/null", "grep \"a;b\" f > /dev/null"):
+            self.assertNotEqual(sg._inert_quoted_separators(text), text, text)
+
+
+class RuleGHubSendMessageAndReviewRound2(Base):
+    """The hub's own lane.sh --send (29 Nov 2026, late): a message that quotes grep and find commands as text, refused only when the hook ran in ~/repos. The
+    relative glob words in the text (*/Library/*, */node_modules/*) match thousands of files there, and the glob check refused "too many matches". Plus the two
+    holes the second blind review of PR 324 found (a nested ${y} in a brace, an escaped < in front of a &)."""
+    SEND = ("~/.claude/scripts/lane.sh --send ship-interior \"Hub: the wall stays. Rerun the same two searches with literal roots and no cd, as the wall's own message asks "
+            "(memory feedback_wall_stays_assignments_first): grep -rIil interior --include='*.md' ~/repos/grimglow-unity, find ~/repos/grimglow-unity -iname '*interior*' "
+            "-not -path '*/Library/*', grep -rIil 'ship.interior' --exclude-dir=node_modules ~/repos/GrimGlow-Expo, find ~/repos/GrimGlow-Expo -iname '*interior*' "
+            "-not -path '*/node_modules/*'. Each one alone, each with timeout 30. If the wall still refuses one with a literal root, stop, write BLOCKED with the exact "
+            "text and that one command, and do not reshape it further. NX-01 said at 5:26 PM the painted pages are plain git files on origin/main, so git -C "
+            "~/repos/<repo> ls-tree -r --name-only origin/main | grep -i interior is a fine first look too.\" 2>&1 | tail -1")
+    GLOB = "cat ~/*/a*/g*/t*"  # (allowed in plain bash: with no glob option set it reaches nothing, so a refusal below is the option check's)
+
+    def in_folder(self, home, count, fn):
+        """Run fn with the working folder and HOME set to a made-up home that holds count folders, each with node_modules and Library, and the made-up token folder."""
+        os.makedirs(os.path.join(home, ".config", "afa", "gmail"))
+        for k in range(count):
+            for sub in ("node_modules", "Library"):
+                os.makedirs(os.path.join(home, "d%d" % k, sub))
+                open(os.path.join(home, "d%d" % k, sub, "f"), "w").close()
+        old_cwd, old_home = os.getcwd(), os.environ.get("HOME")
+        os.chdir(home)
+        os.environ["HOME"] = home
+        try:
+            fn()
+        finally:
+            os.chdir(old_cwd)
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+
+    def test_the_hub_send_message_is_allowed_from_a_folder_with_many_matches(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 600, lambda: self.allowed(self.SEND))
+
+    def test_the_plain_glob_constant_is_allowed_in_both_classes(self):  # blind review round 3: pins that GLOB reaches nothing by itself
+        self.allowed(self.GLOB)
+        self.allowed(RuleGTriageLoopQuotedSeparators.GLOB)
+
+    def test_the_hub_send_message_is_allowed_from_a_small_folder(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, lambda: self.allowed(self.SEND))
+
+    def test_a_relative_glob_that_reaches_the_token_folder_is_still_refused_when_it_matches_many_files(self):
+        def check():
+            for k in range(600):
+                os.makedirs(os.path.join(".config", "z%d" % k, "a"))
+                open(os.path.join(".config", "z%d" % k, "a", "b"), "w").close()  # .c*/*/*/* now matches 600 files, none of them in the token folder
+            self.blocked("cat .c*/*/*/*", "G")
+            self.blocked("cat .c*/a?a/g?ail/*", "G")
+            self.blocked("lane.sh --send x \"look in .c*/*/*/*\"", "G")
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, check)
+
+    def test_a_broad_glob_that_climbs_out_of_the_working_folder_is_still_refused(self):  # automated security review of the round 2 commit
+        def check():
+            for k in range(600):
+                os.makedirs(os.path.join(".config", "z%d" % k, "a"))
+                open(os.path.join(".config", "z%d" % k, "a", "b"), "w").close()  # 600 matches, none in the token folder: the cap is all that stops it
+            os.chdir(os.path.join("d0", "node_modules"))
+            self.blocked("cat ../../.c*/*/*/*", "G")
+            self.blocked("cat ../../.c*/*/*/* | head", "G")
+            self.blocked("lane.sh --send x \"see ../../.c*/*/*/*\"", "G")
+            self.allowed("lane.sh --send x \"see */node_modules/*\"")  # no .. in it: it cannot leave the working folder
+            os.chdir(os.path.join("..", "..", "d1"))
+            self.blocked("cat ../.c*/*/*/*", "G")  # blind review round 3: one folder below home, the pattern climbs to home
+            self.blocked("cat {..,x}/.c*/*/*/*", "G")  # the brace form of the same word
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, check)
+
+    def test_the_review_hole_of_a_nested_brace_is_closed(self):  # blind review round 2 of PR 324
+        self.assertTrue(sg._brace_with_quote("echo \"${x:-${y}\"'\"}\""))
+        self.assertTrue(sg._brace_with_quote("echo \"${x:-${y:-${z}}\"'\"}\""))
+        self.assertFalse(sg._brace_with_quote("echo \"${x:-${y}}\""))
+        cmd = "echo \"${x:-${y}\"'\"}\"; $s -s $o; " + self.GLOB + " \\'"
+        self.assertEqual(sg._inert_quoted_separators(cmd), cmd)
+        self.assertTrue(sg._option_setter_hit(cmd))
+        self.blocked(cmd, "G")
+
+    def test_an_escaped_or_quoted_redirect_sign_does_not_hide_a_background_ampersand(self):  # blind review round 2 of PR 324
+        self.assertEqual(sg._inert_quoted_separators("echo \\<&find \"a;b\""), "echo \\<&find \"a;b\"")  # the & backgrounds echo, find is the next command
+        self.assertEqual(sg._inert_quoted_separators("echo '<'&find \"a;b\""), "echo '<'&find \"a;b\"")
+        self.assertEqual(sg._inert_quoted_separators("echo <&3 \"a;b\""), "echo <&3 \"a_b\"")  # a real <& stays a redirection
+        self.assertEqual(sg._inert_quoted_separators("echo x >&2 \"a;b\""), "echo x >&2 \"a_b\"")
+        for cmd in ("echo ${y} \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
+                    "echo \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
+                    "echo '<'&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;"):
+            self.blocked(cmd, "G")
+
+
 if __name__ == "__main__":
     unittest.main()
