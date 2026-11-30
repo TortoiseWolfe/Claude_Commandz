@@ -174,6 +174,8 @@ def gh_pr_merge(lib, part, cwd, command):
         raise Refuse("this merge names its pull request or repo through a variable, so it cannot be checked; name them plainly (gh pr merge N -R OWNER/REPO).")
     if re.search(r"(?<![\w-])GH_HOST\s*=", command) or (not repo and re.search(r"(?<![\w-])GH_REPO\s*=", command)):
         raise Refuse("this merge sets GH_HOST or GH_REPO, which changes the repo it acts on after the check reads it; name the repo with -R OWNER/REPO and drop the variable.")
+    if not repo and "://" not in (selector or "") and re.search(r"(?<![\w-])(?:GIT_DIR|GIT_WORK_TREE|GH_CONFIG_DIR)\s*=", command):
+        raise Refuse("this merge sets GIT_DIR, GIT_WORK_TREE or GH_CONFIG_DIR, which changes the repo a bare pull request number means; name it with -R OWNER/REPO.")
     found_folders = folders(command, cwd)
     if not repo and "://" not in (selector or "") and len(found_folders) > 1:
         raise Refuse("this merge runs after a folder change (cd, pushd or git -C), so which repo a bare pull request number means cannot be told; "
@@ -241,6 +243,17 @@ def check_publish(command, cwd):
         part_folders = folders(command[a:m.end()], None) or folders(command, cwd)
         for folder in part_folders:
             top, repos = git_top_and_repo(folder)
+            unread = False
+            if top and os.path.isdir(os.path.join(top, "base44")) and repos:
+                try:
+                    out = subprocess.run(["git", "-C", folder, "remote", "-v"], capture_output=True, text=True, timeout=3).stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    out = ""
+                lines = [ln for ln in out.splitlines() if ln.strip()]
+                unread = any(not GITHUB_URL.search(ln) for ln in lines)
+            if unread:
+                raise Refuse("this is a Base44 project folder (%s) with a git remote that is not a GitHub address, so which sound it would publish "
+                             "cannot be checked; publishing waits until every remote of the folder is a GitHub repo." % top)
             if top and not repos and os.path.isdir(os.path.join(top, "base44")):
                 raise Refuse("this is a Base44 project folder (%s) but its git remote does not name a GitHub repo, so which sound it would publish "
                              "cannot be checked; publishing waits until the folder has its GitHub remote." % top)
