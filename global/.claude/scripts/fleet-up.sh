@@ -212,6 +212,19 @@ booted=0; [ -n "$prev_boot" ] && [ -n "$boot_iso" ] && [ "$prev_boot" != "$boot_
 lanes_gone=0
 if [ -s "$LANES/live.tsv" ] && ! "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then lanes_gone=1; fi
 
+# A quiet heartbeat alone is not an outage. 30 Nov 2026: the tower was thrashing (load 48-58, 1.5 GB free), the one-minute task launches
+# (MultipleInstances=IgnoreNew) came late or were skipped, the stamp aged past 300 s, and a recovery record called a machine that had
+# been up since the evening before "down". When Windows has not rebooted, the lanes session is still there and this Linux machine
+# started BEFORE the last stamp, nothing restarted: log it and go on. A restart, a changed Windows boot or a gone session still count.
+vm_boot_epoch=${FLEET_BOOT_EPOCH:-$(awk '/^btime/{print $2}' /proc/stat 2>/dev/null)}
+if [[ "$down_epoch" =~ ^[0-9]+$ ]] && [ "$booted" = 0 ] && [ "$lanes_gone" = 0 ] && [[ "$vm_boot_epoch" =~ ^[0-9]+$ ]] && ((vm_boot_epoch < down_epoch)); then
+  if [ "$dry" != 1 ]; then
+    rm -f "$STATE/heartbeat.gap"
+    printf '%s fleet-up: heartbeat quiet %s s but the machine has been up since %s, no restart: not an outage\n' "$(date -d "@$now" '+%F %T')" "$((now - down_epoch))" "$(date -d "@$vm_boot_epoch" '+%F %T')" >>"$LOGF"
+  fi
+  down_epoch=""
+fi
+
 battery_check   # keeps battery.present current, and acts when a battery is discharging
 
 # The other machine's heartbeat, only when ~/.config/afa/peers names a target for it.
