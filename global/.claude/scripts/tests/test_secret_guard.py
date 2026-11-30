@@ -2976,7 +2976,7 @@ class RuleGTriageLoopQuotedSeparators(Base):
             "d=$HOME/repos/$w; b=$(git -C $d rev-parse --abbrev-ref HEAD 2>&1); st=$(git -C $d status --porcelain 2>&1 | wc -l); r=${n%%--*}; "
             "up=$(git -C $d log --oneline origin/main..HEAD 2>&1 | wc -l); mg=$(git -C $d merge-base --is-ancestor HEAD origin/main && echo merged || echo NOTMERGED); "
             "echo \"$n | $b | dirty=$st | ahead=$up | $mg | inuse=$inuse\"; done")
-    GLOB = "cat ~/.c*/a*/g*/t*"
+    GLOB = "cat ~/*/a*/g*/t*"  # (no leading dot: it reaches nothing in plain bash, so a refusal is the option check's; the first reviews of PR 324 found ~/.c*/.. refused on its own)
 
     def test_the_hub_triage_worktree_loop_is_allowed(self):
         self.allowed(self.LOOP)
@@ -3026,6 +3026,76 @@ class RuleGTriageLoopQuotedSeparators(Base):
             self.assertEqual(sg._inert_quoted_separators(text), text, text)
         for text in ("grep \"a;b\" f 2>&1", "grep \"a;b\" f 2>/dev/null", "grep \"a;b\" f > /dev/null"):
             self.assertNotEqual(sg._inert_quoted_separators(text), text, text)
+
+
+class RuleGHubSendMessageAndReviewRound2(Base):
+    """The hub's own lane.sh --send (29 Nov 2026, late): a message that quotes grep and find commands as text, refused only when the hook ran in ~/repos. The
+    relative glob words in the text (*/Library/*, */node_modules/*) match thousands of files there, and the glob check refused "too many matches". Plus the two
+    holes the second blind review of PR 324 found (a nested ${y} in a brace, an escaped < in front of a &)."""
+    SEND = ("~/.claude/scripts/lane.sh --send ship-interior \"Hub: the wall stays. Rerun the same two searches with literal roots and no cd, as the wall's own message asks "
+            "(memory feedback_wall_stays_assignments_first): grep -rIil interior --include='*.md' ~/repos/grimglow-unity, find ~/repos/grimglow-unity -iname '*interior*' "
+            "-not -path '*/Library/*', grep -rIil 'ship.interior' --exclude-dir=node_modules ~/repos/GrimGlow-Expo, find ~/repos/GrimGlow-Expo -iname '*interior*' "
+            "-not -path '*/node_modules/*'. Each one alone, each with timeout 30. If the wall still refuses one with a literal root, stop, write BLOCKED with the exact "
+            "text and that one command, and do not reshape it further. NX-01 said at 5:26 PM the painted pages are plain git files on origin/main, so git -C "
+            "~/repos/<repo> ls-tree -r --name-only origin/main | grep -i interior is a fine first look too.\" 2>&1 | tail -1")
+    GLOB = "cat ~/*/a*/g*/t*"  # (allowed in plain bash: with no glob option set it reaches nothing, so a refusal below is the option check's)
+
+    def in_folder(self, home, count, fn):
+        """Run fn with the working folder and HOME set to a made-up home that holds count folders, each with node_modules and Library, and the made-up token folder."""
+        os.makedirs(os.path.join(home, ".config", "afa", "gmail"))
+        for k in range(count):
+            for sub in ("node_modules", "Library"):
+                os.makedirs(os.path.join(home, "d%d" % k, sub))
+                open(os.path.join(home, "d%d" % k, sub, "f"), "w").close()
+        old_cwd, old_home = os.getcwd(), os.environ.get("HOME")
+        os.chdir(home)
+        os.environ["HOME"] = home
+        try:
+            fn()
+        finally:
+            os.chdir(old_cwd)
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+
+    def test_the_hub_send_message_is_allowed_from_a_folder_with_many_matches(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 600, lambda: self.allowed(self.SEND))
+
+    def test_the_hub_send_message_is_allowed_from_a_small_folder(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, lambda: self.allowed(self.SEND))
+
+    def test_a_relative_glob_that_reaches_the_token_folder_is_still_refused_when_it_matches_many_files(self):
+        def check():
+            for k in range(600):
+                os.makedirs(os.path.join(".config", "z%d" % k, "a"))
+                open(os.path.join(".config", "z%d" % k, "a", "b"), "w").close()  # .c*/*/*/* now matches 600 files, none of them in the token folder
+            self.blocked("cat .c*/*/*/*", "G")
+            self.blocked("cat .c*/a?a/g?ail/*", "G")
+            self.blocked("lane.sh --send x \"look in .c*/*/*/*\"", "G")
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, check)
+
+    def test_the_review_hole_of_a_nested_brace_is_closed(self):  # blind review round 2 of PR 324
+        self.assertTrue(sg._brace_with_quote("echo \"${x:-${y}\"'\"}\""))
+        self.assertTrue(sg._brace_with_quote("echo \"${x:-${y:-${z}}\"'\"}\""))
+        self.assertFalse(sg._brace_with_quote("echo \"${x:-${y}}\""))
+        cmd = "echo \"${x:-${y}\"'\"}\"; $s -s $o; " + self.GLOB + " \\'"
+        self.assertEqual(sg._inert_quoted_separators(cmd), cmd)
+        self.assertTrue(sg._option_setter_hit(cmd))
+        self.blocked(cmd, "G")
+
+    def test_an_escaped_or_quoted_redirect_sign_does_not_hide_a_background_ampersand(self):  # blind review round 2 of PR 324
+        self.assertEqual(sg._inert_quoted_separators("echo \\<&find \"a;b\""), "echo \\<&find \"a;b\"")  # the & backgrounds echo, find is the next command
+        self.assertEqual(sg._inert_quoted_separators("echo '<'&find \"a;b\""), "echo '<'&find \"a;b\"")
+        self.assertEqual(sg._inert_quoted_separators("echo <&3 \"a;b\""), "echo <&3 \"a_b\"")  # a real <& stays a redirection
+        self.assertEqual(sg._inert_quoted_separators("echo x >&2 \"a;b\""), "echo x >&2 \"a_b\"")
+        for cmd in ("echo ${y} \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
+                    "echo \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
+                    "echo '<'&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;"):
+            self.blocked(cmd, "G")
 
 
 if __name__ == "__main__":

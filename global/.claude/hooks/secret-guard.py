@@ -900,8 +900,21 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if cand and ("/" in cand or cand.startswith(("~", "."))):
                 if inside(cand):
                     return True
-                if GMAIL_GLOB.search(cand) and glob_inside(cand):
-                    return True
+                if GMAIL_GLOB.search(cand):
+                    if cand.startswith(("/", "~")):
+                        if glob_inside(cand):
+                            return True
+                    else:
+                        # hub case, 29 Nov 2026 (the hub's lane.sh --send message, refused only when the hook ran in ~/repos): a relative glob such as */node_modules/*
+                        # in the text of a message matches thousands of files from a big folder, and "too many matches" was a refusal. It is matched part by part against
+                        # the folder's real parts from the working folder instead (nothing walked), and the first 500 real matches are still checked for a symlink,
+                        # as from_bases does.
+                        try:
+                            here = os.path.realpath(os.getcwd())
+                        except OSError:
+                            return True
+                        if _pattern_reaches(folder, here, cand, strict) or glob_inside(cand, False):
+                            return True
                 # issue 308: a glob word that is written out to an absolute path (~/, ~user, a brace that holds ~, ../ folded away, the home folder's absolute path, a
                 # glob above home such as /home/*) is also matched part by part against the folder's real parts, as the $HOME form is through from_bases, so it is
                 # seen on a machine where the folder does not exist and not only where the real glob finds a file (review of PR 318)
@@ -1691,7 +1704,15 @@ def _brace_with_quote(text):
     """True when a ${..} holds a quote or a backslash: bash starts a nested quote there, so where a double-quoted word ends is not what a plain quote reader says
     (the blind review of PR 324: echo "${x:-"'"}"; $s -s $o hid a real ; as quoted text)."""
     for m in re.finditer(r"\$\{", text):
-        end = text.find("}", m.end())
+        depth, end = 1, -1
+        for k in range(m.end(), len(text)):  # the matching }, counting nested { } (round 2 of the review: echo "${x:-${y}"'"}"; ... closed at the first })
+            if text[k] == "{":
+                depth += 1
+            elif text[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = k
+                    break
         if end < 0 or re.search(r"[\"'\\]", text[m.end():end]):
             return True
     return False
@@ -1711,6 +1732,7 @@ def _inert_quoted_separators(text):
         return text
     out, i, n = [], 0, len(text)
     first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0
+    bare_op = -1  # where the last < or > that is a bare operator (not escaped, not quoted) stood: a & or | right behind it is part of <& >& >|, anything else is a separator
     prefix = ("do", "then", "else", "elif", "if", "while", "until", "time", "!", "{")
 
     def end_word():
@@ -1730,7 +1752,7 @@ def _inert_quoted_separators(text):
             end_word()
             out.append(c)
             i += 1
-        elif c in ";&|\n" and not (c in "&|" and i and text[i - 1] in "<>"):
+        elif c in ";&|\n" and not (c in "&|" and i and bare_op == i - 1):
             end_word()
             first, cmd_word = True, None
             out.append(c)
@@ -1784,6 +1806,8 @@ def _inert_quoted_separators(text):
             in_word = True
             if c in "$`*?[<>":
                 word_ok = False  # a variable, a glob or a redirection: not a plain command word
+            if c in "<>":
+                bare_op = i
             word += c
             out.append(c)
             i += 1
@@ -1934,6 +1958,7 @@ def _blank_data_args(cmd):
         word_ok = True     # the word so far is plain text (no quote, $, \\ or glob)
         cmd_word = None    # the finished first word of this simple command, when plain
         in_word = False
+        bare_op = -1       # where the last < or > that is a bare operator (not escaped, not quoted) stood: only a & or | right behind that one is part of <& >& >|
 
         def end_word():
             nonlocal first, word, word_ok, cmd_word, in_word
@@ -1955,8 +1980,9 @@ def _blank_data_args(cmd):
                 end_word()
                 out.append(ch)
                 i += 1
-            elif ch in "&|" and i and cmd[i - 1] in "<>":
+            elif ch in "&|" and i and bare_op == i - 1:
                 # >| and >& (also <&): part of a redirection, the word after it is a file or a descriptor, not a new command
+                # (an escaped \< or a quoted '<' is text, so the & behind it puts the command in the background: round 2 of the review of PR 324)
                 in_word, word_ok = True, False
                 word += ch
                 out.append(ch)
@@ -2049,6 +2075,8 @@ def _blank_data_args(cmd):
                 in_word = True
                 if not (ch.isalnum() or ch in "_-."):
                     word_ok = False
+                if ch in "<>":
+                    bare_op = i
                 word += ch
                 out.append(ch)
                 i += 1
