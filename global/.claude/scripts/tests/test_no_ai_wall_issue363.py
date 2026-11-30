@@ -133,6 +133,19 @@ class PythonHeredocText(base.Fixture):
                 self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
                 self.assertIn("grep -r x .", w._strip_heredocs(text))
 
+    def test_a_backslash_or_an_open_brace_before_the_operator_stops_all_dropping(self):
+        """Blind review of the sixth round: `python3 -I -\\<<A` is no heredoc (`\\<` is a literal), a `<\\` newline `<A` is one, `(\\` newline `( python3<<A ))`
+        is arithmetic and `: ${x:-a;python3 <<A }` keeps the `<<` inside a word; each ran `grep -r x .` while the wall dropped it as a python body."""
+        for text in ("python3 -I -\\<<A\ngrep -r x .\nA", "python3\\<<A\ngrep -r x .\nA",
+                     "cat <\\\n<A\npython3 -I - <<PY\nA\ngrep -r x .\nPY",
+                     "(\\\n( python3<<A ))\ngrep -r x .\nA",
+                     ": ${x:-a;python3 <<A }\ngrep -r x .\nA", ": ${x:-a\npython3 <<A }\ngrep -r x .\nA"):
+            self.refused(text, self.tmp)
+            self.assertIn("grep -r x .", w._strip_heredocs(text))
+            self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
+        self.allowed(self.doc("python3 -I -", after=" 2>&1 | tail -3"), self.tmp)
+        self.allowed("X=${HOME}; for i in 1 2; do echo $((i+1)); done\n" + self.doc("python3 -I -"), self.tmp)
+
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
         for word in ('E"O"F', "'E'\"OF\"", "E\\OF"):

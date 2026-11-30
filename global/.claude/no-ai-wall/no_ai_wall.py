@@ -654,6 +654,13 @@ def _operator_is_live(before):
     return not (sq or dq)
 
 
+def _shell_text_unsure(before, whole):
+    """True when the shell text read so far holds a construct this reader does not follow, so whether a `<<` opens a heredoc is not ours to say: any
+    backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an operator), or a `${`, `((` or `$[` before the operator with no closer before it (counted, quotes
+    ignored: the over-count only refuses more). `before` is the text up to the operator, `whole` the same with the rest of the operator's line."""
+    return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or before.count("${") > before.count("}") or before.count("((") > before.count("))") or before.count("$[") > before.count("]"))
+
+
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
     """The command without the bodies of heredocs whose text no shell reads (see _heredoc_is_data). A heredoc with no terminator line, or
     one handed to a shell (`bash <<EOF`, `cat <<EOF | sh`), keeps its body: it is judged as the commands it is. The bodies of heredocs an
@@ -670,8 +677,10 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         scan.append(line)
         i += 1
         m = _HEREDOC.search(line)
-        if _ANY_HEREDOC_OP.search(line) and ("((" in "\n".join(scan[:-1] + [line[:_ANY_HEREDOC_OP.search(line).start()]]) or "$[" in "\n".join(scan[:-1] + [line])):
-            # arithmetic (`(( a<<A ))`, `$((1<<2))`, `$[1<<2]`) holds `<<` as a left shift, not a heredoc, and may be opened on an earlier line: the rest stays verbatim (blind review of #367)
+        op = _ANY_HEREDOC_OP.search(line)
+        if op and _shell_text_unsure("\n".join(scan[:-1] + [line[:op.start()]]), "\n".join(scan[:-1] + [line])):
+            # arithmetic (`(( a<<A ))`, `$((1<<2))`, `$[1<<2]`) and `${...}` hold `<<` as text or a shift, a backslash can make or break an operator (`-\<<A`,
+            # a `<\` newline `<A` join), and any of them may be opened on an earlier line: the rest stays verbatim (blind reviews of #367)
             out.extend(lines[i:])
             break
         if not m:
