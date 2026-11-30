@@ -995,26 +995,32 @@ def _cut_substitutions(text):
     return "".join(out), bodies
 
 
-def _dot_sources(text, _depth=0):
+_EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|({`'\"!]))(?:exec|source)(?=[\s;&|)}`'\"]|$)")  # (-exec, source/ and exec: are not these words)
+_WHOLE_EXPANSION = re.compile(r"\$\w+|\$\{[^}]*\}|\$S|`[^`]*`")
+
+
+def _dot_sources(text, _depth=0, word=None):
     """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
     before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
-    as that word; text that does not split (an open quote) reads as a source. Substitutions are cut out first and their bodies read the same way."""
+    as that word; text that does not split (an open quote) reads as a source. Substitutions are cut out first and their bodies read the same way. The same reading
+    finds exec and source (word=_EXSRC_WORD): a word that is only an expansion ($c) may be empty, so it does not end the search for the command word."""
+    word = word or _DOT_WORD
     if _depth > 4:
         return True
     try:
         cut_text = _cut_substitutions(text)
     except ValueError:
-        return bool(_DOT_WORD.search(text))  # a substitution that cannot be followed: a source if any . word stands anywhere
+        return bool(word.search(text))  # a substitution that cannot be followed: a source if any such word stands anywhere
     if cut_text is not None:  # (None: one never closes, so the text is read as it stands)
         text, bodies = cut_text
-        if any(_dot_sources(b, _depth + 1) for b in bodies):
+        if any(_dot_sources(b, _depth + 1, word) for b in bodies):
             return True
-    for m in _DOT_WORD.finditer(text):
+    for m in word.finditer(text):
         prefix = text[:m.start()]
         # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the
         # { of a named file number ({fd}>f . ./f)
         cut = max((k for k, ch in enumerate(prefix)
-                   if (ch in ";(\n" or (ch == "{" and not re.match(r"\{[A-Za-z_]\w*\}[<>]", prefix[k:]))
+                   if (ch in ";()\n" or (ch == "{" and not re.match(r"\{[A-Za-z_]\w*\}[<>]", prefix[k:]))
                        or (ch in "&|" and not (k and prefix[k - 1] in "<>") and not (ch == "&" and prefix[k + 1:k + 2] == ">")))), default=-1)
         prefix = prefix[cut + 1:]
         try:
@@ -1029,6 +1035,8 @@ def _dot_sources(text, _depth=0):
                 i += 1
             elif re.fullmatch(_REDIR_FD + r"[<>]+[&|]?", t):
                 i += 2  # a redirect operator on its own: the word after it is its target
+            elif _WHOLE_EXPANSION.fullmatch(t):
+                i += 1  # an expansion that may be empty ($S . ./f)
             else:
                 break
         if i >= len(toks):
@@ -1037,7 +1045,6 @@ def _dot_sources(text, _depth=0):
 
 
 _ECHO_SHADOW_ARGS = re.compile(ECHO_SHADOW.pattern.replace(r"|\bsource\b", "").replace(r"|\bexec\b", ""))
-_CMDPOS_EXEC_SOURCE = re.compile(r"(?:^|[\n;&|(){`!'\"]|\b(?:then|do|else|elif|if|while|until|time)\b)\s*(?:(?:[A-Za-z_]\w*\+?=\S*|\d*[<>]+&?\s*\S+)\s+)*(?:exec|source)\b")
 
 
 def _echo_shadowed(cmd, cmdpos_words=False):
@@ -1046,7 +1053,8 @@ def _echo_shadowed(cmd, cmdpos_words=False):
     review of PR 319: `docker compose exec app npm test` and `git add source/` are not builtins)."""
     flat = re.sub(r"[\"'\\]", "", cmd)
     if cmdpos_words:
-        words = _ECHO_SHADOW_ARGS.search(cmd) or _ECHO_SHADOW_ARGS.search(flat) or _CMDPOS_EXEC_SOURCE.search(cmd) or _CMDPOS_EXEC_SOURCE.search(flat)
+        words = (_ECHO_SHADOW_ARGS.search(cmd) or _ECHO_SHADOW_ARGS.search(flat)
+                 or _dot_sources(cmd, word=_EXSRC_WORD) or _dot_sources(flat, word=_EXSRC_WORD))  # (the command-position reading the dot gets)
     else:
         words = ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(flat)
     return bool(words or _dot_sources(cmd) or _dot_sources(flat))  # (."" ./f and \. ./f are the source command)
@@ -1516,7 +1524,8 @@ _SYSTEM_BIN = ("/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin")
 
 
 _DYNAMIC = re.compile(r"[$`*?\[{]")
-_CD_WORD = re.compile(r"(?<![\w.-])(?:cd|pushd|chdir)(?![\w-])")
+_WRAPPERS = frozenset({"sudo", "doas", "env", "nice", "ionice", "nohup", "time", "command", "builtin", "exec", "xargs", "timeout", "stdbuf", "setsid", "!"})
+_CD_WORD =re.compile(r"(?<![\w.-])(?:cd|pushd|chdir)(?![\w-])")
 _SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 
 
@@ -1563,7 +1572,9 @@ def _could_plant_tool(text, prior=None):
         # a writer may stand behind sudo, env, nice, xargs, command, find -exec ... : any word of the segment counts as the command word
         writer = any(os.path.basename(w) in PLANT_WRITERS for w in words)
         # a command word built at run time ($c, a substitution) may be a writer; a git command that writes files from a patch or a branch is one too (third review)
-        cmd_word = next((w for w in words if not re.match(r"[A-Za-z_]\w*\+?=", w)), "")
+        # (assignments, redirects, wrapper commands and their options are passed over to find the word that is run)
+        cmd_word = next((w for w in words if not re.match(r"[A-Za-z_]\w*\+?=", w) and not re.match(_REDIR_FD + r"[<>]", w) and not w.startswith("-") and not re.fullmatch(r"[\d.]+[smhd]?", w)
+                         and os.path.basename(w) not in _WRAPPERS), "")
         writer = writer or "$" in cmd_word or "`" in cmd_word or (os.path.basename(cmd_word) == "git" and any(w in _GIT_WRITES for w in words))
         if _runs_code_that_writes(words, stdin_counts=prior is None or seg in prior):
             return True

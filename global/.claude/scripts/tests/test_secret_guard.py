@@ -3103,7 +3103,8 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                 for pre in ("B=%s; cp /u*/bin/python3 $B/cat;" % binp, "cp /u*/bin/python3 %s/cat;" % binp, "cd %s && cp /bin/sh ./cat;" % binp,
                             "cd %s && cp /bin/sh cat;" % binp, "c''d %s && cp /bin/sh cat;" % binp, "cd %s; cp /usr/bin/python3 bin/cat;" % os.path.dirname(binp),
                             "c=cp; $c /bin/sh %s/cat;" % binp, "c=cp; ${c} /bin/sh %s/cat;" % binp, "$(echo cp) /bin/sh %s/cat;" % binp,
-                            "git -C %s apply p.diff;" % binp, "patch -d %s p.diff;" % binp):
+                            "git -C %s apply p.diff;" % binp, "patch -d %s p.diff;" % binp, "sudo $c /bin/sh %s/cat;" % binp, "env -i $c /bin/sh %s/cat;" % binp,
+                            ">/dev/null $c /bin/sh %s/cat;" % binp, "timeout 5 $c /bin/sh %s/cat;" % binp, "nice -n 5 ${c} /bin/sh %s/cat;" % binp):
                     self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % c, "G")
                 self.allowed("cd /tmp; cp src/*.md docs/; git commit -F - <<'EOF'\nit's a message\nEOF")
                 self.allowed("git log; git commit -F - <<'EOF'\nit's a message\nEOF")
@@ -3115,7 +3116,8 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
             self.allowed(pre + "\n" + msg)
             self.assertFalse(sg._name_changed_earlier(pre), pre)
         for pre in ("source ./f", "exec bash", "x=1 source ./f", "true && source ./f", "if :; then exec ./f; fi", "(source ./f)", "$(source ./f)", "so''urce ./f",
-                    "case a in a) source ./f;; esac", ">/dev/null source ./f", "2>&1 source ./f", "{ source ./f; }"):
+                    "case a in a) source ./f;; esac", ">/dev/null source ./f", "2>&1 source ./f", "{ source ./f; }", ">| f source ./f", "time -p source ./f",
+                    "x=a\\ b source ./f", "{fd}>f source ./f", "$S source ./f", "x=$(true) exec bash", "! source ./f"):
             self.assertTrue(sg._name_changed_earlier(pre), pre)
             self.assertFalse(sg._names_cannot_change(pre), pre)
         for pre in ("source ./f", "bash -c 'source ./f'", "x=1 exec bash", "echo hi | source /dev/stdin"):
