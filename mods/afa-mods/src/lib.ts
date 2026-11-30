@@ -239,8 +239,33 @@ const withoutQuoted = (seg: string) => seg.replace(QUOTED, (_m, a?: string, b?: 
 // Commands that run the quoted text they are given (`ssh host "a; b"`, `docker exec c "..."`): each quoted piece is a command line to judge too.
 const WRAPPERS = new Set(['env', 'nohup', 'exec', 'nice', 'ionice', 'stdbuf', 'doas', 'timeout', 'setsid', 'chrt', 'command', 'time', 'xargs'])
 // Fail closed: behind a wrapper (`env -i A=b ssh ...`, `timeout 5 bash -c ...`) we do not try to work out which word runs, so its quoted text is read as commands.
+// Exception (30 Nov, band-tracks: `timeout 30 grep -n -i "cmd.exe" routes.md` was held as a cmd launch): behind timeout, nohup or time, a command that only
+// searches or prints text (grep, echo, cat ...) takes its quoted words as text. Only that exact shape is let through: the wrapper's options and its one duration
+// are read, and anything else (a variable, a quote, another wrapper such as env, a command not on the list) keeps the fail-closed reading above.
+const TEXT_ONLY = new Set(['grep', 'egrep', 'fgrep', 'echo', 'printf', 'cat', 'head', 'tail', 'wc'])
+const TIMEOUT_VALUE_OPTION = /^(?:-k|-s|--kill-after|--signal)$/
+function textUnderWrapper(seg: string): boolean {
+  const words = strip(seg).replace(/^\\/, '').split(/\s+/)
+  let i = 0
+  for (let step = 0; step < 4 && i < words.length; step += 1) {
+    const w = words[i]
+    if (/["'$`\\]/.test(w)) return false
+    if (w === 'nohup' || w === 'time') { i += 1; continue }
+    if (w !== 'timeout') break
+    i += 1
+    while (i < words.length && words[i].startsWith('-')) {
+      if (/["'$`\\]/.test(words[i])) return false
+      i += TIMEOUT_VALUE_OPTION.test(words[i]) ? 2 : 1
+    }
+    if (!/^\d+(?:\.\d+)?[smhd]?$/.test(words[i] ?? '')) return false
+    i += 1
+  }
+  const command = words[i] ?? ''
+  return i > 0 && TEXT_ONLY.has(command)
+}
 const runsQuoted = (seg: string) =>
-  RUNS_ITS_ARGS.has(firstWord(seg)) || WRAPPERS.has(firstWord(seg)) || /^(?:docker(?:\s+compose)?|docker-compose|podman|kubectl)\s+(?:exec|run)\b/.test(strip(seg))
+  !textUnderWrapper(seg) &&
+  (RUNS_ITS_ARGS.has(firstWord(seg)) || WRAPPERS.has(firstWord(seg)) || /^(?:docker(?:\s+compose)?|docker-compose|podman|kubectl)\s+(?:exec|run)\b/.test(strip(seg)))
 const quotedPieces = (seg: string): string[] => Array.from(seg.matchAll(QUOTED), m => m[1] ?? m[2] ?? '').filter(s => s.trim() !== '')
 
 // Would this segment ship to production? Judged on what the command runs: its quoted text is data unless the command runs

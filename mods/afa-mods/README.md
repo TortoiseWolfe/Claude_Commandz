@@ -87,6 +87,10 @@ with `-Recurse` (or an abbreviation), `rd`/`rmdir`/`del /s`, and `[System.IO.Dir
 out in full inside a Windows Temp folder (`...\AppData\Local\Temp\x`, `C:\Windows\Temp\x`, `C:\Temp\x`) and, if it has backslashes, was in quotes (bash
 drops the backslashes of an unquoted word). A variable, pattern, relative word, `..`, path outside Temp or a flag the check does not know holds, and an
 unwatched lane is refused with the reason. Tests: `src/windelete.test.ts` and two in `src/hooks.test.ts`.
+A search or print command behind `timeout`, `nohup` or `time` (`timeout 30 grep -n -i "cmd.exe" routes.md`) takes its quoted words as text, not as a launch of
+`cmd.exe` (30 Nov, band-tracks: that line was held as a recursive delete). Only that exact shape is let through (`textUnderWrapper` in `src/lib.ts`: the
+wrapper's options and one plain duration, then `grep`, `echo`, `cat`, `head`, `tail`, `wc` or `printf`); a variable, a quote, another wrapper such as `env`
+or any other command keeps the fail-closed reading, and a real `cmd.exe /c rd /s /q ...` is still held. Tests: the three added to `src/windelete.test.ts`.
 An `rm -rf` inside `docker run` or `docker compose run` is read through the container's `-v`, `--volume` and `--mount`
 flags (`src/lib.ts`, `mapRmTargets`). A path under a Docker volume (a named one, an anonymous one, tmpfs) is not a
 host deletion and is not held; the volume's own data is outside this check, so an `rm` of a volume that holds a database
