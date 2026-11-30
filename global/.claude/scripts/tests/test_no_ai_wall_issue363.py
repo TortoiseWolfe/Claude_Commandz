@@ -1,0 +1,78 @@
+"""Issue 363: a python3 heredoc that only holds Python text was refused as a search of the no-AI list. Fake folders only.
+The text of a dry check held `tar -x -C $L/w/h` inside a Python string. The wall read the heredoc body as shell, found the recursive reader `tar`, took the
+session folder (above the list) as its search root and refused: "the no-AI list is private config and this search would read it". The body of a heredoc
+fed to a plain `python3 [-I] [-]` is that interpreter's program, not a command line, so its words are not read as commands here. A program that names a way
+to start another program (os.system, subprocess, popen) is still read as it was, and every other receiver (bash, sh, cat into a pipe, a command after
+the heredoc, a search typed outside the body) is refused as before."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_no_ai_wall as base  # noqa: E402
+
+w = base.w
+
+BODY = 'head = "cd /tmp/r; L=/h/lane; "\nfor c in (head + "git archive HEAD t | tar -x -C $L/w/h", head + "grep -r x ."):\n    print(c)'
+
+
+class PythonHeredocText(base.Fixture):
+    """The session starts in self.tmp, a folder above the listed folders and above the list file, as in the other wall tests."""
+    run_bash, allowed, refused = base.Issue130Tests.run_bash, base.Issue130Tests.allowed, base.Issue130Tests.refused
+
+    def setUp(self):
+        super().setUp()
+        self.paths(self.p("wall/clientA"), self.p("wall/clientB"))
+        os.makedirs(w.wall_dir(), exist_ok=True)
+
+    @staticmethod
+    def doc(receiver, body=BODY, tag="EOF", quote="'", tail="", after=""):
+        """`after` is what follows the opening `<<'EOF'` on its own line (a pipe); `tail` follows the closing line."""
+        return "%s <<%s%s%s%s\n%s\n%s%s" % (receiver, quote, tag, quote, after, body, tag, tail)
+
+    # ---- the false alarm: allowed ----
+
+    def test_a_python_heredoc_with_search_words_in_its_text_is_allowed(self):
+        for receiver in ("python3 -I -", "python3 -", "python3", "python3 -I", "python -", "python3.12 -I -", "/usr/bin/python3 -I -", "python3 -I -B -"):
+            self.allowed(self.doc(receiver), self.tmp)
+
+    def test_the_command_word_for_word_shape_is_allowed(self):
+        cmd = "cd %s && python3 -I - <<'EOF'\n%s\nEOF" % (self.p("work"), BODY)
+        self.allowed(cmd, self.tmp)
+        self.allowed(self.doc("python3 -I -", quote='"'), self.tmp)
+        self.allowed(self.doc("python3 -I -", quote=""), self.tmp)
+        self.allowed(self.doc("python3 -I -", after=" | tail -3"), self.tmp)
+        self.allowed(self.doc("python3 -I -", after=" 2>&1 | tail -3"), self.tmp)
+
+    # ---- the real refusals stay ----
+
+    def test_a_shell_receiver_is_still_a_search(self):
+        for receiver in ("bash", "sh", "bash -s", "zsh", "xargs", "cat | bash", "env bash"):
+            self.refused(self.doc(receiver, body="tar -cf o.tar %s" % self.p("wall")), self.tmp)
+            self.refused(self.doc(receiver, body="grep -r x ."), self.tmp)
+
+    def test_python_piped_into_a_shell_is_still_read_as_its_receiver_gets_it(self):
+        for after in (" | bash", " | sh", " | xargs"):
+            self.refused(self.doc("python3 -I -", after=after), self.tmp)
+
+    def test_a_search_typed_outside_the_text_is_still_a_search(self):
+        self.refused(self.doc("python3 -I -", tail="\ngrep -r x ."), self.tmp)
+        self.refused(self.doc("python3 -I -", tail="; tar -cf o.tar ."), self.tmp)
+        self.refused("grep -r x . && " + self.doc("python3 -I -"), self.tmp)
+        self.refused("tar -cf o.tar . && " + self.doc("python3 -I -"), self.tmp)
+
+    def test_a_python_program_that_starts_another_program_is_still_read_as_text(self):
+        for body in ("import os\nos.system('tar -cf o.tar .')", "import subprocess\nsubprocess.run(['grep', '-r', 'x', '.'])", "import os\nos.popen('grep -r x .')"):
+            self.refused(self.doc("python3 -I -", body=body), self.tmp)
+
+    def test_a_python_receiver_with_an_inline_program_or_other_shape_is_not_dropped(self):
+        for receiver in ("python3 -c 'import sys' -", "python3 -m http.server", "python3 x.py", "python3 -I x.py -", "python3 - tar -cf"):
+            self.refused(self.doc(receiver, body="grep -r x ."), self.tmp)
+
+    def test_a_listed_path_in_the_text_is_still_refused(self):
+        self.refused(self.doc("python3 -I -", body="print(open('%s').read())" % os.path.join(self.p("wall/clientA"), "docs", "secret.txt")), self.tmp)
+        self.refused(self.doc("python3 -I -", body="print(open('%s').read())" % self.pfile), self.tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

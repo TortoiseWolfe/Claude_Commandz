@@ -596,10 +596,24 @@ def _heredoc_runs_it(prog):
     return prog in _HEREDOC_RUNNERS or re.fullmatch(r"python[\d.]*", prog) is not None
 
 
-def _strip_heredocs(command, runner_bodies=None, receivers=None):
+_PLAIN_PYTHON_FLAGS = {"-", "-I", "-B", "-u", "-E", "-s", "-S", "-q", "-O", "-OO", "-b", "-bb"}  # options that leave stdin as the program
+
+
+def _python_reads_its_heredoc(before, body):
+    """True when the receiver before `<<` is a plain `python3 [-I -B ...] [-]` and nothing else (issue 363: no inline program, script, module or
+    other operand, which is what keeps `python3 - tar -cf` and `python3 x.py <<EOF` out), and its program text names no call that starts another
+    program (os.system, subprocess, popen: _code_commands). Such a heredoc's body is that interpreter's program, never a shell command line."""
+    holder = _shell_commands(before) or [[]]
+    prog, rest = _program_of(holder[-1])
+    return (prog is not None and re.fullmatch(r"python[\d.]*", prog) is not None and all(x in _PLAIN_PYTHON_FLAGS for x in rest)
+            and not _code_commands(body))
+
+
+def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
     """The command without the bodies of heredocs whose text no shell reads (see _heredoc_is_data). A heredoc with no terminator line, or
     one handed to a shell (`bash <<EOF`, `cat <<EOF | sh`), keeps its body: it is judged as the commands it is. The bodies of heredocs an
-    interpreter runs are dropped too but added to `runner_bodies` when one is given, so the caller can still read them for the roots they name."""
+    interpreter runs are dropped too but added to `runner_bodies` when one is given, so the caller can still read them for the roots they name.
+    With python_only, only the body of a plain python receiver (_python_reads_its_heredoc) is dropped; every other heredoc keeps its text."""
     if "<<" not in command:
         return command
     lines = command.split("\n")
@@ -618,9 +632,15 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None):
         if j >= len(lines):
             continue
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
+        if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]))):
+            receiver = None
         if receiver:
             if runner_bodies is not None and _heredoc_runs_it(receiver):
-                runner_bodies.append("\n".join(lines[i:j]))
+                body = "\n".join(lines[i:j])
+                # A plain `python3 [-I] [-]` program that starts no other program (issue 363) is not read for a search its strings spell out: bash_hits
+                # still refuses every listed path the whole text names, and what it starts (os.system, subprocess, popen) is read as before.
+                if not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], body)):
+                    runner_bodies.append(body)
                 if receivers is not None:
                     holder = _shell_commands(line[:m.start()]) or [[]]
                     prog, rest = _program_of(holder[-1])
@@ -2626,6 +2646,9 @@ def evaluate(payload, paths=None):
                 return deny_protected()
             # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it. Read from `unread`: a search phrase and a bare `~`
             # inside the message handed to git commit, gh or lane.sh --send is text, and nothing runs it (issue 345).
+            # The body of a heredoc fed to a plain `python3 [-I] [-]` is that program's text, not a command line (issue 363): `tar -x -C $L/w/h`
+            # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
+            unread = _strip_heredocs(unread, python_only=True)
             if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
