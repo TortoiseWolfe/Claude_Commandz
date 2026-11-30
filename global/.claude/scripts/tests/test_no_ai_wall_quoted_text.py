@@ -84,6 +84,18 @@ class QuotedMessageText(base.Fixture):
         self.refused("cd %s; `printf '\\143d'` -; find ." % elsewhere, cwd=start)
         self.refused("cd %s; eval 'c''d' -; find ." % elsewhere, cwd=start)
         self.refused("cd %s; . ./back.sh; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && { . ./s; } && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && ( . ./s ) && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && ! . ./s; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && if true; then . ./s; fi; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && $X - && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && X=c && $X'd' - && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && X=c && $X\\d - && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && X=c && \"$X\"d - && find ." % elsewhere, cwd=start)
+        self.refused("cd %s; ${X} -; find ." % elsewhere, cwd=start)
+        self.allowed("cd %s && ls -la; find . -maxdepth 3 -name 'x' | head -3" % elsewhere, cwd=start)  # a bare `.` argument is not a command
+        self.refused("cd %s && find . -name \"$PAT\"" % elsewhere, cwd=start)  # any variable keeps the old reading
+        self.refused("cd %s && X=c && Y=1 $X - && find ." % elsewhere, cwd=start)  # a prefix assignment before the command name
         self.refused("cd %s && $(printf c)d - && cat clientA/notes.md" % elsewhere, cwd=start)
         self.refused("cd %s && `echo c`d - && find ." % elsewhere, cwd=start)
         self.refused("cd %s && . <(printf 'c%%sd -' '') && find ." % elsewhere, cwd=start)
