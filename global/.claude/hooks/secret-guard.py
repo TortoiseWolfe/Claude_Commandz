@@ -3517,7 +3517,7 @@ def is_viewer_segment(seg):
 NAMES_PRODUCERS = {"ls", "find"}  # print file names and never a file's content (find only without an action that runs or writes)
 FIND_ACTIONS = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete)$")
 NAME_GREPS = {"grep", "egrep", "fgrep", "rg"}
-NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsq]+$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
+NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
 
 
 def _names_producer(seg):
@@ -3565,7 +3565,68 @@ def _names_pattern_grep(seg):
     return True
 
 
+STDIN_FILTERS = {  # Claude_Commandz issue 351: filters that read standard input only, with the only flags each may carry
+    "head": re.compile(r"^-(?:[nc]|\d+|[nc]\d+)$"),
+    "tail": re.compile(r"^-(?:[nc]|\d+|[nc]\d+)$"),
+    "wc": re.compile(r"^-[lwcm]$"),
+    "sort": re.compile(r"^-[unrf]$"),
+    "uniq": re.compile(r"^-[cdu]$"),
+}
+TMP_REDIRECT = re.compile(r"^(?P<head>.*?)\s+>>?\s*(?P<path>/tmp/[\w./-]+)(?:\s+2>&1)?$", re.S)
+
+
+def _stdin_filter(seg):
+    """Issue 351: True for a pattern-only grep (see _names_pattern_grep) or a head, tail, wc, sort or uniq with only its short flags and
+    plain numbers: no file operand, no shell syntax, so it reads the pipe and nothing else."""
+    if _names_pattern_grep(seg):
+        return True
+    if re.search(r"[$`<>(){}\\#*?\[\]~=;&|\n\"']", seg):
+        return False
+    if not seg.isascii() or re.search(r"[\t\r\x0b\x0c]", seg):
+        return False  # bash splits words on plain spaces and tabs only; any other space-like character would be part of a file name
+    words = [w for w in seg.split(" ") if w]
+    if not words or words[0] not in STDIN_FILTERS:
+        return False
+    flag = STDIN_FILTERS[words[0]]
+    for k, w in enumerate(words[1:], 1):
+        if flag.match(w):
+            continue
+        # a bare number is the count of a head or tail, and only straight after its -n or -c (anywhere else it would name a file)
+        if words[0] in ("head", "tail") and re.fullmatch(r"\d+", w) and words[k - 1] in ("-n", "-c"):
+            continue
+        return False
+    return True
+
+
+def viewer_output_only(cmd):
+    """Issue 351: True when the whole command is one run of the redacting viewer whose masked output only goes where it cannot leak:
+    through a pipe into stdin-only filters (grep for one pattern, head, tail, wc, sort, uniq), or into one file directly under /tmp
+    (> or >>, then an optional 2>&1). Anything else around the viewer leaves the command checked as if there were no viewer."""
+    s = cmd.strip()
+    m = TMP_REDIRECT.match(s)
+    if m:
+        path = m.group("path")
+        return (".." not in path and not sensitive_in(path) and is_viewer_segment(m.group("head"))
+                and not re.search(r"[|&;\n]", m.group("head")))
+    segs, ops = split_segments_ops(s)
+    if len(segs) < 2 or any(op != "|" for op in ops[1:]) or not is_viewer_segment(segs[0]):
+        return False
+    return all(_stdin_filter(seg.strip()) for seg in segs[1:])
+
+
+def _quoted_viewer_path(seg):
+    """Issue 351: True when a quoted word of seg IS the viewer's file name, with or without a folder in front (python3 "/tmp/redact_view.py" FILE:
+    a lookalike script). The name inside a longer quoted sentence (an issue body, a report line) is prose, not a run."""
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return True
+    return any(w.endswith("redact_view.py") and not re.search(r"\s", w) for w in words)
+
+
 def prints_sensitive(cmd):
+    if viewer_output_only(cmd):
+        return None
     all_segs, all_ops = split_segments_ops(cmd)
     # The viewer's exemption holds only when EVERY part of the command is a run of the viewer: any other part (a cd, an
     # export, an alias, a function, a changed PATH) could change what "python" or the script is, and a list of such
@@ -3588,8 +3649,8 @@ def prints_sensitive(cmd):
                 and _names_producer(segs[k - 1]) and _names_pattern_grep(seg)):
             continue
         scan = seg if SHELL_C.search(seg) else blank_quotes(seg)
-        if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in seg:
-            return label  # (a segment that names the viewer but is not the real one is a lookalike script)
+        if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):
+            return label  # (a segment that names the viewer but is not the real one is a lookalike script; in a quoted sentence the name is prose)
         verbs = set(VERB.findall(scan))
         if SHELL_C.search(seg) and verbs:
             return label
