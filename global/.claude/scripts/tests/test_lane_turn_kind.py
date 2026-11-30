@@ -30,6 +30,10 @@ def used(name):
     return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": name, "input": {}}]}}
 
 
+def used_with(name, **inp):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": name, "input": inp}]}}
+
+
 def meta(text):
     return {"type": "user", "isMeta": True, "message": {"role": "user", "content": text}}
 
@@ -97,6 +101,35 @@ class TurnKind(unittest.TestCase):
 
     def test_meta_entry_without_an_end_marker_stays_real(self):
         self.assertEqual(kind(user("go"), said("Done."), meta("Check the Drive folder"), said("No new files.")), "real")
+
+    # 30 Nov (peer-inbox line 298): ship-interior woke the hub 4 times in 10 minutes. Each turn began with its own background job finishing
+    # ("Background command ... completed"), looked at the output and went back to waiting on pN/metrics.json: nothing to tell anyone.
+    def test_finished_job_then_wait_again_in_the_background_is_monitor(self):
+        self.assertEqual(kind(user(JOB_DONE), used("Read"), result(), said("Still waiting on p3/metrics.json."), used_with("Bash", command="until [ -f p3/metrics.json ]; do sleep 20; done", run_in_background=True)), "monitor")
+
+    def test_finished_job_then_a_new_monitor_is_monitor(self):
+        self.assertEqual(kind(user(JOB_DONE), said("Render p2 done; p3 not yet."), used_with("Monitor", command="tail -f p3/log")), "monitor")
+
+    def test_finished_job_then_a_scheduled_wakeup_is_monitor(self):
+        self.assertEqual(kind(user(JOB_DONE), said("Waiting."), used_with("ScheduleWakeup", delaySeconds=600)), "monitor")
+
+    def test_finished_job_that_ends_with_no_wait_is_still_real(self):
+        self.assertEqual(kind(user(JOB_DONE), used("Read"), result(), said("Metrics are in; the render is finished.")), "real")
+
+    def test_finished_job_that_waits_but_asks_in_words_is_real(self):
+        self.assertEqual(kind(user(JOB_DONE), said("p3 failed. Should I retry it?"), used_with("Bash", command="sleep 60", run_in_background=True)), "real")
+
+    def test_finished_job_that_waits_after_a_dialog_is_real(self):
+        self.assertEqual(kind(user(JOB_DONE), used("AskUserQuestion"), used_with("Bash", command="sleep 60", run_in_background=True)), "real")
+
+    def test_a_foreground_bash_at_the_end_is_not_a_wait(self):
+        self.assertEqual(kind(user(JOB_DONE), said("Checking."), used_with("Bash", command="ls p3", run_in_background=False)), "real")
+
+    def test_hub_message_answered_by_a_wait_is_still_real(self):
+        self.assertEqual(kind(user("hub: how is the render going?"), said("Still rendering."), used_with("Bash", command="sleep 60", run_in_background=True)), "real")
+
+    def test_a_wait_that_was_followed_by_work_is_real(self):
+        self.assertEqual(kind(user(JOB_DONE), used_with("Bash", command="sleep 60", run_in_background=True), result(), used_with("Edit", file_path="x")), "real")
 
     def test_command_line(self):
         import subprocess, tempfile, os
