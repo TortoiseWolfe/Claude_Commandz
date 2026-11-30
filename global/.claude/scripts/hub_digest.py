@@ -48,6 +48,8 @@ from lane_handoff_summary import handoff_summary  # noqa: E402
 from lane_brief import line1_reading  # noqa: E402
 from report_line import STATES  # noqa: E402  (the one list of the fleet's status words)
 from big_output import emit  # noqa: E402
+import deadlines as _dl  # noqa: E402  (hub/deadlines.tsv: the reader, the Deadlines section lines and the wake check)
+from deadlines import contest_check_line, deadline_lines, read_deadlines  # noqa: E402,F401
 from openclaw_status_digest import clock12, parse_lane_status, parse_roadmap  # noqa: E402
 
 CAP_DEFAULT = 7100  # the page must stay under 7 KB (PAGE_HARD_CAP is the check). 5800 until 29 Oct 2026: the page already sat at 5774,
@@ -1362,10 +1364,75 @@ def machine_lines(now=None):
     return lines[:3] or ["- heartbeat report unavailable"]
 
 
+# ---------------------------------------------------------------------------------------------
+# Deadlines (hub/deadlines.tsv; deadlines.py holds the reader, the tiers and the wake rules)
+
+DEADLINES_FILE = HOME / "repos/hub/deadlines.tsv"
+INBOX_ARCHIVE_DIR = HOME / ".claude/state/hub-inbox-archive"
+ARCHIVE_FILES_READ = 3   # the newest month files: 35 days reach at most two months back, and the third covers a late archive run
+
+
+def archive_texts(archive_dir=None, newest=ARCHIVE_FILES_READ):
+    d = Path(archive_dir) if archive_dir else INBOX_ARCHIVE_DIR
+    try:
+        files = sorted(d.glob("????-??.md"))[-newest:]
+    except OSError:
+        return []
+    out = []
+    for f in files:
+        try:
+            out.append(f.read_text(errors="replace"))
+        except OSError:
+            continue
+    return out
+
+
+def lane_names(lane_status):
+    return [n for n, _rep, _st in parse_lane_status(lane_status or "")[0]]
+
+
+def deadlines_section(path, now, lane_status, inbox_text, archives=()):
+    """The lines of the Deadlines section: the rows, then the overdue contests check when it applies."""
+    rows = read_deadlines(path)
+    lines = deadline_lines(rows, now, lane_names(lane_status), inbox_text)
+    if rows is not None:
+        overdue = contest_check_line([inbox_text, *archives], now)
+        if overdue:
+            lines.append("- " + overdue)
+    return lines
+
+
+def deadlines_check(a, now):
+    """--deadlines-check: print only the lines that need a wake (lane_watch.sh reads them), record each tier as woken, never fail."""
+    try:
+        rows = read_deadlines(a.deadlines_file or DEADLINES_FILE)
+        if not rows:
+            return
+        state = a.deadline_state or str(_dl.DEFAULT_WAKE_STATE)
+        try:
+            inbox = Path(a.inbox).read_text(errors="replace")
+        except OSError:
+            inbox = ""
+        # A cheap pass first: lane.sh is asked only when a row is near enough for ownership to matter.
+        _bad, near = _dl.evaluate(rows, now, [], "")
+        if not any(i["tier"] in _dl.WARN_TIERS for i in near):
+            return
+        status = Path(a.lane_status_file).read_text(errors="replace") if a.lane_status_file else _run([str(HOME / ".claude/scripts/lane.sh"), "--status", "--full"])
+        events = _dl.wake_events(rows, now, lane_names(status), inbox, _dl.read_wake_state(state))
+        for line, keys in events:
+            print(line)
+            _dl.write_wake_state(state, keys)
+    except Exception as exc:  # a failing check must not stop the watcher's poll
+        sys.stderr.write("hub_digest --deadlines-check: %s: %s\n" % (type(exc).__name__, exc))
+
+
 def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log, tidy_text, budget, now,
                    report_hours=24, open_questions_text="", open_questions_error=None, spend=None, internship=None, hours=None,
-                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None):
+                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None):
     sections = []
+
+    if deadlines is not None:   # the first section on the page: a date must never sit under anything else (30 Nov 2026, Hack4Hack)
+        sections.append((_dl.TITLE, list(deadlines)))
 
     if open_questions_error:
         sections.append(("Open receptionist questions (unavailable)", [f"- {one_line(open_questions_error, 240)}"]))
@@ -1497,7 +1564,10 @@ def render(sections, now, machine, cap):
 
     def protected(t):
         return (t == "Open hub-inbox items" or t.startswith("Open client lines") or t.startswith("New since the last look")
-                or t.startswith("Client mail with no reply"))
+                or t.startswith("Client mail with no reply") or t.startswith("Deadlines"))
+
+    def held(t):  # the size cap never takes a line from the Deadlines section, not even as the last resort
+        return t.startswith("Deadlines")
 
     def text():
         out = [f"# Hub status, built {_stamp(now)} on {machine}",
@@ -1523,7 +1593,7 @@ def render(sections, now, machine, cap):
         for guard in ((False, True) if guard_only is None else (guard_only,)):
             for floor in (2, 1):
                 for k in range(len(sections) - 1, -1, -1):
-                    if protected(sections[k][0]) == guard and len(sections[k][1]) > floor:
+                    if protected(sections[k][0]) == guard and not (guard and held(sections[k][0])) and len(sections[k][1]) > floor:
                         sections[k][1].pop()
                         cut[k] += 1
                         return True
@@ -1598,9 +1668,16 @@ def main(argv=None):
     ap.add_argument("--deck-fake", help="a script that prints deck_board.py's output, used instead of the live Deck read (tests)")
     ap.add_argument("--deck-cache", help="deck cards cache file to use instead of ~/.claude/state/deck-cards-cache.json (tests)")
     ap.add_argument("--alert-state", help="dispatch state .json to file the alert in (tests); default the live one")
+    ap.add_argument("--deadlines-file", help="deadlines.tsv to use instead of ~/repos/hub/deadlines.tsv (tests; a fixture run with --roadmap-file shows the section only when this is given)")
+    ap.add_argument("--deadlines-check", action="store_true",
+                    help="print only the Deadlines lines that need a wake (lane_watch.sh), once per row and tier; exit 0 always")
+    ap.add_argument("--deadline-state", help="the file that remembers which tiers were woken for (default ~/.claude/state/deadline-wake.tsv)")
     a = ap.parse_args(argv)
 
     now = datetime.fromisoformat(a.now) if a.now else datetime.now()
+    if a.deadlines_check:
+        deadlines_check(a, now)
+        return 0
     machine = this_machine()
     body = Path(a.roadmap_file).read_text() if a.roadmap_file else _run(
         ["gh", "issue", "view", "1", "-R", HUB_REPO, "--json", "body", "-q", ".body"])
@@ -1653,7 +1730,10 @@ def main(argv=None):
         coop_cards = coop_cards_for(machine, inbox, now.timestamp(), cache=a.deck_cache, lane_status=status, lanes_dir=a.lanes_dir)
     else:
         coop_cards = None
-    secs = build_sections(roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
+    deadlines = None
+    if a.deadlines_file or not a.roadmap_file:
+        deadlines = deadlines_section(a.deadlines_file or DEADLINES_FILE, now, status, inbox, [] if a.roadmap_file else archive_texts())
+    secs = build_sections(deadlines=deadlines, roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
                           git_log=git_log, tidy_text=tidy, budget=budget, now=now, report_hours=a.report_hours,
                           open_questions_text=open_questions_text, open_questions_error=open_questions_error, spend=spend, internship=internship, hours=hours, mail=mail, machine=machine, unanswered=unanswered,
                           drafts=None if a.roadmap_file else drafts_lines(now=now),
