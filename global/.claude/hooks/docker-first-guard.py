@@ -205,8 +205,8 @@ class _Redirection(str):
     """A word that was a redirection operator outside quotes. It equals the plain word, so every other check reads it as before."""
 
 
-_REDIR_MARK = ""  # put before an unquoted redirection word so that it survives shlex, which takes quotes off
-_OPERATOR_START = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&)")
+_REDIR_MARK = "\ue000"  # put before an unquoted redirection word so that it survives shlex, which takes quotes off
+_OPERATOR_START = re.compile(r"^(?:\d*|&)(?:>&|<&|>>?|<<?<?)")
 
 
 def _space_redirections(segment):
@@ -226,7 +226,7 @@ def _space_redirections(segment):
     return segment
 
 
-_REDIRECTION_WORD = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&)(.*)$", re.S)
+_REDIRECTION_WORD = re.compile(r"^(?:\d*|&)(?:>&|<&|>>?|<<?<?)(.*)$", re.S)
 
 
 def _without_redirections(words):
@@ -268,6 +268,10 @@ def command_start(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
+        if isinstance(t, _Redirection):  # >log npm ci, x=1>y npm ci: a redirection before the command word is not the command
+            m = _REDIRECTION_WORD.match(t)
+            i += 2 if m and not m.group(1) else 1
+            continue
         if t == "case" and "in" in tokens[i:]:
             i = tokens.index("in", i) + 1  # case WORD in PATTERN) COMMAND: the command follows the pattern
             for j in range(i, len(tokens)):

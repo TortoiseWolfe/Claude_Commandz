@@ -1268,6 +1268,16 @@ class QuotesAreReadTheWayBashReadsThem(Base):
             with self.subTest(command=command):
                 self.refused(command)
 
+    def test_a_redirection_before_the_command_word_is_not_the_command(self):
+        """Blind review round 2 of PR 360: x=1>y npm ci was refused on main (one token, an assignment) and a split must not hide npm."""
+        for command in ("x=1>y npm ci", "CI=1>/dev/null npm test", "env A=1>x npm ci", "nice -n5>x npm ci", "sudo -u root>log npm ci",
+                        ">log npm ci", "2>/dev/null npm ci", "> log npm ci", "npm >& out test", "npm 2>&1 test"):
+            with self.subTest(command=command):
+                self.refused(command)
+        for command in ("x=1>y echo hi", ">log docker run node npm ci", "echo hi 2>&1"):
+            with self.subTest(command=command):
+                self.allowed(command)
+
     def test_a_here_string_is_one_operator(self):
         for command in ("grep -q next <<<$deps", "grep -q npm <<<'text'"):
             with self.subTest(command=command):
@@ -1290,6 +1300,7 @@ class QuotesAreReadTheWayBashReadsThem(Base):
         must refuse. Seeded, so the same cases every time."""
         import random
         guard = load_guard()
+        guard.log_decision = lambda *args, **kwargs: None  # in-process: never write the machine's real audit log
         bash = shutil.which("bash")
         self.assertIsNotNone(bash, "bash is needed to check the guard against it")
         rng = random.Random(358)
