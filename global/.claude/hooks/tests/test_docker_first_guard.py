@@ -749,6 +749,13 @@ class MessageHeredocInsideASubstitutionIsText(Base):
                        'git -c alias.t=', 'zsh -c '):
             self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (opener, body))
         self.refused('x="$(cat <<\'EOF\'\n%s\nEOF\n)"; eval "$x"' % body)
+        # blind review round 13: git hands the message to an editor or a signing program that the command line can name
+        for head in ('export GIT_EDITOR=sh; git commit -e -m ', 'git config core.editor sh; git commit --edit -m ',
+                     'git tag -a v1 -e -m ', 'git commit -ae -m ', 'git commit --fixup=amend:HEAD -m ',
+                     'git config gpg.program sh; git commit -S -m ', 'git tag -s v1 -m ', 'export GIT_EDITOR=sh; git commit -m ',
+                     'git config commit.gpgsign true; git commit -m ', 'gh pr create -e --body ', 'gh pr create --web --body '):
+            self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (head, body))
+        self.allowed('git add a b && cd /tmp && git commit --amend --no-edit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.refused('git -c alias.t="$(cat <<\'EOF\'\n!echo %s\nEOF\n)" t' % body)
         # the message forms still read as text
         for opener in ('git commit -m ', 'git commit --amend -m ', 'git -C /tmp/x commit -m ', 'git tag -a v1 -m ',

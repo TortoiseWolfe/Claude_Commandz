@@ -566,6 +566,10 @@ def simple_prefix(text):
     return not _LEFTOVER_BAD.search(leftover)
 
 
+_HARMLESS_BEFORE = frozenset({"cd", "echo", "true", "ls", "pwd", "git"})
+_GIT_PLAIN = frozenset({"add", "rm", "mv", "status", "diff", "log", "restore", "stash", "show", "branch", "switch", "checkout"})
+# git commit/tag flags that make git run a program on the message: an editor or a signing program (a short-flag cluster too)
+_GIT_RUNS_PROGRAM = re.compile(r"-[A-Za-z]*[eSsu][A-Za-z]*|--(?:edit|fixup|squash|gpg-sign|sign|local-user|no-verify-signatures|template)(?:=.*)?|-S.*|-u.*")
 _MESSAGE_FLAGS = frozenset({"-m", "--message", "--message=", "-b", "--body", "--body=", "-t", "--title", "--title="})
 
 
@@ -577,6 +581,14 @@ def message_owner(prefix):
     tokens = get_tokens(segments[-1]) if segments else []
     if not tokens:
         return False
+    # An earlier statement may set up a program for git to run (export GIT_EDITOR=sh, git config core.editor/gpg.program): only
+    # statements that cannot change what git runs may stand before the message command.
+    for earlier in segments[:-1]:
+        words = get_tokens(earlier)
+        if not words or os.path.basename(words[0]) not in _HARMLESS_BEFORE:
+            return False
+        if os.path.basename(words[0]) == "git" and (len(words) < 2 or words[1] not in _GIT_PLAIN):
+            return False
     name = os.path.basename(tokens[0])
     if name == "lane.sh":
         return len(tokens) >= 3 and tokens[-2] == "--send"
@@ -586,9 +598,14 @@ def message_owner(prefix):
         i = 1
         while i + 1 < len(tokens) and tokens[i] == "-C":
             i += 2  # -C DIR only changes the folder; -c NAME=VALUE can name a program, so it is not skipped
-        return i < len(tokens) and tokens[i] in ("commit", "tag")
+        if not (i < len(tokens) and tokens[i] in ("commit", "tag")):
+            return False
+        # an editor (-e, --fixup, --squash) or a signing program (-S, -s, -u) receives the message and is a program git runs
+        return not any(_GIT_RUNS_PROGRAM.fullmatch(t) for t in tokens[i + 1:])
     if name == "gh":
-        return len(tokens) >= 4 and tokens[1] in ("pr", "issue") and tokens[2] in ("create", "comment", "edit")
+        if not (len(tokens) >= 4 and tokens[1] in ("pr", "issue") and tokens[2] in ("create", "comment", "edit")):
+            return False
+        return not any(t in ("-e", "--editor", "-w", "--web") for t in tokens[3:])
     return False
 
 
