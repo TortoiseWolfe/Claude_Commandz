@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook (Bash, Write, Edit, MultiEdit): the sound gate's refusal, on every machine that runs a session.
+
+Jonathan, 30 Nov 2026: "Your ear is the last gate for every sound change. Merge and publish are blocked on both machines until the
+sound check passes and you say yes to one 8-bar clip captured from the real game."
+
+What it refuses (the rules themselves live in ../scripts/sound_yes.py, which merge_gate.py shares, so the two cannot disagree):
+  - gh pr merge, and a gh api or curl write to repos/OWNER/REPO/pulls/N/merge, for a pull request in a guarded repo that touches what a player
+    hears, unless the "Sound gate" check is green on its head commit AND his recorded yes for that head commit exists. The pull request is read
+    from GitHub (gh pr view), never taken from the command's words. If it cannot be read, the merge is refused.
+  - gh api .../merges (a branch merge) in a guarded repo, and a GraphQL merge mutation anywhere (it does not show its repo).
+  - base44 deploy / base44 publish run in a checkout of a guarded repo whose sound files (HEAD, committed) are not a build he said yes to.
+  - Anything that writes to the sound-yes folder (the Write and Edit tools, or a shell command that names it and is not
+    sound_yes.py or a plain read): his yes is recorded by the hub with `sound_yes.py record`, from his words, nowhere else.
+
+Honest limits (also in report.md): this reads the command's text. The Base44 builder's own publish button or its MCP tools, a script file that
+runs the merge, a gh alias, and a direct git push to main are not seen here; GitHub's required "Sound gate" check on main covers the website's
+merge button. Any session can run `sound_yes.py record`, so the yes file is a record the hub keeps honest, not a lock. Nothing here listens
+to sound; that is his ear.
+
+stdin: the tool call as JSON. block: reason on stderr, exit 2. allow: exit 0. Fast path: a call that looks like none of the above exits 0
+without importing anything or calling GitHub. Once a call is recognised, any fault refuses it (fail closed); an unreadable payload allows.
+Off switch: SOUND_GATE_GUARD=off (a person's, for an emergency).
+"""
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+HOME = os.path.expanduser("~")
+
+QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+SEPARATOR = re.compile(r"[\n;|&]")
+SEG = r"[^\n;|&]*?"
+GH = r"(?<![\w.-])gh(?:\.exe)?(?![\w.-])"
+CURL = re.compile(r"(?<![\w.-])(?:curl|wget|http|https|xh)(?![\w.-])")
+GH_API = re.compile(GH + SEG + r"(?<![\w-])api(?![\w-])")
+PR_MERGE = re.compile(GH + SEG + r"(?<![\w-])pr(?![\w-])" + SEG + r"(?<![\w-])merge(?![\w-])")
+PR_MERGE_QUOTED = re.compile(GH + r"\s+pr\s+merge(?![\w-])")
+MERGE_PATH = re.compile(r"(?:pulls/[^/\s\"']+/merge|(?<=/)merges)(?![\w/-])")
+PULL_MERGE = re.compile(r"repos/([\w.-]+)/([\w.-]+)/pulls/(\d+)/merge(?![\w/-])")
+BRANCH_MERGE = re.compile(r"repos/([\w.-]+)/([\w.-]+)/merges(?![\w/-])")
+WRITE_METHOD = re.compile(r"(?:(?<![\w-])-X|--method|--request)[\s=]*[\"']?(?:PUT|POST|PATCH|DELETE)\b", re.I)
+WRITE_FLAG = re.compile(r"(?<![\w-])(?:-f|-F|-d|--field|--raw-field|--input|--data|--data-raw|--data-binary|--json|--post-data|--body-data)(?![\w-])")
+# A GraphQL call whose query text cannot be read here: from a file (query=@f, -d @f, --input), from stdin, or from a variable.
+GRAPHQL_HIDDEN = re.compile(r"(?:query\s*=\s*[\"']?[@$])|(?:(?<![\w-])(?:-d|--data|--data-raw|--data-binary|--json|--post-data)(?:\s+|=)[\"']?@)"
+                            r"|(?<![\w-])--input(?![\w-])|<<|(?<![<\w])<(?![<(])")
+MUTATION = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch|enqueuePullRequest")
+PUBLISH = re.compile(r"(?<![\w.-])base44(?:\.cmd)?(?:[ \t]+-[\w-]+(?:=\S+)?)*[ \t]+(?:deploy|publish)(?![\w-])")
+# The record folder as a path (state/sound-yes) or through its test hook; the bare words "sound-yes" in a commit message are not a path.
+YES_FOLDER = re.compile(r"state/sound-yes|SOUND_YES_DIR|/sound-yes(?:/|$|[\s\"'])")
+# One `git remote -v` line whose whole address is a GitHub repo: "name<TAB>address (fetch|push)".
+GITHUB_REMOTE_LINE = re.compile(r"^\S+\s+(?:https?://(?:[^@/\s]+@)?|ssh://git@|git@)github\.com[/:][\w.-]+/[\w.-]+?(?:\.git)?/?\s+\((?:fetch|push)\)\s*$")
+GITHUB_URL = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?=[/\s\"'#?]|$)")
+WORD_SPLIT = re.compile(r"[\s\"';&|()<>=,`]+")
+READ_ONLY = {"ls", "cat", "stat", "head", "tail", "wc", "grep", "sha256sum", "jq", "test", "file", "du", "echo", "printf"}
+FLAGS_WITH_VALUE = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit"}
+TIMEOUT = 20
+
+
+class Refuse(Exception):
+    pass
+
+
+def segment(text, start):
+    left = 0
+    for m in SEPARATOR.finditer(text, 0, start):
+        left = m.end()
+    m = SEPARATOR.search(text, start)
+    return left, (m.start() if m else len(text))
+
+
+def load_library():
+    path = os.path.join(SCRIPTS, "sound_yes.py")
+    try:
+        spec = importlib.util.spec_from_file_location("sound_yes", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as e:
+        raise Refuse("sound_yes.py could not be loaded from %s (%s), so a sound change cannot be checked; install it "
+                     "(cp global/.claude/scripts/sound_yes.py ~/.claude/scripts/)." % (SCRIPTS, type(e).__name__))
+
+
+def expand(text):
+    if text == "~" or text.startswith("~/"):
+        text = HOME + text[1:]
+    return text.replace("${HOME}", HOME).replace("$HOME", HOME)
+
+
+def folders(command, cwd):
+    """The folders the command runs in: the session's own, plus every cd, pushd and git -C target."""
+    out = []
+    if isinstance(cwd, str) and os.path.isabs(cwd):
+        out.append(os.path.normpath(cwd))
+    words = [w for w in WORD_SPLIT.split(command) if w]
+    for i, w in enumerate(words):
+        if w not in ("cd", "pushd", "-C") or i + 1 >= len(words):
+            continue
+        target = expand(words[i + 1])
+        if "$" in target or target == "-":
+            raise Refuse("the command changes folder through a variable, so the repo it acts on cannot be read; name the repo with -R OWNER/REPO.")
+        new = [os.path.normpath(target)] if os.path.isabs(target) else [os.path.normpath(os.path.join(b, target)) for b in out]
+        out.extend(f for f in new if f not in out)
+    return out
+
+
+def git_top_and_repo(folder):
+    """(top-level folder, 'owner/repo') of the git checkout holding folder, or (None, set())."""
+    try:
+        top = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3)
+        remotes = subprocess.run(["git", "-C", folder, "remote", "-v"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, set()
+    if top.returncode != 0:
+        return None, set()
+    return top.stdout.strip(), {m.group(1) + "/" + m.group(2) for m in GITHUB_URL.finditer(remotes.stdout)}
+
+
+def read_pr(lib, selector, repo, cwd):
+    cmd = ["pr", "view"] + ([selector] if selector else []) + (["-R", repo] if repo else []) + ["--json", "number,url,headRefOid,statusCheckRollup,state"]
+    r = lib.gh_run(cmd, cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None)
+    if r is None or r.returncode != 0:
+        raise Refuse("GitHub would not say which pull request this merges (%s), so whether it touches sound is not known."
+                     % ((r.stderr.strip().splitlines() or ["no answer"])[0][:120] if r else "gh did not run"))
+    try:
+        pr = json.loads(r.stdout)
+    except ValueError:
+        raise Refuse("GitHub's answer about this pull request could not be read.")
+    parts = (pr.get("url") or "").split("/")
+    if len(parts) < 5:
+        raise Refuse("GitHub's answer about this pull request had no address.")
+    return "/".join(parts[3:5]), pr
+
+
+def judge_pr(lib, repo, pr, cwd):
+    why = lib.merge_block(repo, pr.get("number"), pr.get("headRefOid") or "", pr.get("statusCheckRollup"), cwd)
+    if why:
+        raise Refuse("%s (%s, pull request %s)" % (why, repo, pr.get("number")))
+
+
+def gh_pr_merge(lib, part, cwd, command):
+    try:
+        words = shlex.split(part)
+    except ValueError:
+        raise Refuse("this merge command could not be read (unbalanced quotes), so it is refused.")
+    low = [w.lower() for w in words]
+    try:
+        i = next(k for k in range(len(low) - 1) if low[k] == "pr" and low[k + 1] == "merge")
+    except StopIteration:
+        raise Refuse("this merge command could not be read, so it is refused.")
+    selector, repo, k = None, None, i + 2
+    while k < len(words):
+        w = words[k]
+        if w in ("-R", "--repo") and k + 1 < len(words):
+            repo = words[k + 1]
+            k += 2
+        elif w.startswith("--repo="):
+            repo = w.split("=", 1)[1]
+            k += 1
+        elif w.startswith("-R") and len(w) > 2 and not w.startswith("--"):
+            repo = w[2:]
+            k += 1
+        elif w in FLAGS_WITH_VALUE:
+            k += 2
+        elif w.startswith("-"):
+            k += 1
+        else:
+            selector = selector or w
+            k += 1
+    if any(ch in (selector or "") + (repo or "") for ch in "$`(") or not re.fullmatch(r"[\w./:#-]*", (selector or "") + (repo or "")):
+        raise Refuse("this merge names its pull request or repo through a variable, so it cannot be checked; name them plainly (gh pr merge N -R OWNER/REPO).")
+    if re.search(r"(?<![\w-])GH_HOST\s*=", command) or (not repo and re.search(r"(?<![\w-])GH_REPO\s*=", command)):
+        raise Refuse("this merge sets GH_HOST or GH_REPO, which changes the repo it acts on after the check reads it; name the repo with -R OWNER/REPO and drop the variable.")
+    if not repo and "://" not in (selector or "") and re.search(r"(?:^|[\s;&|(`\"'])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*\+?=", command):
+        raise Refuse("this merge sits in a command that sets an environment variable (env, export or VAR=value), which can change the repo a bare "
+                     "pull request number means; name it with -R OWNER/REPO.")
+    found_folders = folders(command, cwd)
+    if not repo and "://" not in (selector or "") and len(found_folders) > 1:
+        raise Refuse("this merge runs after a folder change (cd, pushd or git -C), so which repo a bare pull request number means cannot be told; "
+                     "name it plainly (gh pr merge N -R OWNER/REPO, or the pull request's full address).")
+    run_cwd = (found_folders or [cwd])[-1]
+    found, pr = read_pr(lib, selector, repo, run_cwd)
+    judge_pr(lib, found, pr, run_cwd)
+
+
+def api_merge(lib, part, cwd):
+    if BRANCH_MERGE.search(part):
+        for o, r in BRANCH_MERGE.findall(part):
+            if lib.cfg_of("%s/%s" % (o, r)):
+                raise Refuse("a branch merge in %s/%s goes round the pull request, so it is refused there; open a pull request and let it pass the sound gate." % (o, r))
+    found = PULL_MERGE.findall(part)
+    if len(found) != len(MERGE_PATH.findall(part)) - len(BRANCH_MERGE.findall(part)):
+        raise Refuse("this merge does not show which repo and pull request it acts on, so it is refused; use gh pr merge N -R OWNER/REPO.")
+    for o, r, n in found:
+        repo, pr = read_pr(lib, n, "%s/%s" % (o, r), cwd)
+        judge_pr(lib, repo, pr, cwd)
+
+
+def check_merges(command, cwd):
+    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), command)
+    todo = []
+    for m in PR_MERGE.finditer(plain):
+        a, b = segment(plain, m.start())
+        todo.append(("pr", command[m.start():b]))
+    # Inside quotes (bash -c 'gh pr merge 5 -R o/r'), and with quote marks or backslashes around a word ("gh" pr merge).
+    bare = re.sub(r"[\"'\\]", "", command)
+    for m in PR_MERGE_QUOTED.finditer(bare):
+        a, b = segment(bare, m.start())
+        todo.append(("pr", bare[m.start():b]))
+    for m in list(GH_API.finditer(plain)) + list(CURL.finditer(plain)):
+        a, b = segment(plain, m.start())
+        part = command[a:b]
+        if re.search(r"(?<![\w-])graphql(?![\w-])", part) and (MUTATION.search(part) or GRAPHQL_HIDDEN.search(part)):
+            todo.append(("graphql", part))
+        elif MERGE_PATH.search(part) and (WRITE_METHOD.search(part) or WRITE_FLAG.search(part)):
+            todo.append(("api", part))
+    if not todo:
+        return
+    if any(kind == "graphql" for kind, _ in todo):
+        raise Refuse("a merge sent as a GraphQL mutation does not show which repo it acts on, so it is refused everywhere; use gh pr merge N -R OWNER/REPO.")
+    lib = load_library()
+    seen = set()
+    for kind, part in todo:
+        if part in seen:
+            continue
+        seen.add(part)
+        if kind == "pr":
+            gh_pr_merge(lib, part, cwd, command)
+        else:
+            api_merge(lib, part, cwd)
+
+
+def check_publish(command, cwd):
+    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), command)
+    hits = list(PUBLISH.finditer(plain))
+    if not hits:
+        return
+    lib = load_library()
+    for m in hits:
+        a, b = segment(plain, m.start())
+        part_folders = folders(command[a:m.end()], None) or folders(command, cwd)
+        for folder in part_folders:
+            top, repos = git_top_and_repo(folder)
+            unread = False
+            if top and os.path.isdir(os.path.join(top, "base44")) and repos:
+                try:
+                    out = subprocess.run(["git", "-C", folder, "remote", "-v"], capture_output=True, text=True, timeout=3).stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    out = ""
+                lines = [ln for ln in out.splitlines() if ln.strip()]
+                unread = any(not GITHUB_REMOTE_LINE.match(ln) for ln in lines)
+            if unread:
+                raise Refuse("this is a Base44 project folder (%s) with a git remote that is not a GitHub address, so which sound it would publish "
+                             "cannot be checked; publishing waits until every remote of the folder is a GitHub repo." % top)
+            if top and not repos and os.path.isdir(os.path.join(top, "base44")):
+                raise Refuse("this is a Base44 project folder (%s) but its git remote does not name a GitHub repo, so which sound it would publish "
+                             "cannot be checked; publishing waits until the folder has its GitHub remote." % top)
+            for repo in sorted(repos):
+                cfg = lib.cfg_of(repo)
+                if cfg and cfg.get("publish"):
+                    ok, why = lib.publish_ok(repo, top)
+                    if not ok:
+                        raise Refuse("publishing %s waits for his ear: %s. Merging a pull request does not publish, and a green sound gate is half of it; "
+                                     "the other half is his recorded yes (sound_yes.py record)." % (repo, why))
+
+
+def check_yes_writes(tool, tool_input, command):
+    if tool != "Bash":
+        path = tool_input.get("file_path") or tool_input.get("path") or ""
+        if isinstance(path, str) and YES_FOLDER.search(expand(path)):
+            raise Refuse("his recorded yes is written by the hub with `python3 ~/.claude/scripts/sound_yes.py record`, from his own words; "
+                         "a file in the sound-yes folder is never written by hand.")
+        return
+    if not YES_FOLDER.search(command):
+        return
+    for part in re.split(r"[\n;&|]+", command):
+        if not YES_FOLDER.search(part) or "sound_yes.py" in part:
+            continue
+        words = part.split()
+        first = os.path.basename(words[0]) if words else ""
+        if first in READ_ONLY and ">" not in part:
+            continue
+        raise Refuse("his recorded yes is written by the hub with `python3 ~/.claude/scripts/sound_yes.py record`, from his own words; "
+                     "no other command changes the sound-yes folder (reading it with ls or cat is fine).")
+
+
+def main():
+    if os.environ.get("SOUND_GATE_GUARD", "").lower() == "off":
+        return 0
+    try:
+        payload = json.loads(sys.stdin.read())
+    except Exception:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict) or tool not in ("Bash", "Write", "Edit", "MultiEdit"):
+        return 0
+    command = tool_input.get("command") if tool == "Bash" else ""
+    if tool == "Bash" and not isinstance(command, str):
+        return 0
+    cwd = payload.get("cwd")
+    try:
+        check_yes_writes(tool, tool_input, command)
+        if tool == "Bash":
+            check_merges(command, cwd)
+            check_publish(command, cwd)
+    except Refuse as r:
+        print("BLOCKED (sound gate): %s" % r, file=sys.stderr)
+        return 2
+    except Exception as e:  # a recognised merge or publish that could not be checked is refused
+        print("BLOCKED (sound gate): the check itself failed (%s), so the call is refused rather than guessed." % type(e).__name__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
