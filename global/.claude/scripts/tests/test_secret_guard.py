@@ -3390,5 +3390,128 @@ class RuleGHubSendMessageAndReviewRound2(Base):
             self.blocked(cmd, "G")
 
 
+class RuleGDotArgumentIsNotASource(Base):
+    """sh-drift, 30 Nov 2026, refused after the PR 324 install (the report's copy of the command left out its first words, cd ~/repos/.worktrees/x &&):
+    cd ~/repos/x && S=/tmp/.../scratchpad && timeout 150 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -v $S/p.json:/cfg/p.json:ro -w /app node:20-slim
+    npx prettier --check docs/a.md 2>&1 | grep -v "npm notice"; gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up.log
+    The lone dot of "--source . 2>&1" was read as the source builtin (a dot, a space and a word), which could define an alias, so the wide glob check was on; with the
+    cd, the "$PWD":/app word could be a glob that starts anywhere, and that was refused. The source builtin needs a file word after the dot, so a dot followed only by
+    simple redirections up to the end of its command (git diff --stat . 2>&1, docker build . 2>&1) is not a source, whatever stands before it. Review of PR 328: a rule
+    that judged the command word before the dot failed open (find -exec sh -c, ssh, strace, an unread timeout option, a redirection before the dot, a function)."""
+    MOUNT = 'cd ~/repos/x && docker run --rm -v "$PWD":/app -w /app node:20-slim ls; '
+    REAL = ("cd ~/repos/.worktrees/ScriptHammer--fork-carries && S=/tmp/claude-1000/-home-turtle-wolfe-repos-ScriptHammer/01c17f88/scratchpad && timeout 150 docker run "
+            "--rm --user $(id -u):$(id -g) --cpus 2 --memory 2g -v \"$PWD\":/app -v $S/prettierrc.json:/cfg/prettierrc.json:ro -w /app node:20-slim npx --yes prettier@3 "
+            "--config /cfg/prettierrc.json --check docs/FORKING.md docs/FORK-CHECKLIST.md scripts/__tests__/fork-carries-list.test.js 2>&1 | grep -v \"npm notice\"; "
+            "gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up-1484.log | cut -c1-120")
+
+    def test_the_sh_drift_command_is_allowed(self):
+        self.allowed(self.REAL)
+
+    def test_a_dot_followed_only_by_redirections_names_no_file(self):
+        for tail in ("gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1", "git diff --stat . 2>&1 | tail -3", "docker build . 2>&1 | tail -2",
+                     "find . 2>/dev/null | head -3", "du -sh . 2>&1", "git add . 2>&1", "git add . ; ls", "git add . >/dev/null 2>&1 && ls", "git add . &>/tmp/o",
+                     "sometool --opt . 2>&1", "timeout -s KILL 5 gitleaks detect --source . 2>&1", "timeout 1.5 gitleaks detect --source . 2>&1", "git add . >> /tmp/o 2>&1",
+                     "(git add . 2>&1)"):
+            self.allowed(self.MOUNT + tail)
+            self.allowed(self.MOUNT + "true && " + tail)
+
+    def test_a_dot_that_runs_a_file_in_this_shell_is_still_refused(self):
+        for src in (". ~/f 2>&1", ". 2>&1 ~/f", "X=1 . ~/f", "time . ~/f", "time -p . ~/f", "command . ~/f", "command -p . ~/f", "builtin . ~/f", "exec . ~/f",
+                    "if . ~/f; then :; fi", "true && . ~/f", "false || . ~/f", "echo x | . /dev/stdin", "{ . ~/f; }", "( . ~/f )", "! . ~/f",
+                    "while . ~/f; do :; done", "until . ~/f; do :; done", "for i in 1; do . ~/f; done", "case x in x) . ~/f;; esac", "trap '. ~/f' DEBUG",
+                    "eval '. ~/f'", "source ~/f", "coproc . ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+            self.blocked(self.MOUNT + "git diff --stat . 2>&1; " + src, "G")
+
+    def test_review_of_pr_328_a_dot_with_a_file_word_after_it_is_counted_whatever_comes_before(self):
+        # a program that runs a shell, a wrapper with an option, a redirection or a function before the dot: the file word after it still makes it a source
+        for src in ("strace -f bash -c '. ~/f; true'", "find . -exec sh -c '. ~/f; true' \\;", "ssh localhost '. ~/f; true'", "unshare -r sh -c '. ~/f'",
+                    "flock /tmp/l sh -c '. ~/f'", "docker exec c sh -c '. ~/f'", "tmux new-session '. ~/f; true'", "timeout 1.5 bash -c '. ~/f; true'",
+                    "timeout -s KILL 5 bash -c '. ~/f; true'", "taskset -c 0-3 bash -c '. ~/f'", "stdbuf -o L bash -c '. ~/f'", "timeout --signal TERM 5 bash -c '. ~/f'",
+                    "2>&1 . ~/f", ">&2 . ~/f", "1>&2 . ~/f", ">|out . ~/f", "rbash -c '. ~/f'", "git() { \"$@\"; }; git . ~/f 2>&1", "function git { \"$@\"; }; git . ~/f",
+                    "grep() { \"$@\"; }; grep . ~/f", "sometool --opt . ~/f 2>&1", "git add . 2>&1 ~/f", "git add . 2>&1 $x", "git add . >$x", "git add . >~/o",
+                    "git add . <(true)", "git add . <<<x", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "env . ~/f 2>&1", "sudo . ~/f 2>&1"):
+            self.blocked(self.MOUNT + src, "G")
+
+    def test_review_of_pr_328_round_2_quotes_backslashes_and_ampersand_redirections(self):
+        # the guard reads the command with its quotes and backslashes removed; the dot's tail must be clean as typed too, and a & that starts &> is not a command end
+        for src in (". &>~/o ~/g", ". &>$x ~/g", ". &>\"$o\" ~/g", ". \\2>&1", ". \"2\">/dev/null", ". '>f'", ". 2>&1 \\\n~/g; echo '#'", ". \\\n~/g; echo '#'",
+                    ". 2>&1 \\\n~/g; cat <<<x", "git add . 2>&1 \\\n~/g", ". &>/tmp/o ~/g", ". &>> /tmp/o ~/g", ".\"\" ~/f", ". \"-x\" ; .\"\" ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+        for tail in ("git add . 2>&1 &", "git add . &>/tmp/o", "git add . 2>&1 && ls", "git add . 2>&1\nls"):
+            self.allowed(self.MOUNT + tail)
+
+    def test_review_of_pr_328_round_3_dot_matches_are_paired_by_place_not_by_number(self):
+        # a dot only the raw text matches (finditer ate its ;) must not stand in for a backslash-dot only the stripped text matches
+        for src in ('ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'', 'ls . "";. 2>&1; \\. 2>&1 \\\\', 'ls . ;. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'',
+                    'ls . "";. 2>&1; \\. 2>&1 \\\n~/g'):
+            self.blocked(self.MOUNT + src, "G")
+        sg_hit = sg._alias_definer_hit
+        raw = 'ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\''
+        bare = raw.replace('"', "").replace("'", "").replace("\\", "")
+        self.assertTrue(sg_hit(bare, raw))
+        # the same place in raw: still excused, and a decoded copy follows the stripped one
+        self.assertFalse(sg_hit("git add . 2>&1; ls", 'git add . 2>&1; ls'))
+        self.assertFalse(sg_hit("git add . 2>&1; ls", "git add . 2>&1; ls", "git add . 2>&1; ls"))
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g", "git add . 2>&1 \n~/g"))
+        self.assertTrue(sg_hit("git add . 2>f ~/g", "git add . 2>f ~/g", "git add . 2>&1 ~/g"))
+
+    def test_review_of_pr_328_round_3_a_non_ascii_digit_is_a_file_word_not_a_descriptor(self):
+        for src in (". ２>&1", ". ٢>/dev/null", ". \U0001d7d0>&1", ". ２>/dev/null ~/g"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1")
+
+    def test_review_of_pr_328_round_7_a_command_with_very_many_dots_is_refused_fast(self):
+        import time
+        cmd = "ls ~/x;" + ". ;" * 5000 + " cat ~/.config/afa/gmail/token.json"
+        t = time.time()
+        self.blocked(cmd, "G")
+        self.assertLess(time.time() - t, 3.0)  # 2.3 s before the cap at 5000 dots on the tower, well under 1 s after
+        self.allowed(self.MOUNT + "git add . ; " * 60 + "ls")  # a long but ordinary run of dot arguments stays allowed under the cap
+
+    def test_review_of_pr_328_round_6_a_case_arm_pattern_ending_in_a_listed_command_does_not_excuse_a_real_source(self):
+        for tail in ("case x in x|ls ) . ~/f;; esac", "case ls in y) :;; ls ) . ~/f;; esac", "case x in (x|ls ) . ~/f;; esac", "case x in\nx|ls )\n. ~/f;; esac"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+
+    def test_review_of_pr_328_round_5_an_excused_dot_does_not_hide_a_real_source_right_behind_it(self):
+        for tail in ("git add . ;. ~/f", "git add .\n. ~/f", "git add . &. ~/f", ". ;. ~/f", "gitleaks detect --source . ;. ~/f", "ls . ;. ~/f", "grep -c .\n. ~/f"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+        self.allowed(self.MOUNT + "git add .\nls")
+
+    def test_review_of_pr_328_round_4_a_descriptor_number_too_big_for_an_int_is_a_file_word(self):
+        for src in (". 2147483648>&2", ". 99999999999999999999>/dev/null", ". 0000000000>&1"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1; ls")
+        self.allowed(self.MOUNT + "git add . 123456789>&2; ls")
+
+    def test_review_of_pr_328_round_4_a_later_expansion_in_the_command_does_not_re_arm_a_clean_dot(self):
+        for tail in ("gitleaks detect --source . 2>&1 | tail -1; ls ~/x", "gitleaks detect --source . 2>&1 | tail -1 > ~/scan.txt",
+                     "git add . 2>&1; curl -s https://example.com", "git add . 2>&1; ls ~/x", "git add . 2>&1; ls $HOME/x", "git add . 2>&1; ls /a/./b"):
+            self.allowed(self.MOUNT + tail)
+        self.blocked(self.MOUNT + "git add . 2>&1; . ~/f", "G")
+
+    def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
+        sg_hit = sg._alias_definer_hit
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g"))  # the stripped copy of a backslash-newline
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \\2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \"2\">&1"))
+        self.assertFalse(sg_hit("git add . 2>&1", "git add . 2>&1"))
+        self.assertTrue(sg_hit(". &>$x ~/g"))
+        self.assertFalse(sg_hit("git add . 2>&1 | tail"))
+        self.assertFalse(sg_hit("git add . 2>&1; ls"))
+        self.assertFalse(sg_hit("git add . 2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1 x"))
+        self.assertTrue(sg_hit("2>&1 . ~/f"))
+        self.assertTrue(sg_hit("git add . >$x"))
+        self.assertTrue(sg_hit("git add . 2>&1 | tail; . ~/f"))
+
+    def test_the_option_shapes_stay_allowed(self):
+        self.allowed(self.MOUNT + "gitleaks dir . --no-banner --redact")
+        self.allowed(self.MOUNT + "grep -c . ~/.claude/state/x.md")
+        self.allowed(self.MOUNT + "ls . ~/.claude")
+
+
 if __name__ == "__main__":
     unittest.main()

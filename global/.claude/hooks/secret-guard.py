@@ -2584,15 +2584,95 @@ DOT_ARG_COMMANDS = {"grep", "egrep", "fgrep", "rg", "ls", "du", "wc", "stat", "t
                     "realpath", "basename", "dirname", "readlink"}
 
 
-def _alias_definer_hit(text):
-    """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x): that dot is not a source."""
-    for m in ALIAS_DEFINER.finditer(text):
+# sh-drift, 30 Nov 2026 (gitleaks detect --source . 2>&1 | tail -1): the source builtin needs a file word after the dot. A dot followed only by simple redirections up to the
+# end of its command (a ; | & newline or ) or the end of the text) names no file, so it cannot source one, whatever command or wrapper stands before it. The review of PR 328
+# showed why this reads what FOLLOWS the dot: a rule that judged the command word before it (an allowlist or a denylist) failed open on find -exec sh -c, ssh, strace, a
+# timeout option it could not read, a redirection before the dot, and a function named after a listed program.
+# Round 4: at most nine digits (bash reads a longer number, one that does not fit an int, as a file word, so ". 2147483648>&2" sources a file named so).
+# Round 3 of PR 328: ASCII digits only (a str pattern's \d also matches a fullwidth or Arabic-Indic digit, which bash reads as a file word, so ". ２>&1" sources ./２)
+_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]{0,9}>>?(?:&[0-9]+-?|[ \t]*[\w./+-]+)|&>>?[ \t]*[\w./+-]+)", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f; no quote, $, ~ or glob in the target
+
+
+def _dot_names_no_file(text, dot_end):
+    """True when only simple redirections stand between the dot that ends at dot_end and the end of its command."""
+    pos = dot_end
+    while True:
+        r = _DOT_REDIRECT.match(text, pos)
+        if not r:
+            break
+        pos = r.end()
+    rest = text[pos:].lstrip(" \t")
+    return rest == "" or rest[0] in ";|\n)" or (rest[0] == "&" and rest[1:2] != ">")  # a & that starts &> is a redirection with a file word after it
+
+
+MAX_EXCUSED_DOTS = 64
+
+
+def _definer_matches(text):
+    """ALIAS_DEFINER matches in order. Round 5 of PR 328: a dot match swallows the character after the dot's whitespace (a ; & | or a second dot), so a real source glued
+    straight behind an excused dot (git add . ;. ~/f) was never seen. After a dot match the scan restarts just after the dot."""
+    pos = 0
+    while True:
+        m = ALIAS_DEFINER.search(text, pos)
+        if not m:
+            return
+        yield m
+        pos = _dot_pos(m) + 1 if re.match(r"[\s;&|(]?\.\s", m.group(0)) else max(m.end(), pos + 1)
+
+
+def _dot_source_matches(text):
+    return [m for m in _definer_matches(text) if re.match(r"[\s;&|(]?\.\s", m.group(0))]
+
+
+def _dot_pos(m):
+    return m.start() + m.group(0).index(".")
+
+
+def _clean_dot_ends(text, raw, bare=None):
+    """The offsets in text just after each dot-source match whose tail names no file, read as typed. Round 3 of PR 328: matches were paired by their number, and a
+    dot that only the raw text matched (finditer ate its ;) could stand in for one that only the stripped text matched (a backslash-dot, which the backslash hides), so
+    a real source was excused. Now a match is excused only at its own place in raw: text must be raw with its quotes and backslashes removed (so every character of
+    text has a known place in raw), the raw character there must start a dot-source match of its own, and both tails must be clean. A text that is not that (a decoded
+    copy: gmail_norm folds ~, $HOME, $'..' and /./) is excused only where its text from the dot to the end is the same as the stripped copy's at a dot excused there."""
+    ends = set()
+    kept = [i for i, c in enumerate(raw) if c not in "\"'\\"]
+    if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
+        raw_dots = {_dot_pos(m) for m in _dot_source_matches(raw)}
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if kept[at] in raw_dots and _dot_names_no_file(text, at + 1) and _dot_names_no_file(raw, kept[at] + 1):
+                ends.add(at + 1)
+    elif bare is not None:
+        # the decoded text of the typed command from each excused dot to the end (round 4: ~, $HOME, // and /./ later in the command change under gmail_norm, so the stripped
+        # copy's own remainder is not the one to compare with)
+        bare_kept = [i for i, c in enumerate(raw) if c not in "\"'\\"]
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[bare_kept[e - 1]:])) for e in _clean_dot_ends(bare, raw)}
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if text[at:] in tails and _dot_names_no_file(text, at + 1):
+                ends.add(at + 1)
+    return ends
+
+
+def _alias_definer_hit(text, raw=None, bare=None):
+    """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
+    simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
+    make \\2>&1, "2">f, '>f' or a backslash-newline after the dot read as a redirection or a command end; so the dot is exempt only when its tail is clean as typed
+    too, at the dot's own place in raw (the same command as typed, default text itself); _clean_dot_ends says how. bare is the stripped copy when text is a decoded one."""
+    raw = text if raw is None else raw
+    matches = list(_definer_matches(text))
+    if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
+        return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
+    clean = _clean_dot_ends(text, raw, bare)
+    for m in matches:
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
-            prefix = text[:m.start()]
-            head = re.split(r"[;&|\n(]", prefix)[-1].split()
+            if _dot_pos(m) + 1 in clean:
+                continue
+            prefix = text[:_dot_pos(m)]  # round 5: up to the dot, so a glued ";" before it ends the previous command (ls . ;. ~/f)
+            head = re.split(r"[;&|\n()]", prefix)[-1].split()  # round 6: ")" ends a case pattern too (case x in x|ls ) . ~/f)
             while head and re.match(r"[A-Za-z_]\w*=", head[0]):
                 head.pop(0)
-            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n(]", prefix)[-1]):
+            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
                 continue
         return True
     return False
@@ -2844,12 +2924,14 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # echo and grep (hub cases 1 and 2, 28 Nov 2026); what names an option is looked for in the whole text, as before
     blanked = _blank_data_args(cmd) if wide and not named else None
     trig_bare, trig_decoded = bare, decoded
+    trig_raw = cmd  # the command as typed, for the dot's tail check in _alias_definer_hit (the stripped copies lose the quotes that make a word a file name)
     if blanked is not None:
         trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
+        trig_raw = blanked
     # item 0: no echo text is read for command words when blanking failed either (the | $inuse | of a quoted echo of a ${..} command is not a pipe into a variable)
     setter_text = blanked if blanked is not None else ((_neutral_echo_text(cmd) or cmd) if wide and not named else cmd)
     if not (named or (wide and (_option_setter_hit(setter_text)
-                                or _alias_definer_hit(trig_bare) or _alias_definer_hit(trig_decoded)))):
+                                or _alias_definer_hit(trig_bare, trig_raw) or _alias_definer_hit(trig_decoded, trig_raw, trig_bare)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
     ifs = bool(IFS_SET.search(cmd) or IFS_SET_BARE.search(bare))  # any character can split a word then: every /... or ~... inside a word is a start of its own
