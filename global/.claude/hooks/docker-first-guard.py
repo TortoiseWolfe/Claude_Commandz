@@ -117,9 +117,10 @@ HEREDOC_SUBSTITUTION = re.compile(r"(?<!\\)\$\((.*?)\)|(?<!\\)`([^`]*)`")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # A heredoc operator, found in text whose quoted strings, arithmetic and comments are already masked
 # (a quoted delimiter shows as QQQQQ). The delimiter is the whole shell word after <<, quotes anywhere
-# in it included. <<< (herestring) is not a heredoc; N<<WORD is (a file number before it, as in 0<<'A'),
-# and so is the 1<<2 of `let x=1<<2`: arithmetic inside $(( )) is blanked by mask first.
-HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
+# in it included. <<< (herestring) is not a heredoc. A file number before it is part of the operator (0<<'A')
+# only when the digits start a word: after a blank, ; | & ( or the start. A digit after anything else
+# (the 1<<2 of $[1<<2] or ${a:1<<2}) is arithmetic and is not read as an operator.
+HEREDOC_OP = re.compile(r"(?:(?<![^\s;|&(])\d+|(?<![\d<]))<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
@@ -544,6 +545,22 @@ MESSAGE_HEAD = re.compile(r"[ \t]*cat[ \t]+<<-?[ \t]*(?:'\w+'|\"\w+\"|\\\w+)[ \t
 CASE_WORD = re.compile(r"\bcase\b")
 
 
+# The text before a message's $( must leave bash in a state the guard models for certain: at the start of a
+# word inside ONE open double quote, after nothing but plain words and complete quoted strings. A string is
+# plain when it holds no backslash, backtick, $( or ${ (a $NAME is fine); an apostrophe or # inside a double
+# quote is text; nothing else may carry a quote, backslash, #, <, a paren, a brace, a backtick or an odd $.
+_PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*)*"'
+_PLAIN_SQ = r"'[^']*'"
+_LEFTOVER_BAD = re.compile(r"""['"\\`#<(){}]|\$(?![A-Za-z_])|\bcase\b""")
+
+
+def simple_prefix(text):
+    """True when text, the command before the double quote that opens a message's $( , is only plain words and
+    complete plain quoted strings, so bash is surely in command state with no quote, heredoc or comment open."""
+    leftover = re.sub(_PLAIN_DQ + "|" + _PLAIN_SQ, " ", text)
+    return not _LEFTOVER_BAD.search(leftover)
+
+
 def substitution_view(text):
     """text with single-quoted strings and comments blanked (same length); double-quoted text and a
     backslash-escaped character (an escaped quote opens nothing) stay."""
@@ -570,12 +587,12 @@ def strip_substitution_heredocs(command, cwd, exemptions):
         scan = p + 2
         if view.startswith("$((", p) or (p and command[p - 1] == "\\"):
             continue
-        if re.search(r"\\['\"]", command[:p]):
-            continue  # an escaped quote before it: the two readers of quotes could disagree
+        if command.find("\n", p) == -1:
+            return command, None  # nothing can follow on a later line
+        if not command[:p].endswith('"') or not simple_prefix(command[:p - 1]):
+            continue  # bash may be in a state the readers of quotes do not model at this $( (inside another substitution, a quote, a heredoc body, a comment): the strict reading
         if HEREDOC_OP.search(mask(command[:p])):
             continue  # a heredoc opened earlier and left in the text (strip_heredocs found no end for it): bash may be inside its body
-        if "#" in view[command.rfind("\n", 0, p) + 1:p]:
-            continue  # a # earlier on this line may start a comment bash reads, as in (true)#$(cat <<'EOF': the strict reading
         nl = command.find("\n", p)
         if nl == -1:
             return command, None  # nothing can follow on a later line

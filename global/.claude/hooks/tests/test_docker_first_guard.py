@@ -716,6 +716,21 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("cat 2<<-'A'\n\"$(cat <<'EOF'\n\"\n\tA\nnpm test\nEOF\necho \\)")
         self.allowed("cat 0<<'A'\nuses npm here\nA")
 
+    def test_arithmetic_with_a_shift_is_not_a_heredoc(self):
+        # security review of round 6: a digit before << inside $[ ] is arithmetic, so the lines after it run
+        self.refused("echo $[1<<2]\nnpm test\n2]")
+        self.refused("echo ${a:1<<2}\nnpm test\n2}")
+        self.refused("cat 0<<'A'\n\"$(cat <<'EOF'\n\"\nA\nnpm test\nEOF\necho \\)")
+
+    def test_a_message_substitution_inside_another_one_keeps_the_strict_reading(self):
+        # blind review round 7: quoting starts fresh inside "$( ), so the two readers of quotes disagree there
+        self.refused("echo \"$(echo '\" \"$(cat <<\\EOF\n' ; `npm test` ; : '\nEOF\n)'\n)\"")
+        self.refused("echo \"$(echo '\" \"$(cat <<\\EOF\n' ; npm test ; : '\nEOF\n)'\n)\"")
+
+    def test_a_title_with_a_hash_before_the_message_is_still_text(self):
+        self.allowed("gh pr create --title \"fix #12, it's npm\" --body \"$(cat <<'EOF'\nnpm test `node x`\nEOF\n)\"")
+        self.allowed("git add a b && git commit -m \"$(cat <<'EOF'\nrun npm install, then `node x`\nEOF\n)\"")
+
     def test_a_hash_before_the_substitution_on_its_line_keeps_the_strict_reading(self):
         # blind review round 5: (true)#$(cat <<'EOF' is a subshell then a comment, so no heredoc opens and the next line runs
         self.refused("(true)#$(cat <<'EOF'\nnpm test; (\nEOF\n)")
