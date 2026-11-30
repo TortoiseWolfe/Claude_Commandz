@@ -116,7 +116,7 @@ def emit(text, name, *, latest=False, full=False, limit=LIMIT, folder=None, summ
     path = d / ("out-%s-%s.txt" % (safe, "latest" if latest else time.strftime("%H%M%S")))
     tmp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))  # one per caller: two calls at once must not write one file
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # the text can hold mail and board lines: owner only
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(tmp, path)
     prune_old(d)
@@ -135,7 +135,8 @@ def main(argv=None):
     ap.add_argument("--folder")
     ap.add_argument("--group-by", help="regex; its first group (or whole match) is counted per line in the summary")
     a = ap.parse_args(argv)
-    emit(sys.stdin.read(), a.name, latest=a.latest, full=a.full, limit=a.limit, folder=a.folder, group_by=a.group_by, newline=False)
+    # Bytes, decoded with replacement: a character cut in half upstream (cut -c counts bytes) must not stop the page (issue 159).
+    emit(sys.stdin.buffer.read().decode("utf-8", errors="replace"), a.name, latest=a.latest, full=a.full, limit=a.limit, folder=a.folder, group_by=a.group_by, newline=False)
     return 0
 
 

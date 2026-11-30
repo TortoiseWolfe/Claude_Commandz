@@ -20,8 +20,16 @@ import merge_gate  # noqa: E402
 TOOL = str(SCRIPTS / "merge_gate.py")
 
 
-def run(name, conclusion="SUCCESS", status="COMPLETED"):
-    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
+CHECKS_STARTED = "2026-11-29T10:00:00Z"
+BASE_OLD = ("1111111122222222", "2026-11-29T09:00:00Z")   # the base tip is older than the checks: nothing moved
+BASE_MOVED = ("aaaaaaaabbbbbbbb", "2026-11-29T11:00:00Z")  # the base tip came after the checks started
+
+
+def run(name, conclusion="SUCCESS", status="COMPLETED", started=CHECKS_STARTED):
+    out = {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
+    if started:
+        out["startedAt"] = started
+    return out
 
 
 def pr(rollup, state="OPEN", mergeable="MERGEABLE", oid=None, number=7, title="Invented change"):
@@ -29,6 +37,7 @@ def pr(rollup, state="OPEN", mergeable="MERGEABLE", oid=None, number=7, title="I
         "number": number, "title": title, "state": state, "mergeable": mergeable,
         "mergeCommit": {"oid": oid} if oid else None, "statusCheckRollup": rollup,
         "url": "https://github.com/example-org/example-repo/pull/%d" % number,
+        "baseRefName": "main", "headRefOid": "feedfacefeedface",
     }
 
 
@@ -90,23 +99,95 @@ class Counting(unittest.TestCase):
         self.assertIn("not merged yet", merge_gate.rollup_line("o/r", p, c, total))
 
 
+class Staleness(unittest.TestCase):
+    """Issue 310: a pull request whose checks started before the base branch last moved is not GREEN."""
+
+    def test_checks_that_started_before_the_base_moved_are_stale(self):
+        p = pr([run("a"), run("b")])
+        self.assertTrue(merge_gate.stale_line(p, *BASE_MOVED).startswith("STALE:"))
+
+    def test_checks_that_started_after_the_base_tip_are_not_stale(self):
+        self.assertIsNone(merge_gate.stale_line(pr([run("a")]), *BASE_OLD))
+
+    def test_the_earliest_check_start_counts(self):
+        p = pr([run("a", started="2026-11-29T12:00:00Z"), run("b", started="2026-11-29T10:00:00Z")])
+        self.assertTrue(merge_gate.stale_line(p, *BASE_MOVED).startswith("STALE:"))
+
+    def test_the_line_names_both_commits_and_says_what_to_do(self):
+        line = merge_gate.stale_line(pr([run("a")]), *BASE_MOVED)
+        self.assertIn("aaaaaaaa", line)
+        self.assertIn(CHECKS_STARTED, line)
+        self.assertIn("main", line)
+        self.assertIn("update the branch and let CI run again", line)
+
+    def test_a_tip_at_the_very_second_the_checks_started_is_not_stale(self):
+        self.assertIsNone(merge_gate.stale_line(pr([run("a")]), "1111111122222222", CHECKS_STARTED))
+
+    def test_ghs_zero_time_counts_as_no_start_time(self):
+        line = merge_gate.stale_line(pr([run("a", started="0001-01-01T00:00:00Z")]), *BASE_OLD)
+        self.assertIn("did not report", line)
+
+    def test_checks_with_no_start_time_cannot_be_trusted(self):
+        self.assertTrue(merge_gate.stale_line(pr([run("a", started=None)]), *BASE_OLD).startswith("STALE:"))
+
+
 class WithFakeGh(unittest.TestCase):
     def setUp(self):
         self.d = Path(fresh_dir(self))
         self.gh = self.d / "gh"
-        self.gh.write_text('#!/bin/sh\n[ -n "$FAKE_GH_FAIL" ] && { echo "boom" >&2; exit 1; }\ncat "$FAKE_GH_JSON"\n'
-                           'echo "$@" > "$FAKE_GH_ARGS"\n')
+        # "gh api ..." answers with the base tip line; anything else is the pull request. Every call is logged, one line each.
+        self.gh.write_text('#!/bin/sh\n[ -n "$FAKE_GH_FAIL" ] && { echo "boom" >&2; exit 1; }\n'
+                           'echo "$@" >> "$FAKE_GH_ARGS"\n'
+                           'if [ "$1" = api ]; then [ -n "$FAKE_GH_BASE_FAIL" ] && { echo "no base" >&2; exit 1; }; cat "$FAKE_GH_BASE"; exit 0; fi\n'
+                           'cat "$FAKE_GH_JSON"\n')
         self.gh.chmod(self.gh.stat().st_mode | stat.S_IXUSR)
         self.json = self.d / "pr.json"
+        self.base = self.d / "base.txt"
         self.args = self.d / "args.txt"
 
-    def go(self, p, *extra, fail=False):
+    def go(self, p, *extra, fail=False, base=BASE_OLD, base_fail=False):
         self.json.write_text(json.dumps(p))
+        self.base.write_text("%s %s\n" % base)
         env = dict(os.environ, GH=str(self.gh), FAKE_GH_JSON=str(self.json), FAKE_GH_ARGS=str(self.args),
-                   MERGE_GATE_NOW="9:05 AM")
+                   FAKE_GH_BASE=str(self.base), MERGE_GATE_NOW="9:05 AM")
         if fail:
             env["FAKE_GH_FAIL"] = "1"
+        if base_fail:
+            env["FAKE_GH_BASE_FAIL"] = "1"
         return subprocess.run([sys.executable, TOOL, "7", *extra], capture_output=True, text=True, env=env)
+
+    def test_a_moved_base_refuses_with_stale_and_prints_no_merge_command(self):
+        r = self.go(pr([run("pytest"), run("shell")]), base=BASE_MOVED)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.splitlines()[0].startswith("STALE:"), r.stdout)
+        self.assertNotIn("gh pr merge", r.stdout)
+
+    def test_allow_stale_lets_a_moved_base_through_and_says_so(self):
+        r = self.go(pr([run("pytest")]), "--allow-stale", base=BASE_MOVED)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "GREEN 1/1 skips 0")
+        self.assertIn("allow-stale", r.stdout)
+        self.assertIn("gh pr merge 7", r.stdout)
+
+    def test_an_up_to_date_pull_request_is_green_as_before_and_asks_the_base_once(self):
+        r = self.go(pr([run("pytest")]), base=BASE_OLD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "GREEN 1/1 skips 0")
+        calls = self.args.read_text().splitlines()
+        self.assertEqual(len([c for c in calls if c.startswith("api ")]), 1, calls)
+        self.assertIn("repos/example-org/example-repo/commits/main", [c for c in calls if c.startswith("api ")][0])
+
+    def test_a_red_pull_request_is_red_and_the_base_is_not_asked(self):
+        r = self.go(pr([run("pytest", "FAILURE")]), base_fail=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("RED"))
+        self.assertNotIn("api ", self.args.read_text())
+
+    def test_a_base_that_cannot_be_read_exits_2_and_prints_no_merge_command(self):
+        r = self.go(pr([run("pytest")]), base_fail=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no base", r.stderr)
+        self.assertNotIn("gh pr merge", r.stdout)
 
     def test_green_prints_verdict_rollup_and_the_hub_merge_command_and_exits_0(self):
         r = self.go(pr([run("pytest"), run("shell")]))

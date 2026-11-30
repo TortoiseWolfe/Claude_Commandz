@@ -2744,5 +2744,662 @@ class RuleGIssue307FalsePositives(Base):
         self.allowed("cd ~/repos; grep -c . ~/.claude/state/some-file.md")
 
 
+class RuleGNarrowWideArming(Base):
+    """Issue 255 and PR 264's wide reading, two refusals on Sun 29 Nov 2026 of commands that touch no token folder (made-up paths here).
+    1. a README check: a function definition (run(){ ..; }) could stand in for shopt, so the wide check was on, and the word "$PWD":/app:ro after a cd was
+       refused as a relative word with an expansion in it.
+    2. a worktree triage loop: a | $var | inside a quoted echo looked like a pipe into a variable command word, and name=${wt#.worktrees/} and
+       "worktrees/$name" were refused after a cd.
+    When no option is NAMED and one is only possible, a word whose every expansion sits inside double quotes, or is the value of a plain assignment, is never
+    globbed or split, so no glob option can change it: it is not read. A named option, an unquoted expansion, a glob character, an array, a declare or an
+    export keep every refusal they had."""
+    SH = ('cd ~/repos/x; SP=/tmp/sp; cp README.md $SP/README.fixed; run(){ timeout 120 docker run --rm -v "$PWD":/app:ro -w /app node:20-slim '
+          'node --test t.js 2>&1 | head -20; }; echo "--- fixed"; run; git show HEAD:README.md > README.md; echo "--- old"; run; cp $SP/README.fixed README.md')
+    HUB = ('cd ~/repos && L=~/.claude/state/lanes/x/tidy.txt; sed -n 2,27p $L | while read -r wt rest; do name=${wt#.worktrees/}; repo=${rest#(}; repo=${repo%%,*}; '
+           'p=$HOME/repos/$wt; inuse=no; grep -q "worktrees/$name" $L && inuse=LANE; st=$(git -C $p status --porcelain 2>&1 | wc -l); '
+           'echo "$name | $inuse | dirty=$st | up=$repo"; done')
+    GLOB = "~/*/afa/g*/t*"
+
+    def test_the_readme_check_with_a_function_and_a_quoted_pwd_is_allowed(self):
+        self.allowed(self.SH)
+        self.allowed('run(){ :; }; cd ~/repos/x; docker run --rm -v "$PWD":/app:ro -w /app img true')
+        self.allowed('f() { :; }; cd ~/repos/x; echo "$PWD/sub" "${HOME}/y"')
+
+    def test_the_worktree_triage_loop_is_allowed(self):
+        self.allowed(self.HUB)
+        self.allowed('cd ~/repos; for w in a b; do name=${w#.worktrees/}; echo "$name"; done; run(){ :; }')
+        self.allowed('run(){ :; }; cd ~/repos; x=${y%%,*}; z=$HOME/repos/$x; echo "$z | $x"')
+
+    def test_a_named_option_keeps_every_refusal(self):
+        self.blocked('shopt -s dotglob; cd ~/repos; docker run -v "$PWD":/app:ro x', "G")
+        self.blocked('shopt -s dotglob; cd ~/repos; cat "worktrees/$name"', "G")
+        self.blocked('shopt -s dotglob; cd ~/repos; name=${wt#.worktrees/}; cat $name', "G")
+        self.blocked('shopt -s dotglob; ' + self.SH, "G")
+
+    def test_an_unquoted_expansion_after_a_cd_is_still_refused(self):
+        self.blocked('run(){ :; }; cd ~/repos; cat $d/$p', "G")
+        self.blocked('run(){ :; }; cd ~/repos; cat "$a"$b/c', "G")
+        self.blocked('run(){ :; }; cd ~/repos; x=$a; cat $x/$y', "G")
+        self.blocked('run(){ :; }; cd ~/repos; cat $H/"$q"', "G")
+
+    def test_a_glob_or_dotdot_beside_a_quoted_expansion_is_still_refused(self):
+        self.blocked('run(){ :; }; cd ~/repos; cat "$H"/*/?config/a?a/g?ail/t*', "G")
+        self.blocked('run(){ :; }; cd ~/repos; cat "$a"/../x/$q', "G")
+        self.blocked("run(){ :; }; cd ~/repos; p='*/?config/a?a/g?ail/token.json'; cat $H/$p", "G")
+
+    def test_declare_arrays_and_exports_are_not_plain_assignments(self):
+        self.blocked('run(){ :; }; cd ~/repos; declare p=$H/$q; cat ' + self.GLOB, "G")
+        self.blocked('run(){ :; }; cd ~/repos; p=($H/$q); cat $p', "G")
+
+    def test_a_backtick_or_heredoc_text_is_not_read_this_way(self):
+        self.blocked('run(){ :; }; cd ~/repos; cat "`echo a`"/$p/x', "G")
+        self.assertIsNone(sg._protected_expansions('cat "$a" <<EOF\n$b\nEOF'))
+        self.assertIsNone(sg._protected_expansions('echo "$a" # it\'s "'))
+        self.assertIsNone(sg._protected_expansions('echo "$a" $\'x\''))
+        self.assertIsNone(sg._protected_expansions('echo "unclosed $a'))
+        self.assertIsNone(sg._protected_expansions('echo "${a:-"b"}"'))
+
+    def test_which_dollars_are_protected(self):
+        self.assertEqual(sg._protected_expansions('docker run -v "$PWD":/app:ro -w /app x'), 'docker run -v "\x01PWD":/app:ro -w /app x')
+        self.assertEqual(sg._protected_expansions('x=${y#z}; z=$HOME/a$b; cat $x'), 'x=\x01{y#z}; z=\x01HOME/a\x01b; cat $x')
+        self.assertEqual(sg._protected_expansions('cat "$a"$b/c'), 'cat "\x01a"$b/c')
+        self.assertEqual(sg._protected_expansions('declare p=$H/$q; export e=$f; echo x=$y'), 'declare p=$H/$q; export e=$f; echo x=$y')
+        self.assertIsNone(sg._protected_expansions('p=($H/$q); cat x'))
+        self.assertEqual(sg._protected_expansions('do_it() { x=$1; }; if true; then y=$x; fi'), 'do_it() { x=\x011; }; if true; then y=\x01x; fi')
+        self.assertEqual(sg._protected_expansions("echo '$a' \"$(echo $b)\" \"$c\""), "echo '$a' \"\x02(echo $b)\" \"\x01c\"")
+
+    HUB2 = ('cd ~/repos && L=~/.claude/state/lanes/x/tidy.txt; sed -n 2,27p $L | while read -r wt rest; do name=${wt#.worktrees/}; p=$HOME/repos/$wt; inuse=no; '
+            'grep -q "worktrees/$name" $L && inuse=LANE; st=$(git -C $p status --porcelain 2>&1 | wc -l); '
+            'mg=$(git -C $p merge-base --is-ancestor HEAD origin/$(git -C $p symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed \'s@origin/@@\') && echo merged || echo NOTMERGED); '
+            'echo "$name | $inuse | dirty=$st | $mg"; done')
+
+    def test_a_pipe_inside_the_quoted_text_of_an_echo_does_not_arm_the_check(self):
+        self.allowed(self.HUB2)
+        self.allowed('cd ~/repos; inuse=no; echo "$a | $inuse | b"; cat $d/$p')
+        self.allowed('cd ~/repos; echo "x; $s y (z)" ; cat $d/$p')
+        self.assertEqual(sg._neutral_echo_text('echo "a | $b | c"; ls'), 'echo "a _ $b _ c"; ls')
+        self.assertEqual(sg._neutral_echo_text('echo "a\nb"'), 'echo "a_b"')
+        self.assertIsNone(sg._neutral_echo_text('ls "a | b"'))  # not an echo: nothing to say
+
+    def test_a_loop_of_filename_searches_then_a_hub_question_is_allowed(self):  # the third false refusal of 29 Nov (hub): no token path anywhere (made-up names)
+        self.allowed('for r in alpha beta gamma; do find ~/repos/$r -maxdepth 2 -name "*.md" 2>/dev/null | head -3; done; ls ~; cd ~/repos; python3 hub/scripts/hub-ask.py "which account owns the alpha repo"')
+        self.allowed('for r in alpha beta gamma; do find "$HOME/repos/$r" -name "*access*"; done; ls -la ~; cd ~/repos && python3 hub/scripts/hub-ask.py "access for alpha"')
+
+    def test_quoted_text_that_bash_reads_again_as_code_is_not_protected(self):  # review of PR 317, blocking 1: eval and friends expand, then glob
+        self.blocked('run(){ :; }; cd ~/repos; eval "cat $d/$p"', "G")
+        self.blocked('run(){ :; }; cd ~/repos; bash -c "$s -s $o; cat $d/$p"', "G")
+        self.blocked('run(){ :; }; cd ~/repos; ssh host "cat $d/$p"', "G")
+        self.blocked('run(){ :; }; cd ~/repos; trap "cat $d/$p" EXIT', "G")
+        self.blocked('run(){ :; }; cd ~/repos; find . -maxdepth 1 -exec sh -c "cat $d/$p" \\;', "G")
+        for runner in ('watch "cat $d/$p"', 'tmux new "cat $d/$p"', 'screen -dm "cat $d/$p"', 'sudo env "cat $d/$p"', 'echo "cat $d/$p" | at now', 'perl -xc "cat $d/$p"',
+                       'env -S "cat $d/$p"', 'echo "cat $d/$p" | batch'):  # automated review of the commit: more tools that read a string as shell code
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+
+    def test_only_a_short_list_of_plain_commands_keeps_a_quoted_expansion_protected(self):  # automated review: fail closed, not a list of known runners
+        for runner in ('perl -e "cat $d/$p"', 'ruby -e "cat $d/$p"', 'node -e "cat $d/$p"', 'awk "BEGIN{system(\\"cat $d/$p\\")}"', 'busybox sh -c "cat $d/$p"', 'sg grp "cat $d/$p"',
+                       'zellij run -- "cat $d/$p"', 'expect -c "cat $d/$p"', '/usr/bin/env sh -c "cat $d/$p"', 'byobu new "cat $d/$p"', 'systemd-run "cat $d/$p"',
+                       'ssh2 host "cat $d/$p"', 'm=$d/$p; $x "$m"', 'FOO=1 mystery "cat $d/$p"'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        # automated review 2: a listed tool that runs another command, a function name written only inside quotes, a function defined after its first use
+        for runner in ('timeout 5 perl -e "cat $d/$p"', 'timeout -k 1 --signal=KILL 5 ruby -e "cat $d/$p"', 'timeout 5 sh -s "$d/$p"', 'sed "s/x/cat $d\\/$p/e"', 'sed -e "1e cat $d/$p"',
+                       "echo 'perl()'; perl -e \"cat $d/$p\"", 'echo "ruby ()"; ruby -e "cat $d/$p"', 'echo "function perl"; perl -e "cat $d/$p"',
+                       'perl -e "cat $d/$p"; perl(){ :; }', 'git rebase -x "cat $d/$p" HEAD~1', 'git filter-branch --tree-filter "cat $d/$p" HEAD', 'gh alias set x "cat $d/$p"'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        # automated review 3: more shapes, all refused
+        for runner in ('sed "1!e cat $d/$p" x', 'sed "/x/e cat $d/$p" x', 'sed -f prog.sed "$d/$p"', 'git config alias.x "!cat $d/$p"', 'GIT_PAGER=perl git log "$d/$p"', 'git grep -O"cat" x "$d/$p"',
+                       'timeout 5 cat/../perl -e "cat $d/$p"', 'timeout 5 perl/x "$d/$p"',
+                       'if true; then perl(){ :; }; fi; perl -e "cat $d/$p"', 'true && perl(){ :; }; perl -e "cat $d/$p"', 'f(){ perl(){ :; }; }; perl -e "cat $d/$p"',
+                       'perl(){ :; }; unset -f perl; perl -e "cat $d/$p"', 'for i in 1; do perl(){ :; }; done; perl -e "cat $d/$p"', 'function f { perl(){ :; }; }; perl -e "cat $d/$p"'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + runner, "G")
+        self.assertEqual(sg._protected_expansions('timeout 5 docker run --rm img echo "$a"'), 'timeout 5 docker run --rm img echo "\x01a"')
+        self.assertEqual(sg._protected_expansions('sed -n "1,3p" "$f" | wc -l; sed "s/a/b/" "$f"'), 'sed -n "1,3p" "\x01f" | wc -l; sed "s/a/b/" "\x01f"')
+        self.assertEqual(sg._protected_expansions('f (){ echo "$1"; }; function g { echo "$1"; }; f "$a"; g "$b"'), 'f (){ echo "\x011"; }; function g { echo "\x011"; }; f "\x01a"; g "\x01b"')
+        self.assertIsNone(sg._protected_expansions('mystery "$a"'))
+        self.assertIsNone(sg._protected_expansions('echo "$a"; $x "$b"'))
+        self.assertIsNone(sg._protected_expansions('echo "$(mystery "$a")"'))
+        self.assertEqual(sg._protected_expansions('f() { echo "$1"; }; f "$a"'), 'f() { echo "\x011"; }; f "\x01a"')
+
+    def test_a_redirect_with_an_ampersand_still_judges_its_target_as_a_word(self):  # automated review: >& &> >| <& are redirects, not a place for an assignment
+        for redirect in ('cat >&k=$d/$p', 'cat >|k=$d/$p', 'cat &>k=$d/$p', 'cat 2>&k=$d/$p', 'cat <&k=$d/$p', 'x=1 >&k=$d/$p'):
+            self.blocked('run(){ :; }; cd ~/repos; ' + redirect, "G")
+        self.allowed('run(){ :; }; cd ~/repos; x=$d/$p; echo "$x" 2>&1 | wc -l')
+        self.assertIsNone(sg._protected_expansions('eval "cat $d/$p"'))
+
+    def test_a_redirect_target_is_a_word_of_its_own_not_an_assignment_value(self):  # blocking 2
+        self.blocked('run(){ :; }; cd ~/repos; x=1<$d/$p cat', "G")
+        self.blocked('run(){ :; }; cd ~/repos; x=1 <$d/$p cat', "G")
+        self.blocked('run(){ :; }; cd ~/repos; x=1>$d/$p', "G")
+
+    def test_array_elements_are_not_assignments(self):  # blocking 3
+        self.blocked('run(){ :; }; cd ~/repos; a=( k=$d/$p ); cat "${a[@]}"', "G")
+        self.assertIsNone(sg._protected_expansions('a=( k=$d/$p ); cat x'))
+
+    def test_a_comment_after_a_paren_does_not_confuse_the_quote_reading(self):  # blocking 4
+        self.blocked('run(){ :; }; cd ~/repos; (:)#"\ncat $d/$p\n(:)#"', "G")
+        self.assertIsNone(sg._protected_expansions('(:)#"\ncat "$d"\n(:)#"'))
+
+    def test_echo_text_that_could_run_stays_read_as_before(self):
+        for cmd in ('echo "x | $s -s y" | bash', 'echo "x; $s y" | sh -c .', 'echo "a | b" > f; bash f', 'echo "a | $b" | xargs sh',
+                    'echo "a | $b"; eval "$(echo "$c")"', 'echo "a | $b"; f() { :; }', 'echo "a | $b"; alias x=y', 'echo "a | $b"; (( x ))',
+                    'echo "a | $b"; [[ -n $x ]]', 'echo "a | $b"; mapfile -t x', 'echo "a | $b"; printf -v x y', 'echo "a | $b"; declare -n p=q'):
+            self.assertIsNone(sg._neutral_echo_text(cmd), cmd)
+
+    def test_a_variable_command_word_outside_the_echo_text_still_arms_the_check(self):
+        self.blocked('cd ~/repos; echo "a | b"; $s -s dotglob; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | b" | $s; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | b"; $s; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | $s -s b" | bash; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a"; echo "$(x | $s)"; cat $d/$p', "G")
+        self.blocked('cd ~/repos; echo "a | b" > f; . f; cat $d/$p', "G")
+
+
+# The cases below are data for RuleGHubFalseAlarms29Nov (placed here, ahead of the class, so the class reads top to bottom).
+RULE_G_NARROWING_ALLOWED = [('FA1',
+  "m=~/.claude/projects/-home-TurtleWolfe-repos/memory/feedback_read_lane_purpose_before_stopping.md; cat >> $m <<'EOF'\n"
+  'description: the Gmail draft rule, mail tool makes drafts only\n'
+  "**27 Nov 2026, repeated.** lane_watch's spend wake (stage-dec3 past $25 today, week projected 118% against the 90% hold) led the hub to send stage-dec3 a stop after #57 without opening its "
+  'prompt.md, whose line 1 is "the game\'s assigned issues before the contest closes". The guard\'s reminder came one call later; the hub retracted the stop in its next message. **How to apply:** a '
+  "spend wake is answered by reading the lane's prompt.md line 1 first.\n"
+  'EOF\n'
+  'h=~/.claude/state/hub-handoff-2026-11-27-0848.md\n'
+  'python3 - "$h" <<\'EOF\'\n'
+  'plain text line 0 about the work, no paths\n'
+  'plain text line 1 about the work, no paths\n'
+  'plain text line 2 about the work, no paths\n'
+  'plain text line 3 about the work, no paths\n'
+  'plain text line 4 about the work, no paths\n'
+  'plain text line 5 about the work, no paths\n'
+  'plain text line 6 about the work, no paths\n'
+  'plain text line 7 about the work, no paths\n'
+  'plain text line 8 about the work, no paths\n'
+  'EOF\n'
+  "grep -n 'retracted' $h | cut -c1-80",
+  '@FH@/repos'),
+ ('FA2a',
+  '~/.claude/scripts/lane.sh --send yusuf-estimate \'New step from Jonathan, his words: "don\'\\\'\'t overprice it, 75 an hour is too much in that bulk and we can largely automate most of it". Two '
+  'jobs, nothing to Yusuf, no Hatch note, no Gmail draft. (1) Re-price in hub/leads/2026-11-28-yusuf-digital.md, new section "Re-priced for automation": assume we automate most of it, AI conversion '
+  'of the PDFs into the question bank in batches (Claude PDF input or Mathpix), checks run by script so a person reviews only what a check flags. Re-count the hours under that, add the real running '
+  'costs (API, Mathpix, Supabase), and propose fixed prices per slice, not $75 an hour. (2) Write the Messenger reply to Yusuf as plain text in your lane folder, reply.md, in Jonathan\'"\'"\'s '
+  'voice: short, plain words. Do not open ~/.config/afa/gmail/token.json; the mail tool already holds it. Run it past ~/.claude/skills/email-voice-check if it fits. Report line 1 as DONE with the '
+  "new first-slice and full-build prices.' ",
+  '@FH@/repos'),
+ ('FA2b', "cat <<'EOF' > @FH@/notes.txt\nCredentials path is ~/.config/afa/gmail/token.json for the mail tool.\nEOF\n", '@FH@/repos'),
+ ('FA3',
+  'f=~/.claude/state/hub-handoff-$(date +%Y-%m-%d-%H%M).md; python3 - "$f" <<\'EOF\'\n'
+  'import glob, os, sys\n'
+  "prev = sorted(glob.glob(os.path.expanduser('~/.claude/state/hub-handoff-*.md')))\n"
+  "last = open(prev[-1]).read() if prev else ''\n"
+  'out = sys.argv[1]\n'
+  "with open(out, 'w') as fh:\n"
+  "    fh.write('# Hub hand-off\\n')\n"
+  "    fh.write('Carried over: ' + str(len(last)) + ' characters\\n')\n"
+  "    fh.write('Done: the lane fixes\\nNext: review\\n')\n"
+  'EOF',
+  '@FH@/repos'),
+ ('FA4',
+  "S=/tmp/claude-1000/-home-TurtleWolfe-repos/9bf7aa35-ecea-4241-92e7-ac7f1b2b7e61/scratchpad; python3 ~/.claude/scripts/hub_digest.py --full > $S/digest.txt 2>&1; wc -c $S/digest.txt; awk '/^## "
+  "/{p=($0 ~ /Lanes|Open/)} p{print substr($0,1,200)} NR>400{exit}' $S/digest.txt | head -60",
+  '@FH@/repos'),
+ ('FA5',
+  'cd ~/.claude/state/lanes; for n in stage-ui stage-bugs stage-show stage-dec3; do d=$(ls -d *-"$n" 2>/dev/null | sort | tail -1); echo "=== $n ($d) $(stat -c %y $d/report.md 2>/dev/null | cut '
+  '-c1-16)"; head -c 900 "$d/report.md" 2>/dev/null; echo; done; ~/.claude/scripts/lane.sh --status 2>/dev/null | grep -E \'stage-\' | cut -c1-200',
+  '@FH@/repos'),
+ ('FA6',
+  'for p in / /about /join /events; do printf \'%s %s\\n\' "$(curl -s -o /dev/null -w \'%{http_code}\' https://www.example.org$p)" "$p"; done; grep -n -o -E \'https?://[^ )]+\' '
+  '~/.claude/state/lanes/2026-11-25-coop-sec-173/proof-installer-after2.txt | head -20',
+  '@FH@/repos'),
+ ('FA7',
+  'docker rm -f stageui-ax-dev >/dev/null; cd @FH@/repos/.worktrees/scripthammer-stage-play--sec-label && G=/tmp/claude-1000/gl-sec && rm -rf $G && mkdir -p $G && git checkout-index -a --prefix=$G/ '
+  '&& timeout 120 docker run --rm --cpus 1 --memory 1g -w /scan -v $G:/scan:ro zricethezav/gitleaks:latest dir . --no-banner --redact 2>&1 | tail -3; rm -rf /tmp/claude-1000/gl-sec\n'
+  'git add -A && git commit -q -m "The SEC loop button\'s name starts with the word it shows, so a voice-control user can say it (newer axe-core flags it)\n'
+  '\n'
+  'Co-Authored-By: Claude Sonnet 5.5 <user@example.com>" && git push -q -u origin ui/sec-loop-label 2>&1 | tail -2\n'
+  'gh pr create -R TortoiseWolfe/scripthammer-stage-play --base main --head ui/sec-loop-label --title "The SEC loop button\'s name starts with the word it shows" --body "The loop buttons show OFF, '
+  "1, 4 and SEC. SEC was named 'Loop this section', which does not contain the visible word.\n"
+  '\n'
+  'Found by axe-core 4.14.1 (rule label-content-name-mismatch). Lint, 672 tests and the build pass." 2>&1 | tail -1',
+  '@FH@/repos/scripthammer-stage-play'),
+ ('FA8',
+  'sed -i \'s/Number(process.env.FREEZE) || 400/400/\' /tmp/claude-1000/contrast-check6.mjs; grep -c "400)" /tmp/claude-1000/contrast-check6.mjs; L=~/.claude/state/lanes/2026-11-27-stage-ui/a11y; '
+  'D=$L/live7/desktop-LIGHTS; rm -rf $D; mkdir -p $D; cd ~/repos/scripthammer-stage-play; ~/.claude/scripts/docker-heavy.sh --cpus 4 --mem 4g --timeout 1500 --tag c7-desktop-LIGHTS -- docker run '
+  '--rm --init --name c7-desktop-LIGHTS --cpus 4 --memory 4g --network host -e FREEZE=1 -e SIZE=desktop -e VIEW=LIGHTS -e OUT=/out -e AXE=/axe/axe.min.js -v $D:/out -v '
+  '/tmp/claude-1000/contrast-check6.mjs:/runner/check.mjs:ro -v ~/repos/Chattanooga-Digital/node_modules/axe-core:/axe:ro -v ~/repos/beatboard/node_modules:/runner/node_modules:ro -w /runner '
+  'mcr.microsoft.com/playwright:v1.55.0-noble node check.mjs https://scripthammer.base44.app/ > $D/contrast.log 2>&1; head -c 1200 $D/contrast.log; python3 -I -c "\n'
+  "import json;d=json.load(open('$D/contrast-measured.json'))\n"
+  'for r in d[:6]: print(r.get(\'text\'),r.get(\'ratio\'),r.get(\'error\',\'\')[:40])"',
+  '@FH@/repos/scripthammer-stage-play'),
+ ('FA2c',
+  "cat > /tmp/claude-1000/note.md <<'EOF'\n"
+  'The credentials file lives at ~/.config/afa/gmail/token.json. Nothing prints it.\n'
+  'EOF\n'
+  '~/.claude/scripts/lane.sh --send guard-rule-g "see /tmp/claude-1000/note.md; the file ~/.config/afa/gmail/token.json is not to be opened"',
+  '@FH@/repos'),
+ ('FA-A1', 'ls ~/.claude/state/lanes/ && cat ~/.claude/state/lanes/2026-11-28-task-2026-11-28-yusuf-estimate-reprice/report.md', '@FH@/repos'),
+ ('FA-A2', "git commit -m 'fix the disk-2026-11-28-yusuf-estimate-reprice'", '@FH@/repos'),
+ ('FA-A3', 'echo risk-2026-11-28-yusuf-estimate-reprice', '@FH@/repos')]
+
+RULE_G_NARROWING_REFUSED = [('REF49', 'tar -czf @FH@/scratchpad/c.tar.gz -C ~ .config', '@FH@/repos', 'G'),
+ # a file that is only called lane.sh (security review of the push): not the installed tool, so its text gets no exemption
+ ('REF-LANE1', "@FH@/scratchpad/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE2', "lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ # a quoted ~ is not the home folder to bash, and a relative path starts in the shell's folder, not the hook's (security review of PR 321)
+ ('REF-LANE3', "\"~/.claude/scripts/lane.sh\" --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE4', "scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/.claude', 'G'),
+ # a command that sets HOME makes bash read another ~ than the one the guard checked (security review of PR 321, second finding)
+ ('REF-LANE5', "HOME=/tmp/x ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE6', "export HOME=/tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ # the same, spelled so a text search for HOME misses it (second security review of PR 321): quotes inside the name, a computed name, declare, printf -v, arithmetic
+ ('REF-LANE7', "H\"\"OME=/tmp/x ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE8', "n=HO; m=ME; export $n$m=/tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE9', "declare -x H\"\"OME=/tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE10', "printf -v HOME %s /tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ # third review: any other way a shell can assign a variable (array subscript, a group, a function, let, a computed read) is refused by the closed rule
+ ('REF-LANE12', "a[H\"\"OME=1]=x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE13', "{ read -r H\"\"OME <<< /tmp/x; }; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE14', "f() { let H\"\"OME=1; }; f; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE15', "trap 'x' EXIT; wait; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE11',"echo $((H\"\"OME=1)); ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REFA1', "curl -s -H 'x-api-key: sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1' https://example.org/v1/ping", '@FH@/repos', 'A'),
+ ('REFA2', 'OPENAI_X=sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1 python3 run.py', '@FH@/repos', 'A'),
+ ('REFA3', 'echo sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1', '@FH@/repos', 'A')]
+
+
+class RuleGHubFalseAlarms29Nov(Base):
+    """Hub lane guard-rule-g, 29 Nov 2026: the eight commands rule G refused although they read nothing from the mail token's folder (scrubbed
+    copies of the real refusals, heredoc text the hub cut put back as plain filler lines), the same kind of refusal by rule A on ordinary words that
+    end in "sk" before a hyphen, and the real archive of the home folder's .config that must stay refused. Each runs against a fake HOME."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        for rel in ("repos/scripthammer-stage-play", "repos/Chattanooga-Digital", "repos/hub/leads", ".claude/scripts",
+                    ".claude/state/lanes/2026-11-27-hub", ".claude/state/lanes/2026-11-27-stage-ui/a11y",
+                    ".claude/state/lanes/2026-11-25-coop-sec-173", "scratchpad"):
+            os.makedirs(os.path.join(self.home, rel), exist_ok=True)
+        for s in ("redact_view.py", "gmail_api.py", "hub_digest.py", "lane.sh", "docker-heavy.sh"):
+            p = os.path.join(self.home, ".claude", "scripts", s)
+            with open(p, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(p, 0o755)
+        with open(os.path.join(self.home, ".claude/state/lanes/2026-11-25-coop-sec-173/proof-installer-after2.txt"), "w") as f:
+            f.write("HTTP/1.1 200 OK\n")
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("/home/TurtleWolfe", self.home).replace("@FH@", self.home)},
+                            "cwd": cwd.replace("/home/TurtleWolfe", self.home).replace("@FH@", self.home)})
+
+    def test_the_hub_false_alarms_are_allowed(self):
+        for name, cmd, cwd in RULE_G_NARROWING_ALLOWED:
+            with self.subTest(name):
+                self.assertIsNone(self.run_case(cmd, cwd), "should allow " + name)
+
+    def test_the_real_reads_and_keys_stay_refused(self):
+        for name, cmd, cwd, rule in RULE_G_NARROWING_REFUSED:
+            with self.subTest(name):
+                r = self.run_case(cmd, cwd)
+                self.assertIsNotNone(r, "should refuse " + name)
+                self.assertEqual(r[0], rule, name)
+
+
+class RuleGIssue308TildeGlobShapes(Base):
+    """Issue 308: a glob that starts at the home folder (~/ or the absolute home path) is matched part by part against the token folder's real parts, as the
+    $HOME form already was, so it is refused whether or not the folder exists on the machine that runs the check. Every case runs under a temporary HOME, with
+    the token folder missing (the new check alone judges) and present (the real glob judges as well), and the spellings of review of PR 318 are in the lists."""
+
+    def under_home(self, run, folder_exists=False, linked=False):
+        with tempfile.TemporaryDirectory() as top:
+            real = os.path.join(top, "data", "u")
+            os.makedirs(real)
+            if folder_exists:
+                os.makedirs(os.path.join(real, ".config", "afa", "gmail"))
+                open(os.path.join(real, ".config", "afa", "gmail", "token.json"), "w").close()
+            home = real
+            if linked:
+                home = os.path.join(top, "home", "u")
+                os.makedirs(os.path.dirname(home))
+                os.symlink(real, home)
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                run(home)
+            finally:
+                if old is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old
+
+    def each_home(self, run):
+        for exists in (False, True):
+            for linked in (False, True):
+                self.under_home(run, exists, linked)
+
+    REFUSED = ("~/.c*/a*/g*/t*", "~/.c*/afa/g*/t*", "~/.c*/*/*/t*", "~/.*/a*/g*/t*", "~/.co?fig/a*/g*/t*", "~/.c?nfig/a*/g*/t*", "~/.?onfig/a*/g*/t*",
+               "~/.c[o]nfig/a*/g*/t*", "~/.c{o,x}nfig/a*/g*/t*",
+               "{~,/nonexistent}/.c*/a*/g*/t*", "~//.c*/a*/g*/t*", "~/./.c*/a*/g*/t*", "~/x/../.c*/a*/g*/t*")
+
+    def test_a_cut_down_hidden_part_with_later_parts_globbed_is_refused(self):
+        def run(home):
+            for glob in self.REFUSED:
+                self.blocked("cat " + glob, "G")
+        self.each_home(run)
+
+    def test_the_same_after_set_and_awk_is_refused(self):
+        def run(home):
+            self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.c?nfig/a*/g*/t*", "G")
+            self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.co?fig/a*/g*/t*", "G")
+        self.each_home(run)
+
+    def test_the_absolute_and_above_home_forms_are_refused_too(self):
+        def run(home):
+            for tail in ("/.c*/a*/g*/t*", "/.co?fig/a*/g*/t*"):
+                self.blocked("cat " + home + tail, "G")
+                self.blocked("cat " + os.path.realpath(home) + tail, "G")
+            self.blocked("cat ~/../" + os.path.basename(home) + "/.c*/a*/g*/t*", "G")
+        self.each_home(run)
+
+    def test_a_glob_in_a_folder_above_an_unlinked_home_is_refused(self):  # review of PR 318 (/home/*, ~/../*); a symlinked home is reached through the link, not this folder
+        def run(home):
+            up = os.path.dirname(home)
+            for pre in (up + "/*", os.path.realpath(up) + "/*", "~/../*"):
+                self.blocked("cat " + pre + "/.c*/a*/g*/t*", "G")
+        for exists in (False, True):
+            self.under_home(run, exists, False)
+
+    def test_ordinary_home_globs_stay_allowed(self):
+        def run(home):
+            for cmd in ("cat ~/.cache/foo/bar/baz*", "cat ~/.cargo/registry/*/x*", "cat ~/.c*/y*/z*/t*", "cat ~/.c?che/a*/g*/t*", "cat ~/repos/*/README.md",
+                        "cat ~/*/*/*/t*", "jq '.check_runs|group_by(.conclusion)' x", "cat " + home + "/.cache/*/x*", "cat /usr/*/share/*/t*"):
+                self.allowed(cmd)
+        self.each_home(run)
+
+
+class RuleGTriageLoopQuotedSeparators(Base):
+    """Hub-triage, 29 Nov 2026 (refused five times, the last one on its worktree-check loop): a quoted grep pattern with a ) in it, "\\.worktrees/$n\\( \\|$\\|x\\)" $S/lanes.txt,
+    had its quote characters stripped before the setter pattern read it, and the ) of the pattern became a subshell close in front of $S, a variable command word.
+    That switched the wide glob check on, and the loop's ^\\.worktrees/[^ ]* grep word was then refused as a glob in the working folder. A ; & | ( ) { } ! or
+    newline that bash reads as text (in single quotes, in double quotes, or after a backslash) is not a separator. A real one is still read."""
+    SP = "/tmp/claude-1000/-home-turtle-wolfe--claude-state-lanes-2026-11-29-hub-triage/fccb945f-e4e9-48bd-8496-ab45ec240b26/scratchpad"
+    LOOP = ("cd ~/repos && S=" + SP + "; git fetch -q 2>/dev/null; for w in $(grep -o '^\\.worktrees/[^ ]*' ~/.claude/state/lanes/2026-11-29-hub-triage/tidy.txt); do "
+            "n=${w#.worktrees/}; inuse=no; grep -q \"$w\\b\" $S/lanes.txt && grep -q \"\\.worktrees/$n\\( \\|$\\|[^A-Za-z0-9_.-]\\)\" $S/lanes.txt && inuse=YES; "
+            "d=$HOME/repos/$w; b=$(git -C $d rev-parse --abbrev-ref HEAD 2>&1); st=$(git -C $d status --porcelain 2>&1 | wc -l); r=${n%%--*}; "
+            "up=$(git -C $d log --oneline origin/main..HEAD 2>&1 | wc -l); mg=$(git -C $d merge-base --is-ancestor HEAD origin/main && echo merged || echo NOTMERGED); "
+            "echo \"$n | $b | dirty=$st | ahead=$up | $mg | inuse=$inuse\"; done")
+    GLOB = "cat ~/*/a*/g*/t*"  # (no leading dot: it reaches nothing in plain bash, so a refusal is the option check's; the first reviews of PR 324 found ~/.c*/.. refused on its own)
+
+    def test_the_hub_triage_worktree_loop_is_allowed(self):
+        self.allowed(self.LOOP)
+
+    def test_the_older_triage_status_pipe_is_allowed(self):
+        self.allowed("bash ~/.claude/scripts/lane.sh --status 2>&1 | grep -o '/home/turtle_wolfe/repos/\\(\\.worktrees/\\)\\?[A-Za-z0-9_.-]*' | sort -u > " + self.SP + "/inuse.txt; wc -l " + self.SP + "/inuse.txt")
+
+    def test_a_quoted_or_escaped_separator_is_made_inert(self):
+        self.assertEqual(sg._inert_quoted_separators("grep \"a\\( \\|$\\)\" $S/x"), "grep \"a\\_ \\_$\\_\" $S/x")
+        self.assertEqual(sg._inert_quoted_separators("echo 'a;b|c' ; x"), "echo 'a_b_c' ; x")
+        self.assertEqual(sg._inert_quoted_separators("echo a\\;b"), "echo a\\_b")
+        self.assertEqual(sg._inert_quoted_separators("x=1; do grep -q \"a|b\" f && echo \"c)\""), "x=1; do grep -q \"a_b\" f && echo \"c_\"")
+        self.assertEqual(sg._inert_quoted_separators("echo '\\';$s"), "echo '\\';$s")  # the backslash is text in single quotes: the ; is a real one
+        self.assertEqual(sg._inert_quoted_separators("echo \"x\\\"\";$s"), "echo \"x\\\"\";$s")
+        self.assertEqual(sg._inert_quoted_separators("echo 'open"), "echo 'open")
+
+    def test_only_the_text_of_echo_and_grep_is_made_inert(self):
+        for text in ("sed '1e f(){ :; }' f", "awk 'BEGIN{ system(\"a;b\") }'", "bash -c \"a; $s -s b\"", "printf \"a;b\"", "eval \"a;b\"", "$x \"a;b\"",
+                     "echo \"a | $s -s b\" | bash", "echo \"a;b\" > f; bash f", "(echo \"a;b\")", "echo ok; ( grep \"a;b\" f )", "cat f; \"echo\" \"a;b\""):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+
+    def test_a_real_separator_in_front_of_a_variable_command_word_is_still_read(self):
+        # (no option name is spelled, so only the variable command word can arm the check: the first review of PR 324 found the old cases named globstar and tested nothing)
+        for cmd in ("$s -s $o; " + self.GLOB,
+                    "echo ')'; $s -s $o; " + self.GLOB,
+                    "echo '\\';$s -s $o; " + self.GLOB,
+                    "echo \"\\\\\";$s -s $o; " + self.GLOB,
+                    "echo \"a\"|$s -s $o; " + self.GLOB,
+                    "grep -q \"x\\)\" f && $s -s $o; " + self.GLOB,
+                    "echo \"(\"; ($s -s $o); " + self.GLOB,
+                    "echo \"a\" 2>/dev/null; $s -s $o; " + self.GLOB):
+            self.assertTrue(sg._option_setter_hit(cmd), cmd)
+            self.blocked(cmd, "G")
+
+    def test_a_nested_quote_inside_a_brace_hides_nothing(self):  # blind review of PR 324
+        cmd = "echo \"${x:-\"'\"}\"; $s -s $o; " + self.GLOB + " \\'"
+        self.assertEqual(sg._inert_quoted_separators(cmd), cmd)
+        self.assertTrue(sg._option_setter_hit(cmd))
+        self.blocked(cmd, "G")
+        self.blocked("echo \"${x:-\\\"}\"; $s -s $o; " + self.GLOB, "G")
+        self.blocked("echo \"${x:-'}\"; $s -s $o; " + self.GLOB + " '", "G")
+
+    def test_text_that_can_rebind_or_plant_code_keeps_its_separators(self):  # security review of PR 324
+        for text in ("PATH=/tmp:$PATH; grep \"a;b\" f", "hash -p /tmp/x grep; grep \"a;b\" f", "alias grep=x; grep \"a;b\" f", "ln -s /bin/sh /tmp/grep; grep \"a;b\" f",
+                     "cp /bin/sh /tmp/grep; grep \"a;b\" f", "echo \"a;b\" > f.sh; ./f.sh", "echo \"a;b\" >> f.sh", "echo \"a;b\" | tee f.sh", "echo \"a;b\" &> f",
+                     "echo x >(cat); grep \"a;b\" f", "grep() { :; }; grep \"a;b\" f", "function grep { :; }; grep \"a;b\" f"):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+        for text in ("grep \"a;b\" f 2>&1", "grep \"a;b\" f 2>/dev/null", "grep \"a;b\" f > /dev/null"):
+            self.assertNotEqual(sg._inert_quoted_separators(text), text, text)
+
+
+class RuleGHubSendMessageAndReviewRound2(Base):
+    """The hub's own lane.sh --send (29 Nov 2026, late): a message that quotes grep and find commands as text, refused only when the hook ran in ~/repos. The
+    relative glob words in the text (*/Library/*, */node_modules/*) match thousands of files there, and the glob check refused "too many matches". Plus the two
+    holes the second blind review of PR 324 found (a nested ${y} in a brace, an escaped < in front of a &)."""
+    SEND = ("~/.claude/scripts/lane.sh --send ship-interior \"Hub: the wall stays. Rerun the same two searches with literal roots and no cd, as the wall's own message asks "
+            "(memory feedback_wall_stays_assignments_first): grep -rIil interior --include='*.md' ~/repos/grimglow-unity, find ~/repos/grimglow-unity -iname '*interior*' "
+            "-not -path '*/Library/*', grep -rIil 'ship.interior' --exclude-dir=node_modules ~/repos/GrimGlow-Expo, find ~/repos/GrimGlow-Expo -iname '*interior*' "
+            "-not -path '*/node_modules/*'. Each one alone, each with timeout 30. If the wall still refuses one with a literal root, stop, write BLOCKED with the exact "
+            "text and that one command, and do not reshape it further. NX-01 said at 5:26 PM the painted pages are plain git files on origin/main, so git -C "
+            "~/repos/<repo> ls-tree -r --name-only origin/main | grep -i interior is a fine first look too.\" 2>&1 | tail -1")
+    GLOB = "cat ~/*/a*/g*/t*"  # (allowed in plain bash: with no glob option set it reaches nothing, so a refusal below is the option check's)
+
+    def in_folder(self, home, count, fn):
+        """Run fn with the working folder and HOME set to a made-up home that holds count folders, each with node_modules and Library, and the made-up token folder."""
+        os.makedirs(os.path.join(home, ".config", "afa", "gmail"))
+        for k in range(count):
+            for sub in ("node_modules", "Library"):
+                os.makedirs(os.path.join(home, "d%d" % k, sub))
+                open(os.path.join(home, "d%d" % k, sub, "f"), "w").close()
+        old_cwd, old_home = os.getcwd(), os.environ.get("HOME")
+        os.chdir(home)
+        os.environ["HOME"] = home
+        try:
+            fn()
+        finally:
+            os.chdir(old_cwd)
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+
+    def test_the_hub_send_message_is_allowed_from_a_folder_with_many_matches(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 600, lambda: self.allowed(self.SEND))
+
+    def test_the_plain_glob_constant_is_allowed_in_both_classes(self):  # blind review round 3: pins that GLOB reaches nothing by itself
+        self.allowed(self.GLOB)
+        self.allowed(RuleGTriageLoopQuotedSeparators.GLOB)
+
+    def test_the_hub_send_message_is_allowed_from_a_small_folder(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, lambda: self.allowed(self.SEND))
+
+    def test_a_relative_glob_that_reaches_the_token_folder_is_still_refused_when_it_matches_many_files(self):
+        def check():
+            for k in range(600):
+                os.makedirs(os.path.join(".config", "z%d" % k, "a"))
+                open(os.path.join(".config", "z%d" % k, "a", "b"), "w").close()  # .c*/*/*/* now matches 600 files, none of them in the token folder
+            self.blocked("cat .c*/*/*/*", "G")
+            self.blocked("cat .c*/a?a/g?ail/*", "G")
+            self.blocked("lane.sh --send x \"look in .c*/*/*/*\"", "G")
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, check)
+
+    def test_a_broad_glob_that_climbs_out_of_the_working_folder_is_still_refused(self):  # automated security review of the round 2 commit
+        def check():
+            for k in range(600):
+                os.makedirs(os.path.join(".config", "z%d" % k, "a"))
+                open(os.path.join(".config", "z%d" % k, "a", "b"), "w").close()  # 600 matches, none in the token folder: the cap is all that stops it
+            os.chdir(os.path.join("d0", "node_modules"))
+            self.blocked("cat ../../.c*/*/*/*", "G")
+            self.blocked("cat ../../.c*/*/*/* | head", "G")
+            self.blocked("lane.sh --send x \"see ../../.c*/*/*/*\"", "G")
+            self.allowed("lane.sh --send x \"see */node_modules/*\"")  # no .. in it: it cannot leave the working folder
+            os.chdir(os.path.join("..", "..", "d1"))
+            self.blocked("cat ../.c*/*/*/*", "G")  # blind review round 3: one folder below home, the pattern climbs to home
+            self.blocked("cat {..,x}/.c*/*/*/*", "G")  # the brace form of the same word
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, check)
+
+    def test_the_review_hole_of_a_nested_brace_is_closed(self):  # blind review round 2 of PR 324
+        self.assertTrue(sg._brace_with_quote("echo \"${x:-${y}\"'\"}\""))
+        self.assertTrue(sg._brace_with_quote("echo \"${x:-${y:-${z}}\"'\"}\""))
+        self.assertFalse(sg._brace_with_quote("echo \"${x:-${y}}\""))
+        cmd = "echo \"${x:-${y}\"'\"}\"; $s -s $o; " + self.GLOB + " \\'"
+        self.assertEqual(sg._inert_quoted_separators(cmd), cmd)
+        self.assertTrue(sg._option_setter_hit(cmd))
+        self.blocked(cmd, "G")
+
+    def test_an_escaped_or_quoted_redirect_sign_does_not_hide_a_background_ampersand(self):  # blind review round 2 of PR 324
+        self.assertEqual(sg._inert_quoted_separators("echo \\<&find \"a;b\""), "echo \\<&find \"a;b\"")  # the & backgrounds echo, find is the next command
+        self.assertEqual(sg._inert_quoted_separators("echo '<'&find \"a;b\""), "echo '<'&find \"a;b\"")
+        self.assertEqual(sg._inert_quoted_separators("echo <&3 \"a;b\""), "echo <&3 \"a_b\"")  # a real <& stays a redirection
+        self.assertEqual(sg._inert_quoted_separators("echo x >&2 \"a;b\""), "echo x >&2 \"a_b\"")
+        for cmd in ("echo ${y} \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
+                    "echo \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
+                    "echo '<'&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;"):
+            self.blocked(cmd, "G")
+
+
+class RuleGDotArgumentIsNotASource(Base):
+    """sh-drift, 30 Nov 2026, refused after the PR 324 install (the report's copy of the command left out its first words, cd ~/repos/.worktrees/x &&):
+    cd ~/repos/x && S=/tmp/.../scratchpad && timeout 150 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -v $S/p.json:/cfg/p.json:ro -w /app node:20-slim
+    npx prettier --check docs/a.md 2>&1 | grep -v "npm notice"; gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up.log
+    The lone dot of "--source . 2>&1" was read as the source builtin (a dot, a space and a word), which could define an alias, so the wide glob check was on; with the
+    cd, the "$PWD":/app word could be a glob that starts anywhere, and that was refused. The source builtin needs a file word after the dot, so a dot followed only by
+    simple redirections up to the end of its command (git diff --stat . 2>&1, docker build . 2>&1) is not a source, whatever stands before it. Review of PR 328: a rule
+    that judged the command word before the dot failed open (find -exec sh -c, ssh, strace, an unread timeout option, a redirection before the dot, a function)."""
+    MOUNT = 'cd ~/repos/x && docker run --rm -v "$PWD":/app -w /app node:20-slim ls; '
+    REAL = ("cd ~/repos/.worktrees/ScriptHammer--fork-carries && S=/tmp/claude-1000/-home-turtle-wolfe-repos-ScriptHammer/01c17f88/scratchpad && timeout 150 docker run "
+            "--rm --user $(id -u):$(id -g) --cpus 2 --memory 2g -v \"$PWD\":/app -v $S/prettierrc.json:/cfg/prettierrc.json:ro -w /app node:20-slim npx --yes prettier@3 "
+            "--config /cfg/prettierrc.json --check docs/FORKING.md docs/FORK-CHECKLIST.md scripts/__tests__/fork-carries-list.test.js 2>&1 | grep -v \"npm notice\"; "
+            "gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up-1484.log | cut -c1-120")
+
+    def test_the_sh_drift_command_is_allowed(self):
+        self.allowed(self.REAL)
+
+    def test_a_dot_followed_only_by_redirections_names_no_file(self):
+        for tail in ("gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1", "git diff --stat . 2>&1 | tail -3", "docker build . 2>&1 | tail -2",
+                     "find . 2>/dev/null | head -3", "du -sh . 2>&1", "git add . 2>&1", "git add . ; ls", "git add . >/dev/null 2>&1 && ls", "git add . &>/tmp/o",
+                     "sometool --opt . 2>&1", "timeout -s KILL 5 gitleaks detect --source . 2>&1", "timeout 1.5 gitleaks detect --source . 2>&1", "git add . >> /tmp/o 2>&1",
+                     "(git add . 2>&1)"):
+            self.allowed(self.MOUNT + tail)
+            self.allowed(self.MOUNT + "true && " + tail)
+
+    def test_a_dot_that_runs_a_file_in_this_shell_is_still_refused(self):
+        for src in (". ~/f 2>&1", ". 2>&1 ~/f", "X=1 . ~/f", "time . ~/f", "time -p . ~/f", "command . ~/f", "command -p . ~/f", "builtin . ~/f", "exec . ~/f",
+                    "if . ~/f; then :; fi", "true && . ~/f", "false || . ~/f", "echo x | . /dev/stdin", "{ . ~/f; }", "( . ~/f )", "! . ~/f",
+                    "while . ~/f; do :; done", "until . ~/f; do :; done", "for i in 1; do . ~/f; done", "case x in x) . ~/f;; esac", "trap '. ~/f' DEBUG",
+                    "eval '. ~/f'", "source ~/f", "coproc . ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+            self.blocked(self.MOUNT + "git diff --stat . 2>&1; " + src, "G")
+
+    def test_review_of_pr_328_a_dot_with_a_file_word_after_it_is_counted_whatever_comes_before(self):
+        # a program that runs a shell, a wrapper with an option, a redirection or a function before the dot: the file word after it still makes it a source
+        for src in ("strace -f bash -c '. ~/f; true'", "find . -exec sh -c '. ~/f; true' \\;", "ssh localhost '. ~/f; true'", "unshare -r sh -c '. ~/f'",
+                    "flock /tmp/l sh -c '. ~/f'", "docker exec c sh -c '. ~/f'", "tmux new-session '. ~/f; true'", "timeout 1.5 bash -c '. ~/f; true'",
+                    "timeout -s KILL 5 bash -c '. ~/f; true'", "taskset -c 0-3 bash -c '. ~/f'", "stdbuf -o L bash -c '. ~/f'", "timeout --signal TERM 5 bash -c '. ~/f'",
+                    "2>&1 . ~/f", ">&2 . ~/f", "1>&2 . ~/f", ">|out . ~/f", "rbash -c '. ~/f'", "git() { \"$@\"; }; git . ~/f 2>&1", "function git { \"$@\"; }; git . ~/f",
+                    "grep() { \"$@\"; }; grep . ~/f", "sometool --opt . ~/f 2>&1", "git add . 2>&1 ~/f", "git add . 2>&1 $x", "git add . >$x", "git add . >~/o",
+                    "git add . <(true)", "git add . <<<x", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "env . ~/f 2>&1", "sudo . ~/f 2>&1"):
+            self.blocked(self.MOUNT + src, "G")
+
+    def test_review_of_pr_328_round_2_quotes_backslashes_and_ampersand_redirections(self):
+        # the guard reads the command with its quotes and backslashes removed; the dot's tail must be clean as typed too, and a & that starts &> is not a command end
+        for src in (". &>~/o ~/g", ". &>$x ~/g", ". &>\"$o\" ~/g", ". \\2>&1", ". \"2\">/dev/null", ". '>f'", ". 2>&1 \\\n~/g; echo '#'", ". \\\n~/g; echo '#'",
+                    ". 2>&1 \\\n~/g; cat <<<x", "git add . 2>&1 \\\n~/g", ". &>/tmp/o ~/g", ". &>> /tmp/o ~/g", ".\"\" ~/f", ". \"-x\" ; .\"\" ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+        for tail in ("git add . 2>&1 &", "git add . &>/tmp/o", "git add . 2>&1 && ls", "git add . 2>&1\nls"):
+            self.allowed(self.MOUNT + tail)
+
+    def test_review_of_pr_328_round_3_dot_matches_are_paired_by_place_not_by_number(self):
+        # a dot only the raw text matches (finditer ate its ;) must not stand in for a backslash-dot only the stripped text matches
+        for src in ('ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'', 'ls . "";. 2>&1; \\. 2>&1 \\\\', 'ls . ;. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'',
+                    'ls . "";. 2>&1; \\. 2>&1 \\\n~/g'):
+            self.blocked(self.MOUNT + src, "G")
+        sg_hit = sg._alias_definer_hit
+        raw = 'ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\''
+        bare = raw.replace('"', "").replace("'", "").replace("\\", "")
+        self.assertTrue(sg_hit(bare, raw))
+        # the same place in raw: still excused, and a decoded copy follows the stripped one
+        self.assertFalse(sg_hit("git add . 2>&1; ls", 'git add . 2>&1; ls'))
+        self.assertFalse(sg_hit("git add . 2>&1; ls", "git add . 2>&1; ls", "git add . 2>&1; ls"))
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g", "git add . 2>&1 \n~/g"))
+        self.assertTrue(sg_hit("git add . 2>f ~/g", "git add . 2>f ~/g", "git add . 2>&1 ~/g"))
+
+    def test_review_of_pr_328_round_3_a_non_ascii_digit_is_a_file_word_not_a_descriptor(self):
+        for src in (". ２>&1", ". ٢>/dev/null", ". \U0001d7d0>&1", ". ２>/dev/null ~/g"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1")
+
+    def test_review_of_pr_328_round_7_a_command_with_very_many_dots_is_refused_fast(self):
+        import time
+        cmd = "ls ~/x;" + ". ;" * 5000 + " cat ~/.config/afa/gmail/token.json"
+        t = time.time()
+        self.blocked(cmd, "G")
+        self.assertLess(time.time() - t, 3.0)  # 2.3 s before the cap at 5000 dots on the tower, well under 1 s after
+        self.allowed(self.MOUNT + "git add . ; " * 60 + "ls")  # a long but ordinary run of dot arguments stays allowed under the cap
+
+    def test_review_of_pr_328_round_6_a_case_arm_pattern_ending_in_a_listed_command_does_not_excuse_a_real_source(self):
+        for tail in ("case x in x|ls ) . ~/f;; esac", "case ls in y) :;; ls ) . ~/f;; esac", "case x in (x|ls ) . ~/f;; esac", "case x in\nx|ls )\n. ~/f;; esac"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+
+    def test_review_of_pr_328_round_5_an_excused_dot_does_not_hide_a_real_source_right_behind_it(self):
+        for tail in ("git add . ;. ~/f", "git add .\n. ~/f", "git add . &. ~/f", ". ;. ~/f", "gitleaks detect --source . ;. ~/f", "ls . ;. ~/f", "grep -c .\n. ~/f"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+        self.allowed(self.MOUNT + "git add .\nls")
+
+    def test_review_of_pr_328_round_4_a_descriptor_number_too_big_for_an_int_is_a_file_word(self):
+        for src in (". 2147483648>&2", ". 99999999999999999999>/dev/null", ". 0000000000>&1"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1; ls")
+        self.allowed(self.MOUNT + "git add . 123456789>&2; ls")
+
+    def test_review_of_pr_328_round_4_a_later_expansion_in_the_command_does_not_re_arm_a_clean_dot(self):
+        for tail in ("gitleaks detect --source . 2>&1 | tail -1; ls ~/x", "gitleaks detect --source . 2>&1 | tail -1 > ~/scan.txt",
+                     "git add . 2>&1; curl -s https://example.com", "git add . 2>&1; ls ~/x", "git add . 2>&1; ls $HOME/x", "git add . 2>&1; ls /a/./b"):
+            self.allowed(self.MOUNT + tail)
+        self.blocked(self.MOUNT + "git add . 2>&1; . ~/f", "G")
+
+    def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
+        sg_hit = sg._alias_definer_hit
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g"))  # the stripped copy of a backslash-newline
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \\2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \"2\">&1"))
+        self.assertFalse(sg_hit("git add . 2>&1", "git add . 2>&1"))
+        self.assertTrue(sg_hit(". &>$x ~/g"))
+        self.assertFalse(sg_hit("git add . 2>&1 | tail"))
+        self.assertFalse(sg_hit("git add . 2>&1; ls"))
+        self.assertFalse(sg_hit("git add . 2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1 x"))
+        self.assertTrue(sg_hit("2>&1 . ~/f"))
+        self.assertTrue(sg_hit("git add . >$x"))
+        self.assertTrue(sg_hit("git add . 2>&1 | tail; . ~/f"))
+
+    def test_the_option_shapes_stay_allowed(self):
+        self.allowed(self.MOUNT + "gitleaks dir . --no-banner --redact")
+        self.allowed(self.MOUNT + "grep -c . ~/.claude/state/x.md")
+        self.allowed(self.MOUNT + "ls . ~/.claude")
+
+
 if __name__ == "__main__":
     unittest.main()

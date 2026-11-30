@@ -16,6 +16,7 @@ Python 3 stdlib only."""
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -74,12 +75,23 @@ def m1(db, start, end):
     }
 
 
+def idle_cmd(argv):
+    """Start a command at idle priority (nice 19, idle I/O class). model_quality_report.py reads gigabytes of transcripts;
+    at normal priority it competed with the heartbeat (30 Nov 2026: 11-minute stall). A missing tool is left off."""
+    pre = []
+    if shutil.which("nice"):
+        pre += ["nice", "-n", "19"]
+    if shutil.which("ionice"):
+        pre += ["ionice", "-c3"]
+    return pre + list(argv)
+
+
 def _hub_report(report, start, end):
     if not report or not os.path.isfile(report):
         return None
-    cmd = [sys.executable, report, "--json",
+    cmd = idle_cmd([sys.executable, report, "--json",
            "--since", start.strftime("%Y-%m-%d"), "--until", end.strftime("%Y-%m-%d"),
-           "--context-since", start.isoformat(), "--context-until", end.isoformat()]
+           "--context-since", start.isoformat(), "--context-until", end.isoformat()])
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
         return json.loads(r.stdout)
