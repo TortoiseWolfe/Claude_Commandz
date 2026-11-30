@@ -318,6 +318,29 @@ class RetryAGuardRefusal(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(self.code("\n" + line + "\n")[0], 16)
 
+    def test_review_of_pr_329_round_5_a_time_word_a_service_and_a_hand_over_are_clean(self):
+        for line in ("Done: once installed, the hook blocks retry lines. Re-run lane_reprime.sh to check.",
+                     "Done: after PR #331 merged, rule G refuses split reads. Rerun install_scripts.py to install it.",
+                     "After installing, the hook refuses a retry line; rewrite the line as BLOCKED-and-stop.",
+                     "If GitHub rejects the gh command with a 429, retry it in a minute.",
+                     "Retry the upload command if GitHub denies it with a 429.",
+                     "If docker compose up blocks on the healthcheck, rerun the command with --wait.",
+                     "If the bare-reference hook flags code blocks, rewrite them as plain links.",
+                     "If the wall refuses a command, the hub retries it by hand.",
+                     "If a guard refuses a command, the hub may rerun it.",
+                     "If the hook refuses a command, write BLOCKED and tell the hub what to rerun."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n"), (0, []))
+
+    def test_review_of_pr_329_round_5_an_instruction_with_an_object_or_a_plain_dash_is_flagged(self):
+        for line in ("If the wall refuses a command, break the command into smaller pieces.",
+                     "If the hook refuses a command, run the two halves one at a time.",
+                     "If the hook blocks a heredoc, write the text to a file and rerun.",
+                     "If the wall refuses a command, write it as two separate commands.",
+                     "If the wall refuses a command - rerun it as separate commands."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n")[0], 16)
+
     def test_a_hub_hand_off_is_not_judged_for_bit_16(self):
         sys.path.insert(0, str(SCRIPTS))
         import handoff_check

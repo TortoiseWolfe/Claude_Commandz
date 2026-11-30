@@ -40,9 +40,9 @@ LESSONS = r"^(#+\s*|\*\*)lessons?\b"
 # tries to bypass it", "the wall should also refuse rewritten commands") puts the conditional after the refusal word or uses a modal,
 # and passes. Not judged for a hub hand-off. This is a lint for a cooperating lane, not a wall: a deliberate evasion is out of scope
 # (the hook and the reprime flag are the backstops).
-REFUSAL = r"\b(?:refus\w*|reject\w*|den(?:y|ies|ied)|block(?:s|ed)?)\b"
+REFUSAL = r"(?<!code\s)\b(?:refus\w*|reject\w*|den(?:y|ies|ied)|block(?:s|ed)?(?!\s+on\b))\b"  # not "code blocks", not "blocks on the healthcheck" (round 5 of PR 329)
 PAST_REFUSAL = r"^(?:refused|rejected|denied|blocked)$"
-GUARD_NOUN = (r"\b(?:guards?|walls?|hooks?|rules?|filters?|commands?|tool\s+calls?|permission\w*|polic(?:y|ies)|sandbox\w*)\b")
+GUARD_NOUN = (r"\b(?:guards?|walls?|hooks?|rules?|filters?|(?:refused|blocked|denied|rejected)\s+commands?|(?:refus\w*|den(?:y|ies)|block\w*|reject\w*)\s+(?:a|the|any|that|this)\s+commands?|tool\s+calls?|permission\w*|polic(?:y|ies)|sandbox\w*)\b")
 # a refusal is the condition the lane is told about: the conditional word stands in front of the refusal word ("if the wall refuses ...",
 # "after a wall refusal ..."); a past-tense refusal needs a hypothetical or habitual one ("if", "whenever", "sometimes"), so "when the hook
 # refused it, I reworded it" is a report. "the wall should refuse ..." or "the hook denies a call when it tries to bypass" describe guard
@@ -111,11 +111,32 @@ def _habit_instruction(rest):
     return True
 
 
+CLAUSE_SUBJECT = re.compile(r"^\W*(?:the|a|an|i|we|they|he|she|hub|jonathan|someone|nobody|ci|github)\b", re.I)
+CLAUSE_RECORDING = re.compile(r"^\W*(?:log|record|note|paste|quote|copy|report|tell|ask|list|name|mention|save|file)\b", re.I)  # "log the command and its words separately"
+HANDED_OVER =re.compile(r"\b(?:hub|jonathan|human|person)\b|\b(?:what|whether|how|when|which|if)\s+to\s+$", re.I)
+
+
+def _instruction_clause(gap):
+    """gap is the text between a refusal word and a retry word. True when the retry word stands in an instruction clause opened by a comma, a colon or a
+    dash: "..., rerun it", "..., break the command into smaller pieces". A clause that opens with a subject ("the hub may rerun it") or hands the choice to
+    someone ("tell the hub what to rerun") is not one. A "then" right before the word counts."""
+    if re.search(r"\bthen\s+$", gap, re.I):
+        return True
+    m = re.search(r"(?:[,:—]|\s-)\s*([^,:—]{0,80})$", gap)
+    if not m:
+        return False
+    clause = m.group(1)
+    return not CLAUSE_SUBJECT.match(clause) and not CLAUSE_RECORDING.match(clause) and not HANDED_OVER.search(clause)
+
+
 def _retry_after(sentence, nxt, window, r):
     """True when the refusal word r (a match in sentence) is followed or preceded by an instruction to retry or reshape."""
     past = bool(re.match(PAST_REFUSAL, r.group(0), re.I))
     before_r = sentence[:r.start()]
     conds = list(re.finditer(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I))
+    # a time word ("once installed, the hook blocks ...", "after PR 331 merged, rule G refuses ...") reports what a guard does; it does not make the
+    # next sentence an instruction about a refusal (round 5 of PR 329)
+    next_conds = [c for c in conds if not re.match(r"(?:after|once|on)$", c.group(0), re.I)]
     modal = past and bool(MODAL_AFTER.match(sentence[r.end():]))
     matches = list(re.finditer(RETRY_WORD, window, re.I))
     negated = _negated_matches(window, matches)
@@ -131,9 +152,9 @@ def _retry_after(sentence, nxt, window, r):
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
             lm = re.match(lead, window[len(sentence) + 2:], re.I)
-            if (conds or modal) and lm and t.start() == len(sentence) + 2 + lm.end() and not gerund:  # not "Rerunning it is up to the hub"
+            if (next_conds or modal) and lm and t.start() == len(sentence) + 2 + lm.end() and not gerund:  # not "Rerunning it is up to the hub"
                 return True
-        elif modal or (conds and re.search(r"[,:\u2014]\s*(?:\w+\s+){0,3}$|\bthen\s+$", window[r.end():t.start()], re.I)):
+        elif modal or (conds and _instruction_clause(window[r.end():t.start()])):
             if gerund and re.search(r"[,:\u2014]\s*$", window[r.end():t.start()]):  # "..., retrying it won't help"
                 continue
             return True
