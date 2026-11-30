@@ -29,6 +29,14 @@ cat >"$T/bin/lane.sh" <<'SH'
 #!/usr/bin/env bash
 echo "lane.sh $*" >>"$FAKE_DIR/lane.log"
 echo "${SSH_AUTH_SOCK:-}" >>"$FAKE_DIR/lane.env"
+# FAKE_LANE_WINDOWS=1: a restarted lane gets a tmux window (the lane's name is the first argument that starts with 2026-).
+[ -n "${FAKE_LANE_WINDOWS:-}" ] && printf '%s\n' "$@" | grep -m1 '^2026' >>"$FAKE_DIR/windows"
+# FAKE_KILL_ON=<lane>: this restart kills the fleet-up.sh that started it (signal FAKE_KILL_SIG, default KILL), as the 150-second limit did on 30 Nov 2026.
+if [ -n "${FAKE_KILL_ON:-}" ] && printf '%s\n' "$@" | grep -qx "$FAKE_KILL_ON"; then
+  # the command substitution that ran this stub is a copy of fleet-up.sh with the same command line: kill the topmost match, the script itself
+  p=$$; top=""; while [ "$p" -gt 1 ]; do p=$(awk '{print $4}' "/proc/$p/stat"); tr '\0' ' ' <"/proc/$p/cmdline" | grep -q 'fleet-up.sh' && top=$p; done
+  [ -z "$top" ] || kill -"${FAKE_KILL_SIG:-KILL}" "$top"
+fi
 ls -l /proc/$$/fd 2>/dev/null | grep -qE 'fleet-up.run.lock|openclaw-status' && echo "lane.sh" >>"$FAKE_DIR/lock-leak.log"
 [ -n "${FAKE_LANE_FAIL:-}" ] && [ "$FAKE_LANE_FAIL" = "$(printf '%s\n' "$@" | grep -m1 '^2026' )" ] && { echo "refusing: client repo" >&2; exit 1; }
 exit 0
@@ -419,6 +427,71 @@ check "stale heartbeat, lanes session gone: a record" '! norec'
 stall_setup; printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"
 FLEET_BOOT_EPOCH=$((NOW - 100000)) run
 check "stale heartbeat, Windows booted since the last run: a record" '! norec'
+
+# 6d. Claude_Commandz issue 344 (30 Nov 2026): the 12:00 PM run was killed by its time limit part way through the lane restarts. It had written no record and no
+# inbox line (both came last), and sound-gate, last in live.tsv, was never started. Now: the record is on disk before the first restart and after every step, the
+# lanes still to start are kept in fleet-up.pending, a kill leaves a marker the next run turns into an inbox line, and the next run starts the lanes never reached.
+crash344() {  # three lanes with fresh hand-offs, all dead after a crash
+  setup NCC-74656
+  addlane 2026-10-28-alpha handoff; addlane 2026-10-28-beta handoff; addlane 2026-10-28-cli handoff
+  printf '2026-10-28-alpha\n2026-10-28-beta\n2026-10-28-cli\n' >"$S/lanes/live.tsv"
+  printf '%s\n' "$((NOW - 3000))" >"$S/heartbeat.gap"; printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"
+  printf '%s\n' "2026-10-28T08:00:00" >"$S/fleet-up.boot"; touch "$FAKE_DIR/session"
+  printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"
+}
+inbox344() { cat "$S/peer-inbox.md" 2>/dev/null; }
+lane_count() { grep -c -- "--restart.*$1 " "$FAKE_DIR/lane.log" 2>/dev/null; }
+
+# a run killed outright (SIGKILL: no handler can run) part way through
+crash344
+FAKE_LANE_WINDOWS=1 FAKE_KILL_ON=2026-10-28-beta FAKE_KILL_SIG=KILL run >/dev/null 2>&1
+rec=$(ls $S/recovery/*.md 2>/dev/null | head -1)
+check "killed run: the record is on disk" '[ -n "$rec" ]'
+check "killed run: the record has the restart that happened before the kill" 'grep -q "2026-10-28-alpha restarted fresh" "$rec"'
+check "killed run: the record says it is still in progress" 'grep -q "^- Run state: in progress" "$rec"'
+check "killed run: the marker names the record" '[ "$(cat $S/fleet-up.running)" = "$rec" ]'
+check "killed run: the lane it died on and the one it never reached are kept" 'cut -f1 $S/fleet-up.pending | grep -qx 2026-10-28-beta && cut -f1 $S/fleet-up.pending | grep -qx 2026-10-28-cli && ! cut -f1 $S/fleet-up.pending | grep -qx 2026-10-28-alpha'
+NOW=$((NOW + 900)); printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"; : >"$FAKE_DIR/lane.log"
+FAKE_LANE_WINDOWS=1 run >/dev/null 2>&1
+check "next run: an inbox line says the earlier run was cut short and names the lane it never reached" 'inbox344 | grep -q "cut short before it finished.*2026-10-28-cli"'
+check "next run: the cut-short record is marked" 'grep -q "^- Run state: cut short" "$rec"'
+check "next run: the lane it never reached is started" '[ "$(lane_count 2026-10-28-cli)" = 1 ]'
+check "next run: a lane that already has a window is not started twice" '[ "$(lane_count 2026-10-28-alpha)" = 0 ]'
+check "next run: the pending file is gone and the marker is removed" '[ ! -e $S/fleet-up.pending ] && [ ! -e $S/fleet-up.running ]'
+check "next run: its own record is finished" 'grep -q "^- Run state: finished" "$(ls -t $S/recovery/*.md | head -1)"'
+NOW=1793200000
+
+# a run stopped by the time limit (SIGTERM, what timeout sends): it answers at once, with a record and an inbox line
+crash344
+FAKE_LANE_WINDOWS=1 FAKE_KILL_ON=2026-10-28-beta FAKE_KILL_SIG=TERM run >/dev/null 2>&1
+rec=$(ls $S/recovery/*.md 2>/dev/null | head -1)
+check "stopped run: the inbox line says it was stopped before it finished" 'inbox344 | grep -q "stopped before it finished"'
+check "stopped run: the record says it was cut short" 'grep -q "^- Run state: cut short" "$rec"'
+check "stopped run: the lane it never reached is kept for the next run" 'cut -f1 $S/fleet-up.pending | grep -qx 2026-10-28-cli'
+check "stopped run: no marker is left behind" '[ ! -e $S/fleet-up.running ]'
+check "stopped run: the lane after the stop was not started" '[ "$(lane_count 2026-10-28-cli)" = 0 ]'
+
+# a run that spends its time budget stops starting lanes and leaves the rest for the next run, with its record and inbox line
+crash344
+FLEET_BUDGET=0 FAKE_LANE_WINDOWS=1 run >/dev/null 2>&1
+rec=$(ls $S/recovery/*.md 2>/dev/null | head -1)
+check "budget spent: no lane was started" '! grep -q -- "--restart" $FAKE_DIR/lane.log 2>/dev/null'
+check "budget spent: all three lanes are kept for the next run" '[ "$(cut -f1 $S/fleet-up.pending | sort | tr "\n" " ")" = "2026-10-28-alpha 2026-10-28-beta 2026-10-28-cli " ]'
+check "budget spent: the record says why and names them" 'grep -q "time budget of 0 s used up: 3 lane(s) not started yet" "$rec"'
+check "budget spent: the record says it finished for now" 'grep -q "^- Run state: finished for now" "$rec"'
+check "budget spent: the inbox has its line" 'inbox344 | grep -q "Recovery on NCC-74656"'
+NOW=$((NOW + 900)); printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"
+FAKE_LANE_WINDOWS=1 run >/dev/null 2>&1
+check "after a spent budget the next run starts all three" '[ "$(lane_count 2026-10-28-alpha)$(lane_count 2026-10-28-beta)$(lane_count 2026-10-28-cli)" = 111 ]'
+check "after a spent budget the pending file is gone" '[ ! -e $S/fleet-up.pending ]'
+NOW=1793200000
+
+# every lane left alone gets its own inbox line, not only a line in the record
+crash344; rm -f "$S/lanes/2026-10-28-2026-10-28-beta/handoff.md"
+run >/dev/null 2>&1
+check "a skipped lane: the inbox names it and the reason" 'inbox344 | grep -q "1 lane(s) NOT restarted after the stop on NCC-74656: lane 2026-10-28-beta: not restarted, no handoff.md"'
+check "a skipped lane: the other two were started" '[ "$(lane_count 2026-10-28-alpha)$(lane_count 2026-10-28-cli)" = 11 ]'
+check "a skipped lane: a finished run leaves no marker" '[ ! -e $S/fleet-up.running ]'
 
 # 7. bad flag
 bash "$HERE/fleet-up.sh" --nope >/dev/null 2>&1; check "unknown flag exits 2" '[ $? = 2 ]'
