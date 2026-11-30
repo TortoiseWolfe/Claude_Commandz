@@ -3189,6 +3189,18 @@ class RuleGDotArgumentIsNotASource(Base):
             self.blocked(self.MOUNT + src, "G")
         self.allowed(self.MOUNT + "git add . 2>&1")
 
+    def test_review_of_pr_328_round_4_a_descriptor_number_too_big_for_an_int_is_a_file_word(self):
+        for src in (". 2147483648>&2", ". 99999999999999999999>/dev/null", ". 0000000000>&1"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1; ls")
+        self.allowed(self.MOUNT + "git add . 123456789>&2; ls")
+
+    def test_review_of_pr_328_round_4_a_later_expansion_in_the_command_does_not_re_arm_a_clean_dot(self):
+        for tail in ("gitleaks detect --source . 2>&1 | tail -1; ls ~/x", "gitleaks detect --source . 2>&1 | tail -1 > ~/scan.txt",
+                     "git add . 2>&1; curl -s https://example.com", "git add . 2>&1; ls ~/x", "git add . 2>&1; ls $HOME/x", "git add . 2>&1; ls /a/./b"):
+            self.allowed(self.MOUNT + tail)
+        self.blocked(self.MOUNT + "git add . 2>&1; . ~/f", "G")
+
     def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
         sg_hit = sg._alias_definer_hit
         self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g"))  # the stripped copy of a backslash-newline

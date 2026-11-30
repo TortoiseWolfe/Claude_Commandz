@@ -2109,8 +2109,9 @@ DOT_ARG_COMMANDS = {"grep", "egrep", "fgrep", "rg", "ls", "du", "wc", "stat", "t
 # end of its command (a ; | & newline or ) or the end of the text) names no file, so it cannot source one, whatever command or wrapper stands before it. The review of PR 328
 # showed why this reads what FOLLOWS the dot: a rule that judged the command word before it (an allowlist or a denylist) failed open on find -exec sh -c, ssh, strace, a
 # timeout option it could not read, a redirection before the dot, and a function named after a listed program.
+# Round 4: at most nine digits (bash reads a longer number, one that does not fit an int, as a file word, so ". 2147483648>&2" sources a file named so).
 # Round 3 of PR 328: ASCII digits only (a str pattern's \d also matches a fullwidth or Arabic-Indic digit, which bash reads as a file word, so ". ２>&1" sources ./２)
-_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]*>>?(?:&[0-9]+-?|[ \t]*[\w./+-]+)|&>>?[ \t]*[\w./+-]+)", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f; no quote, $, ~ or glob in the target
+_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]{0,9}>>?(?:&[0-9]+-?|[ \t]*[\w./+-]+)|&>>?[ \t]*[\w./+-]+)", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f; no quote, $, ~ or glob in the target
 
 
 def _dot_names_no_file(text, dot_end):
@@ -2148,10 +2149,13 @@ def _clean_dot_ends(text, raw, bare=None):
             if kept[at] in raw_dots and _dot_names_no_file(text, at + 1) and _dot_names_no_file(raw, kept[at] + 1):
                 ends.add(at + 1)
     elif bare is not None:
-        tails = {bare[e:] for e in _clean_dot_ends(bare, raw)}
+        # the decoded text of the typed command from each excused dot to the end (round 4: ~, $HOME, // and /./ later in the command change under gmail_norm, so the stripped
+        # copy's own remainder is not the one to compare with)
+        bare_kept = [i for i, c in enumerate(raw) if c not in "\"'\\"]
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[bare_kept[e - 1]:])) for e in _clean_dot_ends(bare, raw)}
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
-            if text[at + 1:] in tails and _dot_names_no_file(text, at + 1):
+            if text[at:] in tails and _dot_names_no_file(text, at + 1):
                 ends.add(at + 1)
     return ends
 
