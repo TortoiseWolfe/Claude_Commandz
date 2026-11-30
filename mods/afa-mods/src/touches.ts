@@ -84,6 +84,14 @@ async function rmLines($: Probe, segment: string, home: string): Promise<string[
   return out
 }
 
+// A recursive delete sent through PowerShell or cmd: the paths are Windows paths, which this check cannot look up from Linux
+function windowsLines(targets: string[]): string[] {
+  if (targets.length === 0) return [cantTell('the PowerShell or cmd delete names no path here (it may be given its paths by another command)')]
+  const out = targets.slice(0, MAX_LISTED).map(t => cantTell(`"${t}" is a Windows path (or a variable, pattern or relative word) that a recursive delete through PowerShell or cmd would remove with its contents, and it cannot be looked up from here`))
+  if (targets.length > MAX_LISTED) out.push(`... ${targets.length - MAX_LISTED} more targets not listed`)
+  return out
+}
+
 const tilde = (path: string, home: string) => (home && (path === home || path.startsWith(`${home}/`)) ? `~${path.slice(home.length)}` : path)
 
 // An rm inside `docker run -v ...`: each path shown through its mount, as the folder it is on this machine
@@ -294,7 +302,9 @@ export async function touches($: Probe, hold: Hold, home: string): Promise<strin
   try {
     switch (hold.kind) {
       case 'rm -rf':
-        lines = hold.container ? await containerLines($, hold.container, home) : await rmLines($, hold.segment, home)
+        lines = hold.windows
+          ? windowsLines(hold.windows)
+          : hold.container ? await containerLines($, hold.container, home) : await rmLines($, hold.segment, home)
         break
       case 'docker system prune':
       case 'docker image prune':
