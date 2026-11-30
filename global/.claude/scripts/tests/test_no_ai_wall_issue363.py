@@ -105,6 +105,15 @@ class PythonHeredocText(base.Fixture):
             self.refused(text, self.tmp)
             self.assertIn("grep -r x .", w._strip_heredocs(text))
 
+    def test_a_second_heredoc_operator_on_one_line_stops_all_dropping(self):
+        """Blind review of the fifth round: `cat <<A <<B` (or a quoted `<<A` before a real `cat <<PY`) reads its bodies in order, so a fake
+        `python3 -I - <<PY` inside them is text and the `grep -r x .` after it runs; the wall saw only the first `<<` of the line."""
+        for text in ("cat <<A <<B\nA\npython3 -I - <<PY\nB\ngrep -r x .\nPY",
+                     'echo "<<A "; cat <<PY\nA\npython3 -I - <<Q\nPY\ngrep -r x .\nQ'):
+            self.refused(text, self.tmp)
+            self.assertIn("grep -r x .", w._strip_heredocs(text))
+            self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
+
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
         for word in ('E"O"F', "'E'\"OF\"", "E\\OF"):

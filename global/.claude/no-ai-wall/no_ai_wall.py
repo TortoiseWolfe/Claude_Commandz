@@ -671,6 +671,10 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         m = _HEREDOC.search(line)
         if not m:
             continue
+        if _HEREDOC.search(line, m.end()):
+            # a second `<<` on one line (`cat <<A <<B`, or a quoted one before a real one): bash reads the bodies in order and which end word closes which is not ours to say, so a fake runner heredoc must not hide a real command (blind review of #367)
+            out.extend(lines[i:])
+            break
         if not _operator_is_live("\n".join(scan) + "\n"):
             # the operator's line ends inside an open quote: bash reads no body before the first newline outside it, so where bodies start is not ours to say (blind review of #367)
             out.extend(lines[i:])
@@ -688,7 +692,8 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
             break
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
         # (a quote opened on an earlier line runs on to this one: only the shell lines kept so far count, never a heredoc body; blind review of #367)
-        if not _operator_is_live("\n".join(scan[:-1] + [line[:m.start()]])):
+        op_live = _operator_is_live("\n".join(scan[:-1] + [line[:m.start()]]))
+        if not op_live:
             receiver = None  # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body (security review of #367)
         if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
             receiver = None
@@ -709,6 +714,8 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
             i = j + 1
         else:
             out.extend(lines[i:j + 1])
+            if not op_live:
+                scan.extend(lines[i:j])  # no heredoc was read there: these lines are shell lines and take part in later quote scans
             i = j + 1
         scan.append(lines[j])
     return "\n".join(out)
