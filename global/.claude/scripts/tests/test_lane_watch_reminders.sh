@@ -310,6 +310,18 @@ else echo "FAIL NX-01 localhost link: 127=$(cat "$TMP/su-out11") localhost=$(cat
 su_machine ""
 su_try 'STEP-FOR-JONATHAN open http://127.0.0.1:8765/boss.html on the tower screen' "$TMP/su-out14"
 if su_flagged "$TMP/su-out14"; then echo "ok   with no machine file a localhost link is not a good URL (the NX-01 rule)"; else echo "FAIL no machine file: $(cat "$TMP/su-out14")"; failures=$((failures + 1)); fi
+su_machine ""
+# Issue 202 (25 Nov: a terminal step had no page, the lane invented a raw JSON link and Jonathan asked "that page is just a wall of json?"): a step with
+# no link passes when it names a command to run, starting with !, and the verdict line to read afterward (RESULT: PASS). Either one alone is sent back.
+su_try 'STEP-FOR-JONATHAN run !bash ~/.claude/scripts/launch.sh in a terminal, then read its last printed line: RESULT: PASS' "$TMP/su-out16"
+su_try 'STEP-FOR-JONATHAN run !python3 ~/x/run.py and read the last line it prints, VERDICT: OK' "$TMP/su-out17"
+su_try 'STEP-FOR-JONATHAN run !bash ~/.claude/scripts/launch.sh in a terminal' "$TMP/su-out18"
+su_try 'STEP-FOR-JONATHAN run the launcher in a terminal, then read its last printed line: RESULT: PASS' "$TMP/su-out19"
+su_try 'STEP-FOR-JONATHAN: click the button, you do not need to run anything' "$TMP/su-out20"
+su_try 'STEP-FOR-JONATHAN run it now! RESULT: PASS' "$TMP/su-out21"
+if ! su_flagged "$TMP/su-out16" && ! su_flagged "$TMP/su-out17" && su_flagged "$TMP/su-out18" && su_flagged "$TMP/su-out19" && su_flagged "$TMP/su-out20" && su_flagged "$TMP/su-out21"; then
+  echo "ok   a terminal step with a ! command and a verdict line passes with no link; a command alone, a verdict alone, a colon in the first word and a trailing ! are sent back"
+else echo "FAIL terminal step: cmd+verdict=$(cat "$TMP/su-out16") cmd2=$(cat "$TMP/su-out17") cmd-only=$(cat "$TMP/su-out18") verdict-only=$(cat "$TMP/su-out19")"; failures=$((failures + 1)); fi
 rm -rf "$su_dir" "$rc_home/.config/afa"; rm -f "$rl_dir"/.stepurl-*
 
 # 11 Nov 2026: a lane wrote that all 12 of its items were done after 12 minutes when 3 were. A line 1 that says the work is finished (DONE, QUEUE

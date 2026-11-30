@@ -12,7 +12,7 @@
 #   - a watched lane's report.md (newest ~/.claude/state/lanes/<date>-<name>/report.md) is new or changes
 #   - a watched lane ends a turn without a new report (see turn_done_time), i.e. it may be asking the hub. Not a turn that only answered a
 #     Monitor progress event and asked nothing (lane.sh --turn says monitor): a lane watching a long download would wake the hub every tick.
-#   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
@@ -416,6 +416,11 @@ step_url_check() {
   # http://localhost pass there (the host word must end at a character that is not part of a host name: localhost.example.com does not).
   # NX-01, a missing machine file and any other name keep the https:// rule.
   if [ "$(cat "$HOME/.config/afa/machine" 2>/dev/null)" = NCC-74656 ] && [[ $first =~ http://(127\.0\.0\.1|localhost)(:[0-9]+)?([^A-Za-z0-9._:@-]|$) ]]; then return 0; fi
+  # Issue 202 (25 Nov 2026: a terminal step had no page, the lane invented a raw JSON link, Jonathan: "that page is just a wall of json?"): a step that
+  # runs in the terminal passes with no link when it names a command to run, a word starting with ! (as in "run !bash launch.sh"), and the verdict
+  # line to read afterward, capitals, a colon, then a capital word (RESULT: PASS). The first word is taken off before the verdict is looked for, so
+  # "STEP-FOR-JONATHAN: ..." does not count; a command alone or a verdict alone is still sent back.
+  if [[ $first =~ (^|[[:space:]])![A-Za-z./~] ]] && [[ ${first#* } =~ [A-Z]{3,}:[[:space:]]+[A-Z]{2,} ]]; then return 0; fi
   sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
   mark="$recycle_dir/.stepurl-$l"
   [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
