@@ -52,6 +52,18 @@ class Guard(unittest.TestCase):
         r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": "x\n", "new_string": "x2\n"})
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_review_of_pr_329_an_edit_that_swaps_one_flagged_line_for_another_is_refused(self):
+        self.target.write_text(GOOD + REAL)
+        other = "If the wall refuses a command, work around it with a script file.\n"
+        r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": REAL, "new_string": other})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("work around it", r.stderr)
+
+    def test_a_flagged_line_that_only_moves_down_the_file_still_passes_an_edit(self):
+        self.target.write_text(GOOD + REAL)
+        r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": "x\n", "new_string": "x\nmore\nlines\n"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_an_edit_that_removes_the_line_passes(self):
         self.target.write_text(GOOD + REAL)
         r = self.run_hook("Edit", {"file_path": str(self.target), "old_string": REAL, "new_string": CLEAN})

@@ -57,8 +57,8 @@ def result_text(tool, tin, current):
 
 
 def retry_lines(check, text):
-    code, found = check.problems(text, 10**9)
-    return [f for f in found if "retry or reshape" in f] if code & 16 else []
+    """The flagged sentences of text, as a set (line numbers move when an edit adds or cuts lines, the sentence is what stays)."""
+    return {" ".join(sentence.split()) for _n, sentence in check.retry_instructions(text)}
 
 
 def decide(payload):
@@ -79,9 +79,12 @@ def decide(payload):
     found = retry_lines(check, text)
     if not found:
         return None
-    if tool != "Write" and current is not None and len(found) <= len(retry_lines(check, current)):
-        return None
-    return ("lane-handoff-guard: this hand-off " + "; ".join(found)
+    # an Edit may leave a flagged sentence that was already there (the lane must still be able to fix the rest of its hand-off); one that is new is refused
+    if tool != "Write" and current is not None:
+        found = found - retry_lines(check, current)
+        if not found:
+            return None
+    return ("lane-handoff-guard: this hand-off tells the next session to retry or reshape a refusal: " + "; ".join('"%s"' % f[:90] for f in sorted(found))
             + ". Rewrite that line as: if a guard refuses a command, write BLOCKED with its exact words on report.md line 1"
             " and stop. Check a file first with: python3 ~/.claude/scripts/handoff_check.py FILE")
 

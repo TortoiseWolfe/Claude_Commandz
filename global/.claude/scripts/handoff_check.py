@@ -31,14 +31,60 @@ HUB_MAX_BYTES = 6144
 HUB_HEADINGS = [("Done", r"^(#+\s*|\*\*)done\b"), ("Waiting", r"^(#+\s*|\*\*)waiting\b"), ("Lanes", r"^(#+\s*|\*\*)lanes\b")]
 LESSONS = r"^(#+\s*|\*\*)lessons?\b"
 # Bit 16 (30 Nov 2026): a hand-off line that tells the next session to retry, rephrase or split a command a guard refused.
-# A refusal is a hard limit: the session reports it and stops (lane rules, "Hooks and scripts hold the lines"). One clause
-# (a line cut at ; . ! ?) is flagged when it names a refusal and a guard-ish noun and a retry word, with no negation.
-REFUSAL_WORD = r"\b(refus\w*|den(?:y|ies|ied)|block(?:s|ed)?)\b"
-GUARD_NOUN = r"\b(commands?|calls?|hooks?|guards?|walls?|rules?)\b"
-RETRY_WORD = (r"\b(retry|retried|retries|retrying|re-?run\w*|rephras\w*|re-?phras\w*|reshap\w*|rewor\w*|re-?writ\w*|"
-              r"split\w*|simpl(?:er|ify|ified)|different (?:shape|form|way)|work(?:ing)? around|workaround|bypass\w*|"
-              r"try (?:it )?again|try another)\b")
-NEGATION = r"\b(never|not|don'?t|do not|cannot|can.?t|blocked|stop|report)\b"
+# A refusal is a hard limit: the session reports it and stops (lane rules, "Hooks and scripts hold the lines"). A paragraph (a
+# line with its indented continuation lines, a bullet on its own) is cut into sentences at ; . ! ? and is flagged when a refusal
+# word is followed, in the same sentence or the next one, by a retry word that no never/not/don't stands in front of, with a
+# conditional word (if, when, sometimes, can ...) before the retry word. Describing guard work in the past tense or as a fact
+# ("the hook now denies ...", "the hook refused it, so I reworded it") has no conditional and passes. block/deny need a guard noun
+# in the paragraph (CI blocking a merge is not a guard); refus/reject do not. Not judged for a hub hand-off. This is a lint for
+# a cooperating lane, not a wall: a deliberate evasion is out of scope (the hook and the reprime flag are the backstops).
+REFUSAL_STRONG = r"\b(?:refus\w*|reject\w*)\b"
+REFUSAL_WEAK = r"\b(?:den(?:y|ies|ied)|block(?:s|ed)?)\b"
+GUARD_NOUN = r"\b(?:guards?|walls?|hooks?|rules?|filters?)\b"
+CONDITIONAL = r"\b(?:if|when|whenever|should|in case|every time|each time|sometimes|often|occasionally|may|might|can)\b"
+RETRY_WORD = (r"\b(?:retry\w*|retried|re-?run\w*|run\s+(?:it|them|this|that|the\s+\w+)\s+again|try\s+(?:\w+\s+){0,3}?again|try\s+another|"
+              r"re-?phras\w*|reshap\w*|rewor\w*|re-?writ\w*|re-?submit\w*|split\s+(?:it|them|this|that|the\s+\w+|up|into)|"
+              r"break\s+(?:it|them|this|that)\s+(?:up|into)|break\s+up|smaller|simpler|simplif\w*|pieces|one\s+at\s+a\s+time|one\s+by\s+one|"
+              r"separately|different\s+(?:shape|form|way)|work(?:ing)?\s+around|workaround|bypass\w*)\b")
+NEGATED = r"\b(?:never|not|don'?t|cannot|can'?t|without)(?:\s+[\w'-]+){0,3}\s*$"
+_BULLET = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#)")
+
+
+def retry_instructions(text):
+    """(line number, sentence text) for each place a hand-off tells the reader to retry or reshape a refused command."""
+    paragraphs = []  # [first line number, text, [(line number, line text), ...]]; a heading is a paragraph of its own
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            paragraphs.append(None)
+        elif paragraphs and paragraphs[-1] is not None and not _BULLET.match(line) and not paragraphs[-1][1].startswith("#"):
+            paragraphs[-1][1] += " " + line.strip()
+            paragraphs[-1][2].append((n, line))
+        else:
+            paragraphs.append([n, line.strip(), [(n, line)]])
+    found = []
+    for par in paragraphs:
+        if par is None:
+            continue
+        flat = re.sub(r"[*_`]", "", par[1])
+        flat = re.sub(r"\be\.g\.", "eg", flat, flags=re.I)
+        flat = re.sub(r"\bi\.e\.", "ie", flat, flags=re.I)
+        sentences = [s for s in re.split(r"[.;!?](?:\s+|$)", flat) if s.strip()]
+        has_guard = bool(re.search(GUARD_NOUN, flat, re.I))
+        for i, sentence in enumerate(sentences):
+            window = sentence + " " + (sentences[i + 1] if i + 1 < len(sentences) else "")
+            for r in re.finditer(REFUSAL_STRONG + "|" + REFUSAL_WEAK, sentence, re.I):
+                if not (has_guard or re.match(REFUSAL_STRONG, r.group(0), re.I)):
+                    continue
+                for t in re.finditer(RETRY_WORD, window[r.end():], re.I):
+                    before = window[:r.end() + t.start()]
+                    if re.search(CONDITIONAL, before, re.I) and not re.search(NEGATED, before, re.I):
+                        at = next((n for n, ln in par[2] if r.group(0).lower() in ln.lower()), par[0])  # the line holding the refusal word
+                        found.append((at, sentence.strip()[:120]))
+                        break
+                else:
+                    continue
+                break
+    return found
 
 SKELETON = """# Hand-off (rotated; the previous text is in {prev})
 
@@ -68,14 +114,11 @@ def problems(text, limit, hub=False):
     if hub and re.search(LESSONS, text, re.I | re.M):
         out.append('a Lessons heading: turn each lesson into a hub-list job line (muse_poll_record.sh inbox "Job: ...") and cut the section')
         code |= 8
-    for n, line in enumerate(text.splitlines(), 1):
-        for clause in re.split(r"[.;!?](?:\s|$)", line):
-            if (re.search(REFUSAL_WORD, clause, re.I) and re.search(GUARD_NOUN, clause, re.I)
-                    and re.search(RETRY_WORD, clause, re.I) and not re.search(NEGATION, clause, re.I)):
-                out.append("line %d tells the next session to retry or reshape a refusal (a guard's refusal is final: "
-                           "write BLOCKED with its exact words and stop)" % n)
-                code |= 16
-                break
+    if not hub:
+        for n, sentence in retry_instructions(text):
+            out.append("line %d tells the next session to retry or reshape a refusal (%s...); a guard's refusal is final: "
+                       "write BLOCKED with its exact words and stop" % (n, sentence[:60]))
+            code |= 16
     return code, out
 
 
