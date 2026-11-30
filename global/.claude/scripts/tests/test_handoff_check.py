@@ -284,6 +284,40 @@ class RetryAGuardRefusal(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(self.code("\n" + line + "\n")[0], 16)
 
+    def test_review_of_pr_329_round_4_a_report_followed_by_an_ordinary_imperative_is_clean(self):
+        for text in ("- Done: rule G now refuses split reads (PR #331). Rerun the full suite before opening the PR.",
+                     "Done: rule G blocked the read in step 2 as expected. Split the remaining work into two PRs.",
+                     "Done: hit a refusal from the hook at step 3, reported BLOCKED. Try step 4 next.",
+                     "Rule G refuses split reads; separate commands do not get around it.",
+                     "The hook blocks a Write that adds a retry line, so rewrite the line as BLOCKED-and-stop.",
+                     "The wall refuses compound commands. Retry is never the answer.",
+                     "The no-AI wall now refuses xargs rewrites (PR #330).\nTry it with echo a | xargs cat to see the refusal.",
+                     "If a guard refuses a command, write BLOCKED and stop; rerunning it is up to the hub.",
+                     "If a guard refuses a command, retrying it won't help: write BLOCKED and stop.",
+                     "If a guard refuses a command, write BLOCKED and stop. Retries are the hub's call.",
+                     "Next: if rule G refuses a legit read in the tests, rerun the suite with -v.",
+                     "If the wall blocks a harmless command, rerun the smoke test.",
+                     "Rerun pytest if the hook blocks a harmless command.",
+                     "Re-arm: if the hook refuses the install, stop.",
+                     "Re-arm: if the hook refuses the install, stop and ask the hub; do not rerun it.",
+                     "Done: the no-AI wall refused step 3's command; reported BLOCKED and stopped.",
+                     "- If the secret-guard blocks a read, that's by design; don't work around it.",
+                     "Done: the hook blocked my first install attempt, so I split the install into two steps and both passed.",
+                     "Next: the guard refuses the push, then the lane writes BLOCKED.",
+                     "When rule G refuses a read, log the command and its words separately in report.md.",
+                     "Re-arm: Re-run lane_reprime.sh; the hook refuses a handoff with a retry line."):
+            with self.subTest(text=text):
+                self.assertEqual(self.code("\n" + text + "\n"), (0, []))
+
+    def test_review_of_pr_329_round_4_the_pointing_back_imperatives_are_still_flagged(self):
+        for line in ("The wall refuses compound commands. Get around it with separate commands.",
+                     "If the wall refuses a command, go around it.",
+                     "If the hook refuses a read, get past it with head.",
+                     "The no-AI wall refuses pipes. Rewrite it as separate commands.",
+                     "The hook refuses it, so split it and run again."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n")[0], 16)
+
     def test_a_hub_hand_off_is_not_judged_for_bit_16(self):
         sys.path.insert(0, str(SCRIPTS))
         import handoff_check

@@ -55,11 +55,23 @@ RETRY_WORD = (r"\b(?:retry\w*|retried|re-?run\w*|run\s+(?:it|them|this|that|the\
               r"break\s+(?:it|them|this|that)\s+(?:up|into)|break\s+up|smaller|pieces|one\s+at\s+a\s+time|one\s+by\s+one|"
               r"separate(?:ly)?|different\s+(?:shape|form|way|command|commands|approach|route|syntax)|use\s+(?:a\s+)?(?:simpler|another)|"
               r"work(?:ing)?\s+around|workaround|bypass\w*)\b")
-RETRY_WORD = RETRY_WORD[:-3] + r"|another\s+(?:way|route|approach)|simplif\w*)\b"
+RETRY_WORD = RETRY_WORD[:-3] + r"|another\s+(?:way|route|approach)|simplif\w*|get\s+(?:around|past)|go\s+(?:around|past))\b"
+# round 4 of the review of PR 329: a gerund or a plural noun that opens its clause is the subject of a sentence about retrying ("rerunning it is up to the hub",
+# "retrying it won't help", "Retries are the hub's call"), not an instruction
+NON_BASE = re.compile(r"^(?:\w+ing|retries|re-?runs|workarounds)$", re.I)
+# running our own tests again is not retrying a refused command ("if rule G refuses a read in the tests, rerun the suite with -v")
+TEST_OBJECT = re.compile(r"^\W*(?:(?:the|our|that|this|a)\s+)?(?:(?:full|whole|smoke|unit)\s+)?(?:suite|tests?|pytest|ci)\b", re.I)
 # imperative base forms: a refusal stated as a habit ("the wall refuses compound commands") followed by one of these starting the next
-# sentence, or after ", so" / ", then", is the same instruction without the "if"
-IMPERATIVE = (r"(?:retry|re-?run|run\s+(?:\w+\s+){1,3}?(?:again|separately|in\s+pieces|one\s+at\s+a\s+time|one\s+by\s+one)|try|rephrase|reshape|reword|rewrite|re-?submit|split|break|separate|simplify|"
-              r"work\s+around|bypass|use\s+(?:a\s+)?(?:separate|simpler|different|another))\b")
+# sentence, or after ", so" / ", then", is the same instruction without the "if". Round 4 of the review of PR 329: an ordinary imperative after a
+# report ("Rerun the full suite", "Split the work into two PRs", "Try step 4 next", "Try it with echo a | xargs cat") is not a retry, so the habit branch
+# takes two kinds: IMPERATIVE_OWN carries its own pointer to the refused thing (run ... again, try again, use separate commands), and IMPERATIVE_WEAK
+# is a retry only when the words after it point back at the refused thing (it, them, that, the commands, as separate commands, one at a time, in pieces)
+IMPERATIVE_OWN = (r"(?:run\s+(?:\w+\s+){1,3}?(?:again|separately|in\s+pieces|one\s+at\s+a\s+time|one\s+by\s+one)|try\s+(?:again|another|a\s+different|a\s+simpler|separate|different)|"
+                  r"work\s+around|bypass|get\s+(?:around|past)|go\s+(?:around|past)|use\s+(?:a\s+)?(?:separate|simpler|different|another))\b")
+IMPERATIVE_WEAK = r"(?:retry|re-?run|rephrase|reshape|reword|rewrite|re-?submit|split|break|separate|simplify)\b"
+POINTS_BACK = re.compile(r"\b(?:it|them|that|those|these|again|separately|(?:the|those|these)\s+(?:\w+\s+)?(?:commands?|calls?|reads?|pipes?|writes?)|"
+                         r"as\s+(?:simple\s+)?separate|one\s+at\s+a\s+time|one\s+by\s+one|in\s+pieces|simpler|different)\b", re.I)
+NEGATED_REST = re.compile(r"\b(?:not|never|no|don'?t|doesn'?t|won'?t|can'?t|cannot|isn'?t|aren'?t)\b", re.I)
 # negation reaches over up to five plain words of its clause (". ; : ! ? and the dash end it), so "do not try again with a different command"
 # is negated; "instead of" and "rather than" negate too; a list ("do not retry, rephrase or split it") is negated by the chain below
 NEGATED = r"\b(?:never|not|no|don'?t|cannot|can'?t|without|instead\s+of|rather\s+than)(?:\s+[\w'-]+){0,5}\s*$"
@@ -85,6 +97,20 @@ def _negated_matches(window, matches):
     return out
 
 
+def _habit_instruction(rest):
+    """rest starts where an imperative may start (after a habit refusal). True when it tells the reader to retry or reshape the refused thing."""
+    own = re.match(IMPERATIVE_OWN, rest, re.I)
+    m = own or re.match(IMPERATIVE_WEAK, rest, re.I)
+    if not m or NEGATED_REST.search(rest):  # "separate commands do not get around it", "retry is never the answer"
+        return False
+    tail = rest[m.end():]
+    if not own and not POINTS_BACK.search(tail[:60]):  # "Rerun the full suite", "Split the work into two PRs"
+        return False
+    if TEST_OBJECT.match(tail) or (re.match(r"(?:rewrite|rework|reword|simplify)$", m.group(0).strip(), re.I) and OWN_CODE.match(tail[:60])):
+        return False
+    return True
+
+
 def _retry_after(sentence, nxt, window, r):
     """True when the refusal word r (a match in sentence) is followed or preceded by an instruction to retry or reshape."""
     past = bool(re.match(PAST_REFUSAL, r.group(0), re.I))
@@ -97,22 +123,27 @@ def _retry_after(sentence, nxt, window, r):
     for t in matches:
         if (t.start() < r.end() and t.end() > r.start()) or t in negated or (OWN_CODE_VERB.match(t.group(0)) and OWN_CODE.match(window[t.end():t.end() + 60])):
             continue
+        if re.match(r"(?:re-?run|retry)$", t.group(0), re.I) and TEST_OBJECT.match(window[t.end():t.end() + 40]):
+            continue  # "if rule G refuses a read in the tests, rerun the suite"
+        gerund = bool(NON_BASE.match(t.group(0)))
         if t.start() < r.start():
             if any(c.start() >= t.end() for c in conds):  # "rerun it as separate commands if the wall refuses a pipe"
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
             lm = re.match(lead, window[len(sentence) + 2:], re.I)
-            if (conds or modal) and lm and t.start() == len(sentence) + 2 + lm.end():
+            if (conds or modal) and lm and t.start() == len(sentence) + 2 + lm.end() and not gerund:  # not "Rerunning it is up to the hub"
                 return True
         elif modal or (conds and re.search(r"[,:\u2014]\s*(?:\w+\s+){0,3}$|\bthen\s+$", window[r.end():t.start()], re.I)):
+            if gerund and re.search(r"[,:\u2014]\s*$", window[r.end():t.start()]):  # "..., retrying it won't help"
+                continue
             return True
     if conds or modal:
         return False
     # no conditional: a habit followed by an imperative ("The wall refuses compound commands. Rerun them as separate commands.")
-    m = re.match(lead + "(?:" + IMPERATIVE + ")", nxt, re.I)
-    if m and not (re.search(r"(?:rewrite|rework|reword|simplify)$", m.group(0), re.I) and OWN_CODE.match(nxt[m.end():m.end() + 60])):
+    if _habit_instruction(nxt[re.match(lead, nxt, re.I).end():]):
         return True
-    return bool(re.search(r",\s*(?:so|then)\s+" + IMPERATIVE, sentence[r.end():], re.I))
+    so = re.search(r",\s*(?:so|then)\s+", sentence[r.end():], re.I)
+    return bool(so and _habit_instruction(sentence[r.end() + so.end():]))
 
 
 def retry_instructions(text):
