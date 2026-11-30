@@ -786,6 +786,40 @@ assert_exit 0 "$LAST_RC" 'an entitled opus lane is recycled'
 assert_not_contains "$(cat "$ST/sent.log")" '/model' 'an entitled lane keeps its model: no /model typed'
 [ "$(pol_model)" = opus ] && [ "$(pol_ent)" = "design review of the router" ] || fail "the new row keeps opus and the reason, got: $(tail -1 "$INDEX")"; ok
 
+# --tier-reset (issue 306): a Fable review lane switched on for one call comes back on sonnet after the recycle, the reason in its row
+# is closed ("-") and the closing is logged, with no second command.
+export LANE_TIER_LOG="$HOME_T/.claude/state/lanes/tier-overrides.log"
+lane --tier-reset --model pol-ent sonnet
+assert_exit 1 "$LAST_RC" '--tier-reset without --recycle is refused'
+assert_contains "$LAST_OUT" '--tier-reset only applies with --recycle' '--tier-reset names the mode it needs'
+pol_row pol-ent opus "$HAND/prompt.md" "design review of the router"   # the recycle test above moved this lane's row to a newer session
+reset_fake
+lane --dry-run --tier-reset --recycle pol-ent
+assert_exit 0 "$LAST_RC" 'dry run of --tier-reset --recycle'
+assert_contains "$LAST_OUT" 'policy model (sonnet)' 'the dry run of a tier reset shows sonnet'
+assert_contains "$LAST_OUT" 'close the high-tier reason' 'the dry run says the reason is closed'
+[ "$(pol_ent)" = "design review of the router" ] || fail 'a dry run changed the row'; ok
+reset_fake
+FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-ent
+assert_exit 0 "$LAST_RC" 'an entitled opus lane is recycled with --tier-reset'
+mapfile -t sent <"$ST/sent.log"
+[ "${sent[1]}" = /clear ] && [ "${sent[2]}" = "/model sonnet" ] || fail "--tier-reset types /model sonnet right after /clear, got: ${sent[1]} / ${sent[2]}"; ok
+[ "$(pol_model)" = sonnet ] && [ "$(pol_ent)" = - ] || fail "the new row is sonnet with the reason closed, got: $(tail -1 "$INDEX")"; ok
+grep -q $'\tpol-ent\topus\tclosed\tdesign review of the router' "$LANE_TIER_LOG" || fail 'tier-overrides.log has no closed row with the reason'; ok
+lane --tier pol-ent; [ "$LAST_OUT" = "$(printf 'sonnet\t-')" ] || fail "--tier shows sonnet and no reason after the reset, got: $LAST_OUT"; ok
+# A lane with no reason, a site-model lane and a sonnet lane: nothing to close, and a site-model lane keeps its model.
+pol_row pol-site opus "$SITE_P" "site-model prompt (fable or opus only)"
+reset_fake
+FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-site
+assert_exit 0 "$LAST_RC" 'a site-model lane is recycled with --tier-reset'
+assert_not_contains "$(cat "$ST/sent.log")" '/model' 'a site-model lane keeps opus with --tier-reset'
+reset_fake
+FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-sonnet
+assert_exit 0 "$LAST_RC" 'a sonnet lane is recycled with --tier-reset'
+assert_not_contains "$(cat "$ST/sent.log")" '/model' 'a sonnet lane is not touched by --tier-reset'
+pol_row pol-site opus "$SITE_P" -   # put the rows the tests below expect back (a recycle moves a lane's row to a new session)
+pol_row pol-sonnet sonnet "$HAND/prompt.md" -
+
 reset_fake
 FAKE_WRITE_HANDOFF=1 lane --recycle pol-acme-mail
 assert_exit 0 "$LAST_RC" 'a mail lane on fable is recycled'

@@ -148,6 +148,8 @@
 # --allow-high-tier "<reason>" at start, --resume or --model is written to column 13 of the index row and logged to tier-overrides.log; without it
 # a plain opus or fable start is refused (site-model prompts and mail lanes have their own rules above). --recycle puts the lane back on sonnet
 # right after the /clear unless it is a site-model lane or holds a reason; a mail lane is always sonnet.
+# --tier-reset (with --recycle, issue 306): the call a high-tier lane was switched on for is delivered, so the reason in its row is closed
+# ("-"), the closing is logged to tier-overrides.log ("closed"), and the lane comes back on sonnet in the same recycle, right after /clear.
 #
 # Effort and compaction (Claude lanes only, including --console, --headless and --resume):
 # every Claude lane gets --effort <level> and a --settings JSON with an autoCompactWindow as a backstop (a lane is recycled with
@@ -316,7 +318,7 @@ Usage:
   lane.sh --send <name> <text>
   lane.sh [--dry-run] --model <name> <model>
   lane.sh [--dry-run] [--console] [--effort <level>] [--connectors] [--allow-low-tier] [--allow-high-tier "<reason>"] --resume <name>
-  lane.sh [--dry-run] --recycle <name>
+  lane.sh [--dry-run] [--tier-reset] --recycle <name>
   lane.sh [--dry-run] [--restart] [--claude-because "<reason>"] [--add-dir <path>]... --update <name>
   lane.sh --behind
   lane.sh [--dry-run] --unlock-gone
@@ -350,7 +352,7 @@ A Claude lane in one of his own repos (not a client repo, not ~/repos itself) is
 his own-repo code runs on agy (--engine agy <name> <dir> gemini-3.8-flash-high <prompt-file>) @CODEX_BACK@; with agy out of usage, --engine opencode <name> <dir> sonnet <prompt-file>. Accepted reasons: needs wsl.exe,
 needs a live service (a live site), needs gh, agy out of usage, review or planning (strongest tier), not code. ("needs Docker" is refused when opencode or codex is available: they run Docker.) Mail lanes, site-model prompts and client repos never need one.
 agy runs no commands, so live-site, Docker or gh (GitHub CLI) work cannot be done on it: start that work on --engine opencode or codex, or on Claude with --claude-because "needs a live site", --claude-because "needs gh" or, only while opencode and codex are both out, --claude-because "needs Docker", before agy is tried.
-opus and fable need --allow-high-tier "<reason>" (written to the lane's index row, shown by --tier); --recycle returns a lane without a reason to sonnet.
+opus and fable need --allow-high-tier "<reason>" (written to the lane's index row, shown by --tier); --recycle returns a lane without a reason to sonnet; --tier-reset --recycle <name> closes the reason too, so a lane switched on for one call is back on sonnet after the recycle.
 --tier <name> prints the lane's model and that reason.
 --model <name> <model> switches a running lane and puts back the user default model that /model would otherwise change.
 USAGE
@@ -365,7 +367,7 @@ NO_AI_WALL_SH="${HOME:-/nonexistent}/.claude/no-ai-wall/no_ai_wall.sh"
 [ -r "$NO_AI_WALL_SH" ] || { echo "refusing: ~/.claude/no-ai-wall/no_ai_wall.sh is missing, so the no-AI wall cannot be checked" >&2; exit 1; }
 # shellcheck source=../no-ai-wall/no_ai_wall.sh
 . "$NO_AI_WALL_SH"
-add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=()
+add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
@@ -409,6 +411,7 @@ while [ $# -gt 0 ]; do
       clean_room="$2"; shift 2 ;;
     --clean-room=*) clean_room="${1#*=}"; shift ;;
     --allow-low-tier) allow_low_tier=1; shift ;;
+    --tier-reset) tier_reset=1; shift ;;
     --allow-high-tier)
       [ $# -ge 2 ] && [ -n "${2// /}" ] || { echo "--allow-high-tier needs a reason in words, e.g. --allow-high-tier \"a claim-check pass\"" >&2; exit 1; }
       allow_high_reason="$2"; shift 2 ;;
@@ -540,6 +543,7 @@ if [ "$recycle_at_set" = 1 ]; then
     || { echo "--recycle-at needs a whole number of K tokens from 40 to 150 (up to ${LANE_RECYCLE_MAX_CONN_K:-165} with --connectors; Claude Code compacts at about 168K), got: $recycle_at_opt" >&2; exit 1; }
   case "$mode" in start|resume|recycle|update) ;; *) echo "--recycle-at only applies when starting, resuming, recycling or updating a lane" >&2; exit 1 ;; esac
 fi
+[ "$tier_reset" != 1 ] || [ "$mode" = recycle ] || { echo "--tier-reset only applies with --recycle" >&2; exit 1; }
 # --add-dir folders: each must be an existing folder; a path is stored in index column 15 as a colon list, so it may hold no colon, tab or newline.
 add_dirs_new=()
 if [ "${#add_dirs_opt[@]}" -gt 0 ]; then
@@ -2141,6 +2145,10 @@ if [ "$mode" = recycle ]; then
     rk_ceiling="$(raise_ceiling_k "$name" "${conn:--}")"
     [ "$rk_next" -le "$rk_ceiling" ] || rk_next=$(( rk_ceiling > rk_now ? rk_ceiling : rk_now ))
   fi
+  # --tier-reset (issue 306): the one call a high-tier lane was switched on for is delivered, so the reason in its row is closed and the
+  # lane comes back on the policy model (sonnet) in this same recycle, right after /clear while it is idle, so no second /model is needed.
+  tier_closed=""
+  if [ "$tier_reset" = 1 ] && is_high_model "${m:-}" && [ -n "${ent:-}" ] && [ "${ent:-}" != - ]; then tier_closed="$ent"; tier_closed_model="$m"; ent=-; fi
   target_model="$(policy_model "${m:-}" "$name" "${p:-}" "${ent:--}")"
   rid="$(date +%s)"   # marks this recycle's request and re-prime, so a leftover copy of the request in a fresh session is recognisable
   # A reading that is "?" is never shown as a size: the lane is told the reading is unavailable and that the recycle was started by hand.
@@ -2171,6 +2179,7 @@ if [ "$mode" = recycle ]; then
     echo "  3d. move the finished rounds of $hand/report.md and $hand/status.md (each over 4096 bytes, line 1 and the open round stay) to report-archive.md and status-archive.md beside them (lane_archive_rounds.py, issue 128)"
     echo "  4. send: /clear"
     echo "  4a. wait up to 20s for the fresh session's id to be recorded (SessionStart hook) before the re-prime is typed"
+    [ -z "$tier_closed" ] || echo "  4a2. --tier-reset: close the high-tier reason in the lane's row (\"$tier_closed\") and log it to $LANE_TIER_LOG"
     echo "  4b. set the model to the policy model ($target_model) if it is not already on it (${m:-?} now; opus and fable stay only for a site-model prompt or a logged --allow-high-tier reason, and a mail lane is always sonnet)"
     echo "  5. send: $msg_reprime (plus, when $hand/hub-pending.md exists by then, the sentence that sends the lane to read it: words lane.sh --send held back while the lane was past its line)"
     echo "  5b. the recycle counts as done only when the re-prime is in the new session; a re-prime found only in the old one writes a REPRIME-OLD-SESSION row, is typed once more, and fails the recycle if it misses again"
@@ -2571,6 +2580,10 @@ PY
       || printf '%s\t%s\tSTANDING-WORD-NOT-SENT\tthe standing word from the prompt did not reach the fresh session; the lane reads it from prompt.md only\n' "$(date -Is)" "$name" >>"$rlog"
   fi
   index_append "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date +%F)" "$name" "$dir" "$m" "${b:-subscription}" "$p" "$rep" "$newid" "$t0" "${eff:--}" "${conn:--}" "$rk_next" "${ent:--}" "${pm:--}" "${ad:--}")"
+  if [ -n "$tier_closed" ]; then
+    mkdir -p "$(dirname "$LANE_TIER_LOG")"
+    printf '%s\t%s\t%s\tclosed\t%s\n' "$(date -Is)" "$name" "${tier_closed_model:-?}" "$(one_line "$tier_closed")" >>"$LANE_TIER_LOG"
+  fi
   start_note=""; [[ "$startk" =~ ^[0-9]+$ ]] && start_note=", start load ${startk}K"
   printf '%s\t%s\trecycled\tfrom %s (session %s) to session %s, line %sK%s\n' "$(date -Is)" "$name" "$ctxk" "${id:--}" "$newid" "$rk_next" "$start_note" >>"$rlog"
   rm -f "$HOME/.claude/state/lanes/.recycle-helper-fails-$name"
