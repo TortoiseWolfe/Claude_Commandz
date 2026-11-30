@@ -3117,7 +3117,7 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
             self.assertFalse(sg._name_changed_earlier(pre), pre)
         for pre in ("source ./f", "exec bash", "x=1 source ./f", "true && source ./f", "if :; then exec ./f; fi", "(source ./f)", "$(source ./f)", "so''urce ./f",
                     "case a in a) source ./f;; esac", ">/dev/null source ./f", "2>&1 source ./f", "{ source ./f; }", ">| f source ./f", "time -p source ./f",
-                    "x=a\\ b source ./f", "{fd}>f source ./f", "$S source ./f", "x=$(true) exec bash", "! source ./f"):
+                    "x=a\\ b source ./f", "{fd}>f source ./f", "$S source ./f", "x=$(true) exec bash", "! source ./f", "case a in a)source ./f;; esac", "case a in a)exec ./f;; esac", "(a)source ./f"):
             self.assertTrue(sg._name_changed_earlier(pre), pre)
             self.assertFalse(sg._names_cannot_change(pre), pre)
         for pre in ("source ./f", "bash -c 'source ./f'", "x=1 exec bash", "echo hi | source /dev/stdin"):

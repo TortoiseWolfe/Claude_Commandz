@@ -995,7 +995,7 @@ def _cut_substitutions(text):
     return "".join(out), bodies
 
 
-_EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|({`'\"!]))(?:exec|source)(?=[\s;&|)}`'\"]|$)")  # (-exec, source/ and exec: are not these words)
+_EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|(){`'\"!]))(?:exec|source)(?=[\s;&|)}`'\"]|$)")  # (-exec, source/ and exec: are not these words)
 _WHOLE_EXPANSION = re.compile(r"\$\w+|\$\{[^}]*\}|\$S|`[^`]*`")
 
 
