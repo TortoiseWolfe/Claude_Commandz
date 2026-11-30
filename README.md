@@ -153,7 +153,15 @@ copies `global/.claude/hooks/docker-first-guard.py` to `~/.claude/hooks/`, then 
 the live settings file. The merge parses the JSON, adds nothing on a second run, keeps the file's own indent, and leaves a file
 that is not valid JSON alone. A backup and an `undo.sh` go to `~/.claude/state/docker-first-guard-backups/<stamp>/`. It then proves
 the result: `npm --version` must pass and `npm ci` must be refused with the quoted rule. The last line is `PASS ...` or
-`FAIL <exact reason>` (after a failure it puts both files back). No exemption file is created; that waits for Jonathan's word.
+`FAIL <exact reason>` (after a failure it puts every file back). No exemption file is created; that waits for Jonathan's word.
+
+The same run also refreshes every other hook under `global/.claude/hooks/` (`.py` or `.sh`) that is already live in `~/.claude/hooks/`
+and differs from the repo file, so one command installs every fixed guard. Two git checks decide, nothing is guessed: the repo file
+is clean against `HEAD`, and the live copy equals some earlier committed version of that path. A live copy that matches no commit is a
+live-only edit and is skipped with a `SKIPPED` line, never overwritten (today `muse-drafts.sh` is one). A hook that is not live is
+never added. Each refreshed hook is backed up first, proved byte-equal and compiled (`bash -n` for `.sh`), and `secret-guard.py` is
+also run as Claude Code runs it (`ls -la` passes, a read of the mail token's folder is refused). One failed proof puts everything
+back. `--dry-run` lists the refreshes; `--hooks-src none` turns the step off.
 
 ```bash
 cd ~/repos/Claude_Commandz && git pull
