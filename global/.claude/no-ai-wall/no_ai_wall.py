@@ -599,14 +599,23 @@ def _heredoc_runs_it(prog):
 _PLAIN_PYTHON_FLAGS = {"-", "-I", "-B", "-u", "-E", "-s", "-S", "-q", "-O", "-OO", "-b", "-bb"}  # options that leave stdin as the program
 
 
-def _python_reads_its_heredoc(before, body):
+# names a Python program can start another program or reach one by (security review of the issue 363 fix): any of them keeps the body read as before.
+# (exec, eval and compile are left out on purpose: a dry check runs `exec(open(f).read())` on its own file, which the wall cannot see into either way)
+_PYTHON_STARTS_A_PROGRAM = re.compile(r"\b(?:system|subprocess|popen\w*|spawn\w*|fork\w*|forkpty|exec[lv]\w*|posix_spawn\w*|getattr|__import__|importlib|ctypes|pty|pexpect|runpy|multiprocessing|asyncio)\b")
+
+
+def _python_reads_its_heredoc(before, body, after=""):
     """True when the receiver before `<<` is a plain `python3 [-I -B ...] [-]` and nothing else (issue 363: no inline program, script, module or
-    other operand, which is what keeps `python3 - tar -cf` and `python3 x.py <<EOF` out), and its program text names no call that starts another
-    program (os.system, subprocess, popen: _code_commands). Such a heredoc's body is that interpreter's program, never a shell command line."""
+    other operand, which is what keeps `python3 - tar -cf` and `python3 x.py <<EOF` out), the end word of the heredoc stands alone (`after`, the text
+    behind it on its line, starts with a space or a shell separator: bash joins `<<E"O"F` into the word EOF, so a line `E` further down would end our
+    reading of the body where bash's does not), and its program text names no way to start another program (os.system, subprocess, popen ...:
+    _code_commands and _PYTHON_STARTS_A_PROGRAM). Such a heredoc's body is that interpreter's program, never a shell command line."""
+    if after and after[0] not in " \t|;&<>)":
+        return False
     holder = _shell_commands(before) or [[]]
     prog, rest = _program_of(holder[-1])
     return (prog is not None and re.fullmatch(r"python[\d.]*", prog) is not None and all(x in _PLAIN_PYTHON_FLAGS for x in rest)
-            and not _code_commands(body))
+            and not _code_commands(body) and not _PYTHON_STARTS_A_PROGRAM.search(body))
 
 
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
@@ -632,14 +641,14 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         if j >= len(lines):
             continue
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
-        if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]))):
+        if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
             receiver = None
         if receiver:
             if runner_bodies is not None and _heredoc_runs_it(receiver):
                 body = "\n".join(lines[i:j])
                 # A plain `python3 [-I] [-]` program that starts no other program (issue 363) is not read for a search its strings spell out: bash_hits
                 # still refuses every listed path the whole text names, and what it starts (os.system, subprocess, popen) is read as before.
-                if not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], body)):
+                if not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], body, line[m.end():])):
                     runner_bodies.append(body)
                 if receivers is not None:
                     holder = _shell_commands(line[:m.start()]) or [[]]

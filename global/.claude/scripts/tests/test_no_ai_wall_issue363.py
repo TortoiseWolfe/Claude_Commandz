@@ -51,6 +51,19 @@ class PythonHeredocText(base.Fixture):
             self.refused(self.doc(receiver, body="tar -cf o.tar %s" % self.p("wall")), self.tmp)
             self.refused(self.doc(receiver, body="grep -r x ."), self.tmp)
 
+    def test_a_program_that_can_reach_another_program_by_any_name_is_read_as_before(self):
+        """Security review of the fix: a text that names a way to start a process is not exempt, whatever it does with it."""
+        for body in ("import os\ngetattr(os, 'sys' + 'tem')('grep -r x .')", "__import__('os').system('grep -r x .')", "import ctypes", "import pty\npty.spawn(['grep', '-r', 'x'])",
+                     "import importlib\nimportlib.import_module('subprocess')", "import os\nos.execvp('grep', ['grep', '-r', 'x', '.'])", "import runpy"):
+            self.refused(self.doc("python3 -I -", body=body + "\nprint('grep -r x .')"), self.tmp)
+
+    def test_an_end_word_that_bash_would_join_with_more_text_is_not_stripped(self):
+        """Security review of the fix: `<<E"O"F` ends at a line EOF in bash, so a line `E` further down must not hide what stands between."""
+        text = "python3 -I - <<E\"O\"F\nx = 1\nEOF\ngrep -r x .\nE"
+        self.refused(text, self.tmp)
+        self.refused(text.replace('E"O"F', "'EOF'x").replace("\nE", "\nEOFx"), self.tmp)
+        self.allowed(self.doc("python3 -I -", after=" ; echo done"), self.tmp)
+
     def test_python_piped_into_a_shell_is_still_read_as_its_receiver_gets_it(self):
         for after in (" | bash", " | sh", " | xargs"):
             self.refused(self.doc("python3 -I -", after=after), self.tmp)
