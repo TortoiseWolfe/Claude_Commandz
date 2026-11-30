@@ -1403,7 +1403,7 @@ while :; do
           idle_remind_check "$l" "$pane"
         fi
         if [ -n "$done_line" ] && [ "$done_line" != "${seen_turn[$l]}" ] && [ "$("$lane_sh" --turn "$l" 2>/dev/null)" = monitor ]; then
-          seen_turn[$l]=$done_line   # a Monitor progress event answered with no question: news to nobody (19 Oct 11:59 PM)
+          seen_turn[$l]=$done_line   # a Monitor progress event, or a finished own job that only went back to waiting, answered with no question: news to nobody (19 Oct 11:59 PM; line 298, 30 Nov)
         elif [ -n "$done_line" ] && [ "$done_line" != "${seen_turn[$l]}" ]; then
           rstamp=$(stamp "$l")
           if [[ "$rstamp" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - rstamp )) -lt "$turn_grace" ]; then

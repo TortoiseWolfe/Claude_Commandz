@@ -2087,7 +2087,7 @@ if [ "$mode" = pane ]; then
 fi
 
 # --ctx <name>: the lane's context in K tokens as a bare number, n/a for an engine lane (no reading by design), or ? when it cannot be read (lane_watch.sh uses it against the recycle line).
-# --turn <name>: monitor, real or ? for the lane's last finished turn (lane_watch.sh skips waking the hub for a Monitor tick that asked nothing).
+# --turn <name>: monitor, real or ? for the lane's last finished turn (lane_watch.sh skips waking the hub for a Monitor tick, or a finished own job answered by going back to waiting, that asked nothing).
 # --start-load <name>: "<K> <session id>" for the lane's live session: what it held at its first message (issue 128; lane_watch.sh names a lane over its
 # LANE_WATCH_START_K once per session), n/a for an engine lane, ? when it cannot be read.
 # --start-parts <name>: one line on what that first message was made of and whether the lane's own files are the cause (issue 226); empty when unknown.
