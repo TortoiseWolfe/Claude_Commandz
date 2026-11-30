@@ -732,6 +732,62 @@ class CalibrationNote(unittest.TestCase):
         self.assertTrue(hd.BUDGET_RESET_RE.match(line))
 
 
+class StaleBudget(unittest.TestCase):
+    """Issue 303: when the refresh gives no headline, the old figure is never returned bare and never gets a fresh 'checked' suffix."""
+    ET = ZoneInfo("America/New_York")
+    OLD = "Week resets Wed 2026-12-02 12:00 PM: used 41%, burn 2%/day, projected 60% (24 h rate)"
+
+    def setUp(self):
+        self.file = Path(fresh_dir("budget")) / "budget.txt"
+        self.file.write_text(self.OLD + "\n")
+        written = datetime(2026, 11, 28, 5, 38, tzinfo=self.ET).timestamp()
+        os.utime(self.file, (written, written))
+        self.now = datetime(2026, 11, 29, 8, 0, tzinfo=self.ET).timestamp()
+
+    def line(self, report):
+        with mock.patch.object(hd, "_run", return_value=report):
+            return hd.budget_line(str(self.file), self.now)
+
+    def test_an_old_file_and_an_empty_report_is_marked_stale_with_when_it_was_written(self):
+        got = self.line("")
+        self.assertEqual(got, "STALE (written Sat 28 Nov 5:38 AM): " + self.OLD)
+
+    def test_an_old_file_and_a_report_with_no_headline_is_marked_stale_too(self):
+        self.assertTrue(self.line("Traceback: no data this week").startswith("STALE (written "))
+
+    def test_a_good_report_replaces_the_old_figure_and_is_not_marked(self):
+        got = self.line(BUDGET_MD)
+        self.assertFalse(got.startswith("STALE"))
+        self.assertEqual(self.file.read_text().strip(), got)
+
+    def test_a_fresh_file_is_returned_bare_without_running_the_report(self):
+        os.utime(self.file, (self.now - 60, self.now - 60))
+        with mock.patch.object(hd, "_run", side_effect=AssertionError("must not run")):
+            self.assertEqual(hd.budget_line(str(self.file), self.now), self.OLD)
+
+    def test_no_file_and_an_empty_report_is_unavailable(self):
+        self.file.unlink()
+        self.assertEqual(self.line(""), hd.NO_BUDGET)
+
+    def test_the_stale_file_keeps_its_old_time_after_a_failed_refresh(self):
+        self.line("")
+        self.assertEqual(self.file.read_text().strip(), self.OLD)
+        self.assertEqual(self.line(""), "STALE (written Sat 28 Nov 5:38 AM): " + self.OLD)
+
+    def test_the_checked_suffix_goes_only_on_a_fresh_line(self):
+        cal = Path(fresh_dir("cal")) / "limit-calibration.json"
+        cal.write_text(json.dumps({"pct": 53.0, "at": "2026-11-29T07:30:01-05:00"}))
+        fresh = hd.with_calibration(self.OLD, str(cal), self.now)
+        self.assertTrue(fresh.endswith(" | checked against claude.ai 7:30 AM"))
+        stale = "STALE (written Sat 28 Nov 5:38 AM): " + self.OLD
+        self.assertEqual(hd.with_calibration(stale, str(cal), self.now), stale)
+        self.assertEqual(hd.with_calibration(hd.NO_BUDGET, str(cal), self.now), hd.NO_BUDGET)
+
+    def test_a_stale_line_is_never_published_as_the_fleet_budget(self):
+        stale = "STALE (written Sat 28 Nov 5:38 AM): " + self.OLD
+        self.assertEqual(hd.budget_published_value(stale, "Phase 1 of 3", NOW), "")
+
+
 class PublishBudget(unittest.TestCase):
     def test_value_is_one_line_with_a_stamp_the_figure_and_the_phase(self):
         v = hd.budget_published_value("Week resets Wed: used 1.5%", "Phase 1 of 3", datetime(2026, 10, 28, 14, 5))

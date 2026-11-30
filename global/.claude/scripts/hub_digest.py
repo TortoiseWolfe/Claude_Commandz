@@ -470,7 +470,19 @@ def budget_headline(report_text):
     return f"{wk}: used {used}, burn {burn or '?'}, projected {proj or '?'} (24 h rate)"
 
 
+STALE_BUDGET = "STALE"
+
+
+def _et_when(ts, now_ts):
+    """A time in New York as '5:38 AM' when it is today, else 'Sat 28 Nov 5:38 AM'."""
+    et = ZoneInfo("America/New_York")
+    at, now = datetime.fromtimestamp(ts, et), datetime.fromtimestamp(now_ts, et)
+    return at.strftime("%-I:%M %p") if at.date() == now.date() else at.strftime("%a %-d %b %-I:%M %p")
+
+
 def budget_line(budget_file, now_ts, ttl=BUDGET_TTL):
+    """The budget figure for the page. A file older than ttl is refreshed from model_quality_report.py; if that gives no headline the old
+    text comes back as 'STALE (written <time>): <old text>' (issue 303), never bare. No file and no report: 'budget report unavailable'."""
     p = Path(budget_file)
     try:
         fresh = now_ts - p.stat().st_mtime < ttl
@@ -484,9 +496,16 @@ def budget_line(budget_file, now_ts, ttl=BUDGET_TTL):
             p.write_text(line + "\n")
             return line
     try:
-        return p.read_text().strip() or "budget report unavailable"
+        old = p.read_text().strip()
+        written = p.stat().st_mtime
     except OSError:
         return "budget report unavailable"
+    if not old:
+        return "budget report unavailable"
+    if not fresh:
+        # Issue 303: the refresh gave no headline, so this is yesterday's figure. It is never returned bare.
+        return "%s (written %s): %s" % (STALE_BUDGET, _et_when(written, now_ts), old)
+    return old
 
 
 CALIBRATION_FILE = HOME / ".config/ledger/limit-calibration.json"
@@ -513,10 +532,18 @@ BUDGET_VARIABLE = "FLEET_BUDGET"
 NO_BUDGET = "budget report unavailable"
 
 
+def with_calibration(budget, cal_file, now_ts):
+    """The calibration suffix goes only on a fresh figure: it reports the calibration's own time, so on a STALE or missing line it would
+    make an old number read as freshly measured (issue 303)."""
+    if budget == NO_BUDGET or budget.startswith(STALE_BUDGET):
+        return budget
+    return budget + calibration_note(cal_file, now_ts)
+
+
 def budget_published_value(budget, phase_line, now):
     """The one line the tower reads: when it was written, then the Budget section's two lines. Numbers and times only;
     "" when there is no real figure (an old good value is better than "unavailable")."""
-    if not budget or budget == NO_BUDGET:
+    if not budget or budget == NO_BUDGET or budget.startswith(STALE_BUDGET):
         return ""
     stamp = now.astimezone().strftime("%a %Y-%m-%d %-I:%M %p %Z")
     return " | ".join(x for x in (f"updated {stamp}", budget, phase_line) if x)
@@ -1575,8 +1602,7 @@ def main(argv=None):
     tidy = Path(a.tidy_file).read_text() if a.tidy_file else _run(
         ["bash", str(HOME / "repos/hub/scripts/tidy-report.sh")], timeout=30)
     budget = budget_line(a.budget_file, now.timestamp())
-    if budget != NO_BUDGET:
-        budget += calibration_note(a.calibration_file, now.timestamp())
+    budget = with_calibration(budget, a.calibration_file, now.timestamp())
     open_questions_error = None
     if a.open_questions_file:
         try:
