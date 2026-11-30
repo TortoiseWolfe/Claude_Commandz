@@ -358,6 +358,7 @@ class RetryAGuardRefusal(unittest.TestCase):
                      "Run commands one at a time, and if the wall refuses one, write BLOCKED and stop.",
                      "Keep to simple separate commands, and if the wall refuses one, write BLOCKED and stop.",
                      "Next: write separate tests for when the wall refuses a pipe.",
+                     "Run commands one at a time - if the wall refuses one, write BLOCKED and stop.",
                      "If the blind review of the hook PR rejects it, rework it and push again.",
                      "If a guard refuses a command, write BLOCKED and leave the retry decision to the hub.",
                      "If a guard refuses a command, write BLOCKED and leave the retry call to Jonathan."):
@@ -370,6 +371,8 @@ class RetryAGuardRefusal(unittest.TestCase):
                      "If the wall refuses a command, the fix is to rerun it as separate commands.",
                      "If the hook or CI refuses a command, rerun it as separate commands.",
                      "Rerun it as separate commands if the wall refuses a pipe.",
+                     "If own-review-merge-guard refuses the merge, retry it with gh api.",
+                     "If the docker-first guard refuses a command, split it into separate commands.",
                      "Find a workaround if the wall refuses a pipe.",
                      "Use a bypass if the hook refuses it.",
                      "If the wall refuses a command, rerun it with tests as separate commands.",

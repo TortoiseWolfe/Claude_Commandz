@@ -147,6 +147,8 @@ def _outside_party(sentence, r):
     ("if the blind review rejects it") or the agent after it ("rejected by GitHub"). A guard word elsewhere in the paragraph does not make it a guard, and
     (round 7, security review) a guard word beside the outside party does ("if the hook or CI refuses a command") keeps it a guard's refusal."""
     near = sentence[max(0, r.start() - 30):r.start()]
+    if re.search(OWN_GUARD_WORD.pattern + r"\W*$", near, re.I):
+        return False  # a guard word right before the verb is the subject: "own-review-merge-guard refuses", "the docker-first guard refuses" (round 9)
     if re.search(OWN_GUARD_WORD.pattern + r"\s+(?:or|and|nor)\s+(?:the\s+)?(?:\w+\s+)?" + OUTSIDE_PARTY
                  + "|" + OUTSIDE_PARTY + r"\s+(?:or|and|nor)\s+(?:the\s+)?(?:\w+\s+)?" + OWN_GUARD_WORD.pattern, near, re.I):
         return False  # "the hook or CI refuses"; "the blind review of the hook PR rejects it" is still the review's
@@ -188,7 +190,7 @@ def _retry_after(sentence, nxt, window, r):
             noun = NOUNISH.match(t.group(0)) and NOUN_LEAD.search(lead_clause) and NOUN_MODIFIER_AFTER.match(window[t.end():t.end() + 40])
             # "Run commands one at a time, and if the wall refuses one, write BLOCKED": a retry word closed off by a semicolon, colon, dash or ", and"
             # before the condition is a separate instruction (round 8)
-            if not noun and any(c.start() >= t.end() and not re.search(r"[;:—]|,\s*(?:and|but|or)\s*$", window[t.end():c.start()]) for c in conds):
+            if not noun and any(c.start() >= t.end() and not re.search(r"[;:—]|\s-\s|,\s*(?:and|but|or)\s*$", window[t.end():c.start()]) for c in conds):
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
             lm = re.match(lead, window[len(sentence) + 2:], re.I)
