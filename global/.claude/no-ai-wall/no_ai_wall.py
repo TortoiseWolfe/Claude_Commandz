@@ -2622,8 +2622,10 @@ def evaluate(payload, paths=None):
             hit, visited = _list_read_by_relative_name(unread, cwd, protected_files()) if not listing else (False, set())
             if hit:  # the list read by a relative name after a `cd` or from its own folder (issue 187)
                 return deny_protected()
-            if any(reads_content_recursively(g) for g in _command_word_groups(command)):  # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it
-                roots = (_command_tokens(command, cwd) or [cwd]) + sorted(visited - {cwd})
+            # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it. Read from `unread`: a search phrase and a bare `~`
+            # inside the message handed to git commit, gh or lane.sh --send is text, and nothing runs it (issue 345).
+            if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
+                roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
                     return deny_list_search()
         return None
