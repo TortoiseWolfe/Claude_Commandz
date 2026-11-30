@@ -783,6 +783,15 @@ class StaleBudget(unittest.TestCase):
         self.assertEqual(hd.with_calibration(stale, str(cal), self.now), stale)
         self.assertEqual(hd.with_calibration(hd.NO_BUDGET, str(cal), self.now), hd.NO_BUDGET)
 
+    def test_no_reset_is_read_from_a_stale_line_but_one_is_from_a_fresh_line(self):
+        self.assertIsNone(hd.weekly_reset_ts("STALE (written Sat 28 Nov 5:38 AM): " + self.OLD))
+        self.assertIsNotNone(hd.weekly_reset_ts(self.OLD))
+
+    def test_a_stale_figure_written_earlier_today_shows_only_the_time(self):
+        now = datetime(2026, 11, 28, 20, 0, tzinfo=self.ET).timestamp()
+        with mock.patch.object(hd, "_run", return_value=""):
+            self.assertTrue(hd.budget_line(str(self.file), now).startswith("STALE (written 5:38 AM): "))
+
     def test_a_stale_line_is_never_published_as_the_fleet_budget(self):
         stale = "STALE (written Sat 28 Nov 5:38 AM): " + self.OLD
         self.assertEqual(hd.budget_published_value(stale, "Phase 1 of 3", NOW), "")

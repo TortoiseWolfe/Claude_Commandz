@@ -503,7 +503,7 @@ def budget_line(budget_file, now_ts, ttl=BUDGET_TTL):
     if not old:
         return "budget report unavailable"
     if not fresh:
-        # Issue 303: the refresh gave no headline, so this is yesterday's figure. It is never returned bare.
+        # Issue 303: the refresh gave no headline, so this is an old figure. It is never returned bare.
         return "%s (written %s): %s" % (STALE_BUDGET, _et_when(written, now_ts), old)
     return old
 
@@ -514,7 +514,7 @@ CALIBRATION_MAX_AGE = 24 * 3600
 
 def calibration_note(cal_file, now_ts):
     """The suffix that says whether the budget figure was checked against claude.ai's own Usage page lately (issue 273: the
-    reader failed for days and the figure still read as measured). Goes at the END of the line; BUDGET_RESET_RE reads the front."""
+    reader failed for days and the figure still read as measured). Goes at the END of the line; BUDGET_RESET_RE reads the front of a fresh line (a STALE line starts with its marker, so no reset is read from it: the dispatcher's Wednesday rule applies)."""
     try:
         at = datetime.fromisoformat(json.loads(Path(cal_file).read_text())["at"])
     except (OSError, ValueError, KeyError, TypeError):
