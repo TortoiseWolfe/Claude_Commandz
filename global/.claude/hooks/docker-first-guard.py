@@ -213,11 +213,6 @@ def command_start(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if ")" in tokens[i:]:
-            j = tokens.index(")", i)
-            if not any(w in WATCHED_WORDS for w in tokens[i:j]):
-                i = j + 1  # a spaced case pattern's ) (a | b ) npm test): the command follows it
-                continue
         if t == "case" and "in" in tokens[i:]:
             i = tokens.index("in", i) + 1  # case WORD in PATTERN) COMMAND: the command follows the pattern
             for j in range(i, len(tokens)):
@@ -300,6 +295,19 @@ def check_segment(tokens, current_cwd, exemptions):
     """Check one command segment. Returns a refusal reason or None."""
     if not tokens:
         return None
+    if ")" in tokens:
+        # A bare ) is a spaced case pattern (a | b ) npm test), the end of a subshell before a redirect
+        # ((cd x && bash -c 'npm ci' ) 2>&1), or a plain argument. Read every piece on its own as well as
+        # the whole, so each reading can only add a refusal.
+        piece = []
+        for t in tokens + [")"]:
+            if t == ")":
+                reason = check_segment(piece, current_cwd, exemptions) if piece else None
+                if reason:
+                    return reason
+                piece = []
+            else:
+                piece.append(t)
     i = command_start(tokens)
     if i >= len(tokens):
         return None

@@ -709,10 +709,23 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("case x in a | b ) npm test;; esac")
         self.allowed("case x in a | b ) echo npm;; esac")
 
+    def test_a_bare_paren_token_hides_no_command(self):
+        # blind review round 3: a ) token (subshell end, quoted argument) must not skip the real command
+        self.refused("(cd app && bash -c 'npm ci' ) 2>&1")
+        self.refused("(/usr/bin/npm ci ) > build.log")
+        self.refused("sh -c 'npm test' \")\"")
+        self.refused("./node_modules/.bin/vite build ')'")
+        self.refused("/usr/bin/node x.js ')'")
+        self.refused("node.exe x.js ')'")
+        self.allowed("echo ')' done")
+
     def test_a_hash_after_a_closing_paren_is_not_a_comment(self):
         # automated security review: $(true)#$(npm test) is one word, so the second substitution runs
         self.refused("echo $(true)#$(npm test)")
         self.allowed("echo hi # $(npm test)")
+        # a quote inside a comment opens no string; the comment ends at the newline
+        self.refused("echo hi # it's\necho \"$(npm test)\"")
+        self.refused("echo hi # it's\n$(npm test)")
 
     def test_a_closing_line_with_the_paren_after_the_delimiter_keeps_the_strict_reading(self):
         # blind review round 2: inside $( ) bash ends the body at a line that starts with EOF and has ) after it
