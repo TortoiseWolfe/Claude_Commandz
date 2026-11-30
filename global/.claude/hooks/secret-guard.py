@@ -913,7 +913,10 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                             here = os.path.realpath(os.getcwd())
                         except OSError:
                             return True
-                        if _pattern_reaches(folder, here, cand, strict) or glob_inside(cand, False):
+                        # (a word with any .. in it can leave the working folder, which the part-by-part match from here does not follow: it keeps the old
+                        # "too many matches is a refusal", as the automated security review of the commit pushed for round 2 and blind review round 3 asked.
+                        # Without a .. only the first 500 real matches are checked for a symlink into the folder, the same trade from_bases makes)
+                        if _pattern_reaches(folder, here, cand, strict) or glob_inside(cand, ".." in cand):
                             return True
                 # issue 308: a glob word that is written out to an absolute path (~/, ~user, a brace that holds ~, ../ folded away, the home folder's absolute path, a
                 # glob above home such as /home/*) is also matched part by part against the folder's real parts, as the $HOME form is through from_bases, so it is

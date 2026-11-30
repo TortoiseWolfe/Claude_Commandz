@@ -3063,6 +3063,10 @@ class RuleGHubSendMessageAndReviewRound2(Base):
         with tempfile.TemporaryDirectory() as home:
             self.in_folder(home, 600, lambda: self.allowed(self.SEND))
 
+    def test_the_plain_glob_constant_is_allowed_in_both_classes(self):  # blind review round 3: pins that GLOB reaches nothing by itself
+        self.allowed(self.GLOB)
+        self.allowed(RuleGTriageLoopQuotedSeparators.GLOB)
+
     def test_the_hub_send_message_is_allowed_from_a_small_folder(self):
         with tempfile.TemporaryDirectory() as home:
             self.in_folder(home, 3, lambda: self.allowed(self.SEND))
@@ -3075,6 +3079,22 @@ class RuleGHubSendMessageAndReviewRound2(Base):
             self.blocked("cat .c*/*/*/*", "G")
             self.blocked("cat .c*/a?a/g?ail/*", "G")
             self.blocked("lane.sh --send x \"look in .c*/*/*/*\"", "G")
+        with tempfile.TemporaryDirectory() as home:
+            self.in_folder(home, 3, check)
+
+    def test_a_broad_glob_that_climbs_out_of_the_working_folder_is_still_refused(self):  # automated security review of the round 2 commit
+        def check():
+            for k in range(600):
+                os.makedirs(os.path.join(".config", "z%d" % k, "a"))
+                open(os.path.join(".config", "z%d" % k, "a", "b"), "w").close()  # 600 matches, none in the token folder: the cap is all that stops it
+            os.chdir(os.path.join("d0", "node_modules"))
+            self.blocked("cat ../../.c*/*/*/*", "G")
+            self.blocked("cat ../../.c*/*/*/* | head", "G")
+            self.blocked("lane.sh --send x \"see ../../.c*/*/*/*\"", "G")
+            self.allowed("lane.sh --send x \"see */node_modules/*\"")  # no .. in it: it cannot leave the working folder
+            os.chdir(os.path.join("..", "..", "d1"))
+            self.blocked("cat ../.c*/*/*/*", "G")  # blind review round 3: one folder below home, the pattern climbs to home
+            self.blocked("cat {..,x}/.c*/*/*/*", "G")  # the brace form of the same word
         with tempfile.TemporaryDirectory() as home:
             self.in_folder(home, 3, check)
 
