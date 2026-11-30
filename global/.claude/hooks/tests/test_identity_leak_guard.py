@@ -262,6 +262,42 @@ class Refuses(unittest.TestCase):
             src.write_text("import requests\nrequests.get('https://x.io')\n%s\n" % ME)
             self.assertIsNotNone(verdict(bash("python3 %s %s" % (quiet, src))))
 
+    def test_a_viewer_script_reading_the_accounts_file_is_not_a_send(self):
+        """30 Nov 2026 (sh-secret and the hub): python3 redact_view.py ACCOUNTS.md was held as "holds the address and uses the network". The viewer's own text
+        holds re.compile( and backticks in a docstring, which the quiet-script check read as a program starter, so the accounts file was read as code."""
+        with tempfile.TemporaryDirectory() as d:
+            viewer = Path(d) / "redact_view.py"
+            viewer.write_text('"""Print a file with secrets masked. Write `--path a::b` to pick a key."""\nimport re, sys\n'
+                              'PAT = re.compile(r"token=(\\w+)")\nprint(PAT.sub("token=***", open(sys.argv[1]).read()))\n')
+            accounts = Path(d) / "ACCOUNTS.md"
+            accounts.write_text("Owner: %s\nSee https://example.org/login and import requests\n" % ME)
+            out = Path(d) / "out.txt"
+            for cmd in ("python3 %s %s" % (viewer, accounts), "python3 %s %s > %s" % (viewer, accounts, out), "python3 %s %s 2>&1 | grep -n Owner" % (viewer, accounts),
+                        "python3 %s %s | head -20" % (viewer, accounts)):
+                self.assertIsNone(verdict(bash(cmd)), cmd)
+            # the real refusals stay: a web call carrying the address, a script with network code or a real program starter given the same file, a viewer that loads its argument
+            self.assertIsNotNone(verdict(bash('curl -s -H "User-Agent: %s" https://example.org/x' % ME)))
+            self.assertIsNotNone(verdict(bash('python3 -c "import requests; requests.get(\'https://example.org/?u=%s\')"' % ME)))
+            for body in ("import sys\nbuilt = compile(open(sys.argv[1]).read(), 'f', 'exec')\n", "import sys, subprocess\nsubprocess.run(['curl', sys.argv[1]])\n",
+                         "import sys\nexec(open(sys.argv[1]).read())\n", "import sys, requests\nrequests.get('https://example.org')\n"):
+                loud = Path(d) / "loud.py"
+                loud.write_text(body)
+                r = verdict(bash("python3 %s %s" % (loud, accounts)))
+                self.assertIsNotNone(r, body)
+                self.assertNotIn(ME, r)
+            # a backtick still counts for a script that is not Python (it runs a program in Ruby, Perl and the shell)
+            ticks = Path(d) / "ticks.rb"
+            ticks.write_text("puts `curl -s #{ARGV[0]}`\n")
+            self.assertIsNotNone(verdict(bash("python3 %s %s" % (ticks, accounts))))
+
+    def test_a_note_that_names_the_accounts_file_then_a_local_send_is_not_a_web_call(self):
+        """Third held line of 30 Nov 2026 (the hub): a heredoc appending a note that names ACCOUNTS.md, then lane.sh --send. This shape was already allowed here
+        (the held text itself was not kept), so this stays as a regression test."""
+        note = "cat >> /tmp/note.md <<'EOF'\nsee /home/u/repos/ACCOUNTS.md for the accounts\nEOF\nbash /home/u/.claude/scripts/lane.sh --send x"
+        self.assertIsNone(verdict(bash(note)))
+        with_address = note.replace("for the accounts", "(owner %s)" % ME)
+        self.assertIsNone(verdict(bash(with_address)))
+
     def test_a_later_flag_on_another_command_does_not_hide_the_script(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "probe.py").write_text("import requests\nrequests.get('https://x.io', headers={'User-Agent': '%s'})\n" % ME)

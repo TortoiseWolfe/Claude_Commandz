@@ -110,7 +110,8 @@ NETWORK_CODE = re.compile(
 # A script that starts other programs can reach the network through them, so for the data-file rule it counts as network code.
 STARTS_PROGRAMS = re.compile(
     r"\bsubprocess\b|\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\b|\bPopen\b|\bpty\b|\bctypes\b|\bpexpect\b"
-    r"|\b(?:eval|exec|compile|__import__)\s*\(|\bimportlib\b|\brunpy\b|\bchild_process\b|\bspawn(?:Sync)?\s*\("
+    # (compile( stands for the builtin that builds code, not for re.compile( or regex.compile(, a pattern: 30 Nov 2026, redact_view.py was refused as a program-starter for that)
+    r"|\b(?:eval|exec|__import__)\s*\(|(?<!\bre\.)(?<!\bregex\.)\bcompile\s*\(|\bimportlib\b|\brunpy\b|\bchild_process\b|\bspawn(?:Sync)?\s*\("
     r"|\bexecFile(?:Sync)?\b|\bexecSync\b|\bsystem\s*\(|\bpopen\b|`|%x[\[({]|\bshell_exec\b|\bpassthru\b|\bproc_open\b"
     # a script that can load a file it is handed as code (or reach a program through a loader) is not trusted with data files
     r"|\brequire\b|\bimport\s*\(|\bsys\.path\b|\bexec[lv]p?e?\b|\bpickle\b|\bmarshal\b|\bload_(?:source|module)\b|\bdlopen\b"
@@ -268,7 +269,12 @@ def script_is_quiet(path):
             body = f.read(MAX_SCRIPT_BYTES + 1)
     except OSError:
         return False
-    return len(body) <= MAX_SCRIPT_BYTES and not NETWORK_CODE.search(body) and not STARTS_PROGRAMS.search(body)
+    if path.lower().endswith((".py", ".pyw")):
+        # a backtick starts a program only in a shell, Ruby or Perl script; in Python it is text in a string or a docstring (redact_view.py's own header holds some)
+        body_for_programs = body.replace("`", "")
+    else:
+        body_for_programs = body
+    return len(body) <= MAX_SCRIPT_BYTES and not NETWORK_CODE.search(body) and not STARTS_PROGRAMS.search(body_for_programs)
 
 
 def sinks(cmd, cwd, allowed):
