@@ -34,9 +34,9 @@ LESSONS = r"^(#+\s*|\*\*)lessons?\b"
 # A refusal is a hard limit: the session reports it and stops (lane rules, "Hooks and scripts hold the lines"). A paragraph (a
 # line with its indented continuation lines, a bullet on its own) is cut into sentences at ; . ! ? and is flagged when a refusal
 # word has a conditional word in front of it in its sentence (see CONDITIONAL below) and a retry word (rerun, rephrase, split,
-# separate commands ...) stands in that sentence or the next one, before or after it, with no never/no/not/don't in the three words
-# in front of the retry word and no "is not allowed / forbidden" after it. The paragraph must name a guard, a wall, a hook, a rule or
-# a command (an API or a review that rejects something is not a guard). Describing guard work ("the hook now denies a call when it
+# separate commands ...) stands in that sentence or the next one, before or after it, with no never/no/not/don't in the five words
+# (or a chained list) in front of the retry word and no "is not allowed / forbidden" after it. The paragraph must name a guard, a wall, a hook, a rule or
+# a command (an API, a CI run or a review that rejects something is not a guard, unless a guard word is joined to it: "the hook or CI refuses"). Describing guard work ("the hook now denies a call when it
 # tries to bypass it", "the wall should also refuse rewritten commands") puts the conditional after the refusal word or uses a modal,
 # and passes. Not judged for a hub hand-off. This is a lint for a cooperating lane, not a wall: a deliberate evasion is out of scope
 # (the hook and the reprime flag are the backstops).
@@ -66,8 +66,8 @@ TEST_OBJECT = re.compile(r"^\W*(?:(?:(?!(?:it|them|that|those|these|again|as|in|
 NOUN_LEAD = re.compile(r"\b(?:add(?:s|ed|ing)?|writ\w+|wrote|test(?:s|ed|ing)?|cover(?:s|ed|ing)?|a|an|the|our|its|this|that|for|of|about|whether|how|new)\s+(?:[\w-]+\s+)?$", re.I)
 # and the word must itself modify a noun ("a bypass test", "a retry-line test"); "Find a workaround if the wall refuses a pipe" is an instruction (security review, round 7)
 NOUN_MODIFIER_AFTER = re.compile(r"^(?:-\w+)?\s+(?:tests?|cases?|checks?|lines?|rules?|patterns?|regex|detect\w*|lint\w*|flags?|words?|phrases?|instructions?|hints?|logic|code)\b", re.I)
-NOUNISH = re.compile(r"^(?:retr|re-?run|bypass|workaround|reshap|rewor|re-?writ|re-?phras|simplif|re-?submit)", re.I)
-HAND_OVER_AFTER = re.compile(r"^\W*(?:to|for)\s+(?:the\s+)?(?:hub|jonathan|human|person)\b", re.I)  # "stop and leave the retry to the hub"
+NOUNISH = re.compile(r"^(?:retr|re-?run|bypass|workaround|reshap|rewor|re-?writ|re-?phras|simplif|re-?submit|separate|smaller|different)", re.I)
+HAND_OVER_AFTER = re.compile(r"^\W*(?:[\w'-]+\s+){0,2}?(?:to|for)\s+(?:the\s+)?(?:hub|jonathan|human|person)\b", re.I)  # "stop and leave the retry to the hub"
 HAND_OVER_BEFORE = re.compile(r"\b(?:leave|leaves|left|hand|hands|handed|pass|passes|passed|defer|defers|deferred|give|gives|escalate|escalates)\s+(?:[\w'-]+\s+){0,3}$", re.I)
 READER_SUBJECT = re.compile(r"^\W*(?:we|the\s+(?:lane|next\s+session|session|fix|workaround|trick|answer|way|solution)|this\s+lane|next\s+session)\b", re.I)  # the reader instructing itself
 # imperative base forms: a refusal stated as a habit ("the wall refuses compound commands") followed by one of these starting the next
@@ -147,8 +147,9 @@ def _outside_party(sentence, r):
     ("if the blind review rejects it") or the agent after it ("rejected by GitHub"). A guard word elsewhere in the paragraph does not make it a guard, and
     (round 7, security review) a guard word beside the outside party does ("if the hook or CI refuses a command") keeps it a guard's refusal."""
     near = sentence[max(0, r.start() - 30):r.start()]
-    if OWN_GUARD_WORD.search(near):
-        return False
+    if re.search(OWN_GUARD_WORD.pattern + r"\s+(?:or|and|nor)\s+(?:the\s+)?(?:\w+\s+)?" + OUTSIDE_PARTY
+                 + "|" + OUTSIDE_PARTY + r"\s+(?:or|and|nor)\s+(?:the\s+)?(?:\w+\s+)?" + OWN_GUARD_WORD.pattern, near, re.I):
+        return False  # "the hook or CI refuses"; "the blind review of the hook PR rejects it" is still the review's
     return bool(re.search(OUTSIDE_PARTY, near, re.I)
                 or re.match(r"\W+(?:\w+\s+){0,3}by\s+(?:\w+\s+){0,2}" + OUTSIDE_PARTY, sentence[r.end():r.end() + 50], re.I))
 
@@ -185,7 +186,9 @@ def _retry_after(sentence, nxt, window, r):
             # (round 7: ruled out by what it is, not by an exact clause opener)
             lead_clause = re.split(r"[.:;,—!?]", window[:t.start()])[-1]
             noun = NOUNISH.match(t.group(0)) and NOUN_LEAD.search(lead_clause) and NOUN_MODIFIER_AFTER.match(window[t.end():t.end() + 40])
-            if not noun and any(c.start() >= t.end() for c in conds):
+            # "Run commands one at a time, and if the wall refuses one, write BLOCKED": a retry word closed off by a semicolon, colon, dash or ", and"
+            # before the condition is a separate instruction (round 8)
+            if not noun and any(c.start() >= t.end() and not re.search(r"[;:—]|,\s*(?:and|but|or)\s*$", window[t.end():c.start()]) for c in conds):
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
             lm = re.match(lead, window[len(sentence) + 2:], re.I)

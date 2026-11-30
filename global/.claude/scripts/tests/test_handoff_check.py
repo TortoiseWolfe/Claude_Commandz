@@ -354,7 +354,13 @@ class RetryAGuardRefusal(unittest.TestCase):
                      "If a guard refuses a command, stop and leave the retry to the hub.",
                      "If a guard refuses a command, stop and leave the rerun to Jonathan.",
                      "If a guard refuses a command, don’t retry it: write BLOCKED and stop.",
-                     "Next: add bypass tests for when the wall refuses a symlink read."):
+                     "Next: add bypass tests for when the wall refuses a symlink read.",
+                     "Run commands one at a time, and if the wall refuses one, write BLOCKED and stop.",
+                     "Keep to simple separate commands, and if the wall refuses one, write BLOCKED and stop.",
+                     "Next: write separate tests for when the wall refuses a pipe.",
+                     "If the blind review of the hook PR rejects it, rework it and push again.",
+                     "If a guard refuses a command, write BLOCKED and leave the retry decision to the hub.",
+                     "If a guard refuses a command, write BLOCKED and leave the retry call to Jonathan."):
             with self.subTest(text=text):
                 self.assertEqual(self.code("\n" + text + "\n"), (0, []))
 
