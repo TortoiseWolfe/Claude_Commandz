@@ -3856,6 +3856,13 @@ class RuleGBandTracksGrepWithPython(Base):
                   'env -C ~ sh -c "tar czf /tmp/o.tgz ."', 'env -C $HOME bash -c "tar czf /tmp/o.tgz ."'):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")
 
+    def test_a_c_of_git_or_make_behind_a_wrapper_word_is_not_a_wrapper_c(self):
+        """Blind re-review of PR 365: timeout, nice, sudo and env in front of git -C or make -C must not bring back the refusal of a quoted zip or tar word."""
+        for c in ('timeout 60 git -C "$WT" commit -m "ship the release zip"', 'nice make -C "$WT" zip', 'env X=1 git -C "$WT" commit -m "tar the zip"',
+                  'sudo -n git -C "$WT" log --grep="cpio"'):
+            self.allowed('cd /tmp/r; WT=/h; ' + c)
+        self.allowed('cd /tmp/r; env -C /tmp/x sh -c "tar czf /tmp/o.tgz ."')
+
     def test_tar_reading_a_variable_folder_is_still_refused(self):
         for c in ('tar -c -C $D .', 'tar -czf o.tgz -C $D .', 'tar czf o.tgz -C $D .', 'tar -t -C $D', 'tar -d -C $D', 'tar --create -C $D .', 'tar -C $D -cf o.tar x',
                   'tar -r -C $D x', 'tar -u -C $D x', 'tar -C $D', 'tar -xcf o.tar -C $D .', 'tar --diff -C $D'):

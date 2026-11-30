@@ -1073,13 +1073,15 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             first_arch.setdefault(word_group(k), k)
     for i, w in enumerate(words):
         ai = first_arch.get(word_group(i))
-        if ai is None and word_group(i) == -1 and first_arch and own_lead not in ("git", "make", "gmake"):
+        # (blind re-review: a git or make that stands anywhere before this -C owns it, behind timeout, nice, sudo or env too, not only as the lead word)
+        if ai is None and word_group(i) == -1 and first_arch and own_lead not in ("git", "make", "gmake") \
+                and not any(os.path.basename(x) in ("git", "make", "gmake") for x in words[ci:i]):
             # blind review of PR 365 (third round): a wrapper's own -C (env -C ~ sh -c "tar czf o.tgz .") names the folder the quoted archiver packs
             ai = min(first_arch.values())
         if ai is None:
             continue
         alead = os.path.basename(words[ai])
-        if own_lead in ("git", "make", "gmake") and word_group(i) == -1 and i < ai:
+        if word_group(i) == -1 and i < ai and (own_lead in ("git", "make", "gmake") or any(os.path.basename(x) in ("git", "make", "gmake") for x in words[ci:i])):
             continue
         if w in ("-C", "--directory") and i + 1 < len(words):
             start, after, holder = words[i + 1], i + 2, i + 1
