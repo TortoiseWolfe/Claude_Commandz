@@ -1215,6 +1215,19 @@ policy_model() {  # <model> <name> <prompt-file> <recorded reason>
   echo sonnet
 }
 
+# Keep the first N characters of each line (issue 159). `cut -c` counts bytes, so a screen line holding "·", "✔" or a box character could be cut
+# in half and the page then failed to decode. This decodes the bytes itself (bad bytes become U+FFFD), so it gives the same answer in any locale.
+cut_chars() {  # cut_chars <N>   (reads stdin)
+  python3 -I -c 'import sys
+n = int(sys.argv[1])
+data = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+lines = data.split("\n")
+if lines[-1] == "":
+    lines.pop()
+out = "".join(line[:n] + "\n" for line in lines)
+sys.stdout.buffer.write(out.encode("utf-8"))' "$1"
+}
+
 # Default effort for a Claude model: high (sonnet, opus, fable); haiku none (prints nothing).
 default_effort() {
   case "$1" in
@@ -1669,10 +1682,10 @@ if [ "$mode" = status ]; then
       elif command grep -aqE 'Credit balance too low|API Error' <<<"$pane"; then state=error
       elif pane_spinner "$pane"; then state=working
       else state=idle; fi
-      last="$(command grep -av '^[[:space:]]*$' <<<"$pane" | command grep -avE '^[[:space:]]*[─━═]+[[:space:]]*$|⏵|🐢|^[[:space:]]*❯|esc to|Enter to confirm|Not now|Don.t show again|Teach auto mode|Auto mode works' | tail -1 | sed 's/^[[:space:]]*//' | cut -c1-80 || true)"
+      last="$(command grep -av '^[[:space:]]*$' <<<"$pane" | command grep -avE '^[[:space:]]*[─━═]+[[:space:]]*$|⏵|🐢|^[[:space:]]*❯|esc to|Enter to confirm|Not now|Don.t show again|Teach auto mode|Auto mode works' | tail -1 | sed 's/^[[:space:]]*//' | cut_chars 80 || true)"
       sug=""
       if [ "$state" = idle ]; then
-        sug="$(pane_input_text dim "$pane_e" | cut -c1-120)"
+        sug="$(pane_input_text dim "$pane_e" | cut_chars 120)"
         [ -z "$sug" ] || sug="  suggestion: \"$sug\""
       fi
       printf '%-18s report:%-3s %-7s %s%s\n' "$w" "$wrote" "$state" "$last" "$sug"
@@ -1684,7 +1697,7 @@ if [ "$mode" = status ]; then
       # A hand-off newer than the report (or with no report) is the lane's latest word: show its Done and Next first lines, read by the
       # same rules as hub_digest.py, so a recycled lane's state is visible here without opening its folder.
       if [ -n "${rep:-}" ] && [ -s "$(dirname "$rep")/handoff.md" ] && { [ ! -e "$rep" ] || [ "$(dirname "$rep")/handoff.md" -nt "$rep" ]; }; then
-        hand="$(python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lane_handoff_summary.py" "$(dirname "$rep")/handoff.md" 2>/dev/null | cut -c1-300 || true)"
+        hand="$(python3 -I "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lane_handoff_summary.py" "$(dirname "$rep")/handoff.md" 2>/dev/null | cut_chars 300 || true)"
         [ -z "$hand" ] || printf '    hand-off (newer than report): %s\n' "$hand"
       fi
     done < <(tmux list-windows -t "$SESSION" -F '#{window_name}')

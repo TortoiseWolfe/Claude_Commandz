@@ -84,6 +84,21 @@ class BigOutputTest(unittest.TestCase):
                             capture_output=True, text=True, env=env)
         self.assertEqual(r2.stdout, BIG)
 
+    def test_a_half_cut_character_on_stdin_never_stops_the_page(self):
+        # Issue 159: a screen line cut by bytes upstream left half of a multi-byte character; strict decoding crashed `lane.sh --status`.
+        env = dict(os.environ, AFA_BIG_OUT="1")
+        tool = str(HERE.parent / "big_output.py")
+        cut = "state · ✔ ok\n".encode("utf-8") + "lane ✔".encode("utf-8")[:-1] + b"\n"   # the last character is missing its final byte
+        r = subprocess.run([sys.executable, "-I", tool, "--name", "board", "--folder", self.tmp], input=cut, capture_output=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.decode("utf-8")
+        self.assertIn("state · ✔ ok", out)
+        self.assertIn("�", out)
+        big = cut * 600   # over the limit: the file path is written with the same replacement
+        r2 = subprocess.run([sys.executable, "-I", tool, "--name", "board", "--folder", self.tmp], input=big, capture_output=True, env=env)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("state · ✔ ok", r2.stdout.decode("utf-8"))
+
     # ---- latest mode and pruning ----
     def names(self):
         return sorted(os.listdir(self.tmp))
