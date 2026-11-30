@@ -146,6 +146,21 @@ class QuotedMessageText(base.Fixture):
                      '--send -n "cp a ~/.claude/no-ai-wall/no_ai_wall.py"'):
             self.refused("%s %s" % (lane, tail))
 
+    def test_a_redirect_target_that_looks_like_a_message_option_is_a_path(self):
+        # blind review of 30 Nov: `git commit > -m"/../.claude/no-ai-wall/x"` writes to a file named -m... (a folder -m holds the way up), so the
+        # quoted text is a path, not a message. The wall must keep reading it.
+        up = "/../../home/.claude/no-ai-wall/no_ai_wall.py"  # from work/<folder>/ up to the fake home's wall folder
+        for name in ("-m", "--message", "-qam", "-b", "-t"):
+            os.makedirs(os.path.join(self.work, name), exist_ok=True)
+        for head in ("git commit >", "git commit 2>", "git commit &>", "git commit >&", "git commit >>", "git commit >|", "git commit -q >"):
+            self.refused('%s -m"%s"' % (head, up))
+        self.refused('git commit > --message"%s"' % up)
+        self.refused('git commit > -qam"%s"' % up)
+        self.refused('gh pr create > -b"%s"' % up)
+        self.refused('gh pr create > -t"%s"' % up)
+        # the plain forms around a real redirect after the message still pass
+        self.allowed('git commit -m "a <b@c.d>" > /dev/null')
+
     def test_a_docker_run_that_tars_a_worktree_and_runs_tests_is_allowed(self):
         # 30 Nov: a test run in a container (the worktree mounted read-only, copied with tar inside the container's own folders, then pytest)
         # was refused as a search into the list. No path in it is listed, so it must pass. Fake folders only.

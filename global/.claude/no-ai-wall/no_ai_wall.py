@@ -1688,6 +1688,16 @@ _GH_MESSAGE_OPTION = re.compile(r"(?:^|\s)(?:-[bt]|--body|--title|--comment|-c)(
 _LANE_SH = (".claude", "scripts", "lane.sh")
 
 
+def _is_option_word(option, text):
+    """True when `text` (the command's text up to a quoted text's opening quote) ends in a real argument word matched by `option`: not the
+    operand of a redirect (`git commit > -m"..."` writes to a file named -m...), which is a path and never a message."""
+    m = option.search(text)
+    if not m:
+        return False
+    lead = text[:m.start()].rstrip()
+    return not lead.endswith((">", "<", ">&", "<&", ">|"))
+
+
 def _message_spans(command, cmd):
     """The quoted texts of one command (cmd, as _quoted_text_as_text read it) that are only a message: free text a program stores or
     sends along and never runs or opens as a file (issue: the wall read the `>` that closes `<noreply@anthropic.com>` in a commit message as
@@ -1723,11 +1733,11 @@ def _message_spans(command, cmd):
             i += 2  # `git -C dir`: the only option that may stand before the subcommand
         if i >= len(words) or words[i] not in _GIT_MESSAGE_COMMANDS:
             return []
-        return [s for s, t in zip(spans, before) if _GIT_MESSAGE_OPTION.search(t)]
+        return [s for s, t in zip(spans, before) if _is_option_word(_GIT_MESSAGE_OPTION, t)]
     if words[0] == "gh" and not shell_run:
         if len(words) < 3 or (words[1], words[2]) not in _GH_MESSAGE_COMMANDS:
             return []
-        return [s for s, t in zip(spans, before) if _GH_MESSAGE_OPTION.search(t)]
+        return [s for s, t in zip(spans, before) if _is_option_word(_GH_MESSAGE_OPTION, t)]
     if "_" not in words[0] and os.path.normpath(expand(words[0])) == os.path.join(home(), *_LANE_SH):
         # only the exact form `lane.sh --send NAME "TEXT"`: --send first, a plain lane name, then ONE quoted text as the last word, no option
         # anywhere; any other shape (a flag, a second text, a glued quote) leaves the whole command read as before
