@@ -1271,7 +1271,8 @@ class QuotesAreReadTheWayBashReadsThem(Base):
     def test_a_redirection_before_the_command_word_is_not_the_command(self):
         """Blind review round 2 of PR 360: x=1>y npm ci was refused on main (one token, an assignment) and a split must not hide npm."""
         for command in ("x=1>y npm ci", "CI=1>/dev/null npm test", "env A=1>x npm ci", "nice -n5>x npm ci", "sudo -u root>log npm ci",
-                        ">log npm ci", "2>/dev/null npm ci", "> log npm ci", "npm >& out test", "npm 2>&1 test"):
+                        ">log npm ci", "2>/dev/null npm ci", "> log npm ci", "npm >& out test", "npm 2>&1 test",
+                        "<> f npm ci", ">| f npm ci", "{x}>f npm ci", "npm {x}>f test", "npm <> f test", "npm >| f test"):
             with self.subTest(command=command):
                 self.refused(command)
         for command in ("x=1>y echo hi", ">log docker run node npm ci", "echo hi 2>&1"):

@@ -206,7 +206,7 @@ class _Redirection(str):
 
 
 _REDIR_MARK = "\ue000"  # put before an unquoted redirection word so that it survives shlex, which takes quotes off
-_OPERATOR_START = re.compile(r"^(?:\d*|&)(?:>&|<&|>>?|<<?<?)")
+_OPERATOR_START = re.compile(r"^(?:\d*|&|\{\w+\})(?:>&|<&|<>|>\||>>?|<<?<?)")
 
 
 def _space_redirections(segment):
@@ -215,8 +215,8 @@ def _space_redirections(segment):
     Each word that then starts with an operator outside quotes is marked, so a quoted ">x" is never taken for a redirection."""
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), segment)
     for m in reversed(list(re.finditer(r"(?<=[^\s<>&\\])(?=&>|[<>])", plain))):
-        if re.search(r"(?:^|\s)\d+$", plain[:m.start()]):
-            continue  # 2>&1, 1>x: the digits are the descriptor, part of the operator
+        if re.search(r"(?:^|\s)(?:\d+|\{\w+\})$", plain[:m.start()]):
+            continue  # 2>&1, 1>x, {fd}>x: the digits or the {name} are the descriptor, part of the operator
         segment = segment[:m.start()] + " " + segment[m.start():]
     segment = segment.replace(_REDIR_MARK, "_")
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), segment)
@@ -226,7 +226,7 @@ def _space_redirections(segment):
     return segment
 
 
-_REDIRECTION_WORD = re.compile(r"^(?:\d*|&)(?:>&|<&|>>?|<<?<?)(.*)$", re.S)
+_REDIRECTION_WORD = re.compile(r"^(?:\d*|&|\{\w+\})(?:>&|<&|<>|>\||>>?|<<?<?)(.*)$", re.S)
 
 
 def _without_redirections(words):
@@ -460,6 +460,7 @@ def mask(text):
 def split_segments(text):
     """Split a command line at the separators outside quotes."""
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), text)
+    plain = plain.replace(">|", ">_")  # >| is one redirection operator (noclobber), not a pipe
     segments = []
     last = 0
     for m in SEPARATOR.finditer(plain):
