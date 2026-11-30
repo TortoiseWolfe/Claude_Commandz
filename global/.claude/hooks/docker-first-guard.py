@@ -699,7 +699,14 @@ def shift_ambiguous(text):
     """True when a << stands after a $[ , ${ or (( that is not closed on its own line: bash may read it as a
     shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
     would be hidden or read wrongly."""
-    plain = mask(text)
+    # Finding a context must blank strictly less than bash does: a context hidden here lets a strip happen. So no comment and no
+    # arithmetic is blanked (bash reads $(true)#$(( as a word, not a comment), and the only text blanked is complete plain strings
+    # on the first line, and only when that line holds no backslash (\' opens no string in bash). Later lines are read as written.
+    head, newline, rest = text.partition("\n")
+    if "\\" not in head:
+        # the third form is the text of a double-quoted string up to the $( that opens a substitution in it (a message's title)
+        head = re.sub(_PLAIN_SQ + "|" + _PLAIN_DQ + r"|\"(?:[^\"\\$`]|\$[A-Za-z_]\w*)*(?=\$\()", lambda m: " " * len(m.group(0)), head)
+    plain = head + newline + rest
     context = SHIFT_CONTEXT.search(plain)
     return bool(context and SHIFT_OP.search(plain, context.end()))
 

@@ -742,6 +742,15 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("a[1<<2]=5\nNPM test\n2]=5")
         self.allowed("a[1<<2]=5\necho hello\n2]=5")
 
+    def test_a_comment_mark_inside_a_word_hides_no_arithmetic_context(self):
+        # blind review round 10: bash reads $(true)#$(( as a word, mask() as a comment
+        self.refused("echo $(true)#$((\n1<<A))\nnpm test\nA")
+        self.refused("echo x\r#$((\n1<<A))\nnpm test\nA")
+        self.refused("echo \\ #$((\n1<<A))\nnpm test\nA")
+        self.refused("echo \\' [ '\n1<<A\nnpm test\nA\n'")
+        self.refused("cat <<E\n'\nE\na[1<<2]=5\nnpm test\n2]=5\n'")
+        self.allowed("git commit -m \"[WIP] fix $(cat <<'EOF'\nnpm test is how it runs\nEOF\n)\"")
+
     def test_a_heredoc_glued_to_a_word_or_an_assignment_is_still_a_heredoc(self):
         # security review of round 7: the body's lone quote must not open a string over the lines after it
         self.refused("cat a1<<EOF\n'\nEOF\nnpm test\necho \"'\"")
