@@ -635,8 +635,11 @@ def _operator_is_live(before):
             sq = True
         elif c == '"':
             dq = True
-        elif c == "#" and (i == 0 or before[i - 1] in " \t;&|()"):
-            return False
+        elif c == "#" and (i == 0 or before[i - 1] in " \t;&|()\n"):
+            nl = before.find("\n", i)
+            if nl < 0:
+                return False  # the comment runs to the end of the text: the operator stands in it
+            i = nl  # a comment on an earlier line ends at its newline (the text may hold several lines, review of #367)
         i += 1
     return not (sq or dq)
 
@@ -666,7 +669,8 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
         if line[m.end():m.end() + 1] not in ("", " ", "\t", "|", ";", "&", "<", ">", ")"):
             receiver = None  # text glued to the end word (<<E"O"F is the word EOF to bash): where the body ends is not ours to say, so it is kept and judged (security review of #367)
-        if not _operator_is_live(line[:m.start()]):
+        # (a quote opened on an earlier line runs on to this one: the text kept so far, bodies already dropped left out, counts as well; blind review of #367)
+        if not _operator_is_live("\n".join(out[:-1] + [line[:m.start()]])):
             receiver = None  # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body (security review of #367)
         if m.group(3) is not None and "\\" in m.group(3):
             receiver = None  # bash drops the backslash of a double-quoted end word (<<"E\$F" ends at a line E$F), so the end line is not the one we found: keep and judge the body

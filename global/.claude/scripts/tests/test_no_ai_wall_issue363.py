@@ -90,6 +90,18 @@ class PythonHeredocText(base.Fixture):
         self.allowed(self.doc("python3 -I -", after=" # a trailing note"), self.tmp)
         self.allowed("echo a#b; " + self.doc("python3 -I -"), self.tmp)
 
+    def test_a_quote_opened_on_an_earlier_line_makes_the_operator_no_heredoc(self):
+        """Blind review of the third round: `echo 'a` opens a quote that runs to the next one, so the `<<EOF` on the second line is inside the string and
+        `grep -r x .` runs after the closing quote; the wall looked only at the operator's own line and dropped it as a python body."""
+        for quote in ("'", '"'):
+            for receiver in ("python3 -I -", "cat"):
+                self.refused("echo %sa\n%s <<EOF\n%s; grep -r x .\nEOF" % (quote, receiver, quote), self.tmp)
+
+    def test_a_closed_quote_or_a_comment_on_an_earlier_line_leaves_the_heredoc_a_heredoc(self):
+        self.allowed("echo 'a'\n" + self.doc("python3 -I -"), self.tmp)
+        self.allowed("echo \"it's\"\n" + self.doc("python3 -I -"), self.tmp)
+        self.allowed("# don't mind this\n" + self.doc("python3 -I -"), self.tmp)
+
     def test_python_piped_into_a_shell_is_still_read_as_its_receiver_gets_it(self):
         for after in (" | bash", " | sh", " | xargs"):
             self.refused(self.doc("python3 -I -", after=after), self.tmp)
