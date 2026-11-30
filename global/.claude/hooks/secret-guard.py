@@ -669,6 +669,33 @@ def _command_index(words):
     return i
 
 
+def _tar_only_extracts(words, lead):
+    """True when the archiver is tar and its mode is extract alone: x or --extract or --get, none of create, list, append, update, diff or concatenate
+    (c t r u d A, --create --list --append --update --diff --compare --catenate --concatenate). The mode is read from the old-style first word (tar xf a) and from
+    every single-dash cluster; a long option that is not a plain word of this list is not read, so the answer is False. Extraction writes into the -C folder
+    and reads only the archive, which another check names."""
+    if lead not in ("tar", "gtar", "bsdtar"):
+        return False
+    letters = ""
+    long_extract = False
+    for k, w in enumerate(words[1:], 1):
+        if w == "--":
+            break
+        if w.startswith("--"):
+            name = w[2:].split("=", 1)[0]
+            if name in ("create", "list", "append", "update", "diff", "compare", "catenate", "concatenate", "delete", "test-label", "to-command"):
+                return False
+            if name in ("extract", "get"):
+                long_extract = True
+        elif w.startswith("-") and re.fullmatch(r"-[A-Za-z]+", w):
+            letters += w[1:]
+        elif k == 1 and re.fullmatch(r"[A-Za-z]+", w):
+            letters += w
+    if any(c in letters for c in "ctrudA"):
+        return False
+    return "x" in letters or long_extract
+
+
 def _is_cd_segment(seg):
     try:
         words = shlex.split(seg, posix=True)
@@ -691,12 +718,32 @@ def _runs_script_file(words, i):
     return j < len(words) and bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.(?:py|pl|js|mjs|rb)", words[j])) and ".." not in words[j].split("/")
 
 
-def _feeds_shell(text, ignore=(), scripts=False):
+def _inline_head_ok(words, i, segs, ops, k):
+    """Hub job, 30 Nov 2026 (band-tracks, 4:09 PM): `python3 [-I -u ..] -c CODE` that stands first in its own command (after a ; & newline or the start, never
+    behind a | or |&), with no redirection of its own, reads nothing a grep or echo printed, so a quoted grep pattern earlier in the text is still only text. The
+    code is its own argument and is read as it stands. Anything else (python3 -, -m, -i, a heredoc, a here-string, a pipe in) is not covered."""
+    if words[i] not in ("python", "python3"):
+        return False
+    j = i + 1
+    while j < len(words) and re.fullmatch(r"-[IuBEsSqO]+", words[j]):
+        j += 1
+    if not (j < len(words) and words[j] == "-c" and j + 1 < len(words)):
+        return False
+    if re.search(r"[<>]", segs[k]):  # a redirection of any kind: not read here
+        return False
+    op = ops[k]
+    if op in ("", ";", "\n"):
+        return True
+    return op == "&" and (segs[k - 1].strip() != "" or ops[k - 1] != "|")
+
+
+def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
     scripts: an interpreter run on a plain script file is not counted either (the same trigger reading; hub case 4, 29 Nov 2026: python3 ~/.claude/scripts/hub_digest.py
     --full > file, then awk over the file, armed the wide glob-option check through the awk program's own ( and |)."""
-    for seg in split_segments(text):
+    segs, ops = split_segments_ops(text)
+    for k, seg in enumerate(segs):
         try:
             words = shlex.split(seg, posix=True)
         except ValueError:
@@ -712,6 +759,8 @@ def _feeds_shell(text, ignore=(), scripts=False):
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
             if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i):
+                continue
+            if inline_heads and _inline_head_ok(words, i, segs, ops, k):
                 continue
             return True
     return False
@@ -928,6 +977,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         else:
             continue
         if "$" in start or "`" in start:
+            if _tar_only_extracts(words, lead) and "`" not in start and "$(" not in start:
+                continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
             return True  # a folder this text does not say
         base_dir = os.path.expanduser(gmail_norm(start))
         if not base_dir.startswith("/"):
@@ -2724,7 +2775,7 @@ def _blank_data_args(cmd):
         return None
     blanked = "".join(out)
     # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()), scripts=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()), scripts=True, inline_heads=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
