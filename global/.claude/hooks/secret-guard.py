@@ -900,8 +900,24 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if cand and ("/" in cand or cand.startswith(("~", "."))):
                 if inside(cand):
                     return True
-                if GMAIL_GLOB.search(cand) and glob_inside(cand):
-                    return True
+                if GMAIL_GLOB.search(cand):
+                    if cand.startswith(("/", "~")):
+                        if glob_inside(cand):
+                            return True
+                    else:
+                        # hub case, 29 Nov 2026 (the hub's lane.sh --send message, refused only when the hook ran in ~/repos): a relative glob such as */node_modules/*
+                        # in the text of a message matches thousands of files from a big folder, and "too many matches" was a refusal. It is matched part by part against
+                        # the folder's real parts from the working folder instead (nothing walked), and the first 500 real matches are still checked for a symlink,
+                        # as from_bases does.
+                        try:
+                            here = os.path.realpath(os.getcwd())
+                        except OSError:
+                            return True
+                        # (a word with any .. in it can leave the working folder, which the part-by-part match from here does not follow: it keeps the old
+                        # "too many matches is a refusal", as the automated security review of the commit pushed for round 2 and blind review round 3 asked.
+                        # Without a .. only the first 500 real matches are checked for a symlink into the folder, the same trade from_bases makes)
+                        if _pattern_reaches(folder, here, cand, strict) or glob_inside(cand, ".." in cand):
+                            return True
                 # issue 308: a glob word that is written out to an absolute path (~/, ~user, a brace that holds ~, ../ folded away, the home folder's absolute path, a
                 # glob above home such as /home/*) is also matched part by part against the folder's real parts, as the $HOME form is through from_bases, so it is
                 # seen on a machine where the folder does not exist and not only where the real glob finds a file (review of PR 318)
@@ -1680,6 +1696,127 @@ def _mask_quoted_substitutions(text, inners=None):
     return "".join(out)
 
 
+_INERT_SEPARATORS = ";&|(){}!\n"
+# text that can rebind what echo or grep is (a PATH assignment, hash, alias, enable, a function, a link or a copy of a program, BASH_CMDS) or that writes
+# output to a file or through tee (a script planted here and run later) keeps every separator (security review of PR 324)
+_INERT_UNSAFE = re.compile(r"(?<![\w.-])(?:PATH|BASH_CMDS|BASH_ALIASES|ENV|BASH_ENV)=|(?<![\w.-])(?:hash|alias|enable|function|ln|cp|mv|install|tee|dd|coproc|mapfile|readarray|read|exec|trap)(?![\w-])"
+                           r"|>>?\|?(?![ \t]*(?:&[0-9-]|/dev/null(?![\w/.-])))|&>|" + FUNCTION_DEFINITION.pattern)
+
+
+def _brace_with_quote(text):
+    """True when a ${..} holds a quote or a backslash: bash starts a nested quote there, so where a double-quoted word ends is not what a plain quote reader says
+    (the blind review of PR 324: echo "${x:-"'"}"; $s -s $o hid a real ; as quoted text)."""
+    for m in re.finditer(r"\$\{", text):
+        depth, end = 1, -1
+        for k in range(m.end(), len(text)):  # the matching }, counting nested { } (round 2 of the review: echo "${x:-${y}"'"}"; ... closed at the first })
+            if text[k] == "{":
+                depth += 1
+            elif text[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = k
+                    break
+        if end < 0 or re.search(r"[\"'\\]", text[m.end():end]):
+            return True
+    return False
+
+
+def _inert_quoted_separators(text):
+    """text (as typed, with the $(..) spans already $S) where every ; & | ( ) { } ! and newline that bash reads as plain text is written as _: the ones
+    inside single quotes, inside double quotes and after a backslash outside quotes. Stripping the quote characters afterwards (OPTION_SETTER's
+    reading) otherwise turns the ) of a quoted grep pattern ("\\.worktrees/$n\\( \\|$\\)" $S/lanes.txt) into a subshell close in front of $S, a variable
+    command word (hub-triage's worktree loop, 29 Nov 2026, refused five times). The quotes are placed the way _mask_quoted_substitutions places them (a
+    \\ skips its next character outside single quotes, a single quote ends at the next single quote); a closing quote that is not found returns text as it was,
+    so the caller reads it the old way.
+    Only the words of echo, grep, egrep and fgrep (DATA_ARG_COMMANDS: the command word is plain text and starts its simple command, outside any ( ) group) are
+    changed: a quoted word of sed, awk, bash -c or eval can be code, and its text keeps every separator. Text that feeds a shell (echo "a; $s -s b" | bash, a
+    bash or source segment anywhere) is returned as it was, as is text with a ( or { that opens a group around such a word."""
+    if _feeds_shell(text) or _INERT_UNSAFE.search(text) or _brace_with_quote(text):
+        return text
+    out, i, n = [], 0, len(text)
+    first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0
+    bare_op = -1  # where the last < or > that is a bare operator (not escaped, not quoted) stood: a & or | right behind it is part of <& >& >|, anything else is a separator
+    prefix = ("do", "then", "else", "elif", "if", "while", "until", "time", "!", "{")
+
+    def end_word():
+        nonlocal first, cmd_word, word, word_ok, in_word
+        if in_word:
+            if first and not (word_ok and (word in prefix or re.match(r"[A-Za-z_]\w*=", word))):
+                cmd_word = word if word_ok else ""
+                first = False
+            word, word_ok, in_word = "", True, False
+
+    def inert():  # the quoted word being read is text of echo or grep at the top level
+        return not first and cmd_word in DATA_ARG_COMMANDS and depth == 0
+
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            end_word()
+            out.append(c)
+            i += 1
+        elif c in ";&|\n" and not (c in "&|" and i and bare_op == i - 1):
+            end_word()
+            first, cmd_word = True, None
+            out.append(c)
+            i += 1
+        elif c == "(":
+            end_word()
+            depth += 1
+            first, cmd_word = True, None
+            out.append(c)
+            i += 1
+        elif c == ")":
+            end_word()
+            depth = max(0, depth - 1)
+            first, cmd_word = True, None
+            out.append(c)
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            in_word, word_ok = True, False
+            out.append(c + ("_" if nxt in _INERT_SEPARATORS and inert() else nxt))
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return text
+            in_word, word_ok = True, False
+            body = text[i + 1:j]
+            out.append("'" + ("".join("_" if ch in _INERT_SEPARATORS else ch for ch in body) if inert() else body) + "'")
+            i = j + 1
+        elif c == '"':
+            make_inert = inert()
+            in_word, word_ok = True, False
+            out.append(c)
+            i += 1
+            while True:
+                if i >= n:
+                    return text
+                c = text[i]
+                if c == '"':
+                    out.append(c)
+                    i += 1
+                    break
+                if c == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    out.append(c + ("_" if make_inert and nxt in _INERT_SEPARATORS else nxt))
+                    i += 2
+                else:
+                    out.append("_" if make_inert and c in _INERT_SEPARATORS else c)
+                    i += 1
+        else:
+            in_word = True
+            if c in "$`*?[<>":
+                word_ok = False  # a variable, a glob or a redirection: not a plain command word
+            if c in "<>":
+                bare_op = i
+            word += c
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _drop_word_end_dollar(t):
     """A $ right in front of a quote that ends its word ('(glb)$', then a space, ; & | ) or an escaped quote, or the end) is the last character of a quoted word
     and not a variable; stripping the quotes would join it to what follows ($'..' words are decoded elsewhere). A glued quote ('a;$'"s -s x") keeps the $."""
@@ -1707,7 +1844,7 @@ def _option_setter_hit(text, depth=0):
     # Placed text has no $'..' or $".." word outside quotes (the masker returns None for one), so a $ right in front of a quote is the last character of
     # a quoted word ('(glb)$', a grep pattern) and not a variable: it is dropped before the quotes are, or the quote stripping turns "($'" into "($",
     # a variable as the command word (hub case 11, 29 Nov 2026: a grep pattern ending in $ after a for-loop over $(..) switched the check on).
-    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(masked))):
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(_inert_quoted_separators(masked)))):
         return True
     return any(_option_setter_hit(s, depth + 1) for s in inners)
 
@@ -1824,6 +1961,7 @@ def _blank_data_args(cmd):
         word_ok = True     # the word so far is plain text (no quote, $, \\ or glob)
         cmd_word = None    # the finished first word of this simple command, when plain
         in_word = False
+        bare_op = -1       # where the last < or > that is a bare operator (not escaped, not quoted) stood: only a & or | right behind that one is part of <& >& >|
 
         def end_word():
             nonlocal first, word, word_ok, cmd_word, in_word
@@ -1845,8 +1983,9 @@ def _blank_data_args(cmd):
                 end_word()
                 out.append(ch)
                 i += 1
-            elif ch in "&|" and i and cmd[i - 1] in "<>":
+            elif ch in "&|" and i and bare_op == i - 1:
                 # >| and >& (also <&): part of a redirection, the word after it is a file or a descriptor, not a new command
+                # (an escaped \< or a quoted '<' is text, so the & behind it puts the command in the background: round 2 of the review of PR 324)
                 in_word, word_ok = True, False
                 word += ch
                 out.append(ch)
@@ -1939,6 +2078,8 @@ def _blank_data_args(cmd):
                 in_word = True
                 if not (ch.isalnum() or ch in "_-."):
                     word_ok = False
+                if ch in "<>":
+                    bare_op = i
                 word += ch
                 out.append(ch)
                 i += 1
