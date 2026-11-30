@@ -120,6 +120,13 @@ class Staleness(unittest.TestCase):
         self.assertIn("main", line)
         self.assertIn("update the branch and let CI run again", line)
 
+    def test_a_tip_at_the_very_second_the_checks_started_is_not_stale(self):
+        self.assertIsNone(merge_gate.stale_line(pr([run("a")]), "1111111122222222", CHECKS_STARTED))
+
+    def test_ghs_zero_time_counts_as_no_start_time(self):
+        line = merge_gate.stale_line(pr([run("a", started="0001-01-01T00:00:00Z")]), *BASE_OLD)
+        self.assertIn("did not report", line)
+
     def test_checks_with_no_start_time_cannot_be_trusted(self):
         self.assertTrue(merge_gate.stale_line(pr([run("a", started=None)]), *BASE_OLD).startswith("STALE:"))
 

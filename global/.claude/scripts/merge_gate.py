@@ -17,7 +17,7 @@ against the base as it is now. When the verdict would be GREEN, the gate reads t
 commit time with the earliest start time among the checks. A tip newer than the checks, or checks with no start time, prints
   STALE: checks started <time>, <base> is now <sha> (<time>); update the branch and let CI run again
 and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
-passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen.
+passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
 
 Exit codes: 0 = GREEN (or already MERGED); 1 = anything else, STALE included; 2 = could not read the PR or its base branch.
 Counting: a check passes when its conclusion is SUCCESS. SKIPPED and NEUTRAL count as skips and block (a skipped job means the suite
@@ -110,6 +110,8 @@ def when(text):
         d = datetime.datetime.fromisoformat((text or "").replace("Z", "+00:00"))
     except ValueError:
         return None
+    if d.year < 1900:   # gh writes a missing time as 0001-01-01T00:00:00Z
+        return None
     return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
 
 
@@ -143,7 +145,7 @@ def fetch_base(repo, base):
 
 def fetch(number, repo):
     gh = os.environ.get("GH", "gh")
-    cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName,headRefOid"]
+    cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName"]
     if repo:
         cmd += ["-R", repo]
     try:
