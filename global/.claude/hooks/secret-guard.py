@@ -403,14 +403,37 @@ def gmail_words(seg):
 LANE_SH = "~/.claude/scripts/lane.sh"  # the installed lane tool: only this file, found by its real path, gets the --send exemption (security review of PR 318: a file named lane.sh anywhere is not it)
 
 
+HOME_CHANGERS = {"export", "declare", "typeset", "readonly", "local", "eval", "source", ".", "read", "let", "mapfile", "readarray", "getopts", "unset",
+                 "for", "select", "builtin", "command", "exec", "env", "coproc", "alias"}  # words that can set a shell variable by a name built at run time
+
+
+def _home_may_change(text):
+    """True when the command could leave bash with a different HOME than the guard's, so that a ~ written in it points somewhere else (security review of PR 321,
+    second finding). Not a text search for HOME: the words are read the way bash reads them, quotes removed (H""OME=/x is HOME=/x), and the command is
+    refused the exemption if a word assigns HOME (also inside $(( )) or ${ }), or is a builtin that can assign a variable by a computed name, or printf -v.
+    A command that cannot be read as words counts as changing it."""
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        words = list(lex)
+    except ValueError:
+        return True
+    for i, w in enumerate(words):
+        if w in HOME_CHANGERS or re.search(r"\bHOME\+?=|\$\(\(|\$\{|\(\(", w):
+            return True
+        if w == "printf" and any(x.startswith("-v") for x in words[i + 1:i + 3]):
+            return True
+    return False
+
+
 def _is_lane_send(words, seg, whole=""):
     """True when words (split from seg) run the installed lane.sh with --send. A bare name is looked up on PATH and a relative one starts in the shell's folder,
     not the hook's, so neither is trusted; the command word must be written as ~/... or /... with no quote or backslash in it (bash does not expand a quoted ~)
-    (security review of PR 321). A command that sets HOME anywhere (HOME=/x ..., export HOME=...) makes bash read a different ~ than the one checked here, so
-    it gets no exemption: whole is the full command text (security review of PR 321, second finding)."""
-    if re.search(r"(?<![$\w{])HOME(?!\w)", whole or seg):
-        return False
+    (security review of PR 321). A ~/ command word is trusted only when nothing in the full command (whole) could change HOME first (_home_may_change); a /... one
+    does not depend on HOME."""
     if len(words) < 3 or words[1] != "--send" or os.path.basename(words[0]) != "lane.sh":
+        return False
+    if words[0].startswith("~") and _home_may_change(whole or seg):
         return False
     m = re.match(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(\S+)", seg)
     if not m or m.group(1) != words[0] or not m.group(1).startswith(("/", "~/")) or re.search(r"[\"'\\$`*?\[\]{}()]", m.group(1)):
