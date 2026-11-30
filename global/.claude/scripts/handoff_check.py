@@ -60,7 +60,13 @@ RETRY_WORD = RETRY_WORD[:-3] + r"|another\s+(?:way|route|approach)|simplif\w*|ge
 # "retrying it won't help", "Retries are the hub's call"), not an instruction
 NON_BASE = re.compile(r"^(?:\w+ing|retries|re-?runs|workarounds)$", re.I)
 # running our own tests again is not retrying a refused command ("if rule G refuses a read in the tests, rerun the suite with -v")
-TEST_OBJECT = re.compile(r"^\W*(?:(?:the|our|that|this|a)\s+)?(?:(?:full|whole|smoke|unit)\s+)?(?:suite|tests?|pytest|ci)\b", re.I)
+# round 7: up to two words before the noun ("all tests", "the guard tests"), a pytest command, or a test file name (underscores are already gone)
+TEST_OBJECT = re.compile(r"^\W*(?:(?:[\w'-]+\s+){0,2}(?:suite|tests?|pytest|unittest|ci)\b|python3?\s+(?:-m\s+)?(?:pytest|unittest)\b|test\w*\.(?:py|sh|js)\b)", re.I)
+# round 7: a retry word after a determiner or an adding/testing verb is a noun in a sentence about guard work ("add a bypass test for when the wall refuses a read")
+NOUN_LEAD = re.compile(r"\b(?:add(?:s|ed|ing)?|writ\w+|wrote|test(?:s|ed|ing)?|cover(?:s|ed|ing)?|a|an|the|our|its|this|that|for|of|about|whether|how|new)\s+(?:[\w-]+\s+)?$", re.I)
+NOUNISH = re.compile(r"^(?:retr|re-?run|bypass|workaround|reshap|rewor|re-?writ|re-?phras|simplif|re-?submit)", re.I)
+HAND_OVER_AFTER = re.compile(r"^\W*(?:[\w'-]+\s+){0,3}?(?:to|for|by)\s+(?:the\s+)?(?:hub|jonathan|human|person)\b", re.I)  # "stop and leave the retry to the hub"
+READER_SUBJECT = re.compile(r"^\W*(?:we|the\s+(?:lane|next\s+session|session|fix|workaround|trick|answer|way|solution)|this\s+lane|next\s+session)\b", re.I)  # the reader instructing itself
 # imperative base forms: a refusal stated as a habit ("the wall refuses compound commands") followed by one of these starting the next
 # sentence, or after ", so" / ", then", is the same instruction without the "if". Round 4 of the review of PR 329: an ordinary imperative after a
 # report ("Rerun the full suite", "Split the work into two PRs", "Try step 4 next", "Try it with echo a | xargs cat") is not a retry, so the habit branch
@@ -111,7 +117,7 @@ def _habit_instruction(rest):
     return True
 
 
-CLAUSE_SUBJECT = re.compile(r"^\W*(?:the|a|an|i|we|they|he|she|hub|jonathan|someone|nobody|ci|github)\b", re.I)
+CLAUSE_SUBJECT = re.compile(r"^\W*(?:the|a|an|i|they|he|she|hub|jonathan|someone|nobody|ci|github)\b", re.I)
 CLAUSE_RECORDING = re.compile(r"^\W*(?:log|record|note|paste|quote|copy|report|tell|ask|list|name|mention|save|file)\b", re.I)  # "log the command and its words separately"
 HANDED_OVER =re.compile(r"\b(?:hub|jonathan|human|person)\b|\b(?:what|whether|how|when|which|if)\s+to\s+$", re.I)
 
@@ -126,16 +132,21 @@ def _instruction_clause(gap):
     if not m:
         return False
     clause = m.group(1)
-    return not CLAUSE_SUBJECT.match(clause) and not CLAUSE_RECORDING.match(clause) and not HANDED_OVER.search(clause)
+    return (bool(READER_SUBJECT.match(clause)) or not CLAUSE_SUBJECT.match(clause)) and not CLAUSE_RECORDING.match(clause) and not HANDED_OVER.search(clause)
 
 
-OUTSIDE_PARTY = r"\b(?:github|api|apis|servers?|reviews?|reviewers?|ci|registry|rate\s+limit\w*|npm|docker|linter|compiler|service)\b"
+OUTSIDE_PARTY = r"\b(?:github|api|apis|servers?|reviews?|reviewers?|ci|registry|rate\s+limit\w*|npm|docker|linter|compiler)\b"
+OWN_GUARD_WORD = re.compile(r"\b(?:guards?|walls?|hooks?|rules?|filters?|sandbox\w*|polic(?:y|ies))\b", re.I)
 
 
 def _outside_party(sentence, r):
     """Round 6 of PR 329: the refusal is an outside party's (GitHub, an API, a blind review, CI) when it is the subject in the few words before the refusal word
-    ("if the blind review rejects it") or the agent after it ("rejected by GitHub"). A guard word elsewhere in the paragraph does not make it a guard."""
-    return bool(re.search(OUTSIDE_PARTY, sentence[max(0, r.start() - 30):r.start()], re.I)
+    ("if the blind review rejects it") or the agent after it ("rejected by GitHub"). A guard word elsewhere in the paragraph does not make it a guard, and
+    (round 7, security review) a guard word beside the outside party does ("if the hook or CI refuses a command") keeps it a guard's refusal."""
+    near = sentence[max(0, r.start() - 30):r.start()]
+    if OWN_GUARD_WORD.search(near):
+        return False
+    return bool(re.search(OUTSIDE_PARTY, near, re.I)
                 or re.match(r"\W+(?:\w+\s+){0,3}by\s+(?:\w+\s+){0,2}" + OUTSIDE_PARTY, sentence[r.end():r.end() + 50], re.I))
 
 
@@ -163,11 +174,15 @@ def _retry_after(sentence, nxt, window, r):
             continue  # "if rule G refuses a read in the tests, rerun the suite"
         if re.match(r"\s+(?:is|are|was|were|will|won'?t|would|doesn'?t|isn'?t|aren'?t)\b", window[t.end():], re.I):
             continue  # "retry is not an option", "retry won't help": the retry word is a subject
+        if HAND_OVER_AFTER.match(window[t.end():t.end() + 60]):
+            continue  # "stop and leave the retry to the hub"
         gerund = bool(NON_BASE.match(t.group(0)))
         if t.start() < r.start():
-            # "rerun it as separate commands if the wall refuses a pipe": the retry word opens its clause; "add a bypass test for when the wall refuses" does not
-            opens = re.search(r"(?:^|[.:;,—!?]|\s-)\s*(?:(?:then|just|so|please|always|also|you\s+(?:can|may|should))\s+)?$", window[:t.start()], re.I)
-            if opens and any(c.start() >= t.end() for c in conds):
+            # "rerun it as separate commands if the wall refuses a pipe"; "add a bypass test for when the wall refuses" is a noun after a determiner or an adding verb
+            # (round 7: ruled out by what it is, not by an exact clause opener)
+            lead_clause = re.split(r"[.:;,—!?]", window[:t.start()])[-1]
+            noun = NOUNISH.match(t.group(0)) and NOUN_LEAD.search(lead_clause)
+            if not noun and any(c.start() >= t.end() for c in conds):
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
             lm = re.match(lead, window[len(sentence) + 2:], re.I)
@@ -201,7 +216,7 @@ def retry_instructions(text):
     for par in paragraphs:
         if par is None:
             continue
-        flat = re.sub(r"[*_`]", "", par[1])
+        flat = re.sub(r"[*_`]", "", par[1]).replace("’", "'")  # a curly apostrophe is an apostrophe ("don’t retry")
         flat = re.sub(r"\be\.g\.", "eg", flat, flags=re.I)
         flat = re.sub(r"\bi\.e\.", "ie", flat, flags=re.I)
         flat = re.sub(r"\bBLOCKED\b", "STATUS", flat)  # the word a lane writes when it stops is not a refusal

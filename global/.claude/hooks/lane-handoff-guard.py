@@ -87,7 +87,7 @@ def decide(payload):
     return ("lane-handoff-guard: this hand-off tells the next session to retry or reshape a refusal: " + "; ".join('"%s"' % f[:90] for f in sorted(found))
             + ". This refusal is about the hand-off text only, and rewording that text fixes it (a guard's own refusal of a command is never reworded around). "
             "Write the line as: if a guard refuses a command, write BLOCKED with its exact words on report.md line 1"
-            " and stop. If the line is not about a guard at all, say who refused (GitHub, the review, CI). Check a file first with: python3 ~/.claude/scripts/handoff_check.py FILE")
+            " and stop. Check a file first with: python3 ~/.claude/scripts/handoff_check.py FILE")
 
 
 def main():
