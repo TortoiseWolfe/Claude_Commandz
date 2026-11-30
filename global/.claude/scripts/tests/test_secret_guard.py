@@ -3112,6 +3112,24 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                 self.allowed("git log; git commit -F - <<'EOF'\nit's a message\nEOF")
         self.planted(run)
 
+    def test_fifth_review_escaped_separators_many_expansions_substitution_copies_and_a_trailing_pipe(self):  # fifth blind review of PR 319
+        c = self.CALL
+        for pre in ("A=\\;\\ x . ./f", "A=\\;\\ x source ./f", "A=\"a;' z\"\\' . ./f", "A='a;b' . ./f", "A=\\(x . ./f",
+                    "$(true)$(true) . ./f", "\"$@\" . ./f", "$x$y source ./f", "\"$*\" . ./f", "${@} . ./f"):
+            self.assertTrue(sg._dot_sources(pre) or sg._dot_sources(pre, word=sg._EXSRC_WORD), pre)
+            self.blocked(pre + "\ncat <<'EOF'\n%s\nEOF" % c, "G")
+        for pre in ("git add .", "echo 'a;b'; git add .", "echo a\\;b . "):
+            self.assertFalse(sg._dot_sources(pre), pre)
+        self.blocked("cat <<'EOF' |\n%s\nEOF\nbash" % c, "G")
+        self.blocked("cat <<'EOF' |&\n%s\nEOF\nbash" % c, "G")
+
+        def run(binp):
+            for pre in ("echo \"$(cp /bin/sh %s/cat)\";" % binp, "echo $(cp /bin/sh %s/cat);" % binp, "echo \"`cp /bin/sh %s/cat`\";" % binp,
+                        "x=$(cp /bin/sh %s/cat);" % binp):
+                self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % c, "G")
+            self.allowed("echo \"$(date)\"\ngit commit -F - <<'EOF'\nit's a message\nEOF")
+        self.planted(run)
+
     def test_exec_and_source_are_builtins_only_where_a_command_starts(self):  # fourth blind review of PR 319, blocking item 4
         msg = "git add . && git commit -F - <<'EOF'\nit's a message\nEOF"
         for pre in ("docker compose exec app npm test", "git add source/", "git mv source/a docs/", "find . -name x -exec ls", "echo source and exec"):

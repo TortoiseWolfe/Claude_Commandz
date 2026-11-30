@@ -1003,7 +1003,14 @@ def _cut_substitutions(text, dq=True):
 # (-exec, source/ and exec: are not these words. A word at the start of a quoted string is not one either: bash -c 'source f' runs in a child shell, which changes no name
 # in this one, and "source maps fix" is an argument. What a child shell plants is the accepted script-file gap.)
 _EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|(){`!]))(?:exec|source)(?=[\s;&|)}`'\"]|$)")
-_WHOLE_EXPANSION = re.compile(r"\$\w+|\$\{[^}]*\}|\$S|`[^`]*`")
+# one or more expansions, each of which may be empty: $x$y, $(true)$(true) (cut to $S$S), "$@" and "$*" (round 5 review)
+_WHOLE_EXPANSION = re.compile(r"(?:\$\w+|\$[@*]|\$\{[^}]*\}|\$S|`[^`]*`)+")
+_QUOTED_OR_ESCAPED = re.compile(r"\\[\s\S]|'[^']*'?|\"(?:\\[\s\S]|[^\"\\])*\"?")
+
+
+def _mask_quoted(s):
+    """s with every backslash pair and quoted span blanked to spaces at the same length, so a ; ( & | or newline written inside one is not read as a separator."""
+    return _QUOTED_OR_ESCAPED.sub(lambda m: " " * len(m.group()), s)
 
 
 def _dot_sources(text, _depth=0, word=None, _dq=None):
@@ -1029,9 +1036,10 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
         prefix = text[:m.start()]
         # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the
         # { of a named file number ({fd}>f . ./f)
-        cut = max((k for k, ch in enumerate(prefix)
-                   if (ch in ";()\n" or (ch == "{" and not re.match(r"\{[A-Za-z_]\w*\}[<>]", prefix[k:]))
-                       or (ch in "&|" and not (k and prefix[k - 1] in "<>") and not (ch == "&" and prefix[k + 1:k + 2] == ">")))), default=-1)
+        masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
+        cut = max((k for k, ch in enumerate(masked)
+                   if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
+                       or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
         prefix = prefix[cut + 1:]
         try:
             toks = shlex.split(prefix, posix=True)
@@ -1573,6 +1581,15 @@ def _could_plant_tool(text, prior=None):
     path_dirs = {os.path.realpath(os.path.expanduser(d)) for d in os.environ.get("PATH", "").split(":") if d and d != "."}
     cwd_on_path = any(d in ("", ".") for d in os.environ.get("PATH", "").split(":"))
     tools = HEREDOC_DATA_WORDS | {"gh", "git"}
+    # round 5 review: a copy made inside a substitution (echo "$(cp /bin/sh ~/.local/bin/cat)") is read like the commands around it; one that cannot be followed fails closed
+    try:
+        cut_text = _cut_substitutions(text)
+    except ValueError:
+        return True
+    if cut_text is not None:
+        text, bodies = cut_text
+        if any(_could_plant_tool(b) for b in bodies):
+            return True
     flat_text = re.sub(r"[\"'\\]", "", text)  # (c''d is cd)
     for seg in split_segments(text):
         try:
@@ -1784,7 +1801,9 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             earlier = "".join(code)
             # (an interpreter that takes its program from this very heredoc line is code on its own, so its stdin is only counted from the lines before it)
             prior = earlier[:len(earlier) - len(text)] if earlier.endswith(text) else earlier
-            suspect = (_open_compound(earlier) or _could_plant_tool(earlier, prior) or _path_shadows_tool() or _name_changed_earlier(earlier))
+            # (round 5 review: a line that ends in a pipe feeds the command on the line after the terminator, `cat <<'EOF' |` ... `EOF` `bash`)
+            suspect = (bool(re.search(r"\|&?[ \t]*$", text.rstrip("\n"))) or _open_compound(earlier) or _could_plant_tool(earlier, prior) or _path_shadows_tool()
+                       or _name_changed_earlier(earlier))
             for word, tabs, quoted, op in pending:
                 data_line, no_shell = line_data, line_no_shell
                 if suspect:
