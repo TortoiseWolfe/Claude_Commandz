@@ -676,6 +676,22 @@ TAR_LONG_OK = {"extract": False, "get": False, "verbose": False, "gzip": False, 
 TAR_SHORT_OK = "xvzjJpkm"  # the single letters that stand alone in an extraction; f and C take a value and are read apart
 
 
+def _archiver_index(words):
+    """Index of the command word of an archiver call: past NAME=value words and an env wrapper (its options and NAME=value words; -u takes a name)."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if re.match(r"^[A-Za-z_]\w*=", w):
+            i += 1
+        elif os.path.basename(w) == "env":
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or re.match(r"^[A-Za-z_]\w*=", words[i])):
+                i += 2 if words[i] in ("-u", "--unset") else 1
+        else:
+            break
+    return i
+
+
 def _tar_only_extracts(words, lead, target=None):
     """True only when the whole tar command is plainly an extraction: a fail-closed allowlist (blind review of PR 362). Every word is read; one that is not on
     the list gives False, so a create run can never be taken for an extract run.
@@ -683,27 +699,28 @@ def _tar_only_extracts(words, lead, target=None):
     --extract and --get set the mode, --directory, --file and --strip-components take a value (after = or as the next word).
     Short letters: x v z j J p k m, and f or C, which take the rest of their cluster, or the next word, as a value and never as mode letters (-fx names the
     archive x; -f -x names the archive -x). The old-style first word (tar xf a.tar) is read the same way, its values being the words after it. Anything
-    else (c t r u d A T X b g H I K L N V F, a number, a glob, a lone -) gives False. No word other than the -C value (words[target]) may hold a $ or a
-    backtick (a variable could spell an option), and no TAR_OPTIONS anywhere in the command (it adds options of its own).
+    else (c t r u d A T X b g H I K L N V F, a number, a glob, a lone -) gives False. No word other than the -C value (words[target], or the same text again) may
+    hold a $ or a backtick (a variable could spell an option), and no TAR_OPTIONS anywhere in the command (it adds options of its own).
     Extraction writes into the -C folder and reads only the archive, which another check names."""
     if lead not in ("tar", "gtar", "bsdtar"):
         return False
-    if "TAR_OPTIONS" in _command_text or any("TAR_OPTIONS" in w for w in words):
+    # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
+    # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
+    plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
+    if "TAR_OPTIONS" in plain or re.search(r"(?<![\w./-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec)(?![\w./-])", plain):
         return False
-    for k, w in enumerate(words):
-        if k != target and ("$" in w or "`" in w):
+    folder_word = words[target] if target is not None and target < len(words) else None
+    for w in words:
+        if w != folder_word and ("$" in w or "`" in w):  # (the caller may hand the same words more than once: a repeat of the folder word is still that word)
             return False
     extract = False
     owed = 0  # words still to be taken as the value of an option
-    stop = False
     for k, w in enumerate(words[1:], 1):
         if owed:
             owed -= 1
             continue
-        if stop:
-            continue  # after -- only file names are left
         if w == "--":
-            stop = True
+            return False  # what follows is read as file names, so a later -C is no option: not an extraction this check can place
         elif w.startswith("--"):
             name, eq, _ = w[2:].partition("=")
             if name not in TAR_LONG_OK or (eq and not TAR_LONG_OK[name]):
@@ -775,11 +792,12 @@ def _inline_head_ok(words, i, segs, ops, k):
         return False
     if re.search(r"[<>]", segs[k]):  # a redirection of any kind: not read here
         return False
-    if any(w in ("{", "(", "do", "then") or w.startswith(("(", "{")) for w in words[:i]):
+    openers = ("{", "(", "!", "do", "then", "if", "elif", "else", "while", "until", "case", "select", "time", "for", "function", "exec")
+    if any(w in openers or w.startswith(("(", "{")) for w in words[:i]):
         return False
-    for earlier in segs[:k]:  # an opener in an earlier segment (quoted text removed first: a quoted ( in a grep pattern is only text)
+    for earlier in segs[:k]:  # an opener or a bracket in an earlier segment (quoted text removed first: a quoted ( in a grep pattern is only text)
         bare = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'", "''", earlier)
-        if re.search(r"[({]|(?<![\w.-])(?:do|then)(?![\w.-])", bare):
+        if re.search(r"[(){}]|(?<![\w./-])(?:" + "|".join(openers[2:]) + r")(?![\w./-])", bare):
             return False
     op = ops[k]
     if op in ("", ";"):
@@ -1026,8 +1044,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         return real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
 
     # (only for the archivers, whose -C names the folder they pack: git -C DIR status and make -C DIR only run in DIR and print nothing of the files under it)
+    # (the archiver is read past NAME=value words and an env wrapper: FOO=1 tar czf o -C $D . and env -i tar czf o -C $D . are the same command as tar czf o -C $D .)
+    ai = _archiver_index(words)
+    alead = os.path.basename(words[ai]) if ai < len(words) else ""
     for i, w in enumerate(words):
-        if lead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z"):
+        if alead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z"):
             break
         if w in ("-C", "--directory") and i + 1 < len(words):
             start, after, holder = words[i + 1], i + 2, i + 1
@@ -1036,7 +1057,7 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         else:
             continue
         if "$" in start or "`" in start:
-            if _tar_only_extracts(words, lead, holder) and "`" not in start and "$(" not in start:
+            if _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
                 continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
             return True  # a folder this text does not say
         base_dir = os.path.expanduser(gmail_norm(start))

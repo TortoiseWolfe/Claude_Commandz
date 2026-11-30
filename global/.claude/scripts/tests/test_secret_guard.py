@@ -3838,6 +3838,36 @@ class RuleGBandTracksGrepWithPython(Base):
                   'tar -r -C $D x', 'tar -u -C $D x', 'tar -C $D', 'tar -xcf o.tar -C $D .', 'tar --diff -C $D'):
             self.blocked('cd /tmp/r; L=/h; ' + c, "G")
 
+    def test_tar_create_runs_that_look_like_extraction_are_refused(self):
+        """Blind review of PR 362: GNU tar takes any unambiguous long-option prefix, and a value letter eats the next word; each of these creates or lists
+        while a word reads as -x (the archive name given to -f, the file given to -T) and was let through by the first reading."""
+        for c in ('tar --cre -f -x -C $D .', 'tar -fx -C $D .', 'tar -f -x -C $D .', 'tar -c -f -x -C $D .', 'tar -T -x -C $D .', 'tar -X -x -C $D .',
+                  'tar --exclude --extract -C $D .', 'tar --app -f -x -C $D .', 'tar --upd -f -x -C $D .', 'tar --li -f -x -C $D', 'tar --dif -f -x -C $D',
+                  'tar --cat -f -x -C $D .', 'tar --del -f -x -C $D .', 'tar --to-com=cat -x -C $D', 'tar --ext -C $D', 'tar --extract=x --create -C $D .',
+                  'tar -x -C $D $E', 'tar -x -f $A -C $D', 'tar -x --transform=$T -C $D', 'tar -x -I zstd -C $D', 'tar -x -- -C $D .', 'tar - -C $D',
+                  'tar -x* -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_tar_options_set_in_the_text_are_refused(self):
+        for c in ('M=-c; tar $M -f -x -C $D .', 'export TAR_OPTIONS=-c; tar -x -C $D .', 'tar -x -C $D; TAR_OPTIONS=-c', 'TAR_OPTIONS=-c; export TAR_OPTIONS; tar -f -x -C $D .',
+                  'export TAR_OP""TIONS=-c; tar -x -C $D .', "export 'TAR_OPTIONS'=-c; tar -x -C $D .", 'export TAR_OP\\TIONS=-c; tar -x -C $D .',
+                  'declare -x TAR_OPTIONS=-c; tar -x -C $D .', 'set -a; N=TAR_OP; tar -x -C $D .', 'printf -v TAR_OPTIONS -c; tar -x -C $D .',
+                  'eval "tar -c -C $D ."'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_a_tar_behind_a_variable_prefix_or_env_is_read_like_a_plain_tar(self):
+        """Cause of the env-wrapper failure (also on main): the archiver loop read only the first word, so FOO=1 tar czf o -C $D . and env tar .. were never checked."""
+        for c in ('FOO=1 tar czf o -C $D .', 'A=1 B=2 tar -c -C $D .', 'env tar czf o -C $D .', 'env -i tar -c -C $D .', 'env FOO=1 tar -c -C $D .',
+                  'env -u X tar -c -C $D .', 'env TAR_OPTIONS=-c tar -x -C $D .', 'TAR_OPTIONS=--create tar -f -x -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+        self.blocked('cd /tmp/r; FOO=1 tar czf o -C ~/.config/afa gmail', "G")
+        self.allowed('cd /tmp/r; L=/h; FOO=1 tar -x -C $D')
+
+    def test_tar_extractions_with_plain_options_are_allowed(self):
+        for c in ('tar -x --strip-components=1 -C $D', 'tar -xzf a.tgz --strip-components 1 -C $D', 'tar --extract --file=a.tar --directory=$D',
+                  'tar -xvpf a.tar -C $D token.txt', 'tar xzf a.tgz -C $D', 'tar -xjf a.tbz --no-same-owner -C $D', 'tar -x -f a.tar -C "$D/x"'):
+            self.allowed('cd /tmp/r; L=/h; ' + c)
+
     def test_tar_extracting_into_the_token_folder_by_name_is_still_refused(self):
         self.blocked('tar -x -C ~/.config/afa/gmail', "G")
         self.blocked('tar -xf a.tar -C ~/.config/afa/gmail token.json', "G")
@@ -3845,12 +3875,39 @@ class RuleGBandTracksGrepWithPython(Base):
     def test_the_smallest_shape_is_allowed(self):
         self.allowed('cd /tmp/repo; grep -E "(a|b)" $W/x; python3 -c "print(1)"')
 
-    def test_a_pipe_into_python_c_after_an_echo_is_still_read_as_code(self):
-        self.blocked('cd ~/.config/afa; echo "(a)" $W/x | python3 -c "import sys; exec(sys.stdin.read())"; cat gmail/token.json', "G")
+    # Blind review of PR 362. The wide glob after the shape is refused only while the echoed text "source x" can still be read as code that reaches python:
+    # the plain controls (python3 -c on its own line, nothing piped or redirected into it) are allowed, so each refusal below is the trigger being seen.
+    GLOB = "cat ~/*/a*/g*/t*"
 
-    def test_a_real_token_read_beside_the_same_shape_is_still_refused(self):
-        self.blocked('cd ~/.config/afa; grep -E "(a|b)" $W/x; python3 -c "print(1)"; cat gmail/token.json', "G")
-        self.blocked('cd /tmp/repo; grep -E "(a|b)" $W/x; python3 -c "print(1)"; cat ~/.config/afa/gmail/token.json', "G")
+    def test_the_controls_with_the_same_glob_are_allowed(self):
+        for text in ('cd /tmp; echo "source x"; python3 -c "import sys"; ', 'cd /tmp; echo "source x"\npython3 -c "import sys"; ',
+                     'cd /tmp; grep -E "^(a|b)" $W/x; python3 -c "import sys"; '):
+            self.allowed(text + self.GLOB)
+
+    def test_a_pipe_into_python_c_is_still_read_as_code(self):
+        for text in ('cd /tmp; echo "source x" | python3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" |\npython3 -c "import sys"; ',          # the pipe carries over the newline
+                     'cd /tmp; echo "source x" |\n\npython3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" |&\npython3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" | \\\npython3 -c "import sys"; '):      # a continuation line
+            self.blocked(text + self.GLOB, "G")
+
+    def test_python_c_inside_a_group_or_loop_that_is_fed_is_still_read_as_code(self):
+        for text in ('cd /tmp; echo "source x" | { true; python3 -c "import sys"; }; ',
+                     'cd /tmp; echo "source x" | (cd x; python3 -c "import sys"); ',
+                     'cd /tmp; echo "source x" > f; { python3 -c "import sys"; } < f; ',
+                     'cd /tmp; echo "source x" > f; while :; do python3 -c "import sys"; break; done < f; ',
+                     'cd /tmp; echo "source x" > f; if true; then python3 -c "import sys"; fi < f; ',
+                     'cd /tmp; echo "source x" | if python3 -c "import sys"; then :; fi; ',       # security review: every compound keyword opens a group
+                     'cd /tmp; echo "source x" | while python3 -c "import sys"; do break; done; ',
+                     'cd /tmp; echo "source x" | until python3 -c "import sys"; do :; done; ',
+                     'cd /tmp; echo "source x" | case x in x) python3 -c "import sys";; esac; ',
+                     'cd /tmp; echo "source x" | ! python3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" > f; exec < f; python3 -c "import sys"; '):  # the shell's own stdin is the file
+            self.blocked(text + self.GLOB, "G")
+
+    def test_a_redirection_of_its_own_is_still_read_as_code(self):
+        self.blocked('cd /tmp; echo "source x" > f; python3 -c "import sys" < f; ' + self.GLOB, "G")
 
 
 if __name__ == "__main__":
