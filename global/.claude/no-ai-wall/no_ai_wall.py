@@ -1816,6 +1816,8 @@ def _message_spans(command, cmd):
     skel += command[last:cmd["end"]]
     if "\\" in skel or "$" in _HOME_VAR.sub("", skel).replace("_", ""):
         return []  # an escaped or expanded word outside the quotes (only $HOME is known) could be any text: read the whole command as before
+    if re.search(r"[^\S \t]", skel):
+        return []  # bash breaks words only at a space or tab; str.split() also breaks at \x1c-\x1f, \v, \f, \xa0 and more, so `gh<FS>issue<FS>create<FS>/grep` would read as gh
     words = skel.split()
     shell_run = len(words) > 1 and words[0] in ("bash", "sh") and not words[1].startswith("-")
     if shell_run:
@@ -2622,8 +2624,10 @@ def evaluate(payload, paths=None):
             hit, visited = _list_read_by_relative_name(unread, cwd, protected_files()) if not listing else (False, set())
             if hit:  # the list read by a relative name after a `cd` or from its own folder (issue 187)
                 return deny_protected()
-            if any(reads_content_recursively(g) for g in _command_word_groups(command)):  # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it
-                roots = (_command_tokens(command, cwd) or [cwd]) + sorted(visited - {cwd})
+            # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it. Read from `unread`: a search phrase and a bare `~`
+            # inside the message handed to git commit, gh or lane.sh --send is text, and nothing runs it (issue 345).
+            if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
+                roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
                     return deny_list_search()
         return None

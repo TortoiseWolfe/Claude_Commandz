@@ -309,6 +309,67 @@ class QuotedMessageText(base.Fixture):
         self.refused(cmd.replace("/src:ro", "/src:ro -v %s:/x:ro" % self.p("wall/clientA")), cwd=tree)
         self.refused(cmd, cwd=self.p("wall/clientA"))
 
+    def put_the_list_under_home(self):
+        """The real list lives in the home folder's config, so a recursive search rooted at the home folder reaches it (the fake one sits
+        beside the fake home by default, where no home-rooted search could)."""
+        self.pfile = os.path.join(self.home, ".config", "afa", "no-ai-paths.txt")
+        os.makedirs(os.path.dirname(self.pfile))
+        os.environ["NO_AI_PATHS_FILE"] = self.pfile
+        self.paths(self.p("wall/clientA"), self.p("wall/clientB"))
+
+    def test_a_search_phrase_inside_a_message_is_text_not_a_search(self):
+        """Issue 345 (30 Nov): the hub sent a ruling with `lane.sh --send LANE "<text>"` that suggested a narrow recursive search over two
+        folders and said in words never to use the home folder as the root. The wall refused the call as a search of the list: nothing ran a
+        search (--send only types the text into a window), and the bare `~` in the words was read as its root."""
+        self.put_the_list_under_home()
+        text = "search with grep -rn needle /work/a /work/b only, and never grep -r needle ~ or use the home folder as the search root"
+        self.allowed('bash ~/.claude/scripts/lane.sh --send demo-lane "%s"' % text)
+        self.allowed("~/.claude/scripts/lane.sh --send demo-lane '%s'" % text)
+        self.allowed('bash $HOME/.claude/scripts/lane.sh --send demo-lane "%s"' % text)
+        self.allowed('git commit -m "%s"' % text)
+        self.allowed("gh issue create --title t --body '%s'" % text)
+        self.allowed("gh pr comment 5 --body \"%s\"" % text)
+
+    def test_a_search_phrase_inside_a_message_is_text_when_a_listed_folder_is_under_home(self):
+        listed = os.path.join(self.home, "clients", "A")
+        os.makedirs(listed)
+        self.paths(listed)
+        text = "search with grep -rn needle /work/a /work/b only, and never grep -r needle ~ or use the home folder as the search root"
+        self.allowed('bash ~/.claude/scripts/lane.sh --send demo-lane "%s"' % text)
+        self.allowed('git commit -m "%s"' % text)
+        self.refused("grep -rn needle ~")
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "see the note"; grep -rn needle ~')
+
+    def test_a_word_glued_with_a_non_bash_blank_is_not_a_message_command(self):
+        # blind review round 1: bash does not break a word at \x1c, \x0b, \x0c, \r or \xa0, so this is one program word, not `gh issue create`
+        self.put_the_list_under_home()
+        for fs in ("\x1c", "\x1f", "\x0b", "\x0c", "\r", "\xa0"):
+            # the quoted path is the list itself: a program word that only looks like gh must not get it blanked
+            self.refused('gh%sissue%screate%s/cat -b "%s"' % (fs, fs, fs, self.pfile))
+        self.allowed('gh issue create --title "x" --body "grep -rn needle ~"')
+
+    def test_an_assignment_holding_a_quote_does_not_move_a_message_boundary(self):
+        # blind review round 2 residual: _resolve_vars writes $NAME out before the quotes are read
+        self.put_the_list_under_home()
+        for assign in ("Q=\"'\"; ", "Q='\"'; ", "R=~; ", "R=$HOME; ", "P=%s; " % self.pfile):
+            self.refused(assign + 'gh issue create --title "x" --body "y"; grep -rn needle ~')
+            self.refused(assign + 'git commit -m "x $Q y"; grep -rn needle ~')
+            self.refused(assign + 'git commit -m "x"; cat %s' % self.pfile)
+        self.refused('P=%s; gh issue create --body "$P"; cat $P' % self.pfile)
+
+    def test_a_real_search_rooted_at_the_home_folder_is_still_refused(self):
+        self.put_the_list_under_home()
+        for real in ("grep -rn needle ~", "grep -rn needle $HOME", "grep -rn needle %s" % self.home, "rg needle ~",
+                     "cd ~ && grep -rn needle .", "find ~ -type f -exec grep needle {} +", "tar cf /tmp/x.tar ~"):
+            self.refused(real)
+            # a harmless note beside it does not hide it
+            self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "see the note"; %s' % real)
+            self.refused('%s; bash ~/.claude/scripts/lane.sh --send demo-lane "see the note"' % real)
+        # the text is data only when the message is the carrier's own value: a search that merely quotes its pattern is still a search
+        self.refused('grep -rn "needle" ~')
+        self.refused("echo \"grep -rn needle ~\" | sh")
+        self.refused("bash -c 'grep -rn needle ~'")
+
     def test_a_path_in_quotes_by_itself_is_still_a_path(self):
         self.refused('git add "~/.claude/no-ai-wall/no_ai_wall.py"')
         self.refused('cat > "~/.claude/no-ai-wall/x" <<\'EOF\'\nhello\nEOF')
