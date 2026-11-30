@@ -2126,6 +2126,9 @@ def _dot_names_no_file(text, dot_end):
     return rest == "" or rest[0] in ";|\n)" or (rest[0] == "&" and rest[1:2] != ">")  # a & that starts &> is a redirection with a file word after it
 
 
+MAX_EXCUSED_DOTS = 64
+
+
 def _definer_matches(text):
     """ALIAS_DEFINER matches in order. Round 5 of PR 328: a dot match swallows the character after the dot's whitespace (a ; & | or a second dot), so a real source glued
     straight behind an excused dot (git add . ;. ~/f) was never seen. After a dot match the scan restarts just after the dot."""
@@ -2178,8 +2181,11 @@ def _alias_definer_hit(text, raw=None, bare=None):
     make \\2>&1, "2">f, '>f' or a backslash-newline after the dot read as a redirection or a command end; so the dot is exempt only when its tail is clean as typed
     too, at the dot's own place in raw (the same command as typed, default text itself); _clean_dot_ends says how. bare is the stripped copy when text is a decoded one."""
     raw = text if raw is None else raw
+    matches = list(_definer_matches(text))
+    if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
+        return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
-    for m in _definer_matches(text):
+    for m in matches:
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
             if _dot_pos(m) + 1 in clean:
                 continue

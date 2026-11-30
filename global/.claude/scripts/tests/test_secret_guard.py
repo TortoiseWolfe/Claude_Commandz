@@ -3189,6 +3189,14 @@ class RuleGDotArgumentIsNotASource(Base):
             self.blocked(self.MOUNT + src, "G")
         self.allowed(self.MOUNT + "git add . 2>&1")
 
+    def test_review_of_pr_328_round_7_a_command_with_very_many_dots_is_refused_fast(self):
+        import time
+        cmd = "ls ~/x;" + ". ;" * 5000 + " cat ~/.config/afa/gmail/token.json"
+        t = time.time()
+        self.blocked(cmd, "G")
+        self.assertLess(time.time() - t, 3.0)  # 2.3 s before the cap at 5000 dots on the tower, well under 1 s after
+        self.allowed(self.MOUNT + "git add . ; " * 60 + "ls")  # a long but ordinary run of dot arguments stays allowed under the cap
+
     def test_review_of_pr_328_round_6_a_case_arm_pattern_ending_in_a_listed_command_does_not_excuse_a_real_source(self):
         for tail in ("case x in x|ls ) . ~/f;; esac", "case ls in y) :;; ls ) . ~/f;; esac", "case x in (x|ls ) . ~/f;; esac", "case x in\nx|ls )\n. ~/f;; esac"):
             self.blocked(self.MOUNT + tail, "G")
