@@ -608,6 +608,93 @@ class HeredocBodiesAreText(Base):
         self.refused("n=$((1 << y))\nnpx next build\ny")
 
 
+class MessageHeredocInsideASubstitutionIsText(Base):
+    """30 Nov 2026: band-tracks' gh pr create was refused because its PR text named npm and node,
+    though nothing ran on the host. The usual way to pass a message, the form
+    git commit -m "$(cat <<'EOF' ... EOF)" (also gh pr create --body, gh pr comment, gh issue create
+    and lane.sh --send), puts a QUOTED heredoc inside $( ) inside double quotes. A quoted heredoc is
+    never expanded, so its body is text, but the guard did not see the heredoc (its << sits inside the
+    double quotes) and read the body's backticks and $( ) as commands to run."""
+
+    BODY = (
+        "Checked in the node:22 image\n"
+        "- `npm test` 854 pass\n"
+        "- `node build.js` ok, `npx vitest` ok\n"
+        "- a note that says $(npm ci) is not run\n"
+        "He said \"npm run lint\" and it's clean"
+    )
+
+    def wrap(self, opener, body=None, delim="'EOF'", end="EOF"):
+        body = self.BODY if body is None else body
+        return f"{opener} \"$(cat <<{delim}\n{body}\n{end}\n)\""
+
+    def test_the_message_forms_pass(self):
+        for opener in (
+            "git commit -m",
+            "git tag -a v1 -m",
+            "gh pr create --repo X/y --base main --head b --title 'T' --body",
+            "gh pr comment 5 --repo X/y --body",
+            "gh issue create --repo X/y --title \"it's done\" --body",
+            "~/.claude/scripts/lane.sh --send band-tracks",
+        ):
+            with self.subTest(opener=opener):
+                self.allowed(self.wrap(opener))
+
+    def test_every_quoting_of_the_delimiter_passes(self):
+        for delim, end in (("'EOF'", "EOF"), ('"EOF"', "EOF"), ("\\EOF", "EOF"), ("'END_NOTE'", "END_NOTE")):
+            with self.subTest(delim=delim):
+                self.allowed(self.wrap("git commit -m", delim=delim, end=end))
+
+    def test_the_dash_form_passes(self):
+        self.allowed(f"git commit -m \"$(cat <<-'EOF'\n\t`npm test` ok\n\tEOF\n)\"")
+
+    def test_a_commit_with_more_arguments_after_the_message_passes(self):
+        self.allowed(self.wrap("git commit -a -m") + " && git push origin HEAD")
+        self.allowed(self.wrap("gh pr create --title 'T' --body") + " --draft --base main")
+
+    def test_the_message_before_and_after_other_commands_passes(self):
+        self.allowed("git add a.txt && " + self.wrap("git commit -m"))
+        self.allowed(self.wrap("git commit -m") + "\ngit status")
+
+    def test_a_host_run_inside_the_heredoc_line_is_refused(self):
+        self.refused("git commit -m \"$(npm test <<'EOF'\nok\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF' && npm test\nok\nEOF\n)\"")
+
+    def test_a_host_run_after_the_body_inside_the_substitution_is_refused(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\nnpm test\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\nnode build.js; echo x\n)\"")
+
+    def test_a_host_run_outside_the_substitution_is_refused(self):
+        self.refused(self.wrap("git commit -m") + " && npm test")
+        self.refused(self.wrap("git commit -m") + "\nnpx vitest")
+        self.refused("npm test && " + self.wrap("git commit -m"))
+
+    def test_an_unquoted_delimiter_still_expands_so_its_substitutions_are_refused(self):
+        self.refused(self.wrap("git commit -m", "run `npm test` now", delim="EOF"))
+        self.refused(self.wrap("git commit -m", "run $(npm test) now", delim="EOF"))
+
+    def test_a_host_run_in_ordinary_double_quoted_text_is_refused(self):
+        self.refused("git commit -m \"run `npm test` here\"")
+        self.refused("gh pr create --body \"run $(node x.js) here\"")
+
+    def test_a_quote_in_the_head_does_not_hide_a_body_that_runs(self):
+        # the << is quoted text, so the shell reads no heredoc and the next lines are commands
+        self.refused("git commit -m \"$(echo '<<EOF'\nnpm test\nEOF\n)\"")
+
+    def test_a_body_with_no_closing_line_fails_closed(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\n`npm test`\n)\"")
+
+    def test_a_second_quoted_string_does_not_borrow_the_first_ones_heredoc(self):
+        self.refused("echo \"$(cat <<'A'\nx\nA\n)\" \"see <<'X'\n$(npm test)\nX\"")
+
+    def test_a_substitution_hidden_in_the_text_after_the_body_is_refused(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\n$(true); npm test\n)\"")
+
+    def test_a_substitution_in_a_comment_or_single_quotes_strips_nothing(self):
+        self.refused("# $(cat <<'EOF'\nnpm test\nEOF\n)")
+        self.refused("echo '$(cat <<'\"'\"'EOF'\"'\"'' \nnpm test\nEOF\n)")
+
+
 class QuotedTextIsNeverACommand(Base):
     def test_quoted_text_with_separators_passes(self):
         for command in (

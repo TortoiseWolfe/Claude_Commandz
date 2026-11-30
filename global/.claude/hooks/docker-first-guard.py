@@ -511,6 +511,123 @@ def fed_to_shell(line):
     return False
 
 
+# Where a $( can open a substitution the shell runs: double-quoted text keeps its $( ; single-quoted
+# text and comments never do. Scanned left to right, so an apostrophe inside a double-quoted word
+# does not pair with a later one.
+SUBSTITUTION_VIEW = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&()<>]))#[^\n]*""", re.M)
+
+
+def substitution_view(text):
+    """text with single-quoted strings and comments blanked (same length); double-quoted text stays."""
+    return SUBSTITUTION_VIEW.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else " " * len(m.group(0)), text)
+
+
+def strip_substitution_heredocs(command, cwd, exemptions):
+    """The usual way to pass a message, git commit -m "$(cat <<'EOF' ... EOF)" (also gh pr create
+    --body, gh issue create, gh pr comment, lane.sh --send), puts a QUOTED heredoc inside $( ) inside
+    double quotes. The shell never expands a quoted heredoc, so its body is text, but the << sits inside
+    the double quotes, where strip_heredocs does not look, and the body's backticks and $( ) were read
+    as commands. Cut those bodies out. Everything else inside the $( ) is checked here as commands: the
+    line that carries the <<, and whatever follows the closing line up to the ) that ends the
+    substitution. Returns (command with the bodies and the text after them removed, refusal or None).
+    A case that is not exactly this shape is left alone, so it keeps the stricter old reading: an
+    unquoted delimiter (the shell expands the body), a ( ) or backtick on the operator line, a body
+    with no closing line, a substitution with no closing ) and a $( in a comment or single quotes."""
+    scan = 0
+    while True:
+        view = substitution_view(command)
+        p = view.find("$(", scan)
+        if p == -1:
+            return command, None
+        scan = p + 2
+        if view.startswith("$((", p) or (p and command[p - 1] == "\\"):
+            continue
+        nl = command.find("\n", p)
+        if nl == -1:
+            return command, None  # nothing can follow on a later line
+        head = command[p + 2:nl]
+        plain_head = mask(head)
+        if any(c in plain_head for c in "()`"):
+            continue
+        ops = list(HEREDOC_OP.finditer(plain_head))
+        if not ops:
+            continue
+        pos = nl + 1
+        closed = True
+        for op in ops:
+            raw = head[op.start(2):op.end(2)]
+            if not any(c in raw for c in "'\"\\"):
+                closed = False  # unquoted delimiter: the shell expands the body
+                break
+            delim = re.sub(r"['\"\\]", "", raw)
+            dash = op.group(1) == "-"
+            end = None
+            cur = pos
+            while cur < len(command):
+                eol = command.find("\n", cur)
+                eol = len(command) if eol == -1 else eol
+                row = command[cur:eol]
+                if (row.lstrip("\t") if dash else row) == delim:
+                    end = min(eol + 1, len(command))
+                    break
+                cur = eol + 1
+            if end is None:
+                closed = False
+                break
+            pos = end
+        if not closed:
+            continue
+        # the commands after the closing line, up to the ) that ends this substitution
+        rest = command[pos:]
+        depth = 0
+        close = None
+        for i, c in enumerate(mask(rest)):
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    close = i
+                    break
+                depth -= 1
+        if close is None:
+            continue
+        for text, folder in ((head, cwd), (rest[:close], cwd_after(head, cwd))):
+            if text.strip():
+                reason = check_command_text(text, folder, exemptions)
+                if reason:
+                    return command, reason
+        command = command[:nl + 1] + rest[close:]
+        scan = p + 2
+
+
+def check_dollar_paren(command, cwd, exemptions):
+    """Check the text inside every $( ) the shell would run, across lines, closing each at the ) that
+    matches by depth. The older SUBSTITUTION pattern stops at the end of a line and at the first ), so
+    a $( ) that spans lines (git commit -m "$(echo x <newline> npm test <newline>)") was never read."""
+    view = substitution_view(command)
+    p = view.find("$(")
+    while p != -1:
+        if not (view.startswith("$((", p) or (p and command[p - 1] == "\\")):
+            rest = command[p + 2:]
+            depth = 0
+            close = len(rest)  # no closing ): read everything that follows
+            for i, c in enumerate(mask(rest)):
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    if depth == 0:
+                        close = i
+                        break
+                    depth -= 1
+            inner = rest[:close]
+            if inner.strip():
+                reason = check_command_text(inner, cwd, exemptions)
+                if reason:
+                    return reason
+        p = view.find("$(", p + 2)
+    return None
+
+
 def check_command_text(command, cwd, exemptions):
     """Check a command line for host runs. Returns a refusal reason or None."""
     if not command or not isinstance(command, str):
@@ -531,6 +648,13 @@ def check_command_text(command, cwd, exemptions):
                     reason = check_command_text(sub_cmd, body_cwd, exemptions)
                     if reason:
                         return reason
+
+    command, reason = strip_substitution_heredocs(command, cwd, exemptions)
+    if reason:
+        return reason
+    reason = check_dollar_paren(command, cwd, exemptions)
+    if reason:
+        return reason
 
     # $( ) and backticks run even inside double quotes, but never inside single quotes.
     unsingled = SINGLE_QUOTED.sub(lambda m: " " * len(m.group(0)), command)
