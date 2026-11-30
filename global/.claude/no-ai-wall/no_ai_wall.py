@@ -631,6 +631,15 @@ def _operator_is_live(before):
             sq = c != "'"
         elif dq:
             dq = c != '"'
+        elif c == "$" and _pid_then_quote(before, i):
+            i += 2  # the process number: the quote after it is read on its own (the same step _split_statements takes)
+            continue
+        elif c == "$" and before[i + 1:i + 2] == "'" and not dq:
+            j = _ansi_c_end(before, i)
+            if j < 0:
+                return False  # `$'..` left open: a backslash-quote inside it is no end, so the operator stands in the string (review of #367)
+            i = j + 1
+            continue
         elif c == "'":
             sq = True
         elif c == '"':

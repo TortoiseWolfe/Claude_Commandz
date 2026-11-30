@@ -97,6 +97,16 @@ class PythonHeredocText(base.Fixture):
             for receiver in ("python3 -I -", "cat"):
                 self.refused("echo %sa\n%s <<EOF\n%s; grep -r x .\nEOF" % (quote, receiver, quote), self.tmp)
 
+    def test_an_ansi_c_string_is_read_the_way_the_statement_splitter_reads_it(self):
+        """Security review of the third round: in `$'..'` a backslash takes the next character, so `$'x\\'` leaves the string open and the `<<EOF` after it is
+        inside it; the operator scan read the `\\'` as the end of a plain quote and called the operator live. `$$` is the process number, then the quote is plain."""
+        for head in ("echo $'x\\'; python3 -I -", "echo $$$'x\\'; python3 -I -", "echo $'a\\\\\\'b; cat", "echo a\n# it's\necho $'x\\'; cat"):
+            self.assertFalse(w._operator_is_live(head), head)  # inside the open string: no heredoc starts here
+        for head in ("echo $'it\\'s'; python3 -I -", "echo $$'a'; python3 -I -", "echo $'a'\n# it's\npython3 -I -"):
+            self.assertTrue(w._operator_is_live(head), head)
+        self.allowed("echo $'it\\'s'\n" + self.doc("python3 -I -"), self.tmp)
+        self.allowed("echo $$'a'\n" + self.doc("python3 -I -"), self.tmp)
+
     def test_a_closed_quote_or_a_comment_on_an_earlier_line_leaves_the_heredoc_a_heredoc(self):
         self.allowed("echo 'a'\n" + self.doc("python3 -I -"), self.tmp)
         self.allowed("echo \"it's\"\n" + self.doc("python3 -I -"), self.tmp)
