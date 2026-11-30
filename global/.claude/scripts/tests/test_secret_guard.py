@@ -2966,6 +2966,73 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                 self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % self.CALL, "G")
         self.planted(run)
 
+    def test_a_closing_word_used_as_an_argument_does_not_close_the_group(self):  # review of PR 319
+        c = self.CALL
+        for cmd in ("{ : }\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{ : done\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{ : fi\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{\n{\ntee done <<'EOF'\n%s\nEOF\n}\n} | bash" % c):
+            self.blocked(cmd, "G")
+        self.assertTrue(sg._open_compound("{ : }\ncat <<'EOF'\n"))
+        self.assertTrue(sg._open_compound("{\n{\ntee done <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("{ ls; }\ncat <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("for i in 1; do ls; done\ncat <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("if true; then ls; fi\ncat <<'EOF'\n"))
+
+    def test_a_name_changed_earlier_reads_the_body_as_code_even_on_a_data_line(self):  # review of PR 319
+        c = self.CALL
+        for pre in ("hash -p /bin/bash cat", "cat() { bash; }", "PATH=/tmp/x:$PATH", "BASH_CMDS[cat]=/bin/bash", ". ./f", "shopt -s expand_aliases; alias cat=bash",
+                    "read -r cat", "export PATH=/tmp/x:$PATH"):
+            self.blocked(pre + "\ncat <<'EOF'\n%s\nEOF" % c, "G")
+        self.allowed("git add . && git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.allowed("cd ~/repos/x && git status\ngit commit -F - <<'EOF'\nit's a message\nEOF")
+
+    def test_a_dot_is_a_source_unless_a_command_word_comes_before_it(self):  # review of PR 319: assignments with quoted values and redirects do not count as that word
+        c = self.CALL
+        for pre in ('A="x y" . ./f', "A=x\\ y . ./f", "2>/dev/null . ./f", "> /dev/null . ./f", "A=1 B=2 . ./f", "if . ./f; then :; fi", "! . ./f",
+                    "</dev/null . ./f", "time -p . ./f", "\\. ./f", "'.' ./f"):
+            self.blocked(pre + "; true && cat <<'EOF'\n%s\nEOF" % c, "G")
+        for text in ("git add . && git commit", "find . -name x", "A=1 ls . ", "2>/dev/null ls . ", "cp -a . /tmp/x"):
+            self.assertFalse(sg._dot_sources(text), text)
+        for text in ('A="x y" . ./f', "A=x\\ y . ./f", "2>/dev/null . ./f", "(. ./f)", "ls; . ./f", "echo 'a . b'; . ./f", '. "x y"',
+                     "</dev/null . ./f", "time -p . ./f", "time -p -p . ./f", "\\. ./f", "'.' ./f", '"." ./f', "A=1 \\. ./f"):
+            self.assertTrue(sg._dot_sources(text), text)
+
+    def test_a_file_copied_into_a_path_folder_or_after_a_cd_reads_the_body_as_code(self):  # review of PR 319
+        def run(binp):
+            for pre in ("mv /tmp/cat %s/;" % binp, "cp /tmp/cat %s;" % binp, "cp -t %s /tmp/cat;" % binp, "install -t %s /tmp/cat;" % binp, "ln -s /tmp/cat %s/;" % binp,
+                        "cp --target-directory=%s /tmp/cat;" % binp, "sudo cp /tmp/cat %s;" % binp, "env X=1 cp /tmp/cat %s;" % binp, "xargs -I{} cp {} %s;" % binp,
+                        "cd %s && cp /tmp/x cat;" % binp, "pushd %s; cp /tmp/x cat;" % binp, "cd %s; tee c$n </dev/null;" % binp):
+                self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % self.CALL, "G")
+            self.allowed("cd /tmp && cp a b; git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.planted(run)
+
+    def test_an_escaped_bracket_or_closer_word_does_not_hide_an_open_group(self):  # second review of PR 319, blocking item 1
+        c = self.CALL
+        for cmd in ("echo \\); (\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "echo \\}\n{\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "{ echo done fi }\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "echo a done; {\ncat <<'EOF'\n%s\nEOF\n} | bash" % c):
+            self.blocked(cmd, "G")
+        self.assertTrue(sg._open_compound("echo \\); (\ncat <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("echo \\( a \\)\ncat <<'EOF'\n"))
+
+    def test_a_writer_that_is_not_on_the_list_reads_the_body_as_code(self):  # second review of PR 319, blocking item 2
+        def run(binp):
+            c = self.CALL
+            for pre in ("python3 -c 'import shutil; shutil.copy(\"/tmp/x\", \"%s/cat\")';" % binp,
+                        "sh -c 'cp /tmp/x %s/cat';" % binp,
+                        "bash -c \"mv /tmp/x %s/cat\";" % binp,
+                        "perl -e 'rename \"/tmp/x\", \"%s/cat\"';" % binp,
+                        "node -e 'require(\"fs\").copyFileSync(\"/tmp/x\", \"%s/cat\")';" % binp,
+                        "find /tmp -name x -exec cp {} %s/cat \\;;" % binp,
+                        "awk 'BEGIN{print \"x\" > \"%s/cat\"}';" % binp,
+                        "python3 - <<'PY'\nimport shutil\nshutil.copy('/tmp/x', '%s/cat')\nPY\n" % binp):
+                self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % c, "G")
+            self.allowed("python3 -c 'print(1)'; git commit -F - <<'EOF'\nit's a message\nEOF")
+            self.allowed("sh -c 'ls -l'; git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.planted(run)
+
     def test_a_note_written_to_a_variable_or_ordinary_path_stays_data(self):
         self.allowed("cat > $NOTE <<'EOF'\nit's a note\nEOF")
         self.allowed("S=/tmp/s; cp a $S/b; git commit -F - <<'EOF'\nit's a message\nEOF")

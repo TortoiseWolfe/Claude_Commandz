@@ -947,15 +947,40 @@ ECHO_WORDS = frozenset({"echo", "printf"})
 # a command that defines a function or alias, or toggles builtins, can make echo or printf run anything: then no line counts as echo prose
 ECHO_SHADOW = re.compile(r"\b(?:echo|printf)\s*\(|\bfunction\b|\balias\b|\bunalias\b|\benable\b|\bdeclare\b|\btypeset\b|\bcommand\b|\bbuiltin\b"
                          r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|(?:^|[\s;&|({])set\s"
-                         # issue 265: the dot is the source command only where a command can stand (start, after ; & | ( { a newline, a keyword, ! or time, or NAME=value words),
-                         # not as an argument (git add . && git commit -F - <<'EOF')
-                         r"|(?:^|[;&|({\n])\s*\.\s|(?<![\w.-])(?:then|do|else|elif|if|while|until|time|!)\s+\.\s|(?<![\w.-])[A-Za-z_]\w*=\S*\s+\.\s")
+                         )
+_DOT_WORD = re.compile(r"(?:^|(?<=[\s;&|({]))(?:\\\.|'\.'|\"\.\"|\.)(?=\s)")  # \. '.' and "." are the source command too
+_DOT_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "time", "!", "{"})
+
+
+def _dot_sources(text):
+    """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
+    before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
+    as that word; text that does not split (an open quote) reads as a source."""
+    for m in _DOT_WORD.finditer(text):
+        prefix = text[:m.start()]
+        prefix = prefix[max(prefix.rfind(c) for c in ";&|({\n") + 1:]
+        try:
+            toks = shlex.split(prefix, posix=True)
+        except ValueError:
+            return True
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t in _DOT_KEYWORDS or (t.startswith("-") and i and (toks[i - 1] in ("time", "!") or toks[i - 1].startswith("-"))) or re.match(r"[A-Za-z_]\w*\+?=", t) or re.match(r"\d*[<>]", t) and len(t) > 1 and not re.fullmatch(r"\d*[<>]+&?", t):
+                i += 1
+            elif re.fullmatch(r"\d*[<>]+&?", t):
+                i += 2  # a redirect operator on its own: the word after it is its target
+            else:
+                break
+        if i >= len(toks):
+            return True
+    return False
 
 
 def _echo_shadowed(cmd):
     """True when the command could redefine echo or printf (a function, alias, eval, source, builtin toggle). Searched on the text with quotes
     and backslashes removed, so al""ias, al\\ias and 'alias' are seen as alias."""
-    return bool(ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(re.sub(r"[\"'\\]", "", cmd)))
+    return bool(ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(re.sub(r"[\"'\\]", "", cmd)) or _dot_sources(cmd))
 
 
 def _echo_line_is_data(text):
@@ -1205,20 +1230,49 @@ def _heredoc_subst(cmd, i):
     return None
 
 
-_COMPOUND_OPEN = frozenset({"{", "(", "if", "while", "until", "for", "select"})
-_COMPOUND_CLOSE = frozenset({"}", ")", "fi", "done"})
+_NAME_CHANGE_VARS = re.compile(r"(?<![\w-])(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD|LD_LIBRARY_PATH|SHELLOPTS|BASHOPTS|BASH_CMDS)(?![\w-])"
+                               r"|(?<![\w.-])(?:read|mapfile|readarray|printf\s+-v|hash|unset)(?![\w-])")
+
+
+def _name_changed_earlier(text):
+    """True when the command text before a heredoc could make a storing tool's name mean something else: an alias, a function, hash, a change of PATH or of the
+    other variables that steer the lookup, a source, a read into a variable (the ECHO_SHADOW words and the first two NAME_CHANGERS rows, a function written as name()
+    too). The brackets row of NAME_CHANGERS is left out: _open_compound reads those."""
+    flat = re.sub(r"[\"'\\]", "", text)
+    return bool(_echo_shadowed(text) or NAME_SHADOW.search(text) or NAME_SHADOW.search(flat) or _NAME_CHANGE_VARS.search(text) or _NAME_CHANGE_VARS.search(flat))
 
 
 def _open_compound(text):
     """Issue 265, gap 2: True when the lines before a heredoc leave a group, subshell, process substitution or loop open (`{` alone on a line, `(`, `bash < <(`,
     for ... do), or the count does not come out even or holds a case. What the heredoc prints can then be fed on by a later line (`} | bash`, `) | sh`, `done | bash`),
     which the line holding the operator does not show, so the heredoc is not read as stored text. Quoted text and ${..} are taken out first."""
-    flat = re.sub(r"\$\{[^{}]*\}", " ", re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text))
+    # a backslash-escaped character (\) \} \;) is an ordinary word character, not a bracket or a separator (second review of PR 319)
+    flat = re.sub(r"\\.", " ", re.sub(r"\$\{[^{}]*\}", " ", re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text)))
     if re.search(r"(?<![\w.-])case(?![\w.-])", flat):
         return True
     depth = 0
-    for tok in re.findall(r"[(){}]|[^\s(){};&|<>]+", flat):
-        depth += (tok in _COMPOUND_OPEN) - (tok in _COMPOUND_CLOSE)
+    cmdpos = True  # a word stands where a command can start: only there is `}`, `fi` or `done` a closer, and `{` an opener (`{ : }` leaves the group open)
+    for tok in re.findall(r"\n|[(){};&|]|[^\s(){};&|<>]+", flat):
+        if tok in ("\n", ";", "&", "|"):
+            cmdpos = True
+        elif tok == "(":
+            depth += 1
+            cmdpos = True
+        elif tok == ")":
+            depth -= 1
+            cmdpos = False
+        elif cmdpos and tok in ("{", "if", "while", "until", "for", "select"):
+            depth += 1
+            cmdpos = tok in ("{", "if", "while", "until")
+        elif cmdpos and tok in ("}", "fi", "done"):
+            depth -= 1
+            cmdpos = False
+        elif cmdpos and tok in ("then", "do", "else", "elif", "!", "time"):
+            pass
+        elif tok in ("{", "}", "(", ")"):
+            cmdpos = False
+        else:
+            cmdpos = False
     return depth != 0
 
 
@@ -1230,7 +1284,29 @@ _DYNAMIC = re.compile(r"[$`*?\[{]")
 _SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 
 
-def _could_plant_tool(text):
+_CODE_RUNNERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "awk", "gawk", "mawk", "sh", "bash", "dash", "zsh", "ksh"})
+_WRITE_VERBS = re.compile(r"copy|move|link|rename|replace|write|open\s*\(|shutil|\bcp\b|\bmv\b|\bln\b|\binstall\b|\btee\b|\bdd\b|\bcurl\b|\bwget\b|\bsystem\b|\bexec"
+                          r"|\bpopen\b|subprocess|spawn|>")
+
+
+def _runs_code_that_writes(words, stdin_counts=True):
+    """Second review of PR 319, gap 1 inside one call: an interpreter or shell whose program text (a -c or -e string, an awk program) names a copy, move, link,
+    write or run, or that reads its program from stdin or a heredoc, can plant a file under a storing tool's name without any word on the PLANT_WRITERS list. The
+    rule rests on what the program text says, not on a name list; a script file that is only named (python3 x.py) is read across calls by _path_shadows_tool."""
+    for i, w in enumerate(words):
+        runner = re.sub(r"[\d.]+$", "", os.path.basename(w))
+        if runner not in _CODE_RUNNERS:
+            continue
+        rest = words[i + 1:]
+        if stdin_counts and any(r in ("-", "<<") or r.startswith("<<") or r == "-s" for r in rest):
+            return True  # program text arrives on stdin or in a heredoc: the data check cannot see it
+        # (only words that look like program text: a script path or a redirect target such as `> $S/out` is not one)
+        if _WRITE_VERBS.search(" ".join(r for r in rest if re.search(r"[\s(;{]", r))):
+            return True
+    return False
+
+
+def _could_plant_tool(text, prior=None):
     """Issue 265, gap 1: True when a command in text writes a file that could stand under the name of a storing tool in a folder PATH reads, and so be run in its
     place by the heredoc that follows: a copy, move, link or download (PLANT_WRITERS) or a redirect, tee or install whose target's file name holds $, a backtick,
     a glob or a brace (`n=at; cp /bin/sh ~/.local/bin/c$n`) or is a storing tool's own name, and whose folder is a PATH folder (written out, or begun with
@@ -1243,17 +1319,25 @@ def _could_plant_tool(text):
             words = shlex.split(seg.replace("<<", " <<"), posix=True)
         except ValueError:
             return True
-        writer = bool(words) and os.path.basename(words[0]) in PLANT_WRITERS
-        targets = [w for w in words[1:] if not w.startswith(("-", "<"))] if writer else []
+        # a writer may stand behind sudo, env, nice, xargs, command, find -exec ... : any word of the segment counts as the command word
+        writer = any(os.path.basename(w) in PLANT_WRITERS for w in words)
+        if _runs_code_that_writes(words, stdin_counts=prior is None or seg in prior):
+            return True
+        targets = [w.split("=", 1)[1] if w.startswith("--target-directory=") else w for w in words[1:] if not w.startswith(("-", "<")) or w.startswith("--target-directory=")] if writer else []
         targets += re.findall(r">>?[ \t]*([^\s;&|<>]+)", seg)
         if writer and any(os.path.basename(t) in _SHELL_NAMES for t in targets):
             return True  # a shell copied or linked to somewhere: it is a tool under another name
         for t in targets:
+            # review of PR 319: anything written into a PATH folder counts (a source named like a tool lands there under that name when the target is the folder, as in
+            # mv /tmp/cat ~/.local/bin/, cp -t DIR SRC), and so does a built or tool-named target after a cd (cd ~/.local/bin && cp /tmp/x cat)
+            folder_t = t.rstrip("/") if t.endswith("/") or os.path.isdir(os.path.expanduser(t)) else t.rstrip("/").rsplit("/", 1)[0] if "/" in t.rstrip("/") else ""
+            if folder_t and not _DYNAMIC.search(folder_t) and os.path.realpath(os.path.expanduser(folder_t)) in path_dirs:
+                return True
             base = t.rstrip("/").rsplit("/", 1)[-1]
             if not (_DYNAMIC.search(base) or base in tools):
                 continue
             if "/" not in t.rstrip("/"):
-                if cwd_on_path:
+                if cwd_on_path or re.search(r"(?<![\w.-])(?:cd|pushd)(?![\w-])", text):
                     return True
                 continue
             folder = t.rstrip("/").rsplit("/", 1)[0]
@@ -1278,7 +1362,7 @@ def _path_shadows_tool():
     for name in HEREDOC_DATA_WORDS | {"gh", "git"}:
         hits = [d for d in dirs if os.path.isfile(os.path.join(d, name)) and os.access(os.path.join(d, name), os.X_OK)]
         first = next((k for k, d in enumerate(hits) if os.path.realpath(d) in system), None)
-        if first:  # a system copy exists and a non-system one comes before it
+        if first is not None and first > 0:  # a system copy exists and a non-system one comes before it
             return True
     return False
 
@@ -1411,7 +1495,12 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             # Issue 265, gap 2: a heredoc inside a group, a subshell, a process substitution or a loop prints into whatever a later line feeds it to (`} | bash`,
             # `) | sh`, `done | bash`), which the line that holds the operator does not show. Gap 1: a tool name that an earlier call could have planted in PATH.
             # Both read the body as shell code, never as stored text.
-            suspect = _open_compound("".join(code) + text) or _could_plant_tool("".join(code) + text) or _path_shadows_tool()
+            # (emit already added this line to code.) Review of PR 319: a name changed earlier in the command (hash -p, a function, PATH=, an alias, a source) also makes
+            # the tool that reads the body something else, whether or not the heredoc line is data on its own.
+            earlier = "".join(code)
+            # (an interpreter that takes its program from this very heredoc line is code on its own, so its stdin is only counted from the lines before it)
+            prior = earlier[:len(earlier) - len(text)] if earlier.endswith(text) else earlier
+            suspect = (_open_compound(earlier) or _could_plant_tool(earlier, prior) or _path_shadows_tool() or _name_changed_earlier(earlier))
             for word, tabs, quoted, op in pending:
                 data_line, no_shell = line_data, line_no_shell
                 if suspect:
