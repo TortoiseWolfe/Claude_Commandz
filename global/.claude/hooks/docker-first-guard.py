@@ -575,6 +575,28 @@ _GIT_FLAGS = frozenset({"-m", "--message", "--message=", "-a", "--all", "--amend
                         "-q", "--quiet", "--annotate", "-f", "--force"})
 _GH_FLAGS = frozenset({"-t", "--title", "--title=", "-b", "--body", "--body=", "-B", "--base", "--base=", "-H", "--head", "--head=", "-R", "--repo",
                        "--repo=", "-l", "--label", "--label=", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-d", "--draft"})
+_GIT_VALUE_FLAGS = frozenset({"-m", "--message"})
+_GH_VALUE_FLAGS = frozenset({"-t", "--title", "-b", "--body", "-B", "--base", "-H", "--head", "-R", "--repo", "-l", "--label", "-a", "-r", "-m", "--milestone"})
+_EXPANDS = re.compile(r"[$*?\[\]{}~`\\]")
+
+
+def _flags_ok(words, allowed, value_flags):
+    """Every word is an allowed flag, the value of a flag that takes one, or a plain operand: a word that starts with - and is not
+    listed, or that may expand (a variable, a glob, ~, a backtick) into a flag, keeps the strict reading."""
+    prev = ""
+    for t in words:
+        if prev in value_flags:
+            prev = ""
+            continue
+        if t.startswith("-"):
+            if t not in allowed:
+                return False
+        elif _EXPANDS.search(t):
+            return False
+        prev = t
+    return True
+
+
 _MESSAGE_FLAGS = frozenset({"-m", "--message", "--message=", "-b", "--body", "--body=", "-t", "--title", "--title="})
 
 
@@ -608,11 +630,11 @@ def message_owner(prefix, after=()):
             i += 2  # -C DIR only changes the folder; -c NAME=VALUE can name a program, so it is not skipped
         if not (i < len(tokens) and tokens[i] in ("commit", "tag")):
             return False
-        return all(not t.startswith("-") or t in _GIT_FLAGS for t in list(tokens[i + 1:]) + list(after))
+        return _flags_ok(tokens[i + 1:], _GIT_FLAGS, _GIT_VALUE_FLAGS) and _flags_ok(after, _GIT_FLAGS, _GIT_VALUE_FLAGS)
     if name == "gh":
         if not (len(tokens) >= 4 and tokens[1] in ("pr", "issue") and tokens[2] in ("create", "comment", "edit")):
             return False
-        return all(not t.startswith("-") or t in _GH_FLAGS for t in list(tokens[3:]) + list(after))
+        return _flags_ok(tokens[3:], _GH_FLAGS, _GH_VALUE_FLAGS) and _flags_ok(after, _GH_FLAGS, _GH_VALUE_FLAGS)
     return False
 
 
@@ -709,11 +731,17 @@ def strip_substitution_heredocs(command, cwd, exemptions):
         # held to the same flag list. Anything but a plain separator or word after `)"` keeps the strict reading.
         if not rest[close + 1:close + 2] == '"':
             continue
-        line_tail = rest[close + 2:].split("\n", 1)[0]
-        tail_words = []
-        if line_tail.strip() and not SEPARATOR.match(line_tail.lstrip()):
-            tail_segments = split_segments(line_tail)
-            tail_words = get_tokens(tail_segments[0]) if tail_segments else []
+        full_tail = rest[close + 2:].replace("\\\n", "")  # bash joins a backslash-newline: `)" \<NL>-e` is `)" -e`
+        first_line = full_tail.split("\n", 1)[0]
+        sep = SEPARATOR.search(first_line)
+        flag_text = first_line[:sep.start()] if sep else first_line
+        if re.search(r"""[|<>$`\\'"*?\[\]{}~()&]""", flag_text):
+            continue  # a quote, expansion, glob, redirection or continuation among the flag words: the strict reading
+        later_text = full_tail[len(flag_text):]
+        # The message must not feed a shell: `git commit -m ... | sh`, `&& git log -1 --format=%B | sh`, `eval`, `source`, `xargs`.
+        if re.search(r"[<>]|(?<!\|)\|(?!\|)|\b(?:eval|source|xargs|sh|bash|zsh|dash|ksh)\b", later_text):
+            continue
+        tail_words = flag_text.split()
         if not message_owner(command[:p - 1], tail_words):
             continue
         for text, folder in ((head, cwd), (rest[:close], cwd_after(head, cwd))):

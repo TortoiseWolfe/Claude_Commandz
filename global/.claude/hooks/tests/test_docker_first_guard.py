@@ -761,6 +761,19 @@ class MessageHeredocInsideASubstitutionIsText(Base):
             self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (head, body))
         for tail in (' -e', ' --edi', ' --gpg-sign', ' -S', ' --no-verify --edit'):
             self.refused('git commit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"%s' % (body, tail))
+        # round 15 and the security review of it: the output or the stored message reaches a shell; a continuation, a variable or a
+        # glob among the flag words
+        msg = 'git commit --allow-empty -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body
+        for tail in (' | sh', ' && git log -1 --format=%B | sh', ' |& bash', ' > x.sh; sh x.sh', '\ngit log -1 --format=%B | sh',
+                     ' && eval "$(git log -1 --format=%B)"', ' && git log -1 --format=%B | xargs -0 sh -c',
+                     ' \\\n-e', ' \\\n--edi', ' $X', ' -$Y', ' --edi*', ' ~/x', ' "-e"', " '-e'", ' -${Z}'):
+            self.refused(msg + tail)
+        self.refused('git commit -a $X -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.refused('git commit "$X" -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.allowed(msg + ' && git push')
+        self.allowed(msg + ' || true')
+        self.allowed(msg + '\ngit push origin HEAD')
+        self.allowed('gh pr create --title "a $b" --base main --body "$(cat <<\'EOF\'\n%s\nEOF\n)" --draft' % body)
         self.allowed('git commit --no-verify -m "$(cat <<\'EOF\'\n%s\nEOF\n)" --no-edit && git push' % body)
         self.allowed('git add a b && cd /tmp && git commit --amend --no-edit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.refused('git -c alias.t="$(cat <<\'EOF\'\n!echo %s\nEOF\n)" t' % body)
