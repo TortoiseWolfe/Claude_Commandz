@@ -12,6 +12,8 @@
 #   - a watched lane's report.md (newest ~/.claude/state/lanes/<date>-<name>/report.md) is new or changes
 #   - a watched lane ends a turn without a new report (see turn_done_time), i.e. it may be asking the hub. Not a turn that only answered a
 #     Monitor progress event and asked nothing (lane.sh --turn says monitor): a lane watching a long download would wake the hub every tick.
+#     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
+#     asked; peer-inbox line 298, 30 Nov): the same word, monitor.
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
@@ -1401,7 +1403,7 @@ while :; do
           idle_remind_check "$l" "$pane"
         fi
         if [ -n "$done_line" ] && [ "$done_line" != "${seen_turn[$l]}" ] && [ "$("$lane_sh" --turn "$l" 2>/dev/null)" = monitor ]; then
-          seen_turn[$l]=$done_line   # a Monitor progress event answered with no question: news to nobody (19 Oct 11:59 PM)
+          seen_turn[$l]=$done_line   # a Monitor progress event, or a finished own job that only went back to waiting, answered with no question: news to nobody (19 Oct 11:59 PM; line 298, 30 Nov)
         elif [ -n "$done_line" ] && [ "$done_line" != "${seen_turn[$l]}" ]; then
           rstamp=$(stamp "$l")
           if [[ "$rstamp" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - rstamp )) -lt "$turn_grace" ]; then
