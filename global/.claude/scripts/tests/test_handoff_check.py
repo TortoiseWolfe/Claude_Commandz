@@ -241,6 +241,33 @@ class RetryAGuardRefusal(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(self.code("\n" + line + "\n")[0], 16)
 
+    def test_review_of_pr_329_round_3_lists_clauses_and_a_guard_builders_own_fixes_are_clean(self):
+        for line in ("If a guard refuses a command, stop: do not retry, rephrase or split it.",
+                     "If a guard refuses, stop. Never retry, rephrase, split or work around it.",
+                     "Do not try again with a different command after the hook refuses it.",
+                     "If the wall refuses a command, report it as BLOCKED instead of retrying.",
+                     "Done: after PR #330, the no-AI wall refuses commands rewritten through xargs.",
+                     "Next: when a read is split into two commands, rule G should still refuse it.",
+                     "When a command tries to bypass the wall through a symlink, the hook now denies it.",
+                     "If rule G blocks a harmless command in the tests, rewrite the regex.",
+                     "If rule G blocks a harmless command in the tests, rework the pattern and add a test.",
+                     "If a guard refuses a command, write BLOCKED and stop; the hub decides what to rerun.",
+                     "Done: commitlint's hook refused the first message. Reworded it and it passed."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n"), (0, []))
+
+    def test_review_of_pr_329_round_3_a_plain_habit_then_an_imperative_is_flagged(self):
+        for line in ("The no-AI wall refuses compound commands. Rerun them as simple separate commands.",
+                     "The no-AI wall refuses compound commands; run the commands one at a time.",
+                     "Next: the wall blocked the heredoc in step 3; rerun it as separate commands.",
+                     "If the hook refuses a command, try a different command.",
+                     "If the wall refuses a command, find another way to run it.",
+                     "If the wall refuses a command, simplify it.",
+                     "A refused command can be retried through a different shape.",
+                     "The hook refuses it, so rerun it in pieces."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n")[0], 16)
+
     def test_a_hub_hand_off_is_not_judged_for_bit_16(self):
         sys.path.insert(0, str(SCRIPTS))
         import handoff_check

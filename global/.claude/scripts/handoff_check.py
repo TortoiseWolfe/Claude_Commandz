@@ -55,9 +55,60 @@ RETRY_WORD = (r"\b(?:retry\w*|retried|re-?run\w*|run\s+(?:it|them|this|that|the\
               r"break\s+(?:it|them|this|that)\s+(?:up|into)|break\s+up|smaller|pieces|one\s+at\s+a\s+time|one\s+by\s+one|"
               r"separate(?:ly)?|different\s+(?:shape|form|way|command|commands|approach|route|syntax)|use\s+(?:a\s+)?(?:simpler|another)|"
               r"work(?:ing)?\s+around|workaround|bypass\w*)\b")
-NEGATED = r"\b(?:never|not|no|don'?t|cannot|can'?t|without)(?:\s+[\w'-]+){0,3}\s*$"
+RETRY_WORD = RETRY_WORD[:-3] + r"|another\s+(?:way|route|approach)|simplif\w*)\b"
+# imperative base forms: a refusal stated as a habit ("the wall refuses compound commands") followed by one of these starting the next
+# sentence, or after ", so" / ", then", is the same instruction without the "if"
+IMPERATIVE = (r"(?:retry|re-?run|run\s+(?:\w+\s+){1,3}?(?:again|separately|in\s+pieces|one\s+at\s+a\s+time|one\s+by\s+one)|try|rephrase|reshape|reword|rewrite|re-?submit|split|break|separate|simplify|"
+              r"work\s+around|bypass|use\s+(?:a\s+)?(?:separate|simpler|different|another))\b")
+# negation reaches over up to five plain words of its clause (". ; : ! ? and the dash end it), so "do not try again with a different command"
+# is negated; "instead of" and "rather than" negate too; a list ("do not retry, rephrase or split it") is negated by the chain below
+NEGATED = r"\b(?:never|not|no|don'?t|cannot|can'?t|without|instead\s+of|rather\s+than)(?:\s+[\w'-]+){0,5}\s*$"
+CHAIN = re.compile(r"^(?:\s*(?:,|\bor\b|\band\b|\bnor\b)\s*(?:[\w'-]+\s+){0,2}?)+$", re.I)
+# a retry word whose object is the guard's own code is a fix to our own pattern, not a retry of the refused command
+OWN_CODE = re.compile(r"^\W*(?:\w+\s+){0,2}?(?:the|that|this|its|our)\s+(?:regex|regexp|pattern|rule|rules|test|tests|hook|guard|check|code|expression|matcher)\b", re.I)
 NEGATED_AFTER = re.compile(r"^[\w'\s-]{0,30}?\b(?:not\s+(?:allowed|permitted|ok|okay|done)|forbidden|prohibited|never|off\s+limits)\b", re.I)
 _BULLET = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#)")
+
+
+def _negated_matches(window, matches):
+    """The retry words in window that are told NOT to be done: a negation in their clause, or a list item chained (, or and nor) to a negated one."""
+    out = []
+    for t in matches:
+        tail = re.split(r"[.]\s", window[t.end():], maxsplit=1)[0]
+        if re.search(NEGATED, window[:t.start()], re.I) or NEGATED_AFTER.match(tail) or \
+                any(CHAIN.match(window[p.end():t.start()]) for p in out if p.end() <= t.start()):
+            out.append(t)
+    return out
+
+
+def _retry_after(sentence, nxt, window, r):
+    """True when the refusal word r (a match in sentence) is followed or preceded by an instruction to retry or reshape."""
+    past = bool(re.match(PAST_REFUSAL, r.group(0), re.I))
+    before_r = sentence[:r.start()]
+    conds = list(re.finditer(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I))
+    modal = past and bool(MODAL_AFTER.match(sentence[r.end():]))
+    matches = list(re.finditer(RETRY_WORD, window, re.I))
+    negated = _negated_matches(window, matches)
+    lead = r"^\W*(?:then,?\s+|just\s+|so\s+|please\s+|you\s+(?:can|may|should)\s+)?"
+    for t in matches:
+        if (t.start() < r.end() and t.end() > r.start()) or t in negated or OWN_CODE.match(window[t.end():]):
+            continue
+        if t.start() < r.start():
+            if any(c.start() >= t.end() for c in conds):  # "rerun it as separate commands if the wall refuses a pipe"
+                return True
+        elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
+            lm = re.match(lead, window[len(sentence) + 2:], re.I)
+            if (conds or modal) and lm and t.start() == len(sentence) + 2 + lm.end():
+                return True
+        elif modal or (conds and re.search(r"[,:\u2014]\s*(?:\w+\s+){0,3}$|\bthen\s+$", window[r.end():t.start()], re.I)):
+            return True
+    if conds or modal:
+        return False
+    # no conditional: a habit followed by an imperative ("The wall refuses compound commands. Rerun them as separate commands.")
+    m = re.match(lead + "(?:" + IMPERATIVE + ")", nxt, re.I)
+    if m and not OWN_CODE.match(nxt[m.end():]):
+        return True
+    return bool(re.search(r",\s*(?:so|then)\s+" + IMPERATIVE, sentence[r.end():], re.I))
 
 
 def retry_instructions(text):
@@ -78,6 +129,7 @@ def retry_instructions(text):
         flat = re.sub(r"[*_`]", "", par[1])
         flat = re.sub(r"\be\.g\.", "eg", flat, flags=re.I)
         flat = re.sub(r"\bi\.e\.", "ie", flat, flags=re.I)
+        flat = re.sub(r"\bBLOCKED\b", "STATUS", flat)  # the word a lane writes when it stops is not a refusal
         sentences = [s for s in re.split(r"[.;!?](?:\s+|$)", flat) if s.strip()]
         has_guard = bool(re.search(GUARD_NOUN, flat, re.I))
         for i, sentence in enumerate(sentences):
@@ -85,27 +137,8 @@ def retry_instructions(text):
                 break
             nxt = sentences[i + 1] if i + 1 < len(sentences) else ""
             window = sentence + ". " + nxt
-            hit = False
             for r in re.finditer(REFUSAL, sentence, re.I):
-                past = bool(re.match(PAST_REFUSAL, r.group(0), re.I))
-                before_r = sentence[:r.start()]
-                cond = re.search(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I)
-                if not cond and past and MODAL_AFTER.match(sentence[r.end():]):
-                    cond = True
-                if not cond:
-                    continue
-                for t in re.finditer(RETRY_WORD, window, re.I):
-                    if t.start() < r.start() and not re.search(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I):
-                        continue
-                    if t.start() < r.end() and t.end() > r.start():
-                        continue
-                    tail = window[t.end():]
-                    tail = re.split(r"[.]\s", tail, 1)[0]
-                    if re.search(NEGATED, window[:t.start()], re.I) or NEGATED_AFTER.match(tail):
-                        continue
-                    hit = True
-                    break
-                if hit:
+                if _retry_after(sentence, nxt, window, r):
                     at = next((n for n, ln in par[2] if r.group(0).lower() in ln.lower()), par[0])  # the line holding the refusal word
                     found.append((at, sentence.strip()[:120]))
                     break
