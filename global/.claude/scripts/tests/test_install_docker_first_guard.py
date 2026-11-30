@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "install_docker_first_guard.py"
@@ -374,6 +375,7 @@ class OtherHooksTests(Base):
         p.write_bytes(data if isinstance(data, bytes) else data.encode())
         self.git("add", "-A")
         self.git("commit", "-q", "-m", msg)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")  # the checkout stands at origin/main, as the README tells a person to run it
         return p
 
     def live_hook(self, name, data):
@@ -498,6 +500,133 @@ class OtherHooksTests(Base):
         code, out, _ = self.run_cli("--hooks-src", "none")
         self.assertEqual(code, 0, out)
         self.assertEqual(live.read_text(), "# v1\n")
+
+    # ---- review of PR 366 ----
+
+    def test_a_scrubbed_newer_version_does_not_overwrite_a_real_older_one(self):
+        """Live = commit A (real values), HEAD = commit B (the scrub's placeholders): A is in the history, so the history rule alone would let B overwrite it."""
+        self.commit("rules_reminder.py", "KEY = 'real'\n")
+        self.commit("rules_reminder.py", "KEY = 'REDACTED'\nMAIL = 'a@example.com'\n")
+        live = self.live_hook("rules_reminder.py", "KEY = 'real'\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "KEY = 'real'\n")
+        self.assertIn("rules_reminder.py: SKIPPED", out)
+        self.assertIn("placeholder", out)
+
+    def test_a_hook_that_already_names_those_words_is_still_refreshed(self):
+        """secret-guard.py itself mentions REDACTED and PLACEHOLDER: only placeholder text the live copy did not have counts."""
+        self.commit("rules_reminder.py", "# REDACTED means masked\nX = 1\n")
+        self.commit("rules_reminder.py", "# REDACTED means masked\nX = 2\n")
+        live = self.live_hook("rules_reminder.py", "# REDACTED means masked\nX = 1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# REDACTED means masked\nX = 2\n")
+
+    def test_a_checkout_that_is_not_at_origin_main_refreshes_nothing(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD~1")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertIn("SKIPPED", out)
+        self.assertIn("origin/main", out)
+
+    def test_a_checkout_with_no_origin_main_refreshes_nothing(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertIn("origin/main", out)
+
+    def test_a_file_name_with_glob_characters_is_taken_literally(self):
+        """h[1].py as a pathspec would also match the uncommitted h1.py and skip the clean file."""
+        self.commit("h[1].py", "# v1\n")
+        self.commit("h[1].py", "# v2\n")
+        self.commit("h1.py", "# a\n")
+        (self.hooks / "h1.py").write_text("# a, edited and never committed\n")
+        live = self.live_hook("h[1].py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v2\n")
+
+    def test_a_deletion_in_the_history_does_not_skip_the_hook(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        (self.hooks / "rules_reminder.py").unlink()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "delete")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v2\n")
+
+    def test_a_symlinked_live_hook_is_skipped_and_the_link_kept(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        target = self.root / "elsewhere.py"
+        target.write_text("# v1\n")
+        link = self.home / "hooks" / "rules_reminder.py"
+        link.symlink_to(target)
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(), "# v1\n")
+        self.assertIn("rules_reminder.py: SKIPPED", out)
+
+    def _two_hooks(self):
+        for n in ("a_hook.py", "b_hook.py"):
+            self.commit(n, "# v1\n")
+            self.commit(n, "# v2\n")
+        return self.live_hook("a_hook.py", "# v1\n"), self.live_hook("b_hook.py", "# v1\n")
+
+    def test_a_write_that_fails_halfway_puts_every_hook_back_and_ends_with_a_fail_line(self):
+        a, b = self._two_hooks()
+        real = idg.write_atomic
+
+        def flaky(path, data, mode=None):
+            if path == str(b) and data == b"# v2\n":
+                raise OSError("disk full")
+            return real(path, data, mode)
+        with mock.patch.object(idg, "write_atomic", flaky):
+            with self.assertRaises(idg.Stop) as cm:
+                idg.install(str(self.home), str(HOOK), False, str(self.hooks), str(self.repo))
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("disk full", str(cm.exception))
+        self.assertEqual((a.read_text(), b.read_text()), ("# v1\n", "# v1\n"))
+        self.assertEqual(self.settings.read_bytes(), self.before)
+
+    def test_a_restore_that_raises_still_puts_the_other_hooks_back_and_ends_with_a_fail_line(self):
+        a, b = self._two_hooks()
+        real = idg.write_atomic
+
+        def flaky(path, data, mode=None):
+            if path == str(b) and data == b"# v2\n":
+                raise OSError("disk full")
+            return real(path, data, mode)
+        with mock.patch.object(idg, "write_atomic", flaky), mock.patch.object(idg, "restore", side_effect=OSError("restore broke")):
+            with self.assertRaises(idg.Stop) as cm:
+                idg.install(str(self.home), str(HOOK), False, str(self.hooks), str(self.repo))
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("restore broke", str(cm.exception))
+        self.assertIn("undo.sh", str(cm.exception))
+        self.assertEqual((a.read_text(), b.read_text()), ("# v1\n", "# v1\n"))
+
+    def test_the_real_secret_guard_is_refreshed_and_passes_its_own_smoke(self):
+        """The file in this checkout, run as Claude Code runs it (python3 -I, an empty HOME): ls -la passes, the token folder is refused."""
+        real = (HERE.parents[1] / "hooks" / "secret-guard.py").read_bytes()
+        self.commit("secret-guard.py", real + b"\n# an older committed copy\n")
+        self.commit("secret-guard.py", real)
+        live = self.live_hook("secret-guard.py", real + b"\n# an older committed copy\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_bytes(), real)
+        self.assertIn("secret-guard.py", self.last(out))
 
     def test_a_folder_that_is_not_a_git_checkout_skips_every_differing_hook(self):
         plain = self.root / "plain"
