@@ -955,9 +955,10 @@ _DOT_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until",
 _REDIR_FD = r"(?:\d*|&|\{[A-Za-z_]\w*\})"  # a file number, &, or a named one ({fd})
 
 
-def _cut_substitutions(text):
+def _cut_substitutions(text, dq=True):
     """Text with each $( ... ) and `...` replaced by $S, and the bodies found, so a ( inside a substitution cannot be read as the start of a command. None when one
-    does not close (a note heredoc opened inside "$(cat ... is the usual case); ValueError when one cannot be followed."""
+    does not close (a note heredoc opened inside "$(cat ... is the usual case); ValueError when one cannot be followed. With dq, a ' inside "..." is a plain
+    character; a comment or heredoc body with an odd " can put that count out of step with bash, so _dot_sources reads the text both ways."""
     out, bodies, i, n, in_dq = [], [], 0, len(text), False
     while i < n:
         c = text[i]
@@ -965,7 +966,7 @@ def _cut_substitutions(text):
             out.append(text[i:i + 2])
             i += 2
         elif c == '"':
-            in_dq = not in_dq  # inside "..." a ' is a plain character (fourth round review), but $( ) and backticks still run
+            in_dq = dq and not in_dq  # inside "..." a ' is a plain character (fourth round review), but $( ) and backticks still run
             out.append(c)
             i += 1
         elif c == "'" and not in_dq:
@@ -1005,21 +1006,24 @@ _EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|(){`!]))(?:exec|source)(?=[\s;&|)}`'\"
 _WHOLE_EXPANSION = re.compile(r"\$\w+|\$\{[^}]*\}|\$S|`[^`]*`")
 
 
-def _dot_sources(text, _depth=0, word=None):
+def _dot_sources(text, _depth=0, word=None, _dq=None):
     """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
     before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
     as that word; text that does not split (an open quote) reads as a source. Substitutions are cut out first and their bodies read the same way. The same reading
     finds exec and source (word=_EXSRC_WORD): a word that is only an expansion ($c) may be empty, so it does not end the search for the command word."""
     word = word or _DOT_WORD
+    if _dq is None:  # read with and without the double-quote count: a source in either reading is a source (security review of round 5)
+        # (only where a comment or heredoc could hold an odd ": elsewhere the " count is bash's own, and the second reading would refuse every "it's" prose)
+        return _dot_sources(text, _depth, word, True) or ("#" in text or "<<" in text) and _dot_sources(text, _depth, word, False)
     if _depth > 4:
         return True
     try:
-        cut_text = _cut_substitutions(text)
+        cut_text = _cut_substitutions(text, _dq)
     except ValueError:
         return bool(word.search(text))  # a substitution that cannot be followed: a source if any such word stands anywhere
     if cut_text is not None:  # (None: one never closes, so the text is read as it stands)
         text, bodies = cut_text
-        if any(_dot_sources(b, _depth + 1, word) for b in bodies):
+        if any(_dot_sources(b, _depth + 1, word, _dq) for b in bodies):
             return True
     for m in word.finditer(text):
         prefix = text[:m.start()]

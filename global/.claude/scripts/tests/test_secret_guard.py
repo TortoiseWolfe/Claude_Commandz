@@ -3094,7 +3094,7 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                     "y=$(case a in a) echo b;; esac) . ./f"):
             self.assertTrue(sg._dot_sources(pre), pre)
             self.blocked("true; " + pre + "\ncat <<'EOF'\n%s\nEOF" % c, "G")
-        for pre in ("echo \"it's\"; x=$(true) . ./f", "echo \"'\"; x=$(true) . ./f", "echo \"a ' b $(true)\"; x=$(true) . ./f"):
+        for pre in ("# a \" in a comment\necho 'x'; x=$(true) . ./f", "echo hi # \"\necho '$(true)'; x=$(true) . ./f", "echo \"it's\"; x=$(true) . ./f", "echo \"'\"; x=$(true) . ./f", "echo \"a ' b $(true)\"; x=$(true) . ./f"):
             self.assertTrue(sg._dot_sources(pre), pre)
         for pre in ("git add .", "git add $(ls) .", "echo $(git add .)", "ls 2>&1 | grep .", "x=$(date) git add .", "echo \"it's\" $(date) .", "git commit -m \"it's $(date)\"; git add ."):
             self.assertFalse(sg._dot_sources(pre), pre)
