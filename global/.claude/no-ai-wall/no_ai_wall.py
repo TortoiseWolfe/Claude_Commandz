@@ -1698,6 +1698,22 @@ def _is_option_word(option, text):
     return not lead.endswith((">", "<", ">&", "<&", ">|"))
 
 
+_LANE_CONTROL = re.compile(r"[\x00-\x20\x7f]+")  # the control characters lane.sh removes before it types a text, and ASCII blanks
+
+
+def _lane_text_is_plain(command, span):
+    """True when the quoted text of `lane.sh --send NAME TEXT` is plain words: no `$` or backtick inside double quotes (a variable could be
+    `!cmd`), and, once the control characters lane.sh removes and the blanks are dropped, the first character is a printable ASCII one other than
+    `!`, `/` or `#`. The text is typed into a live Claude Code input, where a leading `!` runs the rest as a shell command; an odd first character (a
+    zero-width or no-break space) is refused as data too, since the wall cannot tell what the input makes of it."""
+    a, b = span
+    text = command[a:b]
+    if command[a - 1:a] == '"' and ("$" in text or "`" in text):
+        return False
+    first = _LANE_CONTROL.sub("", text[:256])[:1]
+    return bool(first) and first not in "!/#" and first.isascii() and first.isprintable()  # `/` runs a built-in command there (/export FILE writes a file), `#` saves a memory
+
+
 def _message_spans(command, cmd):
     """The quoted texts of one command (cmd, as _quoted_text_as_text read it) that are only a message: free text a program stores or
     sends along and never runs or opens as a file (issue: the wall read the `>` that closes `<noreply@anthropic.com>` in a commit message as
@@ -1743,7 +1759,7 @@ def _message_spans(command, cmd):
         # anywhere; any other shape (a flag, a second text, a glued quote) leaves the whole command read as before
         if len(words) == 4 and words[1] == "--send" and _LANE_NAME.fullmatch(words[2]) and words[3] in ('"_"', "'_'"):
             # the text is typed into a live Claude Code input, where a first `!` switches it to a shell command: that text is read as before
-            return [s for s, t in zip(spans, before) if t[-1:] in " \t" and not command[s[0]:s[1]].lstrip().startswith("!")]
+            return [s for s, t in zip(spans, before) if t[-1:] in " \t" and _lane_text_is_plain(command, s)]
     return []
 
 
@@ -1977,16 +1993,16 @@ def _quoted_text_as_text(command, messages_only=False):
     out = list(command)
     carrier = {id(c): _message_spans(command, c) for c in everything}
     # A message is data only where nothing reads what the carrier prints or writes: `git commit -m "; cp a b" | bash` runs the commit's own
-    # output, subject line included. So every other command in the carrier's pipeline must be a stdin filter (or a carrier of its own), and a
-    # carrier that fills a file (`> x.sh`) leaves its message read as before unless every command in the text is a filter or a carrier.
-    plain = all(c["first"] in _STDIN_FILTERS or carrier[id(c)] for c in everything)
+    # output, subject line included. So every other command in the carrier's pipeline must be a stdin filter (or a carrier of its own), and
+    # when anything in the pipeline fills a file (`> x.sh`, a git hook may run it) the message stays read as before unless every other
+    # command in the whole text is a stdin filter.
     for p in pipelines:
         for c in p:
             if not carrier[id(c)]:
                 continue
             if not all(d is c or d["first"] in _STDIN_FILTERS or carrier[id(d)] for d in p):
                 continue
-            if c["writes"] and not plain:
+            if any(d["writes"] for d in p) and not all(d is c or d["first"] in _STDIN_FILTERS for d in everything):
                 continue
             for a, b in carrier[id(c)]:
                 for k in range(a, b):

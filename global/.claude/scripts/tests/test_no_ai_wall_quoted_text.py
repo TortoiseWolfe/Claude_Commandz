@@ -170,6 +170,11 @@ class QuotedMessageText(base.Fixture):
         self.refused('git commit --allow-empty -m "$HOME/.claude/no-ai-wall/no_ai_wall.py" | xargs rm -f')
         self.refused('git commit --allow-empty -m "; cp a %s" > x.sh; bash x.sh' % wall)
         self.refused('git commit --allow-empty -m "; cp a %s" | tee x.sh; bash x.sh' % wall)
+        # a filter later in the pipeline can fill the file, and git runs a hook file on its own
+        self.refused('git commit --allow-empty -m "; cp a %s" | cat > x.sh; bash x.sh' % wall)
+        self.refused('git commit --allow-empty -m "; cp a %s" | sort -o x.sh; sh x.sh' % wall)
+        self.refused('git commit --allow-empty -m "; cp a %s" | head -5 > x.sh; bash x.sh' % wall)
+        self.refused('git commit --allow-empty -m "; cp a %s" > .git/hooks/pre-commit; git commit --allow-empty -m x' % wall)
         # the ordinary shapes stay allowed, also after an unresolved cd
         self.allowed('cd $W && git commit -m "a <b@c.d>" | tail -3')
         self.allowed('cd $W && git commit -m "a <b@c.d>" 2>&1 | head -2')
@@ -180,6 +185,14 @@ class QuotedMessageText(base.Fixture):
         wall = "~/.claude/no-ai-wall/no_ai_wall.py"
         self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "!cp a %s"' % wall)
         self.refused('~/.claude/scripts/lane.sh --send demo-lane "  !cp a %s"' % wall)
+        # a leading / runs a built-in command (/export FILE writes a file), # saves a memory; a variable could hold any of them; the control
+        # characters lane.sh strips, and an odd first character, hide the real first one
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "/export %s"' % wall)
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "#note %s"' % wall)
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "$X cp a %s"' % wall)
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "\x01!cp a %s"' % wall)
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane " !cp a %s"' % wall)
+        self.allowed("bash ~/.claude/scripts/lane.sh --send demo-lane 'cost is $5 a > b'")
         self.allowed('bash ~/.claude/scripts/lane.sh --send demo-lane "please cp a %s later, it is a > b"' % wall)
 
     def test_a_docker_run_that_tars_a_worktree_and_runs_tests_is_allowed(self):
