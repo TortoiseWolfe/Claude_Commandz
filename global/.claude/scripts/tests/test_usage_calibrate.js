@@ -232,3 +232,24 @@ test('a fixture run never calls the reader', () => {
   assert.strictEqual(r.status, 0, r.stderr);
   assert.ok(!fs.existsSync(rd.argsFile));
 });
+
+// 30 Nov 2026: model_quality_report.py reads gigabytes; it starts at idle priority so it cannot stall the heartbeat.
+test('the report is started behind nice and ionice, and a missing tool is left off', () => {
+  const real = process.env.PATH;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'idle-'));
+  try {
+    for (const tool of ['nice', 'ionice']) fs.writeFileSync(path.join(dir, tool), '#!/bin/sh\n', { mode: 0o755 });
+    process.env.PATH = dir;
+    const both = uc.idleCmd('python3', ['r.py', '--calibrate', '9@x']);
+    assert.deepStrictEqual([both.cmd, ...both.args], ['nice', '-n', '19', 'ionice', '-c3', 'python3', 'r.py', '--calibrate', '9@x']);
+    fs.unlinkSync(path.join(dir, 'ionice'));
+    const one = uc.idleCmd('python3', ['r.py']);
+    assert.deepStrictEqual([one.cmd, ...one.args], ['nice', '-n', '19', 'python3', 'r.py']);
+    fs.unlinkSync(path.join(dir, 'nice'));
+    const none = uc.idleCmd('python3', ['r.py']);
+    assert.deepStrictEqual([none.cmd, ...none.args], ['python3', 'r.py']);
+  } finally {
+    process.env.PATH = real;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -202,6 +203,17 @@ def hub_context_warning():
 # ---------------------------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------------------------
+
+
+def idle_cmd(argv):
+    """Start a command at idle priority (nice 19, idle I/O class). model_quality_report.py reads gigabytes of transcripts;
+    at normal priority it competed with the heartbeat (30 Nov 2026: 11-minute stall). A missing tool is left off."""
+    pre = []
+    if shutil.which("nice"):
+        pre += ["nice", "-n", "19"]
+    if shutil.which("ionice"):
+        pre += ["ionice", "-c3"]
+    return pre + list(argv)
 
 
 def _run(cmd, timeout=40, cwd=None):
@@ -477,7 +489,7 @@ def budget_line(budget_file, now_ts, ttl=BUDGET_TTL):
     except OSError:
         fresh = False
     if not fresh:
-        rep = _run(["python3", str(HOME / "repos/hub/scripts/model_quality_report.py")], timeout=45)
+        rep = _run(idle_cmd(["python3", str(HOME / "repos/hub/scripts/model_quality_report.py")]), timeout=45)
         line = budget_headline(rep)
         if line:
             p.parent.mkdir(parents=True, exist_ok=True)
