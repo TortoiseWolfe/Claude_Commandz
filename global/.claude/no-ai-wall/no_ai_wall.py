@@ -1680,7 +1680,10 @@ _OPERATOR_CHARS = set(";|&<>()")
 _GIT_MESSAGE_COMMANDS = {"commit", "tag", "merge", "revert", "cherry-pick"}  # git subcommands whose -m/--message value is only a message
 _GH_MESSAGE_COMMANDS = {("issue", "create"), ("issue", "comment"), ("issue", "edit"), ("issue", "close"),
                         ("pr", "create"), ("pr", "comment"), ("pr", "edit"), ("pr", "close"), ("pr", "review")}
-_GIT_MESSAGE_OPTION = re.compile(r"(?:^|\s)(?:-[A-Za-z]*m|--message)(?:=|\s*)$")  # what may stand just before a git message's opening quote
+# what may stand just before a git message's opening quote: `-m`, `--message`, or a cluster of flags that take no value ending in m (`-qam`);
+# a cluster with a value-taking letter (`-Fm`, `-tm`, `-Cm`) is not a message option
+_GIT_MESSAGE_OPTION = re.compile(r"(?:^|\s)(?:-[aqvsneiop]*m|--message)(?:=|\s*)$")
+_LANE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _GH_MESSAGE_OPTION = re.compile(r"(?:^|\s)(?:-[bt]|--body|--title|--comment|-c)(?:=|\s*)$")  # the same for gh issue/pr text
 _LANE_SH = (".claude", "scripts", "lane.sh")
 
@@ -1725,11 +1728,11 @@ def _message_spans(command, cmd):
         if len(words) < 3 or (words[1], words[2]) not in _GH_MESSAGE_COMMANDS:
             return []
         return [s for s, t in zip(spans, before) if _GH_MESSAGE_OPTION.search(t)]
-    if "--send" in words[1:] and "_" not in words[0] and os.path.normpath(expand(words[0])) == os.path.join(home(), *_LANE_SH):
-        send = words.index("--send")
-        lead = 1 if shell_run else 0  # `bash` before the script is one more word in the text before a quote
-        # the words after --send are the lane's name and its text; a quoted word glued to another or standing before --send is not a message
-        return [s for s, t in zip(spans, before) if len(t.split()) - lead > send and t[-1:] in " \t"]
+    if "_" not in words[0] and os.path.normpath(expand(words[0])) == os.path.join(home(), *_LANE_SH):
+        # only the exact form `lane.sh --send NAME "TEXT"`: --send first, a plain lane name, then ONE quoted text as the last word, no option
+        # anywhere; any other shape (a flag, a second text, a glued quote) leaves the whole command read as before
+        if len(words) == 4 and words[1] == "--send" and _LANE_NAME.fullmatch(words[2]) and words[3] in ('"_"', "'_'"):
+            return [s for s, t in zip(spans, before) if t[-1:] in " \t"]
     return []
 
 

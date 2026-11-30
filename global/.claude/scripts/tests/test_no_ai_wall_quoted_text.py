@@ -131,6 +131,37 @@ class QuotedMessageText(base.Fixture):
         self.refused('cd $W && git commit -m $MSG > a.txt')
         self.refused('NAME=x git commit -m "a" > ~/.claude/no-ai-wall/f')
 
+    def test_only_the_plain_forms_of_the_carriers_carry_a_message(self):
+        # a git option cluster with a value-taking letter: the quoted word after it is not a message
+        for opt in ("-Fm", "-tm", "-Cm", "-cm", "-um", "-Sm"):
+            self.refused('git commit %s "cp a ~/.claude/no-ai-wall/no_ai_wall.py"' % opt)
+        # lane.sh: only `--send NAME "TEXT"`, nothing before, between or after
+        lane = "bash ~/.claude/scripts/lane.sh"
+        for tail in ('--send demo-lane --file "cp a ~/.claude/no-ai-wall/no_ai_wall.py"',
+                     '--hold --send demo-lane "cp a ~/.claude/no-ai-wall/no_ai_wall.py"',
+                     '--send demo-lane "x" "cp a ~/.claude/no-ai-wall/no_ai_wall.py"',
+                     '--send "demo lane" "cp a ~/.claude/no-ai-wall/no_ai_wall.py"',
+                     '--send demo-lane "x" --send "cp a ~/.claude/no-ai-wall/no_ai_wall.py"',
+                     '--send demo-lane x"cp a ~/.claude/no-ai-wall/no_ai_wall.py"',
+                     '--send -n "cp a ~/.claude/no-ai-wall/no_ai_wall.py"'):
+            self.refused("%s %s" % (lane, tail))
+
+    def test_a_docker_run_that_tars_a_worktree_and_runs_tests_is_allowed(self):
+        # 30 Nov: a test run in a container (the worktree mounted read-only, copied with tar inside the container's own folders, then pytest)
+        # was refused as a search into the list. No path in it is listed, so it must pass. Fake folders only.
+        tree = self.p("repos/.worktrees/proj--topic")
+        os.makedirs(os.path.join(tree, "global", ".claude", "scripts", "tests"), exist_ok=True)
+        inner = ("useradd -m tester; su tester -c \"mkdir ~/r && cd /src && tar --exclude=.git -cf - . | tar -xf - -C ~/r && cd ~/r && git init -q "
+                 "&& git add -A >/dev/null && git commit -qm x; cd global/.claude/scripts/tests && python3 -m pytest -q -p no:cacheprovider -rs "
+                 "test_one.py test_two.py 2>&1 | tail -15\"")
+        cmd = ("timeout 590 docker run --rm --name proj-t3 -v \"$PWD:/src:ro\" python:3.13-slim sh -c 'apt-get update -qq >/dev/null 2>&1; "
+               "apt-get install -y -qq git >/dev/null 2>&1; %s'" % inner)
+        self.allowed(cmd, cwd=tree)
+        self.allowed("cd %s && %s" % (tree, cmd), cwd=self.p("work"))
+        # the same shape naming a listed folder, or run from one, is still refused
+        self.refused(cmd.replace("/src:ro", "/src:ro -v %s:/x:ro" % self.p("wall/clientA")), cwd=tree)
+        self.refused(cmd, cwd=self.p("wall/clientA"))
+
     def test_a_path_in_quotes_by_itself_is_still_a_path(self):
         self.refused('git add "~/.claude/no-ai-wall/no_ai_wall.py"')
         self.refused('cat > "~/.claude/no-ai-wall/x" <<\'EOF\'\nhello\nEOF')
