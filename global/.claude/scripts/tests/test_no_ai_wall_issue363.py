@@ -64,6 +64,24 @@ class PythonHeredocText(base.Fixture):
         self.refused(text.replace('E"O"F', "'EOF'x").replace("\nE", "\nEOFx"), self.tmp)
         self.allowed(self.doc("python3 -I -", after=" ; echo done"), self.tmp)
 
+    def test_the_glued_end_word_is_kept_for_a_cat_receiver_too(self):
+        """Second review of the fix: the same `<<E"O"F` text with a cat in front is a heredoc whose end bash and the wall read differently."""
+        for receiver in ("cat", "cat -n"):
+            self.refused("%s <<E\"O\"F\nx = 1\nEOF\ngrep -r x .\nE" % receiver, self.tmp)
+
+    def test_a_backslash_in_a_double_quoted_end_word_keeps_the_body(self):
+        """Second review of the fix: bash takes `<<"E\\$F"` as the end word E$F (the backslash goes), so a line E$F ends the body and `grep -r x .` after it
+        runs; the wall's end word was E\\$F and swallowed that line."""
+        for receiver in ("python3 -I -", "cat"):
+            self.refused('%s <<"E\\$F"\nx = 1\nE$F\ngrep -r x .\nE\\$F' % receiver, self.tmp)
+
+    def test_a_line_continuation_after_the_operator_keeps_the_body(self):
+        """Second review of the fix: `python3 - <<EOF \\` continues onto the next line, so `; grep -r x .` is part of the command line and the body starts
+        after it; the wall took it for body text."""
+        for receiver in ("python3 -I -", "cat"):
+            self.refused("%s <<EOF \\\n; grep -r x .\nprint(1)\nEOF" % receiver, self.tmp)
+        self.refused("python3 -I - <<EOF \\  \n; grep -r x .\nprint(1)\nEOF", self.tmp)
+
     def test_python_piped_into_a_shell_is_still_read_as_its_receiver_gets_it(self):
         for after in (" | bash", " | sh", " | xargs"):
             self.refused(self.doc("python3 -I -", after=after), self.tmp)

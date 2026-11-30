@@ -641,6 +641,12 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         if j >= len(lines):
             continue
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
+        if line[m.end():m.end() + 1] not in ("", " ", "\t", "|", ";", "&", "<", ">", ")"):
+            receiver = None  # text glued to the end word (<<E"O"F is the word EOF to bash): where the body ends is not ours to say, so it is kept and judged (security review of #367)
+        if m.group(3) is not None and "\\" in m.group(3):
+            receiver = None  # bash drops the backslash of a double-quoted end word (<<"E\$F" ends at a line E$F), so the end line is not the one we found: keep and judge the body
+        if line[m.end():].rstrip().endswith("\\"):
+            receiver = None  # a line continuation after the operator: the command line goes on, and the body starts after its last line, not at the next one
         if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
             receiver = None
         if receiver:
@@ -2657,6 +2663,7 @@ def evaluate(payload, paths=None):
             # inside the message handed to git commit, gh or lane.sh --send is text, and nothing runs it (issue 345).
             # The body of a heredoc fed to a plain `python3 [-I] [-]` is that program's text, not a command line (issue 363): `tar -x -C $L/w/h`
             # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
+            # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
             unread = _strip_heredocs(unread, python_only=True)
             if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
