@@ -3621,7 +3621,18 @@ def _quoted_viewer_path(seg):
         words = shlex.split(seg, posix=True)
     except ValueError:
         return True
-    return any(w.endswith("redact_view.py") and not re.search(r"\s", w) for w in words)
+    for k, w in enumerate(words):
+        if not w.endswith("redact_view.py"):
+            continue
+        if not re.search(r"\s", w):
+            return True
+        # a word with a space in it (a folder named "x y") is prose unless a python interpreter is handed it as its script
+        j = k - 1
+        while j >= 0 and words[j].startswith("-"):
+            j -= 1
+        if j >= 0 and re.fullmatch(r"python[\d.]*", os.path.basename(words[j])):
+            return True
+    return False
 
 
 def prints_sensitive(cmd):

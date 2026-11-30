@@ -3771,6 +3771,11 @@ class Issue351ViewerPipelineAndProse(Base):
                     "python3 /tmp/redact_view.py " + self.SET + " | head", 'python3 "/tmp/redact_view.py" ' + self.SET):
             self.blocked(cmd)
 
+    def test_a_lookalike_viewer_in_a_folder_with_a_space_is_refused(self):
+        self.blocked('python3 "/tmp/x y/redact_view.py" ' + self.SET)
+        self.blocked('python3 -I "/tmp/x y/redact_view.py" ' + self.SET)
+        self.blocked('/usr/bin/python3.12 "/tmp/x y/redact_view.py" ' + self.SET)
+
     def test_a_number_that_could_name_a_file_is_refused(self):
         v = self.VIEW + self.SET
         for tail in ("head 5", "head -n 5 5", "sort 1", "tail 3", "uniq -c 5", "head -5 5", "head -5\r5"):
