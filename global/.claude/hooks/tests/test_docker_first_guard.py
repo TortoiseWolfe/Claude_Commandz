@@ -1125,6 +1125,15 @@ class TestLog(Base):
         (home / ".claude" / "state").mkdir(parents=True)
         return home
 
+    def test_a_refusal_only_the_second_reading_makes_is_logged_once(self):
+        """Blind review of PR 360: the quiet second pass wrote nothing, so a refusal it alone made left no line."""
+        home = self.fresh_home()
+        code, _ = self.run_hook('echo \\" \' " <<A\n\'; npm test\nA', home=home)
+        self.assertEqual(code, 2)
+        lines = self.log_lines(home)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("\trefused\tnpm\t", lines[0])
+
     def test_no_state_folder_means_no_log_and_no_new_folder(self):
         home = Path(tempfile.mkdtemp(prefix="dfg-nolog-", dir=self.tmp))
         self.assertEqual(self.run_hook("node --test x.js", home=home)[0], 2)
@@ -1181,6 +1190,156 @@ class TestLog(Base):
         self.run_hook("npm test", home=home, env={"DOCKER_FIRST_LOG": str(target)})
         self.assertTrue(Path(str(target) + ".1").exists())
         self.assertEqual(len(target.read_text().splitlines()), 1)
+
+
+def load_guard():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("docker_first_guard_under_test", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class QuotesAreReadTheWayBashReadsThem(Base):
+    """Issues 356, 357 and 358: the guard pairs quotes from the left, bash does not. check_command reads a command a second
+    time with a reader that follows bash (faithful_view) and allows it only when both readings allow."""
+
+    # (the shape, with \\n for a newline), each one runs npm on the host in bash
+    HIDDEN = (
+        'echo \\" \' " <<A\n\'; npm test\nA',                                    # 356: an escaped quote outside a string
+        'git commit -m "$(cat <<\'EOF\'\na " <<true\nEOF\n)"\nnpm test\ntrue\necho "',  # 357
+        'git commit -m "$(cat <<\'EOF\'\na " <<\':\'\nEOF\n)"\nnpm test\n:',            # 358, shape 1
+        'echo "$(cat <<\'EOF\'\na "\nEOF\n)"\nnpm test\n: "\n"',                     # 358, shape 2
+        'x="$(cat <<\'EOF\'\na "\nEOF\n)"\nnpm test\n: "\n"',
+        'git commit -m "$(cat <<\'EOF\' >/dev/null\na "\nEOF\n)"\nnpm test\n: "\n"',
+        'echo "$(cat <<\'EOF\'\na "\nEOF\n)"; npm test; echo "',
+    )
+
+    def test_each_hidden_run_is_refused(self):
+        for command in self.HIDDEN:
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_the_same_shapes_with_plain_text_are_allowed(self):
+        for command in (
+            'echo \\" \' " <<A\n\'; echo hi\nA',
+            'git commit -m "$(cat <<\'EOF\'\na " <<true\nEOF\n)"\nls\ntrue\necho "',
+            'echo "$(cat <<\'EOF\'\na "\nEOF\n)"\nls\n: "\n"',
+            'git commit -m "$(cat <<\'EOF\'\nfix "quoted" npm text and a stray \' quote\nEOF\n)"',
+            'gh pr create --title "x" --body "$(cat <<\'EOF\'\nRuns `npm test` and $(npm ci) in the container\nEOF\n)"',
+            'echo "say \\"npm test\\" here" && ls',
+            'cd "$HOME" && ls',
+            "echo 'npm test' \"npm test\" # npm test",
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
+    def test_a_substitution_inside_a_string_is_still_code(self):
+        for command in ('echo "a $(npm test) b"', 'echo "a `npm test` b"', 'echo "${x:-$(npm test)}"',
+                        'cat <<EOF\n$(npm test)\nEOF', 'cat <<EOF\n`npm test`\nEOF',
+                        "echo $'a\\'b' $(npm test)", 'echo a # b\nnpm test', 'echo a\\\n#b; npm test'):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_a_quoted_heredoc_body_and_a_comment_are_text(self):
+        for command in ("cat <<'EOF'\n$(npm test) `npm test` \"\nEOF", "cat <<-'EOF'\n\t$(npm test)\n\tEOF", "cat <<\\EOF\n$(npm test)\nEOF"):
+            with self.subTest(command=command):
+                self.allowed(command)
+
+    def test_a_shape_the_reader_will_not_guess_at_is_refused_when_it_names_a_watched_word(self):
+        for command in ('echo "npm', "echo 'npm", 'echo $(case x in x) npm;; esac)', 'echo $(cat <<EOF npm'):
+            with self.subTest(command=command):
+                self.refused(command)
+        self.allowed('echo "plain')
+
+    def test_the_word_case_in_a_message_is_a_message(self):
+        """Blind review of PR 360: the word case in the text of a quoted heredoc or a quoted string is not a case command."""
+        for command in (
+            "git commit -m \"$(cat <<'EOF'\nHandle the case where npm is missing\nEOF\n)\"",
+            "gh pr create --title x --body \"$(cat <<'EOF'\nAdds a test case for the next release\nEOF\n)\"",
+            'echo "$(echo "a case for npm")"',
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
+    def test_a_redirection_keeps_its_mark_when_a_paren_splits_the_words(self):
+        """Security review of PR 360: the ) split makes plain words; npm >out test in a case arm must still be npm test."""
+        for command in ("case a in a)npm >out test;; esac", "case a in a) npm >out test;; esac", "(npm 2>x test)", "(x) npm >out test)"):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_a_redirection_before_the_command_word_is_not_the_command(self):
+        """Blind review round 2 of PR 360: x=1>y npm ci was refused on main (one token, an assignment) and a split must not hide npm."""
+        for command in ("x=1>y npm ci", "CI=1>/dev/null npm test", "env A=1>x npm ci", "nice -n5>x npm ci", "sudo -u root>log npm ci",
+                        ">log npm ci", "2>/dev/null npm ci", "> log npm ci", "npm >& out test", "npm 2>&1 test",
+                        "<> f npm ci", ">| f npm ci", "{x}>f npm ci", "npm {x}>f test", "npm <> f test", "npm >| f test"):
+            with self.subTest(command=command):
+                self.refused(command)
+        for command in ("x=1>y echo hi", ">log docker run node npm ci", "echo hi 2>&1"):
+            with self.subTest(command=command):
+                self.allowed(command)
+
+    def test_a_here_string_is_one_operator(self):
+        for command in ("grep -q next <<<$deps", "grep -q npm <<<'text'"):
+            with self.subTest(command=command):
+                self.allowed(command)
+        self.refused("grep x <<<$(npm test)")
+
+    def test_a_quoted_word_that_starts_like_a_redirection_is_an_argument(self):
+        """Blind review of PR 360: the redirection words are taken out by where they stand outside quotes, not by how they look."""
+        for command in ('npm --prefix ">x" ci', 'npm --prefix ">" ci', "npm --prefix '<x' ci", 'npm --prefix "2>x" ci'):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_a_redirection_glued_to_the_subcommand_is_still_a_host_run(self):
+        for command in ("npm test>out", "npm test<<:\nx\n:", "npm test</dev/null", "npm test&", "npm test;"):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_bash_itself_agrees_on_random_shapes(self):
+        """Run each generated command in bash with npm defined as a function that leaves a mark; whenever bash ran npm the guard
+        must refuse. Seeded, so the same cases every time."""
+        import random
+        guard = load_guard()
+        guard.log_decision = lambda *args, **kwargs: None  # in-process: never write the machine's real audit log
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "bash is needed to check the guard against it")
+        rng = random.Random(358)
+        atoms = ["npm test", "echo", ":", "a", '"', "'", '\\"', "\\'", "\\\\", "#", " # ", " <<:", " <<A", "`npm test`", "$(npm test)", "${x:-", "}", "$'"]
+        # never a bare substitution as the command word: the shell would run what the substitution prints, which no reading can see
+        heads = ["git commit -m ", "echo ", "x=", "cat ", "echo a "]
+        quotes = ["'", '"', "\\", ""]
+        tails = ["", "\nnpm test", "\nnpm test\n:", '\n: "\n"', "\nnpm test\ntrue\necho \"", "; npm test", " && npm test", "\n# x\nnpm test", "\nnpm test\nA"]
+        cases = []
+        for _ in range(1500):
+            body = "".join(rng.choice(atoms) + rng.choice(["", " ", "\n"]) for _ in range(rng.randint(0, 5)))
+            q = rng.choice(quotes)
+            wrap = rng.choice(['"$(cat <<%sEOF%s\n%s\nEOF\n)"', '$(cat <<%sEOF%s\n%s\nEOF\n)', 'cat <<%sEOF%s\n%s\nEOF\n'])
+            cases.append(rng.choice(heads) + wrap % (q, q if q in "'\"" else "", body) + rng.choice(tails))
+        for _ in range(1500):
+            cases.append("".join(rng.choice(atoms) + rng.choice(["", " ", "\n", ";"]) for _ in range(rng.randint(2, 9))))
+        ran, misses = 0, []
+        marks = self.tmp / "marks"
+        for command in cases:
+            if marks.exists():
+                marks.unlink()
+            script = 'npm() { echo "npm $*" >> "$MARKS"; }\n' + command
+            try:
+                subprocess.run([bash, "--norc", "-c", script], stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
+                               cwd=str(self.tmp), env={"PATH": "/usr/bin:/bin", "MARKS": str(marks), "HOME": str(self.home)})
+            except subprocess.TimeoutExpired:
+                continue
+            if not marks.exists() or "npm test" not in marks.read_text().splitlines():
+                continue  # npm never ran, or ran with a word that is not the test subcommand (npm test\)
+            ran += 1
+            try:
+                reason = guard.check_command(command, str(self.non_exempt_dir), [])
+            except RecursionError:
+                reason = "refused"
+            if not reason:
+                misses.append(command)
+        self.assertGreater(ran, 300, "the generator no longer makes commands that run npm; the test would prove nothing")
+        self.assertEqual(misses[:5], [], f"bash ran npm, the guard allowed it ({len(misses)} of {ran})")
 
 
 if __name__ == "__main__":
