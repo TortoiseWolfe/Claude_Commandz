@@ -8,6 +8,9 @@ What it refuses (the rules themselves live in ../scripts/sound_yes.py, which mer
   - gh pr merge, and a gh api or curl write to repos/OWNER/REPO/pulls/N/merge, for a pull request in a guarded repo that touches what a player
     hears, unless the "Sound gate" check is green on its head commit AND his recorded yes for that head commit exists. The pull request is read
     from GitHub (gh pr view), never taken from the command's words. If it cannot be read, the merge is refused.
+  - Every gh pr merge must name its repo: -R OWNER/REPO or the pull request's full address. A bare number is refused, because what it means
+    depends on the folder and environment the command runs in. The merge phrase inside a commit, comment or pull request message (the value of -m,
+    --message, -b, --body, --title, --notes or --comment) is text, not a merge.
   - gh api .../merges (a branch merge) in a guarded repo, and a GraphQL merge mutation anywhere (it does not show its repo).
   - base44 deploy / base44 publish run in a checkout of a guarded repo whose sound files (HEAD, committed) are not a build he said yes to.
   - Anything that writes to the sound-yes folder (the Write and Edit tools, or a shell command that names it and is not
@@ -56,6 +59,8 @@ YES_FOLDER = re.compile(r"state/sound-yes|SOUND_YES_DIR|/sound-yes(?:/|$|[\s\"']
 # One `git remote -v` line whose whole address is a GitHub repo: "name<TAB>address (fetch|push)".
 GITHUB_REMOTE_LINE = re.compile(r"^\S+\s+(?:https?://(?:[^@/\s]+@)?|ssh://git@|git@)github\.com[/:][\w.-]+/[\w.-]+?(?:\.git)?/?\s+\((?:fetch|push)\)\s*$")
 GITHUB_URL = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?=[/\s\"'#?]|$)")
+MESSAGE_FLAG = re.compile(r"(?:^|\s)(?:-m|--message|-b|--body|--title|--notes|--comment)(?:\s+|=)$")
+GIT_OR_GH_SEGMENT = re.compile(r"[\s(]*(?:[A-Za-z_]\w*=\S*\s+)*(?:git|gh)(?:\.exe)?\s")
 WORD_SPLIT = re.compile(r"[\s\"';&|()<>=,`]+")
 READ_ONLY = {"ls", "cat", "stat", "head", "tail", "wc", "grep", "sha256sum", "jq", "test", "file", "du", "echo", "printf"}
 FLAGS_WITH_VALUE = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit"}
@@ -174,18 +179,18 @@ def gh_pr_merge(lib, part, cwd, command):
             k += 1
     if any(ch in (selector or "") + (repo or "") for ch in "$`(") or not re.fullmatch(r"[\w./:#-]*", (selector or "") + (repo or "")):
         raise Refuse("this merge names its pull request or repo through a variable, so it cannot be checked; name them plainly (gh pr merge N -R OWNER/REPO).")
-    if re.search(r"(?<![\w-])GH_HOST\s*=", command) or (not repo and re.search(r"(?<![\w-])GH_REPO\s*=", command)):
-        raise Refuse("this merge sets GH_HOST or GH_REPO, which changes the repo it acts on after the check reads it; name the repo with -R OWNER/REPO and drop the variable.")
-    if not repo and "://" not in (selector or "") and re.search(r"(?:^|[\s;&|(`\"'])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*\+?=", command):
-        raise Refuse("this merge sits in a command that sets an environment variable (env, export or VAR=value), which can change the repo a bare "
-                     "pull request number means; name it with -R OWNER/REPO.")
-    found_folders = folders(command, cwd)
-    if not repo and "://" not in (selector or "") and len(found_folders) > 1:
-        raise Refuse("this merge runs after a folder change (cd, pushd or git -C), so which repo a bare pull request number means cannot be told; "
-                     "name it plainly (gh pr merge N -R OWNER/REPO, or the pull request's full address).")
-    run_cwd = (found_folders or [cwd])[-1]
-    found, pr = read_pr(lib, selector, repo, run_cwd)
-    judge_pr(lib, found, pr, run_cwd)
+    if re.search(r"(?<![\w-])GH_HOST\s*=", command):
+        raise Refuse("this merge sets GH_HOST, which changes the host it acts on after the check reads it; drop the variable.")
+    # The cause of every "which repo does a bare number mean" gap (folder changes, GH_REPO, any VAR=value, git -C): a merge must name its repo, so
+    # nothing around it can change what it means. A -R value or a full address is read from the command's own words, never from the folder or environment.
+    if repo is not None:
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            raise Refuse("this merge's -R value is not OWNER/REPO, so the repo it acts on cannot be checked; write -R OWNER/REPO.")
+    elif not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+/?", selector or ""):
+        raise Refuse("a merge must name its repo, so a bare pull request number cannot be checked: write gh pr merge N -R OWNER/REPO, "
+                     "or give the pull request's full address (https://github.com/OWNER/REPO/pull/N).")
+    found, pr = read_pr(lib, selector, repo, cwd)
+    judge_pr(lib, found, pr, cwd)
 
 
 def api_merge(lib, part, cwd):
@@ -201,14 +206,41 @@ def api_merge(lib, part, cwd):
         judge_pr(lib, repo, pr, cwd)
 
 
+def mask_messages(command):
+    """Blank a quoted string that is only message text: the value of -m, --message, -b, --body, --title, --notes or --comment (a commit message,
+    a comment, a pull request body), but only in a command that starts with git or gh. Never after echo, printf, bash -c, watch, xargs or any
+    other program that can run what it is given; a double-quoted string that runs a command ($( or a backtick) is kept; so is everything when
+    the command holds a heredoc, or the string spans lines, or a # comment came first on the line. Same length, so every position in the command still lines up."""
+    def blank(m):
+        text = m.group(0)
+        before = command[:m.start()]
+        if not MESSAGE_FLAG.search(before) or (text[0] == '"' and ("$(" in text or "`" in text)):
+            return text
+        # A heredoc body or a string that spans lines is where our quote pairing and the shell's can differ; read those in full.
+        if "<<" in command or "\n" in text:
+            return text
+        # The flag must belong to a git or gh command (not bash -c -b '...', watch -b '...'): the command segment this string sits in starts with
+        # git or gh. Earlier quoted text is blanked first so a ; or | inside it does not cut the segment. A # earlier on the line makes the rest
+        # a shell comment, whose quote marks are not quotes, so nothing there is blanked.
+        seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
+        line = seen[seen.rfind("\n") + 1:]
+        if re.search(r"(?:^|\s)#", line):
+            return text
+        if not GIT_OR_GH_SEGMENT.match(seen[segment(seen, len(seen))[0]:]):
+            return text
+        return "Q" * len(text)
+    return QUOTED.sub(blank, command)
+
+
 def check_merges(command, cwd):
-    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), command)
+    masked = mask_messages(command)
+    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
     todo = []
     for m in PR_MERGE.finditer(plain):
         a, b = segment(plain, m.start())
         todo.append(("pr", command[m.start():b]))
     # Inside quotes (bash -c 'gh pr merge 5 -R o/r'), and with quote marks or backslashes around a word ("gh" pr merge).
-    bare = re.sub(r"[\"'\\]", "", command)
+    bare = re.sub(r"[\"'\\]", "", masked)
     for m in PR_MERGE_QUOTED.finditer(bare):
         a, b = segment(bare, m.start())
         todo.append(("pr", bare[m.start():b]))

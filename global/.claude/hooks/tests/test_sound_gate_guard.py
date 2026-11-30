@@ -197,31 +197,62 @@ class Merges(Base):
         self.blocked(self.run_hook("gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'"))
         self.blocked(self.run_hook("gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"x\"}) { clientMutationId } }'"))
 
-    def test_a_bare_number_after_a_folder_change_is_refused_but_a_named_repo_is_not(self):
-        self.set_pr(files=("README.md",), gate=None)
-        for cmd in ("cd /tmp && gh pr merge 7", "cd /tmp; cd /var; gh pr merge 7 --squash", "pushd /tmp && gh pr merge 7", "git -C /tmp status && gh pr merge 7"):
+    def test_a_merge_with_no_repo_named_is_refused_wherever_it_runs(self):
+        self.set_pr(files=("README.md",), gate=None)  # nothing sound: only the missing repo can refuse these
+        for cmd in ("gh pr merge 7", "gh pr merge 7 --squash", "gh pr merge --auto", "cd /tmp && gh pr merge 7", "cd /tmp; cd /var; gh pr merge 7 --squash",
+                    "pushd /tmp && gh pr merge 7", "git -C /tmp status && gh pr merge 7", "GH_TOKEN=x gh pr merge 7", "GH_REPO=a/b gh pr merge 7",
+                    "export GH_REPO=a/b; gh pr merge 7", "env XDG_CONFIG_HOME=/tmp/x gh pr merge 7", "GIT_DIR=/tmp/x/.git gh pr merge 7",
+                    "(FOO=1 gh pr merge 7)", "bash -c 'gh pr merge 7'", "echo go | sh -c 'gh pr merge 7'", "gh pr merge 7 -R foo", "gh pr merge 7 -R a/b/c",
+                    "gh pr merge https://example.test/x/y/pull/7", "gh pr merge feature-branch"):
             with self.subTest(cmd=cmd):
                 r = self.run_hook(cmd)
                 self.blocked(r)
-                self.assertIn("folder change", r.stderr)
-        self.allowed(self.run_hook("cd /tmp && gh pr merge 7 -R example-org/other-app --squash"))
-        self.allowed(self.run_hook("cd /tmp && gh pr merge https://github.com/example-org/other-app/pull/7"))
-        self.allowed(self.run_hook("gh pr merge 7 --squash"))  # no folder change: it acts on the session's own folder
+                self.assertTrue("-R OWNER/REPO" in r.stderr, r.stderr)
 
-    def test_a_merge_that_changes_its_repo_through_the_environment_is_refused(self):
+    def test_a_merge_that_names_its_repo_is_judged_whatever_surrounds_it(self):
         self.set_pr(files=("README.md",), gate=None)
-        for cmd in ("GH_REPO=example-org/other-app gh pr merge 7", "export GH_REPO=a/b; gh pr merge 7", "GH_HOST=example.test gh pr merge 7 -R a/b"):
+        for cmd in ("gh pr merge 7 -R example-org/other-app --squash", "cd /tmp && gh pr merge 7 -R example-org/other-app --squash",
+                    "GH_TOKEN=x gh pr merge 7 -R example-org/other-app", "GH_REPO=a/b gh pr merge 7 -R example-org/other-app",
+                    "cd /tmp && gh pr merge https://github.com/example-org/other-app/pull/7", "gh pr merge https://github.com/example-org/other-app/pull/7/",
+                    "gh pr merge --repo example-org/other-app 7"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        self.blocked(self.run_hook("GH_HOST=example.test gh pr merge 7 -R a/b"))
+        self.set_pr()  # a sound pull request with no yes: naming the repo does not get it through
+        self.blocked(self.run_hook("cd /tmp && gh pr merge 7 -R %s" % STAGE))
+
+    def test_the_merge_phrase_inside_message_text_is_not_a_merge(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("git commit -m 'document how gh pr merge 7 is refused'", "git commit -m \"the guard now reads gh pr merge 7\"",
+                    "git commit --message='gh pr merge 7 needs -R'", "gh pr comment 7 -R %s --body 'run gh pr merge 7 after the yes'" % STAGE,
+                    "gh pr create --title 'gh pr merge 7' --body \"gh pr merge 7 -R a/b\"", "gh issue comment 3 -b 'gh pr merge 7'",
+                    "git tag -a v1 -m 'gh pr merge 7'", "gh release create v1 --notes 'gh pr merge 7'",
+                    "git commit -m 'x' -m 'gh pr merge 7' && echo done"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_text_that_can_run_a_merge_is_still_read_as_one(self):
+        self.set_pr()
+        for cmd in ("bash -c 'gh pr merge 7 -R %s'" % STAGE, "echo 'x' | sh -c 'gh pr merge 7'", "sh -c \"gh pr merge 7 -R %s\"" % STAGE,
+                    "git commit -m \"$(gh pr merge 7 -R %s)\"" % STAGE, "git commit -m \"`gh pr merge 7 -R %s`\"" % STAGE,
+                    "git commit -m 'x' && gh pr merge 7 -R %s" % STAGE, "git commit -m 'x'; gh pr merge 7",
+                    "gh pr merge 7 -R %s -b 'note'" % STAGE, "gh pr merge -b 'note' 7 -R %s" % STAGE,
+                    "git -c alias.go='!gh pr merge 7 -R %s' go" % STAGE,
+                    # a message flag that belongs to a program that runs its argument, not to git or gh
+                    "bash -c -b 'gh pr merge 7 -R %s'" % STAGE, "watch -b 'gh pr merge 7 -R %s'" % STAGE, "xargs -b 'gh pr merge 7 -R %s'" % STAGE,
+                    "eval --body 'gh pr merge 7 -R %s'" % STAGE,
+                    # quote marks inside a shell comment are not quotes
+                    "true # -m '\ngh pr merge 7 -R %s\ntrue # '" % STAGE, "git status # -m '\ngh pr merge 7 -R %s\n# '" % STAGE,
+                    # a heredoc body, or a message that spans lines, is read in full
+                    "cat <<EOF\ngit commit -m '\nEOF\ngh pr merge 7 -R %s\necho '" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
-        self.allowed(self.run_hook("GH_REPO=a/b gh pr merge 7 -R example-org/other-app"))  # -R wins over GH_REPO
-        self.blocked(self.run_hook("GIT_DIR=/tmp/x/.git gh pr merge 7"))
-        self.blocked(self.run_hook("GH_CONFIG_DIR=/tmp/x gh pr merge 7"))
-        # any variable, not only the ones we know of: an unlisted name must not slip past
-        for cmd in ("GH_TOKEN=x gh pr merge 7", "env XDG_CONFIG_HOME=/tmp/x gh pr merge 7", "export FOO=1\ngh pr merge 7", "(FOO=1 gh pr merge 7)",
-                    "FOO+=1 gh pr merge 7", "declare -x FOO=1; gh pr merge 7", "`FOO=1 gh pr merge 7`", "env \"FOO=1\" gh pr merge 7"):
-            with self.subTest(cmd=cmd):
-                self.blocked(self.run_hook(cmd))
-        self.allowed(self.run_hook("GH_TOKEN=x gh pr merge 7 -R example-org/other-app"))  # named repo: nothing to misread
+
+    def test_a_merge_that_changes_its_host_through_the_environment_is_refused(self):
+        self.set_pr(files=("README.md",), gate=None)
+        self.blocked(self.run_hook("GH_HOST=example.test gh pr merge 7 -R a/b"))
+        self.blocked(self.run_hook("export GH_HOST=example.test; gh pr merge https://github.com/a/b/pull/7"))
 
     def test_a_graphql_call_whose_query_cannot_be_read_is_refused_but_a_plain_read_passes(self):
         for cmd in ("gh api graphql -F query=@/tmp/q.graphql", "gh api graphql --input /tmp/q.json", "gh api graphql -f query=\"$Q\"",
