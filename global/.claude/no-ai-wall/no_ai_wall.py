@@ -659,7 +659,7 @@ def _shell_text_unsure(whole):
     whether a `<<` opens a heredoc is not ours to say: a backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an
     operator), or any `${`, `((`, `$[`, `$(` or backtick at all (a heredoc inside a substitution that closes on its own line has no body in bash; arithmetic and a parameter word keep `<<` as a shift or as text, and their closers are not paired here, so
     none is trusted: the cost is only a refusal of a script that mixes one with a python heredoc)."""
-    return any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$[", "`", "$("))
+    return any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$[", "`", "$(", "<(", ">("))
 
 
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):

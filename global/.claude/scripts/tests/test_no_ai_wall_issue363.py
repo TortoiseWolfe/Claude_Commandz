@@ -146,7 +146,8 @@ class PythonHeredocText(base.Fixture):
         self.allowed(self.doc("python3 -I -", after=" 2>&1 | tail -3"), self.tmp)
         # a heredoc inside a substitution that closes on its own line has an empty body in bash (blind review of the seventh round)
         for recv in ("python3 -", "cat"):
-            for text in ("echo `%s <<A `\ngrep -r x .\nA" % recv, "x=$(%s <<A )\ngrep -r x .\nA" % recv):
+            for text in ("echo `%s <<A `\ngrep -r x .\nA" % recv, "x=$(%s <<A )\ngrep -r x .\nA" % recv,
+                         "diff <(%s <<A ) /dev/null\ngrep -r x .\nA" % recv, "tee >(%s <<A ) </dev/null\ngrep -r x .\nA" % recv):
                 self.refused(text, self.tmp)
                 self.assertIn("grep -r x .", w._strip_heredocs(text))
                 self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
