@@ -84,3 +84,89 @@ describe('recursive delete through PowerShell or cmd', () => {
     expect(kinds('rm -rf $s; powershell.exe -Command "Remove-Item $s -Recurse"')).toEqual(['rm -rf', 'rm -rf'])
   })
 })
+
+// Blind review of the first version (29 Nov): ten ways the net let a recursive delete through, each fixed here with its own case.
+describe('recursive delete through PowerShell or cmd: review blockers', () => {
+  const kinds = (c: string) => classify(c).map(h => h.kind)
+  const held = (cs: string[]) => { for (const c of cs) expect(kinds(c), c).toEqual(['rm -rf']) }
+
+  test('1. a single quote is not a quote in cmd text: a spaced target is held', () => {
+    held([
+      `cmd.exe /c "rd /s /q 'C:\\Windows\\Temp\\x \\Users\\me\\project x'"`,
+    ])
+  })
+
+  test('2. a last part Windows trims to nothing is held', () => {
+    held([
+      'cmd.exe /c "rd /s /q C:\\Windows\\Temp\\..."',
+      'cmd.exe /c "rd /s /q C:\\Windows\\Temp\\ "',
+      'cmd.exe /c "rd /s /q C:\\Windows\\Temp\\a."',
+      `powershell.exe -Command "Remove-Item -LiteralPath 'C:\\Windows\\Temp\\ ' -Recurse"`,
+    ])
+  })
+
+  test('3. a quoted delete word still counts', () => {
+    held([
+      `powershell.exe -Command "Remove-Item" -LiteralPath '$s' -Recurse -Force`,
+      'cmd.exe /c "rd" /s /q %X%',
+      'powershell.exe -Command "& \\"Remove-Item\\" $s -Recurse"',
+      'powershell.exe -Command "& ri $s -Recurse"',
+    ])
+  })
+
+  test('4. a delete word glued to a separator is found', () => {
+    held([
+      'powershell.exe -Command "C:\\;Remove-Item $s -Recurse"',
+      'powershell.exe -Command "&{Remove-Item $s -Recurse}"',
+      'powershell.exe -Command "(Remove-Item $s -Recurse)"',
+      'powershell.exe -Command "gci C:\\x|Remove-Item -Recurse -Force"',
+      'cmd.exe /c "cd /d C:\\x&&rd /s /q build"',
+    ])
+  })
+
+  test('5. cmd switches joined together are recursive too', () => {
+    held([
+      'cmd.exe /c "rd /s/q x"',
+      'cmd.exe /c "rmdir /S/Q %USERPROFILE%\\p"',
+      'cmd.exe /c "del /f/s/q %X%"',
+      'cmd.exe /c "rd/s/q x"',
+    ])
+  })
+
+  test('6. every shape of Directory.Delete with a second argument holds unless it is a quoted literal and $true', () => {
+    held([
+      `powershell.exe -Command "[System.IO.Directory]::Delete('C:\\x', \\$true)"`,
+      `powershell.exe -Command '[System.IO.Directory]::Delete((Get-Location), $true)'`,
+      `powershell.exe -Command '[System.IO.Directory]::Delete("C:/Users/x/Documents", 1)'`,
+      `powershell.exe -Command '[System.IO.Directory]::Delete("C:/x/y", $recurse)'`,
+    ])
+    expect(kinds(`powershell.exe -Command "[System.IO.Directory]::Delete(\\"C:/Users/x/AppData/Local/Temp/p\\", \\$true)"`)).toEqual([])
+    expect(kinds(`powershell.exe -Command '[System.IO.Directory]::Delete("C:/x/file")'`)).toEqual([])
+  })
+
+  test('7. launchers outside the old prefix list are seen through', () => {
+    held([
+      'env FOO=1 powershell.exe -Command "Remove-Item $s -Recurse"',
+      'timeout -k 5 60 powershell.exe -Command "Remove-Item $s -Recurse"',
+      'nice -n 5 pwsh -Command "Remove-Item $s -Recurse"',
+      'exec cmd.exe /c "rd /s /q $s"',
+      'setsid powershell.exe -Command "Remove-Item $s -Recurse"',
+      'stdbuf -oL powershell.exe -Command "Remove-Item $s -Recurse"',
+      '"/mnt/c/Program Files/PowerShell/7/pwsh.exe" -Command "Remove-Item $s -Recurse"',
+    ])
+    expect(kinds('echo powershell.exe Remove-Item -Recurse $s')).toEqual([])
+  })
+
+  test('8. a command the check cannot read is held', () => {
+    const enc = (s: string) => btoa([...s].map(ch => String.fromCharCode(ch.charCodeAt(0) & 255, ch.charCodeAt(0) >> 8)).join(''))
+    held([
+      `powershell.exe -EncodedCommand ${enc('Remove-Item $s -Recurse')}`,
+      `pwsh -enc ${enc('Remove-Item C:\\x -Recurse')}`,
+      'powershell.exe -ec not-base64!!',
+      'powershell.exe -Command - <<\'EOF\'\nRemove-Item $s -Recurse\nEOF',
+      'powershell.exe -c -',
+    ])
+    expect(kinds(`powershell.exe -EncodedCommand ${enc('Get-Date')}`)).toEqual([])
+    expect(kinds(`powershell.exe -EncodedCommand ${enc("Remove-Item -LiteralPath 'C:\\Users\\x\\AppData\\Local\\Temp\\p' -Recurse")}`)).toEqual([])
+  })
+})

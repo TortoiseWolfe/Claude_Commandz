@@ -772,16 +772,40 @@ export function hostRmSegment(h: Hold): { segment: string } | { reason: string }
 // applies here: a recursive delete through powershell, pwsh or cmd is held unless every target is written out in full and sits in a Windows
 // Temp folder (the scratch place on that side). A variable, a pattern, a relative path, a path the check cannot read, or a flag it does not
 // know, holds. A net, not a parser.
-const WIN_SHELL = /^(?:(?:timeout\s+\S+|sudo|env|command|nohup|time)\s+)*(?:\S*[/\\])?(?:powershell|pwsh|cmd)(?:\.exe)?(?=\s|$)/i
-type WinTok = { text: string; quoted: boolean }
+// Which shell a segment launches: powershell or pwsh ('ps'), cmd ('cmd'), or none. The shell word may sit behind launchers and their options
+// (`env FOO=1`, `timeout -k 5 60`, `nice -n 5`, `exec`, `setsid`, `stdbuf -oL`), and may be a quoted path with spaces.
+const WIN_LAUNCHER = /^(?:timeout|sudo|env|command|nohup|time|nice|exec|setsid|stdbuf|ionice|chrt|taskset|unbuffer)$/i
+type WinShell = 'ps' | 'cmd'
+type WinTok = { text: string; quoted: boolean; sep?: boolean }
 
-// Words split on spaces outside quotes, quotes taken off. Inside double quotes a backslash-quote is a quote character.
-function winWords(text: string): WinTok[] {
+function winLauncher(seg: string): WinShell | undefined {
+  let afterOption = false
+  for (const w of winWords(seg).slice(0, 10)) {
+    if (w.sep) return undefined
+    const base = w.text.split(/[\\/]/).pop() ?? ''
+    if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(base)) return 'ps'
+    if (/^cmd(?:\.exe)?$/i.test(base)) return 'cmd'
+    const plain = WIN_LAUNCHER.test(base) || /^[A-Za-z_]\w*=/.test(w.text) || /^\d+(?:\.\d+)?[smhd]?$/.test(w.text)
+    const option = !w.quoted && w.text.startsWith('-')
+    if (!plain && !option && !afterOption) return undefined
+    afterOption = option
+  }
+  return undefined
+}
+
+// Words split on spaces outside quotes, quotes taken off. Inside double quotes a backslash-quote is a quote character. An unquoted `;`, `|` or
+// `&` (not the one in `2>&1`) ends the command and comes back as its own word with `sep` set; an unquoted brace or parenthesis only ends a word.
+// `sq` is false for cmd text, where a single quote is an ordinary character.
+function winWords(text: string, sq = true): WinTok[] {
   const out: WinTok[] = []
   let cur = ''
   let has = false
   let quoted = false
   let q = ''
+  const flush = () => {
+    if (has || cur) out.push({ text: cur, quoted })
+    cur = ''; has = false; quoted = false
+  }
   for (let i = 0; i < text.length; i += 1) {
     const c = text[i]
     if (q) {
@@ -793,43 +817,88 @@ function winWords(text: string): WinTok[] {
       } else {
         cur += c
       }
-    } else if (c === '"' || c === "'") {
+    } else if (c === '"' || (sq && c === "'")) {
       q = c
       has = true
       quoted = true
     } else if (/\s/.test(c)) {
-      if (has || cur) out.push({ text: cur, quoted })
-      cur = ''; has = false; quoted = false
+      flush()
+    } else if (c === ';' || c === '|' || (c === '&' && text[i - 1] !== '>')) {
+      flush()
+      out.push({ text: ';', quoted: false, sep: true })
+    } else if ('{}()'.includes(c)) {
+      flush()
     } else { cur += c; has = true }
   }
-  if (has || cur) out.push({ text: cur, quoted })
+  flush()
   return out
 }
 
 const WIN_DELETE_WORD = /^(?:remove-item|ri|rm|rmdir|rd|del|erase)$/i
-const WIN_RECURSE = /^(?:-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::\S*)?|\/s)$/i
-const WIN_PLAIN_FLAG = /^(?:-(?:force|verbose|whatif|debug|confirm(?::\S*)?|recurse)|\/[a-z](?::\S*)?)$/i
+const WIN_RECURSE = /^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::\S*)?$/i
+// cmd switches, one or several joined: /s, /q, /s/q, /f/s/q, /a:h
+const winSwitches = (t: string): string[] | undefined => {
+  if (!t.startsWith('/')) return undefined
+  const parts = t.slice(1).split('/')
+  return parts.every(p => /^[a-z](?::[^/]*)?$/i.test(p)) ? parts.map(p => p[0].toLowerCase()) : undefined
+}
+const winRecurse = (t: string): boolean => WIN_RECURSE.test(t) || (winSwitches(t)?.includes('s') ?? false)
+const WIN_PLAIN_FLAG = /^-(?:force|verbose|whatif|debug|confirm(?::\S*)?|recurse)$/i
+
+// `[System.IO.Directory]::Delete(path, true)`: every call with a second argument is a recursive delete unless that argument is $false. It passes
+// only when the path is one quoted literal and the second argument is `$true`; any other shape (a variable, a nested call, `1`) is not sure.
+function winDirDeletes(text: string): Array<{ targets: WinTok[]; sure: boolean }> {
+  const t = text.replace(/\\(["$])/g, '$1') // what bash did to \" and \$ inside double quotes
+  const found: Array<{ targets: WinTok[]; sure: boolean }> = []
+  for (const m of t.matchAll(/\bDirectory\]::Delete\s*\(/gi)) {
+    const args: string[] = []
+    let cur = ''
+    let depth = 1
+    let q = ''
+    for (let i = (m.index ?? 0) + m[0].length; i < t.length && depth > 0; i += 1) {
+      const c = t[i]
+      if (q) { if (c === q) q = ''; cur += c; continue }
+      if (c === '"' || c === "'") q = c
+      else if (c === '(') depth += 1
+      else if (c === ')') { depth -= 1; if (depth === 0) break }
+      else if (c === ',' && depth === 1) { args.push(cur.trim()); cur = ''; continue }
+      cur += c
+    }
+    args.push(cur.trim())
+    if (args.length < 2 || /^\$false$/i.test(args[1])) continue
+    const literal = /^(["'])[^"']*\1$/.test(args[0])
+    found.push({ targets: [{ text: literal ? unquote(args[0]) : args[0], quoted: true }], sure: literal && /^\$true$/i.test(args[1]) })
+  }
+  return found
+}
 
 // The targets of every recursive delete in this text and any quoted text inside it; `sure` is false when a flag or word was not understood.
-function winDeletes(text: string, quotedPiece: boolean, depth: number): Array<{ targets: WinTok[]; sure: boolean }> {
+function winDeletes(text: string, quotedPiece: boolean, depth: number, shell: WinShell): Array<{ targets: WinTok[]; sure: boolean }> {
   const found: Array<{ targets: WinTok[]; sure: boolean }> = []
-  const own = winWords(text) // quoted here: a word that is itself in quotes holds more text to read, and is never the delete command word
-  const words = own.map(w => ({ ...w, quoted: w.quoted || quotedPiece })) // what bash did to it: anything inside quotes kept its backslashes
+  const own = winWords(text, !(shell === 'cmd' && depth > 0)) // a word in quotes holds more text to read; a delete word may itself be quoted (bash takes the quotes off)
+  // cmd lets a command word carry its switches (`rd/s/q`): split them off.
+  const words: Array<WinTok & { own: boolean }> = []
+  for (const w of own) {
+    const m = w.quoted || w.sep ? null : /^(remove-item|ri|rm|rmdir|rd|del|erase)((?:\/[a-z](?::[^/\s]*)?)+)$/i.exec(w.text)
+    // what bash did to it: anything inside quotes kept its backslashes
+    if (!m) { words.push({ ...w, quoted: w.quoted || quotedPiece, own: w.quoted }); continue }
+    words.push({ text: m[1], quoted: quotedPiece, own: false })
+    for (const s of m[2].split('/').slice(1)) words.push({ text: `/${s}`, quoted: quotedPiece, own: false })
+  }
   for (const [i, w] of words.entries()) {
-    if (depth < 3 && own[i].quoted && /\s/.test(w.text)) found.push(...winDeletes(w.text, true, depth + 1))
-    if (!WIN_DELETE_WORD.test(w.text) || own[i].quoted) continue
+    if (depth < 3 && w.own && /\s/.test(w.text)) found.push(...winDeletes(w.text, true, depth + 1, shell))
+    if (w.sep || !WIN_DELETE_WORD.test(w.text)) continue
     const args: WinTok[] = []
     for (const a of words.slice(i + 1)) {
-      if (/^(?:;|\||&|&&|\|\|)$/.test(a.text)) break
-      if (a.text.endsWith(';') && !a.quoted) { args.push({ ...a, text: a.text.slice(0, -1) }); break }
+      if (a.sep) break
       args.push(a)
     }
-    if (!args.some(a => WIN_RECURSE.test(a.text))) continue
+    if (!args.some(a => winRecurse(a.text))) continue
     const targets: WinTok[] = []
     let sure = true
     for (let k = 0; k < args.length; k += 1) {
       const a = args[k]
-      if (WIN_RECURSE.test(a.text) || WIN_PLAIN_FLAG.test(a.text)) continue
+      if (winRecurse(a.text) || WIN_PLAIN_FLAG.test(a.text) || winSwitches(a.text)) continue
       if (/^-(?:erroraction|ea)$/i.test(a.text)) { k += 1; continue }
       if (/^-(?:literalpath|path|lp|pspath)$/i.test(a.text)) { if (args[k + 1]) targets.push(args[k + 1]); else sure = false; k += 1; continue }
       if (a.text.startsWith('-')) { sure = false; continue }
@@ -838,11 +907,19 @@ function winDeletes(text: string, quotedPiece: boolean, depth: number): Array<{ 
     if (targets.length === 0) sure = false
     found.push({ targets, sure })
   }
-  // [System.IO.Directory]::Delete('path', $true)
-  for (const m of text.matchAll(/\bDirectory\]::Delete\s*\(\s*([^,)]*?)\s*,\s*\$?true\s*\)/gi)) {
-    found.push({ targets: [{ text: unquote(m[1].trim()), quoted: true }], sure: true })
-  }
+  found.push(...winDirDeletes(text))
   return found
+}
+
+// -EncodedCommand (and its short forms -e, -ec, -enc ...) is base64 of UTF-16LE text: decoded and read, or held when it does not decode.
+const WIN_ENCODED = /^-e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?|c)?$/i
+function winDecode(b64: string): string | undefined {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0) return undefined
+  let bin: string
+  try { bin = atob(b64) } catch { return undefined }
+  let s = ''
+  for (let i = 0; i + 1 < bin.length; i += 2) s += String.fromCharCode(bin.charCodeAt(i) | (bin.charCodeAt(i + 1) << 8))
+  return s !== '' && /^[\t\n\r\x20-\x7e -￿]*$/.test(s) ? s : undefined
 }
 
 // A Windows path written out in full, with no variable, pattern, `..`, or doubled backslash, inside a Temp folder (AppData\Local\Temp, Windows\Temp
@@ -851,7 +928,9 @@ function winScratch(t: WinTok): boolean {
   const p = t.text
   if (!/^[A-Za-z]:[\\/][\w .\\/-]+$/.test(p) || /\\\\|\/\/|(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(p.slice(2))) return false
   if (p.includes('\\') && !t.quoted) return false
-  const parts = p.slice(3).split(/[\\/]+/).filter(Boolean).map(x => x.toLowerCase())
+  const raw = p.slice(3).split(/[\\/]+/).filter(Boolean)
+  if (raw.some(x => /[. ]$/.test(x))) return false // Windows trims a trailing dot or space: `Temp\...` or `Temp\ ` is Temp itself
+  const parts = raw.map(x => x.toLowerCase())
   const i = parts.indexOf('temp')
   if (i < 0 || i >= parts.length - 1) return false
   return i === 0 || (i === 1 && parts[0] === 'windows') || (i >= 2 && parts[i - 1] === 'local' && parts[i - 2] === 'appdata')
@@ -859,8 +938,24 @@ function winScratch(t: WinTok): boolean {
 
 // The targets of a held recursive delete in one segment, or undefined when there is none or every target is scratch.
 export function windowsDeleteHold(seg: string): string[] | undefined {
-  if (!WIN_SHELL.test(seg)) return undefined
-  const found = winDeletes(seg, false, 0)
+  const shell = winLauncher(seg)
+  if (!shell) return undefined
+  const found = winDeletes(seg, false, 0, shell)
+  if (shell === 'ps') {
+    // A command the check cannot read (base64, or text from stdin) is held; a base64 command that decodes is read like any other.
+    const words = winWords(seg)
+    for (const [i, w] of words.entries()) {
+      if (w.quoted || w.sep) continue
+      const next = words[i + 1]
+      if (WIN_ENCODED.test(w.text)) {
+        const decoded = next && !next.sep ? winDecode(next.text) : undefined
+        if (decoded === undefined) found.push({ targets: [{ text: '<encoded command>', quoted: false }], sure: false })
+        else found.push(...winDeletes(decoded, true, 1, 'ps'))
+      } else if (/^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/i.test(w.text) && next && !next.quoted && next.text === '-') {
+        found.push({ targets: [{ text: '<command from stdin>', quoted: false }], sure: false })
+      }
+    }
+  }
   if (found.length === 0) return undefined
   if (found.every(f => f.sure && f.targets.every(winScratch))) return undefined
   return found.flatMap(f => f.targets.map(t => t.text))
@@ -1300,6 +1395,8 @@ export type LaneEnv = { home: string; hand?: string; tmpdir?: string }
 // corrected command. A hold with no fix here keeps the dialog. Only a relative path in an rm and a docker run without limits have one.
 export function laneFix(hold: Hold): string | undefined {
   if (hold.kind === 'docker run without limits') return `Fix: ${UNLIMITED_FIX}. Then run it again.`
+  // A PowerShell or cmd delete is not an rm: its segment is the whole shell line, so "run it as rm -rf" would be wrong. No fix is named; the hub is asked.
+  if (hold.windows) return undefined
   if (hold.kind === 'rm -rf' && !hold.container && targetsOf(hold.segment).map(unquote).some(x => x !== '' && !/^[/~$]/.test(x))) {
     return 'Fix: use the full absolute path, written out in full (for "cd /a/b && rm -rf c" write "rm -rf /a/b/c"): a relative name depends on the folder the shell is in, which the guard cannot confirm. Then run it again.'
   }

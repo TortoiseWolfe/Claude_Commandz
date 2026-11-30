@@ -815,6 +815,16 @@ describe('blast radius, lane denies what it can name the fix for', () => {
     expect(seen.asked).toContain('Blast Radius stopped a command')
     expect(r.deny).toContain('refused at the prompt')
   })
+  test('a PowerShell or cmd delete (issue 136) has no rm fix to name: the lane gets the dialog, never a retry-as-rm-rf', async ($, on) => {
+    const { seen, r } = await go($, on, 'powershell.exe -Command "Remove-Item -LiteralPath build -Recurse -Force"', { AFA_LANE: '1' })
+    expect(seen.asked).toContain('Blast Radius stopped a command')
+    expect(r.deny ?? '').not.toContain('full absolute path')
+  })
+  test('a cmd delete likewise (issue 136)', async ($, on) => {
+    const { seen, r } = await go($, on, 'cmd.exe /c "rd /s /q build"', { AFA_LANE: '1' })
+    expect(seen.asked).toContain('Blast Radius stopped a command')
+    expect(r.deny ?? '').not.toContain('full absolute path')
+  })
   test('rm with a full path that is held anyway is not a fixable hold: the lane still gets the dialog', async ($, on) => {
     const { seen } = await go($, on, 'rm -rf /home/t/precious', { AFA_LANE: '1' })
     expect(seen.asked).toContain('Blast Radius stopped a command')
