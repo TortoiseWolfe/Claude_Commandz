@@ -702,10 +702,21 @@ def shift_ambiguous(text):
     # Finding a context must blank strictly less than bash does: a context hidden here lets a strip happen. So no comment and no
     # arithmetic is blanked (bash reads $(true)#$(( as a word, not a comment), and the only text blanked is complete plain strings
     # on the first line, and only when that line holds no backslash (\' opens no string in bash). Later lines are read as written.
+    # Bash drops a backslash-newline before it reads a word, so $(\<NL>( is $(( : the text is read with each one taken out. And a
+    # text that can define an alias is read with nothing blanked at all (alias p='((' makes `p 1<<A))` arithmetic).
+    text = text.replace("\\\n", "")
     head, newline, rest = text.partition("\n")
-    if "\\" not in head:
+    if "\\" not in head and "alias" not in text:
         # the third form is the text of a double-quoted string up to the $( that opens a substitution in it (a message's title)
-        head = re.sub(_PLAIN_SQ + "|" + _PLAIN_DQ + r"|\"(?:[^\"\\$`]|\$[A-Za-z_]\w*)*(?=\$\()", lambda m: " " * len(m.group(0)), head)
+        # Nothing after that third form is blanked: past the $( the quotes may belong to a string that is still open in bash.
+        out, pos = [], 0
+        for m in re.finditer(_PLAIN_SQ + "|" + _PLAIN_DQ + r"|\"(?:[^\"\\$`]|\$[A-Za-z_]\w*)*(?=\$\()", head):
+            out.append(head[pos:m.start()] + " " * len(m.group(0)))
+            pos = m.end()
+            if m.group(0).endswith(("'", '"')) and head[pos:pos + 2] != "$(":
+                continue
+            break
+        head = "".join(out) + head[pos:]
     plain = head + newline + rest
     context = SHIFT_CONTEXT.search(plain)
     return bool(context and SHIFT_OP.search(plain, context.end()))

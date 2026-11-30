@@ -750,6 +750,13 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("echo \\' [ '\n1<<A\nnpm test\nA\n'")
         self.refused("cat <<E\n'\nE\na[1<<2]=5\nnpm test\n2]=5\n'")
         self.allowed("git commit -m \"[WIP] fix $(cat <<'EOF'\nnpm test is how it runs\nEOF\n)\"")
+        # blind review round 11: a line continuation inside the context tokens, and an alias that expands to ((
+        self.refused("echo $(\\\n(1<<A))\nnpm test\nA")
+        self.refused("(\\\n(1<<A))\nnpm test\nA")
+        self.refused("echo $\\\n{x:1<<A}\nnpm test\nA}")
+        self.refused("shopt -s expand_aliases; alias p='(('\np 1<<A))\nnpm test\nA")
+        # security review of round 10: after a title that runs into $( , a later '..' is no string to bash, so [ is a context
+        self.refused("echo \"x $(true) ' \" [ '\n1<<A\nnpm test\nA\n'")
 
     def test_a_heredoc_glued_to_a_word_or_an_assignment_is_still_a_heredoc(self):
         # security review of round 7: the body's lone quote must not open a string over the lines after it
