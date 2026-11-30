@@ -34,7 +34,7 @@ timeout 200 python3 "$here/wsl_bridge_watchdog.py" --probe >/dev/null 2>&1 || ec
 
 # Recovery record and restarts (fleet-up.sh): when the heartbeat shows the machine was down, write the record and bring back the lanes and long
 # jobs. Idempotent and silent when nothing happened; it reads the machine name itself, so it runs on both machines before the machine switch.
-[ -x "$here/fleet-up.sh" ] && { timeout 150 "$here/fleet-up.sh" >/dev/null 2>&1 9>&- || echo "openclaw_status_refresh: fleet-up reports a problem" >&2; }
+[ -x "$here/fleet-up.sh" ] && { timeout 240 "$here/fleet-up.sh" >/dev/null 2>&1 9>&- || echo "openclaw_status_refresh: fleet-up reports a problem" >&2; }
 
 # Recycle any lane past its own line, so recycling never depends on the hub having a watcher armed (26 Oct: between two hub sessions
 # nothing was armed and scout-run-2 went 128K to 163K and compacted on its own). The same decision as lane_watch.sh's poll loop, the same

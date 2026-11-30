@@ -3673,5 +3673,65 @@ class RuleGDotArgumentIsNotASource(Base):
         self.allowed(self.MOUNT + "ls . ~/.claude")
 
 
+class RuleGHubJobs30NovFalsePositives(Base):
+    """Two false refusals of 30 Nov 2026 in this lane (hub job job-30nov-c-secret-guard.md); neither command touched the mail token's folder.
+    1. A python3 heredoc that edits a test file: one row held six or more quoted strings with spaces and the row also had a lone apostrophe. A row the shell could
+       not split was cut at every quote, and each cut added the words in front of it again, so the count of words with spaces grew quadratically past the 20-word cap
+       of gmail_resolves_into_folder and the call was refused ("too many to check"). The same word twice is one word.
+    2. cd /dir; for d in ...; do ... $d/*.md | sed "s|^|$d/|"; done: the | inside the double quotes of a sed substitution is the sed delimiter, and was read as a
+       pipe into a variable command word ($d), which armed the wide glob check; after a cd every relative glob word with a slash was then refused."""
+    TOKEN = "~/.config/afa/gmail/token.json"
+
+    @staticmethod
+    def heredoc(*rows):
+        return "python3 - <<'EOF'\n" + "\n".join(rows) + "\nEOF"
+
+    def row_many_strings(self, n, tail="  # it's"):
+        return "x = " + " + ".join("'w%d x y'" % i for i in range(n)) + tail
+
+    def test_a_heredoc_row_with_many_quoted_strings_and_a_lone_apostrophe_is_allowed(self):
+        for n in (6, 8, 12, 18):
+            self.allowed(self.heredoc("p='t.sh'", self.row_many_strings(n)))
+
+    def test_the_refused_edit_shape_is_allowed(self):
+        row = ("rep('''check \"budget spent: all three lanes are kept\" '[ \"$(cut -f1 $S/x | sort | tr \"\\n\" \" \")\" = \"a b c \" ]\\'''','''check \"budget spent: "
+               "the other two lanes are kept\" '[ \"$(cut -f1 $S/x | sort | tr \"\\n\" \" \")\" = \"b c \" ]\\'''')")
+        self.allowed(self.heredoc("p='tests/t.sh'", "s=open(p).read()", row, row, "# new: stopped run names a lane left alone; it's the marker", "open(p,'w').write(s)"))
+
+    def test_a_real_read_of_the_token_in_a_heredoc_row_is_still_refused(self):
+        self.blocked(self.heredoc("s = open('" + self.TOKEN + "').read()"), "G")
+        self.blocked(self.heredoc("p='t.sh'", self.row_many_strings(8, "  # it's") + "; s = open('" + self.TOKEN + "').read()"), "G")
+        self.blocked(self.heredoc("p='t.sh'", "s = open('" + self.TOKEN + "').read()  # it's " + " ".join("'w%d x y'" % i for i in range(8))), "G")
+
+    def test_a_row_with_many_unique_spaced_words_is_still_capped(self):
+        rows = [self.row_many_strings(30, "  # it's")]
+        self.blocked(self.heredoc("p='t.sh'", *rows), "G")
+
+    def test_a_sed_substitution_with_a_pipe_delimiter_is_allowed(self):
+        self.allowed('cd /tmp; ls a/*.md | sed "s|^|$d/|"')
+        self.allowed('cd /tmp; for d in a b; do ls $d/*.md | sed "s|^|$d/|"; done')
+        self.allowed('cd ~/.claude/state/lanes; for d in x y; do [ -d $d ] && grep -l -i "a\\|b" $d/*.md $d/*.py 2>/dev/null | sed "s|^|$d/|"; done; ls z 2>/dev/null | head -3')
+        self.allowed("cd /tmp; ls a/*.md | sed -e 's|^|x/|' -e \"s#^#$d/#g\"")
+
+    def test_sed_scripts_that_are_not_plain_substitutions_keep_every_separator(self):
+        for text in ('sed "s|^|$d/|e" f', 'sed "s|^|$d/|w out" f', 'sed "1e f(){ :; }" f', 'sed "s|a|b|; $s -s x" f', 'sed "s|a|$x|\\n$s -s x" f',
+                     'sed "y|a|b|" f', 'sed "s|a|b|$f" x', 'sed "s|a|b|`echo e`" x',"echo \"s|^|$d/|\" | sed \"s|a|b|\" | bash", 'sed "s|^|$d/|" f | bash', 'sed "s|^|$d/|" f > g.sh'):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+
+    def test_a_sed_substitution_holding_a_real_newline_keeps_every_separator(self):
+        for text in ('sed "s|a|b|\n$s -s x" f', 'sed "s|a|$x|\\\n$s -s x" f'):
+            self.assertEqual(sg._inert_quoted_separators(text), text, repr(text))
+
+    def test_the_sed_substitution_is_made_inert(self):
+        self.assertEqual(sg._inert_quoted_separators('ls a | sed "s|^|$d/|"'), 'ls a | sed "s_^_$d/_"')
+        self.assertEqual(sg._inert_quoted_separators("ls a | sed 's|a|b|g'"), "ls a | sed 's_a_b_g'")
+
+    def test_a_real_glob_that_reaches_the_token_folder_after_a_cd_is_still_refused(self):
+        self.blocked("cd ~/.config; $s -s $o; ls a*/g*/t*", "G")
+        self.blocked("cd ~/.config; $s -s $o; ls a*/g*/t* | sed \"s|^|$d/|\"", "G")
+        self.blocked("cd ~/.config; ls $d/*.md | sed \"s|^|$d/|\"; $s -s $o; cat a*/g*/t*", "G")
+        self.blocked("cd /tmp; ls a/*.md | sed \"s|^|$d/|\" | $s -s $o; cat ~/*/a*/g*/t*", "G")
+
+
 if __name__ == "__main__":
     unittest.main()

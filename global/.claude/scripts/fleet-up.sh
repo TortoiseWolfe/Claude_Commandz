@@ -30,8 +30,11 @@
 #                               - long jobs in ~/.config/afa/services.tsv (see examples/services.tsv.example)
 #                                 A job in a Docker container (columns 6 and 7) counts as up only when it has stayed Running over a minute with its RestartCount
 #                                 not climbing and no empty bind mount; otherwise it is removed and recreated, never `docker start`ed (30 Nov 2026).
-#                               - a lane is not restarted over a scratch folder under /tmp/claude-<uid> that another user (root) owns: the record names it and
-#                                 the chown to run (30 Nov 2026; two folders came back root-owned after the 29 Nov boot, the root writer was not found)
+#                               - a lane's scratch folder under /tmp/claude-<uid> that another user (root) owns is renamed aside (<name>.foreign-<time>; a rename
+#                                 needs only the top folder, which we own, so no sudo) and Claude Code makes a fresh one; the record names it. When the top
+#                                 folder /tmp/claude-<uid> itself is not ours the lane is not restarted and the record names the chown to run. 30 Nov 2026:
+#                                 two lane folders came back root-owned after the 29 Nov boot; the root writer was not found (no container, script or boot
+#                                 job of ours mounts or makes /tmp/claude-<uid>), so a root-owned folder is now handled instead of refused
 #                             It adds one line to this machine's inbox (peer-inbox.md off NX-01, hub-inbox.md on NX-01) so /prep shows it.
 #                             The record reaches the other machine only through the notes route, which here makes Gmail drafts and never
 #                             sends, so it cannot run unattended; the other machine reads its peer's heartbeat instead (below).
@@ -281,6 +284,21 @@ inbox_add() {  # <text>: one line in this machine's inbox
   ( flock -w 30 7 && printf '%s\n' "$line" >>"$inbox" ) 7>>"$STATE/hub-inbox.lock"
 }
 
+# Claude_Commandz issue 344 (30 Nov 2026): the 12:00 PM run was killed by its 150-second limit part way through the lane restarts, and because the record and
+# the inbox line were written last, it left neither, and the lanes it had not reached (sound-gate) were never started. Now the record is written before the
+# first restart and rewritten after every step, the lanes still to start are kept in fleet-up.pending as the run goes (so a kill of any kind leaves the
+# list), and this marker file names the record of a run that has not finished. A marker found at the start of the next run means the earlier run was
+# killed without a chance to speak: it gets its inbox line here, and the lanes in fleet-up.pending are retried below.
+cut_marker="$STATE/fleet-up.running"
+if [ -s "$cut_marker" ] && [ "$dry" != 1 ]; then
+  cut_rec=$(head -1 "$cut_marker"); rm -f "$cut_marker"
+  left=""; [ -s "$pending_file" ] && left=" Lanes it had not reached: $(cut -f1 "$pending_file" | tr '\n' ' ')"
+  if [ -f "$cut_rec" ] && grep -q '^- Run state: in progress' "$cut_rec"; then
+    printf '%s\n' "- Run state: cut short (the run ended without finishing, found by the next run at $(pretty "$now"))" >>"$cut_rec"
+  fi
+  inbox_add "Recovery on $machine: an earlier recovery run was cut short before it finished.${left} They are retried now | record: $cut_rec"
+fi
+
 # Lanes an earlier run could not restart for want of an unlocked agent (issue 184): retry them on this run, but stay silent (no record, no
 # inbox line) while there is still no agent, so a locked key does not write a record every run.
 # The pending file has one line a lane: <name><TAB><epoch the machine went down when the lane was parked>. Each lane keeps its own stop, so a hand-off
@@ -319,7 +337,46 @@ if [ "$dry" = 1 ]; then rec_dir=$(mktemp -d); trap 'rm -rf "$rec_dir"' EXIT; els
 rec="$rec_dir/$(date -d "@$now" '+%F-%H%M').md"
 [ -e "$rec" ] && rec="$rec_dir/$(date -d "@$now" '+%F-%H%M%S').md"
 back=()   # "time | what" lines, in the order they happened
-note_back() { back+=("$(clock "${FLEET_NOW:-$(date +%s)}") | $1"); }
+skipped=()   # lanes this run chose not to restart, each with its reason (they also get an inbox line)
+rec_live=0   # 1 once the record is on disk and is rewritten after every step
+run_state="in progress"
+note_back() { back+=("$(clock "${FLEET_NOW:-$(date +%s)}") | $1"); [ "$rec_live" = 1 ] && write_record; return 0; }
+skip_back() { skipped+=("$1"); note_back "$1"; }
+
+why=""
+while IFS= read -r l; do
+  case "$l" in EVT=*) ev=${l#EVT=}; et=${ev%%|*}; rest=${ev#*|}; eid=${rest%%|*}; etx=${rest#*|}
+    ee=$(iso_epoch "$et"); [ -n "$ee" ] && et=$(pretty "$ee")
+    why+="- Windows event $eid at $et: $etx"$'\n' ;;
+  esac
+done <<<"$win"
+[ -n "$why" ] || why=$'- No Windows stop event (41, 6008, 1074) in the look-back window; the cause is unknown (Windows may not have been reachable from here).\n'
+battery_txt=$(printf '%s\n' "$win" | sed -n 's/^BATT=//p' | head -1)
+
+record_body() {  # the whole record as it stands now, on stdout
+  echo "# Recovery on $machine, $(pretty "$now")"
+  echo
+  if [ -n "$down_epoch" ]; then echo "- Went down: last heartbeat $(pretty "$down_epoch")."
+  elif [ "$pure_retry" = 1 ]; then echo "- Retry: lanes parked on an earlier run (for want of an unlocked ssh agent, or because that run was cut short) were retried on this run; nothing new went down."
+  else echo "- Went down: the heartbeat was not stale; a boot or a missing lanes session was found instead."; fi
+  if [ -n "$boot_iso" ]; then be=$(iso_epoch "$boot_iso"); echo "- Windows started: $( [ -n "$be" ] && pretty "$be" || echo "$boot_iso" )."; fi
+  if [ -n "$logon_iso" ]; then le=$(iso_epoch "$logon_iso"); echo "- Signed in (desktop shell started): $( [ -n "$le" ] && pretty "$le" || echo "$logon_iso" )."
+  else echo "- Signed in: no signed-in desktop was found yet."; fi
+  if [ -n "$battery_txt" ]; then IFS='|' read -r bs bc bn <<<"$battery_txt"; echo "- Battery or UPS: $bn, status $bs, ${bc:-?}% charge (status 1 = discharging, 2 = on mains)."
+  else echo "- Battery or UPS: none reported by Windows."; fi
+  [ -n "$peer_note" ] && echo "- $peer_note."
+  echo
+  echo "## Why (Windows events)"
+  printf '%b' "$why"
+  echo
+  echo "## Brought back"
+  if [ "${#back[@]}" -eq 0 ]; then echo "- Nothing needed bringing back."; else for b in "${back[@]}"; do echo "- $b"; done; fi
+  echo
+  echo "- Run state: $run_state"
+}
+write_record() {  # rewrite the record file whole and atomically, so a kill at any moment leaves a readable one
+  record_body >"$rec.tmp" && mv -f "$rec.tmp" "$rec"
+}
 
 # When the machine stopped: the last heartbeat; failing that, when Windows started; failing that, now.
 stop_epoch=$down_epoch
@@ -333,7 +390,7 @@ scratch_not_ours() {  # <lane folder> <hand-off folder>: print the first scratch
   # two levels deep. FLEET_TMP and FLEET_OWNER_UID are test hooks.
   local root="${FLEET_TMP:-/tmp}/claude-$(id -u)" uid=${FLEET_OWNER_UID:-$(id -u)} d m hit
   [ -d "$root" ] || return 0
-  hit=$(find "$root" -maxdepth 0 ! -uid "$uid" -print -quit 2>/dev/null)
+  hit=$(find "$root" -maxdepth 0 ! -uid "${FLEET_TOP_UID:-$uid}" -print -quit 2>/dev/null)
   for d in "$1" "$2"; do
     [ -n "$hit" ] && break
     m="$root/$(printf '%s' "$d" | tr '/._' '---')"
@@ -342,30 +399,49 @@ scratch_not_ours() {  # <lane folder> <hand-off folder>: print the first scratch
   printf '%s' "$hit"
 }
 
+scratch_move_aside() {  # <path found by scratch_not_ours>: rename the lane folder holding it aside and print where it went; print nothing when it cannot be done
+  # Only a folder one level under /tmp/claude-<uid> moves, and only while that top folder is ours (renaming needs write on the top folder, nothing more).
+  # FLEET_TMP, FLEET_OWNER_UID (every folder below the top is foreign) and FLEET_TOP_UID (who owns the top) are test hooks.
+  local root="${FLEET_TMP:-/tmp}/claude-$(id -u)" top_uid=${FLEET_TOP_UID:-$(id -u)} rel m dest
+  case "$1" in "$root"/*) ;; *) return 0 ;; esac
+  [ -z "$(find "$root" -maxdepth 0 ! -uid "$top_uid" -print 2>/dev/null)" ] || return 0
+  rel=${1#"$root"/}; m="$root/${rel%%/*}"
+  dest="$m.foreign-$(date +%s)"
+  [ "$dry" = 1 ] && { printf '%s' "$dest"; return 0; }
+  mv -T -- "$m" "$dest" 2>/dev/null && printf '%s' "$dest"
+  return 0
+}
+
 restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off is fresh
   local name=$1 row dir model billing eff conn recyc rep ent pmcp adirs hand args out ad hm rm_
   row=$(awk -F'\t' -v n="$name" '$2==n{r=$0} END{if(r)print r}' "$LANES/index.tsv" 2>/dev/null)
-  [ -n "$row" ] || { note_back "lane $name: not restarted, no index row"; return; }
+  [ -n "$row" ] || { skip_back "lane $name: not restarted, no index row"; return; }
   IFS=$'\t' read -r _ _ dir model billing _ rep _ _ eff conn recyc ent pmcp adirs <<<"$row"
   # The hand-off folder is dated (<YYYY-MM-DD>-<name>): it is the folder of the report.md named in column 7 (lane.sh --restart finds it the same way).
   if [ -n "${rep:-}" ] && [ "$rep" != - ]; then hand=$(dirname "$rep"); else hand="$LANES/$name"; fi
-  [ -s "$hand/handoff.md" ] || { note_back "lane $name: not restarted, no handoff.md in $hand"; return; }
+  [ -s "$hand/handoff.md" ] || { skip_back "lane $name: not restarted, no handoff.md in $hand"; return; }
   hm=$(mtime "$hand/handoff.md"); hm=${hm:-0}
   rm_=$(mtime "$hand/report.md"); rm_=${rm_:-0}
   # a lane parked for want of an ssh agent is judged against the stop it was parked with (an overnight outage is over 3 hours); every other lane against this run's
   if ((hm < ${pstop[$name]:-$stop_epoch} - fresh_secs)); then
-    note_back "lane $name: not restarted: handoff from $(pretty "$hm"); the hub decides"; return
+    skip_back "lane $name: not restarted: handoff from $(pretty "$hm"); the hub decides"; return
   fi
   if ((rm_ > hm + 600)); then
-    note_back "lane $name: not restarted: handoff from $(pretty "$hm"), but report.md moved on at $(pretty "$rm_"); the hub decides"; return
+    skip_back "lane $name: not restarted: handoff from $(pretty "$hm"), but report.md moved on at $(pretty "$rm_"); the hub decides"; return
   fi
-  case "$billing" in console|subscription) ;; *) note_back "lane $name: not restarted, it ran on engine $billing (start it by hand)"; return ;; esac
-  [ -d "$dir" ] || { note_back "lane $name: not restarted, folder $dir is gone"; return; }
+  case "$billing" in console|subscription) ;; *) skip_back "lane $name: not restarted, it ran on engine $billing (start it by hand)"; return ;; esac
+  [ -d "$dir" ] || { skip_back "lane $name: not restarted, folder $dir is gone"; return; }
   # Claude Code keeps a scratch folder a lane under /tmp/claude-<uid>. After the 29 Nov 2026 boot two of them were owned by root (the cause was
   # not found), and a lane over a root-owned folder cannot write there and stops at its first tool call. Refuse, and say what to run.
   local bad; bad=$(scratch_not_ours "$dir" "$hand")
+  local aside tries=0
+  while [ -n "$bad" ] && [ "$dry" != 1 ] && ((tries++ < 3)); do   # the folder of the lane's own dir and the one of its hand-off dir can both be foreign
+    aside=$(scratch_move_aside "$bad"); [ -n "$aside" ] || break
+    note_back "lane $name: its scratch folder was owned by another user ($bad); moved to $aside, Claude Code makes a fresh one"
+    bad=$(scratch_not_ours "$dir" "$hand")
+  done
   if [ -n "$bad" ]; then
-    note_back "lane $name: not restarted, $bad is not owned by $(id -un) (Claude Code could not write its scratch files there). Fix, then the next run restarts it: sudo chown -R $(id -un):$(id -gn) $bad"; return
+    skip_back "lane $name: not restarted, $bad is not owned by $(id -un) (Claude Code could not write its scratch files there). Fix, then the next run restarts it: sudo chown -R $(id -un):$(id -gn) $bad"; return
   fi
   local note; note=$(mktemp "$rec_dir/.restart-note.XXXXXX")
   printf 'The machine restarted at %s after a power or Windows stop. Read your hand-off and carry on from the next step it names.\n' "$(pretty "$now")" >"$note"
@@ -382,7 +458,7 @@ restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off 
   if out=$("$LANE_SH" "${args[@]}" "$name" "$dir" "$model" "$note" 2>&1 8>&- 9>&-); then
     note_back "lane $name restarted fresh from its hand-off (model $model)"
   else
-    note_back "lane $name: lane.sh refused: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
+    skip_back "lane $name: lane.sh refused: $(printf '%s' "$out" | tail -1 | cut -c1-160)"
   fi
   printf '%s\n' "$out" >>"$LOGF"
   rm -f "$note"
@@ -397,14 +473,54 @@ if [ -s "$pending_file" ] && [ "$dry" != 1 ]; then   # earlier skipped lanes tha
   have=" $(lane_windows | tr '\n' ' ')"
   while IFS=$'\t' read -r l _; do [ -n "$l" ] && [[ "$have" != *" $l "* ]] && [[ " ${dead[*]:-} " != *" $l "* ]] && dead+=("$l"); done <"$pending_file"
 fi
-[ "$dry" = 1 ] || rm -f "$pending_file"
+# fleet-up.pending is not deleted here: a kill before the loop rewrites it would lose lanes parked earlier that are not in live.tsv (review of issue 344).
 if [ "${#dead[@]}" -gt 0 ] && [ "$dry" != 1 ] && ! ssh_agent_ok; then
   for l in "${dead[@]}"; do printf '%s\t%s\n' "$l" "${pstop[$l]:-$stop_epoch}"; done >"$pending_file"
   parked=${#dead[@]}
   note_back "STEP FOR JONATHAN: no unlocked ssh agent on this machine (ssh-add -l exits non-zero in every agent socket). ${#dead[@]} dead lane(s) (${dead[*]}) were NOT restarted, because each new window would stop at the key's passphrase prompt. Open a terminal and run: ssh-add. The next run restarts them."
   dead=()
 fi
-for l in "${dead[@]:-}"; do [ -n "$l" ] && restart_lane "$l"; done
+if [ "$dry" != 1 ] && [ "$parked" = 0 ] && [ "${#dead[@]}" -eq 0 ]; then rm -f "$pending_file"; fi   # nothing to start and nothing parked: the old list is stale
+
+# The record is on disk before the first restart (issue 344), and the list of lanes still to start is kept in fleet-up.pending while the loop runs, so a run
+# that is killed at any point (the 150-second limit in openclaw_status_refresh.sh, a Windows task stop, a reboot) leaves a readable record, a marker the next
+# run turns into an inbox line, and every lane it never reached for the next run to start. A SIGTERM or SIGINT is answered at once with the inbox line.
+budget=${FLEET_BUDGET:-150}   # seconds this run spends before it stops starting lanes and leaves the rest for the next run
+if [ "$dry" != 1 ]; then
+  printf '%s\n' "$rec" >"$cut_marker"   # the marker first: a kill between the two still leaves the next run something to report
+  rec_live=1; write_record
+  cut_short() {
+    trap - TERM INT HUP
+    run_state="cut short (this run was stopped before it finished; lanes it had not reached are kept in fleet-up.pending for the next run)"
+    note_back "this run was stopped by a signal (its time limit) before it finished"
+    local sk=""; [ "${#skipped[@]}" -gt 0 ] && sk=" Lanes left alone: $(printf '%s; ' "${skipped[@]}")"
+    inbox_add "Recovery on $machine: the recovery run was stopped before it finished, ${#back[@]} thing(s) done so far; lanes it had not reached are retried on the next run.${sk} | record: $rec"
+    rm -f "$cut_marker"
+    exit 143
+  }
+  trap cut_short TERM INT HUP
+fi
+pend_write() {  # <lane>...: the lanes still to start (the file is gone when none are left)
+  [ "$dry" = 1 ] && return 0
+  if [ "$#" -eq 0 ]; then rm -f "$pending_file"; return 0; fi
+  local x; for x in "$@"; do printf '%s\t%s\n' "$x" "${pstop[$x]:-$stop_epoch}"; done | atomic_write "$pending_file"
+}
+if [ "${#dead[@]}" -gt 0 ]; then
+  loop_start=$SECONDS   # the budget counts from the first lane, not from the script's start (a hung Windows call before it must not use it up), and the first lane always starts
+  for ((i = 0; i < ${#dead[@]}; i++)); do
+    l=${dead[$i]}; [ -n "$l" ] || continue
+    rest=("${dead[@]:i}")
+    if ((i > 0 && SECONDS - loop_start >= budget)); then
+      note_back "time budget of ${budget} s used up: ${#rest[@]} lane(s) not started yet (${rest[*]}); they are kept for the next run"
+      pend_write "${rest[@]}"
+      break
+    fi
+    pend_write "${rest[@]}"
+    restart_lane "$l"
+    rest=("${dead[@]:i+1}")
+    pend_write ${rest[@]+"${rest[@]}"}
+  done
+fi
 
 if "$TMUX_BIN" has-session -t "$SESSION" 2>/dev/null; then
   note_back "tmux session $SESSION is up ($(( ${#dead[@]} + parked )) dead lane(s) found$([ "$parked" -gt 0 ] && echo ", $parked parked for want of an ssh agent"))"
@@ -480,38 +596,19 @@ if [ -r "$CONF/services.tsv" ]; then   # name, enabled (1 or 0), working folder,
 fi
 
 # ---- the record ----
-why=""
-while IFS= read -r l; do
-  case "$l" in EVT=*) ev=${l#EVT=}; et=${ev%%|*}; rest=${ev#*|}; eid=${rest%%|*}; etx=${rest#*|}
-    ee=$(iso_epoch "$et"); [ -n "$ee" ] && et=$(pretty "$ee")
-    why+="- Windows event $eid at $et: $etx"$'\n' ;;
-  esac
-done <<<"$win"
-[ -n "$why" ] || why=$'- No Windows stop event (41, 6008, 1074) in the look-back window; the cause is unknown (Windows may not have been reachable from here).\n'
-battery_txt=$(printf '%s\n' "$win" | sed -n 's/^BATT=//p' | head -1)
-{
-  echo "# Recovery on $machine, $(pretty "$now")"
-  echo
-  if [ -n "$down_epoch" ]; then echo "- Went down: last heartbeat $(pretty "$down_epoch")."
-  elif [ "$pure_retry" = 1 ]; then echo "- Retry: lanes parked on an earlier run for want of an unlocked ssh agent were retried on this run; nothing new went down."
-  else echo "- Went down: the heartbeat was not stale; a boot or a missing lanes session was found instead."; fi
-  if [ -n "$boot_iso" ]; then be=$(iso_epoch "$boot_iso"); echo "- Windows started: $( [ -n "$be" ] && pretty "$be" || echo "$boot_iso" )."; fi
-  if [ -n "$logon_iso" ]; then le=$(iso_epoch "$logon_iso"); echo "- Signed in (desktop shell started): $( [ -n "$le" ] && pretty "$le" || echo "$logon_iso" )."
-  else echo "- Signed in: no signed-in desktop was found yet."; fi
-  if [ -n "$battery_txt" ]; then IFS='|' read -r bs bc bn <<<"$battery_txt"; echo "- Battery or UPS: $bn, status $bs, ${bc:-?}% charge (status 1 = discharging, 2 = on mains)."
-  else echo "- Battery or UPS: none reported by Windows."; fi
-  [ -n "$peer_note" ] && echo "- $peer_note."
-  echo
-  echo "## Why (Windows events)"
-  printf '%b' "$why"
-  echo
-  echo "## Brought back"
-  if [ "${#back[@]}" -eq 0 ]; then echo "- Nothing needed bringing back."; else for b in "${back[@]}"; do echo "- $b"; done; fi
-} >"$rec.tmp"
-if [ "$dry" = 1 ]; then cat "$rec.tmp"; rm -f "$rec.tmp"; exit 0; fi
-mv -f "$rec.tmp" "$rec"
+# The record was written before the first restart and again after every step (write_record); this is its last rewrite.
+if [ "$dry" = 1 ]; then run_state=finished; record_body; exit 0; fi
+run_state=finished
+if [ -s "$pending_file" ]; then run_state="finished for now (lanes still to start are kept for the next run: $(cut -f1 "$pending_file" | tr '\n' ' '))"; fi
+write_record
 rm -f "$STATE/heartbeat.gap"
 remember
-if [ -n "$down_epoch" ]; then down_txt="down since $(pretty "$down_epoch")"; elif [ "$pure_retry" = 1 ]; then down_txt="retry of lanes parked for want of an ssh agent"; else down_txt="restart found"; fi
-inbox_add "Recovery on $machine: $down_txt, ${#back[@]} thing(s) checked or brought back | record: $rec"
+if [ -n "$down_epoch" ]; then down_txt="down since $(pretty "$down_epoch")"; elif [ "$pure_retry" = 1 ]; then down_txt="retry of lanes an earlier run had not restarted (no ssh agent then, its time budget or a stop)"; else down_txt="restart found"; fi
+held=""; [ -s "$pending_file" ] && held=". Kept for the next run: $(cut -f1 "$pending_file" | tr '\n' ' ')"
+inbox_add "Recovery on $machine: $down_txt, ${#back[@]} thing(s) checked or brought back${held} | record: $rec"
+if [ "${#skipped[@]}" -gt 0 ]; then   # every lane left alone gets its reason in the inbox too, not only in the record (issue 344)
+  sk=$(printf '%s; ' "${skipped[@]}")
+  inbox_add "Fleet: ${#skipped[@]} lane(s) NOT restarted after the stop on $machine: ${sk%; } | record: $rec"
+fi
+trap - TERM INT HUP; rm -f "$cut_marker"   # last: a kill anywhere above still leaves the marker for the next run
 exit 0

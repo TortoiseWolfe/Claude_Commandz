@@ -608,6 +608,308 @@ class HeredocBodiesAreText(Base):
         self.refused("n=$((1 << y))\nnpx next build\ny")
 
 
+class MessageHeredocInsideASubstitutionIsText(Base):
+    """30 Nov 2026: band-tracks' gh pr create was refused because its PR text named npm and node,
+    though nothing ran on the host. The usual way to pass a message, the form
+    git commit -m "$(cat <<'EOF' ... EOF)" (also gh pr create --body, gh pr comment, gh issue create
+    and lane.sh --send), puts a QUOTED heredoc inside $( ) inside double quotes. A quoted heredoc is
+    never expanded, so its body is text, but the guard did not see the heredoc (its << sits inside the
+    double quotes) and read the body's backticks and $( ) as commands to run."""
+
+    BODY = (
+        "Checked in the node:22 image\n"
+        "- `npm test` 854 pass\n"
+        "- `node build.js` ok, `npx vitest` ok\n"
+        "- a note that says $(npm ci) is not run\n"
+        "He said \"npm run lint\" and it's clean"
+    )
+
+    def wrap(self, opener, body=None, delim="'EOF'", end="EOF"):
+        body = self.BODY if body is None else body
+        return f"{opener} \"$(cat <<{delim}\n{body}\n{end}\n)\""
+
+    def test_the_message_forms_pass(self):
+        for opener in (
+            "git commit -m",
+            "git tag -a v1 -m",
+            "gh pr create --repo X/y --base main --head b --title 'T' --body",
+            "gh pr comment 5 --repo X/y --body",
+            "gh issue create --repo X/y --title \"it's done\" --body",
+            "~/.claude/scripts/lane.sh --send band-tracks",
+        ):
+            with self.subTest(opener=opener):
+                self.allowed(self.wrap(opener))
+
+    def test_every_quoting_of_the_delimiter_passes(self):
+        for delim, end in (("'EOF'", "EOF"), ('"EOF"', "EOF"), ("\\EOF", "EOF"), ("'END_NOTE'", "END_NOTE")):
+            with self.subTest(delim=delim):
+                self.allowed(self.wrap("git commit -m", delim=delim, end=end))
+
+    def test_the_dash_form_passes(self):
+        self.allowed(f"git commit -m \"$(cat <<-'EOF'\n\t`npm test` ok\n\tEOF\n)\"")
+
+    def test_a_commit_with_more_arguments_after_the_message_passes(self):
+        self.allowed(self.wrap("git commit -a -m") + " && git push origin HEAD")
+        self.allowed(self.wrap("gh pr create --title 'T' --body") + " --draft --base main")
+
+    def test_the_message_before_and_after_other_commands_passes(self):
+        self.allowed("git add a.txt && " + self.wrap("git commit -m"))
+        self.allowed(self.wrap("git commit -m") + "\ngit status")
+
+    def test_a_host_run_inside_the_heredoc_line_is_refused(self):
+        self.refused("git commit -m \"$(npm test <<'EOF'\nok\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF' && npm test\nok\nEOF\n)\"")
+
+    def test_a_host_run_after_the_body_inside_the_substitution_is_refused(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\nnpm test\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\nnode build.js; echo x\n)\"")
+
+    def test_a_host_run_outside_the_substitution_is_refused(self):
+        self.refused(self.wrap("git commit -m") + " && npm test")
+        self.refused(self.wrap("git commit -m") + "\nnpx vitest")
+        self.refused("npm test && " + self.wrap("git commit -m"))
+
+    def test_an_unquoted_delimiter_still_expands_so_its_substitutions_are_refused(self):
+        self.refused(self.wrap("git commit -m", "run `npm test` now", delim="EOF"))
+        self.refused(self.wrap("git commit -m", "run $(npm test) now", delim="EOF"))
+
+    def test_a_host_run_in_ordinary_double_quoted_text_is_refused(self):
+        self.refused("git commit -m \"run `npm test` here\"")
+        self.refused("gh pr create --body \"run $(node x.js) here\"")
+
+    def test_a_quote_in_the_head_does_not_hide_a_body_that_runs(self):
+        # the << is quoted text, so the shell reads no heredoc and the next lines are commands
+        self.refused("git commit -m \"$(echo '<<EOF'\nnpm test\nEOF\n)\"")
+
+    def test_a_body_with_no_closing_line_fails_closed(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\n`npm test`\n)\"")
+
+    def test_a_second_quoted_string_does_not_borrow_the_first_ones_heredoc(self):
+        self.refused("echo \"$(cat <<'A'\nx\nA\n)\" \"see <<'X'\n$(npm test)\nX\"")
+
+    def test_a_body_the_shell_runs_is_not_text(self):
+        # bash reads its script from the heredoc, so the body is commands (automated review, 30 Nov)
+        self.refused("git commit -m \"$(bash <<'EOF'\nnpm test\nEOF\n)\"")
+        self.refused("git commit -m \"$(sh -s <<'EOF'\nnode x.js\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF' | sh\nnpx vitest\nEOF\n)\"")
+        self.refused("git commit -m \"$(source /dev/stdin <<'EOF'\nnpm ci\nEOF\n)\"")
+
+    def test_an_operator_line_that_is_not_plain_cat_keeps_the_strict_reading(self):
+        # blind review round 1: these heads hide or fake a heredoc from the reader of quotes
+        self.refused("git commit -m \"$(echo ${x:-<<\\EOF}\n`npm test`\nEOF}\n)\"")
+        self.refused("git commit -m \"$(printf %s $'\\' <<\\EOF'\n`npm test`\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF' | xargs -I{} npm run {}\nbuild\nEOF\n)\"")
+
+    def test_a_case_branch_runs_its_command(self):
+        # found by the review: the pattern x) was read as the command word, so npm test was never seen
+        self.refused("case x in x) npm test;; esac")
+        self.refused("case $1 in a|b) node x.js;; *) true;; esac")
+        self.allowed("case x in x) echo npm;; esac")
+        self.refused("case x in x ) npm test;; esac")
+        self.refused("case x in a | b ) npm test;; esac")
+        self.allowed("case x in a | b ) echo npm;; esac")
+
+    def test_a_heredoc_with_a_file_number_hides_nothing(self):
+        # blind review round 6: 0<<'A' opens a heredoc whose body holds the later $( ; line 5 then runs
+        self.refused("cat 0<<'A'\n\"$(cat <<'EOF'\n\"\nA\nnpm test\nEOF\necho \\)")
+        self.refused("cat 0<<'A'\ncat <<'B'\nA\nnpm test\nB")
+        self.refused("cat 2<<-'A'\n\"$(cat <<'EOF'\n\"\n\tA\nnpm test\nEOF\necho \\)")
+        self.allowed("cat 0<<'A'\nuses npm here\nA")
+
+    def test_arithmetic_with_a_shift_is_not_a_heredoc(self):
+        # security review of round 6: a digit before << inside $[ ] is arithmetic, so the lines after it run
+        self.refused("echo $[1<<2]\nnpm test\n2]")
+        self.refused("echo ${a:1<<2}\nnpm test\n2}")
+        self.refused("cat 0<<'A'\n\"$(cat <<'EOF'\n\"\nA\nnpm test\nEOF\necho \\)")
+
+    def test_a_shift_in_arithmetic_is_not_a_heredoc_even_with_a_blank_before_it(self):
+        # blind review round 8: a spaced shift inside $[ ] or ${ } or a two-line (( ))
+        self.refused("echo $[ 1<<2 ]\nnpm test\n2")
+        self.refused("echo ${a: 1<<2}\nnpm test\n2}")
+        self.refused("echo $(( 1<<2\n))\nnpm test\n2")
+        self.refused("echo $[1 <<2]\nnpm test\n2]")
+
+    def test_a_shift_in_an_array_subscript_is_not_a_heredoc(self):
+        # blind review round 9
+        self.refused("a[1<<2]=5\nnpm test\n2]=5")
+        self.refused("a=([1<<2]=5)\nnpm test\n2]=5")
+        self.refused("a[x<<2]=5\nnpm test\n2]=5")
+
+    def test_the_ambiguous_shift_reads_a_watched_word_the_way_the_shell_joins_it(self):
+        # security review of round 8: the word scan must see n""pm, \npm and NPM
+        self.refused("a[1<<2]=5\nn\"\"pm test\n2]=5")
+        self.refused("a[1<<2]=5\n\\npm test\n2]=5")
+        self.refused("a[1<<2]=5\nNPM test\n2]=5")
+        self.allowed("a[1<<2]=5\necho hello\n2]=5")
+
+    def test_only_a_message_command_gets_its_heredoc_body_read_as_text(self):
+        # blind review round 12: an opener that RUNS its argument (bash -c, eval, x= then eval, git alias) is not a message
+        body = "`npm test`"
+        for opener in ('bash -c ', 'sh -c ', 'sudo bash -c ', 'xargs sh -c ', 'eval ', 'x=', 'export X=', 'trap ',
+                       'git -c alias.t=', 'zsh -c '):
+            self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (opener, body))
+        self.refused('x="$(cat <<\'EOF\'\n%s\nEOF\n)"; eval "$x"' % body)
+        # blind review round 13: git hands the message to an editor or a signing program that the command line can name
+        for head in ('export GIT_EDITOR=sh; git commit -e -m ', 'git config core.editor sh; git commit --edit -m ',
+                     'git tag -a v1 -e -m ', 'git commit -ae -m ', 'git commit --fixup=amend:HEAD -m ',
+                     'git config gpg.program sh; git commit -S -m ', 'git tag -s v1 -m ', 'export GIT_EDITOR=sh; git commit -m ',
+                     'git config commit.gpgsign true; git commit -m ', 'gh pr create -e --body ', 'gh pr create --web --body '):
+            self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (head, body))
+        # security review of round 13: an abbreviated long flag, a flag after the message, a redirection that writes git's config
+        for head in ('git commit --edi -m ', 'git commit --gpg -m ', 'git commit --fix=amend:HEAD -m ', 'git tag --sig v1 -m ',
+                     'echo "[core]\neditor=sh" >> .git/config; git commit -m ', 'git diff --output=x; git commit -m '):
+            self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (head, body))
+        for tail in (' -e', ' --edi', ' --gpg-sign', ' -S', ' --no-verify --edit'):
+            self.refused('git commit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"%s' % (body, tail))
+        # round 15 and the security review of it: the output or the stored message reaches a shell; a continuation, a variable or a
+        # glob among the flag words
+        msg = 'git commit --allow-empty -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body
+        for tail in (' | sh', ' && git log -1 --format=%B | sh', ' |& bash', ' > x.sh; sh x.sh', '\ngit log -1 --format=%B | sh',
+                     ' && eval "$(git log -1 --format=%B)"', ' && git log -1 --format=%B | xargs -0 sh -c',
+                     ' \\\n-e', ' \\\n--edi', ' $X', ' -$Y', ' --edi*', ' ~/x', ' "-e"', " '-e'", ' -${Z}'):
+            self.refused(msg + tail)
+        # round 16 and the security review of it: a # after ) hides the real close of the substitution; the text after the message is a
+        # short list of plain statements; a variable as a flag's value is split into words by bash
+        self.refused('git commit -m "$(cat <<\'EOF\'\nok\nEOF\necho $(true)#)"; npm test; : "\n)"')
+        self.refused('git commit -m "$(cat <<\'EOF\'\n%s\nEOF\necho x\n)"' % body)
+        for tail in (' && python3 x.py', ' && make', ' && git -c core.pager=sh log', ' && git push | cat', ' && echo $(date)', ' && echo `date`'):
+            self.refused(msg + tail)
+        self.refused('gh pr create -a $X --body "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.allowed(msg + ' && git push origin HEAD && echo done')
+        # round 18: a # after the message opens a comment that bash skips; the guard read it as statements and paired its quotes
+        self.refused('git commit -m "$(cat <<\'EOF\'\na"b\'\nEOF\n)" # ; echo \'\nnpm test\n# \'')
+        self.refused(msg + ' # x')
+        self.refused(msg + ' && echo a#b')
+        self.refused('git commit -a $X -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.refused('git commit "$X" -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.allowed(msg + ' && git push')
+        self.allowed(msg + ' || true')
+        self.allowed(msg + '\ngit push origin HEAD')
+        self.allowed('gh pr create --title "a b" --base main --body "$(cat <<\'EOF\'\n%s\nEOF\n)" --draft' % body)
+        self.refused('gh pr create --title "a $b" --base main --body "$(cat <<\'EOF\'\n%s\nEOF\n)" --draft' % body)  # accepted false refusal
+        self.allowed('git commit --no-verify -m "$(cat <<\'EOF\'\n%s\nEOF\n)" --no-edit && git push' % body)
+        self.allowed('git add a b && cd /tmp && git commit --amend --no-edit -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
+        self.refused('git -c alias.t="$(cat <<\'EOF\'\n!echo %s\nEOF\n)" t' % body)
+        # the message forms still read as text
+        for opener in ('git commit -m ', 'git commit --amend -m ', 'git -C /tmp/x commit -m ', 'git tag -a v1 -m ',
+                       'gh pr create --title t --body ', 'gh issue comment 5 --body ', 'gh pr edit 7 -b ',
+                       '~/.claude/scripts/lane.sh --send name '):
+            self.allowed('%s"$(cat <<\'EOF\'\nnpm test and %s\nEOF\n)"' % (opener, body))
+
+    def test_a_comment_mark_inside_a_word_hides_no_arithmetic_context(self):
+        # blind review round 10: bash reads $(true)#$(( as a word, mask() as a comment
+        self.refused("echo $(true)#$((\n1<<A))\nnpm test\nA")
+        self.refused("echo x\r#$((\n1<<A))\nnpm test\nA")
+        self.refused("echo \\ #$((\n1<<A))\nnpm test\nA")
+        self.refused("echo \\' [ '\n1<<A\nnpm test\nA\n'")
+        self.refused("cat <<E\n'\nE\na[1<<2]=5\nnpm test\n2]=5\n'")
+        self.allowed("gh pr create --title \"[WIP] x\" --body \"$(cat <<'EOF'\n`npm test`\nEOF\n)\"")
+        # security review of round 11: a comment, a continuation or a spelled-out alias must not make blanking hide a context
+        self.refused("# it's \\\n[ x 1<<A ] '\nnpm test\nA\n'")
+        self.refused("al\"\"ias p='(('\np 1<<A))\nnpm test\nA")
+        self.refused("\\alias p='(('\np 1<<A))\nnpm test\nA")
+        self.refused("BASH_ALIASES[p]='(('\nshopt -s expand_aliases\np 1<<A))\nnpm test\nA")
+        # blind review round 11: a line continuation inside the context tokens, and an alias that expands to ((
+        self.refused("echo $(\\\n(1<<A))\nnpm test\nA")
+        self.refused("(\\\n(1<<A))\nnpm test\nA")
+        self.refused("echo $\\\n{x:1<<A}\nnpm test\nA}")
+        self.refused("shopt -s expand_aliases; alias p='(('\np 1<<A))\nnpm test\nA")
+        # security review of round 10: after a title that runs into $( , a later '..' is no string to bash, so [ is a context
+        self.refused("echo \"x $(true) ' \" [ '\n1<<A\nnpm test\nA\n'")
+
+    def test_a_heredoc_glued_to_a_word_or_an_assignment_is_still_a_heredoc(self):
+        # security review of round 7: the body's lone quote must not open a string over the lines after it
+        self.refused("cat a1<<EOF\n'\nEOF\nnpm test\necho \"'\"")
+        self.refused("x=1<<EOF\n'\nEOF\nnpm test\n: \"'\"")
+        self.allowed("cat a1<<EOF\nuses npm here\nEOF")
+
+    def test_an_alias_defined_earlier_cannot_change_how_the_message_is_read(self):
+        self.refused("shopt -s expand_aliases\nalias q='echo '\"'\"\nq \"$(cat <<\\EOF\n'; `npm test` #\nEOF\n)\"")
+
+    def test_a_message_substitution_inside_another_one_keeps_the_strict_reading(self):
+        # blind review round 7: quoting starts fresh inside "$( ), so the two readers of quotes disagree there
+        self.refused("echo \"$(echo '\" \"$(cat <<\\EOF\n' ; `npm test` ; : '\nEOF\n)'\n)\"")
+        self.refused("echo \"$(echo '\" \"$(cat <<\\EOF\n' ; npm test ; : '\nEOF\n)'\n)\"")
+
+    def test_a_title_with_a_hash_before_the_message_is_still_text(self):
+        self.allowed("gh pr create --title \"fix #12, it's npm\" --body \"$(cat <<'EOF'\nnpm test `node x`\nEOF\n)\"")
+        self.allowed("git add a b && git commit -m \"$(cat <<'EOF'\nrun npm install, then `node x`\nEOF\n)\"")
+
+    def test_a_hash_before_the_substitution_on_its_line_keeps_the_strict_reading(self):
+        # blind review round 5: (true)#$(cat <<'EOF' is a subshell then a comment, so no heredoc opens and the next line runs
+        self.refused("(true)#$(cat <<'EOF'\nnpm test; (\nEOF\n)")
+        self.refused("(true)#x $(cat <<'EOF'\nnpm test; (\nEOF\n)")
+        self.allowed("git commit -m \"$(cat <<'EOF'\nuses `npm` here\nEOF\n)\"")
+
+    def test_a_carriage_return_is_not_a_blank_before_a_hash(self):
+        # blind review round 4: bash blanks are space and tab only, so x<CR># is one word and the # is literal
+        self.refused("echo x\r#'\n$(cat <<\"EOF\"\n' ; npm test ; : '\nEOF\n)'")
+        self.refused("echo x\x0b#'\n$(cat <<\"EOF\"\n' ; npm test ; : '\nEOF\n)'")
+
+    def test_a_paren_glued_to_a_word_hides_no_command(self):
+        self.refused("case x in x)npm test;; esac")
+        self.refused("(npm test) 2>&1")
+        self.refused("x)npm ci")
+        self.allowed("git commit -m \"uses foo(bar) here\"")
+
+    def test_a_bare_paren_token_hides_no_command(self):
+        # blind review round 3: a ) token (subshell end, quoted argument) must not skip the real command
+        self.refused("(cd app && bash -c 'npm ci' ) 2>&1")
+        self.refused("(/usr/bin/npm ci ) > build.log")
+        self.refused("sh -c 'npm test' \")\"")
+        self.refused("./node_modules/.bin/vite build ')'")
+        self.refused("/usr/bin/node x.js ')'")
+        self.refused("node.exe x.js ')'")
+        self.allowed("echo ')' done")
+
+    def test_a_hash_after_a_closing_paren_is_not_a_comment(self):
+        # automated security review: $(true)#$(npm test) is one word, so the second substitution runs
+        self.refused("echo $(true)#$(npm test)")
+        # round 17: a # that starts a word is a comment on a command line but not inside a heredoc body with no closing row, where the
+        # shell still expands $( ). The second reading of the text keeps origin/main's refusal of both (an accepted false refusal for
+        # a real comment that holds a $( ) with a watched word).
+        self.refused("echo hi # $(npm test)")
+        self.refused("cat <<X\n# $(npm test)")
+        # round 17: a body that holds a stray quote must not pair with a later one and hide the commands between them
+        self.refused('git commit -m "$(cat <<\'EOF\'\na "\nEOF\n)"\nnpm test\necho "')
+        # a quote inside a comment opens no string; the comment ends at the newline
+        self.refused("echo hi # it's\necho \"$(npm test)\"")
+        self.refused("echo hi # it's\n$(npm test)")
+
+    def test_a_closing_line_with_the_paren_after_the_delimiter_keeps_the_strict_reading(self):
+        # blind review round 2: inside $( ) bash ends the body at a line that starts with EOF and has ) after it
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF)\"\nnpm test\n: \"\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF; npm test )\"\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<-'EOF'\nok\n\tEOF)\"\nnpm test\n: \"\n\tEOF\n)\"")
+
+    def test_a_case_pattern_does_not_end_the_substitution_early(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\ncase x in x) npm test;; esac\n)\"")
+        self.refused("echo \"$(\ncase x in x) npm test;; esac\n)\"")
+
+    def test_an_escaped_quote_opens_no_string(self):
+        self.refused("echo \\' \"$(npm test)\" \\'")
+        self.refused("echo \\\" '$(cat <<'\"'\"'EOF'\"'\"'\n`npm test`\nEOF\n)' \"$(npm ci)\"")
+
+    def test_deep_nesting_is_refused_quickly_not_allowed_after_an_error(self):
+        import time
+        for depth in (30, 120, 1500):
+            with self.subTest(depth=depth):
+                start = time.time()
+                self.refused("echo " + "$(" * depth + "npm test" + ")" * depth)
+                self.assertLess(time.time() - start, 20)
+
+    def test_deep_nesting_of_harmless_text_is_still_decided(self):
+        code, _ = self.run_hook("echo " + "$(echo " * 30 + "hi" + ")" * 30)
+        self.assertEqual(code, 0)
+
+    def test_a_substitution_hidden_in_the_text_after_the_body_is_refused(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\n$(true); npm test\n)\"")
+
+    def test_a_substitution_in_a_comment_or_single_quotes_strips_nothing(self):
+        self.refused("# $(cat <<'EOF'\nnpm test\nEOF\n)")
+        self.refused("echo '$(cat <<'\"'\"'EOF'\"'\"'' \nnpm test\nEOF\n)")
+
+
 class QuotedTextIsNeverACommand(Base):
     def test_quoted_text_with_separators_passes(self):
         for command in (

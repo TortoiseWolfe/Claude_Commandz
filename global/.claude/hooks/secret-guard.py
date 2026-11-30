@@ -823,7 +823,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     prose = (lead in ECHO_WORDS or lead in HEREDOC_DATA_WORDS or (lead == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH)
              or (lead == "git" and len(words) > 1 and words[1] in GMAIL_GIT_QUOTING)) and not re.search(r"\$|[<>]\(|`", seg) and prose_ok  # any $ expansion (${ cmd; } too), or a shell later in the line that the text could be piped to, ends the prose exemption
     if not prose:
-        spaced = [w for w in words if re.search(r"\s", w)]
+        # (the same word twice is one word: a row the shell could not split is cut at every quote above, and each cut repeats the words in front of it, so six
+        # quoted strings with spaces and a lone apostrophe made 33 of them and passed the cap below; hub job 30 Nov 2026)
+        spaced = list(dict.fromkeys(w for w in words if re.search(r"\s", w)))
         words = words + [piece for w in spaced for piece in re.split(r"[\s;&|]+", w) if piece]
         # Security review of PR 266: the text of a bash -c word or a here-string is a command line of its own, so its own cd words set the folder for
         # what follows it; it is read again as segments (two levels deep at most, and not past a size that fits the hook's time)
@@ -2334,6 +2336,12 @@ def _brace_with_quote(text):
 INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator reading below (main's #324) is for these only; printf is in DATA_ARG_COMMANDS for the source-word reading, not here
 
 
+# the whole script of a sed substitution, s<delimiter>pattern<delimiter>replacement<delimiter>flags, with a delimiter that is punctuation and a backslash only in
+# front of another character (never the delimiter), and no e or w flag (those run a command or write a file). Its ; & | ( ) { } ! are sed's text, not the shell's
+# (hub job 30 Nov 2026: sed "s|^|$d/|" read as a pipe into the variable command word $d)
+_SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
+
+
 def _inert_quoted_separators(text):
     """text (as typed, with the $(..) spans already $S) where every ; & | ( ) { } ! and newline that bash reads as plain text is written as _: the ones
     inside single quotes, inside double quotes and after a backslash outside quotes. Stripping the quote characters afterwards (OPTION_SETTER's
@@ -2342,7 +2350,8 @@ def _inert_quoted_separators(text):
     \\ skips its next character outside single quotes, a single quote ends at the next single quote); a closing quote that is not found returns text as it was,
     so the caller reads it the old way.
     Only the words of echo, grep, egrep and fgrep (DATA_ARG_COMMANDS: the command word is plain text and starts its simple command, outside any ( ) group) are
-    changed: a quoted word of sed, awk, bash -c or eval can be code, and its text keeps every separator. Text that feeds a shell (echo "a; $s -s b" | bash, a
+    changed, and a quoted word of sed that is only a substitution script (_SED_SUBSTITUTION): any other quoted word of sed, awk, bash -c or eval can be code, and its
+    text keeps every separator. Text that feeds a shell (echo "a; $s -s b" | bash, a
     bash or source segment anywhere) is returned as it was, as is text with a ( or { that opens a group around such a word."""
     if _feeds_shell(text) or _INERT_UNSAFE.search(text) or _brace_with_quote(text):
         return text
@@ -2359,8 +2368,12 @@ def _inert_quoted_separators(text):
                 first = False
             word, word_ok, in_word = "", True, False
 
-    def inert():  # the quoted word being read is text of echo or grep at the top level
-        return not first and cmd_word in INERT_SEPARATOR_COMMANDS and depth == 0
+    def inert(body=None):  # the quoted word being read is text of echo or grep at the top level, or a plain substitution script of sed
+        if first or depth != 0:
+            return False
+        if cmd_word in INERT_SEPARATOR_COMMANDS:
+            return True
+        return cmd_word == "sed" and body is not None and _SED_SUBSTITUTION.fullmatch(body) is not None
 
     while i < n:
         c = text[i]
@@ -2396,10 +2409,13 @@ def _inert_quoted_separators(text):
                 return text
             in_word, word_ok = True, False
             body = text[i + 1:j]
-            out.append("'" + ("".join("_" if ch in _INERT_SEPARATORS else ch for ch in body) if inert() else body) + "'")
+            out.append("'" + ("".join("_" if ch in _INERT_SEPARATORS else ch for ch in body) if inert(body) else body) + "'")
             i = j + 1
         elif c == '"':
-            make_inert = inert()
+            close = i + 1
+            while close < n and text[close] != '"':
+                close += 2 if text[close] == "\\" else 1
+            make_inert = inert(text[i + 1:close] if close < n else None)
             in_word, word_ok = True, False
             out.append(c)
             i += 1
