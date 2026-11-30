@@ -566,6 +566,32 @@ def simple_prefix(text):
     return not _LEFTOVER_BAD.search(leftover)
 
 
+_MESSAGE_FLAGS = frozenset({"-m", "--message", "--message=", "-b", "--body", "--body=", "-t", "--title", "--title="})
+
+
+def message_owner(prefix):
+    """True when the command that owns the `"$(` after prefix takes it as message text, which it never runs: git commit or
+    git tag -m/--message, gh pr|issue create|comment|edit with a body or title flag, lane.sh --send NAME. Anything else (bash -c,
+    eval, x=..., git -c alias.t=!..., sudo, xargs, trap) may run its argument, so the body keeps the strict reading."""
+    segments = split_segments(prefix)
+    tokens = get_tokens(segments[-1]) if segments else []
+    if not tokens:
+        return False
+    name = os.path.basename(tokens[0])
+    if name == "lane.sh":
+        return len(tokens) >= 3 and tokens[-2] == "--send"
+    if tokens[-1] not in _MESSAGE_FLAGS:
+        return False
+    if name == "git":
+        i = 1
+        while i + 1 < len(tokens) and tokens[i] == "-C":
+            i += 2  # -C DIR only changes the folder; -c NAME=VALUE can name a program, so it is not skipped
+        return i < len(tokens) and tokens[i] in ("commit", "tag")
+    if name == "gh":
+        return len(tokens) >= 4 and tokens[1] in ("pr", "issue") and tokens[2] in ("create", "comment", "edit")
+    return False
+
+
 def substitution_view(text):
     """text with single-quoted strings and comments blanked (same length); double-quoted text and a
     backslash-escaped character (an escaped quote opens nothing) stay."""
@@ -596,6 +622,8 @@ def strip_substitution_heredocs(command, cwd, exemptions):
             return command, None  # nothing can follow on a later line
         if not command[:p].endswith('"') or not simple_prefix(command[:p - 1]):
             continue  # bash may be in a state the readers of quotes do not model at this $( (inside another substitution, a quote, a heredoc body, a comment): the strict reading
+        if not message_owner(command[:p - 1]):
+            continue  # a command that may run its argument (bash -c, eval, x=, git -c alias.t=!..): the body is not text
         if HEREDOC_OP.search(mask(command[:p])):
             continue  # a heredoc opened earlier and left in the text (strip_heredocs found no end for it): bash may be inside its body
         nl = command.find("\n", p)
@@ -700,23 +728,15 @@ def shift_ambiguous(text):
     shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
     would be hidden or read wrongly."""
     # Finding a context must blank strictly less than bash does: a context hidden here lets a strip happen. So no comment and no
-    # arithmetic is blanked (bash reads $(true)#$(( as a word, not a comment), and the only text blanked is complete plain strings
-    # on the first line, and only when that line holds no backslash (\' opens no string in bash). Later lines are read as written.
-    # Bash drops a backslash-newline before it reads a word, so $(\<NL>( is $(( : the text is read with each one taken out. And a
-    # text that can define an alias is read with nothing blanked at all (alias p='((' makes `p 1<<A))` arithmetic).
+    # arithmetic is blanked (bash reads $(true)#$(( as a word, not a comment). Bash drops a backslash-newline before it reads a word,
+    # so $(\<NL>( is $(( : the text is read with each one taken out. The only text ever blanked is the complete plain strings of a
+    # message command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
+    # command state (message_owner and simple_prefix), so a quote cannot belong to an alias, a comment or a string left open.
     text = text.replace("\\\n", "")
     head, newline, rest = text.partition("\n")
-    if "\\" not in head and "alias" not in text:
-        # the third form is the text of a double-quoted string up to the $( that opens a substitution in it (a message's title)
-        # Nothing after that third form is blanked: past the $( the quotes may belong to a string that is still open in bash.
-        out, pos = [], 0
-        for m in re.finditer(_PLAIN_SQ + "|" + _PLAIN_DQ + r"|\"(?:[^\"\\$`]|\$[A-Za-z_]\w*)*(?=\$\()", head):
-            out.append(head[pos:m.start()] + " " * len(m.group(0)))
-            pos = m.end()
-            if m.group(0).endswith(("'", '"')) and head[pos:pos + 2] != "$(":
-                continue
-            break
-        head = "".join(out) + head[pos:]
+    p = head.find("$(")
+    if p > 0 and head[p - 1] == '"' and simple_prefix(head[:p - 1]) and message_owner(head[:p - 1]):
+        head = re.sub(_PLAIN_SQ + "|" + _PLAIN_DQ, lambda m: " " * len(m.group(0)), head[:p - 1]) + head[p - 1:]
     plain = head + newline + rest
     context = SHIFT_CONTEXT.search(plain)
     return bool(context and SHIFT_OP.search(plain, context.end()))

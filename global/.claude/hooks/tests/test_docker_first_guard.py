@@ -742,6 +742,20 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("a[1<<2]=5\nNPM test\n2]=5")
         self.allowed("a[1<<2]=5\necho hello\n2]=5")
 
+    def test_only_a_message_command_gets_its_heredoc_body_read_as_text(self):
+        # blind review round 12: an opener that RUNS its argument (bash -c, eval, x= then eval, git alias) is not a message
+        body = "`npm test`"
+        for opener in ('bash -c ', 'sh -c ', 'sudo bash -c ', 'xargs sh -c ', 'eval ', 'x=', 'export X=', 'trap ',
+                       'git -c alias.t=', 'zsh -c '):
+            self.refused('%s"$(cat <<\'EOF\'\n%s\nEOF\n)"' % (opener, body))
+        self.refused('x="$(cat <<\'EOF\'\n%s\nEOF\n)"; eval "$x"' % body)
+        self.refused('git -c alias.t="$(cat <<\'EOF\'\n!echo %s\nEOF\n)" t' % body)
+        # the message forms still read as text
+        for opener in ('git commit -m ', 'git commit --amend -m ', 'git -C /tmp/x commit -m ', 'git tag -a v1 -m ',
+                       'gh pr create --title t --body ', 'gh issue comment 5 --body ', 'gh pr edit 7 -b ',
+                       '~/.claude/scripts/lane.sh --send name '):
+            self.allowed('%s"$(cat <<\'EOF\'\nnpm test and %s\nEOF\n)"' % (opener, body))
+
     def test_a_comment_mark_inside_a_word_hides_no_arithmetic_context(self):
         # blind review round 10: bash reads $(true)#$(( as a word, mask() as a comment
         self.refused("echo $(true)#$((\n1<<A))\nnpm test\nA")
@@ -749,7 +763,12 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("echo \\ #$((\n1<<A))\nnpm test\nA")
         self.refused("echo \\' [ '\n1<<A\nnpm test\nA\n'")
         self.refused("cat <<E\n'\nE\na[1<<2]=5\nnpm test\n2]=5\n'")
-        self.allowed("git commit -m \"[WIP] fix $(cat <<'EOF'\nnpm test is how it runs\nEOF\n)\"")
+        self.allowed("gh pr create --title \"[WIP] x\" --body \"$(cat <<'EOF'\n`npm test`\nEOF\n)\"")
+        # security review of round 11: a comment, a continuation or a spelled-out alias must not make blanking hide a context
+        self.refused("# it's \\\n[ x 1<<A ] '\nnpm test\nA\n'")
+        self.refused("al\"\"ias p='(('\np 1<<A))\nnpm test\nA")
+        self.refused("\\alias p='(('\np 1<<A))\nnpm test\nA")
+        self.refused("BASH_ALIASES[p]='(('\nshopt -s expand_aliases\np 1<<A))\nnpm test\nA")
         # blind review round 11: a line continuation inside the context tokens, and an alias that expands to ((
         self.refused("echo $(\\\n(1<<A))\nnpm test\nA")
         self.refused("(\\\n(1<<A))\nnpm test\nA")
