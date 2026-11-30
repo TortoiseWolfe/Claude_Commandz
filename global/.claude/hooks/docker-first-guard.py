@@ -122,7 +122,7 @@ ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # quote from the reader. Whether a << sits in arithmetic ($[ ], ${ }, (( )) over several lines) is
 # decided by shift_ambiguous, which has check_command_text read the whole text strictly.
 HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
-SHIFT_CONTEXT = re.compile(r"\$\[|\$\{|\(\(")
+SHIFT_CONTEXT = re.compile(r"\$\[|\$\{|\(\(|\[")  # the last one: an array subscript, a[1<<2]=5, is arithmetic too
 SHIFT_OP = re.compile(r"(?<!<)<<(?!<)")
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
@@ -700,7 +700,8 @@ def shift_ambiguous(text):
     shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
     would be hidden or read wrongly."""
     plain = mask(text)
-    return any(SHIFT_CONTEXT.search(plain[:m.start()]) for m in SHIFT_OP.finditer(plain))
+    context = SHIFT_CONTEXT.search(plain)
+    return bool(context and SHIFT_OP.search(plain, context.end()))
 
 
 def check_command_text(command, cwd, exemptions):
@@ -708,7 +709,8 @@ def check_command_text(command, cwd, exemptions):
     if not command or not isinstance(command, str):
         return None
 
-    if shift_ambiguous(command) and any(w in WATCHED_WORDS for w in re.findall(r"[A-Za-z_]\w*", command)):
+    # The words are read with quotes and backslashes taken out, as the shell joins them (n""pm, \npm), in lower case.
+    if shift_ambiguous(command) and any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", command).lower())):
         return REFUSAL_MESSAGE  # cannot tell a heredoc from arithmetic here: read nothing as text
 
     # A heredoc body is text, not commands. Check it only where the shell would act on it.

@@ -729,6 +729,19 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("echo $(( 1<<2\n))\nnpm test\n2")
         self.refused("echo $[1 <<2]\nnpm test\n2]")
 
+    def test_a_shift_in_an_array_subscript_is_not_a_heredoc(self):
+        # blind review round 9
+        self.refused("a[1<<2]=5\nnpm test\n2]=5")
+        self.refused("a=([1<<2]=5)\nnpm test\n2]=5")
+        self.refused("a[x<<2]=5\nnpm test\n2]=5")
+
+    def test_the_ambiguous_shift_reads_a_watched_word_the_way_the_shell_joins_it(self):
+        # security review of round 8: the word scan must see n""pm, \npm and NPM
+        self.refused("a[1<<2]=5\nn\"\"pm test\n2]=5")
+        self.refused("a[1<<2]=5\n\\npm test\n2]=5")
+        self.refused("a[1<<2]=5\nNPM test\n2]=5")
+        self.allowed("a[1<<2]=5\necho hello\n2]=5")
+
     def test_a_heredoc_glued_to_a_word_or_an_assignment_is_still_a_heredoc(self):
         # security review of round 7: the body's lone quote must not open a string over the lines after it
         self.refused("cat a1<<EOF\n'\nEOF\nnpm test\necho \"'\"")
