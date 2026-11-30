@@ -99,6 +99,12 @@ class QuotedMessageText(base.Fixture):
         self.refused("cd %s; '.' ./s; find ." % elsewhere, cwd=start)  # quote-spelled source
         self.refused("cd %s && printf 'c\\144 -\\n' > s && sou''rce ./s && find ." % elsewhere, cwd=start)
         self.refused("cd %s && case a in a) . ./s;; esac; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && c\\\nd - && find ." % elsewhere, cwd=start)  # a backslash-newline joins the word
+        self.refused("cd %s && p\\\nopd && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && X=1 . ./s; find ." % elsewhere, cwd=start)  # an assignment before the dot
+        self.refused("cd %s && >/dev/null . ./s; find ." % elsewhere, cwd=start)  # a redirect before the dot
+        self.refused("cd %s && alias x=cd; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && c{d,\\ x} -; find ." % elsewhere, cwd=start)
         self.refused("cd %s && if . ./s; then true; fi; find ." % elsewhere, cwd=start)
         self.refused("cd %s && while . ./s; do break; done; find ." % elsewhere, cwd=start)
         self.refused("cd %s && command -p . ./s; find ." % elsewhere, cwd=start)
