@@ -654,11 +654,12 @@ def _operator_is_live(before):
     return not (sq or dq)
 
 
-def _shell_text_unsure(before, whole):
-    """True when the shell text read so far holds a construct this reader does not follow, so whether a `<<` opens a heredoc is not ours to say: any
-    backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an operator), or a `${`, `((` or `$[` before the operator with no closer before it (counted, quotes
-    ignored: the over-count only refuses more). `before` is the text up to the operator, `whole` the same with the rest of the operator's line."""
-    return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or before.count("${") > before.count("}") or before.count("((") > before.count("))") or before.count("$[") > before.count("]"))
+def _shell_text_unsure(whole):
+    """True when the shell text read so far (every shell line before the operator's, and that line whole) holds a construct this reader does not follow, so
+    whether a `<<` opens a heredoc is not ours to say: a backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an
+    operator), or any `${`, `((` or `$[` at all (arithmetic and a parameter word keep `<<` as a shift or as text, and their closers are not paired here, so
+    none is trusted: the cost is only a refusal of a script that mixes one with a python heredoc)."""
+    return any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$["))
 
 
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
@@ -677,8 +678,7 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         scan.append(line)
         i += 1
         m = _HEREDOC.search(line)
-        op = _ANY_HEREDOC_OP.search(line)
-        if op and _shell_text_unsure("\n".join(scan[:-1] + [line[:op.start()]]), "\n".join(scan[:-1] + [line])):
+        if _ANY_HEREDOC_OP.search(line) and _shell_text_unsure("\n".join(scan[:-1] + [line])):
             # arithmetic (`(( a<<A ))`, `$((1<<2))`, `$[1<<2]`) and `${...}` hold `<<` as text or a shift, a backslash can make or break an operator (`-\<<A`,
             # a `<\` newline `<A` join), and any of them may be opened on an earlier line: the rest stays verbatim (blind reviews of #367)
             out.extend(lines[i:])

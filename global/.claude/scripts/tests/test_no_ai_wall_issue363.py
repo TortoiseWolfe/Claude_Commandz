@@ -144,7 +144,10 @@ class PythonHeredocText(base.Fixture):
             self.assertIn("grep -r x .", w._strip_heredocs(text))
             self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
         self.allowed(self.doc("python3 -I -", after=" 2>&1 | tail -3"), self.tmp)
-        self.allowed("X=${HOME}; for i in 1 2; do echo $((i+1)); done\n" + self.doc("python3 -I -"), self.tmp)
+        # a closer elsewhere pairs with no opener here, and an opener after the operator counts too (security review of the sixth round)
+        for text in ('echo "))"; (( python3<<A\ngrep -r x .\nA', 'echo "}"; : ${x:-a;python3 <<A }\ngrep -r x .\nA',
+                     'python3 <<A ${x:-a\nA\ngrep -r x .\n}'):
+            self.refused(text, self.tmp)
 
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
