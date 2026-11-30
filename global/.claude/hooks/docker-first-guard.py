@@ -117,8 +117,13 @@ HEREDOC_SUBSTITUTION = re.compile(r"(?<!\\)\$\((.*?)\)|(?<!\\)`([^`]*)`")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # A heredoc operator, found in text whose quoted strings, arithmetic and comments are already masked
 # (a quoted delimiter shows as QQQQQ). The delimiter is the whole shell word after <<, quotes anywhere
-# in it included. <<< (herestring) and 1<<2 are not heredocs.
-HEREDOC_OP = re.compile(r"(?<![<\d])<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
+# in it included. <<< (herestring) is not a heredoc. Outside arithmetic every other << is one, whatever
+# stands before it (0<<'A', a1<<EOF, x=1<<EOF): the old digit skip let `cat a1<<EOF` hide its body's
+# quote from the reader. Whether a << sits in arithmetic ($[ ], ${ }, (( )) over several lines) is
+# decided by shift_ambiguous, which has check_command_text read the whole text strictly.
+HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
+SHIFT_CONTEXT = re.compile(r"\$\[|\$\{|\(\(|\[")  # the last one: an array subscript, a[1<<2]=5, is arithmetic too
+SHIFT_OP = re.compile(r"(?<!<)<<(?!<)")
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
@@ -213,8 +218,15 @@ def command_start(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t in SHELL_WORDS or ASSIGNMENT.match(t):
-            i += 1
+        if t == "case" and "in" in tokens[i:]:
+            i = tokens.index("in", i) + 1  # case WORD in PATTERN) COMMAND: the command follows the pattern
+            for j in range(i, len(tokens)):
+                if tokens[j].endswith(")"):
+                    i = j + 1  # past a spaced pattern too: x ) and a | b )
+                    break
+            continue
+        if t in SHELL_WORDS or ASSIGNMENT.match(t) or t.endswith(")"):
+            i += 1  # (a word ending in ) is a case pattern: x) npm test;; runs npm test)
             continue
         if t in WRAPPERS:
             valued = WRAPPERS[t]
@@ -288,6 +300,20 @@ def check_segment(tokens, current_cwd, exemptions):
     """Check one command segment. Returns a refusal reason or None."""
     if not tokens:
         return None
+    if any(")" in t for t in tokens):
+        # A ) is a case pattern's end (a | b ) npm test, x)npm test), the end of a subshell before a
+        # redirect ((cd x && bash -c 'npm ci' ) 2>&1), or part of an argument. Read every piece on either
+        # side of each ) on its own as well as the whole, so each reading can only add a refusal.
+        parts = [p for tok in tokens for p in re.split(r"(\))", tok) if p]
+        piece = []
+        for t in parts + [")"]:
+            if t == ")":
+                reason = check_segment(piece, current_cwd, exemptions) if piece else None
+                if reason:
+                    return reason
+                piece = []
+            else:
+                piece.append(t)
     i = command_start(tokens)
     if i >= len(tokens):
         return None
@@ -511,10 +537,299 @@ def fed_to_shell(line):
     return False
 
 
+# Where a $( can open a substitution the shell runs: double-quoted text keeps its $( ; single-quoted
+# text and comments never do. Scanned left to right, so an apostrophe inside a double-quoted word
+# does not pair with a later one.
+SUBSTITUTION_VIEW = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[ \t\n;|&(<>]))#[^\n]*""", re.M | re.S)  # no ) here: $(true)#$(npm test) is one word, not a comment
+
+
+# The one operator line whose heredoc body is trusted as message text.
+MESSAGE_HEAD = re.compile(r"[ \t]*cat[ \t]+<<-?[ \t]*(?:'\w+'|\"\w+\"|\\\w+)[ \t]*")
+CASE_WORD = re.compile(r"\bcase\b")
+
+
+# The text before a message's $( must leave bash in a state the guard models for certain: at the start of a
+# word inside ONE open double quote, after nothing but plain words and complete quoted strings. A string is
+# plain when it holds no backslash, backtick, $( or ${ (a $NAME is fine); an apostrophe or # inside a double
+# quote is text; nothing else may carry a quote, backslash, #, <, a paren, a brace, a backtick or an odd $.
+_PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*)*"'
+_PLAIN_SQ = r"'[^']*'"
+# A newline outside a string is bad too: bash parses a whole line before running any of it, but an earlier
+# line may already have defined an alias that changes how this one is read (alias q='echo '"'"; q "$(cat ...).
+_LEFTOVER_BAD = re.compile(r"""['"\\`#<(){}\n\r]|\$(?![A-Za-z_])|\bcase\b""")
+
+
+def simple_prefix(text):
+    """True when text, the command before the double quote that opens a message's $( , is only plain words and
+    complete plain quoted strings, so bash is surely in command state with no quote, heredoc or comment open."""
+    leftover = re.sub(_PLAIN_DQ + "|" + _PLAIN_SQ, " ", text)
+    return not _LEFTOVER_BAD.search(leftover)
+
+
+_HARMLESS_BEFORE = frozenset({"cd", "echo", "true", "ls", "pwd", "git"})
+_GIT_PLAIN = frozenset({"add", "rm", "mv", "status", "restore", "stash", "switch", "checkout"})
+# The only flags a message command may carry (git also accepts any unique prefix of a long flag, --edi, --gpg, so a list of the
+# dangerous ones cannot be complete: every flag that is not named here keeps the strict reading). A word that does not start with - is
+# a value or an operand. An editor (-e) or a signing program (-S, -s, -u) would receive the message and is a program git runs.
+_GIT_FLAGS = frozenset({"-m", "--message", "--message=", "-a", "--all", "--amend", "--no-edit", "--allow-empty", "--no-verify", "-n",
+                        "-q", "--quiet", "--annotate", "-f", "--force"})
+_GH_FLAGS = frozenset({"-t", "--title", "--title=", "-b", "--body", "--body=", "-B", "--base", "--base=", "-H", "--head", "--head=", "-R", "--repo",
+                       "--repo=", "-l", "--label", "--label=", "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-d", "--draft"})
+_GIT_VALUE_FLAGS = frozenset({"-m", "--message"})
+_GH_VALUE_FLAGS = frozenset({"-t", "--title", "-b", "--body", "-B", "--base", "-H", "--head", "-R", "--repo", "-l", "--label", "-a", "-r", "-m", "--milestone"})
+_VALUE_EXPANDS = re.compile(r"[$*?{~`\\]")
+_EXPANDS = re.compile(r"[$*?\[\]{}~`\\]")
+
+
+def _flags_ok(words, allowed, value_flags):
+    """Every word is an allowed flag, the value of a flag that takes one, or a plain operand: a word that starts with - and is not
+    listed, or that may expand (a variable, a glob, ~, a backtick) into a flag, keeps the strict reading."""
+    prev = ""
+    for t in words:
+        if prev in value_flags:
+            prev = ""
+            if _VALUE_EXPANDS.search(t):
+                return False  # an unquoted $X as a value is split into words by bash, and a word may be a flag
+            continue
+        if t.startswith("-"):
+            if t not in allowed:
+                return False
+        elif _EXPANDS.search(t):
+            return False
+        prev = t
+    return True
+
+
+_MESSAGE_FLAGS = frozenset({"-m", "--message", "--message=", "-b", "--body", "--body=", "-t", "--title", "--title="})
+
+
+def message_owner(prefix, after=()):
+    """True when the command that owns the `"$(` after prefix takes it as message text, which it never runs: git commit or
+    git tag -m/--message, gh pr|issue create|comment|edit with a body or title flag, lane.sh --send NAME. Anything else (bash -c,
+    eval, x=..., git -c alias.t=!..., sudo, xargs, trap) may run its argument, so the body keeps the strict reading.
+    `after` is the words that follow the closing quote of the message: they are flags of the same command and are checked too."""
+    if ">" in prefix:
+        return False  # a redirection can write a git config or a hook before the command runs
+    segments = split_segments(prefix)
+    tokens = get_tokens(segments[-1]) if segments else []
+    if not tokens:
+        return False
+    # An earlier statement may set up a program for git to run (export GIT_EDITOR=sh, git config core.editor/gpg.program): only
+    # statements that cannot change what git runs may stand before the message command.
+    for earlier in segments[:-1]:
+        words = get_tokens(earlier)
+        if not words or os.path.basename(words[0]) not in _HARMLESS_BEFORE:
+            return False
+        if os.path.basename(words[0]) == "git" and (len(words) < 2 or words[1] not in _GIT_PLAIN):
+            return False
+    name = os.path.basename(tokens[0])
+    if name == "lane.sh":
+        return len(tokens) >= 3 and tokens[-2] == "--send"
+    if tokens[-1] not in _MESSAGE_FLAGS:
+        return False
+    if name == "git":
+        i = 1
+        while i + 1 < len(tokens) and tokens[i] == "-C":
+            i += 2  # -C DIR only changes the folder; -c NAME=VALUE can name a program, so it is not skipped
+        if not (i < len(tokens) and tokens[i] in ("commit", "tag")):
+            return False
+        return _flags_ok(tokens[i + 1:], _GIT_FLAGS, _GIT_VALUE_FLAGS) and _flags_ok(after, _GIT_FLAGS, _GIT_VALUE_FLAGS)
+    if name == "gh":
+        if not (len(tokens) >= 4 and tokens[1] in ("pr", "issue") and tokens[2] in ("create", "comment", "edit")):
+            return False
+        return _flags_ok(tokens[3:], _GH_FLAGS, _GH_VALUE_FLAGS) and _flags_ok(after, _GH_FLAGS, _GH_VALUE_FLAGS)
+    return False
+
+
+def substitution_view(text):
+    """text with single-quoted strings and comments blanked (same length); double-quoted text and a
+    backslash-escaped character (an escaped quote opens nothing) stay."""
+    return SUBSTITUTION_VIEW.sub(lambda m: m.group(0) if m.group(0)[0] in '"\\' else " " * len(m.group(0)), text)
+
+
+def strip_substitution_heredocs(command, cwd, exemptions):
+    """The usual way to pass a message, git commit -m "$(cat <<'EOF' ... EOF)" (also gh pr create
+    --body, gh issue create, gh pr comment, lane.sh --send), puts a QUOTED heredoc inside $( ) inside
+    double quotes. The shell never expands a quoted heredoc, so its body is text, but the << sits inside
+    the double quotes, where strip_heredocs does not look, and the body's backticks and $( ) were read
+    as commands. Cut those bodies out. Everything else inside the $( ) is checked here as commands: the
+    line that carries the <<, and whatever follows the closing line up to the ) that ends the
+    substitution. Returns (command with the bodies and the text after them removed, refusal or None).
+    A case that is not exactly this shape is left alone, so it keeps the stricter old reading: an
+    unquoted delimiter (the shell expands the body), a ( ) or backtick on the operator line, a body
+    with no closing line, a substitution with no closing ) and a $( in a comment or single quotes."""
+    scan = 0
+    while True:
+        view = substitution_view(command)
+        p = view.find("$(", scan)
+        if p == -1:
+            return command, None
+        scan = p + 2
+        if view.startswith("$((", p) or (p and command[p - 1] == "\\"):
+            continue
+        if command.find("\n", p) == -1:
+            return command, None  # nothing can follow on a later line
+        if not command[:p].endswith('"') or not simple_prefix(command[:p - 1]):
+            continue  # bash may be in a state the readers of quotes do not model at this $( (inside another substitution, a quote, a heredoc body, a comment): the strict reading
+        if not message_owner(command[:p - 1]):
+            continue  # a command that may run its argument (bash -c, eval, x=, git -c alias.t=!..): the body is not text
+        if HEREDOC_OP.search(mask(command[:p])):
+            continue  # a heredoc opened earlier and left in the text (strip_heredocs found no end for it): bash may be inside its body
+        nl = command.find("\n", p)
+        if nl == -1:
+            return command, None  # nothing can follow on a later line
+        head = command[p + 2:nl]
+        # Only the message shape is trusted: cat reading one quoted heredoc. Any other operator line
+        # (a shell reading its script from the body, ${x:-<<\EOF}, $'..\'..<<\EOF', a pipe) could make
+        # the body commands or hide the operator from the reader of quotes, and keeps the strict reading.
+        if not MESSAGE_HEAD.fullmatch(head):
+            continue
+        plain_head = mask(head)
+        ops = list(HEREDOC_OP.finditer(plain_head))
+        if not ops:
+            continue
+        pos = nl + 1
+        closed = True
+        for op in ops:
+            raw = head[op.start(2):op.end(2)]
+            if not any(c in raw for c in "'\"\\"):
+                closed = False  # unquoted delimiter: the shell expands the body
+                break
+            delim = re.sub(r"['\"\\]", "", raw)
+            dash = op.group(1) == "-"
+            end = None
+            cur = pos
+            while cur < len(command):
+                eol = command.find("\n", cur)
+                eol = len(command) if eol == -1 else eol
+                row = command[cur:eol]
+                seen = row.lstrip("\t") if dash else row
+                if seen == delim:
+                    end = min(eol + 1, len(command))
+                    break
+                if seen.startswith(delim):
+                    break  # inside $( ) bash ends the body at DELIM) too: the real end is unclear
+                cur = eol + 1
+            if end is None:
+                closed = False
+                break
+            pos = end
+        if not closed:
+            continue
+        # the commands after the closing line, up to the ) that ends this substitution
+        rest = command[pos:]
+        depth = 0
+        close = None
+        for i, c in enumerate(mask(rest)):
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    close = i
+                    break
+                depth -= 1
+        tail_words = None
+        if close is not None and not rest[:close].strip() and rest[close + 1:close + 2] == '"':
+            # the message shape holds only the heredoc: any word between the closing row and the ) (echo $(true)#)"; npm test) keeps
+            # the strict reading. What follows the message's closing quote on its line are more words of the same command (-e,
+            # --edi, --gpg-sign): they are held to the same flag list.
+            full_tail = rest[close + 2:].replace("\\\n", "")  # bash joins a backslash-newline: `)" \<NL>-e` is `)" -e`
+            first_line = full_tail.split("\n", 1)[0]
+            sep = SEPARATOR.search(first_line)
+            flag_text = first_line[:sep.start()] if sep else first_line
+            later_text = full_tail[len(flag_text):]
+            # a quote, expansion, glob, redirection or continuation among the flag words: the strict reading
+            if not re.search(r"""[|<>$`\\'"*?\[\]{}~()&#]""", flag_text):  # a # opens a comment bash skips and the guard reads as statements
+                # Nothing may feed on the message (`| sh`, `&& git log -1 --format=%B | sh`, eval "$(..)"): what follows is either
+                # nothing or plain statements of a short list, with no expansion, pipe or redirection.
+                later_ok = not re.search(r"[$`<>\\#]|(?<!\|)\|(?!\|)", later_text) if later_text.strip() else True
+                if later_ok and later_text.strip():
+                    for later_segment in split_segments(later_text):
+                        words = get_tokens(later_segment)
+                        if not words:
+                            continue
+                        first = os.path.basename(words[0])
+                        if first not in ("git", "true", "echo", "cd", "ls", "pwd") or (
+                                first == "git" and (len(words) < 2 or words[1] not in _GIT_PLAIN | {"push", "pull", "fetch"})):
+                            later_ok = False
+                            break
+                if later_ok and message_owner(command[:p - 1], flag_text.split()):
+                    tail_words = flag_text.split()
+        if tail_words is None:
+            # The message was not cut. mask() pairs a stray quote of the body with a later one and hides what lies between, so the
+            # text after the closing row is not read as commands: a watched word there keeps the refusal.
+            if any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", rest).lower())):
+                return command, REFUSAL_MESSAGE
+            continue
+        for text, folder in ((head, cwd), (rest[:close], cwd_after(head, cwd))):
+            if text.strip():
+                reason = check_command_text(text, folder, exemptions)
+                if reason:
+                    return command, reason
+        command = command[:nl + 1] + rest[close:]
+        scan = p + 2
+
+
+def check_dollar_paren(command, cwd, exemptions):
+    """Check the text inside every $( ) the shell would run, across lines, closing each at the ) that
+    matches by depth. The older SUBSTITUTION pattern stops at the end of a line and at the first ), so
+    a $( ) that spans lines (git commit -m "$(echo x <newline> npm test <newline>)") was never read."""
+    view = substitution_view(command)
+    p = view.find("$(")
+    while p != -1:
+        if not (view.startswith("$((", p) or (p and command[p - 1] == "\\")):
+            rest = command[p + 2:]
+            depth = 0
+            close = len(rest)  # no closing ): read everything that follows
+            for i, c in enumerate(mask(rest)):
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    if depth == 0:
+                        close = i
+                        break
+                    depth -= 1
+            if CASE_WORD.search(mask(rest[:close])):
+                close = len(rest)  # a case pattern's ) ended the count early: read everything that follows
+            inner = rest[:close]
+            if inner.strip():
+                reason = check_command_text(inner, cwd, exemptions)
+                if reason:
+                    return reason
+            # the check of inner reads any $( ) nested in it, so continue after this one
+            p = view.find("$(", p + 2 + close)
+            continue
+        p = view.find("$(", p + 2)
+    return None
+
+
+def shift_ambiguous(text):
+    """True when a << stands after a $[ , ${ or (( that is not closed on its own line: bash may read it as a
+    shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
+    would be hidden or read wrongly."""
+    # Finding a context must blank strictly less than bash does: a context hidden here lets a strip happen. So no comment and no
+    # arithmetic is blanked (bash reads $(true)#$(( as a word, not a comment). Bash drops a backslash-newline before it reads a word,
+    # so $(\<NL>( is $(( : the text is read with each one taken out. The only text ever blanked is the complete plain strings of a
+    # message command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
+    # command state (message_owner and simple_prefix), so a quote cannot belong to an alias, a comment or a string left open.
+    text = text.replace("\\\n", "")
+    head, newline, rest = text.partition("\n")
+    p = head.find("$(")
+    if p > 0 and head[p - 1] == '"' and simple_prefix(head[:p - 1]) and message_owner(head[:p - 1]):
+        head = re.sub(_PLAIN_SQ + "|" + _PLAIN_DQ, lambda m: " " * len(m.group(0)), head[:p - 1]) + head[p - 1:]
+    plain = head + newline + rest
+    context = SHIFT_CONTEXT.search(plain)
+    return bool(context and SHIFT_OP.search(plain, context.end()))
+
+
 def check_command_text(command, cwd, exemptions):
     """Check a command line for host runs. Returns a refusal reason or None."""
     if not command or not isinstance(command, str):
         return None
+
+    # The words are read with quotes and backslashes taken out, as the shell joins them (n""pm, \npm), in lower case.
+    if shift_ambiguous(command) and any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", command).lower())):
+        return REFUSAL_MESSAGE  # cannot tell a heredoc from arithmetic here: read nothing as text
 
     # A heredoc body is text, not commands. Check it only where the shell would act on it.
     command, heredocs = strip_heredocs(command)
@@ -532,14 +847,23 @@ def check_command_text(command, cwd, exemptions):
                     if reason:
                         return reason
 
+    command, reason = strip_substitution_heredocs(command, cwd, exemptions)
+    if reason:
+        return reason
+    reason = check_dollar_paren(command, cwd, exemptions)
+    if reason:
+        return reason
+
     # $( ) and backticks run even inside double quotes, but never inside single quotes.
-    unsingled = SINGLE_QUOTED.sub(lambda m: " " * len(m.group(0)), command)
-    for m in SUBSTITUTION.finditer(unsingled):
-        sub_cmd = m.group(1) if m.group(1) is not None else m.group(2)
-        if sub_cmd and sub_cmd.strip():
-            sub_reason = check_command_text(sub_cmd, cwd, exemptions)
-            if sub_reason:
-                return sub_reason
+    # Read twice: with comments blanked, and with only single-quoted text blanked. A # that starts a word is a comment on a command
+    # line but not inside a heredoc body that has no closing row (cat <<X / # $(npm test)), where the shell still expands it.
+    for unsingled in (substitution_view(command), SINGLE_QUOTED.sub(lambda m: " " * len(m.group(0)), command)):
+        for m in SUBSTITUTION.finditer(unsingled):
+            sub_cmd = m.group(1) if m.group(1) is not None else m.group(2)
+            if sub_cmd and sub_cmd.strip():
+                sub_reason = check_command_text(sub_cmd, cwd, exemptions)
+                if sub_reason:
+                    return sub_reason
 
     current_cwd = cwd
     for seg in split_segments(command):
@@ -574,6 +898,10 @@ def main():
         if not isinstance(cwd, str) or not cwd:
             cwd = os.getcwd()
         reason = check_command_text(command, cwd, read_exemptions())
+    except RecursionError:
+        # a command nested deeper than the parser can follow is not a message; refuse, never allow
+        print(REFUSAL_MESSAGE, file=sys.stderr)
+        return 2
     except Exception as e:
         print(f"docker-first-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
         return 0
