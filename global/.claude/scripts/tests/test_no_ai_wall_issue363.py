@@ -144,6 +144,12 @@ class PythonHeredocText(base.Fixture):
             self.assertIn("grep -r x .", w._strip_heredocs(text))
             self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
         self.allowed(self.doc("python3 -I -", after=" 2>&1 | tail -3"), self.tmp)
+        # a heredoc inside a substitution that closes on its own line has an empty body in bash (blind review of the seventh round)
+        for recv in ("python3 -", "cat"):
+            for text in ("echo `%s <<A `\ngrep -r x .\nA" % recv, "x=$(%s <<A )\ngrep -r x .\nA" % recv):
+                self.refused(text, self.tmp)
+                self.assertIn("grep -r x .", w._strip_heredocs(text))
+                self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
         # a closer elsewhere pairs with no opener here, and an opener after the operator counts too (security review of the sixth round)
         for text in ('echo "))"; (( python3<<A\ngrep -r x .\nA', 'echo "}"; : ${x:-a;python3 <<A }\ngrep -r x .\nA',
                      'python3 <<A ${x:-a\nA\ngrep -r x .\n}'):
