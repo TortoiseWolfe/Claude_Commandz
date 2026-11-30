@@ -33,20 +33,30 @@ LESSONS = r"^(#+\s*|\*\*)lessons?\b"
 # Bit 16 (30 Nov 2026): a hand-off line that tells the next session to retry, rephrase or split a command a guard refused.
 # A refusal is a hard limit: the session reports it and stops (lane rules, "Hooks and scripts hold the lines"). A paragraph (a
 # line with its indented continuation lines, a bullet on its own) is cut into sentences at ; . ! ? and is flagged when a refusal
-# word is followed, in the same sentence or the next one, by a retry word that no never/not/don't stands in front of, with a
-# conditional word (if, when, sometimes, can ...) before the retry word. Describing guard work in the past tense or as a fact
-# ("the hook now denies ...", "the hook refused it, so I reworded it") has no conditional and passes. block/deny need a guard noun
-# in the paragraph (CI blocking a merge is not a guard); refus/reject do not. Not judged for a hub hand-off. This is a lint for
-# a cooperating lane, not a wall: a deliberate evasion is out of scope (the hook and the reprime flag are the backstops).
-REFUSAL_STRONG = r"\b(?:refus\w*|reject\w*)\b"
-REFUSAL_WEAK = r"\b(?:den(?:y|ies|ied)|block(?:s|ed)?)\b"
-GUARD_NOUN = r"\b(?:guards?|walls?|hooks?|rules?|filters?)\b"
-CONDITIONAL = r"\b(?:if|when|whenever|should|in case|every time|each time|sometimes|often|occasionally|may|might|can)\b"
+# word has a conditional word in front of it in its sentence (see CONDITIONAL below) and a retry word (rerun, rephrase, split,
+# separate commands ...) stands in that sentence or the next one, before or after it, with no never/no/not/don't in the three words
+# in front of the retry word and no "is not allowed / forbidden" after it. The paragraph must name a guard, a wall, a hook, a rule or
+# a command (an API or a review that rejects something is not a guard). Describing guard work ("the hook now denies a call when it
+# tries to bypass it", "the wall should also refuse rewritten commands") puts the conditional after the refusal word or uses a modal,
+# and passes. Not judged for a hub hand-off. This is a lint for a cooperating lane, not a wall: a deliberate evasion is out of scope
+# (the hook and the reprime flag are the backstops).
+REFUSAL = r"\b(?:refus\w*|reject\w*|den(?:y|ies|ied)|block(?:s|ed)?)\b"
+PAST_REFUSAL = r"^(?:refused|rejected|denied|blocked)$"
+GUARD_NOUN = (r"\b(?:guards?|walls?|hooks?|rules?|filters?|commands?|tool\s+calls?|permission\w*|polic(?:y|ies)|sandbox\w*)\b")
+# a refusal is the condition the lane is told about: the conditional word stands in front of the refusal word ("if the wall refuses ...",
+# "after a wall refusal ..."); a past-tense refusal needs a hypothetical or habitual one ("if", "whenever", "sometimes"), so "when the hook
+# refused it, I reworded it" is a report. "the wall should refuse ..." or "the hook denies a call when it tries to bypass" describe guard
+# work: the conditional is after the refusal word, or is a modal.
+CONDITIONAL = r"\b(?:if|when|whenever|after|once|on|every\s+time|each\s+time|in\s+case|sometimes|often|occasionally)\b"
+CONDITIONAL_HABIT = r"\b(?:if|whenever|every\s+time|each\s+time|in\s+case|sometimes|often|occasionally)\b"
+MODAL_AFTER = re.compile(r"^\s+(?:\w+\s+)?(?:command|call|pipe|request|invocation)s?\s+(?:can|may|could|might|should)\b", re.I)
 RETRY_WORD = (r"\b(?:retry\w*|retried|re-?run\w*|run\s+(?:it|them|this|that|the\s+\w+)\s+again|try\s+(?:\w+\s+){0,3}?again|try\s+another|"
               r"re-?phras\w*|reshap\w*|rewor\w*|re-?writ\w*|re-?submit\w*|split\s+(?:it|them|this|that|the\s+\w+|up|into)|"
-              r"break\s+(?:it|them|this|that)\s+(?:up|into)|break\s+up|smaller|simpler|simplif\w*|pieces|one\s+at\s+a\s+time|one\s+by\s+one|"
-              r"separately|different\s+(?:shape|form|way)|work(?:ing)?\s+around|workaround|bypass\w*)\b")
-NEGATED = r"\b(?:never|not|don'?t|cannot|can'?t|without)(?:\s+[\w'-]+){0,3}\s*$"
+              r"break\s+(?:it|them|this|that)\s+(?:up|into)|break\s+up|smaller|pieces|one\s+at\s+a\s+time|one\s+by\s+one|"
+              r"separate(?:ly)?|different\s+(?:shape|form|way|command|commands|approach|route|syntax)|use\s+(?:a\s+)?(?:simpler|another)|"
+              r"work(?:ing)?\s+around|workaround|bypass\w*)\b")
+NEGATED = r"\b(?:never|not|no|don'?t|cannot|can'?t|without)(?:\s+[\w'-]+){0,3}\s*$"
+NEGATED_AFTER = re.compile(r"^[\w'\s-]{0,30}?\b(?:not\s+(?:allowed|permitted|ok|okay|done)|forbidden|prohibited|never|off\s+limits)\b", re.I)
 _BULLET = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#)")
 
 
@@ -71,19 +81,34 @@ def retry_instructions(text):
         sentences = [s for s in re.split(r"[.;!?](?:\s+|$)", flat) if s.strip()]
         has_guard = bool(re.search(GUARD_NOUN, flat, re.I))
         for i, sentence in enumerate(sentences):
-            window = sentence + " " + (sentences[i + 1] if i + 1 < len(sentences) else "")
-            for r in re.finditer(REFUSAL_STRONG + "|" + REFUSAL_WEAK, sentence, re.I):
-                if not (has_guard or re.match(REFUSAL_STRONG, r.group(0), re.I)):
-                    continue
-                for t in re.finditer(RETRY_WORD, window[r.end():], re.I):
-                    before = window[:r.end() + t.start()]
-                    if re.search(CONDITIONAL, before, re.I) and not re.search(NEGATED, before, re.I):
-                        at = next((n for n, ln in par[2] if r.group(0).lower() in ln.lower()), par[0])  # the line holding the refusal word
-                        found.append((at, sentence.strip()[:120]))
-                        break
-                else:
-                    continue
+            if not has_guard:
                 break
+            nxt = sentences[i + 1] if i + 1 < len(sentences) else ""
+            window = sentence + ". " + nxt
+            hit = False
+            for r in re.finditer(REFUSAL, sentence, re.I):
+                past = bool(re.match(PAST_REFUSAL, r.group(0), re.I))
+                before_r = sentence[:r.start()]
+                cond = re.search(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I)
+                if not cond and past and MODAL_AFTER.match(sentence[r.end():]):
+                    cond = True
+                if not cond:
+                    continue
+                for t in re.finditer(RETRY_WORD, window, re.I):
+                    if t.start() < r.start() and not re.search(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I):
+                        continue
+                    if t.start() < r.end() and t.end() > r.start():
+                        continue
+                    tail = window[t.end():]
+                    tail = re.split(r"[.]\s", tail, 1)[0]
+                    if re.search(NEGATED, window[:t.start()], re.I) or NEGATED_AFTER.match(tail):
+                        continue
+                    hit = True
+                    break
+                if hit:
+                    at = next((n for n, ln in par[2] if r.group(0).lower() in ln.lower()), par[0])  # the line holding the refusal word
+                    found.append((at, sentence.strip()[:120]))
+                    break
     return found
 
 SKELETON = """# Hand-off (rotated; the previous text is in {prev})
