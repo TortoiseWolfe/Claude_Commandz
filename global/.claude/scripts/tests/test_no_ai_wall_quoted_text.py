@@ -96,6 +96,16 @@ class QuotedMessageText(base.Fixture):
         self.allowed("cd %s && ls -la; find . -maxdepth 3 -name 'x' | head -3" % elsewhere, cwd=start)  # a bare `.` argument is not a command
         self.refused("cd %s && find . -name \"$PAT\"" % elsewhere, cwd=start)  # any variable keeps the old reading
         self.refused("cd %s && X=c && Y=1 $X - && find ." % elsewhere, cwd=start)  # a prefix assignment before the command name
+        self.refused("cd %s; '.' ./s; find ." % elsewhere, cwd=start)  # quote-spelled source
+        self.refused("cd %s && printf 'c\\144 -\\n' > s && sou''rce ./s && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && case a in a) . ./s;; esac; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && if . ./s; then true; fi; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && while . ./s; do break; done; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && command -p . ./s; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && c{d,x} -; find ." % elsewhere, cwd=start)  # a brace list builds the command name
+        self.refused("cd %s && echo {1..2}; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && c? -; find ." % elsewhere, cwd=start)  # a glob in command position
+        self.allowed("cd %s && ls -la; find . -maxdepth 3 -name 'r[345]-1920x1080.png'" % elsewhere, cwd=start)  # the hub's own shape
         self.refused("cd %s && $(printf c)d - && cat clientA/notes.md" % elsewhere, cwd=start)
         self.refused("cd %s && `echo c`d - && find ." % elsewhere, cwd=start)
         self.refused("cd %s && . <(printf 'c%%sd -' '') && find ." % elsewhere, cwd=start)

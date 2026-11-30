@@ -1234,9 +1234,10 @@ def _cwd_after_leading_cd(command, cwd):
     if _MOVES_FOLDER.search(rest) or _MOVES_FOLDER.search(re.sub(r"[\\'\"]", "", rest)) or re.search(r"\$['\"{(]|`", rest):
         return cwd
     # text that runs text (a substitution can print `cd`, `$(printf '\143d')`; eval, source and a function can hold one) keeps the old reading
-    where = r"(?:^|[;&|\n({!]|\b(?:then|do|else|elif|time|command|builtin|exec)\b)[ \t]*"  # where a command name can stand
-    if re.search(r"\beval\b|\bsource\b|\bfunction\b|\(\)|[<>]\(|\$[A-Za-z_@*#?$!0-9-]|" + where + r"\.[ \t]", rest):
-        return cwd  # a `.` in command position, or any variable (one can hold `cd`, also behind an assignment prefix), keeps the old reading
+    where = r"(?:^|[;&|\n(){!]|\b(?:if|while|until|then|do|else|elif|time|command|builtin|exec)\b)[ \t]*(?:-\S*[ \t]+)*"  # where a command name can stand, after keywords and their options
+    runs_text = re.compile(r"\beval\b|\bsource\b|\bfunction\b|\(\)|[<>]\(|\$[A-Za-z_@*#?$!0-9-]|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}|" + where + r"(?:\.[ \t]|\S*[*?\[])")
+    if runs_text.search(rest) or runs_text.search(re.sub(r"[\\'\"]", "", rest)):  # also with the quotes taken out: `'.'`, `sou''rce`
+        return cwd  # a `.` or a glob in command position, a brace list anywhere, or any variable (one can hold `cd`, also behind an assignment prefix), keeps the old reading
     return new
 
 
