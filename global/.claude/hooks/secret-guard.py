@@ -1073,6 +1073,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             first_arch.setdefault(word_group(k), k)
     for i, w in enumerate(words):
         ai = first_arch.get(word_group(i))
+        if ai is None and word_group(i) == -1 and first_arch and own_lead not in ("git", "make", "gmake"):
+            # blind review of PR 365 (third round): a wrapper's own -C (env -C ~ sh -c "tar czf o.tgz .") names the folder the quoted archiver packs
+            ai = min(first_arch.values())
         if ai is None:
             continue
         alead = os.path.basename(words[ai])

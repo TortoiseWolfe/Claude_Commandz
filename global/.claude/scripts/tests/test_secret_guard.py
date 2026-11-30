@@ -3851,7 +3851,9 @@ class RuleGBandTracksGrepWithPython(Base):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")
 
     def test_a_c_in_front_of_an_archiver_wrapper_is_still_refused(self):
-        for c in ('env -C $D tar czf o.tgz .', 'nice -n 5 tar czf o.tgz -C $D .', 'FOO=1 tar czf o.tgz -C $D .', 'env tar czf o.tgz -C $D .'):
+        for c in ('env -C $D tar czf o.tgz .', 'nice -n 5 tar czf o.tgz -C $D .', 'FOO=1 tar czf o.tgz -C $D .', 'env tar czf o.tgz -C $D .',
+                  # blind review of PR 365 (third round): the archiver sits in a quoted word, the wrapper's own -C is the folder that is packed
+                  'env -C ~ sh -c "tar czf /tmp/o.tgz ."', 'env -C $HOME bash -c "tar czf /tmp/o.tgz ."'):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")
 
     def test_tar_reading_a_variable_folder_is_still_refused(self):
