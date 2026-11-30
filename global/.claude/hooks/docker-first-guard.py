@@ -739,10 +739,10 @@ def strip_substitution_heredocs(command, cwd, exemptions):
             flag_text = first_line[:sep.start()] if sep else first_line
             later_text = full_tail[len(flag_text):]
             # a quote, expansion, glob, redirection or continuation among the flag words: the strict reading
-            if not re.search(r"""[|<>$`\\'"*?\[\]{}~()&]""", flag_text):
+            if not re.search(r"""[|<>$`\\'"*?\[\]{}~()&#]""", flag_text):  # a # opens a comment bash skips and the guard reads as statements
                 # Nothing may feed on the message (`| sh`, `&& git log -1 --format=%B | sh`, eval "$(..)"): what follows is either
                 # nothing or plain statements of a short list, with no expansion, pipe or redirection.
-                later_ok = not re.search(r"[$`<>\\]|(?<!\|)\|(?!\|)", later_text) if later_text.strip() else True
+                later_ok = not re.search(r"[$`<>\\#]|(?<!\|)\|(?!\|)", later_text) if later_text.strip() else True
                 if later_ok and later_text.strip():
                     for later_segment in split_segments(later_text):
                         words = get_tokens(later_segment)

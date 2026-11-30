@@ -776,6 +776,10 @@ class MessageHeredocInsideASubstitutionIsText(Base):
             self.refused(msg + tail)
         self.refused('gh pr create -a $X --body "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.allowed(msg + ' && git push origin HEAD && echo done')
+        # round 18: a # after the message opens a comment that bash skips; the guard read it as statements and paired its quotes
+        self.refused('git commit -m "$(cat <<\'EOF\'\na"b\'\nEOF\n)" # ; echo \'\nnpm test\n# \'')
+        self.refused(msg + ' # x')
+        self.refused(msg + ' && echo a#b')
         self.refused('git commit -a $X -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.refused('git commit "$X" -m "$(cat <<\'EOF\'\n%s\nEOF\n)"' % body)
         self.allowed(msg + ' && git push')
