@@ -1226,7 +1226,12 @@ def _cwd_after_leading_cd(command, cwd):
     if os.environ.get("CDPATH") and not target.startswith(("/", "./", "../")):
         return cwd
     new = os.path.normpath(target if os.path.isabs(target) else os.path.join(cwd, target))
-    if not os.path.isdir(new) or _MOVES_FOLDER.search(command[m.end():]):
+    rest = command[m.end():]
+    # a cd that bash refuses at run time (no permission to enter, or to pass a parent) leaves the next command in the start folder
+    if not os.path.isdir(new) or not os.access(new, os.X_OK):
+        return cwd
+    # `c''d -`, `c\d -`, `c${x}d`, `c$'d'` are all `cd` to bash: read the rest as bash would spell it, and give up on a spelling it cannot see
+    if _MOVES_FOLDER.search(rest) or _MOVES_FOLDER.search(re.sub(r"[\\'\"]", "", rest)) or re.search(r"\$['\"{]", rest):
         return cwd
     return new
 
@@ -1754,8 +1759,11 @@ def _quiet_neighbour(command, d, is_carrier):
         return True
     if first != "git":
         return False
+    raw = command[d["at"]:d["end"]]
+    if re.search(r"[{$`*?\[\\'\"~]", raw):  # bash would expand or unquote a word that shlex reads as it stands: `--ex{ec,x}`, `$'..'`
+        return False
     try:
-        words = shlex.split(command[d["at"]:d["end"]])
+        words = shlex.split(raw)
     except ValueError:
         return False
     return (len(words) > 1 and words[1] in _GIT_QUIET and not d["writes"]

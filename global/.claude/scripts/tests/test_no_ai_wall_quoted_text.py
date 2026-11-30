@@ -65,6 +65,21 @@ class QuotedMessageText(base.Fixture):
         self.refused("cd %s/missing && %s" % (elsewhere, find), cwd=start)  # a cd that fails leaves the search in the start folder
         self.refused("cd %s/missing; %s" % (elsewhere, find), cwd=start)
         self.refused("cd ~ && %s" % find, cwd=start)
+        # a cd that bash refuses at run time leaves the next command in the start folder
+        locked = os.path.join(elsewhere, "locked")
+        os.makedirs(locked, exist_ok=True)
+        os.chmod(locked, 0)
+        try:
+            if not os.access(locked, os.X_OK):  # as root the folder is still enterable
+                self.refused("cd %s; %s" % (locked, find), cwd=start)
+                self.refused("cd %s && true; cat clientA/notes.md" % locked, cwd=start)
+        finally:
+            os.chmod(locked, 0o700)
+        # a second cd spelled so that the words do not show it
+        self.refused("cd %s && c''d - && %s" % (elsewhere, find), cwd=start)
+        self.refused("cd %s; c\\d -; find ." % elsewhere, cwd=start)
+        self.refused("cd %s; c$'d' -; find ." % elsewhere, cwd=start)
+        self.refused("cd %s; c${x}d -; find ." % elsewhere, cwd=start)
         self.refused("cd %s && find %s -name x" % (elsewhere, start), cwd=start)  # a root that names the list is refused wherever the cd went
         self.refused("cd %s && find ../wall -name x" % elsewhere, cwd=start)
 
@@ -205,6 +220,9 @@ class QuotedMessageText(base.Fixture):
         self.refused("git commit --allow-empty -m \"cp a %s\"; git push --exe='sh .git/COMMIT_EDITMSG' ." % wall)
         self.refused('git commit --allow-empty -m "cp a %s"; git push --rece x . y' % wall)
         self.refused("git commit --allow-empty -m \"cp a %s\"; git fetch --upload='sh .git/COMMIT_EDITMSG' ." % wall)
+        self.refused('git commit --allow-empty -m "cp a %s"; git push --ex{ec,x}=sh .' % wall)
+        self.refused("git commit --allow-empty -m \"cp a %s\"; git push $'--exec'=sh ." % wall)
+        self.refused('git commit --allow-empty -m "cp a %s"; git push "--exec=sh" .' % wall)
         # a file filled anywhere in the text could be run by a later command
         self.refused('git commit --allow-empty -m "cp a %s"; git diff --stat > .git/hooks/pre-push; git push origin y' % wall)
         self.refused('git commit --allow-empty -m "x" > .git/hooks/pre-commit; git commit --allow-empty -m "cp a %s"' % wall)
