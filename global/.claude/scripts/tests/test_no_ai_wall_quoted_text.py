@@ -348,6 +348,15 @@ class QuotedMessageText(base.Fixture):
             self.refused('gh%sissue%screate%s/cat -b "%s"' % (fs, fs, fs, self.pfile))
         self.allowed('gh issue create --title "x" --body "grep -rn needle ~"')
 
+    def test_an_assignment_holding_a_quote_does_not_move_a_message_boundary(self):
+        # blind review round 2 residual: _resolve_vars writes $NAME out before the quotes are read
+        self.put_the_list_under_home()
+        for assign in ("Q=\"'\"; ", "Q='\"'; ", "R=~; ", "R=$HOME; ", "P=%s; " % self.pfile):
+            self.refused(assign + 'gh issue create --title "x" --body "y"; grep -rn needle ~')
+            self.refused(assign + 'git commit -m "x $Q y"; grep -rn needle ~')
+            self.refused(assign + 'git commit -m "x"; cat %s' % self.pfile)
+        self.refused('P=%s; gh issue create --body "$P"; cat $P' % self.pfile)
+
     def test_a_real_search_rooted_at_the_home_folder_is_still_refused(self):
         self.put_the_list_under_home()
         for real in ("grep -rn needle ~", "grep -rn needle $HOME", "grep -rn needle %s" % self.home, "rg needle ~",
