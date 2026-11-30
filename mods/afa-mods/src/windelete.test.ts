@@ -170,3 +170,69 @@ describe('recursive delete through PowerShell or cmd: review blockers', () => {
     expect(kinds(`powershell.exe -EncodedCommand ${enc("Remove-Item -LiteralPath 'C:\\Users\\x\\AppData\\Local\\Temp\\p' -Recurse")}`)).toEqual([])
   })
 })
+
+// Second blind review (29 Nov) and the plugin's automated security review: more ways past the net, each held.
+describe('recursive delete through PowerShell or cmd: second review', () => {
+  const kinds = (c: string) => classify(c).map(h => h.kind)
+  const held = (cs: string[]) => { for (const c of cs) expect(kinds(c), c).toEqual(['rm -rf']) }
+  const enc = (s: string) => btoa([...s].map(ch => String.fromCharCode(ch.charCodeAt(0) & 255, ch.charCodeAt(0) >> 8)).join(''))
+
+  test('an encoded or stdin command is held under either shell, at any depth, with the option quoted or not', () => {
+    const e = enc('Remove-Item C:\\Users\\me -Recurse')
+    held([
+      `cmd.exe /c powershell -EncodedCommand ${e}`,
+      `powershell.exe -Command "pwsh -enc ${e}"`,
+      'cmd.exe /c "type C:\\x.ps1 | powershell -Command -"',
+      "pwsh -File -",
+      "powershell.exe -",
+      "pwsh -NoProfile -",
+      `powershell.exe "-EncodedCommand" ${e}`,
+      "powershell.exe -Command '-' < /mnt/c/x.ps1",
+      "powershell.exe -NoProfile -File - <<'EOF'\nRemove-Item -Recurse -Force C:\\Users\\me\nEOF",
+      'cmd.exe',
+      'cmd.exe < /mnt/c/x.cmd',
+    ])
+    expect(kinds('pwsh --version')).toEqual([])
+    expect(kinds('cmd.exe /?')).toEqual([])
+  })
+
+  test('a splat hides the flags: held', () => {
+    held([
+      `powershell.exe -Command '$p=@{Recurse=$true}; Remove-Item C:\\Users\\me -Force @p'`,
+      `powershell.exe -Command '$p=@{LiteralPath="C:\\Users\\me";Recurse=$true}; Remove-Item @p'`,
+    ])
+  })
+
+  test('DirectoryInfo.Delete($true) is held', () => {
+    held([
+      `powershell.exe -Command "(Get-Item 'C:\\Users\\me').Delete(\\$true)"`,
+      `powershell.exe -Command '([IO.DirectoryInfo]"C:\\Users\\me").Delete($true)'`,
+    ])
+    expect(kinds(`powershell.exe -Command '(Get-Item "C:\\x\\f.txt").Delete()'`)).toEqual([])
+  })
+
+  test('other spellings of the same word and flag are held', () => {
+    held([
+      'powershell.exe -Command "Remove-Item \u2013Recurse \u2013Force C:\\Users\\me"',
+      'powershell.exe -Command "Remove-Item \u2014Recurse C:\\Users\\me"',
+      'powershell.exe -Command "Microsoft.PowerShell.Management\\Remove-Item -Recurse -Force C:\\Users\\me"',
+      "powershell.exe -Command 'Rem`ove-Item -Recurse -Force C:\\Users\\me'",
+      'cmd.exe /c "r^d /s /q C:\\Users\\me"',
+      `cmd.exe /c "powershell -Command 'Remove-Item C:\\Users\\me -Recurse'"`,
+    ])
+  })
+
+  test('text nested too deep to read is held, not passed', () => {
+    held([
+      `powershell.exe -c "pwsh -c 'pwsh -c \\"pwsh -c ''Remove-Item -Recurse -Force C:\\Users\\me''\\"'"`,
+    ])
+  })
+
+  test('xargs, doas, watch and flock launch a shell too', () => {
+    held([
+      'xargs -I{} powershell.exe -Command "Remove-Item -LiteralPath $s -Recurse -Force"',
+      'doas pwsh -Command "Remove-Item $s -Recurse"',
+      'flock /tmp/l powershell.exe -Command "Remove-Item $s -Recurse"',
+    ])
+  })
+})
