@@ -3118,5 +3118,49 @@ class RuleGHubSendMessageAndReviewRound2(Base):
             self.blocked(cmd, "G")
 
 
+class RuleGDotArgumentIsNotASource(Base):
+    """sh-drift, 30 Nov 2026, refused after the PR 324 install (the report's copy of the command left out its first words, cd ~/repos/.worktrees/x &&):
+    cd ~/repos/x && S=/tmp/.../scratchpad && timeout 150 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -v $S/p.json:/cfg/p.json:ro -w /app node:20-slim
+    npx prettier --check docs/a.md 2>&1 | grep -v "npm notice"; gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up.log
+    The lone dot of "--source . 2>&1" was read as the source builtin (a dot, a space and a word), which could define an alias, so the wide glob check was on; with the
+    cd, the "$PWD":/app word could be a glob that starts anywhere, and that was refused. A lone dot is a source only where a command starts (the front of a
+    segment, after an assignment, a keyword or a builtin that runs its arguments: time, command, builtin, exec, trap, eval, if, then, do, {); after an ordinary
+    command word it is that command's argument (git diff --stat . 2>&1, docker build . 2>&1, rsync -a . dest)."""
+    MOUNT = 'cd ~/repos/x && docker run --rm -v "$PWD":/app -w /app node:20-slim ls; '
+    REAL = ("cd ~/repos/.worktrees/ScriptHammer--fork-carries && S=/tmp/claude-1000/-home-turtle-wolfe-repos-ScriptHammer/01c17f88/scratchpad && timeout 150 docker run "
+            "--rm --user $(id -u):$(id -g) --cpus 2 --memory 2g -v \"$PWD\":/app -v $S/prettierrc.json:/cfg/prettierrc.json:ro -w /app node:20-slim npx --yes prettier@3 "
+            "--config /cfg/prettierrc.json --check docs/FORKING.md docs/FORK-CHECKLIST.md scripts/__tests__/fork-carries-list.test.js 2>&1 | grep -v \"npm notice\"; "
+            "gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up-1484.log | cut -c1-120")
+
+    def test_the_sh_drift_command_is_allowed(self):
+        self.allowed(self.REAL)
+
+    def test_a_dot_after_an_ordinary_command_word_is_an_argument(self):
+        for tail in ("gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1", "git diff --stat . 2>&1 | tail -3", "docker build . 2>&1 | tail -2",
+                     "rsync -a . /tmp/dest 2>/dev/null", "find . 2>/dev/null | head -3", "du -sh . 2>&1", "tar -C . -cf /tmp/x.tar a 2>&1", "git add . 2>&1"):
+            self.allowed(self.MOUNT + tail)
+            self.allowed(self.MOUNT + "true && " + tail)
+
+    def test_a_dot_that_runs_a_file_in_this_shell_is_still_refused(self):
+        for src in (". ~/f 2>&1", ". 2>&1 ~/f", "X=1 . ~/f", "time . ~/f", "time -p . ~/f", "command . ~/f", "command -p . ~/f", "builtin . ~/f", "exec . ~/f",
+                    "if . ~/f; then :; fi", "true && . ~/f", "false || . ~/f", "echo x | . /dev/stdin", "{ . ~/f; }", "( . ~/f )", "! . ~/f",
+                    "while . ~/f; do :; done", "until . ~/f; do :; done", "for i in 1; do . ~/f; done", "case x in x) . ~/f;; esac", "trap '. ~/f' DEBUG",
+                    "eval '. ~/f'", "source ~/f", "coproc . ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+            self.blocked(self.MOUNT + "git diff --stat . 2>&1; " + src, "G")
+
+    def test_a_wrapper_is_skipped_and_the_command_it_starts_is_judged(self):
+        self.allowed(self.MOUNT + "timeout 60 gitleaks detect --no-git --source . 2>&1 | tail -1")
+        self.allowed(self.MOUNT + "nice -n 5 git diff --stat . 2>&1")
+        for src in ("timeout 5 . ~/f 2>&1", "nice -n 5 . ~/f 2>&1", "nohup . ~/f 2>&1", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "bash -c . ~/f 2>&1",
+                    "env . ~/f 2>&1", "sudo . ~/f 2>&1", "timeout 5 sh -c . ~/f 2>&1"):
+            self.blocked(self.MOUNT + src, "G")
+
+    def test_the_option_shapes_stay_allowed(self):
+        self.allowed(self.MOUNT + "gitleaks dir . --no-banner --redact")
+        self.allowed(self.MOUNT + "grep -c . ~/.claude/state/x.md")
+        self.allowed(self.MOUNT + "ls . ~/.claude")
+
+
 if __name__ == "__main__":
     unittest.main()

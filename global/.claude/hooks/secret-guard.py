@@ -2105,16 +2105,36 @@ DOT_ARG_COMMANDS = {"grep", "egrep", "fgrep", "rg", "ls", "du", "wc", "stat", "t
                     "realpath", "basename", "dirname", "readlink"}
 
 
+# sh-drift, 30 Nov 2026 (gitleaks detect --source . 2>&1): a lone dot after any ordinary command word is that command's argument. It runs a file in this shell only where a
+# command starts (the front of a segment, or after an assignment) or after a word that runs its arguments as a command: the keywords and builtins below, the shells (sh -c .
+# reads a file) and xargs, which stay counted so the guard keeps its old fail-closed reading of them. Wrappers that only start the next command (timeout, nice, nohup, ...)
+# are skipped first, so the command they start is the one judged.
+_DOT_RUNNERS = {"time", "command", "builtin", "exec", "eval", "source", "trap", "coproc", "if", "then", "elif", "else", "while", "until", "do", "function", "select",
+                "alias", "unalias", "enable", "set", "shopt", "declare", "typeset", "local", "export", "readonly", "let", "read", "mapfile", "readarray", "hash", "bind",
+                "complete", "compgen", "type", "which", "case", "for", "in", "esac", "fi", "done", "{", "}", "!", "[[", "]]", "[", "((",
+                "xargs", "sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "env", "sudo", "doas", "su", "parallel", "watch", "script"}
+_DOT_WRAPPERS = {"timeout", "nice", "nohup", "stdbuf", "setsid", "ionice", "chrt", "taskset"}
+
+
 def _alias_definer_hit(text):
-    """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x): that dot is not a source."""
+    """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command: of one in DOT_ARG_COMMANDS (grep -c . ~/x), or of any plain command word
+    that is not a keyword or builtin running its arguments (_DOT_RUNNERS): git diff --stat . 2>&1. That dot is not a source."""
     for m in ALIAS_DEFINER.finditer(text):
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
             prefix = text[:m.start()]
-            head = re.split(r"[;&|\n(]", prefix)[-1].split()
+            segment = re.split(r"[;&|\n(){}]", prefix)[-1]
+            head = segment.split()
             while head and re.match(r"[A-Za-z_]\w*=", head[0]):
                 head.pop(0)
-            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n(]", prefix)[-1]):
-                continue
+            while head and os.path.basename(head[0]) in _DOT_WRAPPERS:  # timeout 9 gitleaks ...: judge the command the wrapper starts
+                head.pop(0)
+                while head and re.fullmatch(r"-[\w=.,-]*|\d+[smhd]?", head[0]):
+                    head.pop(0)
+            if head and not re.search(r"[`{$]", segment):
+                word = os.path.basename(head[0])
+                if word in DOT_ARG_COMMANDS or (re.fullmatch(r"[A-Za-z0-9_+.-]+", word) and word not in _DOT_RUNNERS and word not in (".", "..")
+                                                and re.fullmatch(r"[A-Za-z0-9_+./-]+", head[0])):
+                    continue
         return True
     return False
 
