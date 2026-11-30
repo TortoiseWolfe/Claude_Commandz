@@ -91,6 +91,15 @@ class SettingsHookTests(unittest.TestCase):
         for name in ("shell_scrub_prefix.sh", "shell_scrub_wrapper.py", "secret_scrubber.py"):
             self.assertTrue((scripts / name).exists(), f"no copy of {name}")
 
+    def test_report_time_guard_runs_before_a_report_is_written(self):
+        # issue 123 piece 3: refuses a hand-typed time on line 1 of a lane's report.md; the file must be in this repo
+        # and installed (cp, file first) before this entry goes into the live settings
+        self.assertIn(
+            ("Write|Edit|MultiEdit", "python3 -I ~/.claude/hooks/report-time-guard.py"),
+            commands("PreToolUse"),
+        )
+        self.assertTrue((HOOKS_DIR / "report-time-guard.py").exists())
+
     def test_the_four_scripts_are_in_this_repo(self):
         # Other hooks in the file (the private inbox watcher, for one) stay out of this
         # public repo on purpose, so only the four named here are checked.
