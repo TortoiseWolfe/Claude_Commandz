@@ -3161,8 +3161,21 @@ class RuleGDotArgumentIsNotASource(Base):
                     "git add . <(true)", "git add . <<<x", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "env . ~/f 2>&1", "sudo . ~/f 2>&1"):
             self.blocked(self.MOUNT + src, "G")
 
+    def test_review_of_pr_328_round_2_quotes_backslashes_and_ampersand_redirections(self):
+        # the guard reads the command with its quotes and backslashes removed; the dot's tail must be clean as typed too, and a & that starts &> is not a command end
+        for src in (". &>~/o ~/g", ". &>$x ~/g", ". &>\"$o\" ~/g", ". \\2>&1", ". \"2\">/dev/null", ". '>f'", ". 2>&1 \\\n~/g; echo '#'", ". \\\n~/g; echo '#'",
+                    ". 2>&1 \\\n~/g; cat <<<x", "git add . 2>&1 \\\n~/g", ". &>/tmp/o ~/g", ". &>> /tmp/o ~/g", ".\"\" ~/f", ". \"-x\" ; .\"\" ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+        for tail in ("git add . 2>&1 &", "git add . &>/tmp/o", "git add . 2>&1 && ls", "git add . 2>&1\nls"):
+            self.allowed(self.MOUNT + tail)
+
     def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
         sg_hit = sg._alias_definer_hit
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g"))  # the stripped copy of a backslash-newline
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \\2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \"2\">&1"))
+        self.assertFalse(sg_hit("git add . 2>&1", "git add . 2>&1"))
+        self.assertTrue(sg_hit(". &>$x ~/g"))
         self.assertFalse(sg_hit("git add . 2>&1 | tail"))
         self.assertFalse(sg_hit("git add . 2>&1; ls"))
         self.assertFalse(sg_hit("git add . 2>&1"))

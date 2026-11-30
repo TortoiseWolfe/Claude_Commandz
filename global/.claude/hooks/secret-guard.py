@@ -2121,15 +2121,27 @@ def _dot_names_no_file(text, dot_end):
             break
         pos = r.end()
     rest = text[pos:].lstrip(" \t")
-    return rest == "" or rest[0] in ";|&\n)"
+    return rest == "" or rest[0] in ";|\n)" or (rest[0] == "&" and rest[1:2] != ">")  # a & that starts &> is a redirection with a file word after it
 
 
-def _alias_definer_hit(text):
+def _dot_source_matches(text):
+    return [m for m in ALIAS_DEFINER.finditer(text) if re.match(r"[\s;&|(]?\.\s", m.group(0))]
+
+
+def _alias_definer_hit(text, raw=None):
     """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
-    simple redirections (gitleaks detect --source . 2>&1): that dot is not a source."""
+    simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
+    make \\2>&1, "2">f, '>f' or a backslash-newline after the dot read as a redirection or a command end; so the dot is exempt only when its tail is clean in raw
+    (the same command as typed, default text itself) as well, with the same number of dot matches in both so that no match is one the stripping made."""
+    raw = text if raw is None else raw
+    raw_dots = _dot_source_matches(raw)
+    pairs = len(raw_dots) == len(_dot_source_matches(text))
+    index = -1
     for m in ALIAS_DEFINER.finditer(text):
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
-            if _dot_names_no_file(text, m.start() + m.group(0).index(".") + 1):
+            index += 1
+            if pairs and _dot_names_no_file(text, m.start() + m.group(0).index(".") + 1) and \
+                    _dot_names_no_file(raw, raw_dots[index].start() + raw_dots[index].group(0).index(".") + 1):
                 continue
             prefix = text[:m.start()]
             head = re.split(r"[;&|\n(]", prefix)[-1].split()
@@ -2387,12 +2399,14 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # echo and grep (hub cases 1 and 2, 28 Nov 2026); what names an option is looked for in the whole text, as before
     blanked = _blank_data_args(cmd) if wide and not named else None
     trig_bare, trig_decoded = bare, decoded
+    trig_raw = cmd  # the command as typed, for the dot's tail check in _alias_definer_hit (the stripped copies lose the quotes that make a word a file name)
     if blanked is not None:
         trig_bare, trig_decoded = re.sub(r"[\"'\\]", "", blanked), re.sub(r"[\"'\\]", "", gmail_norm(blanked))
+        trig_raw = blanked
     # item 0: no echo text is read for command words when blanking failed either (the | $inuse | of a quoted echo of a ${..} command is not a pipe into a variable)
     setter_text = blanked if blanked is not None else ((_neutral_echo_text(cmd) or cmd) if wide and not named else cmd)
     if not (named or (wide and (_option_setter_hit(setter_text)
-                                or _alias_definer_hit(trig_bare) or _alias_definer_hit(trig_decoded)))):
+                                or _alias_definer_hit(trig_bare, trig_raw) or _alias_definer_hit(trig_decoded, trig_raw)))):
         return False
     possible_only = not named  # an option that is only possible (a variable as the command word), nothing in the text sets one
     ifs = bool(IFS_SET.search(cmd) or IFS_SET_BARE.search(bare))  # any character can split a word then: every /... or ~... inside a word is a start of its own
