@@ -3123,9 +3123,9 @@ class RuleGDotArgumentIsNotASource(Base):
     cd ~/repos/x && S=/tmp/.../scratchpad && timeout 150 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -v $S/p.json:/cfg/p.json:ro -w /app node:20-slim
     npx prettier --check docs/a.md 2>&1 | grep -v "npm notice"; gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up.log
     The lone dot of "--source . 2>&1" was read as the source builtin (a dot, a space and a word), which could define an alias, so the wide glob check was on; with the
-    cd, the "$PWD":/app word could be a glob that starts anywhere, and that was refused. A lone dot is a source only where a command starts (the front of a
-    segment, after an assignment, a keyword or a builtin that runs its arguments: time, command, builtin, exec, trap, eval, if, then, do, {); after an ordinary
-    command word it is that command's argument (git diff --stat . 2>&1, docker build . 2>&1, rsync -a . dest)."""
+    cd, the "$PWD":/app word could be a glob that starts anywhere, and that was refused. The source builtin needs a file word after the dot, so a dot followed only by
+    simple redirections up to the end of its command (git diff --stat . 2>&1, docker build . 2>&1) is not a source, whatever stands before it. Review of PR 328: a rule
+    that judged the command word before the dot failed open (find -exec sh -c, ssh, strace, an unread timeout option, a redirection before the dot, a function)."""
     MOUNT = 'cd ~/repos/x && docker run --rm -v "$PWD":/app -w /app node:20-slim ls; '
     REAL = ("cd ~/repos/.worktrees/ScriptHammer--fork-carries && S=/tmp/claude-1000/-home-turtle-wolfe-repos-ScriptHammer/01c17f88/scratchpad && timeout 150 docker run "
             "--rm --user $(id -u):$(id -g) --cpus 2 --memory 2g -v \"$PWD\":/app -v $S/prettierrc.json:/cfg/prettierrc.json:ro -w /app node:20-slim npx --yes prettier@3 "
@@ -3135,9 +3135,11 @@ class RuleGDotArgumentIsNotASource(Base):
     def test_the_sh_drift_command_is_allowed(self):
         self.allowed(self.REAL)
 
-    def test_a_dot_after_an_ordinary_command_word_is_an_argument(self):
+    def test_a_dot_followed_only_by_redirections_names_no_file(self):
         for tail in ("gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1", "git diff --stat . 2>&1 | tail -3", "docker build . 2>&1 | tail -2",
-                     "rsync -a . /tmp/dest 2>/dev/null", "find . 2>/dev/null | head -3", "du -sh . 2>&1", "tar -C . -cf /tmp/x.tar a 2>&1", "git add . 2>&1"):
+                     "find . 2>/dev/null | head -3", "du -sh . 2>&1", "git add . 2>&1", "git add . ; ls", "git add . >/dev/null 2>&1 && ls", "git add . &>/tmp/o",
+                     "sometool --opt . 2>&1", "timeout -s KILL 5 gitleaks detect --source . 2>&1", "timeout 1.5 gitleaks detect --source . 2>&1", "git add . >> /tmp/o 2>&1",
+                     "(git add . 2>&1)"):
             self.allowed(self.MOUNT + tail)
             self.allowed(self.MOUNT + "true && " + tail)
 
@@ -3149,12 +3151,25 @@ class RuleGDotArgumentIsNotASource(Base):
             self.blocked(self.MOUNT + src, "G")
             self.blocked(self.MOUNT + "git diff --stat . 2>&1; " + src, "G")
 
-    def test_a_wrapper_is_skipped_and_the_command_it_starts_is_judged(self):
-        self.allowed(self.MOUNT + "timeout 60 gitleaks detect --no-git --source . 2>&1 | tail -1")
-        self.allowed(self.MOUNT + "nice -n 5 git diff --stat . 2>&1")
-        for src in ("timeout 5 . ~/f 2>&1", "nice -n 5 . ~/f 2>&1", "nohup . ~/f 2>&1", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "bash -c . ~/f 2>&1",
-                    "env . ~/f 2>&1", "sudo . ~/f 2>&1", "timeout 5 sh -c . ~/f 2>&1"):
+    def test_review_of_pr_328_a_dot_with_a_file_word_after_it_is_counted_whatever_comes_before(self):
+        # a program that runs a shell, a wrapper with an option, a redirection or a function before the dot: the file word after it still makes it a source
+        for src in ("strace -f bash -c '. ~/f; true'", "find . -exec sh -c '. ~/f; true' \\;", "ssh localhost '. ~/f; true'", "unshare -r sh -c '. ~/f'",
+                    "flock /tmp/l sh -c '. ~/f'", "docker exec c sh -c '. ~/f'", "tmux new-session '. ~/f; true'", "timeout 1.5 bash -c '. ~/f; true'",
+                    "timeout -s KILL 5 bash -c '. ~/f; true'", "taskset -c 0-3 bash -c '. ~/f'", "stdbuf -o L bash -c '. ~/f'", "timeout --signal TERM 5 bash -c '. ~/f'",
+                    "2>&1 . ~/f", ">&2 . ~/f", "1>&2 . ~/f", ">|out . ~/f", "rbash -c '. ~/f'", "git() { \"$@\"; }; git . ~/f 2>&1", "function git { \"$@\"; }; git . ~/f",
+                    "grep() { \"$@\"; }; grep . ~/f", "sometool --opt . ~/f 2>&1", "git add . 2>&1 ~/f", "git add . 2>&1 $x", "git add . >$x", "git add . >~/o",
+                    "git add . <(true)", "git add . <<<x", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "env . ~/f 2>&1", "sudo . ~/f 2>&1"):
             self.blocked(self.MOUNT + src, "G")
+
+    def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
+        sg_hit = sg._alias_definer_hit
+        self.assertFalse(sg_hit("git add . 2>&1 | tail"))
+        self.assertFalse(sg_hit("git add . 2>&1; ls"))
+        self.assertFalse(sg_hit("git add . 2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1 x"))
+        self.assertTrue(sg_hit("2>&1 . ~/f"))
+        self.assertTrue(sg_hit("git add . >$x"))
+        self.assertTrue(sg_hit("git add . 2>&1 | tail; . ~/f"))
 
     def test_the_option_shapes_stay_allowed(self):
         self.allowed(self.MOUNT + "gitleaks dir . --no-banner --redact")
