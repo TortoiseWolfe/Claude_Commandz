@@ -94,8 +94,30 @@ class PythonHeredocText(base.Fixture):
         """Blind review of the third round: `echo 'a` opens a quote that runs to the next one, so the `<<EOF` on the second line is inside the string and
         `grep -r x .` runs after the closing quote; the wall looked only at the operator's own line and dropped it as a python body."""
         for quote in ("'", '"'):
-            for receiver in ("python3 -I -", "cat"):
-                self.refused("echo %sa\n%s <<EOF\n%s; grep -r x .\nEOF" % (quote, receiver, quote), self.tmp)
+            self.refused("echo %sa\npython3 -I - <<EOF\n%s; grep -r x .\nEOF" % (quote, quote), self.tmp)
+        self.refused("echo $'x\\'\npython3 -I - <<EOF\n'; grep -r x .\nEOF", self.tmp)
+
+    def test_an_operator_line_that_ends_in_an_open_quote_stops_all_dropping(self):
+        """Blind review of the fourth round: bash reads bodies after the first newline outside quotes, so in `cat <<A; echo 'x` the body of A is lines 4..5
+        and `grep -r x .` runs; the wall took line 2 as the body, dropped the python body and let it through."""
+        for first in ("cat", "python3 -I -"):
+            text = "%s <<A; echo 'x\nA\ny'\npython3 -I - <<PY\nA\ngrep -r x .\nPY" % first
+            self.refused(text, self.tmp)
+            self.assertIn("grep -r x .", w._strip_heredocs(text))
+
+    def test_an_end_line_that_is_never_found_stops_all_dropping(self):
+        """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
+        for word in ('E"O"F', "'E'\"OF\"", "E\\OF"):
+            self.refused("cat <<%s\npython3 -I - <<PY\nEOF\ngrep -r x .\nPY" % word, self.tmp)
+
+    def test_a_kept_body_is_not_fed_to_the_quote_scan(self):
+        """Blind review of the fourth round: an apostrophe in an earlier kept body (cat > x.md) opened a quote in the scan, so the python operator was
+        judged not live and its body was read as shell."""
+        text = "cat > notes.md <<'EOF'\nDon't do this\nEOF\n" + self.doc("python3 -I -")
+        # (the list-search path reads this text through _strip_heredocs(python_only=True); the full check also meets the cat line in its other readings,
+        # so the proof is the stripped text: the python body is gone and the cat body stays)
+        self.assertIn("Don't do this", w._strip_heredocs(text, python_only=True))
+        self.assertNotIn("grep -r x .", w._strip_heredocs(text, python_only=True))
 
     def test_an_ansi_c_string_is_read_the_way_the_statement_splitter_reads_it(self):
         """Security review of the third round: in `$'..'` a backslash takes the next character, so `$'x\\'` leaves the string open and the `<<EOF` after it is

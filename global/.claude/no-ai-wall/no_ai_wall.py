@@ -662,29 +662,34 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         return command
     lines = command.split("\n")
     out, i = [], 0
+    scan = []  # only the lines a shell reads (plain lines, operator lines, end lines): no heredoc body, kept or dropped, enters a quote scan
     while i < len(lines):
         line = lines[i]
         out.append(line)
+        scan.append(line)
         i += 1
         m = _HEREDOC.search(line)
         if not m:
             continue
+        if not _operator_is_live("\n".join(scan) + "\n"):
+            # the operator's line ends inside an open quote: bash reads no body before the first newline outside it, so where bodies start is not ours to say (blind review of #367)
+            out.extend(lines[i:])
+            break
         end = next(g for g in m.groups()[1:] if g is not None)
         j = i
         while j < len(lines) and (lines[j].lstrip("\t") if m.group(1) else lines[j]) != end:
             j += 1
-        if j >= len(lines):
-            continue
+        if (j >= len(lines)
+                or line[m.end():m.end() + 1] not in ("", " ", "\t", "|", ";", "&", "<", ">", ")")  # text glued to the end word (<<E"O"F is the word EOF to bash)
+                or (m.group(3) is not None and "\\" in m.group(3))  # bash drops the backslash of a double-quoted end word
+                or line[m.end():].rstrip().endswith("\\")):  # a line continuation: the body starts after its last line
+            # where this body ends is not ours to say: the rest stays verbatim and no later body is dropped (blind review of #367)
+            out.extend(lines[i:])
+            break
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
-        if line[m.end():m.end() + 1] not in ("", " ", "\t", "|", ";", "&", "<", ">", ")"):
-            receiver = None  # text glued to the end word (<<E"O"F is the word EOF to bash): where the body ends is not ours to say, so it is kept and judged (security review of #367)
-        # (a quote opened on an earlier line runs on to this one: the text kept so far, bodies already dropped left out, counts as well; blind review of #367)
-        if not _operator_is_live("\n".join(out[:-1] + [line[:m.start()]])):
+        # (a quote opened on an earlier line runs on to this one: only the shell lines kept so far count, never a heredoc body; blind review of #367)
+        if not _operator_is_live("\n".join(scan[:-1] + [line[:m.start()]])):
             receiver = None  # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body (security review of #367)
-        if m.group(3) is not None and "\\" in m.group(3):
-            receiver = None  # bash drops the backslash of a double-quoted end word (<<"E\$F" ends at a line E$F), so the end line is not the one we found: keep and judge the body
-        if line[m.end():].rstrip().endswith("\\"):
-            receiver = None  # a line continuation after the operator: the command line goes on, and the body starts after its last line, not at the next one
         if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
             receiver = None
         if receiver:
@@ -705,6 +710,7 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         else:
             out.extend(lines[i:j + 1])
             i = j + 1
+        scan.append(lines[j])
     return "\n".join(out)
 
 
