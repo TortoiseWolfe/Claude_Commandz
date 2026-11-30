@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The one machine-written record of which code engines are out of usage, read by the dispatcher and by lane.sh.
 
-Usage: engine_blocks.py until ENGINE | phrase ENGINE | show | block ENGINE --until "D Mon YYYY H:MM AM" --evidence "..." --source TEXT [--note TEXT] | clear ENGINE --evidence "..." --source TEXT [--force]
+Usage: engine_blocks.py until ENGINE | phrase ENGINE | reset ENGINE (epoch of its next daily reset, 0 when it has none) | show | block ENGINE --until "D Mon YYYY H:MM AM" --evidence "..." --source TEXT [--note TEXT] | clear ENGINE --evidence "..." --source TEXT [--force]
 Use when: ask whether an engine (agy, codex, copilot, opencode) is blocked and until when; record a usage-limit block; clear a block after a clean run.
 
 File: $AFA_ENGINE_BLOCKS, else ~/.claude/state/engine-blocks.json: {"<engine>": {"until": epoch, "evidence": epoch, "source": text, "note": text}}.
@@ -119,6 +119,26 @@ def phrase(engine, now=None):
     return "until %s returns on %s" % (NAMES.get(engine, engine), _when(u))
 
 
+# Engines with a published daily reset, as (hour, minute) Eastern: Gemini (agy) 3:00 AM, OpenRouter (opencode) 8:00 PM.
+# The others have no daily reset to wait for (token study item 5).
+RESETS_EASTERN = {"agy": (3, 0), "opencode": (20, 0)}
+
+
+def next_reset(engine, now=None):
+    """Epoch seconds of the engine's next daily reset after now, or 0 when it has none."""
+    if engine not in RESETS_EASTERN:
+        return 0
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    now = time.time() if now is None else now
+    tz = ZoneInfo("America/New_York")
+    hour, minute = RESETS_EASTERN[engine]
+    at = datetime.fromtimestamp(now, tz).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if at.timestamp() <= now:
+        at = (at + timedelta(days=1)).replace(hour=hour, minute=minute)
+    return int(at.timestamp())
+
+
 def show(now=None):
     now = time.time() if now is None else now
     lines = []
@@ -162,6 +182,9 @@ def main(argv):
             return 0
         if cmd in ("until", "phrase") and len(rest) == 1:
             print(int(until(rest[0])) if cmd == "until" else phrase(rest[0]))
+            return 0
+        if cmd == "reset" and len(rest) == 1:
+            print(next_reset(rest[0]))
             return 0
         if cmd in ("block", "clear") and rest:
             engine = rest[0]
