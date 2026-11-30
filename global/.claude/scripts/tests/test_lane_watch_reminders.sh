@@ -319,9 +319,16 @@ su_try 'STEP-FOR-JONATHAN run !bash ~/.claude/scripts/launch.sh in a terminal' "
 su_try 'STEP-FOR-JONATHAN run the launcher in a terminal, then read its last printed line: RESULT: PASS' "$TMP/su-out19"
 su_try 'STEP-FOR-JONATHAN: click the button, you do not need to run anything' "$TMP/su-out20"
 su_try 'STEP-FOR-JONATHAN run it now! RESULT: PASS' "$TMP/su-out21"
-if ! su_flagged "$TMP/su-out16" && ! su_flagged "$TMP/su-out17" && su_flagged "$TMP/su-out18" && su_flagged "$TMP/su-out19" && su_flagged "$TMP/su-out20" && su_flagged "$TMP/su-out21"; then
-  echo "ok   a terminal step with a ! command and a verdict line passes with no link; a command alone, a verdict alone, a colon in the first word and a trailing ! are sent back"
-else echo "FAIL terminal step: cmd+verdict=$(cat "$TMP/su-out16") cmd2=$(cat "$TMP/su-out17") cmd-only=$(cat "$TMP/su-out18") verdict-only=$(cat "$TMP/su-out19")"; failures=$((failures + 1)); fi
+su_try 'STEP-FOR-JONATHAN 7:05 PM | run `!python3 global/.claude/scripts/install_docker_first_guard.py` in a terminal, done when its last line says PASS' "$TMP/su-out22"
+su_try 'STEP-FOR-JONATHAN run (!bash ~/x/launch.sh) and read RESULT: PASS' "$TMP/su-out23"
+su_try 'STEP-FOR-JONATHAN RESULT: PASS is what you read after you run the launcher' "$TMP/su-out24"
+if ! su_flagged "$TMP/su-out16" && ! su_flagged "$TMP/su-out17" && su_flagged "$TMP/su-out18" && su_flagged "$TMP/su-out19" && su_flagged "$TMP/su-out20" && su_flagged "$TMP/su-out21" \
+   && ! su_flagged "$TMP/su-out22" && ! su_flagged "$TMP/su-out23" && su_flagged "$TMP/su-out24"; then
+  echo "ok   a terminal step with a ! command (plain, in backticks or brackets) and a verdict after it (RESULT: PASS or a bare PASS) passes with no link; a command alone, a verdict alone or first, a colon in the first word and a trailing ! are sent back"
+else echo "FAIL terminal step: cmd+verdict=$(cat "$TMP/su-out16") cmd2=$(cat "$TMP/su-out17") cmd-only=$(cat "$TMP/su-out18") verdict-only=$(cat "$TMP/su-out19") colon=$(cat "$TMP/su-out20") bang=$(cat "$TMP/su-out21") backtick=$(cat "$TMP/su-out22") paren=$(cat "$TMP/su-out23") verdict-first=$(cat "$TMP/su-out24")"; failures=$((failures + 1)); fi
+# The note a sent-back lane gets names the terminal-step form too, so it is not pushed to invent a link (the issue 202 failure).
+su_try 'STEP-FOR-JONATHAN click the button' "$TMP/su-out25"
+if grep -q 'command to run starting with !' "$SEND_LOG" && grep -q 'Never invent a link' "$SEND_LOG"; then echo "ok   the send-back note names the terminal-step form (a ! command and a verdict line)"; else echo "FAIL send-back note: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 rm -rf "$su_dir" "$rc_home/.config/afa"; rm -f "$rl_dir"/.stepurl-*
 
 # 11 Nov 2026: a lane wrote that all 12 of its items were done after 12 minutes when 3 were. A line 1 that says the work is finished (DONE, QUEUE
