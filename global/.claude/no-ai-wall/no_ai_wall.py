@@ -618,6 +618,29 @@ def _python_reads_its_heredoc(before, body, after=""):
             and not _code_commands(body) and not _PYTHON_STARTS_A_PROGRAM.search(body))
 
 
+def _operator_is_live(before):
+    """False when the text before a `<<` leaves it inside a comment (an unquoted # that starts a word) or inside an open quote: bash starts no heredoc there."""
+    sq = dq = False
+    i, n = 0, len(before)
+    while i < n:
+        c = before[i]
+        if c == "\\" and not sq:
+            i += 2
+            continue
+        if sq:
+            sq = c != "'"
+        elif dq:
+            dq = c != '"'
+        elif c == "'":
+            sq = True
+        elif c == '"':
+            dq = True
+        elif c == "#" and (i == 0 or before[i - 1] in " \t;&|()"):
+            return False
+        i += 1
+    return not (sq or dq)
+
+
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
     """The command without the bodies of heredocs whose text no shell reads (see _heredoc_is_data). A heredoc with no terminator line, or
     one handed to a shell (`bash <<EOF`, `cat <<EOF | sh`), keeps its body: it is judged as the commands it is. The bodies of heredocs an
@@ -643,6 +666,8 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
         if line[m.end():m.end() + 1] not in ("", " ", "\t", "|", ";", "&", "<", ">", ")"):
             receiver = None  # text glued to the end word (<<E"O"F is the word EOF to bash): where the body ends is not ours to say, so it is kept and judged (security review of #367)
+        if not _operator_is_live(line[:m.start()]):
+            receiver = None  # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body (security review of #367)
         if m.group(3) is not None and "\\" in m.group(3):
             receiver = None  # bash drops the backslash of a double-quoted end word (<<"E\$F" ends at a line E$F), so the end line is not the one we found: keep and judge the body
         if line[m.end():].rstrip().endswith("\\"):

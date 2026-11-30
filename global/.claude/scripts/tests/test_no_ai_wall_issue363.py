@@ -82,6 +82,14 @@ class PythonHeredocText(base.Fixture):
             self.refused("%s <<EOF \\\n; grep -r x .\nprint(1)\nEOF" % receiver, self.tmp)
         self.refused("python3 -I - <<EOF \\  \n; grep -r x .\nprint(1)\nEOF", self.tmp)
 
+    def test_a_heredoc_operator_in_a_comment_or_a_quote_is_no_heredoc(self):
+        """Security review of the second fix: bash reads no heredoc in `python3 - # <<EOF` (a comment) or `echo "x <<EOF"` (a quote), so the lines below
+        run as commands; the wall found the operator by pattern and dropped them as its body."""
+        for head in ("python3 -I - # <<EOF", "python3 -I - #<<EOF", 'echo "x <<EOF"', "echo 'x <<EOF'", "cat # note <<EOF", "echo a; python3 - # <<EOF"):
+            self.refused("%s\ngrep -r x .\nEOF" % head, self.tmp)
+        self.allowed(self.doc("python3 -I -", after=" # a trailing note"), self.tmp)
+        self.allowed("echo a#b; " + self.doc("python3 -I -"), self.tmp)
+
     def test_python_piped_into_a_shell_is_still_read_as_its_receiver_gets_it(self):
         for after in (" | bash", " | sh", " | xargs"):
             self.refused(self.doc("python3 -I -", after=after), self.tmp)
