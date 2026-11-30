@@ -25,6 +25,12 @@ If the working directory is ~/repos (the private hub repo TortoiseWolfe/workspac
 
    Then start this session's running hand-off file now: copy the open items from the newest ~/.claude/state/hub-handoff-*.md into hub-handoff-<date>-<HHMM>.md (date `+%Y-%m-%d`, time `+%H%M`), and update it after every finished item. The context warning looks for a hub-handoff file newer than 30 minutes from 100K on and nags when there is none (issue 227).
 
+   Then read the page's "Deadlines" section (its first section: grant and contest dates inside 14 days, from `hub/deadlines.tsv`). Every row there gets an owner and a next step this turn, before client mail (Jonathan, 30 Nov: "don't let one sneak up last minute next time"):
+   - Lane work: start the lane, then `~/.claude/scripts/muse_poll_record.sh deadline set <id> owner <lane>`.
+   - A step for Jonathan: put it to him as one step on his screen through the hub, with a `Question:` line that carries the row id.
+   - A step for Hatch: a `[CC>MUSE]` note, and a `Waiting on Hatch:` line that carries the row id.
+   - A row marked PASSED: ask about it in this turn, then `deadline set <id> state done` or `state dropped`. A new date told to us goes in with `deadline add` (it queues its own Job line); `deadline list` shows the open rows.
+   The page says "hub/deadlines.tsv missing" when the list is gone: create it from the seed, then carry on.
 6. Absorb client mail, right after the lane check. New client mail should reach Jonathan without him saying so.
    Client talk: lines go to the coop-mail lane (type the ids into it); a reply in Talk posts only on Jonathan's typed word; tick with `~/.claude/scripts/muse_poll_record.sh client-seen "<ids>" --fyi` (or `--reply <draft id>` or `--card <Deck number or issue URL>` when something is owed; a bare tick is refused, because seen is not handled). The self address and client label come from private `~/.config/afa/channel-watch.json`, not this public backup.
    - Runs only when `~/.config/afa/machine` says NX-01; the tower skips this whole step (NX-01 answers clients).
