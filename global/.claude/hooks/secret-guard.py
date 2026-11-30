@@ -958,7 +958,10 @@ def _dot_sources(text):
     as that word; text that does not split (an open quote) reads as a source."""
     for m in _DOT_WORD.finditer(text):
         prefix = text[:m.start()]
-        prefix = prefix[max(prefix.rfind(c) for c in ";&|({\n") + 1:]
+        # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319)
+        cut = max((k for k, ch in enumerate(prefix)
+                   if ch in ";({\n" or (ch in "&|" and not (k and prefix[k - 1] in "<>") and not (ch == "&" and prefix[k + 1:k + 2] == ">"))), default=-1)
+        prefix = prefix[cut + 1:]
         try:
             toks = shlex.split(prefix, posix=True)
         except ValueError:
@@ -966,9 +969,9 @@ def _dot_sources(text):
         i = 0
         while i < len(toks):
             t = toks[i]
-            if t in _DOT_KEYWORDS or (t.startswith("-") and i and (toks[i - 1] in ("time", "!") or toks[i - 1].startswith("-"))) or re.match(r"[A-Za-z_]\w*\+?=", t) or re.match(r"\d*[<>]", t) and len(t) > 1 and not re.fullmatch(r"\d*[<>]+&?", t):
+            if t in _DOT_KEYWORDS or (t.startswith("-") and i and (toks[i - 1] in ("time", "!") or toks[i - 1].startswith("-"))) or re.match(r"[A-Za-z_]\w*\+?=", t) or re.match(r"(?:\d*|&)[<>]", t) and len(t) > 1 and not re.fullmatch(r"(?:\d*|&)[<>]+&?", t):
                 i += 1
-            elif re.fullmatch(r"\d*[<>]+&?", t):
+            elif re.fullmatch(r"(?:\d*|&)[<>]+&?", t):
                 i += 2  # a redirect operator on its own: the word after it is its target
             else:
                 break
@@ -980,7 +983,8 @@ def _dot_sources(text):
 def _echo_shadowed(cmd):
     """True when the command could redefine echo or printf (a function, alias, eval, source, builtin toggle). Searched on the text with quotes
     and backslashes removed, so al""ias, al\\ias and 'alias' are seen as alias."""
-    return bool(ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(re.sub(r"[\"'\\]", "", cmd)) or _dot_sources(cmd))
+    flat = re.sub(r"[\"'\\]", "", cmd)
+    return bool(ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(flat) or _dot_sources(cmd) or _dot_sources(flat))  # (."" ./f and \. ./f are the source command)
 
 
 def _echo_line_is_data(text):
@@ -1242,19 +1246,65 @@ def _name_changed_earlier(text):
     return bool(_echo_shadowed(text) or NAME_SHADOW.search(text) or NAME_SHADOW.search(flat) or _NAME_CHANGE_VARS.search(text) or _NAME_CHANGE_VARS.search(flat))
 
 
+def _group_text(text):
+    """Text with what cannot open or close a group taken out, read left to right the way bash reads it: a backslash and the character after it (a backslash-newline
+    is dropped), single-quoted text, double-quoted text and ${..} become a space. Third review of PR 319: reading the escapes after the quotes let `\\'` open a fake string."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            if text[i + 1:i + 2] != "\n":
+                out.append(" ")
+            i += 2
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j >= 0:
+                out.append(" ")
+                i = j + 1
+                continue
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if j < n:
+                out.append(" ")
+                i = j + 1
+                continue
+        elif c == "$" and text[i + 1:i + 2] == "{":
+            j = text.find("}", i + 2)
+            if j >= 0:
+                out.append(" ")
+                i = j + 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _open_compound(text):
     """Issue 265, gap 2: True when the lines before a heredoc leave a group, subshell, process substitution or loop open (`{` alone on a line, `(`, `bash < <(`,
     for ... do), or the count does not come out even or holds a case. What the heredoc prints can then be fed on by a later line (`} | bash`, `) | sh`, `done | bash`),
     which the line holding the operator does not show, so the heredoc is not read as stored text. Quoted text and ${..} are taken out first."""
-    # a backslash-escaped character (\) \} \;) is an ordinary word character, not a bracket or a separator (second review of PR 319)
-    flat = re.sub(r"\\.", " ", re.sub(r"\$\{[^{}]*\}", " ", re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", " ", text)))
+    flat = _group_text(text)
     if re.search(r"(?<![\w.-])case(?![\w.-])", flat):
         return True
     depth = 0
     cmdpos = True  # a word stands where a command can start: only there is `}`, `fi` or `done` a closer, and `{` an opener (`{ : }` leaves the group open)
+    grace = 0      # coproc [NAME] { ... }: the group may open on the word after the name
+    kw = False     # after time or !, option words (-p, --) leave the command position where it is
     for tok in re.findall(r"\n|[(){};&|]|[^\s(){};&|<>]+", flat):
+        was_grace = grace
+        if kw and cmdpos and tok.startswith("-"):
+            continue
+        kw = False
+        if grace and tok == "{":
+            depth += 1
+            cmdpos, grace = True, 0
+            continue
         if tok in ("\n", ";", "&", "|"):
             cmdpos = True
+            grace = 0
         elif tok == "(":
             depth += 1
             cmdpos = True
@@ -1267,12 +1317,15 @@ def _open_compound(text):
         elif cmdpos and tok in ("}", "fi", "done"):
             depth -= 1
             cmdpos = False
-        elif cmdpos and tok in ("then", "do", "else", "elif", "!", "time"):
-            pass
-        elif tok in ("{", "}", "(", ")"):
-            cmdpos = False
+        elif cmdpos and tok in ("then", "do", "else", "elif", "!", "time", "coproc"):
+            kw = tok in ("!", "time")
+            if tok == "coproc":
+                grace = 2
         else:
             cmdpos = False
+        if was_grace and tok not in ("\n", ";", "&", "|", "(", ")"):
+            grace = was_grace - 1
+            cmdpos = grace > 0
     return depth != 0
 
 
@@ -1286,13 +1339,17 @@ _SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 
 _CODE_RUNNERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "awk", "gawk", "mawk", "sh", "bash", "dash", "zsh", "ksh"})
 _WRITE_VERBS = re.compile(r"copy|move|link|rename|replace|write|open\s*\(|shutil|\bcp\b|\bmv\b|\bln\b|\binstall\b|\btee\b|\bdd\b|\bcurl\b|\bwget\b|\bsystem\b|\bexec"
-                          r"|\bpopen\b|subprocess|spawn|>")
+                          r"|\bpopen\b|subprocess|spawn|>"
+                          # a program that builds its calls from strings or loads a module can name a write without the word (third review of PR 319)
+                          r"|getattr|__|\bimport\b|\brequire\b|\beval\b|\bchr\s*\(|base64|decode|\bload\b|\bglob\b|\bsym")
 
 
 def _runs_code_that_writes(words, stdin_counts=True):
     """Second review of PR 319, gap 1 inside one call: an interpreter or shell whose program text (a -c or -e string, an awk program) names a copy, move, link,
     write or run, or that reads its program from stdin or a heredoc, can plant a file under a storing tool's name without any word on the PLANT_WRITERS list. The
-    rule rests on what the program text says, not on a name list; a script file that is only named (python3 x.py) is read across calls by _path_shadows_tool."""
+    rule rests on what the program text says, not on a name list. KNOWN GAP, accepted: a script file that is only named (python3 x.py) is not read; if an earlier call
+    wrote it, _path_shadows_tool sees a plant that already stands, but a plant the script makes in this same call is not seen (reading every script run would refuse
+    nearly every ordinary command)."""
     for i, w in enumerate(words):
         runner = re.sub(r"[\d.]+$", "", os.path.basename(w))
         if runner not in _CODE_RUNNERS:
@@ -1325,6 +1382,14 @@ def _could_plant_tool(text, prior=None):
             return True
         targets = [w.split("=", 1)[1] if w.startswith("--target-directory=") else w for w in words[1:] if not w.startswith(("-", "<")) or w.startswith("--target-directory=")] if writer else []
         targets += re.findall(r">>?[ \t]*([^\s;&|<>]+)", seg)
+        # third review of PR 319: an output option names a written file whatever the command is (cc -o X, curl -o X, wget -O X, gcc --output=X, dd of=X)
+        for k, w in enumerate(words):
+            if w in ("-o", "-O", "--output", "--output-file", "--output-document") and k + 1 < len(words):
+                targets.append(words[k + 1])
+            elif w.startswith(("--output=", "--output-file=", "--output-document=", "of=")):
+                targets.append(w.split("=", 1)[1])
+        home = os.path.expanduser("~")
+        targets = [t.replace("${HOME}", home).replace("$HOME", home) for t in targets]  # $HOME is known, so a folder under it is read as written out
         if writer and any(os.path.basename(t) in _SHELL_NAMES for t in targets):
             return True  # a shell copied or linked to somewhere: it is a tool under another name
         for t in targets:

