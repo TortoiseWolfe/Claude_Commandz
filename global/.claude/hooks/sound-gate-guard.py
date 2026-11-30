@@ -60,7 +60,8 @@ YES_FOLDER = re.compile(r"state/sound-yes|SOUND_YES_DIR|/sound-yes(?:/|$|[\s\"']
 GITHUB_REMOTE_LINE = re.compile(r"^\S+\s+(?:https?://(?:[^@/\s]+@)?|ssh://git@|git@)github\.com[/:][\w.-]+/[\w.-]+?(?:\.git)?/?\s+\((?:fetch|push)\)\s*$")
 GITHUB_URL = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?=[/\s\"'#?]|$)")
 MESSAGE_FLAG = re.compile(r"(?:^|\s)(?:-m|--message|-b|--body|--title|--notes|--comment)(?:\s+|=)$")
-WORD_SPLIT =re.compile(r"[\s\"';&|()<>=,`]+")
+GIT_OR_GH_SEGMENT = re.compile(r"[\s(]*(?:[A-Za-z_]\w*=\S*\s+)*(?:git|gh)(?:\.exe)?\s")
+WORD_SPLIT = re.compile(r"[\s\"';&|()<>=,`]+")
 READ_ONLY = {"ls", "cat", "stat", "head", "tail", "wc", "grep", "sha256sum", "jq", "test", "file", "du", "echo", "printf"}
 FLAGS_WITH_VALUE = {"-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit"}
 TIMEOUT = 20
@@ -207,11 +208,25 @@ def api_merge(lib, part, cwd):
 
 def mask_messages(command):
     """Blank a quoted string that is only message text: the value of -m, --message, -b, --body, --title, --notes or --comment (a commit message,
-    a comment, a pull request body). Not after echo, printf or -c, which can run what they hold; a double-quoted string that runs a command
-    ($( or a backtick) is kept. Same length, so every position in the command still lines up."""
+    a comment, a pull request body), but only in a command that starts with git or gh. Never after echo, printf, bash -c, watch, xargs or any
+    other program that can run what it is given; a double-quoted string that runs a command ($( or a backtick) is kept; so is everything when
+    the command holds a heredoc, or the string spans lines, or a # comment came first on the line. Same length, so every position in the command still lines up."""
     def blank(m):
         text = m.group(0)
-        if not MESSAGE_FLAG.search(command[:m.start()]) or (text[0] == '"' and ("$(" in text or "`" in text)):
+        before = command[:m.start()]
+        if not MESSAGE_FLAG.search(before) or (text[0] == '"' and ("$(" in text or "`" in text)):
+            return text
+        # A heredoc body or a string that spans lines is where our quote pairing and the shell's can differ; read those in full.
+        if "<<" in command or "\n" in text:
+            return text
+        # The flag must belong to a git or gh command (not bash -c -b '...', watch -b '...'): the command segment this string sits in starts with
+        # git or gh. Earlier quoted text is blanked first so a ; or | inside it does not cut the segment. A # earlier on the line makes the rest
+        # a shell comment, whose quote marks are not quotes, so nothing there is blanked.
+        seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
+        line = seen[seen.rfind("\n") + 1:]
+        if re.search(r"(?:^|\s)#", line):
+            return text
+        if not GIT_OR_GH_SEGMENT.match(seen[segment(seen, len(seen))[0]:]):
             return text
         return "Q" * len(text)
     return QUOTED.sub(blank, command)

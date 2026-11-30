@@ -237,7 +237,15 @@ class Merges(Base):
                     "git commit -m \"$(gh pr merge 7 -R %s)\"" % STAGE, "git commit -m \"`gh pr merge 7 -R %s`\"" % STAGE,
                     "git commit -m 'x' && gh pr merge 7 -R %s" % STAGE, "git commit -m 'x'; gh pr merge 7",
                     "gh pr merge 7 -R %s -b 'note'" % STAGE, "gh pr merge -b 'note' 7 -R %s" % STAGE,
-                    "git -c alias.go='!gh pr merge 7 -R %s' go" % STAGE):
+                    "git -c alias.go='!gh pr merge 7 -R %s' go" % STAGE,
+                    # a message flag that belongs to a program that runs its argument, not to git or gh
+                    "bash -c -b 'gh pr merge 7 -R %s'" % STAGE, "watch -b 'gh pr merge 7 -R %s'" % STAGE, "xargs -b 'gh pr merge 7 -R %s'" % STAGE,
+                    "eval --body 'gh pr merge 7 -R %s'" % STAGE,
+                    # quote marks inside a shell comment are not quotes
+                    "true # -m '\ngh pr merge 7 -R %s\ntrue # '" % STAGE, "git status # -m '\ngh pr merge 7 -R %s\n# '" % STAGE,
+                    # a heredoc body, or a message that spans lines, is read in full
+                    "cat <<EOF\ngit commit -m '\nEOF\ngh pr merge 7 -R %s\necho '" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
