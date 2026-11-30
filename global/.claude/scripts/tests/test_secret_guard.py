@@ -3844,6 +3844,12 @@ class RuleGBandTracksGrepWithPython(Base):
         for c in ('echo a.tar | xargs tar -x -C $D', 'ls | xargs -n1 tar -x -C $D', 'find . -name "*.tar" -exec tar -x -C $D {} \\;', 'parallel tar -x -C $D ::: a.tar'):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")
 
+    def test_an_archiver_inside_a_quoted_word_of_git_or_an_archiver_named_elsewhere_does_not_hide_its_c(self):
+        """Security review of PR 365: git's own -C is skipped, and the archiver word of one group never decides for another group's -C."""
+        for c in ('git -c core.pager="tar czf o.tgz -C $D ." log', 'env X=tools/zip bash -c "tar czf o.tgz -C $D ."', 'make -f x CMD="tar czf o.tgz -C $D ." all',
+                  'env X=tools/zip sh -c "tar czf o.tgz -C $D ."'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+
     def test_a_c_in_front_of_an_archiver_wrapper_is_still_refused(self):
         for c in ('env -C $D tar czf o.tgz .', 'nice -n 5 tar czf o.tgz -C $D .', 'FOO=1 tar czf o.tgz -C $D .', 'env tar czf o.tgz -C $D .'):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")

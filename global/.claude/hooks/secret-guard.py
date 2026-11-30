@@ -1060,18 +1060,23 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
 
     # (only for the archivers, whose -C names the folder they pack: git -C DIR status and make -C DIR only run in DIR and print nothing of the files under it)
     # (the archiver is read past NAME=value words and an env wrapper: FOO=1 tar czf o -C $D . and env -i tar czf o -C $D . are the same command as tar czf o -C $D .)
-    ai = _archiver_index(words)
-    alead = os.path.basename(words[ai]) if ai < len(words) else ""
-    # Blind review of PR 365: a -C is an archiver's only when it and the archiver word stand in the same group of words (the segment's own words, or the pieces of
-    # one spaced word), and never when the command itself is git or make, whose -C runs the command in DIR and reads nothing of it (git -C "$WT" add tools/zip)
+    # Blind review of PR 365 and its security review: a -C is an archiver's only when it and an archiver word stand in the same group of words (the segment's own
+    # words, or the pieces of one spaced word; each group has its own first archiver, so one group's archiver never decides for another's -C), and a -C of the
+    # command's own git or make that stands before the archiver word is no archiver's (git -C "$WT" add tools/zip: DIR is where git runs, nothing of it is printed)
     own_lead = os.path.basename(words[ci]).lstrip("({!") if ci < len(words) else ""
 
     def word_group(k):
         return -1 if k < n_own else (piece_group[k - n_own] if k - n_own < len(piece_group) else -2)
+    first_arch = {}
+    for k, x in enumerate(words):
+        if os.path.basename(x) in ARCHIVERS:
+            first_arch.setdefault(word_group(k), k)
     for i, w in enumerate(words):
-        if alead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z") or own_lead in ("git", "make", "gmake"):
-            break
-        if word_group(i) != word_group(ai):
+        ai = first_arch.get(word_group(i))
+        if ai is None:
+            continue
+        alead = os.path.basename(words[ai])
+        if own_lead in ("git", "make", "gmake") and word_group(i) == -1 and i < ai:
             continue
         if w in ("-C", "--directory") and i + 1 < len(words):
             start, after, holder = words[i + 1], i + 2, i + 1
