@@ -823,6 +823,7 @@ assert_exit 0 "$LAST_RC" 'a sonnet lane holding a leftover reason is recycled wi
 assert_not_contains "$(cat "$ST/sent.log")" '/model' 'a sonnet lane needs no /model'
 [ "$(pol_model)" = sonnet ] && [ "$(pol_ent)" = - ] || fail "the leftover reason is closed, got: $(tail -1 "$INDEX")"; ok
 grep -q $'\tpol-sonnet\tsonnet\tclosed\ta call that was delivered' "$LANE_TIER_LOG" || fail 'the leftover reason is logged as closed'; ok
+pol_row pol-sonnet sonnet "$HAND/prompt.md" -   # the recycle above moved this lane's row to a newer session
 reset_fake
 FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-sonnet
 assert_exit 0 "$LAST_RC" 'a sonnet lane is recycled with --tier-reset'
