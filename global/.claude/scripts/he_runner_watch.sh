@@ -17,6 +17,7 @@ REPOS=(
   "TortoiseWolfe/ada-stair-generator:$HOME/actions-runner-ada-stair-generator"
   "TortoiseWolfe/scripthammer-stage-play:$HOME/actions-runner-scripthammer-stage-play"
   "TortoiseWolfe/workspace:$HOME/actions-runner-workspace"
+  "TortoiseWolfe/AsBuilt-Expo:$HOME/actions-runner-asbuilt-expo"
 )
 # The runner's name is per machine, so one machine can never re-register (--replace) another's: NX-01 keeps the name its runners already
 # have; any other machine uses its own name from ~/.config/afa/machine, and only starts a runner whose folder exists on it.
@@ -58,6 +59,9 @@ for pair in "${REPOS[@]}"; do
   listener_up "$dir" && continue
   if [ ! -d "$dir" ] && [ "$machine" != NX-01 ]; then log "$short: no runner folder on $machine; not this machine's runner"; continue; fi
   cd "$dir" || { log "$short: no runner directory $dir"; rc=1; continue; }
+  # A runner folder may carry its own unpacked libicu (no sudo on the tower; AsBuilt-Expo, 30 Nov 2026): put it on the library path.
+  icu="$dir/icu/root/usr/lib/x86_64-linux-gnu"
+  if [ -d "$icu" ]; then export LD_LIBRARY_PATH="$icu"; else unset LD_LIBRARY_PATH; fi
   if tail -5 runner-stdout.log 2>/dev/null | grep -q "registration has been deleted"; then
     # GitHub drops a runner that stayed offline for about 30 days. Register it again under the same name and label.
     log "$short: registration deleted by GitHub; re-registering"
