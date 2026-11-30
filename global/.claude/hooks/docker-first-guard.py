@@ -198,17 +198,31 @@ def get_tokens(segment):
         words = shlex.split(segment)
     except ValueError:
         words = [w for w in segment.split() if w]
-    return words
+    return [_Redirection(w[1:]) if w.startswith(_REDIR_MARK) else w for w in words]
+
+
+class _Redirection(str):
+    """A word that was a redirection operator outside quotes. It equals the plain word, so every other check reads it as before."""
+
+
+_REDIR_MARK = ""  # put before an unquoted redirection word so that it survives shlex, which takes quotes off
+_OPERATOR_START = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&)")
 
 
 def _space_redirections(segment):
     """A < or > outside quotes that touches the word before it (npm test>out, npm test</dev/null, npm test<<:) is made a word of
-    its own, as the shell reads it; shlex would take it as part of the subcommand and the run would pass as an unknown one."""
+    its own, as the shell reads it; shlex would take it as part of the subcommand and the run would pass as an unknown one.
+    Each word that then starts with an operator outside quotes is marked, so a quoted ">x" is never taken for a redirection."""
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), segment)
     for m in reversed(list(re.finditer(r"(?<=[^\s<>&\\])(?=&>|[<>])", plain))):
         if re.search(r"(?:^|\s)\d+$", plain[:m.start()]):
             continue  # 2>&1, 1>x: the digits are the descriptor, part of the operator
         segment = segment[:m.start()] + " " + segment[m.start():]
+    segment = segment.replace(_REDIR_MARK, "_")
+    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), segment)
+    for m in reversed(list(re.finditer(r"\S+", plain))):
+        if _OPERATOR_START.match(m.group(0)):
+            segment = segment[:m.start()] + _REDIR_MARK + segment[m.start():]
     return segment
 
 
@@ -216,14 +230,15 @@ _REDIRECTION_WORD = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&)(.*)$", re.S)
 
 
 def _without_redirections(words):
-    """The words with every redirection (an operator and its target, glued or not) taken out."""
+    """The words with every redirection (an operator and its target, glued or not) taken out. Only a word that was an operator
+    outside quotes counts; a quoted ">x" is an argument (npm --prefix ">x" ci is still npm ci)."""
     kept, skip = [], False
     for w in words:
         if skip:
             skip = False
             continue
-        m = _REDIRECTION_WORD.match(w)
-        if m and w[:1] in "0123456789&<>":
+        m = _REDIRECTION_WORD.match(w) if isinstance(w, _Redirection) else None
+        if m:
             if not m.group(1):
                 skip = True  # the operator stands alone: the next word is its target
             continue
@@ -949,7 +964,10 @@ class _Lexer:
                 if pending:
                     out.append(self.bodies(pending))
                     pending = []
-            elif c == "<" and s.startswith("<<", self.i) and not s.startswith("<<<", self.i):
+            elif c == "<" and s.startswith("<<<", self.i):
+                out.append("<<<")  # a here-string, one operator: its second < is not the start of a heredoc
+                self.i += 3
+            elif c == "<" and s.startswith("<<", self.i):
                 out.append(self.heredoc_operator(pending))
             elif c == "(":
                 parens += 1
@@ -1110,7 +1128,8 @@ class _Lexer:
         start = self.i + 2
         self.i = start
         inner = self.code(True)
-        if re.search(r"\bcase\b", self.s[start:self.i]):
+        # only a case in code counts: a quoted word or the text of a quoted heredoc ("Handle the case where npm is missing") is a message
+        if re.search(r"\bcase\b", re.sub(r"'[^']*'|\"[^\"]*\"", "", inner)):
             raise _Irregular("case in a substitution")  # its ) is not the end of the substitution
         return "$(" + inner + ")"
 
@@ -1146,14 +1165,25 @@ def check_command(command, cwd, exemptions):
     try:
         view = faithful_view(command)
     except (_Irregular, RecursionError):
+        log_decision(_first_watched_word(command), "refused", cwd)
         return REFUSAL_MESSAGE  # a shape the faithful reader will not guess at, with a watched word in it
     if view == command:
         return None
     _QUIET = True
     try:
-        return check_command_text(view, cwd, exemptions)
+        reason = check_command_text(view, cwd, exemptions)
     finally:
         _QUIET = False
+    if reason:  # only this reading refused: the quiet pass wrote nothing, so the log gets the one line here
+        log_decision(_first_watched_word(command), "refused", cwd)
+    return reason
+
+
+def _first_watched_word(command):
+    for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", command).lower()):
+        if w in WATCHED_WORDS:
+            return w
+    return "?"
 
 
 def check_command_text(command, cwd, exemptions):

@@ -1125,6 +1125,15 @@ class TestLog(Base):
         (home / ".claude" / "state").mkdir(parents=True)
         return home
 
+    def test_a_refusal_only_the_second_reading_makes_is_logged_once(self):
+        """Blind review of PR 360: the quiet second pass wrote nothing, so a refusal it alone made left no line."""
+        home = self.fresh_home()
+        code, _ = self.run_hook('echo \\" \' " <<A\n\'; npm test\nA', home=home)
+        self.assertEqual(code, 2)
+        lines = self.log_lines(home)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("\trefused\tnpm\t", lines[0])
+
     def test_no_state_folder_means_no_log_and_no_new_folder(self):
         home = Path(tempfile.mkdtemp(prefix="dfg-nolog-", dir=self.tmp))
         self.assertEqual(self.run_hook("node --test x.js", home=home)[0], 2)
@@ -1242,6 +1251,28 @@ class QuotesAreReadTheWayBashReadsThem(Base):
             with self.subTest(command=command):
                 self.refused(command)
         self.allowed('echo "plain')
+
+    def test_the_word_case_in_a_message_is_a_message(self):
+        """Blind review of PR 360: the word case in the text of a quoted heredoc or a quoted string is not a case command."""
+        for command in (
+            "git commit -m \"$(cat <<'EOF'\nHandle the case where npm is missing\nEOF\n)\"",
+            "gh pr create --title x --body \"$(cat <<'EOF'\nAdds a test case for the next release\nEOF\n)\"",
+            'echo "$(echo "a case for npm")"',
+        ):
+            with self.subTest(command=command):
+                self.allowed(command)
+
+    def test_a_here_string_is_one_operator(self):
+        for command in ("grep -q next <<<$deps", "grep -q npm <<<'text'"):
+            with self.subTest(command=command):
+                self.allowed(command)
+        self.refused("grep x <<<$(npm test)")
+
+    def test_a_quoted_word_that_starts_like_a_redirection_is_an_argument(self):
+        """Blind review of PR 360: the redirection words are taken out by where they stand outside quotes, not by how they look."""
+        for command in ('npm --prefix ">x" ci', 'npm --prefix ">" ci', "npm --prefix '<x' ci", 'npm --prefix "2>x" ci'):
+            with self.subTest(command=command):
+                self.refused(command)
 
     def test_a_redirection_glued_to_the_subcommand_is_still_a_host_run(self):
         for command in ("npm test>out", "npm test<<:\nx\n:", "npm test</dev/null", "npm test&", "npm test;"):
