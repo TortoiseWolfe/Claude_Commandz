@@ -46,6 +46,9 @@ PULL_MERGE = re.compile(r"repos/([\w.-]+)/([\w.-]+)/pulls/(\d+)/merge(?![\w/-])"
 BRANCH_MERGE = re.compile(r"repos/([\w.-]+)/([\w.-]+)/merges(?![\w/-])")
 WRITE_METHOD = re.compile(r"(?:(?<![\w-])-X|--method|--request)[\s=]*[\"']?(?:PUT|POST|PATCH|DELETE)\b", re.I)
 WRITE_FLAG = re.compile(r"(?<![\w-])(?:-f|-F|-d|--field|--raw-field|--input|--data|--data-raw|--data-binary|--json|--post-data|--body-data)(?![\w-])")
+# A GraphQL call whose query text cannot be read here: from a file (query=@f, -d @f, --input), from stdin, or from a variable.
+GRAPHQL_HIDDEN = re.compile(r"(?:query\s*=\s*[\"']?[@$])|(?:(?<![\w-])(?:-d|--data|--data-raw|--data-binary|--json|--post-data)(?:\s+|=)[\"']?@)"
+                            r"|(?<![\w-])--input(?![\w-])|<<|(?<![<\w])<(?![<(])")
 MUTATION = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch|enqueuePullRequest")
 PUBLISH = re.compile(r"(?<![\w.-])base44(?:\.cmd)?(?:[ \t]+-[\w-]+(?:=\S+)?)*[ \t]+(?:deploy|publish)(?![\w-])")
 # The record folder as a path (state/sound-yes) or through its test hook; the bare words "sound-yes" in a commit message are not a path.
@@ -169,7 +172,13 @@ def gh_pr_merge(lib, part, cwd, command):
             k += 1
     if any(ch in (selector or "") + (repo or "") for ch in "$`(") or not re.fullmatch(r"[\w./:#-]*", (selector or "") + (repo or "")):
         raise Refuse("this merge names its pull request or repo through a variable, so it cannot be checked; name them plainly (gh pr merge N -R OWNER/REPO).")
-    run_cwd = (folders(command, cwd) or [cwd])[-1]
+    if re.search(r"(?<![\w-])GH_HOST\s*=", command) or (not repo and re.search(r"(?<![\w-])GH_REPO\s*=", command)):
+        raise Refuse("this merge sets GH_HOST or GH_REPO, which changes the repo it acts on after the check reads it; name the repo with -R OWNER/REPO and drop the variable.")
+    found_folders = folders(command, cwd)
+    if not repo and "://" not in (selector or "") and len(found_folders) > 1:
+        raise Refuse("this merge runs after a folder change (cd, pushd or git -C), so which repo a bare pull request number means cannot be told; "
+                     "name it plainly (gh pr merge N -R OWNER/REPO, or the pull request's full address).")
+    run_cwd = (found_folders or [cwd])[-1]
     found, pr = read_pr(lib, selector, repo, run_cwd)
     judge_pr(lib, found, pr, run_cwd)
 
@@ -201,7 +210,7 @@ def check_merges(command, cwd):
     for m in list(GH_API.finditer(plain)) + list(CURL.finditer(plain)):
         a, b = segment(plain, m.start())
         part = command[a:b]
-        if re.search(r"(?<![\w-])graphql(?![\w-])", part) and MUTATION.search(part):
+        if re.search(r"(?<![\w-])graphql(?![\w-])", part) and (MUTATION.search(part) or GRAPHQL_HIDDEN.search(part)):
             todo.append(("graphql", part))
         elif MERGE_PATH.search(part) and (WRITE_METHOD.search(part) or WRITE_FLAG.search(part)):
             todo.append(("api", part))
@@ -232,6 +241,9 @@ def check_publish(command, cwd):
         part_folders = folders(command[a:m.end()], None) or folders(command, cwd)
         for folder in part_folders:
             top, repos = git_top_and_repo(folder)
+            if top and not repos and os.path.isdir(os.path.join(top, "base44")):
+                raise Refuse("this is a Base44 project folder (%s) but its git remote does not name a GitHub repo, so which sound it would publish "
+                             "cannot be checked; publishing waits until the folder has its GitHub remote." % top)
             for repo in sorted(repos):
                 cfg = lib.cfg_of(repo)
                 if cfg and cfg.get("publish"):

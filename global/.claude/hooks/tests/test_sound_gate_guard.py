@@ -197,6 +197,32 @@ class Merges(Base):
         self.blocked(self.run_hook("gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'"))
         self.blocked(self.run_hook("gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"x\"}) { clientMutationId } }'"))
 
+    def test_a_bare_number_after_a_folder_change_is_refused_but_a_named_repo_is_not(self):
+        self.set_pr(files=("README.md",), gate=None)
+        for cmd in ("cd /tmp && gh pr merge 7", "cd /tmp; cd /var; gh pr merge 7 --squash", "pushd /tmp && gh pr merge 7", "git -C /tmp status && gh pr merge 7"):
+            with self.subTest(cmd=cmd):
+                r = self.run_hook(cmd)
+                self.blocked(r)
+                self.assertIn("folder change", r.stderr)
+        self.allowed(self.run_hook("cd /tmp && gh pr merge 7 -R example-org/other-app --squash"))
+        self.allowed(self.run_hook("cd /tmp && gh pr merge https://github.com/example-org/other-app/pull/7"))
+        self.allowed(self.run_hook("gh pr merge 7 --squash"))  # no folder change: it acts on the session's own folder
+
+    def test_a_merge_that_changes_its_repo_through_the_environment_is_refused(self):
+        self.set_pr(files=("README.md",), gate=None)
+        for cmd in ("GH_REPO=example-org/other-app gh pr merge 7", "export GH_REPO=a/b; gh pr merge 7", "GH_HOST=example.test gh pr merge 7 -R a/b"):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+        self.allowed(self.run_hook("GH_REPO=a/b gh pr merge 7 -R example-org/other-app"))  # -R wins over GH_REPO
+
+    def test_a_graphql_call_whose_query_cannot_be_read_is_refused_but_a_plain_read_passes(self):
+        for cmd in ("gh api graphql -F query=@/tmp/q.graphql", "gh api graphql --input /tmp/q.json", "gh api graphql -f query=\"$Q\"",
+                    "curl -s -d @/tmp/q.json https://api.github.com/graphql", "gh api graphql --input - < /tmp/q.json",
+                    "gh api graphql --input - <<EOF\n{}\nEOF"):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+        self.allowed(self.run_hook("gh api graphql -f query='query { viewer { login } }'"))
+
     def test_without_sound_yes_beside_it_a_merge_is_refused_but_other_calls_pass(self):
         lone = self.tmp / "lone"
         (lone / "hooks").mkdir(parents=True, exist_ok=True)
@@ -256,6 +282,16 @@ class Publishing(Base):
             extra.unlink()
         self.blocked(r)
         self.assertIn("not committed", r.stderr)
+
+    def test_a_base44_project_with_no_github_remote_is_refused_and_a_plain_folder_is_not(self):
+        for name, with_base44 in (("lone-base44", True), ("lone-plain", False)):
+            d = self.tmp / name
+            (d / "base44").mkdir(parents=True) if with_base44 else d.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True, capture_output=True)
+        r = self.run_hook("base44 deploy", cwd=self.tmp / "lone-base44")
+        self.blocked(r)
+        self.assertIn("does not name a GitHub repo", r.stderr)
+        self.allowed(self.run_hook("base44 deploy", cwd=self.tmp / "lone-plain"))
 
     def test_a_publish_in_another_repo_passes(self):
         self.allowed(self.run_hook("base44 deploy", cwd=self.other))
