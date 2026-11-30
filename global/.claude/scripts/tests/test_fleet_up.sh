@@ -51,7 +51,7 @@ export PATH="$T/bin:$PATH"
 export SSH_AUTH_SOCK="$T/caller-agent"   # the caller's agent; the stub answers 0 for every agent unless FAKE_SSH_GOOD names one
 
 setup() {  # <machine>
-  export HOME="$T/home-$1-$RANDOM"; export FAKE_DIR="$T/fake-$RANDOM"; export FAKE_WIN="$FAKE_DIR/win"
+  export HOME; HOME=$(mktemp -d "$T/home-$1-XXXXXX"); export FAKE_DIR; FAKE_DIR=$(mktemp -d "$T/fake-XXXXXX"); export FAKE_WIN="$FAKE_DIR/win"   # mktemp, never $RANDOM: a repeat reuses an old test's files
   mkdir -p "$HOME/.config/afa" "$HOME/.claude/state/lanes" "$FAKE_DIR" "$HOME/work"
   echo "$1" >"$HOME/.config/afa/machine"
   export POWERSHELL="$T/bin/ps" TMUX_BIN="$T/bin/tmux" LANE_SH="$T/bin/lane.sh"
@@ -68,6 +68,15 @@ addlane() {  # <name> [with-handoff] [extra folders, colon list: index column 15
   mkdir -p "$d"
   if [ "${2:-}" = handoff ]; then echo "next step" >"$d/handoff.md"; touch -d "@$h" "$d/handoff.md"; echo "report" >"$d/report.md"; touch -d "@${REPORT_AT:-$h}" "$d/report.md"; fi
 }
+
+# 0. setup never hands two tests the same fake HOME (30 Nov 2026, PR 349 run 46523401776: the folders were named with $RANDOM, which repeats now and then over the
+# 100-odd setups of one run; a repeat gave 6d a HOME that still held an earlier test's recovery record, `ls recovery/*.md | head -1` read that stale file, and the four
+# checks that read $rec failed once in a while). Seeding RANDOM the same way twice makes that repeat certain.
+RANDOM=4242; setup NCC-74656; h1=$HOME; d1=$FAKE_DIR
+RANDOM=4242; setup NCC-74656; h2=$HOME; d2=$FAKE_DIR
+check "setup: two setups with the same random number get different fake HOMEs" '[ "$h1" != "$h2" ]'
+check "setup: two setups with the same random number get different fake dirs" '[ "$d1" != "$d2" ]'
+check "setup: a fresh fake HOME has no recovery records" '[ -z "$(ls "$h2/.claude/state/recovery" 2>/dev/null)" ]'
 
 # 1. heartbeat: stamp, live.tsv, gap copy
 setup NCC-74656
@@ -385,7 +394,7 @@ lane_guard_setup() {
   setup NCC-74656; addlane own handoff; touch "$FAKE_DIR/session"; echo other >"$FAKE_DIR/windows"; printf '%s\n' own >"$S/lanes/live.tsv"
   printf '%s\n' "$((NOW - 3000))" >"$S/heartbeat.gap"; printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"
   printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"; printf '%s\n' "2026-10-28T08:00:00" >"$S/fleet-up.boot"
-  export FLEET_TMP="$T/scratch-$RANDOM"; mkdir -p "$FLEET_TMP/claude-$(id -u)"
+  export FLEET_TMP; FLEET_TMP=$(mktemp -d "$T/scratch-XXXXXX"); mkdir -p "$FLEET_TMP/claude-$(id -u)"
   LANE_SCRATCH="$FLEET_TMP/claude-$(id -u)/$(printf '%s' "$HOME/work" | tr '/._' '---')"; mkdir -p "$LANE_SCRATCH/sub"
 }
 lane_guard_setup
