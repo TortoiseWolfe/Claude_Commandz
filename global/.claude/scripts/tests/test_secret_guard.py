@@ -3715,7 +3715,7 @@ class RuleGHubJobs30NovFalsePositives(Base):
 
     def test_sed_scripts_that_are_not_plain_substitutions_keep_every_separator(self):
         for text in ('sed "s|^|$d/|e" f', 'sed "s|^|$d/|w out" f', 'sed "1e f(){ :; }" f', 'sed "s|a|b|; $s -s x" f', 'sed "s|a|$x|\\n$s -s x" f',
-                     'sed "y|a|b|" f', "echo \"s|^|$d/|\" | sed \"s|a|b|\" | bash", 'sed "s|^|$d/|" f | bash', 'sed "s|^|$d/|" f > g.sh'):
+                     'sed "y|a|b|" f', 'sed "s|a|b|$f" x', 'sed "s|a|b|`echo e`" x',"echo \"s|^|$d/|\" | sed \"s|a|b|\" | bash", 'sed "s|^|$d/|" f | bash', 'sed "s|^|$d/|" f > g.sh'):
             self.assertEqual(sg._inert_quoted_separators(text), text, text)
 
     def test_a_sed_substitution_holding_a_real_newline_keeps_every_separator(self):
