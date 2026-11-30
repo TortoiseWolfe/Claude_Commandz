@@ -152,6 +152,21 @@ class SettingsHookTests(unittest.TestCase):
         self.assertIn(("Bash", "python3 -I ~/.claude/hooks/own-review-merge-guard.py"), commands("PreToolUse"))
         self.assertTrue((HOOKS_DIR / "own-review-merge-guard.py").exists())
 
+    def test_sound_gate_guard_covers_bash_and_the_edit_tools_and_has_time_to_ask_github(self):
+        # Jonathan, 30 Nov 2026: "Merge and publish are blocked on both machines until the sound check passes and you say yes".
+        # The hook asks GitHub about a merge it recognises (two gh calls), so its timeout is well above the 5 seconds of the
+        # hooks that only read text; a timeout is the one way a hook is skipped. It shares sound_yes.py with merge_gate.py.
+        data = json.loads(SETTINGS.read_text())
+        found = [(g["matcher"], h["timeout"]) for g in data["hooks"]["PreToolUse"] for h in g["hooks"]
+                 if h["command"] == "python3 -I ~/.claude/hooks/sound-gate-guard.py"]
+        self.assertEqual(len(found), 1)
+        matcher, timeout = found[0]
+        for tool in ("Bash", "Write", "Edit", "MultiEdit"):
+            self.assertIn(tool, matcher.split("|"))
+        self.assertGreaterEqual(timeout, 20)
+        self.assertTrue((HOOKS_DIR / "sound-gate-guard.py").exists(), "no copy of sound-gate-guard.py")
+        self.assertTrue((HOOKS_DIR.parent / "scripts" / "sound_yes.py").exists(), "sound-gate-guard.py loads sound_yes.py")
+
     def test_docker_first_guard_runs_before_every_shell_call(self):
         # Jonathan, 18 Nov 2026: "always Docker first! for all our projects". The hook refuses a host npm, pnpm, yarn, bun,
         # vite, next or expo run. install_docker_first_guard.py adds this same entry on a machine, so the two must agree.

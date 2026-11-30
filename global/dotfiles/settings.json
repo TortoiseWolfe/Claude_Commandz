@@ -293,6 +293,16 @@
         ]
       },
       {
+        "matcher": "Bash|Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/sound-gate-guard.py",
+            "timeout": 25
+          }
+        ]
+      },
+      {
         "matcher": "mcp__claude_ai_Gmail__.*|Bash",
         "hooks": [
           {

@@ -8,7 +8,7 @@ It never merges anything; a lane's safety check refuses `gh pr merge`, so the hu
   merge_gate.py PR [-R OWNER/REPO] [--allow-stale]     (default repo: the one the current folder belongs to, as gh decides)
 
 Prints, in order:
-  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
+  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  NEEDS-EAR: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
   2. the roll-up line:  <h:mm AM> | repo | title (#n) | merge sha | checks | skips      (sha says "not merged yet" until the PR is merged)
   3. only when GREEN and open: the merge command to put under "Hub merges" in report.md
 
@@ -19,7 +19,15 @@ commit time with the earliest start time among the checks. A tip newer than the 
 and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
 passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
 
-Exit codes: 0 = GREEN (or already MERGED); 1 = anything else, STALE included; 2 = could not read the PR or its base branch.
+Sound changes (Jonathan, 30 Nov 2026: "Your ear is the last gate for every sound change. Merge and publish are blocked on both machines until
+the sound check passes and you say yes to one 8-bar clip captured from the real game"): when the verdict would be GREEN and the PR touches
+what a player hears (the folders sound_yes.py lists per repo), it also needs the "Sound gate" check green on its head commit and his recorded
+yes for that same head commit (sound_yes.py record). Without both it prints
+  NEEDS-EAR: this pull request touches what a player hears (...). It waits for: ...
+and exits 1 with no merge command: a sound change is never "ordinary maintenance". A repo or change that touches no sound is untouched by
+this. If GitHub will not list the PR's files, or sound_yes.py is missing beside this file, the PR is held (fail closed), never passed.
+
+Exit codes: 0 = GREEN (or already MERGED); 1 = anything else, STALE and NEEDS-EAR included; 2 = could not read the PR or its base branch.
 Counting: a check passes when its conclusion is SUCCESS. SKIPPED and NEUTRAL count as skips and block (a skipped job means the suite
 did not run). QUEUED, IN_PROGRESS and PENDING are pending. FAILURE, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE, STALE
 and ERROR are failures. Both kinds of status gh reports (check runs and commit statuses) are counted.
@@ -145,7 +153,7 @@ def fetch_base(repo, base):
 
 def fetch(number, repo):
     gh = os.environ.get("GH", "gh")
-    cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName"]
+    cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName,headRefOid"]
     if repo:
         cmd += ["-R", repo]
     try:
@@ -161,6 +169,21 @@ def fetch(number, repo):
     except ValueError:
         print("gh gave something that is not JSON", file=sys.stderr)
         return None
+
+
+def sound_block(repo, pr):
+    """None when the PR may merge as far as sound goes, else the NEEDS-EAR line. The rules live in sound_yes.py, which the hook shares."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import sound_yes
+    except ImportError:
+        return ("NEEDS-EAR: sound_yes.py is not installed beside merge_gate.py, so whether this pull request touches sound cannot be checked; "
+                "install it (cp global/.claude/scripts/sound_yes.py ~/.claude/scripts/)")
+    try:
+        why = sound_yes.merge_block(repo, pr.get("number"), pr.get("headRefOid") or "", pr.get("statusCheckRollup"))
+    except Exception as e:  # the guard fails closed
+        why = "the sound check could not run (%s: %s)" % (type(e).__name__, e)
+    return "NEEDS-EAR: %s" % why if why else None
 
 
 def repo_of(pr, given):
@@ -191,6 +214,10 @@ def main(argv=None):
             word, line = "STALE", stale
         elif stale:
             stale_note = "note: --allow-stale was given; %s" % stale[len("STALE: "):]
+    if word == "GREEN":
+        ear = sound_block(repo, pr)
+        if ear:
+            word, line = "NEEDS-EAR", ear
     print(line)
     if stale_note:
         print(stale_note)
