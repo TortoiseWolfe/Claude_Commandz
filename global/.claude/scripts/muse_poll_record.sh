@@ -35,6 +35,13 @@
 #                                                Never deletes; writes under hub-inbox.lock.
 #   muse_poll_record.sh archive [<days>]      -> moves done lines (with their indented notes) not touched for more
 #                                                than <days> (default 7) to hub-inbox-archive/YYYY-MM.md
+#   muse_poll_record.sh deadline add <id> "<due ISO or ->" "<name>" <kind> <owner> "<next step>" "<source>" [--check-by YYYY-MM-DD] [--force]
+#                                             -> one row in hub/deadlines.tsv AND the "Job: DEADLINE <id> due <when>: ..." line, in one call
+#                                                (refuses a duplicate id, a date that does not read, a date over 400 days out without --force)
+#   muse_poll_record.sh deadline set <id> state|owner|due|next_step|check_by "<value>"
+#                                             -> changes one field; state done or dropped also ticks the row's Job line
+#   muse_poll_record.sh deadline list [--all] -> the open rows (--all: done and dropped too). DEADLINES_FILE overrides the list's path
+#                                                (default ~/repos/hub/deadlines.tsv); deadlines.py does the work, the digest shows the section.
 #
 # The board is ~/.claude/state/hub-inbox.md on NX-01 (it was muse-inbox.md until 21 Oct 2026; that name is now a symlink) and
 # peer-inbox.md on any other machine. HUB_INBOX overrides the path, and the older MUSE_INBOX still works. Every line begins with the owner
@@ -264,8 +271,35 @@ case "${1:-}" in
     # item, the at-risk escalation line. No model anywhere in this path.
     exec python3 -I "$(dirname "$(readlink -f "$0")")/notes_ledger.py" "$1" --inbox "$INBOX" "${@:2}"
     ;;
+  deadline)
+    # The date list (hub/deadlines.tsv). The row is written under hub-inbox.lock; the Job line then goes through the ordinary inbox path above,
+    # so a date cannot arrive without its line. A row set to done or dropped also ticks its Job line (the row, not the line, keeps the date).
+    DL=${DEADLINES_FILE:-$HOME/repos/hub/deadlines.tsv}
+    DLPY="$(dirname "$(readlink -f "$0")")/deadlines.py"
+    case "${2:-}" in
+      add)
+        lock
+        jobline=$(python3 -I "$DLPY" --file "$DL" add "${@:3}") || exit 1
+        exec 9>&-   # let go of the lock: the inbox call below takes it again
+        bash "$0" inbox "$jobline" || { echo "deadline: the row is in $DL but its Job line was not queued; queue it with: $0 inbox \"$jobline\"" >&2; exit 1; }
+        echo "added ${3:-}"
+        ;;
+      set)
+        lock
+        python3 -I "$DLPY" --file "$DL" set "${@:3}" || exit 1
+        exec 9>&-
+        if [[ "${4:-}" == state && ( "${5:-}" == done || "${5:-}" == dropped ) ]]; then
+          bash "$0" tick "Job: DEADLINE ${3:-} due" "deadline ${3:-} marked ${5:-}" >/dev/null 2>&1 || true
+        fi
+        ;;
+      list)
+        python3 -I "$DLPY" --file "$DL" list "${@:3}"
+        ;;
+      *) echo "usage: $0 deadline add <id> \"<due ISO or ->\" \"<name>\" <kind> <owner> \"<next step>\" \"<source>\" [--check-by YYYY-MM-DD] [--force] | set <id> state|owner|due|next_step|check_by \"<value>\" | list [--all]" >&2; exit 2 ;;
+    esac
+    ;;
   archive)
     exec python3 "$(dirname "$(readlink -f "$0")")/hub_inbox_archive.py" --inbox "$INBOX" --days "${2:-7}"
     ;;
-  *) echo "usage: $0 processed <id> | inbox \"<Owner: line>\" | active | done <our-draft-id> | tick \"<unique substring>\" \"<done note>\" | client-mail <label> <client> <ids> | client-talk <client> <detail> <ids> | client-seen <ids> | open [<prefix>] [-v] [--stale|--all] | archive [<days>] | stale | counts | ledger | order | risk | expire [--days N] [--close]" >&2; exit 2 ;;
+  *) echo "usage: $0 processed <id> | inbox \"<Owner: line>\" | active | done <our-draft-id> | tick \"<unique substring>\" \"<done note>\" | client-mail <label> <client> <ids> | client-talk <client> <detail> <ids> | client-seen <ids> | open [<prefix>] [-v] [--stale|--all] | archive [<days>] | stale | counts | ledger | order | risk | expire [--days N] [--close] | deadline add|set|list" >&2; exit 2 ;;
 esac
