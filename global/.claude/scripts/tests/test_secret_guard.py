@@ -3867,8 +3867,12 @@ class RuleGBandTracksGrepWithPython(Base):
         """Blind review of PR 365 (fifth round): `env -u git`, `sudo -u git` and `env -u make` name a variable or a user; the -C after them is the wrapper's
         own, and it names the folder the archiver packs."""
         for c in ('env -u git -C ~ tar czf /tmp/o.tgz .', 'sudo -u git env -C ~ tar czf /tmp/o.tgz .', 'env -u git -C ~ sh -c "tar czf /tmp/o.tgz ."',
-                  'env -u make -C $HOME bash -c "tar czf /tmp/o.tgz ."'):
+                  'env -u make -C $HOME bash -c "tar czf /tmp/o.tgz ."',
+                  # a git word that is another wrapper's argument, or a value of an option that looks like a flag, owns nothing
+                  'echo | xargs -E git env -C ~ tar czf /tmp/o.tgz .', 'flock /tmp/git env -C ~ tar czf /tmp/o.tgz .',
+                  'env A=/x/git env -C ~ tar czf /tmp/o.tgz .', 'sudo A=/x/git env -C ~ tar czf /tmp/o.tgz .'):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+        self.allowed('cd /tmp/r; WT=/h; git -c core.pager=cat -C "$WT" commit -m "the tar zip"')
 
     def test_tar_reading_a_variable_folder_is_still_refused(self):
         for c in ('tar -c -C $D .', 'tar -czf o.tgz -C $D .', 'tar czf o.tgz -C $D .', 'tar -t -C $D', 'tar -d -C $D', 'tar --create -C $D .', 'tar -C $D -cf o.tar x',

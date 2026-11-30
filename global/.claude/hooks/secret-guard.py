@@ -1078,7 +1078,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if os.path.basename(words[j]) not in ("git", "make", "gmake"):
                 continue
             prev = words[j - 1] if j > ci else ""
-            if j == ci or not prev.startswith("-") or prev in ("--", "-n", "-E", "-H", "-i", "-0"):
+            if not (j == ci or not prev.startswith("-") or prev in ("--", "-n", "-E", "-H", "-i", "-0")):
+                continue
+            # and the -C must be git's or make's own: only options of git or make (a word starting with -, or the value after git's -c) stand between them, so
+            # `env -C ~ tar`, `xargs -E git env -C ~ tar` and `flock /tmp/git env -C ~ tar` keep their own -C (blind review of PR 365, fifth round)
+            if all(words[k].startswith("-") or words[k - 1] == "-c" for k in range(j + 1, i)):
                 return True
         return False
     for i, w in enumerate(words):
