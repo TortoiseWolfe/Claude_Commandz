@@ -687,6 +687,45 @@ class MessageHeredocInsideASubstitutionIsText(Base):
     def test_a_second_quoted_string_does_not_borrow_the_first_ones_heredoc(self):
         self.refused("echo \"$(cat <<'A'\nx\nA\n)\" \"see <<'X'\n$(npm test)\nX\"")
 
+    def test_a_body_the_shell_runs_is_not_text(self):
+        # bash reads its script from the heredoc, so the body is commands (automated review, 30 Nov)
+        self.refused("git commit -m \"$(bash <<'EOF'\nnpm test\nEOF\n)\"")
+        self.refused("git commit -m \"$(sh -s <<'EOF'\nnode x.js\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF' | sh\nnpx vitest\nEOF\n)\"")
+        self.refused("git commit -m \"$(source /dev/stdin <<'EOF'\nnpm ci\nEOF\n)\"")
+
+    def test_an_operator_line_that_is_not_plain_cat_keeps_the_strict_reading(self):
+        # blind review round 1: these heads hide or fake a heredoc from the reader of quotes
+        self.refused("git commit -m \"$(echo ${x:-<<\\EOF}\n`npm test`\nEOF}\n)\"")
+        self.refused("git commit -m \"$(printf %s $'\\' <<\\EOF'\n`npm test`\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF' | xargs -I{} npm run {}\nbuild\nEOF\n)\"")
+
+    def test_a_case_branch_runs_its_command(self):
+        # found by the review: the pattern x) was read as the command word, so npm test was never seen
+        self.refused("case x in x) npm test;; esac")
+        self.refused("case $1 in a|b) node x.js;; *) true;; esac")
+        self.allowed("case x in x) echo npm;; esac")
+
+    def test_a_case_pattern_does_not_end_the_substitution_early(self):
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\ncase x in x) npm test;; esac\n)\"")
+        self.refused("echo \"$(\ncase x in x) npm test;; esac\n)\"")
+
+    def test_an_escaped_quote_opens_no_string(self):
+        self.refused("echo \\' \"$(npm test)\" \\'")
+        self.refused("echo \\\" '$(cat <<'\"'\"'EOF'\"'\"'\n`npm test`\nEOF\n)' \"$(npm ci)\"")
+
+    def test_deep_nesting_is_refused_quickly_not_allowed_after_an_error(self):
+        import time
+        for depth in (30, 120, 1500):
+            with self.subTest(depth=depth):
+                start = time.time()
+                self.refused("echo " + "$(" * depth + "npm test" + ")" * depth)
+                self.assertLess(time.time() - start, 20)
+
+    def test_deep_nesting_of_harmless_text_is_still_decided(self):
+        code, _ = self.run_hook("echo " + "$(echo " * 30 + "hi" + ")" * 30)
+        self.assertEqual(code, 0)
+
     def test_a_substitution_hidden_in_the_text_after_the_body_is_refused(self):
         self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\n$(true); npm test\n)\"")
 

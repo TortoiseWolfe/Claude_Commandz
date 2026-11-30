@@ -213,8 +213,11 @@ def command_start(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t in SHELL_WORDS or ASSIGNMENT.match(t):
-            i += 1
+        if t == "case" and "in" in tokens[i:]:
+            i = tokens.index("in", i) + 1  # case WORD in PATTERN) COMMAND: the command follows the pattern
+            continue
+        if t in SHELL_WORDS or ASSIGNMENT.match(t) or t.endswith(")"):
+            i += 1  # (a word ending in ) is a case pattern: x) npm test;; runs npm test)
             continue
         if t in WRAPPERS:
             valued = WRAPPERS[t]
@@ -514,12 +517,18 @@ def fed_to_shell(line):
 # Where a $( can open a substitution the shell runs: double-quoted text keeps its $( ; single-quoted
 # text and comments never do. Scanned left to right, so an apostrophe inside a double-quoted word
 # does not pair with a later one.
-SUBSTITUTION_VIEW = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&()<>]))#[^\n]*""", re.M)
+SUBSTITUTION_VIEW = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&()<>]))#[^\n]*""", re.M | re.S)
+
+
+# The one operator line whose heredoc body is trusted as message text.
+MESSAGE_HEAD = re.compile(r"[ \t]*cat[ \t]+<<-?[ \t]*(?:'\w+'|\"\w+\"|\\\w+)[ \t]*")
+CASE_WORD = re.compile(r"\bcase\b")
 
 
 def substitution_view(text):
-    """text with single-quoted strings and comments blanked (same length); double-quoted text stays."""
-    return SUBSTITUTION_VIEW.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else " " * len(m.group(0)), text)
+    """text with single-quoted strings and comments blanked (same length); double-quoted text and a
+    backslash-escaped character (an escaped quote opens nothing) stay."""
+    return SUBSTITUTION_VIEW.sub(lambda m: m.group(0) if m.group(0)[0] in '"\\' else " " * len(m.group(0)), text)
 
 
 def strip_substitution_heredocs(command, cwd, exemptions):
@@ -542,13 +551,18 @@ def strip_substitution_heredocs(command, cwd, exemptions):
         scan = p + 2
         if view.startswith("$((", p) or (p and command[p - 1] == "\\"):
             continue
+        if re.search(r"\\['\"]", command[:p]):
+            continue  # an escaped quote before it: the two readers of quotes could disagree
         nl = command.find("\n", p)
         if nl == -1:
             return command, None  # nothing can follow on a later line
         head = command[p + 2:nl]
-        plain_head = mask(head)
-        if any(c in plain_head for c in "()`"):
+        # Only the message shape is trusted: cat reading one quoted heredoc. Any other operator line
+        # (a shell reading its script from the body, ${x:-<<\EOF}, $'..\'..<<\EOF', a pipe) could make
+        # the body commands or hide the operator from the reader of quotes, and keeps the strict reading.
+        if not MESSAGE_HEAD.fullmatch(head):
             continue
+        plain_head = mask(head)
         ops = list(HEREDOC_OP.finditer(plain_head))
         if not ops:
             continue
@@ -589,8 +603,8 @@ def strip_substitution_heredocs(command, cwd, exemptions):
                     close = i
                     break
                 depth -= 1
-        if close is None:
-            continue
+        if close is None or CASE_WORD.search(mask(rest[:close])):
+            continue  # a case pattern's ) would end the count early
         for text, folder in ((head, cwd), (rest[:close], cwd_after(head, cwd))):
             if text.strip():
                 reason = check_command_text(text, folder, exemptions)
@@ -619,11 +633,16 @@ def check_dollar_paren(command, cwd, exemptions):
                         close = i
                         break
                     depth -= 1
+            if CASE_WORD.search(mask(rest[:close])):
+                close = len(rest)  # a case pattern's ) ended the count early: read everything that follows
             inner = rest[:close]
             if inner.strip():
                 reason = check_command_text(inner, cwd, exemptions)
                 if reason:
                     return reason
+            # the check of inner reads any $( ) nested in it, so continue after this one
+            p = view.find("$(", p + 2 + close)
+            continue
         p = view.find("$(", p + 2)
     return None
 
@@ -657,7 +676,7 @@ def check_command_text(command, cwd, exemptions):
         return reason
 
     # $( ) and backticks run even inside double quotes, but never inside single quotes.
-    unsingled = SINGLE_QUOTED.sub(lambda m: " " * len(m.group(0)), command)
+    unsingled = substitution_view(command)
     for m in SUBSTITUTION.finditer(unsingled):
         sub_cmd = m.group(1) if m.group(1) is not None else m.group(2)
         if sub_cmd and sub_cmd.strip():
@@ -698,6 +717,10 @@ def main():
         if not isinstance(cwd, str) or not cwd:
             cwd = os.getcwd()
         reason = check_command_text(command, cwd, read_exemptions())
+    except RecursionError:
+        # a command nested deeper than the parser can follow is not a message; refuse, never allow
+        print(REFUSAL_MESSAGE, file=sys.stderr)
+        return 2
     except Exception as e:
         print(f"docker-first-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
         return 0
