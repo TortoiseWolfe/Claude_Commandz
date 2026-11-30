@@ -136,7 +136,7 @@
 #                                       --headless), "dead <cmd>" when the pane shows a bare shell or nothing; lane_watch.sh wakes the hub on dead
 #   lane.sh --tier <name>               "<model> TAB <reason>": the model in the lane's row and the --allow-high-tier reason written there ("-" = none;
 #                                       "site-model" for a site-model prompt). lane_watch.sh names a live lane on opus or fable with no reason.
-#   lane.sh --turn <name>               what its last finished turn was: monitor (a Monitor progress event that asked nothing; lane_watch.sh does
+#   lane.sh --turn <name>               what its last finished turn was: monitor (a Monitor progress event, or a finished own job answered by going back to waiting, that asked nothing; lane_watch.sh does
 #                                       not wake the hub for it), real, or ? (see lane_turn_kind.py)
 # Every start appends one row to ~/.claude/state/lanes/index.tsv (tab-separated, no header):
 #   date  name  dir  model  billing(console|subscription; codex|copilot|agy|opencode|local)  prompt  report  session-id  start-epoch  effort(- if none)  connectors(on|off|- )  recycle-at(K tokens; "-" = default for its kind)  high-tier reason("-" = none)  project-mcp(comma list of .mcp.json servers kept on; "-" = none)  add-dirs(colon list of extra folders from --add-dir; "-" = none)
@@ -2087,7 +2087,7 @@ if [ "$mode" = pane ]; then
 fi
 
 # --ctx <name>: the lane's context in K tokens as a bare number, n/a for an engine lane (no reading by design), or ? when it cannot be read (lane_watch.sh uses it against the recycle line).
-# --turn <name>: monitor, real or ? for the lane's last finished turn (lane_watch.sh skips waking the hub for a Monitor tick that asked nothing).
+# --turn <name>: monitor, real or ? for the lane's last finished turn (lane_watch.sh skips waking the hub for a Monitor tick, or a finished own job answered by going back to waiting, that asked nothing).
 # --start-load <name>: "<K> <session id>" for the lane's live session: what it held at its first message (issue 128; lane_watch.sh names a lane over its
 # LANE_WATCH_START_K once per session), n/a for an engine lane, ? when it cannot be read.
 # --start-parts <name>: one line on what that first message was made of and whether the lane's own files are the cause (issue 226); empty when unknown.
