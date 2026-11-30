@@ -170,6 +170,12 @@ class QuotedMessageText(base.Fixture):
         self.refused('git commit --allow-empty -m "$HOME/.claude/no-ai-wall/no_ai_wall.py" | xargs rm -f')
         self.refused('git commit --allow-empty -m "; cp a %s" > x.sh; bash x.sh' % wall)
         self.refused('git commit --allow-empty -m "; cp a %s" | tee x.sh; bash x.sh' % wall)
+        # git and gh keep the message: another command in the text can read it back and run it
+        self.refused('git commit --allow-empty -m "cp a %s"; git log -1 --format=%%B | bash' % wall)
+        self.refused('git commit --allow-empty -m "cp a %s"; bash .git/COMMIT_EDITMSG' % wall)
+        self.refused('gh issue create -t x --body "cp a %s"; gh issue view 1 --json body -q .body | sh' % wall)
+        self.refused('git commit --allow-empty -m "cp a %s" && python3 run_it.py' % wall)
+        self.refused('git push --receive-pack=x origin y; git commit --allow-empty -m "cp a %s"' % wall)
         # a filter later in the pipeline can fill the file, and git runs a hook file on its own
         self.refused('git commit --allow-empty -m "; cp a %s" | cat > x.sh; bash x.sh' % wall)
         self.refused('git commit --allow-empty -m "; cp a %s" | sort -o x.sh; sh x.sh' % wall)

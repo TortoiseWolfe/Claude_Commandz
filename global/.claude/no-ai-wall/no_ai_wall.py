@@ -1714,6 +1714,27 @@ def _lane_text_is_plain(command, span):
     return bool(first) and first not in "!/#" and first.isascii() and first.isprintable()  # `/` runs a built-in command there (/export FILE writes a file), `#` saves a memory
 
 
+_GIT_QUIET = {"add", "status", "diff", "fetch", "push"}  # git subcommands that run no program of the text's choosing
+_GIT_RUNS_PROGRAM = re.compile(r"^--(exec|receive-pack|upload-pack|ext-diff|output|open-files-in-pager)")
+
+
+def _quiet_neighbour(command, d, is_carrier):
+    """True when command `d`, anywhere in the text, cannot read a carrier's stored message back and run it. git and gh keep a message after
+    the command ends (`git log -1 --format=%B | bash`, `bash .git/COMMIT_EDITMSG`, `gh issue view N --json body -q .body | sh`), so a message
+    is data only when every other command here is a `cd`, a stdin filter, another carrier, or a git subcommand that runs nothing. A replay
+    made in a second Bash call is outside what the wall can see, and the spec accepts that."""
+    first = d["first"]
+    if first == "cd" or first in _STDIN_FILTERS or is_carrier:
+        return True
+    if first != "git":
+        return False
+    try:
+        words = shlex.split(command[d["at"]:d["end"]])
+    except ValueError:
+        return False
+    return len(words) > 1 and words[1] in _GIT_QUIET and not any(_GIT_RUNS_PROGRAM.match(w) for w in words[2:])
+
+
 def _message_spans(command, cmd):
     """The quoted texts of one command (cmd, as _quoted_text_as_text read it) that are only a message: free text a program stores or
     sends along and never runs or opens as a file (issue: the wall read the `>` that closes `<noreply@anthropic.com>` in a commit message as
@@ -2004,6 +2025,8 @@ def _quoted_text_as_text(command, messages_only=False):
                 continue
             if any(d["writes"] for d in p) and not all(d is c or d["first"] in _STDIN_FILTERS for d in everything):
                 continue
+            if not all(d is c or _quiet_neighbour(command, d, carrier[id(d)]) for d in everything):
+                continue  # another command here could read the stored message back and run it: `git commit -m ".."; git log -1 --format=%B | bash`
             for a, b in carrier[id(c)]:
                 for k in range(a, b):
                     out[k] = " "
