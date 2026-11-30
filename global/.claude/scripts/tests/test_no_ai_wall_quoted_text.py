@@ -161,6 +161,27 @@ class QuotedMessageText(base.Fixture):
         # the plain forms around a real redirect after the message still pass
         self.allowed('git commit -m "a <b@c.d>" > /dev/null')
 
+    def test_a_message_is_not_data_when_something_reads_the_carriers_output(self):
+        # blind review round 2: `git commit` prints its subject line, so a shell or xargs after a pipe, or a file the output lands in that a later
+        # command runs, would execute the message
+        wall = "~/.claude/no-ai-wall/no_ai_wall.py"
+        self.refused('git commit --allow-empty -m "; cp a %s" | bash' % wall)
+        self.refused('git commit --allow-empty -m "; cp a %s" |& sh' % wall)
+        self.refused('git commit --allow-empty -m "$HOME/.claude/no-ai-wall/no_ai_wall.py" | xargs rm -f')
+        self.refused('git commit --allow-empty -m "; cp a %s" > x.sh; bash x.sh' % wall)
+        self.refused('git commit --allow-empty -m "; cp a %s" | tee x.sh; bash x.sh' % wall)
+        # the ordinary shapes stay allowed, also after an unresolved cd
+        self.allowed('cd $W && git commit -m "a <b@c.d>" | tail -3')
+        self.allowed('cd $W && git commit -m "a <b@c.d>" 2>&1 | head -2')
+        self.allowed('git commit -m "a > b" | wc -l')
+
+    def test_lane_text_that_starts_with_a_bang_is_not_data(self):
+        # the text is typed into a live Claude Code input, where a leading ! runs the rest as a shell command
+        wall = "~/.claude/no-ai-wall/no_ai_wall.py"
+        self.refused('bash ~/.claude/scripts/lane.sh --send demo-lane "!cp a %s"' % wall)
+        self.refused('~/.claude/scripts/lane.sh --send demo-lane "  !cp a %s"' % wall)
+        self.allowed('bash ~/.claude/scripts/lane.sh --send demo-lane "please cp a %s later, it is a > b"' % wall)
+
     def test_a_docker_run_that_tars_a_worktree_and_runs_tests_is_allowed(self):
         # 30 Nov: a test run in a container (the worktree mounted read-only, copied with tar inside the container's own folders, then pytest)
         # was refused as a search into the list. No path in it is listed, so it must pass. Fake folders only.

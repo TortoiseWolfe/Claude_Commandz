@@ -1677,7 +1677,7 @@ _SHELL_SYNTAX = set("<>|;&()`\n")
 _OPERATOR_CHARS = set(";|&<>()")
 
 
-_GIT_MESSAGE_COMMANDS = {"commit", "tag", "merge", "revert", "cherry-pick"}  # git subcommands whose -m/--message value is only a message
+_GIT_MESSAGE_COMMANDS = {"commit", "tag", "merge", "revert", "cherry-pick"}  # git subcommands whose -m/--message value is only a message or a number (revert and cherry-pick take -m N, a parent number)
 _GH_MESSAGE_COMMANDS = {("issue", "create"), ("issue", "comment"), ("issue", "edit"), ("issue", "close"),
                         ("pr", "create"), ("pr", "comment"), ("pr", "edit"), ("pr", "close"), ("pr", "review")}
 # what may stand just before a git message's opening quote: `-m`, `--message`, or a cluster of flags that take no value ending in m (`-qam`);
@@ -1742,7 +1742,8 @@ def _message_spans(command, cmd):
         # only the exact form `lane.sh --send NAME "TEXT"`: --send first, a plain lane name, then ONE quoted text as the last word, no option
         # anywhere; any other shape (a flag, a second text, a glued quote) leaves the whole command read as before
         if len(words) == 4 and words[1] == "--send" and _LANE_NAME.fullmatch(words[2]) and words[3] in ('"_"', "'_'"):
-            return [s for s, t in zip(spans, before) if t[-1:] in " \t"]
+            # the text is typed into a live Claude Code input, where a first `!` switches it to a shell command: that text is read as before
+            return [s for s, t in zip(spans, before) if t[-1:] in " \t" and not command[s[0]:s[1]].lstrip().startswith("!")]
     return []
 
 
@@ -1974,10 +1975,22 @@ def _quoted_text_as_text(command, messages_only=False):
                 c["writes"] = c["writes"] or sum(1 for w in words if w == "-" or not w.startswith("-")) > 1
     only_filters = all(c["first"] in _STDIN_FILTERS for c in everything)  # then nothing in this command can run a file it wrote
     out = list(command)
-    for c in everything:  # a message handed to git commit, gh or lane.sh --send is data wherever the command stands: nothing reads it as shell
-        for a, b in _message_spans(command, c):
-            for k in range(a, b):
-                out[k] = " "
+    carrier = {id(c): _message_spans(command, c) for c in everything}
+    # A message is data only where nothing reads what the carrier prints or writes: `git commit -m "; cp a b" | bash` runs the commit's own
+    # output, subject line included. So every other command in the carrier's pipeline must be a stdin filter (or a carrier of its own), and a
+    # carrier that fills a file (`> x.sh`) leaves its message read as before unless every command in the text is a filter or a carrier.
+    plain = all(c["first"] in _STDIN_FILTERS or carrier[id(c)] for c in everything)
+    for p in pipelines:
+        for c in p:
+            if not carrier[id(c)]:
+                continue
+            if not all(d is c or d["first"] in _STDIN_FILTERS or carrier[id(d)] for d in p):
+                continue
+            if c["writes"] and not plain:
+                continue
+            for a, b in carrier[id(c)]:
+                for k in range(a, b):
+                    out[k] = " "
     if messages_only:
         return "".join(out)
     for p in pipelines:
