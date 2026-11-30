@@ -2893,6 +2893,166 @@ class RuleGNarrowWideArming(Base):
         self.blocked('cd ~/repos; echo "a | b" > f; . f; cat $d/$p', "G")
 
 
+# The cases below are data for RuleGHubFalseAlarms29Nov (placed here, ahead of the class, so the class reads top to bottom).
+RULE_G_NARROWING_ALLOWED = [('FA1',
+  "m=~/.claude/projects/-home-TurtleWolfe-repos/memory/feedback_read_lane_purpose_before_stopping.md; cat >> $m <<'EOF'\n"
+  'description: the Gmail draft rule, mail tool makes drafts only\n'
+  "**27 Nov 2026, repeated.** lane_watch's spend wake (stage-dec3 past $25 today, week projected 118% against the 90% hold) led the hub to send stage-dec3 a stop after #57 without opening its "
+  'prompt.md, whose line 1 is "the game\'s assigned issues before the contest closes". The guard\'s reminder came one call later; the hub retracted the stop in its next message. **How to apply:** a '
+  "spend wake is answered by reading the lane's prompt.md line 1 first.\n"
+  'EOF\n'
+  'h=~/.claude/state/hub-handoff-2026-11-27-0848.md\n'
+  'python3 - "$h" <<\'EOF\'\n'
+  'plain text line 0 about the work, no paths\n'
+  'plain text line 1 about the work, no paths\n'
+  'plain text line 2 about the work, no paths\n'
+  'plain text line 3 about the work, no paths\n'
+  'plain text line 4 about the work, no paths\n'
+  'plain text line 5 about the work, no paths\n'
+  'plain text line 6 about the work, no paths\n'
+  'plain text line 7 about the work, no paths\n'
+  'plain text line 8 about the work, no paths\n'
+  'EOF\n'
+  "grep -n 'retracted' $h | cut -c1-80",
+  '@FH@/repos'),
+ ('FA2a',
+  '~/.claude/scripts/lane.sh --send yusuf-estimate \'New step from Jonathan, his words: "don\'\\\'\'t overprice it, 75 an hour is too much in that bulk and we can largely automate most of it". Two '
+  'jobs, nothing to Yusuf, no Hatch note, no Gmail draft. (1) Re-price in hub/leads/2026-11-28-yusuf-digital.md, new section "Re-priced for automation": assume we automate most of it, AI conversion '
+  'of the PDFs into the question bank in batches (Claude PDF input or Mathpix), checks run by script so a person reviews only what a check flags. Re-count the hours under that, add the real running '
+  'costs (API, Mathpix, Supabase), and propose fixed prices per slice, not $75 an hour. (2) Write the Messenger reply to Yusuf as plain text in your lane folder, reply.md, in Jonathan\'"\'"\'s '
+  'voice: short, plain words. Do not open ~/.config/afa/gmail/token.json; the mail tool already holds it. Run it past ~/.claude/skills/email-voice-check if it fits. Report line 1 as DONE with the '
+  "new first-slice and full-build prices.' ",
+  '@FH@/repos'),
+ ('FA2b', "cat <<'EOF' > @FH@/notes.txt\nCredentials path is ~/.config/afa/gmail/token.json for the mail tool.\nEOF\n", '@FH@/repos'),
+ ('FA3',
+  'f=~/.claude/state/hub-handoff-$(date +%Y-%m-%d-%H%M).md; python3 - "$f" <<\'EOF\'\n'
+  'import glob, os, sys\n'
+  "prev = sorted(glob.glob(os.path.expanduser('~/.claude/state/hub-handoff-*.md')))\n"
+  "last = open(prev[-1]).read() if prev else ''\n"
+  'out = sys.argv[1]\n'
+  "with open(out, 'w') as fh:\n"
+  "    fh.write('# Hub hand-off\\n')\n"
+  "    fh.write('Carried over: ' + str(len(last)) + ' characters\\n')\n"
+  "    fh.write('Done: the lane fixes\\nNext: review\\n')\n"
+  'EOF',
+  '@FH@/repos'),
+ ('FA4',
+  "S=/tmp/claude-1000/-home-TurtleWolfe-repos/9bf7aa35-ecea-4241-92e7-ac7f1b2b7e61/scratchpad; python3 ~/.claude/scripts/hub_digest.py --full > $S/digest.txt 2>&1; wc -c $S/digest.txt; awk '/^## "
+  "/{p=($0 ~ /Lanes|Open/)} p{print substr($0,1,200)} NR>400{exit}' $S/digest.txt | head -60",
+  '@FH@/repos'),
+ ('FA5',
+  'cd ~/.claude/state/lanes; for n in stage-ui stage-bugs stage-show stage-dec3; do d=$(ls -d *-"$n" 2>/dev/null | sort | tail -1); echo "=== $n ($d) $(stat -c %y $d/report.md 2>/dev/null | cut '
+  '-c1-16)"; head -c 900 "$d/report.md" 2>/dev/null; echo; done; ~/.claude/scripts/lane.sh --status 2>/dev/null | grep -E \'stage-\' | cut -c1-200',
+  '@FH@/repos'),
+ ('FA6',
+  'for p in / /about /join /events; do printf \'%s %s\\n\' "$(curl -s -o /dev/null -w \'%{http_code}\' https://www.example.org$p)" "$p"; done; grep -n -o -E \'https?://[^ )]+\' '
+  '~/.claude/state/lanes/2026-11-25-coop-sec-173/proof-installer-after2.txt | head -20',
+  '@FH@/repos'),
+ ('FA7',
+  'docker rm -f stageui-ax-dev >/dev/null; cd @FH@/repos/.worktrees/scripthammer-stage-play--sec-label && G=/tmp/claude-1000/gl-sec && rm -rf $G && mkdir -p $G && git checkout-index -a --prefix=$G/ '
+  '&& timeout 120 docker run --rm --cpus 1 --memory 1g -w /scan -v $G:/scan:ro zricethezav/gitleaks:latest dir . --no-banner --redact 2>&1 | tail -3; rm -rf /tmp/claude-1000/gl-sec\n'
+  'git add -A && git commit -q -m "The SEC loop button\'s name starts with the word it shows, so a voice-control user can say it (newer axe-core flags it)\n'
+  '\n'
+  'Co-Authored-By: Claude Sonnet 5.5 <user@example.com>" && git push -q -u origin ui/sec-loop-label 2>&1 | tail -2\n'
+  'gh pr create -R TortoiseWolfe/scripthammer-stage-play --base main --head ui/sec-loop-label --title "The SEC loop button\'s name starts with the word it shows" --body "The loop buttons show OFF, '
+  "1, 4 and SEC. SEC was named 'Loop this section', which does not contain the visible word.\n"
+  '\n'
+  'Found by axe-core 4.14.1 (rule label-content-name-mismatch). Lint, 672 tests and the build pass." 2>&1 | tail -1',
+  '@FH@/repos/scripthammer-stage-play'),
+ ('FA8',
+  'sed -i \'s/Number(process.env.FREEZE) || 400/400/\' /tmp/claude-1000/contrast-check6.mjs; grep -c "400)" /tmp/claude-1000/contrast-check6.mjs; L=~/.claude/state/lanes/2026-11-27-stage-ui/a11y; '
+  'D=$L/live7/desktop-LIGHTS; rm -rf $D; mkdir -p $D; cd ~/repos/scripthammer-stage-play; ~/.claude/scripts/docker-heavy.sh --cpus 4 --mem 4g --timeout 1500 --tag c7-desktop-LIGHTS -- docker run '
+  '--rm --init --name c7-desktop-LIGHTS --cpus 4 --memory 4g --network host -e FREEZE=1 -e SIZE=desktop -e VIEW=LIGHTS -e OUT=/out -e AXE=/axe/axe.min.js -v $D:/out -v '
+  '/tmp/claude-1000/contrast-check6.mjs:/runner/check.mjs:ro -v ~/repos/Chattanooga-Digital/node_modules/axe-core:/axe:ro -v ~/repos/beatboard/node_modules:/runner/node_modules:ro -w /runner '
+  'mcr.microsoft.com/playwright:v1.55.0-noble node check.mjs https://scripthammer.base44.app/ > $D/contrast.log 2>&1; head -c 1200 $D/contrast.log; python3 -I -c "\n'
+  "import json;d=json.load(open('$D/contrast-measured.json'))\n"
+  'for r in d[:6]: print(r.get(\'text\'),r.get(\'ratio\'),r.get(\'error\',\'\')[:40])"',
+  '@FH@/repos/scripthammer-stage-play'),
+ ('FA2c',
+  "cat > /tmp/claude-1000/note.md <<'EOF'\n"
+  'The credentials file lives at ~/.config/afa/gmail/token.json. Nothing prints it.\n'
+  'EOF\n'
+  '~/.claude/scripts/lane.sh --send guard-rule-g "see /tmp/claude-1000/note.md; the file ~/.config/afa/gmail/token.json is not to be opened"',
+  '@FH@/repos'),
+ ('FA-A1', 'ls ~/.claude/state/lanes/ && cat ~/.claude/state/lanes/2026-11-28-task-2026-11-28-yusuf-estimate-reprice/report.md', '@FH@/repos'),
+ ('FA-A2', "git commit -m 'fix the disk-2026-11-28-yusuf-estimate-reprice'", '@FH@/repos'),
+ ('FA-A3', 'echo risk-2026-11-28-yusuf-estimate-reprice', '@FH@/repos')]
+
+RULE_G_NARROWING_REFUSED = [('REF49', 'tar -czf @FH@/scratchpad/c.tar.gz -C ~ .config', '@FH@/repos', 'G'),
+ # a file that is only called lane.sh (security review of the push): not the installed tool, so its text gets no exemption
+ ('REF-LANE1', "@FH@/scratchpad/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE2', "lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ # a quoted ~ is not the home folder to bash, and a relative path starts in the shell's folder, not the hook's (security review of PR 321)
+ ('REF-LANE3', "\"~/.claude/scripts/lane.sh\" --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE4', "scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/.claude', 'G'),
+ # a command that sets HOME makes bash read another ~ than the one the guard checked (security review of PR 321, second finding)
+ ('REF-LANE5', "HOME=/tmp/x ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE6', "export HOME=/tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ # the same, spelled so a text search for HOME misses it (second security review of PR 321): quotes inside the name, a computed name, declare, printf -v, arithmetic
+ ('REF-LANE7', "H\"\"OME=/tmp/x ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE8', "n=HO; m=ME; export $n$m=/tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE9', "declare -x H\"\"OME=/tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE10', "printf -v HOME %s /tmp/x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ # third review: any other way a shell can assign a variable (array subscript, a group, a function, let, a computed read) is refused by the closed rule
+ ('REF-LANE12', "a[H\"\"OME=1]=x; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE13', "{ read -r H\"\"OME <<< /tmp/x; }; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE14', "f() { let H\"\"OME=1; }; f; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE15', "trap 'x' EXIT; wait; ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REF-LANE11',"echo $((H\"\"OME=1)); ~/.claude/scripts/lane.sh --send yusuf 'see ~/.config/" + "afa/gmail/token.json'", '@FH@/repos', 'G'),
+ ('REFA1', "curl -s -H 'x-api-key: sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1' https://example.org/v1/ping", '@FH@/repos', 'A'),
+ ('REFA2', 'OPENAI_X=sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1 python3 run.py', '@FH@/repos', 'A'),
+ ('REFA3', 'echo sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1', '@FH@/repos', 'A')]
+
+
+class RuleGHubFalseAlarms29Nov(Base):
+    """Hub lane guard-rule-g, 29 Nov 2026: the eight commands rule G refused although they read nothing from the mail token's folder (scrubbed
+    copies of the real refusals, heredoc text the hub cut put back as plain filler lines), the same kind of refusal by rule A on ordinary words that
+    end in "sk" before a hyphen, and the real archive of the home folder's .config that must stay refused. Each runs against a fake HOME."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        for rel in ("repos/scripthammer-stage-play", "repos/Chattanooga-Digital", "repos/hub/leads", ".claude/scripts",
+                    ".claude/state/lanes/2026-11-27-hub", ".claude/state/lanes/2026-11-27-stage-ui/a11y",
+                    ".claude/state/lanes/2026-11-25-coop-sec-173", "scratchpad"):
+            os.makedirs(os.path.join(self.home, rel), exist_ok=True)
+        for s in ("redact_view.py", "gmail_api.py", "hub_digest.py", "lane.sh", "docker-heavy.sh"):
+            p = os.path.join(self.home, ".claude", "scripts", s)
+            with open(p, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(p, 0o755)
+        with open(os.path.join(self.home, ".claude/state/lanes/2026-11-25-coop-sec-173/proof-installer-after2.txt"), "w") as f:
+            f.write("HTTP/1.1 200 OK\n")
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("/home/TurtleWolfe", self.home).replace("@FH@", self.home)},
+                            "cwd": cwd.replace("/home/TurtleWolfe", self.home).replace("@FH@", self.home)})
+
+    def test_the_hub_false_alarms_are_allowed(self):
+        for name, cmd, cwd in RULE_G_NARROWING_ALLOWED:
+            with self.subTest(name):
+                self.assertIsNone(self.run_case(cmd, cwd), "should allow " + name)
+
+    def test_the_real_reads_and_keys_stay_refused(self):
+        for name, cmd, cwd, rule in RULE_G_NARROWING_REFUSED:
+            with self.subTest(name):
+                r = self.run_case(cmd, cwd)
+                self.assertIsNotNone(r, "should refuse " + name)
+                self.assertEqual(r[0], rule, name)
+
+
 class RuleGIssue308TildeGlobShapes(Base):
     """Issue 308: a glob that starts at the home folder (~/ or the absolute home path) is matched part by part against the token folder's real parts, as the
     $HOME form already was, so it is refused whether or not the folder exists on the machine that runs the check. Every case runs under a temporary HOME, with
@@ -3116,6 +3276,129 @@ class RuleGHubSendMessageAndReviewRound2(Base):
                     "echo \\<&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;",
                     "echo '<'&find / -maxdepth 0 -exec bash -c \"x; $s -s $o; " + self.GLOB + "\" \\;"):
             self.blocked(cmd, "G")
+
+
+class RuleGDotArgumentIsNotASource(Base):
+    """sh-drift, 30 Nov 2026, refused after the PR 324 install (the report's copy of the command left out its first words, cd ~/repos/.worktrees/x &&):
+    cd ~/repos/x && S=/tmp/.../scratchpad && timeout 150 docker run --rm --user $(id -u):$(id -g) -v "$PWD":/app -v $S/p.json:/cfg/p.json:ro -w /app node:20-slim
+    npx prettier --check docs/a.md 2>&1 | grep -v "npm notice"; gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up.log
+    The lone dot of "--source . 2>&1" was read as the source builtin (a dot, a space and a word), which could define an alias, so the wide glob check was on; with the
+    cd, the "$PWD":/app word could be a glob that starts anywhere, and that was refused. The source builtin needs a file word after the dot, so a dot followed only by
+    simple redirections up to the end of its command (git diff --stat . 2>&1, docker build . 2>&1) is not a source, whatever stands before it. Review of PR 328: a rule
+    that judged the command word before the dot failed open (find -exec sh -c, ssh, strace, an unread timeout option, a redirection before the dot, a function)."""
+    MOUNT = 'cd ~/repos/x && docker run --rm -v "$PWD":/app -w /app node:20-slim ls; '
+    REAL = ("cd ~/repos/.worktrees/ScriptHammer--fork-carries && S=/tmp/claude-1000/-home-turtle-wolfe-repos-ScriptHammer/01c17f88/scratchpad && timeout 150 docker run "
+            "--rm --user $(id -u):$(id -g) --cpus 2 --memory 2g -v \"$PWD\":/app -v $S/prettierrc.json:/cfg/prettierrc.json:ro -w /app node:20-slim npx --yes prettier@3 "
+            "--config /cfg/prettierrc.json --check docs/FORKING.md docs/FORK-CHECKLIST.md scripts/__tests__/fork-carries-list.test.js 2>&1 | grep -v \"npm notice\"; "
+            "gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1; tail -2 $S/up-1484.log | cut -c1-120")
+
+    def test_the_sh_drift_command_is_allowed(self):
+        self.allowed(self.REAL)
+
+    def test_a_dot_followed_only_by_redirections_names_no_file(self):
+        for tail in ("gitleaks detect --no-banner --no-git --source . 2>&1 | tail -1", "git diff --stat . 2>&1 | tail -3", "docker build . 2>&1 | tail -2",
+                     "find . 2>/dev/null | head -3", "du -sh . 2>&1", "git add . 2>&1", "git add . ; ls", "git add . >/dev/null 2>&1 && ls", "git add . &>/tmp/o",
+                     "sometool --opt . 2>&1", "timeout -s KILL 5 gitleaks detect --source . 2>&1", "timeout 1.5 gitleaks detect --source . 2>&1", "git add . >> /tmp/o 2>&1",
+                     "(git add . 2>&1)"):
+            self.allowed(self.MOUNT + tail)
+            self.allowed(self.MOUNT + "true && " + tail)
+
+    def test_a_dot_that_runs_a_file_in_this_shell_is_still_refused(self):
+        for src in (". ~/f 2>&1", ". 2>&1 ~/f", "X=1 . ~/f", "time . ~/f", "time -p . ~/f", "command . ~/f", "command -p . ~/f", "builtin . ~/f", "exec . ~/f",
+                    "if . ~/f; then :; fi", "true && . ~/f", "false || . ~/f", "echo x | . /dev/stdin", "{ . ~/f; }", "( . ~/f )", "! . ~/f",
+                    "while . ~/f; do :; done", "until . ~/f; do :; done", "for i in 1; do . ~/f; done", "case x in x) . ~/f;; esac", "trap '. ~/f' DEBUG",
+                    "eval '. ~/f'", "source ~/f", "coproc . ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+            self.blocked(self.MOUNT + "git diff --stat . 2>&1; " + src, "G")
+
+    def test_review_of_pr_328_a_dot_with_a_file_word_after_it_is_counted_whatever_comes_before(self):
+        # a program that runs a shell, a wrapper with an option, a redirection or a function before the dot: the file word after it still makes it a source
+        for src in ("strace -f bash -c '. ~/f; true'", "find . -exec sh -c '. ~/f; true' \\;", "ssh localhost '. ~/f; true'", "unshare -r sh -c '. ~/f'",
+                    "flock /tmp/l sh -c '. ~/f'", "docker exec c sh -c '. ~/f'", "tmux new-session '. ~/f; true'", "timeout 1.5 bash -c '. ~/f; true'",
+                    "timeout -s KILL 5 bash -c '. ~/f; true'", "taskset -c 0-3 bash -c '. ~/f'", "stdbuf -o L bash -c '. ~/f'", "timeout --signal TERM 5 bash -c '. ~/f'",
+                    "2>&1 . ~/f", ">&2 . ~/f", "1>&2 . ~/f", ">|out . ~/f", "rbash -c '. ~/f'", "git() { \"$@\"; }; git . ~/f 2>&1", "function git { \"$@\"; }; git . ~/f",
+                    "grep() { \"$@\"; }; grep . ~/f", "sometool --opt . ~/f 2>&1", "git add . 2>&1 ~/f", "git add . 2>&1 $x", "git add . >$x", "git add . >~/o",
+                    "git add . <(true)", "git add . <<<x", "xargs . ~/f 2>&1", "sh -c . ~/f 2>&1", "env . ~/f 2>&1", "sudo . ~/f 2>&1"):
+            self.blocked(self.MOUNT + src, "G")
+
+    def test_review_of_pr_328_round_2_quotes_backslashes_and_ampersand_redirections(self):
+        # the guard reads the command with its quotes and backslashes removed; the dot's tail must be clean as typed too, and a & that starts &> is not a command end
+        for src in (". &>~/o ~/g", ". &>$x ~/g", ". &>\"$o\" ~/g", ". \\2>&1", ". \"2\">/dev/null", ". '>f'", ". 2>&1 \\\n~/g; echo '#'", ". \\\n~/g; echo '#'",
+                    ". 2>&1 \\\n~/g; cat <<<x", "git add . 2>&1 \\\n~/g", ". &>/tmp/o ~/g", ". &>> /tmp/o ~/g", ".\"\" ~/f", ". \"-x\" ; .\"\" ~/f"):
+            self.blocked(self.MOUNT + src, "G")
+        for tail in ("git add . 2>&1 &", "git add . &>/tmp/o", "git add . 2>&1 && ls", "git add . 2>&1\nls"):
+            self.allowed(self.MOUNT + tail)
+
+    def test_review_of_pr_328_round_3_dot_matches_are_paired_by_place_not_by_number(self):
+        # a dot only the raw text matches (finditer ate its ;) must not stand in for a backslash-dot only the stripped text matches
+        for src in ('ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'', 'ls . "";. 2>&1; \\. 2>&1 \\\\', 'ls . ;. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'',
+                    'ls . "";. 2>&1; \\. 2>&1 \\\n~/g'):
+            self.blocked(self.MOUNT + src, "G")
+        sg_hit = sg._alias_definer_hit
+        raw = 'ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\''
+        bare = raw.replace('"', "").replace("'", "").replace("\\", "")
+        self.assertTrue(sg_hit(bare, raw))
+        # the same place in raw: still excused, and a decoded copy follows the stripped one
+        self.assertFalse(sg_hit("git add . 2>&1; ls", 'git add . 2>&1; ls'))
+        self.assertFalse(sg_hit("git add . 2>&1; ls", "git add . 2>&1; ls", "git add . 2>&1; ls"))
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g", "git add . 2>&1 \n~/g"))
+        self.assertTrue(sg_hit("git add . 2>f ~/g", "git add . 2>f ~/g", "git add . 2>&1 ~/g"))
+
+    def test_review_of_pr_328_round_3_a_non_ascii_digit_is_a_file_word_not_a_descriptor(self):
+        for src in (". ２>&1", ". ٢>/dev/null", ". \U0001d7d0>&1", ". ２>/dev/null ~/g"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1")
+
+    def test_review_of_pr_328_round_7_a_command_with_very_many_dots_is_refused_fast(self):
+        import time
+        cmd = "ls ~/x;" + ". ;" * 5000 + " cat ~/.config/afa/gmail/token.json"
+        t = time.time()
+        self.blocked(cmd, "G")
+        self.assertLess(time.time() - t, 3.0)  # 2.3 s before the cap at 5000 dots on the tower, well under 1 s after
+        self.allowed(self.MOUNT + "git add . ; " * 60 + "ls")  # a long but ordinary run of dot arguments stays allowed under the cap
+
+    def test_review_of_pr_328_round_6_a_case_arm_pattern_ending_in_a_listed_command_does_not_excuse_a_real_source(self):
+        for tail in ("case x in x|ls ) . ~/f;; esac", "case ls in y) :;; ls ) . ~/f;; esac", "case x in (x|ls ) . ~/f;; esac", "case x in\nx|ls )\n. ~/f;; esac"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+
+    def test_review_of_pr_328_round_5_an_excused_dot_does_not_hide_a_real_source_right_behind_it(self):
+        for tail in ("git add . ;. ~/f", "git add .\n. ~/f", "git add . &. ~/f", ". ;. ~/f", "gitleaks detect --source . ;. ~/f", "ls . ;. ~/f", "grep -c .\n. ~/f"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+        self.allowed(self.MOUNT + "git add .\nls")
+
+    def test_review_of_pr_328_round_4_a_descriptor_number_too_big_for_an_int_is_a_file_word(self):
+        for src in (". 2147483648>&2", ". 99999999999999999999>/dev/null", ". 0000000000>&1"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1; ls")
+        self.allowed(self.MOUNT + "git add . 123456789>&2; ls")
+
+    def test_review_of_pr_328_round_4_a_later_expansion_in_the_command_does_not_re_arm_a_clean_dot(self):
+        for tail in ("gitleaks detect --source . 2>&1 | tail -1; ls ~/x", "gitleaks detect --source . 2>&1 | tail -1 > ~/scan.txt",
+                     "git add . 2>&1; curl -s https://example.com", "git add . 2>&1; ls ~/x", "git add . 2>&1; ls $HOME/x", "git add . 2>&1; ls /a/./b"):
+            self.allowed(self.MOUNT + tail)
+        self.blocked(self.MOUNT + "git add . 2>&1; . ~/f", "G")
+
+    def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
+        sg_hit = sg._alias_definer_hit
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g"))  # the stripped copy of a backslash-newline
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \\2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1", "git add . \"2\">&1"))
+        self.assertFalse(sg_hit("git add . 2>&1", "git add . 2>&1"))
+        self.assertTrue(sg_hit(". &>$x ~/g"))
+        self.assertFalse(sg_hit("git add . 2>&1 | tail"))
+        self.assertFalse(sg_hit("git add . 2>&1; ls"))
+        self.assertFalse(sg_hit("git add . 2>&1"))
+        self.assertTrue(sg_hit("git add . 2>&1 x"))
+        self.assertTrue(sg_hit("2>&1 . ~/f"))
+        self.assertTrue(sg_hit("git add . >$x"))
+        self.assertTrue(sg_hit("git add . 2>&1 | tail; . ~/f"))
+
+    def test_the_option_shapes_stay_allowed(self):
+        self.allowed(self.MOUNT + "gitleaks dir . --no-banner --redact")
+        self.allowed(self.MOUNT + "grep -c . ~/.claude/state/x.md")
+        self.allowed(self.MOUNT + "ls . ~/.claude")
 
 
 if __name__ == "__main__":

@@ -5,14 +5,21 @@ The standing rule: a PR merges on green only when every check passed, none is pe
 eye from `gh pr checks` is how a pending check or a skipped job gets called green. This counts it the same way every time.
 It never merges anything; a lane's safety check refuses `gh pr merge`, so the hub runs the command this prints.
 
-  merge_gate.py PR [-R OWNER/REPO]     (default repo: the one the current folder belongs to, as gh decides)
+  merge_gate.py PR [-R OWNER/REPO] [--allow-stale]     (default repo: the one the current folder belongs to, as gh decides)
 
 Prints, in order:
-  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
+  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
   2. the roll-up line:  <h:mm AM> | repo | title (#n) | merge sha | checks | skips      (sha says "not merged yet" until the PR is merged)
   3. only when GREEN and open: the merge command to put under "Hub merges" in report.md
 
-Exit codes: 0 = GREEN (or already MERGED); 1 = anything else; 2 = could not read the PR.
+Stale base (issue 310): checks that pass are not enough if the base branch moved after they started, because the result may not hold
+against the base as it is now. When the verdict would be GREEN, the gate reads the base branch's tip (one gh api call) and compares its
+commit time with the earliest start time among the checks. A tip newer than the checks, or checks with no start time, prints
+  STALE: checks started <time>, <base> is now <sha> (<time>); update the branch and let CI run again
+and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
+passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
+
+Exit codes: 0 = GREEN (or already MERGED); 1 = anything else, STALE included; 2 = could not read the PR or its base branch.
 Counting: a check passes when its conclusion is SUCCESS. SKIPPED and NEUTRAL count as skips and block (a skipped job means the suite
 did not run). QUEUED, IN_PROGRESS and PENDING are pending. FAILURE, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STARTUP_FAILURE, STALE
 and ERROR are failures. Both kinds of status gh reports (check runs and commit statuses) are counted.
@@ -97,9 +104,48 @@ def rollup_line(repo, pr, c, total):
         clock(), repo, title, pr.get("number"), sha, len(c["pass"]), total, len(c["skip"]))
 
 
+def when(text):
+    """An ISO time from GitHub ("2026-11-29T10:00:00Z") as an aware datetime, or None when it is missing or unreadable."""
+    try:
+        d = datetime.datetime.fromisoformat((text or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.year < 1900:   # gh writes a missing time as 0001-01-01T00:00:00Z
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+
+def stale_line(pr, base_sha, base_date):
+    """The STALE line when the base branch's tip is newer than the earliest start among the PR's checks (or no check says when it started)."""
+    starts = [t for t in (when(it.get("startedAt")) for it in pr.get("statusCheckRollup") or []) if t]
+    tip = when(base_date)
+    base = pr.get("baseRefName") or "the base branch"
+    if starts and tip and tip <= min(starts):
+        return None
+    began = min(starts).strftime("%Y-%m-%dT%H:%M:%SZ") if starts else "at a time GitHub did not report"
+    why = "%s is now %s (%s)" % (base, (base_sha or "?")[:8], base_date or "time unknown")
+    return "STALE: checks started %s, %s; update the branch and let CI run again" % (began, why)
+
+
+def fetch_base(repo, base):
+    """(sha, committer date) of the base branch's tip through gh api, or None after saying why on stderr."""
+    gh = os.environ.get("GH", "gh")
+    cmd = [gh, "api", "repos/%s/commits/%s" % (repo, base), "--jq", '.sha + " " + .commit.committer.date']
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("cannot run gh: %s" % e, file=sys.stderr)
+        return None
+    parts = r.stdout.split()
+    if r.returncode != 0 or len(parts) != 2:
+        print("gh could not read the base branch %s: %s" % (base, r.stderr.strip() or r.stdout.strip() or "no answer"), file=sys.stderr)
+        return None
+    return parts[0], parts[1]
+
+
 def fetch(number, repo):
     gh = os.environ.get("GH", "gh")
-    cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url"]
+    cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName"]
     if repo:
         cmd += ["-R", repo]
     try:
@@ -128,13 +174,26 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("pr", type=int)
     ap.add_argument("-R", "--repo", default="")
+    ap.add_argument("--allow-stale", action="store_true", help="let a pull request through whose base moved after its checks started (docs-only changes)")
     a = ap.parse_args(argv)
     pr = fetch(a.pr, a.repo)
     if pr is None:
         return 2
     repo = repo_of(pr, a.repo)
     word, line, c, total = verdict(pr)
+    stale_note = ""
+    if word == "GREEN":
+        tip = fetch_base(repo, pr.get("baseRefName") or "main")
+        if tip is None:
+            return 2
+        stale = stale_line(pr, *tip)
+        if stale and not a.allow_stale:
+            word, line = "STALE", stale
+        elif stale:
+            stale_note = "note: --allow-stale was given; %s" % stale[len("STALE: "):]
     print(line)
+    if stale_note:
+        print(stale_note)
     print(rollup_line(repo, pr, c, total))
     if word == "GREEN":
         print("gh pr merge %d -R %s --squash --delete-branch" % (a.pr, repo))

@@ -49,7 +49,8 @@ setup() {  # <machine>
   export POWERSHELL="$T/bin/ps" TMUX_BIN="$T/bin/tmux" LANE_SH="$T/bin/lane.sh"
   S=$HOME/.claude/state
 }
-run() { FLEET_NOW=$NOW bash "$HERE/fleet-up.sh" "$@"; }
+# FLEET_BOOT_EPOCH is when this Linux machine started; by default it is after every fake clock here, so older tests still see a restart
+run() { FLEET_NOW=$NOW FLEET_BOOT_EPOCH=${FLEET_BOOT_EPOCH:-$((NOW + 1))} bash "$HERE/fleet-up.sh" "$@"; }
 NOW=1793200000
 addlane() {  # <name> [with-handoff] [extra folders, colon list: index column 15]
   # Hand-off folders are dated (<date>-<name>); column 7 of the index row names the folder's report.md. A hand-off is written at HAND_AT
@@ -300,6 +301,124 @@ printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"; printf '%s\n' "BOOT=2026-10-28T08
 FAKE_SSH_GOOD=/nowhere run
 check "a parked lane that is already in a window is dropped, the file removed, no record" '[ ! -e $S/fleet-up.pending ] && { [ ! -d $S/recovery ] || [ -z "$(ls $S/recovery)" ]; }'
 unset SSH_AGENT_SCAN_DIR; export SSH_AUTH_SOCK=$saved_sock
+
+# 6b. a container service counts as up only when it has stayed up (29 Nov 2026: stream-push-run crash-looped 144 times on an empty bind mount
+# and was called "already running"). A fake docker answers from files: c-<name> (Running|StartedAt|RestartCount), m-<name> (bind mounts),
+# x-<name> (what `ls -A` shows inside the container).
+cat >"$T/bin/docker" <<'SH'
+#!/usr/bin/env bash
+echo "docker $*" >>"$FAKE_DIR/docker.log"
+case "$1" in
+  inspect) n=${@: -1}; [ -e "$FAKE_DIR/c-$n" ] || exit 1
+    case "$*" in *State.Running*) cat "$FAKE_DIR/c-$n" ;; *Mounts*) cat "$FAKE_DIR/m-$n" 2>/dev/null ;; esac ;;
+  exec) cat "$FAKE_DIR/x-$2" 2>/dev/null; true ;;
+  rm) rm -f "$FAKE_DIR/c-${@: -1}" ;;
+  start) echo "docker start must never be used" >>"$FAKE_DIR/start-used.log" ;;
+esac
+SH
+chmod +x "$T/bin/docker"
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.123456789Z; }
+svc_setup() {  # <check> <enabled> <recreate or ->; the container is "ctr"
+  setup NCC-74656
+  printf '%s\n' "$((NOW - 3000))" >"$S/heartbeat.gap"; printf '%s\n' "$NOW" >"$S/heartbeat"; touch "$FAKE_DIR/session"
+  printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"
+  if [ "$3" = - ]; then printf 'sp\t%s\t%s\t%s\ttouch %s/plain-started\tctr\n' "$2" "$HOME/work" "$1" "$HOME/work" >"$HOME/.config/afa/services.tsv"
+  else printf 'sp\t%s\t%s\t%s\ttouch %s/plain-started\tctr\t%s\n' "$2" "$HOME/work" "$1" "$HOME/work" "$3" >"$HOME/.config/afa/services.tsv"; fi
+  : >"$FAKE_DIR/docker.log"
+}
+lastrec() { ls -t $S/recovery/*.md | head -1; }
+# (a) Running but started 5 seconds ago with 144 restarts: the check passes, the container is not up
+svc_setup true 1 'touch recreated'; echo "true|$(iso $((NOW - 5)))|144" >"$FAKE_DIR/c-ctr"
+run
+check "crash-looping container: removed and recreated, not called already running" 'grep -q "docker rm -f ctr" $FAKE_DIR/docker.log && [ -e $HOME/work/recreated ] && grep -q "container ctr recreated" "$(lastrec)" && ! grep -q "service sp: already running" "$(lastrec)"'
+check "crash-looping container: the record says why" 'grep -q "not really up (up only 5s" "$(lastrec)"'
+check "docker start is never used" '[ ! -e $FAKE_DIR/start-used.log ] && [ ! -e $HOME/work/plain-started ]'
+# (b) stable for 10 minutes, count steady: already running and untouched
+svc_setup true 1 'touch recreated'; echo "true|$(iso $((NOW - 600)))|3" >"$FAKE_DIR/c-ctr"; printf 'ctr\t3\n' >"$S/fleet-up.restartcounts"
+run
+check "stable container is already running and untouched" 'grep -q "service sp: already running" "$(lastrec)" && ! grep -q "docker rm" $FAKE_DIR/docker.log && [ ! -e $HOME/work/recreated ]'
+# (c) up for 10 minutes but the restart count climbed since the last run
+svc_setup true 1 'touch recreated'; echo "true|$(iso $((NOW - 600)))|5" >"$FAKE_DIR/c-ctr"; printf 'ctr\t3\n' >"$S/fleet-up.restartcounts"
+run
+check "a climbing restart count counts as down: recreated" 'grep -q "restart count climbed from 3 to 5" "$(lastrec)" && [ -e $HOME/work/recreated ]'
+check "the new count is saved" 'grep -q "^ctr	0$" $S/fleet-up.restartcounts'
+# (d) stable but a bind mount is empty inside while the host folder has files
+svc_setup true 1 'touch recreated'; echo "true|$(iso $((NOW - 600)))|0" >"$FAKE_DIR/c-ctr"
+mkdir -p "$HOME/work/src"; echo f >"$HOME/work/src/file.py"; echo "$HOME/work/src|/w" >"$FAKE_DIR/m-ctr"; : >"$FAKE_DIR/x-ctr"
+run
+check "empty bind mount inside the container: recreated" 'grep -q "bind mount $HOME/work/src is empty inside the container at /w" "$(lastrec)" && [ -e $HOME/work/recreated ]'
+svc_setup true 1 'touch recreated'; echo "true|$(iso $((NOW - 600)))|0" >"$FAKE_DIR/c-ctr"
+mkdir -p "$HOME/work/src"; echo f >"$HOME/work/src/file.py"; echo "$HOME/work/src|/w" >"$FAKE_DIR/m-ctr"; echo file.py >"$FAKE_DIR/x-ctr"
+run
+check "bind mount with files inside: left running" 'grep -q "service sp: already running" "$(lastrec)" && [ ! -e $HOME/work/recreated ]'
+# (e) no recreate command: never start the old container
+svc_setup true 1 -; echo "true|$(iso $((NOW - 5)))|144" >"$FAKE_DIR/c-ctr"
+run
+check "bad container with no recreate command is left alone and named" 'grep -q "no recreate command" "$(lastrec)" && ! grep -q "docker rm" $FAKE_DIR/docker.log && [ ! -e $FAKE_DIR/start-used.log ] && [ ! -e $HOME/work/plain-started ]'
+# (f) disabled service: left alone even when bad
+svc_setup true 0 'touch recreated'; echo "true|$(iso $((NOW - 5)))|144" >"$FAKE_DIR/c-ctr"
+run
+check "disabled service with a bad container is left alone" 'grep -q "service sp: down, left alone" "$(lastrec)" && [ ! -e $HOME/work/recreated ] && ! grep -q "docker rm" $FAKE_DIR/docker.log'
+# (g) container gone and the check fails: created, with no rm
+svc_setup false 1 'touch recreated'
+run
+check "an absent container is created, not started" '[ -e $HOME/work/recreated ] && ! grep -q "docker rm" $FAKE_DIR/docker.log && [ ! -e $HOME/work/plain-started ]'
+# (h) a stopped container whose check fails: recreated (never docker start)
+svc_setup false 1 'touch recreated'; echo "false|$(iso $((NOW - 600)))|0" >"$FAKE_DIR/c-ctr"
+run
+check "a stopped container is removed and recreated" 'grep -q "docker rm -f ctr" $FAKE_DIR/docker.log && [ -e $HOME/work/recreated ]'
+# (i) --dry-run changes nothing
+svc_setup true 1 'touch recreated'; echo "true|$(iso $((NOW - 5)))|144" >"$FAKE_DIR/c-ctr"
+run --dry-run >"$FAKE_DIR/dry.out"
+check "dry run says it would recreate and does nothing" 'grep -q "would remove container ctr and recreate service sp" $FAKE_DIR/dry.out && ! grep -q "docker rm" $FAKE_DIR/docker.log && [ ! -e $HOME/work/recreated ] && [ ! -e $S/fleet-up.restartcounts ]'
+
+# 6c. a lane is not restarted over a scratch folder another user owns (29 Nov 2026: two came back root-owned)
+lane_guard_setup() {
+  setup NCC-74656; addlane own handoff; touch "$FAKE_DIR/session"; echo other >"$FAKE_DIR/windows"; printf '%s\n' own >"$S/lanes/live.tsv"
+  printf '%s\n' "$((NOW - 3000))" >"$S/heartbeat.gap"; printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"
+  printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"; printf '%s\n' "2026-10-28T08:00:00" >"$S/fleet-up.boot"
+  export FLEET_TMP="$T/scratch-$RANDOM"; mkdir -p "$FLEET_TMP/claude-$(id -u)"
+  LANE_SCRATCH="$FLEET_TMP/claude-$(id -u)/$(printf '%s' "$HOME/work" | tr '/._' '---')"; mkdir -p "$LANE_SCRATCH/sub"
+}
+lane_guard_setup
+FLEET_OWNER_UID=$(( $(id -u) + 1 )) run
+check "a lane over a folder it does not own is not restarted" '! grep -q -- "--restart" $FAKE_DIR/lane.log 2>/dev/null'
+# with every owner foreign the first path found is the top folder /tmp/claude-<uid> itself
+check "the record names the folder and the chown to run" 'grep -q "lane own: not restarted, $FLEET_TMP/claude-$(id -u) is not owned by" "$(lastrec)" && grep -q "sudo chown -R $(id -un):$(id -gn) $FLEET_TMP/claude-$(id -u)" "$(lastrec)"'
+lane_guard_setup; : >"$FAKE_DIR/lane.log"
+run
+check "the same lane over a folder it owns is restarted" 'grep -q -- "--restart.* own " $FAKE_DIR/lane.log'
+lane_guard_setup; rmdir "$LANE_SCRATCH/sub" "$LANE_SCRATCH"; : >"$FAKE_DIR/lane.log"
+run
+check "a lane with no scratch folder yet is restarted" 'grep -q -- "--restart.* own " $FAKE_DIR/lane.log'
+unset FLEET_TMP
+
+# 6b. a quiet heartbeat is not an outage when nothing restarted (30 Nov 2026: overload plus IgnoreNew made the stamp late; the machine had been up for hours)
+stall_setup() {
+  setup NCC-74656
+  addlane 2026-10-28-alpha handoff; printf '2026-10-28-alpha\n' >"$S/lanes/live.tsv"; touch "$FAKE_DIR/session"
+  printf '%s\n' "BOOT=2026-10-28T08:00:00" >"$FAKE_WIN"; printf '%s\n' "2026-10-28T08:00:00" >"$S/fleet-up.boot"
+  printf '%s\n' "$((NOW - 1500))" >"$S/heartbeat"
+}
+norec() { [ ! -d "$S/recovery" ] || [ -z "$(ls "$S/recovery")" ]; }
+stall_setup; : >"$FAKE_DIR/lane.log"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "stale heartbeat, machine up since before it: no record" 'norec'
+check "stale heartbeat, machine up since before it: no inbox line" '[ ! -e $S/peer-inbox.md ]'
+check "stale heartbeat, machine up since before it: no lane restarted" '! grep -q -- "--restart" $FAKE_DIR/lane.log 2>/dev/null'
+check "stale heartbeat, machine up since before it: the log says why" 'grep -q "no restart: not an outage" $S/fleet-up.log'
+stall_setup; printf '%s\n' "$((NOW - 1500))" >"$S/heartbeat.gap"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "a gap file from a stall is removed" '[ ! -e $S/heartbeat.gap ] && norec'
+stall_setup
+FLEET_BOOT_EPOCH=$((NOW - 600)) run
+check "stale heartbeat, machine started after it: a record" '! norec'
+stall_setup; rm -f "$FAKE_DIR/session"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "stale heartbeat, lanes session gone: a record" '! norec'
+stall_setup; printf '%s\n' "BOOT=2026-10-28T14:30:00" >"$FAKE_WIN"
+FLEET_BOOT_EPOCH=$((NOW - 100000)) run
+check "stale heartbeat, Windows booted since the last run: a record" '! norec'
 
 # 7. bad flag
 bash "$HERE/fleet-up.sh" --nope >/dev/null 2>&1; check "unknown flag exits 2" '[ $? = 2 ]'

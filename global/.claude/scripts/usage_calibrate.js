@@ -40,6 +40,19 @@ const { execFileSync, spawn, spawnSync } = require('child_process');
 const HOME = os.homedir();
 const SCRIPTS = path.join(HOME, '.claude/scripts');
 const REPORT = path.join(HOME, 'repos/hub/scripts/model_quality_report.py');
+
+// The report reads gigabytes of transcripts; start it at idle priority (nice 19, idle I/O class) so it never
+// competes with the heartbeat (30 Nov 2026: an 11-minute stall). A tool that is not installed is left off.
+function onPath(name) {
+  return (process.env.PATH || '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, name)));
+}
+function idleCmd(cmd, args) {
+  const pre = [];
+  if (onPath('nice')) pre.push('nice', '-n', '19');
+  if (onPath('ionice')) pre.push('ionice', '-c3');
+  const all = pre.concat([cmd], args);
+  return { cmd: all[0], args: all.slice(1) };
+}
 const DEFAULT_CAL = path.join(HOME, '.config/ledger/limit-calibration.json');
 const DEFAULT_READER = process.env.USAGE_FROM_CLAUDE_CODE || path.join(HOME, 'repos/hub/scripts/usage_from_claude_code.py');
 const USAGE_URL = 'https://claude.ai/settings/usage';
@@ -285,7 +298,8 @@ async function main(argv) {
   const cmd = [REPORT, '--calibrate', got.pct + '@' + when, '--calibration-file', args.calFile];
   if (args.db) cmd.push('--db', args.db);
   if (args.now) cmd.push('--now', when);
-  const r = spawnSync('python3', cmd, { encoding: 'utf8', timeout: 180000 });
+  const idle = idleCmd('python3', cmd);
+  const r = spawnSync(idle.cmd, idle.args, { encoding: 'utf8', timeout: 180000 });
   if (r.status !== 0) {
     console.error('usage_calibrate: model_quality_report.py failed (exit ' + r.status + '): ' + String(r.stderr || '').trim().slice(-400));
     return 2;
@@ -295,7 +309,7 @@ async function main(argv) {
   return 0;
 }
 
-module.exports = { parseUsage, pageState, checkReading, easternIso, holderPort };
+module.exports = { parseUsage, pageState, checkReading, easternIso, holderPort, idleCmd };
 
 // The watcher (lane_watch.sh) reads this file: the Windows task runs through conhost --headless, which hides this
 // script's exit code, so the outcome is also written where a person or script can read it (issue 273).
