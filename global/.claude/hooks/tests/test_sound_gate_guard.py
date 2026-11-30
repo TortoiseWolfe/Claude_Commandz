@@ -216,6 +216,11 @@ class Merges(Base):
         self.allowed(self.run_hook("GH_REPO=a/b gh pr merge 7 -R example-org/other-app"))  # -R wins over GH_REPO
         self.blocked(self.run_hook("GIT_DIR=/tmp/x/.git gh pr merge 7"))
         self.blocked(self.run_hook("GH_CONFIG_DIR=/tmp/x gh pr merge 7"))
+        # any variable, not only the ones we know of: an unlisted name must not slip past
+        for cmd in ("GH_TOKEN=x gh pr merge 7", "env XDG_CONFIG_HOME=/tmp/x gh pr merge 7", "export FOO=1\ngh pr merge 7", "(FOO=1 gh pr merge 7)"):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+        self.allowed(self.run_hook("GH_TOKEN=x gh pr merge 7 -R example-org/other-app"))  # named repo: nothing to misread
 
     def test_a_graphql_call_whose_query_cannot_be_read_is_refused_but_a_plain_read_passes(self):
         for cmd in ("gh api graphql -F query=@/tmp/q.graphql", "gh api graphql --input /tmp/q.json", "gh api graphql -f query=\"$Q\"",
@@ -300,6 +305,15 @@ class Publishing(Base):
         subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(d), "remote", "add", "origin", "https://github.com/example-org/other-app.git"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(d), "remote", "add", "mirror", "https://git.example.test/other-app.git"], check=True, capture_output=True)
+        r = self.run_hook("base44 deploy", cwd=d)
+        self.blocked(r)
+        self.assertIn("not a GitHub address", r.stderr)
+        # a non-GitHub address that merely contains a github.com/owner/repo path is not a GitHub address
+        d = self.tmp / "lookalike-remote"
+        (d / "base44").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(d), "remote", "add", "origin", "https://github.com/example-org/other-app.git"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(d), "remote", "add", "mirror", "https://git.example.test/github.com/example-org/other-app.git"], check=True, capture_output=True)
         r = self.run_hook("base44 deploy", cwd=d)
         self.blocked(r)
         self.assertIn("not a GitHub address", r.stderr)

@@ -53,6 +53,8 @@ MUTATION = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch|
 PUBLISH = re.compile(r"(?<![\w.-])base44(?:\.cmd)?(?:[ \t]+-[\w-]+(?:=\S+)?)*[ \t]+(?:deploy|publish)(?![\w-])")
 # The record folder as a path (state/sound-yes) or through its test hook; the bare words "sound-yes" in a commit message are not a path.
 YES_FOLDER = re.compile(r"state/sound-yes|SOUND_YES_DIR|/sound-yes(?:/|$|[\s\"'])")
+# One `git remote -v` line whose whole address is a GitHub repo: "name<TAB>address (fetch|push)".
+GITHUB_REMOTE_LINE = re.compile(r"^\S+\s+(?:https?://(?:[^@/\s]+@)?|ssh://git@|git@)github\.com[/:][\w.-]+/[\w.-]+?(?:\.git)?/?\s+\((?:fetch|push)\)\s*$")
 GITHUB_URL = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?=[/\s\"'#?]|$)")
 WORD_SPLIT = re.compile(r"[\s\"';&|()<>=,`]+")
 READ_ONLY = {"ls", "cat", "stat", "head", "tail", "wc", "grep", "sha256sum", "jq", "test", "file", "du", "echo", "printf"}
@@ -174,8 +176,9 @@ def gh_pr_merge(lib, part, cwd, command):
         raise Refuse("this merge names its pull request or repo through a variable, so it cannot be checked; name them plainly (gh pr merge N -R OWNER/REPO).")
     if re.search(r"(?<![\w-])GH_HOST\s*=", command) or (not repo and re.search(r"(?<![\w-])GH_REPO\s*=", command)):
         raise Refuse("this merge sets GH_HOST or GH_REPO, which changes the repo it acts on after the check reads it; name the repo with -R OWNER/REPO and drop the variable.")
-    if not repo and "://" not in (selector or "") and re.search(r"(?<![\w-])(?:GIT_DIR|GIT_WORK_TREE|GH_CONFIG_DIR)\s*=", command):
-        raise Refuse("this merge sets GIT_DIR, GIT_WORK_TREE or GH_CONFIG_DIR, which changes the repo a bare pull request number means; name it with -R OWNER/REPO.")
+    if not repo and "://" not in (selector or "") and re.search(r"(?:^|[\s;&|(])(?:export\s+)?[A-Za-z_]\w*=", command):
+        raise Refuse("this merge sits in a command that sets an environment variable (env, export or VAR=value), which can change the repo a bare "
+                     "pull request number means; name it with -R OWNER/REPO.")
     found_folders = folders(command, cwd)
     if not repo and "://" not in (selector or "") and len(found_folders) > 1:
         raise Refuse("this merge runs after a folder change (cd, pushd or git -C), so which repo a bare pull request number means cannot be told; "
@@ -250,7 +253,7 @@ def check_publish(command, cwd):
                 except (OSError, subprocess.TimeoutExpired):
                     out = ""
                 lines = [ln for ln in out.splitlines() if ln.strip()]
-                unread = any(not GITHUB_URL.search(ln) for ln in lines)
+                unread = any(not GITHUB_REMOTE_LINE.match(ln) for ln in lines)
             if unread:
                 raise Refuse("this is a Base44 project folder (%s) with a git remote that is not a GitHub address, so which sound it would publish "
                              "cannot be checked; publishing waits until every remote of the folder is a GitHub repo." % top)
