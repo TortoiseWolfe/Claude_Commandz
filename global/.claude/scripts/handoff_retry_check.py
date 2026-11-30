@@ -18,30 +18,50 @@ import sys
 from pathlib import Path
 
 REFUSAL = re.compile(
-    r"\brefus\w*|\bdenied\b|\bdenies\b|\bblocked by\b|\bnot allowed\b|\bwon'?t (?:let|allow|run)\b"
-    r"|\b(?:guard|hook|wall|blast radius|secret-guard)\b[^.;]{0,30}\b(?:blocks?|blocked|holds?|held|rejects?|rejected)\b",
+    r"\brefus(?!ed by (?:the )?(?:reviewer|owner|maintainer|customer|client))\w*|\bdenied\b|\bdenies\b"
+    r"|\bblocked by (?:the |a |an )?(?:guard|hook|wall|classifier|blast radius|secret-guard|safety|permission)\w*|\bnot allowed\b|\bwon'?t (?:let|allow|run)\b"
+    r"|\b(?:guard|hook|wall|blast radius|secret-guard)\b[^.;]{0,30}\b(?:blocks?|blocked|holds|held|rejects?|rejected)\b",
     re.I,
 )
 WAY = re.compile(
     r"\b(?:another|different|other|alternative) (?:way|route|form|shape|command|tool|program)\b"
     r"|\bdifferently\b|\breshap\w*|\brephras\w*|\brewor\w*|\bre-?split\b|\bsplit (?:it|the command|that)\b"
-    r"|\b(?:simple|plain|separate)(?:,? (?:and )?(?:separate|simple|plain))? commands?\b"
+    r"|\b(?:simple|plain|separate)(?:,? (?:and )?(?:separate|simple|plain))? (?:bash )?(?:commands?|calls?)\b|\bone at a time\b"
     r"|\bwork(?:ing)?[- ]?arounds?\b|\bget(?:ting)? around\b|\bgo(?:ing)? around\b|\bbypass\w*|\bcircumvent\w*"
     r"|\b(?:via|through|using|with) (?:powershell|pwsh|cmd|a wrapper)\b|\bbreak (?:it|the command) up\b",
     re.I,
 )
 # a "do not" / "never" shortly before the way words makes the line the right instruction ("never retry it another way")
-NEGATED = re.compile(r"\b(?:do not|don'?t|dont|never|must not|mustn'?t|should not|shouldn'?t|not|no|without|cannot|can'?t)\b[^.;]{0,40}$", re.I)
+NEGATED = re.compile(r"\b(?:do not|don'?t|dont|never|must not|mustn'?t|should not|shouldn'?t|not|no|without|cannot|can'?t)\b[^.;]{0,60}$", re.I)
+
+
+def units(text):
+    """-> [(first line number, text)]: a hand-off is hard-wrapped at about 140 columns, so a refusal on one line and the way past it on the next belong
+    together. A unit starts at a blank line, a heading, a list item or a "Label: " line and runs over the lines that follow it."""
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            out.append(None)
+        elif out and out[-1] is not None and not out[-1][1].startswith("#") and not re.match(r"\s*(?:[-*+]\s|\d+[.)]\s|#|[A-Z][A-Za-z ]{0,20}:\s)", line):
+            out[-1] = (out[-1][0], out[-1][1] + " " + line.strip())
+        else:
+            out.append((n, line.strip()))
+    return [u for u in out if u]
 
 
 def retry_lines(text):
-    """-> [(line number, line)] of the lines that tell the next session to retry a refused action another way."""
+    """-> [(line number, text)] of the lines that tell the next session to retry a refused action another way."""
     found = []
-    for n, line in enumerate(text.splitlines(), 1):
-        if not REFUSAL.search(line):
+    for n, unit in units(text):
+        refusals = list(REFUSAL.finditer(unit))
+        if not refusals:
             continue
-        if any(not NEGATED.search(line[: m.start()]) for m in WAY.finditer(line)):
-            found.append((n, line.strip()))
+        for m in WAY.finditer(unit):
+            # the "do not" has to sit between the refusal and the way ("it is not allowed, split it" is not negated)
+            before = [r.end() for r in refusals if r.end() <= m.start()]
+            if not NEGATED.search(unit[(before[-1] if before else 0) : m.start()]):
+                found.append((n, unit))
+                break
     return found
 
 
