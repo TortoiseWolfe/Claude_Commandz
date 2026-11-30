@@ -43,6 +43,31 @@ class QuotedMessageText(base.Fixture):
         r = self.run_bash(command, cwd)
         self.assertIsNotNone(r, "wrongly allowed: %r" % command)
 
+    def test_a_search_from_dot_after_a_cd_to_a_folder_outside_the_list(self):
+        """Hub case, 30 Nov: `cd <lane folder> && ...; find . -maxdepth 3 -name 'x-r[345].png'` was refused as a walk into the list, as if the
+        search started in the folder the session started in. The start folder here holds the listed folders; the cd target does not."""
+        start = self.p("wall")  # holds clientA and clientB, which are on the list
+        elsewhere = self.p("elsewhere")
+        os.makedirs(elsewhere, exist_ok=True)
+        find = "find . -maxdepth 3 -name 'ship-interior-compare-r[345]-1920x1080.png'"
+        self.refused(find, cwd=start)  # without the cd the search does walk into the list
+        self.allowed("cd %s && %s" % (elsewhere, find), cwd=start)
+        self.allowed("cd %s && ls -la; %s" % (elsewhere, find), cwd=start)
+        self.allowed("cd %s && echo done && echo more; %s" % (elsewhere, find), cwd=start)
+        self.refused("cd $W && %s" % find, cwd=start)  # a cd the text cannot work out stays refused
+        self.refused("cd %s && %s" % (os.path.join(start, "clientA"), find), cwd=elsewhere)  # a cd INTO a listed folder is refused
+        os.symlink(os.path.join(start, "clientA"), os.path.join(elsewhere, "link"))
+        self.refused("cd %s && %s" % (os.path.join(elsewhere, "link"), find), cwd=start)  # a link into the list is the list
+        self.refused("cd %s && %s" % (os.path.join(start, "clientA"), "find ."), cwd=start)
+        self.refused("cd %s && cd .. && %s" % (elsewhere, find), cwd=start)  # a second change of folder: the old reading
+        self.refused("cd %s && popd; %s" % (elsewhere, find), cwd=start)
+        self.refused("cd %s && cd - && %s" % (elsewhere, find), cwd=start)
+        self.refused("cd %s/missing && %s" % (elsewhere, find), cwd=start)  # a cd that fails leaves the search in the start folder
+        self.refused("cd %s/missing; %s" % (elsewhere, find), cwd=start)
+        self.refused("cd ~ && %s" % find, cwd=start)
+        self.refused("cd %s && find %s -name x" % (elsewhere, start), cwd=start)  # a root that names the list is refused wherever the cd went
+        self.refused("cd %s && find ../wall -name x" % elsewhere, cwd=start)
+
     # ---- the three refusals of 30 Nov: allowed ----
 
     def test_a_commit_message_with_an_address_in_angle_brackets_after_an_unresolved_cd(self):
@@ -176,6 +201,13 @@ class QuotedMessageText(base.Fixture):
         self.refused('gh issue create -t x --body "cp a %s"; gh issue view 1 --json body -q .body | sh' % wall)
         self.refused('git commit --allow-empty -m "cp a %s" && python3 run_it.py' % wall)
         self.refused('git push --receive-pack=x origin y; git commit --allow-empty -m "cp a %s"' % wall)
+        # git takes any unambiguous prefix of a long option: only long options spelled in full and known quiet pass
+        self.refused("git commit --allow-empty -m \"cp a %s\"; git push --exe='sh .git/COMMIT_EDITMSG' ." % wall)
+        self.refused('git commit --allow-empty -m "cp a %s"; git push --rece x . y' % wall)
+        self.refused("git commit --allow-empty -m \"cp a %s\"; git fetch --upload='sh .git/COMMIT_EDITMSG' ." % wall)
+        # a file filled anywhere in the text could be run by a later command
+        self.refused('git commit --allow-empty -m "cp a %s"; git diff --stat > .git/hooks/pre-push; git push origin y' % wall)
+        self.refused('git commit --allow-empty -m "x" > .git/hooks/pre-commit; git commit --allow-empty -m "cp a %s"' % wall)
         # a filter later in the pipeline can fill the file, and git runs a hook file on its own
         self.refused('git commit --allow-empty -m "; cp a %s" | cat > x.sh; bash x.sh' % wall)
         self.refused('git commit --allow-empty -m "; cp a %s" | sort -o x.sh; sh x.sh' % wall)

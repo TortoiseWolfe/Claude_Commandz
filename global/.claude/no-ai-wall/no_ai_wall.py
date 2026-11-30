@@ -1209,6 +1209,28 @@ def _expand_globs(path, limit=20000):
     return out
 
 
+_LEADING_CD = re.compile(r"[ \t]*cd[ \t]+([A-Za-z0-9_./][A-Za-z0-9_./-]*)[ \t]*(?:&&|;|\n)")
+_MOVES_FOLDER = re.compile(r"\b(?:cd|pushd|popd)\b|OLDPWD|\bPWD\b|\bexec\b|\bchroot\b")
+
+
+def _cwd_after_leading_cd(command, cwd):
+    """The folder every later command of the text runs in when the text starts with a plain `cd FOLDER` (a plain word, no variable, no `~`,
+    no `-`) to a folder that exists, nothing later moves the shell again (a second cd, pushd, popd, OLDPWD), and no CDPATH could send the cd
+    elsewhere; otherwise the start folder. After such a cd a search with no root, a `.`, or a relative word starts in FOLDER, not in the
+    folder the session began in: `cd /x/lane && ls; find . -maxdepth 3 -name y` was refused as a walk of the start folder. A cd to a missing
+    folder, to a variable, or one followed by another folder change keeps the old reading, where the start folder is walked too."""
+    m = _LEADING_CD.match(command)
+    if not m:
+        return cwd
+    target = m.group(1)
+    if os.environ.get("CDPATH") and not target.startswith(("/", "./", "../")):
+        return cwd
+    new = os.path.normpath(target if os.path.isabs(target) else os.path.join(cwd, target))
+    if not os.path.isdir(new) or _MOVES_FOLDER.search(command[m.end():]):
+        return cwd
+    return new
+
+
 def bash_hits(command, cwd, paths):
     """-> (entry, kind) for the first listed path a shell command touches or the first listed folder its recursive search would
     walk into; kind is "path" or "root". None when clean. Best effort on text: a path built at run time is out of reach, which is why
@@ -1219,7 +1241,7 @@ def bash_hits(command, cwd, paths):
     root walks only that root; the working folder is walked only by a search that names none. A segment that only starts a lane (lane.sh) is
     not a search (issue 233): its folder argument is a working folder, which the launcher itself refuses when it is listed and whose tool
     calls the lane's own hook guards. When the text cannot be read with certainty the old, wider reading is used (_bash_hits_wide)."""
-    cwd = cwd or os.getcwd()
+    cwd = _cwd_after_leading_cd(command, cwd or os.getcwd())
     runner_bodies = []
     receivers = {}
     info = _searches(_strip_heredocs(command, runner_bodies, receivers), cwd, bodies=runner_bodies, heredocs=receivers)
@@ -1715,7 +1737,11 @@ def _lane_text_is_plain(command, span):
 
 
 _GIT_QUIET = {"add", "status", "diff", "fetch", "push"}  # git subcommands that run no program of the text's choosing
-_GIT_RUNS_PROGRAM = re.compile(r"^--(exec|receive-pack|upload-pack|ext-diff|output|open-files-in-pager)")
+# git takes any unambiguous prefix of a long option (`--exe=` is `--exec`), so a list of the dangerous ones cannot be matched by name: only
+# these long options, spelled in full, are quiet. A short option is a flag or takes a plain value.
+_GIT_SAFE_LONG = {"--all", "--force", "--force-with-lease", "--set-upstream", "--tags", "--dry-run", "--quiet", "--verbose", "--porcelain",
+                  "--short", "--branch", "--staged", "--cached", "--stat", "--name-only", "--name-status", "--no-color", "--follow-tags",
+                  "--update", "--intent-to-add", "--prune", "--delete", "--no-verify"}
 
 
 def _quiet_neighbour(command, d, is_carrier):
@@ -1732,7 +1758,8 @@ def _quiet_neighbour(command, d, is_carrier):
         words = shlex.split(command[d["at"]:d["end"]])
     except ValueError:
         return False
-    return len(words) > 1 and words[1] in _GIT_QUIET and not any(_GIT_RUNS_PROGRAM.match(w) for w in words[2:])
+    return (len(words) > 1 and words[1] in _GIT_QUIET and not d["writes"]
+            and all(w == "--" or not w.startswith("--") or w.split("=", 1)[0] in _GIT_SAFE_LONG for w in words[2:]))
 
 
 def _message_spans(command, cmd):
@@ -2023,8 +2050,8 @@ def _quoted_text_as_text(command, messages_only=False):
                 continue
             if not all(d is c or d["first"] in _STDIN_FILTERS or carrier[id(d)] for d in p):
                 continue
-            if any(d["writes"] for d in p) and not all(d is c or d["first"] in _STDIN_FILTERS for d in everything):
-                continue
+            if any(d["writes"] for d in everything) and not all(d is c or d["first"] in _STDIN_FILTERS for d in everything):
+                continue  # a file filled anywhere in the text (a hook, a script) could be run by a later command here
             if not all(d is c or _quiet_neighbour(command, d, carrier[id(d)]) for d in everything):
                 continue  # another command here could read the stored message back and run it: `git commit -m ".."; git log -1 --format=%B | bash`
             for a, b in carrier[id(c)]:
