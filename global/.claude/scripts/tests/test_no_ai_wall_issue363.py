@@ -114,6 +114,14 @@ class PythonHeredocText(base.Fixture):
             self.assertIn("grep -r x .", w._strip_heredocs(text))
             self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
 
+    def test_an_operator_the_pattern_cannot_read_stops_all_dropping(self):
+        """Security review of the fifth round: `cat <<1X` or a second `<<` with a word the pattern does not read still opens a body in bash, so a
+        fake `python3 -I - <<PY` inside it is text and the `grep -r x .` after it runs."""
+        for text in ("cat <<1X\npython3 -I - <<PY\n1X\ngrep -r x .\nPY",
+                     "cat <<A <<1B\nA\npython3 -I - <<PY\n1B\ngrep -r x .\nPY"):
+            self.refused(text, self.tmp)
+            self.assertIn("grep -r x .", w._strip_heredocs(text))
+
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
         for word in ('E"O"F', "'E'\"OF\"", "E\\OF"):

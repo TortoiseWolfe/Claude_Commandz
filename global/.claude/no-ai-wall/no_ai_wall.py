@@ -387,6 +387,7 @@ def _is_recursive(words):
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish", "csh", "tcsh"}
 _DOC_EXTENSIONS = (".md", ".txt", ".json", ".yml", ".yaml", ".tsv", ".csv", ".log", ".html", ".diff", ".patch")  # a file with one of these is text, not a script
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+_ANY_HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)")  # any `<<` that is not a here-string: _HEREDOC reads only the plain forms, this one is the fail-closed test
 _HEREDOC_READERS = {"cat", "tee", "node", "perl", "ruby", "php", "deno", "bun", "gh", "git", "sed", "awk", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "jq", "grep"}
 _HEREDOC_RUNNERS = {"node", "perl", "ruby", "php", "deno", "bun", "awk", "sed"}
 _SHELL_AFTER_PIPE = re.compile(r"(?<![\w.-])(?:bash|sh|zsh|dash|ksh|eval|source|xargs|ssh|su|sudo|env|exec|python[\d.]*|node|perl|ruby|php)(?![\w.-])")
@@ -670,8 +671,12 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         i += 1
         m = _HEREDOC.search(line)
         if not m:
+            if _ANY_HEREDOC_OP.search(line):
+                # a `<<` the pattern above cannot read as a heredoc (`cat <<1X`): bash may still read a body there, so nothing after it is dropped (security review of #367)
+                out.extend(lines[i:])
+                break
             continue
-        if _HEREDOC.search(line, m.end()):
+        if _ANY_HEREDOC_OP.search(line, m.end()):
             # a second `<<` on one line (`cat <<A <<B`, or a quoted one before a real one): bash reads the bodies in order and which end word closes which is not ours to say, so a fake runner heredoc must not hide a real command (blind review of #367)
             out.extend(lines[i:])
             break
@@ -692,9 +697,11 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
             break
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
         # (a quote opened on an earlier line runs on to this one: only the shell lines kept so far count, never a heredoc body; blind review of #367)
-        op_live = _operator_is_live("\n".join(scan[:-1] + [line[:m.start()]]))
-        if not op_live:
-            receiver = None  # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body (security review of #367)
+        if not _operator_is_live("\n".join(scan[:-1] + [line[:m.start()]])):
+            # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body, and which later
+            # operators are real is not ours to say: the rest stays verbatim (security review of #367)
+            out.extend(lines[i:])
+            break
         if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
             receiver = None
         if receiver:
@@ -714,8 +721,6 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
             i = j + 1
         else:
             out.extend(lines[i:j + 1])
-            if not op_live:
-                scan.extend(lines[i:j])  # no heredoc was read there: these lines are shell lines and take part in later quote scans
             i = j + 1
         scan.append(lines[j])
     return "\n".join(out)
