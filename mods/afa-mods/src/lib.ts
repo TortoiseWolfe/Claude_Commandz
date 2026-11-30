@@ -91,7 +91,8 @@ export const HELD_KINDS = [
 ] as const
 export type HeldKind = (typeof HELD_KINDS)[number]
 
-export type Hold = { kind: string; hard: boolean; segment: string; container?: Mapped[] }
+// windows: a recursive delete sent through powershell, pwsh or cmd (issue 136); the targets as written, so the card can name them
+export type Hold = { kind: string; hard: boolean; segment: string; container?: Mapped[]; windows?: string[] }
 // volumeDevices: named Docker volumes that are really a host folder (local driver, device=/path), read by the caller with docker volume inspect
 // uninspectedVolumes: named volumes docker could not be asked about; they are held as unresolved, never resolved as text
 // deployEnvKeys: names the repo's dotenv file may hold (default DEPLOY_ENV_KEYS; a test injects its own)
@@ -753,6 +754,9 @@ function containerPathIsHarmless(m: Mapped, env: ScratchEnv, incomplete = false)
 
 // A lane nobody watches judges the host side: the host paths of a container rm as one host rm, or the reason it cannot.
 export function hostRmSegment(h: Hold): { segment: string } | { reason: string } {
+  if (h.windows) {
+    return { reason: 'a recursive delete sent through PowerShell or cmd cannot be matched against the lane folder (that folder is a Linux path). Use rm -rf with the full absolute path inside your own folder, or leave it out of this job and say in your report that it needs Jonathan to approve it' }
+  }
   if (!h.container) return { segment: h.segment }
   const hosts: string[] = []
   for (const m of h.container) {
@@ -761,6 +765,105 @@ export function hostRmSegment(h: Hold): { segment: string } | { reason: string }
     else if (m.kind === 'uncovered') return { reason: `"${m.path}" inside the container: ${m.why}` }
   }
   return { segment: `rm -rf ${hosts.join(' ')}` }
+}
+
+// ---- recursive deletes sent through PowerShell or cmd (issue 136) ----
+// 22 Nov: `rm -rf "$S"` was held, then the same delete as `powershell.exe ... Remove-Item -LiteralPath $s -Recurse -Force` ran. The same rule
+// applies here: a recursive delete through powershell, pwsh or cmd is held unless every target is written out in full and sits in a Windows
+// Temp folder (the scratch place on that side). A variable, a pattern, a relative path, a path the check cannot read, or a flag it does not
+// know, holds. A net, not a parser.
+const WIN_SHELL = /^(?:(?:timeout\s+\S+|sudo|env|command|nohup|time)\s+)*(?:\S*[/\\])?(?:powershell|pwsh|cmd)(?:\.exe)?(?=\s|$)/i
+type WinTok = { text: string; quoted: boolean }
+
+// Words split on spaces outside quotes, quotes taken off. Inside double quotes a backslash-quote is a quote character.
+function winWords(text: string): WinTok[] {
+  const out: WinTok[] = []
+  let cur = ''
+  let has = false
+  let quoted = false
+  let q = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i]
+    if (q) {
+      if (c === '\\' && q === '"' && text[i + 1] === '"') {
+        cur += '"'
+        i += 1
+      } else if (c === q) {
+        q = ''
+      } else {
+        cur += c
+      }
+    } else if (c === '"' || c === "'") {
+      q = c
+      has = true
+      quoted = true
+    } else if (/\s/.test(c)) {
+      if (has || cur) out.push({ text: cur, quoted })
+      cur = ''; has = false; quoted = false
+    } else { cur += c; has = true }
+  }
+  if (has || cur) out.push({ text: cur, quoted })
+  return out
+}
+
+const WIN_DELETE_WORD = /^(?:remove-item|ri|rm|rmdir|rd|del|erase)$/i
+const WIN_RECURSE = /^(?:-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?(?::\S*)?|\/s)$/i
+const WIN_PLAIN_FLAG = /^(?:-(?:force|verbose|whatif|debug|confirm(?::\S*)?|recurse)|\/[a-z](?::\S*)?)$/i
+
+// The targets of every recursive delete in this text and any quoted text inside it; `sure` is false when a flag or word was not understood.
+function winDeletes(text: string, quotedPiece: boolean, depth: number): Array<{ targets: WinTok[]; sure: boolean }> {
+  const found: Array<{ targets: WinTok[]; sure: boolean }> = []
+  const own = winWords(text) // quoted here: a word that is itself in quotes holds more text to read, and is never the delete command word
+  const words = own.map(w => ({ ...w, quoted: w.quoted || quotedPiece })) // what bash did to it: anything inside quotes kept its backslashes
+  for (const [i, w] of words.entries()) {
+    if (depth < 3 && own[i].quoted && /\s/.test(w.text)) found.push(...winDeletes(w.text, true, depth + 1))
+    if (!WIN_DELETE_WORD.test(w.text) || own[i].quoted) continue
+    const args: WinTok[] = []
+    for (const a of words.slice(i + 1)) {
+      if (/^(?:;|\||&|&&|\|\|)$/.test(a.text)) break
+      if (a.text.endsWith(';') && !a.quoted) { args.push({ ...a, text: a.text.slice(0, -1) }); break }
+      args.push(a)
+    }
+    if (!args.some(a => WIN_RECURSE.test(a.text))) continue
+    const targets: WinTok[] = []
+    let sure = true
+    for (let k = 0; k < args.length; k += 1) {
+      const a = args[k]
+      if (WIN_RECURSE.test(a.text) || WIN_PLAIN_FLAG.test(a.text)) continue
+      if (/^-(?:erroraction|ea)$/i.test(a.text)) { k += 1; continue }
+      if (/^-(?:literalpath|path|lp|pspath)$/i.test(a.text)) { if (args[k + 1]) targets.push(args[k + 1]); else sure = false; k += 1; continue }
+      if (a.text.startsWith('-')) { sure = false; continue }
+      targets.push(a)
+    }
+    if (targets.length === 0) sure = false
+    found.push({ targets, sure })
+  }
+  // [System.IO.Directory]::Delete('path', $true)
+  for (const m of text.matchAll(/\bDirectory\]::Delete\s*\(\s*([^,)]*?)\s*,\s*\$?true\s*\)/gi)) {
+    found.push({ targets: [{ text: unquote(m[1].trim()), quoted: true }], sure: true })
+  }
+  return found
+}
+
+// A Windows path written out in full, with no variable, pattern, `..`, or doubled backslash, inside a Temp folder (AppData\Local\Temp, Windows\Temp
+// or X:\Temp), with something after Temp. A path with backslashes counts only when it was quoted: bash drops the backslashes of an unquoted word.
+function winScratch(t: WinTok): boolean {
+  const p = t.text
+  if (!/^[A-Za-z]:[\\/][\w .\\/-]+$/.test(p) || /\\\\|\/\/|(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(p.slice(2))) return false
+  if (p.includes('\\') && !t.quoted) return false
+  const parts = p.slice(3).split(/[\\/]+/).filter(Boolean).map(x => x.toLowerCase())
+  const i = parts.indexOf('temp')
+  if (i < 0 || i >= parts.length - 1) return false
+  return i === 0 || (i === 1 && parts[0] === 'windows') || (i >= 2 && parts[i - 1] === 'local' && parts[i - 2] === 'appdata')
+}
+
+// The targets of a held recursive delete in one segment, or undefined when there is none or every target is scratch.
+export function windowsDeleteHold(seg: string): string[] | undefined {
+  if (!WIN_SHELL.test(seg)) return undefined
+  const found = winDeletes(seg, false, 0)
+  if (found.length === 0) return undefined
+  if (found.every(f => f.sure && f.targets.every(winScratch))) return undefined
+  return found.flatMap(f => f.targets.map(t => t.text))
 }
 
 // Which dangerous patterns a Bash command holds. Best effort, a net and not a
@@ -893,6 +996,8 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
         add('rm -rf', false)
       }
     }
+    const windows = windowsDeleteHold(seg)
+    if (windows) holds.push({ kind: 'rm -rf', hard: false, segment: seg, windows })
     const call = parseRunCall(seg)
     if (call && !((call.timeout || scope.timeout) && !call.detached) && !(call.mode === 'run' ? call.capped : (env.composeLimited ?? []).includes(composeKey(call, scope.cwd)))) add('docker run without limits', false)
     if (/^docker\s+(system|volume|image)\s+prune\b/.test(seg)) add(`docker ${t[1]} prune` as HeldKind, false)

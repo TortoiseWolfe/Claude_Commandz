@@ -107,6 +107,33 @@ describe('blast radius', () => {
     expect(asked).toContain('2 entries')
     expect(r.deny).toContain('Blast Radius')
   })
+  test('interactive: holds a recursive delete sent through PowerShell and names its target (issue 136)', async ($, on) => {
+    setup(on)
+    let asked = ''
+    on('session.surfaces', () => ({ value: ['terminal'] }))
+    on('tool.call', { tool: 'AskUserQuestion' }, ($: any, e: any) => {
+      asked = JSON.stringify(e)
+      return answer(e, 'Hold, ask me again')
+    })
+    const r: any = await $.tool.call({ tool: 'Bash', command: 'powershell.exe -NoProfile -Command "Remove-Item -LiteralPath $s -Recurse -Force"' })
+    expect(asked).toContain('Remove-Item')
+    expect(asked).toContain('$s')
+    expect(asked).toContain("can't tell what this touches")
+    expect(r.deny).toContain('Blast Radius')
+  })
+  test('a PowerShell delete of a literal Temp path is not held (issue 136)', async ($, on) => {
+    setup(on)
+    let asked = false
+    on('session.surfaces', () => ({ value: ['terminal'] }))
+    on('tool.call', { tool: 'AskUserQuestion' }, ($: any, e: any) => {
+      asked = true
+      return answer(e, 'Hold, ask me again')
+    })
+    on('tool.call', { tool: 'Bash' }, () => ({ result: 'ok', text: 'ok' }))
+    const r: any = await $.tool.call({ tool: 'Bash', command: "powershell.exe -Command \"Remove-Item -LiteralPath 'C:\\Users\\x\\AppData\\Local\\Temp\\scratch' -Recurse -Force\"" })
+    expect(asked).toBe(false)
+    expect(r.deny).toBeUndefined()
+  })
   // 25 Nov: the real card was refused by ask-card-guard.py (option 1 was "1 - Run it"), so every held production command failed with
   // "no answer". The card the hook builds for rm -rf is saved in blast-card.golden.json; the Python test
   // global/.claude/hooks/tests/test_ask_card_guard.py feeds that file through the real guard. If this test fails after a wording
