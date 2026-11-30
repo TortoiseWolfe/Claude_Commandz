@@ -354,7 +354,9 @@ def check_segment(tokens, current_cwd, exemptions):
         # A ) is a case pattern's end (a | b ) npm test, x)npm test), the end of a subshell before a
         # redirect ((cd x && bash -c 'npm ci' ) 2>&1), or part of an argument. Read every piece on either
         # side of each ) on its own as well as the whole, so each reading can only add a refusal.
-        parts = [p for tok in tokens for p in re.split(r"(\))", tok) if p]
+        # (a redirection word keeps its mark through the split, or npm >out test would read ">out" as the subcommand)
+        parts = [_Redirection(p) if isinstance(tok, _Redirection) and tok.startswith(p) and p != ")" else p
+                 for tok in tokens for p in re.split(r"(\))", tok) if p]
         piece = []
         for t in parts + [")"]:
             if t == ")":

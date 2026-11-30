@@ -1262,6 +1262,12 @@ class QuotesAreReadTheWayBashReadsThem(Base):
             with self.subTest(command=command):
                 self.allowed(command)
 
+    def test_a_redirection_keeps_its_mark_when_a_paren_splits_the_words(self):
+        """Security review of PR 360: the ) split makes plain words; npm >out test in a case arm must still be npm test."""
+        for command in ("case a in a)npm >out test;; esac", "case a in a) npm >out test;; esac", "(npm 2>x test)", "(x) npm >out test)"):
+            with self.subTest(command=command):
+                self.refused(command)
+
     def test_a_here_string_is_one_operator(self):
         for command in ("grep -q next <<<$deps", "grep -q npm <<<'text'"):
             with self.subTest(command=command):
