@@ -134,11 +134,14 @@ ARITHMETIC = re.compile(r"\$?\(\([^\n]*?\)\)")
 
 WATCHED_WORDS = frozenset({"npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "node", "nodejs", "vite", "next", "expo"})
 LOG_LIMIT = 1_000_000  # bytes; past this the log moves to <name>.1 (one older copy kept)
+_QUIET = False  # True only while check_command reads a command a second time
 
 
 def log_decision(word, outcome, folder):
     """Append one line to the guard's log: time, outcome (refused, allowed or exempt), the command word and the folder.
     Never the command text, which can hold secrets. Any failure here is swallowed: logging must not change a decision."""
+    if _QUIET:
+        return  # the second reading of one command (check_command) would write each decision twice
     try:
         path = os.environ.get("DOCKER_FIRST_LOG") or os.path.expanduser("~/.claude/state/docker-first-guard.log")
         if not os.path.isdir(os.path.dirname(path)):
@@ -190,10 +193,42 @@ def get_tokens(segment):
         segment = segment.lstrip("( \t")
     while segment.endswith(")") and segment.count(")") > segment.count("("):
         segment = segment[:-1].rstrip()
+    segment = _space_redirections(segment)
     try:
-        return shlex.split(segment)
+        words = shlex.split(segment)
     except ValueError:
-        return [w for w in segment.split() if w]
+        words = [w for w in segment.split() if w]
+    return words
+
+
+def _space_redirections(segment):
+    """A < or > outside quotes that touches the word before it (npm test>out, npm test</dev/null, npm test<<:) is made a word of
+    its own, as the shell reads it; shlex would take it as part of the subcommand and the run would pass as an unknown one."""
+    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), segment)
+    for m in reversed(list(re.finditer(r"(?<=[^\s<>&\\])(?=&>|[<>])", plain))):
+        if re.search(r"(?:^|\s)\d+$", plain[:m.start()]):
+            continue  # 2>&1, 1>x: the digits are the descriptor, part of the operator
+        segment = segment[:m.start()] + " " + segment[m.start():]
+    return segment
+
+
+_REDIRECTION_WORD = re.compile(r"^(?:\d*|&)(?:>>?|<<?<?|>&|<&)(.*)$", re.S)
+
+
+def _without_redirections(words):
+    """The words with every redirection (an operator and its target, glued or not) taken out."""
+    kept, skip = [], False
+    for w in words:
+        if skip:
+            skip = False
+            continue
+        m = _REDIRECTION_WORD.match(w)
+        if m and w[:1] in "0123456789&<>":
+            if not m.group(1):
+                skip = True  # the operator stands alone: the next word is its target
+            continue
+        kept.append(w)
+    return kept
 
 
 def update_cwd(tokens, current_cwd):
@@ -350,6 +385,9 @@ def check_segment(tokens, current_cwd, exemptions):
 
 def decide(base_cmd, args, lowered, tokens, i):
     """The rules for one command word outside docker and outside an exempt folder. Returns a refusal reason or None."""
+    if base_cmd in WATCHED_WORDS:  # a redirection (npm test>out, npm 2>x test) is not an argument
+        args = _without_redirections(args)
+        lowered = [a.lower() for a in args]
     flag_only = bool(lowered) and all(a in ALLOWED_FLAG_ONLY for a in lowered)
 
     if base_cmd in ("npm", "pnpm", "yarn", "bun"):
@@ -822,6 +860,302 @@ def shift_ambiguous(text):
     return bool(context and SHIFT_OP.search(plain, context.end()))
 
 
+class _Irregular(Exception):
+    """The faithful reader met a shape it will not guess at (an open quote, a case in a substitution, a heredoc left open)."""
+
+
+_ESCAPABLE = re.compile(r"[A-Za-z0-9]")
+
+
+class _Lexer:
+    """One left-to-right pass over a command line, reading it the way bash does: a backslash outside quotes takes the next
+    character, a quote opens a string that ends at its own kind, a $( ) or backtick runs inside double quotes, a quoted heredoc
+    body is text, an unquoted one only expands, a # opens a comment only where a word would begin. The regular expressions the
+    rest of the guard uses pair quotes from the left and cannot know any of that; this reader is what they are checked against
+    (issues 356, 357, 358).
+
+    view() returns the same command with every quoted string rewritten as a plain single-quoted one that holds no quote inside
+    (a quote that was part of the text becomes _), every quoted heredoc body cut out, every comment dropped, and every piece of
+    code that ran inside a string or an unquoted heredoc body moved out as a $( ) of its own. The old readers can pair that text
+    only one way, which is bash's."""
+
+    def __init__(self, text, depth=0, extra=None):
+        if depth > 30:
+            raise _Irregular("nested too deep")
+        self.s = text
+        self.n = len(text)
+        self.i = 0
+        self.depth = depth
+        self.extra = [] if extra is None else extra  # code found in unquoted heredoc bodies, appended to the end of the view
+
+    def view(self):
+        text = self.code(False)
+        if self.extra:
+            text += "\n" + "\n".join(self.extra)
+        return text
+
+    def _comment_starts(self):
+        s, i = self.s, self.i
+        if i == 0:
+            return True
+        if s[i - 1] not in " \t\n;&|(":
+            return False
+        k, slashes = i - 2, 0
+        while k >= 0 and s[k] == "\\":
+            slashes += 1
+            k -= 1
+        return slashes % 2 == 0  # an odd run escapes the space (one word) or the newline (a continuation, the word goes on)
+
+    def code(self, closer):
+        s, n = self.s, self.n
+        out = []
+        pending = []  # heredocs opened on this line: (delimiter, quoted, strip_tabs)
+        parens = 0
+        while self.i < n:
+            c = s[self.i]
+            if c == "\\":
+                nxt = s[self.i + 1] if self.i + 1 < n else ""
+                self.i += 2 if nxt else 1
+                if nxt and nxt != "\n":
+                    out.append("\\" + nxt if _ESCAPABLE.match(nxt) else "_")
+            elif c == "'":
+                j = s.find("'", self.i + 1)
+                if j < 0:
+                    raise _Irregular("open quote")
+                out.append(s[self.i:j + 1])
+                self.i = j + 1
+            elif c == '"':
+                out.append(self.dquote())
+            elif c == "$" and s.startswith("$'", self.i):
+                j = self.i + 2
+                while j < n and s[j] != "'":
+                    j += 2 if s[j] == "\\" else 1
+                if j >= n:
+                    raise _Irregular("open quote")
+                out.append("'" + s[self.i + 2:j].replace("'", "_") + "'")
+                self.i = j + 1
+            elif c == "$" and s.startswith('$"', self.i):
+                self.i += 1
+            elif c == "$" and s.startswith("$(", self.i):
+                out.append(self.paren())
+            elif c == "`":
+                out.append(self.backtick())
+            elif c == "#" and self._comment_starts():
+                j = s.find("\n", self.i)
+                self.i = n if j < 0 else j
+            elif c == "\n":
+                out.append("\n")
+                self.i += 1
+                if pending:
+                    out.append(self.bodies(pending))
+                    pending = []
+            elif c == "<" and s.startswith("<<", self.i) and not s.startswith("<<<", self.i):
+                out.append(self.heredoc_operator(pending))
+            elif c == "(":
+                parens += 1
+                out.append(c)
+                self.i += 1
+            elif c == ")" and closer:
+                if parens == 0:
+                    if pending:
+                        raise _Irregular("heredoc open at the end of a substitution")
+                    self.i += 1
+                    return "".join(out)
+                parens -= 1
+                out.append(c)
+                self.i += 1
+            else:
+                out.append(c)
+                self.i += 1
+        if closer:
+            raise _Irregular("substitution not closed")
+        return "".join(out)
+
+    def heredoc_operator(self, pending):
+        s, n = self.s, self.n
+        j = self.i + 2
+        strip = j < n and s[j] == "-"
+        if strip:
+            j += 1
+        while j < n and s[j] in " \t":
+            j += 1
+        delim, quoted = [], False
+        while j < n and s[j] not in " \t\n;|&<>()":
+            ch = s[j]
+            if ch == "\\":
+                if j + 1 >= n or s[j + 1] == "\n":
+                    raise _Irregular("heredoc delimiter")
+                quoted = True
+                delim.append(s[j + 1])
+                j += 2
+            elif ch in "'\"":
+                k = s.find(ch, j + 1)
+                if k < 0 or (ch == '"' and "\\" in s[j + 1:k]):
+                    raise _Irregular("heredoc delimiter")
+                quoted = True
+                delim.append(s[j + 1:k])
+                j = k + 1
+            elif ch in "$`":
+                raise _Irregular("heredoc delimiter")
+            else:
+                delim.append(ch)
+                j += 1
+        word = "".join(delim)
+        if not word:
+            raise _Irregular("heredoc delimiter")
+        pending.append((word, quoted, strip))
+        self.i = j
+        return "<<" + ("-" if strip else "") + "'" + re.sub(r"\W", "_", word) + "'"
+
+    def bodies(self, pending):
+        """Read the bodies of the heredocs opened on the line that just ended. Returns what stands in the view: the closing rows."""
+        s, n = self.s, self.n
+        out = []
+        for word, quoted, strip in pending:
+            lines, found = [], False
+            while self.i < n:
+                j = s.find("\n", self.i)
+                line = s[self.i:j] if j >= 0 else s[self.i:]
+                self.i = j + 1 if j >= 0 else n
+                if (line.lstrip("\t") if strip else line) == word:
+                    found = True
+                    break
+                lines.append(line)
+            if not quoted:
+                self.extra.extend(self.expansions("\n".join(lines).replace("\\\n", "")))
+            if found:
+                out.append(re.sub(r"\W", "_", word) + "\n")
+        return "".join(out)
+
+    def expansions(self, text):
+        """The $( ) and backtick code in text that bash expands (an unquoted heredoc body), as $( ) strings."""
+        sub = _Lexer(text, self.depth + 1, self.extra)
+        parts = sub.dq_parts(heredoc=True)
+        return [p for p in parts if p.startswith("$(")]
+
+    def dquote(self):
+        self.i += 1
+        parts = self.dq_parts(heredoc=False)
+        return "".join(parts) if parts else "''"
+
+    def dq_parts(self, heredoc):
+        """Read double-quoted text (up to the closing quote) or a heredoc body (to the end of the text). Returns the pieces: plain
+        text as a single-quoted string, each substitution as $( )."""
+        s, n = self.s, self.n
+        parts, lit = [], []
+
+        def flush():
+            if lit:
+                parts.append("'" + "".join(lit) + "'")
+                lit.clear()
+
+        while True:
+            if self.i >= n:
+                if heredoc:
+                    break
+                raise _Irregular("open quote")
+            c = s[self.i]
+            if c == '"' and not heredoc:
+                self.i += 1
+                break
+            if c == "\\":
+                nxt = s[self.i + 1] if self.i + 1 < n else ""
+                if nxt == "\n":
+                    self.i += 2
+                elif nxt in ("$", "`", "\\") or (nxt == '"' and not heredoc):
+                    lit.append("_" if nxt == '"' else nxt)
+                    self.i += 2
+                else:
+                    lit.append("\\")
+                    self.i += 1
+            elif c == "$" and s.startswith("$(", self.i):
+                flush()
+                parts.append(self.paren())
+            elif c == "`":
+                flush()
+                parts.append(self.backtick())
+            elif c == "$" and s.startswith("${", self.i):
+                lit.append("${")
+                self.i += 2
+                depth = 1
+                while depth:
+                    if self.i >= n:
+                        raise _Irregular("open brace")
+                    d = s[self.i]
+                    if d == "{":
+                        depth += 1
+                    elif d == "}":
+                        depth -= 1
+                    elif d == "\\":
+                        lit.append("\\")
+                        self.i += 1
+                        d = s[self.i] if self.i < n else ""
+                        if d in ("'", '"'):
+                            d = "_"
+                    elif d in ("$", "`") and (s.startswith("$(", self.i) or d == "`"):
+                        flush()
+                        parts.append(self.paren() if d == "$" else self.backtick())
+                        continue
+                    elif d in "'\"":
+                        d = "_"
+                    lit.append(d)
+                    self.i += 1
+            else:
+                lit.append("_" if c == "'" else c)
+                self.i += 1
+        flush()
+        return parts
+
+    def paren(self):
+        start = self.i + 2
+        self.i = start
+        inner = self.code(True)
+        if re.search(r"\bcase\b", self.s[start:self.i]):
+            raise _Irregular("case in a substitution")  # its ) is not the end of the substitution
+        return "$(" + inner + ")"
+
+    def backtick(self):
+        s, n = self.s, self.n
+        j, buf = self.i + 1, []
+        while j < n and s[j] != "`":
+            if s[j] == "\\" and j + 1 < n and s[j + 1] in "`$\\":
+                buf.append(s[j + 1])
+                j += 2
+            else:
+                buf.append(s[j])
+                j += 1
+        if j >= n:
+            raise _Irregular("backtick not closed")
+        self.i = j + 1
+        return "$(" + _Lexer("".join(buf), self.depth + 1, self.extra).code(False) + ")"
+
+
+def faithful_view(command):
+    return _Lexer(command).view()
+
+
+def check_command(command, cwd, exemptions):
+    """The guard's decision: the command is read as it stands and, when a watched word is in it, once more as bash reads it
+    (faithful_view). Allowed only when both readings allow it, so this is never looser than check_command_text alone."""
+    global _QUIET
+    reason = check_command_text(command, cwd, exemptions)
+    if reason or not command or not isinstance(command, str):
+        return reason
+    if not any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", command).lower())):
+        return None
+    try:
+        view = faithful_view(command)
+    except (_Irregular, RecursionError):
+        return REFUSAL_MESSAGE  # a shape the faithful reader will not guess at, with a watched word in it
+    if view == command:
+        return None
+    _QUIET = True
+    try:
+        return check_command_text(view, cwd, exemptions)
+    finally:
+        _QUIET = False
+
+
 def check_command_text(command, cwd, exemptions):
     """Check a command line for host runs. Returns a refusal reason or None."""
     if not command or not isinstance(command, str):
@@ -897,7 +1231,7 @@ def main():
         cwd = payload.get("cwd")
         if not isinstance(cwd, str) or not cwd:
             cwd = os.getcwd()
-        reason = check_command_text(command, cwd, read_exemptions())
+        reason = check_command(command, cwd, read_exemptions())
     except RecursionError:
         # a command nested deeper than the parser can follow is not a message; refuse, never allow
         print(REFUSAL_MESSAGE, file=sys.stderr)
