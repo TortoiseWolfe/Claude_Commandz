@@ -1,0 +1,291 @@
+"""sound-gate-guard.py: no merge and no publish of a sound change without the Sound gate and Jonathan's recorded yes.
+
+The hook is run the way Claude Code runs it: as its own process, the tool call as JSON on stdin, exit 2 with a reason on stderr to refuse.
+A fake gh program stands in for GitHub, every checkout is a temp folder made with git init, and SOUND_YES_DIR points at a temp folder, so
+nothing reads a real repo, a real yes or GitHub. All pull requests, names and clips are invented.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HOOKS = Path(__file__).resolve().parents[1]
+HOOK = HOOKS / "sound-gate-guard.py"
+SCRIPTS = HOOKS.parent / "scripts"
+STAGE = "TortoiseWolfe/scripthammer-stage-play"
+HEAD = "c0ffee" * 6 + "c0ff"
+
+spec = importlib.util.spec_from_file_location("sound_yes_under_test", SCRIPTS / "sound_yes.py")
+sound_yes = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sound_yes)
+
+
+def check(name, conclusion="SUCCESS"):
+    return {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion}
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="sound-gate-guard-"))
+        cls.home = cls.tmp / "home"
+        cls.home.mkdir()
+        cls.yes_dir = cls.tmp / "sound-yes"
+        cls.gh = cls.tmp / "gh"
+        # gh pr view -> $FAKE_PR (json) unless FAKE_PR_FAIL; gh api .../files -> $FAKE_FILES; the call is logged.
+        cls.gh.write_text('#!/bin/sh\necho "$@" >> "$FAKE_LOG"\n'
+                          'if [ "$1" = api ]; then [ -n "$FAKE_FILES_FAIL" ] && exit 1; cat "$FAKE_FILES"; exit 0; fi\n'
+                          '[ -n "$FAKE_PR_FAIL" ] && { echo "no such pull request" >&2; exit 1; }\n'
+                          'cat "$FAKE_PR"\n')
+        cls.gh.chmod(cls.gh.stat().st_mode | stat.S_IXUSR)
+        cls.cwd = cls.tmp / "cwd"
+        cls.cwd.mkdir()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        shutil.rmtree(self.yes_dir, ignore_errors=True)
+        self.log = self.tmp / "log.txt"
+        self.log.write_text("")
+
+    def set_pr(self, repo=STAGE, gate="SUCCESS", head=HEAD, files=("public/audio/playback/count-me-in.mp3",), number=7):
+        rollup = [check("Lint and build")] + ([check("Sound gate", gate)] if gate else [])
+        (self.tmp / "pr.json").write_text(json.dumps({
+            "number": number, "url": "https://github.com/%s/pull/%d" % (repo, number), "headRefOid": head,
+            "statusCheckRollup": rollup, "state": "OPEN"}))
+        (self.tmp / "files.txt").write_text("\n".join(files) + "\n")
+
+    def write_yes(self, repo=STAGE, head=HEAD, **over):
+        rec = {"schema": 1, "kind": "pr", "repo": repo, "head": head, "pr": 7, "said": "yes", "his_words": "yes, that is the sound",
+               "clip": "/nonexistent/clip.wav", "clip_sha256": "a" * 64, "heard_build": "f255033", "heard_tree": "b" * 64,
+               "recorded_by": "hub", "recorded_on": "2026-11-30"}
+        rec.update(over)
+        folder = self.yes_dir / repo.lower().replace("/", "--")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ("%s.json" % rec["head"])).write_text(json.dumps(rec))
+
+    def env(self, **extra):
+        e = dict(os.environ, HOME=str(self.home), GH=str(self.gh), FAKE_PR=str(self.tmp / "pr.json"), FAKE_FILES=str(self.tmp / "files.txt"),
+                 FAKE_LOG=str(self.log), SOUND_YES_DIR=str(self.yes_dir))
+        e.pop("SOUND_GATE_GUARD", None)
+        e.update(extra)
+        return e
+
+    def run_hook(self, command=None, tool="Bash", tool_input=None, cwd=None, env=None, hook=HOOK, stdin=None):
+        if stdin is None:
+            ti = tool_input if tool_input is not None else {"command": command}
+            stdin = json.dumps({"tool_name": tool, "tool_input": ti, "cwd": str(cwd or self.cwd)})
+        return subprocess.run([sys.executable, str(hook)], input=stdin, capture_output=True, text=True, env=env or self.env())
+
+    def blocked(self, r):
+        self.assertEqual(r.returncode, 2, "expected a refusal, got %r %r" % (r.returncode, r.stderr))
+        self.assertIn("BLOCKED (sound gate)", r.stderr)
+
+    def allowed(self, r):
+        self.assertEqual(r.returncode, 0, "expected to pass, got %r" % r.stderr)
+
+
+class FastPath(Base):
+    def test_ordinary_commands_pass_without_calling_github(self):
+        for cmd in ("ls -la", "git status", "gh pr view 7 -R %s" % STAGE, "gh pr checks 7", "echo 'a pr was merged'", "npm test"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_tool_that_is_not_watched_passes(self):
+        self.allowed(self.run_hook(tool="Read", tool_input={"file_path": "/x/state/sound-yes/a.json"}))
+
+    def test_bad_input_passes(self):
+        self.allowed(self.run_hook(stdin="not json"))
+        self.allowed(self.run_hook(stdin=json.dumps({"tool_name": "Bash", "tool_input": {"command": 5}})))
+
+    def test_the_off_switch_passes_a_merge(self):
+        self.set_pr()
+        self.allowed(self.run_hook("gh pr merge 7 -R %s --squash" % STAGE, env=self.env(SOUND_GATE_GUARD="off")))
+
+
+class Merges(Base):
+    CMD = "gh pr merge 7 -R %s --squash --delete-branch" % STAGE
+
+    def test_a_sound_pr_with_gate_green_but_no_yes_is_refused(self):
+        self.set_pr()
+        r = self.run_hook(self.CMD)
+        self.blocked(r)
+        self.assertIn("touches what a player hears", r.stderr)
+        self.assertIn("no yes of Jonathan's", r.stderr)
+
+    def test_a_sound_pr_with_his_yes_but_no_gate_check_is_refused(self):
+        self.set_pr(gate=None)
+        self.write_yes()
+        self.blocked(self.run_hook(self.CMD))
+
+    def test_a_sound_pr_with_a_failed_gate_is_refused(self):
+        self.set_pr(gate="FAILURE")
+        self.write_yes()
+        self.blocked(self.run_hook(self.CMD))
+
+    def test_a_sound_pr_with_gate_and_yes_passes(self):
+        self.set_pr()
+        self.write_yes()
+        self.allowed(self.run_hook(self.CMD))
+
+    def test_a_yes_for_another_head_does_not_pass_a_new_push(self):
+        self.set_pr(head="d" * 40)
+        self.write_yes()
+        self.blocked(self.run_hook(self.CMD))
+
+    def test_a_pr_that_touches_no_sound_passes(self):
+        self.set_pr(files=("src/components/Header.jsx", "README.md"), gate=None)
+        self.allowed(self.run_hook(self.CMD))
+
+    def test_a_repo_that_is_not_guarded_passes_and_no_files_are_listed(self):
+        self.set_pr(repo="example-org/other-app", gate=None, files=("public/audio/x.mp3",))
+        self.allowed(self.run_hook("gh pr merge 7 -R example-org/other-app --squash"))
+        self.assertNotIn("api ", self.log.read_text())
+
+    def test_the_pull_request_is_read_from_github_not_from_the_commands_words(self):
+        self.set_pr()
+        self.blocked(self.run_hook("gh pr merge 7 -R example-org/harmless --squash"))  # GitHub says the PR is the stage-play one
+
+    def test_every_spelling_of_the_merge_is_read(self):
+        self.set_pr()
+        for cmd in ("gh pr merge 7 --repo %s" % STAGE, "gh pr merge 7 --repo=%s" % STAGE, "gh pr merge 7 -R%s" % STAGE,
+                    "gh pr merge -R %s --auto 7" % STAGE, "gh pr merge https://github.com/%s/pull/7" % STAGE,
+                    "bash -c 'gh pr merge 7 -R %s'" % STAGE, "cd /tmp && gh pr merge 7 -R %s; echo done" % STAGE,
+                    "gh pr merge --squash --body 'x' 7 -R %s" % STAGE, "\"gh\" pr merge 7 -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_a_selector_or_repo_written_as_a_variable_is_refused(self):
+        self.set_pr(files=("README.md",), gate=None)
+        for cmd in ("gh pr merge $PR -R %s" % STAGE, "gh pr merge 7 -R $REPO", "gh pr merge $(gh pr list) -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_when_github_cannot_be_read_the_merge_is_refused(self):
+        self.set_pr()
+        self.blocked(self.run_hook(self.CMD, env=self.env(FAKE_PR_FAIL="1")))
+        self.blocked(self.run_hook(self.CMD, env=self.env(FAKE_FILES_FAIL="1")))
+
+    def test_an_api_merge_of_a_sound_pr_is_refused_and_a_read_is_not(self):
+        self.set_pr()
+        put = "gh api -X PUT repos/%s/pulls/7/merge -f merge_method=squash" % STAGE
+        self.blocked(self.run_hook(put))
+        self.blocked(self.run_hook("curl -X PUT https://api.github.com/repos/%s/pulls/7/merge -d '{}'" % STAGE))
+        self.allowed(self.run_hook("gh api repos/%s/pulls/7/merge" % STAGE))
+        self.write_yes()
+        self.allowed(self.run_hook(put))
+
+    def test_an_api_merge_that_hides_its_repo_is_refused(self):
+        self.set_pr(files=("README.md",), gate=None)
+        self.blocked(self.run_hook("gh api -X PUT repos/$REPO/pulls/7/merge"))
+
+    def test_a_branch_merge_in_a_guarded_repo_is_refused(self):
+        self.blocked(self.run_hook("gh api -X POST repos/%s/merges -f base=main -f head=fix" % STAGE))
+        self.allowed(self.run_hook("gh api -X POST repos/example-org/other/merges -f base=main -f head=fix"))
+
+    def test_a_graphql_merge_is_refused_everywhere(self):
+        self.blocked(self.run_hook("gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'"))
+        self.blocked(self.run_hook("gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"x\"}) { clientMutationId } }'"))
+
+    def test_without_sound_yes_beside_it_a_merge_is_refused_but_other_calls_pass(self):
+        lone = self.tmp / "lone"
+        (lone / "hooks").mkdir(parents=True, exist_ok=True)
+        (lone / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy(HOOK, lone / "hooks" / "sound-gate-guard.py")
+        self.set_pr(files=("README.md",), gate=None)
+        r = self.run_hook(self.CMD, hook=lone / "hooks" / "sound-gate-guard.py")
+        self.blocked(r)
+        self.assertIn("sound_yes.py could not be loaded", r.stderr)
+        self.allowed(self.run_hook("ls", hook=lone / "hooks" / "sound-gate-guard.py"))
+
+
+class Publishing(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+
+        def make(name, remote):
+            d = cls.tmp / name
+            (d / "public" / "audio").mkdir(parents=True)
+            (d / "public" / "audio" / "a.mp3").write_bytes(b"sound one")
+            subprocess.run(["git", "init", "-q", "-b", "main", str(d)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(d), "remote", "add", "origin", "https://github.com/%s.git" % remote], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(d), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one"],
+                           check=True, capture_output=True)
+            return d
+        cls.stage = make("stage", STAGE)
+        cls.other = make("other", "example-org/other-app")
+
+    def head(self, checkout):
+        return subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    def test_a_publish_of_sound_nobody_heard_is_refused(self):
+        r = self.run_hook("base44 deploy", cwd=self.stage)
+        self.blocked(r)
+        self.assertIn("not any build he has said yes to", r.stderr)
+
+    def test_a_publish_of_the_sound_he_said_yes_to_passes(self):
+        tree = sound_yes.tree_hash(str(self.stage), "HEAD", STAGE)
+        self.write_yes(head=self.head(self.stage), heard_tree=tree)
+        self.allowed(self.run_hook("base44 deploy", cwd=self.stage))
+        self.allowed(self.run_hook("cd %s && npm run build && base44 deploy --yes" % self.stage, cwd=self.cwd))
+
+    def test_a_yes_to_other_sound_does_not_pass_this_publish(self):
+        self.write_yes(head=self.head(self.stage), heard_tree="e" * 64)
+        self.blocked(self.run_hook("base44 deploy", cwd=self.stage))
+
+    def test_sound_files_that_are_not_committed_are_refused(self):
+        tree = sound_yes.tree_hash(str(self.stage), "HEAD", STAGE)
+        self.write_yes(head=self.head(self.stage), heard_tree=tree)
+        extra = self.stage / "public" / "audio" / "new.mp3"
+        extra.write_bytes(b"not heard")
+        try:
+            r = self.run_hook("base44 deploy", cwd=self.stage)
+        finally:
+            extra.unlink()
+        self.blocked(r)
+        self.assertIn("not committed", r.stderr)
+
+    def test_a_publish_in_another_repo_passes(self):
+        self.allowed(self.run_hook("base44 deploy", cwd=self.other))
+
+    def test_a_mention_of_publish_in_quotes_or_a_log_line_passes(self):
+        self.allowed(self.run_hook("echo 'then base44 deploy'", cwd=self.stage))
+        self.allowed(self.run_hook("git log --grep 'base44 deploy'", cwd=self.stage))
+
+
+class TheYesFolder(Base):
+    def test_writing_a_yes_by_hand_is_refused(self):
+        for tool in ("Write", "Edit", "MultiEdit"):
+            with self.subTest(tool=tool):
+                self.blocked(self.run_hook(tool=tool, tool_input={"file_path": "/home/x/.claude/state/sound-yes/o--r/%s.json" % HEAD}))
+        self.allowed(self.run_hook(tool="Write", tool_input={"file_path": "/home/x/notes/sound-gate.md"}))
+
+    def test_shell_changes_to_the_folder_are_refused(self):
+        for cmd in ("echo '{}' > ~/.claude/state/sound-yes/o--r/%s.json" % HEAD, "rm -rf ~/.claude/state/sound-yes",
+                    "cp x.json ~/.claude/state/sound-yes/o--r/", "sed -i s/no/yes/ ~/.claude/state/sound-yes/o--r/a.json",
+                    "SOUND_YES_DIR=/tmp/y python3 -c 'print(1)'", "cat y > ~/.claude/state/sound-yes/o--r/a.json"):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_reading_the_folder_and_the_recorder_pass(self):
+        for cmd in ("ls ~/.claude/state/sound-yes/", "cat ~/.claude/state/sound-yes/o--r/a.json",
+                    "python3 ~/.claude/scripts/sound_yes.py show --repo %s --head %s" % (STAGE, HEAD),
+                    "git commit -m 'the sound-yes record is read by the guard'"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+
+if __name__ == "__main__":
+    unittest.main()

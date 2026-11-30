@@ -226,5 +226,159 @@ class WithFakeGh(unittest.TestCase):
         self.assertNotIn("gh pr merge", r.stdout)
 
 
+STAGE = "TortoiseWolfe/scripthammer-stage-play"
+HEAD40 = "c0ffee" * 6 + "c0ff"
+
+
+class SoundChanges(unittest.TestCase):
+    """A pull request that touches what a player hears needs the Sound gate green AND his recorded yes for its head commit."""
+
+    def setUp(self):
+        self.d = Path(fresh_dir(self))
+        self.gh = self.d / "gh"
+        # api .../pulls/N/files -> the changed file names; api .../commits/... -> the base tip; anything else -> the pull request.
+        self.gh.write_text('#!/bin/sh\n[ -n "$FAKE_GH_FAIL" ] && { echo "boom" >&2; exit 1; }\n'
+                           'echo "$@" >> "$FAKE_GH_ARGS"\n'
+                           'if [ "$1" = api ]; then\n'
+                           '  case "$*" in *pulls/*/files*) [ -n "$FAKE_GH_FILES_FAIL" ] && { echo "no files" >&2; exit 1; }; cat "$FAKE_GH_FILES"; exit 0;; esac\n'
+                           '  cat "$FAKE_GH_BASE"; exit 0\n'
+                           'fi\n'
+                           'cat "$FAKE_GH_JSON"\n')
+        self.gh.chmod(self.gh.stat().st_mode | stat.S_IXUSR)
+        self.yes_dir = self.d / "sound-yes"
+        self.args = self.d / "args.txt"
+
+    def pr(self, gate="SUCCESS"):
+        rollup = [run("Lint and build")]
+        if gate:
+            rollup.append(run("Sound gate", gate))
+        p = pr(rollup)
+        p["headRefOid"] = HEAD40
+        p["url"] = "https://github.com/%s/pull/7" % STAGE
+        return p
+
+    def write_yes(self, **over):
+        rec = {"schema": 1, "kind": "pr", "repo": STAGE, "head": HEAD40, "pr": 7, "said": "yes", "his_words": "yes, ship it",
+               "clip": "/nonexistent/clip.wav", "clip_sha256": "a" * 64, "heard_build": "f255033", "heard_tree": "b" * 64,
+               "recorded_by": "hub", "recorded_on": "2026-11-30"}
+        rec.update(over)
+        folder = self.yes_dir / STAGE.lower().replace("/", "--")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ("%s.json" % rec["head"])).write_text(json.dumps(rec))
+
+    def go(self, p, files, *extra, files_fail=False, repo=STAGE):
+        (self.d / "pr.json").write_text(json.dumps(p))
+        (self.d / "base.txt").write_text("%s %s\n" % BASE_OLD)
+        (self.d / "files.txt").write_text("\n".join(files) + "\n")
+        env = dict(os.environ, GH=str(self.gh), FAKE_GH_JSON=str(self.d / "pr.json"), FAKE_GH_ARGS=str(self.args),
+                   FAKE_GH_BASE=str(self.d / "base.txt"), FAKE_GH_FILES=str(self.d / "files.txt"),
+                   SOUND_YES_DIR=str(self.yes_dir), MERGE_GATE_NOW="9:05 AM")
+        if files_fail:
+            env["FAKE_GH_FILES_FAIL"] = "1"
+        return subprocess.run([sys.executable, TOOL, "7", "-R", repo, *extra], capture_output=True, text=True, env=env)
+
+    def test_a_sound_pr_with_the_gate_green_but_no_yes_is_held(self):
+        r = self.go(self.pr(), ["public/audio/performance/count-me-in/vocals.mp3"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+        self.assertIn("no yes of Jonathan's is recorded", r.stdout)
+        self.assertNotIn("gh pr merge", r.stdout)
+
+    def test_a_sound_pr_with_a_yes_but_no_gate_check_is_held(self):
+        self.write_yes()
+        r = self.go(self.pr(gate=None), ["src/game/sound/mixer.js"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+        self.assertIn("Sound gate check to pass", r.stdout)
+        self.assertNotIn("gh pr merge", r.stdout)
+
+    def test_a_sound_pr_whose_gate_failed_is_red_not_asked_about_his_ear(self):
+        self.write_yes()
+        r = self.go(self.pr(gate="FAILURE"), ["src/game/sound/mixer.js"])
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("RED"), r.stdout)
+
+    def test_a_sound_pr_with_the_gate_green_and_his_yes_is_green_with_a_merge_command(self):
+        self.write_yes()
+        r = self.go(self.pr(), ["src/game/performance/performancePlayer.js", "README.md"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "GREEN 2/2 skips 0")
+        self.assertIn("gh pr merge 7 -R %s --squash --delete-branch" % STAGE, r.stdout)
+
+    def test_a_yes_for_an_older_head_does_not_carry_over_a_new_push(self):
+        self.write_yes(head="d" * 40)
+        r = self.go(self.pr(), ["public/audio/playback/count-me-in.mp3"])
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+
+    def test_a_yes_that_says_no_or_has_none_of_his_words_does_not_count(self):
+        for over in ({"said": "no"}, {"his_words": "  "}, {"recorded_by": "someone"}, {"clip_sha256": "xyz"}, {"pr": 8}, {"schema": 2}):
+            with self.subTest(over=over):
+                self.write_yes(**over)
+                r = self.go(self.pr(), ["public/audio/playback/count-me-in.mp3"])
+                self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+                self.assertNotIn("gh pr merge", r.stdout)
+
+    def test_a_yes_whose_clip_changed_after_he_heard_it_does_not_count(self):
+        clip = self.d / "clip.wav"
+        clip.write_bytes(b"the clip he heard")
+        import hashlib
+        self.write_yes(clip=str(clip), clip_sha256=hashlib.sha256(b"the clip he heard").hexdigest())
+        ok = self.go(self.pr(), ["src/game/sound/a.js"])
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        clip.write_bytes(b"a different clip")
+        r = self.go(self.pr(), ["src/game/sound/a.js"])
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+        self.assertIn("no longer matches", r.stdout)
+
+    def test_a_change_to_the_gate_itself_needs_his_ear_too(self):
+        r = self.go(self.pr(), ["tools/sound-gate/reference.json"])
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+
+    def test_a_pr_that_touches_no_sound_is_untouched_by_all_this(self):
+        r = self.go(self.pr(), ["src/components/Header.jsx", "docs/notes.md", "public/images/logo.png"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "GREEN 2/2 skips 0")
+
+    def test_when_github_will_not_list_the_files_the_pr_is_held(self):
+        r = self.go(self.pr(), ["README.md"], files_fail=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+        self.assertNotIn("gh pr merge", r.stdout)
+
+    def test_scripthammer_needs_only_his_yes_there_is_no_gate_check_there(self):
+        repo = "TortoiseWolfe/ScriptHammer"
+        p = self.pr(gate=None)
+        p["url"] = "https://github.com/%s/pull/7" % repo
+        held = self.go(p, ["src/lib/cod/audio/engine.ts"], repo=repo)
+        self.assertTrue(held.stdout.startswith("NEEDS-EAR:"), held.stdout)
+        self.assertNotIn("Sound gate check", held.stdout)
+        folder = self.yes_dir / repo.lower().replace("/", "--")
+        folder.mkdir(parents=True)
+        (folder / (HEAD40 + ".json")).write_text(json.dumps({
+            "schema": 1, "kind": "pr", "repo": repo, "head": HEAD40, "pr": 7, "said": "yes", "his_words": "yes",
+            "clip": "/x", "clip_sha256": "a" * 64, "recorded_by": "hub"}))
+        ok = self.go(p, ["src/lib/cod/audio/engine.ts"], repo=repo)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_a_repo_that_is_not_guarded_never_asks_github_for_files(self):
+        r = self.go(self.pr(), ["public/audio/x.mp3"], repo="example-org/example-repo")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("pulls/", self.args.read_text())
+
+    def test_without_sound_yes_beside_it_the_gate_holds_everything(self):
+        import shutil
+        lone = self.d / "lone"
+        lone.mkdir()
+        shutil.copy(TOOL, lone / "merge_gate.py")
+        (self.d / "pr.json").write_text(json.dumps(self.pr()))
+        (self.d / "base.txt").write_text("%s %s\n" % BASE_OLD)
+        env = dict(os.environ, GH=str(self.gh), FAKE_GH_JSON=str(self.d / "pr.json"), FAKE_GH_ARGS=str(self.args),
+                   FAKE_GH_BASE=str(self.d / "base.txt"), MERGE_GATE_NOW="9:05 AM")
+        r = subprocess.run([sys.executable, str(lone / "merge_gate.py"), "7", "-R", STAGE], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+        self.assertNotIn("gh pr merge", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
