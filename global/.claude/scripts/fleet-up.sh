@@ -451,26 +451,28 @@ if [ -s "$pending_file" ] && [ "$dry" != 1 ]; then   # earlier skipped lanes tha
   have=" $(lane_windows | tr '\n' ' ')"
   while IFS=$'\t' read -r l _; do [ -n "$l" ] && [[ "$have" != *" $l "* ]] && [[ " ${dead[*]:-} " != *" $l "* ]] && dead+=("$l"); done <"$pending_file"
 fi
-[ "$dry" = 1 ] || rm -f "$pending_file"
+# fleet-up.pending is not deleted here: a kill before the loop rewrites it would lose lanes parked earlier that are not in live.tsv (review of issue 344).
 if [ "${#dead[@]}" -gt 0 ] && [ "$dry" != 1 ] && ! ssh_agent_ok; then
   for l in "${dead[@]}"; do printf '%s\t%s\n' "$l" "${pstop[$l]:-$stop_epoch}"; done >"$pending_file"
   parked=${#dead[@]}
   note_back "STEP FOR JONATHAN: no unlocked ssh agent on this machine (ssh-add -l exits non-zero in every agent socket). ${#dead[@]} dead lane(s) (${dead[*]}) were NOT restarted, because each new window would stop at the key's passphrase prompt. Open a terminal and run: ssh-add. The next run restarts them."
   dead=()
 fi
+if [ "$dry" != 1 ] && [ "$parked" = 0 ] && [ "${#dead[@]}" -eq 0 ]; then rm -f "$pending_file"; fi   # nothing to start and nothing parked: the old list is stale
 
 # The record is on disk before the first restart (issue 344), and the list of lanes still to start is kept in fleet-up.pending while the loop runs, so a run
 # that is killed at any point (the 150-second limit in openclaw_status_refresh.sh, a Windows task stop, a reboot) leaves a readable record, a marker the next
 # run turns into an inbox line, and every lane it never reached for the next run to start. A SIGTERM or SIGINT is answered at once with the inbox line.
 budget=${FLEET_BUDGET:-150}   # seconds this run spends before it stops starting lanes and leaves the rest for the next run
 if [ "$dry" != 1 ]; then
+  printf '%s\n' "$rec" >"$cut_marker"   # the marker first: a kill between the two still leaves the next run something to report
   rec_live=1; write_record
-  printf '%s\n' "$rec" >"$cut_marker"
   cut_short() {
     trap - TERM INT HUP
     run_state="cut short (this run was stopped before it finished; lanes it had not reached are kept in fleet-up.pending for the next run)"
     note_back "this run was stopped by a signal (its time limit) before it finished"
-    inbox_add "Recovery on $machine: the recovery run was stopped before it finished, ${#back[@]} thing(s) done so far; lanes it had not reached are retried on the next run | record: $rec"
+    local sk=""; [ "${#skipped[@]}" -gt 0 ] && sk=" Lanes left alone: $(printf '%s; ' "${skipped[@]}")"
+    inbox_add "Recovery on $machine: the recovery run was stopped before it finished, ${#back[@]} thing(s) done so far; lanes it had not reached are retried on the next run.${sk} | record: $rec"
     rm -f "$cut_marker"
     exit 143
   }
@@ -482,10 +484,11 @@ pend_write() {  # <lane>...: the lanes still to start (the file is gone when non
   local x; for x in "$@"; do printf '%s\t%s\n' "$x" "${pstop[$x]:-$stop_epoch}"; done | atomic_write "$pending_file"
 }
 if [ "${#dead[@]}" -gt 0 ]; then
+  loop_start=$SECONDS   # the budget counts from the first lane, not from the script's start (a hung Windows call before it must not use it up), and the first lane always starts
   for ((i = 0; i < ${#dead[@]}; i++)); do
     l=${dead[$i]}; [ -n "$l" ] || continue
     rest=("${dead[@]:i}")
-    if ((SECONDS >= budget)); then
+    if ((i > 0 && SECONDS - loop_start >= budget)); then
       note_back "time budget of ${budget} s used up: ${#rest[@]} lane(s) not started yet (${rest[*]}); they are kept for the next run"
       pend_write "${rest[@]}"
       break
@@ -573,17 +576,17 @@ fi
 # ---- the record ----
 # The record was written before the first restart and again after every step (write_record); this is its last rewrite.
 if [ "$dry" = 1 ]; then run_state=finished; record_body; exit 0; fi
-trap - TERM INT HUP
 run_state=finished
 if [ -s "$pending_file" ]; then run_state="finished for now (lanes still to start are kept for the next run: $(cut -f1 "$pending_file" | tr '\n' ' '))"; fi
 write_record
-rm -f "$cut_marker"
 rm -f "$STATE/heartbeat.gap"
 remember
-if [ -n "$down_epoch" ]; then down_txt="down since $(pretty "$down_epoch")"; elif [ "$pure_retry" = 1 ]; then down_txt="retry of lanes parked for want of an ssh agent"; else down_txt="restart found"; fi
-inbox_add "Recovery on $machine: $down_txt, ${#back[@]} thing(s) checked or brought back | record: $rec"
+if [ -n "$down_epoch" ]; then down_txt="down since $(pretty "$down_epoch")"; elif [ "$pure_retry" = 1 ]; then down_txt="retry of lanes an earlier run had not restarted (no ssh agent then, its time budget or a stop)"; else down_txt="restart found"; fi
+held=""; [ -s "$pending_file" ] && held=". Kept for the next run: $(cut -f1 "$pending_file" | tr '\n' ' ')"
+inbox_add "Recovery on $machine: $down_txt, ${#back[@]} thing(s) checked or brought back${held} | record: $rec"
 if [ "${#skipped[@]}" -gt 0 ]; then   # every lane left alone gets its reason in the inbox too, not only in the record (issue 344)
   sk=$(printf '%s; ' "${skipped[@]}")
   inbox_add "Fleet: ${#skipped[@]} lane(s) NOT restarted after the stop on $machine: ${sk%; } | record: $rec"
 fi
+trap - TERM INT HUP; rm -f "$cut_marker"   # last: a kill anywhere above still leaves the marker for the next run
 exit 0

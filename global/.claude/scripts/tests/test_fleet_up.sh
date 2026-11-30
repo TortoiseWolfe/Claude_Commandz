@@ -470,20 +470,31 @@ check "stopped run: the record says it was cut short" 'grep -q "^- Run state: cu
 check "stopped run: the lane it never reached is kept for the next run" 'cut -f1 $S/fleet-up.pending | grep -qx 2026-10-28-cli'
 check "stopped run: no marker is left behind" '[ ! -e $S/fleet-up.running ]'
 check "stopped run: the lane after the stop was not started" '[ "$(lane_count 2026-10-28-cli)" = 0 ]'
+crash344; rm -f "$S/lanes/2026-10-28-2026-10-28-beta/handoff.md"
+FAKE_LANE_WINDOWS=1 FAKE_KILL_ON=2026-10-28-cli FAKE_KILL_SIG=TERM run >/dev/null 2>&1
+check "stopped run with a lane left alone: the inbox line names that lane and its reason" 'inbox344 | grep -q "stopped before it finished.*Lanes left alone: lane 2026-10-28-beta: not restarted, no handoff.md"'
 
 # a run that spends its time budget stops starting lanes and leaves the rest for the next run, with its record and inbox line
 crash344
 FLEET_BUDGET=0 FAKE_LANE_WINDOWS=1 run >/dev/null 2>&1
 rec=$(ls $S/recovery/*.md 2>/dev/null | head -1)
-check "budget spent: no lane was started" '! grep -q -- "--restart" $FAKE_DIR/lane.log 2>/dev/null'
-check "budget spent: all three lanes are kept for the next run" '[ "$(cut -f1 $S/fleet-up.pending | sort | tr "\n" " ")" = "2026-10-28-alpha 2026-10-28-beta 2026-10-28-cli " ]'
-check "budget spent: the record says why and names them" 'grep -q "time budget of 0 s used up: 3 lane(s) not started yet" "$rec"'
+check "budget spent: the first lane is always started, the others are not" '[ "$(lane_count 2026-10-28-alpha)$(lane_count 2026-10-28-beta)$(lane_count 2026-10-28-cli)" = 100 ]'
+check "budget spent: the two lanes not started are kept for the next run" '[ "$(cut -f1 $S/fleet-up.pending | sort | tr "\n" " ")" = "2026-10-28-beta 2026-10-28-cli " ]'
+check "budget spent: the record says why and names them" 'grep -q "time budget of 0 s used up: 2 lane(s) not started yet" "$rec"'
 check "budget spent: the record says it finished for now" 'grep -q "^- Run state: finished for now" "$rec"'
 check "budget spent: the inbox has its line" 'inbox344 | grep -q "Recovery on NCC-74656"'
-NOW=$((NOW + 900)); printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"
+check "budget spent: the inbox line names the lanes kept for the next run" 'inbox344 | grep -q "Kept for the next run: 2026-10-28-beta 2026-10-28-cli"'
+NOW=$((NOW + 900)); printf '%s\n' "$((NOW - 30))" >"$S/heartbeat"; : >"$FAKE_DIR/lane.log"
 FAKE_LANE_WINDOWS=1 run >/dev/null 2>&1
-check "after a spent budget the next run starts all three" '[ "$(lane_count 2026-10-28-alpha)$(lane_count 2026-10-28-beta)$(lane_count 2026-10-28-cli)" = 111 ]'
+check "after a spent budget the next run starts the two that were kept" '[ "$(lane_count 2026-10-28-alpha)$(lane_count 2026-10-28-beta)$(lane_count 2026-10-28-cli)" = 011 ]'
 check "after a spent budget the pending file is gone" '[ ! -e $S/fleet-up.pending ]'
+NOW=1793200000
+
+# the marker is written before the first lane is restarted, so a kill during the first restart is still found next run
+crash344
+FAKE_LANE_WINDOWS=1 FAKE_KILL_ON=2026-10-28-alpha FAKE_KILL_SIG=KILL run >/dev/null 2>&1
+check "first lane killed: the marker exists and names a record" '[ -s $S/fleet-up.running ] && [ -e "$(cat $S/fleet-up.running)" ]'
+check "first lane killed: the lane it died on and the two behind it are kept" '[ "$(cut -f1 $S/fleet-up.pending | sort | tr "\n" " ")" = "2026-10-28-alpha 2026-10-28-beta 2026-10-28-cli " ]'
 NOW=1793200000
 
 # every lane left alone gets its own inbox line, not only a line in the record
