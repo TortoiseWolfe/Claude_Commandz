@@ -332,6 +332,28 @@ class RetryAGuardRefusal(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(self.code("\n" + line + "\n"), (0, []))
 
+    def test_review_of_pr_329_round_6_an_outside_refusal_a_test_for_one_and_a_noun_retry_are_clean(self):
+        for text in ("If GitHub rejects the command with a 429, retry it in a minute.",
+                     "Next: PR 329 adds the lane-handoff-guard hook. If the blind review rejects it, rework it and push again.",
+                     "Next: add a bypass test for when the wall refuses a symlink read.",
+                     "Done: added a retry-line test for when the hook refuses a Write.",
+                     "Done: once installed, the hook blocks retry lines, so re-run lane_reprime.sh to check.",
+                     "After installing, the hook refuses a retry line, so rewrite the line as BLOCKED-and-stop.",
+                     "If a guard refuses a command, retry is not an option: write BLOCKED and stop.",
+                     "If a guard refuses, retry won't help; write BLOCKED.",
+                     "The hook on main refuses retry lines, then the lane rewrites the line as BLOCKED-and-stop.",
+                     "If a command is rejected by GitHub, rerun it in a minute."):
+            with self.subTest(text=text):
+                self.assertEqual(self.code("\n" + text + "\n"), (0, []))
+
+    def test_review_of_pr_329_round_6_a_passive_refusal_is_flagged(self):
+        for line in ("If a command is refused, rerun it as separate commands.",
+                     "If your command gets blocked, rerun it in pieces.",
+                     "After the wall refuses a command, rerun it as separate commands.",
+                     "On a wall refusal, split the command and rerun."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n")[0], 16)
+
     def test_review_of_pr_329_round_5_an_instruction_with_an_object_or_a_plain_dash_is_flagged(self):
         for line in ("If the wall refuses a command, break the command into smaller pieces.",
                      "If the hook refuses a command, run the two halves one at a time.",

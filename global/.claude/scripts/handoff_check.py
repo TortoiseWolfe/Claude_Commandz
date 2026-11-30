@@ -42,7 +42,7 @@ LESSONS = r"^(#+\s*|\*\*)lessons?\b"
 # (the hook and the reprime flag are the backstops).
 REFUSAL = r"(?<!code\s)\b(?:refus\w*|reject\w*|den(?:y|ies|ied)|block(?:s|ed)?(?!\s+on\b))\b"  # not "code blocks", not "blocks on the healthcheck" (round 5 of PR 329)
 PAST_REFUSAL = r"^(?:refused|rejected|denied|blocked)$"
-GUARD_NOUN = (r"\b(?:guards?|walls?|hooks?|rules?|filters?|(?:refused|blocked|denied|rejected)\s+commands?|(?:refus\w*|den(?:y|ies)|block\w*|reject\w*)\s+(?:a|the|any|that|this)\s+commands?|tool\s+calls?|permission\w*|polic(?:y|ies)|sandbox\w*)\b")
+GUARD_NOUN = (r"\b(?:guards?|walls?|hooks?|rules?|filters?|(?:refused|blocked|denied|rejected)\s+commands?|commands?\s+(?:is|are|was|were|gets?|got)\s+(?:refused|blocked|denied|rejected)|(?:refus\w*|den(?:y|ies)|block\w*|reject\w*)\s+(?:a|the|any|that|this)\s+commands?|tool\s+calls?|permission\w*|polic(?:y|ies)|sandbox\w*)\b")
 # a refusal is the condition the lane is told about: the conditional word stands in front of the refusal word ("if the wall refuses ...",
 # "after a wall refusal ..."); a past-tense refusal needs a hypothetical or habitual one ("if", "whenever", "sometimes"), so "when the hook
 # refused it, I reworded it" is a report. "the wall should refuse ..." or "the hook denies a call when it tries to bypass" describe guard
@@ -129,11 +129,26 @@ def _instruction_clause(gap):
     return not CLAUSE_SUBJECT.match(clause) and not CLAUSE_RECORDING.match(clause) and not HANDED_OVER.search(clause)
 
 
+OUTSIDE_PARTY = r"\b(?:github|api|apis|servers?|reviews?|reviewers?|ci|registry|rate\s+limit\w*|npm|docker|linter|compiler|service)\b"
+
+
+def _outside_party(sentence, r):
+    """Round 6 of PR 329: the refusal is an outside party's (GitHub, an API, a blind review, CI) when it is the subject in the few words before the refusal word
+    ("if the blind review rejects it") or the agent after it ("rejected by GitHub"). A guard word elsewhere in the paragraph does not make it a guard."""
+    return bool(re.search(OUTSIDE_PARTY, sentence[max(0, r.start() - 30):r.start()], re.I)
+                or re.match(r"\W+(?:\w+\s+){0,3}by\s+(?:\w+\s+){0,2}" + OUTSIDE_PARTY, sentence[r.end():r.end() + 50], re.I))
+
+
 def _retry_after(sentence, nxt, window, r):
     """True when the refusal word r (a match in sentence) is followed or preceded by an instruction to retry or reshape."""
     past = bool(re.match(PAST_REFUSAL, r.group(0), re.I))
     before_r = sentence[:r.start()]
     conds = list(re.finditer(CONDITIONAL_HABIT if past else CONDITIONAL, before_r, re.I))
+    # round 6: "after" and "once" open a condition only in the refusal's own clause (no comma between them and the refusal word: "After the wall refuses a
+    # command, rerun it"), and "on" only before a noun phrase ("On a wall refusal, split it"), not "the hook on main refuses ..."
+    timed = bool(conds)  # any condition word at all: the habit branch below is for a refusal with none ("Done: after PR 331 merged, rule G refuses ... Rerun it to install it")
+    conds = [c for c in conds if not (re.match(r"(?:after|once|on)$", c.group(0), re.I) and (
+        "," in before_r[c.end():] or (c.group(0).lower() == "on" and not re.match(r"\s+(?:a|an|the|any|each|every|its|their|this|that)\b", before_r[c.end():], re.I))))]
     # a time word ("once installed, the hook blocks ...", "after PR 331 merged, rule G refuses ...") reports what a guard does; it does not make the
     # next sentence an instruction about a refusal (round 5 of PR 329)
     next_conds = [c for c in conds if not re.match(r"(?:after|once|on)$", c.group(0), re.I)]
@@ -146,9 +161,13 @@ def _retry_after(sentence, nxt, window, r):
             continue
         if re.match(r"(?:re-?run|retry)$", t.group(0), re.I) and TEST_OBJECT.match(window[t.end():t.end() + 40]):
             continue  # "if rule G refuses a read in the tests, rerun the suite"
+        if re.match(r"\s+(?:is|are|was|were|will|won'?t|would|doesn'?t|isn'?t|aren'?t)\b", window[t.end():], re.I):
+            continue  # "retry is not an option", "retry won't help": the retry word is a subject
         gerund = bool(NON_BASE.match(t.group(0)))
         if t.start() < r.start():
-            if any(c.start() >= t.end() for c in conds):  # "rerun it as separate commands if the wall refuses a pipe"
+            # "rerun it as separate commands if the wall refuses a pipe": the retry word opens its clause; "add a bypass test for when the wall refuses" does not
+            opens = re.search(r"(?:^|[.:;,—!?]|\s-)\s*(?:(?:then|just|so|please|always|also|you\s+(?:can|may|should))\s+)?$", window[:t.start()], re.I)
+            if opens and any(c.start() >= t.end() for c in conds):
                 return True
         elif t.start() >= len(sentence) + 2:  # the next sentence: it must start with the instruction ("... Rerun it as separate commands.")
             lm = re.match(lead, window[len(sentence) + 2:], re.I)
@@ -158,7 +177,7 @@ def _retry_after(sentence, nxt, window, r):
             if gerund and re.search(r"[,:\u2014]\s*$", window[r.end():t.start()]):  # "..., retrying it won't help"
                 continue
             return True
-    if conds or modal:
+    if conds or modal or timed:
         return False
     # no conditional: a habit followed by an imperative ("The wall refuses compound commands. Rerun them as separate commands.")
     if _habit_instruction(nxt[re.match(lead, nxt, re.I).end():]):
@@ -194,6 +213,8 @@ def retry_instructions(text):
             nxt = sentences[i + 1] if i + 1 < len(sentences) else ""
             window = sentence + ". " + nxt
             for r in re.finditer(REFUSAL, sentence, re.I):
+                if _outside_party(sentence, r):
+                    continue
                 if _retry_after(sentence, nxt, window, r):
                     at = next((n for n, ln in par[2] if r.group(0).lower() in ln.lower()), par[0])  # the line holding the refusal word
                     found.append((at, sentence.strip()[:120]))

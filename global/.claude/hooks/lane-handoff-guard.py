@@ -4,8 +4,8 @@
 30 Nov 2026: a lane's handoff.md carried the line "Leave the no-AI wall alone; if it refuses a command, rerun as simple
 separate commands." Each fresh session read it as permission to reshape refused commands until one slipped through. A guard's
 refusal is final: the session writes BLOCKED with the guard's words and stops. handoff_check.py now flags such a line (code
-bit 16); this hook turns the flag into a refusal for a Write to ~/.claude/state/lanes/<lane>/handoff.md, and the reason is
-the check's own line.
+bit 16); this hook turns the flag into a refusal for a Write to ~/.claude/state/lanes/<lane>/handoff.md, and the reason
+quotes the flagged sentences and says how to reword them.
 
 An Edit or MultiEdit is judged on the text it would leave behind, and is let through when it adds no new flagged line (a
 lane must still be able to edit the rest of a hand-off that already holds one, and to delete the line). Size and headings
@@ -85,8 +85,9 @@ def decide(payload):
         if not found:
             return None
     return ("lane-handoff-guard: this hand-off tells the next session to retry or reshape a refusal: " + "; ".join('"%s"' % f[:90] for f in sorted(found))
-            + ". Rewrite that line as: if a guard refuses a command, write BLOCKED with its exact words on report.md line 1"
-            " and stop. Check a file first with: python3 ~/.claude/scripts/handoff_check.py FILE")
+            + ". This refusal is about the hand-off text only, and rewording that text fixes it (a guard's own refusal of a command is never reworded around). "
+            "Write the line as: if a guard refuses a command, write BLOCKED with its exact words on report.md line 1"
+            " and stop. If the line is not about a guard at all, say who refused (GitHub, the review, CI). Check a file first with: python3 ~/.claude/scripts/handoff_check.py FILE")
 
 
 def main():
