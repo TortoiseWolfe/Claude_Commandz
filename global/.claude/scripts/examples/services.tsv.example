@@ -1,5 +1,5 @@
 # Copy to ~/.config/afa/services.tsv. One long job per line, tab-separated:
-#   name  enabled(1 or 0)  working-folder  check-command (exit 0 = running)  start-command
+#   name  enabled(1 or 0)  working-folder  check-command (exit 0 = running)  start-command  [container]  [recreate-command]
 # fleet-up.sh runs the check after a crash or restart and, only when enabled is 1, the start command.
 # A job that goes live in public (a stream) ships with enabled 0: it comes back only when its owner says so.
 # A name listed here is never restarted as a lane.
@@ -9,3 +9,10 @@
 # is a different process), and start it through a wrapper that keeps secrets (a stream key) off the command line. The 24/7 stream on the tower:
 #rotation	1	~/clawd-twitch/air/reel-v1	p=$(cat rotate.pid 2>/dev/null) && [ -n "$p" ] && tr '\0' ' ' </proc/$p/cmdline | grep -q rotate.py	bash ~/repos/OBS_MCP_bot/playout/tutorials/air-rotation.sh
 # A job whose start is guarded by a date or event that has passed always fails; give it enabled 0 until someone rewrites it.
+# A service that runs in a Docker container: name it in column 6 and give the command that creates it in column 7 (use - for a column you skip;
+# an empty column would shift the others, because tab is whitespace to the shell). The container then counts as up only when it has been Running
+# for over a minute, its RestartCount has not climbed since the last run, and no bind mount is empty inside it while the host folder has files.
+# Otherwise fleet-up.sh runs `docker rm -f` and the recreate command, and never `docker start`: Docker's restart policy can start a container at
+# boot before Docker Desktop has mounted the host folders, and a plain restart reuses the empty mount (29 Nov 2026, stream-push-run: 144 restarts).
+# Take the recreate command from `docker inspect` of the working container. Without column 7 a bad container is left alone and named in the record.
+#push	1	~/repos/work/push	test "$(docker inspect -f '{{.State.Running}}' push 2>/dev/null)" = true	-	push	docker run -d --name push --restart unless-stopped -v ~/repos/work/push:/w:ro -w /w python:3.12 python -u run.py
