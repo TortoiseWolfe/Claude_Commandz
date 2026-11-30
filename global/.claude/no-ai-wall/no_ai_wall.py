@@ -1231,7 +1231,10 @@ def _cwd_after_leading_cd(command, cwd):
     if not os.path.isdir(new) or not os.access(new, os.X_OK):
         return cwd
     # `c''d -`, `c\d -`, `c${x}d`, `c$'d'` are all `cd` to bash: read the rest as bash would spell it, and give up on a spelling it cannot see
-    if _MOVES_FOLDER.search(rest) or _MOVES_FOLDER.search(re.sub(r"[\\'\"]", "", rest)) or re.search(r"\$['\"{]", rest):
+    if _MOVES_FOLDER.search(rest) or _MOVES_FOLDER.search(re.sub(r"[\\'\"]", "", rest)) or re.search(r"\$['\"{(]|`", rest):
+        return cwd
+    # text that runs text (a substitution can print `cd`, `$(printf '\143d')`; eval, source and a function can hold one) keeps the old reading
+    if re.search(r"\beval\b|\bsource\b|\bfunction\b|\(\)|[<>]\(|(?:^|[;&|\n])[ \t]*\.[ \t]", rest):
         return cwd
     return new
 

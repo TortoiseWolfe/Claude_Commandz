@@ -80,6 +80,15 @@ class QuotedMessageText(base.Fixture):
         self.refused("cd %s; c\\d -; find ." % elsewhere, cwd=start)
         self.refused("cd %s; c$'d' -; find ." % elsewhere, cwd=start)
         self.refused("cd %s; c${x}d -; find ." % elsewhere, cwd=start)
+        self.refused("cd %s; $(printf '\\143d') -; find ." % elsewhere, cwd=start)  # text that runs text keeps the old reading
+        self.refused("cd %s; `printf '\\143d'` -; find ." % elsewhere, cwd=start)
+        self.refused("cd %s; eval 'c''d' -; find ." % elsewhere, cwd=start)
+        self.refused("cd %s; . ./back.sh; find ." % elsewhere, cwd=start)
+        self.refused("cd %s && $(printf c)d - && cat clientA/notes.md" % elsewhere, cwd=start)
+        self.refused("cd %s && `echo c`d - && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && . <(printf 'c%%sd -' '') && find ." % elsewhere, cwd=start)
+        self.refused("cd %s && printf 'c%%sd -' '' > s; . ./s; find ." % elsewhere, cwd=start)
+        self.refused('cd %s && eval "$(printf c)d -" && find .' % elsewhere, cwd=start)
         self.refused("cd %s && find %s -name x" % (elsewhere, start), cwd=start)  # a root that names the list is refused wherever the cd went
         self.refused("cd %s && find ../wall -name x" % elsewhere, cwd=start)
 
