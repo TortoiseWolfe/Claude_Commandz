@@ -86,6 +86,11 @@ class TypedTimes(Case):
             with self.subTest(text):
                 self.allowed(self.write(text + "\n"))
 
+    def test_a_closing_quote_before_a_time_does_not_hide_it(self):
+        self.refused(self.write('WORKING "item 2" 3:15 PM\n'))
+        self.refused(self.write("WORKING \u201citem 2\u201d 3:15 PM\n"))
+        self.allowed(self.write('WORKING "3:15 PM" and "item 2"\n'))
+
     def test_a_typed_time_after_a_quoted_one_still_counts_when_unquoted(self):
         self.refused(self.write('WORKING said "by 6:00 PM", now 3:15 PM\n'))
 
@@ -132,12 +137,40 @@ class Existing(Case):
     def test_an_edit_of_a_missing_file_is_left_to_fail(self):
         self.allowed(self.edit("a", "3:15 PM"))
 
+    def test_an_edit_that_creates_the_file_is_judged_like_a_write(self):
+        # an empty old_string makes a new file (or fills an empty one): a lane's first write of report.md
+        self.refused(self.edit("", "DONE 3:15 PM | items 4\n"))
+        self.allowed(self.edit("", "DONE | items 4\n"))
+        self.refused(self.multi(("", "DONE 3:15 PM | items 4\n")))
+        self.report.write_text("")
+        self.refused(self.edit("", "DONE 3:15 PM | items 4\n"))
+        self.report.write_text("  \n")
+        self.refused(self.edit("", "DONE 3:15 PM\n"))
+
+    def test_an_empty_old_string_on_a_file_with_text_is_left_to_fail(self):
+        self.report.write_text("WORKING item 2\n")
+        self.allowed(self.edit("", "DONE 3:15 PM\n"))
+
+    def test_a_single_replace_of_a_repeated_text_is_left_to_fail(self):
+        self.report.write_text("WORKING item 2\nitem 2 again\n")
+        self.allowed(self.edit("item 2", "item 2 at 3:15 PM"))
+
     def test_crlf_line_one(self):
         self.report.write_text("WORKING 3:15 PM\r\nbody\r\n", newline="")
         self.allowed(self.write("WORKING 3:15 PM\r\nother\r\n"))
 
 
 class Scope(Case):
+    def test_other_spellings_of_the_path_are_looked_at(self):
+        self.refused(self.write("DONE 3:15 PM\n", path=self.lane / "." / "report.md"))
+        self.refused(self.write("DONE 3:15 PM\n", path=self.lane / ".." / self.lane.name / "report.md"))
+        link = Path(self.tmp.name) / "linked-report.md"
+        link.symlink_to(self.report)
+        self.refused(self.write("DONE 3:15 PM\n", path=link))
+        linked_lanes = Path(self.tmp.name) / "elsewhere"
+        linked_lanes.symlink_to(self.lane.parent)
+        self.refused(self.write("DONE 3:15 PM\n", path=linked_lanes / self.lane.name / "report.md"))
+
     def test_only_a_lane_report_is_looked_at(self):
         other = Path(self.tmp.name) / "notes.md"
         self.allowed(self.write("DONE 3:15 PM\n", path=other))
@@ -187,6 +220,7 @@ class ReportLineAgrees(Case):
     def test_the_refusal_names_a_command_report_line_accepts(self):
         res = self.refused(self.write("DONE 3:15 PM\n"))
         self.assertIn("report_line.py set <report.md> --state STATE --text", res.stderr)
+        self.assertNotIn("no time in it", res.stderr)
 
 
 if __name__ == "__main__":
