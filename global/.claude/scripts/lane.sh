@@ -2148,7 +2148,9 @@ if [ "$mode" = recycle ]; then
   # --tier-reset (issue 306): the one call a high-tier lane was switched on for is delivered, so the reason in its row is closed and the
   # lane comes back on the policy model (sonnet) in this same recycle, right after /clear while it is idle, so no second /model is needed.
   tier_closed=""
-  if [ "$tier_reset" = 1 ] && is_high_model "${m:-}" && [ -n "${ent:-}" ] && [ "${ent:-}" != - ]; then tier_closed="$ent"; tier_closed_model="$m"; ent=-; fi
+  # A reason is closed whatever model the row says now (a lane already switched to sonnet with the reason left in its row, or a recycle that failed
+  # after the switch, still holds one); a site-model lane keeps its reason and its model, so nothing is closed or logged for it.
+  if [ "$tier_reset" = 1 ] && [ -n "${ent:-}" ] && [ "${ent:-}" != - ] && ! site_prompt "${p:-}"; then tier_closed="$ent"; tier_closed_model="${m:-?}"; ent=-; fi
   target_model="$(policy_model "${m:-}" "$name" "${p:-}" "${ent:--}")"
   rid="$(date +%s)"   # marks this recycle's request and re-prime, so a leftover copy of the request in a fresh session is recognisable
   # A reading that is "?" is never shown as a size: the lane is told the reading is unavailable and that the recycle was started by hand.

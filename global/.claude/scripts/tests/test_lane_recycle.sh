@@ -813,6 +813,16 @@ reset_fake
 FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-site
 assert_exit 0 "$LAST_RC" 'a site-model lane is recycled with --tier-reset'
 assert_not_contains "$(cat "$ST/sent.log")" '/model' 'a site-model lane keeps opus with --tier-reset'
+[ "$(pol_ent)" = "site-model prompt (fable or opus only)" ] || fail "a site-model lane keeps its reason with --tier-reset, got: $(tail -1 "$INDEX")"; ok
+! grep -qE $'\tpol-site\t[^\t]*\tclosed\t' "$LANE_TIER_LOG" || fail 'a site-model lane gets no closed row in tier-overrides.log'; ok
+# A lane already on sonnet that still holds a reason (someone ran --model sonnet and left it): the reason is closed, no /model is typed.
+pol_row pol-sonnet sonnet "$HAND/prompt.md" "a call that was delivered"
+reset_fake
+FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-sonnet
+assert_exit 0 "$LAST_RC" 'a sonnet lane holding a leftover reason is recycled with --tier-reset'
+assert_not_contains "$(cat "$ST/sent.log")" '/model' 'a sonnet lane needs no /model'
+[ "$(pol_model)" = sonnet ] && [ "$(pol_ent)" = - ] || fail "the leftover reason is closed, got: $(tail -1 "$INDEX")"; ok
+grep -q $'\tpol-sonnet\tsonnet\tclosed\ta call that was delivered' "$LANE_TIER_LOG" || fail 'the leftover reason is logged as closed'; ok
 reset_fake
 FAKE_WRITE_HANDOFF=1 lane --tier-reset --recycle pol-sonnet
 assert_exit 0 "$LAST_RC" 'a sonnet lane is recycled with --tier-reset'
