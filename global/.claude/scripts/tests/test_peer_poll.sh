@@ -306,6 +306,29 @@ check "handle prompt: the files check comes before the processed step" \
 need peer_poll.check.prompt 'peer-files-waiting.txt' 'check prompt: skips a note already handed to NX-01 for its files'
 need peer_poll.check.prompt 'in neither of those two files' 'check prompt: a note in either file is not NEW'
 
+# Issue 137 (21 Nov 2026: NX-01's answer to the tower's question was recorded as "needs no reply and no work", no wait was ticked, and the hub and a lane
+# waited a day and a half on an answer already in hand): a note that ANSWERS a question we asked is work for the hub, in both handle prompts.
+need peer_poll.handle.prompt 'it is work for the hub, never "no work"' 'handle prompt (peer): an answer to our question is work for the hub, never "no work" (137)'
+need peer_poll.handle.prompt 'peer_poll_record.sh tick' 'handle prompt (peer): the answer ticks the matching wait (137)'
+need peer_poll.handle.prompt 'Only a pure acknowledgement' 'handle prompt (peer): only a pure acknowledgement may be recorded with no line (137)'
+need muse_poll.handle.prompt 'it is work for the hub, never "no work"' 'handle prompt (muse): an answer to our question is work for the hub, never "no work" (137)'
+need muse_poll.handle.prompt 'Only a pure acknowledgement' 'handle prompt (muse): only a pure acknowledgement may be recorded with no line (137)'
+check "handle prompts: the old 'answers a question' clause no longer sends the answer to a reply draft" \
+  '! grep -q "If it answers a question this machine asked, or asks" "$D/peer_poll.handle.prompt" && ! grep -q "If it answers a question Claude asked, or asks" "$D/muse_poll.handle.prompt"'
+# The replay: the tower's board holds "Waiting on NX-01: ScriptHammer production test-user check | <our note id>". peer_poll_record.sh open lists it,
+# tick closes exactly that one with the answer's draft id, and the Hub: line is queued once.
+R=$T/answer137; mkdir -p "$R/state"
+printf -- '- [ ] 2026-11-20 10:00 | Waiting on NX-01: ScriptHammer production test-user check | r111111111111\n- [ ] 2026-11-20 10:05 | Waiting on NX-01: another question | r222222222222\n' >"$R/state/peer-inbox.md"
+check "peer_poll_record.sh open lists the open waits, read-only" \
+  'PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" open "Waiting on NX-01" | grep -q "ScriptHammer production test-user check"'
+check "peer_poll_record.sh tick closes the one matching wait with the answer draft id" \
+  'PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" tick "ScriptHammer production test-user check" "answered in r573984905917397097: public value is not live, no rotation" >/dev/null && grep -q "^- \[x\].*ScriptHammer production test-user check.*r573984905917397097" "$R/state/peer-inbox.md" && grep -q "^- \[ \].*another question" "$R/state/peer-inbox.md"'
+PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" inbox "Hub: ScriptHammer production test-user check answered | public_value_works false on both accounts, no rotation needed | r573984905917397097" >/dev/null
+PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" inbox "Hub: ScriptHammer production test-user check answered | public_value_works false on both accounts, no rotation needed | r573984905917397097" >/dev/null
+check "the answer is queued as one Hub: line, even when the note is handled twice" '[ "$(grep -c "^- \[ \].*| Hub: ScriptHammer production test-user check answered" "$R/state/peer-inbox.md")" = 1 ]'
+check "peer_poll_record.sh tick with no match changes nothing and says so" \
+  '! PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" tick "no such wait" "x" >/dev/null 2>&1; [ "$(grep -c "^- \[x\]" "$R/state/peer-inbox.md")" = 1 ]'
+
 # The public-repo rule: no mailbox address or home-network IP in anything this test covers.
 for f in peer_poll.sh peer_poll.check.prompt peer_poll.handle.prompt peer_poll_record.sh; do
   check "$f: no email address or LAN IP" '! grep -Eq "[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]{2,}|192\.168\." "$D/$f"'
