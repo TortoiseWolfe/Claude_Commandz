@@ -1075,9 +1075,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         # a git or make word before word i that is a command word of the segment. A word right after an option (`env -u git`, `sudo -u git`) is that option's
         # value, not a command, so it owns nothing (blind review of PR 365, fifth round); only the options known to take no value let the word after them count.
         for j in range(ci, min(i, len(words))):
-            if os.path.basename(words[j]) not in ("git", "make", "gmake"):
-                continue
-            prev = words[j - 1] if j > ci else ""
+            if os.path.basename(words[j]) not in ("git", "make", "gmake") or words[j].startswith("-") or "=" in words[j]:
+                continue  # (an option or a NAME=value word whose text ends in /git is no command word: env --chdir=/x/git, env A=/x/git)
+            prev =words[j - 1] if j > ci else ""
             if not (j == ci or not prev.startswith("-") or prev in ("--", "-n", "-E", "-H", "-i", "-0")):
                 continue
             # and the -C must be git's or make's own: only options of git or make (a word starting with -, or the value after git's -c) stand between them, so

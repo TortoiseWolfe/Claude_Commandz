@@ -3870,7 +3870,8 @@ class RuleGBandTracksGrepWithPython(Base):
                   'env -u make -C $HOME bash -c "tar czf /tmp/o.tgz ."',
                   # a git word that is another wrapper's argument, or a value of an option that looks like a flag, owns nothing
                   'echo | xargs -E git env -C ~ tar czf /tmp/o.tgz .', 'flock /tmp/git env -C ~ tar czf /tmp/o.tgz .',
-                  'env A=/x/git env -C ~ tar czf /tmp/o.tgz .', 'sudo A=/x/git env -C ~ tar czf /tmp/o.tgz .'):
+                  'env A=/x/git env -C ~ tar czf /tmp/o.tgz .', 'sudo A=/x/git env -C ~ tar czf /tmp/o.tgz .',
+                  'env A=/x/git -C ~ tar czf /tmp/o.tgz .', 'env --chdir=/x/git -C ~ tar czf /tmp/o.tgz .', 'env --unset=git -C ~ tar czf /tmp/o.tgz .'):
             self.blocked('cd /tmp/r; D=/h; ' + c, "G")
         self.allowed('cd /tmp/r; WT=/h; git -c core.pager=cat -C "$WT" commit -m "the tar zip"')
 
