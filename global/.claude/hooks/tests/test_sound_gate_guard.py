@@ -217,7 +217,8 @@ class Merges(Base):
         self.blocked(self.run_hook("GIT_DIR=/tmp/x/.git gh pr merge 7"))
         self.blocked(self.run_hook("GH_CONFIG_DIR=/tmp/x gh pr merge 7"))
         # any variable, not only the ones we know of: an unlisted name must not slip past
-        for cmd in ("GH_TOKEN=x gh pr merge 7", "env XDG_CONFIG_HOME=/tmp/x gh pr merge 7", "export FOO=1\ngh pr merge 7", "(FOO=1 gh pr merge 7)"):
+        for cmd in ("GH_TOKEN=x gh pr merge 7", "env XDG_CONFIG_HOME=/tmp/x gh pr merge 7", "export FOO=1\ngh pr merge 7", "(FOO=1 gh pr merge 7)",
+                    "FOO+=1 gh pr merge 7", "declare -x FOO=1; gh pr merge 7", "`FOO=1 gh pr merge 7`", "env \"FOO=1\" gh pr merge 7"):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
         self.allowed(self.run_hook("GH_TOKEN=x gh pr merge 7 -R example-org/other-app"))  # named repo: nothing to misread

@@ -176,7 +176,7 @@ def gh_pr_merge(lib, part, cwd, command):
         raise Refuse("this merge names its pull request or repo through a variable, so it cannot be checked; name them plainly (gh pr merge N -R OWNER/REPO).")
     if re.search(r"(?<![\w-])GH_HOST\s*=", command) or (not repo and re.search(r"(?<![\w-])GH_REPO\s*=", command)):
         raise Refuse("this merge sets GH_HOST or GH_REPO, which changes the repo it acts on after the check reads it; name the repo with -R OWNER/REPO and drop the variable.")
-    if not repo and "://" not in (selector or "") and re.search(r"(?:^|[\s;&|(])(?:export\s+)?[A-Za-z_]\w*=", command):
+    if not repo and "://" not in (selector or "") and re.search(r"(?:^|[\s;&|(`\"'])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\w+\s+)*)?[A-Za-z_]\w*\+?=", command):
         raise Refuse("this merge sits in a command that sets an environment variable (env, export or VAR=value), which can change the repo a bare "
                      "pull request number means; name it with -R OWNER/REPO.")
     found_folders = folders(command, cwd)
