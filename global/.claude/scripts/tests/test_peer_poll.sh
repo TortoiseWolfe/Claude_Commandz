@@ -318,7 +318,7 @@ check "handle prompts: the old 'answers a question' clause no longer sends the a
 # The replay: the tower's board holds "Waiting on NX-01: ScriptHammer production test-user check | <our note id>". peer_poll_record.sh open lists it,
 # tick closes exactly that one with the answer's draft id, and the Hub: line is queued once.
 R=$T/answer137; mkdir -p "$R/state"
-printf -- '- [ ] 2026-11-20 10:00 | Waiting on NX-01: ScriptHammer production test-user check | r111111111111\n- [ ] 2026-11-20 10:05 | Waiting on NX-01: another question | r222222222222\n' >"$R/state/peer-inbox.md"
+printf -- "- [ ] $(date +%F) 10:00 | Waiting on NX-01: ScriptHammer production test-user check | r111111111111\n- [ ] $(date +%F) 10:05 | Waiting on NX-01: another question | r222222222222\n" >"$R/state/peer-inbox.md"
 check "peer_poll_record.sh open lists the open waits, read-only" \
   'PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" open "Waiting on NX-01" | grep -q "ScriptHammer production test-user check"'
 check "peer_poll_record.sh tick closes the one matching wait with the answer draft id" \
