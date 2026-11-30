@@ -30,8 +30,11 @@
 #                               - long jobs in ~/.config/afa/services.tsv (see examples/services.tsv.example)
 #                                 A job in a Docker container (columns 6 and 7) counts as up only when it has stayed Running over a minute with its RestartCount
 #                                 not climbing and no empty bind mount; otherwise it is removed and recreated, never `docker start`ed (30 Nov 2026).
-#                               - a lane is not restarted over a scratch folder under /tmp/claude-<uid> that another user (root) owns: the record names it and
-#                                 the chown to run (30 Nov 2026; two folders came back root-owned after the 29 Nov boot, the root writer was not found)
+#                               - a lane's scratch folder under /tmp/claude-<uid> that another user (root) owns is renamed aside (<name>.foreign-<time>; a rename
+#                                 needs only the top folder, which we own, so no sudo) and Claude Code makes a fresh one; the record names it. When the top
+#                                 folder /tmp/claude-<uid> itself is not ours the lane is not restarted and the record names the chown to run. 30 Nov 2026:
+#                                 two lane folders came back root-owned after the 29 Nov boot; the root writer was not found (no container, script or boot
+#                                 job of ours mounts or makes /tmp/claude-<uid>), so a root-owned folder is now handled instead of refused
 #                             It adds one line to this machine's inbox (peer-inbox.md off NX-01, hub-inbox.md on NX-01) so /prep shows it.
 #                             The record reaches the other machine only through the notes route, which here makes Gmail drafts and never
 #                             sends, so it cannot run unattended; the other machine reads its peer's heartbeat instead (below).
@@ -387,13 +390,26 @@ scratch_not_ours() {  # <lane folder> <hand-off folder>: print the first scratch
   # two levels deep. FLEET_TMP and FLEET_OWNER_UID are test hooks.
   local root="${FLEET_TMP:-/tmp}/claude-$(id -u)" uid=${FLEET_OWNER_UID:-$(id -u)} d m hit
   [ -d "$root" ] || return 0
-  hit=$(find "$root" -maxdepth 0 ! -uid "$uid" -print -quit 2>/dev/null)
+  hit=$(find "$root" -maxdepth 0 ! -uid "${FLEET_TOP_UID:-$uid}" -print -quit 2>/dev/null)
   for d in "$1" "$2"; do
     [ -n "$hit" ] && break
     m="$root/$(printf '%s' "$d" | tr '/._' '---')"
     [ -d "$m" ] && hit=$(find "$m" -maxdepth 2 ! -uid "$uid" -print -quit 2>/dev/null)
   done
   printf '%s' "$hit"
+}
+
+scratch_move_aside() {  # <path found by scratch_not_ours>: rename the lane folder holding it aside and print where it went; print nothing when it cannot be done
+  # Only a folder one level under /tmp/claude-<uid> moves, and only while that top folder is ours (renaming needs write on the top folder, nothing more).
+  # FLEET_TMP, FLEET_OWNER_UID (every folder below the top is foreign) and FLEET_TOP_UID (who owns the top) are test hooks.
+  local root="${FLEET_TMP:-/tmp}/claude-$(id -u)" top_uid=${FLEET_TOP_UID:-$(id -u)} rel m dest
+  case "$1" in "$root"/*) ;; *) return 0 ;; esac
+  [ -z "$(find "$root" -maxdepth 0 ! -uid "$top_uid" -print 2>/dev/null)" ] || return 0
+  rel=${1#"$root"/}; m="$root/${rel%%/*}"
+  dest="$m.foreign-$(date +%s)"
+  [ "$dry" = 1 ] && { printf '%s' "$dest"; return 0; }
+  mv -T -- "$m" "$dest" 2>/dev/null && printf '%s' "$dest"
+  return 0
 }
 
 restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off is fresh
@@ -418,6 +434,12 @@ restart_lane() {  # <name>: start it fresh from its hand-off, when the hand-off 
   # Claude Code keeps a scratch folder a lane under /tmp/claude-<uid>. After the 29 Nov 2026 boot two of them were owned by root (the cause was
   # not found), and a lane over a root-owned folder cannot write there and stops at its first tool call. Refuse, and say what to run.
   local bad; bad=$(scratch_not_ours "$dir" "$hand")
+  local aside tries=0
+  while [ -n "$bad" ] && [ "$dry" != 1 ] && ((tries++ < 3)); do   # the folder of the lane's own dir and the one of its hand-off dir can both be foreign
+    aside=$(scratch_move_aside "$bad"); [ -n "$aside" ] || break
+    note_back "lane $name: its scratch folder was owned by another user ($bad); moved to $aside, Claude Code makes a fresh one"
+    bad=$(scratch_not_ours "$dir" "$hand")
+  done
   if [ -n "$bad" ]; then
     skip_back "lane $name: not restarted, $bad is not owned by $(id -un) (Claude Code could not write its scratch files there). Fix, then the next run restarts it: sudo chown -R $(id -un):$(id -gn) $bad"; return
   fi

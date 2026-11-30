@@ -393,6 +393,12 @@ FLEET_OWNER_UID=$(( $(id -u) + 1 )) run
 check "a lane over a folder it does not own is not restarted" '! grep -q -- "--restart" $FAKE_DIR/lane.log 2>/dev/null'
 # with every owner foreign the first path found is the top folder /tmp/claude-<uid> itself
 check "the record names the folder and the chown to run" 'grep -q "lane own: not restarted, $FLEET_TMP/claude-$(id -u) is not owned by" "$(lastrec)" && grep -q "sudo chown -R $(id -un):$(id -gn) $FLEET_TMP/claude-$(id -u)" "$(lastrec)"'
+# the 29 Nov case: the top folder is ours, the lane's own folder under it is not (FLEET_TOP_UID is the test hook for who owns the top)
+lane_guard_setup; : >"$FAKE_DIR/lane.log"
+FLEET_OWNER_UID=$(( $(id -u) + 1 )) FLEET_TOP_UID=$(id -u) run
+check "a lane over a foreign scratch folder under an owned top folder is restarted" 'grep -q -- "--restart.* own " $FAKE_DIR/lane.log'
+check "the foreign scratch folder was renamed aside, not deleted" '[ ! -e "$LANE_SCRATCH" ] && [ -d "$LANE_SCRATCH".foreign-* ] && [ -d "$(echo "$LANE_SCRATCH".foreign-*)/sub" ]'
+check "the record names the folder that was moved aside" 'grep -q "lane own: its scratch folder was owned by another user" "$(lastrec)" && grep -q "foreign-" "$(lastrec)"'
 lane_guard_setup; : >"$FAKE_DIR/lane.log"
 run
 check "the same lane over a folder it owns is restarted" 'grep -q -- "--restart.* own " $FAKE_DIR/lane.log'
