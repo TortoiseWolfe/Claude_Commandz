@@ -63,9 +63,13 @@ IMPERATIVE = (r"(?:retry|re-?run|run\s+(?:\w+\s+){1,3}?(?:again|separately|in\s+
 # negation reaches over up to five plain words of its clause (". ; : ! ? and the dash end it), so "do not try again with a different command"
 # is negated; "instead of" and "rather than" negate too; a list ("do not retry, rephrase or split it") is negated by the chain below
 NEGATED = r"\b(?:never|not|no|don'?t|cannot|can'?t|without|instead\s+of|rather\s+than)(?:\s+[\w'-]+){0,5}\s*$"
-CHAIN = re.compile(r"^(?:\s*(?:,|\bor\b|\band\b|\bnor\b)\s*(?:[\w'-]+\s+){0,2}?)+$", re.I)
-# a retry word whose object is the guard's own code is a fix to our own pattern, not a retry of the refused command
-OWN_CODE = re.compile(r"^\W*(?:\w+\s+){0,2}?(?:the|that|this|its|our)\s+(?:regex|regexp|pattern|rule|rules|test|tests|hook|guard|check|code|expression|matcher)\b", re.I)
+# one separator (a comma, or, and, nor), then up to two plain words that are not themselves a separator; the gap is cut to 60 characters before it is matched
+# (security review of PR 329: the first form had overlapping repeats)
+CHAIN = re.compile(r"^(?:\s*(?:,|\b(?:or|and|nor)\b)(?:\s+(?!(?:or|and|nor)\b)[\w'-]+){0,2})+\s*$", re.I)
+# an editing verb (rewrite, rework, reword, simplify) acting on the guard builder's own regex, pattern, test or code is a fix to our own pattern, not a retry
+# of the refused command; retry, rerun, try, bypass and work around are never excused this way
+OWN_CODE_VERB = re.compile(r"^(?:re-?writ\w*|rewor\w*|simplif\w*)$", re.I)
+OWN_CODE = re.compile(r"^\W*(?:\w+\s+){0,2}?(?:the|that|this|its|our)\s+(?:regex|regexp|pattern|patterns|test|tests|expression|matcher|code)\b", re.I)
 NEGATED_AFTER = re.compile(r"^[\w'\s-]{0,30}?\b(?:not\s+(?:allowed|permitted|ok|okay|done)|forbidden|prohibited|never|off\s+limits)\b", re.I)
 _BULLET = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#)")
 
@@ -76,7 +80,7 @@ def _negated_matches(window, matches):
     for t in matches:
         tail = re.split(r"[.]\s", window[t.end():], maxsplit=1)[0]
         if re.search(NEGATED, window[:t.start()], re.I) or NEGATED_AFTER.match(tail) or \
-                any(CHAIN.match(window[p.end():t.start()]) for p in out if p.end() <= t.start()):
+                any(t.start() - p.end() <= 60 and CHAIN.match(window[p.end():t.start()]) for p in out if p.end() <= t.start()):
             out.append(t)
     return out
 
@@ -91,7 +95,7 @@ def _retry_after(sentence, nxt, window, r):
     negated = _negated_matches(window, matches)
     lead = r"^\W*(?:then,?\s+|just\s+|so\s+|please\s+|you\s+(?:can|may|should)\s+)?"
     for t in matches:
-        if (t.start() < r.end() and t.end() > r.start()) or t in negated or OWN_CODE.match(window[t.end():]):
+        if (t.start() < r.end() and t.end() > r.start()) or t in negated or (OWN_CODE_VERB.match(t.group(0)) and OWN_CODE.match(window[t.end():t.end() + 60])):
             continue
         if t.start() < r.start():
             if any(c.start() >= t.end() for c in conds):  # "rerun it as separate commands if the wall refuses a pipe"
@@ -106,7 +110,7 @@ def _retry_after(sentence, nxt, window, r):
         return False
     # no conditional: a habit followed by an imperative ("The wall refuses compound commands. Rerun them as separate commands.")
     m = re.match(lead + "(?:" + IMPERATIVE + ")", nxt, re.I)
-    if m and not OWN_CODE.match(nxt[m.end():]):
+    if m and not (re.search(r"(?:rewrite|rework|reword|simplify)$", m.group(0), re.I) and OWN_CODE.match(nxt[m.end():m.end() + 60])):
         return True
     return bool(re.search(r",\s*(?:so|then)\s+" + IMPERATIVE, sentence[r.end():], re.I))
 
