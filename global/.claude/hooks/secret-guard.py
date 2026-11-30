@@ -1681,6 +1681,20 @@ def _mask_quoted_substitutions(text, inners=None):
 
 
 _INERT_SEPARATORS = ";&|(){}!\n"
+# text that can rebind what echo or grep is (a PATH assignment, hash, alias, enable, a function, a link or a copy of a program, BASH_CMDS) or that writes
+# output to a file or through tee (a script planted here and run later) keeps every separator (security review of PR 324)
+_INERT_UNSAFE = re.compile(r"(?<![\w.-])(?:PATH|BASH_CMDS|BASH_ALIASES|ENV|BASH_ENV)=|(?<![\w.-])(?:hash|alias|enable|function|ln|cp|mv|install|tee|dd|coproc|mapfile|readarray|read|exec|trap)(?![\w-])"
+                           r"|>>?\|?(?![ \t]*(?:&[0-9-]|/dev/null(?![\w/.-])))|&>|" + FUNCTION_DEFINITION.pattern)
+
+
+def _brace_with_quote(text):
+    """True when a ${..} holds a quote or a backslash: bash starts a nested quote there, so where a double-quoted word ends is not what a plain quote reader says
+    (the blind review of PR 324: echo "${x:-"'"}"; $s -s $o hid a real ; as quoted text)."""
+    for m in re.finditer(r"\$\{", text):
+        end = text.find("}", m.end())
+        if end < 0 or re.search(r"[\"'\\]", text[m.end():end]):
+            return True
+    return False
 
 
 def _inert_quoted_separators(text):
@@ -1693,7 +1707,7 @@ def _inert_quoted_separators(text):
     Only the words of echo, grep, egrep and fgrep (DATA_ARG_COMMANDS: the command word is plain text and starts its simple command, outside any ( ) group) are
     changed: a quoted word of sed, awk, bash -c or eval can be code, and its text keeps every separator. Text that feeds a shell (echo "a; $s -s b" | bash, a
     bash or source segment anywhere) is returned as it was, as is text with a ( or { that opens a group around such a word."""
-    if _feeds_shell(text):
+    if _feeds_shell(text) or _INERT_UNSAFE.search(text) or _brace_with_quote(text):
         return text
     out, i, n = [], 0, len(text)
     first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0

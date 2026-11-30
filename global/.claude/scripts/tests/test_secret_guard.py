@@ -2999,14 +2999,33 @@ class RuleGTriageLoopQuotedSeparators(Base):
             self.assertEqual(sg._inert_quoted_separators(text), text, text)
 
     def test_a_real_separator_in_front_of_a_variable_command_word_is_still_read(self):
-        for cmd in ("$s -s globstar; " + self.GLOB,
-                    "echo ')'; $s -s globstar; " + self.GLOB,
-                    "echo '\\';$s -s globstar; " + self.GLOB,
-                    "echo \"\\\\\";$s -s globstar; " + self.GLOB,
-                    "echo \"a\"|$s -s globstar; " + self.GLOB,
-                    "grep -q \"x\\)\" f && $s -s globstar; " + self.GLOB,
-                    "echo \"(\"; ($s -s globstar); " + self.GLOB):
+        # (no option name is spelled, so only the variable command word can arm the check: the first review of PR 324 found the old cases named globstar and tested nothing)
+        for cmd in ("$s -s $o; " + self.GLOB,
+                    "echo ')'; $s -s $o; " + self.GLOB,
+                    "echo '\\';$s -s $o; " + self.GLOB,
+                    "echo \"\\\\\";$s -s $o; " + self.GLOB,
+                    "echo \"a\"|$s -s $o; " + self.GLOB,
+                    "grep -q \"x\\)\" f && $s -s $o; " + self.GLOB,
+                    "echo \"(\"; ($s -s $o); " + self.GLOB,
+                    "echo \"a\" 2>/dev/null; $s -s $o; " + self.GLOB):
+            self.assertTrue(sg._option_setter_hit(cmd), cmd)
             self.blocked(cmd, "G")
+
+    def test_a_nested_quote_inside_a_brace_hides_nothing(self):  # blind review of PR 324
+        cmd = "echo \"${x:-\"'\"}\"; $s -s $o; " + self.GLOB + " \\'"
+        self.assertEqual(sg._inert_quoted_separators(cmd), cmd)
+        self.assertTrue(sg._option_setter_hit(cmd))
+        self.blocked(cmd, "G")
+        self.blocked("echo \"${x:-\\\"}\"; $s -s $o; " + self.GLOB, "G")
+        self.blocked("echo \"${x:-'}\"; $s -s $o; " + self.GLOB + " '", "G")
+
+    def test_text_that_can_rebind_or_plant_code_keeps_its_separators(self):  # security review of PR 324
+        for text in ("PATH=/tmp:$PATH; grep \"a;b\" f", "hash -p /tmp/x grep; grep \"a;b\" f", "alias grep=x; grep \"a;b\" f", "ln -s /bin/sh /tmp/grep; grep \"a;b\" f",
+                     "cp /bin/sh /tmp/grep; grep \"a;b\" f", "echo \"a;b\" > f.sh; ./f.sh", "echo \"a;b\" >> f.sh", "echo \"a;b\" | tee f.sh", "echo \"a;b\" &> f",
+                     "echo x >(cat); grep \"a;b\" f", "grep() { :; }; grep \"a;b\" f", "function grep { :; }; grep \"a;b\" f"):
+            self.assertEqual(sg._inert_quoted_separators(text), text, text)
+        for text in ("grep \"a;b\" f 2>&1", "grep \"a;b\" f 2>/dev/null", "grep \"a;b\" f > /dev/null"):
+            self.assertNotEqual(sg._inert_quoted_separators(text), text, text)
 
 
 if __name__ == "__main__":
