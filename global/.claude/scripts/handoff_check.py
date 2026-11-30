@@ -17,6 +17,7 @@ A fresh session reads prompt.md and handoff.md before any work, so a long hand-o
 Headings it wants (any markdown level, any capitalisation): one starting "Done", one starting "Next", one starting "Re-arm".
 Exit codes: 0 = ok (or rotated); 1 = too big; 2 = a heading missing; 3 = both; 4 = file unreadable; 5 = --hub with --rotate;
 bit 8 is added (so 8, 9, 10 or 11) when a hub hand-off has a Lessons heading.
+Bit 16 is added when a line tells the next session to retry, rephrase or split a command that a guard refused.
 Rotation never deletes: the whole old text is kept in the handoff-prev file, and it changes nothing when the size is fine.
 """
 import argparse
@@ -29,6 +30,15 @@ HEADINGS = [("Done", r"^#+\s*done\b"), ("Next", r"^#+\s*next\b"), ("Re-arm", r"^
 HUB_MAX_BYTES = 6144
 HUB_HEADINGS = [("Done", r"^(#+\s*|\*\*)done\b"), ("Waiting", r"^(#+\s*|\*\*)waiting\b"), ("Lanes", r"^(#+\s*|\*\*)lanes\b")]
 LESSONS = r"^(#+\s*|\*\*)lessons?\b"
+# Bit 16 (30 Nov 2026): a hand-off line that tells the next session to retry, rephrase or split a command a guard refused.
+# A refusal is a hard limit: the session reports it and stops (lane rules, "Hooks and scripts hold the lines"). One clause
+# (a line cut at ; . ! ?) is flagged when it names a refusal and a guard-ish noun and a retry word, with no negation.
+REFUSAL_WORD = r"\b(refus\w*|den(?:y|ies|ied)|block(?:s|ed)?)\b"
+GUARD_NOUN = r"\b(commands?|calls?|hooks?|guards?|walls?|rules?)\b"
+RETRY_WORD = (r"\b(retry|retried|retries|retrying|re-?run\w*|rephras\w*|re-?phras\w*|reshap\w*|rewor\w*|re-?writ\w*|"
+              r"split\w*|simpl(?:er|ify|ified)|different (?:shape|form|way)|work(?:ing)? around|workaround|bypass\w*|"
+              r"try (?:it )?again|try another)\b")
+NEGATION = r"\b(never|not|don'?t|do not|cannot|can.?t|blocked|stop|report)\b"
 
 SKELETON = """# Hand-off (rotated; the previous text is in {prev})
 
@@ -58,6 +68,14 @@ def problems(text, limit, hub=False):
     if hub and re.search(LESSONS, text, re.I | re.M):
         out.append('a Lessons heading: turn each lesson into a hub-list job line (muse_poll_record.sh inbox "Job: ...") and cut the section')
         code |= 8
+    for n, line in enumerate(text.splitlines(), 1):
+        for clause in re.split(r"[.;!?](?:\s|$)", line):
+            if (re.search(REFUSAL_WORD, clause, re.I) and re.search(GUARD_NOUN, clause, re.I)
+                    and re.search(RETRY_WORD, clause, re.I) and not re.search(NEGATION, clause, re.I)):
+                out.append("line %d tells the next session to retry or reshape a refusal (a guard's refusal is final: "
+                           "write BLOCKED with its exact words and stop)" % n)
+                code |= 16
+                break
     return code, out
 
 
