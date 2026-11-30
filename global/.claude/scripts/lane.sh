@@ -317,6 +317,7 @@ Usage:
   lane.sh [--dry-run] --model <name> <model>
   lane.sh [--dry-run] [--console] [--effort <level>] [--connectors] [--allow-low-tier] [--allow-high-tier "<reason>"] --resume <name>
   lane.sh [--dry-run] --recycle <name>
+  lane.sh [--dry-run] --next-engine <name> [--at-reset]
   lane.sh [--dry-run] [--restart] [--claude-because "<reason>"] [--add-dir <path>]... --update <name>
   lane.sh --behind
   lane.sh [--dry-run] --unlock-gone
@@ -440,6 +441,8 @@ while [ $# -gt 0 ]; do
     --turn) mode=turn; shift ;;
     --pane) mode=pane; shift ;;
     --tier) mode=tier; shift ;;
+    --next-engine) mode=nextengine; shift ;;
+    --at-reset) at_reset=1; shift ;;
     --resume) mode=resume; shift ;;
     *) break ;;
   esac
@@ -2008,6 +2011,28 @@ if [ "$mode" = model ]; then
     index_set "$name" 13 "$(one_line "$allow_high_reason")"
   fi
   exit 0
+fi
+
+# --next-engine <name> [--at-reset] (token study item 5): a lane whose engine ran out of usage goes on, in the same checkout, on the next engine in
+# the dispatcher's order (agy, codex, copilot, opencode, claude Sonnet). lane_next_engine.py picks the engine and writes prompt-<engine>.md
+# (the old prompt plus what handoff.md says is done); this mode then starts the lane again with --restart on that engine. With --at-reset the very
+# next engine is taken even when it is blocked, and a block that has not ended yet is not started: the command prints the seconds left and
+# exits 4, so the dispatcher runs it again at the reset. --dry-run prints the start command and starts nothing.
+if [ "$mode" = nextengine ]; then
+  # option parsing stops at the lane name, so --at-reset after it is read here
+  if [ $# -eq 2 ] && [ "$2" = --at-reset ]; then at_reset=1; set -- "$1"; fi
+  [ $# -eq 1 ] || { echo "usage: lane.sh [--dry-run] --next-engine <name> [--at-reset]" >&2; exit 1; }
+  ne="$SCRIPT_DIR/lane_next_engine.py"
+  [ -r "$ne" ] || { echo "lane_next_engine.py is not installed beside lane.sh" >&2; exit 1; }
+  ne_args=("$1"); [ "${at_reset:-0}" = 1 ] && ne_args+=(--at-reset); [ "$dry" = 1 ] && ne_args+=(--dry-run)
+  ne_out="$(python3 -I "$ne" "${ne_args[@]}")" || exit $?
+  ne_get() { printf '%s\n' "$ne_out" | sed -n "s/^$1=//p" | head -1; }
+  ne_engine="$(ne_get engine)"; ne_model="$(ne_get model)"; ne_dir="$(ne_get dir)"; ne_prompt="$(ne_get prompt)"; ne_wait="$(ne_get wait)"
+  case "$ne_wait" in ''|*[!0-9]*) ne_wait=0 ;; esac
+  if [ "$ne_wait" -gt 0 ]; then echo "$ne_engine is blocked for $ne_wait more seconds; run lane.sh --next-engine $1 --at-reset again then" >&2; exit 4; fi
+  ne_cmd=(bash "$SCRIPT_DIR/lane.sh" --restart --engine "$ne_engine")
+  [ "$dry" = 1 ] && { echo "would run: ${ne_cmd[*]} $1 $ne_dir $ne_model $ne_prompt"; exit 0; }
+  exec "${ne_cmd[@]}" "$1" "$ne_dir" "$ne_model" "$ne_prompt"
 fi
 
 # --tier <name>: "<model> TAB <reason>" for the lane's last index row; the reason is the one written to the row (column 13), "site-model" for a
