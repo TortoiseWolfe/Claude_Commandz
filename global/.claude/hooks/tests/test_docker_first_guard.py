@@ -709,6 +709,17 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("case x in a | b ) npm test;; esac")
         self.allowed("case x in a | b ) echo npm;; esac")
 
+    def test_a_carriage_return_is_not_a_blank_before_a_hash(self):
+        # blind review round 4: bash blanks are space and tab only, so x<CR># is one word and the # is literal
+        self.refused("echo x\r#'\n$(cat <<\"EOF\"\n' ; npm test ; : '\nEOF\n)'")
+        self.refused("echo x\x0b#'\n$(cat <<\"EOF\"\n' ; npm test ; : '\nEOF\n)'")
+
+    def test_a_paren_glued_to_a_word_hides_no_command(self):
+        self.refused("case x in x)npm test;; esac")
+        self.refused("(npm test) 2>&1")
+        self.refused("x)npm ci")
+        self.allowed("git commit -m \"uses foo(bar) here\"")
+
     def test_a_bare_paren_token_hides_no_command(self):
         # blind review round 3: a ) token (subshell end, quoted argument) must not skip the real command
         self.refused("(cd app && bash -c 'npm ci' ) 2>&1")

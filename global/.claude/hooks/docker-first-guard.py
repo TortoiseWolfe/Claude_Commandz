@@ -295,12 +295,13 @@ def check_segment(tokens, current_cwd, exemptions):
     """Check one command segment. Returns a refusal reason or None."""
     if not tokens:
         return None
-    if ")" in tokens:
-        # A bare ) is a spaced case pattern (a | b ) npm test), the end of a subshell before a redirect
-        # ((cd x && bash -c 'npm ci' ) 2>&1), or a plain argument. Read every piece on its own as well as
-        # the whole, so each reading can only add a refusal.
+    if any(")" in t for t in tokens):
+        # A ) is a case pattern's end (a | b ) npm test, x)npm test), the end of a subshell before a
+        # redirect ((cd x && bash -c 'npm ci' ) 2>&1), or part of an argument. Read every piece on either
+        # side of each ) on its own as well as the whole, so each reading can only add a refusal.
+        parts = [p for tok in tokens for p in re.split(r"(\))", tok) if p]
         piece = []
-        for t in tokens + [")"]:
+        for t in parts + [")"]:
             if t == ")":
                 reason = check_segment(piece, current_cwd, exemptions) if piece else None
                 if reason:
@@ -534,7 +535,7 @@ def fed_to_shell(line):
 # Where a $( can open a substitution the shell runs: double-quoted text keeps its $( ; single-quoted
 # text and comments never do. Scanned left to right, so an apostrophe inside a double-quoted word
 # does not pair with a later one.
-SUBSTITUTION_VIEW = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&(<>]))#[^\n]*""", re.M | re.S)  # no ) here: $(true)#$(npm test) is one word, not a comment
+SUBSTITUTION_VIEW = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[ \t\n;|&(<>]))#[^\n]*""", re.M | re.S)  # no ) here: $(true)#$(npm test) is one word, not a comment
 
 
 # The one operator line whose heredoc body is trusted as message text.
