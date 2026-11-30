@@ -114,15 +114,35 @@ class ArchiveRounds(unittest.TestCase):
         self.assertEqual((d / "report.md").read_text(), text)
         self.assertFalse((d / "report-archive.md").exists())
 
-    def test_older_rounds_above_a_newest_hash_round_move_and_the_hash_round_stays_whole(self):
-        newest = "# Job 19 newest\nRead for this.\n\n## The call\ncard text\n\n## Proof\n- a\n"
-        text = "QUEUE EMPTY items 3\ncost line\n\n## Old note one\nx\n\n## Old note two\ny\n\n" + newest
+    def test_the_issue_shape_newest_first_keeps_the_newest_whole(self):
+        # Line 1, a cost line, "# Job 19" (newest) with sub-sections and "## Proof", then older "# Job 18" and "# Job 17" below it.
+        newest = "# Job 19 newest\nRead for this.\n\n## The call\ncard text\n\n## Second part\nmore\n\n## Proof\n- a\n\n"
+        older = "# Job 18 older\nopening\n\n## Old call\nold card\n\n# Job 17 oldest\nopening seventeen\n\n## Evidence\n- z\n"
+        text = "QUEUE EMPTY items 3\ncost line\n\n" + newest + older
         d = self.folder(**{"report.md": text})
         lar.archive_folder(d, min_bytes=0)
-        kept = (d / "report.md").read_text()
-        self.assertEqual(kept, "QUEUE EMPTY items 3\ncost line\n\n" + newest)
+        self.assertEqual((d / "report.md").read_text(), "QUEUE EMPTY items 3\ncost line\n\n" + newest)
         arch = (d / "report-archive.md").read_text()
-        self.assertEqual(arch, "## Old note one\nx\n\n## Old note two\ny\n\n")
+        self.assertEqual(arch, older)
+        for line in newest.splitlines():
+            if line:
+                self.assertNotIn(line, arch.splitlines())
+
+    def test_hash_rounds_with_no_numbers_or_a_mixed_order_leave_the_file_alone(self):
+        for body in ("top\n# Round one report\na\n\n# Round two report\nb\n",
+                     "top\n# Job 3\na\n\n# Job 9\nb\n\n# Job 4\nc\n",
+                     "top\n# Job 5\na\n\n# Job 5 again\nb\n"):
+            d = self.folder(**{"report.md": body})
+            self.assertEqual(lar.archive_folder(d, min_bytes=0), [])
+            self.assertEqual((d / "report.md").read_text(), body)
+            self.assertFalse((d / "report-archive.md").exists())
+
+    def test_flat_sections_above_an_older_hash_round_stay_put(self):
+        # horse-vote shape: the newest round is bare "## " sections at the top, an older "# " round below. Nothing is moved.
+        text = "QUEUE EMPTY\n\n## Tally\nx\n\n## Flags\ny\n\n## Proof\n- a\n\n# Round one report (earlier)\nold\n"
+        d = self.folder(**{"report.md": text})
+        self.assertEqual(lar.archive_folder(d, min_bytes=0), [])
+        self.assertEqual((d / "report.md").read_text(), text)
 
     def test_older_hash_rounds_move_whole_with_their_own_sub_sections(self):
         text = ("top\n# Job 12 oldest\nopening twelve\n\n## Proof\n- z\n\n"
