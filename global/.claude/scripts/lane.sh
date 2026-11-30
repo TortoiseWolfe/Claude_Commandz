@@ -2135,6 +2135,8 @@ fi
 #   LANE_RECYCLE_WAIT_SECS (600)  how long to wait for handoff.md after asking, and for the subagents the lane started (issue 35)
 #   LANE_HANDOFF_MAX_BYTES (4096)  a handoff.md over this is sent back once to be shortened (waits up to LANE_RECYCLE_WAIT_SECS again);
 #                                 the clear goes on either way, and a hand-off still over leaves one HANDOFF-OVER row in recycle.log. 0 = no check
+#   LANE_HANDOFF_RETRY_CHECK (1)  a handoff.md line that tells the next session to retry a refused action another way is sent back once to be
+#                                 taken out (issue 326); the clear goes on either way, and a line still there leaves one HANDOFF-RETRY row. 0 = no check
 #   LANE_RECYCLE_JOB_SECS (180)   how long to wait for the lane's background shell jobs once handoff.md is written
 #   LANE_RECYCLE_HELPER_QUIET_SECS (1200)  a subagent with no end logged and nothing written for this long is not waited for
 if [ "$mode" = recycle ]; then
@@ -2203,6 +2205,7 @@ if [ "$mode" = recycle ]; then
     echo "  2. send: $msg_handoff"
     echo "  3. wait for $handoff to change and the lane to go idle (up to ${LANE_RECYCLE_WAIT_SECS:-600}s); without it the lane is not cleared"
     echo "  3-size. if $handoff is over ${LANE_HANDOFF_MAX_BYTES:-4096} bytes (LANE_HANDOFF_MAX_BYTES, 0 = off): ask once for a shorter one and wait again (up to ${LANE_RECYCLE_WAIT_SECS:-600}s); the clear goes on either way, a hand-off still over leaves a HANDOFF-OVER row"
+    echo "  3-retry. if $handoff has a line telling the next session to retry a refused action another way (handoff_retry_check.py, LANE_HANDOFF_RETRY_CHECK=0 = off): ask once for it to be taken out and wait again (up to ${LANE_RECYCLE_WAIT_SECS:-600}s); the clear goes on either way, a line still there leaves a HANDOFF-RETRY row"
     echo "  3a. wait for the helpers the lane started: subagents for the rest of that time (still running at the end: the lane is not cleared), background jobs up to ${LANE_RECYCLE_JOB_SECS:-180}s (then cleared anyway, with a row in recycle.log)"
     echo "  3b. make sure no input is queued in the lane (a queued message would reach the fresh session): wait up to ${LANE_RECYCLE_QUEUE_SECS:-120}s for it to run, then pop it with Escape; without that the lane is not cleared"
     echo "  3c. look once more just before /clear: a turn that started after the hand-off is waited for (up to ${LANE_RECYCLE_QUEUE_SECS:-120}s) and the queue drained again; if the lane is still busy the lane is not cleared"
@@ -2495,6 +2498,28 @@ PY
       if [ "$h_size" -gt "$h_max" ]; then
         echo "recycle $name: handoff.md is $h_size bytes after one request to shorten it (limit $h_max); clearing anyway" >&2
         printf '%s\t%s\tHANDOFF-OVER\thandoff.md is %s bytes after one request to shorten it (limit %s)\n' "$(date -Is)" "$name" "$h_size" "$h_max" >>"$rlog"
+      fi
+    fi
+  fi
+  # Issue 326: a hand-off line that tells the next session to get past a refusal another way (a reshaped command, separate commands, a
+  # different shell) is sent back once. A refusal is BLOCKED with its exact words; the next session reads handoff.md first and obeys it.
+  # Whatever the second look finds, the recycle goes on, with one HANDOFF-RETRY row. LANE_HANDOFF_RETRY_CHECK=0 turns this off.
+  if [ "${LANE_HANDOFF_RETRY_CHECK:-1}" != 0 ]; then
+    r_lines="$(python3 -I "$SCRIPT_DIR/handoff_retry_check.py" "$handoff" 2>/dev/null || true)"
+    if [ -n "$r_lines" ]; then
+      before="$(stamp)"; t0="$(date +%s)"
+      r_one="$(printf '%s' "$r_lines" | head -c 400 | tr '\n' ' ')"
+      if send_to "$name" "Hub: your handoff.md has a line that tells the next session to retry a refused action another way ($r_one). A refusal from a guard, hook or wall is a stop: take that line out, and write that a refused command is BLOCKED with its exact words on report.md line 1, never done another way. Then stop again." >/dev/null; then
+        end=$(( t0 + ${LANE_RECYCLE_WAIT_SECS:-600} ))
+        while [ "$(date +%s)" -lt "$end" ]; do
+          handoff_new && lane_idle && { sleep 2; lane_idle && break; }
+          sleep 2
+        done
+      fi
+      r_lines="$(python3 -I "$SCRIPT_DIR/handoff_retry_check.py" "$handoff" 2>/dev/null || true)"
+      if [ -n "$r_lines" ]; then
+        echo "recycle $name: handoff.md still tells the next session to get another way past a refusal after one request to take it out; clearing anyway" >&2
+        printf '%s\t%s\tHANDOFF-RETRY\thandoff.md still tells the next session to get another way past a refusal after one request: %s\n' "$(date -Is)" "$name" "$(printf '%s' "$r_lines" | head -n 1 | head -c 160)" >>"$rlog"
       fi
     fi
   fi
