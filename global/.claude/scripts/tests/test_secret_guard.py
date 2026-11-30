@@ -3784,5 +3784,74 @@ class Issue351ViewerPipelineAndProse(Base):
         self.allowed(v + " | tail -c 100")
 
 
+class RuleGBandTracksGrepWithPython(Base):
+    """Hub job, 30 Nov 2026 (band-tracks refused at 4:09 PM): a cd, a grep -E whose quoted pattern holds ( ) on a $W/file word, and a later python3 -c "...".
+    The python3 -c made _blank_data_args give up (an interpreter was thought to read echoed or grep text as code), so the pattern was read as it stood, its ) then
+    a variable looked like a variable command word, and every slash word after the cd was refused. The python3 -c stands first in its own command and reads no
+    pipe, so what grep printed cannot reach it as code."""
+    CASE_4_09 = ('cd ~/repos/.worktrees/some-repo--tracks; L=/home/u/.claude/state/lanes/band; W=$L/work; W8=$PWD; '
+                 'timeout 1500 ~/.claude/scripts/docker-heavy.sh --light -- docker run --rm -v $W8:/app -v $W:/w:ro -w /app img python3 tools/p.py a --part chops=/w/s/c.wav=c6 '
+                 '> $W/step10/parts-pan.out 2>&1; echo rc=$?; tail -n 3 $W/step10/parts-pan.out | cut -c1-200\n'
+                 'timeout 900 docker run --rm -v $PWD:/app -w /app img npm test > $W/step10/gametests.out 2>&1; echo rc=$?; '
+                 'grep -E "^ℹ (tests|pass|fail)" $W/step10/gametests.out; python3 -c "\n'
+                 'import json;d=json.load(open(\'src/x.json\'));print(d[\'parts\'])"')
+
+    def test_the_refused_band_tracks_command_is_allowed(self):
+        self.allowed(self.CASE_4_09)
+
+    CASE_4_40 = ('cd ~/repos/.worktrees/some-repo--sound-gate; L=/home/u/.claude/state/lanes/band; rm -rf $L/work/resample/head && mkdir -p $L/work/resample/head '
+                 '&& git archive HEAD tools/sound-gate | tar -x -C $L/work/resample/head; timeout 900 docker run --rm --user 1000:1000 --network none '
+                 '--entrypoint python3 -v $L/work/resample/head/tools/sound-gate:/gate:ro -w /gate sound-board-ear:local -B -m unittest discover -s tests '
+                 "-p 'test_sound_gate.py' 2>&1 | grep -E \"^(FAIL|ERROR|OK|Ran|FAILED)\"")
+
+    def test_the_second_refused_band_tracks_command_is_allowed(self):
+        """4:40 PM: the sound gate's HEAD copy exported to a scratch folder and its tests rerun in a container."""
+        self.allowed(self.CASE_4_40)
+
+    PIECES_4_40 = {
+        "rm-mkdir-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h && mkdir -p $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "tar-grep": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "rm-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "mkdir-grep": 'cd /tmp/r; L=/h/lane; mkdir -p $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "tar-ls": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; ls',
+        "tar-docker-grep": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; docker run img 2>&1 | grep -E "^(FAIL|ERROR)"',
+        "rm-docker-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h; docker run -v $L/w/h/t:/g img 2>&1 | grep -E "^(FAIL|ERROR)"',
+        "rm-mkdir-docker-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h && mkdir -p $L/w/h; docker run -v $L/w/h/t:/g img 2>&1 | grep -E "^(FAIL|ERROR)"',
+        "tar-only": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h',
+        "tar-grep-noparen": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; grep -E "^FAIL|^ERROR"',
+        "tar-grep-file": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; grep -E "^(FAIL|ERROR)" $L/x',
+    }
+
+    def test_pieces_of_the_second_refused_command(self):
+        """Bisect kept as a regression test: every piece is allowed; the message names the refused ones."""
+        refused = sorted(k for k, v in self.PIECES_4_40.items() if bash(v) is not None)
+        self.assertEqual(refused, [], "refused pieces: " + ", ".join(refused))
+
+    def test_tar_extracting_into_a_variable_folder_is_allowed(self):
+        """tar -x -C $DIR writes into DIR; it reads only the archive. Cause of the 4:40 PM refusal: any tar -C $VAR was refused as a folder the text does not say."""
+        for c in ('tar -x -C $D', 'tar -xf a.tar -C $D', 'tar xf a.tar -C $D', 'tar -xzf a.tgz --directory=$D', 'tar --extract -C $D', 'tar -xvf - -C "$D/x"',
+                  'git archive HEAD t | tar -x -C $L/w/h'):
+            self.allowed('cd /tmp/r; L=/h; ' + c)
+
+    def test_tar_reading_a_variable_folder_is_still_refused(self):
+        for c in ('tar -c -C $D .', 'tar -czf o.tgz -C $D .', 'tar czf o.tgz -C $D .', 'tar -t -C $D', 'tar -d -C $D', 'tar --create -C $D .', 'tar -C $D -cf o.tar x',
+                  'tar -r -C $D x', 'tar -u -C $D x', 'tar -C $D', 'tar -xcf o.tar -C $D .', 'tar --diff -C $D'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_tar_extracting_into_the_token_folder_by_name_is_still_refused(self):
+        self.blocked('tar -x -C ~/.config/afa/gmail', "G")
+        self.blocked('tar -xf a.tar -C ~/.config/afa/gmail token.json', "G")
+
+    def test_the_smallest_shape_is_allowed(self):
+        self.allowed('cd /tmp/repo; grep -E "(a|b)" $W/x; python3 -c "print(1)"')
+
+    def test_a_pipe_into_python_c_after_an_echo_is_still_read_as_code(self):
+        self.blocked('cd ~/.config/afa; echo "(a)" $W/x | python3 -c "import sys; exec(sys.stdin.read())"; cat gmail/token.json', "G")
+
+    def test_a_real_token_read_beside_the_same_shape_is_still_refused(self):
+        self.blocked('cd ~/.config/afa; grep -E "(a|b)" $W/x; python3 -c "print(1)"; cat gmail/token.json', "G")
+        self.blocked('cd /tmp/repo; grep -E "(a|b)" $W/x; python3 -c "print(1)"; cat ~/.config/afa/gmail/token.json', "G")
+
+
 if __name__ == "__main__":
     unittest.main()
