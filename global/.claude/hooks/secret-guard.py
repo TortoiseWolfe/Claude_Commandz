@@ -958,13 +958,17 @@ _REDIR_FD = r"(?:\d*|&|\{[A-Za-z_]\w*\})"  # a file number, &, or a named one ({
 def _cut_substitutions(text):
     """Text with each $( ... ) and `...` replaced by $S, and the bodies found, so a ( inside a substitution cannot be read as the start of a command. None when one
     does not close (a note heredoc opened inside "$(cat ... is the usual case); ValueError when one cannot be followed."""
-    out, bodies, i, n = [], [], 0, len(text)
+    out, bodies, i, n, in_dq = [], [], 0, len(text), False
     while i < n:
         c = text[i]
         if c == "\\":
             out.append(text[i:i + 2])
             i += 2
-        elif c == "'":
+        elif c == '"':
+            in_dq = not in_dq  # inside "..." a ' is a plain character (fourth round review), but $( ) and backticks still run
+            out.append(c)
+            i += 1
+        elif c == "'" and not in_dq:
             j = text.find("'", i + 1)
             if j < 0:
                 out.append(text[i:])
@@ -995,7 +999,9 @@ def _cut_substitutions(text):
     return "".join(out), bodies
 
 
-_EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|(){`'\"!]))(?:exec|source)(?=[\s;&|)}`'\"]|$)")  # (-exec, source/ and exec: are not these words)
+# (-exec, source/ and exec: are not these words. A word at the start of a quoted string is not one either: bash -c 'source f' runs in a child shell, which changes no name
+# in this one, and "source maps fix" is an argument. What a child shell plants is the accepted script-file gap.)
+_EXSRC_WORD = re.compile(r"(?:^|(?<=[\s;&|(){`!]))(?:exec|source)(?=[\s;&|)}`'\"]|$)")
 _WHOLE_EXPANSION = re.compile(r"\$\w+|\$\{[^}]*\}|\$S|`[^`]*`")
 
 

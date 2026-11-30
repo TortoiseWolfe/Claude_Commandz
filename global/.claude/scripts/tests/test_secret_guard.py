@@ -3094,7 +3094,9 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                     "y=$(case a in a) echo b;; esac) . ./f"):
             self.assertTrue(sg._dot_sources(pre), pre)
             self.blocked("true; " + pre + "\ncat <<'EOF'\n%s\nEOF" % c, "G")
-        for pre in ("git add .", "git add $(ls) .", "echo $(git add .)", "ls 2>&1 | grep .", "x=$(date) git add ."):
+        for pre in ("echo \"it's\"; x=$(true) . ./f", "echo \"'\"; x=$(true) . ./f", "echo \"a ' b $(true)\"; x=$(true) . ./f"):
+            self.assertTrue(sg._dot_sources(pre), pre)
+        for pre in ("git add .", "git add $(ls) .", "echo $(git add .)", "ls 2>&1 | grep .", "x=$(date) git add .", "echo \"it's\" $(date) .", "git commit -m \"it's $(date)\"; git add ."):
             self.assertFalse(sg._dot_sources(pre), pre)
 
         def run(binp):
@@ -3120,8 +3122,10 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                     "x=a\\ b source ./f", "{fd}>f source ./f", "$S source ./f", "x=$(true) exec bash", "! source ./f", "case a in a)source ./f;; esac", "case a in a)exec ./f;; esac", "(a)source ./f"):
             self.assertTrue(sg._name_changed_earlier(pre), pre)
             self.assertFalse(sg._names_cannot_change(pre), pre)
-        for pre in ("source ./f", "bash -c 'source ./f'", "x=1 exec bash", "echo hi | source /dev/stdin"):
+        for pre in ("source ./f", "x=1 exec bash", "echo hi | source /dev/stdin"):
             self.blocked(pre + "\ngit commit -F - <<'EOF'\nit's a message\nEOF", "G")
+        for pre in ("gh pr create --title \"source maps fix\" --body-file /dev/null", "git commit -m 'exec: fix'"):
+            self.allowed(pre + "\n" + msg)
 
     def test_a_double_quoted_span_with_a_substitution_is_read_the_way_bash_reads_it(self):  # security review of PR 319
         c = self.CALL
