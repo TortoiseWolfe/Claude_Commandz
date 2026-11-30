@@ -117,10 +117,13 @@ HEREDOC_SUBSTITUTION = re.compile(r"(?<!\\)\$\((.*?)\)|(?<!\\)`([^`]*)`")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # A heredoc operator, found in text whose quoted strings, arithmetic and comments are already masked
 # (a quoted delimiter shows as QQQQQ). The delimiter is the whole shell word after <<, quotes anywhere
-# in it included. <<< (herestring) is not a heredoc. A file number before it is part of the operator (0<<'A')
-# only when the digits start a word: after a blank, ; | & ( or the start. A digit after anything else
-# (the 1<<2 of $[1<<2] or ${a:1<<2}) is arithmetic and is not read as an operator.
-HEREDOC_OP = re.compile(r"(?:(?<![^\s;|&(])\d+|(?<![\d<]))<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
+# in it included. <<< (herestring) is not a heredoc. Outside arithmetic every other << is one, whatever
+# stands before it (0<<'A', a1<<EOF, x=1<<EOF): the old digit skip let `cat a1<<EOF` hide its body's
+# quote from the reader. Whether a << sits in arithmetic ($[ ], ${ }, (( )) over several lines) is
+# decided by shift_ambiguous, which has check_command_text read the whole text strictly.
+HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
+SHIFT_CONTEXT = re.compile(r"\$\[|\$\{|\(\(")
+SHIFT_OP = re.compile(r"(?<!<)<<(?!<)")
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
@@ -551,7 +554,9 @@ CASE_WORD = re.compile(r"\bcase\b")
 # quote is text; nothing else may carry a quote, backslash, #, <, a paren, a brace, a backtick or an odd $.
 _PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*)*"'
 _PLAIN_SQ = r"'[^']*'"
-_LEFTOVER_BAD = re.compile(r"""['"\\`#<(){}]|\$(?![A-Za-z_])|\bcase\b""")
+# A newline outside a string is bad too: bash parses a whole line before running any of it, but an earlier
+# line may already have defined an alias that changes how this one is read (alias q='echo '"'"; q "$(cat ...).
+_LEFTOVER_BAD = re.compile(r"""['"\\`#<(){}\n\r]|\$(?![A-Za-z_])|\bcase\b""")
 
 
 def simple_prefix(text):
@@ -690,10 +695,21 @@ def check_dollar_paren(command, cwd, exemptions):
     return None
 
 
+def shift_ambiguous(text):
+    """True when a << stands after a $[ , ${ or (( that is not closed on its own line: bash may read it as a
+    shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
+    would be hidden or read wrongly."""
+    plain = mask(text)
+    return any(SHIFT_CONTEXT.search(plain[:m.start()]) for m in SHIFT_OP.finditer(plain))
+
+
 def check_command_text(command, cwd, exemptions):
     """Check a command line for host runs. Returns a refusal reason or None."""
     if not command or not isinstance(command, str):
         return None
+
+    if shift_ambiguous(command) and any(w in WATCHED_WORDS for w in re.findall(r"[A-Za-z_]\w*", command)):
+        return REFUSAL_MESSAGE  # cannot tell a heredoc from arithmetic here: read nothing as text
 
     # A heredoc body is text, not commands. Check it only where the shell would act on it.
     command, heredocs = strip_heredocs(command)

@@ -722,6 +722,22 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("echo ${a:1<<2}\nnpm test\n2}")
         self.refused("cat 0<<'A'\n\"$(cat <<'EOF'\n\"\nA\nnpm test\nEOF\necho \\)")
 
+    def test_a_shift_in_arithmetic_is_not_a_heredoc_even_with_a_blank_before_it(self):
+        # blind review round 8: a spaced shift inside $[ ] or ${ } or a two-line (( ))
+        self.refused("echo $[ 1<<2 ]\nnpm test\n2")
+        self.refused("echo ${a: 1<<2}\nnpm test\n2}")
+        self.refused("echo $(( 1<<2\n))\nnpm test\n2")
+        self.refused("echo $[1 <<2]\nnpm test\n2]")
+
+    def test_a_heredoc_glued_to_a_word_or_an_assignment_is_still_a_heredoc(self):
+        # security review of round 7: the body's lone quote must not open a string over the lines after it
+        self.refused("cat a1<<EOF\n'\nEOF\nnpm test\necho \"'\"")
+        self.refused("x=1<<EOF\n'\nEOF\nnpm test\n: \"'\"")
+        self.allowed("cat a1<<EOF\nuses npm here\nEOF")
+
+    def test_an_alias_defined_earlier_cannot_change_how_the_message_is_read(self):
+        self.refused("shopt -s expand_aliases\nalias q='echo '\"'\"\nq \"$(cat <<\\EOF\n'; `npm test` #\nEOF\n)\"")
+
     def test_a_message_substitution_inside_another_one_keeps_the_strict_reading(self):
         # blind review round 7: quoting starts fresh inside "$( ), so the two readers of quotes disagree there
         self.refused("echo \"$(echo '\" \"$(cat <<\\EOF\n' ; `npm test` ; : '\nEOF\n)'\n)\"")
