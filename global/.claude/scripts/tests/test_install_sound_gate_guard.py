@@ -80,6 +80,20 @@ class InstallTests(unittest.TestCase):
         undo = os.path.join(self.home, "state", "sound-gate-guard-backups", sorted(backups)[-1], "undo.sh")
         self.assertTrue(os.path.exists(undo))
 
+    def test_settings_and_backups_keep_private_modes(self):
+        os.chmod(self.settings, 0o600)
+        code, text = run(*self.args())
+        self.assertEqual(code, 0, text)
+        self.assertEqual(os.stat(self.settings).st_mode & 0o777, 0o600)
+        root = os.path.join(self.home, "state", "sound-gate-guard-backups")
+        folder = os.path.join(root, sorted(os.listdir(root))[-1])
+        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+        copies = [n for n in os.listdir(folder) if n != "undo.sh"]
+        self.assertTrue(copies)
+        for name in copies:
+            self.assertEqual(os.stat(os.path.join(folder, name)).st_mode & 0o777, 0o600, name)
+        self.assertEqual([n for n in os.listdir(self.home) if n.startswith(".sgg-")], [])
+
     def test_dry_run_changes_nothing(self):
         before = open(self.settings, "rb").read()
         code, text = run(*self.args("--dry-run"))

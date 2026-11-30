@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,13 +61,26 @@ def read_bytes(path):
 
 
 def write_atomic(path, data, mode=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".sgg-new"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    if mode is not None:
+    """Write beside the target and swap in. The file keeps the mode it had; a new file gets `mode`, else 0o644."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except FileNotFoundError:
+            mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".sgg-", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.chmod(tmp, mode)
-    os.replace(tmp, path)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def registered(settings):
@@ -155,14 +169,16 @@ def sources(source_root):
 def backup(home, stamp, before):
     """before: {path: bytes or None}. Writes copies and an undo.sh; returns the folder."""
     folder = os.path.join(home, "state", "sound-gate-guard-backups", stamp)
-    os.makedirs(folder, exist_ok=True)
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
     lines = ["#!/bin/sh", "# puts back the files this run touched", "set -e"]
     for i, (path, data) in enumerate(before.items()):
         if data is None:
             lines.append(f'rm -f "{path}"')
         else:
             copy = os.path.join(folder, f"{i}-{os.path.basename(path)}")
-            write_atomic(copy, data)
+            write_atomic(copy, data, 0o600)
             lines.append(f'cp -p "{copy}" "{path}"')
     write_atomic(os.path.join(folder, "undo.sh"), ("\n".join(lines) + "\n").encode(), 0o755)
     return folder
