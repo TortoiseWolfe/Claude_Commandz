@@ -403,25 +403,32 @@ def gmail_words(seg):
 LANE_SH = "~/.claude/scripts/lane.sh"  # the installed lane tool: only this file, found by its real path, gets the --send exemption (security review of PR 318: a file named lane.sh anywhere is not it)
 
 
-HOME_CHANGERS = {"export", "declare", "typeset", "readonly", "local", "eval", "source", ".", "read", "let", "mapfile", "readarray", "getopts", "unset",
-                 "for", "select", "builtin", "command", "exec", "env", "coproc", "alias"}  # words that can set a shell variable by a name built at run time
+HOME_SAFE_COMMANDS = {"cd", "echo", "printf", "true", "false", "sleep", "date", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "sed", "awk", "jq", "tr",
+                      "sort", "uniq", "cut", "cmp", "diff", "mkdir", "touch", "tee", "gh", "git", "python3", "python", "lane.sh"}  # plain programs; none can assign a shell variable
 
 
 def _home_may_change(text):
-    """True when the command could leave bash with a different HOME than the guard's, so that a ~ written in it points somewhere else (security review of PR 321,
-    second finding). Not a text search for HOME: the words are read the way bash reads them, quotes removed (H""OME=/x is HOME=/x), and the command is
-    refused the exemption if a word assigns HOME (also inside $(( )) or ${ }), or is a builtin that can assign a variable by a computed name, or printf -v.
-    A command that cannot be read as words counts as changing it."""
-    try:
-        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
-        lex.whitespace_split, lex.commenters = True, ""
-        words = list(lex)
-    except ValueError:
-        return True
-    for i, w in enumerate(words):
-        if w in HOME_CHANGERS or re.search(r"\bHOME\+?=|\$\(\(|\$\{|\(\(", w):
+    """True unless the command is provably unable to change HOME before a ~ in it is expanded (security review of PR 321, second and third findings). A closed
+    rule, not a list of ways to assign HOME: every segment must start (after plain NAME=value words) with either a path to a program (an outside program cannot
+    change this shell's variables) or one of HOME_SAFE_COMMANDS; so a builtin (export, declare, eval, read, let, trap, wait, [[ ...), a { group, a function
+    definition or a compound command is refused. No word may hold a [ (an array subscript is arithmetic: a[HOME=1]=x), a ${ or a (( ), or assign HOME
+    (quotes are removed first: H""OME=/x is HOME=/x), and printf -v is refused. A command that cannot be read as words counts as changing it."""
+    for seg in split_segments(text):
+        try:
+            words = shlex.split(seg, posix=True, comments=False)
+        except ValueError:
             return True
-        if w == "printf" and any(x.startswith("-v") for x in words[i + 1:i + 3]):
+        if any(re.search(r"\bHOME\+?=|\[|\$\{|\(\(", w) for w in words):
+            return True
+        i = 0
+        while i < len(words) and re.match(r"[A-Za-z_][A-Za-z0-9_]*\+?=", words[i]):
+            i += 1  # f=~/x or n=HO: a plain variable other than HOME (checked above), set for the command or for the shell
+        if i >= len(words):
+            continue
+        first = words[i]
+        if re.search(r"[$`]", first) or not ("/" in first or first in HOME_SAFE_COMMANDS):
+            return True
+        if first == "printf" and any(x.startswith("-v") for x in words[i + 1:i + 3]):
             return True
     return False
 
