@@ -3169,6 +3169,26 @@ class RuleGDotArgumentIsNotASource(Base):
         for tail in ("git add . 2>&1 &", "git add . &>/tmp/o", "git add . 2>&1 && ls", "git add . 2>&1\nls"):
             self.allowed(self.MOUNT + tail)
 
+    def test_review_of_pr_328_round_3_dot_matches_are_paired_by_place_not_by_number(self):
+        # a dot only the raw text matches (finditer ate its ;) must not stand in for a backslash-dot only the stripped text matches
+        for src in ('ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'', 'ls . "";. 2>&1; \\. 2>&1 \\\\', 'ls . ;. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\'',
+                    'ls . "";. 2>&1; \\. 2>&1 \\\n~/g'):
+            self.blocked(self.MOUNT + src, "G")
+        sg_hit = sg._alias_definer_hit
+        raw = 'ls . "";. 2>&1; \\. 2>&1 \\\n~/g; echo \'#\''
+        bare = raw.replace('"', "").replace("'", "").replace("\\", "")
+        self.assertTrue(sg_hit(bare, raw))
+        # the same place in raw: still excused, and a decoded copy follows the stripped one
+        self.assertFalse(sg_hit("git add . 2>&1; ls", 'git add . 2>&1; ls'))
+        self.assertFalse(sg_hit("git add . 2>&1; ls", "git add . 2>&1; ls", "git add . 2>&1; ls"))
+        self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g", "git add . 2>&1 \n~/g"))
+        self.assertTrue(sg_hit("git add . 2>f ~/g", "git add . 2>f ~/g", "git add . 2>&1 ~/g"))
+
+    def test_review_of_pr_328_round_3_a_non_ascii_digit_is_a_file_word_not_a_descriptor(self):
+        for src in (". ２>&1", ". ٢>/dev/null", ". \U0001d7d0>&1", ". ２>/dev/null ~/g"):
+            self.blocked(self.MOUNT + src, "G")
+        self.allowed(self.MOUNT + "git add . 2>&1")
+
     def test_review_of_pr_328_the_end_of_the_dots_command_is_read_exactly(self):
         sg_hit = sg._alias_definer_hit
         self.assertTrue(sg_hit("git add . 2>&1 \n~/g", "git add . 2>&1 \\\n~/g"))  # the stripped copy of a backslash-newline
