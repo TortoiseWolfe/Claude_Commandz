@@ -571,6 +571,8 @@ def strip_substitution_heredocs(command, cwd, exemptions):
             continue
         if re.search(r"\\['\"]", command[:p]):
             continue  # an escaped quote before it: the two readers of quotes could disagree
+        if "#" in view[command.rfind("\n", 0, p) + 1:p]:
+            continue  # a # earlier on this line may start a comment bash reads, as in (true)#$(cat <<'EOF': the strict reading
         nl = command.find("\n", p)
         if nl == -1:
             return command, None  # nothing can follow on a later line

@@ -709,6 +709,12 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("case x in a | b ) npm test;; esac")
         self.allowed("case x in a | b ) echo npm;; esac")
 
+    def test_a_hash_before_the_substitution_on_its_line_keeps_the_strict_reading(self):
+        # blind review round 5: (true)#$(cat <<'EOF' is a subshell then a comment, so no heredoc opens and the next line runs
+        self.refused("(true)#$(cat <<'EOF'\nnpm test; (\nEOF\n)")
+        self.refused("(true)#x $(cat <<'EOF'\nnpm test; (\nEOF\n)")
+        self.allowed("git commit -m \"$(cat <<'EOF'\nuses `npm` here\nEOF\n)\"")
+
     def test_a_carriage_return_is_not_a_blank_before_a_hash(self):
         # blind review round 4: bash blanks are space and tab only, so x<CR># is one word and the # is literal
         self.refused("echo x\r#'\n$(cat <<\"EOF\"\n' ; npm test ; : '\nEOF\n)'")
