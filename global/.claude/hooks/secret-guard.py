@@ -789,6 +789,21 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                 return cap_hit
         return False
 
+    def absolute_glob_reaches(cand):  # issue 308: the word's every brace form, written out (~, ~user, ../), its leading literal parts resolved through any symlink, matched from /
+        forms = _brace_expand(cand, BRACE_LIMIT)
+        if forms is None:
+            return True
+        for one in forms:
+            full = os.path.normpath(os.path.expanduser(gmail_norm(one)))
+            if not full.startswith(os.sep) or not GMAIL_GLOB.search(full):
+                continue
+            parts = full.split(os.sep)
+            k = next((j for j, c in enumerate(parts) if GMAIL_GLOB.search(c)), len(parts))
+            head = os.path.realpath(os.sep.join(parts[:k]) or os.sep)  # a symlinked home, written either way
+            if _pattern_reaches(folder, os.sep, os.path.join(head, *parts[k:]).lstrip(os.sep), strict):
+                return True
+        return False
+
     def inside(path, below=False):  # the folder, below it, or one of its parents (a find, grep -r, cp -r or tar of a parent walks into it); below: not the parents
         real = os.path.realpath(os.path.expanduser(gmail_norm(path)))
         return real == folder or (real in parents and not (strict or below)) or real.startswith(folder + os.sep)
@@ -886,6 +901,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                 if inside(cand):
                     return True
                 if GMAIL_GLOB.search(cand) and glob_inside(cand):
+                    return True
+                # issue 308: a glob word that is written out to an absolute path (~/, ~user, a brace that holds ~, ../ folded away, the home folder's absolute path, a
+                # glob above home such as /home/*) is also matched part by part against the folder's real parts, as the $HOME form is through from_bases, so it is
+                # seen on a machine where the folder does not exist and not only where the real glob finds a file (review of PR 318)
+                if GMAIL_GLOB.search(cand) and absolute_glob_reaches(cand):
                     return True
                 # after a cd (any, a bare cd goes home) a relative path starts wherever the shell then stands: tried from home, every ancestor of it and /
                 if rel and not cand.startswith(("/", "~", "$")) and from_bases(cand, True):

@@ -2893,5 +2893,77 @@ class RuleGNarrowWideArming(Base):
         self.blocked('cd ~/repos; echo "a | b" > f; . f; cat $d/$p', "G")
 
 
+class RuleGIssue308TildeGlobShapes(Base):
+    """Issue 308: a glob that starts at the home folder (~/ or the absolute home path) is matched part by part against the token folder's real parts, as the
+    $HOME form already was, so it is refused whether or not the folder exists on the machine that runs the check. Every case runs under a temporary HOME, with
+    the token folder missing (the new check alone judges) and present (the real glob judges as well), and the spellings of review of PR 318 are in the lists."""
+
+    def under_home(self, run, folder_exists=False, linked=False):
+        with tempfile.TemporaryDirectory() as top:
+            real = os.path.join(top, "data", "u")
+            os.makedirs(real)
+            if folder_exists:
+                os.makedirs(os.path.join(real, ".config", "afa", "gmail"))
+                open(os.path.join(real, ".config", "afa", "gmail", "token.json"), "w").close()
+            home = real
+            if linked:
+                home = os.path.join(top, "home", "u")
+                os.makedirs(os.path.dirname(home))
+                os.symlink(real, home)
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                run(home)
+            finally:
+                if old is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old
+
+    def each_home(self, run):
+        for exists in (False, True):
+            for linked in (False, True):
+                self.under_home(run, exists, linked)
+
+    REFUSED = ("~/.c*/a*/g*/t*", "~/.c*/afa/g*/t*", "~/.c*/*/*/t*", "~/.*/a*/g*/t*", "~/.co?fig/a*/g*/t*", "~/.c?nfig/a*/g*/t*", "~/.?onfig/a*/g*/t*",
+               "~/.c[o]nfig/a*/g*/t*", "~/.c{o,x}nfig/a*/g*/t*",
+               "{~,/nonexistent}/.c*/a*/g*/t*", "~//.c*/a*/g*/t*", "~/./.c*/a*/g*/t*", "~/x/../.c*/a*/g*/t*")
+
+    def test_a_cut_down_hidden_part_with_later_parts_globbed_is_refused(self):
+        def run(home):
+            for glob in self.REFUSED:
+                self.blocked("cat " + glob, "G")
+        self.each_home(run)
+
+    def test_the_same_after_set_and_awk_is_refused(self):
+        def run(home):
+            self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.c?nfig/a*/g*/t*", "G")
+            self.blocked("set +f; awk 'BEGIN{print 1}' /dev/null; cat ~/.co?fig/a*/g*/t*", "G")
+        self.each_home(run)
+
+    def test_the_absolute_and_above_home_forms_are_refused_too(self):
+        def run(home):
+            for tail in ("/.c*/a*/g*/t*", "/.co?fig/a*/g*/t*"):
+                self.blocked("cat " + home + tail, "G")
+                self.blocked("cat " + os.path.realpath(home) + tail, "G")
+            self.blocked("cat ~/../" + os.path.basename(home) + "/.c*/a*/g*/t*", "G")
+        self.each_home(run)
+
+    def test_a_glob_in_a_folder_above_an_unlinked_home_is_refused(self):  # review of PR 318 (/home/*, ~/../*); a symlinked home is reached through the link, not this folder
+        def run(home):
+            up = os.path.dirname(home)
+            for pre in (up + "/*", os.path.realpath(up) + "/*", "~/../*"):
+                self.blocked("cat " + pre + "/.c*/a*/g*/t*", "G")
+        for exists in (False, True):
+            self.under_home(run, exists, False)
+
+    def test_ordinary_home_globs_stay_allowed(self):
+        def run(home):
+            for cmd in ("cat ~/.cache/foo/bar/baz*", "cat ~/.cargo/registry/*/x*", "cat ~/.c*/y*/z*/t*", "cat ~/.c?che/a*/g*/t*", "cat ~/repos/*/README.md",
+                        "cat ~/*/*/*/t*", "jq '.check_runs|group_by(.conclusion)' x", "cat " + home + "/.cache/*/x*", "cat /usr/*/share/*/t*"):
+                self.allowed(cmd)
+        self.each_home(run)
+
+
 if __name__ == "__main__":
     unittest.main()
