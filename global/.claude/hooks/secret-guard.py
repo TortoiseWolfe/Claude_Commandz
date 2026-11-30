@@ -2184,10 +2184,10 @@ def _alias_definer_hit(text, raw=None, bare=None):
             if _dot_pos(m) + 1 in clean:
                 continue
             prefix = text[:_dot_pos(m)]  # round 5: up to the dot, so a glued ";" before it ends the previous command (ls . ;. ~/f)
-            head = re.split(r"[;&|\n(]", prefix)[-1].split()
+            head = re.split(r"[;&|\n()]", prefix)[-1].split()  # round 6: ")" ends a case pattern too (case x in x|ls ) . ~/f)
             while head and re.match(r"[A-Za-z_]\w*=", head[0]):
                 head.pop(0)
-            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n(]", prefix)[-1]):
+            if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
                 continue
         return True
     return False

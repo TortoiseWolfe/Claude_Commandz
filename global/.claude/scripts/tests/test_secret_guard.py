@@ -3189,6 +3189,11 @@ class RuleGDotArgumentIsNotASource(Base):
             self.blocked(self.MOUNT + src, "G")
         self.allowed(self.MOUNT + "git add . 2>&1")
 
+    def test_review_of_pr_328_round_6_a_case_arm_pattern_ending_in_a_listed_command_does_not_excuse_a_real_source(self):
+        for tail in ("case x in x|ls ) . ~/f;; esac", "case ls in y) :;; ls ) . ~/f;; esac", "case x in (x|ls ) . ~/f;; esac", "case x in\nx|ls )\n. ~/f;; esac"):
+            self.blocked(self.MOUNT + tail, "G")
+        self.allowed(self.MOUNT + "git add . ; ls")
+
     def test_review_of_pr_328_round_5_an_excused_dot_does_not_hide_a_real_source_right_behind_it(self):
         for tail in ("git add . ;. ~/f", "git add .\n. ~/f", "git add . &. ~/f", ". ;. ~/f", "gitleaks detect --source . ;. ~/f", "ls . ;. ~/f", "grep -c .\n. ~/f"):
             self.blocked(self.MOUNT + tail, "G")
