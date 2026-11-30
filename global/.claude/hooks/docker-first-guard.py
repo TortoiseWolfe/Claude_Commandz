@@ -728,38 +728,38 @@ def strip_substitution_heredocs(command, cwd, exemptions):
                     close = i
                     break
                 depth -= 1
-        if close is None or rest[:close].strip():
-            continue  # the message shape holds only the heredoc: any word between the closing row and the ) (echo $(true)#)"; npm test) keeps the strict reading
-        # What follows the message's closing quote on its line are more words of the same command (-e, --edi, --gpg-sign): they are
-        # held to the same flag list. Anything but a plain separator or word after `)"` keeps the strict reading.
-        if not rest[close + 1:close + 2] == '"':
-            continue
-        full_tail = rest[close + 2:].replace("\\\n", "")  # bash joins a backslash-newline: `)" \<NL>-e` is `)" -e`
-        first_line = full_tail.split("\n", 1)[0]
-        sep = SEPARATOR.search(first_line)
-        flag_text = first_line[:sep.start()] if sep else first_line
-        if re.search(r"""[|<>$`\\'"*?\[\]{}~()&]""", flag_text):
-            continue  # a quote, expansion, glob, redirection or continuation among the flag words: the strict reading
-        later_text = full_tail[len(flag_text):]
-        # Nothing may feed on the message (`| sh`, `&& git log -1 --format=%B | sh`, eval "$(..)"): what follows is either nothing or
-        # plain statements of a short list, with no expansion, pipe or redirection. A list of the ways to run text cannot be complete.
-        if later_text.strip():
-            if re.search(r"[$`<>\\]|(?<!\|)\|(?!\|)", later_text):
-                continue
-            later_ok = True
-            for later_segment in split_segments(later_text):
-                words = get_tokens(later_segment)
-                if not words:
-                    continue
-                first = os.path.basename(words[0])
-                if first not in ("git", "true", "echo", "cd", "ls", "pwd") or (
-                        first == "git" and (len(words) < 2 or words[1] not in _GIT_PLAIN | {"push", "pull", "fetch"})):
-                    later_ok = False
-                    break
-            if not later_ok:
-                continue
-        tail_words = flag_text.split()
-        if not message_owner(command[:p - 1], tail_words):
+        tail_words = None
+        if close is not None and not rest[:close].strip() and rest[close + 1:close + 2] == '"':
+            # the message shape holds only the heredoc: any word between the closing row and the ) (echo $(true)#)"; npm test) keeps
+            # the strict reading. What follows the message's closing quote on its line are more words of the same command (-e,
+            # --edi, --gpg-sign): they are held to the same flag list.
+            full_tail = rest[close + 2:].replace("\\\n", "")  # bash joins a backslash-newline: `)" \<NL>-e` is `)" -e`
+            first_line = full_tail.split("\n", 1)[0]
+            sep = SEPARATOR.search(first_line)
+            flag_text = first_line[:sep.start()] if sep else first_line
+            later_text = full_tail[len(flag_text):]
+            # a quote, expansion, glob, redirection or continuation among the flag words: the strict reading
+            if not re.search(r"""[|<>$`\\'"*?\[\]{}~()&]""", flag_text):
+                # Nothing may feed on the message (`| sh`, `&& git log -1 --format=%B | sh`, eval "$(..)"): what follows is either
+                # nothing or plain statements of a short list, with no expansion, pipe or redirection.
+                later_ok = not re.search(r"[$`<>\\]|(?<!\|)\|(?!\|)", later_text) if later_text.strip() else True
+                if later_ok and later_text.strip():
+                    for later_segment in split_segments(later_text):
+                        words = get_tokens(later_segment)
+                        if not words:
+                            continue
+                        first = os.path.basename(words[0])
+                        if first not in ("git", "true", "echo", "cd", "ls", "pwd") or (
+                                first == "git" and (len(words) < 2 or words[1] not in _GIT_PLAIN | {"push", "pull", "fetch"})):
+                            later_ok = False
+                            break
+                if later_ok and message_owner(command[:p - 1], flag_text.split()):
+                    tail_words = flag_text.split()
+        if tail_words is None:
+            # The message was not cut. mask() pairs a stray quote of the body with a later one and hides what lies between, so the
+            # text after the closing row is not read as commands: a watched word there keeps the refusal.
+            if any(w in WATCHED_WORDS for w in re.findall(r"[a-z_]\w*", re.sub(r"['\"\\]", "", rest).lower())):
+                return command, REFUSAL_MESSAGE
             continue
         for text, folder in ((head, cwd), (rest[:close], cwd_after(head, cwd))):
             if text.strip():
@@ -855,13 +855,15 @@ def check_command_text(command, cwd, exemptions):
         return reason
 
     # $( ) and backticks run even inside double quotes, but never inside single quotes.
-    unsingled = substitution_view(command)
-    for m in SUBSTITUTION.finditer(unsingled):
-        sub_cmd = m.group(1) if m.group(1) is not None else m.group(2)
-        if sub_cmd and sub_cmd.strip():
-            sub_reason = check_command_text(sub_cmd, cwd, exemptions)
-            if sub_reason:
-                return sub_reason
+    # Read twice: with comments blanked, and with only single-quoted text blanked. A # that starts a word is a comment on a command
+    # line but not inside a heredoc body that has no closing row (cat <<X / # $(npm test)), where the shell still expands it.
+    for unsingled in (substitution_view(command), SINGLE_QUOTED.sub(lambda m: " " * len(m.group(0)), command)):
+        for m in SUBSTITUTION.finditer(unsingled):
+            sub_cmd = m.group(1) if m.group(1) is not None else m.group(2)
+            if sub_cmd and sub_cmd.strip():
+                sub_reason = check_command_text(sub_cmd, cwd, exemptions)
+                if sub_reason:
+                    return sub_reason
 
     current_cwd = cwd
     for seg in split_segments(command):

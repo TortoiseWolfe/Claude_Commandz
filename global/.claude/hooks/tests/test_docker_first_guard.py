@@ -861,7 +861,13 @@ class MessageHeredocInsideASubstitutionIsText(Base):
     def test_a_hash_after_a_closing_paren_is_not_a_comment(self):
         # automated security review: $(true)#$(npm test) is one word, so the second substitution runs
         self.refused("echo $(true)#$(npm test)")
-        self.allowed("echo hi # $(npm test)")
+        # round 17: a # that starts a word is a comment on a command line but not inside a heredoc body with no closing row, where the
+        # shell still expands $( ). The second reading of the text keeps origin/main's refusal of both (an accepted false refusal for
+        # a real comment that holds a $( ) with a watched word).
+        self.refused("echo hi # $(npm test)")
+        self.refused("cat <<X\n# $(npm test)")
+        # round 17: a body that holds a stray quote must not pair with a later one and hide the commands between them
+        self.refused('git commit -m "$(cat <<\'EOF\'\na "\nEOF\n)"\nnpm test\necho "')
         # a quote inside a comment opens no string; the comment ends at the newline
         self.refused("echo hi # it's\necho \"$(npm test)\"")
         self.refused("echo hi # it's\n$(npm test)")
