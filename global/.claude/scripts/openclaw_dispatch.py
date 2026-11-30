@@ -88,6 +88,17 @@ HOME = Path(os.path.expanduser("~"))
 STATE = HOME / ".claude/state"
 REPOS = HOME / "repos"
 LANE_SH = HOME / ".claude/scripts/lane.sh"
+def idle_cmd(argv):
+    """Start a command at idle priority (nice 19, idle I/O class). model_quality_report.py reads gigabytes of transcripts;
+    at normal priority it competed with the heartbeat (30 Nov 2026: 11-minute stall). A missing tool is left off."""
+    pre = []
+    if shutil.which("nice"):
+        pre += ["nice", "-n", "19"]
+    if shutil.which("ionice"):
+        pre += ["ionice", "-c3"]
+    return pre + list(argv)
+
+
 QUALITY = REPOS / "hub/scripts/model_quality_report.py"
 OWNER = "tortoisewolfe"
 MAX_RUNNING = 3
@@ -835,7 +846,7 @@ class LaneHost:
                         "stale": bool(c.get("stale", False)), "calibrated_at": cal if isinstance(cal, (int, float)) else None}
         except (OSError, ValueError, AttributeError):
             pass
-        r = self._run(["python3", str(QUALITY), "--json"], 150)
+        r = self._run(idle_cmd(["python3", str(QUALITY), "--json"]), 150)
         out = {"projected": None, "used": None, "reset": None, "stale": True, "calibrated_at": None}
         try:
             p = json.loads(r.stdout)["projection"] if r and r.returncode == 0 else {}
