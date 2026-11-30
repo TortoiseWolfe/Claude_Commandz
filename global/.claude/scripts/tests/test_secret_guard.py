@@ -3863,6 +3863,20 @@ class RuleGBandTracksGrepWithPython(Base):
         self.blocked('cd /tmp/r; FOO=1 tar czf o -C ~/.config/afa gmail', "G")
         self.allowed('cd /tmp/r; L=/h; FOO=1 tar -x -C $D')
 
+    def test_a_tar_behind_any_wrapper_is_read_like_a_plain_tar(self):
+        """Security review of PR 365: a list of wrappers can never be complete, so the archiver is found wherever it stands in the segment."""
+        for c in ('nice tar -c -C $D .', 'timeout 5 tar czf o -C $D .', 'sudo tar czf o -C $D .', 'nohup tar -c -C $D .', 'stdbuf -o0 tar -c -C $D .',
+                  'command tar -c -C $D .', 'setsid tar czf o -C $D .', 'ionice -c3 tar czf o -C $D .', 'busybox tar c -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+        for c in ('timeout 60 tar -x -C $D', 'nice tar -xf a.tar -C $D', 'nohup tar -xzf a.tgz -C $D'):
+            self.allowed('cd /tmp/r; L=/h; ' + c)
+
+    def test_other_ways_to_put_options_in_front_of_tar_are_refused(self):
+        for c in ('alias tar="tar -c"; tar -x -C $D .', 'tar() { command tar -c "$@"; }; tar -x -C $D .', 'mapfile -t a < f; tar -x -C $D .',
+                  '. ./e.sh; tar -x -C $D .', 'source ./e.sh; tar -x -C $D .', "x=$'TAR_\\x4fPTIONS'; tar -x -C $D .", 'trap "" EXIT; tar -x -C $D .',
+                  'tar -x -C $D .\n. ./e.sh'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
     def test_tar_extractions_with_plain_options_are_allowed(self):
         for c in ('tar -x --strip-components=1 -C $D', 'tar -xzf a.tgz --strip-components 1 -C $D', 'tar --extract --file=a.tar --directory=$D',
                   'tar -xvpf a.tar -C $D token.txt', 'tar xzf a.tgz -C $D', 'tar -xjf a.tbz --no-same-owner -C $D', 'tar -x -f a.tar -C "$D/x"'):

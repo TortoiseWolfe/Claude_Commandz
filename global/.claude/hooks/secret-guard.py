@@ -676,20 +676,17 @@ TAR_LONG_OK = {"extract": False, "get": False, "verbose": False, "gzip": False, 
 TAR_SHORT_OK = "xvzjJpkm"  # the single letters that stand alone in an extraction; f and C take a value and are read apart
 
 
+ARCHIVERS = ("tar", "bsdtar", "gtar", "cpio", "zip", "7z")
+
+
 def _archiver_index(words):
-    """Index of the command word of an archiver call: past NAME=value words and an env wrapper (its options and NAME=value words; -u takes a name)."""
-    i = 0
-    while i < len(words):
-        w = words[i]
-        if re.match(r"^[A-Za-z_]\w*=", w):
-            i += 1
-        elif os.path.basename(w) == "env":
-            i += 1
-            while i < len(words) and (words[i].startswith("-") or re.match(r"^[A-Za-z_]\w*=", words[i])):
-                i += 2 if words[i] in ("-u", "--unset") else 1
-        else:
-            break
-    return i
+    """Index of the first word of the segment whose name is an archiver (len(words) when none). Not only the first word: any wrapper in front of it (NAME=value,
+    env, nice, nohup, timeout 5, sudo, stdbuf, command, ..) runs the same archiver, and a list of wrappers and their options can never be complete (security review
+    of PR 365), so the archiver is looked for as a word wherever it stands; a tar named as an argument of something else is read as a tar too, which can only refuse more."""
+    for i, w in enumerate(words):
+        if os.path.basename(w) in ARCHIVERS:
+            return i
+    return len(words)
 
 
 def _tar_only_extracts(words, lead, target=None):
@@ -707,7 +704,11 @@ def _tar_only_extracts(words, lead, target=None):
     # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
     # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
     plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
-    if "TAR_OPTIONS" in plain or re.search(r"(?<![\w./-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec)(?![\w./-])", plain):
+    # (also: alias, a function named tar, mapfile, local, trap, command, builtin, . as a command word, and the $'..' and $".." forms, which spell a word by escapes)
+    raw = _command_text + " " + " ".join(words)
+    if ("TAR_OPTIONS" in plain or "$'" in raw or '$"' in raw
+            or re.search(r"(?<![\w./:=-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|unalias|mapfile|readarray|local|trap|function|command|builtin)(?![\w./:=-])", plain)
+            or re.search(r"(?:^|[;&|\n(])\s*\.\s|\w\s*\(\s*\)", plain)):
         return False
     folder_word = words[target] if target is not None and target < len(words) else None
     for w in words:
