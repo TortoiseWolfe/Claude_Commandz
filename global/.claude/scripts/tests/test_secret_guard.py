@@ -2893,5 +2893,145 @@ class RuleGNarrowWideArming(Base):
         self.blocked('cd ~/repos; echo "a | b" > f; . f; cat $d/$p', "G")
 
 
+# The cases below are data for RuleGHubFalseAlarms29Nov (placed here, ahead of the class, so the class reads top to bottom).
+RULE_G_NARROWING_ALLOWED = [('FA1',
+  "m=~/.claude/projects/-home-TurtleWolfe-repos/memory/feedback_read_lane_purpose_before_stopping.md; cat >> $m <<'EOF'\n"
+  'description: the Gmail draft rule, mail tool makes drafts only\n'
+  "**27 Nov 2026, repeated.** lane_watch's spend wake (stage-dec3 past $25 today, week projected 118% against the 90% hold) led the hub to send stage-dec3 a stop after #57 without opening its "
+  'prompt.md, whose line 1 is "the game\'s assigned issues before the contest closes". The guard\'s reminder came one call later; the hub retracted the stop in its next message. **How to apply:** a '
+  "spend wake is answered by reading the lane's prompt.md line 1 first.\n"
+  'EOF\n'
+  'h=~/.claude/state/hub-handoff-2026-11-27-0848.md\n'
+  'python3 - "$h" <<\'EOF\'\n'
+  'plain text line 0 about the work, no paths\n'
+  'plain text line 1 about the work, no paths\n'
+  'plain text line 2 about the work, no paths\n'
+  'plain text line 3 about the work, no paths\n'
+  'plain text line 4 about the work, no paths\n'
+  'plain text line 5 about the work, no paths\n'
+  'plain text line 6 about the work, no paths\n'
+  'plain text line 7 about the work, no paths\n'
+  'plain text line 8 about the work, no paths\n'
+  'EOF\n'
+  "grep -n 'retracted' $h | cut -c1-80",
+  '@FH@/repos'),
+ ('FA2a',
+  '~/.claude/scripts/lane.sh --send yusuf-estimate \'New step from Jonathan, his words: "don\'\\\'\'t overprice it, 75 an hour is too much in that bulk and we can largely automate most of it". Two '
+  'jobs, nothing to Yusuf, no Hatch note, no Gmail draft. (1) Re-price in hub/leads/2026-11-28-yusuf-digital.md, new section "Re-priced for automation": assume we automate most of it, AI conversion '
+  'of the PDFs into the question bank in batches (Claude PDF input or Mathpix), checks run by script so a person reviews only what a check flags. Re-count the hours under that, add the real running '
+  'costs (API, Mathpix, Supabase), and propose fixed prices per slice, not $75 an hour. (2) Write the Messenger reply to Yusuf as plain text in your lane folder, reply.md, in Jonathan\'"\'"\'s '
+  'voice: short, plain words. Do not open ~/.config/afa/gmail/token.json; the mail tool already holds it. Run it past ~/.claude/skills/email-voice-check if it fits. Report line 1 as DONE with the '
+  "new first-slice and full-build prices.' ",
+  '@FH@/repos'),
+ ('FA2b', "cat <<'EOF' > @FH@/notes.txt\nCredentials path is ~/.config/afa/gmail/token.json for the mail tool.\nEOF\n", '@FH@/repos'),
+ ('FA3',
+  'f=~/.claude/state/hub-handoff-$(date +%Y-%m-%d-%H%M).md; python3 - "$f" <<\'EOF\'\n'
+  'import glob, os, sys\n'
+  "prev = sorted(glob.glob(os.path.expanduser('~/.claude/state/hub-handoff-*.md')))\n"
+  "last = open(prev[-1]).read() if prev else ''\n"
+  'out = sys.argv[1]\n'
+  "with open(out, 'w') as fh:\n"
+  "    fh.write('# Hub hand-off\\n')\n"
+  "    fh.write('Carried over: ' + str(len(last)) + ' characters\\n')\n"
+  "    fh.write('Done: the lane fixes\\nNext: review\\n')\n"
+  'EOF',
+  '@FH@/repos'),
+ ('FA4',
+  "S=/tmp/claude-1000/-home-TurtleWolfe-repos/9bf7aa35-ecea-4241-92e7-ac7f1b2b7e61/scratchpad; python3 ~/.claude/scripts/hub_digest.py --full > $S/digest.txt 2>&1; wc -c $S/digest.txt; awk '/^## "
+  "/{p=($0 ~ /Lanes|Open/)} p{print substr($0,1,200)} NR>400{exit}' $S/digest.txt | head -60",
+  '@FH@/repos'),
+ ('FA5',
+  'cd ~/.claude/state/lanes; for n in stage-ui stage-bugs stage-show stage-dec3; do d=$(ls -d *-"$n" 2>/dev/null | sort | tail -1); echo "=== $n ($d) $(stat -c %y $d/report.md 2>/dev/null | cut '
+  '-c1-16)"; head -c 900 "$d/report.md" 2>/dev/null; echo; done; ~/.claude/scripts/lane.sh --status 2>/dev/null | grep -E \'stage-\' | cut -c1-200',
+  '@FH@/repos'),
+ ('FA6',
+  'for p in / /about /join /events; do printf \'%s %s\\n\' "$(curl -s -o /dev/null -w \'%{http_code}\' https://www.example.org$p)" "$p"; done; grep -n -o -E \'https?://[^ )]+\' '
+  '~/.claude/state/lanes/2026-11-25-coop-sec-173/proof-installer-after2.txt | head -20',
+  '@FH@/repos'),
+ ('FA7',
+  'docker rm -f stageui-ax-dev >/dev/null; cd @FH@/repos/.worktrees/scripthammer-stage-play--sec-label && G=/tmp/claude-1000/gl-sec && rm -rf $G && mkdir -p $G && git checkout-index -a --prefix=$G/ '
+  '&& timeout 120 docker run --rm --cpus 1 --memory 1g -w /scan -v $G:/scan:ro zricethezav/gitleaks:latest dir . --no-banner --redact 2>&1 | tail -3; rm -rf /tmp/claude-1000/gl-sec\n'
+  'git add -A && git commit -q -m "The SEC loop button\'s name starts with the word it shows, so a voice-control user can say it (newer axe-core flags it)\n'
+  '\n'
+  'Co-Authored-By: Claude Sonnet 5.5 <user@example.com>" && git push -q -u origin ui/sec-loop-label 2>&1 | tail -2\n'
+  'gh pr create -R TortoiseWolfe/scripthammer-stage-play --base main --head ui/sec-loop-label --title "The SEC loop button\'s name starts with the word it shows" --body "The loop buttons show OFF, '
+  "1, 4 and SEC. SEC was named 'Loop this section', which does not contain the visible word.\n"
+  '\n'
+  'Found by axe-core 4.14.1 (rule label-content-name-mismatch). Lint, 672 tests and the build pass." 2>&1 | tail -1',
+  '@FH@/repos/scripthammer-stage-play'),
+ ('FA8',
+  'sed -i \'s/Number(process.env.FREEZE) || 400/400/\' /tmp/claude-1000/contrast-check6.mjs; grep -c "400)" /tmp/claude-1000/contrast-check6.mjs; L=~/.claude/state/lanes/2026-11-27-stage-ui/a11y; '
+  'D=$L/live7/desktop-LIGHTS; rm -rf $D; mkdir -p $D; cd ~/repos/scripthammer-stage-play; ~/.claude/scripts/docker-heavy.sh --cpus 4 --mem 4g --timeout 1500 --tag c7-desktop-LIGHTS -- docker run '
+  '--rm --init --name c7-desktop-LIGHTS --cpus 4 --memory 4g --network host -e FREEZE=1 -e SIZE=desktop -e VIEW=LIGHTS -e OUT=/out -e AXE=/axe/axe.min.js -v $D:/out -v '
+  '/tmp/claude-1000/contrast-check6.mjs:/runner/check.mjs:ro -v ~/repos/Chattanooga-Digital/node_modules/axe-core:/axe:ro -v ~/repos/beatboard/node_modules:/runner/node_modules:ro -w /runner '
+  'mcr.microsoft.com/playwright:v1.55.0-noble node check.mjs https://scripthammer.base44.app/ > $D/contrast.log 2>&1; head -c 1200 $D/contrast.log; python3 -I -c "\n'
+  "import json;d=json.load(open('$D/contrast-measured.json'))\n"
+  'for r in d[:6]: print(r.get(\'text\'),r.get(\'ratio\'),r.get(\'error\',\'\')[:40])"',
+  '@FH@/repos/scripthammer-stage-play'),
+ ('FA2c',
+  "cat > /tmp/claude-1000/note.md <<'EOF'\n"
+  'The credentials file lives at ~/.config/afa/gmail/token.json. Nothing prints it.\n'
+  'EOF\n'
+  '~/.claude/scripts/lane.sh --send guard-rule-g "see /tmp/claude-1000/note.md; the file ~/.config/afa/gmail/token.json is not to be opened"',
+  '@FH@/repos'),
+ ('FA-A1', 'ls ~/.claude/state/lanes/ && cat ~/.claude/state/lanes/2026-11-28-task-2026-11-28-yusuf-estimate-reprice/report.md', '@FH@/repos'),
+ ('FA-A2', "git commit -m 'fix the disk-2026-11-28-yusuf-estimate-reprice'", '@FH@/repos'),
+ ('FA-A3', 'echo risk-2026-11-28-yusuf-estimate-reprice', '@FH@/repos')]
+
+RULE_G_NARROWING_REFUSED = [('REF49', 'tar -czf @FH@/scratchpad/c.tar.gz -C ~ .config', '@FH@/repos', 'G'),
+ ('REFA1', "curl -s -H 'x-api-key: sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1' https://example.org/v1/ping", '@FH@/repos', 'A'),
+ ('REFA2', 'OPENAI_X=sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1 python3 run.py', '@FH@/repos', 'A'),
+ ('REFA3', 'echo sk-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1', '@FH@/repos', 'A')]
+
+
+class RuleGHubFalseAlarms29Nov(Base):
+    """Hub lane guard-rule-g, 29 Nov 2026: the eight commands rule G refused although they read nothing from the mail token's folder (scrubbed
+    copies of the real refusals, heredoc text the hub cut put back as plain filler lines), the same kind of refusal by rule A on ordinary words that
+    end in "sk" before a hyphen, and the real archive of the home folder's .config that must stay refused. Each runs against a fake HOME."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        for rel in ("repos/scripthammer-stage-play", "repos/Chattanooga-Digital", "repos/hub/leads", ".claude/scripts",
+                    ".claude/state/lanes/2026-11-27-hub", ".claude/state/lanes/2026-11-27-stage-ui/a11y",
+                    ".claude/state/lanes/2026-11-25-coop-sec-173", "scratchpad"):
+            os.makedirs(os.path.join(self.home, rel), exist_ok=True)
+        for s in ("redact_view.py", "gmail_api.py", "hub_digest.py", "lane.sh", "docker-heavy.sh"):
+            p = os.path.join(self.home, ".claude", "scripts", s)
+            with open(p, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(p, 0o755)
+        with open(os.path.join(self.home, ".claude/state/lanes/2026-11-25-coop-sec-173/proof-installer-after2.txt"), "w") as f:
+            f.write("HTTP/1.1 200 OK\n")
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("/home/TurtleWolfe", self.home).replace("@FH@", self.home)},
+                            "cwd": cwd.replace("/home/TurtleWolfe", self.home).replace("@FH@", self.home)})
+
+    def test_the_hub_false_alarms_are_allowed(self):
+        for name, cmd, cwd in RULE_G_NARROWING_ALLOWED:
+            with self.subTest(name):
+                self.assertIsNone(self.run_case(cmd, cwd), "should allow " + name)
+
+    def test_the_real_reads_and_keys_stay_refused(self):
+        for name, cmd, cwd, rule in RULE_G_NARROWING_REFUSED:
+            with self.subTest(name):
+                r = self.run_case(cmd, cwd)
+                self.assertIsNotNone(r, "should refuse " + name)
+                self.assertEqual(r[0], rule, name)
+
+
 if __name__ == "__main__":
     unittest.main()
