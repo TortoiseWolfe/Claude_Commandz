@@ -670,13 +670,17 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
         scan.append(line)
         i += 1
         m = _HEREDOC.search(line)
+        if _ANY_HEREDOC_OP.search(line) and ("((" in "\n".join(scan[:-1] + [line[:_ANY_HEREDOC_OP.search(line).start()]]) or "$[" in "\n".join(scan[:-1] + [line])):
+            # arithmetic (`(( a<<A ))`, `$((1<<2))`, `$[1<<2]`) holds `<<` as a left shift, not a heredoc, and may be opened on an earlier line: the rest stays verbatim (blind review of #367)
+            out.extend(lines[i:])
+            break
         if not m:
             if _ANY_HEREDOC_OP.search(line):
                 # a `<<` the pattern above cannot read as a heredoc (`cat <<1X`): bash may still read a body there, so nothing after it is dropped (security review of #367)
                 out.extend(lines[i:])
                 break
             continue
-        if _ANY_HEREDOC_OP.search(line, m.end()):
+        if _ANY_HEREDOC_OP.search(line[:m.start()]) or _ANY_HEREDOC_OP.search(line, m.end()):
             # a second `<<` on one line (`cat <<A <<B`, or a quoted one before a real one): bash reads the bodies in order and which end word closes which is not ours to say, so a fake runner heredoc must not hide a real command (blind review of #367)
             out.extend(lines[i:])
             break

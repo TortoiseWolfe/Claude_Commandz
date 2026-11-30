@@ -118,9 +118,20 @@ class PythonHeredocText(base.Fixture):
         """Security review of the fifth round: `cat <<1X` or a second `<<` with a word the pattern does not read still opens a body in bash, so a
         fake `python3 -I - <<PY` inside it is text and the `grep -r x .` after it runs."""
         for text in ("cat <<1X\npython3 -I - <<PY\n1X\ngrep -r x .\nPY",
-                     "cat <<A <<1B\nA\npython3 -I - <<PY\n1B\ngrep -r x .\nPY"):
+                     "cat <<A <<1B\nA\npython3 -I - <<PY\n1B\ngrep -r x .\nPY",
+                     "cat <<1B <<A\n1B\npython3 -I - <<PY\nA\ngrep -r x .\nPY"):
             self.refused(text, self.tmp)
             self.assertIn("grep -r x .", w._strip_heredocs(text))
+
+    def test_a_shift_inside_arithmetic_is_no_heredoc(self):
+        """Blind review of the fifth round: in `(( python3<<A ))` and `: $((python3<<A))` the `<<` is a left shift, so `grep -r x .` below runs;
+        the wall took it for a python heredoc and dropped it as the body."""
+        for recv in ("python3", "cat"):
+            for head in ("(( %s<<A ))", ": $((%s<<A))", ": $[%s<<A]"):
+                text = (head % recv) + "\ngrep -r x .\nA"
+                self.refused(text, self.tmp)
+                self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
+                self.assertIn("grep -r x .", w._strip_heredocs(text))
 
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
