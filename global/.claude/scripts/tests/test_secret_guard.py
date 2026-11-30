@@ -3877,6 +3877,25 @@ class RuleGBandTracksGrepWithPython(Base):
                   'tar -x -C $D .\n. ./e.sh'):
             self.blocked('cd /tmp/r; L=/h; ' + c, "G")
 
+    def test_a_dash_C_before_the_tar_word_and_a_variable_as_tars_first_word_are_refused(self):
+        """Second blind review of PR 365: env's own -C is not tar's, and GNU tar reads its first non-dash word as option letters whatever it holds."""
+        for c in ('M="cfV -"; /usr/bin/env -C $D tar $M -x . "$M"', 'M="cfV -"; env -C $D tar $M -x . "$M"', 'M="cf -"; tar $M -x -C $D .',
+                  'tar c0f - -x -C $D .', '/usr/bin/env tar -c -C $D .', '/bin/printf -v M c; tar $M -x -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+        self.allowed('cd /tmp/r; L=/h; tar xzf a.tgz -C $D')
+
+    def test_python_code_built_from_other_text_is_not_exempt(self):
+        """Second blind review of PR 365: `python3 -c "$(cat f)"` runs text from a file, not code as it stands."""
+        def head_ok(text):
+            segs, ops = sg.split_segments_ops(text)
+            import shlex as _shlex
+            words = _shlex.split(segs[-1], posix=True)
+            return sg._inline_head_ok(words, 0, segs, ops, len(segs) - 1)
+        self.assertTrue(head_ok('python3 -c "import sys; print(1)"'))
+        self.assertTrue(head_ok('python3 -c "import re; re.search(\'a$\', \'a\')"'))  # a lone $ is a regex end
+        for text in ('python3 -c "$(cat f)"', 'python3 -c "`cat f`"', 'python3 -c "$X"', 'python3 -c "${X}"'):
+            self.assertFalse(head_ok("ls; " + text), text)
+
     def test_tar_extractions_with_plain_options_are_allowed(self):
         for c in ('tar -x --strip-components=1 -C $D', 'tar -xzf a.tgz --strip-components 1 -C $D', 'tar --extract --file=a.tar --directory=$D',
                   'tar -xvpf a.tar -C $D token.txt', 'tar xzf a.tgz -C $D', 'tar -xjf a.tbz --no-same-owner -C $D', 'tar -x -f a.tar -C "$D/x"'):

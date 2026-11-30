@@ -682,7 +682,7 @@ ARCHIVERS = ("tar", "bsdtar", "gtar", "cpio", "zip", "7z")
 def _archiver_index(words):
     """Index of the first word of the segment whose name is an archiver (len(words) when none). Not only the first word: any wrapper in front of it (NAME=value,
     env, nice, nohup, timeout 5, sudo, stdbuf, command, ..) runs the same archiver, and a list of wrappers and their options can never be complete (security review
-    of PR 365), so the archiver is looked for as a word wherever it stands; a tar named as an argument of something else is read as a tar too, which can only refuse more."""
+    of PR 365), so the archiver is looked for as a word wherever it stands; a tar named as an argument of something else is read as a tar too; the -C of a word before it is then not tar's, which _tar_only_extracts refuses to exempt."""
     for i, w in enumerate(words):
         if os.path.basename(w) in ARCHIVERS:
             return i
@@ -701,6 +701,8 @@ def _tar_only_extracts(words, lead, target=None):
     Extraction writes into the -C folder and reads only the archive, which another check names."""
     if lead not in ("tar", "gtar", "bsdtar"):
         return False
+    if target is not None and target < 1:
+        return False  # a -C that stands before the tar word is a wrapper's own option (env -C DIR tar ...), not tar's; a negative index would also pick the wrong word (review 2 of PR 365)
     # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
     # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
     plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
@@ -708,6 +710,7 @@ def _tar_only_extracts(words, lead, target=None):
     raw = _command_text + " " + " ".join(words)
     if ("TAR_OPTIONS" in plain or "$'" in raw or '$"' in raw
             or re.search(r"(?<![\w./:=-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|unalias|mapfile|readarray|local|trap|function|command|builtin)(?![\w./:=-])", plain)
+            or re.search(r"(?:^|[\s;&|(])\S*/(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|mapfile|readarray)(?=[\s;&|)]|$)", plain)  # /usr/bin/env, /bin/printf
             or re.search(r"(?:^|[;&|\n(])\s*\.\s|\w\s*\(\s*\)", plain)):
         return False
     folder_word = words[target] if target is not None and target < len(words) else None
@@ -743,7 +746,9 @@ def _tar_only_extracts(words, lead, target=None):
                     break  # the rest of the cluster is this letter's value
                 else:
                     return False
-        elif k == 1 and re.fullmatch(r"[A-Za-z]+", w):
+        elif k == 1:
+            if not re.fullmatch(r"[A-Za-z]+", w):
+                return False  # GNU tar reads the first non-dash word as option letters whatever it holds ($M, c0f): only plain letters are placed (review 2 of PR 365)
             for c in w:
                 if c in TAR_SHORT_OK:
                     extract = extract or c == "x"
@@ -792,6 +797,8 @@ def _inline_head_ok(words, i, segs, ops, k):
     if not (j < len(words) and words[j] == "-c" and j + 1 < len(words)):
         return False
     if re.search(r"[<>]", segs[k]):  # a redirection of any kind: not read here
+        return False
+    if re.search(r"\$[\w{(@*#?!$-]|`", words[j + 1]):  # code built from other text (python3 -c "$(cat f)") is not code "as it stands"; a lone $ (a regex end) is text
         return False
     openers = ("{", "(", "!", "do", "then", "if", "elif", "else", "while", "until", "case", "select", "time", "for", "function", "exec")
     if any(w in openers or w.startswith(("(", "{")) for w in words[:i]):
