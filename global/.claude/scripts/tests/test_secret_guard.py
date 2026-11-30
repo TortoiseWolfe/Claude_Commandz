@@ -3088,6 +3088,51 @@ class RuleGIssue265OpenGroupAndPlantedTool(Base):
                 self.allowed("python3 -c 'print(1)'; git commit -F - <<'EOF'\nit's a message\nEOF")
         self.planted(run)
 
+    def test_fourth_review_sources_and_runtime_built_plants_are_read_as_code(self):  # fourth blind review of PR 319, blocking items 1 to 3
+        c = self.CALL
+        for pre in (">| /dev/null . ./f", "x=$(true) . ./f", "x=`true` . ./f", "{fd}>/dev/null . ./f", "3>| /dev/null . ./f", "echo $(. ./f)", "echo `. ./f`",
+                    "y=$(case a in a) echo b;; esac) . ./f"):
+            self.assertTrue(sg._dot_sources(pre), pre)
+            self.blocked("true; " + pre + "\ncat <<'EOF'\n%s\nEOF" % c, "G")
+        for pre in ("git add .", "git add $(ls) .", "echo $(git add .)", "ls 2>&1 | grep .", "x=$(date) git add ."):
+            self.assertFalse(sg._dot_sources(pre), pre)
+
+        def run(binp):
+            top = os.path.dirname(binp)
+            with mock.patch.dict(os.environ, {"HOME": top}):
+                for pre in ("B=%s; cp /u*/bin/python3 $B/cat;" % binp, "cp /u*/bin/python3 %s/cat;" % binp, "cd %s && cp /bin/sh ./cat;" % binp,
+                            "cd %s && cp /bin/sh cat;" % binp, "c''d %s && cp /bin/sh cat;" % binp, "cd %s; cp /usr/bin/python3 bin/cat;" % os.path.dirname(binp),
+                            "c=cp; $c /bin/sh %s/cat;" % binp, "c=cp; ${c} /bin/sh %s/cat;" % binp, "$(echo cp) /bin/sh %s/cat;" % binp,
+                            "git -C %s apply p.diff;" % binp, "patch -d %s p.diff;" % binp):
+                    self.blocked(pre + " cat <<'EOF'\n%s\nEOF" % c, "G")
+                self.allowed("cd /tmp; cp src/*.md docs/; git commit -F - <<'EOF'\nit's a message\nEOF")
+                self.allowed("git log; git commit -F - <<'EOF'\nit's a message\nEOF")
+        self.planted(run)
+
+    def test_exec_and_source_are_builtins_only_where_a_command_starts(self):  # fourth blind review of PR 319, blocking item 4
+        msg = "git add . && git commit -F - <<'EOF'\nit's a message\nEOF"
+        for pre in ("docker compose exec app npm test", "git add source/", "git mv source/a docs/", "find . -name x -exec ls", "echo source and exec"):
+            self.allowed(pre + "\n" + msg)
+            self.assertFalse(sg._name_changed_earlier(pre), pre)
+        for pre in ("source ./f", "exec bash", "x=1 source ./f", "true && source ./f", "if :; then exec ./f; fi", "(source ./f)", "$(source ./f)", "so''urce ./f",
+                    "case a in a) source ./f;; esac", ">/dev/null source ./f", "2>&1 source ./f", "{ source ./f; }"):
+            self.assertTrue(sg._name_changed_earlier(pre), pre)
+            self.assertFalse(sg._names_cannot_change(pre), pre)
+        for pre in ("source ./f", "bash -c 'source ./f'", "x=1 exec bash", "echo hi | source /dev/stdin"):
+            self.blocked(pre + "\ngit commit -F - <<'EOF'\nit's a message\nEOF", "G")
+
+    def test_a_double_quoted_span_with_a_substitution_is_read_the_way_bash_reads_it(self):  # security review of PR 319
+        c = self.CALL
+        for cmd in ("(\necho \"$(echo \")\")\"\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "(\necho \"$(echo '\"') }\"\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "(\necho \"$(case a in a) echo b;; esac)\"\ncat <<'EOF'\n%s\nEOF\n) | bash" % c,
+                    "(\necho \"$(echo # \")\"\n)\"\ncat <<'EOF'\n%s\nEOF\n) | bash" % c):
+            self.blocked(cmd, "G")
+        self.assertFalse(sg._open_compound("echo \"$(date)\" \"a${x:-b}c\"\ncat <<'EOF'\n"))
+        self.assertEqual(sg._group_text("git commit -m \"$(cat <<'EOF'\n").count("("), 1)  # an unclosed $( is read as it stands, as it was
+        self.assertEqual(sg._group_text("echo \"$(date)\" x"), "echo   x")
+        self.assertTrue(sg._open_compound("(\necho \"$(echo \")\")\"\ncat <<'EOF'\n"))
+
     def test_a_note_written_to_a_variable_or_ordinary_path_stays_data(self):
         self.allowed("cat > $NOTE <<'EOF'\nit's a note\nEOF")
         self.allowed("S=/tmp/s; cp a $S/b; git commit -F - <<'EOF'\nit's a message\nEOF")
