@@ -5,6 +5,8 @@
 #   peer_poll_record.sh inbox "<one line>"    -> queues a line for Jonathan's next Claude session
 #   peer_poll_record.sh ccseen <note-id>     -> an old [MUSE>CC] note was queued for the hub: never queue it twice
 #   peer_poll_record.sh own <note-id>         -> a draft this machine wrote itself (to Hatch or NX-01): never listed as a new note again
+#   peer_poll_record.sh open [prefix]         -> the open lines of this machine's board (read-only), e.g. open "Waiting on NX-01"
+#   peer_poll_record.sh tick "<unique substring>" "<note>" -> ticks the one open line holding that substring, with the answer's draft id in the note
 #   peer_poll_record.sh active              -> a note just went out: the poller checks every minute
 #                                                again, backing off as the exchange goes quiet
 set -euo pipefail
@@ -84,5 +86,11 @@ case "${1:-}" in
   active)
     touch "$STATE/peer-active.stamp"
     ;;
-  *) echo "usage: $0 processed <id> | files <id> | has-files <id> [ids with attachments] | ccseen <id> | own <id> | inbox \"<line>\" | active" >&2; exit 2 ;;
+  open|tick)
+    # Issue 137: a note that answers a question this machine asked closes the wait it was kept open for. Both go through muse_poll_record.sh
+    # on this machine's own board ($STATE/peer-inbox.md): "open [prefix]" prints the open lines only, "tick <unique substring> <note>" ticks
+    # exactly one of them (a dated backup is kept; no match or two matches ticks nothing and exits 1).
+    HUB_INBOX="$STATE/peer-inbox.md" exec bash "$(dirname "$(readlink -f "$0")")/muse_poll_record.sh" "$@"
+    ;;
+  *) echo "usage: $0 processed <id> | files <id> | has-files <id> [ids with attachments] | ccseen <id> | own <id> | inbox \"<line>\" | open [prefix] | tick \"<unique substring>\" \"<note>\" | active" >&2; exit 2 ;;
 esac
