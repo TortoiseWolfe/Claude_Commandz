@@ -705,6 +705,20 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("case x in x) npm test;; esac")
         self.refused("case $1 in a|b) node x.js;; *) true;; esac")
         self.allowed("case x in x) echo npm;; esac")
+        self.refused("case x in x ) npm test;; esac")
+        self.refused("case x in a | b ) npm test;; esac")
+        self.allowed("case x in a | b ) echo npm;; esac")
+
+    def test_a_hash_after_a_closing_paren_is_not_a_comment(self):
+        # automated security review: $(true)#$(npm test) is one word, so the second substitution runs
+        self.refused("echo $(true)#$(npm test)")
+        self.allowed("echo hi # $(npm test)")
+
+    def test_a_closing_line_with_the_paren_after_the_delimiter_keeps_the_strict_reading(self):
+        # blind review round 2: inside $( ) bash ends the body at a line that starts with EOF and has ) after it
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF)\"\nnpm test\n: \"\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF; npm test )\"\nEOF\n)\"")
+        self.refused("git commit -m \"$(cat <<-'EOF'\nok\n\tEOF)\"\nnpm test\n: \"\n\tEOF\n)\"")
 
     def test_a_case_pattern_does_not_end_the_substitution_early(self):
         self.refused("git commit -m \"$(cat <<'EOF'\nok\nEOF\ncase x in x) npm test;; esac\n)\"")

@@ -213,8 +213,17 @@ def command_start(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
+        if ")" in tokens[i:]:
+            j = tokens.index(")", i)
+            if not any(w in WATCHED_WORDS for w in tokens[i:j]):
+                i = j + 1  # a spaced case pattern's ) (a | b ) npm test): the command follows it
+                continue
         if t == "case" and "in" in tokens[i:]:
             i = tokens.index("in", i) + 1  # case WORD in PATTERN) COMMAND: the command follows the pattern
+            for j in range(i, len(tokens)):
+                if tokens[j].endswith(")"):
+                    i = j + 1  # past a spaced pattern too: x ) and a | b )
+                    break
             continue
         if t in SHELL_WORDS or ASSIGNMENT.match(t) or t.endswith(")"):
             i += 1  # (a word ending in ) is a case pattern: x) npm test;; runs npm test)
@@ -517,7 +526,7 @@ def fed_to_shell(line):
 # Where a $( can open a substitution the shell runs: double-quoted text keeps its $( ; single-quoted
 # text and comments never do. Scanned left to right, so an apostrophe inside a double-quoted word
 # does not pair with a later one.
-SUBSTITUTION_VIEW = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&()<>]))#[^\n]*""", re.M | re.S)
+SUBSTITUTION_VIEW = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&(<>]))#[^\n]*""", re.M | re.S)  # no ) here: $(true)#$(npm test) is one word, not a comment
 
 
 # The one operator line whose heredoc body is trusted as message text.
@@ -581,9 +590,12 @@ def strip_substitution_heredocs(command, cwd, exemptions):
                 eol = command.find("\n", cur)
                 eol = len(command) if eol == -1 else eol
                 row = command[cur:eol]
-                if (row.lstrip("\t") if dash else row) == delim:
+                seen = row.lstrip("\t") if dash else row
+                if seen == delim:
                     end = min(eol + 1, len(command))
                     break
+                if seen.startswith(delim):
+                    break  # inside $( ) bash ends the body at DELIM) too: the real end is unclear
                 cur = eol + 1
             if end is None:
                 closed = False
