@@ -1267,6 +1267,8 @@ def _param_end(text, i):
                 i += 2 if text[i] == "\\" else 1
             i += 1
             continue
+        if c == "`" or (c == "$" and text[i + 1:i + 2] == "("):
+            return -1  # a substitution inside ${..} has quoting of its own: fail closed rather than guess where the } is
         if c == "$" and text[i + 1:i + 2] == "{":
             depth += 1
             i += 2
@@ -1327,20 +1329,13 @@ def _open_compound(text):
         return True
     depth = 0
     cmdpos = True  # a word stands where a command can start: only there is `}`, `fi` or `done` a closer, and `{` an opener (`{ : }` leaves the group open)
-    grace = 0      # coproc [NAME] { ... }: the group may open on the word after the name
     kw = False     # after time or !, option words (-p, --) leave the command position where it is
     for tok in re.findall(r"\n|[(){};&|]|[^\s(){};&|<>]+", flat):
-        was_grace = grace
         if kw and cmdpos and tok.startswith("-"):
             continue
         kw = False
-        if grace and tok == "{":
-            depth += 1
-            cmdpos, grace = True, 0
-            continue
         if tok in ("\n", ";", "&", "|"):
             cmdpos = True
-            grace = 0
         elif tok == "(":
             depth += 1
             cmdpos = True
@@ -1353,14 +1348,11 @@ def _open_compound(text):
         elif cmdpos and tok in ("}", "fi", "done"):
             depth -= 1
             cmdpos = False
-        elif cmdpos and tok in ("then", "do", "else", "elif", "!", "time", "coproc"):
+        elif cmdpos and tok == "coproc":
+            return True  # coproc [NAME] takes a group, a loop or a plain command and runs it in the background: too many shapes to count, so it fails closed
+        elif cmdpos and tok in ("then", "do", "else", "elif", "!", "time"):
             kw = tok in ("!", "time")
-            if tok == "coproc":
-                grace, cmdpos = 2, False  # only the { handled above may open a group here; a closer word after coproc [NAME] is an argument
         else:
-            cmdpos = False
-        if was_grace and tok not in ("\n", ";", "&", "|", "(", ")"):
-            grace = was_grace - 1
             cmdpos = False
     return depth != 0
 
