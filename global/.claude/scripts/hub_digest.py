@@ -1180,7 +1180,8 @@ def lane_card_times(lane_status, lanes_dir, now_ts):
     """-> ({card: newest report time of any lane that names it}, {card: (lane name, report time) for the lanes open now with a report < 48 h old
     whose line 1 is WORKING}, {card: (lane name, report time, kind, detail) for the lanes open now with a report < 48 h old whose line 1 is BLOCKED or
     STEP-FOR-JONATHAN; see lane_brief.line1_reading}). A lane that is DONE, QUEUE EMPTY or has no state word moves nothing: an idle lane is not work in progress.
-    A lane 'names' a card when its prompt.md or report.md does. Open lanes are the ones lane.sh --status lists."""
+    A lane 'names' a card when its prompt.md or report.md does. Open lanes are the ones lane.sh --status lists.
+    Game lanes (stage-*, *game*, *contest*) are excluded: their numbers are GitHub issues, not co-op Deck cards."""
     newest, moving, waits = {}, {}, {}
     root = Path(lanes_dir) if lanes_dir else None
     if not root or not root.is_dir():
@@ -1197,6 +1198,8 @@ def lane_card_times(lane_status, lanes_dir, now_ts):
         except OSError:
             continue
         name = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", d.name)
+        if re.match(r"^stage-|.*(?:game|contest).*", name):
+            continue
         rep_t = rep.stat().st_mtime if rep.is_file() else 0
         fresh = name in live and rep_t and now_ts - rep_t < MOVING_HOURS * 3600
         for n in card_numbers(text):

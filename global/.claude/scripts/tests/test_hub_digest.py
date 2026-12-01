@@ -1646,6 +1646,30 @@ class CoopCards(unittest.TestCase):
             self.assertIn("stalled  b2/155", lines[1], line1)
             self.assertEqual(lines[0], "Co-op cards: 1 open | stalled 1 | blocked 0 | moving 0", line1)
 
+    def test_game_lanes_are_excluded_from_card_numbers(self):
+        """stage-*, *game*, *contest* lanes have GitHub issue numbers, not co-op cards."""
+        status = "stage-dec3 report:yes working\n    dir:/repos/scripthammer-stage-play\ncoop-cards-1 report:yes working\n    dir:/x\n"
+        # Game lane mentions issue numbers that look like card numbers
+        lanes = [("2026-11-09-stage-dec3", "WORKING 9:00 AM | GitHub issue #187 and #207\n\nFixed issue 187.\n", 5),
+                 ("2026-11-09-coop-cards-1", "WORKING 9:00 AM | card 155\n\ncard 155\n", 5)]
+        lines = self.states("", cards=(155, 187, 207), lanes=lanes, lane_status=status)
+        # Only co-op lane's card 155 should be moving; game lane's 187, 207 should be ignored (stalled)
+        self.assertEqual(lines[0], "Co-op cards: 3 open | stalled 2 | blocked 0 | moving 1")
+        # Sorting: stalled first (oldest first), then moving
+        self.assertIn("stalled  b2/187", lines[1])
+        self.assertIn("stalled  b2/207", lines[2])
+        self.assertIn("moving   b2/155", lines[3])
+        # Also test a lane named "my-game-lane" and "contest-prep"
+        status2 = "my-game-lane report:yes working\n    dir:/y\ncontest-prep report:yes working\n    dir:/z\ncoop-cards-2 report:yes working\n    dir:/w\n"
+        lanes2 = [("2026-11-09-my-game-lane", "WORKING 9:00 AM | card 113\n\ncard 113\n", 5),
+                  ("2026-11-09-contest-prep", "WORKING 9:00 AM | card 210\n\ncard 210\n", 5),
+                  ("2026-11-09-coop-cards-2", "WORKING 9:00 AM | card 132\n\ncard 132\n", 5)]
+        lines2 = self.states("", cards=(113, 132, 210), lanes=lanes2, lane_status=status2)
+        self.assertEqual(lines2[0], "Co-op cards: 3 open | stalled 2 | blocked 0 | moving 1")
+        self.assertIn("stalled  b2/113", lines2[1])
+        self.assertIn("stalled  b2/210", lines2[2])
+        self.assertIn("moving   b2/132", lines2[3])
+
     def test_one_working_lane_moves_the_card_even_when_another_lane_naming_it_is_blocked(self):
         status = "coop-cards-1 report:yes working\n    dir:/x\ncoop-cards-2 report:yes working\n    dir:/y\n"
         lanes = [("2026-11-09-coop-cards-1", "BLOCKED 6:25 PM | (Jonathan): a step\n\ncard 155\n", 2),
