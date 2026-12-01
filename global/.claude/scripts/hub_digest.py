@@ -1394,7 +1394,7 @@ def lane_names(lane_status):
 def deadlines_section(path, now, lane_status, inbox_text, archives=()):
     """The lines of the Deadlines section: the rows, then the overdue contests check when it applies."""
     rows = read_deadlines(path)
-    lines = deadline_lines(rows, now, lane_names(lane_status), inbox_text)
+    lines = deadline_lines(rows, now, lane_names(lane_status), inbox_text, pull_first=rows is None and _dl.on_origin_main(path))
     if rows is not None:
         overdue = contest_check_line([inbox_text, *archives], now)
         if overdue:
