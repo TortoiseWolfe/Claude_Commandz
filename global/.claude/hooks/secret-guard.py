@@ -3433,6 +3433,36 @@ def _awk_command_count(text):
     return count
 
 
+def _without_single_quoted(cmd):
+    """cmd with the inside of every single-quoted word taken out, read as bash reads quotes (a backslash outside single quotes escapes the next character, a ' inside
+    double quotes is text). cmd itself, unchanged, whenever the quotes cannot be read with certainty: a $' word (ANSI-C quoting ends at a different quote), an unclosed
+    quote, or a trailing backslash. Used only to look for what could start a command (<<, case, ${, <( ), never to hide text from a check that reads the words."""
+    if "$'" in cmd or "'" not in cmd:
+        return cmd
+    out, i, n, dq = [], 0, len(cmd), False
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return cmd
+            out.append(cmd[i:i + 2])
+            i += 2
+        elif ch == '"':
+            dq = not dq
+            out.append(ch)
+            i += 1
+        elif ch == "'" and not dq:
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return cmd
+            out.append("''")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _blank_data_args(cmd):
     """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
     so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
@@ -3442,7 +3472,10 @@ def _blank_data_args(cmd):
     the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
     A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
     quotes, runs a command, so it is None as before."""
-    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
+    # 1 Dec 2026, band-tracks n6: the << of an awk program that looks for git's conflict markers ('/^<<<<<<< /{p=1}') is text inside single quotes, not a heredoc, but the
+    # early-out read it as one, so the program was never blanked and its p{print ..} was taken for a command word built at run time. A single-quoted span is read as text here
+    # when the quotes can be read with certainty (no $', an unclosed quote ends the reading); otherwise the whole text is looked at as before.
+    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$\{|[<>]\(", _without_single_quoted(cmd)):  # [<>]( is a process substitution: a shell can sit inside it
         return None  # ($' and $" are found by the reading below, where the $ stands outside any quote: hub case 11, a $ that ends '(glb)$' is not one)
     n = len(cmd)
     out = []

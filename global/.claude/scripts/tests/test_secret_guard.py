@@ -4976,6 +4976,28 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
             with self.subTest("plain " + before):
                 self.assertIsNone(self.run_case(before + "run(){ :; }; X='a b' ls tests/*.js; { :; }; ls tests/*.md ./x[0-9] x{a,b}"))
 
+    def test_an_awk_program_that_holds_conflict_markers_is_text_not_a_heredoc(self):
+        # band-tracks n6 (1 Dec 2026): the << of '/^<<<<<<< /{p=1}' sits inside single quotes, so it is no heredoc; the early-out of the data-argument blanking read it as one,
+        # the awk program was not blanked, and its p{print ..} was taken for a command word built at run time (a glob-option check on a word the command never globs into the folder)
+        awk = "awk '/^<<<<<<< /{p=1} p{print NR\": \"substr($0,1,220)} /^>>>>>>> /{p=0; print \"----\"}' $f"
+        merge = ('git merge --no-ff origin/feat/notes-chops-v2 -m "Merge feat/notes-chops-v2 into tower/whole-band-tonight ..." 2>&1 | grep -i conflict; '
+                 'for f in $(git diff --name-only --diff-filter=U); do echo "=== $f"; ' + awk + '; done | head -250')
+        for cmd in (merge, awk, "for f in a b; do echo \"=== $f\"; " + awk + "; done", "cd @FH@/repos/w1; " + merge):
+            with self.subTest(cmd[:60]):
+                self.assertIsNone(self.run_case(cmd))
+        # a real glob option, a real folder and a real built cd beside the same program are still refused, and so are a heredoc, here-string and $'..' word that are not in quotes
+        built = "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"
+        for before in ("", "cd @FH@/repos/w1; "):
+            for cmd in (awk + "; " + built,
+                        "for f in a; do " + awk + "; done; " + built,
+                        "echo 'x <<'; bash <<< '%s'" % built,
+                        "echo '<<'; bash <<EOF\n%s\nEOF" % built,
+                        "awk $'/\\'<</{p=1}' f; " + built,
+                        "awk '/<</{p=1}' f; awk 'BEGIN{system(\"%s\")}'; " % built + built,
+                        awk + "; shopt -s dotglob; cat @FH@/.config/afa/gmail/token.json"):
+                with self.subTest(before + cmd):
+                    self.refused(before + cmd)
+
     def test_a_shell_given_a_program_and_a_function_body_are_read_as_code(self):
         # the security review of 8b56f54: a quoted program of bash -c, and the body of function NAME { ... } (no ( ) in front of the brace), run a built cd word too
         built = "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"
