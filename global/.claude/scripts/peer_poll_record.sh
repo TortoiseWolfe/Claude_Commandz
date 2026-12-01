@@ -49,6 +49,19 @@ case "${1:-}" in
       room=$((400 - ${#mid} - ${#id_field} - 6))
       line="${body:0:$room} | $mid | $id_field"
     fi
+    # 1 Dec 2026 (hub job, board line of 1 Dec 10:08): NX-01's 30 Nov question about the 1246 rotation (HTTP 401) sat a day with no lane until its
+    # ledger asked. This poller cannot start a lane, so a queued question from NX-01 must say who owns it: the handler writes "lane <name>" (or a
+    # dated lane folder) when a lane already holds the work; when it names none, the marker below says the line has no owner and that one is due
+    # today, so the hub's morning look and the ledger show it the same day. Only [NX-01>NCC-74656] lines are marked (a Hub: answer line, a note
+    # from Hatch and an answer already queued are not questions). The marker avoids the word "lane" followed by a name, which the ledger would read
+    # as a lane called that. The id stays the last field; a long subject is cut, never the marker or the id.
+    if [[ "$line" == "[NX-01>NCC-74656]"* && "$line" == *" | "* && "${line##* | }" =~ ^[A-Za-z0-9_-]{6,40}$ ]] \
+       && ! grep -Eiq '\blane[ :=]+[a-z0-9]|[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9_-]+' <<<"${line% | *}"; then
+      mid="NO OWNER YET, owner due $(date +%F): the hub gives this a lane-owner today and writes lane=<name> in this line"
+      id_field="${line##* | }"; body="${line% | *}"
+      room=$((400 - ${#mid} - ${#id_field} - 6))
+      line="${body:0:$room} | $mid | $id_field"
+    fi
     printf -- '- [ ] %s | %s\n' "$(date '+%F %H:%M')" "${line:0:400}" >>"$STATE/peer-inbox.md"
     ;;
   files)
