@@ -391,15 +391,16 @@ STAMP_RE = re.compile(r"^[\s|:]*(?:(?:1[0-2]|0?[1-9]):[0-5][0-9]\s?[AaPp][Mm])?[
 def line1_reading(report_text):
     """-> (state, waits_on, detail) from a report.md's line 1, the one reading every reader shares (hub_digest.py's card states use it).
     state is the leading status word from report_line.py's list ('' for a heading, plain prose or an empty file).
-    For BLOCKED and STEP-FOR-JONATHAN, waits_on says what the lane waits on: 'jonathan' (the text after the time opens with '(Jonathan', or the state is
-    the step), 'window' (the text names a window; detail is the date written there, '' when none) or 'blocker' (anything else); otherwise ''."""
+    For BLOCKED, STEP-FOR-JONATHAN, and READY, waits_on says what the lane waits on: 'jonathan' (the text after the time opens with '(Jonathan',
+    or the state is the step), 'window' (the text names a window; detail is the date written there, '' when none) or 'blocker' (anything else);
+    otherwise ''."""
     line = (report_text or "").split("\n", 1)[0].strip()
     state, rest = split_state(line)
     state = state or ""
-    if state not in ("BLOCKED", "STEP-FOR-JONATHAN"):
+    if state not in ("BLOCKED", "STEP-FOR-JONATHAN", "READY"):
         return state, "", ""
     rest = STAMP_RE.sub("", rest, count=1)
-    if state == "STEP-FOR-JONATHAN" or re.match(r"\(\s*jonathan\b", rest, re.I):
+    if state in ("STEP-FOR-JONATHAN", "READY") or re.match(r"\(\s*jonathan\b", rest, re.I):
         return state, "jonathan", ""
     if re.search(r"\bwindow\b", rest, re.I):
         m = WINDOW_DATE_RE.search(rest)
