@@ -3593,6 +3593,17 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             if "$" in word and "`" not in word and literal_vars and not from_masked and not (glob_char(word) or EXT_GLOB_GROUP.search(word)):
                 swapped = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)), word)
                 if swapped != word and "$" not in swapped:
+                    # n5 (1 Dec 2026): in p='$C/tests/a.js' (a python -c program) the whole word is p=$C/tests/a.js; swapped it is p=/home/../tests/a.js, a
+                    # relative word that a cd made unplaceable, though the same text written without a variable (p='/home/../tests/a.js') is a plain word with no
+                    # glob and passes. Only a swapped word that still starts with / is judged as the absolute folder; any other is read as its literal text is.
+                    # (the part after the = is its own word, read through `starts`, and is absolute)
+                    word, substituted = swapped, swapped.startswith("/")
+                elif (swapped != word and swapped.startswith("/") and re.match(r"[^$]*/\$", swapped)
+                      and swapped.count("$") == len(re.findall(r"\$(?:[1-9]|\{[1-9]\})", swapped))):
+                    # cap394 (1 Dec 2026): $L/work/cb/cap394/$1.log with L a literal absolute path. Every leftover $ is a positional parameter ($1, ${2}: a
+                    # function's argument, the shape the band-tracks lane writes) and the first one begins a path component, so the front is the folder $L
+                    # names and it is judged as that absolute folder, as a literal /that/folder/$1.log is. Any other variable left over ($y, $z of the
+                    # existing test), or a $ inside a component ($L$1/x), keeps the word unplaceable under a cd exactly as before.
                     word, substituted = swapped, True
             # a word with a $ or a backtick counts too (issue 255 review): bash globs an unquoted expansion, so /home/$b is a glob when b holds one
             if not word or not (substituted or glob_char(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):

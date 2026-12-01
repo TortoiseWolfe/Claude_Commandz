@@ -4402,5 +4402,85 @@ class RuleGBlockLog(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
 
 
+class RuleGCap394LiteralVariableWithLeftoverPositional(Base):
+    """Band-tracks lane, 1 Dec 2026 (cap394): a function body that writes to $L/work/cb/cap394/$1.log was refused while L is assigned once to a literal
+    absolute path, because the leftover $1 made the whole swap of $L get dropped and the word was then unplaceable under the command's cd. The swap
+    stays when the result is absolute and the first leftover $ starts a path component; a variable that holds the mail token folder stays refused."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, ".claude", "state", "lanes", "2026-11-29-band-tracks", "work", "cb", "cap394"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd="/tmp"):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    CAP394 = (
+        "cd /tmp && L=@FH@/.claude/state/lanes/2026-11-29-band-tracks; C=@FH@/repos/.worktrees/scripthammer-stage-play--cmi-394; rm $L/work/cb/run394.sh\n"
+        "run(){ ~/.claude/scripts/docker-heavy.sh --tag cb394-$1 --mem 5g --cpus 4 --timeout 1500 -- docker run --rm --init --cpus 4 --memory 5g --shm-size 1g"
+        " --network host --user 1000:1000 -e HOME=/tmp -e CAPTURE_SECONDS=26 -e JOIN_SECONDS=900 -v $C:/app:ro -v own-parts_pw:/runner/node_modules:ro"
+        " -v $L/work/cb/cap394:/out -w /runner mcr.microsoft.com/playwright:v1.65.1-noble node --import /app/tests/register-alias.mjs"
+        " /app/tests/browser/performance-capture.mjs http://127.0.0.1:5191/ /out $1 > $L/work/cb/cap394/$1.log 2>&1; }\n"
+        "(run own-part-reed; run as-recorded; echo done > $L/work/cb/cap394/ALLDONE) > /dev/null 2>&1 &\n"
+        "echo started")
+
+    def test_the_cap394_command_is_allowed(self):
+        self.assertIsNone(self.run_case(self.CAP394, os.path.join(self.home, "repos")))
+
+    def test_a_variable_that_holds_the_token_folder_with_a_leftover_positional_stays_refused(self):
+        for cmd in ("cd /tmp && L=@FH@/.config/afa/gmail; run(){ cat $L/$1.json; }; run token",
+                    "cd /tmp && L=@FH@/.config/afa/gmail; run(){ cat $L/$1; }; run token.json",
+                    "cd /tmp && L=@FH@/.config/afa; run(){ cat $L/gmail/$1.json; }; run token",
+                    "cd /tmp && L=@FH@/.config/afa; run(){ cat $L/*/$1.json; }; run token"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    N5 = (
+        "cd /tmp && L=@FH@/.claude/state/lanes/2026-11-29-band-tracks; C=@FH@/repos/.worktrees/scripthammer-stage-play--cmi-394\n"
+        "python3 -I -c \"\np='$C/tests/soloIsolation.test.js'\ns=open(p).read()\n"
+        "s=s.replace('import { ownParts, trackOf }', 'import { ownParts, trackOf, notesOf }')\nopen(p,'w').write(s)\n\"\n"
+        "run(){ docker run --rm --init --cpus 4 --memory 5g -v $C:/app:ro -w /app bandtracks-parts-dev:latest npm test > $L/work/cb/test394b.out 2>&1; }\n"
+        "run; echo done")
+
+    def test_a_python_program_that_assigns_a_path_from_a_literal_variable_is_allowed(self):
+        """n5 (1 Dec 2026): p='$C/tests/a.js' inside python -c, with a cd and a function in the same command. Its whole word p=$C/.. read as a relative path."""
+        self.assertIsNone(self.run_case(self.N5, os.path.join(self.home, "repos")))
+
+    def test_the_same_program_on_the_token_folder_stays_refused(self):
+        for cmd in ("cd /tmp && C=@FH@/.config/afa/gmail; run(){ :; }\npython3 -I -c \"\np='$C/token.json'\nprint(open(p).read())\n\"",
+                    "cd /tmp && C=@FH@/.config/afa; run(){ :; }\npython3 -I -c \"\np='$C/gmail/token.json'\nprint(open(p).read())\n\"",
+                    "cd /tmp && C=@FH@/.config; run(){ :; }\npython3 -I -c \"\np='$C/afa/*/token.json'\nprint(open(p).read())\n\""):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_the_other_shapes_keep_their_reading(self):
+        # $L$1/x (the leftover $ joins the variable), foo/$L (the variable is not at the front), a leftover variable that is not a positional parameter
+        # and an unassigned variable stay unplaceable under a cd, refused exactly as before this change
+        for cmd in ("cd /tmp && L=@FH@/.claude/state; run(){ cat $L$1/x.log; }; run a",
+                    "cd /tmp && L=@FH@/.claude/state; run(){ cat foo/$L/x.log; }; run a",
+                    "cd /tmp && L=@FH@/.claude/state; y=a; run(){ cat $L/$y/x.log; }; run a",
+                    "cd /tmp && run(){ cat $M/$1.log; }; run a"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
