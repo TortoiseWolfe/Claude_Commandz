@@ -1331,7 +1331,8 @@ ENGINE_CHAIN = (("agy", "agy"), ("codex", "Codex"), ("copilot", "Copilot"), ("op
 def resolve_engine(state, engine, now):
     """The one place a usage block is honored, for every way a lane starts (the script's start, the pass's start, the waiting room).
     The order is agy, Codex, Copilot, OpenCode, then Claude: an engine that is blocked goes to the next one after it that is not, and the
-    last one blocked goes to Claude. A lane asked for on a later engine (Codex, say) never goes back up the chain.
+    last one blocked goes to Claude. A codex that is not signed in (engine_signed_in) is skipped like a blocked one. A lane asked for on a
+    later engine (Codex, say) never goes back up the chain.
     -> (engine, why | None, note)."""
     names = [e for e, _ in ENGINE_CHAIN]
     if engine not in names:
@@ -1341,11 +1342,11 @@ def resolve_engine(state, engine, now):
         if not engine_installed(e):
             missing.append(label)
             continue
-        if not engine_signed_in(e):
-            signedout.append(label)
-            continue
         if eb.until(e, now) > now:
             skipped.append(label)
+            continue
+        if not engine_signed_in(e):  # after the cheap usage check: no process is spawned for a blocked engine
+            signedout.append(label)
             continue
         return (e, None, "") if not (skipped or missing or signedout) else (e,) + _out_of_usage(skipped, missing, signedout)
     return ("claude",) + _out_of_usage(skipped, missing, signedout)
@@ -1375,8 +1376,9 @@ def engine_installed(e):
 def engine_signed_in(e):
     """False only for codex, and only when `codex login status` fails saying "Not logged in" (30 Nov 2026: the tower's codex had no sign-in
     and both lanes it started died on 401 missing bearer). Every other answer (signed in, no such subcommand, a timeout, no program found)
-    is True, so a codex this check cannot judge is tried as before. lane.sh engine_signed_in() applies the same rule; keep the two in step."""
-    if e != "codex":
+    is True, so a codex this check cannot judge is tried as before. lane.sh engine_signed_in() applies the same rule; keep the two in step
+    (AFA_ENGINES_AVAILABLE=* skips it there, the tests' "pretend every engine is here")."""
+    if e != "codex" or "*" in [x.strip() for x in os.environ.get("AFA_ENGINES_AVAILABLE", "").split(",")]:
         return True
     program = shutil.which(e)
     if not program:

@@ -68,4 +68,19 @@ fake_codex "$HOME_T/.npm-global/bin" "Logged in using ChatGPT" 0
 lane --dry-run --claude-because "needs docker" lane1 "$WORK" sonnet "$TMP/p.md"
 case "$LAST_OUT" in *"lane.sh --engine codex lane1 "*) ok ;; *) fail "a signed-in codex is offered: $LAST_OUT" ;; esac
 
+# 8. The fallback list in the own-repo Claude refusal leaves out a codex with no sign-in and keeps one that has it.
+fake_codex "$HOME_T/.npm-global/bin" "Not logged in" 1
+lane --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 1 ] || fail "an own-repo Claude start is refused: $LAST_OUT"; ok
+case "$LAST_OUT" in *"--engine copilot"*) ok ;; *) fail "copilot is offered: $LAST_OUT" ;; esac
+case "$LAST_OUT" in *"--engine codex"*) fail "a codex with no sign-in is not offered: $LAST_OUT" ;; *) ok ;; esac
+fake_codex "$HOME_T/.npm-global/bin" "Logged in using ChatGPT" 0
+lane --dry-run lane1 "$WORK" sonnet "$TMP/p.md"
+case "$LAST_OUT" in *"--engine codex, then --engine copilot"*) ok ;; *) fail "a signed-in codex is offered first: $LAST_OUT" ;; esac
+
+# 9. AFA_ENGINES_AVAILABLE=* (the other suites' "every engine is here") never runs the machine's own codex: no refusal even for a signed-out one.
+fake_codex "$HOME_T/.npm-global/bin" "Not logged in" 1
+set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PYDIR:/usr/bin:/bin" AFA_ENGINES_AVAILABLE="*" bash "$SCRIPT" --dry-run --engine codex lane1 "$WORK" sonnet "$TMP/p.md" 2>&1)"; set -e
+case "$LAST_OUT" in *"not signed in"*) fail "AFA_ENGINES_AVAILABLE=* skips the sign-in check: $LAST_OUT" ;; *) ok ;; esac
+
 printf 'ok: %s checks\n' "$checks"

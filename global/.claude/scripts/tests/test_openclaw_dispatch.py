@@ -1368,6 +1368,17 @@ class Sweep(Base):
                 self.assertTrue(REAL_ENGINE_SIGNED_IN("codex"))  # an error that is not "Not logged in" fails open
                 fake("Not logged in", 1)
                 self.assertTrue(REAL_ENGINE_SIGNED_IN("copilot"))  # only codex has this check
+                with mock.patch.dict(os.environ, {"AFA_ENGINES_AVAILABLE": "*"}):
+                    self.assertTrue(REAL_ENGINE_SIGNED_IN("codex"))  # the tests' "every engine is here" never runs the machine's own codex
+
+    def test_a_blocked_codex_is_not_asked_whether_it_is_signed_in(self):
+        asked = []
+        with mock.patch.object(dp, "engine_installed", return_value=True), \
+                mock.patch.object(dp, "engine_signed_in", side_effect=lambda e: asked.append(e) or True):
+            self.block(codex_blocked_until=NOW + 10**6)
+            r = dp.resolve_engine(self.state(), "codex", NOW)
+            self.assertEqual(r[0], "copilot")
+            self.assertNotIn("codex", asked)
 
     def test_engine_installed_finds_an_engine_only_in_the_home_bin_folder_or_a_login_shell(self):
         with tempfile.TemporaryDirectory() as home:
