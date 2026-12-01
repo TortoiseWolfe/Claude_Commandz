@@ -63,6 +63,18 @@ class Stop(Exception):
         self.code = code
 
 
+MACHINE_SKIPPED_HOOKS = {"muse-drafts.sh": {"NCC-74656"}}  # hook file -> machine names (the line in ~/.config/afa/machine) where a run never refreshes it
+
+
+def machine_name():
+    """The first line of ~/.config/afa/machine (the HOME of the process), or "" when there is no such file."""
+    try:
+        with open(os.path.expanduser("~/.config/afa/machine")) as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
 def read_bytes(path):
     try:
         with open(path, "rb") as f:
@@ -270,6 +282,8 @@ def plan_hooks(home, hooks_src, repo):
         before = read_bytes(live)
         if before is None:
             continue  # not live on this machine: nothing to refresh, and this run adds no new hook
+        if name in MACHINE_SKIPPED_HOOKS and machine_name() in MACHINE_SKIPPED_HOOKS[name]:
+            continue  # hub, 1 Dec 2026: the tower keeps muse-drafts.sh out of settings.json ([MUSE>CC] is NX-01's job), so a refresh there is noise and a step nobody needs
         new = read_bytes(path)
         if new == before:
             continue

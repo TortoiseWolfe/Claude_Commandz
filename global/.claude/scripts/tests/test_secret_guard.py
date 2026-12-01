@@ -2,6 +2,7 @@ import glob
 import importlib.util
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -4633,6 +4634,349 @@ class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
+
+
+class RuleGLiteralCdsAndTheLastRefusedRows(Base):
+    """Hub item of 1 Dec 2026 (five lanes waited: notes-crash, notes-chops, notes-switch, notes-timber, sing-engine): the calls of the blocks log that the guard of
+    pull request 399 still refused, each with made-up folder names. The causes, read from traces of the real calls: (1) a cd to $W where W was assigned once to a literal
+    folder, and a second or subshell cd, left every relative word and $PWD unplaced; (2) a quoted JavaScript word such as assert.deepEqual([...new held .. beside a ( and
+    was read as an extglob group; (3) ${GUESS_S:-7.9}/ in a sed text was read as a glob in its first part; (4) a multi-line python program in double quotes was matched
+    as one glob word and its [... (a JavaScript spread, a bash collating symbol) was a form not understood. The mail token read, a cd into the token folder or a parent
+    and a glob that reaches it all stay refused."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        for sub in ("repos/w1/tools/singing", "repos/w2", ".claude/state/lanes/x/work"):
+            os.makedirs(os.path.join(self.home, sub))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd=None):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd or os.path.join(self.home, "repos")})
+
+    def refused(self, cmd, cwd=None):
+        r = self.run_case(cmd, cwd)
+        self.assertIsNotNone(r, "should refuse " + cmd)
+        self.assertEqual(r[0], "G", cmd)
+
+    SWITCH_1 = (
+        'W=@FH@/repos/w1; L=@FH@/.claude/state/lanes/x; cd $W && timeout 600 docker run --rm --cpus 2 --memory 3g --user 1000:1000 -v $W:/app -w /app --network none '
+        'node:24-slim node --import ./tests/register-alias.mjs --test tests/*.test.js > $L/work/test1.out 2>&1; '
+        'grep -E "^# (tests|pass|fail|skipped|cancelled|todo)" $L/work/test1.out; grep -E "^not ok|^✖" $L/work/test1.out | head -20')
+
+    def test_cd_to_a_variable_assigned_once_to_a_literal_folder(self):
+        self.assertIsNone(self.run_case(self.SWITCH_1))
+
+    SWITCH_2 = (
+        'W=@FH@/repos/w1; L=@FH@/.claude/state/lanes/x; cd $W && python3 -c "\nimport json;p=json.load(open(\'src/sound/samples.json\'))[\'packs\'][\'switch\'];'
+        'print({k:v[\'pitch\'] for k,v in p[\'notes\'].items()})"; timeout 300 docker run --rm --user 1000:1000 -v $W:/app -w /app --network none node:24-slim node --test '
+        'tests/a.test.js tests/b.test.js > $L/work/test2.out 2>&1; grep -E "^ℹ (tests|pass|fail)" $L/work/test2.out; grep -E "^✖" $L/work/test2.out | head -20')
+
+    def test_a_python_program_with_a_json_load_word_under_that_cd(self):
+        self.assertIsNone(self.run_case(self.SWITCH_2))
+
+    SING = (
+        "cd @FH@/repos/w1/tools/singing; cp @FH@/.claude/state/lanes/x/hook.table.txt /tmp/out/k10/hook.table.txt\n"
+        "sed -i 's#TABLE = \"/work/k5/hook.table.txt\".*#TABLE = \"/work/k10/hook.table.txt\"  \\# copy of the lane'\"'\"'s k5#' k10_prints.py\n"
+        "grep -n \"^TABLE\" k10_prints.py; grep -n \"hook.table\" k10_measure.sh\n"
+        "(cd @FH@/repos/w1 && WORK=/tmp/out TIMEOUT=3400 RO_MOUNTS=\"@FH@/audio/takes:/takes $PWD/src/performance/board.json:/board.json\" tools/singing/run.sh k10m "
+        "-- bash /tools/k10_measure.sh > /tmp/out/k10m.log 2>&1; echo EXIT $? >> /tmp/out/k10m.log) </dev/null >/dev/null 2>&1 &\nsleep 1; echo started")
+
+    def test_more_than_one_literal_cd_and_pwd_inside_a_subshell(self):
+        # (second review, fix C: the real row has a cp and a sed -i between its first cd and its subshell cd, which leaves that cd unplaced and the row refused
+        # again; reported to the hub. The same program with its two cds in front, the cp and the sed -i after them, stays allowed.)
+        self.refused(self.SING)
+        self.assertIsNone(self.run_case(
+            "cd @FH@/repos/w1/tools/singing; (cd @FH@/repos/w1 && WORK=/tmp/out TIMEOUT=3400 RO_MOUNTS=\"@FH@/audio/takes:/takes $PWD/src/performance/board.json:/board.json\" "
+            "tools/singing/run.sh k10m -- bash /tools/k10_measure.sh > /tmp/out/k10m.log 2>&1; echo EXIT $? >> /tmp/out/k10m.log) </dev/null >/dev/null 2>&1 &\n"
+            "cp @FH@/.claude/state/lanes/x/hook.table.txt /tmp/out/k10/hook.table.txt\nsed -i s/a/b/ k10_prints.py\ngrep -n \"^TABLE\" k10_prints.py; sleep 1; echo started"))
+
+    SPREAD = (
+        "python3 - <<'EOF'\np='tests/a.test.js'\ns=open(p).read()\nold='''const near = (a, b) => Math.abs(a - b) <= 1e-6;\n'''\n"
+        "new='''  assert.deepEqual([...new Set(part.list.map((hit) => `${hit.bar}:${hit.step}`))].sort(), [...board].sort());\n'''\n"
+        "assert old in s\ns=s.replace(old,new,1)\nopen(p,'w').write(s)\n")  # (no closing EOF line: the blocks log cuts a long row, and the cut text is what the guard saw)
+
+    def test_a_javascript_spread_beside_a_paren_in_a_heredoc_is_not_an_extglob(self):
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1; " + self.SPREAD))
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1 && " + self.SPREAD))
+
+    def test_a_parameter_default_word_in_a_sed_text_is_not_a_glob(self):
+        self.assertIsNone(self.run_case(
+            "L=@FH@/.claude/state/lanes/x/work; sed -i 's/--network none -e HOME=\\/tmp/--network none -e HOME=\\/tmp -e GUESS_S=${GUESS_S:-7.9}/' $L/analyse.sh; "
+            "$L/analyse.sh as-recorded-drums 2>&1 | tail -50; ls -la $L"))
+
+    TIMBER = (
+        'python3 -I -c "\np=\'tests/take.test.js\'\ns=open(p).read()\ndef rep(a,b):\n    global s\n    assert s.count(a)==1,a\n    s=s.replace(a,b)\n'
+        'rep(\'\'\'  assert.deepEqual(sorted(filesOf(song)), sorted([\\"bass\\", \\"drums\\", ...FOUR]));\n});\'\'\',\'\'\'  // the take\'s own part\n'
+        '  assert.deepEqual(sorted(filesOf(song)), sorted([\\"drums\\", ...FOUR]));\n});\'\'\')\nopen(p,\'w\').write(s)\n"; git diff --stat')
+
+    def test_a_multi_line_program_in_double_quotes_is_not_one_glob_word(self):
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1 && " + self.TIMBER))
+
+    # notes-timber, 1 Dec 2026: the same kind of program, long (past 2000 characters, which the glob reader refuses as "not a path to read") and holding [...x], an
+    # empty [] and a later ] across lines with a hyphen between (a bracket the old newline test called a range)
+    TIMBER_LONG = (
+        'python3 -I -c "\np=\'tests/take.test.js\'\ns=open(p).read()\ndef rep(a,b):\n    global s\n    assert s.count(a)==1,a\n    s=s.replace(a,b)\n'
+        'rep(\'\'\'test(\\"x\\", () => {\n  const withTimber = { members: [...MEMBERS], notes: { timber: { list: [] } } };\n  // a no-track part\n'
+        '  assert.deepEqual(notesOf(withTimber), [\\"timber\\"]);\n});\'\'\',\'\'\'test(\\"y\\", () => {\n  assert.deepEqual(sorted(filesOf(song)), sorted([\\"drums\\", ...FOUR]));\n});\'\'\')\n'
+        "rep('''" + "''','''" + ("  // a long made-up line of program text that keeps the whole word past two thousand characters\n" * 30) + "''')\n"
+        'open(p,\'w\').write(s)\n"; git diff --stat')
+
+    def test_a_long_multi_line_program_with_spread_and_brackets_is_not_one_glob_word(self):
+        self.assertGreater(len(self.TIMBER_LONG), 2500)
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1 && " + self.TIMBER_LONG))
+        self.assertIsNone(self.run_case(self.TIMBER_LONG))
+
+    def test_a_background_job_start_with_a_pwd_mount_and_a_log_in_tmp_is_not_a_token_read(self):
+        # sing-engine, 1 Dec 2026 (the k10 measure job): a literal cd, then a subshell that mounts $PWD/src/... and runs in the background
+        self.assertIsNone(self.run_case(
+            "cd @FH@/repos/w1; (WORK=/tmp/sp/out TIMEOUT=3400 RO_MOUNTS=\"@FH@/audio/takes:/takes $PWD/src/game/count-me-in.json:/board.json\" "
+            "tools/singing/run.sh k10m -- bash /tools/k10_measure.sh > /tmp/sp/out/k10m.log 2>&1; echo EXIT $? >> /tmp/sp/out/k10m.log) </dev/null >/dev/null 2>&1 &"))
+
+    def test_a_newline_word_inside_a_bracket_expression_is_still_judged(self):
+        # a newline that stands inside [ ] can be a set member or a range end, so a word like that is not called inert
+        self.assertFalse(sg._newline_word_inert("a/[x\n-y]/b"))
+        self.assertFalse(sg._newline_word_inert("a/[x\ny"))      # a [ that never closes
+        self.assertTrue(sg._newline_word_inert("a/b\nc/[x-y]"))  # the newline stands before any bracket
+        self.assertTrue(sg._newline_word_inert("a/b\nc"))
+
+    def test_the_token_read_and_the_walks_into_the_token_folder_stay_refused(self):
+        for cmd in ("cat @FH@/.config/afa/gmail/token.json",
+                    "cat ~/.config/afa/gmail/token.json",
+                    "cat ~/.c*/afa/gmail/tok*; echo hi",
+                    # a literal cd to the folder, its parents, or a variable that holds one, and a glob that reaches the token from there
+                    "W=@FH@/.config/afa; shopt -s dotglob; cd $W && cat gma*/tok*",
+                    "shopt -s dotglob; cd @FH@/.config/afa && cat gma*/tok*",
+                    "shopt -s dotglob; cd @FH@ && cat .c*/afa/gmail/token.json",
+                    "W=@FH@; shopt -s dotglob; cd $W && cat */*/*/token.json",
+                    "shopt -s dotglob; (cd @FH@/.config/afa && cat gmail/tok*)",
+                    "shopt -s dotglob; cd @FH@/repos/w1; cd @FH@/.config/afa; cat gma*/tok*",
+                    "shopt -s dotglob; cd @FH@/repos/w1 && (cd @FH@ && cat .c*/afa/gmail/token.json)"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+
+    def test_a_cd_target_that_is_not_one_literal_folder_stays_unplaced(self):
+        # (each one is refused because the cd is an unplaced move; the folder of a variable that may be unset is the home folder, which is a parent of the token's)
+        for cmd in ("shopt -s dotglob; cd $X && cat .c*/afa/gmail/token.json",  # never assigned
+                    "W=@FH@/repos/w1; W=$Y; shopt -s dotglob; cd $W && cat .c*/afa/gmail/token.json",  # assigned twice
+                    "W=@FH@/repos/w1/$Y; shopt -s dotglob; cd $W && cat .c*/afa/gmail/token.json",  # not a literal folder
+                    "W=@FH@/repos/nope; shopt -s dotglob; cd $W && cat .c*/afa/gmail/token.json",  # a folder that does not exist
+                    "false && W=@FH@/repos/w1; shopt -s dotglob; cd $W && cat .c*/afa/gmail/token.json",  # an assignment that may not have run
+                    "(W=@FH@/repos/w1); shopt -s dotglob; cd $W && cat .c*/afa/gmail/token.json",  # an assignment in a subshell: unset out here
+                    "shopt -s dotglob; cd $W; W=@FH@/repos/w1; cat .c*/afa/gmail/token.json",  # assigned after the cd
+                    "W=@FH@/repos/w1 true; shopt -s dotglob; cd $W && cat .c*/afa/gmail/token.json",  # in front of a command: never set here
+                    "shopt -s dotglob; cd @FH@/repos/w1; cd $Y; cat tests/*.js",  # a second cd to somewhere nothing says
+                    "shopt -s dotglob; cd @FH@/repos/w1; pushd @FH@/repos/w2; cat tests/*.js",
+                    "shopt -s dotglob; cd @FH@/repos/w1; popd; cat tests/*.js",
+                    "shopt -s dotglob; cd @FH@/repos/w1; cd -; cat tests/*.js",
+                    "shopt -s dotglob; cd @FH@/repos/w1; cd ..; cat tests/*.js",
+                    "shopt -s dotglob; cd @FH@/repos/w1; cd; cat tests/*.js"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+
+    def test_pwd_with_more_than_one_cd_is_judged_in_every_folder_it_could_be(self):
+        # $PWD:... holds no glob and passes; the glob forms stay refused whichever folder it names
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1; (cd @FH@/repos/w2 && docker run -v $PWD:/app:ro img true)"))
+        self.refused("shopt -s dotglob; cd @FH@/repos/w1; (cd @FH@/.config/afa && cat $PWD/gma*/tok*)")
+        self.refused("shopt -s dotglob; cd @FH@/repos/w1; (cd @FH@/.config && cat $PWD/af*/gmail/token.json)")
+
+    ROW_TICK = (
+        "cd ~/.claude/scripts; R=https://github.com/o/r/pull; t(){ bash peer_record.sh tick \"$1\" \"done 1 Dec: $2\" 2>&1 | head -1 | cut -c1-120; }\n"
+        "t \"a made-up item\" \"$R/376 merged\"\n"
+        "t \"another made-up item\" \"$R/377 and $R/382 merged\"\n"
+        "grep -n '^- \\[ \\] .*gh secret list' ~/.claude/state/peer-inbox.md | cut -c1-200\n")
+
+    def test_a_cd_under_home_and_a_web_address_variable_beside_a_function(self):
+        # hub-jobs, 1 Dec 2026 (the peer-notes tick calls): cd ~/.claude/scripts is a literal folder; R=https://... is no folder, and "$R/376" is its text
+        os.makedirs(os.path.join(self.home, ".claude", "scripts"), exist_ok=True)
+        self.assertIsNone(self.run_case(self.ROW_TICK))
+
+    def test_a_cd_under_home_is_placed_as_the_folder_it_names(self):
+        os.makedirs(os.path.join(self.home, ".claude", "scripts"), exist_ok=True)
+        bare = "cd ~/.claude/scripts; ls"
+        info = sg._cd_folders(bare, bare, {}, self.home)
+        self.assertEqual(info[0], [os.path.join(self.home, ".claude", "scripts")])
+        self.assertIsNone(sg._cd_folders(bare, bare, {}, None))  # HOME is changed in the command: the ~ is no folder this reads
+        for other in ("cd ~; ls", "cd ~/nope; ls", "cd ~/.claude/../x; ls", "cd ~/$X; ls", "cd ~user/x; ls", "cd ~/.c*; ls"):
+            with self.subTest(other):
+                self.assertIsNone(sg._cd_folders(other, other, {}, self.home))
+
+    def test_a_git_grep_of_a_ref_after_a_cd_into_a_repo_under_home(self):
+        # hub-jobs, 1 Dec 2026: a read-only git grep of origin/main, a relative $P/$2 path and a function with a pipe
+        self.assertIsNone(self.run_case(
+            "cd ~/repos/w1; git fetch -q origin main; P=global/.claude/scripts; M=origin/main; "
+            "g(){ git grep -n -I -c -E \"$1\" $M -- $P/$2 2>/dev/null | head -3; }; echo \"55:\"; "
+            "git grep -n -I -E \"expect|about [0-9]\" $M -- $P/lane_watch.sh | head -6 | cut -c1-170; g \"x\" \"y.sh\""))
+
+    def test_a_web_address_variable_does_not_let_a_glob_through(self):
+        # the value must be a web address of name characters only; a glob, a .. part or a second assignment keeps $R/.. an unreadable variable word
+        for cmd in ("shopt -s dotglob; R=https://x.y/z; cat $R/../../*/*/*/token.json",
+                    "shopt -s dotglob; R=https://x.y/*; cat $R/../../*/*/*/token.json",
+                    "shopt -s dotglob; R=https://x.y/z; R=..; cd @FH@/repos/w1; cat $R/$R/*/*/*/token.json",
+                    "shopt -s dotglob; t(){ :; }; R=https://x.y/z; cd ~/repos/w1; cat $R/../../*/*/*/token.json",
+                    "shopt -s dotglob; t(){ :; }; R=https://x.y/z; cd ~/repos/w1 && cat ../../*/*/*/token.json",
+                    "shopt -s dotglob; cd ~/.config && cat */*/token.json",
+                    "shopt -s dotglob; cd ~/.config/afa && cat */token.json",
+                    "shopt -s dotglob; cd ~ && cat */*/*/token.json"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+
+    def test_a_cd_to_a_variable_only_counts_where_the_shell_that_set_it_runs_it(self):
+        # blind review of the first commit: bash -c '..' runs in a child with no W (cd goes home, a parent of the token folder); a local, declare or typeset of the
+        # name hides the value in a function; the cd words are then unplaced moves
+        for cmd in ("W=@FH@/repos/w1; shopt -s dotglob; bash -c 'cd $W; cat */*/*/token.json'",
+                    "W=@FH@/repos/w1; shopt -s dotglob; sh -c \"cd \\$W; cat */*/*/token.json\"",
+                    "W=@FH@/repos/w1; shopt -s dotglob; f(){ local W; cd $W; cat */*/*/token.json; }; f",
+                    "W=@FH@/repos/w1; shopt -s dotglob; f(){ declare W; cd $W; cat */*/*/token.json; }; f",
+                    "W=@FH@/repos/w1; shopt -s dotglob; f(){ typeset W; cd $W; cat */*/*/token.json; }; f",
+                    "W=@FH@/repos/w1; shopt -s dotglob; f(){ readonly W; cd $W; cat */*/*/token.json; }; f"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+        text = "W=@FH@/repos/w1; bash -c 'cd $W; ls'".replace("@FH@", self.home)
+        bare = re.sub(r"[\"'\\]", "", text)
+        self.assertIsNone(sg._cd_folders(bare, text, sg._literal_path_vars(bare), self.home))
+        text = "W=@FH@/repos/w1; cd $W; ls".replace("@FH@", self.home)
+        self.assertIsNotNone(sg._cd_folders(text, text, sg._literal_path_vars(text), self.home))
+
+    def test_a_cd_after_a_command_that_can_link_or_move_a_folder_is_unplaced(self):
+        # blind review: a mv or ln before a later cd can make the folder that cd names (seen as a real one here) a link to a parent of the token folder
+        first = "cd @FH@/repos/w1; ls".replace("@FH@", self.home)
+        self.assertIsNotNone(sg._cd_folders(first, first, {}, self.home))
+        for before in ("ln -s ../.. up", "mv @FH@/repos/w2 @FH@/repos/w3", "rsync -a a b", "tar xf a.tar", "unzip a.zip", "install -D a b"):
+            text = ("cd @FH@/repos/w1; " + before + "; cd @FH@/repos/w2; ls").replace("@FH@", self.home)
+            with self.subTest(before):
+                self.assertIsNone(sg._cd_folders(text, text, {}, self.home))
+        # second blind review (fix C): a denylist of command names misses cp -s, a python os.symlink, git checkout and the like, so a cd is placed only when what stands
+        # before it is a leading assignment or another cd. Any other statement in between leaves the cd unplaced (the sing-engine row has a cp and a sed -i
+        # before its subshell cd and so is read as an unplaced move again; it is reported to the hub, not loosened).
+        for before in ("cp a b", "cp -s a b", "sed -i s/a/b/ c", "git checkout main", "git restore .", "echo hi", "ls",
+                       "python3 -c \"import os; os.symlink('..', 'x')\"", "true"):
+            text = ("cd @FH@/repos/w1; " + before + "; cd @FH@/repos/w2; ls").replace("@FH@", self.home)
+            with self.subTest(before):
+                self.assertIsNone(sg._cd_folders(text, text, {}, self.home))
+            text = ("cd @FH@/repos/w1; " + before + "; (cd @FH@/repos/w2; ls)").replace("@FH@", self.home)
+            with self.subTest("subshell " + before):
+                self.assertIsNone(sg._cd_folders(text, text, {}, self.home))
+        # cds one after another, with the separators between them, and a subshell cd with nothing before it, are placed
+        for ok in ("cd @FH@/repos/w1; cd @FH@/repos/w2; ls", "cd @FH@/repos/w1 && cd @FH@/repos/w2 && ls", "cd @FH@/repos/w1\ncd @FH@/repos/w2\nls",
+                   "cd @FH@/repos/w1 || cd @FH@/repos/w2; ls", "(cd @FH@/repos/w2; ls)"):
+            text = ok.replace("@FH@", self.home)
+            with self.subTest(ok):
+                self.assertIsNotNone(sg._cd_folders(text, text, {}, self.home))
+
+    def test_a_leading_assignment_must_read_the_same_as_typed(self):
+        # second blind review (fix A): the text the guard reads has its quotes and backslashes stripped. 'W'=/x, W\=/x and W''=/x look like an assignment there, but
+        # bash runs them as a command named W=/x, W stays unset and cd $W goes to the home folder, a parent of the token folder
+        for lead in ("'W'=@FH@/repos/w1", "W\\=@FH@/repos/w1", "W''=@FH@/repos/w1", "\"W\"=@FH@/repos/w1", "\\W=@FH@/repos/w1"):
+            cmd = lead + "; shopt -s dotglob; cd $W && cat */*/*/token.json"
+            with self.subTest(lead):
+                self.refused(cmd)
+        text = "'W'=@FH@/repos/w1; cd $W; ls".replace("@FH@", self.home)
+        bare = re.sub(r"[\"'\\]", "", text)
+        self.assertIsNone(sg._cd_folders(bare, text, sg._literal_path_vars(bare), self.home))
+        # a value in quotes is still an assignment: W="/x" and W='/x' read the same as typed
+        for lead in ("W=\"@FH@/repos/w1\"", "W='@FH@/repos/w1'"):
+            text = (lead + "; cd $W; ls").replace("@FH@", self.home)
+            bare = re.sub(r"[\"'\\]", "", text)
+            with self.subTest(lead):
+                self.assertIsNotNone(sg._cd_folders(bare, text, sg._literal_path_vars(bare), self.home))
+
+    def test_a_variable_that_is_changed_after_its_assignment_is_no_folder_to_cd_to(self):
+        # second blind review (fix B): W[0]=, an arithmetic assignment with spaces, an eval or a function that builds the name at run time, a source and a dot
+        # can each change W after W=/x, and cd $W then goes where they say; the variable counts as set only when the rest of the text reads it and nothing else
+        for cmd in ("W=@FH@/repos/w1; W[0]=@FH@; shopt -s dotglob; cd $W && cat */*/*/token.json",
+                    "W=@FH@/repos/w1; (( W = 5 )); X=@FH@; shopt -s dotglob; cd $W; cat */*/*/token.json",
+                    "W=@FH@/repos/w1; N=W; eval \"$N=@FH@\"; shopt -s dotglob; cd $W && cat */*/*/token.json",
+                    "W=@FH@/repos/w1; f(){ eval \"$1=@FH@\"; }; f W; shopt -s dotglob; cd $W && cat */*/*/token.json",
+                    "W=@FH@/repos/w1; source ./set.sh; shopt -s dotglob; cd $W && cat */*/*/token.json",
+                    "W=@FH@/repos/w1; . ./set.sh; shopt -s dotglob; cd $W && cat */*/*/token.json"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+        for cmd in ("W=@FH@/repos/w1; W[0]=@FH@; cd $W; ls", "W=@FH@/repos/w1; (( W = 5 )); cd $W; ls", "W=@FH@/repos/w1; ls; cd $W; ls"):
+            text = cmd.replace("@FH@", self.home)
+            bare = re.sub(r"[\"'\\]", "", text)
+            with self.subTest("unit " + cmd):
+                self.assertIsNone(sg._cd_folders(bare, text, sg._literal_path_vars(bare), self.home))
+        # reading the name the plain ways stays placed
+        text = "W=@FH@/repos/w1; cd $W; ls ${W}/tools; echo \"$W\"".replace("@FH@", self.home)
+        bare = re.sub(r"[\"'\\]", "", text)
+        self.assertIsNotNone(sg._cd_folders(bare, text, sg._literal_path_vars(bare), self.home))
+
+    def test_a_cd_built_at_run_time_is_a_move_even_after_literal_cds_are_placed(self):
+        # second blind review, blocking: $A$B is the word cd with no folder (the home folder), and with dotglob */*/*/token.json then reaches the token. It
+        # stood unseen once any cd was placed; 5161580 refused three of these four. eval, source and . can build the word at run time too.
+        for cmd in ("A=c; B=d; cd @FH@/repos/w1; shopt -s dotglob; $A$B; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; cd @FH@/repos/w2; shopt -s dotglob; A=c; B=d; $A$B; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=pu; B=shd; $A$B ~; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; $A$B; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; `echo cd`; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; {cd,x}; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; eval \"c\"\"d\"; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; source ./go.sh; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; . ./go.sh; cat */*/*/token.json",
+                    # third review: the built word after a !, then, do, time, while, until, && and a brace group is a command too
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; ! $A$B; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; cd @FH@/repos/w2; shopt -s dotglob; A=c; B=d; if :; then $A$B; fi; cat */*/*/token.json",
+                    "W=@FH@/repos/w1; cd $W; shopt -s dotglob; A=c; B=d; time $A$B; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; for i in 1; do $A$B; done; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; if $A$B; then :; fi; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; while ! $A$B; do :; done; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; { :; } && ! $A$B; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=c; B=d; true || $A$B; cat */*/*/token.json",
+                    # a value with a slash is split into words when IFS holds a slash: A=cd/ then $A is the word cd with no folder
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=cd/; IFS=/; $A; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; A=cd/; A+=x; $A; cat */*/*/token.json"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+        # a variable that is one literal folder is never the word cd: the command word $L/run.sh stays placed
+        self.assertIsNone(self.run_case("L=@FH@/repos/w2; cd @FH@/repos/w1 && $L/run.sh x > $L/out.txt 2>&1; ls tests/*.js"))
+
+    def test_a_folder_that_cannot_be_listed_is_not_called_empty(self):
+        # second blind review (fix D): only a missing folder or a path that is no folder says "nothing in it can match"; any other failure to list one (no
+        # permission, too many open files) keeps the word judged
+        word = "no/such\nfolder/.c?nfig/*/token.json"
+        for err in (PermissionError("denied"), OSError(24, "too many open files"), OSError(5, "input/output error")):
+            with self.subTest(repr(err)):
+                with mock.patch.object(sg.os, "listdir", side_effect=err):
+                    self.assertFalse(sg._newline_word_inert(word))
+        for err in (FileNotFoundError("gone"), NotADirectoryError("not a folder")):
+            with self.subTest(repr(err)):
+                with mock.patch.object(sg.os, "listdir", side_effect=err):
+                    self.assertTrue(sg._newline_word_inert(word))
+
+    def test_a_newline_word_is_inert_only_when_what_stands_before_it_names_nothing(self):
+        # blind review: a folder whose name holds a newline can be walked by a word whose quoted newline sits in that name; a program's text names none
+        os.makedirs(os.path.join(self.home, "repos", "a\nb"), exist_ok=True)
+        old = os.getcwd()
+        os.chdir(os.path.join(self.home, "repos"))
+        try:
+            self.assertFalse(sg._newline_word_inert("a\nb/.c?nfig/*/token.json"))   # a real folder named a<newline>b is in the working folder
+            self.assertFalse(sg._newline_word_inert("*\nb/.c?nfig/x"))              # a glob in front of the newline
+            self.assertFalse(sg._newline_word_inert("a?\nb/x"))
+            self.assertFalse(sg._newline_word_inert("{a,c}\nb/x"))
+            self.assertTrue(sg._newline_word_inert("no/such\nfolder/.c?nfig/*/token.json"))
+            self.assertTrue(sg._newline_word_inert("p=tests/take.js\ns=open(p).read()\n[...a]"))
+        finally:
+            os.chdir(old)
+
+    def test_an_extglob_group_with_dots_and_a_brace_with_dots_stay_refused(self):
+        for cmd in ("shopt -s extglob dotglob; cd @FH@/repos/w1 && cat @(..)/@(..)/.c*/afa/gmail/token.json",
+                    "shopt -s extglob dotglob; cd @FH@/repos/w1 && cat ?(.)?(.)/?(.)?(.)/.c*/afa/gmail/token.json",
+                    "shopt -s extglob dotglob; cd @FH@/repos/w1 && cat {@,x}(..)/.c*/afa/gmail/token.json",
+                    "shopt -s extglob dotglob; cd @FH@/repos/w1 && cat $x(..)/.c*/afa/gmail/token.json"):
+            with self.subTest(cmd):
+                self.refused(cmd)
 
 
 if __name__ == "__main__":

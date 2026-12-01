@@ -408,6 +408,23 @@ class OtherHooksTests(Base):
         self.assertIn("muse-drafts.sh: SKIPPED", out)
         self.assertIn("live-only edit", out)
 
+    def test_muse_drafts_is_not_refreshed_on_the_tower_but_is_elsewhere(self):
+        # hub, 1 Dec 2026: ~/.config/afa/machine says NCC-74656 on the tower, which keeps muse-drafts.sh out of settings.json
+        self.commit("muse-drafts.sh", "#!/bin/sh\necho one\n")
+        self.commit("muse-drafts.sh", "#!/bin/sh\necho two\n")
+        live = self.live_hook("muse-drafts.sh", "#!/bin/sh\necho one\n")
+        machine = self.fake_home / ".config" / "afa" / "machine"
+        machine.parent.mkdir(parents=True)
+        machine.write_text("NCC-74656\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("muse-drafts.sh", out)
+        self.assertEqual(live.read_text(), "#!/bin/sh\necho one\n")
+        machine.write_text("NX-01\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertIn("muse-drafts.sh", out)
+
     def test_a_hook_that_is_not_live_is_not_installed(self):
         self.commit("lane-watch-guard.py", "import sys\n")
         code, out, _ = self.run_h()
