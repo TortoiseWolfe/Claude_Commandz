@@ -2296,15 +2296,24 @@ def _shell_body_use(body):
     blind = _blind_join_differs(code)  # (read as well, quote-blind: blind review of PR 383)
     code = _join_shell_continuations(code)  # hub case 2, 30 Nov 2026: the script's own docker run \<newline> -v ... lines are one command, not segments that cannot be split
     for text in (code,) if blind is None else (code, blind):
-        after_cd, prose_ok = False, not _feeds_shell(text)
-        for seg in split_segments(text):
-            norm = gmail_norm(seg)
-            if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm) or gmail_resolves_into_folder(seg, False, after_cd, prose_ok):
-                return "folder"
-            after_cd = after_cd or _is_cd_segment(seg)
-            if names_send(norm):
-                return "send"
+        hit = _code_segments_use(text)
+        if hit:
+            return hit
     return _opaque_use(opaque)
+
+
+def _code_segments_use(text):
+    """"folder" or "send" when a segment of text (code with its heredoc bodies already out) names the token folder, resolves into it (a glob, a cd then a
+    relative word) or names a Gmail send address; else None."""
+    after_cd, prose_ok = False, not _feeds_shell(text)
+    for seg in split_segments(text):
+        norm = gmail_norm(seg)
+        if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm) or gmail_resolves_into_folder(seg, False, after_cd, prose_ok):
+            return "folder"
+        after_cd = after_cd or _is_cd_segment(seg)
+        if names_send(norm):
+            return "send"
+    return None
 
 
 # Claude_Commandz issue 255: shell options change what a glob matches, and gmail_resolves_into_folder expands globs the way Python does. dotglob lets
@@ -3683,10 +3692,9 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         blind_code = _blind_join_differs(split[0])  # (security review of the push: the quote-blind reading also covers the code beside a heredoc)
         split = (_join_shell_continuations(split[0]),) + tuple(split[1:])
         if blind_code is not None and not _blind:
-            for seg in split_segments(blind_code):
-                norm = gmail_norm(seg)
-                if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
-                    return "folder"
+            hit = _code_segments_use(blind_code)  # the same reading a script body gets: folder name, resolving glob or cd, and send address
+            if hit:
+                return hit
     # Hub case 8 (30 Nov 2026): the body of a plain prose file write (cat >> job.md <<'EOF', nothing else in the command touches the file) is stored, never read or
     # run, so a glob option NAMED in its prose ("the 367 extglob fix", a markdown span with env -C in it) does not arm the glob check; the first reading here is of the
     # command with those bodies left out. Every other body, and a command without one, is read exactly as before.

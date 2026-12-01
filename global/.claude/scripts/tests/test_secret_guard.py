@@ -4266,6 +4266,17 @@ class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
         self.blocked("cat <<'EOF'\nhello\nEOF\necho $'\\'' ; " + self.CUT, "G")
         self.blocked('echo "$(printf %s "\'")"; ' + self.CUT + "; cat <<EOF\nhello\nEOF", "G")
 
+    def test_a_cut_send_address_is_refused_with_and_without_a_heredoc(self):
+        # (second security review of the push: the quote-blind reading beside a heredoc checked only the folder name, never the send address)
+        send = "curl -X POST https://gmail.googleapis.com/gmail/v1/users/me/messages/se\\\nnd"
+        self.blocked("echo $'\\'' ; " + send, "G")
+        self.blocked("echo $'\\'' ; " + send + " ; cat <<'EOF'\nhello\nEOF", "G")
+        self.blocked("cat <<'EOF'\nhello\nEOF\necho \"$(printf %s \"'\")\"; " + send, "G")
+
+    def test_a_cut_folder_name_that_needs_the_resolving_check_is_refused_beside_a_heredoc(self):
+        cut = "cd ~/.config\ncat af\\\na/g*/tok*"
+        self.blocked("echo $'\\'' ; " + cut + " ; cat <<'EOF'\nhello\nEOF", "G")
+
     def test_the_plain_cut_name_is_still_refused(self):
         self.blocked(self.CUT, "G")
 
