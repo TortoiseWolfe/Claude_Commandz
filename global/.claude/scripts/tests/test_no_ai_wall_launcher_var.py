@@ -92,8 +92,35 @@ class LauncherVarCd(base.Fixture):
                      "myfunc"):
             self.refused(head + tail)
 
-    def test_a_prose_heredoc_body_does_not_end_the_trust(self):
-        self.allowed("cd $CLAUDE_JOB_DIR/tmp && cat > note.md <<'EOF'\nI read the file, then export it; source and eval are words here. (done)\nEOF\necho ok")
+    def test_the_name_in_quotes_or_escaped_is_not_the_variable(self):
+        # second blind review, B1: bash reads each of these as a folder with that literal name, so the cd fails and the write lands in the working folder
+        for op in ("'$CLAUDE_JOB_DIR'", "\\$CLAUDE_JOB_DIR", "$'CLAUDE_JOB_DIR'", "$\"CLAUDE_JOB_DIR\"", "\"$CLAUDE_JOB_DIR\"x", "x$CLAUDE_JOB_DIR"):
+            self.refused("cd %s; echo x > facts.txt" % op)
+
+    def test_a_heredoc_tag_trick_is_refused(self):
+        # B2: bash's delimiter is `EOF-1`, so the lines up to `EOF-1` are the body and the assignment after it runs
+        self.refused("cat <<EOF-1\nEOF-1\nCLAUDE_JOB_DIR=%s\nEOF\ncd $CLAUDE_JOB_DIR && echo x > facts.txt" % self.walldir)
+        self.refused("cat <<EOF-1\nEOF-1\nCLAUDE_JOB_DIR=%s\nEOF\ncd $CLAUDE_JOB_DIR && echo x > facts.txt" % self.walldir)
+        self.refused("cd $CLAUDE_JOB_DIR && cat <<'EOF' | bash\nCLAUDE_JOB_DIR=%s; cd $CLAUDE_JOB_DIR; echo x > facts.txt\nEOF" % self.walldir)
+        self.refused("cd $CLAUDE_JOB_DIR && cat > note.md <<EOF\n$(echo x > facts.txt)\nEOF")  # an unquoted tag: the body is expanded
+        self.refused("cd $CLAUDE_JOB_DIR && cat > note.md <<'EOF'\nprose\nEOF\nCLAUDE_JOB_DIR=%s; cd $CLAUDE_JOB_DIR; echo x > facts.txt" % self.walldir)
+
+    def test_a_quoted_tag_prose_heredoc_is_data(self):
+        self.allowed("cd $CLAUDE_JOB_DIR/tmp && cat > note.md <<'EOF'\nI read the file, then export it; source, eval, `bash -c` and $(x) are words here. (done)\nEOF\necho ok")
+
+    def test_a_cd_in_a_child_shell_is_not_judged_with_the_hook_value(self):
+        # B3: the cd and the write run in the child, whose value the hook never saw
+        self.refused("env CLAUDE_JOB_$(echo D)IR=%s bash -c 'true; cd $CLAUDE_JOB_DIR; echo x > facts.txt'" % self.walldir)
+        self.refused("cat <<EOF | bash\nCLAUDE_JOB_DIR=%s\ncd $CLAUDE_JOB_DIR; echo x > facts.txt\nEOF" % self.walldir)
+        self.refused("cd $CLAUDE_JOB_DIR && echo x | xargs -I{} sh -c 'echo {} > facts.txt'")
+        self.refused("cd $CLAUDE_JOB_DIR && python3 -c 'print(1)' > facts.txt")
+        self.refused("cd $CLAUDE_JOB_DIR && find . -exec touch facts.txt {} +")
+        self.refused("cd $CLAUDE_JOB_DIR && git -c core.pager=x log > facts.txt")
+
+    def test_the_name_used_anywhere_but_a_cd_is_refused(self):
+        self.refused("cd $CLAUDE_JOB_DIR && echo $CLAUDE_JOB_DIR > facts.txt")
+        self.refused("cd $CLAUDE_JOB_DIR; ls $CLAUDE_JOB_DIR; echo x > facts.txt")
+        self.refused("cd ${CLAUDE_JOB_DIR:-/x} && echo x > facts.txt")
 
     def test_the_env_file_ends_the_trust(self):
         envfile = os.path.join(self.tmp, "envfile")

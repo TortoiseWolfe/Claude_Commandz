@@ -2277,10 +2277,21 @@ def _launcher_var_folder(arg, command):
     value = os.environ.get(name) or ""
     if not value.startswith("/") or re.search(r"[$`\\\s*?\[\]{}'\"<>|&;()!~#]", value) or "\x00" in value:
         return None
-    # The body of a `cat > file <<EOF` heredoc is prose, not statements: it goes, so its words are not read as `read`, `export` or a first word. A heredoc fed to anything
-    # else (bash, python3 -, a function) stays in the text and ends the trust through its own words. `2>&1` is a redirect, not a statement end.
-    text = re.sub(r"(?s)((?:^|[;&|])[ \t]*cat\b[^;&|\n<]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n(?:.*?\n)?[ \t]*\3[ \t]*(?=\n|$)", r"\1", _quoted_text_as_text(command))
-    text = re.sub(r"\d*>&\d*-?|&>>?", " ", text)
+    # A whitelist, not a list of bad shapes (two blind reviews): the name may stand only as an UNQUOTED `cd $NAME` or `cd ${NAME}` at the start of a statement, and the text
+    # holds nothing that could run a second shell or bind a name out of sight: no heredoc, command or process substitution, backtick, shell, env, xargs, exec, eval,
+    # source, find -exec, git -c, or an interpreter's -c / -e string (a cd or an assignment inside one runs in a child, and the hook would judge it with the parent's value).
+    # The one heredoc read as data: `cat > FILE <<'TAG'` (a QUOTED plain tag, nothing else on that line) up to the first line that is exactly TAG. bash's delimiter is the tag as
+    # quoted, so `<<EOF-1`, `<<"E"OF`, an unquoted tag and `<<'EOF' | bash` do not match, keep their `<<`, and end the trust. The body then goes before the checks.
+    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:.*?\n)?\2(?=\n|\Z)", r"\1", command)
+    if re.search(r"\$\(|`|<<|[<>]\(|\$\{[^}]*[:=#%/^,@!?+-]|(?<![\w.-])(?:bash|sh|zsh|dash|ksh|env|xargs|exec|eval|source|nohup|sudo|timeout|command|builtin|ssh|tmux|screen|script|watch|parallel|flock|chroot|nice|ionice|setsid|stdbuf|unshare|docker)(?![\w-])"
+                 r"|(?<![\w-])(?:python[\d.]*|perl|ruby|php|node|awk|gawk|sed|git|find|make)(?![\w-])[^;&|\n]*\s-[A-Za-z]*[ceE]|\s-(?:exec|execdir|ok|okdir)\b", command):
+        return None
+    allowed = len(re.findall(r"(?:^|[;&|\n])[ \t]*cd[ \t]+\$(?:" + name + r"(?![A-Za-z0-9_])|\{" + name + r"\})", command))
+    raw_words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", command))
+    if allowed < 1 or allowed != raw_words:
+        return None
+    # `2>&1` is a redirect, not a statement end
+    text = re.sub(r"\d*>&\d*-?|&>>?", " ", _quoted_text_as_text(command))
     # a lone `.` is the dot command only where a statement can start; `ls .` has it as an argument
     def _arg_dot(m):
         prev = re.search(r"(\S+)$", m.string[:m.start()]).group(1)
@@ -2291,9 +2302,7 @@ def _launcher_var_folder(arg, command):
     if _UNSEEN_REBIND.search(text) or not all(_first_word_is_child_only(s) for s in _segments(text)):
         return None
     flat = re.sub(r"[\\'\"]", "", text)  # a name split by quotes or a backslash (CLAUDE_JOB_""DIR=) still names the variable
-    words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", flat))
-    plain = len(re.findall(r"\$" + name + r"(?![A-Za-z0-9_])|\$\{" + name + r"\}", flat))
-    if words != plain or re.search(r"CLAUDE_ENV_FILE|shell-snapshots", command):
+    if len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", flat)) != allowed or re.search(r"CLAUDE_ENV_FILE|shell-snapshots", command):
         return None
     # The Bash tool sources its shell snapshot and CLAUDE_ENV_FILE before every command, and the hook cannot see what they hold: a non-empty env file ends the trust.
     envfile = os.environ.get("CLAUDE_ENV_FILE")
@@ -2337,8 +2346,8 @@ def bash_writes_guarded(command, cwd):
                 cur = None
             elif arg is None or arg == "~":
                 cur = home()
-            elif _launcher_var_folder(arg, command):
-                cur = expand(_launcher_var_folder(arg, command), cur or start)  # `cd $CLAUDE_JOB_DIR/tmp`: judged as the folder it names, like any other
+            elif (launcher := _launcher_var_folder(arg, command)):
+                cur = expand(launcher, cur or start)  # `cd $CLAUDE_JOB_DIR/tmp`: judged as the folder it names, like any other
             elif _cd_lands_unknown(arg, cdpath):
                 cur = None  # CDPATH (or a related option, or a ~name) may send the cd to a folder not under the working one (issue 139)
             elif cur is None and not arg.startswith(("/", "~", "$")):
