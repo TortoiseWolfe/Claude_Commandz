@@ -349,6 +349,18 @@ ri_try 'WORKING on READY TO INSTALL later' "$TMP/ri-out8"
 if [ "$ri_flag1" = 1 ] && ! ri_flagged "$TMP/ri-out2" && ! ri_flagged "$TMP/ri-out3" && ! ri_flagged "$TMP/ri-out4" && ! ri_flagged "$TMP/ri-out5" && ri_flagged "$TMP/ri-out6" && ! ri_flagged "$TMP/ri-out7" && ! ri_flagged "$TMP/ri-out8"; then
   echo "ok   READY TO INSTALL with no command is sent back; one naming a ! command, an install script or a cp line passes; the word 'install' alone, READY TO INSTALLED and a line not starting with it are not judged"
 else echo "FAIL ready-to-install: 1=$ri_flag1 2=$(cat "$TMP/ri-out2") 3=$(cat "$TMP/ri-out3") 4=$(cat "$TMP/ri-out4") 5=$(cat "$TMP/ri-out5") 6=$(cat "$TMP/ri-out6")"; failures=$((failures + 1)); fi
+# Blind review: a cp that copies several files, cp -a src/. dst/, a ! command that is not an install name, and stray prose.
+ri_try 'READY TO INSTALL merged; cp global/.claude/scripts/lane_spend.py global/.claude/scripts/hub_digest.py ~/.claude/scripts/ then check' "$TMP/ri-out11"
+ri_try 'READY TO INSTALL merged; cp -a global/.claude/skills/demo-video/. ~/.claude/skills/demo-video/ and read the listing' "$TMP/ri-out12"
+ri_try 'READY TO INSTALL merged; run !bash ~/x/launch.sh, read PASS' "$TMP/ri-out13"
+ri_try 'READY TO INSTALL merged; run (!python3 ~/x/go.py) and read PASS' "$TMP/ri-out14"
+ri_try 'READY TO INSTALL done! merged, nothing more for the lane' "$TMP/ri-out15"
+ri_try 'READY TO INSTALL merged ! go ahead and install it' "$TMP/ri-out16"
+ri_try 'READY TO INSTALL merged; the script install.python is next' "$TMP/ri-out17"
+if ! ri_flagged "$TMP/ri-out11" && ! ri_flagged "$TMP/ri-out12" && ! ri_flagged "$TMP/ri-out13" && ! ri_flagged "$TMP/ri-out14" \
+   && ri_flagged "$TMP/ri-out15" && ri_flagged "$TMP/ri-out16" && ri_flagged "$TMP/ri-out17"; then
+  echo "ok   a multi-file cp, cp -a src/. dst/, a ! command (plain or in parentheses) pass; a stray ! in prose and install.python do not"
+else echo "FAIL ready-to-install forms: multi=$(cat "$TMP/ri-out11") cp-a=$(cat "$TMP/ri-out12") bang=$(cat "$TMP/ri-out13") paren=$(cat "$TMP/ri-out14") done!=$(cat "$TMP/ri-out15") spaced=$(cat "$TMP/ri-out16") py=$(cat "$TMP/ri-out17")"; failures=$((failures + 1)); fi
 # The same bad line is named once, even across a re-armed watcher; the note says what a good line holds.
 rm -f "$rl_dir"/.readyinstall-*; : > "$SEND_LOG"; printf 'READY TO INSTALL merged, go\n' > "$su_rep"; su_again "$TMP/ri-out9"; ri_sent=$(cat "$SEND_LOG"); su_again "$TMP/ri-out10"   # su_again empties the send log first, so the first note is kept here
 if ri_flagged "$TMP/ri-out9" && ! ri_flagged "$TMP/ri-out10" && [ ! -s "$SEND_LOG" ] && [ "$(printf '%s\n' "$ri_sent" | wc -l)" = 1 ] && printf '%s' "$ri_sent" | grep -q 'names the one command' && printf '%s' "$ri_sent" | grep -q 'verdict'; then
