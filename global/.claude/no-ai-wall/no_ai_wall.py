@@ -747,20 +747,33 @@ def _subst(text, known):
 
 def _resolve_vars(command):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
-    statements up to the first one that sits behind && || | & or inside a block, subshell or heredoc. The text a later check reads then names
+    statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
+    (a pipeline or && chain on an earlier line does not stop the lines after it: they run whatever it did). The text a later check reads then names
     the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text or names already known, is dropped
     (it stays as `$NAME`, which the write check still fails closed on)."""
     if "$" not in command or "=" not in command:
         return command
-    known, out, collecting = {}, [], True
+    known, out, collecting, lead = {}, [], True, ""
     heredoc = _HEREDOC.search(command)
     cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
     head, tail = command[:cut], command[cut:]
     for text, sep in _split_statements(head):
-        s = _subst(text, known)
+        if re.search(r"[()`]", text):
+            # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
+            # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
+            # statement: its $NAME stays as written, which the write check fails closed on. The rebind check below still ends the trust after it.
+            s = text
+        else:
+            s = _subst(text, known)
+        # An assignment is recorded only when it runs in the shell itself, every time: the statement before it did not end in && || | or & (1 Dec 2026, the
+        # sound-gate lane: `git status 2>&1|tail -1` on line one made every later assignment unknown, `cd $L` then landed nowhere the wall could read, and a
+        # call that touched nothing listed was refused whole). A line AFTER a pipeline or an && chain runs whatever the chain did, so it is as plain as a
+        # first line; the statement that sits behind a connector, and any assignment inside a block, subshell or heredoc, is still never recorded.
+        behind_connector = lead in ("&&", "||", "|", "&", "|&")
+        lead = sep
         # an assignment whose value reads a name already known (`S=$W/step11` after `W=/abs/dir`) is as plain as one written out: the text is
         # read after the substitution, so a name that is not known leaves its `$` behind and _ASSIGN refuses it
-        m = _ASSIGN.match(s) if collecting and _ASSIGN_REF.match(text) else None
+        m = _ASSIGN.match(s) if collecting and not behind_connector and _ASSIGN_REF.match(text) else None
         # blind review of this change: a value put together from a name is not recorded when a ~ sits anywhere but its first character (bash expanded the
         # tilde where the other name was assigned, so S=/$W is //home/u/.., not /~/..); an assignment that ends in | or & runs in a subshell and changes nothing
         # here; PWD, OLDPWD, _, RANDOM, SECONDS, LINENO and BASH_* change without the text naming them, and IFS changes how every later $NAME is split
@@ -784,7 +797,7 @@ def _resolve_vars(command):
                 # ${NAME:=..}, declare -n, read, export and every other form leave a bare mention behind and drop it
                 if re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", text)):
                     del known[name]
-        if sep in ("&&", "||", "|", "&") or _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
+        if _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
             collecting = False
         out.append(s + sep)
     out.append(tail)  # as written: a heredoc's child shell never sees a variable the parent did not export
