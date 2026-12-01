@@ -841,21 +841,6 @@ _MESSAGE_HEREDOC = re.compile(
     re.DOTALL)
 
 
-def _quotes_closed(text):
-    """True when `text` ends outside every quote, read the way bash does for text with no backslash: inside '..' only a ' ends it, inside ".." only a " does."""
-    state = ""
-    for ch in text:
-        if state == "'":
-            if ch == "'":
-                state = ""
-        elif state == '"':
-            if ch == '"':
-                state = ""
-        elif ch in "'\"":
-            state = ch
-    return state == ""
-
-
 # Case 3 (1 Dec 2026, hub): `cat > FILE <<'TAG' ... TAG` writes its body to FILE: the body is data. Only this shape: first in its statement, a plain FILE word that is a note (.md or .txt), a single-quoted
 # plain tag with nothing after it on the header line (a pipe or `;` after it would feed or follow the body), the body read line by line to the first line that is exactly TAG.
 _FILE_HEREDOC = re.compile(
