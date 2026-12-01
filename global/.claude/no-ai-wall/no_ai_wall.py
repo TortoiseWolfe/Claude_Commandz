@@ -1215,8 +1215,11 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     # words to a search; its operands are then only read, never walked, so they are left out of the roots a recursive search is judged on
     # Also off when anything could read its roots from stdin or a file or a variable: a `$` anywhere, a loop or `read`/`mapfile`, or an option that
     # takes a list of roots (-T, --files-from, --files0-from, -files0-from, --from-file, -I).
-    plain_text = (not re.search(r"\$|`|<\(|>\(|<<|<[ \t]*[^ \t&]|\b(?:read|mapfile|readarray|while|for|until)\b", text)
-                  and not any(os.path.basename(w) in _FEEDERS or w in ("-T", "-I") or re.match(r"-{1,2}(?:files0?-from|from-file)\b", w)
+    # Long options are matched by prefix (`--files0`, `--f`), as getopt accepts an abbreviation; a short cluster holding T or I is off too. A script read
+    # inside another (nested) never drops words: the text that holds it may pipe a listing into it.
+    plain_text = (not nested and not re.search(r"\$|`|<\(|>\(|<<|<[ \t]*[^ \t&]|\b(?:read|mapfile|readarray|while|for|until)\b", text)
+                  and not any(os.path.basename(w) in _FEEDERS or re.fullmatch(r"-[A-Za-z0-9]*[TI][A-Za-z0-9]*", w)
+                              or (w.startswith("-") and len(w) > 1 and any(o.startswith(w.split("=")[0]) for o in ("--files-from", "--files0-from", "-files0-from", "--from-file")))
                               for c in cmds for w, q in c))
     for k, cmd in enumerate(cmds):
         ws = [w for w, q in cmd]

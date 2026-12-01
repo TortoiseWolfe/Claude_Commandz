@@ -189,7 +189,9 @@ class Case15AndConnectorHole(base.Fixture):
                      # a later command could take its roots from stdin, a loop or a variable: the listing's words keep counting (security review)
                      "cd %s; ls ../..; du --files0-from=-", "cd %s; ls ../.. | while read d; do grep -rn q f.sh; done",
                      "cd %s; ls ../..; for d in a; do grep -rn q f.sh; done", "cd %s; ls ../..; grep -rn q f.sh $X",
-                     "cd %s; ls ../..; grep -rn q f.sh < /dev/null"):
+                     "cd %s; ls ../..; grep -rn q f.sh < /dev/null", "cd %s; ls ../..; du --files0=- ", "cd %s; ls ../..; du --files0-f=-",
+                     "cd %s; ls ../..; tar -cT - ", "cd %s; ls ../..; find -files0-from - ",
+                     "cd %s; sh -c 'ls ../..; grep -rn q f.sh'"):
             r = self._in(lane, call % lane)
             self.assertIsNotNone(r, "wrongly allowed: %r" % call)
 
