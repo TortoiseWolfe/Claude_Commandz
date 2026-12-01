@@ -34,9 +34,9 @@ lanes="$HOME/.claude/state/lanes"
 case "$1" in
   --status)
     case "$(cat "${JOB_FILE:-/dev/null}" 2>/dev/null)" in
-      job)   echo "rl  report:stale  idle"; echo "    report stale: a background job it started has not finished"; echo "    dir:/x model:sonnet" ;;
-      input) echo "rl  report:stale  idle"; echo "    report stale: the lane got input after report.md was written; the report is not its last word"; echo "    dir:/x model:sonnet" ;;
-      *)     echo "rl  report:no  idle"; echo "    dir:/x model:sonnet" ;;
+      job)   echo "rl  report:stale  idle"; echo "    report stale: a background job it started has not finished"; echo "    dir:${FAKE_LANE_DIR:-/x} model:sonnet" ;;
+      input) echo "rl  report:stale  idle"; echo "    report stale: the lane got input after report.md was written; the report is not its last word"; echo "    dir:${FAKE_LANE_DIR:-/x} model:sonnet" ;;
+      *)     echo "rl  report:no  idle"; echo "    dir:${FAKE_LANE_DIR:-/x} model:sonnet" ;;
     esac ;;
   --ctx) cat "$CTX_FILE" ;;
   --turn) cat "${TURN_FILE:-/dev/null}" ;;
