@@ -677,6 +677,8 @@ def _split_statements(text):
 
 
 _ASSIGN = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=((?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\})*)[ \t]*\Z")
+_ASSIGN_REF = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*[ \t]*\Z")
+_SHELL_SET_NAMES = {"PWD", "OLDPWD", "_", "RANDOM", "SECONDS", "LINENO", "SHLVL", "PPID", "UID", "EUID"}
 _BLOCK_START = re.compile(r"[ \t]*(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function|!|\{|\})(?![\w-])")
 # a statement that can bind a variable without naming it, or through a name held in another: `. file`, source, eval, read, mapfile, declare -n,
 # printf -v, getopts, let, a process substitution. The first one ends the trust in every value _resolve_vars knows.
@@ -743,20 +745,49 @@ def _subst(text, known):
     return "".join(out)
 
 
-def _resolve_vars(command):
+def _resolve_vars(command, in_groups=False):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
-    statements up to the first one that sits behind && || | & or inside a block, subshell or heredoc. The text a later check reads then names
-    the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text, is dropped
-    (it stays as `$NAME`, which the write check still fails closed on)."""
+    statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
+    (a pipeline or && chain on an earlier line does not stop the lines after it: they run whatever it did). The text a later check reads then names
+    the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text or names already known, is dropped
+    (it stays as `$NAME`; the write check fails closed on that only for a RELATIVE operand after a `cd $NAME`, and lets an operand that starts with `$` through).
+    A statement with ( ) or a backtick gets no value written in by default, because a subshell can assign a name its parent holds. evaluate reads the call a second
+    time with in_groups=True, which writes the parent's values into those statements too (the reading the wall made before PR 384), and refuses when either reading is
+    refused: `W=<wall>; (echo x > $W/no_ai_wall.py)` is caught by the second reading, `W=<safe>; (W=<wall>; cd $W; ...)` by the first."""
     if "$" not in command or "=" not in command:
         return command
-    known, out, collecting = {}, [], True
+    known, out, collecting, lead = {}, [], True, ""
     heredoc = _HEREDOC.search(command)
     cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
     head, tail = command[:cut], command[cut:]
     for text, sep in _split_statements(head):
-        s = _subst(text, known)
-        m = _ASSIGN.match(s) if collecting and _ASSIGN.match(text) else None
+        if re.search(r"[()`]", text) and not in_groups:
+            # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
+            # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
+            # statement in this reading: its $NAME stays as written. The write check does NOT fail closed on that (it lets an operand that starts with `$` through);
+            # the second reading, in_groups=True, writes the parent's values in and catches `W=<wall>; (echo x > $W/f)`. The rebind check below still ends the trust after it.
+            s = text
+        else:
+            s = _subst(text, known)
+        # An assignment is recorded only when it runs in the shell itself, every time: the statement before it did not end in && || | or & (1 Dec 2026, the
+        # sound-gate lane: `git status 2>&1|tail -1` on line one made every later assignment unknown, `cd $L` then landed nowhere the wall could read, and a
+        # call that touched nothing listed was refused whole). A line AFTER a pipeline or an && chain runs whatever the chain did, so it is as plain as a
+        # first line; the statement that sits behind a connector, and any assignment inside a block, subshell or heredoc, is still never recorded.
+        behind_connector = lead in ("&&", "||", "|", "&", "|&")
+        lead = sep
+        # an assignment whose value reads a name already known (`S=$W/step11` after `W=/abs/dir`) is as plain as one written out: the text is
+        # read after the substitution, so a name that is not known leaves its `$` behind and _ASSIGN refuses it
+        m = _ASSIGN.match(s) if collecting and not behind_connector and _ASSIGN_REF.match(text) else None
+        # blind review of this change: a value put together from a name is not recorded when a ~ sits anywhere but its first character (bash expanded the
+        # tilde where the other name was assigned, so S=/$W is //home/u/.., not /~/..); an assignment that ends in | or & runs in a subshell and changes nothing
+        # here; PWD, OLDPWD, _, RANDOM, SECONDS, LINENO and BASH_* change without the text naming them, and IFS changes how every later $NAME is split
+        if m and ((s != text and "~" in m.group(2)[1:]) or sep in ("|", "&", "|&") or m.group(1) in _SHELL_SET_NAMES or m.group(1).startswith("BASH")):
+            m = None
+        if m and m.group(1) == "IFS":
+            m = None
+        if re.match(r"[ \t]*IFS=", text):
+            known.clear()
+            collecting = False
         if m:
             known[m.group(1)] = m.group(2)
         else:
@@ -770,7 +801,7 @@ def _resolve_vars(command):
                 # ${NAME:=..}, declare -n, read, export and every other form leave a bare mention behind and drop it
                 if re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", text)):
                     del known[name]
-        if sep in ("&&", "||", "|", "&") or _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
+        if _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
             collecting = False
         out.append(s + sep)
     out.append(tail)  # as written: a heredoc's child shell never sees a variable the parent did not export
@@ -2337,6 +2368,57 @@ def _cd_target(seg, words, here, list_dirs):
 
 
 _CD_WORDS = ("cd", "pushd", "popd")
+_NOT_A_PLAIN_FOLDER = re.compile(r"[$`()*?\[\]{}!\\]|^~[^/]")  # built at run time, a glob, a brace word, or another user's home: the reader cannot say which folder it is
+
+
+_GIT_PLAIN_FLAGS = ("--no-pager", "-p", "--paginate", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs")
+_GIT_PLAIN_CONFIG = re.compile(r"^[A-Za-z][\w.-]*=[\w./:@%+,-]*$")
+_MAKE_PLAIN_FLAGS = ("-n", "-k", "-s", "-B", "-q", "-w", "-i", "-r", "-R", "-S", "-j")
+
+
+def _literal_chdir_folders(seg, words, here):
+    """The folders a git or make command is in after its own `-C DIR` options (DIR read like a cd: each one relative to the one before, for this command
+    only), or None when the reader cannot say, and the caller then keeps the wide reading (the session folder, the home folder and the list's folder all
+    possible). Hub case 7, 30 Nov 2026: `git -C DIR add FILE` and `make -C DIR` run in DIR and nowhere odd; env, tar, rsync and any other program with a -C or
+    --chdir word stay None (`env -C d cat f` runs the program in a folder the reader does not follow).
+    The command is read only when every word in front of what git or make does is one this function knows (the blind review of the fix found a way past each loose
+    reading): git's options up to its subcommand are -C DIR, -c name=value (a plain pair), and a short list of plain flags, so --git-dir, --work-tree, --namespace and
+    any other option are None; make's words are -C DIR, a few plain flags, and plain targets or VAR=value words, so -f, -I, -o, -W, a bundled or attached -C (-kC d, -C/d),
+    --directory and its short spellings, and a bare -- are None. A word with a blank, a folder built at run time ($, a backtick, a substitution, a glob, a brace,
+    ~user), an empty one, or one with a .. part (git and make follow a link before .., a cd does not) is None. seg is the command's text: the reader drops the
+    `$(` of a substitution from its words."""
+    prog = words[0]
+    if prog not in ("git", "make", "gmake"):
+        return None
+    folders = set(here)
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w == "-C":
+            dest = words[i + 1] if i + 1 < len(words) else ""
+            # (the text is looked at only here: a git commit message with a $( in it has no -C to read)
+            if not dest or _NOT_A_PLAIN_FOLDER.search(dest) or re.search(r"\s", dest) or ".." in dest.split("/") or re.search(r"[$`]|[<>]\(", seg):
+                return None
+            folders = {expand(dest, f) for f in folders}
+            i += 2
+        elif prog == "git":
+            if w == "-c":
+                if i + 1 >= len(words) or not _GIT_PLAIN_CONFIG.match(words[i + 1]) or words[i + 1].lower().startswith(("core.worktree", "core.gitdir", "include")):
+                    return None
+                i += 2
+            elif w.startswith("-"):
+                if w not in _GIT_PLAIN_FLAGS:
+                    return None
+                i += 1
+            else:
+                break  # the subcommand: what follows are its own options (`git commit -C HEAD` reuses a message, `git log -C` finds copies)
+        else:
+            if re.search(r"\s", w) or (w.startswith("-") and not (w in _MAKE_PLAIN_FLAGS or re.fullmatch(r"-j\d+", w))):
+                return None
+            i += 1
+    return folders
+
+
 _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "nohup")
 
 
@@ -2369,13 +2451,19 @@ def _list_read_by_relative_name(command, cwd, files):
             if not unsure:
                 known |= here
             continue
-        if any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in words):
-            here = here | {home()} | set(list_dirs)  # `env -C d cat f`: the program runs in a folder the reader does not follow
+        seg_here = here
+        if words[0] in ("git", "make", "gmake") or any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in words):  # (git and make always: --git-dir and -C/dir move them too)
+            moved = _literal_chdir_folders(seg, words, here)
+            if moved is None:
+                here = here | {home()} | set(list_dirs)  # `env -C d cat f`: the program runs in a folder the reader does not follow
+                seg_here = here
+            else:
+                seg_here = moved  # `git -C DIR add f`, `make -C DIR`: DIR is a plain folder, read like a cd, for this command only (hub case 7, 30 Nov 2026)
         if words[0] in _READ_ONLY_PROGRAMS and not re.search(r"[`$(){}]", seg):
             continue  # `ls -la no-ai-paths.txt` after a cd: a listing, a size or a hash, as the plain form is allowed
         if words[0] in _FIND_PROGRAMS:
             continue  # its words are name patterns (`find -name '*.py'`), not files it reads; -exec, -delete and the like are the write check's
-        for folder in here:
+        for folder in seg_here:
             if any(os.path.basename(f) in seg and os.path.dirname(os.path.normpath(f)) == folder for f in files):
                 hit = True
             # every word, the first too: the reader drops a redirect sign, so `<afa/x cat` and `exec <f` start with the file and not the program
@@ -2601,15 +2689,20 @@ def evaluate(payload, paths=None):
                     return r
         return None
     if tool == "Bash":
-        command = _resolve_vars(str(ti.get("command") or ""))  # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed
+        raw = str(ti.get("command") or "")
+        # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
+        # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
+        resolved = [_resolve_vars(raw)]
+        resolved.extend(x for x in (_resolve_vars(raw, in_groups=True),) if x not in resolved)
         # Every text the shell may run (issue 187): as written, with `${HOME:0}` and its kind read as `$HOME` and as their operand, and each of those
         # with its brace words written out (the shell makes two paths of `{a,b}`). A brace list cut short or left unexpanded is refused, never judged part by part.
         texts = []
-        for variant in _home_variants(command):
-            written, whole = _brace_expanded(variant)
-            if not whole:
-                return deny_protected()
-            texts.extend(x for x in (variant, written) if x and x not in texts)
+        for command in resolved:
+            for variant in _home_variants(command):
+                written, whole = _brace_expanded(variant)
+                if not whole:
+                    return deny_protected()
+                texts.extend(x for x in (variant, written) if x and x not in texts)
         for command in texts:
             r = bash_hits(command, cwd, paths)
             if r:
