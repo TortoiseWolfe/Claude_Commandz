@@ -598,6 +598,13 @@ def _brace_expand(s, budget):
     return [s]
 
 
+def _cwd_or_root():
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.sep
+
+
 def _newline_word_inert(w):
     """True for a glob word that holds a newline and still cannot match anything in or above the mail token's folder: a newline written in a pattern matches only a
     newline, unless it sits inside a bracket expression that has a range, a negation, a class or a collating symbol (or one that never closes), and no folder on the path
@@ -645,6 +652,12 @@ def _newline_word_inert(w):
 
 def bash_glob(pattern):
     """Yield every file the shell's glob would give for pattern after brace expansion and POSIX classes, and None once for a form not understood."""
+    # 1 Dec 2026, notes-timber and notes-crash (the third time that program text was read as a glob word): a 5 KB node:test file edit in python3 -c "..." holds
+    # { crash: .., chorus: .. } groups with commas, so the brace expansion below gave up (over BRACE_LIMIT) and the whole text was refused as 'a form not understood',
+    # before the newline test further down could say the word is inert. The newline test is made on the word as typed too: no brace, $ or backtick stands before its
+    # first newline (_newline_word_inert checks that), so every expansion of the braces after it keeps the same text up to the newline.
+    if "\n" in pattern and _newline_word_inert(os.path.expanduser(gmail_norm(pattern))):
+        return
     words = _brace_expand(pattern, BRACE_LIMIT)
     if words is None:
         yield None
@@ -1285,6 +1298,13 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if cand and ("/" in cand or cand.startswith(("~", "."))):
                 if inside(cand):
                     return True
+                # 1 Dec 2026, notes-timber: program text with a newline in it is no glob word (see _newline_word_inert), whichever of the matchers below would give up on it.
+                # Security review of dde79a8: a relative word starts wherever an earlier cd left the shell, so it is inert only from every folder that cd may have left it in
+                # (the working folder and each of bases), never from the folder the hook stands in alone.
+                if GMAIL_GLOB.search(cand) and "\n" in cand and (
+                        _newline_word_inert(os.path.expanduser(gmail_norm(cand))) if cand.startswith(("/", "~"))
+                        else all(_newline_word_inert(os.path.join(b, cand)) for b in set(bases) | {_cwd_or_root()})):
+                    continue
                 if GMAIL_GLOB.search(cand):
                     if cand.startswith(("/", "~")):
                         if glob_inside(cand):
@@ -2905,6 +2925,12 @@ def _command_words_plain(raw, subst):
     """True when every command word of raw is a fixed name (see above). raw is the text as typed; subst(text) reads $NAME / ${NAME} of the variables the text assigns
     once to a literal folder (or to a plain value that holds a non-letter) as their values. A reading that cannot follow the text returns False."""
     n = len(raw)
+    # security review of dde79a8: the container reading below trusts the NAME docker. A text that defines a function, an alias or a variable with that name (docker() {..},
+    # function docker, alias docker=.., docker=bash) may make it any program, so such a text gets the old reading, where the words after it are read as before.
+    # (Second review: a docker found through PATH or hash is another program and cannot change this shell's folder, which is all this reading decides. What can is code run
+    # in this shell: a function, alias or eval above, a sourced file, or the not-found handler, so the text with any of those gets the old reading too.)
+    ctr_ok = not re.search(r"\b(?:docker|podman|nerdctl)\s*(?:\(|=)|\b(?:function|alias|eval|declare|typeset)\b[^\n]*\b(?:docker|podman|nerdctl)\b"
+                           r"|\b(?:source|command_not_found_handle|enable)\b|(?:^|[;&|\n(]\s*)\.\s", raw)
     frames = [{"k": "code", "closer": None, "depth": 0, "cur": None, "cmdpos": True, "redir": False, "time": False}]
     heredocs = []  # (delimiter, quoted, strip tabs): their bodies start after the next newline of the top level
 
@@ -2924,6 +2950,7 @@ def _command_words_plain(raw, subst):
         """A command ends: False when a shell in it got no script file (its program is on stdin, in a here-document or a here-string); then a new command starts."""
         ok = not (fr.get("shell") and not fr.get("shell_script"))
         fr["cmdpos"], fr["redir"], fr["shell"], fr["runner"], fr["shell_script"], fr["shell_skip"] = True, False, False, None, False, False
+        fr["ctr"] = None
         return ok
 
     def touch(cf):
@@ -2946,7 +2973,16 @@ def _command_words_plain(raw, subst):
             return True
         sv = subst(v) if w["dollar"] else v  # S=/bin/bash; $S -c 'prog': the word is read as its value, so the name and the flags below are the real ones
         name = sv.rsplit("/", 1)[-1]
-        if name in _SHELL_NAMES:
+        # 1 Dec 2026, notes-switch (hub case after n6): docker run IMG sh -c '..' hands the program to a shell INSIDE the container. It cannot change the working folder of this
+        # shell, so it is no cd-built word of ours. Only the exact shapes `docker|podman|nerdctl [container|compose] run|exec` are read this way (plain words, nothing built at run
+        # time); the state ends with the command. Any other word after docker (docker --context x run, sudo -u docker bash -c ..) is read exactly as before.
+        if cf.get("ctr") == "sub":
+            cf["ctr"] = "in" if (name in ("run", "exec") and "\0" not in m) else ("sub" if (name in ("compose", "container") and "\0" not in m) else None)
+        elif cf.get("ctr") is None and ctr_ok and name in ("docker", "podman", "nerdctl") and "\0" not in m and not w["dollar"] and not w["tick"]:
+            cf["ctr"] = "sub"
+        if cf.get("ctr") == "in":
+            pass  # the words after run or exec are the container's own command
+        elif name in _SHELL_NAMES:
             # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here. A shell runs a program when it gets -c or -s
             # text, or no script file at all (stdin, a here-document or a here-string): all three leave the text unplain, see the lines below and seg_end
             cf["shell"], cf["shell_script"], cf["shell_skip"] = True, False, False
@@ -3433,6 +3469,40 @@ def _awk_command_count(text):
     return count
 
 
+def _without_single_quoted(cmd):
+    """cmd with the inside of every single-quoted word taken out, read as bash reads quotes (a backslash outside single quotes escapes the next character, a ' inside
+    double quotes is text). cmd itself, unchanged, whenever the quotes cannot be read with certainty: a $' word (ANSI-C quoting ends at a different quote), an unclosed
+    quote, or a trailing backslash. Used only to look for what could start a command (<<, case, ${, <( ), never to hide text from a check that reads the words."""
+    if "$'" in cmd or '$"' in cmd or "`" in cmd or "'" not in cmd:
+        return cmd
+    out, i, n, dq = [], 0, len(cmd), False
+    while i < n:
+        ch = cmd[i]
+        if dq and ch == "$" and cmd[i + 1:i + 2] in ("(", "{"):
+            return cmd  # a command or expansion inside double quotes has quotes of its own that this simple reading does not follow (security review of 434fbc1)
+        if not dq and ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()<>"):  # (security review of dde79a8: a # after ) < or > can start a comment too)
+            return cmd  # a comment: an apostrophe in it is text, and the reading here would pair it with a real quote
+        if ch == "\\":
+            if i + 1 >= n:
+                return cmd
+            out.append(cmd[i:i + 2])
+            i += 2
+        elif ch == '"':
+            dq = not dq
+            out.append(ch)
+            i += 1
+        elif ch == "'" and not dq:
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return cmd
+            out.append("''")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _blank_data_args(cmd):
     """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
     so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
@@ -3442,7 +3512,10 @@ def _blank_data_args(cmd):
     the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
     A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
     quotes, runs a command, so it is None as before."""
-    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$\{|[<>]\(", cmd):  # [<>]( is a process substitution: a shell can sit inside it
+    # 1 Dec 2026, band-tracks n6: the << of an awk program that looks for git's conflict markers ('/^<<<<<<< /{p=1}') is text inside single quotes, not a heredoc, but the
+    # early-out read it as one, so the program was never blanked and its p{print ..} was taken for a command word built at run time. A single-quoted span is read as text here
+    # when the quotes can be read with certainty (no $', an unclosed quote ends the reading); otherwise the whole text is looked at as before.
+    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$\{|[<>]\(", _without_single_quoted(cmd)):  # [<>]( is a process substitution: a shell can sit inside it
         return None  # ($' and $" are found by the reading below, where the $ stands outside any quote: hub case 11, a $ that ends '(glb)$' is not one)
     n = len(cmd)
     out = []
