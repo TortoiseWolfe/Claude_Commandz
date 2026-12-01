@@ -103,6 +103,8 @@ type Repo = {
   src?: string // what the pushed branch points at
   dropped?: string[] // commits on the lease commit that the pushed branch lacks
   onRemote?: string[] // remote-tracking branches that hold the lease commit
+  urls?: string[] // several push addresses for the one remote
+  config?: Record<string, string> // other settings, by name, as `git config --get` would answer
 }
 const FULL = '7652c8d' + 'a'.repeat(33)
 const SRC = 'b'.repeat(40)
@@ -125,8 +127,9 @@ const fakeGit = (repo: Repo, seen: string[][] = []): GitRun => async argv => {
   if (a[0] === 'symbolic-ref' && a.at(-1) === 'HEAD') return repo.branch ? ok(repo.branch) : no
   if (a[0] === 'symbolic-ref' && a.at(-1)?.startsWith('refs/remotes/')) return repo.head ? ok(repo.head) : no
   if (a[0] === 'config' && /push\.default$/.test(line)) return repo.pushDefault ? ok(repo.pushDefault) : no
+  if (a[0] === 'config' && repo.config?.[a.at(-1)!] !== undefined) return ok(repo.config[a.at(-1)!])
   if (a[0] === 'config' && /\.remote$/.test(line)) return repo.remote ? ok(repo.remote) : no
-  if (a[0] === 'remote' && a[1] === 'get-url') return repo.url && a.at(-1) === repo.remote ? ok(repo.url) : no
+  if (a[0] === 'remote' && a[1] === 'get-url') return (repo.urls ?? (repo.url ? [repo.url] : [])).length && a.at(-1) === repo.remote ? ok((repo.urls ?? [repo.url!]).join('\n')) : no
   if (a[0] === 'rev-parse') {
     const name = a.at(-1)!.replace(/\^\{commit\}$/, '')
     const full = repo.commits?.[name]
@@ -183,6 +186,23 @@ describe('lease push: asking git', () => {
     expect(await safe({ ...GOOD, pushDefault: 'matching' }, bare)).toBe(false)
     expect(await safe({ ...GOOD, pushDefault: 'simple' }, bare)).toBe(true)
     expect(await safe({ ...GOOD, pushDefault: 'current' }, bare)).toBe(true)
+  })
+  test('settings that send the push somewhere this check did not read hold it (security review, 1 Dec)', async () => {
+    const bare = CD + `git push --force-with-lease=${REF}:${SHA} origin`
+    const noRemote = CD + `git push --force-with-lease=${REF}:${SHA}`
+    // a remote with two push addresses sends to both, and only one is ours
+    expect(await safe({ ...GOOD, urls: [GOOD.url!, 'git@github.com:someone-else/x.git'] })).toBe(false)
+    expect(await safe({ ...GOOD, urls: [GOOD.url!] })).toBe(true)
+    // a mirror remote, or a push refspec on the remote with no branch named, can send other branches
+    expect(await safe({ ...GOOD, config: { 'remote.origin.mirror': 'true' } })).toBe(false)
+    expect(await safe({ ...GOOD, config: { 'remote.origin.mirror': 'false' } })).toBe(true)
+    expect(await safe({ ...GOOD, config: { 'remote.origin.push': '+refs/heads/*:refs/heads/*' } }, bare)).toBe(false)
+    expect(await safe({ ...GOOD, config: { 'remote.origin.push': '+refs/heads/*:refs/heads/*' } })).toBe(true) // a branch is named: the refspec in the command rules
+    // with no remote in the command, a pushRemote or pushDefault would send it to a remote that was not read
+    expect(await safe(GOOD, noRemote)).toBe(true)
+    expect(await safe({ ...GOOD, config: { [`branch.${REF}.pushRemote`]: 'fork' } }, noRemote)).toBe(false)
+    expect(await safe({ ...GOOD, config: { 'remote.pushDefault': 'fork' } }, noRemote)).toBe(false)
+    expect(await safe({ ...GOOD, config: { 'remote.pushDefault': 'fork' } }, bare)).toBe(true) // the remote is named, so pushDefault is not used
   })
   test('git failing, timing out or answering nonsense is never safe', async () => {
     const dead: GitRun = async () => ({ exitCode: 128, stdout: '' })
