@@ -764,7 +764,8 @@ def _resolve_vars(command, in_groups=False):
         if re.search(r"[()`]", text) and not in_groups:
             # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
             # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
-            # statement: its $NAME stays as written, which the write check fails closed on. The rebind check below still ends the trust after it.
+            # statement in this reading: its $NAME stays as written. The write check does NOT fail closed on that (it lets an operand that starts with `$` through);
+            # the second reading, in_groups=True, writes the parent's values in and catches `W=<wall>; (echo x > $W/f)`. The rebind check below still ends the trust after it.
             s = text
         else:
             s = _subst(text, known)
