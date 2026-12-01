@@ -639,6 +639,33 @@ class BodyIdentity(unittest.TestCase):
         s, e = sp._section_span(lines, r"###\s+Next session should\b")
         self.assertEqual(sp.replace_field(SECTION_BODY, "next-should", "\n".join(lines[s + 1:e]).strip("\n")), SECTION_BODY)
 
+    def test_an_empty_duplicate_next_session_heading_does_not_break_the_round_trip(self):
+        """Live shape, 30 Nov 2026 (receptionist alert oc-6d027c22): an empty "### Next session should" heading sits right above the one
+        that holds the line, and a machine's section follows. The empty one used to be found first, so replacing it by itself added
+        blank lines and body_problems failed."""
+        body = BODY.replace("### Next session should\n", "### Next session should\n\n### Next session should\n", 1)
+        self.assertEqual(body.count("### Next session should\n"), BODY.count("### Next session should\n") + 1)
+        self.assertEqual(sp.body_problems(body), [])
+        out = sp.replace_field(body, "next-should", "New line.")
+        self.assertIn("### Next session should\n\n### Next session should\n\nNew line.\n\n", out)  # the line lands under the heading that holds one
+        self.assertEqual(sp.body_problems(out), [])
+        self.assertEqual(sp.body_problems(sp.replace_next_machine(body, "NCC-74656", "Tower line.")), [])
+
+    def test_text_on_the_line_right_under_the_heading_replaces_by_itself_unchanged(self):
+        """The live body also had the line directly under its heading, with no blank line between (heading at line 541, text at 542)."""
+        body = BODY.replace("### Next session should\n\nOld next-session line.", "### Next session should\nOld next-session line.", 1)
+        self.assertIn("### Next session should\nOld next-session line.", body)
+        self.assertEqual(sp.body_problems(body), [])
+        both = body.replace("### Next session should\nOld", "### Next session should\n\n### Next session should\nOld", 1)  # the live shape: empty heading, then this
+        self.assertEqual(sp.body_problems(both), [])
+        out = sp.replace_field(both, "next-should", "New line.")
+        self.assertIn("### Next session should\n\n### Next session should\nNew line.\n\n---", out)
+
+    def test_a_next_session_section_with_nothing_in_it_replaces_by_itself_unchanged(self):
+        body = BODY.replace("### Next session should\n\nOld next-session line.\n", "### Next session should\n", 1)
+        self.assertNotIn("Old next-session line.", body)
+        self.assertEqual(sp.body_problems(body), [])
+
     def test_body_problems_names_what_is_missing(self):
         for broken, word in ((BODY.replace("### Next session should", "### Next up"), "Next session should"),
                              (BODY.replace("<summary><b>Arc 1", "<summary><b>Phase 1").replace("<summary><b>Arc 2", "<summary><b>Phase 2"), "Arc"),
