@@ -15,6 +15,8 @@
 #     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
 #     asked; peer-inbox line 298, 30 Nov): the same word, monitor.
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 starts READY TO INSTALL and names no command that installs the change (ready_install_check; the lane is
+#     sent back once per distinct line 1)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
@@ -436,6 +438,32 @@ step_url_check() {
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL. A step he runs in a terminal has no page: for that one, line 1 names the command to run starting with ! and the verdict line he reads afterward (for example: run !bash ~/.claude/scripts/launch.sh, then read its last line, RESULT: PASS). Never invent a link for a step that has no page." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# 1 Dec 2026 (hub job): a lane that finishes a script change writes READY TO INSTALL on line 1, and the hub relays it. A line with no command
+# in it leaves the install to guesswork. ready_install_check <lane> (no subshell: it sets hit and other) looks at line 1 of the lane's report.md:
+# when it starts READY TO INSTALL (as whole words) and names no command that installs the change, it names the lane to the hub ("ready to install
+# without a command: <lane>") and sends the lane a note, once per distinct line 1 (mark .readyinstall-<lane>). A command is one of: a word
+# starting with ! and a program word (as in "run !bash ~/x/install.sh", also in backticks, quotes or parentheses; "! guard-install" with a space
+# passes through the guard-install name), an install script or guard-install named, a cp line (cp <one or more from words> <to under ~, / or $>),
+# or bash, sh or python3 running a file whose name holds "install".
+ready_install_check() {
+  local LC_ALL=C l=$1 rep first sum mark
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [[ $first =~ ^READY\ TO\ INSTALL([^A-Za-z0-9_-]|$) ]] || return 0
+  # (blind review: a cp line may copy several files or use cp -a src/. dst/, so any number of words come before the destination; a ! needs a
+  # program word right after it, so a stray "!" in prose is not a command; the script name must end at a non-letter, so install.python is not .py)
+  local bang_re=$'(^|[[:space:](`"\'])![A-Za-z./~]' inst_re='install[_A-Za-z0-9.-]*\.(py|sh)([^A-Za-z0-9]|$)|guard-install|(^|[[:space:]`(])cp([[:space:]]+[^[:space:]]+)+[[:space:]]+[~/$]|(^|[[:space:]`(])(bash|sh|python3)[[:space:]]+[^[:space:]]*install'
+  [[ $first =~ $bang_re ]] && return 0
+  [[ $first =~ $inst_re ]] && return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.readyinstall-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  printf '%s' "$sum" > "$mark"
+  echo "ready to install without a command: $l (line 1 of $rep starts READY TO INSTALL and names no command that installs the change); asked the lane to rewrite it"
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md says READY TO INSTALL but names no command that installs the change. Rewrite line 1 so it names the one command that does it (a ! command he types in his terminal, such as !bash ~/x/install.sh, or the install_scripts.py line, or the cp line from the repo's CLAUDE.md for that file) and the verdict line he reads afterward (for example PASS or RESULT: PASS). If the file needs no install (nothing live is changed), say DONE instead." >/dev/null 2>&1 || true
   hit=1; other=1
 }
 
@@ -1376,6 +1404,7 @@ while :; do
       note=$(stale_note "$l")
       echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
       step_url_check "$l"
+      ready_install_check "$l"
       step_layout_check "$l"
       step_music_card_check "$l"
       stamp_ahead_check "$l"
