@@ -20,10 +20,12 @@ exit ${FAKE_CMD_EXIT:-0}
 """
 
 FAKE_PS = """#!/bin/bash
-echo "ps $*" >> "$FAKE_LOG"
-case "$*" in
+# the helper passes -EncodedCommand <base64 of UTF-16LE>; log the decoded script the way PowerShell would read it
+script=$(printf '%s' "$3" | base64 -d | python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read().decode("utf-16-le"))')
+echo "ps $script" >> "$FAKE_LOG"
+case "$script" in
   *CopyFromScreen*)
-    name=$(printf '%s' "$*" | grep -o 'show_page_[0-9]*\\.png' | head -1)
+    name=$(printf '%s' "$script" | grep -o 'show_page_[0-9]*\\.png' | head -1)
     [ -n "$FAKE_NO_SHOT" ] || printf 'PNG' > "$SHOW_PAGE_SHOTDIR/$name" ;;
   *AppActivate*) echo "${FAKE_ACTIVATED:-True}" ;;
 esac
@@ -43,7 +45,8 @@ def env(tmp_path):
     shots.mkdir()
     e = dict(os.environ, SHOW_PAGE_WINDIR=str(win), SHOW_PAGE_SHOTDIR=str(shots),
              SHOW_PAGE_PIDDIR=str(tmp_path / "pids"), FAKE_LOG=str(tmp_path / "log.txt"))
-    e.pop("FAKE_CMD_EXIT", None)
+    for k in ("FAKE_CMD_EXIT", "FAKE_NO_SHOT", "FAKE_ACTIVATED"):
+        e.pop(k, None)
     return e, tmp_path
 
 
@@ -144,10 +147,58 @@ def test_missing_path_and_missing_page_are_usage_errors(env):
     assert r.returncode == 2 and "gone.html" in r.stderr
 
 
+def test_odd_file_name_is_encoded_and_cannot_run_a_second_command(env):
+    e, tmp = env
+    d = make_page(tmp)
+    (d / "a b&c.html").write_text("<title>odd</title>x")
+    r = run([str(d / "a b&c.html")], e)
+    port = port_of(r.stdout)
+    try:
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert f"http://127.0.0.1:{port}/a%20b%26c.html" in r.stdout
+        assert "&" not in Path(e["FAKE_LOG"]).read_text().split("cmd ", 1)[1].splitlines()[0]
+    finally:
+        stop(port, e)
+
+
+def test_curly_apostrophe_in_title_is_doubled_inside_the_script(env):
+    e, tmp = env
+    d = make_page(tmp, title="Jonathan\u2019s ear page &amp; mix")
+    r = run([str(d / "index.html")], e)
+    port = port_of(r.stdout)
+    try:
+        assert r.returncode == 0, r.stdout + r.stderr
+        log = Path(e["FAKE_LOG"]).read_text()
+        assert "AppActivate('Jonathan\u2019\u2019s ear page & mix')" in log, "doubled curly quote, entity decoded"
+    finally:
+        stop(port, e)
+
+
+def test_port_already_in_use_is_refused_and_opens_nothing(env):
+    e, tmp = env
+    d = make_page(tmp)
+    r1 = run([str(d / "index.html"), "--no-open"], e)
+    port = port_of(r1.stdout)
+    try:
+        other = tmp / "other"
+        other.mkdir()
+        (other / "index.html").write_text("<title>other</title>")
+        r2 = run([str(other / "index.html"), "--port", str(port)], e)
+        assert r2.returncode == 1 and "SERVER DID NOT START" in r2.stdout
+        assert not Path(e["FAKE_LOG"]).exists(), "no Windows program ran"
+        assert int((tmp / "pids" / f"{port}.pid").read_text()) == int(re.search(r"PID (\d+)", r1.stdout).group(1)), "first server's record kept"
+    finally:
+        stop(port, e)
+
+
 def test_stop_ends_the_server(env):
     e, tmp = env
     d = make_page(tmp)
     r = run([str(d / "index.html"), "--no-open"], e)
     port = port_of(r.stdout)
     assert run(["--stop", str(port)], e).returncode == 0
+    import time
+    time.sleep(0.5)
+    with pytest.raises(Exception):
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/index.html", timeout=2)
     assert run(["--stop", str(port)], e).returncode == 1, "second stop finds nothing recorded"

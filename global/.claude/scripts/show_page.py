@@ -21,6 +21,8 @@ Windows steps look for cmd.exe and powershell.exe first in the folder named by S
 The server is left running for him to use; --stop ends it. Stdlib only. Tests: tests/test_show_page.py.
 """
 import argparse
+import base64
+import html as htmllib
 import os
 import re
 import shutil
@@ -28,6 +30,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -61,13 +64,15 @@ def win_run(args, timeout=30):
 
 
 def start_server(folder, port):
-    """Start python's http.server on 127.0.0.1 in its own session; return the pid."""
-    p = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1", "--directory", str(folder)],
+    """Start python's http.server on 127.0.0.1 in its own session; return the Popen."""
+    return subprocess.Popen(
+        [sys.executable, "-I", "-m", "http.server", str(port), "--bind", "127.0.0.1", "--directory", str(folder)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def record_pid(port, pid):
     PIDDIR.mkdir(parents=True, exist_ok=True)
-    (PIDDIR / f"{port}.pid").write_text(str(p.pid))
-    return p.pid
+    (PIDDIR / f"{port}.pid").write_text(str(pid))
 
 
 def fetch(url, wait):
@@ -85,16 +90,22 @@ def fetch(url, wait):
 
 def page_title(html):
     m = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
-    return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+    return re.sub(r"\s+", " ", htmllib.unescape(m.group(1))).strip() if m else ""
 
 
 def ps_quote(text):
-    return "'" + text.replace("'", "''") + "'"
+    """A PowerShell single-quoted string; the curly quotes PowerShell also treats as quotes are doubled too."""
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
+
+
+def ps_run(script):
+    """Run a PowerShell script through -EncodedCommand (base64 of UTF-16LE): no quoting rule of cmd or interop can change it."""
+    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return win_run(["powershell.exe", "-NoProfile", "-EncodedCommand", enc])
 
 
 def activate(title):
-    code, out = win_run(["powershell.exe", "-NoProfile", "-Command",
-                         "Start-Sleep -Milliseconds 1500; (New-Object -ComObject WScript.Shell).AppActivate(" + ps_quote(title) + ")"])
+    code, out = ps_run("Start-Sleep -Milliseconds 1500; (New-Object -ComObject WScript.Shell).AppActivate(" + ps_quote(title) + ")")
     return code, out.strip()
 
 
@@ -107,12 +118,16 @@ def screenshot(out_path):
               "$g=[System.Drawing.Graphics]::FromImage($bmp);"
               "$g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);"
               "$bmp.Save(" + ps_quote(win_path) + ")")
-    code, _ = win_run(["powershell.exe", "-NoProfile", "-Command", script])
     src = Path(os.environ.get("SHOW_PAGE_SHOTDIR") or WIN_SHOT_DIR) / name
+    src.unlink(missing_ok=True)
+    code, _ = ps_run("Start-Sleep -Milliseconds 1500;" + script)
     if code != 0 or not src.exists():
         return False
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src), out_path)
+    try:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), out_path)
+    except OSError:
+        return False
     return True
 
 
@@ -123,9 +138,14 @@ def stop(port):
         return 1
     pid = int(pidfile.read_text().strip())
     try:
-        os.kill(pid, 15)
-    except ProcessLookupError:
-        pass
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        cmdline = b""
+    if b"http.server" in cmdline:
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
     pidfile.unlink()
     print(f"STOPPED {pid}")
     return 0
@@ -153,11 +173,17 @@ def main(argv=None):
         print(f"show_page.py: no page {page} in {folder}", file=sys.stderr)
         return 2
     port = a.port or free_port()
-    pid = start_server(folder, port)
-    url = f"http://127.0.0.1:{port}/{page}"
+    srv = start_server(folder, port)
+    url = f"http://127.0.0.1:{port}/{urllib.parse.quote(page, safe='/')}"
     html = fetch(url, a.wait)
+    # the answer must come from OUR server: a port already in use makes the child exit while another server answers
+    time.sleep(0.5)
+    if srv.poll() is not None:
+        print(f"SERVER DID NOT START on port {port} (it exited {srv.returncode}); nothing was opened")
+        return 1
+    record_pid(port, srv.pid)
     print(f"URL {url}")
-    print(f"PID {pid}")
+    print(f"PID {srv.pid}")
     if html is None:
         print(f"PAGE DID NOT ANSWER within {a.wait:g} seconds: {url}")
         stop(port)
