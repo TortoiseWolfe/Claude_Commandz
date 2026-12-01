@@ -112,6 +112,21 @@ class Export(Base):
         self.assertNotIn("https", r.stdout)
         self.assertIn("(withheld)", r.stdout)
 
+    def test_a_peer_owed_row_with_punctuation_keeps_a_short_title(self):
+        """1 Dec: 8 of 14 'Waiting on tower' rows reached the tower as (withheld) because a ':' or '/' sat in the title, so the tower
+        could not match them. Characters outside the title set are swapped for spaces; a secret or link shape is still withheld."""
+        self.board.write_text(
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: send the cover: front/back art for the single | detail | e-1\n"
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: stage Jonathan’s \"final\" mix; then ping NX-01 | detail | e-2\n"
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: open https://example.com/page and read it | detail | e-3\n"
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: // ::: | detail | e-4\n")
+        rows = self.note(self.export())
+        titles = [ln.split(" | ")[5] for ln in rows]
+        self.assertEqual(sorted(titles), sorted(["send the cover front back art for the single", "(withheld)", "(withheld)",
+                                                 "stage Jonathan s final mix then ping NX-01"]))
+        for ln in rows:
+            self.assertTrue(lm.LINE.match(ln), ln)
+
     def test_evidence_is_a_token_not_free_text(self):
         write_lane(self.lanes, "2026-11-07-digestwork", "WORKING")
         row = next(ln for ln in self.note(self.export()) if ln.startswith(lm_id(self.board, "e-2222222")))
