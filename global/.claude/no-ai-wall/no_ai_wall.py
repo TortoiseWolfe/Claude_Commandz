@@ -2517,7 +2517,7 @@ def _tail_can_name_guarded_file(tail, extra=()):
     return False
 
 
-def _wall_file_into_unresolved(operands, dests, recursive=False):
+def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=False, sources=None):
     """True when a copy, move or link names a wall file as a source and its destination holds a variable the text could not resolve (`cp x/no_ai_wall.py $D/`: $D may be
     the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review).
     A source counts when its last part can name a wall file, the list or a settings*.json, spelled out or as a brace list or glob; and, for a recursive copy or a move (`recursive`),
@@ -2527,11 +2527,16 @@ def _wall_file_into_unresolved(operands, dests, recursive=False):
         return False
     folders = {os.path.basename(wall_dir().rstrip("/")), ".claude"} if recursive else set()
     for o in operands:
-        if o in dests:
+        if o in (dests if sources is None else ()) or (sources is not None and o not in sources):
             continue
-        tail = re.sub(r"[\"'\\]", "", o).rstrip("/").rsplit("/", 1)[-1]
+        plain = re.sub(r"[\"'\\]", "", o)
+        tail = plain.rstrip("/").rsplit("/", 1)[-1]
+        if "$" in _HOME_VAR.sub("", tail):
+            return True  # the last part is a variable (`x/$N`): its value could be a wall file or folder (security review of the first version of this fix)
         if tail in folders or _tail_can_name_guarded_file(tail):
             return True
+        if recursive and (tail in (".", "..", "") or contents_only == "all" or (contents_only == "slash" and plain.endswith("/"))):
+            return True  # `dir/.`, `..`, `/` and rsync's `dir/` copy what is IN the folder, so its own name never shows
     return False
 
 
@@ -2704,7 +2709,9 @@ def bash_writes_guarded(command, cwd):
             reach = places if (recursive or prog == "ln" or every) else [p for p in places if os.path.isfile(p) or os.path.islink(p)]
             if any(lost(d) or _touches(d, base, reach, folders=True, is_dir=bool(targets)) for d in dests):
                 return True
-            if _wall_file_into_unresolved(operands, dests, recursive):
+            real_dest = targets or operands[-1:]  # with -T or --delete every operand is a destination above, but only the last (or the -t folder) is one here
+            contents = "all" if ("T" in flags or any(a.startswith("--no-t") for a in args)) else ("slash" if prog == "rsync" else "")  # -T copies what is IN the source; so does rsync's `dir/`
+            if _wall_file_into_unresolved(operands, dests, recursive, contents, [o for o in operands if o not in real_dest]):
                 return True
             continue  # the sources of a copy are only read
         if prog in _FIND_PROGRAMS and any(a in _FIND_WRITE_ACTIONS for a in args):

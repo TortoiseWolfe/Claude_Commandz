@@ -96,8 +96,28 @@ class Review389(base.Fixture):
 
     def test_d_a_recursive_copy_of_another_folder_is_allowed(self):
         self.allowed("cp -r /tmp/x/photos $D/")
-        self.allowed("cp -a /tmp/x/src/ $D/")
-        self.allowed("rsync -a /tmp/x/docs/ $D/")
+        self.allowed("cp -a /tmp/x/src/ $D/")           # cp puts the folder itself inside $D
+        self.allowed("rsync -a /tmp/x/docs $D/")        # no trailing slash: rsync does the same
+
+    # ---- the security review of the first version of this fix ----
+    def test_a_source_whose_last_part_is_a_variable_is_refused(self):
+        self.refused(self.lead() + "cp /tmp/x/$N $D/")
+        self.refused(self.lead() + "cp /tmp/x/${N}.py $D/")
+        self.refused(self.lead() + "cp $S $D/")
+        self.refused(self.lead() + "mv /tmp/x/$N $D/")
+        self.refused(self.lead() + "mv -t $D /tmp/x/$N")
+        self.allowed("cp $HOME/notes.md $D/")           # $HOME is known and judged by its path
+
+    def test_a_copy_of_what_is_in_a_folder_is_refused_whatever_the_folder_is_called(self):
+        self.refused(self.lead() + "cp -r /tmp/evil/. $D/")
+        self.refused(self.lead() + "cp -a /tmp/evil/. $D")
+        self.refused(self.lead() + "cp -r .. $D/")
+        self.refused(self.lead() + "cp -r . $D/")
+        self.refused(self.lead() + "rsync -a /tmp/evil/ $D/")
+        self.refused(self.lead() + "rsync -a /tmp/evil/. $D/")
+        self.refused(self.lead() + "cp -rT /tmp/evil $D/")
+        self.refused(self.lead() + "cp -r --no-target-directory /tmp/evil $D/")
+        self.refused(self.lead() + "mv /tmp/evil/. $D/")
 
 
 if __name__ == "__main__":
