@@ -2260,6 +2260,29 @@ def _var_names_a_guarded_file(a):
     return False
 
 
+_LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
+
+
+def _launcher_var_folder(arg, command):
+    """The folder a `cd $CLAUDE_NAME[/plain/path]` names, or None. Hub case (roadmap post, 1 Dec): `cd $CLAUDE_JOB_DIR/tmp && ... > facts.txt` was read as a cd to
+    an unknown folder, so the relative `facts.txt` was refused as a possible write into the wall's folder. Only a name Claude Code's launcher sets (CLAUDE_...) counts,
+    only when the command never assigns or reads it any other way (every word NAME is a plain $NAME or ${NAME}: no NAME=, read, export, printf -v, ${NAME:=}, env NAME=;
+    no eval, source or dot command, which could set one out of sight), and only when the hook's own environment holds an absolute folder for it with nothing dynamic in it.
+    The folder is then judged like any other cd target (a wall folder is refused as before). Anything else stays unknown and refused."""
+    m = _LAUNCHER_VAR_CD.match(arg)
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    value = os.environ.get(name) or ""
+    if not value.startswith("/") or re.search(r"[$`\\\s*?\[\]{}'\"<>|&;()!~#]", value) or "\x00" in value:
+        return None
+    words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", command))
+    plain = len(re.findall(r"\$" + name + r"(?![A-Za-z0-9_])|\$\{" + name + r"\}", command))
+    if words != plain or re.search(r"(?:^|[\s;&|(){}])(?:eval|source)(?=\s|$)|(?:^|[;&|(){}\n])\s*\.\s", command):
+        return None
+    return value.rstrip("/") + (m.group(3) or "")
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -2291,6 +2314,8 @@ def bash_writes_guarded(command, cwd):
                 cur = None
             elif arg is None or arg == "~":
                 cur = home()
+            elif _launcher_var_folder(arg, command):
+                cur = expand(_launcher_var_folder(arg, command), cur or start)  # `cd $CLAUDE_JOB_DIR/tmp`: judged as the folder it names, like any other
             elif _cd_lands_unknown(arg, cdpath):
                 cur = None  # CDPATH (or a related option, or a ~name) may send the cd to a folder not under the working one (issue 139)
             elif cur is None and not arg.startswith(("/", "~", "$")):
