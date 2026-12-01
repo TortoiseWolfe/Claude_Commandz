@@ -745,6 +745,24 @@ def _subst(text, known):
     return "".join(out)
 
 
+# Case 15 (1 Dec 2026, lane rule-g): the one argument of gh issue|pr --body or git commit -m written as `"$(cat <<'TAG' ... TAG)"` is a message, not code. Only this exact shape:
+# the command is first in its statement, every word before the option is plain (a word, or a quoted text with no $ ` or backslash), the heredoc tag is single-quoted (an
+# unquoted tag expands $( ) in the body), the first line equal to the tag is the last line before `)"`, and cat prints it. The body is replaced by a plain `"x"` so the rest of the
+# wall reads the same command it would read for `--body "x"`.
+_MESSAGE_HEREDOC = re.compile(
+    r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*"
+    r"(?:gh[ \t]+(?:issue|pr)[ \t]+(?:create|comment|edit|close|review)|git(?:[ \t]+-C[ \t]+[^\s;&|<>`$()\"'\\]+)?[ \t]+(?:commit|tag|merge))"
+    r"(?:[ \t]+(?:[^\s;&|<>`$()\"'\\]+|\"[^\"$`\\\n]*\"|'[^'\n]*'))*?"
+    r"[ \t]+(?:-b|--body|-m|--message)(?:=|[ \t]+))"
+    r"\"\$\(cat[ \t]+<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n"
+    r"(?:(?!\n(?P=tag)\n).)+?\n(?P=tag)\n\)\"",
+    re.DOTALL)
+
+
+def _fold_message_heredocs(command):
+    return _MESSAGE_HEREDOC.sub(lambda m: m.group("lead") + '"x"', command)
+
+
 def _resolve_vars(command, in_groups=False):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
     statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
@@ -2142,6 +2160,20 @@ def _quoted_text_as_text(command, messages_only=False):
     return "".join(out)
 
 
+_HOME_WORD = re.compile(r"\$\{HOME\}|\$HOME")
+
+
+def _var_names_a_guarded_file(a):
+    """True for a write operand that begins with, or holds, a variable the text could not resolve (`$W/no_ai_wall.py`, `${W}/settings.json`) and whose last part is
+    the name of a wall file, the no-AI list or a settings*.json. The value may be anything (an assignment behind && or || is never recorded, nor one inside
+    ( .. ), after `export`, or from a heredoc's line on), so the write is refused rather than guessed (blind review of PR 384, second round). $HOME is known and
+    is judged by its path, so it does not count here."""
+    if "$" not in _HOME_WORD.sub("", a):
+        return False
+    name = os.path.basename(a.strip("'\"").rstrip("/")).strip("'\"")
+    return name in {os.path.basename(f) for f in protected_files()} or fnmatch.fnmatchcase(name, "settings*.json")
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -2152,8 +2184,8 @@ def bash_writes_guarded(command, cwd):
     cdpath = _cdpath(command)
     places = guarded_places()
 
-    def unknown(a):  # a relative operand after a directory change the text cannot resolve: it fails closed
-        return cur is None and not a.startswith(("/", "~", "$"))
+    def unknown(a):  # a relative operand after a directory change the text cannot resolve: it fails closed; so does an unresolved $NAME naming a wall file
+        return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
 
     command = _quoted_text_as_text(command)  # a `>` inside the quoted pattern of a grep, or in a cat heredoc's body, is text
     for seg in _segments(command.replace(">|", ">")):  # `>|` is a plain redirect; the pipe split would cut it in two
@@ -2192,8 +2224,8 @@ def bash_writes_guarded(command, cwd):
         operands = [a for a in args if a and not (a.startswith("-") and "/" not in a)]
         base = seg_cur or start
 
-        def lost(a):  # no known working folder for this segment, and the operand is relative
-            return seg_cur is None and not a.startswith(("/", "~", "$"))
+        def lost(a):  # no known working folder for this segment, and the operand is relative; or an unresolved $NAME names a wall file
+            return (seg_cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
 
         if prog in _DEST_LAST_PROGRAMS:
             flags = _short_flags(args)
@@ -2689,7 +2721,7 @@ def evaluate(payload, paths=None):
                     return r
         return None
     if tool == "Bash":
-        raw = str(ti.get("command") or "")
+        raw = _fold_message_heredocs(str(ti.get("command") or ""))
         # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
         # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
         resolved = [_resolve_vars(raw)]
