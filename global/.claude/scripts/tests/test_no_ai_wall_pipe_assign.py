@@ -94,6 +94,17 @@ class AssignmentAfterAPipeline(base.Fixture):
         self.refused("W=%s; (W=%s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
         self.refused("W=%s; `W=%s; cd $W; echo x > no_ai_wall.py`" % (safe, wall))
 
+    def test_a_subshell_that_rebinds_a_name_without_naming_it_is_not_substituted(self):
+        """Security review of the same change: eval, read, declare -n and printf -v inside ( .. ) or `..` bind a name held in another, so no value may be written into
+        that statement. $NAME stays unresolved and the write check fails closed."""
+        wall = w.wall_dir()
+        safe = self.lane
+        self.refused("X=W; W=%s; (eval \"$X=%s\"; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("git status|tail -1\nX=W; W=%s; (eval \"$X=%s\"; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("X=W; W=%s; (read $X <<< %s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("X=W; W=%s; (printf -v $X %%s %s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("X=W; W=%s; `eval \"$X=%s\"; cd $W; echo x > no_ai_wall.py`" % (safe, wall))
+
     def test_an_unknown_name_after_a_pipeline_keeps_the_folder_unresolved(self):
         wall = w.wall_dir()
         self.refused("git status 2>&1|tail -1\nS=$W/x; cd $S; echo x > no_ai_wall.py", cwd=wall)
