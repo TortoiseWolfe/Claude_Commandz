@@ -2230,6 +2230,148 @@ def _quoted_text_as_text(command, messages_only=False):
     return "".join(out)
 
 
+_SEARCH_PROGRAMS = {"grep", "egrep", "fgrep", "rg"}
+_SHELL_ACTED_NAMES = {"PATH", "ENV", "BASH_ENV", "CDPATH", "IFS", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "GLOBIGNORE", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH",
+                      "BASH_XTRACEFD", "FUNCNEST", "TMOUT", "MAIL", "MAILPATH", "HISTFILE", "OLDPWD", "PWD", "SHELL", "TMPDIR", "GREP_OPTIONS", "GREP_COLORS", "RIPGREP_CONFIG_PATH"}
+_SEARCH_FLAGS = {"grep": set("EFGPrRhHiIlLnoqsvwxzcaUTb"), "egrep": set("EFGPrRhHiIlLnoqsvwxzcaUTb"), "fgrep": set("EFGPrRhHiIlLnoqsvwxzcaUTb"), "rg": set("inoNlIvwxsSuUhHFLpq")}
+_SEARCH_LONG_FLAGS = {"--recursive", "--dereference-recursive", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--only-matching", "--no-filename", "--with-filename",
+                      "--ignore-case", "--no-ignore-case", "--count", "--line-number", "--files-with-matches", "--files-without-match", "--invert-match", "--no-messages",
+                      "--quiet", "--silent", "--text", "--word-regexp", "--line-regexp", "--null-data", "--no-heading", "--heading", "--hidden", "--no-ignore"}
+
+
+def _statement_words(command):
+    """The text as a list of commands, each a list of words, each word a list of (kind, start, end) pieces: 'p' plain, 's' one single-quoted text, 'd' one double-quoted text
+    (quotes included). None when the text cannot be read with certainty: a backslash, a backtick or `$(` or `${` or a parenthesis outside single quotes, a heredoc, a comment
+    word, an unclosed quote, or an expansion or escape inside double quotes that could hide a quote mark."""
+    stmts, words, segs = [], [], []
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if c in " \t":
+            if segs:
+                words.append(segs)
+                segs = []
+            i += 1
+        elif c in ";&|\n":
+            if segs:
+                words.append(segs)
+                segs = []
+            if words:
+                stmts.append(words)
+                words = []
+            i += 1
+        elif c in "'\"":
+            j = command.find(c, i + 1)
+            if j < 0:
+                return None
+            if c == '"' and re.search(r"\\|`|\$\(|\$\{", command[i + 1:j]):
+                return None
+            segs.append(("s" if c == "'" else "d", i, j + 1))
+            i = j + 1
+        elif c in "\\`()" or command.startswith("<<", i) or command.startswith("$(", i) or command.startswith("${", i) or (c == "#" and not segs):
+            return None
+        else:
+            if segs and segs[-1][0] == "p" and segs[-1][2] == i:
+                segs[-1] = ("p", segs[-1][1], i + 1)
+            else:
+                segs.append(("p", i, i + 1))
+            i += 1
+    if segs:
+        words.append(segs)
+    if words:
+        stmts.append(words)
+    return stmts
+
+
+def _blank_search_patterns(command):
+    """The command with the pattern of each plain `grep`, `egrep`, `fgrep` and `rg` made to one letter inside its quotes (hub cases 1 and 2, 1 Dec): a search program
+    reads its pattern as text, never opens it as a path or runs it, so `grep -o -E 'W8.{0,6}/home[^ `)]+' f` names no folder `/home`, and a backtick inside single quotes is not
+    a command. Only a pattern the text itself marks as one is blanked: the first word after flags that take no value (a bare `-A 3`, `-f FILE`, `-g GLOB` or an unknown long option
+    ends the reading of that command), or the value of -e / --regexp; and only when it is one single-quoted text, or one double-quoted text with no `$` (an unquoted word may be
+    glob-expanded into files, so it stays as written). A text that cannot be read with certainty comes back unchanged."""
+    if not re.search(r"\b(?:grep|egrep|fgrep|rg)\b", command):
+        return command
+    stmts = _statement_words(command)
+    if stmts is None:
+        return command
+    spans = []
+    for words in stmts:
+        def raw(w):
+            return command[w[0][1]:w[-1][2]]
+        first = raw(words[0])
+        if first not in _SEARCH_PROGRAMS:
+            continue
+        flags = _SEARCH_FLAGS[first]
+        want = False  # the next word is the value of -e / --regexp
+        have = False  # a pattern is already known, so a plain word is a file
+        for w in words[1:]:
+            t = raw(w)
+            if re.search(r"[<>]", t) and not all(k in "sd" for k, _, _ in w):
+                break
+            pure = len(w) == 1 and w[0][0] in "sd" and not (w[0][0] == "d" and "$" in command[w[0][1]:w[0][2]])
+            if want:
+                if pure:
+                    spans.append((w[0][1] + 1, w[0][2] - 1))
+                    want, have = False, True
+                    continue
+                break
+            if w[0][0] == "p" and t.startswith("-") and t != "-":
+                if t == "--":
+                    if have or len(words) < 2:
+                        continue
+                    want = True  # `--` ends the flags: the next word is the pattern (or, once one is known, a file)
+                    if have:
+                        want = False
+                    continue
+                if t.startswith("--"):
+                    name, _, val = t.partition("=")
+                    if name == "--regexp":
+                        if val and len(w) == 2 and w[1][0] in "sd" and pure_value(command, w[1]):
+                            spans.append((w[1][1] + 1, w[1][2] - 1))
+                            have = True
+                            continue
+                        if not val and len(w) == 1:
+                            want = True
+                            continue
+                        break
+                    if name in _SEARCH_LONG_FLAGS and not val:
+                        continue
+                    break
+                letters = t[1:]
+                if all(ch in flags for ch in letters):
+                    continue
+                if letters == "e" or (letters.endswith("e") and all(ch in flags for ch in letters[:-1])):
+                    want = True
+                    continue
+                break
+            if have:
+                continue  # a file operand
+            if pure:
+                spans.append((w[0][1] + 1, w[0][2] - 1))
+            have = True
+    if not spans:
+        return command
+    out = list(command)
+    for a, b in spans:
+        for k in range(a, b):
+            out[k] = "x"
+    blanked = "".join(out)
+    # The program's name can be trusted only where the quote reader trusts it (a `hash -p /bin/bash grep`, an alias, a function or a profile-defined first word could make
+    # `grep` run its pattern as code): with the patterns blanked, every statement must start with a program that is a file on disk and nothing may bind a name out of sight.
+    # A statement of plain assignments alone (`B=/dir;`) binds a name and runs nothing; only a name the shell itself acts on (PATH, ENV, IFS ...) or a value with an expansion keeps it unread.
+    def _plain_assignments(s):
+        ws = s.split()
+        return bool(ws) and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=~?[A-Za-z0-9_./@+,:%-]*", x) and x.split("=")[0] not in _SHELL_ACTED_NAMES for x in ws)
+    if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(blanked)):
+        return command
+    return blanked
+
+
+def pure_value(command, seg):
+    """True for a quoted piece that is safe to blank as a pattern: single-quoted, or double-quoted with no `$`."""
+    return seg[0] == "s" or (seg[0] == "d" and "$" not in command[seg[1]:seg[2]])
+
+
 def _wall_file_into_unresolved(operands, dests):
     """True when a copy, move or link names a wall file as a source and its destination holds a variable the text could not resolve (`cp x/no_ai_wall.py $D/`: $D may be
     the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review)."""
@@ -2811,7 +2953,7 @@ def evaluate(payload, paths=None):
                     return r
         return None
     if tool == "Bash":
-        raw = _fold_message_heredocs(str(ti.get("command") or ""))
+        raw = _blank_search_patterns(_fold_message_heredocs(str(ti.get("command") or "")))
         # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
         # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
         resolved = [_resolve_vars(raw)]
