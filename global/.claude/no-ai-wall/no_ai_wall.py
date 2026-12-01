@@ -745,12 +745,15 @@ def _subst(text, known):
     return "".join(out)
 
 
-def _resolve_vars(command):
+def _resolve_vars(command, in_groups=False):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
     statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
     (a pipeline or && chain on an earlier line does not stop the lines after it: they run whatever it did). The text a later check reads then names
     the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text or names already known, is dropped
-    (it stays as `$NAME`, which the write check still fails closed on)."""
+    (it stays as `$NAME`; the write check fails closed on that only for a RELATIVE operand after a `cd $NAME`, and lets an operand that starts with `$` through).
+    A statement with ( ) or a backtick gets no value written in by default, because a subshell can assign a name its parent holds. evaluate reads the call a second
+    time with in_groups=True, which writes the parent's values into those statements too (the reading the wall made before PR 384), and refuses when either reading is
+    refused: `W=<wall>; (echo x > $W/no_ai_wall.py)` is caught by the second reading, `W=<safe>; (W=<wall>; cd $W; ...)` by the first."""
     if "$" not in command or "=" not in command:
         return command
     known, out, collecting, lead = {}, [], True, ""
@@ -758,10 +761,11 @@ def _resolve_vars(command):
     cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
     head, tail = command[:cut], command[cut:]
     for text, sep in _split_statements(head):
-        if re.search(r"[()`]", text):
+        if re.search(r"[()`]", text) and not in_groups:
             # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
             # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
-            # statement: its $NAME stays as written, which the write check fails closed on. The rebind check below still ends the trust after it.
+            # statement in this reading: its $NAME stays as written. The write check does NOT fail closed on that (it lets an operand that starts with `$` through);
+            # the second reading, in_groups=True, writes the parent's values in and catches `W=<wall>; (echo x > $W/f)`. The rebind check below still ends the trust after it.
             s = text
         else:
             s = _subst(text, known)
@@ -2685,15 +2689,20 @@ def evaluate(payload, paths=None):
                     return r
         return None
     if tool == "Bash":
-        command = _resolve_vars(str(ti.get("command") or ""))  # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed
+        raw = str(ti.get("command") or "")
+        # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
+        # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
+        resolved = [_resolve_vars(raw)]
+        resolved.extend(x for x in (_resolve_vars(raw, in_groups=True),) if x not in resolved)
         # Every text the shell may run (issue 187): as written, with `${HOME:0}` and its kind read as `$HOME` and as their operand, and each of those
         # with its brace words written out (the shell makes two paths of `{a,b}`). A brace list cut short or left unexpanded is refused, never judged part by part.
         texts = []
-        for variant in _home_variants(command):
-            written, whole = _brace_expanded(variant)
-            if not whole:
-                return deny_protected()
-            texts.extend(x for x in (variant, written) if x and x not in texts)
+        for command in resolved:
+            for variant in _home_variants(command):
+                written, whole = _brace_expanded(variant)
+                if not whole:
+                    return deny_protected()
+                texts.extend(x for x in (variant, written) if x and x not in texts)
         for command in texts:
             r = bash_hits(command, cwd, paths)
             if r:

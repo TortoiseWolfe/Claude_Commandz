@@ -105,6 +105,29 @@ class AssignmentAfterAPipeline(base.Fixture):
         self.refused("X=W; W=%s; (printf -v $X %%s %s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
         self.refused("X=W; W=%s; `eval \"$X=%s\"; cd $W; echo x > no_ai_wall.py`" % (safe, wall))
 
+    def test_case_14_a_worktree_add_with_a_pipeline_then_a_read_of_the_repo_copy_is_allowed(self):
+        """Case 14 (1 Dec 2026, this lane's own refused call, refused whole by the wall installed before PR 384): `git worktree add ... 2>&1 | tail -2; W=<worktree>;
+        git -C $W log; sed -n 1,2p $W/global/.claude/no-ai-wall/no_ai_wall.py`. Each piece alone was allowed; the pipeline before the assignment made $W unknown. The
+        file read is a copy in a repo checkout, not the live wall's folder."""
+        add = "cd %s && git fetch -q origin main && git worktree add -q -b fix/b %s origin/main 2>&1 | tail -2; " % (self.main, self.wt)
+        self.allowed(add + "W=%s; git -C $W log --oneline -1; sed -n 730,800p $W/global/.claude/no-ai-wall/no_ai_wall.py" % self.wt)
+        self.allowed(add + "W=%s; git -C $W log --oneline -1\nsed -n 730,800p $W/global/.claude/no-ai-wall/no_ai_wall.py" % self.wt)
+
+    def test_a_write_to_the_wall_inside_a_subshell_or_substitution_through_a_name_is_refused(self):
+        """Blind review of PR 384 (second): 384 stopped writing known values into a ( .. ) or backtick statement, and the write check lets any operand that starts with `$`
+        through, so these three, refused before 384, were allowed. The statement is now also read with the parent's values written in."""
+        wall = w.wall_dir()
+        self.refused("W=%s; (echo x > $W/no_ai_wall.py)" % wall)
+        self.refused("W=%s; echo $(cp x $W/no_ai_wall.py)" % wall)
+        self.refused("W=%s; `rm $W/no_ai_wall.sh`" % wall)
+        self.refused("git status|tail -1\nW=%s; (echo x > $W/no_ai_wall.py)" % wall)
+        self.refused("W=%s; X=$(tee $W/no_ai_wall.py < /dev/null)" % wall)
+
+    def test_a_subshell_that_reads_a_safe_name_is_still_allowed(self):
+        safe = self.lane
+        self.allowed("W=%s; (echo x > $W/out.txt)" % safe)
+        self.allowed("W=%s; echo $(date) > $W/out.txt" % safe)
+
     def test_an_unknown_name_after_a_pipeline_keeps_the_folder_unresolved(self):
         wall = w.wall_dir()
         self.refused("git status 2>&1|tail -1\nS=$W/x; cd $S; echo x > no_ai_wall.py", cwd=wall)
