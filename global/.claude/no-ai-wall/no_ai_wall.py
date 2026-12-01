@@ -1213,7 +1213,11 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
         heredocs = {}  # {program: heredocs _strip_heredocs dropped for it}; none given means none were recognised
     # case 17: with no substitution, process substitution, backtick or feeder (xargs, parallel) in the text, a plain listing or print cannot hand its
     # words to a search; its operands are then only read, never walked, so they are left out of the roots a recursive search is judged on
-    plain_text = not re.search(r"\$\(|`|<\(|>\(", text) and not any(os.path.basename(w) in _FEEDERS for c in cmds for w, q in c)
+    # Also off when anything could read its roots from stdin or a file or a variable: a `$` anywhere, a loop or `read`/`mapfile`, or an option that
+    # takes a list of roots (-T, --files-from, --files0-from, -files0-from, --from-file, -I).
+    plain_text = (not re.search(r"\$|`|<\(|>\(|<<|<[ \t]*[^ \t&]|\b(?:read|mapfile|readarray|while|for|until)\b", text)
+                  and not any(os.path.basename(w) in _FEEDERS or w in ("-T", "-I") or re.match(r"-{1,2}(?:files0?-from|from-file)\b", w)
+                              for c in cmds for w, q in c))
     for k, cmd in enumerate(cmds):
         ws = [w for w, q in cmd]
         if _is_launcher_words(ws):

@@ -185,7 +185,11 @@ class Case15AndConnectorHole(base.Fixture):
         lane = self._lane()
         self.paths(self.p("wall/clientA"), os.path.join(self.home, ".claude", "state", "lanes", "x", "secret"))
         for call in ("cd %s; ls ..; grep -rn q ../..", "cd %s; ls ../../ | xargs grep -rn q", "cd %s; ls ..; grep -rn q $(echo ../..)",
-                     "cd %s/../..; ls ..; grep -rn q", "cd %s; grep -rn q ../../", "cd %s; ls ../..; find ../.. -name x"):
+                     "cd %s/../..; ls ..; grep -rn q", "cd %s; grep -rn q ../../", "cd %s; ls ../..; find ../.. -name x",
+                     # a later command could take its roots from stdin, a loop or a variable: the listing's words keep counting (security review)
+                     "cd %s; ls ../..; du --files0-from=-", "cd %s; ls ../.. | while read d; do grep -rn q f.sh; done",
+                     "cd %s; ls ../..; for d in a; do grep -rn q f.sh; done", "cd %s; ls ../..; grep -rn q f.sh $X",
+                     "cd %s; ls ../..; grep -rn q f.sh < /dev/null"):
             r = self._in(lane, call % lane)
             self.assertIsNotNone(r, "wrongly allowed: %r" % call)
 
