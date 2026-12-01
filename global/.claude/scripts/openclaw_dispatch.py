@@ -1331,12 +1331,13 @@ ENGINE_CHAIN = (("agy", "agy"), ("codex", "Codex"), ("copilot", "Copilot"), ("op
 def resolve_engine(state, engine, now):
     """The one place a usage block is honored, for every way a lane starts (the script's start, the pass's start, the waiting room).
     The order is agy, Codex, Copilot, OpenCode, then Claude: an engine that is blocked goes to the next one after it that is not, and the
-    last one blocked goes to Claude. A lane asked for on a later engine (Codex, say) never goes back up the chain.
+    last one blocked goes to Claude. A codex that is not signed in (engine_signed_in) is skipped like a blocked one. A lane asked for on a
+    later engine (Codex, say) never goes back up the chain.
     -> (engine, why | None, note)."""
     names = [e for e, _ in ENGINE_CHAIN]
     if engine not in names:
         return engine, None, ""
-    skipped, missing = [], []
+    skipped, missing, signedout = [], [], []
     for e, label in ENGINE_CHAIN[names.index(engine):]:
         if not engine_installed(e):
             missing.append(label)
@@ -1344,8 +1345,11 @@ def resolve_engine(state, engine, now):
         if eb.until(e, now) > now:
             skipped.append(label)
             continue
-        return (e, None, "") if not (skipped or missing) else (e,) + _out_of_usage(skipped, missing)
-    return ("claude",) + _out_of_usage(skipped, missing)
+        if not engine_signed_in(e):  # after the cheap usage check: no process is spawned for a blocked engine
+            signedout.append(label)
+            continue
+        return (e, None, "") if not (skipped or missing or signedout) else (e,) + _out_of_usage(skipped, missing, signedout)
+    return ("claude",) + _out_of_usage(skipped, missing, signedout)
 
 
 ENGINE_DIRS = (".local/bin", ".npm-global/bin", ".opencode/bin", ".bun/bin")  # under the home folder; /usr/local/bin is checked too
@@ -1369,9 +1373,30 @@ def engine_installed(e):
     return any((d / e).is_file() and os.access(d / e, os.X_OK) for d in dirs)
 
 
-def _out_of_usage(skipped, missing=()):
+def engine_signed_in(e):
+    """False only for codex, and only when `codex login status` fails saying "Not logged in" (30 Nov 2026: the tower's codex had no sign-in
+    and both lanes it started died on 401 missing bearer). Every other answer (signed in, no such subcommand, a timeout, no program found)
+    is True, so a codex this check cannot judge is tried as before. lane.sh engine_signed_in() applies the same rule; keep the two in step
+    (AFA_ENGINES_AVAILABLE=* skips it there, the tests' "pretend every engine is here")."""
+    if e != "codex" or "*" in [x.strip() for x in os.environ.get("AFA_ENGINES_AVAILABLE", "").split(",")]:
+        return True
+    program = shutil.which(e)
+    if not program:
+        program = next((str(d / e) for d in [HOME / x for x in ENGINE_DIRS] + [Path("/usr/local/bin")]
+                        if (d / e).is_file() and os.access(d / e, os.X_OK)), None)
+    if not program:
+        return True
+    try:
+        r = subprocess.run([program, "login", "status"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           stdin=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return not (r.returncode != 0 and re.search(r"not logged in", r.stdout or "", re.I))
+
+
+def _out_of_usage(skipped, missing=(), signedout=()):
     words = []
-    for names, tail in ((skipped, "out of usage"), (missing, "not installed on this machine")):
+    for names, tail in ((skipped, "out of usage"), (missing, "not installed on this machine"), (signedout, "not signed in on this machine")):
         if names:
             who = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
             words.append("%s %s %s" % (who, "is" if len(names) == 1 else "are", tail))
