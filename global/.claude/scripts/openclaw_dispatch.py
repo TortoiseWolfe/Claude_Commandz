@@ -1336,16 +1336,19 @@ def resolve_engine(state, engine, now):
     names = [e for e, _ in ENGINE_CHAIN]
     if engine not in names:
         return engine, None, ""
-    skipped, missing = [], []
+    skipped, missing, signedout = [], [], []
     for e, label in ENGINE_CHAIN[names.index(engine):]:
         if not engine_installed(e):
             missing.append(label)
             continue
+        if not engine_signed_in(e):
+            signedout.append(label)
+            continue
         if eb.until(e, now) > now:
             skipped.append(label)
             continue
-        return (e, None, "") if not (skipped or missing) else (e,) + _out_of_usage(skipped, missing)
-    return ("claude",) + _out_of_usage(skipped, missing)
+        return (e, None, "") if not (skipped or missing or signedout) else (e,) + _out_of_usage(skipped, missing, signedout)
+    return ("claude",) + _out_of_usage(skipped, missing, signedout)
 
 
 ENGINE_DIRS = (".local/bin", ".npm-global/bin", ".opencode/bin", ".bun/bin")  # under the home folder; /usr/local/bin is checked too
@@ -1369,9 +1372,29 @@ def engine_installed(e):
     return any((d / e).is_file() and os.access(d / e, os.X_OK) for d in dirs)
 
 
-def _out_of_usage(skipped, missing=()):
+def engine_signed_in(e):
+    """False only for codex, and only when `codex login status` fails saying "Not logged in" (30 Nov 2026: the tower's codex had no sign-in
+    and both lanes it started died on 401 missing bearer). Every other answer (signed in, no such subcommand, a timeout, no program found)
+    is True, so a codex this check cannot judge is tried as before. lane.sh engine_signed_in() applies the same rule; keep the two in step."""
+    if e != "codex":
+        return True
+    program = shutil.which(e)
+    if not program:
+        program = next((str(d / e) for d in [HOME / x for x in ENGINE_DIRS] + [Path("/usr/local/bin")]
+                        if (d / e).is_file() and os.access(d / e, os.X_OK)), None)
+    if not program:
+        return True
+    try:
+        r = subprocess.run([program, "login", "status"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           stdin=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return not (r.returncode != 0 and re.search(r"not logged in", r.stdout or "", re.I))
+
+
+def _out_of_usage(skipped, missing=(), signedout=()):
     words = []
-    for names, tail in ((skipped, "out of usage"), (missing, "not installed on this machine")):
+    for names, tail in ((skipped, "out of usage"), (missing, "not installed on this machine"), (signedout, "not signed in on this machine")):
         if names:
             who = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
             words.append("%s %s %s" % (who, "is" if len(names) == 1 else "are", tail))

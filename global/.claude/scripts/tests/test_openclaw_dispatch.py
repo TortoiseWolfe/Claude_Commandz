@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import state_guard  # noqa: E402,F401  first: no test of this suite (or of the mutation harness) may write the live ~/.claude/state
 import openclaw_dispatch as dp  # noqa: E402
+REAL_ENGINE_SIGNED_IN = dp.engine_signed_in  # Base.setUp replaces dp.engine_signed_in; the test of the real one calls this
 import openclaw_gateway as gw  # noqa: E402
 import engine_blocks as eb  # noqa: E402
 import hub_digest as hd  # noqa: E402
@@ -147,6 +148,10 @@ class Base(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         patcher = mock.patch.object(dp, "save_state", seed_blocks(dp.save_state))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Whether this machine's codex is signed in must not change a result (the tower's was not, 30 Nov 2026); the sign-in tests set their own.
+        patcher = mock.patch.object(dp, "engine_signed_in", return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.root = self.tmp / "repos"
@@ -1327,6 +1332,42 @@ class Sweep(Base):
             r = dp.resolve_engine(self.state(), "agy", NOW)
             self.assertEqual(r[0], "claude")
             self.assertIn("not installed on this machine", r[1])
+
+    def test_a_codex_with_no_sign_in_is_skipped_to_the_next_engine(self):
+        # 30 Nov 2026: both codex lanes the tower started died at once on 401 Unauthorized (missing bearer); codex login status said Not logged in.
+        with mock.patch.object(dp, "engine_installed", return_value=True), \
+                mock.patch.object(dp, "engine_signed_in", side_effect=lambda e: e != "codex"):
+            r = dp.resolve_engine(self.state(), "codex", NOW)
+            self.assertEqual(r[0], "copilot")
+            self.assertIn("Codex is not signed in on this machine", r[1])
+            r = dp.resolve_engine(self.state(), "agy", NOW)  # agy is up, so it still wins
+            self.assertEqual(r[:2], ("agy", None))
+        with mock.patch.object(dp, "engine_installed", side_effect=lambda e: e == "codex"), \
+                mock.patch.object(dp, "engine_signed_in", return_value=False):
+            r = dp.resolve_engine(self.state(), "codex", NOW)
+            self.assertEqual(r[0], "claude")
+            self.assertIn("Codex is not signed in", r[1])
+
+    def test_engine_signed_in_is_false_only_when_codex_says_it_is_not_logged_in(self):
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            (home / "bin").mkdir()
+            env = {"AFA_ENGINES_AVAILABLE": "", "HOME": str(home), "PATH": "%s/bin:/usr/bin:/bin" % home}
+            tool = home / "bin/codex"
+
+            def fake(text, rc):
+                tool.write_text("#!/bin/sh\n[ \"$1 $2\" = \"login status\" ] || exit 9\necho '%s'\nexit %d\n" % (text, rc))
+                tool.chmod(0o755)
+            with mock.patch.dict(os.environ, env), mock.patch.object(dp, "HOME", home):
+                self.assertTrue(REAL_ENGINE_SIGNED_IN("codex"))  # no codex program: nothing to say it is signed out
+                fake("Not logged in", 1)
+                self.assertFalse(REAL_ENGINE_SIGNED_IN("codex"))
+                fake("Logged in using ChatGPT", 0)
+                self.assertTrue(REAL_ENGINE_SIGNED_IN("codex"))
+                fake("something broke", 1)
+                self.assertTrue(REAL_ENGINE_SIGNED_IN("codex"))  # an error that is not "Not logged in" fails open
+                fake("Not logged in", 1)
+                self.assertTrue(REAL_ENGINE_SIGNED_IN("copilot"))  # only codex has this check
 
     def test_engine_installed_finds_an_engine_only_in_the_home_bin_folder_or_a_login_shell(self):
         with tempfile.TemporaryDirectory() as home:
