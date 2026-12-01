@@ -12,6 +12,10 @@ trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; WORK="$HOME_T/repos/proj"; LANES="$HOME_T/.claude/state/lanes"
 mkdir -p "$BIN" "$WORK" "$LANES" "$HOME_T/.claude/scripts"
 printf '#!/usr/bin/env bash\ncase "$1" in has-session) exit 0 ;; esac\nexit 0\n' >"$BIN/tmux"; chmod +x "$BIN/tmux"
+# A clock that reaches midnight UTC while the suite runs: date +%F says 2026-11-30 until a lane start has finished, then 2026-12-01.
+# (30 Nov 2026: CI crossed midnight UTC between lane.sh naming its folder and this test looking for it.)
+printf '#!/usr/bin/env bash\nif [ "${1:-}" = "+%%F" ]; then if [ -e "%s/midnight" ]; then echo 2026-12-01; else echo 2026-11-30; fi; exit 0; fi\nexec /usr/bin/date "$@"\n' "$TMP" >"$BIN/date"; chmod +x "$BIN/date"
+export PATH="$BIN:$PATH"
 # the matcher reads the catalog of its HOME: a small one with the safety tool in it
 printf '# Our own command-line tools\n\n## Safety tools (use these first)\n\n- %s/.claude/scripts/redact_view.py | Print a config file with secrets masked.\n\n## All other tools (sorted by path)\n\n' "$HOME_T" >"$HOME_T/.claude/scripts/TOOLS.md"
 
@@ -20,7 +24,7 @@ fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
 has() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1)" ;; esac; }
 hasnt() { case "$1" in *"$2"*) fail "$3 (unexpected: $2)" ;; *) ok ;; esac; }
-lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
+lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; : >"$TMP/midnight"; }
 
 HEAD='## Tools you already have for this job'
 P="$TMP/task.md"
