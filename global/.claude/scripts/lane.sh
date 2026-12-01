@@ -477,6 +477,29 @@ engine_present() {  # <engine>
   done
   return 1
 }
+# 30 Nov 2026 (hub board): both codex lanes the tower started died at once on "401 Unauthorized, missing bearer" because the tower's codex was
+# not signed in, and own-repo Docker work still went to codex first. engine_signed_in <engine> is false only for codex and only when
+# `codex login status` fails saying "Not logged in"; every other answer (signed in, no such subcommand, a timeout, no program found) fails open,
+# so a codex the check cannot judge starts as before. openclaw_dispatch.py engine_signed_in() applies the same rule; keep the two in step.
+# AFA_ENGINES_AVAILABLE=* (the tests' "pretend every engine is here") skips it, so a test never runs whatever codex its machine has. A codex run
+# from an API key in the environment may say Not logged in while it works (unverified); then set AFA_ENGINES_AVAILABLE=* or sign in with codex login.
+# A codex found only through the user's interactive shell (engine_present step 2) is not looked for here and fails open.
+engine_signed_in() {  # <engine>
+  [ "$1" = codex ] || return 0
+  case ",${AFA_ENGINES_AVAILABLE:-}," in *,"*",*) return 0 ;; esac
+  command -v timeout >/dev/null 2>&1 || return 0
+  local bin d out rc=0
+  bin="$(command -v codex 2>/dev/null || true)"
+  if [ -z "$bin" ]; then
+    for d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.opencode/bin" "$HOME/.bun/bin" /usr/local/bin; do
+      [ -x "$d/codex" ] && [ -f "$d/codex" ] && { bin="$d/codex"; break; }
+    done
+  fi
+  [ -n "$bin" ] || return 0
+  out="$(timeout -k 2 15 "$bin" login status 2>&1 </dev/null)" || rc=$?
+  [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi 'not logged in' && return 1
+  return 0
+}
 engine_program="$engine"; [ "$engine" = local ] && engine_program=opencode  # a local lane is OpenCode pointed at Ollama
 launch_path_dir=
 if [ "$mode" = start ]; then
@@ -484,6 +507,10 @@ if [ "$mode" = start ]; then
     launch_path_dir="$engine_found_dir"
   else
     echo "refusing engine $engine: the program '$engine_program' is not installed on this machine ($(cat "$HOME/.config/afa/machine" 2>/dev/null || hostname)); pick another engine, or install it" >&2
+    exit 1
+  fi
+  if ! engine_signed_in "$engine"; then
+    echo "refusing engine $engine: it is not signed in on this machine ($(cat "$HOME/.config/afa/machine" 2>/dev/null || hostname)); '$engine login status' says Not logged in. Run '$engine login' there, or pick another engine" >&2
     exit 1
   fi
 fi
@@ -497,11 +524,12 @@ if [ "$mode" = start ] && [ -r "$HOME/.claude/state/engine-out/$engine.until" ];
   fi
 fi
 
-# Check if an engine is up: installed and not quota-blocked (engine-blocks.json or engine-out/*.until).
-# Returns 0 when the engine is available, 1 when blocked or not installed.
+# Check if an engine is up: installed, signed in (codex only) and not quota-blocked (engine-blocks.json or engine-out/*.until).
+# Returns 0 when the engine is available, 1 when blocked, not installed or not signed in.
 engine_up() {  # <engine>
   local eng="$1"
   engine_present "$eng" || return 1
+  engine_signed_in "$eng" || return 1
   local until_file="$HOME/.claude/state/engine-out/$eng.until"
   if [ -r "$until_file" ]; then
     local until_epoch; until_epoch="$(head -n 1 "$until_file" 2>/dev/null || true)"
@@ -3086,10 +3114,10 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     fi
     return 0
   fi
-  # An engine whose program this machine does not have is not offered (28 Nov 2026, peer-inbox 285: the offer named codex on the tower and the lane died on "command not found").
+  # An engine whose program this machine does not have, or a codex that is not signed in (30 Nov 2026), is not offered (28 Nov 2026, peer-inbox 285: the offer named codex on the tower and the lane died on "command not found").
   local fb="" sep="" e agy_ok=0 why="agy out of usage"
   engine_present agy && agy_ok=1 || why="agy is not installed on this machine"
-  for e in codex copilot opencode; do if engine_present "$e"; then fb+="${sep}--engine $e"; sep=", then "; fi; done
+  for e in codex copilot opencode; do if engine_present "$e" && engine_signed_in "$e"; then fb+="${sep}--engine $e"; sep=", then "; fi; done
   {
     if [ "$agy_ok" = 1 ]; then
       echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM). Use:"
