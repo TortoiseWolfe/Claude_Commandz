@@ -10,7 +10,12 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import shutil
+
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tmpdirs import fresh_dir  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent.parent / "show_page.py"
 
@@ -31,6 +36,14 @@ case "$script" in
 esac
 exit 0
 """
+
+
+@pytest.fixture
+def tmp_path():
+    """Shadows pytest's tmp_path: its pytest-of-<user> folder would stay in the temp folder (test_no_tmp_leak.py fails on that)."""
+    d = Path(fresh_dir())
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
 
 
 @pytest.fixture
