@@ -799,8 +799,9 @@ line1_rests() {
 # about, until, till, around or ETA ("WORKING 7:00 PM | rendering, done about 7:10 PM") and now is before that time plus LANE_WATCH_FINISH_GRACE_MIN
 # (default 15) minutes. Such a lane said when it would be back, so the idle reminder leaves it alone until then (peer-inbox 7 Nov 2026: jingles was
 # named at 7:10 and 7:40 PM while it worked to its own stated finish). The time is read on the day the report was written (its mtime), the way
-# stamp_ahead_check reads a stamp: a finish time more than 12 hours before the write is the next day's (a report written 11:50 PM that says "about
-# 12:10 AM"), so a stale line from yesterday never silences a lane today. The first time on the line is the lane's own stamp and never counts; "by"
+# stamp_ahead_check reads a stamp: the finish time is the one nearest the write, within 12 hours either way (a report written 11:50 PM that says "about
+# 12:10 AM" means the next day; one rewritten 12:05 AM that still says "about 11:50 PM" means last night), so a stale line never silences a lane
+# today. A first time that follows a finish word counts; a lane's own leading stamp does not; "by"
 # is a deadline word (as in stamp_ahead_check) and is not a finish word; a line without WORKING first, or with no finish word, is not touched.
 line1_working_until() {
   local first grace=${LANE_WATCH_FINISH_GRACE_MIN:-15} t te LC_ALL=C
@@ -813,6 +814,7 @@ line1_working_until() {
   t=${BASH_REMATCH[3]}
   te=$(date -d "$(date -d "@$mt" +%F) $t" +%s 2>/dev/null) || return 1
   [ "$te" -ge $(( mt - 43200 )) ] || te=$(( te + 86400 ))
+  [ "$te" -le $(( mt + 43200 )) ] || te=$(( te - 86400 ))
   [ "$now" -lt $(( te + grace * 60 )) ]
 }
 

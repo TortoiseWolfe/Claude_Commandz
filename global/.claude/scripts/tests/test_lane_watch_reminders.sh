@@ -53,6 +53,7 @@ wu busy "written 11:50 PM, 'about 12:10 AM', at 12:20 AM: busy (past midnight)" 
 wu named "written 11:50 PM, 'about 12:10 AM', at 12:30 AM: named (grace over)" "WORKING 11:50 PM | done about 12:10 AM" "2026-12-02 00:30" "2026-12-01 23:50"
 wu named "written 7:00 PM, 'about 7:10 PM', read at 8:00 AM next day: named, not silenced until 7:25 PM" "WORKING 7:00 PM | done about 7:10 PM" "2026-12-02 08:00" "2026-12-01 19:00"
 wu busy "written 7:00 PM, 'about 7:10 PM', at 7:20 PM: busy (inside the 15 minute grace)" "WORKING 7:00 PM | done about 7:10 PM" "2026-12-01 19:20" "2026-12-01 19:00"
+wu named "written 12:05 AM still carrying 'about 11:50 PM', at 1:00 AM: named, not silenced a day (blind review round 2)" "WORKING 11:30 PM | done about 11:50 PM" "2026-12-02 01:00" "2026-12-02 00:05"
 wu named "ETA in capitals counts, at 7:30 PM it is named" "WORKING 7:00 PM | ETA 7:10 PM" "2026-12-01 19:30" "2026-12-01 19:00"
 # Peer-inbox 7 Nov (jingles 7:10 and 7:40 PM): WORKING with a finish time ("about H:MM PM") is busy until that time plus 15 minutes, then named.
 wf_fut=$(date -d '+30 min' '+%-I:%M %p'); wf_p5=$(date -d '-5 min' '+%-I:%M %p'); wf_p40=$(date -d '-40 min' '+%-I:%M %p')
