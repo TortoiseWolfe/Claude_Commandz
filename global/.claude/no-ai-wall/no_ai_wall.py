@@ -136,15 +136,97 @@ def _cd_lands_unknown(arg, cdpath):
 _MAX_CD_BASES = 400
 
 
-def _cd_bases(arg, curs, entries):
-    """Every folder a `cd arg` may leave the shell in, from each folder in curs. Home is always one: a bare `cd` goes home, and in a flat
-    list of words the word after it may belong to the next command (`cd; cat clientA/x`)."""
+_PLAIN_CD_OPERAND = re.compile(r"[^\s$`*?\[\]{}'\"\\~#=%!-][^\s$`*?\[\]{}'\"\\]*|~(?:/[^\s$`*?\[\]{}'\"\\]*)?")  # a word that starts with # is a comment: `cd #x` is a bare cd
+
+
+def _cd_operands(text):
+    """For each `cd` of a shell text, in order: the folder it names when it is a command of its own (it starts the command, outside every quote) and its one
+    operand is plain (no option, variable, substitution, glob, brace, quote, backslash, # or `~name`), else None. Case 4: a `cd /lane/work && cd sub` was
+    also read as a `cd` that went home (a bare `cd` does), so `sub` became `~/sub` and a `../` word named the home folder, which holds a listed folder.
+    The whole answer is None (every cd may go home, as before) when the text cannot be read with certainty: a backslash outside quotes, a comment, a
+    substitution, a heredoc, an open quote, or a `cd` word anywhere this reader does not count as a command (inside quotes or a nested script, after
+    `if`, `then`, `eval`, `time` or a variable assignment, as an argument): the words the caller holds and these commands could then disagree."""
+    segs = []
+    cur = ""
+    quote = None
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            cur += c
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\":
+                cur += text[i:i + 2]
+                i += 2
+                continue
+            if c == "`" or text.startswith("$(", i):
+                return None
+            cur += c
+            if c == '"':
+                quote = None
+        else:
+            if c in "\\`" or text.startswith(("$(", "<<"), i) or (c == "#" and (not cur or cur[-1].isspace())):
+                return None
+            if c in "'\"":
+                quote = c
+                cur += c
+            elif c in ";|&<>()\n":
+                segs.append(cur)
+                cur = ""
+            else:
+                cur += c
+        i += 1
+    if quote:
+        return None
+    segs.append(cur)
+    # A cd inside a loop, a case arm or a function body can run many times (`for i in 1 2 3 4; do cd ..; done` climbs four folders), and the caller adds
+    # one folder per cd: so any such word, or a `name()` definition, makes the whole text unreadable (blind review of case 4).
+    if re.search(r"\(\s*\)", text) or any(re.match(r"\s*(?:for|while|until|select|do|done|case|esac|function|\{|\})(?=[\s;]|$)", s) for s in segs):
+        return None
+    out = []
+    for seg in segs:
+        # only a space or a tab separates words for the shell: a no-break space or a carriage return is part of a word, so `cd\xa0x` is no cd here (and the \bcd\b count below then disagrees: None)
+        m = re.match(r"[ \t]*cd(?=[ \t]|$)(.*)$", seg, re.S)
+        if m:
+            rest = re.split(r"[ \t]+", m.group(1).strip(" \t"))
+            rest = [r for r in rest if r]
+            out.append(rest[0] if len(rest) == 1 and _PLAIN_CD_OPERAND.fullmatch(rest[0]) else None)
+    if len(re.findall(r"\bcd\b", text)) != len(out):
+        return None
+    return out
+
+
+def _cd_operand_known(ops, words, i, seen):
+    """True when the `cd` at words[i] (the seen-th `cd` word) is a command of its own whose plain operand is the next word, so it lands there and not at home."""
+    return ops is not None and seen < len(ops) and ops[seen] is not None and i + 1 < len(words) and words[i + 1] == ops[seen]
+
+
+def _trusted_cd_operands(text, words):
+    """_cd_operands(text) when it can be lined up with the `cd` words of `words`, else None. None also when CDPATH or a cd-changing option is unsure:
+    a plain `cd NAME` may then land somewhere other than ./NAME (cdable_vars sends `cd HOME` to $HOME)."""
+    if text is None:
+        return None
+    ops = _cd_operands(text)
+    if ops is None or len(ops) != list(words).count("cd") or _cdpath(text)[1] or _cdpath(" ".join(words))[1]:
+        return None
+    return ops
+
+
+def _cd_bases(arg, curs, entries, goes_home=True):
+    """Every folder a `cd arg` may leave the shell in, from each folder in curs. Home is always one unless goes_home is False (the `cd` is known to
+    name its folder): a bare `cd` goes home, and in a flat list of words the word after it may belong to the next command (`cd; cat clientA/x`).
+    A `cd` that fails leaves the shell where it was, so a known `cd` keeps the folders it started from too (`cd; cd gone; du .` is still in home)."""
     out = []
     for c in curs:
         out.append(expand(arg, c))
         if _plain_relative(arg):
             out.extend(expand(arg, e) for e in entries)
-    out.append(home())
+    if goes_home:
+        out.append(home())
+    else:
+        out.extend(curs)
     out = list(dict.fromkeys(out))
     return out if len(out) <= _MAX_CD_BASES else None  # None: too many to follow, and the caller must refuse rather than drop some
 
@@ -789,6 +871,8 @@ def _split_statements(text):
 
 
 _ASSIGN = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=((?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\})*)[ \t]*\Z")
+_ASSIGN_REF = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*[ \t]*\Z")
+_SHELL_SET_NAMES = {"PWD", "OLDPWD", "_", "RANDOM", "SECONDS", "LINENO", "SHLVL", "PPID", "UID", "EUID"}
 _BLOCK_START = re.compile(r"[ \t]*(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function|!|\{|\})(?![\w-])")
 # a statement that can bind a variable without naming it, or through a name held in another: `. file`, source, eval, read, mapfile, declare -n,
 # printf -v, getopts, let, a process substitution. The first one ends the trust in every value _resolve_vars knows.
@@ -855,20 +939,139 @@ def _subst(text, known):
     return "".join(out)
 
 
-def _resolve_vars(command):
+# Case 15 (1 Dec 2026, lane rule-g): the one argument of gh issue|pr --body or git commit -m written as `"$(cat <<'TAG' ... TAG)"` is a message, not code. Only this exact shape:
+# the command is first in its statement, every word before the option is plain (a word, or a quoted text with no $ ` or backslash), the heredoc tag is single-quoted (an
+# unquoted tag expands $( ) in the body), the first line equal to the tag (read line by line from the header's newline, the first body line too, as bash does) is the last line before `)"`, and cat prints it. The body is replaced by a plain `"x"` so the rest of the
+# wall reads the same command it would read for `--body "x"`.
+_MESSAGE_HEREDOC = re.compile(
+    r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*"
+    r"(?:gh[ \t]+(?:issue|pr)[ \t]+(?:create|comment|edit|close|review)|git(?:[ \t]+-C[ \t]+[^\s;&|<>`$()\"'\\]+)?[ \t]+(?:commit|tag|merge))"
+    r"(?:[ \t]+(?:[^\s;&|<>`$()\"'\\]+|\"[^\"$`\\\n]*\"|'[^'\n]*'))*?"
+    r"[ \t]+(?:-b|--body|-m|--message)(?:=|[ \t]+))"
+    r"\"\$\(cat[ \t]+<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n"
+    r"(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)\n\)\"",
+    re.DOTALL)
+
+
+# Case 3 (1 Dec 2026, hub): `cat > FILE <<'TAG' ... TAG` writes its body to FILE: the body is data. Only this shape: first in its statement, a plain FILE word that is a note (.md or .txt), a single-quoted
+# plain tag with nothing after it on the header line (a pipe or `;` after it would feed or follow the body), the body read line by line to the first line that is exactly TAG.
+_FILE_HEREDOC = re.compile(
+    r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*cat[ \t]*>>?[ \t]*(?P<file>[A-Za-z0-9_./~@+,:%-]+\.(?:md|txt))[ \t]*<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n)"
+    r"(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)(?=\n|\Z)")
+# Programs that only print, search or move about: a statement that starts with one cannot run the file the heredoc wrote (no shell, interpreter, xargs, find, rg --pre, sort -S
+# --compress-program ...).
+_QUIET_FIRST = {"echo", "printf", "cat", "grep", "egrep", "fgrep", "head", "tail", "wc", "cut", "tr", "nl", "ls", "cd", "pwd", "true", "false", ":", "date", "sleep", "mkdir", "touch"}
+
+
+def _fold_message_heredocs(command):
+    """Fold only a message heredoc that bash certainly reads as one: nothing before it may be able to change what its text means, so no earlier heredoc (`<<`, whose body
+    could end inside ours), backslash, backtick or odd quote. Otherwise the command is read whole, as before (PR 389 review). A `cat > FILE <<'TAG'` note body is folded the
+    same way, and only when the rest of the command cannot run FILE: no expansion that could build a command, and every other statement starts with a quiet program."""
+    def fold(m):
+        before = command[:m.start()]
+        # a `#` in the lead or before it starts a comment in bash: there is no heredoc then, and the lines the pattern took for a body are commands (PR 389 review round 3)
+        if "<<" in before or "\\" in before or "`" in before or "#" in before or "#" in m.group("lead") or not _quotes_closed(before):
+            return m.group(0)
+        return m.group("lead") + '"x"'
+
+    def fold_file(m):
+        command = m.string  # the text after the message folds, so the offsets agree
+        before = command[:m.start()]
+        if "<<" in before or "\\" in before or "`" in before or "#" in before or not _quotes_closed(before):
+            return m.group(0)
+        rest = command[:m.start()] + command[m.end():]
+        if re.search(r"\$\(|`|<\(|>\(|\$\{|<<|\\", rest) or command.count(m.group("file")) != 1:
+            return m.group(0)
+        for seg in _segments(rest):
+            first = re.match(r"[ \t]*([^\s;&|()<>\\'\"$]+)", seg)
+            if seg.strip() and (not first or first.group(1) not in _QUIET_FIRST):
+                return m.group(0)
+        return m.group("lead") + "x\n" + m.group("tag")
+    return _FILE_HEREDOC.sub(fold_file, _MESSAGE_HEREDOC.sub(fold, command))
+
+
+_BODY = object()  # stands for a heredoc's body among the statements _resolve_vars reads
+
+
+def _resolve_vars(command, in_groups=False):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
-    statements up to the first one that sits behind && || | & or inside a block, subshell or heredoc. The text a later check reads then names
-    the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text, is dropped
-    (it stays as `$NAME`, which the write check still fails closed on)."""
+    statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
+    (a pipeline or && chain on an earlier line does not stop the lines after it: they run whatever it did). The text a later check reads then names
+    the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text or names already known, is dropped
+    (it stays as `$NAME`; the write check fails closed on that only for a RELATIVE operand after a `cd $NAME`, and lets an operand that starts with `$` through).
+    A statement with ( ) or a backtick gets no value written in by default, because a subshell can assign a name its parent holds. evaluate reads the call a second
+    time with in_groups=True, which writes the parent's values into those statements too (the reading the wall made before PR 384), and refuses when either reading is
+    refused: `W=<wall>; (echo x > $W/no_ai_wall.py)` is caught by the second reading, `W=<safe>; (W=<wall>; cd $W; ...)` by the first."""
     if "$" not in command or "=" not in command:
         return command
-    known, out, collecting = {}, [], True
+    known, out, collecting, lead = {}, [], True, ""
     heredoc = _HEREDOC.search(command)
-    cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
-    head, tail = command[:cut], command[cut:]
-    for text, sep in _split_statements(head):
-        s = _subst(text, known)
-        m = _ASSIGN.match(s) if collecting and _ASSIGN.match(text) else None
+    body = after = None
+    if heredoc and len(_HEREDOC.findall(command)) == 1:
+        # Case 16 (1 Dec 2026, band-tracks): one heredoc, its body data to the parent shell, ended by its tag line; the lines after it run as plainly as the lines before it,
+        # so the values known up to the heredoc's own line still hold there (`cat > f <<'E' .. E` then `cd $L/x; cp ../a b` was refused for an unresolved $L).
+        nl = command.find("\n", heredoc.end())
+        # PR 389 review: only when the wall reads the heredoc exactly as bash does: the delimiter ends where the pattern ends (no quoted tail, no hyphen), and the `<<` is not
+        # inside quotes, after a backslash or in a comment (an odd quote, a backslash or a # anywhere before it means the text is not trusted).
+        before, nxt = command[:heredoc.start()], command[heredoc.end():heredoc.end() + 1]
+        if nxt not in ("", " ", "\t", ";", "&", "|", ")", "<", ">", "\n") or "\\" in before or "#" in before or before.count("'") % 2 or before.count('"') % 2:
+            nl = -1
+        tag = heredoc.group(2) if heredoc.group(2) is not None else heredoc.group(3) if heredoc.group(3) is not None else heredoc.group(4)
+        # PR 389 review round 3: an unquoted tag lets the parent shell expand the body (`${D:=x}` rebinds D), so its body is not data: only a quoted tag counts
+        if heredoc.group(2) is None and heredoc.group(3) is None:
+            nl = -1
+        if nl >= 0 and tag:
+            pos = nl + 1
+            while pos <= len(command):
+                end = command.find("\n", pos)
+                line = command[pos:] if end < 0 else command[pos:end]
+                if (line.lstrip("\t") if heredoc.group(1) else line) == tag:
+                    body, after = command[nl + 1:(len(command) if end < 0 else end + 1)], ("" if end < 0 else command[end + 1:])
+                    break
+                if end < 0:
+                    break
+                pos = end + 1
+    if body is not None:
+        head, tail = command[:nl + 1], ""
+        first = _split_statements(head)
+        if first and first[-1] == ("", ""):
+            first.pop()  # the heredoc's own line ends in the newline that the body follows
+        statements = first + [(_BODY, "")] + _split_statements(after)
+    else:
+        cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
+        head, tail = command[:cut], command[cut:]
+        statements = list(_split_statements(head))
+    for text, sep in statements:
+        if text is _BODY:
+            out.append(body)
+            continue
+        if re.search(r"[()`]", text) and not in_groups:
+            # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
+            # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
+            # statement in this reading: its $NAME stays as written. The write check does NOT fail closed on that (it lets an operand that starts with `$` through);
+            # the second reading, in_groups=True, writes the parent's values in and catches `W=<wall>; (echo x > $W/f)`. The rebind check below still ends the trust after it.
+            s = text
+        else:
+            s = _subst(text, known)
+        # An assignment is recorded only when it runs in the shell itself, every time: the statement before it did not end in && || | or & (1 Dec 2026, the
+        # sound-gate lane: `git status 2>&1|tail -1` on line one made every later assignment unknown, `cd $L` then landed nowhere the wall could read, and a
+        # call that touched nothing listed was refused whole). A line AFTER a pipeline or an && chain runs whatever the chain did, so it is as plain as a
+        # first line; the statement that sits behind a connector, and any assignment inside a block, subshell or heredoc, is still never recorded.
+        behind_connector = lead in ("&&", "||", "|", "&", "|&")
+        lead = sep
+        # an assignment whose value reads a name already known (`S=$W/step11` after `W=/abs/dir`) is as plain as one written out: the text is
+        # read after the substitution, so a name that is not known leaves its `$` behind and _ASSIGN refuses it
+        m = _ASSIGN.match(s) if collecting and not behind_connector and _ASSIGN_REF.match(text) else None
+        # blind review of this change: a value put together from a name is not recorded when a ~ sits anywhere but its first character (bash expanded the
+        # tilde where the other name was assigned, so S=/$W is //home/u/.., not /~/..); an assignment that ends in | or & runs in a subshell and changes nothing
+        # here; PWD, OLDPWD, _, RANDOM, SECONDS, LINENO and BASH_* change without the text naming them, and IFS changes how every later $NAME is split
+        if m and ((s != text and "~" in m.group(2)[1:]) or sep in ("|", "&", "|&") or m.group(1) in _SHELL_SET_NAMES or m.group(1).startswith("BASH")):
+            m = None
+        if m and m.group(1) == "IFS":
+            m = None
+        if re.match(r"[ \t]*IFS=", text):
+            known.clear()
+            collecting = False
         if m:
             known[m.group(1)] = m.group(2)
         else:
@@ -882,7 +1085,7 @@ def _resolve_vars(command):
                 # ${NAME:=..}, declare -n, read, export and every other form leave a bare mention behind and drop it
                 if re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", text)):
                     del known[name]
-        if sep in ("&&", "||", "|", "&") or _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
+        if _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
             collecting = False
         out.append(s + sep)
     out.append(tail)  # as written: a heredoc's child shell never sees a variable the parent did not export
@@ -1115,6 +1318,12 @@ def _search_of(prog, rest, cur, flag_in=False, unknown=False):
     return True, flag_in or not _names_a_root(ops, cur, unknown)
 
 
+_PLAIN_READERS = frozenset("ls cat head tail wc stat file echo printf basename dirname realpath readlink sort uniq cut tr date pwd true false".split())
+
+
+_PLAIN_TEXT_PROGRAMS = _PLAIN_READERS | {"cd", "grep", "egrep", "fgrep"}
+
+
 def _is_launcher_words(words):
     i = _skip_wrappers(words, scan=False)
     if i < len(words) and os.path.basename(words[i]) in ("bash", "sh"):
@@ -1228,10 +1437,21 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     cdpath = _cdpath(text)
     if heredocs is None:
         heredocs = {}  # {program: heredocs _strip_heredocs dropped for it}; none given means none were recognised
+    # case 17: with no substitution, process substitution, backtick or feeder (xargs, parallel) in the text, a plain listing or print cannot hand its
+    # words to a search; its operands are then only read, never walked, so they are left out of the roots a recursive search is judged on
+    # Also off when anything could read its roots from stdin or a file or a variable: a `$` anywhere, a loop or `read`/`mapfile`, or an option that
+    # takes a list of roots (-T, --files-from, --files0-from, -files0-from, --from-file, -I).
+    # Fail closed (security review): no list of option spellings. Words are dropped only when EVERY command of the text is a plain reader, `cd`, or grep (grep names
+    # roots only as operands: no option reads a root list from stdin or a file), so no tar, zip, du, find, rg, git or interpreter can take a listing's output as roots.
+    # A script read inside another (nested) never drops words: the text that holds it may pipe a listing into it.
+    plain_text = (not nested and not re.search(r"\$|`|<\(|>\(|<<|<[ \t]*[^ \t&]|\b(?:read|mapfile|readarray|while|for|until)\b", text)
+                  and all(c and not c[0][1] and os.path.basename(c[0][0]) in _PLAIN_TEXT_PROGRAMS and not any(os.path.basename(w) in _FEEDERS for w, q in c)
+                          for c in cmds))
     for k, cmd in enumerate(cmds):
         ws = [w for w, q in cmd]
         if _is_launcher_words(ws):
             continue
+        words_from = len(words)
         words.extend(ws)
         if ws[0] == "cd" and not cmd[0][1]:
             arg = next((a for a in ws[1:] if a == "-" or not a.startswith("-")), None)
@@ -1244,6 +1464,8 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
                 cur = None if "$" in new else new  # a variable the wall cannot read lands in a folder it cannot name, as in bash_writes_guarded
             continue
         if os.path.basename(ws[0]) in ("echo", "printf") and not cmd[0][1]:
+            if plain_text:
+                del words[words_from:]  # case 17: what a print shows is text, not a root
             continue
         # a quoted or escaped xargs is still xargs (`\xargs`, `x'a'rgs`): the shell runs the program the words spell
         xargs = any(os.path.basename(w) in _FEEDERS for w, q in cmd)
@@ -1255,6 +1477,7 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
         # a search cut off from its words by a substitution can be handed a flag by it: `grep $(echo -r) x DIR` (issue 160)
         flag_in = (xargs and not _xargs_input_is_flagfree(cmds, meta, k)) or cut[k]
         prog_at = _skip_wrappers(ws, scan=False)
+        cmd_rec = False
         for i, (w, q) in enumerate(cmd):
             behind_wrapper = not re.search(r"\s", w) and _known_program(w) and any(os.path.basename(p) in _WRAPPERS for p, pq in cmd[:i] if not pq)
             if q and i != prog_at and i != 0 and not behind_wrapper:
@@ -1301,8 +1524,11 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
                     not (x.startswith("-") or _fixed_place(x)) for x in rest))):
                 return None  # a recursive search that names no root walks the folder the text cannot name: the wide reading. One that names its own roots (even if a substitution may add a flag) is judged on them below, as before issue 139
             recursive = recursive or rec
+            cmd_rec = cmd_rec or rec
             if walks:
                 folders.append(cur or cwd)  # the unknown folder is guessed as the starting one only here, where the search also names roots
+        if plain_text and not cmd_rec and not cmd[0][1] and _program_of(cmd)[0] in _PLAIN_READERS and not _sets_a_variable_for(cmd):
+            del words[words_from:]  # case 17: a listing or a print names a folder it only reads, never one a recursive search walks
     return recursive, folders, words
 
 
@@ -1385,7 +1611,8 @@ def bash_hits(command, cwd, paths):
     cwd = _cwd_after_leading_cd(command, cwd or os.getcwd())
     runner_bodies = []
     receivers = {}
-    info = _searches(_strip_heredocs(command, runner_bodies, receivers), cwd, bodies=runner_bodies, heredocs=receivers)
+    stripped = _strip_heredocs(command, runner_bodies, receivers)
+    info = _searches(stripped, cwd, bodies=runner_bodies, heredocs=receivers)
     if info is None:
         segs = _segments(command)
         if any(_is_launcher(seg) for seg in segs):
@@ -1406,10 +1633,10 @@ def bash_hits(command, cwd, paths):
             if not _SEARCH_WORD.search(lit):
                 continue
             sub = _searches(lit, cwd, nested=True)
-            r = _info_hit(sub, cwd, paths) if sub is not None else _bash_hits_wide(lit, cwd, paths)
+            r = _info_hit(sub, cwd, paths, lit) if sub is not None else _bash_hits_wide(lit, cwd, paths)
             if r:
                 return r
-    return _info_hit(info, cwd, paths)
+    return _info_hit(info, cwd, paths, stripped)
 
 
 _SEARCH_WORD = re.compile(r"\b(?:grep|egrep|fgrep|zgrep|rg|ag|ack|fd|fdfind|find|tree|du|ls|locate|plocate|mlocate)\b")
@@ -1435,13 +1662,16 @@ def _code_commands(code):
     return out
 
 
-def _info_hit(info, cwd, paths):
-    """The listed path or folder a parsed search (_searches' answer) walks into, as (entry, "root"), or None."""
+def _info_hit(info, cwd, paths, text=None):
+    """The listed path or folder a parsed search (_searches' answer) walks into, as (entry, "root"), or None. text: the shell text the answer was read from,
+    which says which `cd` names its folder (case 4); without it every cd may go home."""
     recursive, folders, words = info
     if not recursive:
         return None
     curs = [cwd]  # every folder the text may have changed into (issue 139: CDPATH, and the home folder after a bare cd)
     entries = _cdpath(" ".join(words))[0]
+    ops = _trusted_cd_operands(text, words)  # None: the reader and the words do not agree on which words are a cd, so every cd may go home, as before
+    seen = 0
     for i, w in enumerate(words):
         for base in dict.fromkeys(curs + [cwd]):
             for piece in [w] + [p for p in re.split(r"[=:,]", w) if p and p != w]:
@@ -1452,8 +1682,10 @@ def _info_hit(info, cwd, paths):
                     hit = paths.contains(cand, base)
                     if hit:
                         return hit, "root"
+        if w == "cd":
+            seen += 1
         if w == "cd" and i + 1 < len(words):
-            curs = _cd_bases(words[i + 1], curs, entries)
+            curs = _cd_bases(words[i + 1], curs, entries, not _cd_operand_known(ops, words, i, seen - 1))
             if curs is None:  # too many folders to follow: refuse
                 return (paths.entries[0].raw, "root") if paths.entries else None
     for folder in folders:  # a search with no folder named walks the working folder
@@ -1496,6 +1728,8 @@ def _bash_hits_wide(command, cwd, paths, searching=True, walk_cwd=True):
 
     curs = [cwd]  # every folder the text may have changed into (issue 139: CDPATH, and the home folder after a bare cd)
     entries = _cdpath(command)[0]
+    ops = _trusted_cd_operands(command, words)  # None: the reader and the words do not agree on which words are a cd, so every cd may go home, as before
+    seen = 0
     i = 0
     while i < len(words):
         w = words[i]
@@ -1503,8 +1737,10 @@ def _bash_hits_wide(command, cwd, paths, searching=True, walk_cwd=True):
             r = check(w, base)
             if r:
                 return r
+        if w == "cd":
+            seen += 1
         if w == "cd" and i + 1 < len(words):
-            curs = _cd_bases(words[i + 1], curs, entries)
+            curs = _cd_bases(words[i + 1], curs, entries, not _cd_operand_known(ops, words, i, seen - 1))
             if curs is None:  # too many folders to follow: refuse
                 return (paths.entries[0].raw, "path") if paths.entries else None
         i += 1
@@ -2223,6 +2459,293 @@ def _quoted_text_as_text(command, messages_only=False):
     return "".join(out)
 
 
+_SEARCH_PROGRAMS = {"grep", "egrep", "fgrep", "rg"}
+_SHELL_ACTED_NAMES = {"PATH", "ENV", "BASH_ENV", "CDPATH", "IFS", "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "GLOBIGNORE", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH",
+                      "BASH_XTRACEFD", "FUNCNEST", "TMOUT", "MAIL", "MAILPATH", "HISTFILE", "OLDPWD", "PWD", "SHELL", "TMPDIR", "GREP_OPTIONS", "GREP_COLORS", "RIPGREP_CONFIG_PATH"}
+_SEARCH_FLAGS = {"grep": set("EFGPrRhHiIlLnoqsvwxzcaUTb"), "egrep": set("EFGPrRhHiIlLnoqsvwxzcaUTb"), "fgrep": set("EFGPrRhHiIlLnoqsvwxzcaUTb"), "rg": set("inoNlIvwxsSuUhHFLpq")}
+_SEARCH_LONG_FLAGS = {"--recursive", "--dereference-recursive", "--extended-regexp", "--fixed-strings", "--perl-regexp", "--only-matching", "--no-filename", "--with-filename",
+                      "--ignore-case", "--no-ignore-case", "--count", "--line-number", "--files-with-matches", "--files-without-match", "--invert-match", "--no-messages",
+                      "--quiet", "--silent", "--text", "--word-regexp", "--line-regexp", "--null-data", "--no-heading", "--heading", "--hidden", "--no-ignore"}
+
+
+def _statement_words(command):
+    """The text as a list of commands, each a list of words, each word a list of (kind, start, end) pieces: 'p' plain, 's' one single-quoted text, 'd' one double-quoted text
+    (quotes included). None when the text cannot be read with certainty: a backslash, a backtick or `$(` or `${` or a parenthesis outside single quotes, a heredoc, a comment
+    word, an unclosed quote, or an expansion or escape inside double quotes that could hide a quote mark."""
+    stmts, words, segs = [], [], []
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if c in " \t":
+            if segs:
+                words.append(segs)
+                segs = []
+            i += 1
+        elif c in ";&|\n":
+            if segs:
+                words.append(segs)
+                segs = []
+            if words:
+                stmts.append(words)
+                words = []
+            i += 1
+        elif c in "'\"":
+            if i and command[i - 1] == "$":
+                return None  # $'..' and $".." end where bash says, not at the next quote mark
+            j = command.find(c, i + 1)
+            if j < 0:
+                return None
+            if c == '"' and re.search(r"\\|`|\$\(|\$\{", command[i + 1:j]):
+                return None
+            segs.append(("s" if c == "'" else "d", i, j + 1))
+            i = j + 1
+        elif c in "\\`()" or command.startswith("<<", i) or command.startswith("$(", i) or command.startswith("${", i) or (c == "#" and not segs):
+            return None
+        else:
+            if segs and segs[-1][0] == "p" and segs[-1][2] == i:
+                segs[-1] = ("p", segs[-1][1], i + 1)
+            else:
+                segs.append(("p", i, i + 1))
+            i += 1
+    if segs:
+        words.append(segs)
+    if words:
+        stmts.append(words)
+    return stmts
+
+
+def _search_spans(command, words):
+    """The (start, end) of each pattern text inside one plain search statement, or [] when any word of the statement cannot be placed with certainty. The whole statement is
+    read to its end first: GNU grep and rg take their options anywhere, so a quoted word read as the pattern may turn out to be a file once a later -e, --regexp or -f shows up
+    (blind review), and a quoted word that starts with "-" is still an option. After `--` every word is an operand, the first of them the pattern."""
+    def raw(w):
+        return command[w[0][1]:w[-1][2]]
+    def inner(seg):
+        return (seg[1] + 1, seg[2] - 1)
+    flags = _SEARCH_FLAGS[raw(words[0])]
+    spans, positional = [], False
+    want = have = dd = False  # want: the next word is the value of -e / --regexp; have: a pattern is known, so a plain word is a file; dd: after `--`
+    for w in words[1:]:
+        t = raw(w)
+        if re.search(r"[<>]", t) and not all(k in "sd" for k, _, _ in w):
+            return []
+        pure = len(w) == 1 and w[0][0] in "sd" and not (w[0][0] == "d" and "$" in command[w[0][1]:w[0][2]])
+        if want:
+            if not pure:
+                return []
+            spans.append(inner(w[0]))
+            want, have = False, True
+            continue
+        if not dd and w[0][0] == "p" and t.startswith("-") and t != "-":
+            if t == "--":
+                dd = True
+                continue
+            if t.startswith("--"):
+                name, _, val = t.partition("=")
+                if name == "--regexp":
+                    if positional:
+                        return []
+                    if val and len(w) == 2 and w[1][0] in "sd" and pure_value(command, w[1]):
+                        spans.append(inner(w[1]))
+                        have = True
+                        continue
+                    if not val and len(w) == 1:
+                        want = True
+                        continue
+                    return []
+                if name in _SEARCH_LONG_FLAGS and not val:
+                    continue
+                return []
+            letters = t[1:]
+            if all(ch in flags for ch in letters):
+                continue
+            if letters == "e" or (letters.endswith("e") and all(ch in flags for ch in letters[:-1])):
+                if positional:
+                    return []
+                want = True
+                continue
+            return []
+        if not dd and w[0][0] in "sd" and command[w[0][1] + 1:w[0][1] + 2] == "-":
+            return []  # a quoted word that starts with "-" is an option to grep and rg
+        if have:
+            continue  # a file operand
+        if pure:
+            spans.append(inner(w[0]))
+            positional = True
+        have = True
+    return [] if want else spans
+
+
+def _blank_search_patterns(command):
+    """The command with the pattern of each plain `grep`, `egrep`, `fgrep` and `rg` made to one letter inside its quotes (hub cases 1 and 2, 1 Dec): a search program
+    reads its pattern as text, never opens it as a path or runs it, so `grep -o -E 'W8.{0,6}/home[^ `)]+' f` names no folder `/home`, and a backtick inside single quotes is not
+    a command. Only a pattern the text itself marks as one is blanked: the first word after flags that take no value (a bare `-A 3`, `-f FILE`, `-g GLOB` or an unknown long option
+    ends the reading of that command), or the value of -e / --regexp; and only when it is one single-quoted text, or one double-quoted text with no `$` (an unquoted word may be
+    glob-expanded into files, so it stays as written). A text that cannot be read with certainty comes back unchanged."""
+    if not re.search(r"\b(?:grep|egrep|fgrep|rg)\b", command):
+        return command
+    stmts = _statement_words(command)
+    if stmts is None:
+        return command
+    spans = []
+    for words in stmts:
+        if command[words[0][0][1]:words[-1][-1][2]] and command[words[0][0][1]:words[0][-1][2]] in _SEARCH_PROGRAMS:
+            spans.extend(_search_spans(command, words))
+    if not spans:
+        return command
+    out = list(command)
+    for a, b in spans:
+        for k in range(a, b):
+            out[k] = "x"
+    blanked = "".join(out)
+    # The program's name can be trusted only where the quote reader trusts it (a `hash -p /bin/bash grep`, an alias, a function or a profile-defined first word could make
+    # `grep` run its pattern as code): with the patterns blanked, every statement must start with a program that is a file on disk and nothing may bind a name out of sight.
+    # A statement of plain assignments alone (`B=/dir;`) binds a name and runs nothing; only a name the shell itself acts on (PATH, ENV, IFS ...) or a value with an expansion keeps it unread.
+    def _plain_assignments(s):
+        ws = s.split()
+        return bool(ws) and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=~?[A-Za-z0-9_./@+,:%-]*", x) and x.split("=")[0] not in _SHELL_ACTED_NAMES for x in ws)
+    if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(blanked)):
+        return command
+    return blanked
+
+
+def pure_value(command, seg):
+    """True for a quoted piece that is safe to blank as a pattern: single-quoted, or double-quoted with no `$`."""
+    return seg[0] == "s" or (seg[0] == "d" and "$" not in command[seg[1]:seg[2]])
+
+
+def _tail_can_name_guarded_file(tail, extra=()):
+    """True when a last path part (quotes already removed) can be the name of a wall file, the no-AI list or a settings*.json, or of one of `extra`: spelled out, as a brace
+    list (`no_ai_wall.{py,sh}`) or as a glob (`no_ai_wal?.py`, `*.py`, `[a-z]*`) that would match one. A list too long to expand counts as a match."""
+    names = {os.path.basename(f) for f in protected_files()} | {"settings.json", "settings.local.json"} | set(extra)
+    cands, complete = _brace_expand(tail)
+    if not complete:
+        return True
+    for c in cands:
+        if c in names or fnmatch.fnmatchcase(c, "settings*.json"):
+            return True
+        if re.search(r"[*?\[]", c) and any(fnmatch.fnmatchcase(n, c) for n in names):
+            return True
+    return False
+
+
+def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=False, sources=None):
+    """True when a copy, move or link names a wall file as a source and its destination holds a variable the text could not resolve (`cp x/no_ai_wall.py $D/`: $D may be
+    the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review).
+    A source counts when its last part can name a wall file, the list or a settings*.json, spelled out or as a brace list or glob; and, for a recursive copy or a move (`recursive`),
+    when it is the wall's own folder or a `.claude` folder, which hold those files. (Review items a to d of PR 389: `mv -t D SRC` is judged by the caller, which passes the
+    folder named by the option as `dests`.)"""
+    if not any("$" in _HOME_VAR.sub("", d) for d in dests):
+        return False
+    folders = {os.path.basename(wall_dir().rstrip("/")), ".claude"} if recursive else set()
+    for o in operands:
+        if o in (dests if sources is None else ()) or (sources is not None and o not in sources):
+            continue
+        plain = re.sub(r"[\"'\\]", "", o)
+        tail = plain.rstrip("/").rsplit("/", 1)[-1]
+        if "$" in _HOME_VAR.sub("", tail):
+            return True  # the last part is a variable (`x/$N`): its value could be a wall file or folder (security review of the first version of this fix)
+        if tail in folders or _tail_can_name_guarded_file(tail):
+            return True
+        if recursive and (tail in (".", "..", "") or contents_only == "all" or (contents_only == "slash" and plain.endswith("/"))):
+            return True  # `dir/.`, `..`, `/` and rsync's `dir/` copy what is IN the folder, so its own name never shows
+    return False
+
+
+def _var_names_a_guarded_file(a):
+    """True for a write operand that begins with, or holds, a variable the text could not resolve (`$W/no_ai_wall.py`, `${W}/settings.json`) and whose last part is
+    the name of a wall file, the no-AI list or a settings*.json, spelled out, split by quotes (`no_ai_w""all.py`), as a brace list (`no_ai_wall.{py,sh}`) or as a glob
+    (`no_ai_wal?.py`, `*.py`) that would match one. The value may be anything (an assignment behind && or || is never recorded, nor one inside ( .. ), after
+    `export`, or from a heredoc's line on), so the write is refused rather than guessed (blind review of PR 384, second round; PR 389 review). $HOME is known and is
+    judged by its path, so it does not count here (`$HOMEX` is another variable and does). A bare `$W` or a last part that is itself a variable is not judged."""
+    if "$" not in _HOME_VAR.sub("", a):
+        return False
+    return _tail_can_name_guarded_file(re.sub(r"[\"'\\]", "", a).rstrip("/").rsplit("/", 1)[-1])
+
+
+_STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "command", "builtin", "exec", "nohup", "env", "sudo", "xargs"}
+_LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
+
+
+def _quotes_closed(text):
+    """True when `text` ends outside every quote, read the way bash does for text with no backslash: inside '..' only a ' ends it, inside ".." only a " does."""
+    state = ""
+    for ch in text:
+        if state == "'":
+            if ch == "'":
+                state = ""
+        elif state == '"':
+            if ch == '"':
+                state = ""
+        elif ch in "'\"":
+            state = ch
+    return state == ""
+
+
+def _launcher_var_folder(arg, command):
+    """The folder a `cd $CLAUDE_NAME[/plain/path]` names, or None. Hub case (roadmap post, 1 Dec): `cd $CLAUDE_JOB_DIR/tmp && ... > facts.txt` was read as a cd to
+    an unknown folder, so the relative `facts.txt` was refused as a possible write into the wall's folder. Only a name Claude Code's launcher sets (CLAUDE_...) counts,
+    only when the command never assigns or reads it any other way (every word NAME is a plain $NAME or ${NAME}: no NAME=, read, export, printf -v, ${NAME:=}, env NAME=;
+    no eval, source or dot command, which could set one out of sight), and only when the hook's own environment holds an absolute folder for it with nothing dynamic in it.
+    The folder is then judged like any other cd target (a wall folder is refused as before). Anything else stays unknown and refused."""
+    m = _LAUNCHER_VAR_CD.match(arg)
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    value = os.environ.get(name) or ""
+    if not value.startswith("/") or re.search(r"[$`\\\s*?\[\]{}'\"<>|&;()!~#]", value) or "\x00" in value:
+        return None
+    # A whitelist, not a list of bad shapes (two blind reviews): the name may stand only as an UNQUOTED `cd $NAME` or `cd ${NAME}` at the start of a statement, and the text
+    # holds nothing that could run a second shell or bind a name out of sight: no heredoc, command or process substitution, backtick, shell, env, xargs, exec, eval,
+    # source, find -exec, git -c, or an interpreter's -c / -e string (a cd or an assignment inside one runs in a child, and the hook would judge it with the parent's value).
+    # The one heredoc read as data: `cat > FILE <<'TAG'` (a QUOTED plain tag, nothing else on that line) up to the first line that is exactly TAG. bash's delimiter is the tag as
+    # quoted, so `<<EOF-1`, `<<"E"OF`, an unquoted tag and `<<'EOF' | bash` do not match, keep their `<<`, and end the trust. It is stripped only when the header is surely a
+    # statement of its own: nothing before it holds `<<`, `#`, a backslash, a backtick or an odd count of quote marks (a `;` inside a comment or an open quote starts nothing).
+    def _strip_heredoc(m):
+        before = m.string[:m.start()]
+        if re.search(r"<<|#|\\|`", before) or not _quotes_closed(before):  # a quote scanner, not a count: a `'` inside "..." leaves bash where an even count says it is closed (4th review)
+            return m.group(0)
+        return m.group(1)
+    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:[^\n]*\n)*?\2(?=\n|\Z)", _strip_heredoc, command)
+    # Nothing that could run a second shell or bind a name out of sight may stand anywhere in the text: no substitution, backtick, heredoc left over, `${NAME:-..}` modifier,
+    # shell, env, xargs, exec, eval, source or the like, and no inline-program interpreter (awk, sed and friends at all; python, perl, ruby, php, node, git, make with any option
+    # before the script or subcommand: -c, -e, -r, --eval, --print, -c core.x=y), and no find -exec.
+    # `$'..'`, `$".."`, `$[..]` and `$_` can spell or evaluate a name (an array subscript is arithmetic and assigns), so only `${NAME}` itself may follow a `${`
+    if re.search(r"\$\(|`|<<|[<>]\(|\$['\"\[_]|\$\{(?!" + name + r"\})"
+                 r"|(?<![\w.-])(?:bash|sh|zsh|dash|ksh|env|xargs|exec|eval|source|nohup|sudo|timeout|command|builtin|ssh|tmux|screen|script|watch|parallel|flock|chroot|nice|ionice|setsid|stdbuf|unshare|docker"
+                 r"|awk|gawk|mawk|nawk|sed|ed|ex|vi|vim|nvim|emacs|perl6|expect|osascript)(?![\w-])"
+                 r"|(?<![\w.-])(?:python[\d.]*|perl|ruby|php|node|nodejs|deno|bun|lua|tclsh|git|make|gmake|find)(?![\w-])[ \t]+-"
+                 r"|\s-(?:exec|execdir|ok|okdir)\b", re.sub(r"(python[\d.]*)(?:[ \t]+-[IBuEsS]+(?=[ \t]))+", r"\1", command)):
+        return None
+    allowed = len(re.findall(r"(?:^|[;&|\n])[ \t]*cd[ \t]+\$(?:" + name + r"(?![A-Za-z0-9_])|\{" + name + r"\})", command))
+    raw_words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", command))
+    if allowed < 1 or allowed != raw_words:
+        return None
+    # `2>&1` is a redirect, not a statement end
+    text = re.sub(r"\d*>&\d*-?|&>>?", " ", _quoted_text_as_text(command))
+    # a lone `.` is the dot command only where a statement can start; `ls .` has it as an argument
+    def _arg_dot(m):
+        prev = re.search(r"(\S+)$", m.string[:m.start()]).group(1)
+        return m.group(0) if prev in _STATEMENT_WORDS or prev[-1] in ";&|({`" else m.group(1) + "_"
+    text = re.sub(r"(?<=\S)([ \t]+)\.(?=\s|$)", _arg_dot, text)
+    # the same trust rules _resolve_vars holds for a variable the text assigns: no statement that can bind a name without writing it (. source eval read declare export
+    # printf -v let ...), and every statement starts with a program that is a file on disk (a function or alias from a profile could rebind it)
+    if _UNSEEN_REBIND.search(text) or not all(_first_word_is_child_only(s) for s in _segments(text)):
+        return None
+    flat = re.sub(r"[\\'\"]", "", text)  # a name split by quotes or a backslash (CLAUDE_JOB_""DIR=) still names the variable
+    if len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", flat)) != allowed or re.search(r"CLAUDE_ENV_FILE|shell-snapshots", command):
+        return None
+    # The Bash tool sources its shell snapshot and CLAUDE_ENV_FILE before every command, and the hook cannot see what they hold: a non-empty env file ends the trust.
+    envfile = os.environ.get("CLAUDE_ENV_FILE")
+    if envfile:
+        try:
+            if os.path.getsize(envfile) > 0:
+                return None
+        except OSError:
+            return None
+    return value.rstrip("/") + (m.group(3) or "")
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -2233,8 +2756,8 @@ def bash_writes_guarded(command, cwd):
     cdpath = _cdpath(command)
     places = guarded_places()
 
-    def unknown(a):  # a relative operand after a directory change the text cannot resolve: it fails closed
-        return cur is None and not a.startswith(("/", "~", "$"))
+    def unknown(a):  # a relative operand after a directory change the text cannot resolve: it fails closed; so does an unresolved $NAME naming a wall file
+        return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
 
     command = _quoted_text_as_text(command)  # a `>` inside the quoted pattern of a grep, or in a cat heredoc's body, is text
     for seg in _segments(command.replace(">|", ">")):  # `>|` is a plain redirect; the pipe split would cut it in two
@@ -2254,6 +2777,8 @@ def bash_writes_guarded(command, cwd):
                 cur = None
             elif arg is None or arg == "~":
                 cur = home()
+            elif (launcher := _launcher_var_folder(arg, command)):
+                cur = expand(launcher, cur or start)  # `cd $CLAUDE_JOB_DIR/tmp`: judged as the folder it names, like any other
             elif _cd_lands_unknown(arg, cdpath):
                 cur = None  # CDPATH (or a related option, or a ~name) may send the cd to a folder not under the working one (issue 139)
             elif cur is None and not arg.startswith(("/", "~", "$")):
@@ -2273,8 +2798,8 @@ def bash_writes_guarded(command, cwd):
         operands = [a for a in args if a and not (a.startswith("-") and "/" not in a)]
         base = seg_cur or start
 
-        def lost(a):  # no known working folder for this segment, and the operand is relative
-            return seg_cur is None and not a.startswith(("/", "~", "$"))
+        def lost(a):  # no known working folder for this segment, and the operand is relative; or an unresolved $NAME names a wall file
+            return (seg_cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
 
         if prog in _DEST_LAST_PROGRAMS:
             flags = _short_flags(args)
@@ -2296,6 +2821,10 @@ def bash_writes_guarded(command, cwd):
             reach = places if (recursive or prog == "ln" or every) else [p for p in places if os.path.isfile(p) or os.path.islink(p)]
             if any(lost(d) or _touches(d, base, reach, folders=True, is_dir=bool(targets)) for d in dests):
                 return True
+            real_dest = targets or operands[-1:]  # with -T or --delete every operand is a destination above, but only the last (or the -t folder) is one here
+            contents = "all" if ("T" in flags or any(a.startswith("--no-t") for a in args)) else ("slash" if prog == "rsync" else "")  # -T copies what is IN the source; so does rsync's `dir/`
+            if _wall_file_into_unresolved(operands, dests, recursive, contents, [o for o in operands if o not in real_dest]):
+                return True
             continue  # the sources of a copy are only read
         if prog in _FIND_PROGRAMS and any(a in _FIND_WRITE_ACTIONS for a in args):
             roots = list(operands)  # a root, or the file an action writes
@@ -2308,6 +2837,8 @@ def bash_writes_guarded(command, cwd):
         if _INLINE_PROGRAM.match(prog) and any(a in ("-c", "-e", "-r", "-E", "--eval") for a in args):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
+        if prog == "mv" and _wall_file_into_unresolved(operands, _copy_targets(prog, args) or operands[-1:], True):
+            return True
         if prog in _WRITE_PROGRAMS and any(lost(a) or _touches(a, base, places) for a in operands):
             return True  # `mv ~/.claude/hooks /tmp/x` or `rm -r ~/.claude` unguards the wall as surely as editing a file
         if prog in ("sed", "gsed", "perl", "ruby") and any(a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--") and "i" in a) for a in args):
@@ -2449,6 +2980,57 @@ def _cd_target(seg, words, here, list_dirs):
 
 
 _CD_WORDS = ("cd", "pushd", "popd")
+_NOT_A_PLAIN_FOLDER = re.compile(r"[$`()*?\[\]{}!\\]|^~[^/]")  # built at run time, a glob, a brace word, or another user's home: the reader cannot say which folder it is
+
+
+_GIT_PLAIN_FLAGS = ("--no-pager", "-p", "--paginate", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs")
+_GIT_PLAIN_CONFIG = re.compile(r"^[A-Za-z][\w.-]*=[\w./:@%+,-]*$")
+_MAKE_PLAIN_FLAGS = ("-n", "-k", "-s", "-B", "-q", "-w", "-i", "-r", "-R", "-S", "-j")
+
+
+def _literal_chdir_folders(seg, words, here):
+    """The folders a git or make command is in after its own `-C DIR` options (DIR read like a cd: each one relative to the one before, for this command
+    only), or None when the reader cannot say, and the caller then keeps the wide reading (the session folder, the home folder and the list's folder all
+    possible). Hub case 7, 30 Nov 2026: `git -C DIR add FILE` and `make -C DIR` run in DIR and nowhere odd; env, tar, rsync and any other program with a -C or
+    --chdir word stay None (`env -C d cat f` runs the program in a folder the reader does not follow).
+    The command is read only when every word in front of what git or make does is one this function knows (the blind review of the fix found a way past each loose
+    reading): git's options up to its subcommand are -C DIR, -c name=value (a plain pair), and a short list of plain flags, so --git-dir, --work-tree, --namespace and
+    any other option are None; make's words are -C DIR, a few plain flags, and plain targets or VAR=value words, so -f, -I, -o, -W, a bundled or attached -C (-kC d, -C/d),
+    --directory and its short spellings, and a bare -- are None. A word with a blank, a folder built at run time ($, a backtick, a substitution, a glob, a brace,
+    ~user), an empty one, or one with a .. part (git and make follow a link before .., a cd does not) is None. seg is the command's text: the reader drops the
+    `$(` of a substitution from its words."""
+    prog = words[0]
+    if prog not in ("git", "make", "gmake"):
+        return None
+    folders = set(here)
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w == "-C":
+            dest = words[i + 1] if i + 1 < len(words) else ""
+            # (the text is looked at only here: a git commit message with a $( in it has no -C to read)
+            if not dest or _NOT_A_PLAIN_FOLDER.search(dest) or re.search(r"\s", dest) or ".." in dest.split("/") or re.search(r"[$`]|[<>]\(", seg):
+                return None
+            folders = {expand(dest, f) for f in folders}
+            i += 2
+        elif prog == "git":
+            if w == "-c":
+                if i + 1 >= len(words) or not _GIT_PLAIN_CONFIG.match(words[i + 1]) or words[i + 1].lower().startswith(("core.worktree", "core.gitdir", "include")):
+                    return None
+                i += 2
+            elif w.startswith("-"):
+                if w not in _GIT_PLAIN_FLAGS:
+                    return None
+                i += 1
+            else:
+                break  # the subcommand: what follows are its own options (`git commit -C HEAD` reuses a message, `git log -C` finds copies)
+        else:
+            if re.search(r"\s", w) or (w.startswith("-") and not (w in _MAKE_PLAIN_FLAGS or re.fullmatch(r"-j\d+", w))):
+                return None
+            i += 1
+    return folders
+
+
 _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "nohup")
 
 
@@ -2481,13 +3063,19 @@ def _list_read_by_relative_name(command, cwd, files):
             if not unsure:
                 known |= here
             continue
-        if any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in words):
-            here = here | {home()} | set(list_dirs)  # `env -C d cat f`: the program runs in a folder the reader does not follow
+        seg_here = here
+        if words[0] in ("git", "make", "gmake") or any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in words):  # (git and make always: --git-dir and -C/dir move them too)
+            moved = _literal_chdir_folders(seg, words, here)
+            if moved is None:
+                here = here | {home()} | set(list_dirs)  # `env -C d cat f`: the program runs in a folder the reader does not follow
+                seg_here = here
+            else:
+                seg_here = moved  # `git -C DIR add f`, `make -C DIR`: DIR is a plain folder, read like a cd, for this command only (hub case 7, 30 Nov 2026)
         if words[0] in _READ_ONLY_PROGRAMS and not re.search(r"[`$(){}]", seg):
             continue  # `ls -la no-ai-paths.txt` after a cd: a listing, a size or a hash, as the plain form is allowed
         if words[0] in _FIND_PROGRAMS:
             continue  # its words are name patterns (`find -name '*.py'`), not files it reads; -exec, -delete and the like are the write check's
-        for folder in here:
+        for folder in seg_here:
             if any(os.path.basename(f) in seg and os.path.dirname(os.path.normpath(f)) == folder for f in files):
                 hit = True
             # every word, the first too: the reader drops a redirect sign, so `<afa/x cat` and `exec <f` start with the file and not the program
@@ -2713,15 +3301,20 @@ def evaluate(payload, paths=None):
                     return r
         return None
     if tool == "Bash":
-        command = _resolve_vars(str(ti.get("command") or ""))  # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed
+        raw = _blank_search_patterns(_fold_message_heredocs(str(ti.get("command") or "")))
+        # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
+        # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
+        resolved = [_resolve_vars(raw)]
+        resolved.extend(x for x in (_resolve_vars(raw, in_groups=True),) if x not in resolved)
         # Every text the shell may run (issue 187): as written, with `${HOME:0}` and its kind read as `$HOME` and as their operand, and each of those
         # with its brace words written out (the shell makes two paths of `{a,b}`). A brace list cut short or left unexpanded is refused, never judged part by part.
         texts = []
-        for variant in _home_variants(command):
-            written, whole = _brace_expanded(variant)
-            if not whole:
-                return deny_protected()
-            texts.extend(x for x in (variant, written) if x and x not in texts)
+        for command in resolved:
+            for variant in _home_variants(command):
+                written, whole = _brace_expanded(variant)
+                if not whole:
+                    return deny_protected()
+                texts.extend(x for x in (variant, written) if x and x not in texts)
         for command in texts:
             r = bash_hits(command, cwd, paths)
             if r:

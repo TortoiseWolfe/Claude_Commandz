@@ -68,7 +68,20 @@ SENS_RES = [
     r"gcloud/[^\s'\"]*\.json",
 ]
 SENS = [(n, re.compile(r)) for n, r in zip(SENSITIVE, SENS_RES)]
-ENV_RE = re.compile(r"(?<![\w-])\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
+# `.env` starts a file name at the start of a word or after a / or a quote. A backslash that follows a word character belongs to that same word (in a shell the
+# word process\.env is the name process.env, and in a grep pattern the dot of process.env is written that way), so it is not a .env file (hub case 3, 30 Nov 2026).
+# Windows reads that backslash as a folder separator (type app\.env), so a command that runs a Windows program or names a drive path keeps the plain reading,
+# where the backslash after a word character still leaves `.env` a file name (security review of the first draft).
+ENV_RE_WINDOWS = re.compile(r"(?<![\w-])\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
+ENV_RE = re.compile(r"(?<![\w-])(?<![\w-]\\)\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
+WINDOWS_HINT = re.compile(r"\.(?:exe|com|bat|cmd|ps1|vbs|vbe|wsf|msc|msi|lnk)\b|(?<![\w.-])(?:cmd|powershell|pwsh|wsl|wslpath|wslvar|explorer|cscript|wscript|mshta|rundll32|findstr)(?![\w-])"
+                          r"|(?<![\w])[A-Za-z]:\\|/mnt/", re.I)
+
+
+def _windows_hint(text):
+    """True when text may run a Windows program or name a Windows path, read as typed, with its quotes and backslashes taken out (c""md.exe, c\\md.exe) and with
+    its $'..' words decoded: it is then read with the backslash as a folder separator (security review of the first draft, twice)."""
+    return bool(WINDOWS_HINT.search(text) or WINDOWS_HINT.search(re.sub(r"[\"'\\]", "", text)) or WINDOWS_HINT.search(re.sub(r"[\"'\\]", "", gmail_norm(text))))
 ENV_OK = {"example", "sample", "template"}
 
 READERS = ("cat tac head tail less more bat nl jq yq strings xxd od base64 sed awk cut sort uniq "
@@ -200,9 +213,35 @@ def log_error(msg):
         pass
 
 
+def log_block(payload, res):
+    """Keep what a rule G refusal was made from, so a false match can be replayed exactly (1 Dec 2026: three lanes were refused by rule G in one night, cases E, F and
+    I, on commands that allow when the same installed code is run on them by hand; the difference is in the call, not in the text). One JSON line per refusal in a private
+    file (0600, last 100 lines kept): the time, the rule, the command, the folder it was given and the one the hook stood in, HOME, the python and the arguments of the
+    hook. A command with a literal secret was refused by rule A before rule G is read, so no secret value is in it. Never raises and never changes the answer."""
+    try:
+        if not res or res[0] != "G":
+            return
+        path = os.environ.get("SECRET_GUARD_BLOCKS") or os.path.expanduser("~/.local/share/claude-hooks/secret-guard-blocks.log")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "rule": res[0], "tool": payload.get("tool_name"),
+               "command": str(ti.get("command") or ti.get("file_path") or ti.get("path") or "")[:4000],
+               "payload_cwd": payload.get("cwd"), "getcwd": os.getcwd(), "home": os.environ.get("HOME"),
+               "python": sys.version.split()[0], "executable": sys.executable, "argv": sys.argv[:3]}
+        old = []
+        if os.path.exists(path):
+            with open(path) as fh:
+                old = fh.read().splitlines()[-99:]
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(old + [json.dumps(row)]) + "\n")
+    except Exception:
+        pass
+
+
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
-    for m in ENV_RE.finditer(text):
+    for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:
             return ".env" + (m.group("suf") or "")
     for name, rx in SENS:
@@ -669,6 +708,97 @@ def _command_index(words):
     return i
 
 
+_command_text = ""  # the whole command being read, set by gmail_credential_use, for the few checks that need more than one segment (TAR_OPTIONS)
+TAR_LONG_OK = {"extract": False, "get": False, "verbose": False, "gzip": False, "bzip2": False, "xz": False, "keep-old-files": False,
+               "no-same-owner": False, "preserve-permissions": False, "same-permissions": False,
+               "directory": True, "file": True, "strip-components": True}  # the long options an extraction may carry (True: takes a value)
+TAR_SHORT_OK = "xvzjJpkm"  # the single letters that stand alone in an extraction; f and C take a value and are read apart
+
+
+ARCHIVERS = ("tar", "bsdtar", "gtar", "cpio", "zip", "7z")
+
+
+def _archiver_index(words):
+    """Index of the first word of the segment whose name is an archiver (len(words) when none). Not only the first word: any wrapper in front of it (NAME=value,
+    env, nice, nohup, timeout 5, sudo, stdbuf, command, ..) runs the same archiver, and a list of wrappers and their options can never be complete (security review
+    of PR 365), so the archiver is looked for as a word wherever it stands; a tar named as an argument of something else is read as a tar too; the -C of a word before it is then not tar's, which _tar_only_extracts refuses to exempt."""
+    for i, w in enumerate(words):
+        if os.path.basename(w) in ARCHIVERS:
+            return i
+    return len(words)
+
+
+def _tar_only_extracts(words, lead, target=None):
+    """True only when the whole tar command is plainly an extraction: a fail-closed allowlist (blind review of PR 362). Every word is read; one that is not on
+    the list gives False, so a create run can never be taken for an extract run.
+    Long options: exactly the names of TAR_LONG_OK, spelled in full (GNU tar accepts any unambiguous prefix, so --cre is create and is not on the list);
+    --extract and --get set the mode, --directory, --file and --strip-components take a value (after = or as the next word).
+    Short letters: x v z j J p k m, and f or C, which take the rest of their cluster, or the next word, as a value and never as mode letters (-fx names the
+    archive x; -f -x names the archive -x). The old-style first word (tar xf a.tar) is read the same way, its values being the words after it. Anything
+    else (c t r u d A T X b g H I K L N V F, a number, a glob, a lone -) gives False. No word other than the -C value (words[target], or the same text again) may
+    hold a $ or a backtick (a variable could spell an option), and no TAR_OPTIONS anywhere in the command (it adds options of its own).
+    Extraction writes into the -C folder and reads only the archive, which another check names."""
+    if lead not in ("tar", "gtar", "bsdtar"):
+        return False
+    if target is not None and target < 1:
+        return False  # a -C that stands before the tar word is a wrapper's own option (env -C DIR tar ...), not tar's; a negative index would also pick the wrong word (review 2 of PR 365)
+    # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
+    # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
+    plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
+    # (also: alias, a function named tar, mapfile, local, trap, command, builtin, . as a command word, and the $'..' and $".." forms, which spell a word by escapes)
+    raw = _command_text + " " + " ".join(words)
+    if ("TAR_OPTIONS" in plain or "$'" in raw or '$"' in raw
+            or re.search(r"(?<![\w./:=-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|unalias|mapfile|readarray|local|trap|function|command|builtin)(?![\w./:=-])", plain)
+            or re.search(r"(?:^|[\s;&|(])\S*/(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|mapfile|readarray)(?=[\s;&|)]|$)", plain)  # /usr/bin/env, /bin/printf
+            or re.search(r"(?:^|[;&|\n(])\s*\.\s|\w\s*\(\s*\)", plain)):
+        return False
+    folder_word = words[target] if target is not None and target < len(words) else None
+    for w in words:
+        if w != folder_word and ("$" in w or "`" in w):  # (the caller may hand the same words more than once: a repeat of the folder word is still that word)
+            return False
+    extract = False
+    owed = 0  # words still to be taken as the value of an option
+    for k, w in enumerate(words[1:], 1):
+        if owed:
+            owed -= 1
+            continue
+        if w == "--":
+            return False  # what follows is read as file names, so a later -C is no option: not an extraction this check can place
+        elif w.startswith("--"):
+            name, eq, _ = w[2:].partition("=")
+            if name not in TAR_LONG_OK or (eq and not TAR_LONG_OK[name]):
+                return False
+            if name in ("extract", "get"):
+                extract = True
+            elif TAR_LONG_OK[name] and not eq:
+                owed = 1
+        elif w.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+", w):
+                return False
+            cluster = w[1:]
+            for n, c in enumerate(cluster):
+                if c in TAR_SHORT_OK:
+                    extract = extract or c == "x"
+                elif c in "fC":
+                    if n + 1 == len(cluster):
+                        owed = 1
+                    break  # the rest of the cluster is this letter's value
+                else:
+                    return False
+        elif k == 1:
+            if not re.fullmatch(r"[A-Za-z]+", w):
+                return False  # GNU tar reads the first non-dash word as option letters whatever it holds ($M, c0f): only plain letters are placed (review 2 of PR 365)
+            for c in w:
+                if c in TAR_SHORT_OK:
+                    extract = extract or c == "x"
+                elif c in "fC":
+                    owed += 1
+                else:
+                    return False
+        # any other word is a file name to extract or a value already counted
+    return extract and owed == 0
+
+
 def _is_cd_segment(seg):
     try:
         words = shlex.split(seg, posix=True)
@@ -691,12 +821,53 @@ def _runs_script_file(words, i):
     return j < len(words) and bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.(?:py|pl|js|mjs|rb)", words[j])) and ".." not in words[j].split("/")
 
 
-def _feeds_shell(text, ignore=(), scripts=False):
+def _inline_head_ok(words, i, segs, ops, k):
+    """Hub job, 30 Nov 2026 (band-tracks, 4:09 PM): `python3 [-I -u ..] -c CODE` that stands first in its own command (after a ; & newline or the start, never
+    behind a | or |&), with no redirection of its own, reads nothing a grep or echo printed, so a quoted grep pattern earlier in the text is still only text. The
+    code is its own argument and is read as it stands. Anything else (python3 -, -m, -i, a heredoc, a here-string, a pipe in) is not covered.
+    Blind review of PR 362: a newline counts only when the text before it does not end in | or a backslash (a pipe or a continuation carries into the next line);
+    nothing that opens a group or a compound command may stand before the python (a { ( do or then, here or in an earlier segment), since a pipe or a < on
+    the enclosing group or loop reaches it; and python can still be handed text through a file written earlier, the same hole the scripts=True exemption has."""
+    if words[i] not in ("python", "python3"):
+        return False
+    j = i + 1
+    while j < len(words) and re.fullmatch(r"-[IuBEsSqO]+", words[j]):
+        j += 1
+    if not (j < len(words) and words[j] == "-c" and j + 1 < len(words)):
+        return False
+    if re.search(r"[<>]", segs[k]):  # a redirection of any kind: not read here
+        return False
+    if re.search(r"\$[\w{(@*#?!$-]|`", words[j + 1]):  # code built from other text (python3 -c "$(cat f)") is not code "as it stands"; a lone $ (a regex end) is text
+        return False
+    openers = ("{", "(", "!", "do", "then", "if", "elif", "else", "while", "until", "case", "select", "time", "for", "function", "exec")
+    if any(w in openers or w.startswith(("(", "{")) for w in words[:i]):
+        return False
+    for earlier in segs[:k]:  # an opener or a bracket in an earlier segment (quoted text removed first: a quoted ( in a grep pattern is only text)
+        bare = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'", "''", earlier)
+        if re.search(r"[(){}]|(?<![\w./-])(?:" + "|".join(openers[2:]) + r")(?![\w./-])", bare):
+            return False
+    op = ops[k]
+    if op in ("", ";"):
+        return True
+    if op == "&":
+        return segs[k - 1].strip() != "" or ops[k - 1] != "|"
+    if op == "\n":
+        j = k - 1
+        while j >= 0 and segs[j].strip() == "":  # empty rows between: a | or |& there still feeds the next command
+            if ops[j] == "|":
+                return False
+            j -= 1
+        return j < 0 or not segs[j].rstrip().endswith("\\")
+    return False
+
+
+def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
     scripts: an interpreter run on a plain script file is not counted either (the same trigger reading; hub case 4, 29 Nov 2026: python3 ~/.claude/scripts/hub_digest.py
     --full > file, then awk over the file, armed the wide glob-option check through the awk program's own ( and |)."""
-    for seg in split_segments(text):
+    segs, ops = split_segments_ops(text)
+    for k, seg in enumerate(segs):
         try:
             words = shlex.split(seg, posix=True)
         except ValueError:
@@ -712,6 +883,8 @@ def _feeds_shell(text, ignore=(), scripts=False):
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
             if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i):
+                continue
+            if inline_heads and _inline_head_ok(words, i, segs, ops, k):
                 continue
             return True
     return False
@@ -822,11 +995,18 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     lead = os.path.basename(words[0]) if words else ""
     prose = (lead in ECHO_WORDS or lead in HEREDOC_DATA_WORDS or (lead == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH)
              or (lead == "git" and len(words) > 1 and words[1] in GMAIL_GIT_QUOTING)) and not re.search(r"\$|[<>]\(|`", seg) and prose_ok  # any $ expansion (${ cmd; } too), or a shell later in the line that the text could be piped to, ends the prose exemption
+    n_own = len(words)  # the words of the segment itself; the pieces of its spaced words follow them, each spaced word's pieces together (piece_group: which one)
+    piece_group = []
     if not prose:
         # (the same word twice is one word: a row the shell could not split is cut at every quote above, and each cut repeats the words in front of it, so six
         # quoted strings with spaces and a lone apostrophe made 33 of them and passed the cap below; hub job 30 Nov 2026)
         spaced = list(dict.fromkeys(w for w in words if re.search(r"\s", w)))
-        words = words + [piece for w in spaced for piece in re.split(r"[\s;&|]+", w) if piece]
+        n_own = len(words)
+        for gi, w in enumerate(spaced):
+            for piece in re.split(r"[\s;&|]+", w):
+                if piece:
+                    words.append(piece)
+                    piece_group.append(gi)
         # Security review of PR 266: the text of a bash -c word or a here-string is a command line of its own, so its own cd words set the folder for
         # what follows it; it is read again as segments (two levels deep at most, and not past a size that fits the hook's time)
         if spaced and level < 2:
@@ -918,16 +1098,55 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         return real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
 
     # (only for the archivers, whose -C names the folder they pack: git -C DIR status and make -C DIR only run in DIR and print nothing of the files under it)
+    # (the archiver is read past NAME=value words and an env wrapper: FOO=1 tar czf o -C $D . and env -i tar czf o -C $D . are the same command as tar czf o -C $D .)
+    # Blind review of PR 365 and its security review: a -C is an archiver's only when it and an archiver word stand in the same group of words (the segment's own
+    # words, or the pieces of one spaced word; each group has its own first archiver, so one group's archiver never decides for another's -C), and a -C of the
+    # command's own git or make that stands before the archiver word is no archiver's (git -C "$WT" add tools/zip: DIR is where git runs, nothing of it is printed)
+    own_lead = os.path.basename(words[ci]).lstrip("({!") if ci < len(words) else ""
+
+    def word_group(k):
+        return -1 if k < n_own else (piece_group[k - n_own] if k - n_own < len(piece_group) else -2)
+    first_arch = {}
+    for k, x in enumerate(words):
+        if os.path.basename(x) in ARCHIVERS:
+            first_arch.setdefault(word_group(k), k)
+    def owner_before(i):
+        # a git or make word before word i that is a command word of the segment. A word right after an option (`env -u git`, `sudo -u git`) is that option's
+        # value, not a command, so it owns nothing (blind review of PR 365, fifth round); only the options known to take no value let the word after them count.
+        for j in range(ci, min(i, len(words))):
+            if os.path.basename(words[j]) not in ("git", "make", "gmake") or words[j].startswith("-") or "=" in words[j]:
+                continue  # (an option or a NAME=value word whose text ends in /git is no command word: env --chdir=/x/git, env A=/x/git)
+            prev =words[j - 1] if j > ci else ""
+            if not (j == ci or not prev.startswith("-") or prev in ("--", "-n", "-E", "-H", "-i", "-0")):
+                continue
+            # and the -C must be git's or make's own: only options of git or make (a word starting with -, or the value after git's -c) stand between them, so
+            # `env -C ~ tar`, `xargs -E git env -C ~ tar` and `flock /tmp/git env -C ~ tar` keep their own -C (blind review of PR 365, fifth round)
+            if all(words[k].startswith("-") or words[k - 1] == "-c" for k in range(j + 1, i)):
+                return True
+        return False
     for i, w in enumerate(words):
-        if lead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z"):
-            break
+        ai = first_arch.get(word_group(i))
+        # (blind re-review: a git or make that stands anywhere before this -C owns it, behind timeout, nice, sudo or env too, not only as the lead word)
+        if ai is None and word_group(i) == -1 and first_arch and own_lead not in ("git", "make", "gmake") \
+                and not owner_before(i):
+            # blind review of PR 365 (third round): a wrapper's own -C (env -C ~ sh -c "tar czf o.tgz .") names the folder the quoted archiver packs
+            ai = min(first_arch.values())
+        if ai is None:
+            continue
+        alead = os.path.basename(words[ai])
+        if word_group(i) == -1 and i < ai and (own_lead in ("git", "make", "gmake") or owner_before(i)):
+            continue
         if w in ("-C", "--directory") and i + 1 < len(words):
-            start, after = words[i + 1], i + 2
+            start, after, holder = words[i + 1], i + 2, i + 1
         elif w.startswith("--directory="):
-            start, after = w.split("=", 1)[1], i + 1
+            start, after, holder = w.split("=", 1)[1], i + 1, i
         else:
             continue
         if "$" in start or "`" in start:
+            # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
+            fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
+            if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
+                continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
             return True  # a folder this text does not say
         base_dir = os.path.expanduser(gmail_norm(start))
         if not base_dir.startswith("/"):
@@ -2069,6 +2288,17 @@ def _opaque_use(opaque):
     return None
 
 
+def _body_names_folder(body):
+    """True when a data body names the token folder, as typed or with its backslash-newlines joined: the script a heredoc writes is run by a shell that joins
+    them (cat ~/.config/afa/gm\\<newline>ail/token.json), and a python string joins them too."""
+    text = str(body)
+    for t in (text, _join_shell_continuations(text), _blind_join_differs(text) or text):
+        norm = gmail_norm(t)
+        if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
+            return True
+    return False
+
+
 def _body_path_runs_hit(body):
     """True when a path-like run of the whole body, read across rows with its quotes and backslashes removed and a [...] group kept whole
     (commas and spaces inside it included), resolves into the token folder. Whatever runs the body (a shell, or python with os.system on a
@@ -2087,18 +2317,29 @@ def _shell_body_use(body):
         return "folder"
     code, bodies, opaque, _send = split_data_heredocs(str(body))
     for b in bodies:
-        norm = gmail_norm(b)
-        if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
+        if _body_names_folder(b):
             return "folder"
-    after_cd, prose_ok = False, not _feeds_shell(code)
-    for seg in split_segments(code):
+    blind = _blind_join_differs(code)  # (read as well, quote-blind: blind review of PR 383)
+    code = _join_shell_continuations(code)  # hub case 2, 30 Nov 2026: the script's own docker run \<newline> -v ... lines are one command, not segments that cannot be split
+    for text in (code,) if blind is None else (code, blind):
+        hit = _code_segments_use(text)
+        if hit:
+            return hit
+    return _opaque_use(opaque)
+
+
+def _code_segments_use(text):
+    """"folder" or "send" when a segment of text (code with its heredoc bodies already out) names the token folder, resolves into it (a glob, a cd then a
+    relative word) or names a Gmail send address; else None."""
+    after_cd, prose_ok = False, not _feeds_shell(text)
+    for seg in split_segments(text):
         norm = gmail_norm(seg)
         if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm) or gmail_resolves_into_folder(seg, False, after_cd, prose_ok):
             return "folder"
         after_cd = after_cd or _is_cd_segment(seg)
         if names_send(norm):
             return "send"
-    return _opaque_use(opaque)
+    return None
 
 
 # Claude_Commandz issue 255: shell options change what a glob matches, and gmail_resolves_into_folder expands globs the way Python does. dotglob lets
@@ -2123,6 +2364,15 @@ GLOB_OPTION = re.compile("|".join((r"(?<![\w-])(?:dotglob|nocaseglob|extglob|glo
                                    r"(?<![\w.-])shopt\b[^;&|\n]*[$`{*?\[]",
                                    r"(?<![\w.-])(?:bash|sh|zsh|ksh)\b[^;&|\n]*[ \t]-[A-Za-z]*[Oo][ \t]*[^\s;&|]*[$`{*?\[]")))
 EXT_GLOB_GROUP = re.compile(r"[?*+@!]\(")
+# A brace group that bash leaves as typed: {commit} in the git revision HEAD^{commit}, {upstream} in @{upstream}, {} . Bash expands a group only when it holds a
+# top-level comma or a .. sequence, so one with neither (and no brace, $ or backtick inside) is plain text and not a glob character (Jonathan, 1 Dec 2026: a git
+# check with feat/a^{commit} after a cd was refused as a possible walk into the mail token's folder). {a,b}, {1..3}, ${x} and nested groups are not touched.
+LITERAL_BRACE_GROUP = re.compile(r"(?<!\$)\{(?:(?!\.\.)[^{},$`\\])*\}")
+
+
+def glob_char(word):
+    """GMAIL_GLOB.search over word with its literal brace groups taken out: the first glob character of what bash would really treat as a pattern."""
+    return GMAIL_GLOB.search(LITERAL_BRACE_GROUP.sub("", word))
 # In the text with quotes and backslashes removed, a tab written IFS=$'\t' reads as IFS=$t; there (and only there) a $ and t, n or r are the escape, so that
 # ordinary line is not flagged. The raw text is searched with the strict pattern, so a real IFS=$t or IFS=t is still caught.
 _TAB_SPELLING = "|[,:|]*)[ \\t]+"
@@ -2507,9 +2757,11 @@ def _could_be_dotdot(c):
 _LITERAL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 
 
-def _literal_path_vars(bare):
+def _literal_path_vars(bare, home=None):
     """Variables that the command assigns exactly once, to a literal absolute path (no glob character, no expansion, no ~, no . or .. part, not HOME),
-    and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes."""
+    and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes.
+    home: the home folder to read a leading ~/ as (hub case 8, 30 Nov 2026: L=~/.claude/scripts/lane.sh; $L --send ...), given only when the command does not
+    change HOME; bash expands that ~ when it assigns, so the value is the same literal path."""
     values = {}
     counts = {}
     for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=([^\s;&|<>()]*)", bare):
@@ -2518,6 +2770,8 @@ def _literal_path_vars(bare):
         values[name] = m.group(2)
     result = {}
     for name, value in values.items():
+        if home and value.startswith("~/"):
+            value = home.rstrip("/") + value[1:]
         if counts[name] != 1 or name == "HOME" or not value.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", value):
             continue
         if any(part in (".", "..") for part in value.split("/")):
@@ -2556,6 +2810,110 @@ def _program_runs_commands(cmd_word, prog):
     return False
 
 
+# Hub case 1 of 30 Nov 2026 (sound-gate lane): the program of python -c is text for python, not for the shell, like the program of sed, awk or jq above. Left out of the
+# trigger reading when nothing in it can start a child process or load code the reader cannot see: a short list of modules, no double underscore name, and none of the
+# words that run or look up code. What cannot be placed with certainty stays in the reading as before (fail closed: the lists below only ever cost a false refusal).
+PYTHON_PLAIN_FLAGS = {"-I", "-S", "-B", "-u", "-E", "-s", "-O", "-OO", "-q", "-b", "-bb", "-X", "-W"}
+_PY_SAFE_MODULES = {"re", "json", "sys", "math", "collections", "itertools", "functools", "datetime", "string", "textwrap", "csv", "pathlib", "glob", "hashlib",
+                    "base64", "time", "typing", "statistics", "operator", "fnmatch", "difflib", "html", "urllib.parse", "unicodedata", "os", "os.path"}
+_PY_OS_ATTRS = r"(?:path|environ|getcwd|listdir|sep|walk|stat|getenv|linesep|scandir|fspath|name|cpu_count)"
+_PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|delattr|globals|locals|vars|breakpoint|modules|system|popen|spawn\w*|fork\w*|posix_spawn|startfile|kill|"
+                              r"load\w*|import_module|open_code|memoryview|ctypes|subprocess|pty|runpy|importlib)\b")
+
+
+def _python_program_starts_nothing(prog):
+    """True when a python -c program cannot start a child process or run code it builds: every import (import a, b / from a import b) is from a short list of modules
+    (os only as os.path, os.environ and a few plain attributes, never aliased), no name with a double underscore, and none of eval, exec, compile, getattr, system, popen,
+    spawn, fork, subprocess, importlib, load* and the like appears anywhere in the text (a string that holds one of them counts too: the reading is by words, not by syntax)."""
+    # hub case 2 of 1 Dec 2026 (band-tracks): json.load( and json.loads( only parse text into data and run nothing (the imports below are limited to the short list, so
+    # json is the json module); they are the one use of a load* word that is let through. Any other load* word (pickle.load, a bare load, loadlib) still counts.
+    if not prog.isascii() or _PY_DENIED_WORDS.search(re.sub(r"(?<![\w.])json\.loads?(?=\()", "json.parse", prog)):
+        return False  # (python reads a name by its NFKC form, so a full-width eval is eval: no non-ASCII character is read at all, security review of the first draft)
+    for m in re.finditer(r"(?<![\w.])(import|from)(?![\w])", prog):
+        tail = prog[m.end():]
+        if m.group(1) == "from":
+            mod = re.match(r"\s+([\w.]+)\s+import\b", tail)
+            if not mod:
+                continue  # "from" in a string or a comment; a real from-import always has the import word after one module name
+            names = [mod.group(1)]
+            if mod.group(1) == "os":
+                return False  # from os import system: a name with no os. in front of it
+        else:
+            mods = re.match(r"\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)", tail)
+            if not mods:
+                return False
+            if re.search(r"\bos\b\s+as\b", mods.group(1)):
+                return False
+            names = [re.split(r"\s+as\s+", part.strip())[0] for part in mods.group(1).split(",")]
+        if any(name not in _PY_SAFE_MODULES for name in names):
+            return False
+    # os (imported or not) is read only as os.<plain attribute>; a bare os, o = os or os.system is not
+    for m in re.finditer(r"(?<![\w.])os(?![\w])", prog):
+        if re.match(r"\s*\.\s*" + _PY_OS_ATTRS + r"(?![\w])", prog[m.end():]):
+            continue
+        if re.search(r"(?:^|[;\n])\s*import\s[^\n;]*$", prog[:m.start()]):
+            continue  # the os of an "import re, os" statement (an alias was refused above)
+        return False  # a bare os (o = os, a string that names it) is counted: a name could be aliased
+    return True
+
+
+def _plain_variable_values(cmd):
+    """Names this command assigns exactly once, at the start of a command, to a plain word (letters, digits and / . : @ % + , = - only), for reading a $NAME inside a
+    double-quoted python program as the text it holds. A name assigned twice, to anything else, or by export or declare is left out."""
+    seen, values = {}, {}
+    head = re.split(r"[\"'`]|\$\(", cmd, maxsplit=1)[0]  # only what stands before the first quote: an assignment-looking line inside a quoted program is text
+    for m in re.finditer(r"(?:^|[;&|\n(])[ \t]*([A-Za-z_]\w*)=([^\s;&|()<>]*)", head):
+        seen[m.group(1)] = seen.get(m.group(1), 0) + 1
+        if re.fullmatch(r"[\w/.:@%+,=-]*", m.group(2)):
+            values[m.group(1)] = m.group(2)
+    return {k: v for k, v in values.items() if seen[k] == 1}
+
+
+def _double_quoted_python_program_starts_nothing(cmd, i, values):
+    """cmd[i] is the opening double quote of the program word of python -c. Read the program as the shell hands it to python (\\\\ \\" \\$ \\` unescaped, a $NAME that
+    _plain_variable_values holds put in); a $( ), a backtick, any other $ expansion or a name the command does not assign once to a plain word makes it False."""
+    n = len(cmd)
+    j = i + 1
+    while j < n and cmd[j] != '"':
+        j += 2 if cmd[j] == "\\" else 1
+    if j >= n:
+        return False
+    span = cmd[i + 1:j]
+    if "`" in span:
+        return False
+    bad = []
+
+    def put(m):
+        if m.group(1) is not None:
+            return "" if m.group(1) == "\n" else m.group(1)
+        if m.group(2) is not None:
+            if m.group(2) in values:
+                return values[m.group(2)]
+            bad.append(m.group(0))
+            return ""
+        if re.match(r"[\w$?!#@*(\-\[{]", span[m.end():m.end() + 1] or " "):
+            bad.append("$")  # $(, $[, ${, $1, $$, $? ...: an expansion the reader does not place
+        return "$"
+
+    prog = re.sub(r'\\([\\"$`\n])|\$([A-Za-z_]\w*)|(\$)', put, span)
+    return not bad and _python_program_starts_nothing(prog)
+
+
+def _python_command_names(text):
+    """The basename of the command word of every segment of text that has a python as its command word (read as _awk_command_count reads them), or None for a
+    segment that cannot be read."""
+    names = []
+    for seg in split_segments(text):
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return None
+        i = _command_index(words)
+        if i < len(words) and re.fullmatch(r"python[0-9.]*", os.path.basename(words[i])):
+            names.append(os.path.basename(words[i]))
+    return names
+
+
 def _awk_command_count(text):
     """How many segments of text have an awk as their command word, read the way _feeds_shell reads them (shlex-split, wrappers skipped by _command_index,
     basename): a quoted, escaped, wrapped or path-spelled awk counts. An unclear segment counts as one more than any tracked list can hold."""
@@ -2584,6 +2942,8 @@ def _blank_data_args(cmd):
         return None  # ($' and $" are found by the reading below, where the $ stands outside any quote: hub case 11, a $ that ends '(glb)$' is not one)
     n = len(cmd)
     out = []
+    plain_values = _plain_variable_values(cmd)
+    py_blanked = []  # one entry per python -c program blanked
     awk_state = []  # one entry per awk command word read: False (no program blanked), True (its single-quoted program blanked), "run" (a program that can run commands)
 
     def scan(i, nested):
@@ -2594,16 +2954,29 @@ def _blank_data_args(cmd):
         word_ok = True     # the word so far is plain text (no quote, $, \\ or glob)
         cmd_word = None    # the finished first word of this simple command, when plain
         in_word = False
+        py_state = None    # python -c: "py" after a python command word and its plain flags, "c" right after the -c (the next word is the program), else None
         bare_op = -1       # where the last < or > that is a bare operator (not escaped, not quoted) stood: only a & or | right behind that one is part of <& >& >|
 
         def end_word():
-            nonlocal first, word, word_ok, cmd_word, in_word
+            nonlocal first, word, word_ok, cmd_word, in_word, py_state
             if in_word:
                 if first:
                     cmd_word = word if word_ok else ""
                     first = False
+                    py_state = "py" if re.fullmatch(r"python[0-9.]*", cmd_word) else None  # (a prefix of VAR=value words before it is not the command word, so it stays None)
                     if cmd_word in AWK_COMMANDS:
                         awk_state.append(False)
+                elif py_state in ("py", "pyI"):
+                    # only an isolated python (-I: no PYTHON* variable, no user site, and the working folder is not on the module path) has its -c program left out: without
+                    # it an import of re or json can load a re.py or json.py that sits in the working folder (security review of the first draft)
+                    if word_ok and word == "-c":
+                        py_state = "c" if py_state == "pyI" else None
+                    elif word_ok and word == "-I":
+                        py_state = "pyI"
+                    else:
+                        py_state = py_state if word_ok and word in PYTHON_PLAIN_FLAGS else None
+                else:
+                    py_state = None
                 word, word_ok, in_word = "", True, False
 
         def blank_ok():  # a quoted word after the command word of echo or grep (never the command word itself), at the top level only:
@@ -2666,6 +3039,9 @@ def _blank_data_args(cmd):
                 if j < 0:
                     return None
                 blank = blank_ok()
+                if py_state == "c" and not in_word and not nested and depth == 0 and _python_program_starts_nothing(cmd[i + 1:j]):
+                    blank = True  # the single-quoted program of python -c (hub case 1, 30 Nov 2026): text for python, and it starts nothing
+                    py_blanked.append(True)
                 if not blank and not first and cmd_word in PROGRAM_ARG_COMMANDS and not nested and depth == 0:
                     if _program_runs_commands(cmd_word, cmd[i + 1:j]):
                         if cmd_word in AWK_COMMANDS:
@@ -2679,6 +3055,10 @@ def _blank_data_args(cmd):
                 i = j + 1
             elif ch == '"':
                 blank = blank_ok()
+                if not blank and py_state == "c" and not in_word and not nested and depth == 0:
+                    blank = _double_quoted_python_program_starts_nothing(cmd, i, plain_values)
+                    if blank:
+                        py_blanked.append(True)
                 in_word, word_ok = True, False
                 out.append('"')
                 i += 1
@@ -2724,7 +3104,11 @@ def _blank_data_args(cmd):
         return None
     blanked = "".join(out)
     # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()), scripts=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
+    py_names = _python_command_names(blanked)
+    # a python is left out of the shell check only when every python command word in the text ran a -c program that was blanked (python -c, hub case 1, 30 Nov 2026); python on a
+    # script file, on stdin (python -), with -m, behind env or a path the scan did not read, or with an unblanked program keeps counting as an interpreter
+    py_ignore = tuple(set(py_names)) if py_names and len(py_names) == len(py_blanked) else ()
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()) + py_ignore, scripts=True, inline_heads=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
@@ -3062,6 +3446,54 @@ def _quote_reading(cmd):
     return (protected, neutral) if len(protected) == n == len(neutral) else None
 
 
+_PREFIX_VALUE = r"""(?:[\w./:@%+,=-]|\$\w+|\$\{\w+\})+|"(?:[\w./:@%+,=-]|\$\w+|\$\{\w+\})*"|'[\w./:@%+,=-]*'"""
+_PREFIX_ASSIGNMENTS = re.compile(r"[ \t]*((?:[A-Za-z_]\w*=(?:" + _PREFIX_VALUE + r")[ \t]+)+)(?=[A-Za-z_./])")
+
+
+def _prefix_assignment_words(cmd):
+    """Hub case 9 (30 Nov 2026): the assignments that stand in front of a command (PATH=$S/fake:$PATH TMPDIR=$S/rt bash t.sh), as the words the glob check reads them
+    (quotes and backslashes taken out), counted per spelling. Bash expands such a value once and never splits it or globs it, whatever the $ holds, so the word is no
+    glob word, and a cd or an option that is named or possible changes nothing about it. Only values made of plain characters and $name / ${name} (bare or in quotes) are
+    taken, only at the start of a statement (split_segments reads the quotes), and a spelling that also appears anywhere else in the text is not skipped by the
+    caller (it may be an argument: echo A=$b splits)."""
+    found = {}
+    cmd = cmd.replace("\\\n", "")  # bash joins a continued row before it reads words; a row split in two here would start a "statement" in the middle of one
+    # fail closed (security review of the case 9 change): outside single quotes, a form that holds ; or & without splitting anything, or a & that is no separator
+    # (a [[ ]] test, ${..} $(..) and backtick spans, >& <& &>), is a place where split_segments and bash can disagree about where a statement starts; no word is skipped
+    unquoted, q, i = [], None, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if ch == "\\" and i + 1 < len(cmd) and q != "'":
+            unquoted.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if q == "'":
+            if ch == "'":
+                q = None
+        elif q == '"':
+            unquoted.append(ch)
+            if ch == '"':
+                q = None
+        elif ch in "'\"":
+            q = ch
+            if ch == '"':
+                unquoted.append(ch)
+        else:
+            unquoted.append(ch)
+        i += 1
+    if q or re.search(r"\[\[|\$\(|`|[<>]&(?!(?:\d+|-)(?![\w.$/~-]))|&>|\$\{[^}]*[;&|\n]|\$\{[^}]*\Z", "".join(unquoted)):
+        return found
+    for seg in split_segments(cmd):
+        m = _PREFIX_ASSIGNMENTS.match(seg)
+        if m:
+            for word in re.sub(r"[\"'\\]", "", m.group(1)).split():
+                found[word] = found.get(word, 0) + 1
+    return found
+
+
+_PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -3114,11 +3546,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     budget = 1000000  # characters of words and expanded forms for the whole call: a call that costs more than this is refused, never left to run out the hook's time
     # a $(..) or backtick span is cut where it holds spaces, so it is also read as one marker word ($S): $(echo /home)/*/?config/.. is $S/*/?config/..
     masked = _mask_substitutions(bare)
-    literal_vars = _literal_path_vars(bare)
+    literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None)
     # (a word of the masked text may carry the marker $S for a whole $(..): that is not the variable S, so a word that is only in the masked text never has its
     # variables read as literal paths)
     bare_toks = re.split(r"[\s;&|<>`]+", bare)
     bare_set = set(bare_toks)
+    prefix_words = _prefix_assignment_words(cmd)
     # item 0: while an option is only possible, the same words read again with every $ that bash never splits or globs marked (_protected_expansions); a word
     # whose only $ characters are marked and that holds no glob character is not a glob word, and no option can make it one
     protected = _protected_expansions(cmd) if possible_only else None
@@ -3133,6 +3566,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     for tok, from_masked, tokq in [(t, False, tq) for t, tq in zip(bare_toks, protected_toks)] + [(t, t not in bare_set, tq) for t, tq in zip(masked_toks, masked_p_toks)]:
         if len(tok) > 2000:
             return True  # one very long word is refused rather than expanded in the hook's time
+        if prefix_words.get(tok) and prefix_words[tok] >= bare_toks.count(tok):
+            continue  # an assignment in front of a command: never split or globbed (_prefix_assignment_words)
         # a word after an = or a ( is a word of its own: x=~/?config/..., x=(~/?config/...), declare -a x=(...)
         # (a path list x=a:~/... is split at its colons too: bash expands the ~ after each one in an assignment)
         # with IFS set, bash splits the result of an expansion or of an assignment's value on any character, so /home/... after a q is a word of its own
@@ -3142,9 +3577,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         if budget < 0:
             return True
         for word, wordq in {(tok, tokq)} | {(tok[i:], tokq[i:]) for i in starts}:
+            # hub case 2 of 1 Dec 2026 (sh-secret, SpokeToWork 145): the pattern of ${name##*/}, ${name%/*}, ${name#x*} is text bash cuts off the value with; it is no glob
+            # of this word and no path. The word is read as ${name}, which still holds its $ and so counts exactly as $name does.
+            word = _PARAM_TRIM.sub(r"${\1}", word)
             if "$" in word and "$" not in wordq:
                 rest_of_word = re.sub(r"\x01\{[^{}]*\}", "", wordq)  # (the inside of a protected ${..} is a parameter pattern, not a glob of this word)
-                if not (GMAIL_GLOB.search(rest_of_word) or EXT_GLOB_GROUP.search(rest_of_word)):
+                if not (glob_char(rest_of_word) or EXT_GLOB_GROUP.search(rest_of_word)):
                     continue  # item 0: every $ of this word is one bash never splits or globs, so with no option named nothing can make it a glob word
             if home_trusted:
                 word = re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", word)  # "$HOME"/repos/*/x is the home folder, as ~ is (unless the command names HOME in some other way)
@@ -3152,12 +3590,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             # is read as that path; every other word with a $ or a backtick counts as it did (security review of the commit after 36d3160)
             substituted = False
             # (a word that also holds a glob is not read this way: its glob can match what the variable's value does not say)
-            if "$" in word and "`" not in word and literal_vars and not from_masked and not (GMAIL_GLOB.search(word) or EXT_GLOB_GROUP.search(word)):
+            if "$" in word and "`" not in word and literal_vars and not from_masked and not (glob_char(word) or EXT_GLOB_GROUP.search(word)):
                 swapped = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)), word)
                 if swapped != word and "$" not in swapped:
                     word, substituted = swapped, True
             # a word with a $ or a backtick counts too (issue 255 review): bash globs an unquoted expansion, so /home/$b is a glob when b holds one
-            if not word or not (substituted or GMAIL_GLOB.search(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):
+            if not word or not (substituted or glob_char(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):
                 continue
             comps = word.split("/")
             # sixth review: an extglob group can match .. (@(..)/@(..)/?config/..), so a part that holds .. beside a ( or ) counts as .. itself
@@ -3167,17 +3605,17 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             if len(comps) > 1 and any(_could_be_dotdot(c) for c in comps):
                 return True
             # (a word with one part only (.[] in a jq filter, .* alone) names no path through ..: it is not read here, the false refusal of the jq filter test of PR 261)
-            if skipdots and len(comps) > 1 and any(c.startswith(".") and GMAIL_GLOB.search(c) for c in comps):
+            if skipdots and len(comps) > 1 and any(c.startswith(".") and glob_char(c) for c in comps):
                 return True  # with globskipdots off a .* or .? component anywhere matches ..
             # a variable can hold the home folder, any parent of the token folder or ..: $d/*/?config/... and /tmp/$u/home/*/?config/... are refused while an
             # option is named, a glob after a variable anywhere in the front; only a glob in the last part ("$OUT"/*.tmp, "$d"/*.json) is the ordinary loop and passes
             var_at = next((i for i, c in enumerate(comps) if "$" in c or "`" in c), None)  # (one pass: a long word is not checked part by part against every later part)
-            if var_at is not None and any(GMAIL_GLOB.search(d) or EXT_GLOB_GROUP.search(d) for d in comps[var_at + 1:-1]):
+            if var_at is not None and any(glob_char(d) or EXT_GLOB_GROUP.search(d) for d in comps[var_at + 1:-1]):
                 return True
             # the glob may come from a variable's value instead (p='*/?config/a?a/g?ail/token.json'; cat $H/$p): a relative word with nothing fixed in front and a
             # glob before its last part, taken from an assignment or a read, is a start nothing here can place
             if ((word != tok or re.search(r"\b(?:read|mapfile|readarray)\b|<<<", bare)) and re.search(r"\$[\w{@*(]", bare)
-                    and (GMAIL_GLOB.search(comps[0]) or EXT_GLOB_GROUP.search(comps[0])) and len(comps) > 1):
+                    and (glob_char(comps[0]) or EXT_GLOB_GROUP.search(comps[0])) and len(comps) > 1):
                 return True
             expanded = _brace_expand(word, BRACE_LIMIT)
             if expanded is None:
@@ -3191,7 +3629,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                     return True  # ~+ ~- ~N and ~name: a folder this text does not say
                 front = []
                 for comp in one.split("/"):
-                    if GMAIL_GLOB.search(comp) or EXT_GLOB_GROUP.search(comp) or "$" in comp or "`" in comp:
+                    if glob_char(comp) or EXT_GLOB_GROUP.search(comp) or "$" in comp or "`" in comp:
                         break
                     front.append(comp)
                 fixed = "/".join(front)
@@ -3214,31 +3652,111 @@ def _join_continuations(cmd):
     29 Nov 2026: the secrets scan in ~/repos/README.md (T=$(mktemp -d) && git checkout-index -a --prefix=$T/ \\<newline> && docker run ...) was refused
     because the segment with the trailing backslash could not be split into words, and a segment that can't be split is refused. It touches no token
     folder. Joined first, a word cut by a continuation (~/.con\\<newline>fig/afa/gmail) is read whole as well.
-    Not joined when the command holds a # or a heredoc <<: a comment ends at its newline (a continuation does not carry it onto the next line) and
-    a quoted heredoc's end line can follow a line that ends in a backslash, so there the joined text would read differently from what bash runs.
-    Such a command is read as typed, exactly as before."""
-    if "#" in cmd or "<<" in cmd:
+    Not joined when the command holds a heredoc <<: a quoted heredoc's end line can follow a line that ends in a backslash, so there the joined text would
+    read differently from what bash runs. Such a command is read as typed, exactly as before (its code and its shell bodies are joined where they are read).
+    Hub case 2 of 30 Nov 2026: a comment line anywhere in the command (# build, then run it) also kept every continued line apart, and the segment that ends
+    in a backslash cannot be split into words, so the call was refused. A comment is now read the way bash reads it: a # that starts a word ends at its
+    newline, and a backslash at the end of a comment line is part of the comment, not a continuation. A single-quoted string keeps its backslash-newline."""
+    if "<<" in cmd:
         return cmd
-    return _CONTINUATION.sub(r"\1", cmd)
+    return _join_shell_continuations(cmd)
 
 
-def gmail_credential_use(cmd, cwd=None):
+def _join_shell_continuations(text):
+    """text with every backslash-newline that bash would remove taken out: outside single quotes and outside a comment. A backslash escaped by another one
+    (\\\\ then a newline) is a literal backslash and a real line end. A # starts a comment only at the start of a word; the comment, with a backslash at
+    its end, is copied as it is up to its newline."""
+    if "\\\n" not in text:
+        return text
+    out, i, n, q, word_start = [], 0, len(text), None, True
+    while i < n:
+        c = text[i]
+        if q == "'":
+            out.append(c)
+            if c == "'":
+                q = None
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2  # a continuation, in double quotes too: bash removes it
+                continue
+            out.append(text[i:i + 2])
+            i += 2
+            word_start = False
+            continue
+        if q == '"':
+            out.append(c)
+            if c == '"':
+                q = None
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            out.append(c)
+            word_start = False
+            i += 1
+            continue
+        if c == "#" and word_start:
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(text[i:j])
+            i = j
+            continue
+        out.append(c)
+        word_start = c in " \t\n;&|(){}"
+        i += 1
+    return "".join(out)
+
+
+def _blind_join_differs(text):
+    """The quote-blind join of text (every backslash-newline removed) when it differs from the shell-aware join, else None. Blind review of PR 383: the
+    shell-aware joiner knows only ' and ", so after a $'\\'' or a "$(printf %s "'")" it keeps a continuation that bash removes, and a folder name cut by it
+    was seen whole by no check. Joining more never hides a name, so the text is read this way too and a hit refuses."""
+    if "\\\n" not in text:
+        return None
+    blind = _CONTINUATION.sub(r"\1", text)
+    return blind if blind != _join_shell_continuations(text) else None
+
+
+def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
+    if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
+        blind = _blind_join_differs(cmd)
+        if blind is not None:
+            hit = gmail_credential_use(blind, cwd, _blind=True)
+            if hit:
+                return hit
     cmd = _join_continuations(cmd)
-    if _glob_option_reaches_folder(cmd, cwd):
+    global _command_text
+    _command_text = cmd
+    split = split_data_heredocs(cmd)
+    if "<<" in cmd:  # the code part joined as bash reads it, now that the heredoc bodies are out of it (hub case 2, 30 Nov 2026)
+        blind_code = _blind_join_differs(split[0])  # (security review of the push: the quote-blind reading also covers the code beside a heredoc)
+        split = (_join_shell_continuations(split[0]),) + tuple(split[1:])
+        if blind_code is not None and not _blind:
+            hit = _code_segments_use(blind_code)  # the same reading a script body gets: folder name, resolving glob or cd, and send address
+            if hit:
+                return hit
+    # Hub case 8 (30 Nov 2026): the body of a plain prose file write (cat >> job.md <<'EOF', nothing else in the command touches the file) is stored, never read or
+    # run, so a glob option NAMED in its prose ("the 367 extglob fix", a markdown span with env -C in it) does not arm the glob check; the first reading here is of the
+    # command with those bodies left out. Every other body, and a command without one, is read exactly as before.
+    first = cmd
+    if any(isinstance(b, NoteBody) for b in split[1]):
+        first = split[0] + "".join("\n" + str(b) for b in list(split[1]) + list(split[2]) if not isinstance(b, NoteBody))
+    if _glob_option_reaches_folder(first, cwd):
         return "folder"
     whole = gmail_norm(cmd)
     if re.search(r"gmail_api\.py|redact_view\.py", whole) and GMAIL_ENV_INJECT.search(whole):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
-    cmd, bodies, opaque, send_cmd = split_data_heredocs(cmd)
+    cmd, bodies, opaque, send_cmd = split
     # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
     if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):
             continue  # prose stored in a notes file that nothing else in the command touches (hub case 3)
-        norm = gmail_norm(body)
-        if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
+        if _body_names_folder(body):
             return "folder"
     after_cd, prose_ok = False, not _feeds_shell(cmd)
     for seg in split_segments(cmd):
@@ -3761,6 +4279,7 @@ def main():
               "with python3 ~/.claude/scripts/redact_view.py. The cause is in ~/.local/share/claude-hooks/secret-guard.log.", file=sys.stderr)
         return 2
     if res:
+        log_block(payload, res)
         print(res[1], file=sys.stderr)
         return 2
     return 0
