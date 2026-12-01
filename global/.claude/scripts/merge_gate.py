@@ -17,7 +17,15 @@ against the base as it is now. When the verdict would be GREEN, the gate reads t
 commit time with the earliest start time among the checks. A tip newer than the checks, or checks with no start time, prints
   STALE: checks started <time>, <base> is now <sha> (<time>); update the branch and let CI run again
 and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
-passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
+passed).
+The merge race (hub, 30 Nov 2026): a moved base is STALE only when a commit that landed after the checks started touches something the
+pull request depends on: a file the PR changes, a test named for one of its files (test_foo.* covers foo.*, test_foo_bar.* covers foo.*),
+the file a test the PR changes covers, or CI and test-harness files (.github/, ci*.sh, Dockerfile, compose files, conftest.py, pyproject.toml,
+package.json and friends, and any helper beside the tests that is not a test itself, like tmpdirs.py or *_common.sh). Otherwise it is GREEN
+with a "note:" line naming the commits, and the merge command prints. A STALE line then adds a "why:" line naming the commit, the file and
+the reason. It stays STALE as before when it cannot tell: the checks have no start time, GitHub will not list the PR's files or the commits,
+a full page of 100 commits came back, or a commit changes 300 files or more. A related name is a guess from file names, so a test that
+imports a file under another name is not seen; the shell and pytest checks of the next push catch that. A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
 
 Sound changes (Jonathan, 30 Nov 2026: "Your ear is the last gate for every sound change. Merge and publish are blocked on both machines until
 the sound check passes and you say yes to one 8-bar clip captured from the real game"): when the verdict would be GREEN and the PR touches
@@ -151,6 +159,131 @@ def fetch_base(repo, base):
     return parts[0], parts[1]
 
 
+HARNESS_NAMES = {"ci.sh", "makefile", "dockerfile", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml",
+                 "package.json", "package-lock.json", "requirements.txt", "docker-compose.yml", "docker-compose.yaml",
+                 "compose.yml", "compose.yaml"}
+TEST_DIRS = {"tests", "test", "__tests__"}
+LIST_PAGE = 100   # a full page of commits may be cut short, so it cannot be trusted
+MANY_FILES = 300  # GitHub lists at most this many files for one commit
+
+
+def is_test(path):
+    parts = path.lower().split("/")
+    base = parts[-1]
+    return (base.startswith(("test_", "test-")) or "_test." in base or ".test." in base or ".spec." in base
+            or any(p in TEST_DIRS for p in parts[:-1]))
+
+
+def subject_key(path):
+    """The name a test or a file is known by: test_lane_watch_x.sh and lane_watch.sh both give 'lane_watch'-style keys; - and . count as _."""
+    stem = path.rsplit("/", 1)[-1].lower().rsplit(".", 1)[0]
+    stem = stem.replace("-", "_").replace(".", "_")
+    for pre in ("test_",):
+        if stem.startswith(pre):
+            stem = stem[len(pre):]
+    for suf in ("_test", "_spec"):
+        if stem.endswith(suf):
+            stem = stem[:-len(suf)]
+    return stem
+
+
+def harness(path):
+    low = path.lower()
+    parts = low.split("/")
+    base = parts[-1]
+    if parts[0] == ".github" or base in HARNESS_NAMES or base.startswith("dockerfile"):
+        return True
+    if base.startswith("ci") and base.rsplit(".", 1)[-1] in ("sh", "py", "yml", "yaml"):
+        return True
+    # a helper beside the tests (tmpdirs.py, lane_watch_common.sh, a fake server, a run_*.sh) is run by every test around it
+    return any(p in TEST_DIRS for p in parts[:-1]) and not base.startswith(("test_", "test-"))
+
+
+def related(a, b):
+    """True when test and subject names say one covers the other (test_foo_bar.sh covers foo.sh and foo_bar.sh)."""
+    ka, kb = subject_key(a), subject_key(b)
+    if not ka or not kb:
+        return False
+    for t, s in ((ka, kb), (kb, ka)):
+        if t == s or t.startswith(s + "_"):
+            return True
+    return False
+
+
+def relation(pr_paths, path):
+    """Why a file changed on the base branch matters to a pull request (a short phrase), or None when it does not."""
+    if path in pr_paths:
+        return "a file this pull request changes"
+    if harness(path):
+        return "CI or test-harness files"
+    t = is_test(path)
+    for p in pr_paths:
+        if (t or is_test(p)) and related(path, p):
+            return "a test this pull request runs" if t else "a file a test of this pull request covers"
+    return None
+
+
+def gh_lines(args):
+    """Lines of what gh api printed, or None (after saying why on stderr) when it failed."""
+    gh = os.environ.get("GH", "gh")
+    try:
+        r = subprocess.run([gh] + args, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("cannot run gh: %s" % e, file=sys.stderr)
+        return None
+    if r.returncode != 0:
+        print("gh could not read %s: %s" % (args[1] if len(args) > 1 else "?", r.stderr.strip() or "no answer"), file=sys.stderr)
+        return None
+    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def relieve(repo, pr):
+    """The base moved since the checks started. (note, None) when every commit since touches nothing this pull request depends on,
+    (None, why) otherwise; (None, None) when it cannot be told, which stays STALE (the old rule)."""
+    starts = [t for t in (when(it.get("startedAt")) for it in pr.get("statusCheckRollup") or []) if t]
+    if not starts:
+        return None, None
+    began = min(starts)
+    base = pr.get("baseRefName") or "main"
+    mine = gh_lines(["api", "--paginate", "repos/%s/pulls/%s/files" % (repo, pr.get("number")), "--jq",
+                     ".[] | .filename, (.previous_filename // empty)"])
+    if not mine:
+        return None, None
+    margin = (began - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    listed = gh_lines(["api", "repos/%s/commits?sha=%s&since=%s&per_page=%d" % (repo, base, margin, LIST_PAGE), "--jq",
+                       '.[] | .sha + " " + .commit.committer.date + " " + (.commit.message | split("\\n")[0])'])
+    if listed is None or len(listed) >= LIST_PAGE:
+        return None, None
+    newer = []
+    for ln in listed:
+        parts = ln.split(None, 2)
+        d = when(parts[1]) if len(parts) > 1 else None
+        if d is None:
+            return None, None
+        if d > began:
+            newer.append((parts[0], parts[2] if len(parts) > 2 else ""))
+    if not newer:
+        return None, None
+    seen = set(mine)
+    for sha, title in newer:
+        got = gh_lines(["api", "repos/%s/commits/%s" % (repo, sha), "--jq",
+                        '(.files | length | tostring), (.files[] | .filename, (.previous_filename // empty))'])
+        if not got:
+            return None, None
+        try:
+            if int(got[0]) >= MANY_FILES:
+                return None, "why: commit %s changes too many files for GitHub to list, so it cannot be ruled out" % sha[:8]
+        except ValueError:
+            return None, None
+        for path in got[1:]:
+            what = relation(seen, path)
+            if what:
+                return None, "why: commit %s (%s) changes %s, which is %s" % (sha[:8], title[:60], path, what)
+    names = "; ".join("%s %s" % (sha[:8], title[:60]) for sha, title in newer)
+    return ("note: %s moved after the checks started (%s), but none of those commits touches a file this pull request changes, "
+            "a test it runs, or CI and test-harness files" % (base, names)), None
+
+
 def fetch(number, repo):
     gh = os.environ.get("GH", "gh")
     cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName,headRefOid"]
@@ -210,10 +343,13 @@ def main(argv=None):
         if tip is None:
             return 2
         stale = stale_line(pr, *tip)
-        if stale and not a.allow_stale:
-            word, line = "STALE", stale
-        elif stale:
+        if stale and a.allow_stale:
             stale_note = "note: --allow-stale was given; %s" % stale[len("STALE: "):]
+        elif stale:
+            stale_note, why = relieve(repo, pr)
+            if not stale_note:
+                word, line = "STALE", stale
+                stale_note = why or ""
     if word == "GREEN":
         ear = sound_block(repo, pr)
         if ear:
