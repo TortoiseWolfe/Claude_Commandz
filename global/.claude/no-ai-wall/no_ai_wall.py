@@ -677,6 +677,7 @@ def _split_statements(text):
 
 
 _ASSIGN = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=((?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\})*)[ \t]*\Z")
+_ASSIGN_REF = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*[ \t]*\Z")
 _BLOCK_START = re.compile(r"[ \t]*(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function|!|\{|\})(?![\w-])")
 # a statement that can bind a variable without naming it, or through a name held in another: `. file`, source, eval, read, mapfile, declare -n,
 # printf -v, getopts, let, a process substitution. The first one ends the trust in every value _resolve_vars knows.
@@ -756,7 +757,9 @@ def _resolve_vars(command):
     head, tail = command[:cut], command[cut:]
     for text, sep in _split_statements(head):
         s = _subst(text, known)
-        m = _ASSIGN.match(s) if collecting and _ASSIGN.match(text) else None
+        # an assignment whose value reads a name already known (`S=$W/step11` after `W=/abs/dir`) is as plain as one written out: the text is
+        # read after the substitution, so a name that is not known leaves its `$` behind and _ASSIGN refuses it
+        m = _ASSIGN.match(s) if collecting and _ASSIGN_REF.match(text) else None
         if m:
             known[m.group(1)] = m.group(2)
         else:
