@@ -4156,7 +4156,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 elif swapped != word and re.fullmatch(r"/[^$]*/\$(?:[1-9]|\{[1-9]\})[^$/]*", swapped):
                     # cap394 (1 Dec 2026): $L/work/cb/cap394/$1.log with L a literal absolute path. Exactly one $ is left over, it is a positional parameter
                     # ($1, ${2}: a function's argument, the shape the band-tracks lane writes), it begins the LAST path component, and nothing follows it
-                    # but name characters, so the front is the folder $L names and is judged as that absolute folder. Blind review of the commit: with
+                    # but characters that are no $ and no / (.log; no glob character either, or no swap is made at all), so the front is the folder $L
+                    # names and is judged as that absolute folder, as the literal /that/folder/$1.log already is. Blind review of the commit: with
                     # more than one positional ($L/$1/$2/$3/..) the arguments could rebuild the token path one component at a time (.., home, *, .c?nfig, ..),
                     # each passing as its own word, and a $L that is empty where it is used (local L, a subshell, a prefix assignment) would put them at /; so
                     # one positional, in the last component, is all this reads. Any other variable left over ($y, $z of the existing test), a second $,

@@ -4510,7 +4510,8 @@ class RuleGCap394LiteralVariableWithLeftoverPositional(Base):
 class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
     """Band-tracks lane, 1 Dec 2026 (the last two live refusals, rows n5 and n6 of the blocks log). n5: docker run -v $PWD:/app:ro after one
     `cd /abs;` as the first command, a relative word under a cd. $PWD is that folder, so it is read as a literal path. n6: a python heredoc body holding
-    sub('tests/a.test.js',[ , whose quote-stripped word ends in a [ with no ] after it; bash treats such a [ as plain text, so it is no glob."""
+    sub('tests/a.test.js',[ , whose quote-stripped word ends in a [ with no ] after it. The guard still counts that [ as a glob character; the word passes
+    because, after one literal leading cd, a relative word is judged in that folder (and in the payload's folder), and neither holds the token folder."""
 
     def setUp(self):
         self._home_dir = tempfile.TemporaryDirectory()
@@ -4567,7 +4568,7 @@ class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
         "cd @FH@/repos/w1; python3 -I - <<'EOF'\nfrom pathlib import Path\ndef sub(f, pairs):\n    pass\n"
         "sub('tests/prefetch.test.js',[\n('a','b'),\n])\nEOF\nrun(){ :; }; run")
 
-    def test_an_unmatched_bracket_in_a_heredoc_body_is_not_a_glob(self):
+    def test_the_n6_heredoc_body_after_one_literal_cd_is_allowed(self):
         self.assertIsNone(self.run_case(self.N6, os.path.join(self.home, "repos")))
 
     def test_a_bracket_that_closes_stays_a_glob(self):
