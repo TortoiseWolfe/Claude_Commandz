@@ -5015,7 +5015,14 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                         ": ${A:=d}; c$A; A=x.y; " + glob,
                         "B=c; BASH_ALIASES[x]=${B}d; shopt -s expand_aliases dotglob\nx\ncat */*/*/token.json",
                         "shopt -s expand_aliases; " + glob,
-                        "printf x | sh /dev/stdin; " + glob):
+                        "printf x | sh /dev/stdin; " + glob,
+                        # fourth review: a shell named by a variable, a spelled-out input path, fish -C, and local A that empties a variable inside a function
+                        "S=/bin/bash; $S -c '%s'" % built,
+                        "printf x | sh //dev/./stdin; " + glob,
+                        "printf x | sh /dev/../dev/stdin; " + glob,
+                        "printf x | sh ../../dev/stdin; " + glob,
+                        "fish -C '%s'" % built,
+                        "A=x.y; f(){ local A; c${A}d; }; f; " + glob):
                 with self.subTest(before + cmd):
                     self.refused(before + cmd)
         # a variable that the leading block assigns is still read as its value

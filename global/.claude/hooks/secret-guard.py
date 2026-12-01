@@ -2944,7 +2944,8 @@ def _command_words_plain(raw, subst):
             cf["cmdpos"] = True  # a command follows a { wherever it stands: function f { $A$B; } has no ( ) in front of it
             cf["time"] = False
             return True
-        name = v.rsplit("/", 1)[-1]
+        sv = subst(v) if w["dollar"] else v  # S=/bin/bash; $S -c 'prog': the word is read as its value, so the name and the flags below are the real ones
+        name = sv.rsplit("/", 1)[-1]
         if name in _SHELL_NAMES:
             # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here. A shell runs a program when it gets -c or -s
             # text, or no script file at all (stdin, a here-document or a here-string): all three leave the text unplain, see the lines below and seg_end
@@ -2954,7 +2955,6 @@ def _command_words_plain(raw, subst):
         elif name in _C_PROGRAM_RUNNERS:
             cf["runner"] = _C_PROGRAM_RUNNERS[name]  # flock f -c 'prog', script -qc 'prog', su -c 'prog', env -S 'prog': a quoted program of a shell
         elif (cf.get("shell") and not cf.get("shell_script")) or cf.get("runner"):  # (once a shell has its script file, the words after it are that script's own arguments)
-            sv = subst(v) if w["dollar"] else v  # F=-c; bash $F 'prog': the word is read as its value, so the flag tests below see -c
             if "$" in sv or w["tick"]:
                 return False  # a word that may be a flag, or the script, is built at run time
             v = sv
@@ -2964,11 +2964,11 @@ def _command_words_plain(raw, subst):
                 if cf.get("shell_skip"):
                     cf["shell_skip"] = False  # the word after -o, +o, -O, +O, --rcfile is that flag's value, no script
                 elif v.startswith("-") or v.startswith("+"):
-                    if re.fullmatch(r"-[A-Za-z]*[cs][A-Za-z]*|--command.*", v):
+                    if re.fullmatch(r"-[A-Za-z]*[csC][A-Za-z]*|--command.*|--init-command.*", v):
                         return False  # bash -c 'A=c;B=d;$A$B': a quoted program of a shell, run as code by a shell this reader does not follow (-s: the program comes on stdin)
                     cf["shell_skip"] = v in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file")
-                elif v.startswith(("/dev/", "/proc/")):
-                    return False  # sh /dev/stdin, bash /proc/self/fd/0: the program is read from the input, not from a file
+                elif ".." in v.split("/") or os.path.normpath(re.sub(r"/+", "/", v)).startswith(("/dev/", "/proc/")):
+                    return False  # sh /dev/stdin, bash //dev/./stdin, bash /proc/self/fd/0, bash ../../dev/stdin: the program is read from the input, not from a file
                 else:
                     cf["shell_script"] = True  # bash tests/run.sh: a script file, whose lines are not this text
         if not cf["cmdpos"]:
@@ -4076,6 +4076,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         lead_names = set(re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", _LEADING_ASSIGNMENTS.match(bare).group(0)))
         if lead_names != set(re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", _LEADING_ASSIGNMENTS.match(cmd).group(0))):
             lead_names = set()
+        # local A, declare A, typeset A, readonly A, export A (with or without a value) make A another variable or an empty one inside a function: never read as its value
+        lead_names = {nm for nm in lead_names if not re.search(rf"\b(?:local|declare|typeset|readonly|export)\b[^;&|\n]*(?<![\w$]){re.escape(nm)}(?!\w)", bare)}
 
         def _read_vars(text):
             text = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
