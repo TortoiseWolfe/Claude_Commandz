@@ -187,9 +187,11 @@ def _cd_operands(text):
         return None
     out = []
     for seg in segs:
-        m = re.match(r"\s*cd(?=\s|$)(.*)$", seg, re.S)
+        # only a space or a tab separates words for the shell: a no-break space or a carriage return is part of a word, so `cd\xa0x` is no cd here (and the \bcd\b count below then disagrees: None)
+        m = re.match(r"[ \t]*cd(?=[ \t]|$)(.*)$", seg, re.S)
         if m:
-            rest = m.group(1).split()
+            rest = re.split(r"[ \t]+", m.group(1).strip(" \t"))
+            rest = [r for r in rest if r]
             out.append(rest[0] if len(rest) == 1 and _PLAIN_CD_OPERAND.fullmatch(rest[0]) else None)
     if len(re.findall(r"\bcd\b", text)) != len(out):
         return None

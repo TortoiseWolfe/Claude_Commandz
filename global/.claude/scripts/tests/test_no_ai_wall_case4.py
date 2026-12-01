@@ -113,6 +113,13 @@ class Case4CdOperandIsNotHome(base.Fixture):
         self.refused("cd %s && cd iowa && du -sh ../../../.." % self.work)
         self.refused("cd %s && cd iowa && du -sh %s" % (self.work, self.listed))
 
+    def test_case_4_only_a_space_or_tab_separates_the_cd_from_its_operand(self):
+        # security review: the reader split on any Unicode space, the shell does not; a word the shell reads whole is no cd here, and the counts then disagree
+        for text in ("cd iowa; du -sh .", "cd\riowa; du -sh .", "cd iowa; du -sh .", "cd %s && cd iowa" % self.work):
+            self.assertIsNone(w._cd_operands(text), repr(text))  # the reader gives up: every cd may go home, as before
+        self.assertEqual(w._cd_operands("cd /a/b && cd\tiowa"), ["/a/b", "iowa"])
+        self.allowed("cd %s && cd\tiowa && du -sh ." % self.work)
+
     def test_case_4_a_cd_that_can_run_more_than_once_still_goes_up_every_time(self):
         # blind review: a cd in a loop, a case arm or a function body climbs once per run; the wall adds one folder per cd, so these stay refused
         self.refused("for i in 1 2; do\ncd ..\ndone\ncat clientA/notes.txt")
