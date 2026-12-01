@@ -236,3 +236,45 @@ describe('recursive delete through PowerShell or cmd: second review', () => {
     ])
   })
 })
+
+// 30 Nov (band-tracks lane): `timeout 30 grep -n -i "cmd.exe" routes.md` was held as a recursive delete through cmd. Behind a wrapper every quoted word is read as
+// a command line (fail closed), so the search word "cmd.exe" was judged on its own as a cmd launch with no command. A search or print command behind
+// timeout, nohup or time takes its quoted words as text. A cmd or PowerShell that is really run behind the same wrappers is still held.
+describe('recursive delete through PowerShell or cmd: a quoted word given to a text command is data', () => {
+  const kinds = (c: string) => classify(c).map(h => h.kind)
+
+  test('a search or print behind timeout, nohup or time is not a launch of the word it names', () => {
+    for (const c of [
+      'timeout 30 grep -n -i "cmd.exe" /home/turtle_wolfe/repos/hub/routes.md',
+      "timeout 30 grep -n -i 'cmd.exe' routes.md",
+      'timeout -k 5 30 grep -n "powershell.exe" routes.md',
+      'timeout --kill-after=5 --signal=KILL 30 grep -c "pwsh" routes.md',
+      'timeout 30s egrep "cmd.exe|powershell" routes.md',
+      'nohup grep -n "cmd.exe" routes.md',
+      'time grep -n "cmd.exe" routes.md',
+      'timeout 30 echo "cmd.exe /c rmdir /s /q C:\\Users\\x"',
+      'timeout 30 cat "cmd.exe.log"',
+      'nohup timeout 30 grep -n "cmd.exe" routes.md',
+    ]) expect(kinds(c), c).toEqual([])
+  })
+
+  test('a cmd or PowerShell delete behind the same wrappers is still held', () => {
+    for (const c of [
+      'timeout 30 cmd.exe /c rmdir /s /q C:\\Users\\x\\Foo',
+      'timeout 30 cmd.exe /c "rmdir /s /q $s"',
+      'nohup timeout 30 powershell.exe -Command "Remove-Item -LiteralPath $s -Recurse -Force"',
+      'timeout 30 sh -c "cmd.exe /c rd /s /q $s"',
+      'timeout 30 bash -c \'powershell.exe -Command "Remove-Item $s -Recurse"\'',
+      'timeout 30 xargs -I{} cmd.exe /c rd /s /q {}',
+      'timeout 30 sed -e "s/a/b/" routes.md; timeout 30 cmd.exe /c rd /s /q $s',
+      'timeout 30 grep -n x routes.md | xargs -I{} cmd.exe /c rd /s /q {}',
+    ]) expect(kinds(c), c).toEqual(['rm -rf'])
+  })
+
+  test('a wrapper whose command this reading cannot name keeps the old, fail-closed reading', () => {
+    for (const c of [
+      'timeout 30 "cmd.exe" /c rd /s /q $s',
+      'timeout 30 env cmd.exe /c rd /s /q $s',
+    ]) expect(kinds(c).includes('rm -rf'), c).toBe(true)
+  })
+})
