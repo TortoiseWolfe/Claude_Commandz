@@ -4041,5 +4041,207 @@ class RuleGAssignmentSkipFailsClosed30Nov(Base):
             self.blocked(head + tail, "G")
 
 
+class RuleGBandTracksGrepWithPython(Base):
+    """Hub job, 30 Nov 2026 (band-tracks refused at 4:09 PM): a cd, a grep -E whose quoted pattern holds ( ) on a $W/file word, and a later python3 -c "...".
+    The python3 -c made _blank_data_args give up (an interpreter was thought to read echoed or grep text as code), so the pattern was read as it stood, its ) then
+    a variable looked like a variable command word, and every slash word after the cd was refused. The python3 -c stands first in its own command and reads no
+    pipe, so what grep printed cannot reach it as code."""
+    CASE_4_09 = ('cd ~/repos/.worktrees/some-repo--tracks; L=/home/u/.claude/state/lanes/band; W=$L/work; W8=$PWD; '
+                 'timeout 1500 ~/.claude/scripts/docker-heavy.sh --light -- docker run --rm -v $W8:/app -v $W:/w:ro -w /app img python3 tools/p.py a --part chops=/w/s/c.wav=c6 '
+                 '> $W/step10/parts-pan.out 2>&1; echo rc=$?; tail -n 3 $W/step10/parts-pan.out | cut -c1-200\n'
+                 'timeout 900 docker run --rm -v $PWD:/app -w /app img npm test > $W/step10/gametests.out 2>&1; echo rc=$?; '
+                 'grep -E "^ℹ (tests|pass|fail)" $W/step10/gametests.out; python3 -c "\n'
+                 'import json;d=json.load(open(\'src/x.json\'));print(d[\'parts\'])"')
+
+    def test_the_refused_band_tracks_command_is_allowed(self):
+        self.allowed(self.CASE_4_09)
+
+    CASE_4_40 = ('cd ~/repos/.worktrees/some-repo--sound-gate; L=/home/u/.claude/state/lanes/band; rm -rf $L/work/resample/head && mkdir -p $L/work/resample/head '
+                 '&& git archive HEAD tools/sound-gate | tar -x -C $L/work/resample/head; timeout 900 docker run --rm --user 1000:1000 --network none '
+                 '--entrypoint python3 -v $L/work/resample/head/tools/sound-gate:/gate:ro -w /gate sound-board-ear:local -B -m unittest discover -s tests '
+                 "-p 'test_sound_gate.py' 2>&1 | grep -E \"^(FAIL|ERROR|OK|Ran|FAILED)\"")
+
+    def test_the_second_refused_band_tracks_command_is_allowed(self):
+        """4:40 PM: the sound gate's HEAD copy exported to a scratch folder and its tests rerun in a container."""
+        self.allowed(self.CASE_4_40)
+
+    PIECES_4_40 = {
+        "rm-mkdir-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h && mkdir -p $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "tar-grep": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "rm-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "mkdir-grep": 'cd /tmp/r; L=/h/lane; mkdir -p $L/w/h; grep -E "^(FAIL|ERROR)"',
+        "tar-ls": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; ls',
+        "tar-docker-grep": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; docker run img 2>&1 | grep -E "^(FAIL|ERROR)"',
+        "rm-docker-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h; docker run -v $L/w/h/t:/g img 2>&1 | grep -E "^(FAIL|ERROR)"',
+        "rm-mkdir-docker-grep": 'cd /tmp/r; L=/h/lane; rm -rf $L/w/h && mkdir -p $L/w/h; docker run -v $L/w/h/t:/g img 2>&1 | grep -E "^(FAIL|ERROR)"',
+        "tar-only": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h',
+        "tar-grep-noparen": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; grep -E "^FAIL|^ERROR"',
+        "tar-grep-file": 'cd /tmp/r; L=/h/lane; git archive HEAD t | tar -x -C $L/w/h; grep -E "^(FAIL|ERROR)" $L/x',
+    }
+
+    def test_pieces_of_the_second_refused_command(self):
+        """Bisect kept as a regression test: every piece is allowed; the message names the refused ones."""
+        refused = sorted(k for k, v in self.PIECES_4_40.items() if bash(v) is not None)
+        self.assertEqual(refused, [], "refused pieces: " + ", ".join(refused))
+
+    def test_tar_extracting_into_a_variable_folder_is_allowed(self):
+        """tar -x -C $DIR writes into DIR; it reads only the archive. Cause of the 4:40 PM refusal: any tar -C $VAR was refused as a folder the text does not say."""
+        for c in ('tar -x -C $D', 'tar -xf a.tar -C $D', 'tar xf a.tar -C $D', 'tar -xzf a.tgz --directory=$D', 'tar --extract -C $D', 'tar -xvf - -C "$D/x"',
+                  'git archive HEAD t | tar -x -C $L/w/h'):
+            self.allowed('cd /tmp/r; L=/h; ' + c)
+
+    def test_a_c_of_git_or_make_is_not_a_tar_c(self):
+        """Blind review of PR 365: the archiver word is looked for anywhere in the segment, so an archiver NAME in a commit message (a piece of a quoted word) or
+        a path (tools/zip) or an argument (make tar) made git's and make's own -C DIR read as a tar -C and refused; all three were allowed on main."""
+        for c in ('git -C "$WT" commit -m "ship the release zip"', 'git -C "$WT" add tools/zip', 'make -C "$DIR" tar', 'git -C $WT commit -m "tar the logs"',
+                  'make -C "$DIR" zip', 'git -C "$WT" log --oneline -- tools/tar'):
+            self.allowed('cd /tmp/r; WT=/h; DIR=/h; ' + c)
+
+    def test_a_tar_run_by_xargs_parallel_or_find_exec_gets_no_exemption(self):
+        for c in ('echo a.tar | xargs tar -x -C $D', 'ls | xargs -n1 tar -x -C $D', 'find . -name "*.tar" -exec tar -x -C $D {} \\;', 'parallel tar -x -C $D ::: a.tar'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+
+    def test_an_archiver_inside_a_quoted_word_of_git_or_an_archiver_named_elsewhere_does_not_hide_its_c(self):
+        """Security review of PR 365: git's own -C is skipped, and the archiver word of one group never decides for another group's -C."""
+        for c in ('git -c core.pager="tar czf o.tgz -C $D ." log', 'env X=tools/zip bash -c "tar czf o.tgz -C $D ."', 'make -f x CMD="tar czf o.tgz -C $D ." all',
+                  'env X=tools/zip sh -c "tar czf o.tgz -C $D ."'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+
+    def test_a_c_in_front_of_an_archiver_wrapper_is_still_refused(self):
+        for c in ('env -C $D tar czf o.tgz .', 'nice -n 5 tar czf o.tgz -C $D .', 'FOO=1 tar czf o.tgz -C $D .', 'env tar czf o.tgz -C $D .',
+                  # blind review of PR 365 (third round): the archiver sits in a quoted word, the wrapper's own -C is the folder that is packed
+                  'env -C ~ sh -c "tar czf /tmp/o.tgz ."', 'env -C $HOME bash -c "tar czf /tmp/o.tgz ."'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+
+    def test_a_c_of_git_or_make_behind_a_wrapper_word_is_not_a_wrapper_c(self):
+        """Blind re-review of PR 365: timeout, nice, sudo and env in front of git -C or make -C must not bring back the refusal of a quoted zip or tar word."""
+        for c in ('timeout 60 git -C "$WT" commit -m "ship the release zip"', 'nice make -C "$WT" zip', 'env X=1 git -C "$WT" commit -m "tar the zip"',
+                  'sudo -n git -C "$WT" log --grep="the cpio step"'):
+            self.allowed('cd /tmp/r; WT=/h; ' + c)
+        self.allowed('cd /tmp/r; env -C /tmp/x sh -c "tar czf /tmp/o.tgz ."')
+
+    def test_a_git_or_make_that_is_only_an_option_value_owns_no_c(self):
+        """Blind review of PR 365 (fifth round): `env -u git`, `sudo -u git` and `env -u make` name a variable or a user; the -C after them is the wrapper's
+        own, and it names the folder the archiver packs."""
+        for c in ('env -u git -C ~ tar czf /tmp/o.tgz .', 'sudo -u git env -C ~ tar czf /tmp/o.tgz .', 'env -u git -C ~ sh -c "tar czf /tmp/o.tgz ."',
+                  'env -u make -C $HOME bash -c "tar czf /tmp/o.tgz ."',
+                  # a git word that is another wrapper's argument, or a value of an option that looks like a flag, owns nothing
+                  'echo | xargs -E git env -C ~ tar czf /tmp/o.tgz .', 'flock /tmp/git env -C ~ tar czf /tmp/o.tgz .',
+                  'env A=/x/git env -C ~ tar czf /tmp/o.tgz .', 'sudo A=/x/git env -C ~ tar czf /tmp/o.tgz .',
+                  'env A=/x/git -C ~ tar czf /tmp/o.tgz .', 'env --chdir=/x/git -C ~ tar czf /tmp/o.tgz .', 'env --unset=git -C ~ tar czf /tmp/o.tgz .'):
+            self.blocked('cd /tmp/r; D=/h; ' + c, "G")
+        self.allowed('cd /tmp/r; WT=/h; git -c core.pager=cat -C "$WT" commit -m "the tar zip"')
+
+    def test_tar_reading_a_variable_folder_is_still_refused(self):
+        for c in ('tar -c -C $D .', 'tar -czf o.tgz -C $D .', 'tar czf o.tgz -C $D .', 'tar -t -C $D', 'tar -d -C $D', 'tar --create -C $D .', 'tar -C $D -cf o.tar x',
+                  'tar -r -C $D x', 'tar -u -C $D x', 'tar -C $D', 'tar -xcf o.tar -C $D .', 'tar --diff -C $D'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_tar_create_runs_that_look_like_extraction_are_refused(self):
+        """Blind review of PR 362: GNU tar takes any unambiguous long-option prefix, and a value letter eats the next word; each of these creates or lists
+        while a word reads as -x (the archive name given to -f, the file given to -T) and was let through by the first reading."""
+        for c in ('tar --cre -f -x -C $D .', 'tar -fx -C $D .', 'tar -f -x -C $D .', 'tar -c -f -x -C $D .', 'tar -T -x -C $D .', 'tar -X -x -C $D .',
+                  'tar --exclude --extract -C $D .', 'tar --app -f -x -C $D .', 'tar --upd -f -x -C $D .', 'tar --li -f -x -C $D', 'tar --dif -f -x -C $D',
+                  'tar --cat -f -x -C $D .', 'tar --del -f -x -C $D .', 'tar --to-com=cat -x -C $D', 'tar --ext -C $D', 'tar --extract=x --create -C $D .',
+                  'tar -x -C $D $E', 'tar -x -f $A -C $D', 'tar -x --transform=$T -C $D', 'tar -x -I zstd -C $D', 'tar -x -- -C $D .', 'tar - -C $D',
+                  'tar -x* -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_tar_options_set_in_the_text_are_refused(self):
+        for c in ('M=-c; tar $M -f -x -C $D .', 'export TAR_OPTIONS=-c; tar -x -C $D .', 'tar -x -C $D; TAR_OPTIONS=-c', 'TAR_OPTIONS=-c; export TAR_OPTIONS; tar -f -x -C $D .',
+                  'export TAR_OP""TIONS=-c; tar -x -C $D .', "export 'TAR_OPTIONS'=-c; tar -x -C $D .", 'export TAR_OP\\TIONS=-c; tar -x -C $D .',
+                  'declare -x TAR_OPTIONS=-c; tar -x -C $D .', 'set -a; N=TAR_OP; tar -x -C $D .', 'printf -v TAR_OPTIONS -c; tar -x -C $D .',
+                  'eval "tar -c -C $D ."'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_a_tar_behind_a_variable_prefix_or_env_is_read_like_a_plain_tar(self):
+        """Cause of the env-wrapper failure (also on main): the archiver loop read only the first word, so FOO=1 tar czf o -C $D . and env tar .. were never checked."""
+        for c in ('FOO=1 tar czf o -C $D .', 'A=1 B=2 tar -c -C $D .', 'env tar czf o -C $D .', 'env -i tar -c -C $D .', 'env FOO=1 tar -c -C $D .',
+                  'env -u X tar -c -C $D .', 'env TAR_OPTIONS=-c tar -x -C $D .', 'TAR_OPTIONS=--create tar -f -x -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+        self.blocked('cd /tmp/r; FOO=1 tar czf o -C ~/.config/afa gmail', "G")
+        self.allowed('cd /tmp/r; L=/h; FOO=1 tar -x -C $D')
+
+    def test_a_tar_behind_any_wrapper_is_read_like_a_plain_tar(self):
+        """Security review of PR 365: a list of wrappers can never be complete, so the archiver is found wherever it stands in the segment."""
+        for c in ('nice tar -c -C $D .', 'timeout 5 tar czf o -C $D .', 'sudo tar czf o -C $D .', 'nohup tar -c -C $D .', 'stdbuf -o0 tar -c -C $D .',
+                  'command tar -c -C $D .', 'setsid tar czf o -C $D .', 'ionice -c3 tar czf o -C $D .', 'busybox tar c -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+        for c in ('timeout 60 tar -x -C $D', 'nice tar -xf a.tar -C $D', 'nohup tar -xzf a.tgz -C $D'):
+            self.allowed('cd /tmp/r; L=/h; ' + c)
+
+    def test_other_ways_to_put_options_in_front_of_tar_are_refused(self):
+        for c in ('alias tar="tar -c"; tar -x -C $D .', 'tar() { command tar -c "$@"; }; tar -x -C $D .', 'mapfile -t a < f; tar -x -C $D .',
+                  '. ./e.sh; tar -x -C $D .', 'source ./e.sh; tar -x -C $D .', "x=$'TAR_\\x4fPTIONS'; tar -x -C $D .", 'trap "" EXIT; tar -x -C $D .',
+                  'tar -x -C $D .\n. ./e.sh'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+
+    def test_a_dash_C_before_the_tar_word_and_a_variable_as_tars_first_word_are_refused(self):
+        """Second blind review of PR 365: env's own -C is not tar's, and GNU tar reads its first non-dash word as option letters whatever it holds."""
+        for c in ('M="cfV -"; /usr/bin/env -C $D tar $M -x . "$M"', 'M="cfV -"; env -C $D tar $M -x . "$M"', 'M="cf -"; tar $M -x -C $D .',
+                  'tar c0f - -x -C $D .', '/usr/bin/env tar -c -C $D .', '/bin/printf -v M c; tar $M -x -C $D .'):
+            self.blocked('cd /tmp/r; L=/h; ' + c, "G")
+        self.allowed('cd /tmp/r; L=/h; tar xzf a.tgz -C $D')
+
+    def test_python_code_built_from_other_text_is_not_exempt(self):
+        """Second blind review of PR 365: `python3 -c "$(cat f)"` runs text from a file, not code as it stands."""
+        def head_ok(text):
+            segs, ops = sg.split_segments_ops(text)
+            import shlex as _shlex
+            words = _shlex.split(segs[-1], posix=True)
+            return sg._inline_head_ok(words, 0, segs, ops, len(segs) - 1)
+        self.assertTrue(head_ok('python3 -c "import sys; print(1)"'))
+        self.assertTrue(head_ok('python3 -c "import re; re.search(\'a$\', \'a\')"'))  # a lone $ is a regex end
+        for text in ('python3 -c "$(cat f)"', 'python3 -c "`cat f`"', 'python3 -c "$X"', 'python3 -c "${X}"'):
+            self.assertFalse(head_ok("ls; " + text), text)
+
+    def test_tar_extractions_with_plain_options_are_allowed(self):
+        for c in ('tar -x --strip-components=1 -C $D', 'tar -xzf a.tgz --strip-components 1 -C $D', 'tar --extract --file=a.tar --directory=$D',
+                  'tar -xvpf a.tar -C $D token.txt', 'tar xzf a.tgz -C $D', 'tar -xjf a.tbz --no-same-owner -C $D', 'tar -x -f a.tar -C "$D/x"'):
+            self.allowed('cd /tmp/r; L=/h; ' + c)
+
+    def test_tar_extracting_into_the_token_folder_by_name_is_still_refused(self):
+        self.blocked('tar -x -C ~/.config/afa/gmail', "G")
+        self.blocked('tar -xf a.tar -C ~/.config/afa/gmail token.json', "G")
+
+    def test_the_smallest_shape_is_allowed(self):
+        self.allowed('cd /tmp/repo; grep -E "(a|b)" $W/x; python3 -c "print(1)"')
+
+    # Blind review of PR 362. The wide glob after the shape is refused only while the echoed text "source x" can still be read as code that reaches python:
+    # the plain controls (python3 -c on its own line, nothing piped or redirected into it) are allowed, so each refusal below is the trigger being seen.
+    GLOB = "cat ~/*/a*/g*/t*"
+
+    def test_the_controls_with_the_same_glob_are_allowed(self):
+        for text in ('cd /tmp; echo "source x"; python3 -c "import sys"; ', 'cd /tmp; echo "source x"\npython3 -c "import sys"; ',
+                     'cd /tmp; grep -E "^(a|b)" $W/x; python3 -c "import sys"; '):
+            self.allowed(text + self.GLOB)
+
+    def test_a_pipe_into_python_c_is_still_read_as_code(self):
+        for text in ('cd /tmp; echo "source x" | python3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" |\npython3 -c "import sys"; ',          # the pipe carries over the newline
+                     'cd /tmp; echo "source x" |\n\npython3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" |&\npython3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" | \\\npython3 -c "import sys"; '):      # a continuation line
+            self.blocked(text + self.GLOB, "G")
+
+    def test_python_c_inside_a_group_or_loop_that_is_fed_is_still_read_as_code(self):
+        for text in ('cd /tmp; echo "source x" | { true; python3 -c "import sys"; }; ',
+                     'cd /tmp; echo "source x" | (cd x; python3 -c "import sys"); ',
+                     'cd /tmp; echo "source x" > f; { python3 -c "import sys"; } < f; ',
+                     'cd /tmp; echo "source x" > f; while :; do python3 -c "import sys"; break; done < f; ',
+                     'cd /tmp; echo "source x" > f; if true; then python3 -c "import sys"; fi < f; ',
+                     'cd /tmp; echo "source x" | if python3 -c "import sys"; then :; fi; ',       # security review: every compound keyword opens a group
+                     'cd /tmp; echo "source x" | while python3 -c "import sys"; do break; done; ',
+                     'cd /tmp; echo "source x" | until python3 -c "import sys"; do :; done; ',
+                     'cd /tmp; echo "source x" | case x in x) python3 -c "import sys";; esac; ',
+                     'cd /tmp; echo "source x" | ! python3 -c "import sys"; ',
+                     'cd /tmp; echo "source x" > f; exec < f; python3 -c "import sys"; '):  # the shell's own stdin is the file
+            self.blocked(text + self.GLOB, "G")
+
+    def test_a_redirection_of_its_own_is_still_read_as_code(self):
+        self.blocked('cd /tmp; echo "source x" > f; python3 -c "import sys" < f; ' + self.GLOB, "G")
+
+
+
 if __name__ == "__main__":
     unittest.main()

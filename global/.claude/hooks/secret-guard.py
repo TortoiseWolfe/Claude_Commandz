@@ -682,6 +682,97 @@ def _command_index(words):
     return i
 
 
+_command_text = ""  # the whole command being read, set by gmail_credential_use, for the few checks that need more than one segment (TAR_OPTIONS)
+TAR_LONG_OK = {"extract": False, "get": False, "verbose": False, "gzip": False, "bzip2": False, "xz": False, "keep-old-files": False,
+               "no-same-owner": False, "preserve-permissions": False, "same-permissions": False,
+               "directory": True, "file": True, "strip-components": True}  # the long options an extraction may carry (True: takes a value)
+TAR_SHORT_OK = "xvzjJpkm"  # the single letters that stand alone in an extraction; f and C take a value and are read apart
+
+
+ARCHIVERS = ("tar", "bsdtar", "gtar", "cpio", "zip", "7z")
+
+
+def _archiver_index(words):
+    """Index of the first word of the segment whose name is an archiver (len(words) when none). Not only the first word: any wrapper in front of it (NAME=value,
+    env, nice, nohup, timeout 5, sudo, stdbuf, command, ..) runs the same archiver, and a list of wrappers and their options can never be complete (security review
+    of PR 365), so the archiver is looked for as a word wherever it stands; a tar named as an argument of something else is read as a tar too; the -C of a word before it is then not tar's, which _tar_only_extracts refuses to exempt."""
+    for i, w in enumerate(words):
+        if os.path.basename(w) in ARCHIVERS:
+            return i
+    return len(words)
+
+
+def _tar_only_extracts(words, lead, target=None):
+    """True only when the whole tar command is plainly an extraction: a fail-closed allowlist (blind review of PR 362). Every word is read; one that is not on
+    the list gives False, so a create run can never be taken for an extract run.
+    Long options: exactly the names of TAR_LONG_OK, spelled in full (GNU tar accepts any unambiguous prefix, so --cre is create and is not on the list);
+    --extract and --get set the mode, --directory, --file and --strip-components take a value (after = or as the next word).
+    Short letters: x v z j J p k m, and f or C, which take the rest of their cluster, or the next word, as a value and never as mode letters (-fx names the
+    archive x; -f -x names the archive -x). The old-style first word (tar xf a.tar) is read the same way, its values being the words after it. Anything
+    else (c t r u d A T X b g H I K L N V F, a number, a glob, a lone -) gives False. No word other than the -C value (words[target], or the same text again) may
+    hold a $ or a backtick (a variable could spell an option), and no TAR_OPTIONS anywhere in the command (it adds options of its own).
+    Extraction writes into the -C folder and reads only the archive, which another check names."""
+    if lead not in ("tar", "gtar", "bsdtar"):
+        return False
+    if target is not None and target < 1:
+        return False  # a -C that stands before the tar word is a wrapper's own option (env -C DIR tar ...), not tar's; a negative index would also pick the wrong word (review 2 of PR 365)
+    # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
+    # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
+    plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
+    # (also: alias, a function named tar, mapfile, local, trap, command, builtin, . as a command word, and the $'..' and $".." forms, which spell a word by escapes)
+    raw = _command_text + " " + " ".join(words)
+    if ("TAR_OPTIONS" in plain or "$'" in raw or '$"' in raw
+            or re.search(r"(?<![\w./:=-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|unalias|mapfile|readarray|local|trap|function|command|builtin)(?![\w./:=-])", plain)
+            or re.search(r"(?:^|[\s;&|(])\S*/(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|mapfile|readarray)(?=[\s;&|)]|$)", plain)  # /usr/bin/env, /bin/printf
+            or re.search(r"(?:^|[;&|\n(])\s*\.\s|\w\s*\(\s*\)", plain)):
+        return False
+    folder_word = words[target] if target is not None and target < len(words) else None
+    for w in words:
+        if w != folder_word and ("$" in w or "`" in w):  # (the caller may hand the same words more than once: a repeat of the folder word is still that word)
+            return False
+    extract = False
+    owed = 0  # words still to be taken as the value of an option
+    for k, w in enumerate(words[1:], 1):
+        if owed:
+            owed -= 1
+            continue
+        if w == "--":
+            return False  # what follows is read as file names, so a later -C is no option: not an extraction this check can place
+        elif w.startswith("--"):
+            name, eq, _ = w[2:].partition("=")
+            if name not in TAR_LONG_OK or (eq and not TAR_LONG_OK[name]):
+                return False
+            if name in ("extract", "get"):
+                extract = True
+            elif TAR_LONG_OK[name] and not eq:
+                owed = 1
+        elif w.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+", w):
+                return False
+            cluster = w[1:]
+            for n, c in enumerate(cluster):
+                if c in TAR_SHORT_OK:
+                    extract = extract or c == "x"
+                elif c in "fC":
+                    if n + 1 == len(cluster):
+                        owed = 1
+                    break  # the rest of the cluster is this letter's value
+                else:
+                    return False
+        elif k == 1:
+            if not re.fullmatch(r"[A-Za-z]+", w):
+                return False  # GNU tar reads the first non-dash word as option letters whatever it holds ($M, c0f): only plain letters are placed (review 2 of PR 365)
+            for c in w:
+                if c in TAR_SHORT_OK:
+                    extract = extract or c == "x"
+                elif c in "fC":
+                    owed += 1
+                else:
+                    return False
+        # any other word is a file name to extract or a value already counted
+    return extract and owed == 0
+
+
 def _is_cd_segment(seg):
     try:
         words = shlex.split(seg, posix=True)
@@ -704,12 +795,53 @@ def _runs_script_file(words, i):
     return j < len(words) and bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.(?:py|pl|js|mjs|rb)", words[j])) and ".." not in words[j].split("/")
 
 
-def _feeds_shell(text, ignore=(), scripts=False):
+def _inline_head_ok(words, i, segs, ops, k):
+    """Hub job, 30 Nov 2026 (band-tracks, 4:09 PM): `python3 [-I -u ..] -c CODE` that stands first in its own command (after a ; & newline or the start, never
+    behind a | or |&), with no redirection of its own, reads nothing a grep or echo printed, so a quoted grep pattern earlier in the text is still only text. The
+    code is its own argument and is read as it stands. Anything else (python3 -, -m, -i, a heredoc, a here-string, a pipe in) is not covered.
+    Blind review of PR 362: a newline counts only when the text before it does not end in | or a backslash (a pipe or a continuation carries into the next line);
+    nothing that opens a group or a compound command may stand before the python (a { ( do or then, here or in an earlier segment), since a pipe or a < on
+    the enclosing group or loop reaches it; and python can still be handed text through a file written earlier, the same hole the scripts=True exemption has."""
+    if words[i] not in ("python", "python3"):
+        return False
+    j = i + 1
+    while j < len(words) and re.fullmatch(r"-[IuBEsSqO]+", words[j]):
+        j += 1
+    if not (j < len(words) and words[j] == "-c" and j + 1 < len(words)):
+        return False
+    if re.search(r"[<>]", segs[k]):  # a redirection of any kind: not read here
+        return False
+    if re.search(r"\$[\w{(@*#?!$-]|`", words[j + 1]):  # code built from other text (python3 -c "$(cat f)") is not code "as it stands"; a lone $ (a regex end) is text
+        return False
+    openers = ("{", "(", "!", "do", "then", "if", "elif", "else", "while", "until", "case", "select", "time", "for", "function", "exec")
+    if any(w in openers or w.startswith(("(", "{")) for w in words[:i]):
+        return False
+    for earlier in segs[:k]:  # an opener or a bracket in an earlier segment (quoted text removed first: a quoted ( in a grep pattern is only text)
+        bare = re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'", "''", earlier)
+        if re.search(r"[(){}]|(?<![\w./-])(?:" + "|".join(openers[2:]) + r")(?![\w./-])", bare):
+            return False
+    op = ops[k]
+    if op in ("", ";"):
+        return True
+    if op == "&":
+        return segs[k - 1].strip() != "" or ops[k - 1] != "|"
+    if op == "\n":
+        j = k - 1
+        while j >= 0 and segs[j].strip() == "":  # empty rows between: a | or |& there still feeds the next command
+            if ops[j] == "|":
+                return False
+            j -= 1
+        return j < 0 or not segs[j].rstrip().endswith("\\")
+    return False
+
+
+def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
     scripts: an interpreter run on a plain script file is not counted either (the same trigger reading; hub case 4, 29 Nov 2026: python3 ~/.claude/scripts/hub_digest.py
     --full > file, then awk over the file, armed the wide glob-option check through the awk program's own ( and |)."""
-    for seg in split_segments(text):
+    segs, ops = split_segments_ops(text)
+    for k, seg in enumerate(segs):
         try:
             words = shlex.split(seg, posix=True)
         except ValueError:
@@ -725,6 +857,8 @@ def _feeds_shell(text, ignore=(), scripts=False):
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
             if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i):
+                continue
+            if inline_heads and _inline_head_ok(words, i, segs, ops, k):
                 continue
             return True
     return False
@@ -835,11 +969,18 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     lead = os.path.basename(words[0]) if words else ""
     prose = (lead in ECHO_WORDS or lead in HEREDOC_DATA_WORDS or (lead == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH)
              or (lead == "git" and len(words) > 1 and words[1] in GMAIL_GIT_QUOTING)) and not re.search(r"\$|[<>]\(|`", seg) and prose_ok  # any $ expansion (${ cmd; } too), or a shell later in the line that the text could be piped to, ends the prose exemption
+    n_own = len(words)  # the words of the segment itself; the pieces of its spaced words follow them, each spaced word's pieces together (piece_group: which one)
+    piece_group = []
     if not prose:
         # (the same word twice is one word: a row the shell could not split is cut at every quote above, and each cut repeats the words in front of it, so six
         # quoted strings with spaces and a lone apostrophe made 33 of them and passed the cap below; hub job 30 Nov 2026)
         spaced = list(dict.fromkeys(w for w in words if re.search(r"\s", w)))
-        words = words + [piece for w in spaced for piece in re.split(r"[\s;&|]+", w) if piece]
+        n_own = len(words)
+        for gi, w in enumerate(spaced):
+            for piece in re.split(r"[\s;&|]+", w):
+                if piece:
+                    words.append(piece)
+                    piece_group.append(gi)
         # Security review of PR 266: the text of a bash -c word or a here-string is a command line of its own, so its own cd words set the folder for
         # what follows it; it is read again as segments (two levels deep at most, and not past a size that fits the hook's time)
         if spaced and level < 2:
@@ -931,16 +1072,55 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         return real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
 
     # (only for the archivers, whose -C names the folder they pack: git -C DIR status and make -C DIR only run in DIR and print nothing of the files under it)
+    # (the archiver is read past NAME=value words and an env wrapper: FOO=1 tar czf o -C $D . and env -i tar czf o -C $D . are the same command as tar czf o -C $D .)
+    # Blind review of PR 365 and its security review: a -C is an archiver's only when it and an archiver word stand in the same group of words (the segment's own
+    # words, or the pieces of one spaced word; each group has its own first archiver, so one group's archiver never decides for another's -C), and a -C of the
+    # command's own git or make that stands before the archiver word is no archiver's (git -C "$WT" add tools/zip: DIR is where git runs, nothing of it is printed)
+    own_lead = os.path.basename(words[ci]).lstrip("({!") if ci < len(words) else ""
+
+    def word_group(k):
+        return -1 if k < n_own else (piece_group[k - n_own] if k - n_own < len(piece_group) else -2)
+    first_arch = {}
+    for k, x in enumerate(words):
+        if os.path.basename(x) in ARCHIVERS:
+            first_arch.setdefault(word_group(k), k)
+    def owner_before(i):
+        # a git or make word before word i that is a command word of the segment. A word right after an option (`env -u git`, `sudo -u git`) is that option's
+        # value, not a command, so it owns nothing (blind review of PR 365, fifth round); only the options known to take no value let the word after them count.
+        for j in range(ci, min(i, len(words))):
+            if os.path.basename(words[j]) not in ("git", "make", "gmake") or words[j].startswith("-") or "=" in words[j]:
+                continue  # (an option or a NAME=value word whose text ends in /git is no command word: env --chdir=/x/git, env A=/x/git)
+            prev =words[j - 1] if j > ci else ""
+            if not (j == ci or not prev.startswith("-") or prev in ("--", "-n", "-E", "-H", "-i", "-0")):
+                continue
+            # and the -C must be git's or make's own: only options of git or make (a word starting with -, or the value after git's -c) stand between them, so
+            # `env -C ~ tar`, `xargs -E git env -C ~ tar` and `flock /tmp/git env -C ~ tar` keep their own -C (blind review of PR 365, fifth round)
+            if all(words[k].startswith("-") or words[k - 1] == "-c" for k in range(j + 1, i)):
+                return True
+        return False
     for i, w in enumerate(words):
-        if lead not in ("tar", "bsdtar", "gtar", "cpio", "zip", "7z"):
-            break
+        ai = first_arch.get(word_group(i))
+        # (blind re-review: a git or make that stands anywhere before this -C owns it, behind timeout, nice, sudo or env too, not only as the lead word)
+        if ai is None and word_group(i) == -1 and first_arch and own_lead not in ("git", "make", "gmake") \
+                and not owner_before(i):
+            # blind review of PR 365 (third round): a wrapper's own -C (env -C ~ sh -c "tar czf o.tgz .") names the folder the quoted archiver packs
+            ai = min(first_arch.values())
+        if ai is None:
+            continue
+        alead = os.path.basename(words[ai])
+        if word_group(i) == -1 and i < ai and (own_lead in ("git", "make", "gmake") or owner_before(i)):
+            continue
         if w in ("-C", "--directory") and i + 1 < len(words):
-            start, after = words[i + 1], i + 2
+            start, after, holder = words[i + 1], i + 2, i + 1
         elif w.startswith("--directory="):
-            start, after = w.split("=", 1)[1], i + 1
+            start, after, holder = w.split("=", 1)[1], i + 1, i
         else:
             continue
         if "$" in start or "`" in start:
+            # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
+            fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
+            if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
+                continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
             return True  # a folder this text does not say
         base_dir = os.path.expanduser(gmail_norm(start))
         if not base_dir.startswith("/"):
@@ -2880,7 +3060,7 @@ def _blank_data_args(cmd):
     # a python is left out of the shell check only when every python command word in the text ran a -c program that was blanked (python -c, hub case 1, 30 Nov 2026); python on a
     # script file, on stdin (python -), with -m, behind env or a path the scan did not read, or with an unblanked program keeps counting as an interpreter
     py_ignore = tuple(set(py_names)) if py_names and len(py_names) == len(py_blanked) else ()
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()) + py_ignore, scripts=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()) + py_ignore, scripts=True, inline_heads=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
@@ -3478,6 +3658,8 @@ def _join_shell_continuations(text):
 def gmail_credential_use(cmd, cwd=None):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     cmd = _join_continuations(cmd)
+    global _command_text
+    _command_text = cmd
     split = split_data_heredocs(cmd)
     if "<<" in cmd:  # the code part joined as bash reads it, now that the heredoc bodies are out of it (hub case 2, 30 Nov 2026)
         split = (_join_shell_continuations(split[0]),) + tuple(split[1:])
