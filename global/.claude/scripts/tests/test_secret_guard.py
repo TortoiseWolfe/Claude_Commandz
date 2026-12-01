@@ -3824,5 +3824,114 @@ class RuleGHubProseAndScriptVariable30Nov(Base):
         self.allowed("cat >> /home/u/notes.md <<'EOF'\nextglob is a shell option; the token lives in ~/.config/afa/gmail/token.json\nEOF")
 
 
+class RuleGContinuedLinesWithAComment30Nov(Base):
+    """Hub case 2 of 30 Nov 2026 (band-tracks lane): a python3 - <<'E' edit and a cat > run.sh <<'E' script whose docker run lines end in a backslash were refused. A segment
+    that ends in a backslash cannot be split into words, and a segment that cannot be split is refused; the command holds a heredoc, and the script body holds a comment,
+    and both kept the continued lines apart. A comment or a heredoc now only keeps its own lines as typed; every other continued line is joined as bash joins it."""
+    DOCKER = ("timeout 2700 /home/u/.claude/scripts/docker-heavy.sh --light --mem 6g --tag t -- \\\n  docker run --rm --init --user 1000:1000 -e HOME=/tmp -e N=900 \\\n"
+              "  -v $R:/app:ro -v pw:/runner/node_modules:ro -v $W/out:/out -w /runner mcr.microsoft.com/playwright:v1.65.1-noble \\\n  node /app/t.mjs http://127.0.0.1:5188/ /out > $W/o.out 2>&1\n")
+    SCRIPT = "#!/bin/sh\n# Fourth capture. Outer timeout 2700 s (the third try needed about 21 min).\nW=/home/u/work\nR=/home/u/repo\nmkdir -p $W/step\n" + DOCKER + "echo \"done rc=$?\" >> $W/o.out\n"
+
+    FOLDER = "~/.config/afa/gm" + "ail"
+
+    def test_the_refused_command_a_python_edit_then_a_script_written_with_a_heredoc_is_allowed(self):
+        self.allowed("cd /home/u/work/step11 && python3 - <<'E'\np='clips.py'\nt=open(p).read()\nt=t.replace('a','b')\nopen(p,'w').write(t)\nE\n"
+                     "grep -c \"x\" clips.py; cat > runcap4.sh <<'E'\n" + self.SCRIPT + "E\necho ok")
+
+    def test_a_script_body_whose_docker_run_is_continued_over_lines_is_allowed(self):
+        self.allowed("cat > run.sh <<'E'\n" + self.SCRIPT + "E\nsh run.sh")
+
+    def test_a_command_with_a_comment_and_continued_lines_is_allowed(self):
+        self.allowed("# build the image, then run it\n" + self.DOCKER)
+        self.allowed("docker run --rm img \\\n  -e A=1 # trailing note\nls /tmp")
+
+    def test_a_continued_line_in_a_script_body_still_reaches_the_token_folder_when_it_does(self):
+        F = self.FOLDER
+        self.blocked("cat > run.sh <<'E'\n# a note\ncat \\\n  " + F + "/tok" + "en.json\nE\nsh run.sh", "G")
+        self.blocked("cat > run.sh <<'E'\n# a note\ncat ~/.config/afa/gm\\\nail/tok" + "en.json\nE\nsh run.sh", "G")
+        self.blocked("# a note\ncat ~/.config/afa/gm\\\nail/tok" + "en.json", "G")
+        self.blocked("# a note\ncd ~/.config/afa/gm\\\nail && cat *", "G")
+        self.blocked("python3 - <<'E'\nprint(1)\nE\ncat ~/.config/afa/gm\\\nail/tok" + "en.json", "G")
+
+    def test_the_joining_reads_comments_and_quotes_the_way_bash_does(self):
+        j = sg._join_shell_continuations
+        self.assertEqual(j("a \\\nb"), "a b")
+        self.assertEqual(j("a # c \\\nb"), "a # c \\\nb")              # a comment keeps its backslash
+        self.assertEqual(j("a#b \\\nc"), "a#b c")                      # a # inside a word is not a comment
+        self.assertEqual(j("echo '\\\n' x \\\ny"), "echo '\\\n' x y")  # a single-quoted backslash-newline stays
+        self.assertEqual(j('echo "a\\\nb"'), 'echo "ab"')              # in double quotes bash removes it
+        self.assertEqual(j("a \\\\\nb"), "a \\\\\nb")                  # an escaped backslash is a real line end
+        self.assertEqual(j("echo $# \\\nx"), "echo $# x")              # $# is a variable
+
+    def test_a_quote_opened_in_a_comment_does_not_swallow_the_lines_after_it(self):
+        self.assertEqual(sg._join_shell_continuations("# it's a note\nls \\\n  /tmp"), "# it's a note\nls   /tmp")
+
+
+class RuleGPythonProgramTextIsNotBash30Nov(Base):
+    """Hub case 1 of 30 Nov 2026 (sound-gate lane): a python3 -I -c "..." program that reads a file and prints regex matches was refused. Its text was read as bash:
+    `.read()` then a newline and `for` looks like a function definition, which arms the wide glob check, and the regex [\\w/.-]*  in the program then looks like a glob that
+    climbs to the token folder. The program is text for python, not for the shell, and whatever it starts runs in a child that cannot change this shell's glob
+    options; so, as for a sed, awk or jq program (issue 307), an inert one is left out of the trigger reading. One that can start a child (subprocess, os.system, eval,
+    exec, an import outside a short list, a double underscore name, getattr) is read as before."""
+    PROGRAM = ("S=/tmp/x/scratchpad; python3 -I -c \"\nimport re\nt=open('$S/routes.js',errors='replace').read()\nfor w in ('brass','ivory','reed'):\n"
+               "    print(w, re.findall(r'[\\w/.-]*\\b'+w+r'[-\\w]*\\.mp3',t)[:4])\nprint(re.findall(r'count-me-in/[\\w.-]+',t)[:12])\n\"")
+    TOKEN_GLOB = "~/.config/afa/g*/t*"
+
+    def test_the_refused_python_program_is_allowed(self):
+        self.allowed(self.PROGRAM)
+
+    def test_the_same_program_in_single_quotes_and_with_other_python_names_is_allowed(self):
+        body = 'import re\nt=open("f.js").read()\nfor w in ("a","b"):\n    print(re.findall(r"[\\w/.-]*"+w,t))\n'  # no single quote inside: the shell word is single-quoted
+        self.allowed("python3 -c '" + body + "'")
+        self.allowed("python3 -I -c '" + body + "'")
+        self.allowed("python -c '" + body + "'")
+        self.allowed("python3.13 -c '" + body + "' | head")
+
+    def test_a_python_program_that_reads_the_token_is_still_refused(self):
+        self.blocked("python3 -I -c \"print(open('~/.config/afa/gmail/token.json').read())\"", "G")
+        self.blocked("python3 -c 'import json; print(json.load(open(\"/home/u/.config/afa/gmail/token.json\")))'", "G")
+
+    def test_a_python_program_that_can_start_a_child_keeps_its_text_in_the_reading(self):
+        glob = self.TOKEN_GLOB
+        for prog in ("import os\nx=f.read()\nfor a in b: os.system('cat " + glob + "')",
+                     "import subprocess\nx=f.read()\nfor a in b: subprocess.run('cat " + glob + "', shell=True)",
+                     "x=open('f').read()\nfor a in b: eval(a)\nr=re.findall(r'[\\w/.-]*',x)",
+                     "x=open('f').read()\nfor a in b: exec(a)\nr=re.findall(r'[\\w/.-]*',x)",
+                     "import re, ctypes\nx=open('f').read()\nfor a in b: pass\nr=re.findall(r'[\\w/.-]*',x)",
+                     "x=open('f').read()\nfor a in b: getattr(x, a)()\nr=re.findall(r'[\\w/.-]*',x)",
+                     "x=open('f').read()\nfor a in b: print(a.__class__)\nr=re.findall(r'[\\w/.-]*',x)",
+                     "import os as o\nx=open('f').read()\nfor a in b: o.system(a)\nr=re.findall(r'[\\w/.-]*',x)"):
+            self.assertFalse(sg._python_program_starts_nothing(prog), prog)
+        self.assertTrue(sg._python_program_starts_nothing("import re, json, os\nx=open('f').read()\nfor a in b: print(os.path.join(a, 'x'))\n"))
+
+    def test_a_python_that_is_not_an_inert_dash_c_program_is_still_read(self):
+        glob = self.TOKEN_GLOB
+        armed = "f() { :; }; "  # a function definition arms the wide check: with it, the glob below must be read
+        for cmd in (armed + "python3 script.py; cat " + glob,
+                    armed + "python3 -c 'print(1)'; python3 script.py; cat " + glob,   # one blanked program does not excuse a second python
+                    armed + "python3 -c \"print($(echo 1))\"; cat " + glob,              # a substitution inside the double quotes is read
+                    armed + "python3 -c \"print(`echo 1`)\"; cat " + glob,
+                    armed + "python3 -c \"$P\"; cat " + glob,                             # a program that is a variable is not placed
+                    armed + "python3 -c \"print('$Q')\"; cat " + glob,                    # $Q was never assigned in this command
+                    armed + "Q=a; Q=b; python3 -c \"print('$Q')\"; cat " + glob,          # assigned twice
+                    armed + "python3 - <<'EOF'\nprint(1)\nEOF\ncat " + glob,
+                    armed + "python3 -m http.server; cat " + glob):
+            self.blocked(cmd, "G")
+
+    def test_a_python_program_that_globs_its_way_to_the_token_is_still_refused(self):
+        self.blocked("python3 -c \"import glob; print(open(glob.glob('/home/u/.config/afa/g*/t*')[0]).read())\"", "G")
+        self.blocked("python3 -c 'import glob; print(open(glob.glob(\"/home/u/.config/afa/g*/t*\")[0]).read())'", "G")
+
+    def test_an_assignment_that_only_looks_like_one_inside_a_quoted_program_is_not_a_value(self):
+        self.assertEqual(sg._plain_variable_values("S=/a/b; python3 -c \"\nS=x\nprint(1)\n\""), {"S": "/a/b"})
+        self.assertEqual(sg._plain_variable_values("python3 -c \"\nT=open\"; x"), {})
+        self.assertEqual(sg._plain_variable_values("S=/a; S=/b; python3 -c 1"), {})
+
+    def test_an_armed_command_with_a_real_glob_is_still_refused_whatever_python_follows(self):
+        self.blocked("shopt -s extglob; cat " + self.TOKEN_GLOB + "; python3 -c 'print(1)'", "G")
+        self.blocked("$s -s $o; python3 -c 'print(1)'; cat " + self.TOKEN_GLOB, "G")
+        self.blocked("python3 -c 'print(1)'; $s -s $o; cat " + self.TOKEN_GLOB, "G")
+
+
 if __name__ == "__main__":
     unittest.main()
