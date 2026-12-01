@@ -3849,7 +3849,9 @@ class RuleBProcessDotEnvInAPattern30Nov(Base):
     def test_a_windows_program_or_path_keeps_the_backslash_as_a_folder_separator(self):
         """cmd.exe reads app\\.env as the file .env in the folder app, so a command that runs a Windows program, or names a drive path, keeps the plain reading."""
         for c in ("cmd.exe /c more app\\.env", "powershell.exe cat src\\.env", "cmd /c more app\\.env.production", "cat C:\\work\\app\\.env",
-                  "/mnt/c/Windows/System32/cmd.exe /c more app\\.env", "pwsh cat src\\.env", "wsl.exe cat app\\.env"):
+                  "/mnt/c/Windows/System32/cmd.exe /c more app\\.env", "pwsh cat src\\.env", "wsl.exe cat app\\.env",
+                  "c\"\"md.exe /c more app\\.env", "cmd.com /c more app\\.env", "wscript.vbs cat app\\.env", "cat /mnt/c/x/app\\.env", "grep x app\\.env /mnt/c/a",
+                  "'cmd.e''xe' /c more app\\.env"):
             self.blocked(c, "B")
 
 

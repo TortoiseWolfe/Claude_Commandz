@@ -74,7 +74,14 @@ SENS = [(n, re.compile(r)) for n, r in zip(SENSITIVE, SENS_RES)]
 # where the backslash after a word character still leaves `.env` a file name (security review of the first draft).
 ENV_RE_WINDOWS = re.compile(r"(?<![\w-])\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
 ENV_RE = re.compile(r"(?<![\w-])(?<![\w-]\\)\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
-WINDOWS_HINT = re.compile(r"\.exe\b|\.bat\b|\.ps1\b|(?<![\w.-])(?:cmd|powershell|pwsh|wsl|wslpath|explorer)(?![\w-])|(?<![\w])[A-Za-z]:\\|/mnt/[a-z]/", re.I)
+WINDOWS_HINT = re.compile(r"\.(?:exe|com|bat|cmd|ps1|vbs|vbe|wsf|msc|msi|lnk)\b|(?<![\w.-])(?:cmd|powershell|pwsh|wsl|wslpath|wslvar|explorer|cscript|wscript|mshta|rundll32|findstr)(?![\w-])"
+                          r"|(?<![\w])[A-Za-z]:\\|/mnt/", re.I)
+
+
+def _windows_hint(text):
+    """True when text may run a Windows program or name a Windows path, read as typed, with its quotes and backslashes taken out (c""md.exe, c\\md.exe) and with
+    its $'..' words decoded: it is then read with the backslash as a folder separator (security review of the first draft, twice)."""
+    return bool(WINDOWS_HINT.search(text) or WINDOWS_HINT.search(re.sub(r"[\"'\\]", "", text)) or WINDOWS_HINT.search(re.sub(r"[\"'\\]", "", gmail_norm(text))))
 ENV_OK = {"example", "sample", "template"}
 
 READERS = ("cat tac head tail less more bat nl jq yq strings xxd od base64 sed awk cut sort uniq "
@@ -208,7 +215,7 @@ def log_error(msg):
 
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
-    for m in (ENV_RE_WINDOWS if WINDOWS_HINT.search(text) else ENV_RE).finditer(text):
+    for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:
             return ".env" + (m.group("suf") or "")
     for name, rx in SENS:
