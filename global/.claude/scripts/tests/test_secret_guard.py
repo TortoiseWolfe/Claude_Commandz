@@ -5007,6 +5007,9 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                      "echo $'it\\'s'; echo 'a'",                                # ANSI-C quoting ends at a different quote
                      "echo $\"x\"; echo 'a'",                                   # locale quoting
                      "ls # it's a comment\necho 'a <<'",                        # an apostrophe in a comment pairs with a real quote
+                     "(ls)# it's a comment\necho 'a <<'",                       # a comment after ) (security review of dde79a8)
+                     "cat <# it's a comment\necho 'a <<'",                      # and after < or >
+                     "cat ># it's a comment\necho 'a <<'",
                      "echo 'unclosed",                                           # an unclosed quote
                      "echo a\\"):                                                # a trailing backslash
             with self.subTest(text):
@@ -5041,7 +5044,15 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                         "sudo -u docker bash -c '%s'" % built,
                         "docker build -t x . && sh -c '%s'" % built,
                         "docker run img true; " + built + "; " + "grep -E \"^(a|b)\" $L/o",
-                        "docker run img sh -c 'x'; shopt -s dotglob; cat @FH@/.config/afa/gmail/token.json"):
+                        "docker run img sh -c 'x'; shopt -s dotglob; cat @FH@/.config/afa/gmail/token.json",
+                        # security review of dde79a8: a function, an alias or a variable named docker is not the container runner
+                        "docker() { sh \"$@\"; }; docker run img sh -c '%s'" % built,
+                        "function docker { bash \"$@\"; }; docker run img sh -c '%s'" % built,
+                        "alias docker=bash; docker run img sh -c '%s'" % built,
+                        "docker=bash; $docker run img sh -c '%s'" % built,
+                        # the container sees what is mounted into it: a mount of the home folder and a program that reads the token folder through it
+                        "docker run --rm -v @FH@:/h img sh -c 'cat /h/.config/afa/gmail/token.json'",
+                        "docker run --rm -v @FH@/.config:/c img sh -c 'cat /c/afa/gmail/token.json'"):
                 with self.subTest(before + cmd):
                     self.refused(before + cmd)
 

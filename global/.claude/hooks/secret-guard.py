@@ -598,6 +598,13 @@ def _brace_expand(s, budget):
     return [s]
 
 
+def _cwd_or_root():
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.sep
+
+
 def _newline_word_inert(w):
     """True for a glob word that holds a newline and still cannot match anything in or above the mail token's folder: a newline written in a pattern matches only a
     newline, unless it sits inside a bracket expression that has a range, a negation, a class or a collating symbol (or one that never closes), and no folder on the path
@@ -1291,8 +1298,13 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if cand and ("/" in cand or cand.startswith(("~", "."))):
                 if inside(cand):
                     return True
-                if GMAIL_GLOB.search(cand) and "\n" in cand and _newline_word_inert(os.path.expanduser(gmail_norm(cand))):
-                    continue  # 1 Dec 2026, notes-timber: program text with a newline in it is no glob word (see _newline_word_inert), whichever of the matchers below would give up on it
+                # 1 Dec 2026, notes-timber: program text with a newline in it is no glob word (see _newline_word_inert), whichever of the matchers below would give up on it.
+                # Security review of dde79a8: a relative word starts wherever an earlier cd left the shell, so it is inert only from every folder that cd may have left it in
+                # (the working folder and each of bases), never from the folder the hook stands in alone.
+                if GMAIL_GLOB.search(cand) and "\n" in cand and (
+                        _newline_word_inert(os.path.expanduser(gmail_norm(cand))) if cand.startswith(("/", "~"))
+                        else all(_newline_word_inert(os.path.join(b, cand)) for b in set(bases) | {_cwd_or_root()})):
+                    continue
                 if GMAIL_GLOB.search(cand):
                     if cand.startswith(("/", "~")):
                         if glob_inside(cand):
@@ -2913,6 +2925,9 @@ def _command_words_plain(raw, subst):
     """True when every command word of raw is a fixed name (see above). raw is the text as typed; subst(text) reads $NAME / ${NAME} of the variables the text assigns
     once to a literal folder (or to a plain value that holds a non-letter) as their values. A reading that cannot follow the text returns False."""
     n = len(raw)
+    # security review of dde79a8: the container reading below trusts the NAME docker. A text that defines a function, an alias or a variable with that name (docker() {..},
+    # function docker, alias docker=.., docker=bash) may make it any program, so such a text gets the old reading, where the words after it are read as before.
+    ctr_ok = not re.search(r"\b(?:docker|podman|nerdctl)\s*(?:\(|=)|\b(?:function|alias|eval|declare|typeset)\b[^\n]*\b(?:docker|podman|nerdctl)\b", raw)
     frames = [{"k": "code", "closer": None, "depth": 0, "cur": None, "cmdpos": True, "redir": False, "time": False}]
     heredocs = []  # (delimiter, quoted, strip tabs): their bodies start after the next newline of the top level
 
@@ -2960,7 +2975,7 @@ def _command_words_plain(raw, subst):
         # time); the state ends with the command. Any other word after docker (docker --context x run, sudo -u docker bash -c ..) is read exactly as before.
         if cf.get("ctr") == "sub":
             cf["ctr"] = "in" if (name in ("run", "exec") and "\0" not in m) else ("sub" if (name in ("compose", "container") and "\0" not in m) else None)
-        elif cf.get("ctr") is None and name in ("docker", "podman", "nerdctl") and "\0" not in m and not w["dollar"] and not w["tick"]:
+        elif cf.get("ctr") is None and ctr_ok and name in ("docker", "podman", "nerdctl") and "\0" not in m and not w["dollar"] and not w["tick"]:
             cf["ctr"] = "sub"
         if cf.get("ctr") == "in":
             pass  # the words after run or exec are the container's own command
@@ -3462,7 +3477,7 @@ def _without_single_quoted(cmd):
         ch = cmd[i]
         if dq and ch == "$" and cmd[i + 1:i + 2] in ("(", "{"):
             return cmd  # a command or expansion inside double quotes has quotes of its own that this simple reading does not follow (security review of 434fbc1)
-        if not dq and ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+        if not dq and ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()<>"):  # (security review of dde79a8: a # after ) < or > can start a comment too)
             return cmd  # a comment: an apostrophe in it is text, and the reading here would pair it with a real quote
         if ch == "\\":
             if i + 1 >= n:
