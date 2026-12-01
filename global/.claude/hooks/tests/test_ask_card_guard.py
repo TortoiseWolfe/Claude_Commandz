@@ -62,6 +62,8 @@ class Base(unittest.TestCase):
             payload["transcript_path"] = transcript
         e = dict(os.environ)
         e.pop("ASK_CARD_GUARD", None)
+        e.pop("AFA_LANE", None)  # a lane running these tests must not turn every card into a lane card
+        e.pop("AFA_LANE_UNATTENDED", None)
         e.update(env or {})
         r = subprocess.run([sys.executable, str(HOOK)], input=raw if raw is not None else json.dumps(payload),
                            capture_output=True, text=True, env=e)
@@ -307,6 +309,49 @@ class MusicCards(Base):
     def test_kill_switch_turns_it_off(self):
         self.allowed([card(question=self.Q, labels=(self.HOLD, "Keep the live music (Recommended)", "Rebuild"))],
                      env={"ASK_CARD_GUARD": "off"})
+
+
+class LaneCards(Base):
+    """30 Nov 2026 (hub peer-inbox line 313): a lane opened an AskUserQuestion menu and lane_dialog.py showed only option 4, so the
+    question was off screen. A lane (lane.sh sets AFA_LANE=1) writes QUESTION on line 1 of report.md instead; the hub asks Jonathan."""
+    LANE = {"AFA_LANE": "1"}
+    BLAST = {"question": "Blast Radius stopped a command before it ran: gh pr merge 12. Run it?", "header": "Blast",
+             "multiSelect": False, "options": [{"label": "Hold, ask me again", "description": ""}, {"label": "2 - Run it", "description": ""}]}
+
+    def test_a_lane_is_refused_with_where_to_write_the_question(self):
+        err = self.refused([card()], env=self.LANE)
+        self.assertIn("QUESTION", err)
+        self.assertIn("report.md", err)
+        self.assertIn("line 1", err)
+
+    def test_the_refusal_names_the_command_that_writes_it(self):
+        self.assertIn("report_line.py", self.refused([card()], env=self.LANE))
+
+    def test_an_unattended_lane_is_refused_too(self):
+        self.refused([card()], env={"AFA_LANE": "1", "AFA_LANE_UNATTENDED": "1"})
+
+    def test_a_card_that_would_pass_every_other_check_is_still_refused_in_a_lane(self):
+        self.allowed([card()])
+        self.refused([card()], env=self.LANE)
+
+    def test_the_hub_is_not_refused(self):
+        self.allowed([card()])
+        self.allowed([card()], env={"AFA_LANE": "0"})
+        self.allowed([card()], env={"AFA_LANE": ""})
+
+    def test_a_blast_radius_card_still_works_in_a_lane(self):
+        self.allowed([self.BLAST], env=self.LANE)
+
+    def test_a_lookalike_blast_card_is_refused_in_a_lane(self):
+        fake = dict(self.BLAST, options=[{"label": "Hold, ask me again", "description": ""}, {"label": "Run it", "description": ""}, {"label": "Other", "description": ""}])
+        self.refused([fake], env=self.LANE)
+
+    def test_the_lane_refusal_is_the_only_news_when_other_checks_fail_too(self):
+        err = self.refused([card(), card()], env=self.LANE)
+        self.assertIn("QUESTION", err)
+
+    def test_kill_switch_turns_it_off_in_a_lane_too(self):
+        self.allowed([card()], env={"AFA_LANE": "1", "ASK_CARD_GUARD": "off"})
 
 
 class Allowed(Base):

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "install_docker_first_guard.py"
@@ -348,6 +349,294 @@ class IsolatedFormTests(Base):
         self.with_old_entry(extra=True)
         self.run_cli("--uninstall")
         self.assertEqual(self.live(), self.before_dict)
+
+
+GOOD_GUARD = ('import sys, json\nc = json.load(sys.stdin)["tool_input"]["command"]\n'
+              'sys.exit(2 if "token.json" in c else 0)  # {v}\n')
+
+
+class OtherHooksTests(Base):
+    """One guard-install run also refreshes every changed hook that is already live, by git history, never a live-only edit."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+        self.hooks = self.repo / "global" / ".claude" / "hooks"
+        self.hooks.mkdir(parents=True)
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@t.invalid")
+        self.git("config", "user.name", "t")
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", str(self.repo)] + list(a), check=True, capture_output=True)
+
+    def commit(self, name, data, msg="c"):
+        p = self.hooks / name
+        p.write_bytes(data if isinstance(data, bytes) else data.encode())
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")  # the checkout stands at origin/main, as the README tells a person to run it
+        return p
+
+    def live_hook(self, name, data):
+        p = self.home / "hooks" / name
+        p.write_bytes(data if isinstance(data, bytes) else data.encode())
+        p.chmod(0o750)
+        return p
+
+    def run_h(self, *args):
+        return self.run_cli("--hooks-src", str(self.hooks), *args)
+
+    def test_a_live_hook_that_is_an_older_committed_version_is_refreshed_and_proved(self):
+        self.commit("secret-guard.py", GOOD_GUARD.format(v="v1"))
+        self.commit("secret-guard.py", GOOD_GUARD.format(v="v2"))
+        live = self.live_hook("secret-guard.py", GOOD_GUARD.format(v="v1"))
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_bytes(), (self.hooks / "secret-guard.py").read_bytes())
+        self.assertEqual(live.stat().st_mode & 0o777, 0o750)  # its own mode is kept
+        self.assertTrue(self.last(out).startswith("PASS"), out)
+        self.assertIn("secret-guard.py", self.last(out))
+
+    def test_a_live_only_edit_is_skipped_with_a_warning_and_never_overwritten(self):
+        self.commit("muse-drafts.sh", "#!/bin/sh\necho one\n")
+        self.commit("muse-drafts.sh", "#!/bin/sh\necho two\n")
+        live = self.live_hook("muse-drafts.sh", "#!/bin/sh\necho edited by hand on the machine\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_bytes(), b"#!/bin/sh\necho edited by hand on the machine\n")
+        self.assertIn("muse-drafts.sh: SKIPPED", out)
+        self.assertIn("live-only edit", out)
+
+    def test_a_hook_that_is_not_live_is_not_installed(self):
+        self.commit("lane-watch-guard.py", "import sys\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.home / "hooks" / "lane-watch-guard.py").exists())
+
+    def test_a_repo_file_with_uncommitted_changes_is_skipped(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        (self.hooks / "rules_reminder.py").write_text("# v2 never committed\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertIn("rules_reminder.py: SKIPPED", out)
+
+    def test_the_docker_first_guard_is_left_to_its_own_flow(self):
+        self.commit(idg.HOOK_NAME, "# v1\n")
+        self.commit(idg.HOOK_NAME, "# v2\n")
+        self.live_hook(idg.HOOK_NAME, "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertNotIn("other hook", out)
+
+    def test_a_refreshed_hook_that_fails_its_smoke_is_rolled_back_with_everything_else(self):
+        self.commit("secret-guard.py", GOOD_GUARD.format(v="v1"))
+        self.commit("secret-guard.py", "import sys\nsys.exit(0)\n")  # lets the token folder through
+        live = self.live_hook("secret-guard.py", GOOD_GUARD.format(v="v1"))
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL", self.last(out))
+        self.assertIn("token.json", self.last(out))
+        self.assertEqual(live.read_text(), GOOD_GUARD.format(v="v1"))
+        self.assertEqual(self.settings.read_bytes(), self.before)
+        self.assertFalse((self.home / "hooks" / idg.HOOK_NAME).exists())
+
+    def test_a_refreshed_hook_that_does_not_compile_is_rolled_back(self):
+        self.commit("rules_reminder.py", "x = 1\n")
+        self.commit("rules_reminder.py", "def (:\n")
+        live = self.live_hook("rules_reminder.py", "x = 1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 1, out)
+        self.assertIn("does not compile", out)
+        self.assertEqual(live.read_text(), "x = 1\n")
+
+    def test_a_shell_hook_with_a_syntax_error_is_rolled_back(self):
+        self.commit("roadmap-drift.sh", "#!/bin/sh\necho ok\n")
+        self.commit("roadmap-drift.sh", "#!/bin/sh\nif then fi (\n")
+        live = self.live_hook("roadmap-drift.sh", "#!/bin/sh\necho ok\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 1, out)
+        self.assertIn("bash -n failed", out)
+        self.assertEqual(live.read_text(), "#!/bin/sh\necho ok\n")
+
+    def test_the_backup_holds_the_old_hook_and_undo_puts_it_back(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        self.run_h()
+        folder = next((self.home / "state" / "docker-first-guard-backups").iterdir())
+        self.assertEqual((folder / "hooks" / "rules_reminder.py").read_text(), "# v1\n")
+        subprocess.run(["sh", str(folder / "undo.sh")], check=True)
+        self.assertEqual(live.read_text(), "# v1\n")
+
+    def test_a_second_run_changes_nothing(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        self.run_h()
+        files = {p: p.read_bytes() for p in (live, self.settings)}
+        backups = list((self.home / "state" / "docker-first-guard-backups").iterdir())
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual({p: p.read_bytes() for p in files}, files)
+        self.assertEqual(list((self.home / "state" / "docker-first-guard-backups").iterdir()), backups)
+        self.assertIn("nothing needed changing", self.last(out))
+
+    def test_dry_run_lists_the_refresh_and_changes_nothing(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("refresh", out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertFalse((self.home / "state").exists())
+
+    def test_the_hooks_phase_can_be_turned_off(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_cli("--hooks-src", "none")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+
+    # ---- review of PR 366 ----
+
+    def test_a_scrubbed_newer_version_does_not_overwrite_a_real_older_one(self):
+        """Live = commit A (real values), HEAD = commit B (the scrub's placeholders): A is in the history, so the history rule alone would let B overwrite it."""
+        self.commit("rules_reminder.py", "KEY = 'real'\n")
+        self.commit("rules_reminder.py", "KEY = 'REDACTED'\nMAIL = 'a@example.com'\n")
+        live = self.live_hook("rules_reminder.py", "KEY = 'real'\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "KEY = 'real'\n")
+        self.assertIn("rules_reminder.py: SKIPPED", out)
+        self.assertIn("placeholder", out)
+
+    def test_a_hook_that_already_names_those_words_is_still_refreshed(self):
+        """secret-guard.py itself mentions REDACTED and PLACEHOLDER: only placeholder text the live copy did not have counts."""
+        self.commit("rules_reminder.py", "# REDACTED means masked\nX = 1\n")
+        self.commit("rules_reminder.py", "# REDACTED means masked\nX = 2\n")
+        live = self.live_hook("rules_reminder.py", "# REDACTED means masked\nX = 1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# REDACTED means masked\nX = 2\n")
+
+    def test_a_checkout_that_is_not_at_origin_main_refreshes_nothing(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD~1")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertIn("SKIPPED", out)
+        self.assertIn("origin/main", out)
+
+    def test_a_checkout_with_no_origin_main_refreshes_nothing(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertIn("origin/main", out)
+
+    def test_a_file_name_with_glob_characters_is_taken_literally(self):
+        """h[1].py as a pathspec would also match the uncommitted h1.py and skip the clean file."""
+        self.commit("h[1].py", "# v1\n")
+        self.commit("h[1].py", "# v2\n")
+        self.commit("h1.py", "# a\n")
+        (self.hooks / "h1.py").write_text("# a, edited and never committed\n")
+        live = self.live_hook("h[1].py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v2\n")
+
+    def test_a_deletion_in_the_history_does_not_skip_the_hook(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        (self.hooks / "rules_reminder.py").unlink()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "delete")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v2\n")
+
+    def test_a_symlinked_live_hook_is_skipped_and_the_link_kept(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        target = self.root / "elsewhere.py"
+        target.write_text("# v1\n")
+        link = self.home / "hooks" / "rules_reminder.py"
+        link.symlink_to(target)
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(), "# v1\n")
+        self.assertIn("rules_reminder.py: SKIPPED", out)
+
+    def _two_hooks(self):
+        for n in ("a_hook.py", "b_hook.py"):
+            self.commit(n, "# v1\n")
+            self.commit(n, "# v2\n")
+        return self.live_hook("a_hook.py", "# v1\n"), self.live_hook("b_hook.py", "# v1\n")
+
+    def test_a_write_that_fails_halfway_puts_every_hook_back_and_ends_with_a_fail_line(self):
+        a, b = self._two_hooks()
+        real = idg.write_atomic
+
+        def flaky(path, data, mode=None):
+            if path == str(b) and data == b"# v2\n":
+                raise OSError("disk full")
+            return real(path, data, mode)
+        with mock.patch.object(idg, "write_atomic", flaky):
+            with self.assertRaises(idg.Stop) as cm:
+                idg.install(str(self.home), str(HOOK), False, str(self.hooks), str(self.repo))
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("disk full", str(cm.exception))
+        self.assertEqual((a.read_text(), b.read_text()), ("# v1\n", "# v1\n"))
+        self.assertEqual(self.settings.read_bytes(), self.before)
+
+    def test_a_restore_that_raises_still_puts_the_other_hooks_back_and_ends_with_a_fail_line(self):
+        a, b = self._two_hooks()
+        real = idg.write_atomic
+
+        def flaky(path, data, mode=None):
+            if path == str(b) and data == b"# v2\n":
+                raise OSError("disk full")
+            return real(path, data, mode)
+        with mock.patch.object(idg, "write_atomic", flaky), mock.patch.object(idg, "restore", side_effect=OSError("restore broke")):
+            with self.assertRaises(idg.Stop) as cm:
+                idg.install(str(self.home), str(HOOK), False, str(self.hooks), str(self.repo))
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("restore broke", str(cm.exception))
+        self.assertIn("undo.sh", str(cm.exception))
+        self.assertEqual((a.read_text(), b.read_text()), ("# v1\n", "# v1\n"))
+
+    def test_the_real_secret_guard_is_refreshed_and_passes_its_own_smoke(self):
+        """The file in this checkout, run as Claude Code runs it (python3 -I, an empty HOME): ls -la passes, the token folder is refused."""
+        real = (HERE.parents[1] / "hooks" / "secret-guard.py").read_bytes()
+        self.commit("secret-guard.py", real + b"\n# an older committed copy\n")
+        self.commit("secret-guard.py", real)
+        live = self.live_hook("secret-guard.py", real + b"\n# an older committed copy\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_bytes(), real)
+        self.assertIn("secret-guard.py", self.last(out))
+
+    def test_a_folder_that_is_not_a_git_checkout_skips_every_differing_hook(self):
+        plain = self.root / "plain"
+        plain.mkdir()
+        (plain / "rules_reminder.py").write_text("# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_cli("--hooks-src", str(plain))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v1\n")
+        self.assertIn("SKIPPED", out)
 
 
 if __name__ == "__main__":
