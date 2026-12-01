@@ -2813,7 +2813,7 @@ _URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9_./:@%+-]+")
 
 def _literal_path_vars(bare, home=None):
     """Variables that the command assigns exactly once, to a literal absolute path (no glob character, no expansion, no ~, no . or .. part, not HOME or another name
-    the shell sets or reads itself, _SPECIAL_VARS) or to a web address (a plain word, never a folder: _cd_folders turns a cd to one down), and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes.
+    the shell sets or reads itself: _SPECIAL_VARS holds PWD, OLDPWD, UID, EUID, PPID, GROUPS and the like) or to a web address (a plain word, never a folder: _cd_folders turns a cd to one down), and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes.
     home: the home folder to read a leading ~/ as (hub case 8, 30 Nov 2026: L=~/.claude/scripts/lane.sh; $L --send ...), given only when the command does not
     change HOME; bash expands that ~ when it assigns, so the value is the same literal path."""
     values = {}
@@ -3188,6 +3188,9 @@ def _cd_folders(bare, raw, literal_vars, home=None):
     is asked whether anything else moves the shell. A cd, pushd or popd word anywhere else (a function body, a quoted program, cd - or cd .. or cd alone, a pushd)
     means every one of them counts, so the reading only ever errs towards refusing: None then. The text as typed must read the same as the stripped copy (no quote
     or backslash in or after a target, that the stripped copy would hide), and PWD is never named except as a read ($PWD, ${PWD}).
+    A target is a folder only when it starts with / (a web address, a relative word and cd - are not), and a cd is placed only when everything in front of it is a leading
+    assignment or another cd (fix C below). Whether the REST of the text can still move the shell (a cd word built at run time, eval, a trap, an alias, a glob that may
+    match cd) is not decided here: the caller asks _command_words_plain, and a cd that reader cannot vouch for is unplaced again.
     This was one leading cd; a second cd, one in a subshell and one to $W after W=/abs were each an unplaced move, and five lanes waited on that."""
     spans = list(_CD_TARGET.finditer(bare))
     if not spans or len(_CD_WORD.findall(bare)) != len(spans):
