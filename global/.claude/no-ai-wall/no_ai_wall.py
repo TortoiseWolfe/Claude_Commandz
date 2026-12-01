@@ -2260,6 +2260,7 @@ def _var_names_a_guarded_file(a):
     return False
 
 
+_STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "command", "builtin", "exec", "nohup", "env", "sudo", "xargs"}
 _LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
 
 
@@ -2276,10 +2277,32 @@ def _launcher_var_folder(arg, command):
     value = os.environ.get(name) or ""
     if not value.startswith("/") or re.search(r"[$`\\\s*?\[\]{}'\"<>|&;()!~#]", value) or "\x00" in value:
         return None
-    words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", command))
-    plain = len(re.findall(r"\$" + name + r"(?![A-Za-z0-9_])|\$\{" + name + r"\}", command))
-    if words != plain or re.search(r"(?:^|[\s;&|(){}])(?:eval|source)(?=\s|$)|(?:^|[;&|(){}\n])\s*\.\s", command):
+    # The body of a `cat > file <<EOF` heredoc is prose, not statements: it goes, so its words are not read as `read`, `export` or a first word. A heredoc fed to anything
+    # else (bash, python3 -, a function) stays in the text and ends the trust through its own words. `2>&1` is a redirect, not a statement end.
+    text = re.sub(r"(?s)((?:^|[;&|])[ \t]*cat\b[^;&|\n<]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n(?:.*?\n)?[ \t]*\3[ \t]*(?=\n|$)", r"\1", _quoted_text_as_text(command))
+    text = re.sub(r"\d*>&\d*-?|&>>?", " ", text)
+    # a lone `.` is the dot command only where a statement can start; `ls .` has it as an argument
+    def _arg_dot(m):
+        prev = re.search(r"(\S+)$", m.string[:m.start()]).group(1)
+        return m.group(0) if prev in _STATEMENT_WORDS or prev[-1] in ";&|({`" else m.group(1) + "_"
+    text = re.sub(r"(?<=\S)([ \t]+)\.(?=\s|$)", _arg_dot, text)
+    # the same trust rules _resolve_vars holds for a variable the text assigns: no statement that can bind a name without writing it (. source eval read declare export
+    # printf -v let ...), and every statement starts with a program that is a file on disk (a function or alias from a profile could rebind it)
+    if _UNSEEN_REBIND.search(text) or not all(_first_word_is_child_only(s) for s in _segments(text)):
         return None
+    flat = re.sub(r"[\\'\"]", "", text)  # a name split by quotes or a backslash (CLAUDE_JOB_""DIR=) still names the variable
+    words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", flat))
+    plain = len(re.findall(r"\$" + name + r"(?![A-Za-z0-9_])|\$\{" + name + r"\}", flat))
+    if words != plain or re.search(r"CLAUDE_ENV_FILE|shell-snapshots", command):
+        return None
+    # The Bash tool sources its shell snapshot and CLAUDE_ENV_FILE before every command, and the hook cannot see what they hold: a non-empty env file ends the trust.
+    envfile = os.environ.get("CLAUDE_ENV_FILE")
+    if envfile:
+        try:
+            if os.path.getsize(envfile) > 0:
+                return None
+        except OSError:
+            return None
     return value.rstrip("/") + (m.group(3) or "")
 
 

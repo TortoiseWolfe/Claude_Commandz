@@ -78,8 +78,47 @@ class LauncherVarCd(base.Fixture):
         self.refused("source x.sh; cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")
         self.refused(". x.sh; cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")
 
+    def test_a_name_built_or_bound_out_of_sight_is_still_refused(self):
+        # blind review: a split name, an indirect name, and a binder after a keyword all set the variable without the plain word NAME= appearing
+        tail = "; cd $CLAUDE_JOB_DIR && echo x > facts.txt"  # a neutral name: refused only because the folder is unknown
+        self.allowed("true" + tail)
+        for head in ("printf -v CLAUDE_JOB_\"\"DIR %s/.claude/no-ai-%s \"$HOME\" wall",
+                     "read -r n <<< CLAUDE_JOB_D; declare \"${n}IR=$HOME/.claude/no-ai-w\"\"all\"",
+                     "export CLAUDE_JOB_\\DIR=$HOME/.claude/no-ai-wall",
+                     "declare $'CLAUDE_JOB_\\x44IR'=$HOME/.claude/no-ai-wall",
+                     "mapfile -t CLAUDE_JOB_DIR < x", "getopts a CLAUDE_JOB_DIR", "let CLAUDE_JOB_DIR=1",
+                     "if :; then . /tmp/f; fi",
+                     "CLAUDE_JOB_\"\"DIR=%s" % self.walldir,
+                     "myfunc"):
+            self.refused(head + tail)
+
+    def test_a_prose_heredoc_body_does_not_end_the_trust(self):
+        self.allowed("cd $CLAUDE_JOB_DIR/tmp && cat > note.md <<'EOF'\nI read the file, then export it; source and eval are words here. (done)\nEOF\necho ok")
+
+    def test_the_env_file_ends_the_trust(self):
+        envfile = os.path.join(self.tmp, "envfile")
+        open(envfile, "w").close()
+        os.environ["CLAUDE_ENV_FILE"] = envfile
+        self.addCleanup(os.environ.pop, "CLAUDE_ENV_FILE", None)
+        self.allowed("cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")  # an empty file holds nothing
+        with open(envfile, "w") as fh:
+            fh.write("export X=1\n")
+        self.refused("cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")
+        os.environ["CLAUDE_ENV_FILE"] = os.path.join(self.tmp, "missing")
+        self.refused("cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")
+
+    def test_a_command_that_names_the_env_file_or_the_snapshots_is_refused(self):
+        self.refused("printf 'x' >> \"$CLAUDE_ENV_FILE\"; cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")
+        self.refused("echo x >> ~/.claude/shell-snapshots/a.sh; cd $CLAUDE_JOB_DIR/tmp && echo hi > facts.txt")
+
     def test_a_plain_dot_argument_is_not_a_dot_command(self):
         self.allowed("cd $CLAUDE_JOB_DIR/tmp && ls . > facts.txt")
+
+    def test_a_dot_command_in_any_statement_position_is_still_refused(self):
+        tail = "; cd $CLAUDE_JOB_DIR && echo x > facts.txt"
+        for head in ("command . /tmp/f", "builtin . /tmp/f", "echo hi && . /tmp/f", "ls . && . /tmp/f", "{ . /tmp/f; }", "! . /tmp/f", "while . /tmp/f; do :; done",
+                     ". . /tmp/f"):
+            self.refused(head + tail)
 
     def test_a_write_to_a_wall_file_by_name_is_still_refused(self):
         self.refused("cd $CLAUDE_JOB_DIR/tmp && echo hi > %s/x.py" % self.walldir)
