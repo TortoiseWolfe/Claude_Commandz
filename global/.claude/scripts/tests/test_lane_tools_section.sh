@@ -24,7 +24,8 @@ fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
 has() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1)" ;; esac; }
 hasnt() { case "$1" in *"$2"*) fail "$3 (unexpected: $2)" ;; *) ok ;; esac; }
-lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; : >"$TMP/midnight"; }
+lane() { rm -f "$TMP/midnight"; set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; : >"$TMP/midnight"; }
+# (each lane start runs before midnight and the lookups after it, which is what CI did on 30 Nov 2026)
 
 HEAD='## Tools you already have for this job'
 P="$TMP/task.md"
