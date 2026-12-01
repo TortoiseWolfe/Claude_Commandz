@@ -3598,12 +3598,14 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                     # glob and passes. Only a swapped word that still starts with / is judged as the absolute folder; any other is read as its literal text is.
                     # (the part after the = is its own word, read through `starts`, and is absolute)
                     word, substituted = swapped, swapped.startswith("/")
-                elif (swapped != word and swapped.startswith("/") and re.match(r"[^$]*/\$", swapped)
-                      and swapped.count("$") == len(re.findall(r"\$(?:[1-9]|\{[1-9]\})", swapped))):
-                    # cap394 (1 Dec 2026): $L/work/cb/cap394/$1.log with L a literal absolute path. Every leftover $ is a positional parameter ($1, ${2}: a
-                    # function's argument, the shape the band-tracks lane writes) and the first one begins a path component, so the front is the folder $L
-                    # names and it is judged as that absolute folder, as a literal /that/folder/$1.log is. Any other variable left over ($y, $z of the
-                    # existing test), or a $ inside a component ($L$1/x), keeps the word unplaceable under a cd exactly as before.
+                elif swapped != word and re.fullmatch(r"/[^$]*/\$(?:[1-9]|\{[1-9]\})[^$/]*", swapped):
+                    # cap394 (1 Dec 2026): $L/work/cb/cap394/$1.log with L a literal absolute path. Exactly one $ is left over, it is a positional parameter
+                    # ($1, ${2}: a function's argument, the shape the band-tracks lane writes), it begins the LAST path component, and nothing follows it
+                    # but name characters, so the front is the folder $L names and is judged as that absolute folder. Blind review of the commit: with
+                    # more than one positional ($L/$1/$2/$3/..) the arguments could rebuild the token path one component at a time (.., home, *, .c?nfig, ..),
+                    # each passing as its own word, and a $L that is empty where it is used (local L, a subshell, a prefix assignment) would put them at /; so
+                    # one positional, in the last component, is all this reads. Any other variable left over ($y, $z of the existing test), a second $,
+                    # or a $ inside a component ($L$1/x) keeps the word unplaceable under a cd exactly as before.
                     word, substituted = swapped, True
             # a word with a $ or a backtick counts too (issue 255 review): bash globs an unquoted expansion, so /home/$b is a glob when b holds one
             if not word or not (substituted or glob_char(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):

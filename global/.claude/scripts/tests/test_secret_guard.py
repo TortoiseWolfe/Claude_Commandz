@@ -4469,6 +4469,29 @@ class RuleGCap394LiteralVariableWithLeftoverPositional(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    def test_positional_parameters_cannot_rebuild_the_token_path_one_component_at_a_time(self):
+        """Blind review of PR 399: $L/$1/$2/.. swapped to /tmp/$1/$2/.., judged at /tmp, while the arguments (.., home, *, .c?nfig, a?a, g?ail, t*) each passed
+        as a word of their own and bash expanded them to the token file. Only one positional in the last component is read now."""
+        args = " .. home '*' '.c?nfig' 'a?a' 'g?ail' 't*'"
+        for cmd in ("cd /tmp && L=/tmp && run(){ cat $L/$1/$2/$3/$4/$5/$6/$7; } && run" + args,
+                    "cd /tmp && L=/tmp/x && run(){ local L; cat $L/$1/$2/$3/$4/$5/$6; } && run home '*' '.c?nfig' 'a?a' 'g?ail' 't*'",
+                    "cd /tmp && L=/tmp/x && run(){ ( L=/y ); cat $L/$1$2.log; } && run .. '/u/.c?nfig/a?a/g?ail/t*'",
+                    "cd /tmp && L=/tmp && run(){ cat $L/$1/$2.log; } && run .. x"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_every_prefix_in_front_of_a_variable_that_holds_the_token_folder_stays_refused(self):
+        """Security review of the commit: a swapped word that no longer starts with / is read as literal text, so the part that begins at the variable must
+        still be judged. It is, through the = ( : , starts; a prefix with no boundary (foo$C, -v$C) names a relative path, not the folder."""
+        for pre in ("p=", "--file=", "a:", "(x,", "x=(", "a,", "-v", "foo", "p+=", "x=y:", "'a'="):
+            cmd = "cd /tmp && C=@FH@/.config/afa/gmail; run(){ :; }\ncat " + pre + "$C/token.json"
+            with self.subTest(pre):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
     def test_the_other_shapes_keep_their_reading(self):
         # $L$1/x (the leftover $ joins the variable), foo/$L (the variable is not at the front), a leftover variable that is not a positional parameter
         # and an unassigned variable stay unplaceable under a cd, refused exactly as before this change
