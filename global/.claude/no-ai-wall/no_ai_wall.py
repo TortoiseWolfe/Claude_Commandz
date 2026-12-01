@@ -2264,6 +2264,21 @@ _STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "
 _LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
 
 
+def _quotes_closed(text):
+    """True when `text` ends outside every quote, read the way bash does for text with no backslash: inside '..' only a ' ends it, inside ".." only a " does."""
+    state = ""
+    for ch in text:
+        if state == "'":
+            if ch == "'":
+                state = ""
+        elif state == '"':
+            if ch == '"':
+                state = ""
+        elif ch in "'\"":
+            state = ch
+    return state == ""
+
+
 def _launcher_var_folder(arg, command):
     """The folder a `cd $CLAUDE_NAME[/plain/path]` names, or None. Hub case (roadmap post, 1 Dec): `cd $CLAUDE_JOB_DIR/tmp && ... > facts.txt` was read as a cd to
     an unknown folder, so the relative `facts.txt` was refused as a possible write into the wall's folder. Only a name Claude Code's launcher sets (CLAUDE_...) counts,
@@ -2285,14 +2300,15 @@ def _launcher_var_folder(arg, command):
     # statement of its own: nothing before it holds `<<`, `#`, a backslash, a backtick or an odd count of quote marks (a `;` inside a comment or an open quote starts nothing).
     def _strip_heredoc(m):
         before = m.string[:m.start()]
-        if re.search(r"<<|#|\\|`", before) or before.count("'") % 2 or before.count('"') % 2:
+        if re.search(r"<<|#|\\|`", before) or not _quotes_closed(before):  # a quote scanner, not a count: a `'` inside "..." leaves bash where an even count says it is closed (4th review)
             return m.group(0)
         return m.group(1)
-    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:.*?\n)?\2(?=\n|\Z)", _strip_heredoc, command)
+    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:[^\n]*\n)*?\2(?=\n|\Z)", _strip_heredoc, command)
     # Nothing that could run a second shell or bind a name out of sight may stand anywhere in the text: no substitution, backtick, heredoc left over, `${NAME:-..}` modifier,
     # shell, env, xargs, exec, eval, source or the like, and no inline-program interpreter (awk, sed and friends at all; python, perl, ruby, php, node, git, make with any option
     # before the script or subcommand: -c, -e, -r, --eval, --print, -c core.x=y), and no find -exec.
-    if re.search(r"\$\(|`|<<|[<>]\(|\$\{[^}]*[:=#%/^,@!?+-]"
+    # `$'..'`, `$".."`, `$[..]` and `$_` can spell or evaluate a name (an array subscript is arithmetic and assigns), so only `${NAME}` itself may follow a `${`
+    if re.search(r"\$\(|`|<<|[<>]\(|\$['\"\[_]|\$\{(?!" + name + r"\})"
                  r"|(?<![\w.-])(?:bash|sh|zsh|dash|ksh|env|xargs|exec|eval|source|nohup|sudo|timeout|command|builtin|ssh|tmux|screen|script|watch|parallel|flock|chroot|nice|ionice|setsid|stdbuf|unshare|docker"
                  r"|awk|gawk|mawk|nawk|sed|ed|ex|vi|vim|nvim|emacs|perl6|expect|osascript)(?![\w-])"
                  r"|(?<![\w.-])(?:python[\d.]*|perl|ruby|php|node|nodejs|deno|bun|lua|tclsh|git|make|gmake|find)(?![\w-])[ \t]+-"

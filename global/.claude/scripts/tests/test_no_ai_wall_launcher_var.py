@@ -105,6 +105,20 @@ class LauncherVarCd(base.Fixture):
         self.refused("cd $CLAUDE_JOB_DIR && cat > note.md <<EOF\n$(echo x > facts.txt)\nEOF")  # an unquoted tag: the body is expanded
         self.refused("cd $CLAUDE_JOB_DIR && cat > note.md <<'EOF'\nprose\nEOF\nCLAUDE_JOB_DIR=%s; cd $CLAUDE_JOB_DIR; echo x > facts.txt" % self.walldir)
 
+    def test_the_fourth_review_holes_are_refused(self):
+        # B1: an empty heredoc ends at the first tag line; the strip must not run on to a later tag line and hide the assignment between them
+        self.refused("cat > f <<'T'\nT\nCLAUDE_JOB_DIR=$(cat p)\nT\ncd $CLAUDE_JOB_DIR && echo x > no_ai_wall.py")
+        # B2: a `'` inside double quotes leaves bash in a string that an even quote count hides
+        self.refused("echo \"'\"'\ncat > f <<'T'\n';CLAUDE_JOB_DIR=$(cat p)\nT\ncd $CLAUDE_JOB_DIR && echo x > no_ai_wall.py")
+        # B3: a name bound by arithmetic or by an ANSI-C spelling, never written out
+        self.refused("true $'CLAUDE_JOB_\\x44IR=0'; true ${a[$_]}; cd $CLAUDE_JOB_DIR && echo x > no_ai_wall.py")
+        self.refused("true $((CLAUDE_JOB_DIR=0)); cd $CLAUDE_JOB_DIR && echo x > no_ai_wall.py")
+        self.refused("true $[CLAUDE_JOB_DIR=0]; cd $CLAUDE_JOB_DIR && echo x > no_ai_wall.py")
+        # the plain forms still work, including the hub's real shape: a closed "..." before the heredoc header
+        self.allowed("cd $CLAUDE_JOB_DIR/tmp && echo \"exit=$?\"; wc -c facts.txt; cat > note.md <<'EOF'\nhi: \"quoted\" it's\nEOF\n")
+        self.allowed("cat > f <<'T'\nhi\nT\ncd $CLAUDE_JOB_DIR && echo x > note.md")
+        self.allowed("cd ${CLAUDE_JOB_DIR}/tmp && echo x > note.md")
+
     def test_a_fake_heredoc_header_behind_a_comment_or_quote_is_not_stripped(self):
         # third blind review: bash opens no heredoc after a comment or inside an open quote, so the "body" lines run (and one rebinds the name)
         body = "A=no-ai\nCLAUDE_JOB_DIR=$HOME/.claude/$A-wall\ntrue\ncd $CLAUDE_JOB_DIR && echo x > facts.txt"
