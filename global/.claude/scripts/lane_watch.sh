@@ -15,6 +15,8 @@
 #     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
 #     asked; peer-inbox line 298, 30 Nov): the same word, monitor.
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a credential (a word ending _KEY, _TOKEN, _SECRET or _PASSWORD) the repo's
+#     GitHub secrets already hold (step_secret_check; `gh secret list` names only; the lane is sent back once per distinct line)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
@@ -436,6 +438,46 @@ step_url_check() {
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL. A step he runs in a terminal has no page: for that one, line 1 names the command to run starting with ! and the verdict line he reads afterward (for example: run !bash ~/.claude/scripts/launch.sh, then read its last line, RESULT: PASS). Never invent a link for a step that has no page." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# 1 Dec 2026 (hub job): a step that asks Jonathan for a credential the repo already holds is a step he does not need to take. step_secret_check <lane>
+# (no subshell: it sets hit and other) runs when a report changes: when line 1 is a STEP-FOR-JONATHAN and holds a credential name (a whole word of
+# capitals, digits and underscores that ends _KEY, _TOKEN, _SECRET or _PASSWORD), it asks `gh secret list -R <repo>` (names only; the values never
+# leave GitHub) and, when the name is one of them, names the lane to the hub ("step names a credential GitHub already holds: <lane>") and types a
+# note into the lane through lane.sh --send. The repo is the one line 1 names (a github.com/<owner>/<repo> address or -R <owner>/<repo>), else the
+# repo of the lane's folder (the dir: of lane.sh --status, read through its git origin). No repo, no gh answer, a name that is not held: nothing is
+# said (fails open). Once per distinct line 1 (mark .stepsecret-<lane>); gh is asked only for a step line that holds a name.
+step_secret_check() {
+  local l=$1 rep first names name repo="" dir url held sum mark out
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ "$(line1_class "$first")" = step ] || return 0
+  names=$(printf '%s\n' "$first" | LC_ALL=C grep -oE '(^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD)([^A-Za-z0-9_]|$)' | LC_ALL=C grep -oE '[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD)' | sort -u) || true
+  [ -n "$names" ] || return 0
+  if [[ $first =~ github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]]; then repo=${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}
+  elif [[ $first =~ (-R|--repo)[\ =]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+) ]]; then repo=${BASH_REMATCH[2]}
+  else
+    dir=$("$lane_sh" --status --full 2>/dev/null | awk -v n="$l" '$1 == n {f = 1; next} f && /^[^[:space:]]/ {exit} f && match($0, /dir:[^[:space:]]+/) {print substr($0, RSTART + 4, RLENGTH - 4); exit}')
+    [ -n "$dir" ] && [ -d "$dir" ] || return 0
+    url=$(timeout 10 git -C "$dir" remote get-url origin 2>/dev/null) || return 0
+    [[ $url =~ github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] || return 0
+    repo=${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}
+  fi
+  repo=${repo%.git}
+  out=$(timeout 30 gh secret list -R "$repo" 2>/dev/null) || return 0
+  held=""
+  for name in $names; do
+    printf '%s\n' "$out" | awk -v n="$name" '$1 == n {f = 1} END {exit !f}' && held="$held $name"
+  done
+  held=${held# }; [ -n "$held" ] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.stepsecret-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  printf '%s' "$sum" > "$mark"
+  echo "step names a credential GitHub already holds: $l (line 1 of $rep asks for $held; $repo's GitHub secrets list it); asked the lane to rewrite it"
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md asks Jonathan for a credential ($held) that $repo already holds as a GitHub secret (gh secret list -R $repo shows the name). Do not ask him to supply it again: use it from the workflow as \${{ secrets.NAME }}, or, if a run on this machine needs the value, say so on line 1 and the hub will place it. Rewrite line 1 for what he still has to do, or write the result you reached without the step." >/dev/null 2>&1 || true
   hit=1; other=1
 }
 
@@ -1376,6 +1418,7 @@ while :; do
       note=$(stale_note "$l")
       echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
       step_url_check "$l"
+      step_secret_check "$l"
       step_layout_check "$l"
       step_music_card_check "$l"
       stamp_ahead_check "$l"
