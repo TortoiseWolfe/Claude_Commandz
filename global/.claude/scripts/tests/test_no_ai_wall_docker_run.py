@@ -74,6 +74,24 @@ class DockerRunBehindTheHeavyScript(base.Fixture):
         self.refused("S=$W/step11; cd $S; echo x > no_ai_wall.py", cwd=wall)
         self.refused("S=$W/step11; cd $S\necho x > no_ai_wall.py", cwd=wall)
 
+    def test_a_home_folder_value_put_mid_word_by_a_name_keeps_the_write_refused(self):
+        """Blind review of this change: bash expands the tilde where W is assigned, so S=/$W is //home/u/.claude/no-ai-wall; read as the literal /~/.claude/.. the cd
+        went to a folder that is not the wall's. A tilde that is not the first character of a value built from a name is never recorded."""
+        self.refused("W=~/.claude/no-ai-wall; S=/$W; cd $S; echo x > no_ai_wall.py")
+        self.refused("W=~; S=/$W/.claude/no-ai-wall; cd $S; echo x > no_ai_wall.py")
+        self.refused("X=/; W=~/.claude/no-ai-wall; S=$X$W; cd $S; echo x > no_ai_wall.py")
+
+    def test_an_assignment_run_in_a_subshell_or_in_the_background_is_not_recorded(self):
+        wall = w.wall_dir()
+        self.refused("cd %s; S=no-ai-wall; S=/tmp & cd $S; echo x > no_ai_wall.py" % os.path.dirname(wall))
+        self.refused("cd %s; W=x; S=/tmp | true; cd $S; echo x > no_ai_wall.py" % wall)
+
+    def test_names_the_shell_sets_on_its_own_are_not_trusted(self):
+        wall = w.wall_dir()
+        self.refused("OLDPWD=/tmp; cd %s; cd /tmp; cd $OLDPWD; echo x > no_ai_wall.py" % wall)
+        self.refused("PWD=/tmp/x; cd %s; cd $PWD; echo x > no_ai_wall.py" % wall)
+        self.refused("cd %s; IFS=.; S=/tmp/a.b; cd $S; echo x > no_ai_wall.py" % wall)
+
     def test_a_name_that_points_at_the_wall_folder_keeps_a_relative_write_refused(self):
         wall = w.wall_dir()
         self.refused("W=%s; S=$W; cd $S; echo x > no_ai_wall.py" % wall)

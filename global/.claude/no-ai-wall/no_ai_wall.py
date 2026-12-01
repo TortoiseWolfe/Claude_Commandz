@@ -678,6 +678,7 @@ def _split_statements(text):
 
 _ASSIGN = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=((?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\})*)[ \t]*\Z")
 _ASSIGN_REF = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*[ \t]*\Z")
+_SHELL_SET_NAMES = {"PWD", "OLDPWD", "_", "RANDOM", "SECONDS", "LINENO", "SHLVL", "PPID", "UID", "EUID"}
 _BLOCK_START = re.compile(r"[ \t]*(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function|!|\{|\})(?![\w-])")
 # a statement that can bind a variable without naming it, or through a name held in another: `. file`, source, eval, read, mapfile, declare -n,
 # printf -v, getopts, let, a process substitution. The first one ends the trust in every value _resolve_vars knows.
@@ -747,7 +748,7 @@ def _subst(text, known):
 def _resolve_vars(command):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
     statements up to the first one that sits behind && || | & or inside a block, subshell or heredoc. The text a later check reads then names
-    the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text, is dropped
+    the folder the shell will really use. A name that is reassigned later in any other way, or set from anything but plain text or names already known, is dropped
     (it stays as `$NAME`, which the write check still fails closed on)."""
     if "$" not in command or "=" not in command:
         return command
@@ -760,6 +761,16 @@ def _resolve_vars(command):
         # an assignment whose value reads a name already known (`S=$W/step11` after `W=/abs/dir`) is as plain as one written out: the text is
         # read after the substitution, so a name that is not known leaves its `$` behind and _ASSIGN refuses it
         m = _ASSIGN.match(s) if collecting and _ASSIGN_REF.match(text) else None
+        # blind review of this change: a value put together from a name is not recorded when a ~ sits anywhere but its first character (bash expanded the
+        # tilde where the other name was assigned, so S=/$W is //home/u/.., not /~/..); an assignment that ends in | or & runs in a subshell and changes nothing
+        # here; PWD, OLDPWD, _, RANDOM, SECONDS, LINENO and BASH_* change without the text naming them, and IFS changes how every later $NAME is split
+        if m and ((s != text and "~" in m.group(2)[1:]) or sep in ("|", "&", "|&") or m.group(1) in _SHELL_SET_NAMES or m.group(1).startswith("BASH")):
+            m = None
+        if m and m.group(1) == "IFS":
+            m = None
+        if re.match(r"[ \t]*IFS=", text):
+            known.clear()
+            collecting = False
         if m:
             known[m.group(1)] = m.group(2)
         else:
