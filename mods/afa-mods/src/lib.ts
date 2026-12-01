@@ -98,7 +98,55 @@ export type Hold = { kind: string; hard: boolean; segment: string; container?: M
 // deployEnvKeys: names the repo's dotenv file may hold (default DEPLOY_ENV_KEYS; a test injects its own)
 // deployPins: SHA-256 list, by repo folder, of the deploy scripts a production proof may source (default DEPLOY_PINS; a test injects its own)
 // composeLimited: keys (composeKey) of the compose services whose file gives them a cpus limit, read by the caller
-export type ScratchEnv = { home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
+export type LeasePush = { remote?: string; ref: string; sha: string; spec: string; src: string; bare: boolean; cwd?: string; moved: boolean }
+
+// `git push --force-with-lease=BRANCH:SHA [remote [refspec]]`, alone or after one `cd /full/path &&`, and nothing else: no quote, variable,
+// substitution, wrapper, second command or other option. Anything this does not read exactly is not a lease push, so it stays held.
+const LEASE_OPTIONS = new Set(['-u', '--set-upstream', '-q', '--quiet', '-v', '--verbose'])
+const leaseRefOk = (r: string) => /^[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(r) && !/\.\.|\/\/|\/$|\.$|\.lock(?:\/|$)/.test(r)
+export function leasePushesOf(command: string): LeasePush[] {
+  const text = command.trim()
+  if (!/^[A-Za-z0-9_./:=@ &-]+$/.test(text)) return []
+  const parts = text.split(' && ')
+  if (parts.length > 2 || parts.some(p => /&/.test(p) || p.trim() === '')) return []
+  let cwd: string | undefined
+  let moved = false
+  if (parts.length === 2) {
+    const m = /^cd +(\/[A-Za-z0-9_./-]*)$/.exec(parts[0].trim())
+    if (!m || m[1].split('/').some(x => x === '.' || x === '..')) return []
+    cwd = m[1].length > 1 ? m[1].replace(/\/+$/, '') : m[1]
+    moved = true
+  }
+  const words = parts[parts.length - 1].trim().split(/ +/)
+  if (words[0] !== 'git' || words[1] !== 'push') return []
+  let lease: { ref: string; sha: string } | undefined
+  const positional: string[] = []
+  for (const w of words.slice(2)) {
+    const l = /^--force-with-lease=([^:]+):([0-9a-f]{7,40})$/.exec(w)
+    if (l) {
+      if (lease || !leaseRefOk(l[1])) return []
+      lease = { ref: l[1], sha: l[2] }
+    } else if (w.startsWith('-')) {
+      if (!LEASE_OPTIONS.has(w)) return []
+    } else positional.push(w)
+  }
+  if (!lease || positional.length > 2) return []
+  const [remote, spec = ''] = positional
+  if (remote !== undefined && !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remote)) return []
+  // the refspec is the leased branch, HEAD, or HEAD:branch: never another name, a path, a +, or a colon to somewhere else
+  let src = spec
+  if (spec === '') src = lease.ref
+  else if (spec.includes(':')) {
+    const [from, to, ...rest] = spec.split(':')
+    if (from !== 'HEAD' || to !== lease.ref || rest.length > 0) return []
+    src = 'HEAD'
+  } else if (spec !== 'HEAD' && spec !== lease.ref) return []
+  return [{ remote, ref: lease.ref, sha: lease.sha, spec, src, bare: spec === '' || spec === 'HEAD', cwd, moved }]
+}
+// What the caller proved: this exact push, in this exact folder. The folder is the session's own when the command did not cd.
+export const leaseKeyOf = (p: LeasePush, fallbackCwd?: string): string => JSON.stringify([p.cwd ?? fallbackCwd ?? '', p.remote ?? null, p.ref, p.sha, p.spec])
+
+export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
 
 const strip = (s: string) =>
   s
@@ -1167,7 +1215,11 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
     }
     if (/^git\b/.test(seg) && bare.includes('push')) {
       const after = bare.slice(bare.indexOf('push'))
-      if (after.some(x => x === '-f' || x.startsWith('--force') || /^\+\S/.test(x))) add('git push --force', true)
+      // a lease push the caller proved safe (own repo, not the default branch, every dropped commit kept on another remote branch) runs;
+      // only the whole command at depth 0 counts, so a wrapper, a second command or another folder keeps the hold
+      const [lease] = depth === 0 && env.leaseSafe?.length ? leasePushesOf(command) : []
+      const proved = lease !== undefined && (env.leaseSafe ?? []).includes(leaseKeyOf(lease, env.cwd))
+      if (!proved && after.some(x => x === '-f' || x.startsWith('--force') || /^\+\S/.test(x))) add('git push --force', true)
     }
     if (
       isProdDeploy(seg) &&
