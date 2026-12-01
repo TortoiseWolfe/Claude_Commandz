@@ -2119,7 +2119,7 @@ def _vouched_binary(path, system_copy):
       - it is the system copy itself reached by another route (a link to /usr/bin/gh), or the same bytes as it;
       - it is a regular file or a link to one, kept by this user or root and not writable by group or others, that is a compiled program (starts with the ELF
         mark, so no script) and whose own change time, and its link's, is older than _VOUCH_AGE_SECONDS. A copy, move, link or chmod made by an earlier call is
-        newer than that whatever date it carries (cp -p, touch -d), because the change time is set by the system; `ln -s /bin/sh` is caught by the link's own time.
+        newer than that whatever date it carries (cp -p, touch -d), because the change time is set by the system; `ln -s /bin/sh` is caught by the link's own time, and so is a recent link anywhere in a chain of links. A link whose real name does not start with the tool's name (gh -> python3) is never vouched for.
     KNOWN COST, accepted: a tool reinstalled within the last day (gh upgrade) is unvouched for a day and heredoc notes are read as code until then. KNOWN GAP,
     accepted: a compiled program planted more than a day ago by a route no call of this guard saw."""
     try:
@@ -2128,9 +2128,11 @@ def _vouched_binary(path, system_copy):
             return False
         if system_copy and real == os.path.realpath(system_copy):
             return True
-        st, link = os.stat(path), os.lstat(path)
+        st = os.stat(path)
         if not stat.S_ISREG(st.st_mode):
             return False
+        if os.path.islink(path) and not os.path.basename(real).startswith(os.path.basename(path)):
+            return False  # a link to a program of another name (gh -> an old python3) is not that tool
         if system_copy and st.st_size == os.stat(system_copy).st_size:
             with open(real, "rb") as a, open(system_copy, "rb") as b:
                 while True:
@@ -2145,7 +2147,17 @@ def _vouched_binary(path, system_copy):
             if f.read(4) != b"\x7fELF":
                 return False
         now = time.time()
-        return now - st.st_ctime >= _VOUCH_AGE_SECONDS and now - link.st_ctime >= _VOUCH_AGE_SECONDS
+        if now - st.st_ctime < _VOUCH_AGE_SECONDS:
+            return False
+        cur = path
+        for _ in range(40):  # every link in the chain counts, not only the first: a recent middle link is a recent plant
+            ls = os.lstat(cur)
+            if now - ls.st_ctime < _VOUCH_AGE_SECONDS:
+                return False
+            if not stat.S_ISLNK(ls.st_mode):
+                return True
+            cur = os.path.join(os.path.dirname(cur), os.readlink(cur))
+        return False
     except OSError:
         return False
 
@@ -2153,16 +2165,16 @@ def _vouched_binary(path, system_copy):
 def split_data_heredocs(cmd):
     """The split described below. An alias, function, eval or the like anywhere in the text makes it strict (the reading of echo and of a
     # comment could then differ from bash's); the word `command` or `function` in a note is not one. So when the text looks shadowed, the
-    quoted $(cat <<'EOF' ... EOF) notes in it are found first (a probe run that assumes nothing is shadowed) and the shadow test is run again
-    on the command with those notes cut out. A note is data for bash whatever it says; a shadow word outside a note still counts."""
+    quoted $(cat <<'EOF' ... EOF) notes and the heredoc bodies in it are cut out first (a probe run that assumes nothing is shadowed) and the shadow
+    test is run again on what is left. A note is data for bash whatever it says; a shadow word outside a note or a body still counts."""
     if "$(" in cmd and _echo_shadowed(cmd):
         found = []
-        _split_data_heredocs(cmd, cmd, found)
-        if found:
-            stripped = cmd
-            for a, b in reversed(found):
-                stripped = stripped[:a] + "$(cat)" + stripped[b:]
-            return _split_data_heredocs(cmd, stripped, None)
+        probe_code = _split_data_heredocs(cmd, cmd, found)[0]
+        if probe_code != cmd:
+            # Hub case 11, 1 Dec 2026: git commit -F - <<'EOF' with a lone ' in the message, then T=$(mktemp -d) && docker run -v $T:... The apostrophe in the
+            # body made the shadow test on the whole text fail, so the call was read strictly and refused. The probe cut every heredoc body, comment and quoted
+            # note out; the shadow test is run again on what is left, so a shadow word outside them (alias, eval, a function) still makes the call strict.
+            return _split_data_heredocs(cmd, probe_code, None)
     return _split_data_heredocs(cmd, cmd, None)
 
 

@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -5203,6 +5204,71 @@ class RuleGIssue412PathShadowVouched(RuleGHubFalseAlarms29Nov):
 
     def test_a_commit_message_with_an_apostrophe_is_allowed(self):  # the function's own "known cost" that this change removes
         self.assertIsNone(self.run_case("git add . && git commit -F - <<'EOF'\nit's a message\nEOF", "@FH@/repos"))
+
+    def test_fa11_the_hubs_deadlines_commit_and_the_readme_scan_are_allowed(self):  # the hub's 1 Dec refusal, rebuilt from its description (exact text not kept)
+        sp = os.path.join(self.home, "scratchpad")
+        cmd = ("cd ~/repos/hub && git checkout -b hub/deadlines-1-dec && git add hub/deadlines.tsv && git commit -F - <<'EOF'\n"
+               "deadlines: add the Wed 2 Dec freeze and the Sunday window\n\n"
+               "The game lane's push is held until the freeze row is on the list; the rows say why each date matters.\n"
+               "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n"
+               "EOF\n"
+               "S=%s; T=$(mktemp -d -p $S) && git checkout-index -a --prefix=$T/ && \\\n"
+               "  docker run --rm -w /scan -v $T:/scan:ro zricethezav/gitleaks:latest dir . --no-banner --redact && \\\n"
+               "  python3 -I ~/.claude/scripts/known_secrets_scan.py $T\n") % sp
+        for label, text in (("as described", cmd), ("an apostrophe in the message", cmd.replace("The game lane's", "The game lane's, it's")),
+                            ("one line, no continuation", cmd.replace(" && \\\n  ", " && "))):
+            with self.subTest(label):
+                self.assertIsNone(self.run_case(text, "@FH@/repos/hub"))
+
+    def test_fa11_the_cause_is_the_shadow_test_not_the_commit(self):  # an apostrophe in a message body, then a $( ) anywhere: the body is cut out before the shadow test
+        msg = "git commit -F - <<'EOF'\nit's a note, with alias and eval and function in it\nEOF\n"
+        code, bodies, _op, _send = sg.split_data_heredocs(msg + "T=$(date); echo $T\n")
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn("alias", code)
+        for shadow in ("alias ls=echo; ls", "eval \"$X\"", "source ./x.sh"):  # a shadow word outside the body keeps the strict reading
+            with self.subTest(shadow):
+                code, bodies, _op, _send = sg.split_data_heredocs(msg + "T=$(date); " + shadow + "\n")
+                self.assertEqual(bodies, [])
+                self.assertIn("alias" if shadow.startswith("alias") else shadow.split()[0], code)
+
+    def test_fa11_the_message_stays_checked_for_the_token_folder(self):
+        tok = "~/.config/" + "afa/" + "gmail"
+        cmd = "git commit -F - <<'EOF'\nit's here: cat %s/token.json\nEOF\nT=$(date); docker run --rm -v $T:/scan:ro zricethezav/gitleaks:latest dir .\n" % tok
+        r = self.run_case(cmd, "@FH@/repos/hub")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
+    def test_a_vouched_link_that_goes_through_a_recent_link_is_not_vouched_for(self):  # security review of the pull request: every link in the chain counts
+        gh, mid, real = os.path.join(self.userbin, "gh"), os.path.join(self.userbin, "gh-new"), os.path.join(self.userbin, "gh-2.80")
+        os.remove(gh)
+        self.put(real, b"\x7fELF-user-gh-2.80" + b"\0" * 64)
+        os.symlink(real, mid)
+        os.symlink(mid, gh)
+        now = time.time()
+        real_lstat = os.lstat
+
+        def lstat(p, *a, **k):
+            st = real_lstat(p, *a, **k)
+            age = 10 if os.path.basename(str(p)) == "gh-new" else 7200  # the middle link is ten seconds old, the rest two hours
+            return os.stat_result(tuple(st)[:9] + (int(now - age),) + tuple(st)[10:])
+
+        real_stat = os.stat
+
+        def stat_(p, *a, **k):
+            st = real_stat(p, *a, **k)
+            return os.stat_result(tuple(st)[:9] + (int(now - 7200),) + tuple(st)[10:])
+        with mock.patch.object(sg, "_VOUCH_AGE_SECONDS", 3600), mock.patch.object(sg.os, "lstat", lstat), mock.patch.object(sg.os, "stat", stat_):
+            self.assertTrue(sg._path_shadows_tool())
+            os.remove(gh)
+            os.symlink(real, gh)  # the same chain with no recent link in it is vouched for
+            self.assertFalse(sg._path_shadows_tool())
+
+    def test_a_link_to_a_program_with_another_name_is_not_vouched_for(self):  # security review: gh -> an old interpreter is not gh
+        gh = os.path.join(self.userbin, "gh")
+        os.remove(gh)
+        self.put(os.path.join(self.userbin, "python3"), b"\x7fELF-pretend-interpreter" + b"\0" * 64)
+        os.symlink(os.path.join(self.userbin, "python3"), gh)
+        self.assertTrue(sg._path_shadows_tool())
 
     def test_an_unknown_gh_in_the_first_path_folder_is_still_caught(self):
         self.put(os.path.join(self.userbin, "gh"), b"#!/bin/sh\n")  # a script is never vouched for, however old
