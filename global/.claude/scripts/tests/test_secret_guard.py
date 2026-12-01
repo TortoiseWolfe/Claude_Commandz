@@ -4402,5 +4402,238 @@ class RuleGBlockLog(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
 
 
+class RuleGCap394LiteralVariableWithLeftoverPositional(Base):
+    """Band-tracks lane, 1 Dec 2026 (cap394): a function body that writes to $L/work/cb/cap394/$1.log was refused while L is assigned once to a literal
+    absolute path, because the leftover $1 made the whole swap of $L get dropped and the word was then unplaceable under the command's cd. The swap
+    stays when the result is absolute and the first leftover $ starts a path component; a variable that holds the mail token folder stays refused."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, ".claude", "state", "lanes", "2026-11-29-band-tracks", "work", "cb", "cap394"))
+        os.makedirs(os.path.join(self.home, "repos"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd="/tmp"):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    CAP394 = (
+        "cd @FH@/repos && L=@FH@/.claude/state/lanes/2026-11-29-band-tracks; C=@FH@/repos/.worktrees/scripthammer-stage-play--cmi-394; rm $L/work/cb/run394.sh\n"
+        "run(){ ~/.claude/scripts/docker-heavy.sh --tag cb394-$1 --mem 5g --cpus 4 --timeout 1500 -- docker run --rm --init --cpus 4 --memory 5g --shm-size 1g"
+        " --network host --user 1000:1000 -e HOME=/tmp -e CAPTURE_SECONDS=26 -e JOIN_SECONDS=900 -v $C:/app:ro -v own-parts_pw:/runner/node_modules:ro"
+        " -v $L/work/cb/cap394:/out -w /runner mcr.microsoft.com/playwright:v1.65.1-noble node --import /app/tests/register-alias.mjs"
+        " /app/tests/browser/performance-capture.mjs http://127.0.0.1:5191/ /out $1 > $L/work/cb/cap394/$1.log 2>&1; }\n"
+        "(run own-part-reed; run as-recorded; echo done > $L/work/cb/cap394/ALLDONE) > /dev/null 2>&1 &\n"
+        "echo started")
+
+    def test_the_cap394_command_is_allowed(self):
+        self.assertIsNone(self.run_case(self.CAP394, os.path.join(self.home, "repos")))
+
+    def test_a_variable_that_holds_the_token_folder_with_a_leftover_positional_stays_refused(self):
+        for cmd in ("cd /tmp && L=@FH@/.config/afa/gmail; run(){ cat $L/$1.json; }; run token",
+                    "cd /tmp && L=@FH@/.config/afa/gmail; run(){ cat $L/$1; }; run token.json",
+                    "cd /tmp && L=@FH@/.config/afa; run(){ cat $L/gmail/$1.json; }; run token",
+                    "cd /tmp && L=@FH@/.config/afa; run(){ cat $L/*/$1.json; }; run token"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    N5 = (
+        "cd @FH@/repos && L=@FH@/.claude/state/lanes/2026-11-29-band-tracks; C=@FH@/repos/.worktrees/scripthammer-stage-play--cmi-394\n"
+        "python3 -I -c \"\np='$C/tests/soloIsolation.test.js'\ns=open(p).read()\n"
+        "s=s.replace('import { ownParts, trackOf }', 'import { ownParts, trackOf, notesOf }')\nopen(p,'w').write(s)\n\"\n"
+        "run(){ docker run --rm --init --cpus 4 --memory 5g -v $C:/app:ro -w /app bandtracks-parts-dev:latest npm test > $L/work/cb/test394b.out 2>&1; }\n"
+        "run; echo done")
+
+    def test_a_python_program_that_assigns_a_path_from_a_literal_variable_is_allowed(self):
+        """n5 (1 Dec 2026): p='$C/tests/a.js' inside python -c, with a cd and a function in the same command. Its whole word p=$C/.. read as a relative path."""
+        self.assertIsNone(self.run_case(self.N5, os.path.join(self.home, "repos")))
+
+    def test_the_same_program_on_the_token_folder_stays_refused(self):
+        for cmd in ("cd /tmp && C=@FH@/.config/afa/gmail; run(){ :; }\npython3 -I -c \"\np='$C/token.json'\nprint(open(p).read())\n\"",
+                    "cd /tmp && C=@FH@/.config/afa; run(){ :; }\npython3 -I -c \"\np='$C/gmail/token.json'\nprint(open(p).read())\n\"",
+                    "cd /tmp && C=@FH@/.config; run(){ :; }\npython3 -I -c \"\np='$C/afa/*/token.json'\nprint(open(p).read())\n\""):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_positional_parameters_cannot_rebuild_the_token_path_one_component_at_a_time(self):
+        """Blind review of PR 399: $L/$1/$2/.. swapped to /tmp/$1/$2/.., judged at /tmp, while the arguments (.., home, *, .c?nfig, a?a, g?ail, t*) each passed
+        as a word of their own and bash expanded them to the token file. Only one positional in the last component is read now."""
+        args = " .. home '*' '.c?nfig' 'a?a' 'g?ail' 't*'"
+        for cmd in ("cd /tmp && L=/tmp && run(){ cat $L/$1/$2/$3/$4/$5/$6/$7; } && run" + args,
+                    "cd /tmp && L=/tmp/x && run(){ local L; cat $L/$1/$2/$3/$4/$5/$6; } && run home '*' '.c?nfig' 'a?a' 'g?ail' 't*'",
+                    "cd /tmp && L=/tmp/x && run(){ ( L=/y ); cat $L/$1$2.log; } && run .. '/u/.c?nfig/a?a/g?ail/t*'",
+                    "cd /tmp && L=/tmp && run(){ cat $L/$1/$2.log; } && run .. x"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_every_prefix_in_front_of_a_variable_that_holds_the_token_folder_stays_refused(self):
+        """Security review of the commit: a swapped word that no longer starts with / is read as literal text, so the part that begins at the variable must
+        still be judged. It is, through the = ( : , starts; a prefix with no boundary (foo$C, -v$C) names a relative path, not the folder."""
+        for pre in ("p=", "--file=", "a:", "(x,", "x=(", "a,", "-v", "foo", "p+=", "x=y:", "'a'="):
+            cmd = "cd /tmp && C=@FH@/.config/afa/gmail; run(){ :; }\ncat " + pre + "$C/token.json"
+            with self.subTest(pre):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_the_other_shapes_keep_their_reading(self):
+        # $L$1/x (the leftover $ joins the variable), foo/$L (the variable is not at the front), a leftover variable that is not a positional parameter
+        # and an unassigned variable stay unplaceable under a cd, refused exactly as before this change
+        for cmd in ("cd /tmp && L=@FH@/.claude/state; run(){ cat $L$1/x.log; }; run a",
+                    "cd /tmp && L=@FH@/.claude/state; run(){ cat foo/$L/x.log; }; run a",
+                    "cd /tmp && L=@FH@/.claude/state; y=a; run(){ cat $L/$y/x.log; }; run a",
+                    "cd /tmp && run(){ cat $M/$1.log; }; run a"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
+class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
+    """Band-tracks lane, 1 Dec 2026 (the last two live refusals, rows n5 and n6 of the blocks log). n5: docker run -v $PWD:/app:ro after one
+    `cd /abs;` as the first command, a relative word under a cd. $PWD is that folder, so it is read as a literal path. n6: a python heredoc body holding
+    sub('tests/a.test.js',[ , whose quote-stripped word ends in a [ with no ] after it; bash treats such a [ as plain text, so it is no glob."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, "repos", "w1"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd="/tmp"):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    N5_PWD = (
+        "cd @FH@/repos/w1; python3 -I -c \"\np='tests/a.js'\ns=open(p).read()\nopen(p,'w').write(s)\n\"; git diff --stat; L=@FH@/.claude/state/lanes/x\n"
+        "run(){ docker run --rm --init --cpus 4 --memory 5g -v $PWD:/app:ro -w /app img node --test > $L/test.out 2>&1; }\n"
+        "run; echo done")
+
+    def test_pwd_after_one_literal_cd_is_that_folder(self):
+        self.assertIsNone(self.run_case(self.N5_PWD, os.path.join(self.home, "repos")))
+
+    def test_pwd_stays_unplaceable_unless_one_cd_leads_to_a_folder_that_exists(self):
+        for cmd in ("cd @FH@/repos/w1; cd /tmp; run(){ :; }; docker run -v $PWD:/app:ro img true",  # a second cd
+                    "run(){ :; }; cd @FH@/repos/w1; docker run -v $PWD:/app:ro img true",  # the cd is not the first command
+                    "cd @FH@/repos/nope; run(){ :; }; docker run -v $PWD:/app:ro img true",  # the cd fails, PWD stays where it was
+                    "cd /tmp/$X; run(){ :; }; docker run -v $PWD:/app:ro img true",  # a target that is not literal
+                    "cd @FH@/repos/w1; PWD=/; run(){ :; }; docker run -v $PWD:/app:ro img true",  # PWD assigned
+                    "cd @FH@/repos/w1; pushd /tmp; run(){ :; }; docker run -v $PWD:/app:ro img true",
+                    "cd @FH@/repos/w1; run(){ cd /; }; run; docker run -v $PWD:/app:ro img true",
+                    "cd @FH@/repos/w1; run(){ :; }; docker run -v $PWD/*:/app:ro img true"):  # a glob stays unplaceable
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_pwd_in_the_token_folder_stays_refused(self):
+        for cmd in ("cd @FH@/.config/afa/gmail; run(){ :; }; cat $PWD/token.json",
+                    "cd @FH@/.config/afa; run(){ :; }; cat $PWD/gmail/token.json",
+                    "cd @FH@/.config; run(){ :; }; cat $PWD/afa/gmail/token.json"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    N6 = (
+        "cd @FH@/repos/w1; python3 -I - <<'EOF'\nfrom pathlib import Path\ndef sub(f, pairs):\n    pass\n"
+        "sub('tests/prefetch.test.js',[\n('a','b'),\n])\nEOF\nrun(){ :; }; run")
+
+    def test_an_unmatched_bracket_in_a_heredoc_body_is_not_a_glob(self):
+        self.assertIsNone(self.run_case(self.N6, os.path.join(self.home, "repos")))
+
+    def test_a_bracket_that_closes_stays_a_glob(self):
+        for cmd in ("cd /tmp; run(){ :; }; cat @FH@/[.]config/afa/gmail/token.json",
+                    "cd /tmp; run(){ :; }; cat @FH@/.config/afa/g[a]mail/token.json",
+                    "cd /tmp; run(){ :; }; cat @FH@/.config/afa/gm[a-z]il/token.json",
+                    "cd /tmp; run(){ :; }; cat @FH@/.config/afa/gm{a,]}il/[x]",
+                    "cd @FH@/.config/afa; run(){ :; }; cat g[a]ail/token.json",
+                    "cd @FH@/.config/afa; run(){ :; }; cat g[a]ail/token.json [",
+                    "cd @FH@/.config/afa; run(){ :; }; cat [.]./afa/g?ail/t*"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_relative_glob_word_after_one_literal_cd_is_judged_in_that_folder(self):
+        # the real trace of n5 and n6: the word tests/*.test.js of the docker run line, with a wide check armed by a function definition
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1; run(){ :; }; docker run --rm -v $PWD:/app:ro img node --test tests/*.test.js", os.path.join(self.home, "repos")))
+        for cmd in ("cd @FH@/repos/w1; cd /tmp; run(){ :; }; cat tests/*.test.js",  # a second cd: unplaced again
+                    "cd @FH@/repos/w1; run(){ :; }; env -C /tmp cat tests/*.test.js",  # another mover
+                    "cd @FH@/repos/nope; run(){ :; }; cat tests/*.test.js",  # the cd does not land
+                    "cd @FH@/.config/afa; run(){ :; }; cat gmail/*.json",  # the cd lands in a parent of the token folder
+                    "cd @FH@/.config; run(){ :; }; cat afa/g?ail/token.json",
+                    "cd @FH@/.config; run(){ :; }; cat ../.config/afa/g?ail/token.json"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd, os.path.join(self.home, "repos"))
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_the_cd_may_fail_so_the_payloads_folder_is_judged_too(self):
+        # security review of the commit: after `;` a failed cd leaves the shell in the payload's folder
+        r = self.run_case("cd @FH@/repos/w1; run(){ :; }; cat g?ail/token.json", os.path.join(self.home, ".config", "afa"))
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+        r = self.run_case("cd @FH@/repos/w1; run(){ :; }; cat gmail/tok*", os.path.join(self.home, ".config", "afa"))
+        self.assertIsNotNone(r)
+
+    def test_the_blind_reviews_failed_cd_cases_stay_refused(self):
+        # the session's folder is the home folder; the cd fails (a quoted target with a space, a backslash that makes the typed folder another one) or is judged
+        # from both folders, and dotglob lets */*/token.json reach the token
+        for cmd in ('cd "@FH@/repos/w1 "; shopt -s dotglob; cat */*/*/token.json',
+                    "cd @FH@/repos/w1\\ ; shopt -s dotglob; cat */*/*/token.json",
+                    "cd @FH@/repos/w1\\;x; shopt -s dotglob; cat */*/*/token.json",
+                    "'cd @FH@/repos/w1;' x; shopt -s dotglob; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; cat */*/*/token.json"):  # (a cd that works is judged from the home folder too, and refused)
+            with self.subTest(cmd):
+                r = self.run_case(cmd, self.home)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_cd_target_the_stripped_copy_reads_differently_from_the_typed_one_is_not_trusted(self):
+        for cmd in ("cd @FH@/repos/w1\\;x; run(){ :; }; cat tests/*.js",  # the typed folder is w1;x
+                    "cd '@FH@/repos/w1'; run(){ :; }; cat tests/*.js",
+                    'cd "@FH@/repos/w1"; run(){ :; }; cat tests/*.js'):
+            with self.subTest(cmd):
+                r = self.run_case(cmd, os.path.join(self.home, "repos"))
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_an_unmatched_bracket_beside_another_glob_character_stays_a_glob(self):
+        for cmd in ("cd @FH@/.config/afa; run(){ :; }; cat g?ail/to[ken",
+                    "cd @FH@/.config/afa; run(){ :; }; cat gm*/[x"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
