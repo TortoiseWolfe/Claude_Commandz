@@ -18,14 +18,18 @@ commit time with the earliest start time among the checks. A tip newer than the 
   STALE: checks started <time>, <base> is now <sha> (<time>); update the branch and let CI run again
 and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
 passed).
-The merge race (hub, 30 Nov 2026): a moved base is STALE only when a commit that landed after the checks started touches something the
-pull request depends on: a file the PR changes, a test named for one of its files (test_foo.* covers foo.*, test_foo_bar.* covers foo.*),
-the file a test the PR changes covers, or CI and test-harness files (.github/, ci*.sh, Dockerfile, compose files, conftest.py, pyproject.toml,
-package.json and friends, and any helper beside the tests that is not a test itself, like tmpdirs.py or *_common.sh). Otherwise it is GREEN
-with a "note:" line naming the commits, and the merge command prints. A STALE line then adds a "why:" line naming the commit, the file and
-the reason. It stays STALE as before when it cannot tell: the checks have no start time, GitHub will not list the PR's files or the commits,
-a full page of 100 commits came back, or a commit changes 300 files or more. A related name is a guess from file names, so a test that
-imports a file under another name is not seen; the shell and pytest checks of the next push catch that. A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
+The merge race (hub, 30 Nov 2026): a moved base is STALE only when what the base gained touches something the pull request depends on:
+a file the PR changes, a test named for one of its files (test_foo.* covers foo.*, test_foo_bar.* covers foo.*), the file a test the PR
+changes covers, or CI and test-harness files (.github/, ci*.sh, Dockerfile and compose files, conftest.py, pyproject.toml, setup.py,
+package.json, lock files, tsconfig, *.config.*, and any helper beside the tests that is not a test itself, like tmpdirs.py or *_common.sh).
+Otherwise it is GREEN with a "note:" line naming the commits, and the merge command prints. A STALE line then adds a "why:" line naming
+the file, the commits and the reason. What the base gained is one GitHub compare call (PR head ... base tip): the commits on the base the
+branch does not hold and a tree diff of their combined files, so no commit date is trusted and a merge commit is seen like any other.
+That is stricter than "after the checks started" when the branch is old (commits the checks already covered count too); update the branch
+and it narrows. It stays STALE as before when it cannot tell: the checks have no start time, GitHub will not list the PR's files (or
+lists 3000) or the compare, 250 commits or 300 files came back (GitHub's caps), or the compare lists no commit. The name match is a
+guess from file names, so a test that imports a file under another name is not seen; the shell and pytest checks of the next push catch
+that, and the hub decides whether that is close enough. A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
 
 Sound changes (Jonathan, 30 Nov 2026: "Your ear is the last gate for every sound change. Merge and publish are blocked on both machines until
 the sound check passes and you say yes to one 8-bar clip captured from the real game"): when the verdict would be GREEN and the PR touches
@@ -43,6 +47,7 @@ Test hooks: GH names the gh program; MERGE_GATE_NOW ("9:05 AM") pins the time.
 """
 import argparse
 import datetime
+import fnmatch
 import json
 import os
 import subprocess
@@ -159,12 +164,14 @@ def fetch_base(repo, base):
     return parts[0], parts[1]
 
 
-HARNESS_NAMES = {"ci.sh", "makefile", "dockerfile", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml",
-                 "package.json", "package-lock.json", "requirements.txt", "docker-compose.yml", "docker-compose.yaml",
-                 "compose.yml", "compose.yaml"}
+HARNESS_NAMES = {"ci.sh", "makefile", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "setup.py", "pyproject.toml",
+                 "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "pipfile", "pipfile.lock",
+                 "poetry.lock", "uv.lock", ".nvmrc", ".node-version", ".python-version", ".tool-versions", ".dockerignore"}
+HARNESS_GLOBS = ("dockerfile*", "docker-compose*", "compose.*", "compose-*", "requirements*.txt", "tsconfig*.json", "*.config.*", "*.mk")
 TEST_DIRS = {"tests", "test", "__tests__"}
-LIST_PAGE = 100   # a full page of commits may be cut short, so it cannot be trusted
-MANY_FILES = 300  # GitHub lists at most this many files for one commit
+MANY_FILES = 300  # GitHub's compare lists at most this many files
+MANY_COMMITS = 250  # and at most this many commits
+MANY_PR_FILES = 3000  # and a pull request's file list stops here
 
 
 def is_test(path):
@@ -191,7 +198,7 @@ def harness(path):
     low = path.lower()
     parts = low.split("/")
     base = parts[-1]
-    if parts[0] == ".github" or base in HARNESS_NAMES or base.startswith("dockerfile"):
+    if parts[0] == ".github" or base in HARNESS_NAMES or any(fnmatch.fnmatchcase(base, g) for g in HARNESS_GLOBS):
         return True
     if base.startswith("ci") and base.rsplit(".", 1)[-1] in ("sh", "py", "yml", "yaml"):
         return True
@@ -237,51 +244,46 @@ def gh_lines(args):
     return [ln for ln in r.stdout.splitlines() if ln.strip()]
 
 
-def relieve(repo, pr):
-    """The base moved since the checks started. (note, None) when every commit since touches nothing this pull request depends on,
-    (None, why) otherwise; (None, None) when it cannot be told, which stays STALE (the old rule)."""
+COMPARE_JQ = ('.ahead_by, (.commits | length), (.files | length), '
+              '(.commits[] | "C " + .sha + " " + (.commit.message | split("\\n")[0])), '
+              '(.files[] | "F " + .filename), (.files[] | select(.previous_filename) | "F " + .previous_filename)')
+
+
+def relieve(repo, pr, tip_sha):
+    """The base moved after the checks started. (note, None) when the base's changes the PR's branch does not hold touch nothing
+    this pull request depends on, (None, why) when one does; (None, None) when it cannot be told, which stays STALE (the old rule).
+    One compare call (PR head ... base tip) lists those commits without trusting commit dates and diffs their combined files,
+    so a merge commit or a commit pushed with an old date is seen the same as any other."""
     starts = [t for t in (when(it.get("startedAt")) for it in pr.get("statusCheckRollup") or []) if t]
-    if not starts:
+    head = pr.get("headRefOid") or ""
+    if not starts or not head or not tip_sha:
         return None, None
-    began = min(starts)
     base = pr.get("baseRefName") or "main"
     mine = gh_lines(["api", "--paginate", "repos/%s/pulls/%s/files" % (repo, pr.get("number")), "--jq",
                      ".[] | .filename, (.previous_filename // empty)"])
-    if not mine:
+    if not mine or len(mine) >= MANY_PR_FILES:
         return None, None
-    margin = (began - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    listed = gh_lines(["api", "repos/%s/commits?sha=%s&since=%s&per_page=%d" % (repo, base, margin, LIST_PAGE), "--jq",
-                       '.[] | .sha + " " + .commit.committer.date + " " + (.commit.message | split("\\n")[0])'])
-    if listed is None or len(listed) >= LIST_PAGE:
+    got = gh_lines(["api", "repos/%s/compare/%s...%s" % (repo, head, tip_sha), "--jq", COMPARE_JQ])
+    if not got or len(got) < 3:
         return None, None
-    newer = []
-    for ln in listed:
-        parts = ln.split(None, 2)
-        d = when(parts[1]) if len(parts) > 1 else None
-        if d is None:
-            return None, None
-        if d > began:
-            newer.append((parts[0], parts[2] if len(parts) > 2 else ""))
-    if not newer:
+    try:
+        ahead, ncommits, nfiles = int(got[0]), int(got[1]), int(got[2])
+    except ValueError:
         return None, None
+    commits = [ln[2:].split(None, 1) for ln in got[3:] if ln.startswith("C ")]
+    paths = [ln[2:] for ln in got[3:] if ln.startswith("F ")]
+    if ahead < 1 or ncommits != ahead or len(commits) != ncommits or ncommits >= MANY_COMMITS:
+        return None, None   # nothing to look at, or GitHub cut the list short
+    if nfiles >= MANY_FILES:
+        return None, "why: %d commits on %s change too many files for GitHub to list, so they cannot be ruled out" % (ncommits, base)
+    names = "; ".join("%s %s" % (c[0][:8], (c[1] if len(c) > 1 else "")[:60]) for c in commits)
     seen = set(mine)
-    for sha, title in newer:
-        got = gh_lines(["api", "repos/%s/commits/%s" % (repo, sha), "--jq",
-                        '(.files | length | tostring), (.files[] | .filename, (.previous_filename // empty))'])
-        if not got:
-            return None, None
-        try:
-            if int(got[0]) >= MANY_FILES:
-                return None, "why: commit %s changes too many files for GitHub to list, so it cannot be ruled out" % sha[:8]
-        except ValueError:
-            return None, None
-        for path in got[1:]:
-            what = relation(seen, path)
-            if what:
-                return None, "why: commit %s (%s) changes %s, which is %s" % (sha[:8], title[:60], path, what)
-    names = "; ".join("%s %s" % (sha[:8], title[:60]) for sha, title in newer)
-    return ("note: %s moved after the checks started (%s), but none of those commits touches a file this pull request changes, "
-            "a test it runs, or CI and test-harness files" % (base, names)), None
+    for path in paths:
+        what = relation(seen, path)
+        if what:
+            return None, "why: %s changed on %s since this branch (%s) and is %s" % (path, base, names, what)
+    return ("note: %s has %d commit(s) this branch does not hold (%s), but none of them touches a file this pull request changes, "
+            "a test it runs, or CI and test-harness files" % (base, ncommits, names)), None
 
 
 def fetch(number, repo):
@@ -346,7 +348,7 @@ def main(argv=None):
         if stale and a.allow_stale:
             stale_note = "note: --allow-stale was given; %s" % stale[len("STALE: "):]
         elif stale:
-            stale_note, why = relieve(repo, pr)
+            stale_note, why = relieve(repo, pr, tip[0])
             if not stale_note:
                 word, line = "STALE", stale
                 stale_note = why or ""

@@ -415,10 +415,26 @@ class Relation(unittest.TestCase):
         for path in ("README.md", "docs/x.md", "global/dotfiles/settings.json"):
             self.assertIsNone(self.rel(path, "scripts/foo.py"), path)
 
+    def test_lock_files_toolchain_and_config_files_are_harness_too(self):
+        for path in ("yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "tsconfig.json", "app/tsconfig.build.json",
+                     "vitest.config.ts", "playwright.config.ts", "jest.config.js", "babel.config.js", "setup.py",
+                     "requirements-dev.txt", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", ".nvmrc", ".node-version",
+                     ".python-version", ".tool-versions", ".dockerignore", "rules.mk", "docker-compose.override.yml",
+                     "compose.dev.yml", "Dockerfile.dev"):
+            self.assertTrue(self.rel(path, "scripts/foo.py"), path)
+
+    def test_a_renamed_file_counts_under_its_old_name_and_its_new_one(self):
+        self.assertTrue(self.rel("old/foo.py", "new/foo.py", "old/foo.py"))
+        self.assertTrue(self.rel("new/foo.py", "new/foo.py", "old/foo.py"))
+
+
+HEAD_SHA = "feedfacefeedface"   # the pull request's head in pr(); the compare runs from it to the base tip
+TIP_SHA = BASE_MOVED[0]
+
 
 class MergeRace(unittest.TestCase):
-    """The base moved after the checks started: STALE only when a commit since then touches a file the pull request changes,
-    a test it runs, or CI and test-harness files. Otherwise GREEN with a note naming the commits."""
+    """The base moved after the checks started: STALE only when what the base gained since the branch touches a file the pull request
+    changes, a test it runs, or CI and test-harness files. Otherwise GREEN with a note naming the commits."""
 
     def setUp(self):
         self.d = Path(fresh_dir(self))
@@ -428,26 +444,27 @@ class MergeRace(unittest.TestCase):
                            'if [ "$1" = api ]; then\n'
                            '  case "$*" in\n'
                            '    *pulls/*/files*) [ -n "$FAKE_FILES_FAIL" ] && { echo "no files" >&2; exit 1; }; cat "$FAKE_DIR/files.txt"; exit 0;;\n'
-                           '    *commits?sha=*) [ -n "$FAKE_LIST_FAIL" ] && { echo "no list" >&2; exit 1; }; cat "$FAKE_DIR/list.txt"; exit 0;;\n'
+                           '    *compare/*) [ -n "$FAKE_COMPARE_FAIL" ] && { echo "no compare" >&2; exit 1; }; cat "$FAKE_DIR/compare.txt"; exit 0;;\n'
                            '    *commits/main*) cat "$FAKE_DIR/base.txt"; exit 0;;\n'
-                           '    *commits/*) s="${*##*commits/}"; s="${s%% *}"; f="$FAKE_DIR/commit-$s.txt"\n'
-                           '      [ -f "$f" ] || { echo "no such commit" >&2; exit 1; }; cat "$f"; exit 0;;\n'
                            '  esac\n'
                            'fi\n'
                            'cat "$FAKE_DIR/pr.json"\n')
         self.gh.chmod(self.gh.stat().st_mode | stat.S_IXUSR)
         self.args = self.d / "args.txt"
 
-    def go(self, pr_files, commits, p=None, extra_env=None, tip=BASE_MOVED, *flags):
-        """commits: [(sha, iso date, title, [files])]; each is listed newest first and has its own file answer."""
+    def go(self, pr_files, commits, gained, p=None, env_extra=None, tip=BASE_MOVED, flags=(), ahead=None, ncommits=None, nfiles=None):
+        """commits: [(sha, title)] the base has that the branch does not; gained: the files they change together (the compare's tree diff).
+        The three counts the compare reports default to the lists' lengths."""
         (self.d / "pr.json").write_text(json.dumps(p or pr([run("pytest"), run("shell")])))
         (self.d / "base.txt").write_text("%s %s\n" % tip)
         (self.d / "files.txt").write_text("\n".join(pr_files) + "\n")
-        (self.d / "list.txt").write_text("".join("%s %s %s\n" % (s, d, t) for s, d, t, _ in commits))
-        for s, _, _, files in commits:
-            (self.d / ("commit-%s.txt" % s)).write_text("\n".join([str(len(files))] + files) + "\n")
-        env = dict(os.environ, GH=str(self.gh), FAKE_DIR=str(self.d), FAKE_GH_ARGS=str(self.args), MERGE_GATE_NOW="9:05 AM")
-        env.update(extra_env or {})
+        head = [len(commits) if ahead is None else ahead, len(commits) if ncommits is None else ncommits,
+                len(gained) if nfiles is None else nfiles]
+        lines = [str(n) for n in head] + ["C %s %s" % c for c in commits] + ["F %s" % f for f in gained]
+        (self.d / "compare.txt").write_text("\n".join(lines) + "\n")
+        env = dict(os.environ, GH=str(self.gh), FAKE_DIR=str(self.d), FAKE_GH_ARGS=str(self.args), MERGE_GATE_NOW="9:05 AM",
+                   SOUND_YES_DIR=str(self.d / "sound-yes"))
+        env.update(env_extra or {})
         return subprocess.run([sys.executable, TOOL, "7", *flags], capture_output=True, text=True, env=env)
 
     def assert_green(self, r):
@@ -462,101 +479,105 @@ class MergeRace(unittest.TestCase):
         if why:
             self.assertIn(why, r.stdout)
 
-    def test_a_commit_that_touches_nothing_of_ours_leaves_it_green_and_is_named(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "Tidy the docs", ["docs/notes.md"])])
+    def test_commits_that_touch_nothing_of_ours_leave_it_green_and_are_named(self):
+        r = self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "Tidy the docs"), ("bbbbbbbb33334444", "Add a note")], ["docs/notes.md", "README.md"])
         self.assert_green(r)
-        self.assertIn("aaaaaaaa", r.stdout)
-        self.assertIn("Tidy the docs", r.stdout)
         self.assertIn("note:", r.stdout)
+        for word in ("aaaaaaaa", "Tidy the docs", "bbbbbbbb", "Add a note", "2 commit(s)"):
+            self.assertIn(word, r.stdout)
 
-    def test_a_commit_that_changes_one_of_our_files_is_stale_and_says_which(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "Change foo", ["scripts/foo.py"])])
+    def test_the_compare_runs_from_the_pr_head_to_the_base_tip_and_no_commit_date_is_used(self):
+        self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"])
+        said = self.args.read_text()
+        self.assertIn("compare/%s...%s" % (HEAD_SHA, TIP_SHA), said)
+        self.assertNotIn("since=", said)
+
+    def test_a_change_to_one_of_our_files_is_stale_and_says_which_file_and_commit(self):
+        r = self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "Change foo")], ["scripts/foo.py"])
         self.assert_stale(r, "scripts/foo.py")
         self.assertIn("aaaaaaaa", r.stdout)
+        self.assertIn("Change foo", r.stdout)
 
-    def test_a_commit_that_changes_a_test_for_our_file_is_stale(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["tests/test_foo.py"])])
-        self.assert_stale(r, "tests/test_foo.py")
+    def test_a_change_to_a_test_for_our_file_is_stale(self):
+        self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["tests/test_foo.py"]), "tests/test_foo.py")
 
-    def test_a_commit_that_changes_the_file_our_test_covers_is_stale(self):
-        r = self.go(["tests/test_foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["scripts/foo.py"])])
+    def test_a_change_to_the_file_our_test_covers_is_stale(self):
+        self.assert_stale(self.go(["tests/test_foo.py"], [("aaaaaaaa11112222", "t")], ["scripts/foo.py"]), "scripts/foo.py")
+
+    def test_a_change_to_ci_is_stale(self):
+        self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], [".github/workflows/ci.yml"]), ".github/workflows/ci.yml")
+
+    def test_a_change_to_a_test_helper_or_a_lock_file_is_stale(self):
+        for path in ("scripts/tests/tmpdirs.py", "yarn.lock", "vitest.config.ts"):
+            self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md", path]), path)
+
+    def test_the_clean_files_do_not_hide_the_one_that_matters(self):
+        r = self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "ok"), ("bbbbbbbb33334444", "bad")], ["docs/a.md", "scripts/foo.py", "docs/b.md"])
         self.assert_stale(r, "scripts/foo.py")
 
-    def test_a_commit_that_changes_ci_is_stale(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", [".github/workflows/ci.yml"])])
-        self.assert_stale(r, ".github/workflows/ci.yml")
+    def test_a_compare_gh_cannot_read_stays_stale(self):
+        self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"], env_extra={"FAKE_COMPARE_FAIL": "1"}))
 
-    def test_a_commit_that_changes_a_test_helper_is_stale(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["scripts/tests/tmpdirs.py"])])
-        self.assert_stale(r)
-
-    def test_one_bad_commit_among_clean_ones_makes_it_stale(self):
-        r = self.go(["scripts/foo.py"], [("bbbbbbbb", "2026-11-29T11:30:00Z", "ok", ["docs/a.md"]),
-                                         ("aaaaaaaa", "2026-11-29T11:00:00Z", "bad", ["scripts/foo.py"])])
-        self.assert_stale(r, "aaaaaaaa")
-
-    def test_a_commit_from_before_the_checks_started_is_not_looked_at(self):
-        r = self.go(["scripts/foo.py"], [("bbbbbbbb", "2026-11-29T11:00:00Z", "newer and clean", ["docs/a.md"]),
-                                         ("cccccccc", "2026-11-29T09:30:00Z", "older, in the checks already", ["scripts/foo.py"])])
-        self.assert_green(r)
-        self.assertIn("bbbbbbbb", r.stdout)
-        self.assertNotIn("cccccccc", r.stdout)
-
-    def test_a_list_gh_cannot_read_stays_stale(self):
-        for env in ({"FAKE_LIST_FAIL": "1"}, {"FAKE_FILES_FAIL": "1"}):
-            r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["docs/a.md"])], extra_env=env)
-            self.assert_stale(r)
-
-    def test_a_commit_whose_files_cannot_be_read_stays_stale(self):
-        self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["docs/a.md"])])
-        (self.d / "commit-aaaaaaaa.txt").unlink()
-        env = dict(os.environ, GH=str(self.gh), FAKE_DIR=str(self.d), FAKE_GH_ARGS=str(self.args), MERGE_GATE_NOW="9:05 AM")
-        r = subprocess.run([sys.executable, TOOL, "7"], capture_output=True, text=True, env=env)
-        self.assert_stale(r)
-
-    def test_a_commit_with_too_many_files_to_list_stays_stale(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "huge", ["docs/a.md"])])
-        (self.d / "commit-aaaaaaaa.txt").write_text("300\ndocs/a.md\n")
-        env = dict(os.environ, GH=str(self.gh), FAKE_DIR=str(self.d), FAKE_GH_ARGS=str(self.args), MERGE_GATE_NOW="9:05 AM")
-        r = subprocess.run([sys.executable, TOOL, "7"], capture_output=True, text=True, env=env)
-        self.assert_stale(r)
-
-    def test_a_full_page_of_commits_stays_stale_because_more_may_follow(self):
-        commits = [("%08d" % i, "2026-11-29T11:00:00Z", "t%d" % i, ["docs/a.md"]) for i in range(100)]
-        self.assert_stale(self.go(["scripts/foo.py"], commits))
-
-    def test_a_moved_tip_with_no_newer_commit_listed_stays_stale(self):
-        r = self.go(["scripts/foo.py"], [("cccccccc", "2026-11-29T09:30:00Z", "old", ["docs/a.md"])])
-        self.assert_stale(r)
-
-    def test_checks_with_no_start_time_stay_stale(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["docs/a.md"])],
-                    p=pr([run("pytest", started=None), run("shell", started=None)]))
-        self.assert_stale(r)
+    def test_a_pull_request_file_list_gh_cannot_read_stays_stale(self):
+        self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"], env_extra={"FAKE_FILES_FAIL": "1"}))
 
     def test_a_pull_request_that_lists_no_files_stays_stale(self):
-        self.assert_stale(self.go([], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["docs/a.md"])]))
+        self.assert_stale(self.go([], [("aaaaaaaa11112222", "t")], ["docs/a.md"]))
+
+    def test_a_pull_request_with_a_full_3000_file_list_stays_stale(self):
+        self.assert_stale(self.go(["f%d.txt" % i for i in range(3000)], [("aaaaaaaa11112222", "t")], ["docs/a.md"]))
+
+    def test_a_compare_that_lists_no_commit_stays_stale(self):
+        self.assert_stale(self.go(["scripts/foo.py"], [], []))
+
+    def test_a_compare_cut_short_stays_stale(self):
+        c = [("aaaaaaaa11112222", "t")]
+        self.assert_stale(self.go(["scripts/foo.py"], c, ["docs/a.md"], ahead=3))         # three ahead, one listed
+        self.assert_stale(self.go(["scripts/foo.py"], c, ["docs/a.md"], ncommits=250, ahead=250))
+        self.assert_stale(self.go(["scripts/foo.py"], c, ["docs/a.md"], nfiles=300))
+
+    def test_a_compare_with_too_many_files_says_it_cannot_rule_them_out(self):
+        r = self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"], nfiles=300)
+        self.assert_stale(r, "cannot be ruled out")
+
+    def test_checks_with_no_start_time_stay_stale(self):
+        p = pr([run("pytest", started=None), run("shell", started=None)])
+        self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"], p=p))
+
+    def test_a_pull_request_with_no_head_sha_stays_stale(self):
+        p = pr([run("pytest"), run("shell")])
+        p["headRefOid"] = ""
+        self.assert_stale(self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"], p=p))
 
     def test_nothing_moved_asks_for_no_file_lists(self):
-        r = self.go(["scripts/foo.py"], [], tip=BASE_OLD)
+        r = self.go(["scripts/foo.py"], [], [], tip=BASE_OLD)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         said = self.args.read_text()
         self.assertNotIn("pulls/", said)
-        self.assertNotIn("sha=", said)
+        self.assertNotIn("compare/", said)
 
     def test_only_reads_are_made(self):
-        self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["docs/a.md"])])
+        self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["docs/a.md"])
         said = self.args.read_text()
-        self.assertGreater(said.count("api "), 2)
+        self.assertIn("compare/", said)
         for word in ("pr merge", "POST", "PUT", "PATCH", "DELETE", "--method", "-X "):
             self.assertNotIn(word, said)
 
     def test_allow_stale_still_passes_without_asking_for_lists(self):
-        r = self.go(["scripts/foo.py"], [("aaaaaaaa", "2026-11-29T11:00:00Z", "t", ["scripts/foo.py"])], None, None, BASE_MOVED, "--allow-stale")
+        r = self.go(["scripts/foo.py"], [("aaaaaaaa11112222", "t")], ["scripts/foo.py"], flags=("--allow-stale",))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("allow-stale", r.stdout)
-        self.assertNotIn("pulls/", self.args.read_text())
+        self.assertNotIn("compare/", self.args.read_text())
+
+    def test_a_sound_change_is_still_held_after_the_race_is_relieved(self):
+        p = pr([run("Lint and build"), run("Sound gate")])
+        p["url"] = "https://github.com/%s/pull/7" % STAGE
+        r = self.go(["public/audio/performance/count-me-in/vocals.mp3"], [("aaaaaaaa11112222", "t")], ["docs/a.md"], p=p, flags=("-R", STAGE))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+        self.assertNotIn("gh pr merge", r.stdout)
 
 
 if __name__ == "__main__":
     unittest.main()
+
