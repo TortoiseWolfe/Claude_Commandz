@@ -469,6 +469,7 @@ def _is_recursive(words):
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish", "csh", "tcsh"}
 _DOC_EXTENSIONS = (".md", ".txt", ".json", ".yml", ".yaml", ".tsv", ".csv", ".log", ".html", ".diff", ".patch")  # a file with one of these is text, not a script
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+_ANY_HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)")  # any `<<` that is not a here-string: _HEREDOC reads only the plain forms, this one is the fail-closed test
 _HEREDOC_READERS = {"cat", "tee", "node", "perl", "ruby", "php", "deno", "bun", "gh", "git", "sed", "awk", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "jq", "grep"}
 _HEREDOC_RUNNERS = {"node", "perl", "ruby", "php", "deno", "bun", "awk", "sed"}
 _SHELL_AFTER_PIPE = re.compile(r"(?<![\w.-])(?:bash|sh|zsh|dash|ksh|eval|source|xargs|ssh|su|sudo|env|exec|python[\d.]*|node|perl|ruby|php)(?![\w.-])")
@@ -678,31 +679,141 @@ def _heredoc_runs_it(prog):
     return prog in _HEREDOC_RUNNERS or re.fullmatch(r"python[\d.]*", prog) is not None
 
 
-def _strip_heredocs(command, runner_bodies=None, receivers=None):
+_PLAIN_PYTHON_FLAGS = {"-", "-I", "-B", "-u", "-E", "-s", "-S", "-q", "-O", "-OO", "-b", "-bb"}  # options that leave stdin as the program
+
+
+# names a Python program can start another program or reach one by (security review of the issue 363 fix): any of them keeps the body read as before.
+# (exec, eval and compile are left out on purpose: a dry check runs `exec(open(f).read())` on its own file, which the wall cannot see into either way)
+_PYTHON_STARTS_A_PROGRAM = re.compile(r"\b(?:system|subprocess|popen\w*|spawn\w*|fork\w*|forkpty|exec[lv]\w*|posix_spawn\w*|getattr|__import__|importlib|ctypes|pty|pexpect|runpy|multiprocessing|asyncio)\b")
+
+
+def _python_reads_its_heredoc(before, body, after=""):
+    """True when the receiver before `<<` is a plain `python3 [-I -B ...] [-]` and nothing else (issue 363: no inline program, script, module or
+    other operand, which is what keeps `python3 - tar -cf` and `python3 x.py <<EOF` out), the end word of the heredoc stands alone (`after`, the text
+    behind it on its line, starts with a space or a shell separator: bash joins `<<E"O"F` into the word EOF, so a line `E` further down would end our
+    reading of the body where bash's does not), and its program text names no way to start another program (os.system, subprocess, popen ...:
+    _code_commands and _PYTHON_STARTS_A_PROGRAM). Such a heredoc's body is that interpreter's program, never a shell command line."""
+    if after and after[0] not in " \t|;&<>)":
+        return False
+    holder = _shell_commands(before) or [[]]
+    prog, rest = _program_of(holder[-1])
+    return (prog is not None and re.fullmatch(r"python[\d.]*", prog) is not None and all(x in _PLAIN_PYTHON_FLAGS for x in rest)
+            and not _code_commands(body) and not _PYTHON_STARTS_A_PROGRAM.search(body))
+
+
+def _operator_is_live(before):
+    """False when the text before a `<<` leaves it inside a comment (an unquoted # that starts a word) or inside an open quote: bash starts no heredoc there."""
+    sq = dq = False
+    i, n = 0, len(before)
+    while i < n:
+        c = before[i]
+        if c == "\\" and not sq:
+            i += 2
+            continue
+        if sq:
+            sq = c != "'"
+        elif dq:
+            dq = c != '"'
+        elif c == "$" and _pid_then_quote(before, i):
+            i += 2  # the process number: the quote after it is read on its own (the same step _split_statements takes)
+            continue
+        elif c == "$" and before[i + 1:i + 2] == "'" and not dq:
+            j = _ansi_c_end(before, i)
+            if j < 0:
+                return False  # `$'..` left open: a backslash-quote inside it is no end, so the operator stands in the string (review of #367)
+            i = j + 1
+            continue
+        elif c == "'":
+            sq = True
+        elif c == '"':
+            dq = True
+        elif c == "#" and (i == 0 or before[i - 1] in " \t;&|()\n"):
+            nl = before.find("\n", i)
+            if nl < 0:
+                return False  # the comment runs to the end of the text: the operator stands in it
+            i = nl  # a comment on an earlier line ends at its newline (the text may hold several lines, review of #367)
+        i += 1
+    return not (sq or dq)
+
+
+# an alias, a sourced file (`source`, `.`), an eval or a function definition can turn any word later in the text (a receiver name, even a `<<` line) into other text:
+# the operator's meaning is then not ours to say (blind review of #367, tenth round)
+_SHELL_REDEFINES = re.compile(r"(?m)(?<![\w.-])(?:alias|eval|source|builtin|command|enable|function|expand_aliases)(?![\w-])"
+                              r"|(?:^|[;&|({]|\b(?:then|do|else|builtin|command|eval)[ \t])[ \t]*\.(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)")
+
+
+def _shell_text_unsure(whole):
+    """True when the shell text read so far (every shell line before the operator's, and that line whole) holds a construct this reader does not follow, so
+    whether a `<<` opens a heredoc is not ours to say: a backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an
+    operator), or any `${`, `((`, `$[`, `$(` or backtick at all (a heredoc inside a substitution that closes on its own line has no body in bash; arithmetic and a parameter word keep `<<` as a shift or as text, and their closers are not paired here, so
+    none is trusted: the cost is only a refusal of a script that mixes one with a python heredoc). The same holds for an extglob group (`@(..)`, `!(..)`,
+    `+(..)`, `*(..)`, `?(..)`) and for `[[`: inside them a `<<` is text, and their closers are not paired here either."""
+    return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$[", "`", "$(", "<(", ">(", "[["))
+            or re.search(r"[@!+*?]\(", whole) is not None or _SHELL_REDEFINES.search(whole) is not None)
+
+
+def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
     """The command without the bodies of heredocs whose text no shell reads (see _heredoc_is_data). A heredoc with no terminator line, or
     one handed to a shell (`bash <<EOF`, `cat <<EOF | sh`), keeps its body: it is judged as the commands it is. The bodies of heredocs an
-    interpreter runs are dropped too but added to `runner_bodies` when one is given, so the caller can still read them for the roots they name."""
+    interpreter runs are dropped too but added to `runner_bodies` when one is given, so the caller can still read them for the roots they name.
+    With python_only, only the body of a plain python receiver (_python_reads_its_heredoc) is dropped; every other heredoc keeps its text."""
     if "<<" not in command:
         return command
     lines = command.split("\n")
     out, i = [], 0
+    scan = []  # only the lines a shell reads (plain lines, operator lines, end lines): no heredoc body, kept or dropped, enters a quote scan
     while i < len(lines):
         line = lines[i]
         out.append(line)
+        scan.append(line)
         i += 1
         m = _HEREDOC.search(line)
+        if _ANY_HEREDOC_OP.search(line) and _shell_text_unsure("\n".join(scan[:-1] + [line])):
+            # arithmetic (`(( a<<A ))`, `$((1<<2))`, `$[1<<2]`) and `${...}` hold `<<` as text or a shift, a backslash can make or break an operator (`-\<<A`,
+            # a `<\` newline `<A` join), and any of them may be opened on an earlier line: the rest stays verbatim (blind reviews of #367)
+            out.extend(lines[i:])
+            break
         if not m:
+            if _ANY_HEREDOC_OP.search(line):
+                # a `<<` the pattern above cannot read as a heredoc (`cat <<1X`): bash may still read a body there, so nothing after it is dropped (security review of #367)
+                out.extend(lines[i:])
+                break
             continue
+        if _ANY_HEREDOC_OP.search(line[:m.start()]) or _ANY_HEREDOC_OP.search(line, m.end()):
+            # a second `<<` on one line (`cat <<A <<B`, or a quoted one before a real one): bash reads the bodies in order and which end word closes which is not ours to say, so a fake runner heredoc must not hide a real command (blind review of #367)
+            out.extend(lines[i:])
+            break
+        if not _operator_is_live("\n".join(scan) + "\n"):
+            # the operator's line ends inside an open quote: bash reads no body before the first newline outside it, so where bodies start is not ours to say (blind review of #367)
+            out.extend(lines[i:])
+            break
         end = next(g for g in m.groups()[1:] if g is not None)
         j = i
         while j < len(lines) and (lines[j].lstrip("\t") if m.group(1) else lines[j]) != end:
             j += 1
-        if j >= len(lines):
-            continue
+        if (j >= len(lines)
+                or line[m.end():m.end() + 1] not in ("", " ", "\t", "|", ";", "&", "<", ">", ")")  # text glued to the end word (<<E"O"F is the word EOF to bash)
+                or (m.group(3) is not None and "\\" in m.group(3))  # bash drops the backslash of a double-quoted end word
+                or line[m.end():].rstrip().endswith("\\")):  # a line continuation: the body starts after its last line
+            # where this body ends is not ours to say: the rest stays verbatim and no later body is dropped (blind review of #367)
+            out.extend(lines[i:])
+            break
         receiver = _heredoc_is_data(line[:m.start()], line[m.end():])
+        # (a quote opened on an earlier line runs on to this one: only the shell lines kept so far count, never a heredoc body; blind review of #367)
+        if not _operator_is_live("\n".join(scan[:-1] + [line[:m.start()]])):
+            # the `<<` stands in a comment or an open quote: bash reads no heredoc there, so the lines below it are commands, not a body, and which later
+            # operators are real is not ours to say: the rest stays verbatim (security review of #367)
+            out.extend(lines[i:])
+            break
+        if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
+            receiver = None
         if receiver:
             if runner_bodies is not None and _heredoc_runs_it(receiver):
-                runner_bodies.append("\n".join(lines[i:j]))
+                body = "\n".join(lines[i:j])
+                # A plain `python3 [-I] [-]` program that starts no other program (issue 363) is not read for a search its strings spell out: bash_hits
+                # still refuses every listed path the whole text names, and what it starts (os.system, subprocess, popen) is read as before.
+                if not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], body, line[m.end():])):
+                    runner_bodies.append(body)
                 if receivers is not None:
                     holder = _shell_commands(line[:m.start()]) or [[]]
                     prog, rest = _program_of(holder[-1])
@@ -714,6 +825,7 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None):
         else:
             out.extend(lines[i:j + 1])
             i = j + 1
+        scan.append(lines[j])
     return "\n".join(out)
 
 
@@ -3219,6 +3331,10 @@ def evaluate(payload, paths=None):
                 return deny_protected()
             # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it. Read from `unread`: a search phrase and a bare `~`
             # inside the message handed to git commit, gh or lane.sh --send is text, and nothing runs it (issue 345).
+            # The body of a heredoc fed to a plain `python3 [-I] [-]` is that program's text, not a command line (issue 363): `tar -x -C $L/w/h`
+            # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
+            # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
+            unread = _strip_heredocs(unread, python_only=True)
             if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
