@@ -70,7 +70,11 @@ SENS_RES = [
 SENS = [(n, re.compile(r)) for n, r in zip(SENSITIVE, SENS_RES)]
 # `.env` starts a file name at the start of a word or after a / or a quote. A backslash that follows a word character belongs to that same word (in a shell the
 # word process\.env is the name process.env, and in a grep pattern the dot of process.env is written that way), so it is not a .env file (hub case 3, 30 Nov 2026).
+# Windows reads that backslash as a folder separator (type app\.env), so a command that runs a Windows program or names a drive path keeps the plain reading,
+# where the backslash after a word character still leaves `.env` a file name (security review of the first draft).
+ENV_RE_WINDOWS = re.compile(r"(?<![\w-])\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
 ENV_RE = re.compile(r"(?<![\w-])(?<![\w-]\\)\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
+WINDOWS_HINT = re.compile(r"\.exe\b|\.bat\b|\.ps1\b|(?<![\w.-])(?:cmd|powershell|pwsh|wsl|wslpath|explorer)(?![\w-])|(?<![\w])[A-Za-z]:\\|/mnt/[a-z]/", re.I)
 ENV_OK = {"example", "sample", "template"}
 
 READERS = ("cat tac head tail less more bat nl jq yq strings xxd od base64 sed awk cut sort uniq "
@@ -204,7 +208,7 @@ def log_error(msg):
 
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
-    for m in ENV_RE.finditer(text):
+    for m in (ENV_RE_WINDOWS if WINDOWS_HINT.search(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:
             return ".env" + (m.group("suf") or "")
     for name, rx in SENS:
@@ -2588,8 +2592,8 @@ def _python_program_starts_nothing(prog):
     """True when a python -c program cannot start a child process or run code it builds: every import (import a, b / from a import b) is from a short list of modules
     (os only as os.path, os.environ and a few plain attributes, never aliased), no name with a double underscore, and none of eval, exec, compile, getattr, system, popen,
     spawn, fork, subprocess, importlib, load* and the like appears anywhere in the text (a string that holds one of them counts too: the reading is by words, not by syntax)."""
-    if _PY_DENIED_WORDS.search(prog):
-        return False
+    if not prog.isascii() or _PY_DENIED_WORDS.search(prog):
+        return False  # (python reads a name by its NFKC form, so a full-width eval is eval: no non-ASCII character is read at all, security review of the first draft)
     for m in re.finditer(r"(?<![\w.])(import|from)(?![\w])", prog):
         tail = prog[m.end():]
         if m.group(1) == "from":
@@ -2652,8 +2656,8 @@ def _double_quoted_python_program_starts_nothing(cmd, i, values):
                 return values[m.group(2)]
             bad.append(m.group(0))
             return ""
-        if re.match(r"[\w$?!#@*(\-]", span[m.end():m.end() + 1] or " "):
-            bad.append("$")  # $(, $1, $$, $? ...: an expansion the reader does not place
+        if re.match(r"[\w$?!#@*(\-\[{]", span[m.end():m.end() + 1] or " "):
+            bad.append("$")  # $(, $[, ${, $1, $$, $? ...: an expansion the reader does not place
         return "$"
 
     prog = re.sub(r'\\([\\"$`\n])|\$([A-Za-z_]\w*)|(\$)', put, span)
@@ -2724,11 +2728,18 @@ def _blank_data_args(cmd):
                 if first:
                     cmd_word = word if word_ok else ""
                     first = False
-                    py_state = "py" if re.fullmatch(r"python[0-9.]*", cmd_word) else None
+                    py_state = "py" if re.fullmatch(r"python[0-9.]*", cmd_word) else None  # (a prefix of VAR=value words before it is not the command word, so it stays None)
                     if cmd_word in AWK_COMMANDS:
                         awk_state.append(False)
-                elif py_state == "py":
-                    py_state = "c" if (word_ok and word == "-c") else ("py" if word_ok and word in PYTHON_PLAIN_FLAGS else None)
+                elif py_state in ("py", "pyI"):
+                    # only an isolated python (-I: no PYTHON* variable, no user site, and the working folder is not on the module path) has its -c program left out: without
+                    # it an import of re or json can load a re.py or json.py that sits in the working folder (security review of the first draft)
+                    if word_ok and word == "-c":
+                        py_state = "c" if py_state == "pyI" else None
+                    elif word_ok and word == "-I":
+                        py_state = "pyI"
+                    else:
+                        py_state = py_state if word_ok and word in PYTHON_PLAIN_FLAGS else None
                 else:
                     py_state = None
                 word, word_ok, in_word = "", True, False

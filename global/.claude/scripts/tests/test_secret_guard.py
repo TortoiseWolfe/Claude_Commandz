@@ -3846,6 +3846,12 @@ class RuleBProcessDotEnvInAPattern30Nov(Base):
         self.blocked("grep KEY .env", "B")
         self.blocked("grep -n 'process\\.env' .env", "B")
 
+    def test_a_windows_program_or_path_keeps_the_backslash_as_a_folder_separator(self):
+        """cmd.exe reads app\\.env as the file .env in the folder app, so a command that runs a Windows program, or names a drive path, keeps the plain reading."""
+        for c in ("cmd.exe /c more app\\.env", "powershell.exe cat src\\.env", "cmd /c more app\\.env.production", "cat C:\\work\\app\\.env",
+                  "/mnt/c/Windows/System32/cmd.exe /c more app\\.env", "pwsh cat src\\.env", "wsl.exe cat app\\.env"):
+            self.blocked(c, "B")
+
 
 class RuleGContinuedLinesWithAComment30Nov(Base):
     """Hub case 2 of 30 Nov 2026 (band-tracks lane): a python3 - <<'E' edit and a cat > run.sh <<'E' script whose docker run lines end in a backslash were refused. A segment
@@ -3905,10 +3911,26 @@ class RuleGPythonProgramTextIsNotBash30Nov(Base):
 
     def test_the_same_program_in_single_quotes_and_with_other_python_names_is_allowed(self):
         body = 'import re\nt=open("f.js").read()\nfor w in ("a","b"):\n    print(re.findall(r"[\\w/.-]*"+w,t))\n'  # no single quote inside: the shell word is single-quoted
-        self.allowed("python3 -c '" + body + "'")
         self.allowed("python3 -I -c '" + body + "'")
-        self.allowed("python -c '" + body + "'")
-        self.allowed("python3.13 -c '" + body + "' | head")
+        self.allowed("python -I -c '" + body + "'")
+        self.allowed("python3.13 -I -c '" + body + "' | head")
+        self.allowed("python3 -I -B -c '" + body + "'")
+
+    def test_a_python_that_is_not_isolated_keeps_its_program_in_the_reading(self):
+        """Without -I the working folder is on the module path and PYTHON* variables load code, so an import of re or json can run a planted file (security review)."""
+        body = 'import re\nt=open("f.js").read()\nfor w in ("a","b"):\n    print(re.findall(r"[\\w/.-]*"+w,t))\n'
+        self.blocked("python3 -c '" + body + "'", "G")
+        self.blocked("python -c '" + body + "'", "G")
+        self.blocked("PYTHONPATH=/x python3 -c '" + body + "'", "G")
+        self.blocked("python3 -B -c '" + body + "'", "G")
+
+    def test_a_program_with_a_non_ascii_name_or_a_dollar_bracket_is_not_inert(self):
+        """Python reads a name by its NFKC form, so a full-width eval is eval; $[ is an old arithmetic expansion of the shell (security review)."""
+        self.assertFalse(sg._python_program_starts_nothing("x=open('f').read()\n\uff45\uff56\uff41\uff4c(x)"))
+        self.assertFalse(sg._python_program_starts_nothing("x=1  # caf\u00e9"))
+        self.assertTrue(sg._python_program_starts_nothing("x=open('f').read()\nprint(x)"))
+        self.blocked("python3 -I -c \"x=open('f').read()\nfor a in b: \uff45\uff56\uff41\uff4c(a)\nprint(re.findall(r'[\\w/.-]*',x))\"", "G")
+        self.blocked("python3 -I -c \"x=open('f').read()\nfor a in b: print($[1+1])\nprint(re.findall(r'[\\w/.-]*',x))\"", "G")
 
     def test_a_python_program_that_reads_the_token_is_still_refused(self):
         self.blocked("python3 -I -c \"print(open('~/.config/afa/gmail/token.json').read())\"", "G")
