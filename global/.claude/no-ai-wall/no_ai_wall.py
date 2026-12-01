@@ -169,6 +169,8 @@ def _cd_operands(text):
         else:
             if c in "\\`" or text.startswith(("$(", "<<"), i) or (c == "#" and (not cur or cur[-1].isspace())):
                 return None
+            if c == "(" and re.match(r"\(\s*\)", text[i:]):
+                return None  # `name()` outside quotes defines a function; `.read()` inside a quoted python text is data (a cd inside quotes still fails the count below)
             if c in "'\"":
                 quote = c
                 cur += c
@@ -183,7 +185,7 @@ def _cd_operands(text):
     segs.append(cur)
     # A cd inside a loop, a case arm or a function body can run many times (`for i in 1 2 3 4; do cd ..; done` climbs four folders), and the caller adds
     # one folder per cd: so any such word, or a `name()` definition, makes the whole text unreadable (blind review of case 4).
-    if re.search(r"\(\s*\)", text) or any(re.match(r"\s*(?:for|while|until|select|do|done|case|esac|function|\{|\})(?=[\s;]|$)", s) for s in segs):
+    if any(re.match(r"\s*(?:for|while|until|select|do|done|case|esac|function|\{|\})(?=[\s;]|$)", s) for s in segs):
         return None
     out = []
     for seg in segs:
@@ -1675,7 +1677,7 @@ def _info_hit(info, cwd, paths, text=None):
     for i, w in enumerate(words):
         for base in dict.fromkeys(curs + [cwd]):
             for piece in [w] + [p for p in re.split(r"[=:,]", w) if p and p != w]:
-                if not piece or (piece.startswith("-") and "/" not in piece and "~" not in piece):
+                if not piece.strip() or (piece.startswith("-") and "/" not in piece and "~" not in piece):  # a piece with only white space in it (a quoted text cut on its last colon) is no path
                     continue
                 full = expand(piece, base)
                 for cand in [full] + _expand_globs(full):
@@ -1713,7 +1715,7 @@ def _bash_hits_wide(command, cwd, paths, searching=True, walk_cwd=True):
         if not t or t.startswith("-") and "=" not in t and "/" not in t:
             return None
         for piece in [t] + [p for p in re.split(r"[=:,]", t) if p and p != t]:
-            if not piece or (piece.startswith("-") and "/" not in piece and "~" not in piece):
+            if not piece.strip() or (piece.startswith("-") and "/" not in piece and "~" not in piece):  # a piece with only white space in it (a quoted text cut on its last colon) is no path
                 continue
             full = expand(piece, base)
             for cand in [full] + _expand_globs(full):
