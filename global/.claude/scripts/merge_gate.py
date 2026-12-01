@@ -5,10 +5,10 @@ The standing rule: a PR merges on green only when every check passed, none is pe
 eye from `gh pr checks` is how a pending check or a skipped job gets called green. This counts it the same way every time.
 It never merges anything; a lane's safety check refuses `gh pr merge`, so the hub runs the command this prints.
 
-  merge_gate.py PR [-R OWNER/REPO] [--allow-stale]     (default repo: the one the current folder belongs to, as gh decides)
+  merge_gate.py PR [-R OWNER/REPO] [--allow-stale] [--ignore-queue]     (default repo: the one the current folder belongs to, as gh decides)
 
 Prints, in order:
-  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  NEEDS-EAR: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
+  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  NEEDS-EAR: ...  /  WAIT: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
   2. the roll-up line:  <h:mm AM> | repo | title (#n) | merge sha | checks | skips      (sha says "not merged yet" until the PR is merged)
   3. only when GREEN and open: the merge command to put under "Hub merges" in report.md
 
@@ -18,6 +18,15 @@ commit time with the earliest start time among the checks. A tip newer than the 
   STALE: checks started <time>, <base> is now <sha> (<time>); update the branch and let CI run again
 and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
 passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
+
+One at a time (issue 314, 30 Nov 2026: PR 349 went stale three times as main moved under its CI): when this PR would be GREEN, the gate lists the
+open, non-draft, conflict-free pull requests on the same base (one gh call). If another one is green or pending with none skipped, still fresh
+against the base, and its checks started first (the lower number on a tie), this prints
+  WAIT: pull request #N is ahead of this one ... Merge it first ...
+and exits 1 with no merge command, because merging this one first would make that one stale and cost it another full CI run. Run the gate again
+after it merges. --ignore-queue skips the check (the hub's call). A list gh cannot read prints one line on stderr and does not hold the merge;
+--allow-stale skips the check too, since a PR let through stale has no fresh start to order by. GitHub's own merge queue was not used: this repo's owner is a
+personal account (gh api repos/TortoiseWolfe/Claude_Commandz, owner.type "User", checked 30 Nov 2026), and GitHub offers merge queues on organization-owned repos only.
 
 Sound changes (Jonathan, 30 Nov 2026: "Your ear is the last gate for every sound change. Merge and publish are blocked on both machines until
 the sound check passes and you say yes to one 8-bar clip captured from the real game"): when the verdict would be GREEN and the PR touches
@@ -171,6 +180,55 @@ def fetch(number, repo):
         return None
 
 
+def first_start(pr):
+    """The earliest start among a pull request's checks, or None when none says when it started."""
+    starts = [t for t in (when(it.get("startedAt")) for it in pr.get("statusCheckRollup") or []) if t]
+    return min(starts) if starts else None
+
+
+def fetch_open(repo, base):
+    """The open pull requests that target base (a list of dicts), or None after saying why on stderr."""
+    gh = os.environ.get("GH", "gh")
+    cmd = [gh, "pr", "list", "-R", repo, "--state", "open", "--base", base, "--limit", "100",
+           "--json", "number,isDraft,mergeable,statusCheckRollup"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        data = None
+    if not isinstance(data, list):
+        print("queue check skipped: gh could not list the open pull requests of %s" % repo, file=sys.stderr)
+        return None
+    return data
+
+
+def queue_line(repo, pr, tip):
+    """The WAIT line when another open pull request is ahead of this one, else None.
+    Ahead = open, not a draft, no conflict, checks pending or all green with none skipped, and still fresh against the base (stale_line
+    says nothing), and its checks started first (the lower number on a tie). Merging this one first would make that one stale and cost it
+    another full CI run; that is how PR 349 went stale three times on 30 Nov 2026. A list gh cannot read does not hold the merge."""
+    mine = first_start(pr)
+    if mine is None:
+        return None
+    others = fetch_open(repo, pr.get("baseRefName") or "main")
+    ahead = []
+    for o in others or []:
+        if not isinstance(o, dict) or o.get("number") == pr.get("number") or o.get("isDraft"):
+            continue
+        if verdict(o)[0] not in ("GREEN", "PENDING") or stale_line(o, *tip):
+            continue
+        theirs = first_start(o)
+        if theirs is not None and (theirs, o.get("number") or 0) < (mine, pr.get("number") or 0):
+            ahead.append((theirs, o.get("number") or 0))
+    if not ahead:
+        return None
+    first = min(ahead)[1]
+    more = " (%d are ahead; this is the first)" % len(ahead) if len(ahead) > 1 else ""
+    return ("WAIT: pull request #%s is ahead of this one%s: its checks started first and are still fresh against %s. Merge it first; "
+            "merging this one now would make it stale and cost it another full CI run. Run this again after it merges (--ignore-queue skips this check)"
+            % (first, more, pr.get("baseRefName") or "main"))
+
+
 def sound_block(repo, pr):
     """None when the PR may merge as far as sound goes, else the NEEDS-EAR line. The rules live in sound_yes.py, which the hook shares."""
     try:
@@ -198,6 +256,7 @@ def main(argv=None):
     ap.add_argument("pr", type=int)
     ap.add_argument("-R", "--repo", default="")
     ap.add_argument("--allow-stale", action="store_true", help="let a pull request through whose base moved after its checks started (docs-only changes)")
+    ap.add_argument("--ignore-queue", action="store_true", help="do not wait for an open pull request whose fresh checks started earlier")
     a = ap.parse_args(argv)
     pr = fetch(a.pr, a.repo)
     if pr is None:
@@ -205,6 +264,7 @@ def main(argv=None):
     repo = repo_of(pr, a.repo)
     word, line, c, total = verdict(pr)
     stale_note = ""
+    tip = None
     if word == "GREEN":
         tip = fetch_base(repo, pr.get("baseRefName") or "main")
         if tip is None:
@@ -218,6 +278,13 @@ def main(argv=None):
         ear = sound_block(repo, pr)
         if ear:
             word, line = "NEEDS-EAR", ear
+    if word == "GREEN" and not stale_note:
+        # not for --allow-stale: a pull request let through stale has no fresh start to order by
+        wait = queue_line(repo, pr, tip)
+        if wait and not a.ignore_queue:
+            word, line = "WAIT", wait
+        elif wait:
+            stale_note = "note: --ignore-queue was given; %s" % wait[len("WAIT: "):].split(".")[0]
     print(line)
     if stale_note:
         print(stale_note)
