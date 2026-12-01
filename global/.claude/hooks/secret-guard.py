@@ -2825,7 +2825,9 @@ def _python_program_starts_nothing(prog):
     """True when a python -c program cannot start a child process or run code it builds: every import (import a, b / from a import b) is from a short list of modules
     (os only as os.path, os.environ and a few plain attributes, never aliased), no name with a double underscore, and none of eval, exec, compile, getattr, system, popen,
     spawn, fork, subprocess, importlib, load* and the like appears anywhere in the text (a string that holds one of them counts too: the reading is by words, not by syntax)."""
-    if not prog.isascii() or _PY_DENIED_WORDS.search(prog):
+    # hub case 2 of 1 Dec 2026 (band-tracks): json.load( and json.loads( only parse text into data and run nothing (the imports below are limited to the short list, so
+    # json is the json module); they are the one use of a load* word that is let through. Any other load* word (pickle.load, a bare load, loadlib) still counts.
+    if not prog.isascii() or _PY_DENIED_WORDS.search(re.sub(r"(?<![\w.])json\.loads?(?=\()", "json.parse", prog)):
         return False  # (python reads a name by its NFKC form, so a full-width eval is eval: no non-ASCII character is read at all, security review of the first draft)
     for m in re.finditer(r"(?<![\w.])(import|from)(?![\w])", prog):
         tail = prog[m.end():]
@@ -3489,6 +3491,9 @@ def _prefix_assignment_words(cmd):
     return found
 
 
+_PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -3572,6 +3577,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         if budget < 0:
             return True
         for word, wordq in {(tok, tokq)} | {(tok[i:], tokq[i:]) for i in starts}:
+            # hub case 2 of 1 Dec 2026 (sh-secret, SpokeToWork 145): the pattern of ${name##*/}, ${name%/*}, ${name#x*} is text bash cuts off the value with; it is no glob
+            # of this word and no path. The word is read as ${name}, which still holds its $ and so counts exactly as $name does.
+            word = _PARAM_TRIM.sub(r"${\1}", word)
             if "$" in word and "$" not in wordq:
                 rest_of_word = re.sub(r"\x01\{[^{}]*\}", "", wordq)  # (the inside of a protected ${..} is a parameter pattern, not a glob of this word)
                 if not (glob_char(rest_of_word) or EXT_GLOB_GROUP.search(rest_of_word)):
