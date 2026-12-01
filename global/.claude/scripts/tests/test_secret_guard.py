@@ -4998,6 +4998,73 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                 with self.subTest(before + cmd):
                     self.refused(before + cmd)
 
+    def test_the_single_quote_reader_gives_the_text_back_when_it_cannot_read_the_quotes_for_certain(self):
+        # security review of 434fbc1: _without_single_quoted only decides whether a << or a case could start a command; it never hides text from the word checks, so it
+        # returns the text unchanged whenever a quote could end somewhere this simple reading does not see
+        for text in ("echo \"$(cat <<'EOF'\nx\nEOF\n)\"; echo 'a'",           # a $( ) inside double quotes has quotes of its own
+                     "echo \"${x:-'}\"; echo 'a'",                             # so does ${ }
+                     "echo `echo ''`; echo 'a'",                                # a backtick
+                     "echo $'it\\'s'; echo 'a'",                                # ANSI-C quoting ends at a different quote
+                     "echo $\"x\"; echo 'a'",                                   # locale quoting
+                     "ls # it's a comment\necho 'a <<'",                        # an apostrophe in a comment pairs with a real quote
+                     "echo 'unclosed",                                           # an unclosed quote
+                     "echo a\\"):                                                # a trailing backslash
+            with self.subTest(text):
+                self.assertEqual(sg._without_single_quoted(text), text)
+        # where it can read them it takes the single-quoted insides out, and leaves a double-quoted ' alone
+        self.assertEqual(sg._without_single_quoted("awk '/<</{p=1}' f"), "awk '' f")
+        self.assertEqual(sg._without_single_quoted("echo \"it's\" 'a <<' b"), "echo \"it's\" '' b")
+        # a heredoc whose first line holds a quote still stops the data-argument reader, with an apostrophe in a double-quoted word in front of it
+        self.refused("echo \"it's\"; bash <<EOF\nA=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json\nEOF")
+
+    def test_a_container_given_a_shell_program_runs_it_inside_the_container(self):
+        # notes-switch (1 Dec 2026): docker run IMG sh -c 'node --test tests/*.test.js' hands the program to a shell INSIDE the container; it cannot change this shell's folder,
+        # so it is no cd built at run time. The refusal came from a grep -E "^ℹ (tests|pass)" later in the same command, whose ") $L" read as a command word built from a variable.
+        run = ("timeout 900 docker run --rm --cpus 2 --memory 3g --user 1000:1000 -v $W:/app -v nm:/app/node_modules -w /app --network none node:24-slim "
+               "sh -c 'node --import ./tests/register-alias.mjs --test tests/*.test.js' > $L/full2.out 2>&1")
+        grep = "grep -E \"^ℹ (tests|pass|fail|skipped)\" $L/full2.out"
+        for before in ("", "cd @FH@/repos/w1; "):
+            for cmd in ("W=$PWD; L=/tmp/lane/work; " + run + "; " + grep,
+                        run + "; " + grep,
+                        "docker run node:24-slim sh -c 'ls tests/*.js'; " + grep,
+                        "docker compose exec app sh -c 'ls tests/*.js'; " + grep,
+                        "podman run --rm img bash -c 'cd /x; ls */*.js'; " + grep):
+                with self.subTest(before + cmd):
+                    self.assertIsNone(self.run_case(before + cmd))
+        # the container's words stop at the end of its command: a shell later in the text, one that docker did not start, or a docker word that is not the container
+        # runner is read exactly as before, and a real glob option or folder beside the container is still refused
+        built = "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"
+        for before in ("", "cd @FH@/repos/w1; "):
+            for cmd in ("docker run img sh -c 'x'; bash -c '%s'; %s" % (built, "grep -E \"^(a|b)\" $L/o"),
+                        "docker run img sh -c 'x' && bash -c '%s'" % built,
+                        "docker run img sh -c 'x' | bash -c '%s'" % built,
+                        "sudo -u docker bash -c '%s'" % built,
+                        "docker build -t x . && sh -c '%s'" % built,
+                        "docker run img true; " + built + "; " + "grep -E \"^(a|b)\" $L/o",
+                        "docker run img sh -c 'x'; shopt -s dotglob; cat @FH@/.config/afa/gmail/token.json"):
+                with self.subTest(before + cmd):
+                    self.refused(before + cmd)
+
+    def test_a_long_program_text_with_braces_and_a_lone_apostrophe_is_not_a_glob_word(self):
+        # notes-timber and notes-crash (1 Dec 2026): a 5 KB node:test file edit in python3 -c "..." (a lone apostrophe in "take's", a hundred quotes, { a: .., b: .. } groups
+        # with commas and [...MEMBERS]) was read as one glob word; the brace expansion went over its limit and the whole text was refused as a form not understood
+        line = ("  assert.deepEqual(trackOf(withTimber), { crash: \\\"drums\\\", chorus: \\\"vocals\\\" }); // take's own part, [...MEMBERS] and { list: [] }\n")
+        program = "p='tests/takeMembers.test.js'\ns=open(p).read()\n" + line * 40 + "open(p,'w').write(s)\n"
+        edit = "python3 -I -c \"\n" + program + "\"\n"
+        self.assertGreater(len(edit), 5000)
+        for before in ("", "cd @FH@/repos/w1 && "):
+            for cmd in (edit, edit + "sed -n 1500,1530p tests/performancePlayback.test.js; ls docker; grep -n \"\\\"test\\\"\" package.json"):
+                with self.subTest(before + cmd[:40] + str(len(cmd))):
+                    self.assertIsNone(self.run_case(before + cmd))
+        # the same text with a real folder, a real glob into it, or a real glob option beside it is still refused
+        for before in ("", "cd @FH@/repos/w1 && "):
+            for cmd in (edit + "cat @FH@/.config/afa/gmail/token.json",
+                        edit + "cat @FH@/.?onfig/a?a/g?ail/token.json",
+                        edit + "cd @FH@; shopt -s dotglob; cat */*/*/token.json",
+                        edit + "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"):
+                with self.subTest(before + cmd[-50:]):
+                    self.refused(before + cmd)
+
     def test_a_shell_given_a_program_and_a_function_body_are_read_as_code(self):
         # the security review of 8b56f54: a quoted program of bash -c, and the body of function NAME { ... } (no ( ) in front of the brace), run a built cd word too
         built = "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"

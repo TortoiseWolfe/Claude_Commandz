@@ -645,6 +645,12 @@ def _newline_word_inert(w):
 
 def bash_glob(pattern):
     """Yield every file the shell's glob would give for pattern after brace expansion and POSIX classes, and None once for a form not understood."""
+    # 1 Dec 2026, notes-timber and notes-crash (the third time that program text was read as a glob word): a 5 KB node:test file edit in python3 -c "..." holds
+    # { crash: .., chorus: .. } groups with commas, so the brace expansion below gave up (over BRACE_LIMIT) and the whole text was refused as 'a form not understood',
+    # before the newline test further down could say the word is inert. The newline test is made on the word as typed too: no brace, $ or backtick stands before its
+    # first newline (_newline_word_inert checks that), so every expansion of the braces after it keeps the same text up to the newline.
+    if "\n" in pattern and _newline_word_inert(os.path.expanduser(gmail_norm(pattern))):
+        return
     words = _brace_expand(pattern, BRACE_LIMIT)
     if words is None:
         yield None
@@ -1285,6 +1291,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             if cand and ("/" in cand or cand.startswith(("~", "."))):
                 if inside(cand):
                     return True
+                if GMAIL_GLOB.search(cand) and "\n" in cand and _newline_word_inert(os.path.expanduser(gmail_norm(cand))):
+                    continue  # 1 Dec 2026, notes-timber: program text with a newline in it is no glob word (see _newline_word_inert), whichever of the matchers below would give up on it
                 if GMAIL_GLOB.search(cand):
                     if cand.startswith(("/", "~")):
                         if glob_inside(cand):
@@ -2924,6 +2932,7 @@ def _command_words_plain(raw, subst):
         """A command ends: False when a shell in it got no script file (its program is on stdin, in a here-document or a here-string); then a new command starts."""
         ok = not (fr.get("shell") and not fr.get("shell_script"))
         fr["cmdpos"], fr["redir"], fr["shell"], fr["runner"], fr["shell_script"], fr["shell_skip"] = True, False, False, None, False, False
+        fr["ctr"] = None
         return ok
 
     def touch(cf):
@@ -2946,7 +2955,16 @@ def _command_words_plain(raw, subst):
             return True
         sv = subst(v) if w["dollar"] else v  # S=/bin/bash; $S -c 'prog': the word is read as its value, so the name and the flags below are the real ones
         name = sv.rsplit("/", 1)[-1]
-        if name in _SHELL_NAMES:
+        # 1 Dec 2026, notes-switch (hub case after n6): docker run IMG sh -c '..' hands the program to a shell INSIDE the container. It cannot change the working folder of this
+        # shell, so it is no cd-built word of ours. Only the exact shapes `docker|podman|nerdctl [container|compose] run|exec` are read this way (plain words, nothing built at run
+        # time); the state ends with the command. Any other word after docker (docker --context x run, sudo -u docker bash -c ..) is read exactly as before.
+        if cf.get("ctr") == "sub":
+            cf["ctr"] = "in" if (name in ("run", "exec") and "\0" not in m) else ("sub" if (name in ("compose", "container") and "\0" not in m) else None)
+        elif cf.get("ctr") is None and name in ("docker", "podman", "nerdctl") and "\0" not in m and not w["dollar"] and not w["tick"]:
+            cf["ctr"] = "sub"
+        if cf.get("ctr") == "in":
+            pass  # the words after run or exec are the container's own command
+        elif name in _SHELL_NAMES:
             # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here. A shell runs a program when it gets -c or -s
             # text, or no script file at all (stdin, a here-document or a here-string): all three leave the text unplain, see the lines below and seg_end
             cf["shell"], cf["shell_script"], cf["shell_skip"] = True, False, False
@@ -3437,11 +3455,15 @@ def _without_single_quoted(cmd):
     """cmd with the inside of every single-quoted word taken out, read as bash reads quotes (a backslash outside single quotes escapes the next character, a ' inside
     double quotes is text). cmd itself, unchanged, whenever the quotes cannot be read with certainty: a $' word (ANSI-C quoting ends at a different quote), an unclosed
     quote, or a trailing backslash. Used only to look for what could start a command (<<, case, ${, <( ), never to hide text from a check that reads the words."""
-    if "$'" in cmd or "'" not in cmd:
+    if "$'" in cmd or '$"' in cmd or "`" in cmd or "'" not in cmd:
         return cmd
     out, i, n, dq = [], 0, len(cmd), False
     while i < n:
         ch = cmd[i]
+        if dq and ch == "$" and cmd[i + 1:i + 2] in ("(", "{"):
+            return cmd  # a command or expansion inside double quotes has quotes of its own that this simple reading does not follow (security review of 434fbc1)
+        if not dq and ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            return cmd  # a comment: an apostrophe in it is text, and the reading here would pair it with a real quote
         if ch == "\\":
             if i + 1 >= n:
                 return cmd
