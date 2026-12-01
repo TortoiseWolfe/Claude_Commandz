@@ -26,6 +26,13 @@ commands are not held. Interactively it lists what the command would
 touch and asks `Hold, ask me again` / `2 - Run it` (Hold is first, so a click that only focuses the window or an Enter cannot run the command). In a non-interactive session (`claude -p`, the Console
 lanes) it never waits: force pushes and production deploys are denied with a reason, the rest are
 allowed, and each verdict is appended to `~/.claude/state/mods/blast-radius.log`.
+One force push runs without a dialog: `git push --force-with-lease=BRANCH:SHA [remote [BRANCH | HEAD | HEAD:BRANCH]]`, alone or after
+one `cd /full/path &&`, with no quote, variable, wrapper, second command or other option, when git itself says all of this (read-only
+`git -C <folder>` questions, any doubt means held): the remote's address is one of TortoiseWolfe's GitHub repositories, the branch is
+not the remote's default branch or a default-like name (main, master, trunk, develop, production, prod, stable, release), the lease
+commit and the pushed branch exist here, and every commit the push drops is still on another remote-tracking branch of that remote
+(that branch is as fresh as the last fetch). A plain `--force`, `-f`, `+refspec`, a lease with no commit, a foreign remote, a delete,
+`--mirror` and `--all` stay held. The dropped-commit check reads at most 200 commits.
 If the guard itself fails (an exception, or the Run it? dialog breaking) the command is held, the refusal names the cause,
 and a `guard failed` line with the same cause is appended to that log. An unpinned or unreadable deploy script is an
 ordinary hold, never a failure.
