@@ -98,8 +98,13 @@ def safe_title(owner, text):
         body = re.sub(r"^\[[A-Za-z0-9>-]{1,40}\]\s*", "", body)
     if not body or unsafe_title(body):
         return "(withheld)"
-    body = body[:50].rstrip()
-    return body if re.fullmatch(r"[A-Za-z0-9 ,.'()#_-]+", body) else "(withheld)"
+    # The shape test above ran on the whole text; what is left is only shortened and stripped of punctuation outside the title set
+    # (a ':' or '/' or a curly quote used to withhold the whole title, so the peer could not match a row it owed: 1 Dec, 8 of 14).
+    body = re.sub(r"[^A-Za-z0-9 ,.'()#_-]+", " ", body[:50])
+    body = re.sub(r" {2,}", " ", body).strip()
+    if not body or unsafe_title(body) or not re.fullmatch(r"[A-Za-z0-9 ,.'()#_-]+", body):  # again: a swap can join digits into a long number
+        return "(withheld)"
+    return body
 
 
 def evidence_token(ev, owner=""):
