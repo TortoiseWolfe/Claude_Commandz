@@ -168,6 +168,20 @@ class PythonHeredocText(base.Fixture):
             self.assertIn("grep -r x .", w._strip_heredocs(text))
             self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
 
+    def test_an_alias_a_sourced_file_an_eval_or_a_function_stops_all_dropping(self):
+        """Blind review of the tenth round: an alias, a sourced file, an eval or a function can spell `@(` or `[[` (or turn a receiver name into anything) from text
+        that holds neither, so the operator's meaning is not ours to say once one of them is in the shell text."""
+        for text in ("shopt -s extglob expand_aliases\nalias python3=\": @''(python3 -\"\npython3 <<A )\ngrep -r x .\nA",
+                     "shopt -s expand_aliases\nalias python3=\"[\"\"[ python3\"\npython3 <<A ]]\ngrep -r x .\nA",
+                     ". ./defs.sh\npython3 <<A )\ngrep -r x .\nA",
+                     "source ./defs.sh\npython3 <<A )\ngrep -r x .\nA",
+                     "eval \"$DEFS\"\npython3 <<A )\ngrep -r x .\nA",
+                     "python3() { :; }\npython3 <<A )\ngrep -r x .\nA",
+                     "function python3 { :; }\npython3 <<A )\ngrep -r x .\nA"):
+            self.refused(text, self.tmp)
+            self.assertIn("grep -r x .", w._strip_heredocs(text))
+            self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
+
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
         for word in ('E"O"F', "'E'\"OF\"", "E\\OF"):

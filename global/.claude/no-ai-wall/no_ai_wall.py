@@ -654,6 +654,11 @@ def _operator_is_live(before):
     return not (sq or dq)
 
 
+# an alias, a sourced file (`source`, `.`), an eval or a function definition can turn any word later in the text (a receiver name, even a `<<` line) into other text:
+# the operator's meaning is then not ours to say (blind review of #367, tenth round)
+_SHELL_REDEFINES = re.compile(r"(?m)(?:^|[;&|({])[ \t]*(?:alias|eval|source|\.)(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)|(?:^|[;&|({])[ \t]*function[ \t]")
+
+
 def _shell_text_unsure(whole):
     """True when the shell text read so far (every shell line before the operator's, and that line whole) holds a construct this reader does not follow, so
     whether a `<<` opens a heredoc is not ours to say: a backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an
@@ -661,7 +666,7 @@ def _shell_text_unsure(whole):
     none is trusted: the cost is only a refusal of a script that mixes one with a python heredoc). The same holds for an extglob group (`@(..)`, `!(..)`,
     `+(..)`, `*(..)`, `?(..)`) and for `[[`: inside them a `<<` is text, and their closers are not paired here either."""
     return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$[", "`", "$(", "<(", ">(", "[["))
-            or re.search(r"[@!+*?]\(", whole) is not None)
+            or re.search(r"[@!+*?]\(", whole) is not None or _SHELL_REDEFINES.search(whole) is not None)
 
 
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
