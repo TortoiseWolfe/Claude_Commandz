@@ -5133,5 +5133,116 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                 self.refused(cmd)
 
 
+class RuleGIssue412PathShadowVouched(RuleGHubFalseAlarms29Nov):
+    """Issue 412: the tower has gh in ~/.local/bin ahead of /usr/bin, and _path_shadows_tool read that as a planted tool, so every heredoc note was read as code and
+    four of the hub's false alarms (FA1, FA2b, FA2c, FA10) came back on the tower while CI (no such folder) stayed green. This class runs the whole hub table of
+    its parent under a PATH built like the tower's: a compiled, old, user-kept gh first, a different gh in the system folder. Inherited tests are the point: the
+    allowed table must pass and the refused table must still refuse with that PATH."""
+    SP_TEXT = ("cd %(sp)s && python3 ~/.claude/scripts/session_prime_facts.py > facts.txt 2>&1; grep -c . facts.txt; grep -n 'next' facts.txt | head -5\n"
+               "cat > next-should.md <<'EOF'\n"
+               "Next three sessions: finish the stage lane, then the co-op staging check, then the hub digest cleanup.\n"
+               "Source: the last hand-off, hub-handoff-2026-12-01-1744.md, and the roadmap issue body.\n"
+               "EOF\n"
+               "cat > note.md <<'EOF'\n"
+               "Roadmap refreshed from hub-handoff-2026-12-01-1744.md; nothing else changed.\n"
+               "EOF\n"
+               "python3 ~/.claude/scripts/session_prime_facts.py --post --next-should next-should.md --note note.md\n")
+
+    def setUp(self):
+        super().setUp()
+        self._path_dir = tempfile.TemporaryDirectory()
+        top = self._path_dir.name
+        self.sysbin, self.userbin = os.path.join(top, "usr-bin"), os.path.join(top, "local-bin")
+        os.makedirs(self.sysbin)
+        os.makedirs(self.userbin)
+        self.put(os.path.join(self.sysbin, "gh"), b"\x7fELF-system-gh-2.40")
+        self.put(os.path.join(self.userbin, "gh"), b"\x7fELF-user-gh-2.80" + b"\0" * 64)
+        self._old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.userbin + ":" + self.sysbin
+        self._patches = [mock.patch.object(sg, "_SYSTEM_BIN", (self.sysbin,)), mock.patch.object(sg, "_VOUCH_AGE_SECONDS", 0, create=True)]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patches:
+            p.stop()
+        os.environ["PATH"] = self._old_path
+        self._path_dir.cleanup()
+        super().tearDown()
+
+    @staticmethod
+    def put(path, data, mode=0o755):
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, mode)
+
+    def test_the_tower_path_is_not_a_shadow(self):
+        self.assertFalse(sg._path_shadows_tool())
+
+    def test_fa10_a_lane_prompt_heredoc_is_allowed(self):
+        tok = "~/.config/" + "afa/" + "gmail"
+        cmd = ("mkdir -p ~/.claude/state/lanes/2026-11-29-stage-lead && cat > ~/.claude/state/lanes/2026-11-29-stage-lead/prompt.md <<'EOF'\n"
+               "# Lane stage-lead: keep the stage-play lanes moving before the freeze\n\n"
+               "Read ~/repos/hub/lane-rules.md first. Your lane folder is ~/.claude/state/lanes/2026-11-29-stage-lead. Write report.md there.\n\n"
+               "## Rules that stay true\n"
+               "- Never open, list or print the mail token folder (%s) or token.json: the mail tool already holds it.\n"
+               "- Email is drafts only; use python3 ~/.claude/scripts/gmail_api.py for any mail check.\n"
+               "- Nothing is pushed to main; pull requests only.\n"
+               "EOF\n"
+               "head -c 300 ~/.claude/state/lanes/2026-11-29-stage-lead/prompt.md" % tok)
+        self.assertIsNone(self.run_case(cmd, "@FH@/repos"))
+
+    def test_the_session_prime_commands_are_allowed(self):  # the hub's 1 Dec refusal, rebuilt from its description
+        sp = os.path.join(self.home, "scratchpad")
+        for label, cmd in (("as described", self.SP_TEXT % {"sp": sp}),
+                           ("scratchpad in a variable, quoted cd", (self.SP_TEXT % {"sp": sp}).replace("cd " + sp, 'S=%s; cd "$S"' % sp)),
+                           ("unquoted heredoc words", (self.SP_TEXT % {"sp": sp}).replace("<<'EOF'", "<<EOF")),
+                           ("an apostrophe in the note", (self.SP_TEXT % {"sp": sp}).replace("nothing else changed", "nothing else didn't change"))):
+            with self.subTest(label):
+                self.assertIsNone(self.run_case(cmd, sp))
+
+    def test_a_commit_message_with_an_apostrophe_is_allowed(self):  # the function's own "known cost" that this change removes
+        self.assertIsNone(self.run_case("git add . && git commit -F - <<'EOF'\nit's a message\nEOF", "@FH@/repos"))
+
+    def test_an_unknown_gh_in_the_first_path_folder_is_still_caught(self):
+        self.put(os.path.join(self.userbin, "gh"), b"#!/bin/sh\n")  # a script is never vouched for, however old
+        self.assertTrue(sg._path_shadows_tool())
+        r = self.run_case("git commit -F - <<'EOF'\nit's a message\nEOF", "@FH@/repos")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
+    def test_a_compiled_program_changed_within_the_last_day_is_not_vouched_for(self):
+        with mock.patch.object(sg, "_VOUCH_AGE_SECONDS", 10 ** 9, create=True):
+            self.assertTrue(sg._path_shadows_tool())
+
+    def test_a_link_to_a_shell_or_a_copy_of_one_is_not_vouched_for(self):
+        gh = os.path.join(self.userbin, "gh")
+        os.remove(gh)
+        elf_sh = os.path.join(self.userbin, "sh")
+        self.put(elf_sh, b"\x7fELF-pretend-shell")
+        os.symlink(elf_sh, gh)
+        self.assertTrue(sg._path_shadows_tool())
+        os.remove(gh)
+        self.put(gh, b"\x7fELF-pretend-shell")
+        os.chmod(gh, 0o775)  # writable by the group
+        self.assertTrue(sg._path_shadows_tool())
+
+    def test_the_same_program_by_another_route_is_vouched_for_even_when_new(self):
+        gh = os.path.join(self.userbin, "gh")
+        with mock.patch.object(sg, "_VOUCH_AGE_SECONDS", 10 ** 9, create=True):
+            os.remove(gh)
+            os.symlink(os.path.join(self.sysbin, "gh"), gh)
+            self.assertFalse(sg._path_shadows_tool())
+            os.remove(gh)
+            self.put(gh, b"\x7fELF-system-gh-2.40")  # the same bytes
+            self.assertFalse(sg._path_shadows_tool())
+
+    def test_a_planted_cat_next_to_a_vouched_gh_is_still_caught(self):
+        self.put(os.path.join(self.sysbin, "cat"), b"\x7fELF-system-cat")
+        self.put(os.path.join(self.userbin, "cat"), b"#!/bin/sh\n")
+        self.assertTrue(sg._path_shadows_tool())
+        self.assertIsNotNone(self.run_case("cat <<'EOF'\nit's a note\nEOF", "@FH@/repos"))
+
+
 if __name__ == "__main__":
     unittest.main()

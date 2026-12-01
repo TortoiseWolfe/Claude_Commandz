@@ -2101,8 +2101,53 @@ def _path_shadows_tool():
         hits = [d for d in dirs if os.path.isfile(os.path.join(d, name)) and os.access(os.path.join(d, name), os.X_OK)]
         first = next((k for k, d in enumerate(hits) if os.path.realpath(d) in system), None)
         if first is not None and first > 0:  # a system copy exists and a non-system one comes before it
-            return True
+            # Issue 412: a file ahead of the system copy is judged on its own. One the guard can vouch for (see _vouched_binary) is the user's own newer install
+            # of that tool (gh in ~/.local/bin), not a plant, and does not turn every heredoc note into code. Any one that cannot be vouched for still does.
+            system_copy = os.path.join(hits[first], name)
+            if any(not _vouched_binary(os.path.join(d, name), system_copy) for d in hits[:first]):
+                return True
     return False
+
+
+_VOUCH_AGE_SECONDS = 24 * 3600  # a file that stood unchanged this long was not planted by this session's earlier calls
+
+
+def _vouched_binary(path, system_copy):
+    """Issue 412: True when a file standing ahead of a system tool on PATH can be told from a plant. A plant is a copy or link of a shell, or a script, made by
+    an earlier call; the user's own install of the tool (gh in ~/.local/bin) is an old compiled program. Vouched for when any of these holds, and never when the
+    file's real name is a shell:
+      - it is the system copy itself reached by another route (a link to /usr/bin/gh), or the same bytes as it;
+      - it is a regular file or a link to one, kept by this user or root and not writable by group or others, that is a compiled program (starts with the ELF
+        mark, so no script) and whose own change time, and its link's, is older than _VOUCH_AGE_SECONDS. A copy, move, link or chmod made by an earlier call is
+        newer than that whatever date it carries (cp -p, touch -d), because the change time is set by the system; `ln -s /bin/sh` is caught by the link's own time.
+    KNOWN COST, accepted: a tool reinstalled within the last day (gh upgrade) is unvouched for a day and heredoc notes are read as code until then. KNOWN GAP,
+    accepted: a compiled program planted more than a day ago by a route no call of this guard saw."""
+    try:
+        real = os.path.realpath(path)
+        if os.path.basename(real) in _SHELL_NAMES or os.path.basename(path) in _SHELL_NAMES:
+            return False
+        if system_copy and real == os.path.realpath(system_copy):
+            return True
+        st, link = os.stat(path), os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if system_copy and st.st_size == os.stat(system_copy).st_size:
+            with open(real, "rb") as a, open(system_copy, "rb") as b:
+                while True:
+                    ca, cb = a.read(1 << 20), b.read(1 << 20)
+                    if ca != cb:
+                        break
+                    if not ca:
+                        return True  # the same bytes as the system copy
+        if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+            return False
+        with open(real, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                return False
+        now = time.time()
+        return now - st.st_ctime >= _VOUCH_AGE_SECONDS and now - link.st_ctime >= _VOUCH_AGE_SECONDS
+    except OSError:
+        return False
 
 
 def split_data_heredocs(cmd):
