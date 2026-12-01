@@ -156,6 +156,18 @@ class PythonHeredocText(base.Fixture):
                      'python3 <<A ${x:-a\nA\ngrep -r x .\n}'):
             self.refused(text, self.tmp)
 
+    def test_an_extglob_group_or_a_double_bracket_stops_all_dropping(self):
+        """Blind review of the ninth round: inside `@(..)`, `!(..)`, `+(..)`, `*(..)`, `?(..)` (extglob) and inside `[[ .. ]]` the `<<` is text, not an operator,
+        so `grep -r x .` below runs; the wall took it for a python heredoc body and dropped it."""
+        for text in ("shopt -s extglob\n: @(python3 - <<A )\ngrep -r x .\nA",
+                     "cat @(cat <<A )\ngrep -r x .\nA",
+                     "shopt -s extglob\n: !(python3 - <<A )\ngrep -r x .\nA",
+                     "[[ x == @(cat <<A ) ]]\ngrep -r x .\nA",
+                     "[[ python3 <<A ]]\ngrep -r x .\nA"):
+            self.refused(text, self.tmp)
+            self.assertIn("grep -r x .", w._strip_heredocs(text))
+            self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
+
     def test_an_end_line_that_is_never_found_stops_all_dropping(self):
         """Blind review of the fourth round: `cat <<E"O"F` ends at EOF in bash; the wall found no line E and went on dropping later bodies."""
         for word in ('E"O"F', "'E'\"OF\"", "E\\OF"):
