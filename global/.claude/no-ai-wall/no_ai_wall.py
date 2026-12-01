@@ -2352,6 +2352,89 @@ def _var_names_a_guarded_file(a):
     return False
 
 
+_STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "command", "builtin", "exec", "nohup", "env", "sudo", "xargs"}
+_LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
+
+
+def _quotes_closed(text):
+    """True when `text` ends outside every quote, read the way bash does for text with no backslash: inside '..' only a ' ends it, inside ".." only a " does."""
+    state = ""
+    for ch in text:
+        if state == "'":
+            if ch == "'":
+                state = ""
+        elif state == '"':
+            if ch == '"':
+                state = ""
+        elif ch in "'\"":
+            state = ch
+    return state == ""
+
+
+def _launcher_var_folder(arg, command):
+    """The folder a `cd $CLAUDE_NAME[/plain/path]` names, or None. Hub case (roadmap post, 1 Dec): `cd $CLAUDE_JOB_DIR/tmp && ... > facts.txt` was read as a cd to
+    an unknown folder, so the relative `facts.txt` was refused as a possible write into the wall's folder. Only a name Claude Code's launcher sets (CLAUDE_...) counts,
+    only when the command never assigns or reads it any other way (every word NAME is a plain $NAME or ${NAME}: no NAME=, read, export, printf -v, ${NAME:=}, env NAME=;
+    no eval, source or dot command, which could set one out of sight), and only when the hook's own environment holds an absolute folder for it with nothing dynamic in it.
+    The folder is then judged like any other cd target (a wall folder is refused as before). Anything else stays unknown and refused."""
+    m = _LAUNCHER_VAR_CD.match(arg)
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    value = os.environ.get(name) or ""
+    if not value.startswith("/") or re.search(r"[$`\\\s*?\[\]{}'\"<>|&;()!~#]", value) or "\x00" in value:
+        return None
+    # A whitelist, not a list of bad shapes (two blind reviews): the name may stand only as an UNQUOTED `cd $NAME` or `cd ${NAME}` at the start of a statement, and the text
+    # holds nothing that could run a second shell or bind a name out of sight: no heredoc, command or process substitution, backtick, shell, env, xargs, exec, eval,
+    # source, find -exec, git -c, or an interpreter's -c / -e string (a cd or an assignment inside one runs in a child, and the hook would judge it with the parent's value).
+    # The one heredoc read as data: `cat > FILE <<'TAG'` (a QUOTED plain tag, nothing else on that line) up to the first line that is exactly TAG. bash's delimiter is the tag as
+    # quoted, so `<<EOF-1`, `<<"E"OF`, an unquoted tag and `<<'EOF' | bash` do not match, keep their `<<`, and end the trust. It is stripped only when the header is surely a
+    # statement of its own: nothing before it holds `<<`, `#`, a backslash, a backtick or an odd count of quote marks (a `;` inside a comment or an open quote starts nothing).
+    def _strip_heredoc(m):
+        before = m.string[:m.start()]
+        if re.search(r"<<|#|\\|`", before) or not _quotes_closed(before):  # a quote scanner, not a count: a `'` inside "..." leaves bash where an even count says it is closed (4th review)
+            return m.group(0)
+        return m.group(1)
+    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:[^\n]*\n)*?\2(?=\n|\Z)", _strip_heredoc, command)
+    # Nothing that could run a second shell or bind a name out of sight may stand anywhere in the text: no substitution, backtick, heredoc left over, `${NAME:-..}` modifier,
+    # shell, env, xargs, exec, eval, source or the like, and no inline-program interpreter (awk, sed and friends at all; python, perl, ruby, php, node, git, make with any option
+    # before the script or subcommand: -c, -e, -r, --eval, --print, -c core.x=y), and no find -exec.
+    # `$'..'`, `$".."`, `$[..]` and `$_` can spell or evaluate a name (an array subscript is arithmetic and assigns), so only `${NAME}` itself may follow a `${`
+    if re.search(r"\$\(|`|<<|[<>]\(|\$['\"\[_]|\$\{(?!" + name + r"\})"
+                 r"|(?<![\w.-])(?:bash|sh|zsh|dash|ksh|env|xargs|exec|eval|source|nohup|sudo|timeout|command|builtin|ssh|tmux|screen|script|watch|parallel|flock|chroot|nice|ionice|setsid|stdbuf|unshare|docker"
+                 r"|awk|gawk|mawk|nawk|sed|ed|ex|vi|vim|nvim|emacs|perl6|expect|osascript)(?![\w-])"
+                 r"|(?<![\w.-])(?:python[\d.]*|perl|ruby|php|node|nodejs|deno|bun|lua|tclsh|git|make|gmake|find)(?![\w-])[ \t]+-"
+                 r"|\s-(?:exec|execdir|ok|okdir)\b", re.sub(r"(python[\d.]*)(?:[ \t]+-[IBuEsS]+(?=[ \t]))+", r"\1", command)):
+        return None
+    allowed = len(re.findall(r"(?:^|[;&|\n])[ \t]*cd[ \t]+\$(?:" + name + r"(?![A-Za-z0-9_])|\{" + name + r"\})", command))
+    raw_words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", command))
+    if allowed < 1 or allowed != raw_words:
+        return None
+    # `2>&1` is a redirect, not a statement end
+    text = re.sub(r"\d*>&\d*-?|&>>?", " ", _quoted_text_as_text(command))
+    # a lone `.` is the dot command only where a statement can start; `ls .` has it as an argument
+    def _arg_dot(m):
+        prev = re.search(r"(\S+)$", m.string[:m.start()]).group(1)
+        return m.group(0) if prev in _STATEMENT_WORDS or prev[-1] in ";&|({`" else m.group(1) + "_"
+    text = re.sub(r"(?<=\S)([ \t]+)\.(?=\s|$)", _arg_dot, text)
+    # the same trust rules _resolve_vars holds for a variable the text assigns: no statement that can bind a name without writing it (. source eval read declare export
+    # printf -v let ...), and every statement starts with a program that is a file on disk (a function or alias from a profile could rebind it)
+    if _UNSEEN_REBIND.search(text) or not all(_first_word_is_child_only(s) for s in _segments(text)):
+        return None
+    flat = re.sub(r"[\\'\"]", "", text)  # a name split by quotes or a backslash (CLAUDE_JOB_""DIR=) still names the variable
+    if len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", flat)) != allowed or re.search(r"CLAUDE_ENV_FILE|shell-snapshots", command):
+        return None
+    # The Bash tool sources its shell snapshot and CLAUDE_ENV_FILE before every command, and the hook cannot see what they hold: a non-empty env file ends the trust.
+    envfile = os.environ.get("CLAUDE_ENV_FILE")
+    if envfile:
+        try:
+            if os.path.getsize(envfile) > 0:
+                return None
+        except OSError:
+            return None
+    return value.rstrip("/") + (m.group(3) or "")
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -2383,6 +2466,8 @@ def bash_writes_guarded(command, cwd):
                 cur = None
             elif arg is None or arg == "~":
                 cur = home()
+            elif (launcher := _launcher_var_folder(arg, command)):
+                cur = expand(launcher, cur or start)  # `cd $CLAUDE_JOB_DIR/tmp`: judged as the folder it names, like any other
             elif _cd_lands_unknown(arg, cdpath):
                 cur = None  # CDPATH (or a related option, or a ~name) may send the cd to a folder not under the working one (issue 139)
             elif cur is None and not arg.startswith(("/", "~", "$")):
