@@ -759,10 +759,25 @@ _MESSAGE_HEREDOC = re.compile(
     re.DOTALL)
 
 
-# Case 3 (1 Dec 2026, hub): `cat > FILE <<'TAG' ... TAG` writes its body to FILE: the body is data. Only this shape: first in its statement, a plain FILE word, a single-quoted
+def _quotes_closed(text):
+    """True when `text` ends outside every quote, read the way bash does for text with no backslash: inside '..' only a ' ends it, inside ".." only a " does."""
+    state = ""
+    for ch in text:
+        if state == "'":
+            if ch == "'":
+                state = ""
+        elif state == '"':
+            if ch == '"':
+                state = ""
+        elif ch in "'\"":
+            state = ch
+    return state == ""
+
+
+# Case 3 (1 Dec 2026, hub): `cat > FILE <<'TAG' ... TAG` writes its body to FILE: the body is data. Only this shape: first in its statement, a plain FILE word that is a note (.md or .txt), a single-quoted
 # plain tag with nothing after it on the header line (a pipe or `;` after it would feed or follow the body), the body read line by line to the first line that is exactly TAG.
 _FILE_HEREDOC = re.compile(
-    r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*cat[ \t]*>>?[ \t]*(?P<file>[A-Za-z0-9_./~@+,:%-]+)[ \t]*<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n)"
+    r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*cat[ \t]*>>?[ \t]*(?P<file>[A-Za-z0-9_./~@+,:%-]+\.(?:md|txt))[ \t]*<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n)"
     r"(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)(?=\n|\Z)")
 # Programs that only print, search or move about: a statement that starts with one cannot run the file the heredoc wrote (no shell, interpreter, xargs, find, rg --pre, sort -S
 # --compress-program ...).
@@ -776,14 +791,14 @@ def _fold_message_heredocs(command):
     def fold(m):
         before = command[:m.start()]
         # a `#` in the lead or before it starts a comment in bash: there is no heredoc then, and the lines the pattern took for a body are commands (PR 389 review round 3)
-        if "<<" in before or "\\" in before or "`" in before or "#" in before or "#" in m.group("lead") or before.count("'") % 2 or before.count('"') % 2:
+        if "<<" in before or "\\" in before or "`" in before or "#" in before or "#" in m.group("lead") or not _quotes_closed(before):
             return m.group(0)
         return m.group("lead") + '"x"'
 
     def fold_file(m):
         command = m.string  # the text after the message folds, so the offsets agree
         before = command[:m.start()]
-        if "<<" in before or "\\" in before or "`" in before or "#" in before or before.count("'") % 2 or before.count('"') % 2:
+        if "<<" in before or "\\" in before or "`" in before or "#" in before or not _quotes_closed(before):
             return m.group(0)
         rest = command[:m.start()] + command[m.end():]
         if re.search(r"\$\(|`|<\(|>\(|\$\{|<<|\\", rest) or command.count(m.group("file")) != 1:

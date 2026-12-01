@@ -72,6 +72,14 @@ class FileHeredocIsData(base.Fixture):
         self.refused("echo 'a\n;cat > %s/n.md <<'EOF'\n%sEOF\n" % (self.lane, self.body))
         self.refused("cat <<'A'\nA\ncat > %s/n.md <<'EOF'\n%sEOF\n" % (self.lane, self.body))
 
+    def test_review_only_a_note_file_and_a_real_quote_scan(self):
+        # a file that is not a note (.sh, .py, no extension) may be run later: its body keeps being read as commands
+        for name in ("run.sh", "tool.py", "Makefile", ".bashrc"):
+            self.refused(self.note(file=os.path.join(self.lane, name)))
+        # a ' inside "..." leaves bash in a string that an even quote count calls closed
+        self.refused("echo \"'\"'\n" + self.note())
+        self.allowed("echo \"it's\"; " + self.note())
+
     def test_the_tag_must_close_the_body_exactly(self):
         # bash ends the body at a line that is exactly the tag: an indented or longer line does not, so it is still body (data) up to the real end
         self.allowed("cat > %s/n.md <<'EOF'\nhi\n EOF\n%sEOF\n" % (self.lane, self.body))
