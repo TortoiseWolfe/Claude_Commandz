@@ -656,7 +656,8 @@ def _operator_is_live(before):
 
 # an alias, a sourced file (`source`, `.`), an eval or a function definition can turn any word later in the text (a receiver name, even a `<<` line) into other text:
 # the operator's meaning is then not ours to say (blind review of #367, tenth round)
-_SHELL_REDEFINES = re.compile(r"(?m)(?:^|[;&|({])[ \t]*(?:alias|eval|source|\.)(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)|(?:^|[;&|({])[ \t]*function[ \t]")
+_SHELL_REDEFINES = re.compile(r"(?m)(?<![\w.-])(?:alias|eval|source|builtin|command|enable|function|expand_aliases)(?![\w-])"
+                              r"|(?:^|[;&|({]|\b(?:then|do|else|builtin|command|eval)[ \t])[ \t]*\.(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)")
 
 
 def _shell_text_unsure(whole):

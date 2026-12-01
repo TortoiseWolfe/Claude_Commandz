@@ -177,7 +177,13 @@ class PythonHeredocText(base.Fixture):
                      "source ./defs.sh\npython3 <<A )\ngrep -r x .\nA",
                      "eval \"$DEFS\"\npython3 <<A )\ngrep -r x .\nA",
                      "python3() { :; }\npython3 <<A )\ngrep -r x .\nA",
-                     "function python3 { :; }\npython3 <<A )\ngrep -r x .\nA"):
+                     "function python3 { :; }\npython3 <<A )\ngrep -r x .\nA",
+                     # the same words after another command word (security-guidance note on #367)
+                     "echo hi && builtin source ./d.sh\npython3 <<A )\ngrep -r x .\nA",
+                     "command . ./d.sh\npython3 <<A )\ngrep -r x .\nA",
+                     "enable -n true\npython3 <<A )\ngrep -r x .\nA",
+                     "x=1 eval \"$D\"\npython3 <<A )\ngrep -r x .\nA",
+                     "shopt -s expand_aliases\npython3 <<A )\ngrep -r x .\nA"):
             self.refused(text, self.tmp)
             self.assertIn("grep -r x .", w._strip_heredocs(text))
             self.assertIn("grep -r x .", w._strip_heredocs(text, python_only=True))
