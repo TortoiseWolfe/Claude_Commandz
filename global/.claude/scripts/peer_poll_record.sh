@@ -55,8 +55,20 @@ case "${1:-}" in
     # today, so the hub's morning look and the ledger show it the same day. Only [NX-01>NCC-74656] lines are marked (a Hub: answer line, a note
     # from Hatch and an answer already queued are not questions). The marker avoids the word "lane" followed by a name, which the ledger would read
     # as a lane called that. The id stays the last field; a long subject is cut, never the marker or the id.
-    if [[ "$line" == "[NX-01>NCC-74656]"* && "$line" == *" | "* && "${line##* | }" =~ ^[A-Za-z0-9_-]{6,40}$ ]] \
-       && ! grep -Eiq '\blane[ :=]+[a-z0-9]|[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9][a-z0-9_-]+' <<<"${line% | *}"; then
+    # An owner counts only when the lane it names is a real folder under $STATE/lanes (what notes_ledger.py's find_lane does): the words of the
+    # note's own subject ("which lane owns the rotation?") must not pass as one.
+    owned=0
+    if [[ "$line" == "[NX-01>NCC-74656]"* && "$line" == *" | "* && "${line##* | }" =~ ^[A-Za-z0-9_-]{6,40}$ ]]; then
+      while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        if [ -e "$STATE/lanes/$n" ] || compgen -G "$STATE/lanes/*-$n" >/dev/null; then owned=1; fi
+      done < <(grep -oiE '\blane[ :=]+[a-z0-9][a-z0-9_-]{2,}' <<<"${line% | *}" | sed -E 's/^[Ll][Aa][Nn][Ee][ :=]+//' | tr 'A-Z' 'a-z')
+      while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        if [ -e "$STATE/lanes/$n" ]; then owned=1; fi
+      done < <(grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}-[A-Za-z0-9][A-Za-z0-9_-]+' <<<"${line% | *}")
+    fi
+    if [[ "$line" == "[NX-01>NCC-74656]"* && "$line" == *" | "* && "${line##* | }" =~ ^[A-Za-z0-9_-]{6,40}$ && "$owned" = 0 ]]; then
       mid="NO OWNER YET, owner due $(date +%F): the hub gives this a lane-owner today and writes lane=<name> in this line"
       id_field="${line##* | }"; body="${line% | *}"
       room=$((400 - ${#mid} - ${#id_field} - 6))

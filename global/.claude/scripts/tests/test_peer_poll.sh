@@ -332,21 +332,23 @@ check "peer_poll_record.sh tick with no match changes nothing and says so" \
 # 1 Dec 2026 (hub job, board line of 1 Dec 10:08): a question from NX-01 sat a day with no lane until its ledger asked. A queued line for a
 # [NX-01>NCC-74656] note now carries an owner: either the lane the handler named ("lane <name>" or a dated lane folder) or the marker "NO OWNER
 # YET" with the day it must get one. The id stays the last field (the duplicate check reads it), and the 400-character cap cuts the subject first.
-OW=$T/owner; mkdir -p "$OW"
+OW=$T/owner; mkdir -p "$OW/lanes/2026-11-28-hub-jobs" "$OW/lanes/2026-11-30-band-tracks"
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[NX-01>NCC-74656] Re: rotation 401 | why did the 1246 admin rotation answer HTTP 401 | r-215757174371060104" >/dev/null
 check "a question from NX-01 with no lane named is queued with the NO OWNER YET marker" 'grep "r-215757174371060104" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
 check "the marker line still ends with the note id" '[ "$(grep "r-215757174371060104" "$OW/peer-inbox.md" | sed "s/.* | //")" = "r-215757174371060104" ]'
 check "the marker names the day it is due and carries no lane word the ledger could read as a lane name" \
   'l=$(grep "r-215757174371060104" "$OW/peer-inbox.md"); echo "$l" | grep -q "owner due $(date +%F)" && ! echo "$l" | grep -Eiq "\blane[ :=]+[a-z0-9]"'
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[NX-01>NCC-74656] Re: Game PR 394 | update 394 onto main, lane band-tracks has the recapture | r-300000000000000001" >/dev/null
-check "a line that already names a lane is left as it is" '! grep "r-300000000000000001" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
+check "a line that names a lane that exists is left as it is" 'grep "r-300000000000000001" "$OW/peer-inbox.md" | grep -q "lane band-tracks" && ! grep "r-300000000000000001" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[NX-01>NCC-74656] Re: sound gate | check 2026-11-28-hub-jobs for it | r-300000000000000002" >/dev/null
-check "a dated lane folder name counts as an owner" '! grep "r-300000000000000002" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
+check "a dated lane folder name that exists counts as an owner" 'grep "r-300000000000000002" "$OW/peer-inbox.md" | grep -q "2026-11-28-hub-jobs" && ! grep "r-300000000000000002" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[MUSE>NCC-74656] Band Wagon clips | daily check | r-300000000000000003" >/dev/null
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "Hub: PR 394 merge blockers answered | NX-01 says 387 first | r-300000000000000004" >/dev/null
-check "a note from Hatch and a Hub: answer line do not get the marker (only questions from NX-01)" \
-  '! grep -E "r-300000000000000003|r-300000000000000004" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
+check "a note from Hatch and a Hub: answer line are queued and do not get the marker (only questions from NX-01)" \
+  '[ "$(grep -cE "r-300000000000000003|r-300000000000000004" "$OW/peer-inbox.md")" = 2 ] && ! grep -E "r-300000000000000003|r-300000000000000004" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
+PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[NX-01>NCC-74656] which lane owns the 1246 rotation? | needs a lane for the fix, lane xy and lane nosuchlane | r-300000000000000006" >/dev/null
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[NX-01>NCC-74656] $(printf 'x%.0s' $(seq 1 420)) | gist | r-300000000000000005" >/dev/null
+check "the word lane in the note's own words, or a lane that has no folder, is not an owner" 'grep "r-300000000000000006" "$OW/peer-inbox.md" | grep -q "NO OWNER YET"'
 check "a long subject is cut, never the marker or the id, and the line stays within the cap" \
   'l=$(grep "r-300000000000000005" "$OW/peer-inbox.md" | sed "s/^- \[ \] [0-9-]* [0-9:]* | //"); echo "$l" | grep -q "NO OWNER YET" && [ "${l##* | }" = "r-300000000000000005" ] && [ ${#l} -le 400 ]'
 PEER_STATE="$OW" bash "$D/peer_poll_record.sh" inbox "[NX-01>NCC-74656] Re: rotation 401 | again | r-215757174371060104" >/dev/null
