@@ -136,15 +136,97 @@ def _cd_lands_unknown(arg, cdpath):
 _MAX_CD_BASES = 400
 
 
-def _cd_bases(arg, curs, entries):
-    """Every folder a `cd arg` may leave the shell in, from each folder in curs. Home is always one: a bare `cd` goes home, and in a flat
-    list of words the word after it may belong to the next command (`cd; cat clientA/x`)."""
+_PLAIN_CD_OPERAND = re.compile(r"[^\s$`*?\[\]{}'\"\\~#=%!-][^\s$`*?\[\]{}'\"\\]*|~(?:/[^\s$`*?\[\]{}'\"\\]*)?")  # a word that starts with # is a comment: `cd #x` is a bare cd
+
+
+def _cd_operands(text):
+    """For each `cd` of a shell text, in order: the folder it names when it is a command of its own (it starts the command, outside every quote) and its one
+    operand is plain (no option, variable, substitution, glob, brace, quote, backslash, # or `~name`), else None. Case 4: a `cd /lane/work && cd sub` was
+    also read as a `cd` that went home (a bare `cd` does), so `sub` became `~/sub` and a `../` word named the home folder, which holds a listed folder.
+    The whole answer is None (every cd may go home, as before) when the text cannot be read with certainty: a backslash outside quotes, a comment, a
+    substitution, a heredoc, an open quote, or a `cd` word anywhere this reader does not count as a command (inside quotes or a nested script, after
+    `if`, `then`, `eval`, `time` or a variable assignment, as an argument): the words the caller holds and these commands could then disagree."""
+    segs = []
+    cur = ""
+    quote = None
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            cur += c
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\":
+                cur += text[i:i + 2]
+                i += 2
+                continue
+            if c == "`" or text.startswith("$(", i):
+                return None
+            cur += c
+            if c == '"':
+                quote = None
+        else:
+            if c in "\\`" or text.startswith(("$(", "<<"), i) or (c == "#" and (not cur or cur[-1].isspace())):
+                return None
+            if c in "'\"":
+                quote = c
+                cur += c
+            elif c in ";|&<>()\n":
+                segs.append(cur)
+                cur = ""
+            else:
+                cur += c
+        i += 1
+    if quote:
+        return None
+    segs.append(cur)
+    # A cd inside a loop, a case arm or a function body can run many times (`for i in 1 2 3 4; do cd ..; done` climbs four folders), and the caller adds
+    # one folder per cd: so any such word, or a `name()` definition, makes the whole text unreadable (blind review of case 4).
+    if re.search(r"\(\s*\)", text) or any(re.match(r"\s*(?:for|while|until|select|do|done|case|esac|function|\{|\})(?=[\s;]|$)", s) for s in segs):
+        return None
+    out = []
+    for seg in segs:
+        # only a space or a tab separates words for the shell: a no-break space or a carriage return is part of a word, so `cd\xa0x` is no cd here (and the \bcd\b count below then disagrees: None)
+        m = re.match(r"[ \t]*cd(?=[ \t]|$)(.*)$", seg, re.S)
+        if m:
+            rest = re.split(r"[ \t]+", m.group(1).strip(" \t"))
+            rest = [r for r in rest if r]
+            out.append(rest[0] if len(rest) == 1 and _PLAIN_CD_OPERAND.fullmatch(rest[0]) else None)
+    if len(re.findall(r"\bcd\b", text)) != len(out):
+        return None
+    return out
+
+
+def _cd_operand_known(ops, words, i, seen):
+    """True when the `cd` at words[i] (the seen-th `cd` word) is a command of its own whose plain operand is the next word, so it lands there and not at home."""
+    return ops is not None and seen < len(ops) and ops[seen] is not None and i + 1 < len(words) and words[i + 1] == ops[seen]
+
+
+def _trusted_cd_operands(text, words):
+    """_cd_operands(text) when it can be lined up with the `cd` words of `words`, else None. None also when CDPATH or a cd-changing option is unsure:
+    a plain `cd NAME` may then land somewhere other than ./NAME (cdable_vars sends `cd HOME` to $HOME)."""
+    if text is None:
+        return None
+    ops = _cd_operands(text)
+    if ops is None or len(ops) != list(words).count("cd") or _cdpath(text)[1] or _cdpath(" ".join(words))[1]:
+        return None
+    return ops
+
+
+def _cd_bases(arg, curs, entries, goes_home=True):
+    """Every folder a `cd arg` may leave the shell in, from each folder in curs. Home is always one unless goes_home is False (the `cd` is known to
+    name its folder): a bare `cd` goes home, and in a flat list of words the word after it may belong to the next command (`cd; cat clientA/x`).
+    A `cd` that fails leaves the shell where it was, so a known `cd` keeps the folders it started from too (`cd; cd gone; du .` is still in home)."""
     out = []
     for c in curs:
         out.append(expand(arg, c))
         if _plain_relative(arg):
             out.extend(expand(arg, e) for e in entries)
-    out.append(home())
+    if goes_home:
+        out.append(home())
+    else:
+        out.extend(curs)
     out = list(dict.fromkeys(out))
     return out if len(out) <= _MAX_CD_BASES else None  # None: too many to follow, and the caller must refuse rather than drop some
 
@@ -1392,7 +1474,8 @@ def bash_hits(command, cwd, paths):
     cwd = _cwd_after_leading_cd(command, cwd or os.getcwd())
     runner_bodies = []
     receivers = {}
-    info = _searches(_strip_heredocs(command, runner_bodies, receivers), cwd, bodies=runner_bodies, heredocs=receivers)
+    stripped = _strip_heredocs(command, runner_bodies, receivers)
+    info = _searches(stripped, cwd, bodies=runner_bodies, heredocs=receivers)
     if info is None:
         segs = _segments(command)
         if any(_is_launcher(seg) for seg in segs):
@@ -1413,10 +1496,10 @@ def bash_hits(command, cwd, paths):
             if not _SEARCH_WORD.search(lit):
                 continue
             sub = _searches(lit, cwd, nested=True)
-            r = _info_hit(sub, cwd, paths) if sub is not None else _bash_hits_wide(lit, cwd, paths)
+            r = _info_hit(sub, cwd, paths, lit) if sub is not None else _bash_hits_wide(lit, cwd, paths)
             if r:
                 return r
-    return _info_hit(info, cwd, paths)
+    return _info_hit(info, cwd, paths, stripped)
 
 
 _SEARCH_WORD = re.compile(r"\b(?:grep|egrep|fgrep|zgrep|rg|ag|ack|fd|fdfind|find|tree|du|ls|locate|plocate|mlocate)\b")
@@ -1442,13 +1525,16 @@ def _code_commands(code):
     return out
 
 
-def _info_hit(info, cwd, paths):
-    """The listed path or folder a parsed search (_searches' answer) walks into, as (entry, "root"), or None."""
+def _info_hit(info, cwd, paths, text=None):
+    """The listed path or folder a parsed search (_searches' answer) walks into, as (entry, "root"), or None. text: the shell text the answer was read from,
+    which says which `cd` names its folder (case 4); without it every cd may go home."""
     recursive, folders, words = info
     if not recursive:
         return None
     curs = [cwd]  # every folder the text may have changed into (issue 139: CDPATH, and the home folder after a bare cd)
     entries = _cdpath(" ".join(words))[0]
+    ops = _trusted_cd_operands(text, words)  # None: the reader and the words do not agree on which words are a cd, so every cd may go home, as before
+    seen = 0
     for i, w in enumerate(words):
         for base in dict.fromkeys(curs + [cwd]):
             for piece in [w] + [p for p in re.split(r"[=:,]", w) if p and p != w]:
@@ -1459,8 +1545,10 @@ def _info_hit(info, cwd, paths):
                     hit = paths.contains(cand, base)
                     if hit:
                         return hit, "root"
+        if w == "cd":
+            seen += 1
         if w == "cd" and i + 1 < len(words):
-            curs = _cd_bases(words[i + 1], curs, entries)
+            curs = _cd_bases(words[i + 1], curs, entries, not _cd_operand_known(ops, words, i, seen - 1))
             if curs is None:  # too many folders to follow: refuse
                 return (paths.entries[0].raw, "root") if paths.entries else None
     for folder in folders:  # a search with no folder named walks the working folder
@@ -1503,6 +1591,8 @@ def _bash_hits_wide(command, cwd, paths, searching=True, walk_cwd=True):
 
     curs = [cwd]  # every folder the text may have changed into (issue 139: CDPATH, and the home folder after a bare cd)
     entries = _cdpath(command)[0]
+    ops = _trusted_cd_operands(command, words)  # None: the reader and the words do not agree on which words are a cd, so every cd may go home, as before
+    seen = 0
     i = 0
     while i < len(words):
         w = words[i]
@@ -1510,8 +1600,10 @@ def _bash_hits_wide(command, cwd, paths, searching=True, walk_cwd=True):
             r = check(w, base)
             if r:
                 return r
+        if w == "cd":
+            seen += 1
         if w == "cd" and i + 1 < len(words):
-            curs = _cd_bases(words[i + 1], curs, entries)
+            curs = _cd_bases(words[i + 1], curs, entries, not _cd_operand_known(ops, words, i, seen - 1))
             if curs is None:  # too many folders to follow: refuse
                 return (paths.entries[0].raw, "path") if paths.entries else None
         i += 1
