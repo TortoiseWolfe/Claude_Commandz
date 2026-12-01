@@ -64,6 +64,21 @@ class Case4CdOperandIsNotHome(base.Fixture):
         self.refused("cd; du -sh . > SUMS; " + PY)
         self.refused("cd %s && cd; du -sh . > SUMS; " % self.work + PY)
 
+    def test_case_4_a_cd_that_fails_stays_where_it_was(self):
+        # review of the first commit: a known cd dropped the folders it started from, so a failing cd after a bare cd hid the home folder
+        self.refused("cd; cd gone; du -sh .")
+        self.refused("cd; cd gone; du -sh . > SUMS; " + PY)
+        self.refused("cd %s && cd; cd gone && cd gone2; du -sh ." % self.work)
+        self.allowed("cd %s && cd gone; du -sh ." % self.work)
+
+    def test_case_4_a_hash_word_is_a_comment_so_the_cd_is_bare(self):
+        # review of the first commit: `cd #x` is a bare cd (the shell reads #x as a comment), so it goes home
+        self.refused("cd #x\ndu -sh .")
+        self.refused("cd %s && cd #x\ndu -sh ." % self.work)
+        self.refused("cd %s && cd #x\ndu -sh . > SUMS; " % self.work + PY)
+        self.refused("cd =x; du -sh .")
+        self.allowed("cd #x; du -sh .")  # all of it after the # is a comment: only a bare cd runs
+
     def test_case_4_an_operand_the_wall_cannot_read_still_goes_home_too(self):
         self.refused("cd $X; du -sh .")
         self.refused("cd `echo x`; du -sh .")

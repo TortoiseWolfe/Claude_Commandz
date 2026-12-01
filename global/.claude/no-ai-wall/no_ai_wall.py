@@ -136,7 +136,7 @@ def _cd_lands_unknown(arg, cdpath):
 _MAX_CD_BASES = 400
 
 
-_PLAIN_CD_OPERAND = re.compile(r"[^\s$`*?\[\]{}'\"\\~-][^\s$`*?\[\]{}'\"\\]*|~(?:/[^\s$`*?\[\]{}'\"\\]*)?")
+_PLAIN_CD_OPERAND = re.compile(r"[^\s$`*?\[\]{}'\"\\~#=%!-][^\s$`*?\[\]{}'\"\\]*|~(?:/[^\s$`*?\[\]{}'\"\\]*)?")  # a word that starts with # is a comment: `cd #x` is a bare cd
 
 
 def _cd_operands(text):
@@ -164,7 +164,8 @@ def _cd_operand_known(ops, words, i, seen):
 
 def _cd_bases(arg, curs, entries, goes_home=True):
     """Every folder a `cd arg` may leave the shell in, from each folder in curs. Home is always one unless goes_home is False (the `cd` is known to
-    name its folder): a bare `cd` goes home, and in a flat list of words the word after it may belong to the next command (`cd; cat clientA/x`)."""
+    name its folder): a bare `cd` goes home, and in a flat list of words the word after it may belong to the next command (`cd; cat clientA/x`).
+    A `cd` that fails leaves the shell where it was, so a known `cd` keeps the folders it started from too (`cd; cd gone; du .` is still in home)."""
     out = []
     for c in curs:
         out.append(expand(arg, c))
@@ -172,6 +173,8 @@ def _cd_bases(arg, curs, entries, goes_home=True):
             out.extend(expand(arg, e) for e in entries)
     if goes_home:
         out.append(home())
+    else:
+        out.extend(curs)
     out = list(dict.fromkeys(out))
     return out if len(out) <= _MAX_CD_BASES else None  # None: too many to follow, and the caller must refuse rather than drop some
 
