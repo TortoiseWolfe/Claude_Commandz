@@ -3218,6 +3218,25 @@ def _quote_reading(cmd):
     return (protected, neutral) if len(protected) == n == len(neutral) else None
 
 
+_PREFIX_VALUE = r"""(?:[\w./:@%+,=-]|\$\w+|\$\{\w+\})+|"(?:[\w./:@%+,=-]|\$\w+|\$\{\w+\})*"|'[\w./:@%+,=-]*'"""
+_PREFIX_ASSIGNMENTS = re.compile(r"[ \t]*((?:[A-Za-z_]\w*=(?:" + _PREFIX_VALUE + r")[ \t]+)+)(?=[A-Za-z_./])")
+
+
+def _prefix_assignment_words(cmd):
+    """Hub case 9 (30 Nov 2026): the assignments that stand in front of a command (PATH=$S/fake:$PATH TMPDIR=$S/rt bash t.sh), as the words the glob check reads them
+    (quotes and backslashes taken out), counted per spelling. Bash expands such a value once and never splits it or globs it, whatever the $ holds, so the word is no
+    glob word, and a cd or an option that is named or possible changes nothing about it. Only values made of plain characters and $name / ${name} (bare or in quotes) are
+    taken, only at the start of a statement (split_segments reads the quotes), and a spelling that also appears anywhere else in the text is not skipped by the
+    caller (it may be an argument: echo A=$b splits)."""
+    found = {}
+    for seg in split_segments(cmd):
+        m = _PREFIX_ASSIGNMENTS.match(seg)
+        if m:
+            for word in re.sub(r"[\"'\\]", "", m.group(1)).split():
+                found[word] = found.get(word, 0) + 1
+    return found
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -3275,6 +3294,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # variables read as literal paths)
     bare_toks = re.split(r"[\s;&|<>`]+", bare)
     bare_set = set(bare_toks)
+    prefix_words = _prefix_assignment_words(cmd)
     # item 0: while an option is only possible, the same words read again with every $ that bash never splits or globs marked (_protected_expansions); a word
     # whose only $ characters are marked and that holds no glob character is not a glob word, and no option can make it one
     protected = _protected_expansions(cmd) if possible_only else None
@@ -3289,6 +3309,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     for tok, from_masked, tokq in [(t, False, tq) for t, tq in zip(bare_toks, protected_toks)] + [(t, t not in bare_set, tq) for t, tq in zip(masked_toks, masked_p_toks)]:
         if len(tok) > 2000:
             return True  # one very long word is refused rather than expanded in the hook's time
+        if prefix_words.get(tok) and prefix_words[tok] >= bare_toks.count(tok):
+            continue  # an assignment in front of a command: never split or globbed (_prefix_assignment_words)
         # a word after an = or a ( is a word of its own: x=~/?config/..., x=(~/?config/...), declare -a x=(...)
         # (a path list x=a:~/... is split at its colons too: bash expands the ~ after each one in an assignment)
         # with IFS set, bash splits the result of an expansion or of an assignment's value on any character, so /home/... after a q is a word of its own

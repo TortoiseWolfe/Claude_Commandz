@@ -3980,5 +3980,37 @@ class RuleGPythonProgramTextIsNotBash30Nov(Base):
         self.blocked("python3 -c 'print(1)'; $s -s $o; cat " + self.TOKEN_GLOB, "G")
 
 
+class RuleGAssignmentInFrontOfACommand30Nov(Base):
+    """Hub case 9 of 30 Nov 2026 (sound-gate lane): a test run that put a fake `date` first on the PATH for one command (PATH=$S/flipbin:$PATH TMPDIR=$S/rt bash t.sh)
+    after a cd was refused as a read of the mail token's folder. Bash expands the value of an assignment in front of a command once and never splits or globs it, so no
+    glob option can make it a glob word. An argument that looks the same (echo A=$b) is split, and a real glob to the token folder is refused as before."""
+    TOKEN_GLOB = "~/.config/afa/g*/t*"
+    REFUSED = ("cd /home/u/repos/.worktrees/x/global/.claude/scripts/tests && S=/tmp/claude-1000/-home-u-repos/7861b1b0/scratchpad; mkdir -p $S/flipbin && printf '%s\\n' "
+               "'#!/usr/bin/env bash' '# repro: date +%F flips to the next day on every other call, the way a run that crosses midnight does' 'if [ \"$1\" = \"+%F\" ]; then' "
+               "'  n=$(cat '\"$S\"'/flipn 2>/dev/null || echo 0); echo $((n+1)) >'\"$S\"'/flipn' "
+               "'  if [ $((n % 2)) = 0 ]; then exec /usr/bin/date -d \"2026-11-30\" +%F; else exec /usr/bin/date -d \"2026-12-01\" +%F; fi' 'fi' 'exec /usr/bin/date \"$@\"' "
+               "> $S/flipbin/date; chmod +x $S/flipbin/date; rm -f $S/flipn; mkdir -p $S/rt; PATH=$S/flipbin:$PATH TMPDIR=$S/rt bash test_lane_tools_section.sh 2>&1 | tail -4; "
+               "echo rc=${PIPESTATUS[0]}")
+
+    def test_the_refused_test_run_is_allowed(self):
+        self.allowed(self.REFUSED)
+
+    def test_other_assignments_in_front_of_a_command_are_allowed(self):
+        for c in ("cd /tmp/x && PATH=$S/bin:$PATH make test", "cd /tmp/x && S=/tmp/s; PATH=\"$S/bin\":$PATH LANG=C docker compose -p t run --rm app pytest",
+                  "cd /tmp/x; TMPDIR=${S}/rt HOME=$S/h git status", "cd /tmp/x && FOO='a/b' BAR=$B/c ls"):
+            self.allowed(c)
+
+    def test_a_real_glob_to_the_token_folder_after_such_an_assignment_is_refused(self):
+        self.blocked("shopt -s extglob; PATH=$S/bin:$PATH cat " + self.TOKEN_GLOB, "G")
+        self.blocked("cd /tmp/x && $s -s $o; PATH=$S/bin:$PATH cat " + self.TOKEN_GLOB, "G")
+        self.blocked("cd /tmp/x && shopt -s extglob && PATH=$S/bin:$PATH TMPDIR=$S/rt cat ~/.config/afa/@(g)mail/token.json", "G")
+
+    def test_an_argument_that_looks_like_an_assignment_is_still_read_as_a_word(self):
+        self.blocked("cd /tmp/x && shopt -s extglob && echo A=$d/x/*/?config/afa/gmail", "G")
+        self.blocked("cd /tmp/x && shopt -s extglob; PATH=$S/bin:$PATH make; cat A=$d/*/?config/afa/g*", "G")
+        self.assertEqual(sg._prefix_assignment_words("A=$b/x make; echo A=$b/x"), {"A=$b/x": 1})
+        self.assertEqual(sg._prefix_assignment_words("echo A=$b/x; A=~/x* ls; A=$(date) ls; A=`pwd` ls; A=${b#z} ls; A='x y' ls"), {})
+
+
 if __name__ == "__main__":
     unittest.main()
