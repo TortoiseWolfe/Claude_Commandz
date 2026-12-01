@@ -2783,6 +2783,27 @@ def _literal_path_vars(bare, home=None):
     return result
 
 
+_LEADING_CD = re.compile(r"\A\s*cd\s+(/[^\s;&|<>()$`*?\[\]{}~\\!]*)\s*(?:;|&&|\n)")
+
+
+def _pwd_after_one_cd(bare):
+    """n5 (1 Dec 2026, band-tracks): docker run -v $PWD:/app:ro after a leading `cd /abs;`. The folder $PWD names when the command's first command is one
+    cd to a literal absolute folder that exists (no glob character, no expansion, no ~, no . or .. part), no other cd, pushd or popd word is anywhere in the
+    text (a function body or a quoted program counts, so the reading only ever errs towards refusing), and PWD is never named except as a read ($PWD, ${PWD}).
+    Otherwise None, and $PWD stays a word nothing can place."""
+    m = _LEADING_CD.match(bare)
+    if not m:
+        return None
+    target = m.group(1).rstrip("/")
+    if not target or any(part in (".", "..") for part in target.split("/")) or not os.path.isdir(target):
+        return None
+    if len(re.findall(r"(?<![\w.$-])(?:cd|pushd|popd)(?![\w-])", bare)) != 1:
+        return None
+    if re.search(r"(?<![$\w])(?<!\$\{)PWD", bare):
+        return None  # (OLDPWD and names that only end in PWD are other names: the \w look-behind keeps them out of this)
+    return target
+
+
 DATA_ARG_COMMANDS = {"echo", "printf", "grep", "egrep", "fgrep"}  # commands whose quoted arguments are text and never run (not rg --pre, sed or awk: those can run what they are given; printf only prints its format and words, hub case E60, 29 Nov 2026: "No source edited" in a printf text was read as the source builtin)
 # Issue 307 (Sun 29 Nov 2026): the single-quoted program of sed, awk or jq is blanked too, for this one reading only (the words that could switch a glob option on). A
 # single-quoted word is never read by the shell, and whatever the program runs (awk system(), sed's e) runs in a child that cannot change this shell's options; the
@@ -3537,9 +3558,14 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # cd, pushd, popd, and the commands that start another process in another working folder (env -C, sudo -D, ssh, su -, runuser -l, nsenter -w ..):
     # a relative glob word then starts somewhere the payload's cwd does not say
     # (fifth blind review: find -execdir, chdir and cwd= in an interpreter's code, tmux and screen start a process in another folder too)
-    moves = bool(re.search(r"(?<![\w.-])(?:cd|pushd|popd|env|sudo|doas|su|runuser|ssh|nsenter|chroot|systemd-run|setpriv|machinectl|tmux|screen)(?![\w-])|--chdir|--cwd|-execdir|chdir|cwd", bare))
+    # n5 and n6 (1 Dec 2026, band-tracks; the trace of the real commands shows the word tests/*.test.js of the docker run line): when the command's first command
+    # is the one cd of the whole text, to a literal absolute folder that exists (_pwd_after_one_cd), a relative word starts at THAT folder, which the text says, so it is
+    # judged there like a word under the payload's cwd; the cd is then no move the text leaves unplaced. Any other mover (env, sudo, ssh, a second cd ..) still is.
+    pwd_folder = _pwd_after_one_cd(bare)
+    moves = bool(re.search(r"(?<![\w.-])(?:cd|pushd|popd|env|sudo|doas|su|runuser|ssh|nsenter|chroot|systemd-run|setpriv|machinectl|tmux|screen)(?![\w-])|--chdir|--cwd|-execdir|chdir|cwd",
+                           _LEADING_CD.sub("", bare, 1) if pwd_folder else bare))
     try:
-        base = os.path.realpath(cwd if isinstance(cwd, str) and cwd else os.getcwd())
+        base = os.path.realpath(pwd_folder or (cwd if isinstance(cwd, str) and cwd else os.getcwd()))
     except OSError:
         return True
     home_trusted = not (re.search(r"(?<![$\w{])HOME(?!\w)", bare) or re.search(BUILT_NAME, bare))  # HOME= or export HOME or a built name: $HOME is not the folder it was
@@ -3547,6 +3573,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # a $(..) or backtick span is cut where it holds spaces, so it is also read as one marker word ($S): $(echo /home)/*/?config/.. is $S/*/?config/..
     masked = _mask_substitutions(bare)
     literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None)
+    if pwd_folder and "PWD" not in literal_vars:
+        literal_vars["PWD"] = pwd_folder  # n5: $PWD after one literal leading cd is that folder
     # (a word of the masked text may carry the marker $S for a whole $(..): that is not the variable S, so a word that is only in the masked text never has its
     # variables read as literal paths)
     bare_toks = re.split(r"[\s;&|<>`]+", bare)
