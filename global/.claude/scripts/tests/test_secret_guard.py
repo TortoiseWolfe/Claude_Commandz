@@ -4012,5 +4012,34 @@ class RuleGAssignmentInFrontOfACommand30Nov(Base):
         self.assertEqual(sg._prefix_assignment_words("echo A=$b/x; A=~/x* ls; A=$(date) ls; A=`pwd` ls; A=${b#z} ls; A='x y' ls"), {})
 
 
+class RuleGAssignmentSkipFailsClosed30Nov(Base):
+    """Security review of the case 9 change (30 Nov 2026): the skip trusts split_segments to say which words start a statement. Bash parses a few forms differently
+    (a backslash-newline joins two rows, a ${..} or $(..) or backtick span or a [[ ]] test holds ; and & that split nothing, & inside >& &> <& is no separator), so
+    a word that follows one of them may be an argument, which bash splits and globs. With any of those forms outside single quotes no word is skipped."""
+
+    def words(self, cmd):
+        return sg._prefix_assignment_words(cmd)
+
+    def test_a_continued_row_is_joined_before_the_statements_are_read(self):
+        self.assertEqual(self.words("echo hi \\\nA=$d/x ls"), {})
+        self.assertEqual(self.words("A=$b/x \\\nmake"), {"A=$b/x": 1})
+
+    def test_forms_bash_reads_differently_leave_no_word_skipped(self):
+        for c in ("[[ a == b && A=$d/x ls ]]", "echo ${a:-x; A=$d/x ls}", "echo $(true; A=$d/x ls)", "echo `true; A=$d/x ls`",
+                  "echo hi >& A=$d/x ls", "echo hi >&A=$d/x ls", "echo hi &>/dev/null A=$d/x ls", "cat <&0x A=$d/x ls", "echo \"$(true; A=$d/x ls)\""):
+            self.assertEqual(self.words(c), {}, c)
+
+    def test_a_plain_descriptor_copy_is_no_such_form(self):
+        self.assertEqual(self.words("cd /t && A=$b/x make 2>&1 | tail -4; B=$b/y ls >&2; C=$b/z ls <&0"), {"A=$b/x": 1, "B=$b/y": 1, "C=$b/z": 1})
+
+    def test_forms_inside_single_quotes_are_data_and_change_nothing(self):
+        self.assertEqual(self.words("printf '%s' '$(x) `y` [[ >&' > f; A=$b/x make"), {"A=$b/x": 1})
+
+    def test_a_token_glob_after_each_form_is_still_refused(self):
+        tail = "; shopt -s extglob; A=$d/x cat ~/.config/afa/@(g)mail/token.json"
+        for head in ("[[ a == b ]]", "echo ${a:-x}", "echo $(true)", "echo hi >&2", "echo hi &>/dev/null", "echo hi \\\n there"):
+            self.blocked(head + tail, "G")
+
+
 if __name__ == "__main__":
     unittest.main()

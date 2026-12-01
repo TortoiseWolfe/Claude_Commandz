@@ -3229,6 +3229,32 @@ def _prefix_assignment_words(cmd):
     taken, only at the start of a statement (split_segments reads the quotes), and a spelling that also appears anywhere else in the text is not skipped by the
     caller (it may be an argument: echo A=$b splits)."""
     found = {}
+    cmd = cmd.replace("\\\n", "")  # bash joins a continued row before it reads words; a row split in two here would start a "statement" in the middle of one
+    # fail closed (security review of the case 9 change): outside single quotes, a form that holds ; or & without splitting anything, or a & that is no separator
+    # (a [[ ]] test, ${..} $(..) and backtick spans, >& <& &>), is a place where split_segments and bash can disagree about where a statement starts; no word is skipped
+    unquoted, q, i = [], None, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if ch == "\\" and i + 1 < len(cmd) and q != "'":
+            unquoted.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if q == "'":
+            if ch == "'":
+                q = None
+        elif q == '"':
+            unquoted.append(ch)
+            if ch == '"':
+                q = None
+        elif ch in "'\"":
+            q = ch
+            if ch == '"':
+                unquoted.append(ch)
+        else:
+            unquoted.append(ch)
+        i += 1
+    if q or re.search(r"\[\[|\$\(|`|[<>]&(?!(?:\d+|-)(?![\w.$/~-]))|&>|\$\{[^}]*[;&|\n]|\$\{[^}]*\Z", "".join(unquoted)):
+        return found
     for seg in split_segments(cmd):
         m = _PREFIX_ASSIGNMENTS.match(seg)
         if m:
