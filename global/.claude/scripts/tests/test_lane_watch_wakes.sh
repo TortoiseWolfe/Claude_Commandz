@@ -46,7 +46,9 @@ rm -rf "$su_dir"; rm -f "$rl_dir"/.stepurl-* "$rl_dir"/.stampahead-*
 # 11 Nov 2026: the stamp counts only in one fixed place, the head of line 1 (capital status words, separators, at most one parenthesised group,
 # then the time). A schedule time ("nightly 3:17 AM") and a quoted mail time deep in the line were read as stamps and woke the hub for nothing.
 mkdir -p "$su_dir"
-ah="$(date -d '+11 min' '+%-I:%M %p')"; ah2="$(date -d '+12 min' '+%-I:%M %p')"
+# 40 minutes, not 11: the stamp is computed once and a slow run (1 Dec 2026, a loaded container, 9+ minutes into this part) let the clock
+# catch up to within the 2 minute slack, so the STANDBY case saw no stamp ahead and failed once.
+ah="$(date -d '+40 min' '+%-I:%M %p')"; ah2="$(date -d '+41 min' '+%-I:%M %p')"
 sa_tgt "WORKING $ah | done: 1" "$TMP/sf-1" "fixed place: 'WORKING <time>' ahead is a stamp" named
 sa_tgt "QUEUE EMPTY $ah" "$TMP/sf-2" "fixed place: 'QUEUE EMPTY <time>' ahead is a stamp" named
 sa_tgt "QUEUE EMPTY ($nowt Wed) $ah | x" "$TMP/sf-3" "fixed place: a parenthesised group before the time is allowed (time inside it is not the stamp)" named

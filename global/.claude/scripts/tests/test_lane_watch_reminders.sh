@@ -10,6 +10,7 @@ remind_case() { # remind_case <label> <want yes|no> <idle min> <report line 1> [
   local label=$1 want=$2 got=no
   mkdir -p "$rl_hand"; rl_reset; rm -f "$rl_dir"/.idleremind-*; printf '%s' "none" > "$JOB_FILE"
   printf '%s\n' "$4" > "$rl_hand/report.md"
+  [ -z "${REPORT_TOUCH:-}" ] || touch -d "$REPORT_TOUCH" "$rl_hand/report.md"   # a report written earlier than now
   if [ -n "${5:-}" ]; then printf '%s\n' "$5" > "$RC_PANE"; else job_pane "$3" > "$RC_PANE"; fi
   LANE_WATCH_IDLE_REMIND_MIN="${REMIND_MIN:-20}" rl_watch 95 5 "$TMP/rm-out"
   grep -q '^idle: rl has been idle [0-9]* min and its report line 1 is not QUEUE EMPTY or BLOCKED' "$TMP/rm-out" && got=yes
@@ -42,6 +43,32 @@ remind_case "a word that only starts with HUB (HUBRIS) is still named" yes 90 "H
 remind_case "a word that only contains HUB (GITHUB-PUSH) is still named" yes 90 "GITHUB-PUSH went through"
 remind_case "lower-case 'Hub:' is not a status word, so the lane is named" yes 90 "Hub: please merge"
 remind_case "HUB only later on the line does not count (WORKING ... HUB-ACT)" yes 90 "WORKING 1:00 PM | HUB-ACT comes later"
+# line1_working_until with a fake clock (the midnight cases cannot wait for midnight): the function is lifted out of lane_watch.sh and called directly.
+eval "$(sed -n '/^line1_working_until()/,/^}/p' "$SCRIPT")"
+wu() { # wu <want busy|named> <label> <line1> <now> <mtime>
+  local got=named; line1_working_until "$3" "$(date -d "$4" +%s)" "$(date -d "$5" +%s)" && got=busy
+  if [ "$got" = "$1" ]; then echo "ok   $2"; else echo "FAIL $2: want $1, got $got"; failures=$((failures + 1)); fi
+}
+wu busy "written 11:50 PM, 'about 12:10 AM', at 12:20 AM: busy (past midnight)" "WORKING 11:50 PM | done about 12:10 AM" "2026-12-02 00:20" "2026-12-01 23:50"
+wu named "written 11:50 PM, 'about 12:10 AM', at 12:30 AM: named (grace over)" "WORKING 11:50 PM | done about 12:10 AM" "2026-12-02 00:30" "2026-12-01 23:50"
+wu named "written 7:00 PM, 'about 7:10 PM', read at 8:00 AM next day: named, not silenced until 7:25 PM" "WORKING 7:00 PM | done about 7:10 PM" "2026-12-02 08:00" "2026-12-01 19:00"
+wu busy "written 7:00 PM, 'about 7:10 PM', at 7:20 PM: busy (inside the 15 minute grace)" "WORKING 7:00 PM | done about 7:10 PM" "2026-12-01 19:20" "2026-12-01 19:00"
+wu named "written 12:05 AM still carrying 'about 11:50 PM', at 1:00 AM: named, not silenced a day (blind review round 2)" "WORKING 11:30 PM | done about 11:50 PM" "2026-12-02 01:00" "2026-12-02 00:05"
+wu named "ETA in capitals counts, at 7:30 PM it is named" "WORKING 7:00 PM | ETA 7:10 PM" "2026-12-01 19:30" "2026-12-01 19:00"
+# Peer-inbox 7 Nov (jingles 7:10 and 7:40 PM): WORKING with a finish time ("about H:MM PM") is busy until that time plus 15 minutes, then named.
+wf_fut=$(date -d '+30 min' '+%-I:%M %p'); wf_p5=$(date -d '-5 min' '+%-I:%M %p'); wf_p40=$(date -d '-40 min' '+%-I:%M %p')
+remind_case "WORKING with a finish time 30 minutes ahead is left alone" no 90 "WORKING 1:00 PM | rendering, done about $wf_fut"
+remind_case "WORKING 5 minutes past its finish time is inside the 15 minute grace and left alone" no 90 "WORKING 1:00 PM | expect done about $wf_p5"
+REPORT_TOUCH="-60 min" remind_case "WORKING 40 minutes past its finish time is named" yes 90 "WORKING 1:00 PM | expect done about $wf_p40"
+remind_case "WORKING until a finish time ahead is left alone" no 90 "WORKING 1:00 PM | busy until $wf_fut"
+remind_case "WORKING around a finish time ahead is left alone" no 90 "WORKING 1:00 PM | back around $wf_fut"
+remind_case "a deadline 'by <time>' ahead is not a finish time: still named" yes 90 "WORKING 1:00 PM | client wants it by $wf_fut"
+remind_case "a word that ends in a finish word (standby <time>) is not a finish time: still named" yes 90 "WORKING 1:00 PM | on standby $wf_fut"
+remind_case "'still <time>' (ends in till) is not a finish time: still named" yes 90 "WORKING 1:00 PM | still $wf_fut"
+# The finish time is read on the day the report was written, so a stale line from yesterday does not silence the lane today.
+REPORT_TOUCH="-25 hours" remind_case "a WORKING line written yesterday whose finish clock time is ahead today is still named" yes 90 "WORKING 1:00 PM | done about $wf_fut"
+remind_case "WORKING with only its own stamp (no finish word) is still named" yes 90 "WORKING $wf_p40 | rendering"
+remind_case "a finish time on a line that does not start with WORKING is still named" yes 90 "MERGE Claude_Commandz #1 about $wf_fut"
 # Issue 230 (27 Nov 2026): WAITING ON at the start of line 1 is waiting, like BLOCKED; a WORKING line 1 is still named.
 remind_case "WAITING ON NX-01 on line 1 (stream-push, 26 Nov) is left alone" no 90 "WAITING ON NX-01 | pull the hook, then I carry on"
 remind_case "WAITING ON ear_eval2 part 2 on line 1 (album-studio, 27 Nov) is left alone" no 90 "WAITING ON ear_eval2 part 2 (scoring container) | 11:40 PM"
