@@ -4285,5 +4285,122 @@ class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
         self.allowed("echo hi $(true) # note\nls /tmp \\\n  -l")
 
 
+class RuleGGitRevisionBraceAfterCd1Dec(Base):
+    """Jonathan, 1 Dec 2026 ("why is it blocking our own fucking music"): a harmless git check was refused with the mail-token words. The command made a scratch
+    repository, ran G="git -C $S ..." and later $G rev-list ... "^$($G rev-parse feat/a^{commit})". A variable as the command word ($G) makes a glob option
+    only possible, and after the cd every relative word that holds a glob character and a slash was read as a possible walk into the token folder. The { of the
+    git revision ^{commit} counted as a glob character, but bash expands a brace group only when it holds a comma or a .. : {commit} stays as typed."""
+    SCRATCH = "/tmp/claude-1000/x/scratchpad/leaserepo"
+    CASE = ('S=' + SCRATCH + '; rm -rf "$S"; mkdir -p "$S" && cd "$S" && git init -q -b main . && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m one '
+            '&& git remote add origin git@github.com:Owner/x.git && git checkout -q -b feat/a && LEASE=$(git rev-parse --short HEAD) '
+            '&& git update-ref refs/remotes/origin/feat/a HEAD && G="git -C $S --no-optional-locks"; $G symbolic-ref --short HEAD; $G config --get push.default; echo "pd=$?"; '
+            '$G remote get-url --push origin; $G rev-parse --verify "$LEASE^{commit}"; $G rev-parse --verify "HEAD^{commit}"; '
+            '$G rev-list --max-count=201 "$($G rev-parse $LEASE)" "^$($G rev-parse feat/a^{commit})"; '
+            "$G for-each-ref --contains=\"$($G rev-parse $LEASE)\" --format='%(refname)' refs/remotes/origin/")
+
+    def test_the_refused_check_is_allowed(self):
+        self.allowed(self.CASE)
+
+    def test_the_smallest_shape_is_allowed(self):
+        self.allowed('cd /tmp/r; G="git -C /tmp/r"; $G rev-parse feat/a^{commit}')
+        self.allowed('cd /tmp/r; G=git; $G rev-parse feat/a^{commit} feat/b~2^{tree} HEAD^{} refs/heads/x@{upstream}')
+
+    def test_a_literal_brace_group_is_not_a_glob_with_an_option_named_either(self):
+        self.allowed("shopt -s dotglob; cd /tmp/r; git rev-parse feat/a^{commit}")
+
+    def test_a_brace_group_that_expands_is_still_read_as_a_glob(self):
+        # {a,b} and {1..3} expand, so each part could be a folder: the old refusal stays
+        self.blocked('cd /tmp/r; G=git; $G cat feat/{a,b}/x', "G")
+        self.blocked('cd /tmp/r; G=git; $G cat feat/{1..3}/x', "G")
+
+    def test_a_real_glob_after_a_variable_command_word_and_a_cd_is_still_refused(self):
+        self.blocked('cd /tmp/r; G=git; $G cat feat/*/x', "G")
+        self.blocked('cd /tmp/r; G=git; $G cat feat/?/x^{commit}', "G")
+        self.blocked('cd /tmp/r; G=git; $G cat feat/[ab]/x', "G")
+
+    def test_the_mail_token_folder_is_still_refused_beside_a_brace_word(self):
+        self.blocked('cd ~/.config/afa; G=git; $G rev-parse HEAD^{commit}; cat gmail/token.json', "G")
+        self.blocked('cd /tmp/r; G=git; $G rev-parse HEAD^{commit}; cat ~/.config/afa/gmail/token.json', "G")
+
+
+class RuleGHubTwoFalseRefusalsAfter390(Base):
+    """Hub case 2 of 1 Dec 2026, two false refusals with the mail-token words, saved as rows of the private refusal log.
+    (a) band-tracks: a python3 -I -c program that parses two json files (json.load) and prints a comprehension (`s.items() if ..`). json.load was one of the denied load*
+    words, so the program was never left out of the trigger reading; its `s.items() if` was then read as a bash function definition, which made a glob option possible,
+    and after the cd the word json.load(open(src/game/sound/samples.json))[packs][reed] looked like a glob that climbs to the token folder.
+    (b) sh-secret: a commit message that says "source" switches off the protection of expansions, and then the pattern of N=${U##*/} (a trim pattern, not a path) was
+    read as a glob with a slash after a cd. Both are text bash never globs; every real way to the token folder stays refused."""
+    BAND = ('cd /tmp/x/stage-play--reed-notes; python3 -I -c "\nimport json\ns=json.load(open(\'src/game/sound/samples.json\'))[\'packs\'][\'reed\']\n'
+            'd=json.load(open(\'src/game/performance/count-me-in.json\'))[\'notes\'][\'reed\'][\'list\']\nn=s[\'notes\']\nprint({k:v for k,v in s.items() if k!=\'notes\'})\n'
+            'bad=[k for k,v in n.items() if v.get(\'length_s\',0)<1.3 or \'pitch_cents\' not in v]\nprint(\'short or no pitch:\',bad)\n" | cut -c1-500')
+    SH = ('cd /tmp/x/sweep && U=$(gh issue create -R Owner/Repo -t "E2E setup" -F body.md 2>&1 | tail -1); echo $U; N=${U##*/}; cd /tmp/x/wt && git add a.ts && '
+          'git commit -q -m "E2E global setup: the seed password is no longer a source literal\n\nAdds a guard test.\n\nCo-Authored-By: C <n@example.org>" && git push -q origin br 2>&1 | tail -2')
+
+    def test_the_band_tracks_program_is_allowed(self):
+        self.allowed(self.BAND)
+
+    def test_json_load_and_loads_are_data_reads_in_the_program_test(self):
+        self.assertTrue(sg._python_program_starts_nothing("import json\ns=json.load(open('a.json'))\nprint(s)"))
+        self.assertTrue(sg._python_program_starts_nothing("import json\ns=json.loads('{}')\nprint(s)"))
+
+    def test_every_other_load_word_still_counts_in_the_program_test(self):
+        for body in ("import json\nx=json.load\nprint(x)", "import json\nload=1\nprint(load)", "import json\nprint(json.loadX('a'))", "import json\nx=jjson.load('a')",
+                     "import json\nprint(json.load('a'))\nimport subprocess", "import json\nprint(json.load('a'))\neval('1')", "import pickle\nprint(pickle.load(open('a')))"):
+            self.assertFalse(sg._python_program_starts_nothing(body), body)
+
+    def test_a_program_that_can_start_a_child_is_still_read_as_before(self):
+        base = self.BAND.replace("import json\n", "import json, subprocess\nsubprocess.run(['x'])\n")
+        self.blocked(base, "G")
+        self.blocked(self.BAND.replace("import json\n", "import json\nimport pickle\nx=pickle.load(open('a'))\n"), "G")
+
+    def test_the_sh_secret_commit_is_allowed(self):
+        self.allowed(self.SH)
+
+    def test_the_smallest_trim_shapes_are_allowed(self):
+        self.allowed('cd /tmp/x; U=x; N=${U##*/}; echo "the source"')
+        self.allowed('cd /tmp/x; U=x; N=${U%/*}; echo "the source"')
+        self.allowed('cd /tmp/x; U=x; N=${U#*/}; M=${U%%/*}; echo "the source"')
+
+    def test_a_trim_pattern_does_not_hide_a_real_glob_or_the_token_folder(self):
+        self.blocked('shopt -s dotglob; cd /tmp/x; U=x; N=${U##*/}; cat ~/.config/afa/gmail/token.json', "G")
+        self.blocked('cd /tmp/x; U=x; N=${U##*/}; echo "the source"; cat ~/.config/afa/gmail/token.json', "G")
+        self.blocked('cd /tmp/x; U=x; N=${U##*/}; echo "the source"; cat ${U##*/}/*/gmail/token.json', "G")
+        self.blocked('cd /tmp/x; U=x; N=${U##*/}; echo "the source"; cat */?config/a?a/g?ail/token.json', "G")
+        self.blocked('shopt -s dotglob; cd /tmp/x; U=x; cat ${U##*/}/*/token.json', "G")
+
+
+class RuleGBlockLog(unittest.TestCase):
+    """1 Dec 2026: a rule G refusal leaves one private line with the call it was made from, so a false match that will not repeat by hand can be replayed."""
+    def run_hook(self, payload, log):
+        env = dict(os.environ, SECRET_GUARD_BLOCKS=log, SECRET_GUARD_LOG=log + ".err", HOME=os.path.dirname(log))
+        return subprocess.run([sys.executable, HOOK], input=json.dumps(payload), env=env, capture_output=True, text=True)
+
+    def test_a_refusal_is_logged_privately_and_an_allowed_call_is_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "sub", "blocks.log")
+            r = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/afa/gmail/token.json"}, "cwd": "/tmp"}, log)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("rule G", r.stderr)
+            rows = [json.loads(x) for x in open(log).read().splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["rule"], "G")
+            self.assertEqual(rows[0]["command"], "cat ~/.config/afa/gmail/token.json")
+            self.assertEqual(rows[0]["payload_cwd"], "/tmp")
+            self.assertEqual(oct(os.stat(log).st_mode & 0o777), "0o600")
+            r = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "echo hello"}, "cwd": "/tmp"}, log)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(len(open(log).read().splitlines()), 1)
+
+    def test_the_log_keeps_the_last_hundred_and_a_log_that_cannot_be_written_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "blocks.log")
+            with open(log, "w") as fh:
+                fh.write("\n".join(json.dumps({"n": i}) for i in range(150)) + "\n")
+            self.run_hook({"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/afa/gmail/token.json"}}, log)
+            self.assertEqual(len(open(log).read().splitlines()), 100)
+            r = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/afa/gmail/token.json"}}, "/proc/nope/blocks.log")
+            self.assertEqual(r.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

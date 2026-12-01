@@ -213,6 +213,32 @@ def log_error(msg):
         pass
 
 
+def log_block(payload, res):
+    """Keep what a rule G refusal was made from, so a false match can be replayed exactly (1 Dec 2026: three lanes were refused by rule G in one night, cases E, F and
+    I, on commands that allow when the same installed code is run on them by hand; the difference is in the call, not in the text). One JSON line per refusal in a private
+    file (0600, last 100 lines kept): the time, the rule, the command, the folder it was given and the one the hook stood in, HOME, the python and the arguments of the
+    hook. A command with a literal secret was refused by rule A before rule G is read, so no secret value is in it. Never raises and never changes the answer."""
+    try:
+        if not res or res[0] != "G":
+            return
+        path = os.environ.get("SECRET_GUARD_BLOCKS") or os.path.expanduser("~/.local/share/claude-hooks/secret-guard-blocks.log")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "rule": res[0], "tool": payload.get("tool_name"),
+               "command": str(ti.get("command") or ti.get("file_path") or ti.get("path") or "")[:4000],
+               "payload_cwd": payload.get("cwd"), "getcwd": os.getcwd(), "home": os.environ.get("HOME"),
+               "python": sys.version.split()[0], "executable": sys.executable, "argv": sys.argv[:3]}
+        old = []
+        if os.path.exists(path):
+            with open(path) as fh:
+                old = fh.read().splitlines()[-99:]
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(old + [json.dumps(row)]) + "\n")
+    except Exception:
+        pass
+
+
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
@@ -2338,6 +2364,15 @@ GLOB_OPTION = re.compile("|".join((r"(?<![\w-])(?:dotglob|nocaseglob|extglob|glo
                                    r"(?<![\w.-])shopt\b[^;&|\n]*[$`{*?\[]",
                                    r"(?<![\w.-])(?:bash|sh|zsh|ksh)\b[^;&|\n]*[ \t]-[A-Za-z]*[Oo][ \t]*[^\s;&|]*[$`{*?\[]")))
 EXT_GLOB_GROUP = re.compile(r"[?*+@!]\(")
+# A brace group that bash leaves as typed: {commit} in the git revision HEAD^{commit}, {upstream} in @{upstream}, {} . Bash expands a group only when it holds a
+# top-level comma or a .. sequence, so one with neither (and no brace, $ or backtick inside) is plain text and not a glob character (Jonathan, 1 Dec 2026: a git
+# check with feat/a^{commit} after a cd was refused as a possible walk into the mail token's folder). {a,b}, {1..3}, ${x} and nested groups are not touched.
+LITERAL_BRACE_GROUP = re.compile(r"(?<!\$)\{(?:(?!\.\.)[^{},$`\\])*\}")
+
+
+def glob_char(word):
+    """GMAIL_GLOB.search over word with its literal brace groups taken out: the first glob character of what bash would really treat as a pattern."""
+    return GMAIL_GLOB.search(LITERAL_BRACE_GROUP.sub("", word))
 # In the text with quotes and backslashes removed, a tab written IFS=$'\t' reads as IFS=$t; there (and only there) a $ and t, n or r are the escape, so that
 # ordinary line is not flagged. The raw text is searched with the strict pattern, so a real IFS=$t or IFS=t is still caught.
 _TAB_SPELLING = "|[,:|]*)[ \\t]+"
@@ -2790,7 +2825,9 @@ def _python_program_starts_nothing(prog):
     """True when a python -c program cannot start a child process or run code it builds: every import (import a, b / from a import b) is from a short list of modules
     (os only as os.path, os.environ and a few plain attributes, never aliased), no name with a double underscore, and none of eval, exec, compile, getattr, system, popen,
     spawn, fork, subprocess, importlib, load* and the like appears anywhere in the text (a string that holds one of them counts too: the reading is by words, not by syntax)."""
-    if not prog.isascii() or _PY_DENIED_WORDS.search(prog):
+    # hub case 2 of 1 Dec 2026 (band-tracks): json.load( and json.loads( only parse text into data and run nothing (the imports below are limited to the short list, so
+    # json is the json module); they are the one use of a load* word that is let through. Any other load* word (pickle.load, a bare load, loadlib) still counts.
+    if not prog.isascii() or _PY_DENIED_WORDS.search(re.sub(r"(?<![\w.])json\.loads?(?=\()", "json.parse", prog)):
         return False  # (python reads a name by its NFKC form, so a full-width eval is eval: no non-ASCII character is read at all, security review of the first draft)
     for m in re.finditer(r"(?<![\w.])(import|from)(?![\w])", prog):
         tail = prog[m.end():]
@@ -3454,6 +3491,9 @@ def _prefix_assignment_words(cmd):
     return found
 
 
+_PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -3537,9 +3577,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         if budget < 0:
             return True
         for word, wordq in {(tok, tokq)} | {(tok[i:], tokq[i:]) for i in starts}:
+            # hub case 2 of 1 Dec 2026 (sh-secret, SpokeToWork 145): the pattern of ${name##*/}, ${name%/*}, ${name#x*} is text bash cuts off the value with; it is no glob
+            # of this word and no path. The word is read as ${name}, which still holds its $ and so counts exactly as $name does.
+            word = _PARAM_TRIM.sub(r"${\1}", word)
             if "$" in word and "$" not in wordq:
                 rest_of_word = re.sub(r"\x01\{[^{}]*\}", "", wordq)  # (the inside of a protected ${..} is a parameter pattern, not a glob of this word)
-                if not (GMAIL_GLOB.search(rest_of_word) or EXT_GLOB_GROUP.search(rest_of_word)):
+                if not (glob_char(rest_of_word) or EXT_GLOB_GROUP.search(rest_of_word)):
                     continue  # item 0: every $ of this word is one bash never splits or globs, so with no option named nothing can make it a glob word
             if home_trusted:
                 word = re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", word)  # "$HOME"/repos/*/x is the home folder, as ~ is (unless the command names HOME in some other way)
@@ -3547,12 +3590,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             # is read as that path; every other word with a $ or a backtick counts as it did (security review of the commit after 36d3160)
             substituted = False
             # (a word that also holds a glob is not read this way: its glob can match what the variable's value does not say)
-            if "$" in word and "`" not in word and literal_vars and not from_masked and not (GMAIL_GLOB.search(word) or EXT_GLOB_GROUP.search(word)):
+            if "$" in word and "`" not in word and literal_vars and not from_masked and not (glob_char(word) or EXT_GLOB_GROUP.search(word)):
                 swapped = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)), word)
                 if swapped != word and "$" not in swapped:
                     word, substituted = swapped, True
             # a word with a $ or a backtick counts too (issue 255 review): bash globs an unquoted expansion, so /home/$b is a glob when b holds one
-            if not word or not (substituted or GMAIL_GLOB.search(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):
+            if not word or not (substituted or glob_char(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):
                 continue
             comps = word.split("/")
             # sixth review: an extglob group can match .. (@(..)/@(..)/?config/..), so a part that holds .. beside a ( or ) counts as .. itself
@@ -3562,17 +3605,17 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             if len(comps) > 1 and any(_could_be_dotdot(c) for c in comps):
                 return True
             # (a word with one part only (.[] in a jq filter, .* alone) names no path through ..: it is not read here, the false refusal of the jq filter test of PR 261)
-            if skipdots and len(comps) > 1 and any(c.startswith(".") and GMAIL_GLOB.search(c) for c in comps):
+            if skipdots and len(comps) > 1 and any(c.startswith(".") and glob_char(c) for c in comps):
                 return True  # with globskipdots off a .* or .? component anywhere matches ..
             # a variable can hold the home folder, any parent of the token folder or ..: $d/*/?config/... and /tmp/$u/home/*/?config/... are refused while an
             # option is named, a glob after a variable anywhere in the front; only a glob in the last part ("$OUT"/*.tmp, "$d"/*.json) is the ordinary loop and passes
             var_at = next((i for i, c in enumerate(comps) if "$" in c or "`" in c), None)  # (one pass: a long word is not checked part by part against every later part)
-            if var_at is not None and any(GMAIL_GLOB.search(d) or EXT_GLOB_GROUP.search(d) for d in comps[var_at + 1:-1]):
+            if var_at is not None and any(glob_char(d) or EXT_GLOB_GROUP.search(d) for d in comps[var_at + 1:-1]):
                 return True
             # the glob may come from a variable's value instead (p='*/?config/a?a/g?ail/token.json'; cat $H/$p): a relative word with nothing fixed in front and a
             # glob before its last part, taken from an assignment or a read, is a start nothing here can place
             if ((word != tok or re.search(r"\b(?:read|mapfile|readarray)\b|<<<", bare)) and re.search(r"\$[\w{@*(]", bare)
-                    and (GMAIL_GLOB.search(comps[0]) or EXT_GLOB_GROUP.search(comps[0])) and len(comps) > 1):
+                    and (glob_char(comps[0]) or EXT_GLOB_GROUP.search(comps[0])) and len(comps) > 1):
                 return True
             expanded = _brace_expand(word, BRACE_LIMIT)
             if expanded is None:
@@ -3586,7 +3629,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                     return True  # ~+ ~- ~N and ~name: a folder this text does not say
                 front = []
                 for comp in one.split("/"):
-                    if GMAIL_GLOB.search(comp) or EXT_GLOB_GROUP.search(comp) or "$" in comp or "`" in comp:
+                    if glob_char(comp) or EXT_GLOB_GROUP.search(comp) or "$" in comp or "`" in comp:
                         break
                     front.append(comp)
                 fixed = "/".join(front)
@@ -4236,6 +4279,7 @@ def main():
               "with python3 ~/.claude/scripts/redact_view.py. The cause is in ~/.local/share/claude-hooks/secret-guard.log.", file=sys.stderr)
         return 2
     if res:
+        log_block(payload, res)
         print(res[1], file=sys.stderr)
         return 2
     return 0

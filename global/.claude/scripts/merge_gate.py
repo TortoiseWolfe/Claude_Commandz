@@ -5,10 +5,10 @@ The standing rule: a PR merges on green only when every check passed, none is pe
 eye from `gh pr checks` is how a pending check or a skipped job gets called green. This counts it the same way every time.
 It never merges anything; a lane's safety check refuses `gh pr merge`, so the hub runs the command this prints.
 
-  merge_gate.py PR [-R OWNER/REPO] [--allow-stale]     (default repo: the one the current folder belongs to, as gh decides)
+  merge_gate.py PR [-R OWNER/REPO] [--allow-stale] [--ignore-queue]     (default repo: the one the current folder belongs to, as gh decides)
 
 Prints, in order:
-  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  NEEDS-EAR: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
+  1. the verdict line:  GREEN 2/2 skips 0        or   PENDING 1/2 ...  /  RED ...  /  SKIPS ...  /  STALE: ...  /  NEEDS-EAR: ...  /  WAIT: ...  /  CONFLICT  /  NO CHECKS  /  MERGED  /  CLOSED
   2. the roll-up line:  <h:mm AM> | repo | title (#n) | merge sha | checks | skips      (sha says "not merged yet" until the PR is merged)
   3. only when GREEN and open: the merge command to put under "Hub merges" in report.md
 
@@ -17,7 +17,28 @@ against the base as it is now. When the verdict would be GREEN, the gate reads t
 commit time with the earliest start time among the checks. A tip newer than the checks, or checks with no start time, prints
   STALE: checks started <time>, <base> is now <sha> (<time>); update the branch and let CI run again
 and exits 1 with no merge command. --allow-stale lets a docs-only change through (the hub's call; GREEN prints, with a note that it was
-passed). A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
+passed).
+The merge race (hub, 30 Nov 2026): a moved base is STALE only when what the base gained touches something the pull request depends on:
+a file the PR changes, a test named for one of its files (test_foo.* covers foo.*, test_foo_bar.* covers foo.*), the file a test the PR
+changes covers, or CI and test-harness files (.github/, ci*.sh, Dockerfile and compose files, conftest.py, pyproject.toml, setup.py,
+package.json, lock files, tsconfig, *.config.*, and any helper beside the tests that is not a test itself, like tmpdirs.py or *_common.sh).
+Otherwise it is GREEN with a "note:" line naming the commits, and the merge command prints. A STALE line then adds a "why:" line naming
+the file, the commits and the reason. What the base gained is one GitHub compare call (PR head ... base tip): the commits on the base the
+branch does not hold and a tree diff of their combined files, so no commit date is trusted and a merge commit is seen like any other.
+That is stricter than "after the checks started" when the branch is old (commits the checks already covered count too); update the branch
+and it narrows. It stays STALE as before when it cannot tell: the checks have no start time, GitHub will not list the PR's files (or
+lists 3000) or the compare, 250 commits or 300 files came back (GitHub's caps), or the compare lists no commit. The name match is a
+guess from file names, so a test that imports a file under another name is not seen; the shell and pytest checks of the next push catch
+that, and the hub decides whether that is close enough. A base that cannot be read exits 2. The commit time is the tip's committer date, so a tip pushed late with an old date is not seen, and re-running every job after the base moved gives fresh start times, so that prints GREEN.
+
+One at a time (issue 314, 30 Nov 2026: PR 349 went stale three times as main moved under its CI): when this PR would be GREEN, the gate lists the
+open, non-draft, conflict-free pull requests on the same base (one gh call). If another one is green or pending with none skipped, still fresh
+against the base, and its checks started first (the lower number on a tie), this prints
+  WAIT: pull request #N is ahead of this one ... Merge it first ...
+and exits 1 with no merge command, because merging this one first would make that one stale and cost it another full CI run. Run the gate again
+after it merges. --ignore-queue skips the check (the hub's call). A list gh cannot read prints one line on stderr and does not hold the merge;
+--allow-stale skips the check too, since a PR let through stale has no fresh start to order by. GitHub's own merge queue was not used: this repo's owner is a
+personal account (gh api repos/TortoiseWolfe/Claude_Commandz, owner.type "User", checked 30 Nov 2026), and GitHub offers merge queues on organization-owned repos only.
 
 Sound changes (Jonathan, 30 Nov 2026: "Your ear is the last gate for every sound change. Merge and publish are blocked on both machines until
 the sound check passes and you say yes to one 8-bar clip captured from the real game"): when the verdict would be GREEN and the PR touches
@@ -35,6 +56,7 @@ Test hooks: GH names the gh program; MERGE_GATE_NOW ("9:05 AM") pins the time.
 """
 import argparse
 import datetime
+import fnmatch
 import json
 import os
 import subprocess
@@ -151,6 +173,128 @@ def fetch_base(repo, base):
     return parts[0], parts[1]
 
 
+HARNESS_NAMES = {"ci.sh", "makefile", "conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "setup.py", "pyproject.toml",
+                 "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "pipfile", "pipfile.lock",
+                 "poetry.lock", "uv.lock", ".nvmrc", ".node-version", ".python-version", ".tool-versions", ".dockerignore"}
+HARNESS_GLOBS = ("dockerfile*", "docker-compose*", "compose.*", "compose-*", "requirements*.txt", "tsconfig*.json", "*.config.*", "*.mk")
+TEST_DIRS = {"tests", "test", "__tests__"}
+MANY_FILES = 300  # GitHub's compare lists at most this many files
+MANY_COMMITS = 250  # and at most this many commits
+MANY_PR_FILES = 3000  # and a pull request's file list stops here
+
+
+def is_test(path):
+    parts = path.lower().split("/")
+    base = parts[-1]
+    return (base.startswith(("test_", "test-")) or "_test." in base or ".test." in base or ".spec." in base
+            or any(p in TEST_DIRS for p in parts[:-1]))
+
+
+def subject_key(path):
+    """The name a test or a file is known by: test_lane_watch_x.sh and lane_watch.sh both give 'lane_watch'-style keys; - and . count as _."""
+    stem = path.rsplit("/", 1)[-1].lower().rsplit(".", 1)[0]
+    stem = stem.replace("-", "_").replace(".", "_")
+    for pre in ("test_",):
+        if stem.startswith(pre):
+            stem = stem[len(pre):]
+    for suf in ("_test", "_spec"):
+        if stem.endswith(suf):
+            stem = stem[:-len(suf)]
+    return stem
+
+
+def harness(path):
+    low = path.lower()
+    parts = low.split("/")
+    base = parts[-1]
+    if parts[0] == ".github" or base in HARNESS_NAMES or any(fnmatch.fnmatchcase(base, g) for g in HARNESS_GLOBS):
+        return True
+    if base.startswith("ci") and base.rsplit(".", 1)[-1] in ("sh", "py", "yml", "yaml"):
+        return True
+    # a helper beside the tests (tmpdirs.py, lane_watch_common.sh, a fake server, a run_*.sh) is run by every test around it
+    return any(p in TEST_DIRS for p in parts[:-1]) and not base.startswith(("test_", "test-"))
+
+
+def related(a, b):
+    """True when test and subject names say one covers the other (test_foo_bar.sh covers foo.sh and foo_bar.sh)."""
+    ka, kb = subject_key(a), subject_key(b)
+    if not ka or not kb:
+        return False
+    for t, s in ((ka, kb), (kb, ka)):
+        if t == s or t.startswith(s + "_"):
+            return True
+    return False
+
+
+def relation(pr_paths, path):
+    """Why a file changed on the base branch matters to a pull request (a short phrase), or None when it does not."""
+    if path in pr_paths:
+        return "a file this pull request changes"
+    if harness(path):
+        return "CI or test-harness files"
+    t = is_test(path)
+    for p in pr_paths:
+        if (t or is_test(p)) and related(path, p):
+            return "a test this pull request runs" if t else "a file a test of this pull request covers"
+    return None
+
+
+def gh_lines(args):
+    """Lines of what gh api printed, or None (after saying why on stderr) when it failed."""
+    gh = os.environ.get("GH", "gh")
+    try:
+        r = subprocess.run([gh] + args, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("cannot run gh: %s" % e, file=sys.stderr)
+        return None
+    if r.returncode != 0:
+        print("gh could not read %s: %s" % (args[1] if len(args) > 1 else "?", r.stderr.strip() or "no answer"), file=sys.stderr)
+        return None
+    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+COMPARE_JQ = ('.ahead_by, (.commits | length), (.files | length), '
+              '(.commits[] | "C " + .sha + " " + (.commit.message | split("\\n")[0])), '
+              '(.files[] | "F " + .filename), (.files[] | select(.previous_filename) | "F " + .previous_filename)')
+
+
+def relieve(repo, pr, tip_sha):
+    """The base moved after the checks started. (note, None) when the base's changes the PR's branch does not hold touch nothing
+    this pull request depends on, (None, why) when one does; (None, None) when it cannot be told, which stays STALE (the old rule).
+    One compare call (PR head ... base tip) lists those commits without trusting commit dates and diffs their combined files,
+    so a merge commit or a commit pushed with an old date is seen the same as any other."""
+    starts = [t for t in (when(it.get("startedAt")) for it in pr.get("statusCheckRollup") or []) if t]
+    head = pr.get("headRefOid") or ""
+    if not starts or not head or not tip_sha:
+        return None, None
+    base = pr.get("baseRefName") or "main"
+    mine = gh_lines(["api", "--paginate", "repos/%s/pulls/%s/files" % (repo, pr.get("number")), "--jq",
+                     ".[] | .filename, (.previous_filename // empty)"])
+    if not mine or len(mine) >= MANY_PR_FILES:
+        return None, None
+    got = gh_lines(["api", "repos/%s/compare/%s...%s" % (repo, head, tip_sha), "--jq", COMPARE_JQ])
+    if not got or len(got) < 3:
+        return None, None
+    try:
+        ahead, ncommits, nfiles = int(got[0]), int(got[1]), int(got[2])
+    except ValueError:
+        return None, None
+    commits = [ln[2:].split(None, 1) for ln in got[3:] if ln.startswith("C ")]
+    paths = [ln[2:] for ln in got[3:] if ln.startswith("F ")]
+    if ahead < 1 or ncommits != ahead or len(commits) != ncommits or ncommits >= MANY_COMMITS:
+        return None, None   # nothing to look at, or GitHub cut the list short
+    if nfiles >= MANY_FILES:
+        return None, "why: %d commits on %s change too many files for GitHub to list, so they cannot be ruled out" % (ncommits, base)
+    names = "; ".join("%s %s" % (c[0][:8], (c[1] if len(c) > 1 else "")[:60]) for c in commits)
+    seen = set(mine)
+    for path in paths:
+        what = relation(seen, path)
+        if what:
+            return None, "why: %s changed on %s since this branch (%s) and is %s" % (path, base, names, what)
+    return ("note: %s has %d commit(s) this branch does not hold (%s), but none of them touches a file this pull request changes, "
+            "a test it runs, or CI and test-harness files" % (base, ncommits, names)), None
+
+
 def fetch(number, repo):
     gh = os.environ.get("GH", "gh")
     cmd = [gh, "pr", "view", str(number), "--json", "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,baseRefName,headRefOid"]
@@ -169,6 +313,55 @@ def fetch(number, repo):
     except ValueError:
         print("gh gave something that is not JSON", file=sys.stderr)
         return None
+
+
+def first_start(pr):
+    """The earliest start among a pull request's checks, or None when none says when it started."""
+    starts = [t for t in (when(it.get("startedAt")) for it in pr.get("statusCheckRollup") or []) if t]
+    return min(starts) if starts else None
+
+
+def fetch_open(repo, base):
+    """The open pull requests that target base (a list of dicts), or None after saying why on stderr."""
+    gh = os.environ.get("GH", "gh")
+    cmd = [gh, "pr", "list", "-R", repo, "--state", "open", "--base", base, "--limit", "100",
+           "--json", "number,isDraft,mergeable,statusCheckRollup"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        data = None
+    if not isinstance(data, list):
+        print("queue check skipped: gh could not list the open pull requests of %s" % repo, file=sys.stderr)
+        return None
+    return data
+
+
+def queue_line(repo, pr, tip):
+    """The WAIT line when another open pull request is ahead of this one, else None.
+    Ahead = open, not a draft, no conflict, checks pending or all green with none skipped, and still fresh against the base (stale_line
+    says nothing), and its checks started first (the lower number on a tie). Merging this one first would make that one stale and cost it
+    another full CI run; that is how PR 349 went stale three times on 30 Nov 2026. A list gh cannot read does not hold the merge."""
+    mine = first_start(pr)
+    if mine is None:
+        return None
+    others = fetch_open(repo, pr.get("baseRefName") or "main")
+    ahead = []
+    for o in others or []:
+        if not isinstance(o, dict) or o.get("number") == pr.get("number") or o.get("isDraft"):
+            continue
+        if verdict(o)[0] not in ("GREEN", "PENDING") or stale_line(o, *tip):
+            continue
+        theirs = first_start(o)
+        if theirs is not None and (theirs, o.get("number") or 0) < (mine, pr.get("number") or 0):
+            ahead.append((theirs, o.get("number") or 0))
+    if not ahead:
+        return None
+    first = min(ahead)[1]
+    more = " (%d are ahead; this is the first)" % len(ahead) if len(ahead) > 1 else ""
+    return ("WAIT: pull request #%s is ahead of this one%s: its checks started first and are still fresh against %s. Merge it first; "
+            "merging this one now would make it stale and cost it another full CI run. Run this again after it merges (--ignore-queue skips this check)"
+            % (first, more, pr.get("baseRefName") or "main"))
 
 
 def sound_block(repo, pr):
@@ -198,6 +391,7 @@ def main(argv=None):
     ap.add_argument("pr", type=int)
     ap.add_argument("-R", "--repo", default="")
     ap.add_argument("--allow-stale", action="store_true", help="let a pull request through whose base moved after its checks started (docs-only changes)")
+    ap.add_argument("--ignore-queue", action="store_true", help="do not wait for an open pull request whose fresh checks started earlier")
     a = ap.parse_args(argv)
     pr = fetch(a.pr, a.repo)
     if pr is None:
@@ -205,19 +399,30 @@ def main(argv=None):
     repo = repo_of(pr, a.repo)
     word, line, c, total = verdict(pr)
     stale_note = ""
+    tip = None
     if word == "GREEN":
         tip = fetch_base(repo, pr.get("baseRefName") or "main")
         if tip is None:
             return 2
         stale = stale_line(pr, *tip)
-        if stale and not a.allow_stale:
-            word, line = "STALE", stale
-        elif stale:
+        if stale and a.allow_stale:
             stale_note = "note: --allow-stale was given; %s" % stale[len("STALE: "):]
+        elif stale:
+            stale_note, why = relieve(repo, pr, tip[0])
+            if not stale_note:
+                word, line = "STALE", stale
+                stale_note = why or ""
     if word == "GREEN":
         ear = sound_block(repo, pr)
         if ear:
             word, line = "NEEDS-EAR", ear
+    if word == "GREEN" and not stale_note:
+        # not for --allow-stale: a pull request let through stale has no fresh start to order by
+        wait = queue_line(repo, pr, tip)
+        if wait and not a.ignore_queue:
+            word, line = "WAIT", wait
+        elif wait:
+            stale_note = "note: --ignore-queue was given; %s" % wait[len("WAIT: "):].split(".")[0]
     print(line)
     if stale_note:
         print(stale_note)
