@@ -2502,13 +2502,37 @@ def pure_value(command, seg):
     return seg[0] == "s" or (seg[0] == "d" and "$" not in command[seg[1]:seg[2]])
 
 
-def _wall_file_into_unresolved(operands, dests):
+def _tail_can_name_guarded_file(tail, extra=()):
+    """True when a last path part (quotes already removed) can be the name of a wall file, the no-AI list or a settings*.json, or of one of `extra`: spelled out, as a brace
+    list (`no_ai_wall.{py,sh}`) or as a glob (`no_ai_wal?.py`, `*.py`, `[a-z]*`) that would match one. A list too long to expand counts as a match."""
+    names = {os.path.basename(f) for f in protected_files()} | {"settings.json", "settings.local.json"} | set(extra)
+    cands, complete = _brace_expand(tail)
+    if not complete:
+        return True
+    for c in cands:
+        if c in names or fnmatch.fnmatchcase(c, "settings*.json"):
+            return True
+        if re.search(r"[*?\[]", c) and any(fnmatch.fnmatchcase(n, c) for n in names):
+            return True
+    return False
+
+
+def _wall_file_into_unresolved(operands, dests, recursive=False):
     """True when a copy, move or link names a wall file as a source and its destination holds a variable the text could not resolve (`cp x/no_ai_wall.py $D/`: $D may be
-    the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review)."""
-    names = {os.path.basename(f) for f in protected_files()}
+    the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review).
+    A source counts when its last part can name a wall file, the list or a settings*.json, spelled out or as a brace list or glob; and, for a recursive copy or a move (`recursive`),
+    when it is the wall's own folder or a `.claude` folder, which hold those files. (Review items a to d of PR 389: `mv -t D SRC` is judged by the caller, which passes the
+    folder named by the option as `dests`.)"""
     if not any("$" in _HOME_VAR.sub("", d) for d in dests):
         return False
-    return any(os.path.basename(re.sub(r"[\"'\\]", "", o).rstrip("/")) in names for o in operands if o not in dests)
+    folders = {os.path.basename(wall_dir().rstrip("/")), ".claude"} if recursive else set()
+    for o in operands:
+        if o in dests:
+            continue
+        tail = re.sub(r"[\"'\\]", "", o).rstrip("/").rsplit("/", 1)[-1]
+        if tail in folders or _tail_can_name_guarded_file(tail):
+            return True
+    return False
 
 
 def _var_names_a_guarded_file(a):
@@ -2519,17 +2543,7 @@ def _var_names_a_guarded_file(a):
     judged by its path, so it does not count here (`$HOMEX` is another variable and does). A bare `$W` or a last part that is itself a variable is not judged."""
     if "$" not in _HOME_VAR.sub("", a):
         return False
-    tail = re.sub(r"[\"'\\]", "", a).rstrip("/").rsplit("/", 1)[-1]
-    names = {os.path.basename(f) for f in protected_files()} | {"settings.json", "settings.local.json"}
-    cands, complete = _brace_expand(tail)
-    if not complete:
-        return True
-    for c in cands:
-        if c in names or fnmatch.fnmatchcase(c, "settings*.json"):
-            return True
-        if re.search(r"[*?\[]", c) and any(fnmatch.fnmatchcase(n, c) for n in names):
-            return True
-    return False
+    return _tail_can_name_guarded_file(re.sub(r"[\"'\\]", "", a).rstrip("/").rsplit("/", 1)[-1])
 
 
 _STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "command", "builtin", "exec", "nohup", "env", "sudo", "xargs"}
@@ -2690,7 +2704,7 @@ def bash_writes_guarded(command, cwd):
             reach = places if (recursive or prog == "ln" or every) else [p for p in places if os.path.isfile(p) or os.path.islink(p)]
             if any(lost(d) or _touches(d, base, reach, folders=True, is_dir=bool(targets)) for d in dests):
                 return True
-            if _wall_file_into_unresolved(operands, dests):
+            if _wall_file_into_unresolved(operands, dests, recursive):
                 return True
             continue  # the sources of a copy are only read
         if prog in _FIND_PROGRAMS and any(a in _FIND_WRITE_ACTIONS for a in args):
@@ -2704,7 +2718,7 @@ def bash_writes_guarded(command, cwd):
         if _INLINE_PROGRAM.match(prog) and any(a in ("-c", "-e", "-r", "-E", "--eval") for a in args):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
-        if prog == "mv" and _wall_file_into_unresolved(operands, operands[-1:]):
+        if prog == "mv" and _wall_file_into_unresolved(operands, _copy_targets(prog, args) or operands[-1:], True):
             return True
         if prog in _WRITE_PROGRAMS and any(lost(a) or _touches(a, base, places) for a in operands):
             return True  # `mv ~/.claude/hooks /tmp/x` or `rm -r ~/.claude` unguards the wall as surely as editing a file
