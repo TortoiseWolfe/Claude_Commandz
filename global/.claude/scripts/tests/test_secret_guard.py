@@ -4285,5 +4285,38 @@ class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
         self.allowed("echo hi $(true) # note\nls /tmp \\\n  -l")
 
 
+class RuleGBlockLog(unittest.TestCase):
+    """1 Dec 2026: a rule G refusal leaves one private line with the call it was made from, so a false match that will not repeat by hand can be replayed."""
+    def run_hook(self, payload, log):
+        env = dict(os.environ, SECRET_GUARD_BLOCKS=log, SECRET_GUARD_LOG=log + ".err", HOME=os.path.dirname(log))
+        return subprocess.run([sys.executable, HOOK], input=json.dumps(payload), env=env, capture_output=True, text=True)
+
+    def test_a_refusal_is_logged_privately_and_an_allowed_call_is_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "sub", "blocks.log")
+            r = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/afa/gmail/token.json"}, "cwd": "/tmp"}, log)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("rule G", r.stderr)
+            rows = [json.loads(x) for x in open(log).read().splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["rule"], "G")
+            self.assertEqual(rows[0]["command"], "cat ~/.config/afa/gmail/token.json")
+            self.assertEqual(rows[0]["payload_cwd"], "/tmp")
+            self.assertEqual(oct(os.stat(log).st_mode & 0o777), "0o600")
+            r = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "echo hello"}, "cwd": "/tmp"}, log)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(len(open(log).read().splitlines()), 1)
+
+    def test_the_log_keeps_the_last_hundred_and_a_log_that_cannot_be_written_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "blocks.log")
+            with open(log, "w") as fh:
+                fh.write("\n".join(json.dumps({"n": i}) for i in range(150)) + "\n")
+            self.run_hook({"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/afa/gmail/token.json"}}, log)
+            self.assertEqual(len(open(log).read().splitlines()), 100)
+            r = self.run_hook({"tool_name": "Bash", "tool_input": {"command": "cat ~/.config/afa/gmail/token.json"}}, "/proc/nope/blocks.log")
+            self.assertEqual(r.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
