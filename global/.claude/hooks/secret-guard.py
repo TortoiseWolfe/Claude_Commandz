@@ -1980,6 +1980,8 @@ _DYNAMIC = re.compile(r"[$`*?\[{]")
 _WRAPPERS = frozenset({"sudo", "doas", "env", "nice", "ionice", "nohup", "time", "command", "builtin", "exec", "xargs", "timeout", "stdbuf", "setsid", "!"})
 _CD_WORD =re.compile(r"(?<![\w.-])(?:cd|pushd|chdir)(?![\w-])")
 _SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_C_PROGRAM_RUNNERS = {"flock": r"-[A-Za-z]*c[A-Za-z]*|--command.*", "script": r"-[A-Za-z]*c[A-Za-z]*|--command.*", "su": r"-[A-Za-z]*c[A-Za-z]*|--command.*", "runuser": r"-[A-Za-z]*c[A-Za-z]*|--command.*",
+                       "ssh": r"-[A-Za-z]*c[A-Za-z]*", "env": r"-[A-Za-z]*S[A-Za-z]*|--split-string.*"}  # programs that run the text of a flag with a shell: flock f -c, script -qc, su -c, env -S
 
 
 _CODE_RUNNERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "awk", "gawk", "mawk", "sh", "bash", "dash", "zsh", "ksh"})
@@ -2918,6 +2920,12 @@ def _command_words_plain(raw, subst):
         if not quoted and c in "{}":
             w["brace"] = True
 
+    def seg_end(fr):
+        """A command ends: False when a shell in it got no script file (its program is on stdin, in a here-document or a here-string); then a new command starts."""
+        ok = not (fr.get("shell") and not fr.get("shell_script"))
+        fr["cmdpos"], fr["redir"], fr["shell"], fr["runner"], fr["shell_script"], fr["shell_skip"] = True, False, False, None, False, False
+        return ok
+
     def touch(cf):
         if cf["cur"] is None:
             cf["cur"] = {"v": [], "m": [], "dollar": False, "tick": False, "brace": False, "ext": False}
@@ -2936,10 +2944,33 @@ def _command_words_plain(raw, subst):
             cf["cmdpos"] = True  # a command follows a { wherever it stands: function f { $A$B; } has no ( ) in front of it
             cf["time"] = False
             return True
-        if v.rsplit("/", 1)[-1] in _SHELL_NAMES:
-            cf["shell"] = True  # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here
-        elif cf.get("shell") and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", v):
-            return False  # bash -c 'A=c;B=d;$A$B': a quoted program of a shell, run as code by a shell this reader does not follow
+        name = v.rsplit("/", 1)[-1]
+        if name in _SHELL_NAMES:
+            # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here. A shell runs a program when it gets -c or -s
+            # text, or no script file at all (stdin, a here-document or a here-string): all three leave the text unplain, see the lines below and seg_end
+            cf["shell"], cf["shell_script"], cf["shell_skip"] = True, False, False
+        elif name == "watch":
+            return False  # watch 'A=c;B=d;$A$B; ..' runs its argument with sh -c
+        elif name in _C_PROGRAM_RUNNERS:
+            cf["runner"] = _C_PROGRAM_RUNNERS[name]  # flock f -c 'prog', script -qc 'prog', su -c 'prog', env -S 'prog': a quoted program of a shell
+        elif (cf.get("shell") and not cf.get("shell_script")) or cf.get("runner"):  # (once a shell has its script file, the words after it are that script's own arguments)
+            sv = subst(v) if w["dollar"] else v  # F=-c; bash $F 'prog': the word is read as its value, so the flag tests below see -c
+            if "$" in sv or w["tick"]:
+                return False  # a word that may be a flag, or the script, is built at run time
+            v = sv
+            if cf.get("runner") and re.fullmatch(cf["runner"], v):
+                return False
+            if cf.get("shell"):
+                if cf.get("shell_skip"):
+                    cf["shell_skip"] = False  # the word after -o, +o, -O, +O, --rcfile is that flag's value, no script
+                elif v.startswith("-") or v.startswith("+"):
+                    if re.fullmatch(r"-[A-Za-z]*[cs][A-Za-z]*|--command.*", v):
+                        return False  # bash -c 'A=c;B=d;$A$B': a quoted program of a shell, run as code by a shell this reader does not follow (-s: the program comes on stdin)
+                    cf["shell_skip"] = v in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file")
+                elif v.startswith(("/dev/", "/proc/")):
+                    return False  # sh /dev/stdin, bash /proc/self/fd/0: the program is read from the input, not from a file
+                else:
+                    cf["shell_script"] = True  # bash tests/run.sh: a script file, whose lines are not this text
         if not cf["cmdpos"]:
             return True
         if _ASSIGNMENT_WORD.match(m):
@@ -3049,7 +3080,7 @@ def _command_words_plain(raw, subst):
                 i += 1
         elif ch == "`":
             if top["closer"] == "`":
-                if not finish(top):
+                if not finish(top) or not seg_end(top):
                     return False
                 frames.pop()
             else:
@@ -3063,7 +3094,8 @@ def _command_words_plain(raw, subst):
         elif ch == "\n":
             if not finish(top):
                 return False
-            top["cmdpos"], top["redir"], top["shell"] = True, False, False
+            if not seg_end(top):
+                return False
             i += 1
             if heredocs and len(frames) == 1:
                 for delim, quoted, strip in heredocs:
@@ -3086,7 +3118,8 @@ def _command_words_plain(raw, subst):
         elif ch == ";" or ch == "|":
             if not finish(top):
                 return False
-            top["cmdpos"], top["redir"], top["shell"] = True, False, False
+            if not seg_end(top):
+                return False
             i += 1
         elif ch == "&":
             if not finish(top):
@@ -3095,7 +3128,8 @@ def _command_words_plain(raw, subst):
                 top["redir"] = True
                 i += 3 if raw.startswith("&>>", i) else 2
             else:
-                top["cmdpos"], top["redir"], top["shell"] = True, False, False
+                if not seg_end(top):
+                    return False
                 i += 1
         elif ch in "<>":
             w = top["cur"]
@@ -3131,10 +3165,11 @@ def _command_words_plain(raw, subst):
             if not finish(top):
                 return False
             top["depth"] += 1
-            top["cmdpos"], top["redir"], top["shell"] = True, False, False
+            if not seg_end(top):
+                return False
             i += 1
         elif ch == ")":
-            if not finish(top):
+            if not finish(top) or not seg_end(top):
                 return False
             if top["depth"] > 0:
                 top["depth"] -= 1
@@ -3149,7 +3184,7 @@ def _command_words_plain(raw, subst):
             i += 1
     if len(frames) != 1:
         return False
-    return finish(frames[0])
+    return finish(frames[0]) and seg_end(frames[0])
 _LEADING_ASSIGNMENTS = re.compile(r"\A(?:[ \t]*[A-Za-z_]\w*=[^\s;&|<>()`\\]*[ \t]*(?:;|&&|\n))*")  # NAME=value statements at the very start of the text, each ended by ; && or a newline
 _CD_WORD = re.compile(r"(?<![\w.$-])(?:cd|pushd|popd)(?![\w-])")
 _CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+|\$\{\w+\})(?=\s*(?:;|&&|\|\||\n|\)|$))")
@@ -4030,12 +4065,21 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # stood with one leading cd, and with no cd spelled at all.) Review 4 and the hub's decision: every command word of the text is read (_command_words_plain), with or
     # without a placed cd, and any that may be the word cd leaves the shell where nothing says: unplaced. A variable that is one literal folder ($L/run.sh with L=/abs)
     # can never be the word cd, so it is read as its value first.
+    if not moves and re.search(r"BASH_ALIASES|expand_aliases", bare):
+        moves = True  # BASH_ALIASES[x]=${B}d, shopt -s expand_aliases: an alias is written by an assignment, whose value this text never spells as cd
     if not moves:
         inert = _inert_value_vars(bare)
 
+        # Third blind review (1 Dec 2026): c${A}d; A=x.y; ... reads A as x.y, but at run time A is still empty when the word runs and the word is cd. A variable is read as
+        # its value only when its one assignment stands in the leading block (NAME=value; at the very start, typed the same with and without quotes): that block has run
+        # before any command word does, outside any ( ), after no && or ||, and A=x.y later in the text, in a group or behind a condition never counts.
+        lead_names = set(re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", _LEADING_ASSIGNMENTS.match(bare).group(0)))
+        if lead_names != set(re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", _LEADING_ASSIGNMENTS.match(cmd).group(0))):
+            lead_names = set()
+
         def _read_vars(text):
-            text = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)), text)
-            text = _LITERAL_VAR.sub(lambda m: inert.get(m.group(1) or m.group(2), m.group(0)), text)
+            text = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
+            text = _LITERAL_VAR.sub(lambda m: inert.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
             if cd_info:  # $PWD starts with a / and is never the word cd (a text that sets PWD never has a placed cd: _cd_folders returns None)
                 text = re.sub(r"\$(?:PWD(?!\w)|\{PWD\})", "/pwd", text)
             return text
@@ -4052,7 +4096,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # a $(..) or backtick span is cut where it holds spaces, so it is also read as one marker word ($S): $(echo /home)/*/?config/.. is $S/*/?config/..
     masked = _mask_substitutions(bare)
     # (review 4, non-blocking 4: a cd inside a ( ) or a $( ) leaves the outer shell where it was, so $PWD is then no folder the cd names)
-    cd_in_group = bool(cd_info) and any(bare.count("(", 0, a) > bare.count(")", 0, a) for a, _b in cd_info[1])
+    # (counting ( against ) is not enough: a quoted ")" in front would cancel the "(" of a group, so any ( or ) in front of a cd, quoted or not, declines the binding)
+    cd_in_group = bool(cd_info) and any(re.search(r"[()]", bare[:a]) for a, _b in cd_info[1])
     if cd_info and not cd_in_group and len(set(cd_info[0])) == 1 and "PWD" not in literal_vars:
         literal_vars["PWD"] = cd_info[0][0]  # n5: $PWD after literal cds that all go to one folder is that folder (with more than one, $PWD is judged as a relative word in each)
     # (a word of the masked text may carry the marker $S for a whole $(..): that is not the variable S, so a word that is only in the masked text never has its

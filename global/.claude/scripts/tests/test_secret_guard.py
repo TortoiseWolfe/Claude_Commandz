@@ -4989,8 +4989,45 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                         "function f\n{ $A$B; }\nA=c; B=d; f; shopt -s dotglob; cat */*/*/token.json"):
                 with self.subTest(before + cmd):
                     self.refused(before + cmd)
+        # second security review: a flag built at run time, a program on stdin or in a here-string, and the tools that hand a -c text to a shell
+        for before in ("", "cd @FH@/repos/w1; "):
+            for cmd in ("F=-c; bash $F '%s'" % built,
+                        "bash -\"\"c '%s'" % built,
+                        "echo '%s' | bash" % built,
+                        "echo '%s' | sh -" % built,
+                        "echo '%s' | bash -s" % built,
+                        "echo '%s' | bash -o pipefail" % built,
+                        "bash <<< '%s'" % built,
+                        "flock /tmp/x -c '%s'" % built,
+                        "script -qc '%s' /dev/null" % built,
+                        "watch -n1 '%s'" % built,
+                        "find . -maxdepth 0 -exec sh -c '%s' \\;" % built):
+                with self.subTest(before + cmd):
+                    self.refused(before + cmd)
+        # third blind review: a variable read before it is assigned (or assigned in a group, behind a condition, by ${A:=..}) is empty when the word runs; an alias written
+        # by an assignment; a shell that reads /dev/stdin
+        glob = "shopt -s dotglob; cat */*/*/token.json"
+        for before in ("", "cd @FH@/repos/w1; "):
+            for cmd in ("c${A}d; A=x.y; " + glob,
+                        "c${A}d; A=/tmp/x; " + glob,
+                        "c${A}d; (A=x.y); " + glob,
+                        "false && A=x.y; c${A}d; " + glob,
+                        ": ${A:=d}; c$A; A=x.y; " + glob,
+                        "B=c; BASH_ALIASES[x]=${B}d; shopt -s expand_aliases dotglob\nx\ncat */*/*/token.json",
+                        "shopt -s expand_aliases; " + glob,
+                        "printf x | sh /dev/stdin; " + glob):
+                with self.subTest(before + cmd):
+                    self.refused(before + cmd)
+        # a variable that the leading block assigns is still read as its value
+        for cmd in ("A=x.y; echo c${A}d; ls tests/*.js", "R=https://x.io/p; t(){ echo; }; t $R/1; ls tests/*.js"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case("cd @FH@/repos/w1; " + cmd))
+        # a quoted ) in front of a ( group must not make the group look closed: $PWD is then no folder the cd names
+        with self.subTest("quoted paren"):
+            self.refused("echo ')'; (cd @FH@/repos/w1; :); shopt -s dotglob; cat $PWD/../.conf*/a*/g*/t*.json")
         # a shell that runs a script file, and a word that only looks like a shell flag, are no program text
-        for cmd in ("bash tests/run.sh; ls tests/*.js", "bash -n tests/run.sh; ls tests/*.js", "echo sh -c is a flag; ls tests/*.js"):
+        for cmd in ("bash tests/run.sh; ls tests/*.js", "bash -n tests/run.sh; ls tests/*.js", "echo sh -c is a flag; ls tests/*.js",
+                    "S=tests/run.sh; bash $S; ls tests/*.js", "bash -o pipefail tests/run.sh; ls tests/*.js", "timeout 5 bash tests/run.sh; ls tests/*.js"):
             with self.subTest(cmd):
                 self.assertIsNone(self.run_case("cd @FH@/repos/w1; " + cmd))
 
