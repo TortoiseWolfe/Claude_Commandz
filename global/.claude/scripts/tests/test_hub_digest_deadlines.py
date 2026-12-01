@@ -8,9 +8,11 @@ lanes. The fixed clock is Mon 30 Nov 2026 12:45 PM Eastern, the minute NX-01 lea
 import contextlib
 import io
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -210,6 +212,60 @@ class States(Files):
     def test_missing_file_prints_one_line(self):
         got = dl.deadline_lines(dl.read_deadlines(self.dir / "nope.tsv"), NOW, [], "")
         self.assertEqual(got, ["Deadlines: hub/deadlines.tsv missing, create it from the seed"])
+
+
+class PullFirst(Files):
+    """30 Nov 2026: the tower said "create it from the seed" while origin/main already had the file. The check reads the local copy of
+    origin/main with git ls-tree (no network); git itself is replaced here by a fake run, so no test needs git or a repo."""
+
+    def fake_run(self, stdout="", code=0, exc=None):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if exc:
+                raise exc
+            return subprocess.CompletedProcess(cmd, code, stdout, "")
+        return run, calls
+
+    def section(self, run):
+        with mock.patch.object(dl.subprocess, "run", run):
+            return hd.deadlines_section(self.dir / "deadlines.tsv", NOW, "", "")
+
+    def test_a_file_on_origin_main_but_not_here_says_pull_first(self):
+        run, calls = self.fake_run("deadlines.tsv\n")
+        got = self.section(run)
+        self.assertEqual(got, [dl.PULL_FIRST])
+        self.assertIn("pull first", got[0])
+        self.assertNotIn("create it from the seed", got[0])
+        # a local read of origin/main only: ls-tree, never fetch or pull
+        self.assertEqual(calls[0][:3], ["git", "-C", str(self.dir)])
+        self.assertIn("ls-tree", calls[0])
+        self.assertIn("origin/main", calls[0])
+        self.assertNotIn("fetch", calls[0])
+
+    def test_a_file_on_neither_side_still_says_create_it_from_the_seed(self):
+        run, _ = self.fake_run("")
+        self.assertEqual(self.section(run), [dl.MISSING])
+
+    def test_git_failing_or_missing_still_says_create_it_from_the_seed(self):
+        for run in (self.fake_run("deadlines.tsv\n", code=128)[0], self.fake_run(exc=FileNotFoundError("git"))[0],
+                    self.fake_run(exc=subprocess.TimeoutExpired("git", 10))[0]):
+            self.assertEqual(self.section(run), [dl.MISSING])
+
+    def test_a_file_that_is_here_never_asks_git(self):
+        self.write("deadlines.tsv", tsv(row("a", "2026-12-02T10:00-05:00")))
+        run, calls = self.fake_run("deadlines.tsv\n")
+        got = self.section(run)
+        self.assertNotIn(dl.PULL_FIRST, got)
+        self.assertEqual(calls, [])
+
+    def test_deadline_lines_default_is_unchanged(self):
+        self.assertEqual(dl.deadline_lines(None, NOW, [], ""), [dl.MISSING])
+        self.assertEqual(dl.deadline_lines(None, NOW, [], "", pull_first=True), [dl.PULL_FIRST])
+
+    def test_on_origin_main_is_false_for_a_folder_that_does_not_exist(self):
+        self.assertFalse(dl.on_origin_main(self.dir / "no-such-folder" / "deadlines.tsv"))
 
 
 class Page(Files):
