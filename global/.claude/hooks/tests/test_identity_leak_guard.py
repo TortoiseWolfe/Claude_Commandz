@@ -316,7 +316,10 @@ class Refuses(unittest.TestCase):
                     "import sys, builtins\nre = builtins\nre.compile(open(sys.argv[1]).read(), 'f', 'exec')\n",
                     "import sys\nre = __builtins__\nre.compile(open(sys.argv[1]).read(), 'f', 'exec')\n",
                     "import sys\nregex = globals()['__builtins__']\nregex.compile(open(sys.argv[1]).read(), 'f', 'exec')\n",
-                    "import sys\nclass re:\n    compile = compile\nre.compile(open(sys.argv[1]).read(), 'f', 'exec')\n")):
+                    "import sys\nclass re:\n    compile = compile\nre.compile(open(sys.argv[1]).read(), 'f', 'exec')\n",
+                    "import sys, types\nf = types.FunctionType(types.CodeType, {})\nimport re\nre.compile(sys.argv[1])\n",
+                    "import sys\nm = sys.modules\nimport re\nre.compile(sys.argv[1])\n",
+                    "import sys\nfrom types import CodeType\nimport re\nre.compile(sys.argv[1])\n")):
                 loud = Path(d) / ("alias%d.py" % n)
                 loud.write_text(body)
                 self.assertIsNotNone(verdict(bash("python3 %s %s" % (loud, accounts))), body)

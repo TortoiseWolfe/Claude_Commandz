@@ -113,7 +113,7 @@ STARTS_PROGRAMS = re.compile(
     # (compile( stands for the builtin that builds code, not for re.compile( or regex.compile(, a pattern: 30 Nov 2026, redact_view.py was refused as a program-starter for that)
     r"|\b(?:eval|exec|__import__)\s*\(|(?<!\bre\.)(?<!\bregex\.)\bcompile\s*\(|\bimportlib\b|\brunpy\b|\bchild_process\b|\bspawn(?:Sync)?\s*\("
     # (re and regex count as the pattern modules only while nothing renames or rebinds them: builtins under any name, `as re`, `re =`, `class re`, globals()/setattr/__dict__: security review of #375)
-    r"|\bbuiltins\b|__builtins__|\bas\s+(?:re|regex)\b|\b(?:re|regex)\s*(?::[^=\n]*)?=(?!=)|\b(?:def|class|for|lambda)\s+(?:re|regex)\b|\bglobals\s*\(|\bvars\s*\(|\bsetattr\s*\(|\b__dict__\b"
+    r"|\bbuiltins\b|__builtins__|\bas\s+(?:re|regex)\b|\b(?:re|regex)\s*(?::[^=\n]*)?=(?!=)|\b(?:def|class|for|lambda)\s+(?:re|regex)\b|\bglobals\s*\(|\bvars\s*\(|\bsetattr\s*\(|\b__dict__\b|\bFunctionType\b|\bCodeType\b|\bsys\.modules\b"
     r"|\bexecFile(?:Sync)?\b|\bexecSync\b|\bsystem\s*\(|\bpopen\b|`|%x[\[({]|\bshell_exec\b|\bpassthru\b|\bproc_open\b"
     # a script that can load a file it is handed as code (or reach a program through a loader) is not trusted with data files
     r"|\brequire\b|\bimport\s*\(|\bsys\.path\b|\bexec[lv]p?e?\b|\bpickle\b|\bmarshal\b|\bload_(?:source|module)\b|\bdlopen\b"
