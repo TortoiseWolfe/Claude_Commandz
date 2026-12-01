@@ -2877,6 +2877,7 @@ _RUNTIME_WORD_NAMES = frozenset({"eval", "source", ".", "builtin", "command", "t
 _COMMAND_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time"})  # a command word follows each of these
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_]\w*(?:\[[^\]\0]*\])?\+?=")
 _REDIRECT_OP = re.compile(r"<<<|<>|<&-?|<|>>|>&-?|>\||>")
+_SHELL_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "rbash", "csh", "tcsh", "fish", "busybox"})  # a quoted program given to one with -c is shell code
 
 
 def _brace_list_word(m):
@@ -2931,6 +2932,14 @@ def _command_words_plain(raw, subst):
         if cf["redir"]:
             cf["redir"] = False
             return True
+        if "\0" not in m and v == "{":
+            cf["cmdpos"] = True  # a command follows a { wherever it stands: function f { $A$B; } has no ( ) in front of it
+            cf["time"] = False
+            return True
+        if v.rsplit("/", 1)[-1] in _SHELL_NAMES:
+            cf["shell"] = True  # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here
+        elif cf.get("shell") and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", v):
+            return False  # bash -c 'A=c;B=d;$A$B': a quoted program of a shell, run as code by a shell this reader does not follow
         if not cf["cmdpos"]:
             return True
         if _ASSIGNMENT_WORD.match(m):
@@ -3054,7 +3063,7 @@ def _command_words_plain(raw, subst):
         elif ch == "\n":
             if not finish(top):
                 return False
-            top["cmdpos"], top["redir"] = True, False
+            top["cmdpos"], top["redir"], top["shell"] = True, False, False
             i += 1
             if heredocs and len(frames) == 1:
                 for delim, quoted, strip in heredocs:
@@ -3077,7 +3086,7 @@ def _command_words_plain(raw, subst):
         elif ch == ";" or ch == "|":
             if not finish(top):
                 return False
-            top["cmdpos"], top["redir"] = True, False
+            top["cmdpos"], top["redir"], top["shell"] = True, False, False
             i += 1
         elif ch == "&":
             if not finish(top):
@@ -3086,7 +3095,7 @@ def _command_words_plain(raw, subst):
                 top["redir"] = True
                 i += 3 if raw.startswith("&>>", i) else 2
             else:
-                top["cmdpos"], top["redir"] = True, False
+                top["cmdpos"], top["redir"], top["shell"] = True, False, False
                 i += 1
         elif ch in "<>":
             w = top["cur"]
@@ -3122,7 +3131,7 @@ def _command_words_plain(raw, subst):
             if not finish(top):
                 return False
             top["depth"] += 1
-            top["cmdpos"], top["redir"] = True, False
+            top["cmdpos"], top["redir"], top["shell"] = True, False, False
             i += 1
         elif ch == ")":
             if not finish(top):
@@ -4039,7 +4048,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     budget = 1000000  # characters of words and expanded forms for the whole call: a call that costs more than this is refused, never left to run out the hook's time
     # a $(..) or backtick span is cut where it holds spaces, so it is also read as one marker word ($S): $(echo /home)/*/?config/.. is $S/*/?config/..
     masked = _mask_substitutions(bare)
-    if cd_info and len(set(cd_info[0])) == 1 and "PWD" not in literal_vars:
+    # (review 4, non-blocking 4: a cd inside a ( ) or a $( ) leaves the outer shell where it was, so $PWD is then no folder the cd names)
+    cd_in_group = bool(cd_info) and any(bare.count("(", 0, a) > bare.count(")", 0, a) for a, _b in cd_info[1])
+    if cd_info and not cd_in_group and len(set(cd_info[0])) == 1 and "PWD" not in literal_vars:
         literal_vars["PWD"] = cd_info[0][0]  # n5: $PWD after literal cds that all go to one folder is that folder (with more than one, $PWD is judged as a relative word in each)
     # (a word of the masked text may carry the marker $S for a whole $(..): that is not the variable S, so a word that is only in the masked text never has its
     # variables read as literal paths)

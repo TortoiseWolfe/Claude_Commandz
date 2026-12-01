@@ -4975,6 +4975,32 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
             with self.subTest("plain " + before):
                 self.assertIsNone(self.run_case(before + "run(){ :; }; X='a b' ls tests/*.js; { :; }; ls tests/*.md ./x[0-9] x{a,b}"))
 
+    def test_a_shell_given_a_program_and_a_function_body_are_read_as_code(self):
+        # the security review of 8b56f54: a quoted program of bash -c, and the body of function NAME { ... } (no ( ) in front of the brace), run a built cd word too
+        built = "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"
+        for before in ("", "cd @FH@/repos/w1; "):
+            for cmd in ("bash -c '%s'" % built,
+                        'bash -c "A=c;B=d;\\$A\\$B; shopt -s dotglob; cat */*/*/token.json"',
+                        "timeout 5 bash -c '%s'" % built,
+                        "/bin/sh -c '%s'" % built,
+                        "bash -lc '%s'" % built,
+                        "xargs -I{} zsh -c '%s'" % built,
+                        "function f { $A$B; }; A=c; B=d; f; shopt -s dotglob; cat */*/*/token.json",
+                        "function f\n{ $A$B; }\nA=c; B=d; f; shopt -s dotglob; cat */*/*/token.json"):
+                with self.subTest(before + cmd):
+                    self.refused(before + cmd)
+        # a shell that runs a script file, and a word that only looks like a shell flag, are no program text
+        for cmd in ("bash tests/run.sh; ls tests/*.js", "bash -n tests/run.sh; ls tests/*.js", "echo sh -c is a flag; ls tests/*.js"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case("cd @FH@/repos/w1; " + cmd))
+
+    def test_pwd_after_a_cd_inside_a_group_is_not_the_folder_the_cd_names(self):
+        # review 4, non-blocking 4: (cd w1) leaves the outer shell in the payload's folder, so $PWD there still is that folder, and w1/../.config is not it
+        self.refused("(cd @FH@/repos/w1; :); cat $PWD/../.conf*/a*/g*/t*.json")
+        self.refused("x=$(cd @FH@/repos/w1; pwd); cat $PWD/../.conf*/a*/g*/t*.json")
+        # (a cd can fail, so the payload's own folder is always a base too: with no group the same word is refused as well)
+        self.refused("cd @FH@/repos/w1; cat $PWD/../.conf*/a*/g*/t*.json")
+
     def test_a_cd_with_its_target_on_the_next_line_is_no_placed_cd(self):
         # review 4, B1: cd followed by a newline is a bare cd (the home folder); the target on the next line runs as a command
         for cmd in ("cd\n@FH@/repos/w1\nshopt -s dotglob\ncat */*/*/token.json",
