@@ -76,6 +76,24 @@ class AssignmentAfterAPipeline(base.Fixture):
         self.refused("git status 2>&1|tail -1\nL=%s\ncat x | L=%s; cd $L; echo x > no_ai_wall.py" % (safe, wall))
         self.refused("git status 2>&1|tail -1\nL=%s\nif true; then L=%s; fi; cd $L; echo x > no_ai_wall.py" % (safe, wall))
 
+    def test_a_connector_assignment_that_would_move_the_folder_is_not_recorded(self):
+        """Blind review: the safe value comes AFTER the wall's, behind a connector. Recorded, `L=<safe>` would replace the wall's value and the cd would leave the wall
+        in the text the check reads, while bash (where the && or || did not run the assignment) cds into it."""
+        wall = w.wall_dir()
+        safe = self.lane
+        for conn in ("false &&", "true ||", "sleep 1 &", "cat x |"):
+            self.refused("git status 2>&1|tail -1\nL=%s\n%s L=%s; cd $L; echo x > no_ai_wall.py" % (wall, conn, safe))
+        self.refused("git status 2>&1|tail -1\nL=%s\nfalse &&\nL=%s\ncd $L; echo x > no_ai_wall.py" % (wall, safe))
+
+    def test_a_subshell_or_substitution_that_reassigns_a_name_reads_the_inner_value(self):
+        """Blind review: `(W=<wall>; cd $W; ...)` ran the substitution with the OUTER W before the inner assignment dropped it, so the cd read as the safe folder."""
+        wall = w.wall_dir()
+        safe = self.lane
+        self.refused("git status|tail -1\nW=%s; (W=%s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("git status|tail -1\nW=%s; X=$(W=%s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("W=%s; (W=%s; cd $W; echo x > no_ai_wall.py)" % (safe, wall))
+        self.refused("W=%s; `W=%s; cd $W; echo x > no_ai_wall.py`" % (safe, wall))
+
     def test_an_unknown_name_after_a_pipeline_keeps_the_folder_unresolved(self):
         wall = w.wall_dir()
         self.refused("git status 2>&1|tail -1\nS=$W/x; cd $S; echo x > no_ai_wall.py", cwd=wall)

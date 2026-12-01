@@ -758,6 +758,12 @@ def _resolve_vars(command):
     cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
     head, tail = command[:cut], command[cut:]
     for text, sep in _split_statements(head):
+        if re.search(r"[()`]", text):
+            # blind review of this change: a subshell or substitution may assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`), and _split_statements
+            # keeps the whole ( .. ) as one statement, so the outer value must not be written into it before the inner assignment drops the name
+            for name in list(known):
+                if re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", text)):
+                    del known[name]
         s = _subst(text, known)
         # An assignment is recorded only when it runs in the shell itself, every time: the statement before it did not end in && || | or & (1 Dec 2026, the
         # sound-gate lane: `git status 2>&1|tail -1` on line one made every later assignment unknown, `cd $L` then landed nowhere the wall could read, and a
