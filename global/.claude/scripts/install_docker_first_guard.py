@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Install the Docker-first guard hook on this machine: one file copied, one settings entry added. Nothing else.
-Use when: a person turns the Docker-first guard on or off on a machine (never a repo-wide hook or script sync).
+"""Install the Docker-first guard hook on this machine: one file copied, one settings entry added, and every already-live hook that git says is only an older copy refreshed.
+Use when: a person turns the Docker-first guard on or off on a machine, or brings the live guards up to the merged main (never a blind repo-wide hook sync).
 
 Jonathan's rule (18 Nov 2026): "always Docker first! for all our projects". This puts the hook that enforces it in place.
 
@@ -10,15 +10,27 @@ A person runs it in a terminal, from a checkout of this repo that has the merged
   python3 global/.claude/scripts/install_docker_first_guard.py --uninstall  the off switch: remove the entry, then the file
   python3 global/.claude/scripts/install_docker_first_guard.py --dry-run    say what would change, change nothing
 
-It does exactly two things, in this order, and is on purpose NOT part of any repo-wide hook or script sync (install_global.py,
-install_scripts.py): the public repo was scrubbed, and a whole-folder sync could arm other live guards with placeholder text.
+It does three things, in this order, and is on purpose NOT part of any repo-wide hook or script sync (install_global.py,
+install_scripts.py): the public repo was scrubbed, and a whole-folder sync could arm other live guards with placeholder text. Step 3
+copies other hooks, so what protects against that is the git-history rule below plus a placeholder check on the new bytes, not the
+narrowness of the command.
   1. copies hooks/docker-first-guard.py (the file beside this script's own folder) to ~/.claude/hooks/ FIRST, because a settings
      entry that points at a missing file makes every Bash call fail;
   2. merges one PreToolUse entry (matcher "Bash") into ~/.claude/settings.json: the JSON is parsed, the entry added only if its
      command is not already there, and the file written back with its own indent. A settings file that is not valid JSON is
      left alone and the run stops.
+  3. (one run installs every fixed guard) refreshes each other hook under global/.claude/hooks/ (.py or .sh) that is ALREADY live in
+     ~/.claude/hooks/ and differs from the repo file, but only when the checkout stands exactly at origin/main (otherwise the whole step
+     is skipped with a warning) and the hook passes these checks: the repo file is clean against HEAD; the live copy equals some earlier
+     committed version of that same path (a live copy that matches no commit is a live-only edit); the live copy is not a symlink; and
+     the new bytes carry no scrub placeholder text (@example.com, REDACTED, <redacted, PLACEHOLDER) that the live copy did not have
+     (a scrub commit after real values would otherwise pass the history rule). A hook that fails a check is SKIPPED with a warning and
+     never overwritten. A hook that is not live is never added, and docker-first-guard.py keeps its own flow above. No settings entry
+     changes (these hooks are already registered). --hooks-src none turns this step off.
 Then it proves the result by running the registered command the way Claude Code does (a Bash payload on stdin, an empty HOME so no
-exemption file can matter): "npm --version" must pass and "npm ci" must be refused with the quoted rule. The last line is
+exemption file can matter): "npm --version" must pass and "npm ci" must be refused with the quoted rule. Each refreshed hook must then
+be byte-equal to the repo file and compile (bash -n for .sh); secret-guard.py is also run as Claude Code runs it (python3 -I, empty
+HOME): "ls -la" must pass and "cat ~/.config/afa/gmail/token.json" must be refused. The last line is
 "PASS ..." or "FAIL <exact reason>". On a failure after a change it puts both files back from the backup it took first.
 Backups and an undo.sh go to ~/.claude/state/docker-first-guard-backups/<stamp>/.
 
@@ -185,10 +197,132 @@ def plan_state(home):
     return hook, os.path.join(home, "settings.json"), read_bytes(hook), read_bytes(os.path.join(home, "settings.json"))
 
 
-def backup(home, stamp, hook_before, settings_before):
+def git_bytes(repo, *args):
+    r = subprocess.run(["git", "--literal-pathspecs", "-C", repo] + list(args), capture_output=True, timeout=30)  # a file name with * or [ in it is that name, not a pattern
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()[:150]}")
+    return r.stdout
+
+
+def repo_not_ready(repo):
+    """None when the checkout stands exactly at origin/main (the merged state the README tells a person to install from), else why the phase is skipped.
+    A branch with a fix not yet merged, or a main that was never fetched, must not push its files into the live hooks."""
+    try:
+        head = git_bytes(repo, "rev-parse", "HEAD").strip()
+        origin = git_bytes(repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/main").strip()
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return "this checkout has no origin/main to compare with (run: git fetch origin main)"
+    if head != origin:
+        return "this checkout is not at origin/main (run: git fetch origin main, then check out origin/main)"
+    return None
+
+
+def introduces_placeholders(new, before):
+    """True when the new bytes hold scrub placeholder text (PLACEHOLDER_RE) that the live copy did not have. Counted, not just searched: secret-guard.py itself
+    names REDACTED and PLACEHOLDER, so a hit the live copy already carries is no sign of a scrub; a scrub commit that follows real values would add one."""
+    def count(data):
+        out = {}
+        for m in PLACEHOLDER_RE.finditer(data):
+            k = m.group(0).lower()
+            out[k] = out.get(k, 0) + 1
+        return out
+    have = count(before)
+    return any(n > have.get(k, 0) for k, n in count(new).items())
+
+
+def hook_skip_reason(repo, path, live_bytes):
+    """None when a live hook may be refreshed from the repo file at path, else why not. Rules from git, nothing guessed:
+    the repo file is clean against HEAD (no edit that was never committed), and the live copy equals some committed version of that same
+    path (so it is an older copy of the file, never a live-only edit that a refresh would destroy). A commit that deleted the path in
+    between has no file to compare and is passed over."""
+    if not repo:
+        return "no git checkout found beside the hooks folder"
+    try:
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(repo))
+        if git_bytes(repo, "status", "--porcelain", "--", rel).strip():
+            return "the repo copy has changes that are not committed"
+        for h in git_bytes(repo, "log", "-n", "300", "--format=%H", "--", rel).decode().split():
+            try:
+                if git_bytes(repo, "show", f"{h}:{rel}") == live_bytes:
+                    return None
+            except RuntimeError:
+                continue  # that commit deleted the file
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        return f"git could not say ({e})"
+    return "the live copy matches no committed version of the file (a live-only edit); not overwritten"
+
+
+def plan_hooks(home, hooks_src, repo):
+    """(todo, notes): every tracked hook file (.py or .sh) that is live under home/hooks and differs from the repo file and passes hook_skip_reason."""
+    todo, notes = [], []
+    if not hooks_src or not os.path.isdir(hooks_src):
+        return todo, notes
+    if repo:
+        why = repo_not_ready(repo)
+        if why:
+            notes.append(f"other hooks: SKIPPED, {why}")
+            return todo, notes
+    for name in sorted(os.listdir(hooks_src)):
+        path = os.path.join(hooks_src, name)
+        if name == HOOK_NAME or not name.endswith((".py", ".sh")) or not os.path.isfile(path):
+            continue
+        live = os.path.join(home, "hooks", name)
+        before = read_bytes(live)
+        if before is None:
+            continue  # not live on this machine: nothing to refresh, and this run adds no new hook
+        new = read_bytes(path)
+        if new == before:
+            continue
+        if os.path.islink(live):
+            notes.append(f"hook {name}: SKIPPED, the live copy is a symlink (a refresh would replace the link, not the file it points to)")
+            continue
+        if introduces_placeholders(new, before):
+            notes.append(f"hook {name}: SKIPPED, the repo copy carries placeholder text the live copy does not have (a scrubbed copy); not overwritten")
+            continue
+        why = hook_skip_reason(repo, path, before)
+        if why:
+            notes.append(f"hook {name}: SKIPPED, {why}")
+            continue
+        todo.append({"name": name, "live": live, "before": before, "new": new, "mode": os.stat(live).st_mode & 0o777})
+    return todo, notes
+
+
+def smoke_hook(item, home):
+    """None when the refreshed hook works, else the exact failure. secret-guard.py is run the way Claude Code runs it (python3 -I, an empty HOME):
+    "ls -la" must pass and a read of the mail token's folder must be refused. Any other hook: byte-equal, and it must compile (bash -n for .sh)."""
+    name, live = item["name"], item["live"]
+    if read_bytes(live) != item["new"]:
+        return f"{name}: the file on disk is not the repo file"
+    if name.endswith(".sh"):
+        r = subprocess.run(["bash", "-n", live], capture_output=True, text=True, timeout=20)
+        return None if r.returncode == 0 else f"{name}: bash -n failed: {r.stderr.strip()[:200]}"
+    try:
+        compile(item["new"], name, "exec")
+    except (SyntaxError, ValueError) as e:
+        return f"{name}: does not compile: {e}"
+    if name != "secret-guard.py":
+        return None
+    with tempfile.TemporaryDirectory(prefix="dfg-smoke-") as scratch:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": scratch}
+        for text, want in (("ls -la", 0), ("cat ~/.config/afa/gmail/token.json", 2)):
+            payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": text}, "cwd": scratch})
+            try:
+                r = subprocess.run([sys.executable, "-I", live], input=payload, capture_output=True, text=True, env=env, timeout=20)
+            except subprocess.TimeoutExpired:
+                return f'{name} smoke "{text}": no answer in 20 seconds'
+            if r.returncode != want:
+                return f'{name} smoke "{text}": exit {r.returncode}, wanted {want}; stderr: {r.stderr.strip()[:200]}'
+    return None
+
+
+def backup(home, stamp, hook_before, settings_before, extras=()):
     folder = os.path.join(home, "state", "docker-first-guard-backups", stamp)
     os.makedirs(folder, exist_ok=True)
-    lines = ["#!/bin/sh", "# puts back the two files this run touched", "set -e"]
+    lines = ["#!/bin/sh", "# puts back the files this run touched", "set -e"]
+    for item in extras:  # the other hooks refreshed in the same run
+        keep = os.path.join(folder, "hooks", item["name"])
+        write_atomic(keep, item["before"], item["mode"])
+        lines.append(f'cp -p "{keep}" "{item["live"]}"')
     hook, settings = os.path.join(home, "hooks", HOOK_NAME), os.path.join(home, "settings.json")
     if hook_before is not None:
         write_atomic(os.path.join(folder, HOOK_NAME), hook_before)
@@ -214,7 +348,7 @@ def restore(hook, settings_path, hook_before, settings_before):
         write_atomic(settings_path, settings_before)
 
 
-def install(home, source, dry):
+def install(home, source, dry, hooks_src=None, repo=None):
     src = read_bytes(source)
     if src is None:
         raise Stop(f"the hook file is missing: {source}")
@@ -229,28 +363,47 @@ def install(home, source, dry):
     copy_needed = hook_before != src
     print(f"hook file:      {'copy to ' + hook if copy_needed else 'already current at ' + hook}")
     print(f"settings entry: {'add to ' + settings_path if added else 'already registered in ' + settings_path}")
+    todo, notes = plan_hooks(home, hooks_src, repo)
+    for item in todo:
+        print(f"other hook:     refresh {item['live']} from the repo copy")
+    for note in notes:
+        print(note)
     if dry:
         return "DRY-RUN nothing changed"
     folder = None
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     try:
-        if copy_needed or added:
-            folder = backup(home, stamp, hook_before, settings_before)
+        if copy_needed or added or todo:
+            folder = backup(home, stamp, hook_before, settings_before, todo)
         if copy_needed:
             write_atomic(hook, src, 0o755)  # the file first: an entry that points at nothing breaks every Bash call
         elif hook_before is not None:
             os.chmod(hook, 0o755)
         if added:
             write_atomic(settings_path, dump(new_settings, settings_before))
+        for item in todo:  # no settings entry is needed: these hooks are already registered and live
+            write_atomic(item["live"], item["new"], item["mode"])
         failure = smoke(home, parse_settings(read_bytes(settings_path), settings_path))
-    except Stop:
-        raise
+        for item in todo:
+            failure = failure or smoke_hook(item, home)
     except Exception as e:
-        failure = f"{type(e).__name__}: {e}"
+        failure = str(e) if isinstance(e, Stop) else f"{type(e).__name__}: {e}"
     if failure:
-        restore(hook, settings_path, hook_before, settings_before)
-        raise Stop(f"{failure}; both files put back" + (f" (backup {folder})" if folder else ""), 1)
-    return f"PASS the guard is installed and refuses host npm ci" + (f" (backup {folder})" if folder else " (nothing needed changing)")
+        # every put-back is tried on its own: one that fails must not leave the rest of the hooks as the failed run wrote them
+        undo = [lambda: restore(hook, settings_path, hook_before, settings_before)]
+        undo += [(lambda it=item: write_atomic(it["live"], it["before"], it["mode"])) for item in todo]
+        problems = []
+        for step in undo:
+            try:
+                step()
+            except Exception as e:
+                problems.append(f"{type(e).__name__}: {e}")
+        if problems:
+            where = f"{folder}/undo.sh" if folder else "the backup"
+            raise Stop(f"{failure}; NOT every file was put back ({'; '.join(problems)}); run sh {where}", 1)
+        raise Stop(f"{failure}; all files put back" + (f" (backup {folder})" if folder else ""), 1)
+    extra = f"; {len(todo)} other hook(s) refreshed: {', '.join(i['name'] for i in todo)}" if todo else ""
+    return f"PASS the guard is installed and refuses host npm ci{extra}" + (f" (backup {folder})" if folder else " (nothing needed changing)")
 
 
 def uninstall(home, dry):
@@ -286,12 +439,24 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--home", default=os.path.expanduser("~/.claude"), help="the folder to install into (default ~/.claude)")
     ap.add_argument("--source", default=os.path.join(here, "..", "hooks", HOOK_NAME), help="the hook file to copy")
+    ap.add_argument("--hooks-src", default=None, help="the repo's hooks folder whose already-live, changed hooks are refreshed too "
+                    "(default: the hooks folder beside this script, only when --source is not given; 'none' turns the phase off)")
     ap.add_argument("--uninstall", action="store_true", help="the off switch: remove the entry, then the file")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     home = os.path.abspath(os.path.expanduser(a.home))
+    hooks_src = a.hooks_src
+    if hooks_src is None and a.source == ap.get_default("source"):
+        hooks_src = os.path.join(here, "..", "hooks")
+    hooks_src = None if hooks_src in (None, "none") else os.path.abspath(hooks_src)
+    repo = None
+    if hooks_src and os.path.isdir(hooks_src):
+        try:
+            repo = git_bytes(hooks_src, "rev-parse", "--show-toplevel").decode().strip() or None
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            repo = None
     try:
-        line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run)
+        line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo)
     except Stop as e:
         print(f"FAIL {e}")
         return e.code
