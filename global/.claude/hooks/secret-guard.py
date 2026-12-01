@@ -2507,9 +2507,11 @@ def _could_be_dotdot(c):
 _LITERAL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 
 
-def _literal_path_vars(bare):
+def _literal_path_vars(bare, home=None):
     """Variables that the command assigns exactly once, to a literal absolute path (no glob character, no expansion, no ~, no . or .. part, not HOME),
-    and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes."""
+    and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes.
+    home: the home folder to read a leading ~/ as (hub case 8, 30 Nov 2026: L=~/.claude/scripts/lane.sh; $L --send ...), given only when the command does not
+    change HOME; bash expands that ~ when it assigns, so the value is the same literal path."""
     values = {}
     counts = {}
     for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=([^\s;&|<>()]*)", bare):
@@ -2518,6 +2520,8 @@ def _literal_path_vars(bare):
         values[name] = m.group(2)
     result = {}
     for name, value in values.items():
+        if home and value.startswith("~/"):
+            value = home.rstrip("/") + value[1:]
         if counts[name] != 1 or name == "HOME" or not value.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", value):
             continue
         if any(part in (".", "..") for part in value.split("/")):
@@ -3114,7 +3118,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     budget = 1000000  # characters of words and expanded forms for the whole call: a call that costs more than this is refused, never left to run out the hook's time
     # a $(..) or backtick span is cut where it holds spaces, so it is also read as one marker word ($S): $(echo /home)/*/?config/.. is $S/*/?config/..
     masked = _mask_substitutions(bare)
-    literal_vars = _literal_path_vars(bare)
+    literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None)
     # (a word of the masked text may carry the marker $S for a whole $(..): that is not the variable S, so a word that is only in the masked text never has its
     # variables read as literal paths)
     bare_toks = re.split(r"[\s;&|<>`]+", bare)
@@ -3225,12 +3229,19 @@ def _join_continuations(cmd):
 def gmail_credential_use(cmd, cwd=None):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     cmd = _join_continuations(cmd)
-    if _glob_option_reaches_folder(cmd, cwd):
+    split = split_data_heredocs(cmd)
+    # Hub case 8 (30 Nov 2026): the body of a plain prose file write (cat >> job.md <<'EOF', nothing else in the command touches the file) is stored, never read or
+    # run, so a glob option NAMED in its prose ("the 367 extglob fix", a markdown span with env -C in it) does not arm the glob check; the first reading here is of the
+    # command with those bodies left out. Every other body, and a command without one, is read exactly as before.
+    first = cmd
+    if any(isinstance(b, NoteBody) for b in split[1]):
+        first = split[0] + "".join("\n" + str(b) for b in list(split[1]) + list(split[2]) if not isinstance(b, NoteBody))
+    if _glob_option_reaches_folder(first, cwd):
         return "folder"
     whole = gmail_norm(cmd)
     if re.search(r"gmail_api\.py|redact_view\.py", whole) and GMAIL_ENV_INJECT.search(whole):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
-    cmd, bodies, opaque, send_cmd = split_data_heredocs(cmd)
+    cmd, bodies, opaque, send_cmd = split
     # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
     if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"

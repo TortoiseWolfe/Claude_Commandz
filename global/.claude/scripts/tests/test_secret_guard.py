@@ -3784,5 +3784,45 @@ class Issue351ViewerPipelineAndProse(Base):
         self.allowed(v + " | tail -c 100")
 
 
+class RuleGHubProseAndScriptVariable30Nov(Base):
+    """Hub case 8 of 30 Nov 2026 (Claude_Commandz, job-30nov-night.md): three of the tower hub's own commands were refused for words in their prose, and none read
+    or copied the token folder. (1) Two lane.sh --send messages in one call: the script path is held in a variable (L=~/.claude/scripts/lane.sh; $L --send ...), the
+    text says "extglob" and "env", and a $ word with an option named and a word like env in the text was refused (the $L could hold a glob, and env could start the
+    command in another folder). (2) A cat >> job.md <<'EOF' heredoc whose prose said "extglob" and "env -C" in a markdown span: the backtick span of the prose was read
+    as a command substitution. Fixed at the cause: a variable assigned once to a literal ~/ path is that path (as an absolute one already was), and the body of a plain
+    prose file write is not read for glob option names, as it is not read for the token folder's name."""
+    TOKEN_GLOB = "~/.config/afa/g*/t*"
+    LANE = "~/.claude/scripts/lane.sh"
+    SEND = ("L=" + LANE + "; $L --send rule-g \"Hub: add it as case 7: the -C word only widens the folder set when the program really is env; git -C and make -C are allowed, "
+            "and env -C into the wall folder reading the list must still be refused. Then cases 1, 2, 3, 6.\" 2>&1 | tail -1; $L --send hub-jobs \"Hub: commit the 367 "
+            "extglob fix from inside the worktree without -C, each its own command. If any step is refused, stop and write BLOCKED.\" 2>&1 | tail -1")
+    NOTES = ("cat >> /home/u/.claude/state/lanes/x/job.md <<'EOF'\n\n## Case 7, the misread\nThe `-C` word should widen the folder set only when the program runs there with it "
+             "(env -C); `git -C DIR add FILE` and `make -C DIR` are allowed. The 367 extglob fix is separate.\nEOF\n"
+             "cat > /home/u/.claude/state/lanes/y/job-e.md <<'EOF'\n# item e\nCommit the 367 extglob fix from inside the worktree, without `-C` (not env -C).\nEOF\necho ok")
+
+    def test_the_two_hub_send_messages_with_the_script_in_a_variable_are_allowed(self):
+        self.allowed(self.SEND)
+
+    def test_the_two_job_file_appends_with_prose_naming_an_option_are_allowed(self):
+        self.allowed(self.NOTES)
+
+    def test_a_variable_holding_a_glob_or_the_config_folder_is_still_read(self):
+        self.blocked("shopt -s extglob; D=~/.config; cat $D/afa/g*/t*", "G")
+        self.blocked("shopt -s extglob; D=~/.config; cd $D; cat afa/g*/t*", "G")
+        self.blocked("L=~/.claude/scripts/lane.sh; shopt -s extglob; $L --send x hi; cat " + self.TOKEN_GLOB, "G")
+        self.blocked("HOME=/tmp/x; L=~/.claude/scripts/lane.sh; shopt -s extglob; cd ..; cat " + self.TOKEN_GLOB, "G")
+        self.blocked("L=~/.claude/scripts/lane.sh; L=~/.config; shopt -s extglob; cat $L/afa/gmail/token.json", "G")
+
+    def test_a_heredoc_that_a_shell_reads_and_that_names_an_option_is_still_refused(self):
+        self.blocked("bash <<'EOF'\nshopt -s extglob\ncat " + self.TOKEN_GLOB + "\nEOF", "G")
+        self.blocked("cat > run.sh <<'EOF'\nshopt -s extglob\ncat " + self.TOKEN_GLOB + "\nEOF\nbash run.sh", "G")
+        self.blocked("cat > n.md <<'EOF'\nshopt -s extglob\ncat " + self.TOKEN_GLOB + "\nEOF\nsource n.md", "G")
+        self.blocked("cat > n.md <<'EOF'\nshopt -s extglob\nEOF\nshopt -s extglob; cat " + self.TOKEN_GLOB, "G")
+
+    def test_a_prose_file_that_names_the_token_folder_is_unchanged(self):
+        self.allowed("cat >> /home/u/notes.md <<'EOF'\nthe token lives in ~/.config/afa/gmail/token.json\nEOF")
+        self.allowed("cat >> /home/u/notes.md <<'EOF'\nextglob is a shell option; the token lives in ~/.config/afa/gmail/token.json\nEOF")
+
+
 if __name__ == "__main__":
     unittest.main()
