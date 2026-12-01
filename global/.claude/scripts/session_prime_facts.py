@@ -84,6 +84,22 @@ def _section_span(lines, heading_rx):
 NEXT_RX = r"###\s+Next session should\s*$"  # the roadmap's own line (NX-01's); "### Next session should (NCC-74656)" is a machine's line
 
 
+def _next_span(lines):
+    """The roadmap's own "### Next session should" section. A body can hold that heading more than once (an empty one left above the one
+    with the line, seen on the live body 30 Nov 2026): the first one with text under it is the section, else the first one."""
+    first = None
+    start = 0
+    while True:
+        span = _section_span(lines[start:], NEXT_RX)
+        if not span:
+            return first
+        span = (span[0] + start, span[1] + start)
+        if any(x.strip() for x in lines[span[0] + 1:span[1]]):
+            return span
+        first = first or span
+        start = span[1]
+
+
 def _check_new(new):
     if new.count("<details") != new.count("</details>"):
         raise Fail("the replacement block has unbalanced <details> tags")
@@ -105,7 +121,7 @@ def replace_next_machine(body, machine, new):
     if span:
         s, e = span
         return "\n".join(lines[:s] + block + lines[e:])
-    main = _section_span(lines, NEXT_RX)
+    main = _next_span(lines)
     if not main:
         raise Fail('no "### Next session should" section in the body to put the machine line after')
     return "\n".join(lines[:main[1]] + block + lines[main[1]:])
@@ -117,11 +133,14 @@ def replace_field(body, field, new):
     new = new.strip("\n")
     first = new.split("\n", 1)[0]
     if field == "next-should":
-        span = _section_span(lines, NEXT_RX)
+        span = _next_span(lines)
         if not span:
             raise Fail('no "### Next session should" section in the body')
         s, e = span
-        block = ["### Next session should", ""] + new.split("\n") + [""]
+        # The heading's own gap is kept: the live body had its text on the very next line (no blank), and a rewrite that added one
+        # failed the identity check. A section with no text stays heading + one blank line.
+        gap = [""] if (s + 1 >= len(lines) or not lines[s + 1].strip() or not new) else []
+        block = ["### Next session should"] + gap + (new.split("\n") + [""] if new else [])
         return "\n".join(lines[:s] + block + lines[e:])
     _check_new(new)
     if first.lstrip().startswith("<details"):
@@ -156,7 +175,7 @@ def body_problems(body):
     probs = []
     for field, find, name in (("arc", lambda: _details_span(lines, r"<summary><b>Arc \d+\b"), "an Arc <details> block"),
                               ("next3", lambda: _details_span(lines, r"<summary><b>Next 3 sessions"), 'a "Next 3 sessions" <details> block'),
-                              ("next-should", lambda: _section_span(lines, NEXT_RX), 'a "### Next session should" section')):
+                              ("next-should", lambda: _next_span(lines), 'a "### Next session should" section')):
         try:
             span = find()
             if not span:
