@@ -32,6 +32,9 @@ carries the held command word for word, so the command's own text ("gh pr merge"
 live lookup can be asked of it (25 Nov: a held production command failed with "no answer"). A card counts as one only when it has one
 question that starts with BLAST_OPENING and exactly two options, "Hold, ask me again" then "2 - Run it". Checks 1 and 2 still apply.
 
+A lane (env AFA_LANE=1, which lane.sh sets) is refused every card but the Blast Radius one, before the checks above: it writes QUESTION on
+line 1 of its report.md instead (hub peer-inbox line 313, 30 Nov 2026). The hub (no AFA_LANE) is unchanged.
+
 Kill switch: ASK_CARD_GUARD=off in the environment.
 Other tools, unreadable stdin and any unexpected error: allow, so a bug here cannot stop every card.
 Tests: cd global/.claude/hooks && python3 -m pytest tests/test_ask_card_guard.py -q -p no:cacheprovider
@@ -55,6 +58,13 @@ URL = re.compile(r"https://\S")
 # The afa-mods Blast Radius dialog (mods/afa-mods/src/index.tsx): its question starts with this, and its two options are these labels.
 BLAST_OPENING = "Blast Radius stopped a command before it ran:"
 BLAST_OPTIONS = ["Hold, ask me again", "2 - Run it"]
+
+
+# 30 Nov 2026 (hub peer-inbox line 313): a lane (lane.sh sets AFA_LANE=1) never opens a question menu.
+LANE_REFUSAL = ("BLOCKED: a lane does not open question menus (30 Nov: a lane's menu showed only option 4 and the question was off screen). "
+                "Ask by writing QUESTION on line 1 of your report.md, with the one decision in plain words and what each answer does: "
+                "python3 ~/.claude/scripts/report_line.py set <your report.md> --state QUESTION --text \"<the one decision>\". "
+                "The hub reads line 1 and asks Jonathan; then carry on with the next item in your queue.")
 
 
 def is_blast_card(questions):
@@ -221,7 +231,10 @@ def main():
         if not isinstance(payload, dict) or payload.get("tool_name") != "AskUserQuestion":
             return 0
         questions, first, text = card_parts(payload)
-        problems = check_one_question(questions) + check_hold_first(first)
+        if os.environ.get("AFA_LANE") == "1" and not is_blast_card(questions):
+            print(LANE_REFUSAL, file=sys.stderr)
+            return 2
+        problems =check_one_question(questions) + check_hold_first(first)
         if not is_blast_card(questions):
             problems += check_reference(first, text) + check_live_state(payload, text) + check_music_card(first, text)
     except Exception:
