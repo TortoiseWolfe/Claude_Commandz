@@ -2351,6 +2351,57 @@ def _cd_target(seg, words, here, list_dirs):
 
 
 _CD_WORDS = ("cd", "pushd", "popd")
+_NOT_A_PLAIN_FOLDER = re.compile(r"[$`()*?\[\]{}!\\]|^~[^/]")  # built at run time, a glob, a brace word, or another user's home: the reader cannot say which folder it is
+
+
+_GIT_PLAIN_FLAGS = ("--no-pager", "-p", "--paginate", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs")
+_GIT_PLAIN_CONFIG = re.compile(r"^[A-Za-z][\w.-]*=[\w./:@%+,-]*$")
+_MAKE_PLAIN_FLAGS = ("-n", "-k", "-s", "-B", "-q", "-w", "-i", "-r", "-R", "-S", "-j")
+
+
+def _literal_chdir_folders(seg, words, here):
+    """The folders a git or make command is in after its own `-C DIR` options (DIR read like a cd: each one relative to the one before, for this command
+    only), or None when the reader cannot say, and the caller then keeps the wide reading (the session folder, the home folder and the list's folder all
+    possible). Hub case 7, 30 Nov 2026: `git -C DIR add FILE` and `make -C DIR` run in DIR and nowhere odd; env, tar, rsync and any other program with a -C or
+    --chdir word stay None (`env -C d cat f` runs the program in a folder the reader does not follow).
+    The command is read only when every word in front of what git or make does is one this function knows (the blind review of the fix found a way past each loose
+    reading): git's options up to its subcommand are -C DIR, -c name=value (a plain pair), and a short list of plain flags, so --git-dir, --work-tree, --namespace and
+    any other option are None; make's words are -C DIR, a few plain flags, and plain targets or VAR=value words, so -f, -I, -o, -W, a bundled or attached -C (-kC d, -C/d),
+    --directory and its short spellings, and a bare -- are None. A word with a blank, a folder built at run time ($, a backtick, a substitution, a glob, a brace,
+    ~user), an empty one, or one with a .. part (git and make follow a link before .., a cd does not) is None. seg is the command's text: the reader drops the
+    `$(` of a substitution from its words."""
+    prog = words[0]
+    if prog not in ("git", "make", "gmake"):
+        return None
+    folders = set(here)
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w == "-C":
+            dest = words[i + 1] if i + 1 < len(words) else ""
+            # (the text is looked at only here: a git commit message with a $( in it has no -C to read)
+            if not dest or _NOT_A_PLAIN_FOLDER.search(dest) or re.search(r"\s", dest) or ".." in dest.split("/") or re.search(r"[$`]|[<>]\(", seg):
+                return None
+            folders = {expand(dest, f) for f in folders}
+            i += 2
+        elif prog == "git":
+            if w == "-c":
+                if i + 1 >= len(words) or not _GIT_PLAIN_CONFIG.match(words[i + 1]) or words[i + 1].lower().startswith(("core.worktree", "core.gitdir", "include")):
+                    return None
+                i += 2
+            elif w.startswith("-"):
+                if w not in _GIT_PLAIN_FLAGS:
+                    return None
+                i += 1
+            else:
+                break  # the subcommand: what follows are its own options (`git commit -C HEAD` reuses a message, `git log -C` finds copies)
+        else:
+            if re.search(r"\s", w) or (w.startswith("-") and not (w in _MAKE_PLAIN_FLAGS or re.fullmatch(r"-j\d+", w))):
+                return None
+            i += 1
+    return folders
+
+
 _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "nohup")
 
 
@@ -2383,13 +2434,19 @@ def _list_read_by_relative_name(command, cwd, files):
             if not unsure:
                 known |= here
             continue
-        if any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in words):
-            here = here | {home()} | set(list_dirs)  # `env -C d cat f`: the program runs in a folder the reader does not follow
+        seg_here = here
+        if words[0] in ("git", "make", "gmake") or any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in words):  # (git and make always: --git-dir and -C/dir move them too)
+            moved = _literal_chdir_folders(seg, words, here)
+            if moved is None:
+                here = here | {home()} | set(list_dirs)  # `env -C d cat f`: the program runs in a folder the reader does not follow
+                seg_here = here
+            else:
+                seg_here = moved  # `git -C DIR add f`, `make -C DIR`: DIR is a plain folder, read like a cd, for this command only (hub case 7, 30 Nov 2026)
         if words[0] in _READ_ONLY_PROGRAMS and not re.search(r"[`$(){}]", seg):
             continue  # `ls -la no-ai-paths.txt` after a cd: a listing, a size or a hash, as the plain form is allowed
         if words[0] in _FIND_PROGRAMS:
             continue  # its words are name patterns (`find -name '*.py'`), not files it reads; -exec, -delete and the like are the write check's
-        for folder in here:
+        for folder in seg_here:
             if any(os.path.basename(f) in seg and os.path.dirname(os.path.normpath(f)) == folder for f in files):
                 hit = True
             # every word, the first too: the reader drops a redirect sign, so `<afa/x cat` and `exec <f` start with the file and not the program

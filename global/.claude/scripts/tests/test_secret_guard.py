@@ -3784,6 +3784,263 @@ class Issue351ViewerPipelineAndProse(Base):
         self.allowed(v + " | tail -c 100")
 
 
+class RuleGHubProseAndScriptVariable30Nov(Base):
+    """Hub case 8 of 30 Nov 2026 (Claude_Commandz, job-30nov-night.md): three of the tower hub's own commands were refused for words in their prose, and none read
+    or copied the token folder. (1) Two lane.sh --send messages in one call: the script path is held in a variable (L=~/.claude/scripts/lane.sh; $L --send ...), the
+    text says "extglob" and "env", and a $ word with an option named and a word like env in the text was refused (the $L could hold a glob, and env could start the
+    command in another folder). (2) A cat >> job.md <<'EOF' heredoc whose prose said "extglob" and "env -C" in a markdown span: the backtick span of the prose was read
+    as a command substitution. Fixed at the cause: a variable assigned once to a literal ~/ path is that path (as an absolute one already was), and the body of a plain
+    prose file write is not read for glob option names, as it is not read for the token folder's name."""
+    TOKEN_GLOB = "~/.config/afa/g*/t*"
+    LANE = "~/.claude/scripts/lane.sh"
+    SEND = ("L=" + LANE + "; $L --send rule-g \"Hub: add it as case 7: the -C word only widens the folder set when the program really is env; git -C and make -C are allowed, "
+            "and env -C into the wall folder reading the list must still be refused. Then cases 1, 2, 3, 6.\" 2>&1 | tail -1; $L --send hub-jobs \"Hub: commit the 367 "
+            "extglob fix from inside the worktree without -C, each its own command. If any step is refused, stop and write BLOCKED.\" 2>&1 | tail -1")
+    NOTES = ("cat >> /home/u/.claude/state/lanes/x/job.md <<'EOF'\n\n## Case 7, the misread\nThe `-C` word should widen the folder set only when the program runs there with it "
+             "(env -C); `git -C DIR add FILE` and `make -C DIR` are allowed. The 367 extglob fix is separate.\nEOF\n"
+             "cat > /home/u/.claude/state/lanes/y/job-e.md <<'EOF'\n# item e\nCommit the 367 extglob fix from inside the worktree, without `-C` (not env -C).\nEOF\necho ok")
+
+    def test_the_two_hub_send_messages_with_the_script_in_a_variable_are_allowed(self):
+        self.allowed(self.SEND)
+
+    def test_the_two_job_file_appends_with_prose_naming_an_option_are_allowed(self):
+        self.allowed(self.NOTES)
+
+    def test_a_variable_holding_a_glob_or_the_config_folder_is_still_read(self):
+        self.blocked("shopt -s extglob; D=~/.config; cat $D/afa/g*/t*", "G")
+        self.blocked("shopt -s extglob; D=~/.config; cd $D; cat afa/g*/t*", "G")
+        self.blocked("L=~/.claude/scripts/lane.sh; shopt -s extglob; $L --send x hi; cat " + self.TOKEN_GLOB, "G")
+        self.blocked("HOME=/tmp/x; L=~/.claude/scripts/lane.sh; shopt -s extglob; cd ..; cat " + self.TOKEN_GLOB, "G")
+        self.blocked("L=~/.claude/scripts/lane.sh; L=~/.config; shopt -s extglob; cat $L/afa/gmail/token.json", "G")
+
+    def test_a_heredoc_that_a_shell_reads_and_that_names_an_option_is_still_refused(self):
+        self.blocked("bash <<'EOF'\nshopt -s extglob\ncat " + self.TOKEN_GLOB + "\nEOF", "G")
+        self.blocked("cat > run.sh <<'EOF'\nshopt -s extglob\ncat " + self.TOKEN_GLOB + "\nEOF\nbash run.sh", "G")
+        self.blocked("cat > n.md <<'EOF'\nshopt -s extglob\ncat " + self.TOKEN_GLOB + "\nEOF\nsource n.md", "G")
+        self.blocked("cat > n.md <<'EOF'\nshopt -s extglob\nEOF\nshopt -s extglob; cat " + self.TOKEN_GLOB, "G")
+
+    def test_a_prose_file_that_names_the_token_folder_is_unchanged(self):
+        self.allowed("cat >> /home/u/notes.md <<'EOF'\nthe token lives in ~/.config/afa/gmail/token.json\nEOF")
+        self.allowed("cat >> /home/u/notes.md <<'EOF'\nextglob is a shell option; the token lives in ~/.config/afa/gmail/token.json\nEOF")
+
+
+class RuleBProcessDotEnvInAPattern30Nov(Base):
+    """Hub case 3 of 30 Nov 2026 (sh-secret lane): grep -n -E "(const|let)\\(process\\.env..." over source files was refused as a print of .env. In a pattern the dot of
+    process.env is written \\., so the text had a backslash then `.env`, and the name check read that backslash as the end of the word before. The word is process.env
+    (or some.env): `.env` starts a file name only at the start of a word or after a / (or a quote, space, =), where a backslash that follows a letter belongs to the
+    same word. A real file named .env, escaped or not, is still refused."""
+    ENV = ".env"
+    PATTERN = "(const|let|var|function|import \\{|, |\\.)\\(process\\.env|\\)_[A-Z]|\\(process\\.env\\.[A-Z_]+ \\?\\? ''\\)[A-Za-z_]"
+
+    def test_the_refused_grep_over_source_files_is_allowed(self):
+        self.allowed("cd ~/repos/.worktrees; for r in a b; do d=$r--scrub-literals; echo -n \"$r: \"; "
+                     "git -C $d diff origin/main --name-only 2>/dev/null | wc -l | tr '\\n' ' '; git -C $d grep -n -E \"" + self.PATTERN + "\" -- '*.ts' '*.tsx' '*.js' '*.mjs' | wc -l; done")
+        self.allowed("grep -rn 'process\\.env' src")
+        self.allowed("grep -rn \"import\\.meta\\.env\\.\" src")
+        self.allowed("rg 'process\\.env\\.[A-Z_]+' -g '*.ts'")
+        self.allowed("grep -c 'a\\.env' package.json")
+
+    def test_an_escaped_dot_before_env_in_a_real_file_name_is_still_a_credential_file(self):
+        for c in ("cat \\.env", "grep KEY \\.env", "head -3 ./\\.env", "cat app/\\.env.production", "cat \"\\.env\"", "cat x \\.env", "cat a=\\.env", "cat 'x'\\.env"):
+            self.blocked(c, "B")
+        self.blocked("grep KEY .env", "B")
+        self.blocked("grep -n 'process\\.env' .env", "B")
+
+    def test_a_windows_program_or_path_keeps_the_backslash_as_a_folder_separator(self):
+        """cmd.exe reads app\\.env as the file .env in the folder app, so a command that runs a Windows program, or names a drive path, keeps the plain reading."""
+        for c in ("cmd.exe /c more app\\.env", "powershell.exe cat src\\.env", "cmd /c more app\\.env.production", "cat C:\\work\\app\\.env",
+                  "/mnt/c/Windows/System32/cmd.exe /c more app\\.env", "pwsh cat src\\.env", "wsl.exe cat app\\.env",
+                  "c\"\"md.exe /c more app\\.env", "cmd.com /c more app\\.env", "wscript.vbs cat app\\.env", "cat /mnt/c/x/app\\.env", "grep x app\\.env /mnt/c/a",
+                  "'cmd.e''xe' /c more app\\.env"):
+            self.blocked(c, "B")
+
+
+class RuleGContinuedLinesWithAComment30Nov(Base):
+    """Hub case 2 of 30 Nov 2026 (band-tracks lane): a python3 - <<'E' edit and a cat > run.sh <<'E' script whose docker run lines end in a backslash were refused. A segment
+    that ends in a backslash cannot be split into words, and a segment that cannot be split is refused; the command holds a heredoc, and the script body holds a comment,
+    and both kept the continued lines apart. A comment or a heredoc now only keeps its own lines as typed; every other continued line is joined as bash joins it."""
+    DOCKER = ("timeout 2700 /home/u/.claude/scripts/docker-heavy.sh --light --mem 6g --tag t -- \\\n  docker run --rm --init --user 1000:1000 -e HOME=/tmp -e N=900 \\\n"
+              "  -v $R:/app:ro -v pw:/runner/node_modules:ro -v $W/out:/out -w /runner mcr.microsoft.com/playwright:v1.65.1-noble \\\n  node /app/t.mjs http://127.0.0.1:5188/ /out > $W/o.out 2>&1\n")
+    SCRIPT = "#!/bin/sh\n# Fourth capture. Outer timeout 2700 s (the third try needed about 21 min).\nW=/home/u/work\nR=/home/u/repo\nmkdir -p $W/step\n" + DOCKER + "echo \"done rc=$?\" >> $W/o.out\n"
+
+    FOLDER = "~/.config/afa/gm" + "ail"
+
+    def test_the_refused_command_a_python_edit_then_a_script_written_with_a_heredoc_is_allowed(self):
+        self.allowed("cd /home/u/work/step11 && python3 - <<'E'\np='clips.py'\nt=open(p).read()\nt=t.replace('a','b')\nopen(p,'w').write(t)\nE\n"
+                     "grep -c \"x\" clips.py; cat > runcap4.sh <<'E'\n" + self.SCRIPT + "E\necho ok")
+
+    def test_a_script_body_whose_docker_run_is_continued_over_lines_is_allowed(self):
+        self.allowed("cat > run.sh <<'E'\n" + self.SCRIPT + "E\nsh run.sh")
+
+    def test_a_command_with_a_comment_and_continued_lines_is_allowed(self):
+        self.allowed("# build the image, then run it\n" + self.DOCKER)
+        self.allowed("docker run --rm img \\\n  -e A=1 # trailing note\nls /tmp")
+
+    def test_a_continued_line_in_a_script_body_still_reaches_the_token_folder_when_it_does(self):
+        F = self.FOLDER
+        self.blocked("cat > run.sh <<'E'\n# a note\ncat \\\n  " + F + "/tok" + "en.json\nE\nsh run.sh", "G")
+        self.blocked("cat > run.sh <<'E'\n# a note\ncat ~/.config/afa/gm\\\nail/tok" + "en.json\nE\nsh run.sh", "G")
+        self.blocked("# a note\ncat ~/.config/afa/gm\\\nail/tok" + "en.json", "G")
+        self.blocked("# a note\ncd ~/.config/afa/gm\\\nail && cat *", "G")
+        self.blocked("python3 - <<'E'\nprint(1)\nE\ncat ~/.config/afa/gm\\\nail/tok" + "en.json", "G")
+
+    def test_the_joining_reads_comments_and_quotes_the_way_bash_does(self):
+        j = sg._join_shell_continuations
+        self.assertEqual(j("a \\\nb"), "a b")
+        self.assertEqual(j("a # c \\\nb"), "a # c \\\nb")              # a comment keeps its backslash
+        self.assertEqual(j("a#b \\\nc"), "a#b c")                      # a # inside a word is not a comment
+        self.assertEqual(j("echo '\\\n' x \\\ny"), "echo '\\\n' x y")  # a single-quoted backslash-newline stays
+        self.assertEqual(j('echo "a\\\nb"'), 'echo "ab"')              # in double quotes bash removes it
+        self.assertEqual(j("a \\\\\nb"), "a \\\\\nb")                  # an escaped backslash is a real line end
+        self.assertEqual(j("echo $# \\\nx"), "echo $# x")              # $# is a variable
+
+    def test_a_quote_opened_in_a_comment_does_not_swallow_the_lines_after_it(self):
+        self.assertEqual(sg._join_shell_continuations("# it's a note\nls \\\n  /tmp"), "# it's a note\nls   /tmp")
+
+
+class RuleGPythonProgramTextIsNotBash30Nov(Base):
+    """Hub case 1 of 30 Nov 2026 (sound-gate lane): a python3 -I -c "..." program that reads a file and prints regex matches was refused. Its text was read as bash:
+    `.read()` then a newline and `for` looks like a function definition, which arms the wide glob check, and the regex [\\w/.-]*  in the program then looks like a glob that
+    climbs to the token folder. The program is text for python, not for the shell, and whatever it starts runs in a child that cannot change this shell's glob
+    options; so, as for a sed, awk or jq program (issue 307), an inert one is left out of the trigger reading. One that can start a child (subprocess, os.system, eval,
+    exec, an import outside a short list, a double underscore name, getattr) is read as before."""
+    PROGRAM = ("S=/tmp/x/scratchpad; python3 -I -c \"\nimport re\nt=open('$S/routes.js',errors='replace').read()\nfor w in ('brass','ivory','reed'):\n"
+               "    print(w, re.findall(r'[\\w/.-]*\\b'+w+r'[-\\w]*\\.mp3',t)[:4])\nprint(re.findall(r'count-me-in/[\\w.-]+',t)[:12])\n\"")
+    TOKEN_GLOB = "~/.config/afa/g*/t*"
+
+    def test_the_refused_python_program_is_allowed(self):
+        self.allowed(self.PROGRAM)
+
+    def test_the_same_program_in_single_quotes_and_with_other_python_names_is_allowed(self):
+        body = 'import re\nt=open("f.js").read()\nfor w in ("a","b"):\n    print(re.findall(r"[\\w/.-]*"+w,t))\n'  # no single quote inside: the shell word is single-quoted
+        self.allowed("python3 -I -c '" + body + "'")
+        self.allowed("python -I -c '" + body + "'")
+        self.allowed("python3.13 -I -c '" + body + "' | head")
+        self.allowed("python3 -I -B -c '" + body + "'")
+
+    def test_a_python_that_is_not_isolated_keeps_its_program_in_the_reading(self):
+        """Without -I the working folder is on the module path and PYTHON* variables load code, so an import of re or json can run a planted file (security review)."""
+        body = 'import re\nt=open("f.js").read()\nfor w in ("a","b"):\n    print(re.findall(r"[\\w/.-]*"+w,t))\n'
+        self.blocked("python3 -c '" + body + "'", "G")
+        self.blocked("python -c '" + body + "'", "G")
+        self.blocked("PYTHONPATH=/x python3 -c '" + body + "'", "G")
+        self.blocked("python3 -B -c '" + body + "'", "G")
+
+    def test_a_program_with_a_non_ascii_name_or_a_dollar_bracket_is_not_inert(self):
+        """Python reads a name by its NFKC form, so a full-width eval is eval; $[ is an old arithmetic expansion of the shell (security review)."""
+        self.assertFalse(sg._python_program_starts_nothing("x=open('f').read()\n\uff45\uff56\uff41\uff4c(x)"))
+        self.assertFalse(sg._python_program_starts_nothing("x=1  # caf\u00e9"))
+        self.assertTrue(sg._python_program_starts_nothing("x=open('f').read()\nprint(x)"))
+        self.blocked("python3 -I -c \"x=open('f').read()\nfor a in b: \uff45\uff56\uff41\uff4c(a)\nprint(re.findall(r'[\\w/.-]*',x))\"", "G")
+        self.blocked("python3 -I -c \"x=open('f').read()\nfor a in b: print($[1+1])\nprint(re.findall(r'[\\w/.-]*',x))\"", "G")
+
+    def test_a_python_program_that_reads_the_token_is_still_refused(self):
+        self.blocked("python3 -I -c \"print(open('~/.config/afa/gmail/token.json').read())\"", "G")
+        self.blocked("python3 -c 'import json; print(json.load(open(\"/home/u/.config/afa/gmail/token.json\")))'", "G")
+
+    def test_a_python_program_that_can_start_a_child_keeps_its_text_in_the_reading(self):
+        glob = self.TOKEN_GLOB
+        for prog in ("import os\nx=f.read()\nfor a in b: os.system('cat " + glob + "')",
+                     "import subprocess\nx=f.read()\nfor a in b: subprocess.run('cat " + glob + "', shell=True)",
+                     "x=open('f').read()\nfor a in b: eval(a)\nr=re.findall(r'[\\w/.-]*',x)",
+                     "x=open('f').read()\nfor a in b: exec(a)\nr=re.findall(r'[\\w/.-]*',x)",
+                     "import re, ctypes\nx=open('f').read()\nfor a in b: pass\nr=re.findall(r'[\\w/.-]*',x)",
+                     "x=open('f').read()\nfor a in b: getattr(x, a)()\nr=re.findall(r'[\\w/.-]*',x)",
+                     "x=open('f').read()\nfor a in b: print(a.__class__)\nr=re.findall(r'[\\w/.-]*',x)",
+                     "import os as o\nx=open('f').read()\nfor a in b: o.system(a)\nr=re.findall(r'[\\w/.-]*',x)"):
+            self.assertFalse(sg._python_program_starts_nothing(prog), prog)
+        self.assertTrue(sg._python_program_starts_nothing("import re, json, os\nx=open('f').read()\nfor a in b: print(os.path.join(a, 'x'))\n"))
+
+    def test_a_python_that_is_not_an_inert_dash_c_program_is_still_read(self):
+        glob = self.TOKEN_GLOB
+        armed = "f() { :; }; "  # a function definition arms the wide check: with it, the glob below must be read
+        for cmd in (armed + "python3 script.py; cat " + glob,
+                    armed + "python3 -c 'print(1)'; python3 script.py; cat " + glob,   # one blanked program does not excuse a second python
+                    armed + "python3 -c \"print($(echo 1))\"; cat " + glob,              # a substitution inside the double quotes is read
+                    armed + "python3 -c \"print(`echo 1`)\"; cat " + glob,
+                    armed + "python3 -c \"$P\"; cat " + glob,                             # a program that is a variable is not placed
+                    armed + "python3 -c \"print('$Q')\"; cat " + glob,                    # $Q was never assigned in this command
+                    armed + "Q=a; Q=b; python3 -c \"print('$Q')\"; cat " + glob,          # assigned twice
+                    armed + "python3 - <<'EOF'\nprint(1)\nEOF\ncat " + glob,
+                    armed + "python3 -m http.server; cat " + glob):
+            self.blocked(cmd, "G")
+
+    def test_a_python_program_that_globs_its_way_to_the_token_is_still_refused(self):
+        self.blocked("python3 -c \"import glob; print(open(glob.glob('/home/u/.config/afa/g*/t*')[0]).read())\"", "G")
+        self.blocked("python3 -c 'import glob; print(open(glob.glob(\"/home/u/.config/afa/g*/t*\")[0]).read())'", "G")
+
+    def test_an_assignment_that_only_looks_like_one_inside_a_quoted_program_is_not_a_value(self):
+        self.assertEqual(sg._plain_variable_values("S=/a/b; python3 -c \"\nS=x\nprint(1)\n\""), {"S": "/a/b"})
+        self.assertEqual(sg._plain_variable_values("python3 -c \"\nT=open\"; x"), {})
+        self.assertEqual(sg._plain_variable_values("S=/a; S=/b; python3 -c 1"), {})
+
+    def test_an_armed_command_with_a_real_glob_is_still_refused_whatever_python_follows(self):
+        self.blocked("shopt -s extglob; cat " + self.TOKEN_GLOB + "; python3 -c 'print(1)'", "G")
+        self.blocked("$s -s $o; python3 -c 'print(1)'; cat " + self.TOKEN_GLOB, "G")
+        self.blocked("python3 -c 'print(1)'; $s -s $o; cat " + self.TOKEN_GLOB, "G")
+
+
+class RuleGAssignmentInFrontOfACommand30Nov(Base):
+    """Hub case 9 of 30 Nov 2026 (sound-gate lane): a test run that put a fake `date` first on the PATH for one command (PATH=$S/flipbin:$PATH TMPDIR=$S/rt bash t.sh)
+    after a cd was refused as a read of the mail token's folder. Bash expands the value of an assignment in front of a command once and never splits or globs it, so no
+    glob option can make it a glob word. An argument that looks the same (echo A=$b) is split, and a real glob to the token folder is refused as before."""
+    TOKEN_GLOB = "~/.config/afa/g*/t*"
+    REFUSED = ("cd /home/u/repos/.worktrees/x/global/.claude/scripts/tests && S=/tmp/claude-1000/-home-u-repos/7861b1b0/scratchpad; mkdir -p $S/flipbin && printf '%s\\n' "
+               "'#!/usr/bin/env bash' '# repro: date +%F flips to the next day on every other call, the way a run that crosses midnight does' 'if [ \"$1\" = \"+%F\" ]; then' "
+               "'  n=$(cat '\"$S\"'/flipn 2>/dev/null || echo 0); echo $((n+1)) >'\"$S\"'/flipn' "
+               "'  if [ $((n % 2)) = 0 ]; then exec /usr/bin/date -d \"2026-11-30\" +%F; else exec /usr/bin/date -d \"2026-12-01\" +%F; fi' 'fi' 'exec /usr/bin/date \"$@\"' "
+               "> $S/flipbin/date; chmod +x $S/flipbin/date; rm -f $S/flipn; mkdir -p $S/rt; PATH=$S/flipbin:$PATH TMPDIR=$S/rt bash test_lane_tools_section.sh 2>&1 | tail -4; "
+               "echo rc=${PIPESTATUS[0]}")
+
+    def test_the_refused_test_run_is_allowed(self):
+        self.allowed(self.REFUSED)
+
+    def test_other_assignments_in_front_of_a_command_are_allowed(self):
+        for c in ("cd /tmp/x && PATH=$S/bin:$PATH make test", "cd /tmp/x && S=/tmp/s; PATH=\"$S/bin\":$PATH LANG=C docker compose -p t run --rm app pytest",
+                  "cd /tmp/x; TMPDIR=${S}/rt HOME=$S/h git status", "cd /tmp/x && FOO='a/b' BAR=$B/c ls"):
+            self.allowed(c)
+
+    def test_a_real_glob_to_the_token_folder_after_such_an_assignment_is_refused(self):
+        self.blocked("shopt -s extglob; PATH=$S/bin:$PATH cat " + self.TOKEN_GLOB, "G")
+        self.blocked("cd /tmp/x && $s -s $o; PATH=$S/bin:$PATH cat " + self.TOKEN_GLOB, "G")
+        self.blocked("cd /tmp/x && shopt -s extglob && PATH=$S/bin:$PATH TMPDIR=$S/rt cat ~/.config/afa/@(g)mail/token.json", "G")
+
+    def test_an_argument_that_looks_like_an_assignment_is_still_read_as_a_word(self):
+        self.blocked("cd /tmp/x && shopt -s extglob && echo A=$d/x/*/?config/afa/gmail", "G")
+        self.blocked("cd /tmp/x && shopt -s extglob; PATH=$S/bin:$PATH make; cat A=$d/*/?config/afa/g*", "G")
+        self.assertEqual(sg._prefix_assignment_words("A=$b/x make; echo A=$b/x"), {"A=$b/x": 1})
+        self.assertEqual(sg._prefix_assignment_words("echo A=$b/x; A=~/x* ls; A=$(date) ls; A=`pwd` ls; A=${b#z} ls; A='x y' ls"), {})
+
+
+class RuleGAssignmentSkipFailsClosed30Nov(Base):
+    """Security review of the case 9 change (30 Nov 2026): the skip trusts split_segments to say which words start a statement. Bash parses a few forms differently
+    (a backslash-newline joins two rows, a ${..} or $(..) or backtick span or a [[ ]] test holds ; and & that split nothing, & inside >& &> <& is no separator), so
+    a word that follows one of them may be an argument, which bash splits and globs. With any of those forms outside single quotes no word is skipped."""
+
+    def words(self, cmd):
+        return sg._prefix_assignment_words(cmd)
+
+    def test_a_continued_row_is_joined_before_the_statements_are_read(self):
+        self.assertEqual(self.words("echo hi \\\nA=$d/x ls"), {})
+        self.assertEqual(self.words("A=$b/x \\\nmake"), {"A=$b/x": 1})
+
+    def test_forms_bash_reads_differently_leave_no_word_skipped(self):
+        for c in ("[[ a == b && A=$d/x ls ]]", "echo ${a:-x; A=$d/x ls}", "echo $(true; A=$d/x ls)", "echo `true; A=$d/x ls`",
+                  "echo hi >& A=$d/x ls", "echo hi >&A=$d/x ls", "echo hi &>/dev/null A=$d/x ls", "cat <&0x A=$d/x ls", "echo \"$(true; A=$d/x ls)\""):
+            self.assertEqual(self.words(c), {}, c)
+
+    def test_a_plain_descriptor_copy_is_no_such_form(self):
+        self.assertEqual(self.words("cd /t && A=$b/x make 2>&1 | tail -4; B=$b/y ls >&2; C=$b/z ls <&0"), {"A=$b/x": 1, "B=$b/y": 1, "C=$b/z": 1})
+
+    def test_forms_inside_single_quotes_are_data_and_change_nothing(self):
+        self.assertEqual(self.words("printf '%s' '$(x) `y` [[ >&' > f; A=$b/x make"), {"A=$b/x": 1})
+
+    def test_a_token_glob_after_each_form_is_still_refused(self):
+        tail = "; shopt -s extglob; A=$d/x cat ~/.config/afa/@(g)mail/token.json"
+        for head in ("[[ a == b ]]", "echo ${a:-x}", "echo $(true)", "echo hi >&2", "echo hi &>/dev/null", "echo hi \\\n there"):
+            self.blocked(head + tail, "G")
+
+
 class RuleGBandTracksGrepWithPython(Base):
     """Hub job, 30 Nov 2026 (band-tracks refused at 4:09 PM): a cd, a grep -E whose quoted pattern holds ( ) on a $W/file word, and a later python3 -c "...".
     The python3 -c made _blank_data_args give up (an interpreter was thought to read echoed or grep text as code), so the pattern was read as it stood, its ) then
@@ -3983,6 +4240,49 @@ class RuleGBandTracksGrepWithPython(Base):
 
     def test_a_redirection_of_its_own_is_still_read_as_code(self):
         self.blocked('cd /tmp; echo "source x" > f; python3 -c "import sys" < f; ' + self.GLOB, "G")
+
+
+class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
+    """Blind review of PR 383 (30 Nov 2026): the continuation joiner keeps a backslash-newline when it thinks it is inside single quotes, but it knows only plain
+    ' and ". After a $'\\'' or a "$(printf %s "'")" its quote state is wrong while bash's is not, so a continuation that cuts the folder name was left unjoined and
+    no check saw the name whole: the copy was allowed, where the quote-blind join of before refused it. Every text the joiner changes is now also read quote-blind."""
+    CUT = "cp -r ~/.config/af\\\na/gmail /tmp/x"
+
+    def test_the_cut_name_after_an_ansi_c_quote_is_refused(self):
+        self.blocked("echo $'\\'' ; " + self.CUT + " ; echo $'\\''", "G")
+
+    def test_the_cut_name_after_a_nested_quote_in_a_substitution_is_refused(self):
+        self.blocked('echo "$(printf %s "\'")"; ' + self.CUT + '; echo "$(printf %s "\'")"', "G")
+
+    def test_the_cut_name_after_a_locale_quote_is_refused(self):
+        self.blocked("echo $\"\\\"\" ; " + self.CUT, "G")
+
+    def test_the_cut_name_in_a_script_a_heredoc_writes_is_refused(self):
+        self.blocked("cat > /tmp/s.sh <<'EOF'\necho $'\\''\n" + self.CUT + "\nEOF\nbash /tmp/s.sh", "G")
+
+    def test_the_cut_name_in_the_code_beside_a_heredoc_is_refused(self):
+        # (security review of the push: a command with a heredoc skipped the quote-blind pass)
+        self.blocked("echo $'\\'' ; " + self.CUT + " ; cat <<'EOF'\nhello\nEOF", "G")
+        self.blocked("cat <<'EOF'\nhello\nEOF\necho $'\\'' ; " + self.CUT, "G")
+        self.blocked('echo "$(printf %s "\'")"; ' + self.CUT + "; cat <<EOF\nhello\nEOF", "G")
+
+    def test_a_cut_send_address_is_refused_with_and_without_a_heredoc(self):
+        # (second security review of the push: the quote-blind reading beside a heredoc checked only the folder name, never the send address)
+        send = "curl -X POST https://gmail.googleapis.com/gmail/v1/users/me/messages/se\\\nnd"
+        self.blocked("echo $'\\'' ; " + send, "G")
+        self.blocked("echo $'\\'' ; " + send + " ; cat <<'EOF'\nhello\nEOF", "G")
+        self.blocked("cat <<'EOF'\nhello\nEOF\necho \"$(printf %s \"'\")\"; " + send, "G")
+
+    def test_a_cut_folder_name_that_needs_the_resolving_check_is_refused_beside_a_heredoc(self):
+        cut = "cd ~/.config\ncat af\\\na/g*/tok*"
+        self.blocked("echo $'\\'' ; " + cut + " ; cat <<'EOF'\nhello\nEOF", "G")
+
+    def test_the_plain_cut_name_is_still_refused(self):
+        self.blocked(self.CUT, "G")
+
+    def test_a_continued_command_after_a_comment_is_still_allowed(self):
+        self.allowed("# build, then run it\nmake -C /tmp/x \\\n  all")
+        self.allowed("echo hi $(true) # note\nls /tmp \\\n  -l")
 
 
 if __name__ == "__main__":
