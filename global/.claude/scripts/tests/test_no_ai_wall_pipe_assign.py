@@ -1,0 +1,85 @@
+"""A plain assignment after a pipeline is still a plain assignment (1 Dec 2026, hub item 2, the sound-gate lane's 30 Nov 10:16 PM call). Fake folders only; every name is made up.
+
+The call: `git worktree remove X 2>&1|tail -2; git branch -D b 2>&1|tail -1`, a line `L=<lane folder>; W=<worktree>`, git -C $W fetch/merge/push, `rm -f $L/g.out`, then
+`cd $L && nohup bash -c '... > g.out 2>&1' &`. Nothing in it touches the no-AI list, the wall's folder or a settings file, and the wall refused it whole. The cause:
+_resolve_vars stopped trusting every later assignment at the first statement that ended in | && || or &, so the `|tail` on line one made `$L` unknown, `cd $L` landed
+nowhere the wall could read, and the relative redirect that followed failed closed. A statement that ENDS in a pipe does not make the lines after the pipeline
+conditional. Only an assignment that itself sits behind && || | or & (or inside a block) is conditional, and that one is still not recorded."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_no_ai_wall as base  # noqa: E402
+
+w = base.w
+
+
+class AssignmentAfterAPipeline(base.Fixture):
+    def setUp(self):
+        super().setUp()
+        self.paths(self.p("wall/clientA"), self.p("wall/clientB"))
+        os.makedirs(w.wall_dir(), exist_ok=True)
+        for name in w._WALL_FILES:
+            with open(os.path.join(w.wall_dir(), name), "w") as fh:
+                fh.write("x")
+        self.lane = os.path.join(self.home, ".claude", "state", "lanes", "2026-11-30-sound-gate")
+        self.wt = os.path.join(self.home, "repos", ".worktrees", "x--ask-lane")
+        self.ear = os.path.join(self.home, "repos", ".worktrees", "x--ear-page")
+        self.main = os.path.join(self.home, "repos", "x")
+        for d in (self.lane, self.wt, self.main):
+            os.makedirs(d)
+
+    def run_bash(self, command, cwd=None):
+        return w.evaluate({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd or self.main}, w.load_paths())
+
+    def allowed(self, command, cwd=None):
+        r = self.run_bash(command, cwd)
+        self.assertIsNone(r, "wrongly refused: %r -> %s" % (command, r))
+
+    def refused(self, command, cwd=None):
+        r = self.run_bash(command, cwd)
+        self.assertIsNotNone(r, "wrongly allowed: %r" % command)
+
+    def the_call(self, lead="cd %s && " % "{main}"):
+        body = ("git worktree remove %s 2>&1|tail -2; git branch -D feat/b 2>&1|tail -1\n"
+                "L=%s; W=%s\n"
+                "git -C $W fetch -q origin main && git -C $W merge -q --no-edit origin/main 2>&1 | tail -3; git -C $W push -q origin HEAD 2>&1 | tail -2; git -C $W log --oneline -1\n"
+                "rm -f $L/gate376.out\n"
+                "cd $L && nohup bash -c 'sleep 90; until ! gh pr checks 376 -R X/Y 2>&1 | grep -q pending; do sleep 60; done; "
+                "python3 ~/.claude/scripts/merge_gate.py 376 -R X/Y > gate376.out 2>&1' >/dev/null 2>&1 &" % (self.ear, self.lane, self.wt))
+        return lead.format(main=self.main) + body
+
+    def test_the_refused_call_is_allowed(self):
+        self.allowed(self.the_call())
+        self.allowed(self.the_call(lead=""))
+
+    def test_a_pipeline_line_before_the_assignment_is_allowed(self):
+        self.allowed("git status 2>&1|tail -1\nL=%s\ncd $L && echo x > g.out" % self.lane)
+        self.allowed("git status 2>&1 | tail -1\nL=%s\ncd $L && bash -c 'echo x > g.out'" % self.lane)
+        self.allowed("git status|tail -1\nL=%s\ncd \"$L\" && bash -c 'echo x > g.out'" % self.lane)
+        self.allowed("git status && git log | tail -1; L=%s; cd $L && echo x > g.out" % self.lane)
+
+    # ---- what is real stays refused ----
+    def test_a_pipeline_before_a_real_change_to_the_wall_is_still_refused(self):
+        wall = w.wall_dir()
+        self.refused("git status 2>&1|tail -1\nW=%s; cd $W; echo x > no_ai_wall.py" % wall)
+        self.refused("git status 2>&1|tail -1\nL=%s\ncd $L && bash -c 'echo x > no_ai_wall.py'" % wall)
+        self.refused("git status|tail -1\nL=%s; S=$L; cd $S\necho x > no_ai_wall.sh" % wall)
+
+    def test_an_assignment_behind_a_connector_is_still_not_recorded(self):
+        wall = w.wall_dir()
+        safe = self.lane
+        self.refused("git status 2>&1|tail -1\nL=%s\ntrue && L=%s; cd $L; echo x > no_ai_wall.py" % (safe, wall))
+        self.refused("git status 2>&1|tail -1\nL=%s\nfalse || L=%s; cd $L; echo x > no_ai_wall.py" % (safe, wall))
+        self.refused("git status 2>&1|tail -1\nL=%s\nsleep 1 & L=%s; cd $L; echo x > no_ai_wall.py" % (safe, wall))
+        self.refused("git status 2>&1|tail -1\nL=%s\ncat x | L=%s; cd $L; echo x > no_ai_wall.py" % (safe, wall))
+        self.refused("git status 2>&1|tail -1\nL=%s\nif true; then L=%s; fi; cd $L; echo x > no_ai_wall.py" % (safe, wall))
+
+    def test_an_unknown_name_after_a_pipeline_keeps_the_folder_unresolved(self):
+        wall = w.wall_dir()
+        self.refused("git status 2>&1|tail -1\nS=$W/x; cd $S; echo x > no_ai_wall.py", cwd=wall)
+
+
+if __name__ == "__main__":
+    unittest.main()
