@@ -71,6 +71,22 @@ class GrepPatternIsText(base.Fixture):
         self.refused("grep -r \"$(echo %s)\" %s/wall" % (self.up, self.tmp))
         self.refused("grep -r '%s/x' \\\n%s" % (self.up, self.up))
 
+    def test_a_quoted_word_that_turns_out_to_be_a_file_or_an_option_is_not_blanked(self):
+        # blind review: GNU grep and rg take options anywhere, so a word read early as the pattern can be a file once a later -e / -f / --files shows up
+        p = os.path.join(self.tmp, "wall", "clientA", "docs", "secret.txt")
+        for cmd in ("grep '%s' -e ''" % p, "grep '%s' -f pats.txt" % p, "rg '%s' -e ''" % p, "rg '%s' --files" % p, "grep -- '' -e '%s'" % p):
+            self.refused(cmd)
+        # a quoted word that starts with "-" is an option: it is never blanked (whether the wall refuses such an option itself is outside this change)
+        for cmd in ("grep '-f%s' -o known.txt" % p, "grep '--file=%s' -c x" % p, "rg '--ignore-file=%s' p ." % p, "rg '--pre=%s' p ." % p):
+            self.assertEqual(w._blank_search_patterns(cmd), cmd)
+        self.assertEqual(w._blank_search_patterns("grep '/a/b' -e ''"), "grep '/a/b' -e ''")
+
+    def test_an_ansi_c_or_locale_quote_is_not_read_as_a_plain_quote(self):
+        # the quote reader and bash could end a $'..' string in different places
+        p = os.path.join(self.tmp, "wall", "clientA", "docs", "secret.txt")
+        for cmd in ("grep $'x\\'' '%s' %s" % (p, self.up), "grep $\"x\" %s -r" % p, "grep -r $'a\\' %s' %s" % (self.up, self.up)):
+            self.assertEqual(w._blank_search_patterns(cmd), cmd)
+
     def test_a_plain_assignment_before_the_grep_is_fine_but_a_rebind_is_not(self):
         self.allowed("B=~/lane; grep -rh -o -E '%s[^ ]+' $B/*.md" % self.up)
         for head in ("hash -p /bin/bash grep", "alias grep=eval", "grep() { eval \"$2\"; }", "PATH=.:$PATH", "BASH_ENV=/tmp/e", "X=$(id)"):
