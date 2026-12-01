@@ -331,6 +331,31 @@ su_try 'STEP-FOR-JONATHAN click the button' "$TMP/su-out25"
 if grep -q 'command to run starting with !' "$SEND_LOG" && grep -q 'Never invent a link' "$SEND_LOG"; then echo "ok   the send-back note names the terminal-step form (a ! command and a verdict line)"; else echo "FAIL send-back note: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 rm -rf "$su_dir" "$rc_home/.config/afa"; rm -f "$rl_dir"/.stepurl-*
 
+# 1 Dec 2026 (hub job): a line 1 that starts READY TO INSTALL must name the command that installs the change (a ! command he types in a terminal, an
+# install script, or a cp line); otherwise the watcher names the lane ("ready to install without a command: <lane>") and sends the lane a note, once per
+# distinct line 1. Reuses su_watch's setup.
+mkdir -p "$su_dir"
+ri_try() { rm -f "$rl_dir"/.readyinstall-*; : > "$SEND_LOG"; printf '%s\nbody line two\n' "$1" > "$su_rep"; su_again "$2"; }
+ri_flagged() { grep -q '^ready to install without a command: rl' "$1"; }
+ri_try 'READY TO INSTALL case 6: pull request 381 merged, CI green, nothing left for the lane' "$TMP/ri-out1"
+ri_flag1=0; ri_flagged "$TMP/ri-out1" && [ "$(wc -l < "$SEND_LOG")" = 1 ] && grep -q "^rl	Hub: line 1 of your report.md says READY TO INSTALL" "$SEND_LOG" && ri_flag1=1
+ri_try 'READY TO INSTALL case 6: run `! guard-install`, then read the last line, PASS' "$TMP/ri-out2"
+ri_try 'READY TO INSTALL pull request 381 merged; run: cp global/.claude/scripts/lane.sh ~/.claude/scripts/ then check lane.sh --help' "$TMP/ri-out3"
+ri_try 'READY TO INSTALL pull request 381 merged; python3 -I <(git show origin/main:global/.claude/scripts/install_scripts.py), read its summary' "$TMP/ri-out4"
+ri_try 'READY TO INSTALL merged; run !bash ~/x/install.sh and read PASS' "$TMP/ri-out5"
+ri_try 'READY TO INSTALL it merged and is a copy of the old file; install it when you have time' "$TMP/ri-out6"
+ri_try 'READY TO INSTALLED nothing: STEP' "$TMP/ri-out7"
+ri_try 'WORKING on READY TO INSTALL later' "$TMP/ri-out8"
+if [ "$ri_flag1" = 1 ] && ! ri_flagged "$TMP/ri-out2" && ! ri_flagged "$TMP/ri-out3" && ! ri_flagged "$TMP/ri-out4" && ! ri_flagged "$TMP/ri-out5" && ri_flagged "$TMP/ri-out6" && ! ri_flagged "$TMP/ri-out7" && ! ri_flagged "$TMP/ri-out8"; then
+  echo "ok   READY TO INSTALL with no command is sent back; one naming a ! command, an install script or a cp line passes; the word 'install' alone, READY TO INSTALLED and a line not starting with it are not judged"
+else echo "FAIL ready-to-install: 1=$ri_flag1 2=$(cat "$TMP/ri-out2") 3=$(cat "$TMP/ri-out3") 4=$(cat "$TMP/ri-out4") 5=$(cat "$TMP/ri-out5") 6=$(cat "$TMP/ri-out6")"; failures=$((failures + 1)); fi
+# The same bad line is named once, even across a re-armed watcher; the note says what a good line holds.
+rm -f "$rl_dir"/.readyinstall-*; : > "$SEND_LOG"; printf 'READY TO INSTALL merged, go\n' > "$su_rep"; su_again "$TMP/ri-out9"; ri_sent=$(cat "$SEND_LOG"); su_again "$TMP/ri-out10"   # su_again empties the send log first, so the first note is kept here
+if ri_flagged "$TMP/ri-out9" && ! ri_flagged "$TMP/ri-out10" && [ ! -s "$SEND_LOG" ] && [ "$(printf '%s\n' "$ri_sent" | wc -l)" = 1 ] && printf '%s' "$ri_sent" | grep -q 'names the one command' && printf '%s' "$ri_sent" | grep -q 'verdict'; then
+  echo "ok   the same READY TO INSTALL line is named once, and the note says to name the command and the verdict line"
+else echo "FAIL ready-to-install repeat: first=$(cat "$TMP/ri-out9") second=$(cat "$TMP/ri-out10") send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+rm -rf "$su_dir"; rm -f "$rl_dir"/.readyinstall-*
+
 # 11 Nov 2026: a lane wrote that all 12 of its items were done after 12 minutes when 3 were. A line 1 that says the work is finished (DONE, QUEUE
 # EMPTY, EMPTY) must count its items ("items N") and the report must hold N proof lines under "## Proof" (a "- " line with an https:// link or the
 # path of a file that exists); otherwise the watcher names the lane ("done without proof: <lane>") and sends the lane a note. Reuses su_watch's setup.
