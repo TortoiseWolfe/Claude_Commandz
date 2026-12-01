@@ -14,6 +14,7 @@ Use when: a grant, contest, hackathon or pitch has a date and nobody must be all
 import argparse
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import date, datetime, timezone
@@ -39,6 +40,7 @@ HOLD_OWNERS = ("jonathan", "hatch", "hub")   # owned only through an open inbox 
 UNOWNED, NEEDS_HIM = "UNOWNED", "NEEDS JONATHAN NOW"
 TITLE = "Deadlines (next 14 days; hub/deadlines.tsv; owner and next step for each)"
 MISSING = "Deadlines: hub/deadlines.tsv missing, create it from the seed"
+PULL_FIRST = "Deadlines: hub/deadlines.tsv is on origin/main but not in this checkout; pull first (git pull in ~/repos), then it is there"
 WARN_TIERS = ("PASSED", "TODAY", "DAY BEFORE", "2 DAYS", "7 DAYS")   # these name who owns the step; AHEAD is only visible
 ALWAYS_WAKE = ("PASSED", "TODAY", "DAY BEFORE", "2 DAYS")             # a new tier of these wakes the hub owned or not; 7 DAYS only when unowned
 
@@ -270,10 +272,24 @@ def evaluate(rows, now, live_lanes, open_inbox_text):
     return bad, items
 
 
-def deadline_lines(rows, now, live_lanes, open_inbox_text):
-    """The lines of the Deadlines section. Pure: rows come from read_deadlines (None = the file is missing), nothing is read here."""
+def on_origin_main(path=None):
+    """True when origin/main already holds the deadlines file, read from the local copy of origin/main (git ls-tree: no network, no fetch).
+    False for anything else: no git, no origin/main, the file not in that tree, a folder that does not exist. 30 Nov 2026: the tower's digest said
+    "create it from the seed" while seed c13b5b4 sat on origin, not pulled."""
+    p = Path(path or DEFAULT_PATH)
+    try:
+        r = subprocess.run(["git", "-C", str(p.parent), "ls-tree", "--name-only", "origin/main", "--", "./" + p.name],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def deadline_lines(rows, now, live_lanes, open_inbox_text, pull_first=False):
+    """The lines of the Deadlines section. Pure: rows come from read_deadlines (None = the file is missing), nothing is read here.
+    pull_first: the caller found the file on origin/main (on_origin_main), so a missing file means "pull", not "create"."""
     if rows is None:
-        return [MISSING]
+        return [PULL_FIRST if pull_first else MISSING]
     bad, items = evaluate(rows, now, live_lanes, open_inbox_text)
     return bad + [i["line"] for i in items] or ["- none in the next 14 days"]
 

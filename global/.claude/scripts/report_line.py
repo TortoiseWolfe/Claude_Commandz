@@ -30,6 +30,7 @@ from pathlib import Path
 STATES = [
     "WORKING", "DONE", "BLOCKED", "EMPTY", "QUEUE EMPTY", "RECYCLE", "DRAFTED", "MORNING FILE READY",
     "STEP-FOR-JONATHAN", "TOWER-STEP", "FAILED", "ENDED WHILE WORKING", "HOURLY", "STATUS", "READY",
+    "QUESTION",
 ]
 BY_LENGTH = sorted(STATES, key=len, reverse=True)
 MAX_WORDS = 150

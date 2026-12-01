@@ -138,6 +138,7 @@ class WithFakeGh(unittest.TestCase):
         # "gh api ..." answers with the base tip line; anything else is the pull request. Every call is logged, one line each.
         self.gh.write_text('#!/bin/sh\n[ -n "$FAKE_GH_FAIL" ] && { echo "boom" >&2; exit 1; }\n'
                            'echo "$@" >> "$FAKE_GH_ARGS"\n'
+                           'if [ "$1 $2" = "pr list" ]; then if [ -n "$FAKE_GH_LIST" ]; then cat "$FAKE_GH_LIST"; else echo "[]"; fi; exit 0; fi\n'
                            'if [ "$1" = api ]; then [ -n "$FAKE_GH_BASE_FAIL" ] && { echo "no base" >&2; exit 1; }; cat "$FAKE_GH_BASE"; exit 0; fi\n'
                            'cat "$FAKE_GH_JSON"\n')
         self.gh.chmod(self.gh.stat().st_mode | stat.S_IXUSR)
@@ -145,11 +146,16 @@ class WithFakeGh(unittest.TestCase):
         self.base = self.d / "base.txt"
         self.args = self.d / "args.txt"
 
-    def go(self, p, *extra, fail=False, base=BASE_OLD, base_fail=False):
+    def go(self, p, *extra, fail=False, base=BASE_OLD, base_fail=False, others=None, list_fail=False):
         self.json.write_text(json.dumps(p))
         self.base.write_text("%s %s\n" % base)
         env = dict(os.environ, GH=str(self.gh), FAKE_GH_JSON=str(self.json), FAKE_GH_ARGS=str(self.args),
                    FAKE_GH_BASE=str(self.base), MERGE_GATE_NOW="9:05 AM")
+        if others is not None:
+            (self.d / "list.json").write_text(others if isinstance(others, str) else json.dumps(others))
+            env["FAKE_GH_LIST"] = str(self.d / "list.json")
+        if list_fail:
+            env["FAKE_GH_LIST"] = str(self.d / "missing-list.json")
         if fail:
             env["FAKE_GH_FAIL"] = "1"
         if base_fail:
@@ -230,6 +236,85 @@ STAGE = "TortoiseWolfe/scripthammer-stage-play"
 HEAD40 = "c0ffee" * 6 + "c0ff"
 
 
+EARLIER = "2026-11-29T09:30:00Z"   # after the base tip (09:00) and before this pull request's checks (10:00)
+LATER = "2026-11-29T10:30:00Z"
+
+
+def other(number, rollup, draft=False, mergeable="MERGEABLE"):
+    return {"number": number, "isDraft": draft, "mergeable": mergeable, "statusCheckRollup": rollup}
+
+
+class OneAtATime(WithFakeGh):
+    """30 Nov 2026 (hub peer-inbox line 314): PR 349 went stale three times as main moved under its CI, because a later pull request
+    merged first. GitHub's merge queue is for organisation-owned repositories (docs.github.com, merge queue), so the gate keeps the
+    order itself: the open pull request whose fresh checks started first merges first; the others wait for it."""
+
+    def test_an_earlier_fresh_pull_request_goes_first(self):
+        r = self.go(pr([run("pytest")]), others=[other(3, [run("pytest", started=EARLIER)])])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertTrue(r.stdout.splitlines()[0].startswith("WAIT:"), r.stdout)
+        self.assertIn("#3", r.stdout.splitlines()[0])
+        self.assertNotIn("gh pr merge", r.stdout)
+
+    def test_an_earlier_pull_request_still_running_goes_first_too(self):
+        r = self.go(pr([run("pytest")]), others=[other(3, [run("pytest", status="IN_PROGRESS", conclusion="", started=EARLIER)])])
+        self.assertTrue(r.stdout.startswith("WAIT:"), r.stdout)
+
+    def test_a_later_pull_request_does_not_hold_this_one_back(self):
+        r = self.go(pr([run("pytest")]), others=[other(3, [run("pytest", started=LATER)])])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "GREEN 1/1 skips 0")
+        self.assertIn("gh pr merge 7", r.stdout)
+
+    def test_the_same_start_goes_to_the_lower_number(self):
+        r = self.go(pr([run("pytest")]), others=[other(3, [run("pytest")])])
+        self.assertTrue(r.stdout.startswith("WAIT:"), r.stdout)
+        r = self.go(pr([run("pytest")], number=7), others=[other(9, [run("pytest")])])
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_pull_request_that_cannot_merge_does_not_hold_this_one_back(self):
+        for label, o in (("red", other(3, [run("pytest", conclusion="FAILURE", started=EARLIER)])),
+                         ("skips", other(3, [run("pytest", conclusion="SKIPPED", started=EARLIER)])),
+                         ("draft", other(3, [run("pytest", started=EARLIER)], draft=True)),
+                         ("conflict", other(3, [run("pytest", started=EARLIER)], mergeable="CONFLICTING")),
+                         ("no checks", other(3, [])),
+                         ("stale", other(3, [run("pytest", started="2026-11-29T08:00:00Z")]))):
+            with self.subTest(label):
+                r = self.go(pr([run("pytest")]), others=[o])
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("gh pr merge 7", r.stdout)
+
+    def test_itself_in_the_list_is_not_ahead_of_itself(self):
+        r = self.go(pr([run("pytest")]), others=[other(7, [run("pytest", started=EARLIER)])])
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_the_wait_line_names_the_first_in_line_when_several_are_ahead(self):
+        r = self.go(pr([run("pytest")]), others=[other(5, [run("pytest", started=EARLIER)]), other(3, [run("pytest", started="2026-11-29T09:10:00Z")])])
+        self.assertIn("#3", r.stdout.splitlines()[0])
+
+    def test_ignore_queue_lets_it_through_and_says_so(self):
+        r = self.go(pr([run("pytest")]), "--ignore-queue", others=[other(3, [run("pytest", started=EARLIER)])])
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ignore-queue", r.stdout)
+        self.assertIn("gh pr merge 7", r.stdout)
+
+    def test_a_list_gh_cannot_read_is_said_on_stderr_and_does_not_hold_the_merge(self):
+        r = self.go(pr([run("pytest")]), list_fail=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("queue", r.stderr)
+
+    def test_the_list_is_read_once_for_the_pull_requests_repo_and_base(self):
+        self.go(pr([run("pytest")]), "-R", "other-org/other-repo")
+        lists = [c for c in self.args.read_text().splitlines() if c.startswith("pr list")]
+        self.assertEqual(len(lists), 1, lists)
+        self.assertIn("-R other-org/other-repo", lists[0])
+        self.assertIn("--base main", lists[0])
+
+    def test_a_pull_request_that_is_not_green_never_reads_the_list(self):
+        self.go(pr([run("pytest", conclusion="FAILURE")]))
+        self.assertNotIn("pr list", self.args.read_text())
+
+
 class SoundChanges(unittest.TestCase):
     """A pull request that touches what a player hears needs the Sound gate green AND his recorded yes for its head commit."""
 
@@ -239,6 +324,7 @@ class SoundChanges(unittest.TestCase):
         # api .../pulls/N/files -> the changed file names; api .../commits/... -> the base tip; anything else -> the pull request.
         self.gh.write_text('#!/bin/sh\n[ -n "$FAKE_GH_FAIL" ] && { echo "boom" >&2; exit 1; }\n'
                            'echo "$@" >> "$FAKE_GH_ARGS"\n'
+                           'if [ "$1 $2" = "pr list" ]; then echo "[]"; exit 0; fi\n'
                            'if [ "$1" = api ]; then\n'
                            '  case "$*" in *pulls/*/files*) [ -n "$FAKE_GH_FILES_FAIL" ] && { echo "no files" >&2; exit 1; }; cat "$FAKE_GH_FILES"; exit 0;; esac\n'
                            '  cat "$FAKE_GH_BASE"; exit 0\n'

@@ -11,6 +11,8 @@ import {
   hasExitLine,
   hostRmSegment,
   laneFix,
+  leaseKeyOf,
+  leasePushesOf,
   namedVolumesOf,
   ownScratchTargets,
   recentLanes,
@@ -22,6 +24,8 @@ import {
   weather,
 } from './lib'
 import type { Hold } from './lib'
+import { leaseIsSafe } from './lease'
+import type { GitRun } from './lease'
 import { envKeyLines } from './prodread'
 import { touches } from './touches'
 import type { Probe } from './touches'
@@ -233,7 +237,18 @@ export const register: Register = on => {
         if (verdict === 'capped') composeLimited.push(c.key)
       }
     }
-    const baseEnv = { home, cwd: e.cwd, tmpdir, volumeDevices, uninspectedVolumes, composeLimited }
+    // An explicit lease push to a non-default branch of our own repo, where every commit it drops is still on another remote branch, runs
+    // without a dialog. git is asked read-only questions here; any doubt leaves the push held.
+    const leaseSafe: string[] = []
+    if (e.command.includes('--force-with-lease=')) {
+      const [push] = leasePushesOf(e.command)
+      const run: GitRun = async argv => {
+        const r = await $.process.run(argv, { timeoutMs: 10_000 })
+        return { exitCode: r.exitCode, stdout: r.stdout }
+      }
+      if (push && (await leaseIsSafe(push, push.cwd ?? e.cwd, run))) leaseSafe.push(leaseKeyOf(push, e.cwd))
+    }
+    const baseEnv = { home, cwd: e.cwd, tmpdir, volumeDevices, uninspectedVolumes, composeLimited, leaseSafe }
     // classify asks for the files a production call needs (the forwarder, the deploy script it sources, then the repo's dotenv file); read what it asks
     // for, up to four rounds, then classify with their text. A file over 400000 characters is not read, so it is held; the forwarder is further bounded
     // by forwarderIsPlain's 40-line limit, the deploy script only by its SHA-256 pin. The dotenv file is reduced to its key names the moment it is read
