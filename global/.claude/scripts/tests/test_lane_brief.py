@@ -149,12 +149,14 @@ class LaneBrief(unittest.TestCase):
         self.assertEqual(r("BLOCKED 6:25 PM | (Jonathan): ! bash hand-steps.sh"), ("BLOCKED", "jonathan", ""))
         self.assertEqual(r("BLOCKED 6:25 PM | ( jonathan ) a step"), ("BLOCKED", "jonathan", ""))
         self.assertEqual(r("STEP-FOR-JONATHAN 7:00 PM | https://example.test/x"), ("STEP-FOR-JONATHAN", "jonathan", ""))
+        self.assertEqual(r("READY | draft r968631336761502178 waiting on Jonathan to send"), ("READY", "jonathan", ""))
+        self.assertEqual(r("READY 6:25 PM | (Jonathan): step done, waiting for his send"), ("READY", "jonathan", ""))
         self.assertEqual(r("BLOCKED | waits for the co-op window, Tuesday 2 Dec evening"), ("BLOCKED", "window", "Tuesday 2 Dec"))
         self.assertEqual(r("BLOCKED 6:25 PM | waits for the production window"), ("BLOCKED", "window", ""))
         self.assertEqual(r("BLOCKED 6:25 PM | tests fail on a missing fixture"), ("BLOCKED", "blocker", ""))
         self.assertEqual(r("QUEUE EMPTY 5:10 PM | items 4"), ("QUEUE EMPTY", "", ""))
         self.assertEqual(r("ENDED WHILE WORKING 5:10 PM | x"), ("ENDED WHILE WORKING", "", ""))
-        for plain in ("", "# Report", "Did the work", "BLOCKEDX 1", "blocked 6 PM | x"):
+        for plain in ("", "# Report", "Did the work", "BLOCKEDX 1", "blocked 6 PM | x", "READYX 1", "ready 6 PM | x"):
             self.assertEqual(r(plain), ("", "", ""), plain)
         self.assertEqual(r("BLOCKED 6:25 PM | (Jonathan): a step\nline 2 names a window"), ("BLOCKED", "jonathan", ""))
 
