@@ -102,7 +102,9 @@ def safe_title(owner, text):
     # (a ':' or '/' or a curly quote used to withhold the whole title, so the peer could not match a row it owed: 1 Dec, 8 of 14).
     body = re.sub(r"[^A-Za-z0-9 ,.'()#_-]+", " ", body[:50])
     body = re.sub(r" {2,}", " ", body).strip()
-    return body if body and re.fullmatch(r"[A-Za-z0-9 ,.'()#_-]+", body) else "(withheld)"
+    if not body or unsafe_title(body) or not re.fullmatch(r"[A-Za-z0-9 ,.'()#_-]+", body):  # again: a swap can join digits into a long number
+        return "(withheld)"
+    return body
 
 
 def evidence_token(ev, owner=""):

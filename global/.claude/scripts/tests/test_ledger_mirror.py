@@ -119,10 +119,12 @@ class Export(Base):
             "- [ ] 2026-11-06 12:00 | Waiting on tower: send the cover: front/back art for the single | detail | e-1\n"
             "- [ ] 2026-11-06 12:00 | Waiting on tower: stage Jonathan’s \"final\" mix; then ping NX-01 | detail | e-2\n"
             "- [ ] 2026-11-06 12:00 | Waiting on tower: open https://example.com/page and read it | detail | e-3\n"
-            "- [ ] 2026-11-06 12:00 | Waiting on tower: // ::: | detail | e-4\n")
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: // ::: | detail | e-4\n"
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: call 555/867/5309 re the mix | detail | e-5\n"
+            "- [ ] 2026-11-06 12:00 | Waiting on tower: PR 401: 1/12 9:34 mix | detail | e-6\n")
         rows = self.note(self.export())
         titles = [ln.split(" | ")[5] for ln in rows]
-        self.assertEqual(sorted(titles), sorted(["send the cover front back art for the single", "(withheld)", "(withheld)",
+        self.assertEqual(sorted(titles), sorted(["send the cover front back art for the single", "(withheld)", "(withheld)", "(withheld)", "(withheld)",
                                                  "stage Jonathan s final mix then ping NX-01"]))
         for ln in rows:
             self.assertTrue(lm.LINE.match(ln), ln)
