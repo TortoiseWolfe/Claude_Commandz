@@ -17,6 +17,8 @@
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a credential (a word ending _KEY, _TOKEN, _SECRET or _PASSWORD) the repo's
 #     GitHub secrets already hold (step_secret_check; `gh secret list` names only; the lane is sent back once per distinct line)
+#   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a file or folder on this machine that does not exist (step_path_check; the lane is sent back once
+#     per distinct line 1; web addresses, wildcards, placeholders, the home folder alone and another user's /home path are not judged)
 #   - a watched lane's report.md line 1 starts READY TO INSTALL and names no command that installs the change (ready_install_check; the lane is
 #     sent back once per distinct line 1)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose link is a page on this machine (localhost on the tower, or this machine's own
@@ -487,6 +489,47 @@ step_secret_check() {
   printf '%s' "$sum" > "$mark"
   echo "step names a credential GitHub already holds: $l (line 1 of $rep asks for $held; $repo's GitHub secrets list it); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md asks Jonathan for a credential ($held) that $repo already holds as a GitHub secret (gh secret list -R $repo shows the name). Do not ask him to supply it again: use it from the workflow as \${{ secrets.NAME }}, or, if a run on this machine needs the value, say so on line 1 and the hub will place it. Rewrite line 1 for what he still has to do, or write the result you reached without the step." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# 1 Dec 2026 (hub job, board line of 30 Nov 21:29): a step that sends Jonathan to a file or folder that is not there leads nowhere. step_path_check <lane>
+# (no subshell: it sets hit and other) runs when a report changes: when line 1 is a STEP-FOR-JONATHAN it looks at every word that is a path on this
+# machine (starting ~/, $HOME/, ${HOME}/, this machine's home folder written out, or /home/<name>/ when /home/<name> exists here; a trailing .:!? and a
+# :line suffix are dropped) and, when one does not exist, names the lane to the hub ("step names a path that does not exist: <lane>") and types a note
+# into the lane through lane.sh --send. Left alone: a line with create, copy, move, install, save, write or download in it (the path is meant to be
+# new), a leading ! and a #anchor are dropped from a word, web addresses, a word holding a wildcard, brace, bracket, angle bracket or another variable, the home
+# folder alone, and a /home/<name>/ path of a user this machine does not have (the other machine's paths are not judged). Once per distinct line 1
+# (mark .steppath-<lane>).
+step_path_check() {
+  local l=$1 rep first rest tok p missing="" sum mark home=${HOME:-}
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ "$(line1_class "$first")" = step ] || return 0
+  [ -n "$home" ] || return 0
+  rest=$(printf '%s' "$first" | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*##g')   # a web address is not a path
+  # A step that has Jonathan create, copy, move, install, save or download something names a path that is not there yet on purpose (and some of
+  # those files only a person may write): such a line is left alone.
+  if grep -Eiq '(^|[^[:alnum:]_])(creat[a-z]*|make|mkdir|touch|sav[a-z]*|writ[a-z]*|download[a-z]*|cp|mv|install[a-z]*|ln|tee)([^[:alnum:]_]|$)|[[:space:]]>>?[[:space:]]*[~/$]' <<<"$rest"; then return 0; fi
+  while IFS= read -r tok; do
+    p=${tok#!}; p=${p%%#*}
+    while [[ $p =~ [.:!?]$ ]]; do p=${p%?}; done
+    [[ $p =~ ^(.*):[0-9]+(:[0-9]+)?$ ]] && p=${BASH_REMATCH[1]}
+    case $p in "~/"*) p="$home/${p#\~/}" ;; '$HOME/'*) p="$home/${p#\$HOME/}" ;; '${HOME}/'*) p="$home/${p#\$\{HOME\}/}" ;; esac
+    case $p in *[\*\?\[\]\{\}\<\>\$\=]*) continue ;; esac
+    if [[ $p == "$home"/* ]]; then :
+    elif [[ $p =~ ^/home/([A-Za-z0-9._-]+)/ ]] && [ -d "/home/${BASH_REMATCH[1]}" ]; then :
+    else continue; fi
+    [ "${p%/}" = "$home" ] && continue
+    [ -e "$p" ] || missing="$missing $p"
+  done < <(printf '%s\n' "$rest" | tr -s ' \t`"'"'"'(),;|' '\n' | grep -E '^!?(~|\$HOME|\$\{HOME\}|/)' | sort -u)
+  missing=${missing# }; [ -n "$missing" ] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.steppath-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  printf '%s' "$sum" > "$mark"
+  echo "step names a path that does not exist: $l (line 1 of $rep names $missing); asked the lane to rewrite it"
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md names a path that does not exist on this machine ($missing). Jonathan cannot open it. Write the file or folder first, or name the real one, and check it with ls before you ask him to open it; then rewrite line 1. (If he is to create it himself, say so in the line, with create, save or install in it, and it is left alone.)" >/dev/null 2>&1 || true
   hit=1; other=1
 }
 
@@ -1454,6 +1497,7 @@ while :; do
       echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
       step_url_check "$l"
       step_secret_check "$l"
+      step_path_check "$l"
       ready_install_check "$l"
       step_layout_check "$l"
       step_music_card_check "$l"
