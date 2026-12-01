@@ -2266,7 +2266,7 @@ def _body_names_folder(body):
     """True when a data body names the token folder, as typed or with its backslash-newlines joined: the script a heredoc writes is run by a shell that joins
     them (cat ~/.config/afa/gm\\<newline>ail/token.json), and a python string joins them too."""
     text = str(body)
-    for t in (text, _join_shell_continuations(text)):
+    for t in (text, _join_shell_continuations(text), _blind_join_differs(text) or text):
         norm = gmail_norm(t)
         if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
             return True
@@ -2293,15 +2293,17 @@ def _shell_body_use(body):
     for b in bodies:
         if _body_names_folder(b):
             return "folder"
+    blind = _blind_join_differs(code)  # (read as well, quote-blind: blind review of PR 383)
     code = _join_shell_continuations(code)  # hub case 2, 30 Nov 2026: the script's own docker run \<newline> -v ... lines are one command, not segments that cannot be split
-    after_cd, prose_ok = False, not _feeds_shell(code)
-    for seg in split_segments(code):
-        norm = gmail_norm(seg)
-        if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm) or gmail_resolves_into_folder(seg, False, after_cd, prose_ok):
-            return "folder"
-        after_cd = after_cd or _is_cd_segment(seg)
-        if names_send(norm):
-            return "send"
+    for text in (code,) if blind is None else (code, blind):
+        after_cd, prose_ok = False, not _feeds_shell(text)
+        for seg in split_segments(text):
+            norm = gmail_norm(seg)
+            if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm) or gmail_resolves_into_folder(seg, False, after_cd, prose_ok):
+                return "folder"
+            after_cd = after_cd or _is_cd_segment(seg)
+            if names_send(norm):
+                return "send"
     return _opaque_use(opaque)
 
 
@@ -3655,8 +3657,24 @@ def _join_shell_continuations(text):
     return "".join(out)
 
 
-def gmail_credential_use(cmd, cwd=None):
+def _blind_join_differs(text):
+    """The quote-blind join of text (every backslash-newline removed) when it differs from the shell-aware join, else None. Blind review of PR 383: the
+    shell-aware joiner knows only ' and ", so after a $'\\'' or a "$(printf %s "'")" it keeps a continuation that bash removes, and a folder name cut by it
+    was seen whole by no check. Joining more never hides a name, so the text is read this way too and a hit refuses."""
+    if "\\\n" not in text:
+        return None
+    blind = _CONTINUATION.sub(r"\1", text)
+    return blind if blind != _join_shell_continuations(text) else None
+
+
+def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
+    if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
+        blind = _blind_join_differs(cmd)
+        if blind is not None:
+            hit = gmail_credential_use(blind, cwd, _blind=True)
+            if hit:
+                return hit
     cmd = _join_continuations(cmd)
     global _command_text
     _command_text = cmd

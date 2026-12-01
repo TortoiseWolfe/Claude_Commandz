@@ -4242,6 +4242,31 @@ class RuleGBandTracksGrepWithPython(Base):
         self.blocked('cd /tmp; echo "source x" > f; python3 -c "import sys" < f; ' + self.GLOB, "G")
 
 
+class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
+    """Blind review of PR 383 (30 Nov 2026): the continuation joiner keeps a backslash-newline when it thinks it is inside single quotes, but it knows only plain
+    ' and ". After a $'\\'' or a "$(printf %s "'")" its quote state is wrong while bash's is not, so a continuation that cuts the folder name was left unjoined and
+    no check saw the name whole: the copy was allowed, where the quote-blind join of before refused it. Every text the joiner changes is now also read quote-blind."""
+    CUT = "cp -r ~/.config/af\\\na/gmail /tmp/x"
+
+    def test_the_cut_name_after_an_ansi_c_quote_is_refused(self):
+        self.blocked("echo $'\\'' ; " + self.CUT + " ; echo $'\\''", "G")
+
+    def test_the_cut_name_after_a_nested_quote_in_a_substitution_is_refused(self):
+        self.blocked('echo "$(printf %s "\'")"; ' + self.CUT + '; echo "$(printf %s "\'")"', "G")
+
+    def test_the_cut_name_after_a_locale_quote_is_refused(self):
+        self.blocked("echo $\"\\\"\" ; " + self.CUT, "G")
+
+    def test_the_cut_name_in_a_script_a_heredoc_writes_is_refused(self):
+        self.blocked("cat > /tmp/s.sh <<'EOF'\necho $'\\''\n" + self.CUT + "\nEOF\nbash /tmp/s.sh", "G")
+
+    def test_the_plain_cut_name_is_still_refused(self):
+        self.blocked(self.CUT, "G")
+
+    def test_a_continued_command_after_a_comment_is_still_allowed(self):
+        self.allowed("# build, then run it\nmake -C /tmp/x \\\n  all")
+        self.allowed("echo hi $(true) # note\nls /tmp \\\n  -l")
+
 
 if __name__ == "__main__":
     unittest.main()
