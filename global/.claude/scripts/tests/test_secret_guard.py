@@ -4596,6 +4596,36 @@ class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    def test_the_cd_may_fail_so_the_payloads_folder_is_judged_too(self):
+        # security review of the commit: after `;` a failed cd leaves the shell in the payload's folder
+        r = self.run_case("cd @FH@/repos/w1; run(){ :; }; cat g?ail/token.json", os.path.join(self.home, ".config", "afa"))
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+        r = self.run_case("cd @FH@/repos/w1; run(){ :; }; cat gmail/tok*", os.path.join(self.home, ".config", "afa"))
+        self.assertIsNotNone(r)
+
+    def test_the_blind_reviews_failed_cd_cases_stay_refused(self):
+        # the session's folder is the home folder; the cd fails (a quoted target with a space, a backslash that makes the typed folder another one) or is judged
+        # from both folders, and dotglob lets */*/token.json reach the token
+        for cmd in ('cd "@FH@/repos/w1 "; shopt -s dotglob; cat */*/*/token.json',
+                    "cd @FH@/repos/w1\\ ; shopt -s dotglob; cat */*/*/token.json",
+                    "cd @FH@/repos/w1\\;x; shopt -s dotglob; cat */*/*/token.json",
+                    "'cd @FH@/repos/w1;' x; shopt -s dotglob; cat */*/*/token.json",
+                    "cd @FH@/repos/w1; shopt -s dotglob; cat */*/*/token.json"):  # (a cd that works is judged from the home folder too, and refused)
+            with self.subTest(cmd):
+                r = self.run_case(cmd, self.home)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_cd_target_the_stripped_copy_reads_differently_from_the_typed_one_is_not_trusted(self):
+        for cmd in ("cd @FH@/repos/w1\\;x; run(){ :; }; cat tests/*.js",  # the typed folder is w1;x
+                    "cd '@FH@/repos/w1'; run(){ :; }; cat tests/*.js",
+                    'cd "@FH@/repos/w1"; run(){ :; }; cat tests/*.js'):
+            with self.subTest(cmd):
+                r = self.run_case(cmd, os.path.join(self.home, "repos"))
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
     def test_an_unmatched_bracket_beside_another_glob_character_stays_a_glob(self):
         for cmd in ("cd @FH@/.config/afa; run(){ :; }; cat g?ail/to[ken",
                     "cd @FH@/.config/afa; run(){ :; }; cat gm*/[x"):

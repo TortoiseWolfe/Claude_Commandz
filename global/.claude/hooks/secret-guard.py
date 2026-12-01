@@ -2783,19 +2783,19 @@ def _literal_path_vars(bare, home=None):
     return result
 
 
-_LEADING_CD = re.compile(r"\A\s*cd\s+(/[^\s;&|<>()$`*?\[\]{}~\\!]*)\s*(?:;|&&|\n)")
+_LEADING_CD = re.compile(r"\A\s*cd\s+(/[^\s;&|<>()$`*?\[\]{}~\\!\"']*)\s*(?:;|&&|\n)")
 
 
-def _pwd_after_one_cd(bare):
+def _pwd_after_one_cd(bare, raw=None):
     """n5 (1 Dec 2026, band-tracks): docker run -v $PWD:/app:ro after a leading `cd /abs;`. The folder $PWD names when the command's first command is one
     cd to a literal absolute folder that exists (no glob character, no expansion, no ~, no . or .. part), no other cd, pushd or popd word is anywhere in the
     text (a function body or a quoted program counts, so the reading only ever errs towards refusing), and PWD is never named except as a read ($PWD, ${PWD}).
     Otherwise None, and $PWD stays a word nothing can place."""
     m = _LEADING_CD.match(bare)
-    if not m:
-        return None
+    if not m or (raw is not None and not _LEADING_CD.match(raw)):
+        return None  # (the command as typed must read the same: no quote or backslash in or after the target, that the stripped copy would hide)
     target = m.group(1).rstrip("/")
-    if not target or any(part in (".", "..") for part in target.split("/")) or not os.path.isdir(target):
+    if not target or any(part in (".", "..") for part in target.split("/")) or not os.path.isdir(target) or not os.access(target, os.X_OK):
         return None
     if len(re.findall(r"(?<![\w.$-])(?:cd|pushd|popd)(?![\w-])", bare)) != 1:
         return None
@@ -3561,11 +3561,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # n5 and n6 (1 Dec 2026, band-tracks; the trace of the real commands shows the word tests/*.test.js of the docker run line): when the command's first command
     # is the one cd of the whole text, to a literal absolute folder that exists (_pwd_after_one_cd), a relative word starts at THAT folder, which the text says, so it is
     # judged there like a word under the payload's cwd; the cd is then no move the text leaves unplaced. Any other mover (env, sudo, ssh, a second cd ..) still is.
-    pwd_folder = _pwd_after_one_cd(bare)
+    pwd_folder = _pwd_after_one_cd(bare, cmd)
     moves = bool(re.search(r"(?<![\w.-])(?:cd|pushd|popd|env|sudo|doas|su|runuser|ssh|nsenter|chroot|systemd-run|setpriv|machinectl|tmux|screen)(?![\w-])|--chdir|--cwd|-execdir|chdir|cwd",
                            _LEADING_CD.sub("", bare, 1) if pwd_folder else bare))
     try:
-        base = os.path.realpath(pwd_folder or (cwd if isinstance(cwd, str) and cwd else os.getcwd()))
+        cwd_base = os.path.realpath(cwd if isinstance(cwd, str) and cwd else os.getcwd())
+        base = os.path.realpath(pwd_folder or cwd_base)
     except OSError:
         return True
     home_trusted = not (re.search(r"(?<![$\w{])HOME(?!\w)", bare) or re.search(BUILT_NAME, bare))  # HOME= or export HOME or a built name: $HOME is not the folder it was
@@ -3677,7 +3678,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 if os.path.isabs(one):
                     if reaches(fixed or "/"):
                         return True
-                elif (moves and not (possible_only and "/" not in one)) or reaches(os.path.join(base, fixed)):
+                elif ((moves and not (possible_only and "/" not in one)) or reaches(os.path.join(base, fixed))
+                      or (pwd_folder and reaches(os.path.join(cwd_base, fixed)))):  # (a cd after `;` can fail and leave the payload's folder: judged there too)
                     # (when no option is named, only possible, a word of one part such as the python s[:i] of a heredoc body after a cd is not taken for a path: the false
                     # refusal of the hub's body command, PR 261's test; the gap is noted on issue 265)
                     return True
