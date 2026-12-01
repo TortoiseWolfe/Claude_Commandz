@@ -79,6 +79,27 @@ class Case4CdOperandIsNotHome(base.Fixture):
         self.refused("cd =x; du -sh .")
         self.allowed("cd #x; du -sh .")  # all of it after the # is a comment: only a bare cd runs
 
+    def test_case_4_a_cd_that_changes_where_a_name_lands_still_goes_home(self):
+        # blind review: cdable_vars sends `cd HOME` to $HOME, and CDPATH can send a plain name anywhere
+        self.refused("shopt -s cdable_vars; cd HOME; du -sh .")
+        self.refused("cd %s && shopt -s cdable_vars; cd HOME; du -sh ." % self.work)
+        self.refused("CDPATH=$HOME/..; cd %s; du -sh ." % os.path.basename(self.home))
+        self.refused("setopt cdablevars; cd HOME; du -sh .")
+
+    def test_case_4_a_cd_word_the_reader_cannot_line_up_goes_home(self):
+        # blind review: a cd hidden in quotes, a nested script or a comment must not stand in for the real bare cd
+        self.refused("bash -c 'cd; du -sh .'; echo ';cd du;'")
+        self.refused("bash -c 'cd; du -sh .' # ;cd du")
+        self.refused("'cd' du; cd; du -sh . > SUMS; echo 'a cd b'; # it's")
+        self.refused("eval 'cd; du -sh .'; cd %s && cd iowa" % self.work)
+        self.refused("if true; then cd; fi; du -sh .")
+        self.refused("true && cd; du -sh .")
+        self.refused("cd %s x; du -sh ." % self.work)
+        self.refused("cd %s 2>/dev/null; cd; du -sh ." % self.work)
+        self.refused("echo cd x; cd; du -sh .")
+        self.refused("cd\\\n; du -sh .")
+        self.refused("cd %s && cd iowa $(cd; du -sh .)" % self.work)
+
     def test_case_4_an_operand_the_wall_cannot_read_still_goes_home_too(self):
         self.refused("cd $X; du -sh .")
         self.refused("cd `echo x`; du -sh .")
@@ -91,6 +112,14 @@ class Case4CdOperandIsNotHome(base.Fixture):
         self.refused("cd %s && du -sh ." % self.listed)
         self.refused("cd %s && cd iowa && du -sh ../../../.." % self.work)
         self.refused("cd %s && cd iowa && du -sh %s" % (self.work, self.listed))
+
+    def test_case_4_a_cd_that_can_run_more_than_once_still_goes_up_every_time(self):
+        # blind review: a cd in a loop, a case arm or a function body climbs once per run; the wall adds one folder per cd, so these stay refused
+        self.refused("for i in 1 2; do\ncd ..\ndone\ncat clientA/notes.txt")
+        self.refused("for i in 1 2; do cd ..; done; cat clientA/notes.txt")
+        self.refused("for i in 1 2; do case x in x) cd ..;; esac; done; cat clientA/notes.txt")
+        self.refused("up() {\ncd ..\n}\nup; up; cat clientA/notes.txt")
+        self.refused("while true; do\ncd ..\ndone\ncat clientA/notes.txt")
 
     def test_case_4_a_cd_word_inside_quoted_text_does_not_hide_a_bare_cd(self):
         self.refused("echo 'cd /somewhere'; cd; du -sh .")

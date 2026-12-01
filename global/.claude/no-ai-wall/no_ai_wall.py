@@ -140,26 +140,76 @@ _PLAIN_CD_OPERAND = re.compile(r"[^\s$`*?\[\]{}'\"\\~#=%!-][^\s$`*?\[\]{}'\"\\]*
 
 
 def _cd_operands(text):
-    """For each `cd` word of a shell text, in the order the words come: the folder it names when it starts its own command and that operand is plain (no
-    option, variable, substitution, glob, brace, quote, backslash or `~name`), else None. Case 4: a `cd /lane/work && cd sub` was also read as a `cd`
-    that went home (a bare `cd` does), so `sub` became `~/sub` and a `../` word named the home folder, which holds a listed folder. The caller checks
-    that the count matches the `cd` words it holds and that each operand is the word after its `cd`; anything else keeps the home folder as before."""
+    """For each `cd` of a shell text, in order: the folder it names when it is a command of its own (it starts the command, outside every quote) and its one
+    operand is plain (no option, variable, substitution, glob, brace, quote, backslash, # or `~name`), else None. Case 4: a `cd /lane/work && cd sub` was
+    also read as a `cd` that went home (a bare `cd` does), so `sub` became `~/sub` and a `../` word named the home folder, which holds a listed folder.
+    The whole answer is None (every cd may go home, as before) when the text cannot be read with certainty: a backslash outside quotes, a comment, a
+    substitution, a heredoc, an open quote, or a `cd` word anywhere this reader does not count as a command (inside quotes or a nested script, after
+    `if`, `then`, `eval`, `time` or a variable assignment, as an argument): the words the caller holds and these commands could then disagree."""
+    segs = []
+    cur = ""
+    quote = None
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            cur += c
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\":
+                cur += text[i:i + 2]
+                i += 2
+                continue
+            if c == "`" or text.startswith("$(", i):
+                return None
+            cur += c
+            if c == '"':
+                quote = None
+        else:
+            if c in "\\`" or text.startswith(("$(", "<<"), i) or (c == "#" and (not cur or cur[-1].isspace())):
+                return None
+            if c in "'\"":
+                quote = c
+                cur += c
+            elif c in ";|&<>()\n":
+                segs.append(cur)
+                cur = ""
+            else:
+                cur += c
+        i += 1
+    if quote:
+        return None
+    segs.append(cur)
+    # A cd inside a loop, a case arm or a function body can run many times (`for i in 1 2 3 4; do cd ..; done` climbs four folders), and the caller adds
+    # one folder per cd: so any such word, or a `name()` definition, makes the whole text unreadable (blind review of case 4).
+    if re.search(r"\(\s*\)", text) or any(re.match(r"\s*(?:for|while|until|select|do|done|case|esac|function|\{|\})(?=[\s;]|$)", s) for s in segs):
+        return None
     out = []
-    for seg in re.split(r"[;|&<>()`\n]", text.replace("$(", " ")):
-        try:
-            toks = shlex.split(seg)
-        except ValueError:
-            toks = seg.split()
-        for k, t in enumerate(toks):
-            if t == "cd":
-                op = toks[k + 1] if k == 0 and len(toks) == 2 else None
-                out.append(op if op is not None and _PLAIN_CD_OPERAND.fullmatch(op) else None)
+    for seg in segs:
+        m = re.match(r"\s*cd(?=\s|$)(.*)$", seg, re.S)
+        if m:
+            rest = m.group(1).split()
+            out.append(rest[0] if len(rest) == 1 and _PLAIN_CD_OPERAND.fullmatch(rest[0]) else None)
+    if len(re.findall(r"\bcd\b", text)) != len(out):
+        return None
     return out
 
 
 def _cd_operand_known(ops, words, i, seen):
     """True when the `cd` at words[i] (the seen-th `cd` word) is a command of its own whose plain operand is the next word, so it lands there and not at home."""
     return ops is not None and seen < len(ops) and ops[seen] is not None and i + 1 < len(words) and words[i + 1] == ops[seen]
+
+
+def _trusted_cd_operands(text, words):
+    """_cd_operands(text) when it can be lined up with the `cd` words of `words`, else None. None also when CDPATH or a cd-changing option is unsure:
+    a plain `cd NAME` may then land somewhere other than ./NAME (cdable_vars sends `cd HOME` to $HOME)."""
+    if text is None:
+        return None
+    ops = _cd_operands(text)
+    if ops is None or len(ops) != list(words).count("cd") or _cdpath(text)[1] or _cdpath(" ".join(words))[1]:
+        return None
+    return ops
 
 
 def _cd_bases(arg, curs, entries, goes_home=True):
@@ -1481,9 +1531,7 @@ def _info_hit(info, cwd, paths, text=None):
         return None
     curs = [cwd]  # every folder the text may have changed into (issue 139: CDPATH, and the home folder after a bare cd)
     entries = _cdpath(" ".join(words))[0]
-    ops = _cd_operands(text) if text is not None else None
-    if ops is not None and len(ops) != list(words).count("cd"):
-        ops = None  # the reader and the words do not agree on which words are a cd: every cd may go home, as before
+    ops = _trusted_cd_operands(text, words)  # None: the reader and the words do not agree on which words are a cd, so every cd may go home, as before
     seen = 0
     for i, w in enumerate(words):
         for base in dict.fromkeys(curs + [cwd]):
@@ -1541,9 +1589,7 @@ def _bash_hits_wide(command, cwd, paths, searching=True, walk_cwd=True):
 
     curs = [cwd]  # every folder the text may have changed into (issue 139: CDPATH, and the home folder after a bare cd)
     entries = _cdpath(command)[0]
-    ops = _cd_operands(command)
-    if len(ops) != words.count("cd"):
-        ops = None  # the reader and the words do not agree on which words are a cd: every cd may go home, as before
+    ops = _trusted_cd_operands(command, words)  # None: the reader and the words do not agree on which words are a cd, so every cd may go home, as before
     seen = 0
     i = 0
     while i < len(words):
