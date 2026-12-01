@@ -330,7 +330,12 @@ class Refuses(unittest.TestCase):
                     "import sys\nrun = exec\nrun(open(sys.argv[1]).read())\n",
                     "import sys\nrun = eval\nrun(sys.argv[1])\n",
                     "import sys\nrun = __import__\nrun(sys.argv[1])\n",
-                    "import sys\nrun = compile\nrun(open(sys.argv[1]).read(), 'f', 'exec')\n")):
+                    "import sys\nrun = compile\nrun(open(sys.argv[1]).read(), 'f', 'exec')\n",
+                    # security-guidance note on the 375 fixes: a loop or tuple target, an upper-case receiver of compile, __self__
+                    "import sys\nfor x, re in [(1, sys)]:\n    re.compile(sys.argv[1])\n",
+                    "import sys\nx, re = 1, sys\nre.compile(sys.argv[1])\n",
+                    "import sys\nRE = len.__self__\nRE.compile(sys.argv[1])\n",
+                    "import sys\nlen.__self__.compile(sys.argv[1])\n")):
                 loud = Path(d) / ("alias%d.py" % n)
                 loud.write_text(body)
                 self.assertIsNotNone(verdict(bash("python3 %s %s" % (loud, accounts))), body)

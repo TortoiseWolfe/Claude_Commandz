@@ -112,12 +112,12 @@ STARTS_PROGRAMS = re.compile(
     r"\bsubprocess\b|\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\b|\bPopen\b|\bpty\b|\bctypes\b|\bpexpect\b"
     # (compile( stands for the builtin that builds code, not for re.compile( or regex.compile(, a pattern: 30 Nov 2026, redact_view.py was refused as a program-starter for that)
     # (the bare name counts too, with no call after it: `run = exec` then `run(text)`; blind review of the 375 fixes)
-    r"|\b(?:eval|exec|__import__)\b|(?<!\bre\.)(?<!\bregex\.)\bcompile\b|\bimportlib\b|\brunpy\b|\bchild_process\b|\bspawn(?:Sync)?\s*\("
+    r"|\b(?:eval|exec|__import__)\b|(?-i:(?<!\bre\.)(?<!\bregex\.))\bcompile\b|\bimportlib\b|\brunpy\b|\bchild_process\b|\bspawn(?:Sync)?\s*\("
     # (re and regex count as the pattern modules only while nothing renames or rebinds them: builtins under any name, `as re`, `re =`, `class re`, globals()/setattr/__dict__: security review of #375)
     r"|\bbuiltins\b|__builtins__"
     # (the names re and regex are matched with the case flag off, so an upper-case RE or a comment word is no rebinding; `re.compile = exec` sets an attribute)
-    r"|(?-i:\bas\s+(?:re|regex)\b|\b(?:re|regex)\s*(?::[^=\n]*)?=(?!=)|\b(?:re|regex)\.\w+\s*=(?!=)|\bdef\s+(?:re|regex)\s*\(|\bclass\s+(?:re|regex)\b|\bfor\s+(?:re|regex)\s+in\b|\blambda\s+(?:re|regex)\s*[:,])"
-    r"|\bglobals\s*\(|\bvars\s*\(|\bsetattr\s*\(|\b__dict__\b|\bFunctionType\b|\bCodeType\b|\bsys\.modules\b|\bfrom\s+sys\s+import\b|__class__|__globals__|__code__|__subclasses__|__base__|__bases__"
+    r"|(?-i:\bas\s+(?:re|regex)\b|\b(?:re|regex)\s*(?::[^=\n]*)?=(?!=)|\b(?:re|regex)\.\w+\s*=(?!=)|\bdef\s+(?:re|regex)\s*\(|\bclass\s+(?:re|regex)\b|\bfor\s+\(?\s*(?:\w+\s*,\s*)*(?:re|regex)(?:\s*,\s*\w+)*\s*\)?\s+in\b|\b(?:re|regex)\s*,[^\n=]*=(?!=)|\blambda\s+(?:re|regex)\s*[:,])"
+    r"|\bglobals\s*\(|\bvars\s*\(|\bsetattr\s*\(|\b__dict__\b|\bFunctionType\b|\bCodeType\b|\bsys\.modules\b|\bfrom\s+sys\s+import\b|__class__|__self__|__globals__|__code__|__subclasses__|__base__|__bases__"
     r"|\bexecFile(?:Sync)?\b|\bexecSync\b|\bsystem\s*\(|\bpopen\b|`|%x[\[({]|\bshell_exec\b|\bpassthru\b|\bproc_open\b"
     # a script that can load a file it is handed as code (or reach a program through a loader) is not trusted with data files
     r"|\brequire\b|\bimport\s*\(|\bsys\.path\b|\bexec[lv]p?e?\b|\bpickle\b|\bmarshal\b|\bload_(?:source|module)\b|\bdlopen\b"
