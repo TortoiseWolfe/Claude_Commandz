@@ -2927,7 +2927,10 @@ def _command_words_plain(raw, subst):
     n = len(raw)
     # security review of dde79a8: the container reading below trusts the NAME docker. A text that defines a function, an alias or a variable with that name (docker() {..},
     # function docker, alias docker=.., docker=bash) may make it any program, so such a text gets the old reading, where the words after it are read as before.
-    ctr_ok = not re.search(r"\b(?:docker|podman|nerdctl)\s*(?:\(|=)|\b(?:function|alias|eval|declare|typeset)\b[^\n]*\b(?:docker|podman|nerdctl)\b", raw)
+    # (Second review: a docker found through PATH or hash is another program and cannot change this shell's folder, which is all this reading decides. What can is code run
+    # in this shell: a function, alias or eval above, a sourced file, or the not-found handler, so the text with any of those gets the old reading too.)
+    ctr_ok = not re.search(r"\b(?:docker|podman|nerdctl)\s*(?:\(|=)|\b(?:function|alias|eval|declare|typeset)\b[^\n]*\b(?:docker|podman|nerdctl)\b"
+                           r"|\b(?:source|command_not_found_handle|enable)\b|(?:^|[;&|\n(]\s*)\.\s", raw)
     frames = [{"k": "code", "closer": None, "depth": 0, "cur": None, "cmdpos": True, "redir": False, "time": False}]
     heredocs = []  # (delimiter, quoted, strip tabs): their bodies start after the next newline of the top level
 

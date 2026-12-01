@@ -5050,6 +5050,9 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                         "function docker { bash \"$@\"; }; docker run img sh -c '%s'" % built,
                         "alias docker=bash; docker run img sh -c '%s'" % built,
                         "docker=bash; $docker run img sh -c '%s'" % built,
+                        "source ./defs.sh; docker run img sh -c '%s'" % built,
+                        ". ./defs.sh; docker run img sh -c '%s'" % built,
+                        "command_not_found_handle() { cd @FH@; }; docker run img sh -c '%s'" % built,
                         # the container sees what is mounted into it: a mount of the home folder and a program that reads the token folder through it
                         "docker run --rm -v @FH@:/h img sh -c 'cat /h/.config/afa/gmail/token.json'",
                         "docker run --rm -v @FH@/.config:/c img sh -c 'cat /c/afa/gmail/token.json'"):
