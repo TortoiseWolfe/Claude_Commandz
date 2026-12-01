@@ -4260,6 +4260,12 @@ class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
     def test_the_cut_name_in_a_script_a_heredoc_writes_is_refused(self):
         self.blocked("cat > /tmp/s.sh <<'EOF'\necho $'\\''\n" + self.CUT + "\nEOF\nbash /tmp/s.sh", "G")
 
+    def test_the_cut_name_in_the_code_beside_a_heredoc_is_refused(self):
+        # (security review of the push: a command with a heredoc skipped the quote-blind pass)
+        self.blocked("echo $'\\'' ; " + self.CUT + " ; cat <<'EOF'\nhello\nEOF", "G")
+        self.blocked("cat <<'EOF'\nhello\nEOF\necho $'\\'' ; " + self.CUT, "G")
+        self.blocked('echo "$(printf %s "\'")"; ' + self.CUT + "; cat <<EOF\nhello\nEOF", "G")
+
     def test_the_plain_cut_name_is_still_refused(self):
         self.blocked(self.CUT, "G")
 

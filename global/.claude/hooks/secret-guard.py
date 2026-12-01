@@ -3680,7 +3680,13 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
     _command_text = cmd
     split = split_data_heredocs(cmd)
     if "<<" in cmd:  # the code part joined as bash reads it, now that the heredoc bodies are out of it (hub case 2, 30 Nov 2026)
+        blind_code = _blind_join_differs(split[0])  # (security review of the push: the quote-blind reading also covers the code beside a heredoc)
         split = (_join_shell_continuations(split[0]),) + tuple(split[1:])
+        if blind_code is not None and not _blind:
+            for seg in split_segments(blind_code):
+                norm = gmail_norm(seg)
+                if GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm):
+                    return "folder"
     # Hub case 8 (30 Nov 2026): the body of a plain prose file write (cat >> job.md <<'EOF', nothing else in the command touches the file) is stored, never read or
     # run, so a glob option NAMED in its prose ("the 367 extglob fix", a markdown span with env -C in it) does not arm the glob check; the first reading here is of the
     # command with those bodies left out. Every other body, and a command without one, is read exactly as before.
