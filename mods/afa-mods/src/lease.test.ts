@@ -197,7 +197,7 @@ describe('lease push: asking git', () => {
     expect(await safe({ ...GOOD, config: { 'remote.origin.mirror': 'true' } })).toBe(false)
     expect(await safe({ ...GOOD, config: { 'remote.origin.mirror': 'false' } })).toBe(true)
     expect(await safe({ ...GOOD, config: { 'remote.origin.push': '+refs/heads/*:refs/heads/*' } }, bare)).toBe(false)
-    expect(await safe({ ...GOOD, config: { 'remote.origin.push': '+refs/heads/*:refs/heads/*' } })).toBe(true) // a branch is named: the refspec in the command rules
+    expect(await safe({ ...GOOD, config: { 'remote.origin.push': '+refs/heads/*:refs/heads/*' } })).toBe(false) // held even with a branch named (second review)
     // with no remote in the command, a pushRemote or pushDefault would send it to a remote that was not read
     expect(await safe(GOOD, noRemote)).toBe(true)
     expect(await safe({ ...GOOD, config: { [`branch.${REF}.pushRemote`]: 'fork' } }, noRemote)).toBe(false)

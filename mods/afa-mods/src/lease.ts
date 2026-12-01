@@ -35,7 +35,8 @@ export async function leaseIsSafe(push: LeasePush | undefined, cwd: string | und
     // a mirror remote pushes every ref, and remote.<r>.push (used when no branch is named) can name other branches than the leased one
     const mirror = await git('config', '--get', `remote.${remote}.mirror`)
     if (mirror !== undefined && mirror !== 'false') return false
-    if (push.bare && (await git('config', '--get-all', `remote.${remote}.push`)) !== undefined) return false
+    // (git ignores remote.<r>.push when the command names a branch, but the setting is rare and holding on it removes any doubt about which refspec rules)
+    if ((await git('config', '--get-all', `remote.${remote}.push`)) !== undefined) return false
     // the address a push goes to (a pushurl, or an insteadOf rewrite, can differ from the fetch address); a remote with several push addresses sends to all of them
     const urls = await git('remote', 'get-url', '--push', '--all', remote)
     if (!urls || urls.includes('\n')) return false
