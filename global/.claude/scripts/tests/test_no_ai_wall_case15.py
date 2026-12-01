@@ -117,6 +117,15 @@ class Case15AndConnectorHole(base.Fixture):
         self.refused("W=%s; . /dev/stdin <<'E'\nW=%s\nE\ncd $W; cp a b" % (self.safe, self.wall))            # the sourced body rebinds W; the trust ends there
         self.refused("W=%s; . /dev/stdin <<'E'\nW=%s\nE\necho x > $W/no_ai_wall.py" % (self.safe, self.wall))
 
+    def test_case_16_a_heredoc_the_wall_cannot_read_as_bash_does_keeps_the_old_reading(self):
+        # bash and the wall must agree where the body ends; where they might not, nothing after the heredoc's line is resolved and the relative write fails closed
+        for head in ("echo \"<<'E'\"",                       # the marker sits inside double quotes: no heredoc at all
+                     "echo hi # <<'E'",                      # in a comment
+                     "cat > /dev/null <<'E'x",               # a quoted tail makes the delimiter Ex, not E
+                     "cat > /dev/null <<E-F"):               # a hyphenated delimiter is E-F
+            cmd = "W=%s; %s\nW=%s\nE\ncd $W\necho x > f\nE\n" % (self.safe, head, self.wall)
+            self.refused(cmd)
+
     # ---- the connector hole ----
     def test_a_name_that_only_starts_like_home_is_another_variable(self):
         self.refused("echo x > $HOMEX/settings.json")

@@ -791,7 +791,12 @@ def _resolve_vars(command, in_groups=False):
         # Case 16 (1 Dec 2026, band-tracks): one heredoc, its body data to the parent shell, ended by its tag line; the lines after it run as plainly as the lines before it,
         # so the values known up to the heredoc's own line still hold there (`cat > f <<'E' .. E` then `cd $L/x; cp ../a b` was refused for an unresolved $L).
         nl = command.find("\n", heredoc.end())
-        tag = heredoc.group(2) if heredoc.group(2) is not None else heredoc.group(3) if heredoc.group(3) is not None else heredoc.group(4)
+        # PR 389 review: only when the wall reads the heredoc exactly as bash does: the delimiter ends where the pattern ends (no quoted tail, no hyphen), and the `<<` is not
+        # inside quotes, after a backslash or in a comment (an odd quote, a backslash or a # anywhere before it means the text is not trusted).
+        before, nxt = command[:heredoc.start()], command[heredoc.end():heredoc.end() + 1]
+        if nxt not in ("", " ", "\t", ";", "&", "|", ")", "<", ">", "\n") or "\\" in before or "#" in before or before.count("'") % 2 or before.count('"') % 2:
+            nl = -1
+        tag =heredoc.group(2) if heredoc.group(2) is not None else heredoc.group(3) if heredoc.group(3) is not None else heredoc.group(4)
         if nl >= 0 and tag:
             pos = nl + 1
             while pos <= len(command):
