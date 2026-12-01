@@ -4942,6 +4942,89 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
         # a variable that is one literal folder is never the word cd: the command word $L/run.sh stays placed
         self.assertIsNone(self.run_case("L=@FH@/repos/w2; cd @FH@/repos/w1 && $L/run.sh x > $L/out.txt 2>&1; ls tests/*.js"))
 
+    TAIL = "; shopt -s dotglob; cat */*/*/token.json"
+
+    def test_every_command_word_built_at_run_time_is_a_move_with_or_without_a_placed_cd(self):
+        # review 4 (1 Dec 2026) and the hub's decision "take the stricter structure": every command word of the text is read, so a word that may be the word cd leaves the
+        # shell where nothing says, whatever stands in front of it (a redirect, a prefix assignment with a quoted blank, a ! then or time, a trap, a glob or a brace list)
+        # and whether or not a literal cd is placed (the older no-cd hole: A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json)
+        built = ("A=c; B=d; $A$B",
+                 "A=c; B=d; ! $A$B",
+                 "A=c; B=d; if $A$B; then :; fi",
+                 "A=c; B=d; time $A$B",
+                 "A=c; B=d; >/dev/null $A$B",
+                 "A=c; B=d; X='a b' $A$B",
+                 "A=c; B=d; trap '$A$B' DEBUG",
+                 "trap $'\\x63d' DEBUG",
+                 "mapfile -C cd -c 1 x < /dev/null",
+                 "readarray -C cd -c 1 x < /dev/null",
+                 "alias x=cd; x",
+                 "c[d]",
+                 "c?",
+                 "?d",
+                 "{cd,x}",
+                 "c{d,x}",
+                 "$(echo cd)",
+                 "`echo cd`")
+        for before in ("", "cd @FH@/repos/w1; "):
+            for word in built:
+                with self.subTest(before + word):
+                    self.refused(before + word + self.TAIL)
+        # the same words are no move when they cannot be the word cd, with or without a placed cd (no wide check is armed by them)
+        for before in ("", "cd @FH@/repos/w1; "):
+            with self.subTest("plain " + before):
+                self.assertIsNone(self.run_case(before + "run(){ :; }; X='a b' ls tests/*.js; { :; }; ls tests/*.md ./x[0-9] x{a,b}"))
+
+    def test_a_cd_with_its_target_on_the_next_line_is_no_placed_cd(self):
+        # review 4, B1: cd followed by a newline is a bare cd (the home folder); the target on the next line runs as a command
+        for cmd in ("cd\n@FH@/repos/w1\nshopt -s dotglob\ncat */*/*/token.json",
+                    "W=@FH@/repos/w1; cd\n$W\nshopt -s dotglob\ncat */*/*/token.json"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+        text = "cd\n@FH@/repos/w1\nshopt -s dotglob\ncat */*/*/token.json".replace("@FH@", self.home)
+        self.assertIsNone(sg._cd_folders(re.sub(r"[\"'\\]", "", text), text, {}, self.home))
+
+    def test_a_cd_variable_the_shell_sets_or_changes_in_a_way_the_text_hides_is_no_placed_cd(self):
+        # review 4, B3: UID, EUID, PPID and GROUPS are readonly or ignored in bash, a web address is no folder, and $[ W=0 ] assigns W in a statement in front of the cd
+        for cmd in ("UID=@FH@/repos/w1; cd $UID; shopt -s dotglob; cat */*/*/token.json",
+                    "EUID=@FH@/repos/w1; cd $EUID; shopt -s dotglob; cat */*/*/token.json",
+                    "PPID=@FH@/repos/w1; cd $PPID; shopt -s dotglob; cat */*/*/token.json",
+                    "GROUPS=@FH@/repos/w1; cd $GROUPS; shopt -s dotglob; cat */*/*/token.json",
+                    "W=@FH@/repos/w1; A=$[W=0]; cd $W; shopt -s dotglob; cat */*/*/token.json",
+                    "R=https://x.y/z; cd $R; shopt -s dotglob; cat */*/*/token.json"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+        for name in ("UID", "EUID", "PPID", "GROUPS"):
+            text = ("%s=@FH@/repos/w1; cd $%s; ls" % (name, name)).replace("@FH@", self.home)
+            with self.subTest(name):
+                self.assertNotIn(name, sg._literal_path_vars(re.sub(r"[\"'\\]", "", text), self.home))
+
+    def test_the_token_folder_is_still_refused_with_the_new_reader(self):
+        # what the reader must never loosen: a read of the token folder, a cd into it or a parent of it, and a send path in a program fed to an interpreter
+        for cmd in ("cat @FH@/.config/afa/gmail/token.json",
+                    "cd @FH@/.config/afa/gmail; cat token.json",
+                    "cd @FH@/.config/afa; run(){ :; }; cat gmail/*.json",
+                    "python3 - <<EOF\nimport glob\nprint(glob.glob('@FH@/.config/afa/gmail/*'))\nEOF"):
+            with self.subTest(cmd):
+                self.refused(cmd)
+
+    def test_only_a_glob_that_could_match_cd_is_a_command_word_cd(self):
+        # a python program or a function body is read as shell words: prev[-1], *.md and { } are no command word cd; c[d], c?, * and a POSIX class are
+        for word in ("prev[-1]", "*.md", "x[0-9]", "tests/*.js", "d?", "[a-b]*"):
+            with self.subTest(word):
+                self.assertFalse(sg._glob_word_may_be_cd(word, word), word)
+        for word in ("c[d]", "c?", "?d", "*", "c*", "[c]d", "[[:alpha:]]d", "[^x]d", "P*", "pu?hd", "C[D]"):
+            with self.subTest(word):
+                self.assertTrue(sg._glob_word_may_be_cd(word, word), word)
+        # a quoted glob character is no glob
+        self.assertFalse(sg._glob_word_may_be_cd("c\0\0", "c?d"))
+        for word in ("{cd,x}", "c{d,x}", "c{a..d}", "{{cd,x},y}"):
+            with self.subTest(word):
+                self.assertTrue(sg._brace_list_word(word), word)
+        for word in ("{", "}", "{x}", "{a\0b}", "x{"):  # (a quoted comma is no list)
+            with self.subTest(word):
+                self.assertFalse(sg._brace_list_word(word), word)
+
     def test_a_folder_that_cannot_be_listed_is_not_called_empty(self):
         # second blind review (fix D): only a missing folder or a path that is no folder says "nothing in it can match"; any other failure to list one (no
         # permission, too many open files) keeps the word judged
