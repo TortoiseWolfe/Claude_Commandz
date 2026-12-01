@@ -164,6 +164,18 @@ class Case15AndConnectorHole(base.Fixture):
         self.allowed("cp a $DEST/notes.md")
         self.allowed("W=%s; echo x > $W/out.txt" % self.safe)
 
+    # ---- blind review round 3 ----
+    def test_a_hash_in_the_lead_or_before_a_message_heredoc_means_it_is_a_comment_and_the_body_is_code(self):
+        wall = os.path.join(self.wall, "no_ai_wall.py")
+        self.refused("git tag #x -m \"$(cat <<'E'\nrm %s\nE\n)\"" % wall)
+        self.refused("true # ; git commit -q -m \"$(cat <<'E'\nrm %s\nE\n)\"" % wall)
+        self.allowed("git commit -q -m \"$(cat <<'E'\nnotes about %s\nE\n)\"" % wall)  # the plain form stays a message
+
+    def test_an_unquoted_heredoc_body_that_rebinds_a_name_does_not_keep_the_values_known_before_it(self):
+        obf = self.wall[:-3] + "${Z}" + self.wall[-3:]
+        self.refused("D=\ncat <<E\n${D:=%s}\nE\ncp /tmp/x/no_ai_wall.py $D/" % obf)
+        self.refused("D=\ncat <<E\n${D:=%s}\nE\ncp /tmp/x/a $D/settings.json" % obf)
+
     # ---- case 17 ----
     def _lane(self):
         lane = os.path.join(self.home, ".claude", "state", "lanes", "x", "work", "step6")
@@ -191,7 +203,8 @@ class Case15AndConnectorHole(base.Fixture):
                      "cd %s; ls ../..; for d in a; do grep -rn q f.sh; done", "cd %s; ls ../..; grep -rn q f.sh $X",
                      "cd %s; ls ../..; grep -rn q f.sh < /dev/null", "cd %s; ls ../..; du --files0=- ", "cd %s; ls ../..; du --files0-f=-",
                      "cd %s; ls ../..; tar -cT - ", "cd %s; ls ../..; find -files0-from - ",
-                     "cd %s; sh -c 'ls ../..; grep -rn q f.sh'"):
+                     "cd %s; sh -c 'ls ../..; grep -rn q f.sh'", "cd %s; ls ../..; zip -@ x.zip", "cd %s; ls ../..; tar cTf - x.tar",
+                     "cd %s; ls ../..; tar -I x -rn", "cd %s; ls ../..; rg -n q f.sh"):
             r = self._in(lane, call % lane)
             self.assertIsNotNone(r, "wrongly allowed: %r" % call)
 

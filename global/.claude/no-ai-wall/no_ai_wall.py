@@ -764,7 +764,8 @@ def _fold_message_heredocs(command):
     could end inside ours), backslash, backtick or odd quote. Otherwise the command is read whole, as before (PR 389 review)."""
     def fold(m):
         before = command[:m.start()]
-        if "<<" in before or "\\" in before or "`" in before or before.count("'") % 2 or before.count('"') % 2:
+        # a `#` in the lead or before it starts a comment in bash: there is no heredoc then, and the lines the pattern took for a body are commands (PR 389 review round 3)
+        if "<<" in before or "\\" in before or "`" in before or "#" in before or "#" in m.group("lead") or before.count("'") % 2 or before.count('"') % 2:
             return m.group(0)
         return m.group("lead") + '"x"'
     return _MESSAGE_HEREDOC.sub(fold, command)
@@ -796,7 +797,10 @@ def _resolve_vars(command, in_groups=False):
         before, nxt = command[:heredoc.start()], command[heredoc.end():heredoc.end() + 1]
         if nxt not in ("", " ", "\t", ";", "&", "|", ")", "<", ">", "\n") or "\\" in before or "#" in before or before.count("'") % 2 or before.count('"') % 2:
             nl = -1
-        tag =heredoc.group(2) if heredoc.group(2) is not None else heredoc.group(3) if heredoc.group(3) is not None else heredoc.group(4)
+        tag = heredoc.group(2) if heredoc.group(2) is not None else heredoc.group(3) if heredoc.group(3) is not None else heredoc.group(4)
+        # PR 389 review round 3: an unquoted tag lets the parent shell expand the body (`${D:=x}` rebinds D), so its body is not data: only a quoted tag counts
+        if heredoc.group(2) is None and heredoc.group(3) is None:
+            nl = -1
         if nl >= 0 and tag:
             pos = nl + 1
             while pos <= len(command):
@@ -1095,7 +1099,10 @@ def _search_of(prog, rest, cur, flag_in=False, unknown=False):
     return True, flag_in or not _names_a_root(ops, cur, unknown)
 
 
-_PLAIN_READERS = frozenset("ls cat head tail wc stat file echo printf basename dirname realpath readlink sort uniq cut tr diff cmp date pwd true false".split())
+_PLAIN_READERS = frozenset("ls cat head tail wc stat file echo printf basename dirname realpath readlink sort uniq cut tr date pwd true false".split())
+
+
+_PLAIN_TEXT_PROGRAMS = _PLAIN_READERS | {"cd", "grep", "egrep", "fgrep"}
 
 
 def _is_launcher_words(words):
@@ -1215,12 +1222,12 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     # words to a search; its operands are then only read, never walked, so they are left out of the roots a recursive search is judged on
     # Also off when anything could read its roots from stdin or a file or a variable: a `$` anywhere, a loop or `read`/`mapfile`, or an option that
     # takes a list of roots (-T, --files-from, --files0-from, -files0-from, --from-file, -I).
-    # Long options are matched by prefix (`--files0`, `--f`), as getopt accepts an abbreviation; a short cluster holding T or I is off too. A script read
-    # inside another (nested) never drops words: the text that holds it may pipe a listing into it.
+    # Fail closed (security review): no list of option spellings. Words are dropped only when EVERY command of the text is a plain reader, `cd`, or grep (grep names
+    # roots only as operands: no option reads a root list from stdin or a file), so no tar, zip, du, find, rg, git or interpreter can take a listing's output as roots.
+    # A script read inside another (nested) never drops words: the text that holds it may pipe a listing into it.
     plain_text = (not nested and not re.search(r"\$|`|<\(|>\(|<<|<[ \t]*[^ \t&]|\b(?:read|mapfile|readarray|while|for|until)\b", text)
-                  and not any(os.path.basename(w) in _FEEDERS or re.fullmatch(r"-[A-Za-z0-9]*[TI][A-Za-z0-9]*", w)
-                              or (w.startswith("-") and len(w) > 1 and any(o.startswith(w.split("=")[0]) for o in ("--files-from", "--files0-from", "-files0-from", "--from-file")))
-                              for c in cmds for w, q in c))
+                  and all(c and not c[0][1] and os.path.basename(c[0][0]) in _PLAIN_TEXT_PROGRAMS and not any(os.path.basename(w) in _FEEDERS for w, q in c)
+                          for c in cmds))
     for k, cmd in enumerate(cmds):
         ws = [w for w, q in cmd]
         if _is_launcher_words(ws):
