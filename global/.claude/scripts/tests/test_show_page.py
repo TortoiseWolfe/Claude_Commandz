@@ -191,6 +191,32 @@ def test_port_already_in_use_is_refused_and_opens_nothing(env):
         stop(port, e)
 
 
+def test_activate_false_exits_3(env):
+    e, tmp = env
+    e["FAKE_ACTIVATED"] = "False"
+    d = make_page(tmp)
+    r = run([str(d / "index.html")], e)
+    port = port_of(r.stdout)
+    try:
+        assert r.returncode == 3 and "ACTIVATED False" in r.stdout
+    finally:
+        stop(port, e)
+
+
+def test_foreign_listener_on_the_port_is_refused_before_any_server_starts(env):
+    import socket
+    e, tmp = env
+    d = make_page(tmp)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        r = run([str(d / "index.html"), "--port", str(port)], e)
+    assert r.returncode == 1 and "SERVER DID NOT START" in r.stdout
+    assert not (tmp / "pids" / f"{port}.pid").exists()
+    assert not Path(e["FAKE_LOG"]).exists()
+
+
 def test_stop_ends_the_server(env):
     e, tmp = env
     d = make_page(tmp)

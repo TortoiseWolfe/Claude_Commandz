@@ -8,7 +8,7 @@ Usage:
       (cmd.exe /c start), brings the window forward by title (WScript.Shell AppActivate; the title defaults to the page's <title>),
       and with --shot saves a desktop screenshot (PowerShell CopyFromScreen) to OUT.png so the lane can look at what he sees.
       Prints one line each:  URL <link> | PID <server pid> | OPENED yes | ACTIVATED True or False | SHOT <path>
-      Exit 0 all steps ran, 1 the page did not answer, 2 bad arguments, 3 a Windows step failed (the URL line is still printed).
+      Exit 0 all steps ran and the window came forward (ACTIVATED True), 1 the page did not answer, 2 bad arguments, 3 a Windows step failed (the URL line is still printed).
   show_page.py --stop PORT     stops the server this helper started on that port (pid kept in ~/.cache/show-page/PORT.pid).
 
 Use when: a lane or the hub hands Jonathan a page to listen to or look at (an A/B ear page, a review page, a boss page) on the tower.
@@ -141,13 +141,15 @@ def stop(port):
         cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         cmdline = b""
-    if b"http.server" in cmdline:
+    killed = False
+    if b"http.server" in cmdline and str(port).encode() in cmdline:
         try:
             os.kill(pid, 15)
+            killed = True
         except ProcessLookupError:
             pass
     pidfile.unlink()
-    print(f"STOPPED {pid}")
+    print(f"STOPPED {pid}" if killed else f"NOTHING TO STOP: pid {pid} is gone or is not this helper's server; record removed")
     return 0
 
 
@@ -173,6 +175,14 @@ def main(argv=None):
         print(f"show_page.py: no page {page} in {folder}", file=sys.stderr)
         return 2
     port = a.port or free_port()
+    # a port someone else holds is refused BEFORE our server starts, so no timing decides whose page answers
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as err:
+            print(f"SERVER DID NOT START on port {port} ({err.strerror}); nothing was opened")
+            return 1
     srv = start_server(folder, port)
     url = f"http://127.0.0.1:{port}/{urllib.parse.quote(page, safe='/')}"
     html = fetch(url, a.wait)
@@ -201,8 +211,10 @@ def main(argv=None):
     if title:
         code, out = activate(title)
         print(f"ACTIVATED {out or 'unknown'}")
-        if code != 0:
+        if code != 0 or out != "True":
             rc = 3
+    else:
+        print("ACTIVATED skipped (no title)")
     if a.shot:
         if screenshot(a.shot):
             print(f"SHOT {a.shot}")
