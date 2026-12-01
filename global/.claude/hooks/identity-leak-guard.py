@@ -112,6 +112,8 @@ STARTS_PROGRAMS = re.compile(
     r"\bsubprocess\b|\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\b|\bPopen\b|\bpty\b|\bctypes\b|\bpexpect\b"
     # (compile( stands for the builtin that builds code, not for re.compile( or regex.compile(, a pattern: 30 Nov 2026, redact_view.py was refused as a program-starter for that)
     r"|\b(?:eval|exec|__import__)\s*\(|(?<!\bre\.)(?<!\bregex\.)\bcompile\s*\(|\bimportlib\b|\brunpy\b|\bchild_process\b|\bspawn(?:Sync)?\s*\("
+    # (re and regex count as the pattern modules only while nothing renames or rebinds them: builtins under any name, `as re`, `re =`, `class re`, globals()/setattr/__dict__: security review of #375)
+    r"|\bbuiltins\b|__builtins__|\bas\s+(?:re|regex)\b|\b(?:re|regex)\s*(?::[^=\n]*)?=(?!=)|\b(?:def|class|for|lambda)\s+(?:re|regex)\b|\bglobals\s*\(|\bvars\s*\(|\bsetattr\s*\(|\b__dict__\b"
     r"|\bexecFile(?:Sync)?\b|\bexecSync\b|\bsystem\s*\(|\bpopen\b|`|%x[\[({]|\bshell_exec\b|\bpassthru\b|\bproc_open\b"
     # a script that can load a file it is handed as code (or reach a program through a loader) is not trusted with data files
     r"|\brequire\b|\bimport\s*\(|\bsys\.path\b|\bexec[lv]p?e?\b|\bpickle\b|\bmarshal\b|\bload_(?:source|module)\b|\bdlopen\b"
@@ -262,14 +264,15 @@ def starts_with_shebang(path):
         return True
 
 
-def script_is_quiet(path):
-    """True when the script's own text can be read in full and holds no network code and starts no other program."""
+def script_is_quiet(path, interpreter=""):
+    """True when the script's own text can be read in full and holds no network code and starts no other program.
+    `interpreter` is the program that runs it: the backtick strip below is for Python running a .py file, never for ruby, perl or php running one."""
     try:
         with open(path, errors="replace") as f:
             body = f.read(MAX_SCRIPT_BYTES + 1)
     except OSError:
         return False
-    if path.lower().endswith((".py", ".pyw")):
+    if path.lower().endswith((".py", ".pyw")) and interpreter.lower().startswith("python"):
         # a backtick starts a program only in a shell, Ruby or Perl script; in Python it is text in a string or a docstring (redact_view.py's own header holds some)
         body_for_programs = body.replace("`", "")
     else:
@@ -326,7 +329,7 @@ def sinks(cmd, cwd, allowed):
         data_mode = False
         if plain_form and not trusted:
             own = [p for t, p in files if t == first]
-            data_mode = bool(own) and all(script_is_quiet(p) for p in own)
+            data_mode = bool(own) and all(script_is_quiet(p, m.group("name")) for p in own)
         for tok, path in files:
             if tok == first and plain_form and is_allowed_tool(path, allowed):
                 continue
