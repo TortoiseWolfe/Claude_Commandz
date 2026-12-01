@@ -68,7 +68,9 @@ SENS_RES = [
     r"gcloud/[^\s'\"]*\.json",
 ]
 SENS = [(n, re.compile(r)) for n, r in zip(SENSITIVE, SENS_RES)]
-ENV_RE = re.compile(r"(?<![\w-])\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
+# `.env` starts a file name at the start of a word or after a / or a quote. A backslash that follows a word character belongs to that same word (in a shell the
+# word process\.env is the name process.env, and in a grep pattern the dot of process.env is written that way), so it is not a .env file (hub case 3, 30 Nov 2026).
+ENV_RE = re.compile(r"(?<![\w-])(?<![\w-]\\)\.env(?P<suf>\.[\w.-]+)?(?![\w-])")
 ENV_OK = {"example", "sample", "template"}
 
 READERS = ("cat tac head tail less more bat nl jq yq strings xxd od base64 sed awk cut sort uniq "

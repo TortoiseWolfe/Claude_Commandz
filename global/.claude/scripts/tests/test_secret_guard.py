@@ -3824,6 +3824,29 @@ class RuleGHubProseAndScriptVariable30Nov(Base):
         self.allowed("cat >> /home/u/notes.md <<'EOF'\nextglob is a shell option; the token lives in ~/.config/afa/gmail/token.json\nEOF")
 
 
+class RuleBProcessDotEnvInAPattern30Nov(Base):
+    """Hub case 3 of 30 Nov 2026 (sh-secret lane): grep -n -E "(const|let)\\(process\\.env..." over source files was refused as a print of .env. In a pattern the dot of
+    process.env is written \\., so the text had a backslash then `.env`, and the name check read that backslash as the end of the word before. The word is process.env
+    (or some.env): `.env` starts a file name only at the start of a word or after a / (or a quote, space, =), where a backslash that follows a letter belongs to the
+    same word. A real file named .env, escaped or not, is still refused."""
+    ENV = ".env"
+    PATTERN = "(const|let|var|function|import \\{|, |\\.)\\(process\\.env|\\)_[A-Z]|\\(process\\.env\\.[A-Z_]+ \\?\\? ''\\)[A-Za-z_]"
+
+    def test_the_refused_grep_over_source_files_is_allowed(self):
+        self.allowed("cd ~/repos/.worktrees; for r in a b; do d=$r--scrub-literals; echo -n \"$r: \"; "
+                     "git -C $d diff origin/main --name-only 2>/dev/null | wc -l | tr '\\n' ' '; git -C $d grep -n -E \"" + self.PATTERN + "\" -- '*.ts' '*.tsx' '*.js' '*.mjs' | wc -l; done")
+        self.allowed("grep -rn 'process\\.env' src")
+        self.allowed("grep -rn \"import\\.meta\\.env\\.\" src")
+        self.allowed("rg 'process\\.env\\.[A-Z_]+' -g '*.ts'")
+        self.allowed("grep -c 'a\\.env' package.json")
+
+    def test_an_escaped_dot_before_env_in_a_real_file_name_is_still_a_credential_file(self):
+        for c in ("cat \\.env", "grep KEY \\.env", "head -3 ./\\.env", "cat app/\\.env.production", "cat \"\\.env\"", "cat x \\.env", "cat a=\\.env", "cat 'x'\\.env"):
+            self.blocked(c, "B")
+        self.blocked("grep KEY .env", "B")
+        self.blocked("grep -n 'process\\.env' .env", "B")
+
+
 class RuleGContinuedLinesWithAComment30Nov(Base):
     """Hub case 2 of 30 Nov 2026 (band-tracks lane): a python3 - <<'E' edit and a cat > run.sh <<'E' script whose docker run lines end in a backslash were refused. A segment
     that ends in a backslash cannot be split into words, and a segment that cannot be split is refused; the command holds a heredoc, and the script body holds a comment,
