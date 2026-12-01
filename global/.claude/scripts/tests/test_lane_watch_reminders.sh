@@ -42,6 +42,14 @@ remind_case "a word that only starts with HUB (HUBRIS) is still named" yes 90 "H
 remind_case "a word that only contains HUB (GITHUB-PUSH) is still named" yes 90 "GITHUB-PUSH went through"
 remind_case "lower-case 'Hub:' is not a status word, so the lane is named" yes 90 "Hub: please merge"
 remind_case "HUB only later on the line does not count (WORKING ... HUB-ACT)" yes 90 "WORKING 1:00 PM | HUB-ACT comes later"
+# Peer-inbox 7 Nov (jingles 7:10 and 7:40 PM): WORKING with a finish time ("about H:MM PM") is busy until that time plus 15 minutes, then named.
+wf_fut=$(date -d '+30 min' '+%-I:%M %p'); wf_p5=$(date -d '-5 min' '+%-I:%M %p'); wf_p40=$(date -d '-40 min' '+%-I:%M %p')
+remind_case "WORKING with a finish time 30 minutes ahead is left alone" no 90 "WORKING 1:00 PM | rendering, done about $wf_fut"
+remind_case "WORKING 5 minutes past its finish time is inside the 15 minute grace and left alone" no 90 "WORKING 1:00 PM | expect done about $wf_p5"
+remind_case "WORKING 40 minutes past its finish time is named" yes 90 "WORKING 1:00 PM | expect done about $wf_p40"
+remind_case "WORKING until a finish time ahead is left alone" no 90 "WORKING 1:00 PM | busy until $wf_fut"
+remind_case "WORKING with only its own stamp (no finish word) is still named" yes 90 "WORKING $wf_p40 | rendering"
+remind_case "a finish time on a line that does not start with WORKING is still named" yes 90 "MERGE Claude_Commandz #1 about $wf_fut"
 # Issue 230 (27 Nov 2026): WAITING ON at the start of line 1 is waiting, like BLOCKED; a WORKING line 1 is still named.
 remind_case "WAITING ON NX-01 on line 1 (stream-push, 26 Nov) is left alone" no 90 "WAITING ON NX-01 | pull the hook, then I carry on"
 remind_case "WAITING ON ear_eval2 part 2 on line 1 (album-studio, 27 Nov) is left alone" no 90 "WAITING ON ear_eval2 part 2 (scoring container) | 11:40 PM"

@@ -92,6 +92,7 @@
 # "ended a turn without a new report" line came once per ended turn and a lane with a backlog could then sit idle for hours. The standing rule
 # every lane is given (lane.sh): finish a step, start the next item; end a turn only with QUEUE EMPTY or BLOCKED (who/what) on line 1.
 # Also left alone (line1_rests): WAITING ON at the start (issue 230), a first word that names who the lane waits on (HUB-ACT, NEED-HUB, STEP-FOR-JONATHAN) and DONE with no counted ask.
+# Also left alone (line1_working_until, peer-inbox 7 Nov): a line 1 that starts with WORKING and names a finish time after about, until, till, by, around or ETA, until that time plus 15 minutes (LANE_WATCH_FINISH_GRACE_MIN).
 # Every new or changed report is also recorded by the dispatcher's post-reports (nothing goes to his chat; the hub reads the report when this wakes it).
 # Every wake prints WAKE-REASON <code> as its first line (the existing lines follow unchanged) and appends one tab-separated row (ISO time from
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
@@ -794,6 +795,22 @@ line1_rests() {
   [[ ! $low =~ needs?\ (the\ )?(hub|jonathan):?\ *[1-9] ]]
 }
 
+# line1_working_until <report line 1> <now epoch>: true when line 1 starts with the word WORKING and names a finish time after about, until, till,
+# by, around or ETA ("WORKING 7:00 PM | rendering, done about 7:10 PM") and now is before that time plus LANE_WATCH_FINISH_GRACE_MIN (default 15)
+# minutes. Such a lane said when it would be back, so the idle reminder leaves it alone until then (peer-inbox 7 Nov 2026: jingles was named at
+# 7:10 and 7:40 PM while it worked to its own stated finish). The first time on the line is the lane's own stamp and never counts; a line
+# without WORKING first, or with no finish word, is not touched. A time more than 12 hours ahead is read as yesterday's.
+line1_working_until() {
+  local first=$1 now=$2 grace=${LANE_WATCH_FINISH_GRACE_MIN:-15} t te
+  [[ "$grace" =~ ^[0-9]+$ ]] || grace=15
+  [[ $first =~ ^WORKING([^A-Za-z0-9_-]|$) ]] || return 1
+  [[ $first =~ (about|until|till|by|around|ETA)[:\ ]+([0-9]{1,2}:[0-9]{2}\ ?[AaPp][Mm]) ]] || return 1
+  t=${BASH_REMATCH[2]}
+  te=$(date -d "$t" +%s 2>/dev/null) || return 1
+  [ $(( te - now )) -le 43200 ] || te=$(( te - 86400 ))
+  [ "$now" -lt $(( te + grace * 60 )) ]
+}
+
 idle_remind_check() {
   local l=$1 pane=$2 dl t de now mins limit=${LANE_WATCH_IDLE_REMIND_MIN:-20} mark prev rep first
   [[ "$limit" =~ ^[0-9]+$ ]] || limit=20
@@ -812,6 +829,7 @@ idle_remind_check() {
   rep=$(report_of "$l")
   first=$(head -n 1 "$rep" 2>/dev/null)
   line1_rests "$first" && return 0
+  line1_working_until "$first" "$now" && return 0
   mark="$recycle_dir/.idleremind-$l"
   prev=$(cat "$mark" 2>/dev/null)   # "<done epoch> <named epoch>"
   if [ "${prev%% *}" = "$de" ] && [ -n "${prev##* }" ] && [ $(( now - ${prev##* } )) -lt $(( limit * 60 )) ]; then return 0; fi
