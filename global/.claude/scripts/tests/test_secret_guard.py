@@ -4285,6 +4285,44 @@ class RuleGContinuationCutsNameBehindQuoteForms30Nov(Base):
         self.allowed("echo hi $(true) # note\nls /tmp \\\n  -l")
 
 
+class RuleGGitRevisionBraceAfterCd1Dec(Base):
+    """Jonathan, 1 Dec 2026 ("why is it blocking our own fucking music"): a harmless git check was refused with the mail-token words. The command made a scratch
+    repository, ran G="git -C $S ..." and later $G rev-list ... "^$($G rev-parse feat/a^{commit})". A variable as the command word ($G) makes a glob option
+    only possible, and after the cd every relative word that holds a glob character and a slash was read as a possible walk into the token folder. The { of the
+    git revision ^{commit} counted as a glob character, but bash expands a brace group only when it holds a comma or a .. : {commit} stays as typed."""
+    SCRATCH = "/tmp/claude-1000/x/scratchpad/leaserepo"
+    CASE = ('S=' + SCRATCH + '; rm -rf "$S"; mkdir -p "$S" && cd "$S" && git init -q -b main . && git -c user.email=a@b -c user.name=n commit -q --allow-empty -m one '
+            '&& git remote add origin git@github.com:Owner/x.git && git checkout -q -b feat/a && LEASE=$(git rev-parse --short HEAD) '
+            '&& git update-ref refs/remotes/origin/feat/a HEAD && G="git -C $S --no-optional-locks"; $G symbolic-ref --short HEAD; $G config --get push.default; echo "pd=$?"; '
+            '$G remote get-url --push origin; $G rev-parse --verify "$LEASE^{commit}"; $G rev-parse --verify "HEAD^{commit}"; '
+            '$G rev-list --max-count=201 "$($G rev-parse $LEASE)" "^$($G rev-parse feat/a^{commit})"; '
+            "$G for-each-ref --contains=\"$($G rev-parse $LEASE)\" --format='%(refname)' refs/remotes/origin/")
+
+    def test_the_refused_check_is_allowed(self):
+        self.allowed(self.CASE)
+
+    def test_the_smallest_shape_is_allowed(self):
+        self.allowed('cd /tmp/r; G="git -C /tmp/r"; $G rev-parse feat/a^{commit}')
+        self.allowed('cd /tmp/r; G=git; $G rev-parse feat/a^{commit} feat/b~2^{tree} HEAD^{} refs/heads/x@{upstream}')
+
+    def test_a_literal_brace_group_is_not_a_glob_with_an_option_named_either(self):
+        self.allowed("shopt -s dotglob; cd /tmp/r; git rev-parse feat/a^{commit}")
+
+    def test_a_brace_group_that_expands_is_still_read_as_a_glob(self):
+        # {a,b} and {1..3} expand, so each part could be a folder: the old refusal stays
+        self.blocked('cd /tmp/r; G=git; $G cat feat/{a,b}/x', "G")
+        self.blocked('cd /tmp/r; G=git; $G cat feat/{1..3}/x', "G")
+
+    def test_a_real_glob_after_a_variable_command_word_and_a_cd_is_still_refused(self):
+        self.blocked('cd /tmp/r; G=git; $G cat feat/*/x', "G")
+        self.blocked('cd /tmp/r; G=git; $G cat feat/?/x^{commit}', "G")
+        self.blocked('cd /tmp/r; G=git; $G cat feat/[ab]/x', "G")
+
+    def test_the_mail_token_folder_is_still_refused_beside_a_brace_word(self):
+        self.blocked('cd ~/.config/afa; G=git; $G rev-parse HEAD^{commit}; cat gmail/token.json', "G")
+        self.blocked('cd /tmp/r; G=git; $G rev-parse HEAD^{commit}; cat ~/.config/afa/gmail/token.json', "G")
+
+
 class RuleGBlockLog(unittest.TestCase):
     """1 Dec 2026: a rule G refusal leaves one private line with the call it was made from, so a false match that will not repeat by hand can be replayed."""
     def run_hook(self, payload, log):
