@@ -2281,10 +2281,22 @@ def _launcher_var_folder(arg, command):
     # holds nothing that could run a second shell or bind a name out of sight: no heredoc, command or process substitution, backtick, shell, env, xargs, exec, eval,
     # source, find -exec, git -c, or an interpreter's -c / -e string (a cd or an assignment inside one runs in a child, and the hook would judge it with the parent's value).
     # The one heredoc read as data: `cat > FILE <<'TAG'` (a QUOTED plain tag, nothing else on that line) up to the first line that is exactly TAG. bash's delimiter is the tag as
-    # quoted, so `<<EOF-1`, `<<"E"OF`, an unquoted tag and `<<'EOF' | bash` do not match, keep their `<<`, and end the trust. The body then goes before the checks.
-    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:.*?\n)?\2(?=\n|\Z)", r"\1", command)
-    if re.search(r"\$\(|`|<<|[<>]\(|\$\{[^}]*[:=#%/^,@!?+-]|(?<![\w.-])(?:bash|sh|zsh|dash|ksh|env|xargs|exec|eval|source|nohup|sudo|timeout|command|builtin|ssh|tmux|screen|script|watch|parallel|flock|chroot|nice|ionice|setsid|stdbuf|unshare|docker)(?![\w-])"
-                 r"|(?<![\w-])(?:python[\d.]*|perl|ruby|php|node|awk|gawk|sed|git|find|make)(?![\w-])[^;&|\n]*\s-[A-Za-z]*[ceE]|\s-(?:exec|execdir|ok|okdir)\b", command):
+    # quoted, so `<<EOF-1`, `<<"E"OF`, an unquoted tag and `<<'EOF' | bash` do not match, keep their `<<`, and end the trust. It is stripped only when the header is surely a
+    # statement of its own: nothing before it holds `<<`, `#`, a backslash, a backtick or an odd count of quote marks (a `;` inside a comment or an open quote starts nothing).
+    def _strip_heredoc(m):
+        before = m.string[:m.start()]
+        if re.search(r"<<|#|\\|`", before) or before.count("'") % 2 or before.count('"') % 2:
+            return m.group(0)
+        return m.group(1)
+    command = re.sub(r"(?s)((?:^|[;&|\n])[ \t]*cat[ \t]*>>?[ \t]*[\w./~-]+)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n(?:.*?\n)?\2(?=\n|\Z)", _strip_heredoc, command)
+    # Nothing that could run a second shell or bind a name out of sight may stand anywhere in the text: no substitution, backtick, heredoc left over, `${NAME:-..}` modifier,
+    # shell, env, xargs, exec, eval, source or the like, and no inline-program interpreter (awk, sed and friends at all; python, perl, ruby, php, node, git, make with any option
+    # before the script or subcommand: -c, -e, -r, --eval, --print, -c core.x=y), and no find -exec.
+    if re.search(r"\$\(|`|<<|[<>]\(|\$\{[^}]*[:=#%/^,@!?+-]"
+                 r"|(?<![\w.-])(?:bash|sh|zsh|dash|ksh|env|xargs|exec|eval|source|nohup|sudo|timeout|command|builtin|ssh|tmux|screen|script|watch|parallel|flock|chroot|nice|ionice|setsid|stdbuf|unshare|docker"
+                 r"|awk|gawk|mawk|nawk|sed|ed|ex|vi|vim|nvim|emacs|perl6|expect|osascript)(?![\w-])"
+                 r"|(?<![\w.-])(?:python[\d.]*|perl|ruby|php|node|nodejs|deno|bun|lua|tclsh|git|make|gmake|find)(?![\w-])[ \t]+-"
+                 r"|\s-(?:exec|execdir|ok|okdir)\b", re.sub(r"(python[\d.]*)(?:[ \t]+-[IBuEsS]+(?=[ \t]))+", r"\1", command)):
         return None
     allowed = len(re.findall(r"(?:^|[;&|\n])[ \t]*cd[ \t]+\$(?:" + name + r"(?![A-Za-z0-9_])|\{" + name + r"\})", command))
     raw_words = len(re.findall(r"(?<![A-Za-z0-9_])" + name + r"(?![A-Za-z0-9_])", command))

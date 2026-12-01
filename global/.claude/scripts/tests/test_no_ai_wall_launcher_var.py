@@ -105,6 +105,23 @@ class LauncherVarCd(base.Fixture):
         self.refused("cd $CLAUDE_JOB_DIR && cat > note.md <<EOF\n$(echo x > facts.txt)\nEOF")  # an unquoted tag: the body is expanded
         self.refused("cd $CLAUDE_JOB_DIR && cat > note.md <<'EOF'\nprose\nEOF\nCLAUDE_JOB_DIR=%s; cd $CLAUDE_JOB_DIR; echo x > facts.txt" % self.walldir)
 
+    def test_a_fake_heredoc_header_behind_a_comment_or_quote_is_not_stripped(self):
+        # third blind review: bash opens no heredoc after a comment or inside an open quote, so the "body" lines run (and one rebinds the name)
+        body = "A=no-ai\nCLAUDE_JOB_DIR=$HOME/.claude/$A-wall\ntrue\ncd $CLAUDE_JOB_DIR && echo x > facts.txt"
+        self.refused("true # ;cat > f <<'true'\n" + body)
+        self.refused("echo 'a\n;cat > f <<'true'\n" + body)
+        self.refused("echo \"a\n;cat > f <<'true'\n" + body)
+        self.refused("echo x \\\n; cat > f <<'true'\n" + body)
+
+    def test_an_interpreter_with_an_inline_program_or_an_option_is_refused(self):
+        for prog in ("python3 -c 'print(1)'", "python3 -I -c 'x'", "node --eval 'x'", "node -p 1", "php -r 'x;'", "perl -e 1", "ruby -e 1", "awk 'BEGIN{}'", "sed -n 1p x",
+                     "make -f x", "git -c core.pager=x log", "git --exec-path=x log", "find . -exec touch f {} +"):
+            self.refused("cd $CLAUDE_JOB_DIR && %s > facts.txt" % prog)
+
+    def test_a_script_run_by_an_interpreter_is_still_allowed(self):
+        self.allowed("cd $CLAUDE_JOB_DIR/tmp && python3 ~/.claude/scripts/x.py --post --note note.md 2>&1 | tail -4")
+        self.allowed("cd $CLAUDE_JOB_DIR/tmp && git status > facts.txt")
+
     def test_a_quoted_tag_prose_heredoc_is_data(self):
         self.allowed("cd $CLAUDE_JOB_DIR/tmp && cat > note.md <<'EOF'\nI read the file, then export it; source, eval, `bash -c` and $(x) are words here. (done)\nEOF\necho ok")
 
