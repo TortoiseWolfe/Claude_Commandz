@@ -51,6 +51,14 @@ ss_try held "STEP-FOR-JONATHAN open https://example.com/vault and set VOICE_API_
 if ! sent_secret; then echo "ok   a longer word, a prefix and lowercase are not read as the held name"
 else echo "FAIL look-alike names: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 
+ss_try held 'STEP-FOR-JONATHAN open https://example.com/vault and paste NEW_THING_KEY,VOICE_API_KEY and ANOTHER_KEY VOICE_API_KEY, done when saved' "$TMP/ss-out3b"
+if sent_secret && grep -q 'VOICE_API_KEY' "$SEND_LOG"; then echo "ok   a held name right after another name (comma or one space) is still found"
+else echo "FAIL adjacent names: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+
+ss_try held 'STEP-FOR-JONATHAN open https://github.com/settings/tokens and create DEPLOY_TOKEN, done when listed' "$TMP/ss-out3c"
+if grep -q 'secret list -R acme/site' "$SS_LOG" && ! grep -q 'settings/tokens' "$SS_LOG" && sent_secret; then echo "ok   a github.com account page (settings, orgs, apps) is not read as a repo; the lane's own repo is used"
+else echo "FAIL account page: send=$(cat "$SEND_LOG") gh=$(cat "$SS_LOG")"; failures=$((failures + 1)); fi
+
 ss_try fail "$STEP" "$TMP/ss-out4"
 if ! sent_secret && ! grep -q 'credential' "$TMP/ss-out4"; then echo "ok   a gh that cannot read the secrets fails open (the step goes through)"
 else echo "FAIL unreadable gh: send=$(cat "$SEND_LOG") out=$(cat "$TMP/ss-out4")"; failures=$((failures + 1)); fi

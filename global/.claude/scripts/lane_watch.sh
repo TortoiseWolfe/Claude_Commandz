@@ -453,11 +453,21 @@ step_secret_check() {
   rep=$(report_of "$l"); [ -n "$rep" ] || return 0
   first=$(head -n 1 "$rep" 2>/dev/null)
   [ "$(line1_class "$first")" = step ] || return 0
-  names=$(printf '%s\n' "$first" | LC_ALL=C grep -oE '(^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD)([^A-Za-z0-9_]|$)' | LC_ALL=C grep -oE '[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD)' | sort -u) || true
+  # Split into words first, then keep the whole words that look like a credential name (so two names side by side are both found).
+  names=$(printf '%s\n' "$first" | LC_ALL=C grep -oE '[A-Za-z0-9_]+' | LC_ALL=C grep -xE '[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD)' | sort -u) || true
   [ -n "$names" ] || return 0
-  if [[ $first =~ github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]]; then repo=${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.stepsecret-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0   # already sent back for this line: gh is not asked again
+  # github.com/settings, /orgs and /apps are account pages, not <owner>/<repo>.
+  if [[ $first =~ github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]]; then
+    repo=${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}   # copied now: the next =~ replaces BASH_REMATCH
+    case ${repo%%/*} in settings|orgs|apps|organizations|users|marketplace|login) repo="" ;; esac
+  fi
+  if [ -n "$repo" ]; then :
   elif [[ $first =~ (-R|--repo)[\ =]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+) ]]; then repo=${BASH_REMATCH[2]}
-  else
+  fi
+  if [ -z "$repo" ]; then
     dir=$("$lane_sh" --status --full 2>/dev/null | awk -v n="$l" '$1 == n {f = 1; next} f && /^[^[:space:]]/ {exit} f && match($0, /dir:[^[:space:]]+/) {print substr($0, RSTART + 4, RLENGTH - 4); exit}')
     [ -n "$dir" ] && [ -d "$dir" ] || return 0
     url=$(timeout 10 git -C "$dir" remote get-url origin 2>/dev/null) || return 0
@@ -471,9 +481,6 @@ step_secret_check() {
     printf '%s\n' "$out" | awk -v n="$name" '$1 == n {f = 1} END {exit !f}' && held="$held $name"
   done
   held=${held# }; [ -n "$held" ] || return 0
-  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
-  mark="$recycle_dir/.stepsecret-$l"
-  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
   mkdir -p "$recycle_dir" 2>/dev/null
   printf '%s' "$sum" > "$mark"
   echo "step names a credential GitHub already holds: $l (line 1 of $rep asks for $held; $repo's GitHub secrets list it); asked the lane to rewrite it"
