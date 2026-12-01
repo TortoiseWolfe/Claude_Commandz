@@ -323,7 +323,14 @@ class Refuses(unittest.TestCase):
                     "import sys\nx = ().__class__.__base__.__subclasses__()\nimport re\nre.compile(sys.argv[1])\n",
                     "import sys\nx = (lambda: 0).__globals__\nimport re\nre.compile(sys.argv[1])\n",
                     "import sys\nx = (lambda: 0).__code__\nimport re\nre.compile(sys.argv[1])\n",
-                    "from sys import modules\nimport re\nre.compile('x')\n")):
+                    "from sys import modules\nimport re\nre.compile('x')\n",
+                    # blind review of the 375 fixes: an attribute set on re, and a bare name for the code builders (no call yet)
+                    "import re, sys\nre.compile = exec\nre.compile(open(sys.argv[1]).read())\n",
+                    "import regex, sys\nregex.compile = eval\nregex.compile(sys.argv[1])\n",
+                    "import sys\nrun = exec\nrun(open(sys.argv[1]).read())\n",
+                    "import sys\nrun = eval\nrun(sys.argv[1])\n",
+                    "import sys\nrun = __import__\nrun(sys.argv[1])\n",
+                    "import sys\nrun = compile\nrun(open(sys.argv[1]).read(), 'f', 'exec')\n")):
                 loud = Path(d) / ("alias%d.py" % n)
                 loud.write_text(body)
                 self.assertIsNotNone(verdict(bash("python3 %s %s" % (loud, accounts))), body)
@@ -331,6 +338,10 @@ class Refuses(unittest.TestCase):
             plain = Path(d) / "plain.py"
             plain.write_text('import re, sys\nPAT = re.compile(r"a=1")\nprint(PAT.sub("", open(sys.argv[1]).read()))\n')
             self.assertIsNone(verdict(bash("python3 %s %s" % (plain, accounts))))
+            # an upper-case RE name and a comment with the words "for regex" are text, not a rebinding
+            caps = Path(d) / "caps.py"
+            caps.write_text('import re, sys\n# search for regex matches in the text\nRE = re.compile(r"a=1")\nREGEX = RE\nprint(RE.sub("", open(sys.argv[1]).read()))\n')
+            self.assertIsNone(verdict(bash("python3 %s %s" % (caps, accounts))))
 
     def test_a_note_that_names_the_accounts_file_then_a_local_send_is_not_a_web_call(self):
         """Third held line of 30 Nov 2026 (the hub): a heredoc appending a note that names ACCOUNTS.md, then lane.sh --send. This shape was already allowed here
