@@ -72,7 +72,66 @@ class Case15AndConnectorHole(base.Fixture):
         self.refused(self.sub("gh issue create -R X/Y --title t --body ", body="x\nEOF\necho y > %s" % wall))  # the tag ends the heredoc early; the rest is code
         self.refused("FOO=1 " + self.sub("gh issue create -R X/Y --title t --body ", body="x") + "; echo x > %s" % wall)
 
+    def test_case_15_a_tag_on_the_first_body_line_ends_the_heredoc_and_the_rest_is_code(self):
+        wall = os.path.join(self.wall, "no_ai_wall.py")
+        lead = "gh issue create -R X/Y --title t --body "
+        self.refused(self.sub(lead, body="EOF\necho x > %s" % wall))      # bash ends the heredoc at once; the next line runs inside $( )
+        self.refused(self.sub(lead, body="EOF\nEOF\necho x > %s" % wall))
+        self.allowed("%s\"$(cat <<'EOF'\nEOF\n)\"" % lead)               # an empty message is still a message
+        self.allowed(self.sub(lead, body="a\n\nEOFX\n EOF\nb"))           # lines that only contain the tag do not end it
+
+    def test_case_15_a_fold_cannot_start_inside_another_heredoc_or_after_an_odd_quote(self):
+        wall = os.path.join(self.wall, "no_ai_wall.py")
+        empty = "git commit -m \"$(cat <<'EOF'\nEOF\n)\"; echo x > %s; : \"$(cat <<'EOF'\nEOF\n)\"" % wall
+        self.refused(empty)                                                    # the first fold ends at the first tag line, not the last
+        self.refused("cat > /dev/null <<'X'\ngit commit -m \"$(cat <<'EOF'\nX\necho x > %s; cat > /dev/null <<'Y'\nEOF\n)\"\nY" % wall)
+        self.refused("echo 'a\ngit commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"\n'; echo x > %s" % wall)
+        self.refused("echo \\'\ngit commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"; echo x > %s" % wall)
+
+    def test_a_copy_of_a_wall_file_into_an_unresolved_folder_is_refused(self):
+        self.refused("true && D=%s; cp /tmp/no_ai_wall.py $D/" % self.wall)
+        self.refused("true && D=%s; mv /tmp/no_ai_wall.sh $D/" % self.wall)
+        self.allowed("cp /tmp/notes.md $D/")
+        self.allowed("cp /tmp/no_ai_wall.py /tmp/backup/")                     # plain, known destination outside the wall
+
+    # ---- case 16: band-tracks, 4:05 AM 1 Dec, a refused command that names no wall folder (file refused-wall-0405.txt in that lane) ----
+    def test_case_16_band_tracks_page_folder_clip_cut_and_helper_script(self):
+        L = os.path.join(self.home, ".claude", "state", "lanes", "2026-11-29-band-tracks")
+        G = os.path.join(self.home, "repos", ".worktrees", "scripthammer-stage-play--score-tracks", "public", "audio", "performance", "count-me-in")
+        command = (
+            "L=%s; D=$L/work/step14/reed-page; mkdir -p $D/site/clips $D/data/answers && chmod 777 $D/data $D/data/answers; G=%s; "
+            "timeout 120 docker run --rm --cpus 1 --memory 1g --network none --user 1000:1000 -v $D/site/clips:/o -v $G:/g:ro --entrypoint ffmpeg sound-board-ear:local "
+            "-y -v error -ss 26.29 -t 20.426 -i /g/reed.mp3 -c:a libmp3lame -b:a 192k -metadata comment=\"music made with AI\" /o/reed-5a6b7b3-bars9-16.mp3 "
+            "&& ls -la $D/site/clips; cp $L/work/step13/switch-page/nginx.conf $D/nginx.conf\n"
+            "cat > $L/work/step13/m2game.py <<'E'\nimport sys, json\nsys.path.insert(0, \"/out\"); sys.path.insert(0, \"/out/step12\")\nimport numpy as np, librosa\n"
+            "import wind_meter as M, wind_meter2 as M2\nx = librosa.load(sys.argv[1], sr=M.SR, mono=True)[0]\n"
+            "x = x[:int((M.T0 + 28 * M.BAR) * M.SR)] if len(sys.argv) > 2 else x\nprint(sys.argv[1], json.dumps(M2.measure(x)))\nE\n"
+            "cd $L/work/step12; cp ../step13/m2game.py ./m2game.py; cp ../step13/readback.py ./readback.py 2>/dev/null; "
+            "timeout 600 ./run2.sh /out/step12/m2game.py /r/reed.mp3 crop 2>&1 | grep -v Warn") % (L, G)
+        self.allowed(command)
+
+    def test_case_16_values_known_before_a_heredoc_hold_after_it_and_a_sourced_heredoc_ends_the_trust(self):
+        self.allowed("L=%s; cat > $L/m.py <<'E'\nprint(1)\nE\ncd $L; cp a b" % self.safe)
+        self.refused("W=%s; cat > /dev/null <<'E'\nx\nE\ncd $W; cp a b" % self.wall)                       # a known wall folder is still read after the body
+        self.refused("W=%s; cat > /dev/null <<'E'\nx\nE\necho x > $W/no_ai_wall.py" % self.wall)
+        self.refused("W=%s; . /dev/stdin <<'E'\nW=%s\nE\ncd $W; cp a b" % (self.safe, self.wall))            # the sourced body rebinds W; the trust ends there
+        self.refused("W=%s; . /dev/stdin <<'E'\nW=%s\nE\necho x > $W/no_ai_wall.py" % (self.safe, self.wall))
+
     # ---- the connector hole ----
+    def test_a_name_that_only_starts_like_home_is_another_variable(self):
+        self.refused("echo x > $HOMEX/settings.json")
+        self.refused("echo x > ${HOMEDIR}/no_ai_wall.py")
+
+    def test_a_glob_brace_or_split_last_part_that_can_name_a_wall_file_is_refused(self):
+        for call in ("echo x > $W/no_ai_wal?.py", "rm $W/no_ai_*.py", "rm $W/no_ai_wall.{py,sh}", "echo x > $W/no_ai_w\"\"all.py",
+                     "echo x > $W/no_ai_w'a'll.sh", "rm $W/settings*.json", "rm $W/*.py", "echo x > $W/[n]o_ai_wall.py"):
+            self.refused(call)
+
+    def test_a_glob_that_cannot_name_a_wall_file_is_allowed(self):
+        self.allowed("echo x > $OUT/result-*.json")
+        self.allowed("rm $TMP/*.log")
+        self.allowed("cp a $DEST/{a,b}.md")
+
     def test_a_write_through_an_unrecorded_name_to_a_wall_file_is_refused(self):
         wall = self.wall
         for call in (

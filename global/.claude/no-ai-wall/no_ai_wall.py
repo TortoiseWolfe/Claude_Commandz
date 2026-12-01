@@ -747,7 +747,7 @@ def _subst(text, known):
 
 # Case 15 (1 Dec 2026, lane rule-g): the one argument of gh issue|pr --body or git commit -m written as `"$(cat <<'TAG' ... TAG)"` is a message, not code. Only this exact shape:
 # the command is first in its statement, every word before the option is plain (a word, or a quoted text with no $ ` or backslash), the heredoc tag is single-quoted (an
-# unquoted tag expands $( ) in the body), the first line equal to the tag is the last line before `)"`, and cat prints it. The body is replaced by a plain `"x"` so the rest of the
+# unquoted tag expands $( ) in the body), the first line equal to the tag (read line by line from the header's newline, the first body line too, as bash does) is the last line before `)"`, and cat prints it. The body is replaced by a plain `"x"` so the rest of the
 # wall reads the same command it would read for `--body "x"`.
 _MESSAGE_HEREDOC = re.compile(
     r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*"
@@ -755,12 +755,22 @@ _MESSAGE_HEREDOC = re.compile(
     r"(?:[ \t]+(?:[^\s;&|<>`$()\"'\\]+|\"[^\"$`\\\n]*\"|'[^'\n]*'))*?"
     r"[ \t]+(?:-b|--body|-m|--message)(?:=|[ \t]+))"
     r"\"\$\(cat[ \t]+<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n"
-    r"(?:(?!\n(?P=tag)\n).)+?\n(?P=tag)\n\)\"",
+    r"(?:(?!(?P=tag)\n)[^\n]*\n)*(?P=tag)\n\)\"",
     re.DOTALL)
 
 
 def _fold_message_heredocs(command):
-    return _MESSAGE_HEREDOC.sub(lambda m: m.group("lead") + '"x"', command)
+    """Fold only a message heredoc that bash certainly reads as one: nothing before it may be able to change what its text means, so no earlier heredoc (`<<`, whose body
+    could end inside ours), backslash, backtick or odd quote. Otherwise the command is read whole, as before (PR 389 review)."""
+    def fold(m):
+        before = command[:m.start()]
+        if "<<" in before or "\\" in before or "`" in before or before.count("'") % 2 or before.count('"') % 2:
+            return m.group(0)
+        return m.group("lead") + '"x"'
+    return _MESSAGE_HEREDOC.sub(fold, command)
+
+
+_BODY = object()  # stands for a heredoc's body among the statements _resolve_vars reads
 
 
 def _resolve_vars(command, in_groups=False):
@@ -776,9 +786,37 @@ def _resolve_vars(command, in_groups=False):
         return command
     known, out, collecting, lead = {}, [], True, ""
     heredoc = _HEREDOC.search(command)
-    cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
-    head, tail = command[:cut], command[cut:]
-    for text, sep in _split_statements(head):
+    body = after = None
+    if heredoc and len(_HEREDOC.findall(command)) == 1:
+        # Case 16 (1 Dec 2026, band-tracks): one heredoc, its body data to the parent shell, ended by its tag line; the lines after it run as plainly as the lines before it,
+        # so the values known up to the heredoc's own line still hold there (`cat > f <<'E' .. E` then `cd $L/x; cp ../a b` was refused for an unresolved $L).
+        nl = command.find("\n", heredoc.end())
+        tag = heredoc.group(2) if heredoc.group(2) is not None else heredoc.group(3) if heredoc.group(3) is not None else heredoc.group(4)
+        if nl >= 0 and tag:
+            pos = nl + 1
+            while pos <= len(command):
+                end = command.find("\n", pos)
+                line = command[pos:] if end < 0 else command[pos:end]
+                if (line.lstrip("\t") if heredoc.group(1) else line) == tag:
+                    body, after = command[nl + 1:(len(command) if end < 0 else end + 1)], ("" if end < 0 else command[end + 1:])
+                    break
+                if end < 0:
+                    break
+                pos = end + 1
+    if body is not None:
+        head, tail = command[:nl + 1], ""
+        first = _split_statements(head)
+        if first and first[-1] == ("", ""):
+            first.pop()  # the heredoc's own line ends in the newline that the body follows
+        statements = first + [(_BODY, "")] + _split_statements(after)
+    else:
+        cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
+        head, tail = command[:cut], command[cut:]
+        statements = list(_split_statements(head))
+    for text, sep in statements:
+        if text is _BODY:
+            out.append(body)
+            continue
         if re.search(r"[()`]", text) and not in_groups:
             # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
             # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
@@ -2160,18 +2198,34 @@ def _quoted_text_as_text(command, messages_only=False):
     return "".join(out)
 
 
-_HOME_WORD = re.compile(r"\$\{HOME\}|\$HOME")
+def _wall_file_into_unresolved(operands, dests):
+    """True when a copy, move or link names a wall file as a source and its destination holds a variable the text could not resolve (`cp x/no_ai_wall.py $D/`: $D may be
+    the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review)."""
+    names = {os.path.basename(f) for f in protected_files()}
+    if not any("$" in _HOME_VAR.sub("", d) for d in dests):
+        return False
+    return any(os.path.basename(re.sub(r"[\"'\\]", "", o).rstrip("/")) in names for o in operands if o not in dests)
 
 
 def _var_names_a_guarded_file(a):
     """True for a write operand that begins with, or holds, a variable the text could not resolve (`$W/no_ai_wall.py`, `${W}/settings.json`) and whose last part is
-    the name of a wall file, the no-AI list or a settings*.json. The value may be anything (an assignment behind && or || is never recorded, nor one inside
-    ( .. ), after `export`, or from a heredoc's line on), so the write is refused rather than guessed (blind review of PR 384, second round). $HOME is known and
-    is judged by its path, so it does not count here."""
-    if "$" not in _HOME_WORD.sub("", a):
+    the name of a wall file, the no-AI list or a settings*.json, spelled out, split by quotes (`no_ai_w""all.py`), as a brace list (`no_ai_wall.{py,sh}`) or as a glob
+    (`no_ai_wal?.py`, `*.py`) that would match one. The value may be anything (an assignment behind && or || is never recorded, nor one inside ( .. ), after
+    `export`, or from a heredoc's line on), so the write is refused rather than guessed (blind review of PR 384, second round; PR 389 review). $HOME is known and is
+    judged by its path, so it does not count here (`$HOMEX` is another variable and does). A bare `$W` or a last part that is itself a variable is not judged."""
+    if "$" not in _HOME_VAR.sub("", a):
         return False
-    name = os.path.basename(a.strip("'\"").rstrip("/")).strip("'\"")
-    return name in {os.path.basename(f) for f in protected_files()} or fnmatch.fnmatchcase(name, "settings*.json")
+    tail = re.sub(r"[\"'\\]", "", a).rstrip("/").rsplit("/", 1)[-1]
+    names = {os.path.basename(f) for f in protected_files()} | {"settings.json", "settings.local.json"}
+    cands, complete = _brace_expand(tail)
+    if not complete:
+        return True
+    for c in cands:
+        if c in names or fnmatch.fnmatchcase(c, "settings*.json"):
+            return True
+        if re.search(r"[*?\[]", c) and any(fnmatch.fnmatchcase(n, c) for n in names):
+            return True
+    return False
 
 
 def bash_writes_guarded(command, cwd):
@@ -2247,6 +2301,8 @@ def bash_writes_guarded(command, cwd):
             reach = places if (recursive or prog == "ln" or every) else [p for p in places if os.path.isfile(p) or os.path.islink(p)]
             if any(lost(d) or _touches(d, base, reach, folders=True, is_dir=bool(targets)) for d in dests):
                 return True
+            if _wall_file_into_unresolved(operands, dests):
+                return True
             continue  # the sources of a copy are only read
         if prog in _FIND_PROGRAMS and any(a in _FIND_WRITE_ACTIONS for a in args):
             roots = list(operands)  # a root, or the file an action writes
@@ -2259,6 +2315,8 @@ def bash_writes_guarded(command, cwd):
         if _INLINE_PROGRAM.match(prog) and any(a in ("-c", "-e", "-r", "-E", "--eval") for a in args):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
+        if prog == "mv" and _wall_file_into_unresolved(operands, operands[-1:]):
+            return True
         if prog in _WRITE_PROGRAMS and any(lost(a) or _touches(a, base, places) for a in operands):
             return True  # `mv ~/.claude/hooks /tmp/x` or `rm -r ~/.claude` unguards the wall as surely as editing a file
         if prog in ("sed", "gsed", "perl", "ruby") and any(a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--") and "i" in a) for a in args):
