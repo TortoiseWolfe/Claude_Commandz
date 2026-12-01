@@ -4323,6 +4323,52 @@ class RuleGGitRevisionBraceAfterCd1Dec(Base):
         self.blocked('cd /tmp/r; G=git; $G rev-parse HEAD^{commit}; cat ~/.config/afa/gmail/token.json', "G")
 
 
+class RuleGHubTwoFalseRefusalsAfter390(Base):
+    """Hub case 2 of 1 Dec 2026, two false refusals with the mail-token words, saved as rows of the private refusal log.
+    (a) band-tracks: a python3 -I -c program that parses two json files (json.load) and prints a comprehension (`s.items() if ..`). json.load was one of the denied load*
+    words, so the program was never left out of the trigger reading; its `s.items() if` was then read as a bash function definition, which made a glob option possible,
+    and after the cd the word json.load(open(src/game/sound/samples.json))[packs][reed] looked like a glob that climbs to the token folder.
+    (b) sh-secret: a commit message that says "source" switches off the protection of expansions, and then the pattern of N=${U##*/} (a trim pattern, not a path) was
+    read as a glob with a slash after a cd. Both are text bash never globs; every real way to the token folder stays refused."""
+    BAND = ('cd /tmp/x/stage-play--reed-notes; python3 -I -c "\nimport json\ns=json.load(open(\'src/game/sound/samples.json\'))[\'packs\'][\'reed\']\n'
+            'd=json.load(open(\'src/game/performance/count-me-in.json\'))[\'notes\'][\'reed\'][\'list\']\nn=s[\'notes\']\nprint({k:v for k,v in s.items() if k!=\'notes\'})\n'
+            'bad=[k for k,v in n.items() if v.get(\'length_s\',0)<1.3 or \'pitch_cents\' not in v]\nprint(\'short or no pitch:\',bad)\n" | cut -c1-500')
+    SH = ('cd /tmp/x/sweep && U=$(gh issue create -R Owner/Repo -t "E2E setup" -F body.md 2>&1 | tail -1); echo $U; N=${U##*/}; cd /tmp/x/wt && git add a.ts && '
+          'git commit -q -m "E2E global setup: the seed password is no longer a source literal\n\nAdds a guard test.\n\nCo-Authored-By: C <n@example.org>" && git push -q origin br 2>&1 | tail -2')
+
+    def test_the_band_tracks_program_is_allowed(self):
+        self.allowed(self.BAND)
+
+    def test_json_load_and_loads_are_data_reads_in_the_program_test(self):
+        self.assertTrue(sg._python_program_starts_nothing("import json\ns=json.load(open('a.json'))\nprint(s)"))
+        self.assertTrue(sg._python_program_starts_nothing("import json\ns=json.loads('{}')\nprint(s)"))
+
+    def test_every_other_load_word_still_counts_in_the_program_test(self):
+        for body in ("import json\nx=json.load\nprint(x)", "import json\nload=1\nprint(load)", "import json\nprint(json.loadX('a'))", "import json\nx=jjson.load('a')",
+                     "import json\nprint(json.load('a'))\nimport subprocess", "import json\nprint(json.load('a'))\neval('1')", "import pickle\nprint(pickle.load(open('a')))"):
+            self.assertFalse(sg._python_program_starts_nothing(body), body)
+
+    def test_a_program_that_can_start_a_child_is_still_read_as_before(self):
+        base = self.BAND.replace("import json\n", "import json, subprocess\nsubprocess.run(['x'])\n")
+        self.blocked(base, "G")
+        self.blocked(self.BAND.replace("import json\n", "import json\nimport pickle\nx=pickle.load(open('a'))\n"), "G")
+
+    def test_the_sh_secret_commit_is_allowed(self):
+        self.allowed(self.SH)
+
+    def test_the_smallest_trim_shapes_are_allowed(self):
+        self.allowed('cd /tmp/x; U=x; N=${U##*/}; echo "the source"')
+        self.allowed('cd /tmp/x; U=x; N=${U%/*}; echo "the source"')
+        self.allowed('cd /tmp/x; U=x; N=${U#*/}; M=${U%%/*}; echo "the source"')
+
+    def test_a_trim_pattern_does_not_hide_a_real_glob_or_the_token_folder(self):
+        self.blocked('shopt -s dotglob; cd /tmp/x; U=x; N=${U##*/}; cat ~/.config/afa/gmail/token.json', "G")
+        self.blocked('cd /tmp/x; U=x; N=${U##*/}; echo "the source"; cat ~/.config/afa/gmail/token.json', "G")
+        self.blocked('cd /tmp/x; U=x; N=${U##*/}; echo "the source"; cat ${U##*/}/*/gmail/token.json', "G")
+        self.blocked('cd /tmp/x; U=x; N=${U##*/}; echo "the source"; cat */?config/a?a/g?ail/token.json', "G")
+        self.blocked('shopt -s dotglob; cd /tmp/x; U=x; cat ${U##*/}/*/token.json', "G")
+
+
 class RuleGBlockLog(unittest.TestCase):
     """1 Dec 2026: a rule G refusal leaves one private line with the call it was made from, so a false match that will not repeat by hand can be replayed."""
     def run_hook(self, payload, log):
