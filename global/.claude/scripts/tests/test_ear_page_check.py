@@ -13,6 +13,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 import ear_page_check as epc  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tmpdirs import fresh_dir  # noqa: E402
 
 HELPER = SCRIPTS / "ear_page_check.py"
 LIVE = "67d5d46aa0c1"  # what the live site really served on 30 Nov (the fix build)
@@ -34,8 +36,14 @@ def cli(*args):
     return r.returncode, r.stdout + r.stderr
 
 
+_BOX = []
+
+
 def page(text):
-    f = tempfile.NamedTemporaryFile("w", suffix=".html", delete=False)
+    """A page file in one folder that tmpdirs removes at exit (test_no_tmp_leak.py fails on anything left in the temp folder)."""
+    if not _BOX:
+        _BOX.append(Path(fresh_dir()))
+    f = tempfile.NamedTemporaryFile("w", suffix=".html", dir=_BOX[0], delete=False)
     f.write(text)
     f.close()
     return f.name
