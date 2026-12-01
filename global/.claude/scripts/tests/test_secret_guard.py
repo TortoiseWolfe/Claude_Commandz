@@ -4334,7 +4334,7 @@ class RuleGHubTwoFalseRefusalsAfter390(Base):
             'd=json.load(open(\'src/game/performance/count-me-in.json\'))[\'notes\'][\'reed\'][\'list\']\nn=s[\'notes\']\nprint({k:v for k,v in s.items() if k!=\'notes\'})\n'
             'bad=[k for k,v in n.items() if v.get(\'length_s\',0)<1.3 or \'pitch_cents\' not in v]\nprint(\'short or no pitch:\',bad)\n" | cut -c1-500')
     SH = ('cd /tmp/x/sweep && U=$(gh issue create -R Owner/Repo -t "E2E setup" -F body.md 2>&1 | tail -1); echo $U; N=${U##*/}; cd /tmp/x/wt && git add a.ts && '
-          'git commit -q -m "E2E global setup: the seed password is no longer a source literal\n\nAdds a guard test.\n\nCo-Authored-By: C <n@e.com>" && git push -q origin br 2>&1 | tail -2')
+          'git commit -q -m "E2E global setup: the seed password is no longer a source literal\n\nAdds a guard test.\n\nCo-Authored-By: C <n@example.org>" && git push -q origin br 2>&1 | tail -2')
 
     def test_the_band_tracks_program_is_allowed(self):
         self.allowed(self.BAND)
