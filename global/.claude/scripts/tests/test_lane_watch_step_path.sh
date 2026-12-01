@@ -38,12 +38,28 @@ if sent_path; then echo "ok   a \$HOME/ path is judged"
 else echo "FAIL HOME var: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 
 sp_try 'STEP-FOR-JONATHAN run `! bash ~/.claude/scripts/not_there.sh` then read the last line, RESULT: PASS' "$TMP/sp-out4"
-if sent_path && grep -q 'not_there.sh' "$SEND_LOG"; then echo "ok   a path inside backticks (a terminal step) is found, without its backtick or trailing punctuation"
+if sent_path && grep -q 'not_there\.sh)' "$SEND_LOG" && ! grep -q 'not_there\.sh`' "$SEND_LOG"; then echo "ok   a path inside backticks (a terminal step) is found, without its backtick or trailing punctuation"
 else echo "FAIL backtick path: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 
-sp_try 'STEP-FOR-JONATHAN open https://example.com/pages/missing.html and ~/pages/boss.html, done when both show' "$TMP/sp-out5"
-if ! sent_path; then echo "ok   a web address is never read as a path"
+sp_try 'STEP-FOR-JONATHAN open https://example.com/view?f=(~/pages/missing.html) and ~/pages/boss.html, done when both show' "$TMP/sp-out5"
+if ! sent_path; then echo "ok   a web address (even one holding a home path after a bracket) is never read as a path"
 else echo "FAIL url: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+
+sp_try 'STEP-FOR-JONATHAN create ~/.config/afa/new-list.txt with the line acme/site, done when ls shows it' "$TMP/sp-out5b"
+if ! sent_path; then echo "ok   a step that has him create the file is not told the file is missing"
+else echo "FAIL create: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+
+sp_try 'STEP-FOR-JONATHAN run !cp global/.claude/hooks/x.py ~/.claude/hooks/x-first-install.py then read PASS' "$TMP/sp-out5c"
+if ! sent_path; then echo "ok   a copy or install destination that is not there yet is left alone"
+else echo "FAIL install: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+
+sp_try 'STEP-FOR-JONATHAN open ~/pages/boss.html. Then ~/pages/boss.html:12 and ~/pages/boss.html#top and ${HOME}/pages/boss.html and !~/pages/boss.html, done when all show' "$TMP/sp-out5d"
+if ! sent_path; then echo "ok   a sentence period, a :line suffix, a #anchor, the \${HOME}/ form and a leading ! on an existing file all pass"
+else echo "FAIL existing variants: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+
+sp_try 'STEP-FOR-JONATHAN run !~/.claude/scripts/not_there_either.sh#x, then read the last line' "$TMP/sp-out5e"
+if sent_path && grep -q 'not_there_either.sh' "$SEND_LOG" && ! grep -q 'not_there_either.sh#' "$SEND_LOG"; then echo "ok   a missing path after a leading ! is found, without the ! or the #anchor"
+else echo "FAIL bang path: send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 
 sp_try 'STEP-FOR-JONATHAN open ~/pages/*.html and ~/pages/<name>.html and ~/pages/{a,b}.html and ~/$X/y.html, done when it opens' "$TMP/sp-out6"
 if ! sent_path; then echo "ok   a wildcard, a placeholder, a brace list and another variable are left alone"
