@@ -1095,6 +1095,9 @@ def _search_of(prog, rest, cur, flag_in=False, unknown=False):
     return True, flag_in or not _names_a_root(ops, cur, unknown)
 
 
+_PLAIN_READERS = frozenset("ls cat head tail wc stat file echo printf basename dirname realpath readlink sort uniq cut tr diff cmp date pwd true false".split())
+
+
 def _is_launcher_words(words):
     i = _skip_wrappers(words, scan=False)
     if i < len(words) and os.path.basename(words[i]) in ("bash", "sh"):
@@ -1208,10 +1211,14 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     cdpath = _cdpath(text)
     if heredocs is None:
         heredocs = {}  # {program: heredocs _strip_heredocs dropped for it}; none given means none were recognised
+    # case 17: with no substitution, process substitution, backtick or feeder (xargs, parallel) in the text, a plain listing or print cannot hand its
+    # words to a search; its operands are then only read, never walked, so they are left out of the roots a recursive search is judged on
+    plain_text = not re.search(r"\$\(|`|<\(|>\(", text) and not any(os.path.basename(w) in _FEEDERS for c in cmds for w, q in c)
     for k, cmd in enumerate(cmds):
         ws = [w for w, q in cmd]
         if _is_launcher_words(ws):
             continue
+        words_from = len(words)
         words.extend(ws)
         if ws[0] == "cd" and not cmd[0][1]:
             arg = next((a for a in ws[1:] if a == "-" or not a.startswith("-")), None)
@@ -1224,6 +1231,8 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
                 cur = None if "$" in new else new  # a variable the wall cannot read lands in a folder it cannot name, as in bash_writes_guarded
             continue
         if os.path.basename(ws[0]) in ("echo", "printf") and not cmd[0][1]:
+            if plain_text:
+                del words[words_from:]  # case 17: what a print shows is text, not a root
             continue
         # a quoted or escaped xargs is still xargs (`\xargs`, `x'a'rgs`): the shell runs the program the words spell
         xargs = any(os.path.basename(w) in _FEEDERS for w, q in cmd)
@@ -1235,6 +1244,7 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
         # a search cut off from its words by a substitution can be handed a flag by it: `grep $(echo -r) x DIR` (issue 160)
         flag_in = (xargs and not _xargs_input_is_flagfree(cmds, meta, k)) or cut[k]
         prog_at = _skip_wrappers(ws, scan=False)
+        cmd_rec = False
         for i, (w, q) in enumerate(cmd):
             behind_wrapper = not re.search(r"\s", w) and _known_program(w) and any(os.path.basename(p) in _WRAPPERS for p, pq in cmd[:i] if not pq)
             if q and i != prog_at and i != 0 and not behind_wrapper:
@@ -1281,8 +1291,11 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
                     not (x.startswith("-") or _fixed_place(x)) for x in rest))):
                 return None  # a recursive search that names no root walks the folder the text cannot name: the wide reading. One that names its own roots (even if a substitution may add a flag) is judged on them below, as before issue 139
             recursive = recursive or rec
+            cmd_rec = cmd_rec or rec
             if walks:
                 folders.append(cur or cwd)  # the unknown folder is guessed as the starting one only here, where the search also names roots
+        if plain_text and not cmd_rec and not cmd[0][1] and _program_of(cmd)[0] in _PLAIN_READERS and not _sets_a_variable_for(cmd):
+            del words[words_from:]  # case 17: a listing or a print names a folder it only reads, never one a recursive search walks
     return recursive, folders, words
 
 

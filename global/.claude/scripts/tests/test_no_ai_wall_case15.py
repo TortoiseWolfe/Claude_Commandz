@@ -164,6 +164,31 @@ class Case15AndConnectorHole(base.Fixture):
         self.allowed("cp a $DEST/notes.md")
         self.allowed("W=%s; echo x > $W/out.txt" % self.safe)
 
+    # ---- case 17 ----
+    def _lane(self):
+        lane = os.path.join(self.home, ".claude", "state", "lanes", "x", "work", "step6")
+        os.makedirs(os.path.join(lane, "src"), exist_ok=True)
+        return lane
+
+    def _in(self, cwd, command):
+        return w.evaluate({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd}, w.load_paths())
+
+    def test_case_17_a_listing_with_dotdot_beside_a_grep_that_names_files_is_not_a_walk(self):
+        lane = self._lane()
+        self.paths(self.p("wall/clientA"), os.path.join(self.home, ".claude", "state", "lanes", "x", "secret"))
+        for call in ("cd %s; ls ../../ | grep -n x; grep -rn q f.sh", "cd %s; ls ..; grep -rn q f.sh", "cd %s; echo ../../; grep -rn q f.sh",
+                     "cd %s; ls ../../; grep -r q f.sh src/try.sh 2>/dev/null | head -3 | cut -c1-300"):
+            r = self._in(lane, call % lane)
+            self.assertIsNone(r, "wrongly refused: %r -> %s" % (call, r))
+
+    def test_case_17_a_search_that_really_walks_into_the_folder_is_still_refused(self):
+        lane = self._lane()
+        self.paths(self.p("wall/clientA"), os.path.join(self.home, ".claude", "state", "lanes", "x", "secret"))
+        for call in ("cd %s; ls ..; grep -rn q ../..", "cd %s; ls ../../ | xargs grep -rn q", "cd %s; ls ..; grep -rn q $(echo ../..)",
+                     "cd %s/../..; ls ..; grep -rn q", "cd %s; grep -rn q ../../", "cd %s; ls ../..; find ../.. -name x"):
+            r = self._in(lane, call % lane)
+            self.assertIsNotNone(r, "wrongly allowed: %r" % call)
+
 
 if __name__ == "__main__":
     unittest.main()
