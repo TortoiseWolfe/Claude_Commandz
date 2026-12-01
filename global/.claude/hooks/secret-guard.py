@@ -213,6 +213,32 @@ def log_error(msg):
         pass
 
 
+def log_block(payload, res):
+    """Keep what a rule G refusal was made from, so a false match can be replayed exactly (1 Dec 2026: three lanes were refused by rule G in one night, cases E, F and
+    I, on commands that allow when the same installed code is run on them by hand; the difference is in the call, not in the text). One JSON line per refusal in a private
+    file (0600, last 100 lines kept): the time, the rule, the command, the folder it was given and the one the hook stood in, HOME, the python and the arguments of the
+    hook. A command with a literal secret was refused by rule A before rule G is read, so no secret value is in it. Never raises and never changes the answer."""
+    try:
+        if not res or res[0] != "G":
+            return
+        path = os.environ.get("SECRET_GUARD_BLOCKS") or os.path.expanduser("~/.local/share/claude-hooks/secret-guard-blocks.log")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "rule": res[0], "tool": payload.get("tool_name"),
+               "command": str(ti.get("command") or ti.get("file_path") or ti.get("path") or "")[:4000],
+               "payload_cwd": payload.get("cwd"), "getcwd": os.getcwd(), "home": os.environ.get("HOME"),
+               "python": sys.version.split()[0], "executable": sys.executable, "argv": sys.argv[:3]}
+        old = []
+        if os.path.exists(path):
+            with open(path) as fh:
+                old = fh.read().splitlines()[-99:]
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(old + [json.dumps(row)]) + "\n")
+    except Exception:
+        pass
+
+
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
@@ -4245,6 +4271,7 @@ def main():
               "with python3 ~/.claude/scripts/redact_view.py. The cause is in ~/.local/share/claude-hooks/secret-guard.log.", file=sys.stderr)
         return 2
     if res:
+        log_block(payload, res)
         print(res[1], file=sys.stderr)
         return 2
     return 0
