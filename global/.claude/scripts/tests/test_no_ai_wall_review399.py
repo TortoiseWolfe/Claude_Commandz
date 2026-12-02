@@ -381,9 +381,28 @@ class Review399(base.Fixture):
         # the $'..' word feeds a variable on a line the comment's quote merged into an echo statement; the sed's own statement holds no $'..' word at all
         self.refused("echo a # '\nX=" + script + "\nsed -n \"$X\" x.txt\n# '", self.state)
         self.refused("echo a # '\nprintf -v X " + script + "\nsed -n \"$X\" x.txt\n# '", self.state)
+        # a comment right after a closing parenthesis is still a comment to bash (round 8 review)
+        self.refused("(echo a)# '\n" + sed + "\n# '", self.state)
         # a command with a comment and no $'..' sed script stays allowed
         self.allowed("echo a # it's here\nsed -n '1,3p' x.txt # done")
         self.allowed("# list the first lines\nsed -n '1,3p' x.txt")
+
+    def test_finding5_a_here_document_body_cannot_make_the_sed_line_look_like_plain_data(self):
+        # round 8 review of PR 417 (B1, the same family as the comment case): the body of a here-document is plain text to bash, but _statement_end reads its quote marks as shell,
+        # so a body line that starts with a listed program and holds a lone ' opens a "quote" that merges the sed's line into that statement; a second body closes it again and
+        # the command is valid bash. The body line must start with a program of the list (echo, cat, printf), or the merged statement is refused anyway.
+        enc = (self.home + "/.claude/settings.json").replace("/", "\\x2f")
+        sed = "sed -n $'p\\x0aw " + enc + "' x.txt"
+        for first in ("cat", "wc", "sort", "grep -c x", "tee /dev/null"):
+            for body in ("echo it's", "echo '", "cat a'b", "printf %s '"):
+                self.refused("%s <<EOF\n%s\nEOF\n%s\n%s <<EOF\nx'\nEOF" % (first, body, sed, first), self.state)
+                self.refused("%s <<EOF\n%s\nEOF\n%s\necho '" % (first, body, sed), self.state)
+        self.refused("cat <<'EOF'\necho it's\nEOF\n" + sed + "\ncat <<'EOF'\nx'\nEOF", self.state)
+        self.refused("cat <<-EOF\n\techo it's\n\tEOF\n" + sed + "\ncat <<-EOF\n\tx'\n\tEOF", self.state)
+        self.refused("cat <<EOF >/dev/null\necho it's\nEOF\n" + sed + "\ncat <<EOF >/dev/null\nx'\nEOF", self.state)
+        # a here-string is no here-document: it takes one word, and a read-only sed beside a plain $'..' word still passes
+        self.allowed("cat <<< 'a b'; sed -n '1p' x.txt; echo $'done'")
+        self.allowed("grep -c a <<< $'x\\ny'; sed -n '1p' x.txt")
 
 
 if __name__ == "__main__":

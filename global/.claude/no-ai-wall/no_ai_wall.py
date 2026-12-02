@@ -3267,6 +3267,8 @@ def _ansi_c_words_are_plain_data(text, start):
         return False
     if re.search(r"(?:^|[\s;&|(])#", text):  # a # comment: _statement_end does not know one, so a quote inside it can merge the sed's line into an echo statement (round 7 of PR 417)
         return False
+    if re.search(r"(?<!<)<<(?!<)", text):  # a here-document: its body is plain text to bash, but _statement_end reads the body's quotes as shell and can merge the sed's line into a body line (round 8 of PR 417); a here-string <<< is no here-document
+        return False
     sed_end = _statement_end(text, start)
     sed_text = text[start:] if sed_end is None else text[start:sed_end]
     try:
