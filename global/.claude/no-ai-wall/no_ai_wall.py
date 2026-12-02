@@ -447,7 +447,12 @@ def _words(command):
     return out
 
 
-_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source", "--shallow-file"})
+# git's own options that never take a value. Any other option may take the next word as its value (git 2.47 runs `git --attr-source TREE grep` and
+# `git --shallow-file F grep`), so for an option on neither list, a word and then grep counts as `git grep`: an option git adds later fails closed.
+_GIT_FLAG_OPTIONS = frozenset({"-p", "-P", "--paginate", "--no-pager", "--bare", "--no-replace-objects", "--no-lazy-fetch", "--literal-pathspecs", "--glob-pathspecs",
+                               "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks", "--no-advice", "--exec-path", "--html-path", "--man-path",
+                               "--info-path", "-v", "--version", "-h", "--help"})
 
 
 def _git_subcommand_at(words):
@@ -459,6 +464,8 @@ def _git_subcommand_at(words):
         if x in _GIT_VALUE_OPTIONS:
             i += 2
         elif x.startswith("-"):
+            if x not in _GIT_FLAG_OPTIONS and "=" not in x and i + 2 < len(words) and not words[i + 1].startswith("-") and words[i + 2] == "grep":
+                return i + 2
             i += 1
         else:
             return i

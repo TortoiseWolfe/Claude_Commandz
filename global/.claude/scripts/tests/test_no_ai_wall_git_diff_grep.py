@@ -60,6 +60,20 @@ class GitDiffPipedToGrepIsNoGitGrep(base.Fixture):
                 with self.subTest(head + tail):
                     self.refused("%s%s%s ." % (head, self.HEREDOC, tail))
 
+    def test_an_option_that_takes_a_value_before_grep_is_still_read(self):
+        # Review of PR 426: git 2.47 runs `git --attr-source TREE grep` and `git --shallow-file F grep`; reading TREE or F as the subcommand let the search through.
+        # An option the wall does not know is read the same way, so one git adds later stays refused.
+        tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        for tail in ("git --attr-source %s grep -n x" % tree, "git -P --attr-source %s grep -n x" % tree, "git --attr-source %s -P grep -n x" % tree,
+                     "git --shallow-file /dev/null grep -n x", "git --some-new-option v grep -n x", "git -C . --attr-source %s grep -n x" % tree):
+            for head in ("cd %s; " % self.home, "cd %s; %s" % (self.home, self.HEREDOC)):
+                with self.subTest(head + tail):
+                    self.refused("%s%s ." % (head, tail))
+        # Options git knows take no value stay plain: the word after them is the subcommand.
+        for tail in ("git --no-pager log grep", "git -P diff grep"):
+            with self.subTest(tail):
+                self.allowed("cd %s; %s%s | grep -c ." % (self.work, self.HEREDOC, tail))
+
     def test_a_recursive_grep_after_git_diff_is_still_read(self):
         self.refused("cd %s; %sgit diff | grep -rn x ." % (self.home, self.HEREDOC))
         self.refused("cd %s; %sgit diff --stat; grep -rn x ." % (self.home, self.HEREDOC))
