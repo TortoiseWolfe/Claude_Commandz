@@ -5107,6 +5107,19 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                         loop + scratch + "cat @FH@/.config/afa/gmail/token.json"):
                 with self.subTest(before + cmd[-60:]):
                     self.refused(before + cmd)
+        # security review of PR 415 (MEDIUM): the variable's value is used wherever the one assignment stands (after the python call, in a subshell, in a function body,
+        # behind eval or source, in quoted text). That cannot reach a token read: the exemption only says the python child cannot change this shell's options, which is
+        # true whatever S holds at run time, so a real read of the token folder after any of these shapes is still refused
+        for before in ("", "cd @FH@/repos/w1 && "):
+            for assign in ("python3 -I $S/jm.py a; S=/tmp/a",
+                           "(S=/tmp/a); python3 -I $S/jm.py a",
+                           "f() { S=/tmp/a; }; python3 -I $S/jm.py a; f",
+                           "eval 'S=/tmp/a'; python3 -I $S/jm.py a",
+                           "source ./env.sh; S=/tmp/a; python3 -I $S/jm.py a",
+                           "echo 'S=/tmp/a'; python3 -I $S/jm.py a"):
+                for read in ("cd @FH@; shopt -s dotglob; cat */*/*/token.json", "cat @FH@/.config/afa/gmail/token.json"):
+                    with self.subTest(before + assign[:40] + " / " + read[-30:]):
+                        self.refused(before + awk + " f.js; " + assign + "; " + read)
 
     def test_a_shell_given_a_program_and_a_function_body_are_read_as_code(self):
         # the security review of 8b56f54: a quoted program of bash -c, and the body of function NAME { ... } (no ( ) in front of the brace), run a built cd word too
