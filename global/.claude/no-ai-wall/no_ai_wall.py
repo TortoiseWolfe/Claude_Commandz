@@ -784,7 +784,7 @@ def _shell_text_unsure(whole):
             or re.search(r"[@!+*?]\(", whole) is not None or _SHELL_REDEFINES.search(whole) is not None)
 
 
-def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False):
+def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False, plain_data=False):
     """The command without the bodies of heredocs whose text no shell reads (see _heredoc_is_data). A heredoc with no terminator line, or
     one handed to a shell (`bash <<EOF`, `cat <<EOF | sh`), keeps its body: it is judged as the commands it is. The bodies of heredocs an
     interpreter runs are dropped too but added to `runner_bodies` when one is given, so the caller can still read them for the roots they name.
@@ -837,8 +837,16 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
             # operators are real is not ours to say: the rest stays verbatim (security review of #367)
             out.extend(lines[i:])
             break
-        if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
+        if (receiver and not _heredoc_runs_it(receiver) and m.group(2) is None and m.group(3) is None and "\\" not in m.group(0)
+                and re.search(r"\$\(|`", "\n".join(lines[i:j]))):
+            # A body is text only when bash will not expand it. With a bare end word (`<<EOF`) every `$(..)`, backtick and `${x:-$(..)}` in the body runs in the
+            # shell before the receiver sees it, so a text reader's body (cat, git, gh) stays and is judged as commands. A quoted or backslashed end word, or a
+            # body with no command substitution, is still text (review of PR 428).
             receiver = None
+        if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
+            # plain_data also drops the body of a receiver that only reads or writes it as text (cat into a document file, git, gh): never an interpreter, awk or sed
+            if not (plain_data and not _heredoc_runs_it(receiver)):
+                receiver = None
         if receiver:
             if runner_bodies is not None and _heredoc_runs_it(receiver):
                 body = "\n".join(lines[i:j])
@@ -3137,8 +3145,71 @@ def _command_word_groups(command):
     drops it from the command it feeds."""
     cmds = _shell_commands(command)
     if cmds is None or _has_unquoted_paren(command) or "`" in command or "<<" in command:
+        pieces = _pipe_pieces(command)
+        if pieces is not None:
+            # a flag does not cross a pipe, so `grep x | ... $(( 1 / 2 )) ... | sort -rn` has no `-r` for grep (2 Dec 2026, a memory check of the hub's): each piece between
+            # two pipes is read whole, so a flag a substitution hands to its own grep still counts
+            return [_words(p) for p in pieces] + _split_groups(cmds)
         return [_words(command)] + _split_groups(cmds)
     return _split_groups(cmds) or [_words(command)]
+
+
+# a name that can stand for another program or hold a command: a function, an alias, an eval or a sourced file can take a flag from a later command and give it
+# to a grep written earlier in the text, so a text that has one is not cut at its pipes
+_PIPE_CUT_UNSAFE = re.compile(r"(?<![\w.-])(?:alias|eval|source|builtin|command|enable|function|expand_aliases|coproc|trap|exec|xargs|parallel|env|sudo|nice|nohup|timeout)(?![\w-])"
+                              r"|(?:^|[;&|({]|\b(?:then|do|else)[ \t])[ \t]*\.(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)|[<>]\(|\\\n")
+
+
+def _pipe_pieces(command):
+    """The text cut at each unquoted `|` that stands outside every parenthesis, as a list of pieces (empty pieces left out), or None when it cannot be cut with certainty:
+    an open quote, a comment, a backtick, a heredoc or here-string, a backslash before a newline, or any word that can carry a flag across a pipe (_PIPE_CUT_UNSAFE: a function,
+    an alias, eval, source, a wrapper, xargs). Quotes and backslashes are followed as _has_unquoted_paren follows them, so a `|` inside a quoted word or a `$(..)` stays in its piece."""
+    if "`" in command or "<<" in command or _PIPE_CUT_UNSAFE.search(command):
+        return None
+    out, start, depth, i, n = [], 0, 0, 0, len(command)
+    while i < n:
+        c = command[i]
+        if c == "\\":
+            i += 2
+        elif _pid_then_quote(command, i):
+            i += 2
+        elif c == "$" and command[i + 1:i + 2] == "'":
+            j = _ansi_c_end(command, i)
+            if j < 0:
+                return None
+            i = j + 1
+        elif c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                return None
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and command[j] != '"':
+                j += 2 if command[j] == "\\" else 1
+            if j >= n:
+                return None
+            i = j + 1
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;&|"):
+            return None
+        elif c == "(":
+            depth += 1
+            i += 1
+        elif c == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+            i += 1
+        elif c == "|" and depth == 0:
+            out.append(command[start:i])
+            i += 1
+            start = i
+        else:
+            i += 1
+    if depth != 0:
+        return None
+    out.append(command[start:])
+    return [p for p in out if p.strip()]
 
 
 def _has_unquoted_paren(command):
@@ -3366,7 +3437,7 @@ def evaluate(payload, paths=None):
             # The body of a heredoc fed to a plain `python3 [-I] [-]` is that program's text, not a command line (issue 363): `tar -x -C $L/w/h`
             # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
             # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
-            unread = _strip_heredocs(unread, python_only=True)
+            unread = _strip_heredocs(unread, python_only=True, plain_data=True)
             if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
