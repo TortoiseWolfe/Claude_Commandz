@@ -5609,5 +5609,153 @@ class RuleGAwkInLoopAndQuotedConflictMarker(Base):
                 self.blocked(cmd)
 
 
+class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
+    """Notes-brass lane, 2 Dec 2026 (the ffmpeg cut, refused twice, once after the 990ce69 install): a function definition, a cd and a loop over $L/clips/*.mp3, with L
+    assigned once to a literal folder, was refused as a glob word that starts nowhere the text says. Two things hid the folder: the loop word `for f in $L/..` counted
+    as a loop that rebinds L (only the loop's own variable does), and a word that holds a glob was never read through its variable. The word is now judged as that
+    folder when the variable is the whole first part, nothing else of the word holds a $ or a glob before the last part, and the folder is a literal absolute path
+    the text assigns once. The same words over the token folder, a parent of it, a glob in a middle part, .. or a dot glob stay refused."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work"))
+        os.makedirs(os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "clips"))
+        os.symlink(os.path.join(self.home, ".config", "afa", "gmail"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "linked"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd="/tmp"):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    CUT = (
+        'L=@FH@/.claude/state/lanes/lane-x; cd $L/work; cut1() { ffmpeg -v error -y -ss "$2" -t 25.6 -i "$1" -af "afade=t=in:d=0.02,afade=t=out:st=25.5:d=0.1" -ac 1 -b:a 192k "$3"; }; '
+        "cut1 cap/own-part-brass.wav 68.818 $L/clips/a.mp3; cut1 cap-before/own-part-brass.wav 73.003 $L/clips/b.mp3; cut1 cap/take-brass.wav 61.877 $L/clips/c.mp3; "
+        "for f in $L/clips/*.mp3; do ffmpeg -hide_banner -i $f -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume'; done")
+
+    def test_the_ffmpeg_cut_with_a_function_a_cd_and_a_loop_over_the_clips_is_allowed(self):
+        for cwd in ("/tmp", os.path.join(self.home, ".claude", "state", "lanes", "lane-x"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work")):
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(self.CUT, cwd))
+
+    def test_the_same_loop_with_a_braced_variable_and_a_listing_is_allowed(self):
+        for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; for g in ${L}/clips/*.mp3; do echo $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; ls $L/clips/*.mp3",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; for g in $L/clips/*.mp3 $L/work/*.wav; do echo $g; done"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd))
+
+    def test_the_token_folder_a_parent_and_a_link_to_it_stay_refused(self):
+        for cmd in ("L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.config/afa; cd /tmp; f() { :; }; for g in $L/gmail/*.json; do cat $g; done",
+                    "L=@FH@/.config; cd /tmp; f() { :; }; for g in $L/*; do echo $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for g in $L/linked/*.json; do cat $g; done",
+                    "L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; ls $L/*.json"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_glob_in_a_middle_part_dotdot_and_a_dot_glob_stay_refused(self):
+        for cmd in ("L=@FH@/.config; cd /tmp; f() { :; }; for g in $L/*/gmail/*.json; do cat $g; done",
+                    "L=@FH@/.config; cd /tmp; f() { :; }; for g in $L/a?a/g?ail/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for g in $L/../../../../.config/afa/gmail/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for g in $L/.*; do echo $g; done",
+                    "L=@FH@/.claude; cd /tmp; f() { :; }; for g in $L/../.config/afa/*/*.json; do cat $g; done"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_variable_the_loop_or_the_text_changes_is_not_read_as_its_first_value(self):
+        for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for L in @FH@/.config/afa/gmail; do cat $L/*.json; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; read L; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for ((L=0;L<1;L++)); do :; done; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; f() { local L=@FH@/.config/afa/gmail; cat $L/*.json; }; f"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
+class RuleGPythonProgramJoinsAnArgvItemToAString(Base):
+    """Band-tracks (case c) and band-review (issue 422 of Claude_Commandz), 2 Dec 2026: a read-only python3 -c check that opens a file as sys.argv[1] + '/m.json' and is
+    handed $S or $W, a folder the same command assigns from a literal path, was refused as a read of the mail token's folder. Neither command names the token
+    folder. The word is read through its variable and judged as the folder it is; the program's own string is joined to it. A variable that holds the token folder or
+    a parent of it (also through a loop word) stays refused, and so does a variable the text never assigns ($HOME, $T from the environment)."""
+
+    setUp = RuleGLiteralFolderVariableBeforeALastPartGlob.setUp
+    tearDown = RuleGLiteralFolderVariableBeforeALastPartGlob.tearDown
+    run_case = RuleGLiteralFolderVariableBeforeALastPartGlob.run_case
+
+    def cwds(self):
+        return ("/tmp", os.path.join(self.home, ".claude", "state", "lanes", "lane-x"))
+
+    def test_the_whole_band_json_check_after_three_git_show_lines_is_allowed(self):
+        cmd = ("S=@FH@/.claude/state/lanes/lane-x/scratch; P=src/game/performance/count-me-in.json\n"
+               "git show :1:$P > $S/b.json; git show :2:$P > $S/o.json; git show :3:$P > $S/t.json\n"
+               "python3 -I $S/jsonmerge.py $S/b.json $S/o.json $S/t.json $S/m.json; echo rc=$?\n"
+               "python3 -I -c \"import json,sys; d=json.load(open(sys.argv[1]+'/m.json')); print(sorted(d))\" $S")
+        for cwd in self.cwds():
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(cmd, cwd))
+
+    def test_a_loop_over_two_branches_with_a_json_read_by_argv_is_allowed(self):
+        cmd = ("for N in chops timber; do W=@FH@/repos/.worktrees/x--notes-$N; git -C $W log --oneline -6; "
+               "python3 -c \"import json,sys; c=json.load(open(sys.argv[1]+'/a.json')); print(c)\" $W; done")
+        for cwd in self.cwds():
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(cmd, cwd))
+
+    def test_the_shortest_join_of_an_argv_item_and_a_string_is_allowed(self):
+        for cmd in ("W=@FH@/repos/.worktrees/x--notes-chops; python3 -c \"import sys; print(sys.argv[1]+'/a.json')\" $W",
+                    "W=@FH@/repos/.worktrees/x--notes-chops; python3 -c \"import sys; print(sys.argv[1] + '/a.json')\" ${W}",
+                    "W=@FH@/repos/.worktrees/x--notes-chops; python3 -c \"import sys; print(sys.argv[1], sys.argv[2])\" $W/a.json $W/b.json"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd))
+
+    def test_a_variable_that_holds_the_token_folder_or_a_parent_stays_refused(self):
+        for cmd in ("T=@FH@/.config/afa/gmail; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T",
+                    "T=@FH@/.config/afa; python3 -c \"import sys; print(open(sys.argv[1]+'/gmail/token.json').read())\" $T",
+                    "T=@FH@/.config/afa/gmail; python3 -c \"import sys,os; print(os.listdir(sys.argv[1]))\" $T",
+                    "T=@FH@/.config; python3 -c \"import sys,os; print(os.listdir(sys.argv[1]+'/afa/gmail'))\" $T",
+                    "T=@FH@/.claude/state/lanes/lane-x/linked; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T"):
+            for cwd in self.cwds():
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    r = self.run_case(cmd, cwd)
+                    self.assertIsNotNone(r, "should refuse " + cmd)
+                    self.assertEqual(r[0], "G", cmd)
+
+    def test_a_loop_word_that_reaches_the_token_folder_stays_refused(self):
+        for cmd in ("for N in gmail other; do T=@FH@/.config/afa/$N; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T; done",
+                    "for N in afa; do T=@FH@/.config/$N; python3 -c \"import sys; print(open(sys.argv[1]+'/gmail/token.json').read())\" $T; done",
+                    "for T in @FH@/.claude @FH@/.config/afa/gmail; do python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T; done"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_variable_the_text_never_assigns_or_assigns_twice_stays_refused(self):
+        for cmd in ("python3 -c \"import sys; print(open(sys.argv[1]+'/.config/afa/gmail/token.json').read())\" $HOME",
+                    "python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T",
+                    "T=@FH@/.claude/state/lanes/lane-x; T=@FH@/.config/afa/gmail; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T",
+                    "T=@FH@/.claude/state/lanes/lane-x; read T; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
