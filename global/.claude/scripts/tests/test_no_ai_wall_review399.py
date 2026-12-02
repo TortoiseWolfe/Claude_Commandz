@@ -1,0 +1,201 @@
+"""False refusals of the no-AI wall seen on 1 Dec 2026 (review-399, the tower hub, brass-sound, sing-engine). Fake folders and made-up names only.
+
+Every command below changes or searches nothing on the no-AI list: it reads or writes inside a lane folder that is on no list. Each is allowed here, and each real
+write or search into the list or the wall's own folder beside it is still refused."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_no_ai_wall as base  # noqa: E402
+
+w = base.w
+
+
+class Review399(base.Fixture):
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.home, ".claude", "state")
+        self.lanes = os.path.join(self.state, "lanes")
+        self.coop = os.path.join(self.lanes, "2026-11-30-coopwork")  # the one folder on the list
+        self.rule = os.path.join(self.lanes, "2026-11-27-rule-g")
+        self.band = os.path.join(self.lanes, "2026-11-29-band-tracks")
+        self.brass = os.path.join(self.lanes, "2026-12-01-brass-sound", "work")
+        self.sing = os.path.join(self.lanes, "2026-12-01-sing-engine", "k14")
+        for d in (self.coop, self.rule, self.band, self.brass, self.sing, os.path.join(self.state, "no-ai-wall-strays")):
+            os.makedirs(d, exist_ok=True)
+        self.paths(self.coop)
+        os.makedirs(w.wall_dir(), exist_ok=True)
+        for name in w._WALL_FILES:
+            with open(os.path.join(w.wall_dir(), name), "w") as fh:
+                fh.write("x")
+        self.cwd = self.rule
+
+    def run_bash(self, command, cwd=None):
+        return w.evaluate({"tool_name": "Bash", "tool_input": {"command": command.replace("@H@", self.home)}, "cwd": cwd or self.cwd}, w.load_paths())
+
+    def allowed(self, command, cwd=None):
+        r = self.run_bash(command, cwd)
+        self.assertIsNone(r, "wrongly refused: %r -> %s" % (command, r))
+
+    def refused(self, command, cwd=None):
+        r = self.run_bash(command, cwd)
+        self.assertIsNotNone(r, "wrongly allowed: %r" % command)
+
+    # ---- review-399: read-only grep, cut, sed -E, awk over a lane's scratch files ----
+    def test_review399_read_only_pipeline_is_allowed(self):
+        cmd = ("D=/tmp/x/scratchpad/pr404; grep -F \"cd /tmp/h; cat .c?nfig\" $D/diff5.out | cut -c1-200; grep -E \"^newly-refused\" $D/diff7.out | cut -c1-220; "
+               "grep -cE \"^HOLE\" $D/diff7.out; grep -E \"^HOLE\" $D/diff7.out | grep -v NOISE | sed -E \"s/; grep -E .*//\" | sort -u | "
+               "awk -F\"reaches=True  \" '{print $2}' | sed -E \"s#^'(cd|W=)[^;&]*[;&]+ *(cd[^;&]*[;&]+ *)?##\" | sort | uniq -c | sort -rn | head -20")
+        self.allowed(cmd)
+
+    # ---- the hub: a python heredoc over a hand-off file, with the word find in its text; sed on a hand-off file ----
+    def test_hub_heredoc_with_find_in_its_text_is_allowed(self):
+        cmd = ("cd @H@/.claude/state && f=$(ls -t hub-handoff-*.md | head -1); python3 - \"$f\" <<'EOF'\n"
+               "import sys\np = sys.argv[1]\ns = open(p).read()\n"
+               "# no-ai wall: this search would walk into a folder on the no-AI list (entry 1). Narrow the search root (brass-sound's find) so it leaves that folder out.\n"
+               "# see @H@/.claude/state/lanes/2026-11-27-rule-g/wall-refusal-review399-1201.md\n"
+               "s = s.replace('NEXT', 'NEXT done')\nopen(p, 'w').write(s)\nEOF\ngrep -n 'NEXT' \"$f\"")
+        self.allowed(cmd, self.state)
+
+    def test_hub_sed_on_handoff_files_is_allowed(self):
+        self.allowed("sed -n '1,40p' @H@/.claude/state/hub-handoff-1.md", self.state)
+        self.allowed("sed -E \"s#^## (.*)#\\1#\" @H@/.claude/state/hub-handoff-1.md | head -5", self.state)
+        self.allowed("cd @H@/.claude/state && f=$(ls -t hub-handoff-*.md | head -1) && sed -n '1,20p' \"$f\"", self.state)
+        self.allowed("cd @H@/.claude/state; sed -i 's/NEXT/DONE/' hub-handoff-1.md", self.state)
+
+    # ---- the hub's three refusals ----
+    def test_hub_unresolved_variable_for_a_lane_folder_is_allowed(self):
+        self.allowed("B=@H@/.claude/state/lanes/2026-11-29-band-tracks; grep -rh -o -E '(W8|BB|LIB) *(=|is|:) *`?/home[^ `]+' $B/*.md")
+
+    def test_hub_regex_text_that_looks_like_a_path_is_allowed(self):
+        self.allowed("grep -h -o -E 'W8[^a-z]{0,6}/home[^ `)]+|worktrees/scripthammer-stage-play--[a-z0-9-]+' "
+                     "@H@/.claude/state/lanes/2026-11-29-band-tracks/handoff.md | sort | uniq -c | sort -rn | head -4")
+
+    def test_hub_quoted_heredoc_writing_a_note_file_is_allowed(self):
+        cmd = ("cat > @H@/.claude/state/lanes/2026-11-27-rule-g/hub-refusals-note.md <<'EOF'\n"
+               "# the hub's three refusals\n"
+               "1. B=@H@/.claude/state/lanes/2026-11-29-band-tracks; grep -rh -o -E '(W8|BB|LIB)' $B/*.md\n"
+               "2. grep -h -o -E 'W8[^a-z]{0,6}/home[^ `)]+' @H@/.claude/state/lanes/2026-11-29-band-tracks/handoff.md\n"
+               "3. find @H@/.claude/state/lanes -name '*.md'\n"
+               "EOF\n"
+               "echo \"- see hub-refusals-note.md\" >> @H@/.claude/state/hub-inbox.md")
+        self.allowed(cmd)
+
+    # ---- brass-sound: mkdir, python3 -I -c reading saved pages, xargs curl from a url file ----
+    def test_brass_sound_download_in_its_own_work_folder_is_allowed(self):
+        # the real shape: a python3 -I -c double-quoted program with escaped quotes, subshell (cd x && xargs ... < ../x.urls) loops, relative paths, a checksum
+        # file written last. The session starts in the lane folder (not the work folder), and the list holds folders a wide reading of the text could reach.
+        home_entry = os.path.join(self.home, "Documents", "coopdata")
+        os.makedirs(home_entry, exist_ok=True)
+        self.paths(self.coop, home_entry, os.path.join(self.home, ".claude", "projects"))
+        cmd = ("cd @H@/.claude/state/lanes/2026-12-01-brass-sound/work && mkdir -p iowa-trumpet/pitch iowa-trumpet/scale && cd iowa-trumpet && python3 -I -c \"\n"
+               "import re\nfor page,pre,out in [('../iowa-pages/MISBbTrumpet2012.html','https://example.org/','pitch'),('../iowa-pages/MISBbtrumpet.html','https://example.org/','scale')]:\n"
+               "    t=open(page,errors='replace').read()\n    h=re.findall(r'href=\\\"([^\\\"]+\\.aiff?)\\\"',t)\n    f=open(out+'.urls','w')\n    for x in h:\n"
+               "        x=x.replace('../','')\n        f.write(pre+x.replace(' ','%20')+'\\n')\n\"; wc -l pitch.urls scale.urls; head -2 scale.urls; "
+               "(cd pitch && xargs -n1 -P4 curl -s --max-time 120 -O < ../pitch.urls); (cd scale && xargs -n1 -P4 curl -s --max-time 120 -O < ../scale.urls); "
+               "ls pitch | wc -l; ls scale | wc -l; du -sh pitch scale; file pitch/Trumpet.vib.ff.A4.stereo.aif scale/* | head -4; sha256sum pitch/* scale/* > SHA256SUMS")
+        self.allowed(cmd, os.path.dirname(self.brass))
+        self.allowed(cmd, self.brass)
+
+    def test_checksum_file_written_after_a_feeder_is_allowed_but_a_program_handed_the_file_is_not_read_as_clean(self):
+        home_entry = os.path.join(self.home, "Documents", "coopdata")
+        os.makedirs(home_entry, exist_ok=True)
+        self.paths(self.coop, home_entry)
+        lane = os.path.dirname(self.brass)
+        self.allowed("cd @H@/.claude/state/lanes/2026-12-01-brass-sound/work && (cd a && xargs -n1 curl -s -O < ../a.urls); sha256sum a/* > SHA256SUMS", lane)
+        # a ticket or notes file (.md, .txt) written and then run as the program is still the wide reading
+        self.refused("echo 'find .' > a.md; ./a.md", self.home)
+        self.refused("echo 'find .' > a.md; awk --version", self.home)
+        # a document file written and then handed to a program as the list of what to search (xargs -a): still the wide reading
+        self.refused("echo x > roots.txt; xargs -a roots.txt find", self.home)
+
+    # ---- sing-engine: copy loop into its own lane folder, then add and commit in its own worktree ----
+    def test_sing_engine_copy_loop_and_commit_is_allowed(self):
+        wt = os.path.join(self.home, "repos", ".worktrees", "scripthammer-stage-play--sing-engine")
+        os.makedirs(os.path.join(wt, "tools", "singing"), exist_ok=True)
+        out = os.path.join(self.tmp, "out", "k14")
+        os.makedirs(out, exist_ok=True)
+        cmd = ("L=@H@/.claude/state/lanes/2026-12-01-sing-engine/k14; mkdir -p $L/renders; cd %s;\n"
+               " cp print1-trim.log print2-likeness.log cut.log measure.log voiceprint.log landing.log $L/;\n"
+               " cp %s/k14r.log $L/render.log;\n"
+               " for N in r-T-L1 r-T-L2 r-TP-L1 r-TP-L2 r-P-L2 c-TP-L1 c-TP-L2 c-P-L1 c-P-L2; do mkdir -p $L/renders/$N; cp $N/*.wav $N/*.json $L/renders/$N/; done;\n"
+               " ls $L $L/renders;\n"
+               " cd %s && git add tools/singing/k14_*.py && git commit -q -m \"Singing engine call 18: measuring\"") % (out, self.tmp + "/out", wt)
+        self.allowed(cmd, self.tmp)
+
+    # ---- sing-engine k17: move a scratch results folder aside, then a docker-heavy run with its output redirected to a $LOG file ----
+    def test_sing_engine_k17_move_aside_then_docker_heavy_run_is_allowed(self):
+        out = os.path.join(self.tmp, "sp", "out")
+        os.makedirs(os.path.join(out, "k17"), exist_ok=True)
+        wt = os.path.join(self.home, "repos", ".worktrees", "scripthammer-stage-play--sing-engine")
+        os.makedirs(os.path.join(wt, "tools", "singing"), exist_ok=True)
+        cmd = ("cd %(out)s && mv k17 k17-v1-fixedwindow && mv k17s1.log k17-v1-fixedwindow.log\n"
+               "W=%(wt)s; cd $W && LOG=%(out)s/k17s1.log; @H@/.claude/scripts/docker-heavy.sh --light --tag k17s1 --timeout 1500 -- docker run --rm --name sing-k17s1 "
+               "-v singing-models:/models -v $W/tools/singing:/tools:ro -v %(out)s:/work -v @H@/band-wagon-tower/audio/takes:/takes:ro "
+               "-v @H@/.claude/state/lanes/2026-11-28-music-review/job2/parts/wav:/parts:ro -v $W/src/game/performance/count-me-in.json:/board.json:ro "
+               "-w /tools singing-engine:k1 bash /work/k17s1.sh > $LOG 2>&1; echo \"EXIT $?\" >> $LOG; grep -E '^row' $LOG | sed -n '1,20p'") % {"out": out, "wt": wt}
+        self.allowed(cmd, self.tmp)
+        self.allowed(cmd.replace(out, "@H@/.claude/state/lanes/2026-12-01-sing-engine/out"), self.state)
+        # the same moves and redirects aimed at the wall's folder or a settings file are still refused
+        wall = w.wall_dir()
+        self.refused("cd %s && mv no_ai_wall.py k17-v1.py" % wall, self.tmp)
+        self.refused("W=%s; cd $W && LOG=%s/no_ai_wall.py; docker run --rm x > $LOG 2>&1; echo \"EXIT $?\" >> $LOG" % (self.tmp, wall), self.tmp)
+        self.refused("cd %s && mv k17 settings.json" % os.path.join(self.home, ".claude"), self.tmp)
+
+    # ---- what must still be refused ----
+    def test_real_writes_and_searches_into_the_list_and_the_wall_are_still_refused(self):
+        wall = w.wall_dir()
+        self.refused("echo x > %s/no_ai_wall.py" % wall)
+        self.refused("cp /tmp/x/no_ai_wall.py %s/" % wall)
+        self.refused("sed -i 's/a/b/' %s/no_ai_wall.py" % wall)
+        self.refused("sed -i 's/a/b/' @H@/.claude/settings.json")
+        self.refused("cat > @H@/.claude/settings.json <<'EOF'\n{}\nEOF")
+        self.refused("find @H@/.claude/state/lanes -name '*.md'")
+        self.refused("grep -r secret @H@/.claude/state/lanes")
+        self.refused("grep -rh x @H@/.claude/state/lanes/2026-11-30-coopwork")
+        self.refused("python3 - <<'EOF'\nopen('%s/no_ai_wall.py','w').write('x')\nEOF" % wall)
+        # loops: every copy is judged as the plain command it is
+        self.refused("for f in no_ai_wall.py no_ai_wall.sh; do echo x > %s/$f; done" % wall)
+        self.refused("for N in a b; do cp $N/x.txt %s/; done" % wall)
+        self.refused("for N in no_ai_wall.py; do sed -i 's/a/b/' %s/$N; done" % wall)
+        self.refused("for d in a b; do cp x @H@/.claude/settings.json; done")
+        self.refused("for d in a b; do cp x $HOME/.claude/settings.json; done")
+        self.refused("cd %s && for N in a b; do cp $N/*.json $N/; done" % wall)
+        self.refused("cd %s; for N in no_ai_wall.py; do echo x > $N; done" % wall)
+        self.refused("L=%s; for N in a b; do cp x.json $L/$N; done" % wall)
+        self.refused("for N in a b; do cp x.json $UNSET/$N; done; cp y.json @H@/.claude/settings.json")
+        # a loop the reader cannot write out stays as written (a glob, a quote or a variable in its words; a nested loop)
+        self.refused("for N in *; do cp x %s/$N; done" % wall)
+        # the program after a shell keyword is read as a program of its own (`do cp ...` was read as a program named `do`)
+        self.refused("if true; then cp x %s/no_ai_wall.py; fi" % wall)
+        self.refused("{ cp x %s/no_ai_wall.py; }" % wall)
+        self.refused("while true; do mv x %s/no_ai_wall.sh; done" % wall)
+        self.refused("true && ! cp x %s/no_ai_wall.py" % wall)
+        self.refused("for f in a; do install -m 644 x %s/$f; done" % wall)
+        self.refused("for f in a; do rm %s/no_ai_wall.py; done" % wall)
+        self.refused("for f in a; do tee %s/no_ai_wall.py < x; done" % wall)
+        self.refused("for N in a b; do for M in c; do cp x %s/$M; done; done" % wall)
+        # a plain substitution before a heredoc does not hide what the heredoc runs
+        lanes = os.path.join(self.state, "lanes")
+        self.refused("f=$(ls -t x | head -1); python3 - \"$f\" <<'EOF'\nimport os\nos.system('grep -r a %s')\nEOF" % lanes)
+        self.refused("f=$(ls -t x | head -1); bash <<'EOF'\nfind %s -name a\nEOF" % lanes)
+        self.refused("f=$(ls -t x | head -1); python3 - \"$f\" <<'EOF'\nopen('%s/no_ai_wall.py','w').write('x')\nEOF" % wall)
+        self.refused("f=$(cat <<'EOF'\nfind %s\nEOF\n); echo $f" % lanes)
+        # the list read by name or by glob from its own folder is still refused, also next to a sed script
+        listdir = os.path.dirname(self.pfile)
+        self.refused("cd %s && cat *" % listdir)
+        self.refused("cd %s && sed -n p %s" % (listdir, os.path.basename(self.pfile)))
+        self.refused("cd %s && sed -E 's#a*#b#' *" % listdir)
+        self.refused("cd %s && grep -E 'a*' %s" % (listdir, os.path.basename(self.pfile)))
+        self.refused("cd %s && awk '{print}' *" % listdir)
+        self.refused("cd %s && sed -f %s x" % (listdir, os.path.basename(self.pfile)))
+
+    def test_sed_script_with_a_star_and_cd_words_next_to_the_list_is_allowed(self):
+        self.allowed("sed -E \"s#^'(cd|W=)[^;&]*[;&]+ *(cd[^;&]*[;&]+ *)?##\" x.out")
+        self.allowed("sed -E \"s#^'(cd|W=)[^;&]*[;&]+ *(cd[^;&]*[;&]+ *)?##\" x.out | sort | uniq -c")
+        self.allowed("grep -E \"^(cd|a)[^;&]*[;&]+ *(cd[^;&]*)?\" x.out | head -3")
+
+
+if __name__ == "__main__":
+    unittest.main()

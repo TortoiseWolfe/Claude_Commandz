@@ -469,7 +469,9 @@ def _is_recursive(words):
 # The reading below keeps the old, wider one whenever the text cannot be read with certainty (an unclosed quote).
 
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish", "csh", "tcsh"}
-_DOC_EXTENSIONS = (".md", ".txt", ".json", ".yml", ".yaml", ".tsv", ".csv", ".log", ".html", ".diff", ".patch")  # a file with one of these is text, not a script
+_DOC_EXTENSIONS = (".md", ".txt", ".json", ".yml", ".yaml", ".tsv", ".csv", ".log", ".html", ".diff", ".patch",
+                   ".urls", ".sums", ".sha256", ".sha512", ".sha1", ".md5", "SUMS")  # a file with one of these is text, not a script ("SUMS" ends SHA256SUMS and MD5SUMS, what `sha256sum * > SHA256SUMS` writes: the brass-sound download of 1 Dec was refused for it)
+_LIST_FILE_NAMES = (".urls", ".sums", ".sha256", ".sha512", ".sha1", ".md5", "SUMS")  # the file names only a checksum or a download list takes (not .md, .txt or .json: a ticket or notes file can hold a command the next program runs)
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
 _ANY_HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)")  # any `<<` that is not a here-string: _HEREDOC reads only the plain forms, this one is the fail-closed test
 _HEREDOC_READERS = {"cat", "tee", "node", "perl", "ruby", "php", "deno", "bun", "gh", "git", "sed", "awk", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "jq", "grep"}
@@ -699,6 +701,8 @@ def _python_reads_its_heredoc(before, body, after=""):
         return False
     holder = _shell_commands(before) or [[]]
     prog, rest = _program_of(holder[-1])
+    if "-" in rest:
+        rest = rest[:rest.index("-") + 1]  # every word after a lone `-` is an argument of the program read from stdin (`python3 - "$f" <<'EOF'`: sys.argv[1]), never one of Python's own options (hub, 1 Dec 2026)
     return (prog is not None and re.fullmatch(r"python[\d.]*", prog) is not None and all(x in _PLAIN_PYTHON_FLAGS for x in rest)
             and not _code_commands(body) and not _PYTHON_STARTS_A_PROGRAM.search(body))
 
@@ -744,12 +748,19 @@ _SHELL_REDEFINES = re.compile(r"(?m)(?<![\w.-])(?:alias|eval|source|builtin|comm
                               r"|(?:^|[;&|({]|\b(?:then|do|else|builtin|command|eval)[ \t])[ \t]*\.(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)")
 
 
+_PLAIN_SUBSTITUTION = re.compile(r"\$\([^()'\"`\\$<>\n]*\)")
+
+
 def _shell_text_unsure(whole):
     """True when the shell text read so far (every shell line before the operator's, and that line whole) holds a construct this reader does not follow, so
     whether a `<<` opens a heredoc is not ours to say: a backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an
     operator), or any `${`, `((`, `$[`, `$(` or backtick at all (a heredoc inside a substitution that closes on its own line has no body in bash; arithmetic and a parameter word keep `<<` as a shift or as text, and their closers are not paired here, so
     none is trusted: the cost is only a refusal of a script that mixes one with a python heredoc). The same holds for an extglob group (`@(..)`, `!(..)`,
-    `+(..)`, `*(..)`, `?(..)`) and for `[[`: inside them a `<<` is text, and their closers are not paired here either."""
+    `+(..)`, `*(..)`, `?(..)`) and for `[[`: inside them a `<<` is text, and their closers are not paired here either.
+    One substitution is read through: `$(` plain words `)` that holds no quote, backslash, `<`, `$`, backtick or parenthesis, and closes where it opens
+    (`f=$(ls -t x | head -1)`), starts no heredoc and hides none, so it is taken out first (the hub's python heredoc on a hand-off file was refused for the
+    word `find` in its comment, 1 Dec 2026)."""
+    whole = _PLAIN_SUBSTITUTION.sub(" ", whole)
     return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$[", "`", "$(", "<(", ">(", "[["))
             or re.search(r"[@!+*?]\(", whole) is not None or _SHELL_REDEFINES.search(whole) is not None)
 
@@ -1046,6 +1057,12 @@ def _resolve_vars(command, in_groups=False):
     for text, sep in statements:
         if text is _BODY:
             out.append(body)
+            continue
+        if not text.strip():
+            # A blank statement (a `;` at the end of a line, a blank line) runs nothing and binds nothing. It was read as a statement that starts with no known program, so it ended the
+            # trust in every value known so far: `L=<dir>; mkdir -p $L/x;` newline `cp a/*.json $L/y/` left $L unresolved and was refused (sing-engine, 1 Dec 2026). It keeps
+            # the separator before it as the lead, so a line after `a &&` newline is still behind a connector.
+            out.append(text + sep)
             continue
         if re.search(r"[()`]", text) and not in_groups:
             # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
@@ -1430,8 +1447,14 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     # Anything else may put a script where the interpreter will find it, so the text keeps the wide reading.
     docs_only = not any(env for p, rest, env in progs) and all(
         p not in _WRITERS or (p == "tee" and all(a.startswith("-") or a.endswith(_DOC_EXTENSIONS) or a == "/dev/null" for a in rest)) for p, rest, env in progs)
+    # A write that only fills document-named files (a redirect to SHA256SUMS or out.txt) can be run only by a program that is handed the file's name: a
+    # program whose own words never name a written file, and is no shell, eval or source, is not a way to run it (the brass-sound download of 1 Dec: a
+    # `sha256sum * > SHA256SUMS` after an xargs curl loop took the wide reading). Any env prefix, tee or other writer keeps the reading as it was.
+    named = [os.path.basename(t) for t in written if t not in ("/dev/null", "-") and not t.isdigit()]
+    only_docs = bool(named) and docs_only and all(t.endswith(_LIST_FILE_NAMES) for t in named)
     if (any(t not in ("/dev/null", "-") and not t.isdigit() for t in written) or any(p in _WRITERS for p, rest, env in progs)) and any(
             p is not None and (p not in _DATA_TOOLS or _can_run_code(p, rest, env)) and not (docs_only and _runs_no_written_file(p, rest))
+            and not (only_docs and p not in _SHELLS and p not in ("eval", "source", ".", "exec") and not any(t in x for t in named for x in [p] + rest))
             for p, rest, env in progs):
         return None  # something is written (a redirect, tee, cp...) and some other program is in the text: it may be running that file, whatever its name ends in
     recursive, folders, words, cur = False, [], [], cwd
@@ -2791,6 +2814,12 @@ def bash_writes_guarded(command, cwd):
             continue
         if any(os.path.basename(x) in ("cd", "pushd", "popd", "chdir") for x in words):
             cur = None  # a directory change behind a keyword, brace, wrapper or assignment (`then cd x`, `{ cd x; }`, `time cd x`)
+        # A command that follows a shell keyword is the program of its own part (`for f in a b; do cp x WALL/$f; done`, `if t; then cp x WALL/f; fi`, `{ cp x WALL/f; }`): the
+        # reader cuts at the `;`, so `do cp ...` starts with the keyword and its program, and so its destination, went unread (1 Dec 2026).
+        while words and words[0] in _CONTROL_LEADERS:
+            words = words[1:]
+        if not words:
+            continue
         i = _skip_wrappers(words)
         if i >= len(words):
             continue
@@ -3033,7 +3062,108 @@ def _literal_chdir_folders(seg, words, here):
     return folders
 
 
+_CONTROL_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{")
 _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "nohup")
+
+
+_FOR_LOOP = re.compile(r"(?P<lead>(?:^|[;&|\n({]|\b(?:then|do|else)\b)[ \t]*)for[ \t]+(?P<var>[A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+"
+                       r"(?P<items>[A-Za-z0-9_.@%+-]+(?:[ \t]+[A-Za-z0-9_.@%+-]+)*)[ \t]*;[ \t]*do[ \t]+(?P<body>[^\n]*?)[ \t]*;[ \t]*done\b")
+_LOOP_BODY_REFUSED = re.compile(r"\b(?:for|while|until|do|done|select|case|esac|break|continue|eval|source|exec|trap|alias|function|cd|pushd|popd|chdir|builtin|command|env|sudo|sh|bash|zsh|dash|ksh|nohup|time|xargs)\b|<<|`|\$\(|\$\{[^}]*[^A-Za-z0-9_}]")
+
+
+def _unroll_for_loops(command):
+    """The command with each plain `for NAME in a b c; do BODY; done` written out as BODY once for each word, with $NAME and ${NAME} read as that word. A
+    loop is rewritten only when its words are plain names (no wildcard, quote, variable or substitution), its body is one line that holds no other
+    loop, case, heredoc, substitution or `${NAME...}` form and never sets NAME, and it has at most 64 words; any other loop is left as written. The
+    wall then judges every copy as the plain command it is: a loop variable it could not read (`cp $N/*.json $L/renders/$N/`) kept the destination
+    unresolved, and an unresolved destination with a source that could be a settings file was refused (sing-engine, 1 Dec 2026). A copy that writes a
+    guarded file is refused exactly as when written out by hand."""
+    for _ in range(8):
+        m = _FOR_LOOP.search(command)
+        if not m:
+            break
+        var, items, body = m.group("var"), m.group("items").split(), m.group("body")
+        if (len(items) > 64 or _LOOP_BODY_REFUSED.search(body) or re.search(r"(?<![A-Za-z0-9_$])%s[ \t]*=" % re.escape(var), body)
+                or "\\" in body or len(body) > 600):
+            return command  # not a loop the reader can write out: every loop stays as written
+        bare = re.compile(r"\$\{?%s\}?(?![A-Za-z0-9_])" % re.escape(var))
+        copies = [bare.sub(lambda _m, it=it: it, body) for it in items]
+        if any("${" + var in c for c in copies):
+            return command
+        command = command[:m.start()] + m.group("lead") + "; ".join(copies) + command[m.end():]
+    return command
+
+
+_SED_AWK = {"sed": "sed", "gsed": "sed", "awk": "awk", "gawk": "awk", "mawk": "awk", "nawk": "awk"}
+_SED_PLAIN_FLAGS = set("EnrszuNb")  # sed's options that take no value and change nothing the reader follows (-i, -f and the rest end the reading of that command)
+_AWK_PLAIN_FLAGS = set("")
+# what makes a script more than text the program reads: sed's e / r / R / w / W commands and the e flag of s///; awk's system(), getline, popen, pipes and redirects (in sed a | is only regex)
+_SED_RUNS_OR_OPENS = re.compile(r"(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][ \t]+\S|[/#|,:@][gIiMmp0-9]*[ew][gIiMmp0-9]*\s*$")
+_AWK_RUNS_OR_OPENS = re.compile(r"\b(?:system|getline|popen)\b|[|<>]|@include")
+
+
+def _blank_text_scripts(command):
+    """-> (command with each plain sed or awk script blanked to "x" letters, the list of script texts it blanked). The reader behind _list_read_by_relative_name cuts a text at
+    every ; & | inside quotes too (so `sh -c 'cd d; cat f'` is read), which splits a sed regex such as `s#^(cd|W=)[^;&]*[;&]+ *##` into a "cd" and a `*`, and a `*` read
+    in a folder next to the list matched the list (review-399, 1 Dec 2026). A sed or awk script is text the program reads, never shell: only one single-quoted text, or one
+    double-quoted text with no `$`, that is the script (the first operand, or the value of -e) of a plain command with no option the reader does not know is blanked, and
+    never one that can run a command or open a file (e, r, w, system, getline, a pipe, a redirect, -f). A text that cannot be read with certainty comes back unchanged;
+    the caller still checks the blanked scripts for the list's own file names."""
+    if not re.search(r"\b(?:sed|gsed|awk|gawk|mawk|nawk)\b", command):
+        return command, []
+    stmts = _statement_words(command)
+    if stmts is None:
+        return command, []
+    spans = []
+    for words in stmts:
+        prog = _SED_AWK.get(command[words[0][0][1]:words[0][-1][2]])
+        if not prog:
+            continue
+        flags = _SED_PLAIN_FLAGS if prog == "sed" else _AWK_PLAIN_FLAGS
+        found, scripts_by_e, ok, want_e, positional, dd = [], False, True, False, False, False
+
+        def pure(w):
+            return len(w) == 1 and w[0][0] in "sd" and not (w[0][0] == "d" and "$" in command[w[0][1]:w[0][2]])
+        for w in words[1:]:
+            t = command[w[0][1]:w[-1][2]]
+            if want_e:
+                if not pure(w):
+                    ok = False
+                    break
+                found.append((w[0][1] + 1, w[0][2] - 1, prog))
+                want_e = False
+                continue
+            if not dd and w[0][0] == "p" and len(w) == 1 and t.startswith("-") and t != "-":
+                if t == "--":
+                    dd = True
+                elif prog == "sed" and t == "-e":
+                    want_e, scripts_by_e = True, True
+                elif prog == "sed" and t in ("--posix", "--regexp-extended", "--quiet", "--silent", "--null-data", "--separate"):
+                    pass
+                elif prog == "sed" and t[1:] and all(ch in flags for ch in t[1:]):
+                    pass
+                else:
+                    ok = False  # -i, -f, -F, -v, a long option the reader does not know: this command is read as written
+                    break
+                continue
+            if not scripts_by_e and not positional:
+                positional = True
+                if not pure(w):
+                    ok = False
+                    break
+                found.append((w[0][1] + 1, w[0][2] - 1, prog))
+        if ok and not want_e:
+            spans.extend(found)
+    if not spans:
+        return command, []
+    texts = [command[a:b] for a, b, _ in spans]
+    if any((_SED_RUNS_OR_OPENS if pr == "sed" else _AWK_RUNS_OR_OPENS).search(command[a:b]) for a, b, pr in spans):
+        return command, []
+    out = list(command)
+    for a, b, _ in spans:
+        for k in range(a, b):
+            out[k] = "x"
+    return "".join(out), texts
 
 
 def _list_read_by_relative_name(command, cwd, files):
@@ -3044,6 +3174,7 @@ def _list_read_by_relative_name(command, cwd, files):
     folder a `cd` or `pushd` named in plain text (for the recursive-search check). A command that only looks at a name or size is not read."""
     list_dirs = {os.path.dirname(os.path.normpath(f)) for f in files}
     here, known, hit = {cwd}, {cwd}, False
+    command, scripts = _blank_text_scripts(command)  # a plain sed or awk script is text, not shell (review-399): its `cd`, `*` and `;` are not read as the shell's
     # a `cd` inside a subshell or a substitution does not carry on after it, so there the folders only grow (the shell may be in either)
     grows = _has_unquoted_paren(command) or "`" in command
     segs = []
@@ -3088,6 +3219,11 @@ def _list_read_by_relative_name(command, cwd, files):
                     full = expand(piece, folder)
                     if any(_is_protected(c, folder, files) for c in [full] + _expand_globs(full)):
                         hit = True
+    # a blanked script that spells a name from the list's folder while the shell may be in that folder is still a read of it (`cd <list folder> && sed 'x' paths.txt`
+    # is caught as a word; this covers the name inside the script itself)
+    reachable = known | here
+    if any(os.path.basename(f) in t and os.path.dirname(os.path.normpath(f)) in reachable for f in files for t in scripts):
+        hit = True
     return hit, known
 
 
@@ -3304,19 +3440,38 @@ def evaluate(payload, paths=None):
         return None
     if tool == "Bash":
         raw = _blank_search_patterns(_fold_message_heredocs(str(ti.get("command") or "")))
-        # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
-        # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
-        resolved = [_resolve_vars(raw)]
-        resolved.extend(x for x in (_resolve_vars(raw, in_groups=True),) if x not in resolved)
-        # Every text the shell may run (issue 187): as written, with `${HOME:0}` and its kind read as `$HOME` and as their operand, and each of those
-        # with its brace words written out (the shell makes two paths of `{a,b}`). A brace list cut short or left unexpanded is refused, never judged part by part.
-        texts = []
-        for command in resolved:
-            for variant in _home_variants(command):
-                written, whole = _brace_expanded(variant)
-                if not whole:
-                    return deny_protected()
-                texts.extend(x for x in (variant, written) if x and x not in texts)
+
+        def texts_of(source):
+            # `W=/dir; cd $W` read as `cd /dir`, so a relative path after it can be placed. Read twice: once leaving a ( .. ) or backtick statement as written (a subshell may
+            # reassign a name), once with the parent's values written into it (`W=<wall>; (echo x > $W/f)`); a call refused in either reading is refused.
+            resolved = [_resolve_vars(source)]
+            resolved.extend(x for x in (_resolve_vars(source, in_groups=True),) if x not in resolved)
+            # Every text the shell may run (issue 187): as written, with `${HOME:0}` and its kind read as `$HOME` and as their operand, and each of those
+            # with its brace words written out (the shell makes two paths of `{a,b}`). A brace list cut short or left unexpanded is refused, never judged part by part.
+            found = []
+            for command in resolved:
+                for variant in _home_variants(command):
+                    written, whole = _brace_expanded(variant)
+                    if not whole:
+                        return None
+                    found.extend(x for x in (variant, written) if x and x not in found)
+            return found
+
+        texts = texts_of(raw)
+        if texts is None:
+            return deny_protected()
+        # A plain `for NAME in a b c; do ..; done` is written out once per word for the WRITE check alone: a copy into the lane's own folder (`cp $N/*.wav $L/renders/$N/`)
+        # names a destination the loop variable fills in, and a loop writing into the wall's folder was allowed (1 Dec 2026). Every other check reads the loop as written,
+        # so a loop still keeps a listing's words counting (case 17) and a `cd $d` inside it still fails closed. Where the loop was written out, that text is read for
+        # writes in place of the loop's own.
+        unrolled = _unroll_for_loops(raw)
+        write_texts = None
+        if unrolled != raw:
+            write_texts = texts_of(unrolled)
+            if write_texts is None:
+                return deny_protected()
+            if any(bash_writes_guarded(command, cwd) for command in write_texts):
+                return deny_protected()
         for command in texts:
             r = bash_hits(command, cwd, paths)
             if r:
@@ -3326,7 +3481,7 @@ def evaluate(payload, paths=None):
             unread = _quoted_text_as_text(command, messages_only=True)
             if any(_is_protected(t, cwd, protected_files()) for t in _command_tokens(unread, cwd)) and not listing:
                 return deny_protected()
-            if bash_writes_guarded(command, cwd):
+            if write_texts is None and bash_writes_guarded(command, cwd):
                 return deny_protected()
             hit, visited = _list_read_by_relative_name(unread, cwd, protected_files()) if not listing else (False, set())
             if hit:  # the list read by a relative name after a `cd` or from its own folder (issue 187)
