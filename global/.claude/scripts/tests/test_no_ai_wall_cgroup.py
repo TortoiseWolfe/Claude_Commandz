@@ -51,6 +51,19 @@ class CgroupChecks(base.Fixture):
         self.allowed("cat > %s/note.md <<'EOF'\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
         self.allowed("cat <<'EOF' > %s/note.txt\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
 
+    def test_the_ci_status_read_of_pr_429_is_allowed(self):
+        # item 6 (hub, 2 Dec 2026; refused-wall-ci429-review399.txt): a `gh pr checks | awk | sed` read inside `$( )`, a `grep -E 'summary: [0-9]'` over a log and a
+        # `| head -3`, refused as "this search would read the no-AI list". Gives no listed folder or the list a name.
+        text = (r'''S=/tmp/claude-1000/-home-turtle-wolfe-repos-Claude-Commandz/0e6e4a15/scratchpad; cd /home/turtle_wolfe/repos/Claude_Commandz; gh pr checks 429 -R TortoiseWolfe/Claude_Commandz | cut -f1-2 | tr '\n' ' '; echo; '''
+                r'''J=$(gh pr checks 429 -R TortoiseWolfe/Claude_Commandz | awk -F'\t' '$1=="pytest"{print $4}' | sed 's#.*/job/##'); '''
+                r'''RUN=$(gh pr checks 429 -R TortoiseWolfe/Claude_Commandz | awk -F'\t' '$1=="pytest"{print $4}' | sed 's#.*/runs/##; s#/job.*##'); '''
+                r'''gh run view $RUN -R TortoiseWolfe/Claude_Commandz --job $J --log 2>&1 | grep -E 'summary: [0-9]' | sed 's/.*Z //'; '''
+                r'''python3 ~/.claude/scripts/merge_gate.py 429 -R TortoiseWolfe/Claude_Commandz 2>&1 | head -3''')
+        repo = self.p("repo")
+        os.makedirs(repo)
+        self.allowed(text, repo)
+        self.allowed(text, self.lane)
+
     # ---- the true refusals stay ----
 
     def test_a_grep_that_gets_a_recursive_flag_from_a_substitution_stays_refused(self):
