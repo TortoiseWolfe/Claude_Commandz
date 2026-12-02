@@ -5654,6 +5654,51 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
             with self.subTest(cwd):
                 self.assertIsNone(self.run_case(self.CUT, cwd))
 
+    # The notes-brass lane's literal command of 2 Dec 2026 (saved character for character in its refused-6 file; only the lane folder is swapped for the test's own).
+    # The earlier tests here fed a rebuilt loop ('mean_volume|max_volume' in a grep) and passed, while the real loop ends in `| sed 's/.*mean_volume/mean/'`.
+    LITERAL = (
+        'L=@FH@/.claude/state/lanes/lane-x; cd $L/work; cut1() { timeout 120 ffmpeg -v error -y -ss "$2" -t 25.6 -i "$1" -af "afade=t=in:d=0.02,afade=t=out:st=25.5:d=0.1" -ac 1 -b:a 192k "$3"; }\n'
+        "cut1 cap/own-part-brass.wav 68.818 $L/clips/brass-alone-after-ae9fdb9-bars23-32.mp3\n"
+        "cut1 cap-before/own-part-brass.wav 73.003 $L/clips/brass-alone-before-d3384a9-bars23-32.mp3\n"
+        "cut1 cap/take-brass.wav 61.877 $L/clips/brass-the-take-own-track-bars23-32.mp3\n"
+        'for f in $L/clips/*.mp3; do echo "$(basename $f): $(timeout 60 ffmpeg -hide_banner -i $f -af volumedetect -f null - 2>&1 | grep mean_volume | sed \'s/.*mean_volume/mean/\')"; done')
+
+    def test_the_literal_notes_brass_command_with_its_sed_script_is_allowed(self):
+        # a glob word is read for a .. a glob part can match; the part `.*mean_volume` of the sed script s/.*mean_volume/mean/ cannot match .. (it must end in mean_volume),
+        # so with a function definition in the text (which turns the glob check on) the script is no way into the token folder
+        for cwd in (None, os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work")):
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(self.LITERAL, cwd))
+
+    def test_a_dot_glob_part_that_can_match_dotdot_stays_refused_with_a_function_in_the_text(self):
+        # the exact fnmatch of `..` against the part decides, so every part that matches `..` is read as before: .*  .?  .*.  ..*  .[.]  .{.,x}  .@(.)
+        for part in (".*", ".?", ".*.", "..*", ".[.]", ".{.,x}", ".@(.)", ".*(.)", ".?(.)", ".[!x]"):
+            cmd = "L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; echo $(echo 's/%s/x/')" % part
+            with self.subTest(part):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_cd_into_a_subfolder_of_a_literal_variable_is_placed_only_when_the_folder_is_really_there_and_is_no_way_to_the_token_folder(self):
+        # `cd $L/work` is placed like `cd $L`: the word after it starts at the folder the text spells. A subfolder that is a link to the token folder (realpath), one that
+        # does not exist, a .. part, a second variable, a quote and a trailing slash form are each judged as before (the cd is not placed, or the base is the token folder)
+        word = "ls *.json"
+        for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd $L/linked; f() { :; }; " + word,
+                    "L=@FH@/.claude/state/lanes/lane-x; cd ${L}/linked; f() { :; }; " + word,
+                    "L=@FH@/.claude/state/lanes/lane-x; cd $L/work/../linked; f() { :; }; " + word,
+                    "L=@FH@/.claude/state/lanes/lane-x; M=linked; cd $L/$M; f() { :; }; " + word,
+                    "L=@FH@/.claude/state/lanes/lane-x; cd $L/linked/; f() { :; }; " + word):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+        # the same word after a subfolder that is a plain folder with no way out is allowed
+        for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; " + word,
+                    "L=@FH@/.claude/state/lanes/lane-x; cd ${L}/work; f() { :; }; " + word):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd))
+        # (a cd to a folder that is not there leaves the shell where it was, and a quoted target is not placed: both read as before this change)
+
     def test_the_same_loop_with_a_braced_variable_and_a_listing_is_allowed(self):
         for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; for g in ${L}/clips/*.mp3; do echo $g; done",
                     "L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; ls $L/clips/*.mp3",
