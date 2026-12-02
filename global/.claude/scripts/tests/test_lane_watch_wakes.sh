@@ -583,6 +583,7 @@ wc_check() { wc_n=$((wc_n + 1)); [ "$(wake_classify "$1")" = "$2" ] || { echo "F
 wc_check "gone: a" "window-gone a"; wc_check "waiting on a dialog: b (waiting on a read of /x)" "dialog b"
 wc_check "idle: c ended a turn (1:05) without a new report; it may be asking the hub" "turn-ended c"
 wc_check "idle: d has been idle 31 min with a background job still running; x" "job-idle d"
+wc_check "capture ended: n has been idle 9 min with no Monitor armed and its log /x/work/cap9.log stopped changing 4 min ago" "capture-ended n"
 wc_check "idle: e has been idle 20 min and its report line 1 is not QUEUE EMPTY or BLOCKED" "idle-remind e"
 wc_check "handoff: lane f wrote handoff.md at 1:00 PM" "handoff-orphan f"; wc_check "step without URL: g (line 1)" "step-no-link g"
 wc_check "done without proof: h (x)" "done-no-proof h"; wc_check "stamp ahead: i wrote 1:00 PM" "stamp-ahead i"
