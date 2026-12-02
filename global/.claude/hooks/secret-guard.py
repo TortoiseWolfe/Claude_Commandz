@@ -1567,7 +1567,9 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
             # script of its own, so its words are read the same way, from the opening quote on (2 Dec 2026, review-399: a dot argument of python3 inside a quoted
             # docker sh -c script read as the source command). Where that does not split either, the dot reads as a source.
             # a $'..' or $".." word (where a backslash can escape a single quote) or a backtick makes the quote state ambiguous: read as a source (automated security review of PR 433)
-            if re.search(r"\$['\"]|`", prefix):
+            # a # comment or a heredoc body can hold a quote bash never reads (: # it's), and a ${..} or an unclosed $( reads its quotes by rules of its own: the
+            # quote state is then not known either, so the dot reads as a source, as it did before this reading (blind review of PR 433)
+            if re.search(r"\$['\"({]|`|#|<<", prefix):
                 return True
             inner = _open_quote_inner(prefix)
             if inner is None:
@@ -4171,6 +4173,51 @@ def _for_list_excused(text, raw, matches):
     return excused
 
 
+_DISCOVER_START = ("-s", "--start-directory")
+
+
+def _discover_words(words):
+    """True when words (the words of a command before a dot, leading NAME=value words dropped) are a python command word, -m unittest discover and -s right at the end."""
+    return bool(words and re.fullmatch(r"python[\d.]*", os.path.basename(words[0])) and words[-1] in _DISCOVER_START and "-c" not in words
+                and any(words[k:k + 3] == ["-m", "unittest", "discover"] for k in range(1, len(words) - 2)))
+
+
+def _typed_discover_dot(raw, at):
+    """True when the dot at raw[at] is, as typed, the start folder of python -m unittest discover. Blind review of PR 433: the excuse read only the text with its
+    quotes removed, where A='x python3 -m unittest discover -s' . ./f (one assignment word, then a real source) reads the same as the test run. So the typed text from
+    the last ; & | ( ) or newline up to the dot must hold no quote, backslash, expansion, comment mark or redirect, only spaces and tabs between its words (a no-break
+    space joins two words for bash and splits them for str.split), and that separator must not be the & or | of a redirect (>&f, >|f). The words there are then bash's own:
+    if the separator is quoted, so is the dot; if it is not, the python word is the command word and the dot is its argument."""
+    start = max(raw.rfind(c, 0, at) for c in ";&|\n()") + 1
+    seg = raw[start:at]
+    if re.search(r"[\"'\\`{}$#<>]|[^\S \t]", seg) or (start >= 2 and raw[start - 1] in "&|" and raw[start - 2] in "<>"):
+        return False
+    words = [w for w in re.split(r"[ \t]+", seg) if w]
+    while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+        words.pop(0)
+    return _discover_words(words)
+
+
+def _discover_dot_ends(text, raw, bare=None):
+    """The offsets in text just after each dot-source match that is a typed discover start folder (see _typed_discover_dot), found at the dot's own place in raw the way
+    _clean_dot_ends finds it: text must be raw with its quotes and backslashes removed, and a decoded text is excused only where its text from the dot to the end is the
+    decoded text from a dot excused in the stripped copy."""
+    ends = set()
+    kept = [i for i, c in enumerate(raw) if c not in "\"'\\"]
+    if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if _typed_discover_dot(raw, kept[at]):
+                ends.add(at + 1)
+    elif bare is not None:
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw)}
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if text[at:] in tails:
+                ends.add(at + 1)
+    return ends
+
+
 def _alias_definer_hit(text, raw=None, bare=None):
     """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
     simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
@@ -4181,6 +4228,7 @@ def _alias_definer_hit(text, raw=None, bare=None):
     if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
+    discover = None  # worked out only when a dot looks like a discover start folder
     for_words = _for_list_excused(text, raw, matches)
     for i, m in enumerate(matches):
         if i in for_words:
@@ -4195,11 +4243,13 @@ def _alias_definer_hit(text, raw=None, bare=None):
             if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
                 continue
             # 2 Dec 2026, review-399: python3 -m unittest discover -s . -p "test_x*.py" (also inside a quoted docker sh -c script): the dot is the value of -s, the start folder
-            # of the test discovery, and the word after it is the option -p of discover. Only a python command word, -m unittest, discover and -s right before the dot count
-            if (head and re.fullmatch(r"python[\d.]*", os.path.basename(head[0])) and head[-1] in ("-s", "--start-directory") and "-c" not in head
-                    and any(head[k:k + 3] == ["-m", "unittest", "discover"] for k in range(1, len(head) - 2))
-                    and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1])):
-                continue
+            # of the test discovery, and the word after it is the option -p of discover. Only a python command word, -m unittest, discover and -s right before the dot count,
+            # and only where the command as typed says the same at this dot's own place (_typed_discover_dot: blind review of PR 433)
+            if _discover_words(head) and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
+                if discover is None:
+                    discover = _discover_dot_ends(text, raw, bare)
+                if _dot_pos(m) + 1 in discover:
+                    continue
         return True
     return False
 
