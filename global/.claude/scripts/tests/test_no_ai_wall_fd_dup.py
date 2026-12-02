@@ -69,6 +69,16 @@ class FdDupIsNoStatement(base.Fixture):
             with self.subTest(head):
                 self.refused(PRE + head + "; " + GREP)
 
+    def test_a_redirect_in_front_of_a_definer_or_a_shell_name_assignment_still_ends_the_trust(self):
+        # security review of 793e6b1: `&>/dev/null alias x=y` is an alias with its output sent to a file, and `IFS=/x` or `PATH=/tmp/e` alone is a shell-acted
+        # assignment; neither is a program started by its path. The target word of a redirect goes out with the redirect sign.
+        for head in ("&>/dev/null alias x=y", "&>>/dev/null alias x=y", ">&/dev/null alias x=y", "&> /tmp/o alias x=y", "2>&1 alias x=y", ">&2 alias x=y",
+                     "&>/dev/null eval x", "IFS=/x", "PATH=/tmp/e", "BASH_ENV=/x/y", "PROMPT_COMMAND=/x/y", "IFS=/x:y"):
+            with self.subTest(head):
+                self.refused(PRE + head + "; " + GREP)
+        self.allowed(PRE + "L=/tmp/x/y; " + GREP)  # a plain assignment of another name stays one
+        self.allowed(PRE + "&>/dev/null true; " + GREP)
+
     def test_an_escape_that_can_hide_a_quote_mark_still_ends_the_reading(self):
         # the reader itself: `\"`, `\$`, `\\`, a backslash before a backtick or a newline or at the very end, a backtick, `$(` and `${` stay unreadable
         for pat in ('"a%s"b"' % BS, '"a%s$b"' % BS, '"a%s%sb"' % (BS, BS), '"a%s`b`"' % BS, '"a%s\nb"' % BS, '"ab%s"' % BS, '"a`b`"', '"a$(b)"', '"a${b}"'):

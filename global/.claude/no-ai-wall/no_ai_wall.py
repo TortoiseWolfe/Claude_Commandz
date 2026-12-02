@@ -907,7 +907,9 @@ def _first_word_is_child_only(text):
     # name that holds one), and a function can be given one only by a definition, which has `(` after its name (`a/b () {`) or the word `function`, which the rebind check reads.
     # A word with an expansion in it (`$X/run`) is not read: `$X` may be `source`. Hub, 2 Dec 2026: a long Docker run through docker-heavy.sh ended the trust, so no grep
     # pattern in the same text was blanked and a `[A-Za-z0-9-]*` in one was read as a wildcard.
+    # A word that starts `NAME=` is an assignment, which `_plain_assignments` judges (a shell-acted name such as IFS or PATH ends the trust), never a program by its path.
     return (re.fullmatch(r"[A-Za-z0-9_.~+@%,:=/-]*/[A-Za-z0-9_.~+@%,:=/-]*", m.group(1)) is not None
+            and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", m.group(1)) is None
             and not re.match(r"\s*\(", t[m.end():]))
 
 
@@ -2617,7 +2619,8 @@ def _blank_search_patterns(command):
         return bool(ws) and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=~?[A-Za-z0-9_./@+,:%-]*", x) and x.split("=")[0] not in _SHELL_ACTED_NAMES for x in ws)
     # `2>&1`, `>&2`, `<&3` and `&>file` are redirects, not a second command: the `&` in them cut a statement `1` out, which is no program, so a text with
     # `> $LOG 2>&1` kept every grep pattern unblanked and a `[a-z]*` in one was read as a wildcard in the list's folder (k17 refusal, 2 Dec 2026).
-    trust_text = re.sub(r"\d*[<>]&(?:\d+-?|-)?|&>>?", " ", blanked)
+    # The target word goes out with the sign (`&>/dev/null alias x=y` must not start a statement with `/dev/null`; `>&file` is a redirect to a file, not a copy of a descriptor).
+    trust_text = re.sub(r"(?:\d*[<>]&|&>>?)[ \t]*[^\s;&|()<>]*", " ", blanked)
     if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(trust_text)):
         return command
     return blanked
