@@ -5680,6 +5680,18 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    def test_an_assignment_that_comes_later_sits_in_a_group_or_prefixes_one_command_is_not_the_value(self):
+        # security review of PR 423: the value counts only from a plain top-level statement that stands before the first use
+        for cmd in ("cd /tmp; f() { :; }; for g in $L/clips/*.mp3; do cat $g; done; L=@FH@/.claude/state/lanes/lane-x",
+                    "(L=@FH@/.claude/state/lanes/lane-x); cd /tmp; f() { :; }; for g in $L/clips/*.mp3; do cat $g; done",
+                    "cd /tmp; f() { :; }; L=@FH@/.claude/state/lanes/lane-x ls $L/clips/*.mp3",
+                    "cd /tmp; f() { :; }; echo ${L:=@FH@/.claude/state/lanes/lane-x}; ls $L/clips/*.mp3",
+                    "cd /tmp; f() { L=@FH@/.claude/state/lanes/lane-x; }; ls $L/clips/*.mp3"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
     def test_a_variable_the_loop_or_the_text_changes_is_not_read_as_its_first_value(self):
         for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for L in @FH@/.config/afa/gmail; do cat $L/*.json; done",
                     "L=@FH@/.claude/state/lanes/lane-x; L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
@@ -5744,6 +5756,18 @@ class RuleGPythonProgramJoinsAnArgvItemToAString(Base):
         for cmd in ("for N in gmail other; do T=@FH@/.config/afa/$N; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T; done",
                     "for N in afa; do T=@FH@/.config/$N; python3 -c \"import sys; print(open(sys.argv[1]+'/gmail/token.json').read())\" $T; done",
                     "for T in @FH@/.claude @FH@/.config/afa/gmail; do python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T; done"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_loop_with_a_python_that_is_not_a_plain_program_keeps_the_old_reading(self):
+        # security review of PR 423: every python command word must be a -c program that starts nothing; a quoted or path-spelled python, one on stdin, or one beside
+        # an approved python is not counted as that
+        prog = "\"import json,sys; c=json.load(open(sys.argv[1]+'/a.json')); print(c)\""
+        for cmd in ("for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; /usr/bin/python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done",
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; 'python3' - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone",
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)

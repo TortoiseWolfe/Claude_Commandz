@@ -976,6 +976,22 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
     return False
 
 
+def _python_word_count(text):
+    """How many segments of text have python or python3 as their command word, read the way _feeds_shell reads them (shlex, _command_index, the basename), so a quoted
+    or path-spelled python counts here though the scan of _inert_quoted_separators never sees it as one. A segment that cannot be read counts as a python."""
+    segs, _ = split_segments_ops(text)
+    count = 0
+    for seg in segs:
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return 1 << 30
+        i = _command_index(words)
+        if i < len(words) and os.path.basename(words[i]) in ("python", "python3"):
+            count += 1
+    return count
+
+
 def _defaults_applied(c, empty=False):
     """The word with every ${x:-word} (and ${x/pat/word}) replaced by its word at once, innermost first; with empty, every other $name or ${..} removed."""
     for _ in range(40):
@@ -2769,7 +2785,7 @@ def _inert_quoted_separators(text):
     plain_text = re.sub(r"[\"'\\]", "", text)
     script_vars = {} if re.search(r"(?<![\w$])IFS(?!\w)", plain_text) else _literal_path_vars(plain_text)
     # A python that sits in a loop or a group (band-review's loop over two branches, issue 422) is not an inline head; it is left out of this check only when every python
-    # command word of the text turns out below to run a -c program that starts nothing (py_seen == py_ok at the end), else the text comes back as it was.
+    # command word of the text turns out below to run a -c program that starts nothing (every python command word, quoted or spelled with a path too, counted as _feeds_shell counts them, is one of those at the end), else the text comes back as it was.
     py_only = False
     if _feeds_shell(text, scripts=True, inline_heads=True, literal_vars=script_vars):
         if _feeds_shell(text, ignore=("python", "python3"), scripts=True, inline_heads=True, literal_vars=script_vars):
@@ -2783,15 +2799,13 @@ def _inert_quoted_separators(text):
     prefix = ("do", "then", "else", "elif", "if", "while", "until", "time", "!", "{")
     args = []  # the words after the command word of this simple command, a plain word as typed and anything else (a quote, $, a glob) as None
     plain_values = None  # _plain_variable_values(text), read once when a double-quoted python program needs it
-    py_seen = py_ok = 0  # python command words met, and the ones whose -c program was read as one that starts nothing
+    py_ok = 0  # the python command words whose -c program was read as one that starts nothing
 
     def end_word():
-        nonlocal first, cmd_word, word, word_ok, in_word, py_seen
+        nonlocal first, cmd_word, word, word_ok, in_word
         if in_word:
             if first and not (word_ok and (word in prefix or re.match(r"[A-Za-z_]\w*=", word))):
                 cmd_word = word if word_ok else ""
-                if cmd_word in ("python", "python3"):
-                    py_seen += 1
                 first = False
             elif not first:
                 args.append(word if word_ok else None)
@@ -2803,7 +2817,7 @@ def _inert_quoted_separators(text):
         are plain text, so the ) of print(sys.argv[1]) in front of $W is no subshell close and $W is no variable command word. The program is read by the same rule
         with or without -I: this only decides whether the TEXT can start a command, and a planted module is a different check."""
         nonlocal plain_values, py_ok
-        if kind is None or not re.fullmatch(r"python[0-9.]*", cmd_word or "") or in_word or not args or args[-1] != "-c" or any(a not in PYTHON_PLAIN_FLAGS for a in args[:-1]):
+        if kind is None or cmd_word not in ("python", "python3") or in_word or not args or args[-1] != "-c" or any(a not in PYTHON_PLAIN_FLAGS for a in args[:-1]):
             return False
         # a variable the command never assigns ($HOME, $T from the environment) can hold the token folder: such a call keeps the old reading, refused when the program
         # indexes argv (issue 422: "a variable that is not assigned in the command stays refused"). A name the text assigns, or a loop word, is judged where it is set.
@@ -2901,7 +2915,7 @@ def _inert_quoted_separators(text):
             word += c
             out.append(c)
             i += 1
-    if py_only and py_seen != py_ok:
+    if py_only and _python_word_count(text) != py_ok:
         return text  # a python in a loop or a group that is not a plain -c program: the old reading
     return "".join(out)
 
@@ -2964,6 +2978,23 @@ def _could_be_dotdot(c):
     # a bracket or group body is safe only when it is plain letters and digits (and ranges between them, none of which can include a dot); anything else, a !, ^, a
     # class such as [:alpha:], a | list holding a dot or glob character, may match ..
     return any(neg or not re.fullmatch(r"[A-Za-z0-9_|]*(?:[A-Za-z0-9_]-[A-Za-z0-9_][A-Za-z0-9_|]*)*", body) for body, neg in inner)
+
+
+def _assigned_first_at_top_level(bare, name):
+    """True when the one assignment NAME=value of bare stands at the start of a plain statement (the start, or right after a ; or a newline), outside every ( ) and { }
+    that came before it, with no ${NAME:=..} or ${NAME=..} anywhere, and before the first $NAME or ${NAME} that reads it. (Security review of PR 423: a value taken from
+    an assignment that comes later, sits in a subshell or a function body, or is a prefix of one command is not the value the word has where it is used.)"""
+    n = re.escape(name)
+    if re.search(rf"\$\{{{n}(?::?=|\[)", bare):
+        return False
+    m = re.search(rf"(?:^|[;\n])[ \t]*{n}=[^\s;&|<>()]*[ \t]*(?:[;\n]|$)", bare)  # not a prefix of one command (L=/x ls $L/*)
+    if not m:
+        return False
+    before = bare[:m.start()]
+    if before.count("(") != before.count(")") or before.count("{") != before.count("}"):
+        return False
+    use = re.search(rf"\$(?:\{{{n}\}}|{n}(?!\w))", bare)
+    return use is None or use.start() > m.start()
 
 
 _LITERAL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
@@ -4460,6 +4491,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 parts_w = word.split("/")
                 head = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", parts_w[0])
                 if (head and len(parts_w) > 1 and literal_vars.get(head.group(1) or head.group(2), "").startswith("/")
+                        and _assigned_first_at_top_level(bare, head.group(1) or head.group(2))
                         and not any("$" in c or "`" in c or glob_char(c) or EXT_GLOB_GROUP.search(c) for c in parts_w[1:-1])
                         and "$" not in parts_w[-1] and (glob_char(parts_w[-1]) or EXT_GLOB_GROUP.search(parts_w[-1]))):
                     word, substituted = "/".join([literal_vars[head.group(1) or head.group(2)]] + parts_w[1:]), True
