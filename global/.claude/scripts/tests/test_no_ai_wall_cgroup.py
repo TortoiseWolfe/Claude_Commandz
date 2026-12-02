@@ -82,6 +82,29 @@ class CgroupChecks(base.Fixture):
         self.refused("cat > %s/note.txt <<'EOF'\nhello\nEOF\ngrep -rn x /" % self.lane)
         self.refused("cat > %s/note.txt <<'EOF'\nhello\nEOF\ntar -cf - /" % self.lane)
 
+    def test_a_substitution_in_an_unquoted_heredoc_body_runs_in_the_shell_and_is_judged(self):
+        # review of PR 428: with a bare end word bash expands the body first, so a `$(grep -r ..)` in it is a real search
+        # (the root is the folder above the listed ones, so the path rule does not fire first: only the recursive-read check can refuse these)
+        root = os.path.dirname(self.p("wall/clientA"))
+        sub = "echo $(grep -r x %s)" % root
+        for text in ("cat <<EOF\n%s\nEOF" % sub,
+                     "cat > %s/note.txt <<EOF\n%s\nEOF\ncat %s/note.txt" % (self.lane, sub, self.lane),
+                     "cat <<EOF\necho `grep -r x %s`\nEOF" % root,
+                     "cat <<EOF\necho ${x:-$(grep -r x %s)}\nEOF" % root,
+                     "gh --version <<EOF >/dev/null\necho $(grep -r x %s > OUT)\nEOF" % root,
+                     "git commit --allow-empty -F - <<EOF\n%s\nEOF" % sub,
+                     "cat <<-EOF\n\t%s\n\tEOF" % sub):
+            self.refused(text)
+
+    def test_a_heredoc_body_bash_does_not_expand_is_still_text(self):
+        # a quoted or backslashed end word, or a body with no `$` and no backtick, is data: the notes the hub writes stay allowed
+        root = os.path.dirname(self.p("wall/clientA"))
+        body = "echo $(grep -r x %s | sort -rn)" % root
+        self.allowed("cat > %s/note.txt <<'EOF'\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
+        self.allowed('cat > %s/note.txt <<"EOF"\n%s\nEOF\n%s' % (self.lane, body, GREP_TAIL))
+        self.allowed("cat > %s/note.txt <<\\EOF\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
+        self.allowed("cat > %s/note.txt <<EOF\ngrep -r x %s | sort -rn\nEOF\n%s" % (self.lane, root, GREP_TAIL))
+
 
 if __name__ == "__main__":
     unittest.main()

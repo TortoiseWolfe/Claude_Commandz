@@ -807,6 +807,12 @@ def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=Fal
             # operators are real is not ours to say: the rest stays verbatim (security review of #367)
             out.extend(lines[i:])
             break
+        if (receiver and not _heredoc_runs_it(receiver) and m.group(2) is None and m.group(3) is None and "\\" not in m.group(0)
+                and re.search(r"\$\(|`", "\n".join(lines[i:j]))):
+            # A body is text only when bash will not expand it. With a bare end word (`<<EOF`) every `$(..)`, backtick and `${x:-$(..)}` in the body runs in the
+            # shell before the receiver sees it, so a text reader's body (cat, git, gh) stays and is judged as commands. A quoted or backslashed end word, or a
+            # body with no command substitution, is still text (review of PR 428).
+            receiver = None
         if receiver and python_only and not (re.fullmatch(r"python[\d.]*", receiver) and _python_reads_its_heredoc(line[:m.start()], "\n".join(lines[i:j]), line[m.end():])):
             # plain_data also drops the body of a receiver that only reads or writes it as text (cat into a document file, git, gh): never an interpreter, awk or sed
             if not (plain_data and not _heredoc_runs_it(receiver)):
