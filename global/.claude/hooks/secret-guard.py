@@ -3569,6 +3569,20 @@ def _without_single_quoted(cmd):
     return "".join(out)
 
 
+def _is_installed_lane_word(word, whole):
+    """FA12 (1 Dec 2026): True when word, written with no quote or backslash, is the installed lane.sh: ~/.claude/scripts/lane.sh (when nothing in whole could change HOME
+    first) or an absolute path to the same file. A bare name is looked up on PATH and a relative path starts in the shell's folder, so neither counts; the same rule as
+    _is_lane_send, which judges the words of one segment."""
+    if not word.startswith(("/", "~/")) or os.path.basename(word) != "lane.sh" or re.search(r"[$`*?\[\]{}()]", word):
+        return False
+    if word.startswith("~") and _home_may_change(whole):
+        return False
+    try:
+        return os.path.realpath(os.path.expanduser(word)) == os.path.realpath(os.path.expanduser(LANE_SH))
+    except (OSError, ValueError):
+        return False
+
+
 def _blank_data_args(cmd):
     """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
     so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
@@ -3598,12 +3612,21 @@ def _blank_data_args(cmd):
         cmd_word = None    # the finished first word of this simple command, when plain
         in_word = False
         py_state = None    # python -c: "py" after a python command word and its plain flags, "c" right after the -c (the next word is the program), else None
+        lane_state = 0     # 1 after the installed lane.sh as the command word, 2 after its --send, 3 after the lane name: the next quoted word is a message (FA12)
+        word_quoted = False  # the word so far holds a quote, a backslash or a $( ): its plain letters are not all of it
         bare_op = -1       # where the last < or > that is a bare operator (not escaped, not quoted) stood: only a & or | right behind that one is part of <& >& >|
 
         def end_word():
-            nonlocal first, word, word_ok, cmd_word, in_word, py_state
+            nonlocal first, word, word_ok, cmd_word, in_word, py_state, lane_state, word_quoted
             if in_word:
+                if lane_state == 1:
+                    lane_state = 2 if word == "--send" and not word_quoted else 0
+                elif lane_state == 2:
+                    lane_state = 3 if word_ok and not word_quoted else 0
+                else:
+                    lane_state = 0
                 if first:
+                    lane_state = 1 if not word_quoted and _is_installed_lane_word(word, cmd) else 0
                     cmd_word = word if word_ok else ""
                     first = False
                     py_state = "py" if re.fullmatch(r"python[0-9.]*", cmd_word) else None  # (a prefix of VAR=value words before it is not the command word, so it stays None)
@@ -3620,10 +3643,12 @@ def _blank_data_args(cmd):
                         py_state = py_state if word_ok and word in PYTHON_PLAIN_FLAGS else None
                 else:
                     py_state = None
-                word, word_ok, in_word = "", True, False
+                word, word_ok, in_word, word_quoted = "", True, False, False
 
         def blank_ok():  # a quoted word after the command word of echo or grep (never the command word itself), at the top level only:
             # inside $( ), ( ) or a block the output can be reused as code (mapfile -C "$(echo ...)", a subscript), so nothing there is blanked
+            if lane_state == 3 and not in_word and not nested and depth == 0:
+                return True  # FA12: the message of the installed lane.sh --send NAME "text" is typed into another session, never run by this shell
             return not first and cmd_word in DATA_ARG_COMMANDS and not nested and depth == 0
 
         while i < n:
@@ -3666,11 +3691,11 @@ def _blank_data_args(cmd):
             elif ch == "\\":
                 if i + 1 >= n:
                     return None
-                in_word, word_ok = True, False
+                in_word, word_ok, word_quoted = True, False, True
                 out.append(cmd[i:i + 2])
                 i += 2
             elif ch == "$" and cmd.startswith("$(", i):
-                in_word, word_ok = True, False
+                in_word, word_ok, word_quoted = True, False, True
                 out.append("$(")
                 i = scan(i + 2, True)
                 if i is None:
@@ -3693,7 +3718,7 @@ def _blank_data_args(cmd):
                         blank = True
                         if cmd_word in AWK_COMMANDS and awk_state[-1] is False:
                             awk_state[-1] = True
-                in_word, word_ok = True, False
+                in_word, word_ok, word_quoted = True, False, True
                 out.append("'" + ("_" * (j - i - 1) if blank else cmd[i + 1:j]) + "'")
                 i = j + 1
             elif ch == '"':
@@ -3702,7 +3727,7 @@ def _blank_data_args(cmd):
                     blank = _double_quoted_python_program_starts_nothing(cmd, i, plain_values)
                     if blank:
                         py_blanked.append(True)
-                in_word, word_ok = True, False
+                in_word, word_ok, word_quoted = True, False, True
                 out.append('"')
                 i += 1
                 while True:
