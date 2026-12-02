@@ -310,6 +310,24 @@ class Review399(base.Fixture):
         self.allowed("sed -n 's/read me/write it/p' x.out")
         self.allowed("awk -F: '{print $1 \"w\"}' x.out")
 
+    def test_finding4_an_ansi_c_or_locale_quoted_word_cannot_hide_a_sed_file_command(self):
+        # fourth review of PR 417: in $'..' bash turns \n, \x3b and \073 into a newline or a ; (and $".." is a quoted word the split reads as text), so the sed script
+        # `p;w FILE` or `p<newline>w FILE` is never seen as one by a reader that does not decode it: a sed whose statement holds $' or $" is read as one that cannot be read
+        wall = "@H@/.claude/no-ai-wall"
+        for cmd in ("sed -n $'p\\nw %s/no_ai_wall.py' x.txt", "sed -n $'p\\x3bw %s/no_ai_wall.py' x.txt", "sed -n $'p\\073w %s/no_ai_wall.py' x.txt",
+                    "sed -n $'p;w %s/no_ai_wall.py' x.txt", "sed -n $\"p;w %s/no_ai_wall.py\" x.txt", "sed -e p -e $'w %s/no_ai_wall.py' x.txt",
+                    "sed -n $'p\\nw @H@/.claude/settings.json' x.txt", "sed -n $'p;w' $'%s/no_ai_wall.py' x.txt", "sed -n 'p' $'x.txt' | sed $'w %s/no_ai_wall.py'",
+                    "sh -c $'sed -n \"p;w %s/no_ai_wall.py\" x.txt'",
+                    # an escaped quote inside $'..' flips the quote count of a reader that takes it for a plain single-quoted word
+                    "echo $'\\'' ; sed -n 'p;w %s/no_ai_wall.py' x.txt", "echo $'\\'' ; sed 'w %s/no_ai_wall.py' x.txt", "echo $'it\\'s' ; sed -n 'w %s/no_ai_wall.py' x.txt",
+                    "echo $'\\'' && sed -n \"p;w %s/no_ai_wall.py\" x.txt", "echo $'\\'' | sed -n 'p;w %s/no_ai_wall.py'",
+                    "cat $'a\\'b' x ; sed -e 'r %s/no_ai_wall.py' x.txt", "sed -n $'p\\n' -e 'w %s/no_ai_wall.py' x.txt", "sed -n 'p' $'\\'' ; sed 'w %s/no_ai_wall.py' x.txt"):
+            self.refused(cmd % wall if "%s" in cmd else cmd, self.state)
+        # an ordinary sed, and a $'..' word that is not a sed script, stay allowed
+        self.allowed("sed -n '1,3p' x.txt")
+        self.allowed("echo $'a\\nb' | sort")
+        self.allowed("printf '%s\\n' $'a' | sed -n 'p'")
+
 
 if __name__ == "__main__":
     unittest.main()

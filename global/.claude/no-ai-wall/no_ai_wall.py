@@ -2935,6 +2935,8 @@ def bash_writes_guarded(command, cwd):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
         sed_args, sed_unreadable = _sed_reader(seg_text, seg_a, seg, args) if prog in ("sed", "gsed") else (args, False)
+        if prog in ("sed", "gsed") and _sed_statement_has_ansi_c_word(seg_text, seg_a):
+            return True  # fourth review of PR 417: $'p\nw FILE' or $'p\x3bw FILE' is a script whose newline or ; bash makes from an escape, so no reader of the written text sees the w command
         if prog not in ("sed", "gsed") and _sed_inside_an_open_quote(seg_text, seg_a, seg):
             return True  # `sh -c 'sed "p;w x" f'`: the quote is closed only by text the split cut away, so the sed script inside it is never read as a sed command's arguments
         if prog in ("sed", "gsed") and (sed_unreadable or any(lost(n) or "$" in _HOME_VAR.sub("", n) or "`" in n or _touches(n, base, places, folders=True) for a in sed_args for n in _sed_file_names(a))):
@@ -3238,6 +3240,13 @@ def _sed_reader(text, start, seg, args):
             if idx is not None:
                 return words[idx + 1:], False
     return args, bool(_SED_RUNS_OR_OPENS.search(text[start:]))
+
+
+def _sed_statement_has_ansi_c_word(text, start):
+    """True when a $'..' or $".." word stands anywhere from this sed on: bash decodes its escapes (a \\n or \\x3b becomes a command separator in a sed script), and the
+    sed readers here read the text as written. The whole rest of the text is looked at, not just the statement: a $'\\'' ahead of the end shifts every quote count after it,
+    so where the statement ends cannot be told with certainty."""
+    return bool(re.search(r"\$['\"]", text[start:]))
 
 
 def _sed_inside_an_open_quote(text, start, seg):
