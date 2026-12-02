@@ -3255,15 +3255,24 @@ _ANSI_C_DATA_PROGRAMS = frozenset(("echo", "printf", "git", "cat", "head", "tail
 
 
 def _ansi_c_words_are_plain_data(text, start):
-    """True when every $'..' word in the text is plain data for a program that only prints or reads it, in a statement of its own that is not the sed's: `echo $'done\\n'`,
+    """True when every $'..' word in the text is plain data for a program from a short list of print-and-read programs (a few have an output option, sort -o or git log --output,
+    that no writer list of the wall covers, before or after this change), in a statement of its own that is not the sed's: `echo $'done\\n'`,
     `git log --format=$'%h %s' | sed -n 1,5p`, `printf $'a\\tb\\n' | sed -n 1p` (fifth review of PR 417: a read-only sed beside such a word was refused). Anything else is False and
     keeps the refusal: a $".." word, an escaped quote anywhere (it shifts the quote counts), a statement that cannot be read, a statement whose first word is not in the short list
     above (an assignment, eval, sh, env, xargs, a group or a loop word), printf -v and git -c (they set a variable or run a command), a $( ` <( or >( in the statement, and a sed
     that takes its script from a file (-f, --file, so `echo $'p\\nw F' | sed -f /dev/stdin` stays refused)."""
     if re.search(r"(?:^|[\s;&|(=<>])\$\"", text) or "\\'" in text:
         return False
+    if re.search(r"\(\s*\)|\bfunction\b|\balias\b", text):  # a name the same command redefines (echo() { sed -n "$1" x; }; echo $'..') is no longer the program it names
+        return False
     sed_end = _statement_end(text, start)
-    if re.search(r"(?:^|\s)(?:-[A-Za-z]*f|--file)", text[start:] if sed_end is None else text[start:sed_end]):
+    try:
+        sed_words = shlex.split(text[start:] if sed_end is None else text[start:sed_end])
+    except ValueError:
+        return False
+    # a sed that takes its script from a file: -f, a letter cluster that holds f (-nf), --file or any prefix of it (--fil=, --f=: GNU getopt takes an unambiguous prefix), spelled
+    # with or without quotes around it (shlex has taken them off); round 6 of PR 417 found the old pattern missed --fil= and '-f'
+    if any(re.match(r"-[A-Za-z]*f|--f", w) for w in sed_words):
         return False
     pos, n = 0, len(text)
     while pos < n:
@@ -3281,14 +3290,14 @@ def _ansi_c_words_are_plain_data(text, start):
             return False
         if not words or words[0] not in _ANSI_C_DATA_PROGRAMS:
             return False
-        if (words[0] == "printf" and "-v" in words) or (words[0] == "git" and any(w in ("-c", "--config-env") or w.startswith("-c") for w in words[1:])):
+        if (words[0] == "printf" and any(w.startswith("-v") for w in words[1:])) or (words[0] == "git" and any(w in ("-c", "--config-env") or w.startswith("-c") for w in words[1:])):
             return False
     return True
 
 
 def _sed_inside_an_open_quote(text, start, seg):
-    """True when this piece (a command other than sed) holds a quote the split left open and the rest of the text, from the piece on, has a sed word and a sed r / R / w / W / e
-    command or s///w flag: the sed script is inside that quote (third review of PR 417), so it is refused rather than guessed at."""
+    """True when this piece (a command other than sed) holds a quote the split left open and the rest of the text, from the piece on, has a sed word FOLLOWED BY a sed r / R / w / W / e
+    command or s///w flag (a script placed before the sed word, in `set --` or a function argument, is the indirection gap the sed readers have everywhere, in the base too): the sed script is inside that quote (third review of PR 417), so it is refused rather than guessed at."""
     try:
         shlex.split(seg)
         return False

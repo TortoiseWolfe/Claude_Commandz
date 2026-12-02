@@ -310,10 +310,16 @@ class Review399(base.Fixture):
         self.allowed("sed -n 's/read me/write it/p' x.out")
         self.allowed("awk -F: '{print $1 \"w\"}' x.out")
 
+    def attack(self, cmd):
+        """Refuse the command twice: aimed at the wall's own file, and aimed at the user settings file. The wall's file is also caught by the wall's token check (evaluate reads
+        every path in the text), which was in the base too, so it proves nothing about the sed readers; the settings file is not in protected_files(), so only the sed reading
+        in bash_writes_guarded can refuse it (blind review round 6 of PR 417, B1: delete a clause and an attack aimed only at the wall file stays green)."""
+        for target in ("@H@/.claude/no-ai-wall/no_ai_wall.py", "@H@/.claude/settings.json"):
+            self.refused(cmd.replace("%s/no_ai_wall.py", target), self.state)
+
     def test_finding4_an_ansi_c_or_locale_quoted_word_cannot_hide_a_sed_file_command(self):
         # fourth review of PR 417: in $'..' bash turns \n, \x3b and \073 into a newline or a ; (and $".." is a quoted word the split reads as text), so the sed script
         # `p;w FILE` or `p<newline>w FILE` is never seen as one by a reader that does not decode it: a sed whose statement holds $' or $" is read as one that cannot be read
-        wall = "@H@/.claude/no-ai-wall"
         for cmd in ("sed -n $'p\\nw %s/no_ai_wall.py' x.txt", "sed -n $'p\\x3bw %s/no_ai_wall.py' x.txt", "sed -n $'p\\073w %s/no_ai_wall.py' x.txt",
                     "sed -n $'p;w %s/no_ai_wall.py' x.txt", "sed -n $\"p;w %s/no_ai_wall.py\" x.txt", "sed -e p -e $'w %s/no_ai_wall.py' x.txt",
                     "sed -n $'p\\nw @H@/.claude/settings.json' x.txt", "sed -n $'p;w' $'%s/no_ai_wall.py' x.txt", "sed -n 'p' $'x.txt' | sed $'w %s/no_ai_wall.py'",
@@ -324,7 +330,7 @@ class Review399(base.Fixture):
                     "cat $'a\\'b' x ; sed -e 'r %s/no_ai_wall.py' x.txt", "sed -n $'p\\n' -e 'w %s/no_ai_wall.py' x.txt", "sed -n 'p' $'\\'' ; sed 'w %s/no_ai_wall.py' x.txt",
                     # a variable set from a $'..' word before the sed carries the script in (security review of the first commit of round 4)
                     "X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "X=$'p\\x3bw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "echo $'a'; sed -n 'p;w %s/no_ai_wall.py' x.txt"):
-            self.refused(cmd % wall if "%s" in cmd else cmd, self.state)
+            self.attack(cmd)
         # an ordinary sed, and a $'..' word that is not a sed script, stay allowed
         self.allowed("sed -n '1,3p' x.txt")
         self.allowed("echo $'a\\nb' | sort")
@@ -339,8 +345,8 @@ class Review399(base.Fixture):
             self.allowed("sh -c 'cd %s/%s/state; sed -n p x.txt'" % (self.home, name))
             self.allowed("bash -c 'cd /tmp/%s; sed -n p x.txt'" % name)
         # a real sed write after the sed word in the same quote stays refused
-        self.refused("sh -c 'cd /tmp/a4wz; sed -n \"p;w @H@/.claude/no-ai-wall/no_ai_wall.py\" x.txt'")
-        self.refused("sh -c 'cd /tmp/a4wz; sed \"4w @H@/.claude/no-ai-wall/no_ai_wall.py\" x.txt'")
+        self.attack("sh -c 'cd /tmp/a4wz; sed -n \"p;w %s/no_ai_wall.py\" x.txt'")
+        self.attack("sh -c 'cd /tmp/a4wz; sed \"4w %s/no_ai_wall.py\" x.txt'")
 
     def test_finding5_a_read_only_sed_beside_a_plain_ansi_c_word_in_another_statement_is_allowed(self):
         # fifth review of PR 417: a $'..' word that is plain data for echo, printf or git in ANOTHER statement cannot reach the sed, so a read-only sed beside it is not refused
@@ -348,14 +354,20 @@ class Review399(base.Fixture):
                     "echo $'a\\nb' && sed -n '2p' x.txt", "for i in 1; do echo $'a'; done; sed -n 1p x.txt","sed -n '1p' x.txt\necho $'end'", "ls -1 | sed -n '1,2p'; printf '%s\\n' $'x'"):
             self.allowed(cmd)
         # still refused: the $'..' word is in the sed's own statement, feeds a variable, an escaped quote, a command that runs text, a substitution, a $".." word, or the sed writes a guarded file
-        wall = "@H@/.claude/no-ai-wall"
         for cmd in ("sed -n '1,3p' $'a.txt'", "X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "printf -v X $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt",
                     "export X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "echo $'\\'' ; sed -n '1p' x.txt", "eval $'sed -n p\\nw %s/no_ai_wall.py'; sed -n 1p x.txt",
                     "sh -c $'sed -n p\\nw %s/no_ai_wall.py'; sed -n 1p x.txt", "echo $(echo $'p\\nw %s/no_ai_wall.py') ; sed -n 1p x.txt", "echo $\"x\"; sed -n '1p' x.txt",
                     "git -c alias.x=$'!sh' x; sed -n '1p' x.txt", "( echo $'a' ); sed -n '1p' x.txt", "echo $'a' | sed -n 'p;w %s/no_ai_wall.py'",
                     "echo $'p\\nw %s/no_ai_wall.py' | sed -n -f /dev/stdin x.txt", "printf $'p\\nw %s/no_ai_wall.py' | sed --file=/dev/stdin x.txt",
-                    "xargs -0 echo $'a'; sed -n 1p x.txt", "env echo $'a'; sed -n 1p x.txt"):
-            self.refused(cmd % wall if "%s" in cmd else cmd, self.state)
+                    "xargs -0 echo $'a'; sed -n 1p x.txt", "env echo $'a'; sed -n 1p x.txt",
+                    # round 6 review (B2): a sed that reads its script from a file, however the option is spelled (an unambiguous prefix of --file, a quoted -f, -f glued to
+                    # other letters), a program name the same command redefines as a function, and printf -v with the name glued to the flag
+                    "echo $'1w %s/no_ai_wall.py' | sed -n --fil=/dev/stdin x.txt", "echo $'1w %s/no_ai_wall.py' | sed -n '-f' /dev/stdin x.txt",
+                    "echo $'1w %s/no_ai_wall.py' | sed -n --f=/dev/stdin x.txt", "echo $'1w %s/no_ai_wall.py' | sed -nf /dev/stdin x.txt",
+                    "echo $'1w %s/no_ai_wall.py' | sed -n \"-f\" /dev/stdin x.txt",
+                    "echo() { sed -n \"$1\" x.txt; }; sed -n p y.txt; echo $'p\\nw %s/no_ai_wall.py'", "function echo { sed -n \"$1\" x.txt; }; sed -n p y.txt; echo $'p\\nw %s/no_ai_wall.py'",
+                    "printf -vX $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "printf -v X $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt"):
+            self.attack(cmd)
 
 
 if __name__ == "__main__":
