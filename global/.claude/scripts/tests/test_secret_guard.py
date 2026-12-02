@@ -6086,5 +6086,34 @@ class RuleGArithmeticParenIsNoCommandPosition(unittest.TestCase):
                 self.assertEqual(r[0], "G", cmd)
 
 
+class RuleGDotInsideAnEchoMessage(Base):
+    """2 Dec 2026, the tower hub's lane message plus a hand-off note append: an echo or lane message whose quoted text holds a ' . ' word (a sentence
+    end in a path, a lane name) was read as the source command, so a note body after it was untrusted and its lone apostrophe (Jonathan's) broke the
+    quote reading. A dot inside a closed quoted span is no command; a dot outside one, or a span left open, still is."""
+    NOTE = "\ncat >> ~/h.md <<'EOF'\n- on Jonathan's screen\nEOF"
+
+    def test_a_dot_word_in_a_closed_quoted_message_is_text(self):
+        for head in ("echo \"x 'a' . 'b'\"",
+                     "echo \"x a . b\"",
+                     "echo 'x a . b'",
+                     "~/.claude/scripts/lane.sh --send x \"Hub, '## Proof' in /tmp/r.md . Check label (sums), the lane's list\" 2>&1 | tail -1"):
+            with self.subTest(head):
+                self.allowed(head + self.NOTE)
+
+    def test_the_hub_clip_page_call_is_allowed(self):
+        self.allowed("~/.claude/scripts/lane.sh --send band-review \"Hub, item 39 (REVIEW): your item 38 plan step 3. game-release built the clip page: "
+                     "http://127.0.0.1:8497/ , screenshot /tmp/a.png , proofs (sums) under '## Proof' in /tmp/r.md . Check label, build name; PASS or REVISE with reasons. "
+                     "The song lanes are now doing your 'Owed in the proofs' list (Lockstep also puts its files back); say whether any must land first. Make no sound.\" 2>&1 | tail -1"
+                     + self.NOTE)
+
+    def test_a_dot_that_is_a_command_still_counts(self):
+        for cmd in ("echo \"x . y\"\n. ./f" + self.NOTE,
+                    "echo \"x . y\"; . ./f" + self.NOTE,
+                    "echo 'x'\n. ./f" + self.NOTE,
+                    "echo \"x . y\" && . ./f" + self.NOTE):
+            with self.subTest(cmd):
+                self.blocked(cmd, "G")
+
+
 if __name__ == "__main__":
     unittest.main()
