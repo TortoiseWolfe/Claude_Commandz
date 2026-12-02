@@ -5923,6 +5923,21 @@ class RuleGAliasWordInForList(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    def test_a_loop_word_behind_command_or_builtin_stays_refused(self):
+        # review-399 at c8f1897 (2 Dec 2026): OPTION_SETTER looked for a variable only at the start of a command, so `command $k FILE` and `builtin $k FILE` with k=source
+        # or eval got past the wide reading once the list word was excused. Twelve cases: two programs times six wrappers.
+        for prog in ('source FILE', 'eval "$(cat FILE)"'):
+            word = prog.split()[0]
+            arg = prog[len(word) + 1:]
+            for wrap in ("command", "builtin", "command -p", "command --", "builtin --", "x=1 command"):
+                cmd = "for k in %s; do %s $k %s; done; L=@FH@; grep -r . $L/*" % (word, wrap, arg)
+                with self.subTest(cmd):
+                    r = self.run_case(cmd)
+                    self.assertIsNotNone(r, "should refuse " + cmd)
+                    self.assertEqual(r[0], "G", cmd)
+        # command -v only prints what a name is, so it stays allowed
+        self.assertIsNone(self.run_case('for k in alias; do command -v $k; done; ' + self.BODY))
+
     def test_a_loop_word_used_as_a_command_stays_refused(self):
         for cmd in ('for k in alias; do $k x=y; ' + self.BODY + '; done',
                     'for k in alias; do ${k} x=y; ' + self.BODY + '; done',

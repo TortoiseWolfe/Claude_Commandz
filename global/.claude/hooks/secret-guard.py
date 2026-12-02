@@ -2565,7 +2565,7 @@ assert GLOB_OPTION_BARE.pattern != GLOB_OPTION.pattern and IFS_SET_BARE.pattern 
 # x.read() or the text of a sed script cannot (hub case 6, 28 Nov 2026: sed -i 's/\.click()/.click({ x })/g' tripped the wide check).
 FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\{|\(|\[\[|(?:if|while|until|for|case|select)(?![\w-])))")
 OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])\(|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
-                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"
+                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"  # command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
 
