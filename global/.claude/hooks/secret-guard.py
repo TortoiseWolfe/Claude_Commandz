@@ -1513,6 +1513,8 @@ def _closed_quote_spans(text):
     """(start, end) of every quoted span of text when its quote reading can be trusted, else []. Trusted means: every quote closes (an open one means the
     parity is off, as a lone apostrophe in a heredoc body does it), no comment starts outside a span, and no heredoc operator is followed by its own
     delimiter line (a body is in the text, and its quotes could shift the parity). A dot or source word inside such a span is an argument of a command."""
+    if re.search(r"\$['\"]", text):
+        return []  # security review of PR 443: $'..' reads \' as an escape, so its quotes pair differently from this scan
     spans = []
     for m in _QUOTED_OR_ESCAPED.finditer(text):
         g = m.group()
@@ -1520,9 +1522,13 @@ def _closed_quote_spans(text):
             if len(g) < 2 or g[-1] != g[0]:
                 return []
             spans.append((m.start(), m.end()))
-    if not spans or re.search(r"(?:^|[\s;&|(])#", _mask_quoted(text)):
+    masked = _mask_quoted(text)
+    if not spans or re.search(r"(?:^|[\s;&|(])#", masked):
         return []
-    for m in _HEREDOC_OP.finditer(text):
+    ops = list(_HEREDOC_OP.finditer(text))
+    if masked.count("<<") != len(ops):
+        return []  # a here-string, \EOF, a partly quoted or oddly spelled delimiter: not read here (security review of PR 443)
+    for m in ops:
         if re.search(r"^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", text[m.end():], re.M):
             return []
     return spans
