@@ -447,6 +447,29 @@ def _words(command):
     return out
 
 
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"})
+
+
+def _git_subcommand_at(words):
+    """The place in the words after `git` of its subcommand: the first word that is not an option or an option's value (`git -C dir -c a=b grep`), else None.
+    Only `git grep` searches; `git diff | grep -c .` read as a search when the check was "the word grep is within three words of git" (2 Dec 2026)."""
+    i = 0
+    while i < len(words):
+        x = words[i]
+        if x in _GIT_VALUE_OPTIONS:
+            i += 2
+        elif x.startswith("-"):
+            i += 1
+        else:
+            return i
+    return None
+
+
+def _git_runs_grep(words):
+    k = _git_subcommand_at(words)
+    return k is not None and words[k] == "grep"
+
+
 def _is_recursive(words):
     for i, w in enumerate(words):
         base = os.path.basename(w)
@@ -454,7 +477,7 @@ def _is_recursive(words):
             return True
         if base in _GREPS and any((x.startswith("-") and not x.startswith("--") and ("r" in x or "R" in x)) or x in ("--recursive", "--dereference-recursive") for x in words[i + 1:]):
             return True
-        if base == "git" and "grep" in words[i + 1:i + 4]:
+        if base == "git" and _git_runs_grep(words[i + 1:]):
             return True
         if base in ("cp", "mv") and any(x.startswith("-") and not x.startswith("--") and ("r" in x or "R" in x or "a" in x) for x in words[i + 1:]):
             return True
@@ -1305,10 +1328,10 @@ def _search_of(prog, rest, cur, flag_in=False, unknown=False):
     key = _SEARCH_KEY.get(prog)
     if key == "grep" and not flag_in and not any((x.startswith("-") and not x.startswith("--") and ("r" in x or "R" in x)) or x in ("--recursive", "--dereference-recursive") for x in rest):
         return False, False
-    if key is None and not (prog == "git" and "grep" in rest[:3]):
+    if key is None and not (prog == "git" and _git_runs_grep(rest)):
         return False, False
     if prog == "git":
-        rest = rest[rest.index("grep") + 1:]
+        rest = rest[_git_subcommand_at(rest) + 1:]
         key = "grep"
     ops = _operands(key, rest)
     if key == "fd" and any(x in ("--search-path", "--base-directory") or x.startswith(("--search-path=", "--base-directory=")) for x in rest):
@@ -3196,7 +3219,7 @@ def reads_content_recursively(words):
         if base in ("find", "fd", "fdfind") and any(x in ("-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fls", "-x", "--exec", "-X", "--exec-batch") for x in rest):
             return True
         if base in _GREPS or base in ("cp", "mv") or base == "git":
-            if _is_recursive(words[i:i + 1] + rest) and (base != "git" or "grep" in rest[:3]):
+            if _is_recursive(words[i:i + 1] + rest) and (base != "git" or _git_runs_grep(rest)):
                 return True
     return False
 
