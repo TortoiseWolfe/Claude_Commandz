@@ -900,6 +900,12 @@ def _first_word_is_child_only(text):
     m = re.match(r"[ \t]*[\\'\"]*([^\s;&|()<>\\'\"]+)", t)
     if not m:
         return False
+    # The word must end there. The reader above stops at a quote or a backslash, so `'echo'1`, `"cat"x` and `echo\x` would read as echo and cat although the shell runs the words
+    # echo1, catx and echox (second security review of the item 4 change). Only the closing quotes of the quotes that opened the word may follow it.
+    opened = sum(c in "'\"" for c in re.match(r"[ \t]*([\\'\"]*)", t).group(1))
+    rest = re.sub(r"\A['\"]{0,%d}" % opened, "", t[m.end():])
+    if rest and rest[0] not in " \t\n;&|()<>":
+        return False
     word = m.group(1).rsplit("/", 1)[-1]
     if word in _CHILD_ONLY or re.fullmatch(r"python[\d.]*", word) is not None:
         return True
@@ -2621,7 +2627,7 @@ def _blank_search_patterns(command):
     # `> $LOG 2>&1` kept every grep pattern unblanked and a `[a-z]*` in one was read as a wildcard in the list's folder (k17 refusal, 2 Dec 2026).
     # The target word goes out with the sign (`&>/dev/null alias x=y` must not start a statement with `/dev/null`; `>&file` is a redirect to a file, not a copy of a descriptor).
     # A digit counts as a descriptor number only when no word letter stands before it: in `echo1>&2` the 1 ends the program name echo1, and reading it as a number would leave `echo`.
-    trust_text = re.sub(r"(?:(?<!\w)\d+(?=[<>]&))?[<>]&[ \t]*[^\s;&|()<>]*|&>>?[ \t]*[^\s;&|()<>]*", " ", blanked)
+    trust_text = re.sub(r"(?:(?<![^\s;&|()])\d+(?=[<>]&))?[<>]&[ \t]*[^\s;&|()<>]*|&>>?[ \t]*[^\s;&|()<>]*", " ", blanked)
     if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(trust_text)):
         return command
     return blanked

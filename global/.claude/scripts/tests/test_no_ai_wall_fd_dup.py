@@ -77,7 +77,8 @@ class FdDupIsNoStatement(base.Fixture):
             with self.subTest(head):
                 self.refused(PRE + head + "; " + GREP)
         # security review of 7576af4: a digit that is the end of a word is not a descriptor number (`echo1>&2` runs the program echo1, not echo)
-        for head in ("echo1>&2", "cat2>&1", "ls9 >&2", "echo1&>/dev/null"):
+        # security review of c2cf462: a quote before the digit does not end the word either (`'echo'1>&2` is echo1), and a word run on after its closing quote is another word
+        for head in ("echo1>&2", "cat2>&1", "ls9 >&2", "echo1&>/dev/null", "'echo'1>&2", '"cat"2>&1', "\\echo1>&2", "'echo'1", '"cat"x', "'echo''x'", "ec\\ho1"):
             with self.subTest(head):
                 self.refused(PRE + head + "; " + GREP)
         self.allowed(PRE + "echo>&2; " + GREP)
