@@ -2620,7 +2620,8 @@ def _blank_search_patterns(command):
     # `2>&1`, `>&2`, `<&3` and `&>file` are redirects, not a second command: the `&` in them cut a statement `1` out, which is no program, so a text with
     # `> $LOG 2>&1` kept every grep pattern unblanked and a `[a-z]*` in one was read as a wildcard in the list's folder (k17 refusal, 2 Dec 2026).
     # The target word goes out with the sign (`&>/dev/null alias x=y` must not start a statement with `/dev/null`; `>&file` is a redirect to a file, not a copy of a descriptor).
-    trust_text = re.sub(r"(?:\d*[<>]&|&>>?)[ \t]*[^\s;&|()<>]*", " ", blanked)
+    # A digit counts as a descriptor number only when no word letter stands before it: in `echo1>&2` the 1 ends the program name echo1, and reading it as a number would leave `echo`.
+    trust_text = re.sub(r"(?:(?<!\w)\d+(?=[<>]&))?[<>]&[ \t]*[^\s;&|()<>]*|&>>?[ \t]*[^\s;&|()<>]*", " ", blanked)
     if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(trust_text)):
         return command
     return blanked

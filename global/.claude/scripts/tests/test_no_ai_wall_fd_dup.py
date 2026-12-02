@@ -76,6 +76,12 @@ class FdDupIsNoStatement(base.Fixture):
                      "&>/dev/null eval x", "IFS=/x", "PATH=/tmp/e", "BASH_ENV=/x/y", "PROMPT_COMMAND=/x/y", "IFS=/x:y"):
             with self.subTest(head):
                 self.refused(PRE + head + "; " + GREP)
+        # security review of 7576af4: a digit that is the end of a word is not a descriptor number (`echo1>&2` runs the program echo1, not echo)
+        for head in ("echo1>&2", "cat2>&1", "ls9 >&2", "echo1&>/dev/null"):
+            with self.subTest(head):
+                self.refused(PRE + head + "; " + GREP)
+        self.allowed(PRE + "echo>&2; " + GREP)
+        self.allowed(PRE + "echo 1>&2; " + GREP)
         self.allowed(PRE + "L=/tmp/x/y; " + GREP)  # a plain assignment of another name stays one
         self.allowed(PRE + "&>/dev/null true; " + GREP)
 
