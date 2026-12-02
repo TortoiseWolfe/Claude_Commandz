@@ -5738,7 +5738,15 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                     "L=@FH@/.claude/state/lanes/lane-x; N=l; f() { :; }; unset ${N^}; env grep -rh refresh_token $L/*",
                     "UID=0; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
                     "X=$[1/0]; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
-                    "A=1; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*"):
+                    "A=1; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    # automated security review of the round 4 commit: arithmetic contexts that assign through a name held in another variable, and a command word that
+                    # is itself an expansion
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; [[ $X=0 -eq 0 ]]; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; : $[$X=0]; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; a[$X=0]=1; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; U=unset; f() { :; }; $U $X; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${a[$X=0]}; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${y:$X=0}; env grep -rh refresh_token $L/*"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)

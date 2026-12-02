@@ -3013,6 +3013,11 @@ def _assigned_first_at_top_level(bare, name, cmd):
     if (re.search(r"(?<![\w.-])(?:read|mapfile|readarray|wait|getopts|unset|export|readonly|let|compgen)(?![\w-])|printf\s+-v", rest)
             or "((" in rest or "$'" in cmd[len(lead):]):
         return False
+    # (the same review, second finding: every other place bash evaluates arithmetic or builds a name from an expansion is refused too, so the code fails closed on what it
+    # cannot follow instead of listing builtins: $[ ], [[ ]], a subscript (a[..]=, ${a[..]}), a ${x:offset}, ${!x}, and a command word that is itself an expansion)
+    if (re.search(r"\$\[|\[\[|\$\{!|\w\[[^\]\n]*\]\+?=|\$\{\w+\[|\$\{\w+:[^-=+?\n]", rest)
+            or re.search(r"(?:^|[;&|\n({])[ \t]*(?:then[ \t]+|do[ \t]+|else[ \t]+|elif[ \t]+|time[ \t]+|![ \t]+)?[$`]", rest)):
+        return False
     return True
 
 
