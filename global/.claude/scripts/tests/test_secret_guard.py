@@ -4427,7 +4427,8 @@ class RuleGCap394LiteralVariableWithLeftoverPositional(Base):
             os.environ["HOME"] = self._old_home
         self._home_dir.cleanup()
 
-    def run_case(self, cmd, cwd="/tmp"):
+    def run_case(self, cmd, cwd=None):
+        cwd = cwd or os.path.join(self.home, ".claude", "state", "lanes", "lane-x")  # not /tmp: the temp HOME sits under /tmp here, so /tmp would be a parent of the token folder
         return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
 
     CAP394 = (
@@ -4531,7 +4532,8 @@ class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
             os.environ["HOME"] = self._old_home
         self._home_dir.cleanup()
 
-    def run_case(self, cmd, cwd="/tmp"):
+    def run_case(self, cmd, cwd=None):
+        cwd = cwd or os.path.join(self.home, ".claude", "state", "lanes", "lane-x")  # not /tmp: the temp HOME sits under /tmp here, so /tmp would be a parent of the token folder
         return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
 
     N5_PWD = (
@@ -5607,6 +5609,265 @@ class RuleGAwkInLoopAndQuotedConflictMarker(Base):
                     'for f in a; do ' + self.AWK + ' $f; done; bash <<"EOF"\ncat ~/.config/afa/gmail/token.json\nEOF'):
             with self.subTest(cmd=cmd):
                 self.blocked(cmd)
+
+
+class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
+    """Notes-brass lane, 2 Dec 2026 (the ffmpeg cut, refused twice, once after the 990ce69 install): a function definition, a cd and a loop over $L/clips/*.mp3, with L
+    assigned once to a literal folder, was refused as a glob word that starts nowhere the text says. Two things hid the folder: the loop word `for f in $L/..` counted
+    as a loop that rebinds L (only the loop's own variable does), and a word that holds a glob was never read through its variable. The word is now judged as that
+    folder when the variable is the whole first part, nothing else of the word holds a $ or a glob before the last part, and the folder is a literal absolute path
+    the text assigns once. The same words over the token folder, a parent of it, a glob in a middle part, .. or a dot glob stay refused."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work"))
+        os.makedirs(os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "clips"))
+        os.symlink(os.path.join(self.home, ".config", "afa", "gmail"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "linked"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd=None):
+        cwd = cwd or os.path.join(self.home, ".claude", "state", "lanes", "lane-x")  # not /tmp: the temp HOME sits under /tmp here, so /tmp would be a parent of the token folder
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    CUT = (
+        'L=@FH@/.claude/state/lanes/lane-x; cd $L/work; cut1() { ffmpeg -v error -y -ss "$2" -t 25.6 -i "$1" -af "afade=t=in:d=0.02,afade=t=out:st=25.5:d=0.1" -ac 1 -b:a 192k "$3"; }; '
+        "cut1 cap/own-part-brass.wav 68.818 $L/clips/a.mp3; cut1 cap-before/own-part-brass.wav 73.003 $L/clips/b.mp3; cut1 cap/take-brass.wav 61.877 $L/clips/c.mp3; "
+        "for f in $L/clips/*.mp3; do ffmpeg -hide_banner -i $f -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume'; done")
+
+    def test_the_ffmpeg_cut_with_a_function_a_cd_and_a_loop_over_the_clips_is_allowed(self):
+        for cwd in (os.path.join(self.home, ".claude", "state", "lanes", "lane-x"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work")):
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(self.CUT, cwd))
+
+    def test_the_same_loop_with_a_braced_variable_and_a_listing_is_allowed(self):
+        for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; for g in ${L}/clips/*.mp3; do echo $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; ls $L/clips/*.mp3",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd $L/work; f() { :; }; for g in $L/clips/*.mp3 $L/work/*.wav; do echo $g; done"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd))
+
+    def test_a_name_bash_rewrites_as_it_runs_is_no_literal_folder_review_of_pr_423(self):
+        # review-399 of PR 423 at 2ec44f9: bash keeps DIRSTACK[0] equal to the current folder (every cd or pushd overwrites it) and sets _ to the last word of the previous
+        # command, so `DIRSTACK=/safe; shopt -s dotglob; cd; grep -r . $DIRSTACK/*` reads the home folder's `*`, which with dotglob takes in the token folder's parent
+        safe = "@FH@/.claude/state/lanes/lane-x/work"
+        for name in ("DIRSTACK", "_", "REPLY", "OPTARG", "MAPFILE", "BASH_REMATCH", "BASH_ARGV0", "BASH_COMMAND", "PIPESTATUS", "FUNCNAME", "BASH_SOURCE", "BASH_ALIASES",
+                     "COMP_WORDS", "READLINE_LINE", "EPOCHSECONDS", "COLUMNS", "LINES", "BASH", "COPROC", "HISTCMD",
+                     # the shell's own start-up values: BASH_VERSINFO is readonly (an assignment fails and $BASH_VERSINFO stays "5"), the others keep what the shell set (automated review)
+                     "BASH_VERSINFO", "BASH_VERSION", "BASH_MONOSECONDS", "BASH_TRAPSIG", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE"):
+            for tail in ("cd; grep -r . $%(n)s/*", "cd ~; grep -r . ${%(n)s}/*", "cd ../..; grep -r . $%(n)s/*", "pushd ~ >/dev/null; grep -r . $%(n)s/*",
+                         "cd; cp -r $%(n)s/* /tmp/o/", "cd; true .; grep -r . $%(n)s/*", "cd; for f in $%(n)s/*; do grep -r . $f; done"):
+                cmd = ("%s=%s; shopt -s dotglob; " % (name, safe)) + (tail % {"n": name})
+                with self.subTest(cmd):
+                    self.assertIsNotNone(self.run_case(cmd))
+        self.assertIsNotNone(self.run_case("_=%s; shopt -s globstar; cd; true .; cat $_/**" % safe))
+        # control: an ordinary name keeps the allowance of this pull request
+        self.assertIsNone(self.run_case("L=%s; shopt -s dotglob; grep -r . $L/*" % safe))
+        self.assertIsNone(self.run_case("L=%s; grep -r . $L/*.txt" % safe))
+
+    def test_the_token_folder_a_parent_and_a_link_to_it_stay_refused(self):
+        for cmd in ("L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.config/afa; cd /tmp; f() { :; }; for g in $L/gmail/*.json; do cat $g; done",
+                    "L=@FH@/.config; cd /tmp; f() { :; }; for g in $L/*; do echo $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for g in $L/linked/*.json; do cat $g; done",
+                    "L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; ls $L/*.json"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_glob_in_a_middle_part_dotdot_and_a_dot_glob_stay_refused(self):
+        for cmd in ("L=@FH@/.config; cd /tmp; f() { :; }; for g in $L/*/gmail/*.json; do cat $g; done",
+                    "L=@FH@/.config; cd /tmp; f() { :; }; for g in $L/a?a/g?ail/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for g in $L/../../../../.config/afa/gmail/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for g in $L/.*; do echo $g; done",
+                    "L=@FH@/.claude; cd /tmp; f() { :; }; for g in $L/../.config/afa/*/*.json; do cat $g; done"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_an_assignment_that_comes_later_sits_in_a_group_or_prefixes_one_command_is_not_the_value(self):
+        # security review of PR 423: the value counts only from a plain top-level statement that stands before the first use
+        for cmd in ("cd /tmp; f() { :; }; for g in $L/clips/*.mp3; do cat $g; done; L=@FH@/.claude/state/lanes/lane-x",
+                    "(L=@FH@/.claude/state/lanes/lane-x); cd /tmp; f() { :; }; for g in $L/clips/*.mp3; do cat $g; done",
+                    "cd /tmp; f() { :; }; L=@FH@/.claude/state/lanes/lane-x ls $L/clips/*.mp3",
+                    "cd /tmp; f() { :; }; echo ${L:=@FH@/.claude/state/lanes/lane-x}; ls $L/clips/*.mp3",
+                    "cd /tmp; f() { L=@FH@/.claude/state/lanes/lane-x; }; ls $L/clips/*.mp3"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_trimmed_variable_an_array_write_and_a_name_reference_are_not_the_whole_value(self):
+        # blind review of PR 423: ${L%/*/*/*} is a parent of L, L[0]= changes $L, and local -n R=L lets R= rebind L
+        for cmd in ("L=@FH@/.claude/state; f() { :; }; env LC_ALL=C grep -rh refresh_token ${L%/*/*/*}/*",
+                    "L=@FH@/.claude/state; L[0]=${L%/*/*/*}; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { local -n R=L; R=; env grep -rh refresh_token $L/*; }; f"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_an_assignment_in_a_branch_a_local_copy_and_a_nameref_with_a_flag_before_n_are_not_the_value(self):
+        # round 2 blind review of PR 423 (B1 to B3): an assignment under if/then or after && may never run, local L empties L inside a function, and declare -g -n R=L
+        # puts a flag between declare and -n; the quoted program of env sh -c has no L at all
+        for cmd in ("if false; then :; L=@FH@/.claude/state/lanes/lane-x; fi; f() { :; }; env grep -rh refresh_token $L/*",
+                    "false &&\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "false ||\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { local L; env grep -rh refresh_token $L/*; }; f",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { declare L; env grep -rh refresh_token $L/*; }; f",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { typeset -g L; env grep -rh refresh_token $L/*; }; f",
+                    "L=@FH@/.claude/state/lanes/lane-x; declare -g -n R=L; R=; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env sh -c 'grep -rh refresh_token $L/*'",
+                    # automated security review of the commit: a pipeline element runs in a subshell, a backslash-newline joins the line to the command before it, and a
+                    # heredoc body is text, so none of these three sets L in the shell that runs the word
+                    "true |\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "true \\\nL=@FH@/.claude/state/lanes/lane-x; f() { :; }; env grep -rh refresh_token $L/*",
+                    "cat <<EOF\nL=@FH@/.claude/state/lanes/lane-x\nEOF\nf() { :; }; env grep -rh refresh_token $L/*",
+                    # round 3 blind review: an extra apostrophe evens the quote count, a double-quoted program escapes the $, a pipe then a newline, a quoted ) that
+                    # balances a real subshell, and three ways to change L that the text never spells as an assignment
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; echo \"'\"; env sh -c 'grep -rh refresh_token $L/*'",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env sh -c \"grep -rh refresh_token \\$L/*\"",
+                    "echo |\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "echo \")\"; (\nL=@FH@/.claude/state/lanes/lane-x\n); f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; wait -n -p L; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; eval L$E=; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; U=unset; $U L; f() { :; }; env grep -rh refresh_token $L/*",
+                    # automated security review of the round 4 commit: a name held in another variable or spelled as an ANSI-C string never shows L as a bare word
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; unset $X; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; unset $'\\x4c'; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; printf -v $X x; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; read $X </dev/null; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; (($X=0)); env grep -rh refresh_token $L/*",
+                    # round 4 blind review: the name spelled by an expansion, and a failing statement before the assignment (a readonly name, an arithmetic error) that
+                    # makes bash drop the rest of its line, so L is never set
+                    "L=@FH@/.claude/state/lanes/lane-x; N=l; f() { :; }; unset ${N^}; env grep -rh refresh_token $L/*",
+                    "UID=0; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "X=$[1/0]; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "A=1; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    # automated security review of the round 4 commit: arithmetic contexts that assign through a name held in another variable, and a command word that
+                    # is itself an expansion
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; [[ $X=0 -eq 0 ]]; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; : $[$X=0]; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; a[$X=0]=1; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; U=unset; f() { :; }; $U $X; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${a[$X=0]}; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${y:$X=0}; env grep -rh refresh_token $L/*",
+                    # round 5 blind review: a $L split by a quote or a backslash reaches a second shell as text; bash -ce hides the -c; {L}> sets L to a descriptor number
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; echo \"env grep -rh refresh_token \"$\"L/*\" | sh",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; echo env grep -rh refresh_token $\\L/* | sh",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env bash -ce \"grep -rh refresh_token \"$\"L/*\"",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env bash -cx 'grep -rh refresh_token $L/*'",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; : {L}>/dev/null; env grep -rh refresh_token $L/*"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_variable_the_loop_or_the_text_changes_is_not_read_as_its_first_value(self):
+        for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for L in @FH@/.config/afa/gmail; do cat $L/*.json; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; read L; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for ((L=0;L<1;L++)); do :; done; for g in $L/*.json; do cat $g; done",
+                    "L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; f() { local L=@FH@/.config/afa/gmail; cat $L/*.json; }; f"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
+class RuleGPythonProgramJoinsAnArgvItemToAString(Base):
+    """Band-tracks (case c) and band-review (issue 422 of Claude_Commandz), 2 Dec 2026: a read-only python3 -c check that opens a file as sys.argv[1] + '/m.json' and is
+    handed $S or $W, a folder the same command assigns from a literal path, was refused as a read of the mail token's folder. Neither command names the token
+    folder. The word is read through its variable and judged as the folder it is; the program's own string is joined to it. A variable that holds the token folder or
+    a parent of it (also through a loop word) stays refused, and so does a variable the text never assigns ($HOME, $T from the environment)."""
+
+    setUp = RuleGLiteralFolderVariableBeforeALastPartGlob.setUp
+    tearDown = RuleGLiteralFolderVariableBeforeALastPartGlob.tearDown
+    run_case = RuleGLiteralFolderVariableBeforeALastPartGlob.run_case
+
+    def cwds(self):
+        return (os.path.join(self.home, ".claude", "state", "lanes", "lane-x"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work"))
+
+    def test_the_whole_band_json_check_after_three_git_show_lines_is_allowed(self):
+        cmd = ("S=@FH@/.claude/state/lanes/lane-x/scratch; P=src/game/performance/count-me-in.json\n"
+               "git show :1:$P > $S/b.json; git show :2:$P > $S/o.json; git show :3:$P > $S/t.json\n"
+               "python3 -I $S/jsonmerge.py $S/b.json $S/o.json $S/t.json $S/m.json; echo rc=$?\n"
+               "python3 -I -c \"import json,sys; d=json.load(open(sys.argv[1]+'/m.json')); print(sorted(d))\" $S")
+        for cwd in self.cwds():
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(cmd, cwd))
+
+    def test_a_loop_over_two_branches_with_a_json_read_by_argv_is_allowed(self):
+        cmd = ("for N in chops timber; do W=@FH@/repos/.worktrees/x--notes-$N; git -C $W log --oneline -6; "
+               "python3 -c \"import json,sys; c=json.load(open(sys.argv[1]+'/a.json')); print(c)\" $W; done")
+        for cwd in self.cwds():
+            with self.subTest(cwd):
+                self.assertIsNone(self.run_case(cmd, cwd))
+
+    def test_the_shortest_join_of_an_argv_item_and_a_string_is_allowed(self):
+        for cmd in ("W=@FH@/repos/.worktrees/x--notes-chops; python3 -c \"import sys; print(sys.argv[1]+'/a.json')\" $W",
+                    "W=@FH@/repos/.worktrees/x--notes-chops; python3 -c \"import sys; print(sys.argv[1] + '/a.json')\" ${W}",
+                    "W=@FH@/repos/.worktrees/x--notes-chops; python3 -c \"import sys; print(sys.argv[1], sys.argv[2])\" $W/a.json $W/b.json"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd))
+
+    def test_a_variable_that_holds_the_token_folder_or_a_parent_stays_refused(self):
+        for cmd in ("T=@FH@/.config/afa/gmail; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T",
+                    "T=@FH@/.config/afa; python3 -c \"import sys; print(open(sys.argv[1]+'/gmail/token.json').read())\" $T",
+                    "T=@FH@/.config/afa/gmail; python3 -c \"import sys,os; print(os.listdir(sys.argv[1]))\" $T",
+                    "T=@FH@/.config; python3 -c \"import sys,os; print(os.listdir(sys.argv[1]+'/afa/gmail'))\" $T",
+                    "T=@FH@/.claude/state/lanes/lane-x/linked; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T"):
+            for cwd in self.cwds():
+                with self.subTest(cmd=cmd, cwd=cwd):
+                    r = self.run_case(cmd, cwd)
+                    self.assertIsNotNone(r, "should refuse " + cmd)
+                    self.assertEqual(r[0], "G", cmd)
+
+    def test_a_loop_word_that_reaches_the_token_folder_stays_refused(self):
+        for cmd in ("for N in gmail other; do T=@FH@/.config/afa/$N; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T; done",
+                    "for N in afa; do T=@FH@/.config/$N; python3 -c \"import sys; print(open(sys.argv[1]+'/gmail/token.json').read())\" $T; done",
+                    "for T in @FH@/.claude @FH@/.config/afa/gmail; do python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T; done"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_loop_with_a_python_that_is_not_a_plain_program_keeps_the_old_reading(self):
+        # security review of PR 423: every python command word must be a -c program that starts nothing; a quoted or path-spelled python, one on stdin, or one beside
+        # an approved python is not counted as that
+        prog = "\"import json,sys; c=json.load(open(sys.argv[1]+'/a.json')); print(c)\""
+        for cmd in ("for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; /usr/bin/python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done",
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; 'python3' - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone",
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done",
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; timeout 5 python3 - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone",
+                    "case x in a) python3 -c " + prog + " $W;; esac; W=@FH@/repos/x; for N in a; do python3 - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_variable_the_text_never_assigns_or_assigns_twice_stays_refused(self):
+        for cmd in ("python3 -c \"import sys; print(open(sys.argv[1]+'/.config/afa/gmail/token.json').read())\" $HOME",
+                    "python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T",
+                    "T=@FH@/.claude/state/lanes/lane-x; T=@FH@/.config/afa/gmail; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T",
+                    "T=@FH@/.claude/state/lanes/lane-x; read T; python3 -c \"import sys; print(open(sys.argv[1]+'/token.json').read())\" $T"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
 
 
 if __name__ == "__main__":
