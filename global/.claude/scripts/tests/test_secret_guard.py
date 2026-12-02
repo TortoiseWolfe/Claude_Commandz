@@ -5482,6 +5482,21 @@ class RuleGSearchPatternWithEquals(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(cmd)
 
+    def test_a_grep_the_command_redefines_gets_no_exemption(self):
+        # blind review of PR 419: grep() { export "$1"; } makes grep p=/home/x run export, so each word after it is an assignment again. None of these names the folder
+        # literally: only the glob-assignment check decides them, so they pass only if the exemption is off.
+        for cmd in ("grep() { export \"$1\"; }; grep p=$HOME; grep 'x=.?onfig'; grep 'y=a?a'; grep 'z=g?ail'; cat $p/$x/$y/$z/token.json",
+                    "grep() { declare -g \"$1\"; }; grep 'x=.?onfig'; grep 'y=a?a'; cat ~/$x/$y/g?ail/token.json",
+                    "grep() { eval \"$1\"; }; grep 'x=.?onfig'; grep 'y=a?a'; cat ~/$x/$y/g?ail/token.json",
+                    "alias grep=export; grep 'x=.?onfig'; grep 'y=a?a'; cat ~/$x/$y/g?ail/token.json",
+                    "function grep { export \"$1\"; }; grep 'x=.?onfig'; grep 'y=a?a'; cat ~/$x/$y/g?ail/token.json",
+                    "grep 'x=.?onfig' f; eval 'grep() { export \"$1\"; }'; grep 'y=a?a'; cat ~/$x/$y/g?ail/token.json"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+    def test_a_search_with_an_equals_in_its_pattern_and_no_rebinding_is_allowed_beside_other_commands(self):
+        self.allowed("grep -o 'x=.?onfig' notes.md; grep -c 'y=a?a' notes.md | head -3; ls")
+
 
 class RuleGAwkInLoopAndQuotedConflictMarker(Base):
     """Band-tracks, 1 Dec 2026 (the Switch merge-conflict listing, refused twice after PR 415): (a) an awk program right after the keyword do, then or else is the program of
@@ -5517,6 +5532,17 @@ class RuleGAwkInLoopAndQuotedConflictMarker(Base):
         for cmd in ("for f in a; do cat ~/.config/afa/gmail/token.json; done", "if true; then cat ~/.config/afa/gmail/token.json; fi",
                     "for f in a; do grep -q \"^<<<<<<< \" $f && cat ~/.config/afa/gmail/token.json; done",
                     "for f in a; do " + self.AWK + " $f; cat ~/.config/afa/gmail/token.json; done"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+    def test_the_wide_glob_option_check_still_decides_beside_the_changed_readings(self):
+        # blind review of PR 419: no literal folder name below, so only the glob-option check (dotglob plus a wide glob) can refuse these; they pin that the awk and the
+        # quoted << readings still leave that check on, and that a loop or an if around them does not switch it off
+        for cmd in ('shopt -s dotglob; for f in a b; do grep -q "^<<<<<<< " $f; done; cat ~/*/*/*/tok*',
+                    "shopt -s dotglob; for f in a b; do " + self.AWK + " $f; done; cat ~/*/*/*/tok*",
+                    "shopt -s dotglob; if true; then echo hi; fi; cat ~/*/*/*/tok*",
+                    'shopt -s dotglob; grep -q "^<<<<<<< " f; cat ~/*/*/*/tok*',
+                    "shopt -s dotglob; for f in a; do :; done; cat ~/*/*/*/tok*"):
             with self.subTest(cmd=cmd):
                 self.blocked(cmd)
 
