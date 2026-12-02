@@ -196,6 +196,63 @@ class Review399(base.Fixture):
         self.allowed("sed -E \"s#^'(cd|W=)[^;&]*[;&]+ *(cd[^;&]*[;&]+ *)?##\" x.out | sort | uniq -c")
         self.allowed("grep -E \"^(cd|a)[^;&]*[;&]+ *(cd[^;&]*)?\" x.out | head -3")
 
+    # ---- the automated review of PR 417: three ways the fixes above could be turned into a bypass ----
+    def test_finding1_a_loop_body_that_binds_a_name_another_way_is_still_judged_as_written(self):
+        wall = "@H@/.claude/no-ai-wall"
+        # the name the loop reads is bound to a wall file name inside the body: written out with the loop's own words it would look harmless
+        for bind in ("printf -v N %%s %s", "read N <<< %s", "mapfile -t N <<< %s", "declare N=%s", "export N=%s", "let N=1; N=%s", "local N=%s", "typeset N=%s", "N+=%s"):
+            self.refused("for N in a b; do " + (bind % "no_ai_wall.py") + "; cp x.json " + wall + "/$N; done")
+            self.refused("for N in a b; do " + (bind % "settings.json") + "; cp x.json @H@/.claude/$N; done")
+            self.refused("for N in a b; do " + (bind % "no_ai_wall") + "; cp x.json " + wall + "/$N.py; done")
+        self.refused("for N in a b; do printf -v D %s " + wall + "; cp x.json $D/no_ai_wall.py; done")
+        self.refused("for N in a b; do cp x.json $N; done; for N in a b; do getopts a D; cp x.json @H@/.claude/settings.json; done")
+        self.refused("for N in a b; do (( D = 1 )); cp x.json @H@/.claude/settings.json; done")
+        # the loop variable used as more than a plain read: a command word, an indirect or sliced expansion, an assignment through an index
+        self.refused("for N in cp mv; do $N x.json @H@/.claude/settings.json; done")
+        self.refused("for N in a b; do cp x.json ${N:+@H@/.claude/settings.json}; done")
+        self.refused("for N in a b; do N+=x; cp x.json @H@/.claude/settings.json; done")
+        self.refused("for N in a b; do N[0]=x; cp x.json @H@/.claude/settings.json; done")
+        # the plain loop of sing-engine stays written out and judged
+        self.allowed("L=@H@/.claude/state/lanes/2026-12-01-sing-engine/k14; mkdir -p $L/r; for N in a b; do cp $N/x.json $L/r/$N/; done")
+        self.refused("L=@H@/.claude/no-ai-wall; for N in a b; do cp $N/x.json $L/$N/; done")
+
+    def test_finding2_a_written_list_file_handed_to_a_program_that_runs_its_input_is_the_wide_reading(self):
+        home_entry = os.path.join(self.home, "Documents", "coopdata")
+        os.makedirs(home_entry, exist_ok=True)
+        self.paths(self.coop, home_entry)
+        for cmd in ("echo 'find .' > a.sums; sh < a.sums", "echo 'find .' > a.sums; sh a.sums", "echo 'find .' > a.sums; cat a.sums | sh",
+                    "echo 'find .' > a.sums; sh *.sums", "echo 'find .' > a.sums; sh a.s*", "echo 'find .' > a.sums; sh ./a.s?ms",
+                    "echo 'find .' > a.sums; bash < a.sums", "echo 'find .' > a.sums; python3 < a.sums", "echo 'find .' > a.sums; xargs -I{} sh -c '{}' < a.sums",
+                    "echo 'find .' > a.sums; xargs -a a.sums find", "echo 'find .' > a.sums; xargs -I{} sh -c '{}' < a.s*",
+                    "echo 'find .' > a.sums; python3 -c 'import sys; exec(sys.stdin.read())' < a.sums", "echo 'find .' > a.sums; ls a.sums | xargs sh",
+                    "echo 'find .' > a.sums; ls a.sums | head -1 | xargs sh", "echo 'find .' > a.sums; python3 $(ls a.sums)",
+                    "echo 'find .' > a.sums; python3 <(cat a.sums)", "echo 'find .' > a.sums; F=a.sums; python3 -c 'print(1)' $F",
+                    "echo 'find .' > a.sums; python3 \"$(cat a.sums)\"", "echo 'find .' > a.sums; exec 3< a.sums; python3 <&3", "echo 'find .' > a.sums; cat a.sums | xargs find", "echo 'find .' > a.sums; xargs *.sums",
+                    "echo 'find .' > a.sums; sh <<< \"$(cat a.sums)\"", "echo 'find .' > a.sums; . ./a.sums", "echo 'find .' > a.sums; source a.sums",
+                    "echo 'find .' > a.sums; dash -s < a.sums", "echo 'find .' > a.sums; perl < a.sums", "echo 'find .' > a.sums; node < a.sums",
+                    "echo 'find .' > a.sums; head -1 a.sums | sh", "echo 'find .' > a.sums; env sh < a.sums", "echo 'find .' > a.sums; busybox sh a.sums"):
+            self.refused(cmd, self.home)
+        # the brass-sound shape stays allowed
+        lane = os.path.dirname(self.brass)
+        self.allowed("cd @H@/.claude/state/lanes/2026-12-01-brass-sound/work && (cd a && xargs -n1 curl -s -O < ../a.urls); sha256sum a/* > SHA256SUMS; sha256sum -c SHA256SUMS; ls -l a; wc -c a/*", lane)
+
+    def test_finding3_a_sed_script_that_reads_or_writes_a_file_is_not_blanked(self):
+        wall = "@H@/.claude/no-ai-wall"
+        for cmd in ("sed 'r %s/no_ai_wall.py' x.txt", "sed -n 'R %s/no_ai_wall.py' x.txt", "sed 'w %s/no_ai_wall.py' x.txt", "sed -n 'W %s/no_ai_wall.py' x.txt",
+                    "sed 's/a/b/w %s/no_ai_wall.py' x.txt", "sed '1F' %s/no_ai_wall.py", "sed -n 'F;p' x.txt | tee %s/no_ai_wall.py", "sed -e 'a' -e 'r %s/no_ai_wall.py' x.txt",
+                    "sed '/a/{r %s/no_ai_wall.py\n}' x.txt", "sed '$!{r %s/no_ai_wall.py\n}' x.txt", "sed '1,3 w %s/no_ai_wall.py' x.txt", "sed '1,3w%s/no_ai_wall.py' x.txt",
+                    "sed 'x;1e cat %s/no_ai_wall.py' x.txt"):
+            self.refused(cmd % wall if "%s" in cmd else cmd, self.state)
+        self.refused("sed 'w @H@/.claude/settings.json' x.txt", self.state)
+        self.refused("sed 'r @H@/.claude/settings.json' x.txt", self.state)
+        self.refused("sed -n '/a/w @H@/.claude/settings.json' x.txt", self.state)
+        self.refused("cd @H@/.claude/state/lanes/2026-11-30-coopwork; sed 'r *' x.txt", self.state)
+        self.refused("cd @H@/.claude/state/lanes/2026-11-30-coopwork; sed 'F' *", self.state)
+        # an ordinary script with the same letters inside text or a regex is still blanked
+        self.allowed("sed -E 's#^(cd|rw)[^;&]*[;&]+ *##' x.out | sort")
+        self.allowed("sed -n 's/read me/write it/p' x.out")
+        self.allowed("awk -F: '{print $1 \"w\"}' x.out")
+
 
 if __name__ == "__main__":
     unittest.main()

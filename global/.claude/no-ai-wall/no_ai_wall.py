@@ -1429,6 +1429,44 @@ def _program_of(cmd):
     return (os.path.basename(ws[i]), ws[i + 1:]) if i < len(ws) else (None, [])
 
 
+_LIST_CHECKERS = {"sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "b2sum", "md5sum", "cksum", "wc", "ls", "du", "file", "stat"}  # programs that only measure or describe a file: none runs its input
+_LIST_FILTERS = {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "cat", "grep"}  # what such a program's output may be piped into: none runs its input either
+_INPUT_REDIRECT = re.compile(r"(?<!<)<(?![<(&])[ \t]*([^\s;&|<>()]+)")
+
+
+def _written_file_reachable(cmds, meta, text, named):
+    """True when a file this text writes (`named`: base names that end in _LIST_FILE_NAMES) could be handed to a program that runs its input (the security review of PR
+    417: a glob, an input redirect or here-string, a pipe from a command that reads the file, xargs or a stdin runner such as `python3 < a.sums`). The exemption of
+    _searches (a checksum or download list is not a script) holds only when no word of the text names the file, spells it as a glob or as a variable, except as an operand
+    of a program that only measures or describes a file (sha256sum, wc, ls, du, file, stat) whose output goes nowhere or into a plain filter; no input redirect names it
+    or any variable; and the text has no here-string, process substitution or backtick."""
+    if "<<<" in text or "<(" in text or ">(" in text or "`" in text:
+        return True
+
+    def hits(word):
+        for c in {word, word.split("=", 1)[-1]}:
+            pat = re.sub(r"\$\{[^}]*\}|\$\w+", "*", c).rsplit("/", 1)[-1]
+            if any(n in c or fnmatch.fnmatchcase(n, pat) for n in named):
+                return True
+        return False
+    if any(hits(m.group(1).strip("'\"")) for m in _INPUT_REDIRECT.finditer(text)):
+        return True
+    for k, c in enumerate(cmds):
+        ws = [w for w, q in c]
+        if not any(hits(w) for w in ws):
+            continue
+        prog = _program_of(c)[0]
+        lead = meta[k][0] if k < len(meta) else "?"
+        if prog not in _LIST_CHECKERS or any(ch not in ";&|\n \t" for ch in lead):
+            return True
+        j = k + 1
+        while j < len(cmds) and j < len(meta) and "|" in meta[j][0]:
+            if _program_of(cmds[j])[0] not in _LIST_CHECKERS | _LIST_FILTERS:
+                return True
+            j += 1
+    return False
+
+
 def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     """-> (recursive, folders, words) for a shell text, or None when it cannot be read with certainty. recursive: some command in it searches
     or copies a folder tree. folders: the working folders of the searches that name no root, which therefore walk their working folder.
@@ -1451,7 +1489,7 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     # program whose own words never name a written file, and is no shell, eval or source, is not a way to run it (the brass-sound download of 1 Dec: a
     # `sha256sum * > SHA256SUMS` after an xargs curl loop took the wide reading). Any env prefix, tee or other writer keeps the reading as it was.
     named = [os.path.basename(t) for t in written if t not in ("/dev/null", "-") and not t.isdigit()]
-    only_docs = bool(named) and docs_only and all(t.endswith(_LIST_FILE_NAMES) for t in named)
+    only_docs = bool(named) and docs_only and all(t.endswith(_LIST_FILE_NAMES) for t in named) and not _written_file_reachable(cmds, meta, text, named)
     if (any(t not in ("/dev/null", "-") and not t.isdigit() for t in written) or any(p in _WRITERS for p, rest, env in progs)) and any(
             p is not None and (p not in _DATA_TOOLS or _can_run_code(p, rest, env)) and not (docs_only and _runs_no_written_file(p, rest))
             and not (only_docs and p not in _SHELLS and p not in ("eval", "source", ".", "exec") and not any(t in x for t in named for x in [p] + rest))
@@ -1964,6 +2002,20 @@ def _operand_forms(arg, cur):
             out.append((full, full))
             out.extend((hit, full) for hit in _expand_globs(full))
     return out, complete
+
+
+_BINDER = re.compile(r"(?<![\w.-])(?:printf|read|mapfile|readarray|getopts|declare|typeset|local|export|let|unset|eval)\b([^;&|\n]*)|\(\(([^)]*)\)\)")
+
+
+def _rebound_names(command):
+    """Every word that follows printf, read, mapfile, readarray, getopts, declare, typeset, local, export, let, unset or eval in the text, or sits inside (( )), plus every
+    NAME+= and NAME[..]=: the names that text may bind other than by a plain NAME=value (PR 417 review). Over-reading is safe: a name is used only where the text also writes
+    into a folder that holds a guarded file."""
+    names = set()
+    for m in _BINDER.finditer(command):
+        names.update(re.findall(r"[A-Za-z_]\w*", m.group(1) or m.group(2) or ""))
+    names.update(re.findall(r"(?<![\w.$-])([A-Za-z_]\w*)(?:\[[^\]]*\]\+?=|\+=)", command))
+    return names
 
 
 def _touches(arg, cur, places, folders=False, is_dir=False):
@@ -2781,8 +2833,20 @@ def bash_writes_guarded(command, cwd):
     cdpath = _cdpath(command)
     places = guarded_places()
 
+    rebound = _rebound_names(command)
+
+    def rebound_in_guarded_folder(a):  # `<folder>/$NAME` where the text sets NAME by printf -v, read, mapfile, declare...: it may be any file in the folder, so a folder that holds a guarded file refuses
+        for m in re.finditer(r"\$\{\w+:?[-+=?]([^}]*)\}", a):  # `${NAME:+<path>}` and the like: the word after the modifier is the operand when NAME is set (or unset)
+            if _touches(m.group(1), cur or start, places):
+                return True
+        for m in re.finditer(r"\$\{?(\w+)\}?", a):
+            head = a[:m.start()]
+            if m.group(1) in rebound and "/" in head and "$" not in head and _touches(head.rsplit("/", 1)[0] + "/*", cur or start, places):
+                return True
+        return False
+
     def unknown(a):  # a relative operand after a directory change the text cannot resolve: it fails closed; so does an unresolved $NAME naming a wall file
-        return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
+        return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a) or rebound_in_guarded_folder(a)
 
     command = _quoted_text_as_text(command)  # a `>` inside the quoted pattern of a grep, or in a cat heredoc's body, is text
     for seg in _segments(command.replace(">|", ">")):  # `>|` is a plain redirect; the pipe split would cut it in two
@@ -2830,7 +2894,7 @@ def bash_writes_guarded(command, cwd):
         base = seg_cur or start
 
         def lost(a):  # no known working folder for this segment, and the operand is relative; or an unresolved $NAME names a wall file
-            return (seg_cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
+            return (seg_cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a) or rebound_in_guarded_folder(a)
 
         if prog in _DEST_LAST_PROGRAMS:
             flags = _short_flags(args)
@@ -2868,6 +2932,8 @@ def bash_writes_guarded(command, cwd):
         if _INLINE_PROGRAM.match(prog) and any(a in ("-c", "-e", "-r", "-E", "--eval") for a in args):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
+        if prog in ("sed", "gsed") and any(_SED_RUNS_OR_OPENS.search(a) and any(_touches(t, base, []) for t in _SED_PATH.findall(a)) for a in args):
+            return True  # a sed script that reads or writes a file (r, R, w, W, e, s///w) and names a guarded one, however the file name is glued on (`1,3w/path`): PR 417 review
         if prog == "mv" and _wall_file_into_unresolved(operands, _copy_targets(prog, args) or operands[-1:], True):
             return True
         if prog in _WRITE_PROGRAMS and any(lost(a) or _touches(a, base, places) for a in operands):
@@ -3068,7 +3134,10 @@ _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "
 
 _FOR_LOOP = re.compile(r"(?P<lead>(?:^|[;&|\n({]|\b(?:then|do|else)\b)[ \t]*)for[ \t]+(?P<var>[A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+"
                        r"(?P<items>[A-Za-z0-9_.@%+-]+(?:[ \t]+[A-Za-z0-9_.@%+-]+)*)[ \t]*;[ \t]*do[ \t]+(?P<body>[^\n]*?)[ \t]*;[ \t]*done\b")
-_LOOP_BODY_REFUSED = re.compile(r"\b(?:for|while|until|do|done|select|case|esac|break|continue|eval|source|exec|trap|alias|function|cd|pushd|popd|chdir|builtin|command|env|sudo|sh|bash|zsh|dash|ksh|nohup|time|xargs)\b|<<|`|\$\(|\$\{[^}]*[^A-Za-z0-9_}]")
+_LOOP_BODY_REFUSED = re.compile(r"\b(?:for|while|until|do|done|select|case|esac|break|continue|eval|source|exec|trap|alias|function|cd|pushd|popd|chdir|builtin|command|env|sudo|sh|bash|zsh|dash|ksh|nohup|time|xargs"
+                                r"|read|mapfile|readarray|getopts|declare|typeset|local|export|let|printf|unset|set|shift|wait|coproc|test)\b"
+                                r"|(?:^|[ \t;&|(])\.[ \t]|<<|`|\$\(|\(\(|\[\[|\$\{[^}]*[^A-Za-z0-9_}]|\{[A-Za-z_][A-Za-z0-9_]*\}[<>]")
+# (a body that can bind a name another way than `NAME=` (printf -v, read, mapfile, getopts, declare, let, (( )), {NAME}> ) makes $NAME mean something the written-out copies do not say: that loop stays as written)
 
 
 def _unroll_for_loops(command):
@@ -3083,7 +3152,7 @@ def _unroll_for_loops(command):
         if not m:
             break
         var, items, body = m.group("var"), m.group("items").split(), m.group("body")
-        if (len(items) > 64 or _LOOP_BODY_REFUSED.search(body) or re.search(r"(?<![A-Za-z0-9_$])%s[ \t]*=" % re.escape(var), body)
+        if (len(items) > 64 or _LOOP_BODY_REFUSED.search(body) or re.search(r"(?<![A-Za-z0-9_$])%s(?:\[[^\]]*\])?[ \t]*[-+*/%%]?=" % re.escape(var), body)
                 or "\\" in body or len(body) > 600):
             return command  # not a loop the reader can write out: every loop stays as written
         bare = re.compile(r"\$\{?%s\}?(?![A-Za-z0-9_])" % re.escape(var))
@@ -3094,11 +3163,14 @@ def _unroll_for_loops(command):
     return command
 
 
+_SED_PATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})?/[^\s'\"`;|&<>()\[\]{},]+")  # a path in a sed script, even with the command letter glued on (`1,3w/path`)
 _SED_AWK = {"sed": "sed", "gsed": "sed", "awk": "awk", "gawk": "awk", "mawk": "awk", "nawk": "awk"}
 _SED_PLAIN_FLAGS = set("EnrszuNb")  # sed's options that take no value and change nothing the reader follows (-i, -f and the rest end the reading of that command)
 _AWK_PLAIN_FLAGS = set("")
 # what makes a script more than text the program reads: sed's e / r / R / w / W commands and the e flag of s///; awk's system(), getline, popen, pipes and redirects (in sed a | is only regex)
-_SED_RUNS_OR_OPENS = re.compile(r"(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][ \t]+\S|[/#|,:@][gIiMmp0-9]*[ew][gIiMmp0-9]*\s*$")
+# (PR 417 review: the file may be glued on, `1,3w/path` or `s/a/b/w/path`, and the flag of s///w is followed by a file name; sed's F only prints the input's own name and opens nothing)
+_SED_RUNS_OR_OPENS = re.compile(r"(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][ \t]+\S|(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][/~.$]|(?<=[0-9$}])[ewrEWR][A-Za-z_]"
+                                r"|[/#|,:@][gIiMmp0-9]*[ew][gIiMmp0-9]*(?:[/~.$ \t]\S|\s*$)")
 _AWK_RUNS_OR_OPENS = re.compile(r"\b(?:system|getline|popen)\b|[|<>]|@include")
 
 
