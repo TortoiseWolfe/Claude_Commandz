@@ -3243,10 +3243,10 @@ def _sed_reader(text, start, seg, args):
 
 
 def _sed_statement_has_ansi_c_word(text, start):
-    """True when a $'..' or $".." word stands anywhere from this sed on: bash decodes its escapes (a \\n or \\x3b becomes a command separator in a sed script), and the
-    sed readers here read the text as written. The whole rest of the text is looked at, not just the statement: a $'\\'' ahead of the end shifts every quote count after it,
-    so where the statement ends cannot be told with certainty."""
-    return bool(re.search(r"\$['\"]", text[start:]))
+    """True when a $'..' or $".." word stands anywhere in the text of a command that has a sed: bash decodes its escapes (a \\n or \\x3b becomes a command separator in a
+    sed script), and the sed readers here read the text as written. The whole text is looked at, not just what follows the sed: a $'\\'' ahead of it shifts every quote
+    count after it, and a variable set from a $'..' word (X=$'p\\nw F'; sed -n "$X") carries the script into the sed from before it (security review of 2a51bcb)."""
+    return bool(re.search(r"\$'|(?:^|[\s;&|(=<>])\$\"", text))  # (a $" that follows a word character is the end of a double-quoted sed address, "s/ *$", not a locale string)
 
 
 def _sed_inside_an_open_quote(text, start, seg):

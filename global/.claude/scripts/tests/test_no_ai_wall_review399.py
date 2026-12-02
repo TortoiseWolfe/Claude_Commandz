@@ -321,12 +321,16 @@ class Review399(base.Fixture):
                     # an escaped quote inside $'..' flips the quote count of a reader that takes it for a plain single-quoted word
                     "echo $'\\'' ; sed -n 'p;w %s/no_ai_wall.py' x.txt", "echo $'\\'' ; sed 'w %s/no_ai_wall.py' x.txt", "echo $'it\\'s' ; sed -n 'w %s/no_ai_wall.py' x.txt",
                     "echo $'\\'' && sed -n \"p;w %s/no_ai_wall.py\" x.txt", "echo $'\\'' | sed -n 'p;w %s/no_ai_wall.py'",
-                    "cat $'a\\'b' x ; sed -e 'r %s/no_ai_wall.py' x.txt", "sed -n $'p\\n' -e 'w %s/no_ai_wall.py' x.txt", "sed -n 'p' $'\\'' ; sed 'w %s/no_ai_wall.py' x.txt"):
+                    "cat $'a\\'b' x ; sed -e 'r %s/no_ai_wall.py' x.txt", "sed -n $'p\\n' -e 'w %s/no_ai_wall.py' x.txt", "sed -n 'p' $'\\'' ; sed 'w %s/no_ai_wall.py' x.txt",
+                    # a variable set from a $'..' word before the sed carries the script in (security review of the first commit of round 4)
+                    "X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "X=$'p\\x3bw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "echo $'a'; sed -n 'p;w %s/no_ai_wall.py' x.txt"):
             self.refused(cmd % wall if "%s" in cmd else cmd, self.state)
         # an ordinary sed, and a $'..' word that is not a sed script, stay allowed
         self.allowed("sed -n '1,3p' x.txt")
         self.allowed("echo $'a\\nb' | sort")
-        self.allowed("printf '%s\\n' $'a' | sed -n 'p'")
+        self.allowed("sed -n 's/ *$//p' x.txt")
+        self.allowed('sed -n "s/ *$//p" x.txt')
+        self.allowed('sed -n "s/x$/y/p" x.txt')
 
 
 if __name__ == "__main__":
