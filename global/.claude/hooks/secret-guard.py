@@ -2763,25 +2763,70 @@ def _inert_quoted_separators(text):
     changed, and a quoted word of sed that is only a substitution script (_SED_SUBSTITUTION): any other quoted word of sed, awk, bash -c or eval can be code, and its
     text keeps every separator. Text that feeds a shell (echo "a; $s -s b" | bash, a
     bash or source segment anywhere) is returned as it was, as is text with a ( or { that opens a group around such a word."""
-    if _feeds_shell(text) or _INERT_UNSAFE.search(text) or _brace_with_quote(text):
+    # 2 Dec 2026 (band-tracks case c, band-review issue 422): a python3 -c program that stands first in its own command, and a python3 on a plain script file, feed nothing
+    # into this shell and change none of its options, the reading _blank_data_args gives them (scripts=True, inline_heads=True); the program word itself is made inert
+    # below only when it starts nothing. Any other python (python3 -, -m, behind a pipe or a group) still returns the text as it was.
+    plain_text = re.sub(r"[\"'\\]", "", text)
+    script_vars = {} if re.search(r"(?<![\w$])IFS(?!\w)", plain_text) else _literal_path_vars(plain_text)
+    # A python that sits in a loop or a group (band-review's loop over two branches, issue 422) is not an inline head; it is left out of this check only when every python
+    # command word of the text turns out below to run a -c program that starts nothing (py_seen == py_ok at the end), else the text comes back as it was.
+    py_only = False
+    if _feeds_shell(text, scripts=True, inline_heads=True, literal_vars=script_vars):
+        if _feeds_shell(text, ignore=("python", "python3"), scripts=True, inline_heads=True, literal_vars=script_vars):
+            return text
+        py_only = True
+    if _INERT_UNSAFE.search(text) or _brace_with_quote(text):
         return text
     out, i, n = [], 0, len(text)
     first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0
     bare_op = -1  # where the last < or > that is a bare operator (not escaped, not quoted) stood: a & or | right behind it is part of <& >& >|, anything else is a separator
     prefix = ("do", "then", "else", "elif", "if", "while", "until", "time", "!", "{")
+    args = []  # the words after the command word of this simple command, a plain word as typed and anything else (a quote, $, a glob) as None
+    plain_values = None  # _plain_variable_values(text), read once when a double-quoted python program needs it
+    py_seen = py_ok = 0  # python command words met, and the ones whose -c program was read as one that starts nothing
 
     def end_word():
-        nonlocal first, cmd_word, word, word_ok, in_word
+        nonlocal first, cmd_word, word, word_ok, in_word, py_seen
         if in_word:
             if first and not (word_ok and (word in prefix or re.match(r"[A-Za-z_]\w*=", word))):
                 cmd_word = word if word_ok else ""
+                if cmd_word in ("python", "python3"):
+                    py_seen += 1
                 first = False
+            elif not first:
+                args.append(word if word_ok else None)
             word, word_ok, in_word = "", True, False
 
-    def inert(body=None):  # the quoted word being read is text of echo or grep at the top level, or a plain substitution script of sed
+    def python_program(kind, at, body, end):
+        """2 Dec 2026 (band-tracks case c, band-review issue 422 of Claude_Commandz): the quoted word right after python -c (and plain flags such as -I) is a program for
+        python, not shell text. When it starts nothing (_python_program_starts_nothing, the reading the trigger scan already uses for python3 -I -c), its ; ( ) { } and !
+        are plain text, so the ) of print(sys.argv[1]) in front of $W is no subshell close and $W is no variable command word. The program is read by the same rule
+        with or without -I: this only decides whether the TEXT can start a command, and a planted module is a different check."""
+        nonlocal plain_values, py_ok
+        if kind is None or not re.fullmatch(r"python[0-9.]*", cmd_word or "") or in_word or not args or args[-1] != "-c" or any(a not in PYTHON_PLAIN_FLAGS for a in args[:-1]):
+            return False
+        # a variable the command never assigns ($HOME, $T from the environment) can hold the token folder: such a call keeps the old reading, refused when the program
+        # indexes argv (issue 422: "a variable that is not assigned in the command stays refused"). A name the text assigns, or a loop word, is judged where it is set.
+        for m in re.finditer(r"\$(?:\{(\w+)\}|(\w+))", text[end:]):
+            name = m.group(1) or m.group(2)
+            if not re.search(rf"(?:^|[;&|\n(]|\bdo\b|\bthen\b)[ \t]*{name}=|\b(?:for|select)\s+{name}(?!\w)", text):
+                return False
+        if kind == "'":
+            ok = _python_program_starts_nothing(body)
+        else:
+            if plain_values is None:
+                plain_values = _plain_variable_values(text)
+            ok = _double_quoted_python_program_starts_nothing(text, at, plain_values)
+        if ok:
+            py_ok += 1
+        return ok
+
+    def inert(body=None, kind=None, at=0, end=0):  # the quoted word being read is text of echo or grep at the top level, a plain substitution script of sed, or a python -c program that starts nothing
         if first or depth != 0:
             return False
         if cmd_word in INERT_SEPARATOR_COMMANDS:
+            return True
+        if python_program(kind, at, body, end):
             return True
         return cmd_word == "sed" and body is not None and _SED_SUBSTITUTION.fullmatch(body) is not None
 
@@ -2794,18 +2839,21 @@ def _inert_quoted_separators(text):
         elif c in ";&|\n" and not (c in "&|" and i and bare_op == i - 1):
             end_word()
             first, cmd_word = True, None
+            args.clear()
             out.append(c)
             i += 1
         elif c == "(":
             end_word()
             depth += 1
             first, cmd_word = True, None
+            args.clear()
             out.append(c)
             i += 1
         elif c == ")":
             end_word()
             depth = max(0, depth - 1)
             first, cmd_word = True, None
+            args.clear()
             out.append(c)
             i += 1
         elif c == "\\" and i + 1 < n:
@@ -2819,13 +2867,13 @@ def _inert_quoted_separators(text):
                 return text
             in_word, word_ok = True, False
             body = text[i + 1:j]
-            out.append("'" + ("".join("_" if ch in _INERT_SEPARATORS else ch for ch in body) if inert(body) else body) + "'")
+            out.append("'" + ("".join("_" if ch in _INERT_SEPARATORS else ch for ch in body) if inert(body, "'", i, j + 1) else body) + "'")
             i = j + 1
         elif c == '"':
             close = i + 1
             while close < n and text[close] != '"':
                 close += 2 if text[close] == "\\" else 1
-            make_inert = inert(text[i + 1:close] if close < n else None)
+            make_inert = inert(text[i + 1:close] if close < n else None, '"', i, close + 1)
             in_word, word_ok = True, False
             out.append(c)
             i += 1
@@ -2853,6 +2901,8 @@ def _inert_quoted_separators(text):
             word += c
             out.append(c)
             i += 1
+    if py_only and py_seen != py_ok:
+        return text  # a python in a loop or a group that is not a plain -c program: the old reading
     return "".join(out)
 
 
@@ -2943,7 +2993,7 @@ def _literal_path_vars(bare, home=None):
         # and only name characters, / . : @ % + and -, with no . or .. part, is read as a plain literal for a word built from it, so $R/376 is not an unreadable
         # variable word once a function definition arms the wide check; a cd to it is no folder and stays an unplaced move.)
         if counts[name] == 1 and name not in _SPECIAL_VARS and _URL_VALUE.fullmatch(value) and not any(part in (".", "..") for part in value.split("/")):
-            if not re.search(rf"(?<!\w){re.escape(name)}\+=|\b(?:read|mapfile|readarray|getopts|for|select|unset)\b[^;&|\n]*(?<!\w){re.escape(name)}(?!\w)|-v\s*{re.escape(name)}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
+            if not re.search(rf"(?<!\w){re.escape(name)}\+=|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){re.escape(name)}(?!\w)|\b(?:for|select)\s+(?:{re.escape(name)}(?!\w)|\(\([^;&|\n]*(?<!\w){re.escape(name)}(?!\w))|-v\s*{re.escape(name)}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
                 result[name] = value
             continue
         if counts[name] != 1 or name == "HOME" or name in _SPECIAL_VARS or not value.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", value):
@@ -2951,7 +3001,9 @@ def _literal_path_vars(bare, home=None):
         if any(part in (".", "..") for part in value.split("/")):
             continue
         n = re.escape(name)
-        if re.search(rf"(?<!\w){n}\+=|\b(?:read|mapfile|readarray|getopts|for|select|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|-v\s*{n}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
+        # (2 Dec 2026, notes-brass: for f in $L/clips/*.mp3 names L after `in`, which reads it and sets nothing. Only the loop's own variable, the word right after for or
+        # select, is set by the loop; an arithmetic for ((..)) that mentions the name is read as before.)
+        if re.search(rf"(?<!\w){n}\+=|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
             continue
         result[name] = value
     return result
@@ -4400,6 +4452,17 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                     # one positional, in the last component, is all this reads. Any other variable left over ($y, $z of the existing test), a second $,
                     # or a $ inside a component ($L$1/x) keeps the word unplaceable under a cd exactly as before.
                     word, substituted = swapped, True
+            elif "$" in word and "`" not in word and literal_vars and not from_masked:
+                # notes-brass (2 Dec 2026): $L/clips/*.mp3 with L assigned once to a literal absolute folder. The glob is in the LAST part only, so it matches names inside the
+                # folder the front spells and can go no further (a glob character in an earlier part, a second $, a .. part and a .* part are all judged below as they
+                # were, the folder through realpath so a link into the token folder counts). The variable must be the whole first part, $L or ${L}, and its value no
+                # glob (_literal_path_vars allows none). Any other shape keeps the wide reading.
+                parts_w = word.split("/")
+                head = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", parts_w[0])
+                if (head and len(parts_w) > 1 and literal_vars.get(head.group(1) or head.group(2), "").startswith("/")
+                        and not any("$" in c or "`" in c or glob_char(c) or EXT_GLOB_GROUP.search(c) for c in parts_w[1:-1])
+                        and "$" not in parts_w[-1] and (glob_char(parts_w[-1]) or EXT_GLOB_GROUP.search(parts_w[-1]))):
+                    word, substituted = "/".join([literal_vars[head.group(1) or head.group(2)]] + parts_w[1:]), True
             # a word with a $ or a backtick counts too (issue 255 review): bash globs an unquoted expansion, so /home/$b is a glob when b holds one
             if not word or not (substituted or glob_char(word) or EXT_GLOB_GROUP.search(word) or "$" in word or "`" in word):
                 continue

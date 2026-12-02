@@ -4427,7 +4427,8 @@ class RuleGCap394LiteralVariableWithLeftoverPositional(Base):
             os.environ["HOME"] = self._old_home
         self._home_dir.cleanup()
 
-    def run_case(self, cmd, cwd="/tmp"):
+    def run_case(self, cmd, cwd=None):
+        cwd = cwd or os.path.join(self.home, ".claude", "state", "lanes", "lane-x")  # not /tmp: the temp HOME sits under /tmp here, so /tmp would be a parent of the token folder
         return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
 
     CAP394 = (
@@ -4531,7 +4532,8 @@ class RuleGPwdAfterOneCdAndUnmatchedBracket(Base):
             os.environ["HOME"] = self._old_home
         self._home_dir.cleanup()
 
-    def run_case(self, cmd, cwd="/tmp"):
+    def run_case(self, cmd, cwd=None):
+        cwd = cwd or os.path.join(self.home, ".claude", "state", "lanes", "lane-x")  # not /tmp: the temp HOME sits under /tmp here, so /tmp would be a parent of the token folder
         return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
 
     N5_PWD = (
@@ -5635,7 +5637,8 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
             os.environ["HOME"] = self._old_home
         self._home_dir.cleanup()
 
-    def run_case(self, cmd, cwd="/tmp"):
+    def run_case(self, cmd, cwd=None):
+        cwd = cwd or os.path.join(self.home, ".claude", "state", "lanes", "lane-x")  # not /tmp: the temp HOME sits under /tmp here, so /tmp would be a parent of the token folder
         return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
 
     CUT = (
@@ -5644,7 +5647,7 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
         "for f in $L/clips/*.mp3; do ffmpeg -hide_banner -i $f -af volumedetect -f null - 2>&1 | grep -E 'mean_volume|max_volume'; done")
 
     def test_the_ffmpeg_cut_with_a_function_a_cd_and_a_loop_over_the_clips_is_allowed(self):
-        for cwd in ("/tmp", os.path.join(self.home, ".claude", "state", "lanes", "lane-x"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work")):
+        for cwd in (os.path.join(self.home, ".claude", "state", "lanes", "lane-x"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work")):
             with self.subTest(cwd):
                 self.assertIsNone(self.run_case(self.CUT, cwd))
 
@@ -5700,7 +5703,7 @@ class RuleGPythonProgramJoinsAnArgvItemToAString(Base):
     run_case = RuleGLiteralFolderVariableBeforeALastPartGlob.run_case
 
     def cwds(self):
-        return ("/tmp", os.path.join(self.home, ".claude", "state", "lanes", "lane-x"))
+        return (os.path.join(self.home, ".claude", "state", "lanes", "lane-x"), os.path.join(self.home, ".claude", "state", "lanes", "lane-x", "work"))
 
     def test_the_whole_band_json_check_after_three_git_show_lines_is_allowed(self):
         cmd = ("S=@FH@/.claude/state/lanes/lane-x/scratch; P=src/game/performance/count-me-in.json\n"
