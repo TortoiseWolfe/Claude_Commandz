@@ -1033,6 +1033,45 @@ def _fold_message_heredocs(command):
 _BODY = object()  # stands for a heredoc's body among the statements _resolve_vars reads
 
 
+def _group_chars(text):
+    """`text` with what cannot start a group or a substitution left out: everything inside single quotes, and inside double quotes everything but a backtick, `$(` and `${`.
+    A `(`, `)`, `{` or `}` in the quoted text of `python3 -c "print({1: (2, 3)})"` is a letter the child program reads, not a subshell of this shell (2 Dec 2026, the album-doctor
+    lane: a json program in a python3 -c ended the wall's trust in every variable set before it, `cd $RO` then landed nowhere, and the call was refused as a change to the wall).
+    The text is returned as written when a quote is left open, or when it holds `$'` or `$"` (their quoting rules differ), so a doubt keeps the stricter reading."""
+    if "$'" in text or '$"' in text:
+        return text
+    out, i, n, quote = [], 0, len(text), ""
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            i += 1
+        elif c == "\\" and i + 1 < n:  # outside quotes the escaped character stays in the text; inside double quotes it is a letter
+            if not quote:
+                out.append(text[i:i + 2])
+            i += 2
+        elif quote == '"':
+            if c == '"':
+                quote = ""
+                i += 1
+            elif c == "`":
+                out.append(c)
+                i += 1
+            elif c == "$" and text[i + 1:i + 2] in ("(", "{"):
+                out.append(text[i:i + 2])
+                i += 2
+            else:
+                i += 1
+        elif c in "'\"":
+            quote = c
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return text if quote else "".join(out)
+
+
 def _resolve_vars(command, in_groups=False):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
     statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
@@ -1115,7 +1154,7 @@ def _resolve_vars(command, in_groups=False):
         if m:
             known[m.group(1)] = m.group(2)
         else:
-            if _UNSEEN_REBIND.search(text) or not _first_word_is_child_only(text) or re.search(r"[(){}`]", text):
+            if _UNSEEN_REBIND.search(text) or not _first_word_is_child_only(text) or re.search(r"[(){}`]", _group_chars(text)):
                 # a sourced file, eval, read, `<(`, a trap, an alias, or a call to something that is no plain program (a function) can set any
                 # variable without naming it: nothing known is trusted past here
                 known.clear()
@@ -1125,7 +1164,7 @@ def _resolve_vars(command, in_groups=False):
                 # ${NAME:=..}, declare -n, read, export and every other form leave a bare mention behind and drop it
                 if re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", text)):
                     del known[name]
-        if _BLOCK_START.match(text) or re.search(r"[(){}`]", text):
+        if _BLOCK_START.match(text) or re.search(r"[(){}`]", _group_chars(text)):
             collecting = False
         out.append(s + sep)
     out.append(tail)  # as written: a heredoc's child shell never sees a variable the parent did not export
