@@ -248,6 +248,31 @@ class Review399(base.Fixture):
         self.allowed("sed -n 's/a/b/w /dev/stdout' x.txt")
         self.allowed("sed 'w @H@/.claude/state/lanes/2026-11-27-rule-g/out.txt' x.txt")
 
+    def test_finding3_a_sed_command_after_a_separator_inside_quotes_is_read_with_the_quotes(self):
+        wall = os.path.join(self.home, ".claude", "no-ai-wall")
+        for q in ("'", '"'):
+            for sep in (";", "\n"):
+                self.refused("cd %s; sed -n %sp%sw settings.json%s f" % (wall, q, sep, q))
+                self.refused("cd %s; sed -n %sp%sw no_ai_wall.py%s f" % (wall, q, sep, q))
+                self.refused("cd %s; sed -n -e %s1p%sr no_ai_wall.py%s f" % (wall, q, sep, q))
+                self.refused("cd %s; sed %sp%sw $OUT%s f" % (wall, q, sep, q))
+                self.refused("sed %sp%sw ${OUT}/a%s f" % (q, sep, q))
+                self.refused("cd $UNSET; sed %sp%sw out.txt%s f" % (q, sep, q))
+                self.refused("sed %sp%sw %s/no_ai_wall.py%s f" % (q, sep, wall, q))
+            self.refused("cd %s; sed -n %sp;p;w settings.json%s f" % (wall, q, q))
+            self.refused("cd %s; sed %ss/a/b/;w settings.json%s f && echo ok" % (wall, q, q))
+        # inside a quoted sh -c, where the quote is closed only by the outer text
+        self.refused("cd %s; sh -c 'sed \"p;w settings.json\" f'" % wall)
+        self.refused("sh -c 'cd %s; sed \"p;w settings.json\" f'" % wall)
+        # the plain forms and the sing-engine copy loop stay allowed
+        self.allowed("sed -n 's/a/b/p' x.txt")
+        self.allowed("sed -n 'p;p' x.txt")
+        self.allowed("sed -n \"1p;2p\" x.txt")
+        self.allowed("cd %s; sed -n 'p;p' x.txt" % wall)
+        self.allowed("sh -c 'cd @H@/.claude/state/lanes/2026-11-27-rule-g; sed -n p x.txt'")
+        self.allowed("cd @H@/.claude/state/lanes/2026-11-27-rule-g; sed -n 'p;w out.txt' x.txt")
+        self.allowed("L=@H@/.claude/state/lanes/2026-12-01-sing-engine/k14; mkdir -p $L/r; for N in a b; do cp $N/x.json $L/r/$N/; done")
+
     def test_finding2_a_written_list_file_handed_to_a_program_that_runs_its_input_is_the_wide_reading(self):
         home_entry = os.path.join(self.home, "Documents", "coopdata")
         os.makedirs(home_entry, exist_ok=True)

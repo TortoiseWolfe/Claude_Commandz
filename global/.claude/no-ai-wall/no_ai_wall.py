@@ -2849,7 +2849,9 @@ def bash_writes_guarded(command, cwd):
         return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a) or rebound_in_guarded_folder(a)
 
     command = _quoted_text_as_text(command)  # a `>` inside the quoted pattern of a grep, or in a cat heredoc's body, is text
-    for seg in _segments(command.replace(">|", ">")):  # `>|` is a plain redirect; the pipe split would cut it in two
+    seg_text = command.replace(">|", ">")  # `>|` is a plain redirect; the pipe split would cut it in two
+    for seg_a, seg_b in _segment_spans(seg_text):
+        seg = seg_text[seg_a:seg_b]
         for m in _REDIRECT.finditer(seg):
             tgt = m.group(1).strip("'\"")
             if unknown(tgt) or _touches(tgt, cur or start, []):
@@ -2932,7 +2934,10 @@ def bash_writes_guarded(command, cwd):
         if _INLINE_PROGRAM.match(prog) and any(a in ("-c", "-e", "-r", "-E", "--eval") for a in args):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
-        if prog in ("sed", "gsed") and any(lost(n) or "$" in _HOME_VAR.sub("", n) or "`" in n or _touches(n, base, places, folders=True) for a in args for n in _sed_file_names(a)):
+        sed_args, sed_unreadable = _sed_reader(seg_text, seg_a, seg, args) if prog in ("sed", "gsed") else (args, False)
+        if prog not in ("sed", "gsed") and _sed_inside_an_open_quote(seg_text, seg_a, seg):
+            return True  # `sh -c 'sed "p;w x" f'`: the quote is closed only by text the split cut away, so the sed script inside it is never read as a sed command's arguments
+        if prog in ("sed", "gsed") and (sed_unreadable or any(lost(n) or "$" in _HOME_VAR.sub("", n) or "`" in n or _touches(n, base, places, folders=True) for a in sed_args for n in _sed_file_names(a))):
             return True  # a sed script that reads or writes a file (r, R, w, W, e, s///w) names a guarded one, or one that cannot be resolved here (relative in an unknown folder, a $VAR, `..`): PR 417 review
         if prog == "mv" and _wall_file_into_unresolved(operands, _copy_targets(prog, args) or operands[-1:], True):
             return True
@@ -2946,6 +2951,18 @@ def bash_writes_guarded(command, cwd):
 
 def _segments(command):
     return [seg for seg in re.split(r"\|\||&&|[;|&\n]", command) if seg.strip()]
+
+
+def _segment_spans(command):
+    """The same pieces as _segments, each as (start, end) in the text, so a caller can read past a cut that fell inside a quote."""
+    out, pos = [], 0
+    for m in re.finditer(r"\|\||&&|[;|&\n]", command):
+        if command[pos:m.start()].strip():
+            out.append((pos, m.start()))
+        pos = m.end()
+    if command[pos:].strip():
+        out.append((pos, len(command)))
+    return out
 
 
 _PY_RUN_OPTIONS = ("-I", "-B", "-s", "-S", "-u")  # the only options a run of a listed Python file may carry: none can name code, a module or another file to run. -E is left out: bash_writes_guarded reads it as another interpreter's inline-code option, and -I already covers it
@@ -3177,6 +3194,62 @@ _SED_RUNS_OR_OPENS = re.compile(r"(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][ \t]+\S|(?:^|[
                                 r"|[/#|,:@][gIiMmp0-9]*[ew][gIiMmp0-9]*(?:[/~.$ \t]\S|\s*$)")
 _AWK_RUNS_OR_OPENS = re.compile(r"\b(?:system|getline|popen)\b|[|<>]|@include")
 _SED_COMMAND_LETTERS = "ewrEWR"
+
+
+def _statement_end(text, start):
+    """Where the statement that begins at start ends: the first ; & | or newline outside quotes. None when a quote is never closed."""
+    q, i, n = None, start, len(text)
+    while i < n:
+        c = text[i]
+        if q:
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"':
+                i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "\\":
+            i += 1
+        elif c in ";&|\n":
+            return i
+        i += 1
+    return None if q else n
+
+
+def _sed_reader(text, start, seg, args):
+    """-> (the sed arguments to read for file names, True when they cannot be read and the command must be refused). _segments and _words cut at ; & | and newline INSIDE
+    quotes, so `sed -n 'p;w settings.json' f` arrives as `sed -n 'p` and `w settings.json' f`, and the file name was never read (third review of PR 417). When the piece
+    holds a quote that is not closed, the statement is read again with the quotes honoured (shlex, from the start of the piece to the first ; & | or newline outside
+    quotes) and the arguments of its sed word are returned. A statement that cannot be read that way (a quote never closed, shlex refuses it) is refused when its text holds
+    a sed r / R / w / W / e command or an s///w flag anywhere after the start of the piece, and passes otherwise."""
+    try:
+        shlex.split(seg)
+        return args, False  # every quote in the piece is closed: it is not a cut made inside a quote
+    except ValueError:
+        pass
+    end = _statement_end(text, start)
+    if end is not None:
+        try:
+            words = shlex.split(text[start:end])
+        except ValueError:
+            words = None
+        if words is not None:
+            idx = next((i for i, w in enumerate(words) if os.path.basename(w) in ("sed", "gsed")), None)
+            if idx is not None:
+                return words[idx + 1:], False
+    return args, bool(_SED_RUNS_OR_OPENS.search(text[start:]))
+
+
+def _sed_inside_an_open_quote(text, start, seg):
+    """True when this piece (a command other than sed) holds a quote the split left open and the rest of the text, from the piece on, has a sed word and a sed r / R / w / W / e
+    command or s///w flag: the sed script is inside that quote (third review of PR 417), so it is refused rather than guessed at."""
+    try:
+        shlex.split(seg)
+        return False
+    except ValueError:
+        pass
+    rest = text[start:]
+    return bool(re.search(r"\b(?:sed|gsed)\b", rest) and _SED_RUNS_OR_OPENS.search(rest))
 
 
 def _sed_file_names(script):
