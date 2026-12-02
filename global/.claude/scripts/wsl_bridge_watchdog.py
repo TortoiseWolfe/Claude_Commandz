@@ -50,7 +50,7 @@ ORDER = 7  # 2**7 pages = 512 KB, the vmbus ring allocation
 MIN_BLOCKS = int(os.environ.get("WSL_BRIDGE_MIN_BLOCKS", "200"))  # order-7 equivalents (100 MB). Healthy ~3500, failing 0.
 COMPACT_ONLY_MIN_FREE_KB = 2 * 1024 * 1024
 HEAL_GAP_S = 300  # never heal twice inside five minutes ...
-BACKOFF_MAX_S = 3600  # ... and after each heal that does not bring the bridge back the gap doubles, up to an hour (1 Dec 2026, see below)
+BACKOFF_MAX_S = 3600  # ... and after each heal that does not bring the bridge back the gap doubles, up to an hour (1 Dec 2026, see the module docstring)
 ALERT_GAP_S = 1800  # a standing failure re-wakes the hub at most every half hour
 IMAGE = "alpine:3"
 
@@ -485,7 +485,7 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
                 write_alert(sd, t, "wsl bridge watchdog: cannot reach root to re-apply the memory reserve (docker and wsl.exe -u root both failed; the 15-minute root check, wsl_root_check.py, re-applies it without interop)")
 
     # A low block count starts a heal, but it is not proof the bridge is down (19 Oct 9:27 PM: 7 blocks at one instant, cmd.exe still
-    # answered in 0.05 s): only the probe decides whether the hub is woken. Inside the heal gap the probe decides whether to heal anyway.
+    # answered in 0.05 s): only the probe decides whether the hub is woken. Inside the heal gap nothing is healed: a down bridge backs off (the gap doubles after each failed heal) and a probe that answers resets the streak.
     low = before < MIN_BLOCKS
     steps, route, after, probe_ok, root_failed = [], "none", buddy, None, False
     churn = ""

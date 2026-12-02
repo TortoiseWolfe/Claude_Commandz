@@ -361,9 +361,19 @@ class Watchdog(unittest.TestCase):
 
     def test_dry_run_does_not_touch_the_streak(self):
         box = self.downed()
-        before = os.path.exists(os.path.join(self.sd, "heal-streak"))
+        path = os.path.join(self.sd, "heal-streak")
+        with open(path, "w") as f:
+            f.write("2\n")
         self.go(box, "--dry-run", probe=False, dt=wd.HEAL_GAP_S * 10)
-        self.assertEqual(os.path.exists(os.path.join(self.sd, "heal-streak")), before)
+        with open(path) as f:
+            self.assertEqual(f.read().strip(), "2")
+
+    def test_a_probe_that_answers_inside_the_gap_resets_the_streak(self):
+        box = self.downed()
+        path = os.path.join(self.sd, "heal-streak")
+        self.assertTrue(os.path.exists(path))
+        self.go(box, probe=True, dt=120)
+        self.assertFalse(os.path.exists(path))
 
     def test_the_alert_names_what_is_filling_the_cache(self):
         box = Box(effects={"drop_caches": (PARTIAL, LOW_FREE)})
