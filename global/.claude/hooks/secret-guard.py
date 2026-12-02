@@ -4068,6 +4068,24 @@ def _clean_dot_ends(text, raw, bare=None):
     return ends
 
 
+# 2 Dec 2026 (a refused scratch probe, for k in escq dq alias; do docker run -v "$PWD":/w:ro img sh -c ".."; done): a definer word that is one plain word of a for-loop word list
+# ("for NAME in w1 w2 ..; do") is data, handed to the loop variable and nothing else. Only the wide trigger reads it so; a loop variable used as a command word ($k x=y) is
+# still caught by OPTION_SETTER, and an alias, eval or source used as a command is no list word. Plain word: letters, digits and . / : = @ % + , - _ ; no $, quote, backtick,
+# brace, bracket, glob character, ; & | ( ) < > or newline anywhere in the list (a list that holds any of them is not excused, so a substitution in it is still read).
+_FOR_LIST_HEAD = re.compile(r"(?:^|[;&|\n({]|(?<![\w.-])(?:do|then|else)\s)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in((?:[ \t]+[\w./:=@%+,-]+)*)[ \t]*$")
+_FOR_LIST_TAIL = re.compile(r"((?:[ \t]+[\w./:=@%+,-]+)*)[ \t]*(?:;|\n)[ \t\n]*do(?![\w-])")
+
+
+def _is_for_list_word(text, m):
+    """True when the ALIAS_DEFINER match m is a whole plain word inside the word list of a for loop (see above)."""
+    word = m.group(0)
+    if not re.fullmatch(r"[\w.-]+", word):
+        return False  # a dot-source, an rc file name: not a plain word
+    if m.start() == 0 or text[m.start() - 1] not in " \t":
+        return False  # a list word starts after a blank
+    return bool(_FOR_LIST_HEAD.search(text[:m.start()]) and _FOR_LIST_TAIL.match(text, m.end()))
+
+
 def _alias_definer_hit(text, raw=None, bare=None):
     """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
     simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
@@ -4079,6 +4097,8 @@ def _alias_definer_hit(text, raw=None, bare=None):
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
     for m in matches:
+        if _is_for_list_word(text, m):
+            continue
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
             if _dot_pos(m) + 1 in clean:
                 continue

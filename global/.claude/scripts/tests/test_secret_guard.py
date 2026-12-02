@@ -5870,5 +5870,89 @@ class RuleGPythonProgramJoinsAnArgvItemToAString(Base):
                 self.assertEqual(r[0], "G", cmd)
 
 
+class RuleGAliasWordInForList(Base):
+    """2 Dec 2026, a refused scratch probe of the wall lane: for k in escq dq alias; do docker run -v "$PWD":/w:ro img sh -c "..$k.."; done. The word alias in a for-loop
+    word list is data (the loop only hands it to $k as an argument), yet it read as a way to define an alias, so the wide glob-option reading refused the "$PWD" mount.
+    A plain word of a for list is no definer; an alias, eval or source used as a command, or a loop variable used as a command word, stays one."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, "repos", "w1"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd):
+        cwd = os.path.join(self.home, "repos", "w1")
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    LOOP = ('S=/tmp/dbg5.py && for k in escq dq alias; do echo == $k; timeout 100 docker run --rm --name w417-p-$k -v "$PWD":/w:ro -v "$S":/dbg.py:ro '
+            '-e HOME=/h python:3.13-slim sh -c "mkdir -p /h/.claude/no-ai-wall; python3 /dbg.py $k 2>&1 | tail -6 | cut -c1-230"; done')
+    BODY = 'docker run --rm -v "$PWD":/w:ro img sh -c "ls $k"'
+
+    def test_the_refused_docker_loop_is_allowed(self):
+        self.assertIsNone(self.run_case(self.LOOP))
+
+    def test_a_definer_word_inside_a_for_word_list_is_allowed(self):
+        for words in ("a alias", "alias", "alias b", "eval", "source x", "expand_aliases", "BASH_ENV"):
+            for sep in ("; do ", "\ndo "):
+                cmd = "for k in %s%s%s; done" % (words, sep, self.BODY)
+                with self.subTest(cmd):
+                    self.assertIsNone(self.run_case(cmd))
+
+    def test_a_real_definer_command_stays_refused(self):
+        for cmd in ('alias x=y; for k in a; do ' + self.BODY + '; done',
+                    'for k in a; do alias x=y; ' + self.BODY + '; done',
+                    'for k in a; do eval "$k"; ' + self.BODY + '; done',
+                    'for k in a; do source ~/x; ' + self.BODY + '; done',
+                    'for k in alias; do alias x=y; ' + self.BODY + '; done',
+                    'for k in a; do ' + self.BODY + '; done; alias x=y',
+                    'for k in a alias; do ' + self.BODY + '; done; eval "$1"'):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_loop_word_used_as_a_command_stays_refused(self):
+        for cmd in ('for k in alias; do $k x=y; ' + self.BODY + '; done',
+                    'for k in alias; do ${k} x=y; ' + self.BODY + '; done',
+                    'for k in alias eval; do $k "$PWD"; ' + self.BODY + '; done'):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_definer_word_that_is_not_a_plain_for_word_stays_refused(self):
+        for cmd in ('for k in a; alias x=y; do ' + self.BODY + '; done',
+                    'for k in $(alias x=y) b; do ' + self.BODY + '; done',
+                    'for k in `alias x=y` b; do ' + self.BODY + '; done',
+                    'for k in a\nalias x=y\ndo ' + self.BODY + '; done',
+                    'echo for k in; alias x=y; do ' + self.BODY,
+                    'for k in a b; do alias x=y\ndone; ' + self.BODY):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_the_token_folder_stays_refused_beside_an_alias_word(self):
+        for cmd in ('for k in alias; do cat @FH@/.config/afa/gmail/token.json; done',
+                    'for k in alias; do shopt -s dotglob; cat @FH@/.config/afa/g*/token.json; done',
+                    'for k in alias; do docker run --rm -v @FH@/.config/afa/gmail:/w:ro img sh -c "cat /w/token.json"; done'):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
