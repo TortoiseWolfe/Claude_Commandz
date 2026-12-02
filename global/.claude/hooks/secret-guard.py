@@ -761,6 +761,17 @@ LOOP_KEYWORDS = {"do", "then", "else"}  # shell keywords that stand where a comm
 SEARCH_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}  # programs whose words after the name are a pattern and files, never shell assignments
 
 
+def _name_rebindable(text):
+    """True when the whole command text could change what a command name means: a function definition, an alias, eval, source, a startup file, export, hash, enable,
+    a PATH or ENV assignment, a variable as the command word, or a quote that can shift. Empty text (no whole command known) counts as rebindable, so the exemption for
+    the words after a search program is off whenever the caller did not say what the command was."""
+    if not text:
+        return True
+    bare = re.sub(r"[\"'\\]", "", text)
+    return bool(ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(text) or _echo_shadowed(text) or VARIABLE_COMMAND_WORD.search(bare) or NAME_SHADOW.search(bare)
+                or QUOTE_SHIFTER.search(text) or FUNCTION_DEFINITION.search(text) or re.search(r"(?<![\w.-])(?:declare|typeset|readonly|local)(?![\w-])", bare))
+
+
 def _command_index(words):
     """Index of the command word: past NAME=value words and the command and builtin prefixes (with their options)."""
     i = 0
@@ -1261,7 +1272,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         # (a word after a plain search program is its pattern or its file, never an assignment: grep -o 'lane=[a-z-]*' file is the text lane= and a class, and [a-z]* can
         # match afa or gmail. The hub's grep of the notes list was refused for that on 1 Dec 2026, after e132429 went live. Only the search programs are exempt; any other
         # command word, env, export, declare, sh -c and the rest, still has its NAME=value words judged as before.)
-        pattern_arg = i > ci and os.path.basename(words[ci]).lstrip("({!") in SEARCH_PROGRAMS
+        # (blind review of PR 419: not when the command text can rebind the name grep, a function grep() { export "$1"; } or an alias or an eval, as that makes every word after
+        # grep an assignment again, so the exemption is off whenever the whole command holds one of the detectors the quote-blind reading is switched on by)
+        pattern_arg = i > ci and os.path.basename(words[ci]).lstrip("({!") in SEARCH_PROGRAMS and not _name_rebindable(_command_text)
         if re.match(r"[A-Za-z_]\w*=", w) and after_eq and not pattern_arg and not after_eq.startswith(("/", "~", "$")) and GMAIL_GLOB.search(after_eq) \
                 and any(GMAIL_GLOB.search(piece) and from_bases(piece) for piece in (after_eq.split() or [after_eq])):
             return True
