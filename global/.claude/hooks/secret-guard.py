@@ -5,6 +5,7 @@ stdin: {"tool_name": ..., "tool_input": {...}}
 block: reason on stderr, exit 2.  allow: exit 0.  internal error: allow + log.
 The reason never echoes a matched secret.
 """
+import bisect
 import fnmatch
 import glob
 import importlib.util
@@ -4072,18 +4073,40 @@ def _clean_dot_ends(text, raw, bare=None):
 # ("for NAME in w1 w2 ..; do") is data, handed to the loop variable and nothing else. Only the wide trigger reads it so; a loop variable used as a command word ($k x=y) is
 # still caught by OPTION_SETTER, and an alias, eval or source used as a command is no list word. Plain word: letters, digits and . / : = @ % + , - _ ; no $, quote, backtick,
 # brace, bracket, glob character, ; & | ( ) < > or newline anywhere in the list (a list that holds any of them is not excused, so a substitution in it is still read).
-_FOR_LIST_HEAD = re.compile(r"(?:^|[;&|\n({]|(?<![\w.-])(?:do|then|else)\s)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in((?:[ \t]+[\w./:=@%+,-]+)*)[ \t]*$")
-_FOR_LIST_TAIL = re.compile(r"((?:[ \t]+[\w./:=@%+,-]+)*)[ \t]*(?:;|\n)[ \t\n]*do(?![\w-])")
+_FOR_HEAD = re.compile(r"(?:^|[;&|\n({]|(?<![\w.-])(?:do|then|else)\s)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in(?=[ \t])")  # a for header at a command start (not after an assignment word)
+_FOR_PLAIN_RUN = re.compile(r"[ \t\w./:=@%+,-]*")  # blanks and plain word characters: the only characters a list may hold
+_FOR_LIST_END = re.compile(r"[ \t]*(?:;|\n)[ \t\n]*do(?![\w-])")
+_FOR_LIST_WORDS = frozenset({"alias", "BASH_ALIASES", "eval", "source", "expand_aliases", "BASH_ENV"})
 
 
-def _is_for_list_word(text, m):
-    """True when the ALIAS_DEFINER match m is a whole plain word inside the word list of a for loop (see above)."""
-    word = m.group(0)
-    if not re.fullmatch(r"[\w.-]+", word):
-        return False  # a dot-source, an rc file name: not a plain word
-    if m.start() == 0 or text[m.start() - 1] not in " \t":
-        return False  # a list word starts after a blank
-    return bool(_FOR_LIST_HEAD.search(text[:m.start()]) and _FOR_LIST_TAIL.match(text, m.end()))
+def _for_list_spans(text):
+    """The (start, end) offsets of each for-loop word list in text that is plain and closed by ; or a newline and then do. One linear pass: after a header the plain run is
+    read once and the search goes on from its end (a header inside that run ends at the same place, so it would give the same answer)."""
+    spans, pos = [], 0
+    while True:
+        head = _FOR_HEAD.search(text, pos)
+        if not head:
+            return spans
+        end = _FOR_PLAIN_RUN.match(text, head.end()).end()
+        if _FOR_LIST_END.match(text, end):
+            spans.append((head.end(), end))
+        pos = max(end, head.end() + 1)
+
+
+def _for_list_excused(text, raw, matches):
+    """The ALIAS_DEFINER matches that are one whole plain word in such a list, and only when the command as typed holds a for header of its own (text is usually the
+    typed command with its quotes and backslashes removed; a quote-joined fo'r' is no keyword, so a header made only by that removal excuses nothing)."""
+    if not any(m.group(0) in _FOR_LIST_WORDS for m in matches) or not _FOR_HEAD.search(raw):
+        return set()
+    spans = _for_list_spans(text)
+    excused = set()
+    for i, m in enumerate(matches):
+        if m.group(0) not in _FOR_LIST_WORDS or m.start() == 0 or text[m.start() - 1] not in " \t" or (m.end() < len(text) and text[m.end()] not in " \t;\n"):
+            continue
+        k = bisect.bisect_right(spans, (m.start(), len(text) + 1)) - 1
+        if k >= 0 and spans[k][0] <= m.start() and m.end() <= spans[k][1]:
+            excused.add(i)
+    return excused
 
 
 def _alias_definer_hit(text, raw=None, bare=None):
@@ -4096,8 +4119,9 @@ def _alias_definer_hit(text, raw=None, bare=None):
     if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
-    for m in matches:
-        if _is_for_list_word(text, m):
+    for_words = _for_list_excused(text, raw, matches)
+    for i, m in enumerate(matches):
+        if i in for_words:
             continue
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
             if _dot_pos(m) + 1 in clean:

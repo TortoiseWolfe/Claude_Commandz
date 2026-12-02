@@ -5953,6 +5953,27 @@ class RuleGAliasWordInForList(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    def test_a_for_header_made_only_by_removing_quotes_excuses_nothing(self):
+        # Security review of PR 425: the header must be there as typed, not made by the quote removal (fo'r' is no keyword).
+        for cmd in ("fo'r' k in alias; do " + self.BODY + "; done",
+                    "f\\or k in alias; do " + self.BODY + "; done",
+                    "for k i'n' alias; do " + self.BODY + "; done",
+                    "X=1 for k in alias; do " + self.BODY + "; done",
+                    "echo for k in alias; do " + self.BODY + "; done"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_many_for_headers_and_definer_words_stay_fast(self):
+        # Security review of PR 425: the check must grow with the length of the command, not with matches x length.
+        for unit in ("for k in alias; do ", "for k in alias alias alias ", "alias ", "for k in a b c "):
+            cmd = (unit * 4000) + self.BODY
+            with self.subTest(unit):
+                t0 = time.monotonic()
+                self.run_case(cmd)
+                self.assertLess(time.monotonic() - t0, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
