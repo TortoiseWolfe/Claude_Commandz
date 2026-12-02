@@ -388,6 +388,18 @@ if ! ri_flagged "$TMP/ri-out11" && ! ri_flagged "$TMP/ri-out12" && ! ri_flagged 
    && ri_flagged "$TMP/ri-out15" && ri_flagged "$TMP/ri-out16" && ri_flagged "$TMP/ri-out17"; then
   echo "ok   a multi-file cp, cp -a src/. dst/, a ! command (plain or in parentheses) pass; a stray ! in prose and install.python do not"
 else echo "FAIL ready-to-install forms: multi=$(cat "$TMP/ri-out11") cp-a=$(cat "$TMP/ri-out12") bang=$(cat "$TMP/ri-out13") paren=$(cat "$TMP/ri-out14") done!=$(cat "$TMP/ri-out15") spaced=$(cat "$TMP/ri-out16") py=$(cat "$TMP/ri-out17")"; failures=$((failures + 1)); fi
+# 2 Dec 2026: the house style puts a space after the ! ("! bash ~/x/go-wall.sh"); the lane's own line 1 was flagged for it.
+ri_try 'READY TO INSTALL 425 at 43227a6: Jonathan types ! bash ~/x/go-wall.sh on the tower; read RESULT: PASS' "$TMP/ri-out21"
+ri_try 'READY TO INSTALL merged; type ! python3 -I ~/x/go.py and read PASS' "$TMP/ri-out22"
+ri_try 'READY TO INSTALL merged; type `! bash $HOME/x/a.sh` and read PASS' "$TMP/ri-out23"
+ri_try 'READY TO INSTALL merged; type !bash ~/x/a.sh and read PASS' "$TMP/ri-out24"
+ri_try 'READY TO INSTALL Done! The change is merged' "$TMP/ri-out25"
+ri_try 'READY TO INSTALL merged ! go ahead and install it' "$TMP/ri-out26"
+ri_try 'READY TO INSTALL merged ! The script is ready' "$TMP/ri-out27"
+if ! ri_flagged "$TMP/ri-out21" && ! ri_flagged "$TMP/ri-out22" && ! ri_flagged "$TMP/ri-out23" && ! ri_flagged "$TMP/ri-out24" \
+   && ri_flagged "$TMP/ri-out25" && ri_flagged "$TMP/ri-out26" && ri_flagged "$TMP/ri-out27"; then
+  echo "ok   a ! with one space before its program word and a path passes; !bash with no space passes; 'Done! The' and '! go ahead' are not commands"
+else echo "FAIL ready-to-install spaced bang: spaced=$(cat "$TMP/ri-out21") py=$(cat "$TMP/ri-out22") tick=$(cat "$TMP/ri-out23") nospace=$(cat "$TMP/ri-out24") done=$(cat "$TMP/ri-out25") go=$(cat "$TMP/ri-out26") the=$(cat "$TMP/ri-out27")"; failures=$((failures + 1)); fi
 # The same bad line is named once, even across a re-armed watcher; the note says what a good line holds.
 rm -f "$rl_dir"/.readyinstall-*; : > "$SEND_LOG"; printf 'READY TO INSTALL merged, go\n' > "$su_rep"; su_again "$TMP/ri-out9"; ri_sent=$(cat "$SEND_LOG"); su_again "$TMP/ri-out10"   # su_again empties the send log first, so the first note is kept here
 if ri_flagged "$TMP/ri-out9" && ! ri_flagged "$TMP/ri-out10" && [ ! -s "$SEND_LOG" ] && [ "$(printf '%s\n' "$ri_sent" | wc -l)" = 1 ] && printf '%s' "$ri_sent" | grep -q 'names the one command' && printf '%s' "$ri_sent" | grep -q 'verdict'; then
