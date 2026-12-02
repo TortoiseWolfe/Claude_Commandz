@@ -5080,6 +5080,48 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
                 with self.subTest(before + cmd[-50:]):
                     self.refused(before + cmd)
 
+    def test_an_awk_program_before_a_python_script_at_a_variable_folder_is_not_a_command_word(self):
+        # band-tracks n7 (1 Dec 2026): a merge-conflict step listed each hunk with awk '/^<<<<<<< /{p=1} p{print NR": "substr($0,1,200)} /^>>>>>>> /{p=0; print "----"}', wrote
+        # the three merge stages with git show :1: :2: :3: into a scratch folder, and ran python3 -I $S/jsonmerge.py there. The python word on a script at $S/..., with S one
+        # literal folder, was read as "something that may run a shell", so the awk program was never blanked and its p{print ..} was taken for a command word built at run time
+        awk = "awk '/^<<<<<<< /{p=1} p{print NR\": \"substr($0,1,200)} /^>>>>>>> /{p=0; print \"----\"}'"
+        loop = "for f in tests/a.test.js tests/b.test.js; do echo \"=== $f\"; %s $f; done; " % awk
+        scratch = "S=/tmp/sp-n7/scratch; git show :1:src/x.json > $S/b.json; git show :2:src/x.json > $S/o.json; git show :3:src/x.json > $S/t.json; "
+        for before in ("", "cd @FH@/repos/w1 && "):
+            for cmd in (loop + scratch + "python3 -I $S/jsonmerge.py $S/b.json $S/o.json $S/t.json $S/m.json",
+                        loop + scratch + "python3 $S/sub/merge-two.py $S/b.json",
+                        awk + " f.js; S=/tmp/sp-n7; python3 -I $S/jm.py"):
+                with self.subTest(before + cmd[-60:]):
+                    self.assertIsNone(self.run_case(before + cmd))
+        # what is not one literal folder stays as it was: a variable assigned twice or from a substitution, an IFS, a flag spelled by the variable, a name that is no script
+        glob = "cd @FH@; cat */*/*/token.json"
+        for before in ("", "cd @FH@/repos/w1 && "):
+            for cmd in (awk + " f.js; S=/tmp/a; S=/tmp/b; python3 -I $S/jm.py; " + glob,
+                        awk + " f.js; S=$(pwd); python3 -I $S/jm.py; " + glob,
+                        awk + " f.js; IFS=/; S=/tmp/a; python3 -I $S/jm.py; " + glob,
+                        awk + " f.js; S=-c; python3 -I $S/jm.py; " + glob,
+                        awk + " f.js; S=/tmp/a; python3 -I $S/jm; " + glob,
+                        awk + " f.js; S=/tmp/a; python3 -I $S/../jm.py; " + glob,
+                        awk + " f.js; python3 -I $S/jm.py; " + glob,
+                        loop + scratch + "python3 -I $S/jsonmerge.py a b; cd @FH@; shopt -s dotglob; cat */*/*/token.json",
+                        loop + scratch + "python3 -I $S/jsonmerge.py a b; A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json",
+                        loop + scratch + "cat @FH@/.config/afa/gmail/token.json"):
+                with self.subTest(before + cmd[-60:]):
+                    self.refused(before + cmd)
+        # security review of PR 415 (MEDIUM): the variable's value is used wherever the one assignment stands (after the python call, in a subshell, in a function body,
+        # behind eval or source, in quoted text). That cannot reach a token read: the exemption only says the python child cannot change this shell's options, which is
+        # true whatever S holds at run time, so a real read of the token folder after any of these shapes is still refused
+        for before in ("", "cd @FH@/repos/w1 && "):
+            for assign in ("python3 -I $S/jm.py a; S=/tmp/a",
+                           "(S=/tmp/a); python3 -I $S/jm.py a",
+                           "f() { S=/tmp/a; }; python3 -I $S/jm.py a; f",
+                           "eval 'S=/tmp/a'; python3 -I $S/jm.py a",
+                           "source ./env.sh; S=/tmp/a; python3 -I $S/jm.py a",
+                           "echo 'S=/tmp/a'; python3 -I $S/jm.py a"):
+                for read in ("cd @FH@; shopt -s dotglob; cat */*/*/token.json", "cat @FH@/.config/afa/gmail/token.json"):
+                    with self.subTest(before + assign[:40] + " / " + read[-30:]):
+                        self.refused(before + awk + " f.js; " + assign + "; " + read)
+
     def test_a_shell_given_a_program_and_a_function_body_are_read_as_code(self):
         # the security review of 8b56f54: a quoted program of bash -c, and the body of function NAME { ... } (no ( ) in front of the brace), run a built cd word too
         built = "A=c;B=d;$A$B; shopt -s dotglob; cat */*/*/token.json"
