@@ -5,6 +5,7 @@ stdin: {"tool_name": ..., "tool_input": {...}}
 block: reason on stderr, exit 2.  allow: exit 0.  internal error: allow + log.
 The reason never echoes a matched secret.
 """
+import bisect
 import fnmatch
 import glob
 import importlib.util
@@ -2568,7 +2569,7 @@ FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[
 _PAREN_RUN_1 = r"(?:\([^()]*\)|[^()])*"
 _PAREN_RUN_2 = r"(?:\(" + _PAREN_RUN_1 + r"\)|[^()])*"
 OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])(?:(?<!\$\()\(|\((?!" + _PAREN_RUN_2 + r"\)\)))|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
-                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"
+                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"  # command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
 
@@ -4092,6 +4093,46 @@ def _clean_dot_ends(text, raw, bare=None):
     return ends
 
 
+# 2 Dec 2026 (a refused scratch probe, for k in escq dq alias; do docker run -v "$PWD":/w:ro img sh -c ".."; done): a definer word that is one plain word of a for-loop word list
+# ("for NAME in w1 w2 ..; do") is data, handed to the loop variable and nothing else. Only the wide trigger reads it so; a loop variable used as a command word ($k x=y) is
+# still caught by OPTION_SETTER, and an alias, eval or source used as a command is no list word. Plain word: letters, digits and . / : = @ % + , - _ ; no $, quote, backtick,
+# brace, bracket, glob character, ; & | ( ) < > or newline anywhere in the list (a list that holds any of them is not excused, so a substitution in it is still read).
+_FOR_HEAD = re.compile(r"(?:^|[;&|\n({]|(?<![\w.-])(?:do|then|else)\s)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in(?=[ \t])")  # a for header at a command start (not after an assignment word)
+_FOR_PLAIN_RUN = re.compile(r"[ \t\w./:=@%+,-]*")  # blanks and plain word characters: the only characters a list may hold
+_FOR_LIST_END = re.compile(r"[ \t]*(?:;|\n)[ \t\n]*do(?![\w-])")
+_FOR_LIST_WORDS = frozenset({"alias", "BASH_ALIASES", "eval", "source", "expand_aliases", "BASH_ENV"})
+
+
+def _for_list_spans(text):
+    """The (start, end) offsets of each for-loop word list in text that is plain and closed by ; or a newline and then do. One linear pass: after a header the plain run is
+    read once and the search goes on from its end (a header inside that run ends at the same place, so it would give the same answer)."""
+    spans, pos = [], 0
+    while True:
+        head = _FOR_HEAD.search(text, pos)
+        if not head:
+            return spans
+        end = _FOR_PLAIN_RUN.match(text, head.end()).end()
+        if _FOR_LIST_END.match(text, end):
+            spans.append((head.end(), end))
+        pos = max(end, head.end() + 1)
+
+
+def _for_list_excused(text, raw, matches):
+    """The ALIAS_DEFINER matches that are one whole plain word in such a list, and only when the command as typed holds a for header of its own (text is usually the
+    typed command with its quotes and backslashes removed; a quote-joined fo'r' is no keyword, so a header made only by that removal excuses nothing)."""
+    if not any(m.group(0) in _FOR_LIST_WORDS for m in matches) or not _FOR_HEAD.search(raw):
+        return set()
+    spans = _for_list_spans(text)
+    excused = set()
+    for i, m in enumerate(matches):
+        if m.group(0) not in _FOR_LIST_WORDS or m.start() == 0 or text[m.start() - 1] not in " \t" or (m.end() < len(text) and text[m.end()] not in " \t;\n"):
+            continue
+        k = bisect.bisect_right(spans, (m.start(), len(text) + 1)) - 1
+        if k >= 0 and spans[k][0] <= m.start() and m.end() <= spans[k][1]:
+            excused.add(i)
+    return excused
+
+
 def _alias_definer_hit(text, raw=None, bare=None):
     """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
     simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
@@ -4102,7 +4143,10 @@ def _alias_definer_hit(text, raw=None, bare=None):
     if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
-    for m in matches:
+    for_words = _for_list_excused(text, raw, matches)
+    for i, m in enumerate(matches):
+        if i in for_words:
+            continue
         if re.match(r"[\s;&|(]?\.\s", m.group(0)):
             if _dot_pos(m) + 1 in clean:
                 continue
