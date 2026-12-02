@@ -6231,6 +6231,48 @@ class RuleGArithmeticBuildsAGlobOption(Base):
             with self.subTest(cmd):
                 self.refused_by_the_reading(cmd + self.WALK)
 
+    def test_a_reader_with_no_file_reads_what_the_text_pipes_in(self):
+        """Blind review of the fifth round, finding 1: cat, head, tr and the like inside $( ) read the standard input they inherit, and a pipe, a here-string or a here-document
+        written outside the span fills it with a piece of this text."""
+        for cmd in ("a=GLOB b=IGNORE; echo $a$b=1 | (( $(cat) ))", "a=GLOB b=IGNORE; (( $(cat) )) <<< $a$b=1", "a=GLOB b=IGNORE; echo $a$b=1 | (( $(head -n 1) ))",
+                    "a=GLOB b=IGNORE; echo $a$b=1 | : $(( $(tr a b) ))", "a=GLOB b=IGNORE; (( $(grep G) )) <<< $a$b=1"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_read_takes_what_any_program_pipes_in(self):
+        """Blind review of the fifth round, finding 2: basename, date and the like print the pieces they are given, so a read fed from them names a built variable."""
+        for cmd in ("a=GLOB b=IGNORE; basename $a$b=1 | { read x; (( x )); }", "a=GLOB b=IGNORE; date +$a$b=1 | { read x; (( x )); }",
+                    "a=GLOB b=IGNORE; sed s/x/$a$b=1/ f | { read x; (( x )); }"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_a_format_option_that_decodes_escapes_is_no_number(self):
+        """Blind review of the fifth round, finding 3: stat --printf and find -printf decode backslash escapes, so the option name can be spelled with none of $ ` or =."""
+        for cmd in (r"(( $(stat --printf GLOBIGNORE\0751 f) ))", r"[[ $(find . -maxdepth 0 -printf GLOBIGNORE\0751) -eq 0 ]]", r"x=$(git log -1 --format %x47%x4c); : $(( x ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_a_command_word_found_by_path_or_redefined_is_no_number(self):
+        """Security review of the sixth round: ./date and /tmp/date are not the program the list means, and a PATH, a function, an alias or a hash set by the text
+        changes which program a bare word runs."""
+        for cmd in ("(( $(/tmp/date +x) ))", "(( $(./cat f) ))", "PATH=/tmp:$PATH; (( $(date +%s) ))", "date() { echo GLOBIGNORE=1; }; (( $(date) ))",
+                    "alias date='echo GLOBIGNORE=1'; (( $(date) ))", "hash -p /tmp/date date; (( $(date) ))", "(( $(PATH=/tmp date) ))", "export PATH=/tmp; (( $(date) ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_a_reader_option_that_prints_its_own_text_is_no_number(self):
+        """Security review of the sixth round: cut --output-delimiter, grep --label, pgrep -d and wc --files0-from print or read a piece of the text they are given."""
+        for cmd in ("a=GLOB b=IGNORE; (( $(cut --output-delimiter=$a$b -f1,2 f) ))", "a=GLOB b=IGNORE; (( $(pgrep -d $a$b x) ))",
+                    "a=GLOB b=IGNORE; (( $(grep --label $a$b -H x f) ))", "a=GLOB b=IGNORE; (( $(wc --files0-from=$a$b) ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_readers_with_a_file_and_pipes_beside_them_stay_allowed(self):
+        for cmd in ("n=$(ls d | wc -l); echo a | cat; (( n > 3 ))", "echo $(( $(cat $d/m) * 2 )) | cat", "(( $(stat -c %s f) > 0 ))", "n=$(wc -l < f); echo x | tr x y; (( n ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
     def test_a_redirect_before_the_command_word_hides_no_command(self):
         """Security review of the fifth commit, finding 2: `<f date +$a$b=1`, `0<f date ...`, `2>x date ...` and `< f date ...` start with a redirect, and the command word after it
         is the one the allowlist reads."""
