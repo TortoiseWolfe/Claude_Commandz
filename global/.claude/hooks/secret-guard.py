@@ -872,13 +872,22 @@ def _is_cd_segment(seg):
 SCRIPT_RUNNERS = {"python", "python3", "perl", "node", "ruby"}
 
 
-def _runs_script_file(words, i):
+def _runs_script_file(words, i, literal_vars=None):
     """True for `python3 [-I -u ..] ~/dir/name.py args`: an interpreter that is given a plain script file to run and no code of its own (-c, -e, -m, - for stdin,
-    -i, a variable or a glob in the file name are all something else). Such a child cannot change this shell's options (the reason awk is left out, issue 307)."""
+    -i, a variable or a glob in the file name are all something else). Such a child cannot change this shell's options (the reason awk is left out, issue 307).
+    literal_vars (1 Dec 2026, band-tracks n7: python3 -I $S/jsonmerge.py after S=/abs/folder): a leading $NAME or ${NAME} that the command assigns once to one literal
+    absolute folder (_literal_path_vars) is that folder, so the word is the plain path it spells; any other variable in the name is still something else."""
     j = i + 1
     while j < len(words) and re.fullmatch(r"-[IuBEsSqO]+", words[j]):
         j += 1
-    return j < len(words) and bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.(?:py|pl|js|mjs|rb)", words[j])) and ".." not in words[j].split("/")
+    if j >= len(words):
+        return False
+    word = words[j]
+    if literal_vars:
+        m = re.match(r"\$(?:\{(\w+)\}|(\w+))(?=/)", word)
+        if m and (m.group(1) or m.group(2)) in literal_vars:
+            word = literal_vars[m.group(1) or m.group(2)] + word[m.end():]
+    return bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.(?:py|pl|js|mjs|rb)", word)) and ".." not in word.split("/")
 
 
 def _inline_head_ok(words, i, segs, ops, k):
@@ -921,7 +930,7 @@ def _inline_head_ok(words, i, segs, ops, k):
     return False
 
 
-def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False):
+def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_vars=None):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
     scripts: an interpreter run on a plain script file is not counted either (the same trigger reading; hub case 4, 29 Nov 2026: python3 ~/.claude/scripts/hub_digest.py
@@ -942,7 +951,7 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False):
                 words = words[j + 1:]
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
-            if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i):
+            if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i, literal_vars):
                 continue
             if inline_heads and _inline_head_ok(words, i, segs, ops, k):
                 continue
@@ -3682,10 +3691,13 @@ def _blank_data_args(cmd):
     blanked = "".join(out)
     # a function, an alias, a changed name or a shell fed by a pipe is looked for in what is left outside the quoted arguments: it cannot hide inside one
     py_names = _python_command_names(blanked)
+    # band-tracks n7 (1 Dec 2026): python3 -I $S/jsonmerge.py after S=/abs/folder runs a script file at a literal path; with an IFS set a $S can split, so no variable is read then
+    plain_cmd = re.sub(r"[\"'\\]", "", cmd)
+    script_vars = {} if re.search(r"(?<![\w$])IFS(?!\w)", plain_cmd) else _literal_path_vars(plain_cmd)
     # a python is left out of the shell check only when every python command word in the text ran a -c program that was blanked (python -c, hub case 1, 30 Nov 2026); python on a
     # script file, on stdin (python -), with -m, behind env or a path the scan did not read, or with an unblanked program keeps counting as an interpreter
     py_ignore = tuple(set(py_names)) if py_names and len(py_names) == len(py_blanked) else ()
-    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()) + py_ignore, scripts=True, inline_heads=True)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
+    if (NAME_SHADOW.search(blanked) or _echo_shadowed(blanked) or _feeds_shell(blanked, ignore=(("awk", "gawk", "mawk", "nawk") if awk_state and all(st is True for st in awk_state) and _awk_command_count(blanked) == len(awk_state) else ()) + py_ignore, scripts=True, inline_heads=True, literal_vars=script_vars)  # an awk behind env, nice, a path or a quote is not tracked in awk_state, so it drops the exemption
             or re.search(r"(?<![\w.-])(?:alias|unalias|function|command|builtin|enable|hash|exec|set|trap)(?![\w-])", blanked)
             # text that bash evaluates as code without naming a shell: mapfile -C, a variable read back in arithmetic, a [[ ]] subscript
             or re.search(r"(?<![\w.-])(?:mapfile|readarray|let|read)(?![\w-])|\(\(|\[\[", blanked)):
