@@ -3003,7 +3003,7 @@ def _assigned_first_at_top_level(bare, name, cmd):
         return False
     rest = bare[len(lead):]
     # the name appears nowhere else as a bare word (wait -p L, eval L$E=, $U L, echo L, read L, printf -v L): only as $NAME or ${NAME}
-    if re.search(rf"(?<![\w${{]){n}(?!\w)", rest):
+    if re.search(rf"(?<![\w${{]){n}(?!\w)", rest) or re.search(rf"(?<!\$)\{{{n}\}}", rest):  # ({L}> opens a descriptor and sets L to its number)
         return False
     # a command that runs text this reader cannot follow may set or unset the name
     if re.search(r"(?<![\w.-])(?:eval|source|builtin|command|trap|local|declare|typeset)(?![\w-])", rest) or re.search(r"(?:^|[;&|\n(])[ \t]*\.[ \t]", rest):
@@ -3021,7 +3021,7 @@ def _assigned_first_at_top_level(bare, name, cmd):
     return True
 
 
-_SHELL_C = re.compile(r"(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|mksh|rbash|busybox)\b[^;&|\n]*\s-\w*c\b")
+_SHELL_C = re.compile(r"(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|mksh|rbash|busybox)\b[^;&|\n]*\s-\w*c")  # (-c anywhere in a flag group: -ce, -cx; a shell name before it on the same segment, which only ever refuses more)
 
 
 def _used_inside_single_quotes(cmd, name):
@@ -3031,7 +3031,12 @@ def _used_inside_single_quotes(cmd, name):
     n = re.escape(name)
     if "\\\n" in cmd or "<<" in cmd or "\\$" in cmd or _SHELL_C.search(cmd):
         return True
-    return any(cmd[:m.start()].count("'") % 2 == 1 for m in re.finditer(rf"\$(?:\{{{n}\}}|{n}(?!\w))", cmd))
+    pat = rf"\$(?:\{{{n}\}}|{n}(?!\w))"
+    # (round 5 blind review: a $ split from its name by a quote or a backslash, "$"L or $\L, is the text $L to the shell that reads it next, and the parent never expands
+    # it: a use that shows only once the quotes and backslashes are taken out is such a use)
+    if len(re.findall(pat, cmd)) != len(re.findall(pat, re.sub(r"[\"'\\]", "", cmd))):
+        return True
+    return any(cmd[:m.start()].count("'") % 2 == 1 for m in re.finditer(pat, cmd))
 
 
 _LITERAL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")

@@ -5746,7 +5746,13 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                     "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; a[$X=0]=1; env grep -rh refresh_token $L/*",
                     "L=@FH@/.claude/state/lanes/lane-x; X=L; U=unset; f() { :; }; $U $X; env grep -rh refresh_token $L/*",
                     "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${a[$X=0]}; env grep -rh refresh_token $L/*",
-                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${y:$X=0}; env grep -rh refresh_token $L/*"):
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; echo ${y:$X=0}; env grep -rh refresh_token $L/*",
+                    # round 5 blind review: a $L split by a quote or a backslash reaches a second shell as text; bash -ce hides the -c; {L}> sets L to a descriptor number
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; echo \"env grep -rh refresh_token \"$\"L/*\" | sh",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; echo env grep -rh refresh_token $\\L/* | sh",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env bash -ce \"grep -rh refresh_token \"$\"L/*\"",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env bash -cx 'grep -rh refresh_token $L/*'",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; : {L}>/dev/null; env grep -rh refresh_token $L/*"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
