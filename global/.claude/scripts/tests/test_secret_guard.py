@@ -5383,6 +5383,52 @@ class RuleGIssue412PathShadowVouched(RuleGHubFalseAlarms29Nov):
         self.assertIsNotNone(r)
         self.assertEqual(r[0], "G")
 
+    FA12_MSG = ("Next job, AFTER line 1 says LIVE 400 or BLOCKED 400 (400 first): close out issue 138 before the freeze. Prompt from stage-lead: "
+                "@FH@/.claude/state/lanes/2026-11-29-stage-lead/prompt-138-closeout.md . Read it and follow it. If your context is near your recycle line, finish 400 first.")
+    FA12_SED = ("/^## Done this session$/a - stage-lead TABLE READY: 10 issues, 8 PRs; before-freeze with no lane was only 138. 368 is a tower lane; "
+                "PRs 407-417 (drafts/red): ask the tower who owns them.")
+
+    def test_fa12_the_hubs_lane_send_then_cd_and_sed_edit_is_allowed(self):  # 1 Dec 2026, live guard 4928063: refused as "the mail token's folder"
+        cmd = ("~/.claude/scripts/lane.sh --send stage-midi \"%s\"; cd ~/.claude/state && sed -i '%s' hub-handoff-2026-12-01-1932.md && echo ok" % (self.FA12_MSG, self.FA12_SED))
+        self.assertIsNone(self.run_case(cmd, "@FH@/repos"))
+        mini = "~/.claude/scripts/lane.sh --send stage-midi \". 138.\"; cd ~/.claude/state && sed -i 'session$/a' hub-handoff-2026-12-01-1932.md && echo ok"
+        self.assertIsNone(self.run_case(mini, "@FH@/repos"))
+        self.assertIsNone(self.run_case(mini.replace('". 138."', "'. 138.'"), "@FH@/repos"))
+
+    def test_fa12_the_cause_is_the_dot_in_the_send_text_not_the_sed_edit(self):  # a lone dot in the text read as the source builtin armed the wide glob check
+        for send in ("~/.claude/scripts/lane.sh --send stage-midi \". 138.\"", "echo \". 138.\""):
+            self.assertIsNone(self.run_case(send + "; cd ~/.claude/state && sed -i 'session$/a' notes.md", "@FH@/repos"), send)
+
+    def test_fa12_a_real_source_or_a_changed_lane_tool_keeps_the_strict_reading(self):
+        edit = "; cd ~/.claude/state && sed -i 'session$/a' notes.md"
+        for cmd in (". ~/x.sh" + edit,  # a real source at command position
+                    "~/.claude/scripts/lane.sh --send stage-midi hello; . ~/x.sh" + edit,  # a source after the send
+                    "~/.claude/scripts/lane.sh --send stage-midi \"hi\" . ~/x.sh" + edit,  # a dot after the message is not message text
+                    "~/.claude/scripts/lane.sh --send stage-midi \"$(. ~/x.sh)\"" + edit,  # a source inside the message's own $( )
+                    "@FH@/scratchpad/lane.sh --send stage-midi \". 138.\"" + edit,  # a file that is only called lane.sh
+                    "lane.sh --send stage-midi \". 138.\"" + edit,  # a bare name is looked up on PATH
+                    "HOME=/tmp/x ~/.claude/scripts/lane.sh --send stage-midi \". 138.\"" + edit,
+                    # security review of the pull request: the state of the send must not run on into the next command word
+                    "~/.claude/scripts/lane.sh --send x; \".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x\n\".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x | 'source' ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x & \".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x && \".\" ~/x.sh" + edit,
+                    "(~/.claude/scripts/lane.sh --send x); \".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x \"hi\"; \".\" ~/x.sh" + edit):
+            r = self.run_case(cmd, "@FH@/repos")
+            self.assertIsNotNone(r, cmd)
+            self.assertEqual(r[0], "G", cmd)
+
+    def test_fa12_the_send_text_stays_checked_for_the_token_folder(self):
+        tok = "~/.config/" + "afa/" + "gmail"
+        for cmd in ("~/.claude/scripts/lane.sh --send stage-midi \". 138.\"; cat %s/token.json" % tok,
+                    "~/.claude/scripts/lane.sh --send stage-midi \". 138.\"; cd ~/.config/afa && cat gmail/token.json",
+                    "~/.claude/scripts/lane.sh --send stage-midi \". 138. see %s/token.json\"; cat %s/token.json" % (tok, tok)):
+            r = self.run_case(cmd, "@FH@/repos")
+            self.assertIsNotNone(r, cmd)
+            self.assertEqual(r[0], "G", cmd)
+
     def test_a_vouched_link_that_goes_through_a_recent_link_is_not_vouched_for(self):  # security review of the pull request: every link in the chain counts
         gh, mid, real = os.path.join(self.userbin, "gh"), os.path.join(self.userbin, "gh-new"), os.path.join(self.userbin, "gh-2.80")
         os.remove(gh)
