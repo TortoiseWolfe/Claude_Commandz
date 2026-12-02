@@ -357,7 +357,7 @@ class Review399(base.Fixture):
         for cmd in ("sed -n '1,3p' $'a.txt'", "X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "printf -v X $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt",
                     "export X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "echo $'\\'' ; sed -n '1p' x.txt", "eval $'sed -n p\\nw %s/no_ai_wall.py'; sed -n 1p x.txt",
                     "sh -c $'sed -n p\\nw %s/no_ai_wall.py'; sed -n 1p x.txt", "echo $(echo $'p\\nw %s/no_ai_wall.py') ; sed -n 1p x.txt", "echo $\"x\"; sed -n '1p' x.txt",
-                    "git -c alias.x=$'!sh' x; sed -n '1p' x.txt", "( echo $'a' ); sed -n '1p' x.txt", "echo $'a' | sed -n 'p;w %s/no_ai_wall.py'",
+                    "git -c core.pager=$'sh' log; sed -n '1p' x.txt", "( echo $'a' ); sed -n '1p' x.txt", "echo $'a' | sed -n 'p;w %s/no_ai_wall.py'",
                     "echo $'p\\nw %s/no_ai_wall.py' | sed -n -f /dev/stdin x.txt", "printf $'p\\nw %s/no_ai_wall.py' | sed --file=/dev/stdin x.txt",
                     "xargs -0 echo $'a'; sed -n 1p x.txt", "env echo $'a'; sed -n 1p x.txt",
                     # round 6 review (B2): a sed that reads its script from a file, however the option is spelled (an unambiguous prefix of --file, a quoted -f, -f glued to
@@ -368,6 +368,22 @@ class Review399(base.Fixture):
                     "echo() { sed -n \"$1\" x.txt; }; sed -n p y.txt; echo $'p\\nw %s/no_ai_wall.py'", "function echo { sed -n \"$1\" x.txt; }; sed -n p y.txt; echo $'p\\nw %s/no_ai_wall.py'",
                     "printf -vX $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "printf -v X $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt"):
             self.attack(cmd)
+
+    def test_finding5_a_comment_with_a_quote_cannot_make_the_sed_line_look_like_plain_data(self):
+        # round 7 review of PR 417 (B1): _statement_end does not know a # comment, so a quote inside a comment before the sed line opened a "quote" that merged the sed's line into
+        # a statement whose first word is echo, and the $'..' script of the sed was judged plain data. The path is written with \x2f escapes so only the sed reading can see it.
+        enc = (self.home + "/.claude/settings.json").replace("/", "\\x2f")
+        script = "$'p\\x0aw " + enc + "'"
+        sed = "sed -n " + script + " x.txt"
+        for cmd in (sed, "echo a # '\n" + sed + "\n# '", "echo a # \"\n" + sed + "\n# \"", "# '\necho a\n" + sed + "\n# '", "echo $'a' # '\n" + sed + "\n# '",
+                    "echo a # it's\n" + sed + "\n# don't", "echo a #'\n" + sed + "\n#'", "echo a; # '\n" + sed + "\n# '"):
+            self.refused(cmd, self.state)
+        # the $'..' word feeds a variable on a line the comment's quote merged into an echo statement; the sed's own statement holds no $'..' word at all
+        self.refused("echo a # '\nX=" + script + "\nsed -n \"$X\" x.txt\n# '", self.state)
+        self.refused("echo a # '\nprintf -v X " + script + "\nsed -n \"$X\" x.txt\n# '", self.state)
+        # a command with a comment and no $'..' sed script stays allowed
+        self.allowed("echo a # it's here\nsed -n '1,3p' x.txt # done")
+        self.allowed("# list the first lines\nsed -n '1,3p' x.txt")
 
 
 if __name__ == "__main__":

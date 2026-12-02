@@ -3265,9 +3265,12 @@ def _ansi_c_words_are_plain_data(text, start):
         return False
     if re.search(r"\(\s*\)|\bfunction\b|\balias\b", text):  # a name the same command redefines (echo() { sed -n "$1" x; }; echo $'..') is no longer the program it names
         return False
+    if re.search(r"(?:^|[\s;&|(])#", text):  # a # comment: _statement_end does not know one, so a quote inside it can merge the sed's line into an echo statement (round 7 of PR 417)
+        return False
     sed_end = _statement_end(text, start)
+    sed_text = text[start:] if sed_end is None else text[start:sed_end]
     try:
-        sed_words = shlex.split(text[start:] if sed_end is None else text[start:sed_end])
+        sed_words = shlex.split(sed_text)
     except ValueError:
         return False
     # a sed that takes its script from a file: -f, a letter cluster that holds f (-nf), --file or any prefix of it (--fil=, --f=: GNU getopt takes an unambiguous prefix), spelled
