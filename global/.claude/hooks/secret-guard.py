@@ -4437,6 +4437,159 @@ _PLAIN_PARAM = re.compile(r"\$\{\w+(?::?[-=+?][^{}$*?\[\]()!@+\\`]*)?\}")  # ${n
 _PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
 
 
+# Gap 5 (review-399, 2 Dec 2026): an option name built at run time and set through arithmetic. bash evaluates the text of an arithmetic context (( )), $(( )), $[ ],
+# let, an array subscript, a ${v:off} offset, an integer variable (declare -i) and the operands of -eq -ne -lt -gt -le -ge inside [[ ]], and an assignment there
+# sets a variable by name: a=GLOB b=IGNORE; x=$a$b=1; : $(( $x )) sets GLOBIGNORE with no option name in the text. So an arithmetic context that refers to a
+# variable which the same text gave a value that is not a plain number (or to a ${..} with an operator, a positional parameter) names a glob option the way
+# BUILT_NAME does. What a command substitution prints is read only when the command is echo or printf given a word with a $, an = or a + (it prints this text's own pieces:
+# x=$(printf %s%s=1 GLOB IGNORE)); what a file or another program prints is a class of its own, NOT covered here (filed, not read). A variable the text never assigns is
+# the process environment's (a call does not keep a shell from the call before it) and counts as plain; so do loop counters over numbers and values that are numbers or arithmetic results.
+_ARITH_SPAN = r"\$\(\((?:[^()]|\([^()]*\))*\)\)"  # $(( .. )) with one level of parentheses inside
+_NUMBER_VALUE = re.compile(r"-?\d+|" + _ARITH_SPAN + r"|\$\{#[\w@*\[\]]+\}")
+_DEFAULT_NUMBER = re.compile(r"\$\{([A-Za-z_]\w*):?[-=]-?\d+\}")  # ${n:-0}: a number only while n itself holds none of this text's pieces
+_SUBST_SPAN = r"\$\((?!\()(?:[^()]|\([^()]*\))*\)|`[^`]*`"  # one $( .. ) or backtick span (an arithmetic $(( )) is no such span)
+
+
+def _prints_own_text(span):
+    """True for a command substitution that runs echo, printf, builtin, command, eval or exec, or holds a here-document or here-string: what it prints is built from this
+    text's own pieces. An echo or printf of a bare number (n=$(cat f || echo 0)) prints none."""
+    rest = re.sub(r"\b(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*-?\d+(?=[ \t]*(?:[)`;&|]|$))", "", span)
+    return bool(re.search(r"\b(?:echo|printf|builtin|command|eval|exec)\b|<<", rest))
+
+
+def _one_substitution(value):
+    """True for a value that is wholly one command substitution (or backtick span) that prints no piece of this text: what a program or a file prints is not in this text."""
+    return bool(re.fullmatch(_SUBST_SPAN, value)) and not _prints_own_text(value)
+
+
+_VALUE_WORD = r"(?:" + _ARITH_SPAN + r"|" + _SUBST_SPAN + r"|\$(?!\()|[^\s;&|)`$])*"  # the text after NAME=: spans that hold blanks stay whole, a ) outside a span ends it
+# over this many characters or openers the reading below is not attempted: it refuses (every opener is scanned to the end of the text, so the cost is the square)
+_ARITH_MAX_CHARS, _ARITH_MAX_OPENERS = 20000, 60
+_CALLER_FILLED_NAMES = {"_", "REPLY", "MAPFILE", "OPTARG", "BASH_REMATCH"}  # variables bash fills from words of this text with no NAME= in it (the last argument, read, mapfile, getopts, =~)
+
+
+def _non_number_names(t):
+    """The names t gives a value that is not a plain number: NAME=value, NAME+=value, NAME[i]=value, for NAME in words, and the names printf -v fills. t is the text
+    with its quotes removed. A value that is wholly one command substitution or backtick span (n=$(cat f)) is left out: the text such a command prints is not in this
+    text (a value with text after the span, x=$(echo 1)GLOB, is not; nor is a span of echo or printf that is given a $ word, an = or a +). Also the names bash fills from the
+    words of this text with no NAME= in it: $_, REPLY, MAPFILE, OPTARG, BASH_REMATCH, ${x:=..}, the names of read and mapfile when the text has a here-string, and the name of
+    a for with no in."""
+    names = set(_CALLER_FILLED_NAMES)
+    for m in re.finditer(r"\$\{([A-Za-z_]\w*):?=", t):
+        names.add(m.group(1))
+    for m in re.finditer(r"(?<![\w.-])for[ \t]+([A-Za-z_]\w*)[ \t]*(?:;|\n)[ \t]*do\b", t):
+        names.add(m.group(1))
+    assigned = []
+    for m in re.finditer(r"(?<![\w.$-])([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=(?!=)(" + _VALUE_WORD + ")", t):
+        value = m.group(2)
+        if t.startswith("(", m.start(2)):
+            # an array literal: its elements are file names or words of their own; one with a $, a backtick or an = holds this text's pieces
+            close = t.find(")", m.start(2))
+            value = "(" if re.search(r"[$`=]", t[m.start(2):close if close >= 0 else len(t)]) else "0"
+        assigned.append((m.group(1), value))
+    for name, value in assigned:
+        if not _NUMBER_VALUE.fullmatch(value) and not _DEFAULT_NUMBER.fullmatch(value) and not _one_substitution(value):
+            names.add(name)
+    # n=${y:-0} is a number only while y holds none of this text's pieces (a name that is a number or a parameter, ${1:-0}, is not): repeat until no more names join
+    grew = True
+    while grew:
+        grew = False
+        for name, value in assigned:
+            d = _DEFAULT_NUMBER.fullmatch(value)
+            if d and name not in names and (d.group(1) in names):
+                names.add(name)
+                grew = True
+    # the indices of an array (${!arr[@]}) are numbers, unless the text declares an associative array (its keys are words)
+    index_list = r"-?\d+|\{-?\d+\.\.-?\d+(?:\.\.\d+)?\}|\$\(seq(?:[ \t]+-?\d+)+\)"
+    if "${!" in t and not re.search(r"\b(?:declare|typeset|local)[ \t]+-[a-zA-Z]*A", t):
+        index_list += r"|\$\{![\w]+\[[@*]\]\}"
+    for m in re.finditer(r"(?<![\w.-])(?:for|select)[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([^;\n]*)", t):
+        if not all(re.fullmatch(index_list, w) for w in m.group(2).split()):
+            names.add(m.group(1))
+    for m in re.finditer(r"(?<![\w.-])printf[ \t]+-v\b([^;&|\n]*)", t):
+        names.update(re.findall(r"[A-Za-z_]\w*", m.group(1)))
+    # read, mapfile and readarray take the text of this very command when it holds a here-string or a here-document, a process substitution, or an echo or printf piped in:
+    # their names count then (an input that is a file or another program's output is the class left open)
+    if "<<" in t or "<(" in t or re.search(r"\b(?:echo|printf)\b[^;\n]*\|", t):
+        for m in re.finditer(r"(?<![\w.-])(?:read|mapfile|readarray)\b([^;&|\n<]*)", t):
+            names.update(w for w in re.findall(r"(?<![\w-])[A-Za-z_]\w*", m.group(1)))
+    return names
+
+
+def _arith_contexts(t):
+    """The texts bash reads as arithmetic in t: (( )) and $(( )) to the matching )), $[ ] to its ], let to the end of the command, an array subscript, a ${v:off}
+    offset, and a [[ .. ]] that has a numeric comparison operator. Each is cut from t on its own; a nest inside another is also read inside the outer one."""
+    out = []
+    for m in re.finditer(r"\(\(", t):
+        depth, k = 2, m.end()
+        while k < len(t) and depth > 0:
+            depth += {"(": 1, ")": -1}.get(t[k], 0)
+            k += 1
+        out.append(t[m.end():k])
+    for m in re.finditer(r"\$\[", t):
+        depth, k = 1, m.end()
+        while k < len(t) and depth > 0:
+            depth += {"[": 1, "]": -1}.get(t[k], 0)
+            k += 1
+        out.append(t[m.end():k])
+    out += [m.group(1) for m in re.finditer(r"(?<![\w.-])let\b([^;&|\n]*)", t)]
+    def balanced(start, opener, closer):  # the text from start to the closer that matches the opener before it (to the end of t when none does)
+        depth, k = 1, start
+        while k < len(t) and depth > 0:
+            depth += 1 if t[k] == opener else -1 if t[k] == closer else 0
+            k += 1
+        return t[start:k]
+    for m in re.finditer(r"(?<=[\w}(])\[", t):  # an array subscript, with a nested [ ] or ${..} inside it read whole
+        out.append(balanced(m.end(), "[", "]"))
+    for m in re.finditer(r"(?<=[(\s])\[(?=[^\]\[]*\]=)", t):  # a subscript in a compound assignment: z=( [$x]=0 )
+        out.append(balanced(m.end(), "[", "]"))
+    for m in re.finditer(r"\$\{(?:!?\w+(?:\[[^\]]*\])?|[@*]):(?![-=+?])", t):  # ${v:off}, ${v[0]:off}, ${@:off}, ${v[@]:off}, ${!v:off}; a nested ${..} inside the offset is read whole
+        out.append(balanced(m.end(), "{", "}"))
+    # the two operands of a numeric comparison inside [[ ]] (a command substitution there prints text this one does not hold, so it stands for a number)
+    for m in re.finditer(r"\[\[(.*?)\]\]", t, re.S):
+        body = re.sub(r"\$\((?!\()[^()]*\)", "0", m.group(1))
+        out += [x for cmp in re.finditer(r"(?<!\S)(\S+)[ \t]+-(?:eq|ne|lt|gt|le|ge)[ \t]+(\S+)", body) for x in cmp.groups()]
+    return out
+
+
+def _arith_builds_name(cmd):
+    """True when an arithmetic context of cmd could assign a variable by a name the text builds (see above). Reads the text with its quotes removed; over-reading is the
+    safe side."""
+    t = re.sub(r"[\"'\\]", "", cmd.replace("\\\n", ""))  # a backslash and a newline join the lines before bash reads the words
+    if len(t) > _ARITH_MAX_CHARS or t.count("((") + t.count("$[") + t.count("[") + t.count("${") + t.count("let") > _ARITH_MAX_OPENERS:
+        return True
+    names = _non_number_names(t)
+    for ctx in _arith_contexts(t):
+        # the command a substitution runs reads its own words ($d in $(( $(cat $d/x) / 2 ))), not this arithmetic; one of echo or printf prints this text's own pieces, so it stays
+        ctx = re.sub(_SUBST_SPAN, lambda sp: sp.group(0) if _prints_own_text(sp.group(0)) else " ", ctx)
+        for m in re.finditer(r"\$\{([^}]*)\}", ctx):
+            inner = m.group(1)
+            if re.fullmatch(r"#\w+(?:\[[@*]\])?", inner):  # a length is a number
+                continue
+            plain = re.fullmatch(r"(\w+)(?:\[[^\]]*\]|:?[-=]-?\d+)?", inner)  # ${v}, ${v[i]}, ${v:-0}
+            if plain is None or plain.group(1) in names or plain.group(1).isdigit():
+                return True
+        if re.search(r"\$[0-9@*]", ctx):
+            return True
+        refs = re.findall(r"\$([A-Za-z_]\w*)", ctx) + re.findall(r"(?<![\w$#])([A-Za-z_]\w*)(?![\w(])", re.sub(r"\$\{[^}]*\}|\$\w+", " ", ctx))
+        if any(r in names for r in refs):
+            return True
+    # an integer variable (declare -i, typeset -i, local -i, with other options before or after) evaluates what it is given: one that is given a value that is not a
+    # number, here or in a plain assignment elsewhere in the text, is arithmetic
+    for m in re.finditer(r"(?<![\w.-])(?:declare|typeset|local)\b((?:[ \t]+-[a-zA-Z]+)+)([^;&|\n]*)", t):
+        if "i" not in m.group(1):
+            continue
+        for word in re.findall(r"(?:" + _SUBST_SPAN + r"|\S)+", m.group(2)):
+            name, eq, value = word.partition("=")
+            if eq and not _NUMBER_VALUE.fullmatch(value) and not _one_substitution(value) and not (_DEFAULT_NUMBER.fullmatch(value) and _DEFAULT_NUMBER.fullmatch(value).group(1) not in names) or not eq and name in names:
+                return True
+    # a name that holds a subscript is evaluated when it is expanded indirectly (${!x}), tested (-v), unset or made a nameref: one of the text's built names there is arithmetic too
+    for m in re.finditer(r"\$\{!([A-Za-z_]\w*)\}|(?:(?:\[\[?|\btest)[ \t]+-v|\bunset(?:[ \t]+-\w+)*|\b(?:declare|typeset|local)[ \t]+-[a-zA-Z]*n[ \t]+\w+=)[ \t]*\$\{?([A-Za-z_]\w*)", t):
+        if (m.group(1) or m.group(2)) in names:
+            return True
+    return False
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -4451,6 +4604,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     emptied = re.sub(r"[\"'\\]", "", re.sub(r"\$\{[^{}]*\}|\$\w+", "", cmd))
     # zsh ignores underscores anywhere in an option name (G_LOB_DOTS), so the text without them is read too (no zsh is installed on our machines; this is cheap insurance)
     named = bool(GLOB_OPTION_BARE.search(bare) or GLOB_OPTION_BARE.search(bare.replace("_", "")) or GLOB_OPTION.search(decoded) or GLOB_OPTION_BARE.search(emptied) or GLOB_OPTION.search(cmd))
+    # gap 5: arithmetic that could set a variable by a built name names an option the way a built name in declare does (a relative word after a cd is then refused too).
+    # It is read outside the quoted data arguments, since a python or awk program holds a[i] and x=y that are no bash arithmetic
+    if wide and not named:
+        arith_text = _blank_data_args(cmd)
+        # a $[ .. ] inside a double-quoted argument is still evaluated by bash, so a text that holds one is read whole
+        named = _arith_builds_name(cmd if "$[" in cmd else arith_text if arith_text is not None else (_neutral_echo_text(cmd) or cmd))
     # what could only make an option possible (a variable command word, a word that can define an alias) is looked for outside the quoted arguments of
     # echo and grep (hub cases 1 and 2, 28 Nov 2026); what names an option is looked for in the whole text, as before
     blanked = _blank_data_args(cmd) if wide and not named else None

@@ -6041,5 +6041,211 @@ class RuleGArithmeticParenIsNoCommandPosition(unittest.TestCase):
                 self.assertEqual(r[0], "G", cmd)
 
 
+class RuleGArithmeticBuildsAGlobOption(Base):
+    """2 Dec 2026, review-399's pre-existing gap 5. bash evaluates the text of an arithmetic context, and an assignment there sets a variable by name, so a glob option
+    variable whose name is built from pieces can be set with no option name in the text, and a relative glob after a cd then walks the token folder. Arithmetic that
+    refers to a variable the same text gave a value that is not a plain number (or to an expansion the text cannot read) counts as naming a glob option."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, "repos", "w1"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd):
+        cwd = os.path.join(self.home, "repos", "w1")
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd})
+
+    WALK = "; cd; grep -r . *"
+    BUILD = "a=GLOB b=IGNORE; x=$a$b=1; "
+
+    def test_arithmetic_on_a_built_option_name_then_a_walk_is_refused(self):
+        for setter in (": $(( $x ))", "(( $x ))", ": $[ $x ]", ": ${z[$(( $x ))]}", "echo $(( x ))", "let $x", 'let "$x"', "[[ $x -eq 0 ]]",
+                       "declare -i y; y=$x", "declare -i y=$x", "for (( $x; 0; )); do :; done"):
+            cmd = self.BUILD + setter + self.WALK
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_arithmetic_that_splices_the_name_in_place_then_a_walk_is_refused(self):
+        for cmd in (": $(( $x$y = 1 ))", "(( $x$y = 1 ))", ": $(( ${x}${y}=1 ))", "z[$x$y=1]=0", ": $(( $x$y++ ))", "(( $x$y += 1 ))"):
+            full = "x=GLOB; y=IGNORE; " + cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def test_a_positional_parameter_or_an_offset_in_arithmetic_then_a_walk_is_refused(self):
+        for cmd in ("set -- $a$b=1; : $(( $1 ))", "set -- $a$b=1; : $(( ${1} ))", "x=$a$b=1; echo ${v:$x}","printf -v x %s=1 $a$b; (( x ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def test_arithmetic_in_quotes_a_compound_array_or_an_integer_variable_with_more_options_is_refused(self):
+        """Blind review of the first draft: $[ ] inside a double-quoted word, a subscript after a blank in a compound assignment, declare -g -i, read from a here-string."""
+        for cmd in ("z=(q); : ${z[0]:$x}", "z=(q); : ${z[@]:$x}", "set -- q; : ${@:$x}", 'echo "$[ $x ]"', 'grep "$[ $x ]" f', 'echo "$(( $x ))"', "z=( [$x]=0 )", "declare -g -i y=$x", "declare -x -i y=$x",
+                    "declare -i y; y=$x"):
+            full = self.BUILD + cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+        full = "a=GLOB; read x <<< ${a}IGNORE=1; (( x ))" + self.WALK
+        r = self.run_case(full)
+        self.assertIsNotNone(r, "should refuse " + full)
+        self.assertEqual(r[0], "G", full)
+
+    def test_a_value_that_only_starts_with_a_substitution_still_builds_a_name_and_is_refused(self):
+        """Security review of a61805b, finding 1: only a value that is wholly one command substitution is left out; x=$(echo 1)GLOB is a value with text after it."""
+        for cmd in ("a=GLOB; b=IGNORE; x=$(echo 1)$a$b=1; : $(( $x ))", "a=GLOB; b=IGNORE; x=`echo 1`$a$b=1; (( $x ))",
+                    "a=GLOB; b=IGNORE; declare -i y=$(echo 1)$a$b=1; : $y", "a=GLOB; b=IGNORE; x=$(echo 1)$a; y=$x$b=1; : $(( $y ))",
+                    "a=GLOB; b=IGNORE; declare -i y; y=$(echo 1)$a$b=1"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def test_mapfile_readarray_and_select_set_names_from_text_and_are_refused(self):
+        """Security review of a61805b, finding 3: mapfile and readarray fed by a here-string fill an array from this very text, and select NAME in words sets NAME."""
+        for cmd in ("a=GLOB; mapfile x <<< ${a}IGNORE=1; (( x ))", "a=GLOB; readarray x <<< ${a}IGNORE=1; : $(( x ))",
+                    "a=GLOB; select x in ${a}IGNORE=1; do (( x )); break; done", "a=GLOB; mapfile -t x <<< ${a}IGNORE=1; : $(( x[0] ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def test_a_text_with_many_opening_parens_or_brackets_is_read_in_linear_time(self):
+        """Security review of a61805b, finding 2: each (( or $[ scanned to the end of the text, so a long run of them cost the square of its length."""
+        import time
+        for n in (4000, 16000):  # over the cap: read as naming an option, at once
+            for piece in ("((", "$[", "[", "$((", "[[", "a["):
+                text = "a=GLOB; " + piece * n
+                with self.subTest(piece=piece, n=n):
+                    start = time.monotonic()
+                    self.assertTrue(sg._arith_builds_name(text))
+                    self.assertLess(time.monotonic() - start, 2.0, piece * 3)
+        # under the cap (every kind of opener counts toward it), as long as the cap lets a text be; the two shapes the blind review gave are among them
+        for name, text in (("parens", "a=GLOB; " + "((" * 20 + "x" * 19000), ("brackets", "a=GLOB; " + "$[" * 15 + "x" * 19000), ("subscripts", "a=GLOB; " + "a[" * 40 + "x" * 19000),
+                           ("braces", "a=GLOB; " + "((" * 20 + "${" * 20 + "x" * 19000), ("long word in a test", "[[ " + "a" * 19990 + " ]]"),
+                           ("test with many words", "[[ " + "a -eq " * 3000 + " ]]")):
+            with self.subTest(name):
+                self.assertLess(len(text), 20000)
+                start = time.monotonic()
+                sg._arith_builds_name(text)
+                self.assertLess(time.monotonic() - start, 2.0, name)
+        self.assertTrue(sg._arith_builds_name("((" * 99 + "${" * 9900))  # over the cap at once
+
+    def test_names_that_bash_fills_from_this_text_with_no_assignment_are_refused(self):
+        """Blind review, blocking 1: $_, REPLY, MAPFILE, OPTARG, BASH_REMATCH, ${x:=..}, a read in a loop, a for with no in."""
+        pre = "a=GLOB b=IGNORE; "
+        for cmd in (": $a$b=1; : $(( $_ ))", "[[ $a$b=1 =~ .+ ]]; : $(( BASH_REMATCH ))", "read <<< $a$b=1; : $(( REPLY ))", "mapfile <<< $a$b=1; : $(( MAPFILE ))",
+                    "getopts a: o -a $a$b=1; : $(( OPTARG ))", "while read x; do : $(( x )); done <<< $a$b=1", "set -- $a$b=1; for x; do : $(( x )); done",
+                    ": ${x:=$a$b=1}; : $(( x ))", ": ${x=$a$b=1}; : $(( x ))"):
+            full = pre + cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def test_a_substitution_that_prints_this_texts_own_pieces_is_refused(self):
+        """Blind review, blocking 2: echo or printf in a substitution builds the name from words of the text."""
+        for cmd in ("a=GLOB b=IGNORE; : $(( $(echo $a$b=1) ))", "x=$(printf %s%s=1 GLOB IGNORE); : $(( x ))", "a=GLOB b=IGNORE; x=`echo $a$b=1`; (( x ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def test_a_context_with_a_nest_or_a_line_break_in_it_is_read_whole(self):
+        """Blind review, blocking 3: an offset or subscript that holds a nested expansion, ${!y:off}, a continued let, a [[ ]] over two lines."""
+        pre = "a=GLOB b=IGNORE; x=$a$b=1; "
+        for cmd in ("v=q; : ${v:${#v},$x}", ": ${z[${v[0]:-0},$x]}", "v=q; y=v; : ${!y:$x}", "let \\\n$x", "[[ 1 -eq 1 &&\n $x -eq 0 ]]", "declare -i \\\ny=$x"):
+            full = pre + cmd + self.WALK
+            with self.subTest(full):
+                r = self.run_case(full)
+                self.assertIsNotNone(r, "should refuse " + full)
+                self.assertEqual(r[0], "G", full)
+
+    def refused_by_the_reading(self, cmd):
+        """The guard refuses cmd by rule G AND the arithmetic reading itself says yes to it (older text patterns refuse some rows whatever the reading does)."""
+        r = self.run_case(cmd)
+        self.assertIsNotNone(r, "should refuse " + cmd)
+        self.assertEqual(r[0], "G", cmd)
+        self.assertTrue(sg._arith_builds_name(cmd), "the arithmetic reading should say yes to " + cmd)
+
+    def test_a_value_printed_from_this_texts_pieces_by_any_means_is_refused(self):
+        """Fourth blind review, B1 to B4: printf or echo hidden behind builtin, command or a group; ${y:-0} that yields y's value; read or mapfile fed by a pipe, a here-document or a
+        process substitution; a name holding a subscript that is expanded indirectly."""
+        for cmd in ("x=$(printf %s%s GLOB IGNORE); : $(( $x = 1 ))", "a=GLOB b=IGNORE; x=$(builtin echo $a$b=1); : $(( x ))", "a=GLOB b=IGNORE; x=$(command echo $a$b=1); : $(( x ))",
+                    "a=GLOB b=IGNORE; x=$(: ; echo $a$b=1); : $(( x ))", "a=GLOB b=IGNORE; x=$({ echo $a$b=1; }); : $(( x ))", "a=GLOB b=IGNORE; x=$(cat <<< $a$b=1); : $(( x ))",
+                    "a=GLOB b=IGNORE; y=$a$b=1; x=${y:-0}; : $(( x ))", "a=GLOB b=IGNORE; y=$a$b=1; x=${y=0}; : $(( x ))", "a=GLOB b=IGNORE; set -- $a$b=1; x=${1:-0}; (( x ))",
+                    "a=GLOB b=IGNORE; echo $a$b=1 | { read x; : $(( x )); }", "a=GLOB b=IGNORE; mapfile -t x < <(echo $a$b=1); : $(( x ))", "a=GLOB b=IGNORE; read x <<E\n$a$b=1\nE\n(( x ))",
+                    "a=GLOB b=IGNORE; l=[; x=z$l$a$b=1]; : ${!x}", "a=GLOB b=IGNORE; l=[; x=z$l$a$b=1]; [[ -v $x ]]", "a=GLOB b=IGNORE; l=[; x=z$l$a$b=1]; unset $x",
+                    "a=GLOB b=IGNORE; l=[; x=z$l$a$b=1]; declare -n r=$x; : $r", "a=GLOB b=IGNORE; arr=($a$b=1); : $(( arr ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_rows_that_older_patterns_might_refuse_are_decided_by_the_reading(self):
+        """Fourth blind review, finding 4: these arithmetic rows must be refused by _arith_builds_name itself, not by another pattern."""
+        for cmd in ("x=$a$b=1; (( $x ))", "x=$a$b=1; for (( $x; 0; )); do :; done", "x=GLOB; y=IGNORE; (( $x$y = 1 ))", "x=GLOB; y=IGNORE; (( $x$y += 1 ))",
+                    "set -- $a$b=1; : $(( $1 ))", "set -- $a$b=1; : $(( ${1} ))"):
+            with self.subTest(cmd):
+                self.assertTrue(sg._arith_builds_name(cmd + self.WALK), cmd)
+
+    def test_a_length_a_default_number_and_an_array_element_in_arithmetic_stay_allowed(self):
+        """Fourth blind review, finding 3: ${#arr[@]} is always a number, ${n:-0} is the environment's while n is never assigned here, and ${arr[i]} is an element of an array."""
+        for cmd in ("files=(*.log); echo $(( ${#files[@]} - 1 ))", "for (( i=0; i<${#a[@]}; i++ )); do echo $i; done", "echo $(( ${n:-0} + 1 ))",
+                    "arr=(1 2 3); sum=0; for i in 0 1 2; do sum=$(( sum + ${arr[i]} )); done", "n=${N:-0}; (( n++ ))", "n=${N:-0}; echo $(( n + 1 ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
+    def test_a_loop_counter_made_by_arithmetic_stays_allowed(self):
+        """Blind review, blocking 5: n=$((n+1)) is a number, so a counting loop is plain arithmetic."""
+        for cmd in ('cd "$1"; n=0; for f in *.log; do n=$((n+1)); done; echo $n', "n=$((n+1)); (( n > 3 ))", "n=$(( (n+1) * 2 )); echo $(( n % 2 ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
+    def test_an_arithmetic_with_a_nested_substitution_over_a_loop_name_is_no_operand(self):
+        """Gap 5 against main's rows: the $d inside $(( $(cat $d/x) / N )) belongs to the command the substitution runs, not to the arithmetic."""
+        for cmd in ("for d in *; do n=$(( $(cat $d/x) / 2 )); echo $n; done", "for d in *; do echo $(( $(wc -l < $d/x) + 1 )); done"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
+    def test_a_file_test_next_to_a_numeric_one_and_an_unrelated_integer_variable_stay_allowed(self):
+        for cmd in ("d=.; for f in *.log; do [[ -f $f && $(wc -l < $f) -gt 100 ]] && echo $f; done", "declare -i n=0; msg=done; ls *.md",
+                    "for f in a b; do [[ -f $f ]] && echo $f; done; n=1; [[ $n -gt 0 ]]",
+                    "n=${N:-3}; for (( i=0; i<n; i++ )); do touch f$i.txt; done", "for i in ${!arr[@]}; do cp ${arr[$i]} out$i; done"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
+    def test_plain_counting_arithmetic_stays_allowed(self):
+        for cmd in ("i=0; (( i++ )); n=$(( i + 1 )); echo $n", "for i in 1 2 3; do echo $(( i * 2 )); done", "for i in {1..3}; do : $(( i + 1 )); done",
+                    "n=5; echo $(( n + 1 )) ${#n}", "x=GLOB; echo $x", "[ \"$a\" -eq 0 ]", "echo ${v:2:3}", "ls file[0-9].txt", "echo $(( 1 + 2 )) $((3))",
+                    "n=$(cat f 2>/dev/null || echo 0); echo $((n + 1)); if [ $((n % 2)) = 0 ]; then echo even; fi"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
+
 if __name__ == "__main__":
     unittest.main()
