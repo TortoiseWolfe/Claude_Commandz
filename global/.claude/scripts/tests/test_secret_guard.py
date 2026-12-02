@@ -6035,5 +6035,56 @@ class RuleGAliasWordInForList(Base):
                 self.assertLess(time.monotonic() - t0, 5.0)
 
 
+class RuleGArithmeticParenIsNoCommandPosition(unittest.TestCase):
+    """Hub memory check, 2 Dec 2026 (command 1 of refused-hub-cgroup-2dec.txt): `cd DIR; for d in docker/*/ x; do [ -f "$d/memory.current" ] && printf "%6d MB\\n"
+    $(( $(cat $d/memory.current) / 1048576 )); done | sort -rn | head -15` was refused as a glob the cd does not place. The second parenthesis of `$((` was read as an
+    opening parenthesis at a command position whose word starts with `$` (the `$(` of the inner substitution), which can set a glob option, so the wide glob check
+    turned on. After `$(` a `(` is arithmetic or a subshell opener of a closed `$(( .. ))`; only a `$(( ... ))` with no `))` closing it, the shape of a subshell inside
+    a substitution, is still read as a command position."""
+
+    def setUp(self):
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = self._home_dir.name
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write('{"note": "fake file for the test"}\n')
+        os.makedirs(os.path.join(self.home, "repos", "w1", "docker", "a"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd, cwd=None):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": cwd or self.home})
+
+    LOOP = ('for d in docker/*/ x; do [ -f "$d/memory.current" ] && printf "%6d MB\\n" $(( $(cat $d/memory.current) / 1048576 )); done | sort -rn | head -15')
+
+    def test_the_hub_memory_listing_after_a_cd_is_allowed(self):
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1; " + self.LOOP))
+        self.assertIsNone(self.run_case("cd @FH@/repos/w1; " + self.LOOP + "; cd ~/repos"))
+
+    def test_arithmetic_with_a_substitution_in_a_loop_or_an_echo_is_allowed(self):
+        for cmd in ("cd @FH@/repos/w1; echo $(( $(cat docker/a/m) / 2 ))", "cd @FH@/repos/w1; n=$(( $(wc -l < docker/a/m) + 1 )); ls docker/*/",
+                    "cd @FH@/repos/w1; for d in docker/*/; do echo $(( $(cat $d/m) * 2 )); done"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd))
+
+    def test_a_command_position_dollar_word_after_a_substitution_paren_stays_a_glob_option_setter(self):
+        # a `$(` followed by a `(` whose `)` closes the substitution is a subshell, whose first word is a command position, so $k can be `shopt -s dotglob`
+        for cmd in ("cd @FH@/repos/w1; k='shopt -s dotglob'; $( $k ); cat ~/*/*/*/tok*",
+                    "k='shopt -s dotglob'; echo $( ( $k ) ); cat ~/*/*/*/tok*",
+                    "k='shopt -s dotglob'; echo $(( $k ) ); cat ~/*/*/*/tok*",
+                    "k='shopt -s dotglob'; $k; cat ~/*/*/*/tok*"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

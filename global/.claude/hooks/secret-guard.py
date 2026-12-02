@@ -2564,7 +2564,11 @@ assert GLOB_OPTION_BARE.pattern != GLOB_OPTION.pattern and IFS_SET_BARE.pattern 
 # ({ ( [[ if while until for case select, a newline or a comment before it allowed). A definition of the name shopt can set an option; a call such as
 # x.read() or the text of a sed script cannot (hub case 6, 28 Nov 2026: sed -i 's/\.click()/.click({ x })/g' tripped the wide check).
 FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\{|\(|\[\[|(?:if|while|until|for|case|select)(?![\w-])))")
-OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])\(|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
+# The second parenthesis of `$(( .. ))` is arithmetic, not a subshell, when a `))` closes it (parentheses nested up to two deep inside are counted):
+# `$(( $(cat f) / 2 ))` opens no command, while `$(( $k x ) )` (a subshell in a substitution) does (hub memory check, 2 Dec 2026).
+_PAREN_RUN_1 = r"(?:\([^()]*\)|[^()])*"
+_PAREN_RUN_2 = r"(?:\(" + _PAREN_RUN_1 + r"\)|[^()])*"
+OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])(?:(?<!\$\()\(|\((?!" + _PAREN_RUN_2 + r"\)\)))|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
                            r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"  # command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
@@ -2607,7 +2611,27 @@ def _span_inside(text, i, j, c):
     is placed when the inside is read again (security review of PR 282)."""
     if c == "`":
         return re.sub(r"\\([`\\$])", r"\1", text[i + 1:j - 1])
-    return text[i + 2:j - 1]
+    inside = text[i + 2:j - 1]
+    arith = _arithmetic_body(inside)
+    return inside if arith is None else ": " + arith  # ": " keeps the first word of an arithmetic body from reading as a command position
+
+
+def _arithmetic_body(inside):
+    """For the inside of a $(..) span that is really $(( body )): body, when the span's `(` at the start and `)` at the end close each other and nothing in
+    between is a backslash, a backtick or an unbalanced quote; None otherwise (a subshell in a substitution, `$( (cmd) )`, `$(( $k ) )`, keeps the old reading).
+    Hub memory check, 2 Dec 2026: the inside `( $(cat f) / 1048576 )` of an arithmetic span was read as a subshell whose first word is a substitution."""
+    if not (inside.startswith("(") and inside.endswith(")")) or "\\" in inside or "`" in inside:
+        return None
+    body = inside[1:-1]
+    plain = re.sub(r'"[^"]*"|\'[^\']*\'', "", body)
+    if '"' in plain or "'" in plain:
+        return None
+    depth = 0
+    for ch in plain:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return None
+    return body if depth == 0 else None
 
 
 def _mask_quoted_substitutions(text, inners=None):
