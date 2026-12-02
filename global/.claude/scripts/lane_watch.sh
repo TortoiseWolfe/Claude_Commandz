@@ -538,8 +538,8 @@ step_path_check() {
 # in it leaves the install to guesswork. ready_install_check <lane> (no subshell: it sets hit and other) looks at line 1 of the lane's report.md:
 # when it starts READY TO INSTALL (as whole words) and names no command that installs the change, it names the lane to the hub ("ready to install
 # without a command: <lane>") and sends the lane a note, once per distinct line 1 (mark .readyinstall-<lane>). A command is one of: a word
-# starting with ! and a program word (as in "run !bash ~/x/install.sh", also in backticks, quotes or parentheses; "! guard-install" with a space
-# passes through the guard-install name), an install script or guard-install named, a cp line (cp <one or more from words> <to under ~, / or $>),
+# starting with ! and a program word (as in "run !bash ~/x/install.sh", also in backticks, quotes or parentheses; with one space after the ! the program
+# word must be followed by a path, option or variable word: "! bash ~/x/go-wall.sh" passes, "merged ! go ahead" is prose), an install script or guard-install named, a cp line (cp <one or more from words> <to under ~, / or $>),
 # or bash, sh or python3 running a file whose name holds "install".
 ready_install_check() {
   local LC_ALL=C l=$1 rep first sum mark
@@ -548,7 +548,9 @@ ready_install_check() {
   [[ $first =~ ^READY\ TO\ INSTALL([^A-Za-z0-9_-]|$) ]] || return 0
   # (blind review: a cp line may copy several files or use cp -a src/. dst/, so any number of words come before the destination; a ! needs a
   # program word right after it, so a stray "!" in prose is not a command; the script name must end at a non-letter, so install.python is not .py)
-  local bang_re=$'(^|[[:space:](`"\'])![A-Za-z./~]' inst_re='install[_A-Za-z0-9.-]*\.(py|sh)([^A-Za-z0-9]|$)|guard-install|(^|[[:space:]`(])cp([[:space:]]+[^[:space:]]+)+[[:space:]]+[~/$]|(^|[[:space:]`(])(bash|sh|python3)[[:space:]]+[^[:space:]]*install'
+  # (house style is "! bash ~/x/go.sh", a space after the !: one blank may follow the !, but then the word after it must be followed by a path, option or
+  # variable word, so "merged ! go ahead and install it" is still prose; 2 Dec 2026, the lane's own line 1 was flagged for its space)
+  local bang_re=$'(^|[[:space:](`"\'])!([A-Za-z./~]|[[:space:]][A-Za-z./~][^[:space:]]*[[:space:]]+[~./$-])' inst_re='install[_A-Za-z0-9.-]*\.(py|sh)([^A-Za-z0-9]|$)|guard-install|(^|[[:space:]`(])cp([[:space:]]+[^[:space:]]+)+[[:space:]]+[~/$]|(^|[[:space:]`(])(bash|sh|python3)[[:space:]]+[^[:space:]]*install'
   [[ $first =~ $bang_re ]] && return 0
   [[ $first =~ $inst_re ]] && return 0
   sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
