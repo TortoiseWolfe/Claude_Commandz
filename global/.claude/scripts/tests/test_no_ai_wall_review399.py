@@ -332,6 +332,31 @@ class Review399(base.Fixture):
         self.allowed('sed -n "s/ *$//p" x.txt')
         self.allowed('sed -n "s/x$/y/p" x.txt')
 
+    def test_finding3_flake_a_folder_name_before_the_sed_is_not_a_sed_command(self):
+        # the flake in test_finding3 (about 1 run in 9, from the random name of the test's temporary home): a name such as tmpa4wz holds `4w`, which reads as the sed command
+        # "write line 4 to a file", and _sed_inside_an_open_quote looked for that in the text BEFORE the sed word. Only what follows the sed word is a sed script.
+        for name in ("a4wz", "x7e", "p3r", "q9W", "k2R", "v0e"):
+            self.allowed("sh -c 'cd %s/%s/state; sed -n p x.txt'" % (self.home, name))
+            self.allowed("bash -c 'cd /tmp/%s; sed -n p x.txt'" % name)
+        # a real sed write after the sed word in the same quote stays refused
+        self.refused("sh -c 'cd /tmp/a4wz; sed -n \"p;w @H@/.claude/no-ai-wall/no_ai_wall.py\" x.txt'")
+        self.refused("sh -c 'cd /tmp/a4wz; sed \"4w @H@/.claude/no-ai-wall/no_ai_wall.py\" x.txt'")
+
+    def test_finding5_a_read_only_sed_beside_a_plain_ansi_c_word_in_another_statement_is_allowed(self):
+        # fifth review of PR 417: a $'..' word that is plain data for echo, printf or git in ANOTHER statement cannot reach the sed, so a read-only sed beside it is not refused
+        for cmd in ("sed -n '1,3p' a.txt; echo $'done\\n'", "git log --format=$'%h %s' | sed -n '1,5p'", "printf $'a\\tb\\n' | sed -n '1p'",
+                    "echo $'a\\nb' && sed -n '2p' x.txt", "for i in 1; do echo $'a'; done; sed -n 1p x.txt","sed -n '1p' x.txt\necho $'end'", "ls -1 | sed -n '1,2p'; printf '%s\\n' $'x'"):
+            self.allowed(cmd)
+        # still refused: the $'..' word is in the sed's own statement, feeds a variable, an escaped quote, a command that runs text, a substitution, a $".." word, or the sed writes a guarded file
+        wall = "@H@/.claude/no-ai-wall"
+        for cmd in ("sed -n '1,3p' $'a.txt'", "X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "printf -v X $'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt",
+                    "export X=$'p\\nw %s/no_ai_wall.py'; sed -n \"$X\" x.txt", "echo $'\\'' ; sed -n '1p' x.txt", "eval $'sed -n p\\nw %s/no_ai_wall.py'; sed -n 1p x.txt",
+                    "sh -c $'sed -n p\\nw %s/no_ai_wall.py'; sed -n 1p x.txt", "echo $(echo $'p\\nw %s/no_ai_wall.py') ; sed -n 1p x.txt", "echo $\"x\"; sed -n '1p' x.txt",
+                    "git -c alias.x=$'!sh' x; sed -n '1p' x.txt", "( echo $'a' ); sed -n '1p' x.txt", "echo $'a' | sed -n 'p;w %s/no_ai_wall.py'",
+                    "echo $'p\\nw %s/no_ai_wall.py' | sed -n -f /dev/stdin x.txt", "printf $'p\\nw %s/no_ai_wall.py' | sed --file=/dev/stdin x.txt",
+                    "xargs -0 echo $'a'; sed -n 1p x.txt", "env echo $'a'; sed -n 1p x.txt"):
+            self.refused(cmd % wall if "%s" in cmd else cmd, self.state)
+
 
 if __name__ == "__main__":
     unittest.main()

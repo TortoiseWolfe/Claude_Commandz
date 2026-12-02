@@ -3246,7 +3246,44 @@ def _sed_statement_has_ansi_c_word(text, start):
     """True when a $'..' or $".." word stands anywhere in the text of a command that has a sed: bash decodes its escapes (a \\n or \\x3b becomes a command separator in a
     sed script), and the sed readers here read the text as written. The whole text is looked at, not just what follows the sed: a $'\\'' ahead of it shifts every quote
     count after it, and a variable set from a $'..' word (X=$'p\\nw F'; sed -n "$X") carries the script into the sed from before it (security review of 2a51bcb)."""
-    return bool(re.search(r"\$'|(?:^|[\s;&|(=<>])\$\"", text))  # (a $" that follows a word character is the end of a double-quoted sed address, "s/ *$", not a locale string)
+    if not re.search(r"\$'|(?:^|[\s;&|(=<>])\$\"", text):  # (a $" that follows a word character is the end of a double-quoted sed address, "s/ *$", not a locale string)
+        return False
+    return not _ansi_c_words_are_plain_data(text, start)
+
+
+_ANSI_C_DATA_PROGRAMS = frozenset(("echo", "printf", "git", "cat", "head", "tail", "ls", "sort", "uniq", "wc", "cut", "tr", "date", "grep", "basename", "dirname"))
+
+
+def _ansi_c_words_are_plain_data(text, start):
+    """True when every $'..' word in the text is plain data for a program that only prints or reads it, in a statement of its own that is not the sed's: `echo $'done\\n'`,
+    `git log --format=$'%h %s' | sed -n 1,5p`, `printf $'a\\tb\\n' | sed -n 1p` (fifth review of PR 417: a read-only sed beside such a word was refused). Anything else is False and
+    keeps the refusal: a $".." word, an escaped quote anywhere (it shifts the quote counts), a statement that cannot be read, a statement whose first word is not in the short list
+    above (an assignment, eval, sh, env, xargs, a group or a loop word), printf -v and git -c (they set a variable or run a command), a $( ` <( or >( in the statement, and a sed
+    that takes its script from a file (-f, --file, so `echo $'p\\nw F' | sed -f /dev/stdin` stays refused)."""
+    if re.search(r"(?:^|[\s;&|(=<>])\$\"", text) or "\\'" in text:
+        return False
+    sed_end = _statement_end(text, start)
+    if re.search(r"(?:^|\s)(?:-[A-Za-z]*f|--file)", text[start:] if sed_end is None else text[start:sed_end]):
+        return False
+    pos, n = 0, len(text)
+    while pos < n:
+        end = _statement_end(text, pos)
+        if end is None:
+            return False
+        stmt, pos = text[pos:end], end + 1
+        if "$'" not in stmt:
+            continue
+        if re.search(r"\$\(|`|<\(|>\(", stmt):
+            return False
+        try:
+            words = shlex.split(stmt)
+        except ValueError:
+            return False
+        if not words or words[0] not in _ANSI_C_DATA_PROGRAMS:
+            return False
+        if (words[0] == "printf" and "-v" in words) or (words[0] == "git" and any(w in ("-c", "--config-env") or w.startswith("-c") for w in words[1:])):
+            return False
+    return True
 
 
 def _sed_inside_an_open_quote(text, start, seg):
@@ -3258,7 +3295,10 @@ def _sed_inside_an_open_quote(text, start, seg):
     except ValueError:
         pass
     rest = text[start:]
-    return bool(re.search(r"\b(?:sed|gsed)\b", rest) and _SED_RUNS_OR_OPENS.search(rest))
+    word = re.search(r"\b(?:sed|gsed)\b", rest)
+    # Only what FOLLOWS the sed word is a sed script: a folder name before it such as tmpa4wz holds `4w`, which reads as "write line 4 to a file" (a flake of about 1 run in 9
+    # in test_finding3, from the random name of the test's temporary home).
+    return bool(word and _SED_RUNS_OR_OPENS.search(rest[word.end():]))
 
 
 def _sed_file_names(script):
