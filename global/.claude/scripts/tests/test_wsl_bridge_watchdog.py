@@ -303,16 +303,67 @@ class Watchdog(unittest.TestCase):
         self.assertIn("bridge answers", out)
         self.assertIn("churn=pid 160023 244MB/s (lane greg-drafts-check)", self.heal_log())
 
-    def test_low_blocks_inside_the_heal_gap_with_the_bridge_down_heals_anyway(self):
-        box = Box(effects={"drop_caches": (HEALED, HIGH_FREE)})
-        self.go(box)
+    # ---- 1 Dec 8:20 PM: a bridge that stayed down skipped the gap and dropped the page cache every ~2 minutes (31 heals an hour,
+    # 30 of them "healing anyway"): disk waits 51%, load 22 to 38. A down bridge now waits out the gap, and the gap grows after
+    # each heal that does not bring it back.
+    def downed(self):
+        box = Box(effects={"drop_caches": (PARTIAL, LOW_FREE)})  # a heal that never brings the blocks (or the bridge) back
+        self.go(box, probe=False)
+        return box
+
+    def test_a_down_bridge_does_not_heal_inside_the_gap(self):
+        box = self.downed()
+        n = len(box.scripts)
+        rc, out = self.go(box, probe=False, dt=120)
+        self.assertEqual(len(box.scripts), n, "no cache drop two minutes after the last")
+        self.assertIn("heal-skipped", out)
+        self.assertNotIn("healing anyway", out)
+        self.assertEqual(rc, 2)  # the hub is still told the bridge is down
+
+    def test_the_gap_doubles_after_each_heal_that_does_not_bring_the_bridge_back(self):
+        box = self.downed()  # heal 1 failed: streak 1, gap 2 * HEAL_GAP_S
+        n = len(box.scripts)
+        self.go(box, probe=False, dt=wd.HEAL_GAP_S + 1)
+        self.assertEqual(len(box.scripts), n, "after one failed heal five minutes is not enough")
+        self.go(box, probe=False, dt=wd.HEAL_GAP_S)  # now 2 * HEAL_GAP_S + 2 after the heal
+        self.assertGreater(len(box.scripts), n)
+        n = len(box.scripts)  # heal 2 failed: streak 2, gap 4 * HEAL_GAP_S
+        self.go(box, probe=False, dt=3 * wd.HEAL_GAP_S)
+        self.assertEqual(len(box.scripts), n)
+        self.go(box, probe=False, dt=wd.HEAL_GAP_S + 1)
+        self.assertGreater(len(box.scripts), n)
+
+    def test_the_gap_stops_growing_at_an_hour(self):
+        box = self.downed()
+        for _ in range(8):
+            self.go(box, probe=False, dt=wd.BACKOFF_MAX_S + 1)
+        n = len(box.scripts)
+        self.go(box, probe=False, dt=wd.BACKOFF_MAX_S - 60)
+        self.assertEqual(len(box.scripts), n)
+        self.go(box, probe=False, dt=61)
+        self.assertGreater(len(box.scripts), n)
+
+    def test_a_heal_that_brings_the_bridge_back_resets_the_gap(self):
+        box = self.downed()
+        self.go(box, probe=True, dt=wd.HEAL_GAP_S * 2 + 1)  # the second heal brings the bridge back
+        n = len(box.scripts)
+        self.go(box, probe=True, dt=wd.HEAL_GAP_S + 1)
+        self.assertGreater(len(box.scripts), n, "back to the plain five-minute gap")
+
+    def test_healthy_blocks_reset_the_gap(self):
+        box = self.downed()
+        box.files["/proc/buddyinfo"] = HEALED
+        self.go(box, probe=True, dt=30)
         box.files["/proc/buddyinfo"], box.files["/proc/meminfo"] = FAILING, LOW_FREE
         n = len(box.scripts)
-        rc, out = self.go(box, probe=[False, True], dt=71)
-        self.assertEqual(rc, 0)
+        self.go(box, probe=True, dt=wd.HEAL_GAP_S + 1)
         self.assertGreater(len(box.scripts), n)
-        self.assertIn("DOWN: healing anyway", out)
-        self.assertIsNone(self.alert())  # the forced heal brought the bridge back
+
+    def test_dry_run_does_not_touch_the_streak(self):
+        box = self.downed()
+        before = os.path.exists(os.path.join(self.sd, "heal-streak"))
+        self.go(box, "--dry-run", probe=False, dt=wd.HEAL_GAP_S * 10)
+        self.assertEqual(os.path.exists(os.path.join(self.sd, "heal-streak")), before)
 
     def test_the_alert_names_what_is_filling_the_cache(self):
         box = Box(effects={"drop_caches": (PARTIAL, LOW_FREE)})

@@ -21,6 +21,13 @@ privileged alpine container (one kernel for every distro and Docker; does not de
 A heal that does not bring the blocks back, or a bridge that still fails the probe after one, writes the alert file that lane_watch.sh
 turns into a wake of the hub. Exit 0 healthy or healed, 2 not.
 
+Back-off (1 Dec 2026, 8:20 PM): the gap used to be skipped whenever the bridge was down ("healing anyway"), so a bridge that stayed down
+got drop_caches+compact every ~2 minutes (31 heals in an hour): the page cache never filled, the tower read the disk at 28-69 MB/s, I/O
+pressure sat at 51% some and the load at 22-38 while the containers idled. Now the gap is never skipped. Each heal whose probe fails adds
+one to the file `heal-streak` and the next heal waits HEAL_GAP_S * 2**streak (300, 600, 1200, 2400 s, then 3600 s at most). A heal whose
+probe answers, a probe that answers inside the gap, or healthy blocks reset it. The hub is still told the bridge is down (the alert file
+is rate-limited to every half hour as before); only the cache drop is rationed. A dry run never writes the streak.
+
 Disk guard (20 Oct 2026): the root filesystem ran out of inodes (67,108,864 of 67,108,864 used, 431 GB of space free) because test folders
 piled up in /tmp, and every Bash call in every session failed. Every run also reads statvfs("/") and wakes the hub through the same alert
 file at 85% of inodes or 90% of space used, naming the biggest /tmp name patterns. And it removes /tmp/cc-test-* folders (the prefix
@@ -42,7 +49,8 @@ from wsl_reserve import DESIRED, read_file, sysctl_drift, sysctl_path  # noqa: F
 ORDER = 7  # 2**7 pages = 512 KB, the vmbus ring allocation
 MIN_BLOCKS = int(os.environ.get("WSL_BRIDGE_MIN_BLOCKS", "200"))  # order-7 equivalents (100 MB). Healthy ~3500, failing 0.
 COMPACT_ONLY_MIN_FREE_KB = 2 * 1024 * 1024
-HEAL_GAP_S = 300  # never heal twice inside five minutes
+HEAL_GAP_S = 300  # never heal twice inside five minutes ...
+BACKOFF_MAX_S = 3600  # ... and after each heal that does not bring the bridge back the gap doubles, up to an hour (1 Dec 2026, see below)
 ALERT_GAP_S = 1800  # a standing failure re-wakes the hub at most every half hour
 IMAGE = "alpine:3"
 
@@ -326,6 +334,31 @@ def heal(read, root, buddy_text):
     return steps, route2 if ok else route, text, big_blocks(text) >= MIN_BLOCKS
 
 
+def read_streak(sd):
+    """Heals in a row that did not bring the bridge back (the file `heal-streak`; 0 when it is missing or unreadable)."""
+    try:
+        with open(os.path.join(sd, "heal-streak")) as f:
+            return max(0, min(int(f.read().strip()), 20))
+    except (OSError, ValueError):
+        return 0
+
+
+def write_streak(sd, n):
+    p = os.path.join(sd, "heal-streak")
+    if n <= 0:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        return
+    with open(p, "w") as f:
+        f.write("%d\n" % n)
+
+
+def heal_gap(streak):
+    return min(HEAL_GAP_S * (2 ** streak), BACKOFF_MAX_S)
+
+
 def heal_log_tail(sd):
     try:
         with open(os.path.join(sd, "heal.log")) as f:
@@ -461,18 +494,25 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
     if low and args.dry_run:
         notes.append("would-heal")
     elif low:
-        gap_ok = file_age(os.path.join(sd, "last-heal"), t) >= HEAL_GAP_S
-        if not gap_ok:
+        streak = read_streak(sd)
+        gap = heal_gap(streak)
+        if file_age(os.path.join(sd, "last-heal"), t) < gap:
             probe_ok = probe()
-            notes.append("heal-skipped(<%ds since the last, bridge %s)" % (HEAL_GAP_S, "answers" if probe_ok else "DOWN: healing anyway"))
-            gap_ok = not probe_ok
-        if gap_ok:
+            if probe_ok:
+                write_streak(sd, 0)
+                notes.append("heal-skipped(<%ds since the last, bridge answers)" % gap)
+            else:
+                notes.append("heal-skipped(<%ds since the last, bridge DOWN: backing off after %d failed heal%s)" % (gap, streak, "" if streak == 1 else "s"))
+        else:
             steps, route, after, _ = heal(read, root, buddy)
             root_failed = any(x.endswith("-failed") for x in steps)
             write_stamped(os.path.join(sd, "last-heal"), stamp(t) + "\n", t)
             probe_ok = probe()
+            write_streak(sd, 0 if probe_ok else streak + 1)
     elif args.probe and not args.dry_run:
         probe_ok = probe()
+    if not low and not args.dry_run:
+        write_streak(sd, 0)  # the blocks are back: the next low spell starts from the plain gap
 
     now_blocks = big_blocks(after)
     if not args.dry_run and (steps or notes):
