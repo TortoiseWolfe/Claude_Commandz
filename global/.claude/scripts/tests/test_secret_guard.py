@@ -5663,7 +5663,9 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
         # command, so `DIRSTACK=/safe; shopt -s dotglob; cd; grep -r . $DIRSTACK/*` reads the home folder's `*`, which with dotglob takes in the token folder's parent
         safe = "@FH@/.claude/state/lanes/lane-x/work"
         for name in ("DIRSTACK", "_", "REPLY", "OPTARG", "MAPFILE", "BASH_REMATCH", "BASH_ARGV0", "BASH_COMMAND", "PIPESTATUS", "FUNCNAME", "BASH_SOURCE", "BASH_ALIASES",
-                     "COMP_WORDS", "READLINE_LINE", "EPOCHSECONDS", "COLUMNS", "LINES", "BASH", "COPROC", "HISTCMD"):
+                     "COMP_WORDS", "READLINE_LINE", "EPOCHSECONDS", "COLUMNS", "LINES", "BASH", "COPROC", "HISTCMD",
+                     # the shell's own start-up values: BASH_VERSINFO is readonly (an assignment fails and $BASH_VERSINFO stays "5"), the others keep what the shell set (automated review)
+                     "BASH_VERSINFO", "BASH_VERSION", "BASH_MONOSECONDS", "BASH_TRAPSIG", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE"):
             for tail in ("cd; grep -r . $%(n)s/*", "cd ~; grep -r . ${%(n)s}/*", "cd ../..; grep -r . $%(n)s/*", "pushd ~ >/dev/null; grep -r . $%(n)s/*",
                          "cd; cp -r $%(n)s/* /tmp/o/", "cd; true .; grep -r . $%(n)s/*", "cd; for f in $%(n)s/*; do grep -r . $f; done"):
                 cmd = ("%s=%s; shopt -s dotglob; " % (name, safe)) + (tail % {"n": name})

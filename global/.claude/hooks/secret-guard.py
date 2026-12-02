@@ -3049,7 +3049,9 @@ _SPECIAL_VARS = frozenset({"UID", "EUID", "PPID", "GROUPS", "BASHPID", "SECONDS"
                            "DIRSTACK", "_", "BASH_ARGV0", "BASH_COMMAND", "BASH_REMATCH", "REPLY", "OPTARG", "MAPFILE", "COPROC", "PIPESTATUS", "FUNCNAME", "BASH_SOURCE",
                            "BASH_LINENO", "BASH_ARGC", "BASH_ARGV", "BASH_SUBSHELL", "HISTCMD", "EPOCHSECONDS", "EPOCHREALTIME", "COLUMNS", "LINES", "BASH_EXECUTION_STRING",
                            "BASH_ALIASES", "BASH_CMDS", "BASH", "COMP_WORDS", "COMP_CWORD", "COMP_LINE", "COMP_POINT", "COMP_KEY", "COMP_TYPE", "COMP_WORDBREAKS", "COMPREPLY",
-                           "READLINE_LINE", "READLINE_POINT", "READLINE_MARK"})
+                           "READLINE_LINE", "READLINE_POINT", "READLINE_MARK",
+                           # the shell's own start-up values (readonly, or kept as the shell set them): never a folder the text chose
+                           "BASH_VERSINFO", "BASH_VERSION", "BASH_MONOSECONDS", "BASH_TRAPSIG", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE"})
 _URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9_./:@%+-]+")
 
 
