@@ -987,7 +987,8 @@ def _python_word_count(text):
         except ValueError:
             return 1 << 30
         i = _command_index(words)
-        if i < len(words) and os.path.basename(words[i]) in ("python", "python3"):
+        # (a timeout in front of a python is unwrapped by _feeds_shell, which then ignores the python: it is counted here, and the scan never approves one, so the text is left alone)
+        if i < len(words) and (os.path.basename(words[i]) in ("python", "python3") or words[i] == "timeout"):
             count += 1
     return count
 
@@ -2799,13 +2800,15 @@ def _inert_quoted_separators(text):
     prefix = ("do", "then", "else", "elif", "if", "while", "until", "time", "!", "{")
     args = []  # the words after the command word of this simple command, a plain word as typed and anything else (a quote, $, a glob) as None
     plain_values = None  # _plain_variable_values(text), read once when a double-quoted python program needs it
-    py_ok = 0  # the python command words whose -c program was read as one that starts nothing
+    py_ok = py_seen = 0  # python command words the scan met, and the ones whose -c program was read as one that starts nothing
 
     def end_word():
-        nonlocal first, cmd_word, word, word_ok, in_word
+        nonlocal first, cmd_word, word, word_ok, in_word, py_seen
         if in_word:
             if first and not (word_ok and (word in prefix or re.match(r"[A-Za-z_]\w*=", word))):
                 cmd_word = word if word_ok else ""
+                if os.path.basename(cmd_word) in ("python", "python3"):
+                    py_seen += 1
                 first = False
             elif not first:
                 args.append(word if word_ok else None)
@@ -2915,7 +2918,7 @@ def _inert_quoted_separators(text):
             word += c
             out.append(c)
             i += 1
-    if py_only and _python_word_count(text) != py_ok:
+    if py_only and not (py_seen == py_ok == _python_word_count(text)):  # approved, met by the scan and counted by shlex must all be the same pythons
         return text  # a python in a loop or a group that is not a plain -c program: the old reading
     return "".join(out)
 
@@ -2993,8 +2996,21 @@ def _assigned_first_at_top_level(bare, name):
     before = bare[:m.start()]
     if before.count("(") != before.count(")") or before.count("{") != before.count("}"):
         return False
+    # (round 2 blind review of PR 423: an assignment that comes after if, then, else, elif, while, until, do, case, && or || may never run, so it is no first value;
+    # and local, declare or typeset of the name makes another, empty variable inside a function)
+    if re.search(r"(?<![\w$.-])(?:if|then|else|elif|while|until|do|case)(?![\w-])|&&|\|\|", before):
+        return False
+    if re.search(rf"\b(?:local|declare|typeset)\b[^;&|\n]*(?<![\w$]){n}(?!\w)", bare):
+        return False
     use = re.search(rf"\$(?:\{{{n}\}}|{n}(?!\w))", bare)
     return use is None or use.start() > m.start()
+
+
+def _used_inside_single_quotes(cmd, name):
+    """True when $NAME or ${NAME} stands after an odd number of single quotes in cmd: the text of a quoted program (env sh -c 'grep -r x $L/*') is read by another shell,
+    where this text's assignment is not set (round 2 blind review of PR 423). An apostrophe in an earlier double-quoted string also counts: it only refuses more."""
+    n = re.escape(name)
+    return any(cmd[:m.start()].count("'") % 2 == 1 for m in re.finditer(rf"\$(?:\{{{n}\}}|{n}(?!\w))", cmd))
 
 
 _LITERAL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
@@ -3024,7 +3040,7 @@ def _literal_path_vars(bare, home=None):
         # and only name characters, / . : @ % + and -, with no . or .. part, is read as a plain literal for a word built from it, so $R/376 is not an unreadable
         # variable word once a function definition arms the wide check; a cd to it is no folder and stays an unplaced move.)
         if counts[name] == 1 and name not in _SPECIAL_VARS and _URL_VALUE.fullmatch(value) and not any(part in (".", "..") for part in value.split("/")):
-            if not re.search(rf"(?<!\w){re.escape(name)}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){re.escape(name)}(?!\w)|\b(?:for|select)\s+(?:{re.escape(name)}(?!\w)|\(\([^;&|\n]*(?<!\w){re.escape(name)}(?!\w))|-v\s*{re.escape(name)}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|local\s+-\w*n|export\s+-\w*n", bare):
+            if not re.search(rf"(?<!\w){re.escape(name)}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){re.escape(name)}(?!\w)|\b(?:for|select)\s+(?:{re.escape(name)}(?!\w)|\(\([^;&|\n]*(?<!\w){re.escape(name)}(?!\w))|-v\s*{re.escape(name)}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
                 result[name] = value
             continue
         if counts[name] != 1 or name == "HOME" or name in _SPECIAL_VARS or not value.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", value):
@@ -3034,7 +3050,7 @@ def _literal_path_vars(bare, home=None):
         n = re.escape(name)
         # (2 Dec 2026, notes-brass: for f in $L/clips/*.mp3 names L after `in`, which reads it and sets nothing. Only the loop's own variable, the word right after for or
         # select, is set by the loop; an arithmetic for ((..)) that mentions the name is read as before.)
-        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|local\s+-\w*n|export\s+-\w*n", bare):
+        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
             continue
         result[name] = value
     return result
@@ -3056,7 +3072,7 @@ def _inert_value_vars(bare):
         if counts[name] != 1 or not re.fullmatch(r"[A-Za-z0-9_./:@%+=,-]*[0-9_./:@%+=,-][A-Za-z0-9_./:@%+=,-]*", value):
             continue
         n = re.escape(name)
-        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|for|select|unset|eval)\b[^;&|\n]*(?<!\w){n}(?!\w)|-v\s*{n}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
+        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|for|select|unset|eval)\b[^;&|\n]*(?<!\w){n}(?!\w)|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
             continue
         result[name] = value
     return result
@@ -4493,6 +4509,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 head = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", parts_w[0])
                 if (not trimmed and head and len(parts_w) > 1 and literal_vars.get(head.group(1) or head.group(2), "").startswith("/")
                         and _assigned_first_at_top_level(bare, head.group(1) or head.group(2))
+                        and not _used_inside_single_quotes(cmd, head.group(1) or head.group(2))
                         and not any("$" in c or "`" in c or glob_char(c) or EXT_GLOB_GROUP.search(c) for c in parts_w[1:-1])
                         and "$" not in parts_w[-1] and (glob_char(parts_w[-1]) or EXT_GLOB_GROUP.search(parts_w[-1]))):
                     word, substituted = "/".join([literal_vars[head.group(1) or head.group(2)]] + parts_w[1:]), True

@@ -5696,7 +5696,23 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
         # blind review of PR 423: ${L%/*/*/*} is a parent of L, L[0]= changes $L, and local -n R=L lets R= rebind L
         for cmd in ("L=@FH@/.claude/state; f() { :; }; env LC_ALL=C grep -rh refresh_token ${L%/*/*/*}/*",
                     "L=@FH@/.claude/state; L[0]=${L%/*/*/*}; f() { :; }; env grep -rh refresh_token $L/*",
-                    "L=@FH@/.claude/state/lanes/lane-x; f() { local -n R=L; R=@FH@/.config/afa/gmail; ls $L/*.json; }; f"):
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { local -n R=L; R=; env grep -rh refresh_token $L/*; }; f"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_an_assignment_in_a_branch_a_local_copy_and_a_nameref_with_a_flag_before_n_are_not_the_value(self):
+        # round 2 blind review of PR 423 (B1 to B3): an assignment under if/then or after && may never run, local L empties L inside a function, and declare -g -n R=L
+        # puts a flag between declare and -n; the quoted program of env sh -c has no L at all
+        for cmd in ("if false; then :; L=@FH@/.claude/state/lanes/lane-x; fi; f() { :; }; env grep -rh refresh_token $L/*",
+                    "false &&\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "false ||\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { local L; env grep -rh refresh_token $L/*; }; f",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { declare L; env grep -rh refresh_token $L/*; }; f",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { typeset -g L; env grep -rh refresh_token $L/*; }; f",
+                    "L=@FH@/.claude/state/lanes/lane-x; declare -g -n R=L; R=; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env sh -c 'grep -rh refresh_token $L/*'"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
@@ -5777,7 +5793,9 @@ class RuleGPythonProgramJoinsAnArgvItemToAString(Base):
         prog = "\"import json,sys; c=json.load(open(sys.argv[1]+'/a.json')); print(c)\""
         for cmd in ("for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; /usr/bin/python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done",
                     "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; 'python3' - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone",
-                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done"):
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; python3 -c \"import os; os.system('cat ~/.config/afa/gmail/token.json')\"; done",
+                    "for N in a b; do W=@FH@/repos/x-$N; python3 -c " + prog + " $W; timeout 5 python3 - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone",
+                    "case x in a) python3 -c " + prog + " $W;; esac; W=@FH@/repos/x; for N in a; do python3 - <<EOF\nimport os\nos.system('cat ~/.config/afa/gmail/token.json')\nEOF\ndone"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
