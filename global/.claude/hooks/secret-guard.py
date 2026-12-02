@@ -1566,6 +1566,9 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
             # the dot stands inside a quoted string (sh -c '... -s . ...'): its text before the dot ends in an open quote, which does not split. The quoted text is a
             # script of its own, so its words are read the same way, from the opening quote on (2 Dec 2026, review-399: a dot argument of python3 inside a quoted
             # docker sh -c script read as the source command). Where that does not split either, the dot reads as a source.
+            # a $'..' or $".." word (where a backslash can escape a single quote) or a backtick makes the quote state ambiguous: read as a source (automated security review of PR 433)
+            if re.search(r"\$['\"]|`", prefix):
+                return True
             inner = _open_quote_inner(prefix)
             if inner is None:
                 return True

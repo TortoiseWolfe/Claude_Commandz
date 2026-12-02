@@ -6033,7 +6033,9 @@ class RuleGDotInsideAQuotedScriptIsAnArgument(Base):
     def test_a_dot_that_starts_a_quoted_script_or_a_part_of_it_stays_a_source(self):
         # (a dot that is the very first character of a quoted script is not read as a source on main either: a child shell changes no name in this one)
         for text in ("sh -c 'echo x; . ./f'", 'sh -c "true && . ./f"', "sh -c 'ls -s . x; . ./f'", "sh -c 'if true; then . ./f; fi'",
-                     "sh -c 'x=1 . ./f'", "sh -c 'echo \"a\"; . ./f'", "echo \"it's\"; . ./f", "sh -c 'x=1; \"$y\" . ./f'", "sh -c 'ls | . ./f'"):
+                     "sh -c 'x=1 . ./f'", "sh -c 'echo \"a\"; . ./f'", "echo \"it's\"; . ./f", "sh -c 'x=1; \"$y\" . ./f'", "sh -c 'ls | . ./f'",
+                     # ambiguous quoting before the dot (security review of PR 433): a $'..' word can hold \' , a backtick can hide a quote
+                     "echo $'a\\'b'; echo y . ./f", "echo $'\\'' x; echo y . ./f", 'echo $"a" \'b; echo y . ./f'):
             with self.subTest(text):
                 self.assertTrue(sg._dot_sources(text), text)
 
