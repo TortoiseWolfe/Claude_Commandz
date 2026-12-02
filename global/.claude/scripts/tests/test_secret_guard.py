@@ -5407,7 +5407,15 @@ class RuleGIssue412PathShadowVouched(RuleGHubFalseAlarms29Nov):
                     "~/.claude/scripts/lane.sh --send stage-midi \"$(. ~/x.sh)\"" + edit,  # a source inside the message's own $( )
                     "@FH@/scratchpad/lane.sh --send stage-midi \". 138.\"" + edit,  # a file that is only called lane.sh
                     "lane.sh --send stage-midi \". 138.\"" + edit,  # a bare name is looked up on PATH
-                    "HOME=/tmp/x ~/.claude/scripts/lane.sh --send stage-midi \". 138.\"" + edit):
+                    "HOME=/tmp/x ~/.claude/scripts/lane.sh --send stage-midi \". 138.\"" + edit,
+                    # security review of the pull request: the state of the send must not run on into the next command word
+                    "~/.claude/scripts/lane.sh --send x; \".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x\n\".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x | 'source' ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x & \".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x && \".\" ~/x.sh" + edit,
+                    "(~/.claude/scripts/lane.sh --send x); \".\" ~/x.sh" + edit,
+                    "~/.claude/scripts/lane.sh --send x \"hi\"; \".\" ~/x.sh" + edit):
             r = self.run_case(cmd, "@FH@/repos")
             self.assertIsNotNone(r, cmd)
             self.assertEqual(r[0], "G", cmd)

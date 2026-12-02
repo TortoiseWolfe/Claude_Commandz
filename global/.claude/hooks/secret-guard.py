@@ -3647,7 +3647,7 @@ def _blank_data_args(cmd):
 
         def blank_ok():  # a quoted word after the command word of echo or grep (never the command word itself), at the top level only:
             # inside $( ), ( ) or a block the output can be reused as code (mapfile -C "$(echo ...)", a subscript), so nothing there is blanked
-            if lane_state == 3 and not in_word and not nested and depth == 0:
+            if lane_state == 3 and not first and not in_word and not nested and depth == 0:
                 return True  # FA12: the message of the installed lane.sh --send NAME "text" is typed into another session, never run by this shell
             return not first and cmd_word in DATA_ARG_COMMANDS and not nested and depth == 0
 
@@ -3666,13 +3666,13 @@ def _blank_data_args(cmd):
                 i += 1
             elif ch in ";&|\n":
                 end_word()
-                first, cmd_word = True, None
+                first, cmd_word, lane_state = True, None, 0
                 out.append(ch)
                 i += 1
             elif ch == "(":
                 end_word()
                 depth += 1
-                first, cmd_word = True, None
+                first, cmd_word, lane_state = True, None, 0
                 out.append(ch)
                 i += 1
             elif ch == ")":
@@ -3683,7 +3683,7 @@ def _blank_data_args(cmd):
                         return i + 1
                     return None
                 depth -= 1
-                first, cmd_word = True, None
+                first, cmd_word, lane_state = True, None, 0
                 out.append(ch)
                 i += 1
             elif ch == "#" and not in_word:
