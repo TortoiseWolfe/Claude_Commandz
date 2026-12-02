@@ -5455,5 +5455,78 @@ class RuleGIssue412PathShadowVouched(RuleGHubFalseAlarms29Nov):
         self.assertIsNotNone(self.run_case("cat <<'EOF'\nit's a note\nEOF", "@FH@/repos"))
 
 
+class RuleGSearchPatternWithEquals(Base):
+    """The hub's grep of the notes list, refused on 1 Dec 2026 right after e132429 went live: grep -o 'lane=[a-z-]*' read the pattern as an assignment
+    lane=[a-z-]* whose glob value can match afa or gmail. A word after a plain search program is its pattern, never an assignment."""
+
+    def test_the_hubs_exact_grep_is_allowed(self):
+        self.allowed("grep -n 'r2282071487130491108' ~/.claude/state/peer-inbox.md | cut -c1-60; "
+                     "grep 'r2282071487130491108' ~/.claude/state/peer-inbox.md | grep -o 'lane=[a-z-]*'")
+
+    def test_the_pattern_forms_are_allowed(self):
+        for cmd in ("echo x | grep -o 'lane=[a-z]*'", "echo x | grep -o 'lane=[a-]*'", "echo x | grep -o 'lane=[-a-z]*'", "echo x | grep 'lane=[a-z-]*'",
+                    "echo x | grep -o 'lane=[a-z-]*' | head", "grep -o 'lane=[a-z-]*' ~/.claude/state/peer-inbox.md", "echo x | egrep -o 'a=[a-z]*'",
+                    "echo x | rg -o 'a=[a-z]*'", 'echo x | grep -o "lane=[a-z-]*"'):
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+
+    def test_an_assignment_with_a_glob_that_can_name_the_folder_is_still_refused(self):
+        for cmd in ("x=[a-z]*; cat $x/gmail/token.json", "x=.?onfig; cat $x/a?a/g?ail/token.json", "lane=[a-z]*; cat ~/.config/$lane/gmail/token.json",
+                    "env x=[a-z]* cat ~/.config/$x/gmail/token.json", "export lane=[a-z]*; cat ~/.config/$lane/gmail/token.json"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+    def test_a_search_that_reads_the_token_folder_is_still_refused(self):
+        for cmd in ("grep -r token ~/.config/afa/gmail", "grep -o 'lane=[a-z]*' ~/.config/afa/gmail/token.json", "echo x | grep -o 'a=b' ~/.config/a?a/g?ail/token.json",
+                    "grep x=[a-z]* ~/.config/afa/gmail/token.json"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+
+class RuleGAwkInLoopAndQuotedConflictMarker(Base):
+    """Band-tracks, 1 Dec 2026 (the Switch merge-conflict listing, refused twice after PR 415): (a) an awk program right after the keyword do, then or else is the program of
+    a command word, as bash reads it, so it is blanked like any other awk program; (b) a << inside a double-quoted grep pattern, "^<<<<<<< ", is text, not a heredoc."""
+
+    AWK = "awk '/^<<<<<<< /{p=1} p{print NR\": \"substr($0,1,210)} /^>>>>>>> /{p=0; print \"----\"}'"
+
+    def test_the_awk_listing_inside_a_for_loop_is_allowed(self):
+        self.allowed("for f in tests/*.test.js; do " + self.AWK + " $f; done")
+
+    def test_the_awk_listing_behind_a_grep_with_a_double_quoted_marker_is_allowed(self):
+        self.allowed('for f in tests/*.test.js; do grep -q "^<<<<<<< " $f && { echo "=== $f"; ' + self.AWK + " $f; }; done")
+
+    def test_the_whole_refused_command_is_allowed(self):
+        scratch = "S=/tmp/sp-n8/scratch; git show :1:src/x.json > $S/b.json; git show :2:src/x.json > $S/o.json; git show :3:src/x.json > $S/t.json; "
+        self.allowed(scratch + "python3 -I $S/jm.py $S/b.json $S/o.json $S/t.json $S/m.json && cp $S/m.json src/x.json && git add src/x.json; "
+                     'for f in tests/*.test.js; do grep -q "^<<<<<<< " $f && { echo "=== $f"; ' + self.AWK + " $f; }; done")
+
+    def test_then_and_else_open_a_command_too(self):
+        self.allowed("if test -f a; then " + self.AWK + " a; else " + self.AWK + " b; fi")
+
+    def test_a_double_quoted_heredoc_sign_alone_is_allowed(self):
+        self.allowed('grep -q "^<<<<<<< " tests/a.test.js')
+
+    def test_an_awk_that_runs_a_command_in_a_loop_is_still_refused(self):
+        for cmd in ("for f in a b; do awk 'BEGIN{system(\"cat ~/.config/afa/gmail/token.json\")}' $f; done",
+                    "for f in a b; do awk '{print > \"/dev/stdout\"} BEGIN{system(\"cat ~/.config/afa/gmail/token.json\")}' $f; done",
+                    "if true; then awk 'BEGIN{system(\"cat ~/.config/afa/gmail/token.json\")}'; fi"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+    def test_a_token_folder_read_after_do_or_then_is_still_refused(self):
+        for cmd in ("for f in a; do cat ~/.config/afa/gmail/token.json; done", "if true; then cat ~/.config/afa/gmail/token.json; fi",
+                    "for f in a; do grep -q \"^<<<<<<< \" $f && cat ~/.config/afa/gmail/token.json; done",
+                    "for f in a; do " + self.AWK + " $f; cat ~/.config/afa/gmail/token.json; done"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+    def test_a_real_heredoc_beside_a_double_quoted_word_is_still_read_as_a_heredoc(self):
+        for cmd in ('grep -q "^<<<<<<< " f; python3 - <<EOF\nimport os\nos.system("cat ~/.config/afa/gmail/token.json")\nEOF',
+                    'echo "x" | bash <<EOF\ncat ~/.config/afa/gmail/token.json\nEOF',
+                    'for f in a; do ' + self.AWK + ' $f; done; bash <<"EOF"\ncat ~/.config/afa/gmail/token.json\nEOF'):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

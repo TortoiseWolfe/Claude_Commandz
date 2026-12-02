@@ -755,6 +755,12 @@ EXPANSION_START = re.compile(_EXPANSION_HEAD + r"(?::?[-+=?]|" + _REPLACE_PAT + 
 DEFAULT_EXPANSION = re.compile(_EXPANSION_HEAD + r":?[-+=?]([^{}]*)\}|" + _EXPANSION_HEAD + _REPLACE_PAT + r"([^{}]*)\}")  # ${x:-word} and ${x/pat/word}: the word is what runs when x is empty or matches
 
 
+LOOP_KEYWORDS = {"do", "then", "else"}  # shell keywords that stand where a command can start: the next word is the command word
+
+
+SEARCH_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}  # programs whose words after the name are a pattern and files, never shell assignments
+
+
 def _command_index(words):
     """Index of the command word: past NAME=value words and the command and builtin prefixes (with their options)."""
     i = 0
@@ -1252,13 +1258,17 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         # as a path on its own, parents included, from home and every folder above it, whether or not a cd came first
         # (a value that holds spaces is read piece by piece: bash splits an unquoted $x there, and a glob piece in it is still a path to try. Taken whole, the bracket of a GraphQL
         # query given as gh api graphql -f query='.. itemTypes: [CLOSED_EVENT] ..' was read as one glob path: hub case FA9, 29 Nov 2026)
-        if re.match(r"[A-Za-z_]\w*=", w) and after_eq and not after_eq.startswith(("/", "~", "$")) and GMAIL_GLOB.search(after_eq) \
+        # (a word after a plain search program is its pattern or its file, never an assignment: grep -o 'lane=[a-z-]*' file is the text lane= and a class, and [a-z]* can
+        # match afa or gmail. The hub's grep of the notes list was refused for that on 1 Dec 2026, after e132429 went live. Only the search programs are exempt; any other
+        # command word, env, export, declare, sh -c and the rest, still has its NAME=value words judged as before.)
+        pattern_arg = i > ci and os.path.basename(words[ci]).lstrip("({!") in SEARCH_PROGRAMS
+        if re.match(r"[A-Za-z_]\w*=", w) and after_eq and not pattern_arg and not after_eq.startswith(("/", "~", "$")) and GMAIL_GLOB.search(after_eq) \
                 and any(GMAIL_GLOB.search(piece) and from_bases(piece) for piece in (after_eq.split() or [after_eq])):
             return True
         # security review: a value split over several assignments (y=a?a; cat $x/$y/g?ail/...) is never rebuilt here, so an assignment whose value holds a glob part able
         # to match afa, gmail or .config is refused on its own
         # (a value that holds spaces is read piece by piece here too, as above)
-        if re.match(r"[A-Za-z_]\w*=", w) and after_eq:
+        if re.match(r"[A-Za-z_]\w*=", w) and after_eq and not pattern_arg:
             pieces = after_eq.split("/")[:60] if not re.search(r"\s", after_eq) else re.split(r"[\s/]+", after_eq)
             if len(pieces) > 5000 or any(_glob_part_names_token_folder(p) for p in pieces):
                 return True
@@ -3569,6 +3579,46 @@ def _without_single_quoted(cmd):
     return "".join(out)
 
 
+def _without_any_quoted(cmd):
+    """Band-tracks, 1 Dec 2026 (grep -q "^<<<<<<< " $f): cmd with the inside of every single- and double-quoted word taken out, so a << that is text inside either kind of quote
+    is not taken for a heredoc. cmd itself, unchanged, whenever the quotes cannot be read with certainty: $' or $" , a backtick, a comment, an unclosed quote, a trailing
+    backslash, or a $( or ${ inside double quotes (they have quotes of their own). Used only to look for a heredoc, never to hide text from a check that reads the words."""
+    if "$'" in cmd or '$"' in cmd or "`" in cmd or ("'" not in cmd and '"' not in cmd):
+        return cmd
+    out, i, n = [], 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()<>"):
+            return cmd
+        if ch == "\\":
+            if i + 1 >= n:
+                return cmd
+            out.append(cmd[i:i + 2])
+            i += 2
+        elif ch == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return cmd
+            out.append("''")
+            i = j + 1
+        elif ch == '"':
+            j = i + 1
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\":
+                    j += 1
+                elif cmd[j] == "$" and cmd[j + 1:j + 2] in ("(", "{"):
+                    return cmd
+                j += 1
+            if j >= n:
+                return cmd
+            out.append('""')
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _blank_data_args(cmd):
     """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
     so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
@@ -3581,7 +3631,8 @@ def _blank_data_args(cmd):
     # 1 Dec 2026, band-tracks n6: the << of an awk program that looks for git's conflict markers ('/^<<<<<<< /{p=1}') is text inside single quotes, not a heredoc, but the
     # early-out read it as one, so the program was never blanked and its p{print ..} was taken for a command word built at run time. A single-quoted span is read as text here
     # when the quotes can be read with certainty (no $', an unclosed quote ends the reading); otherwise the whole text is looked at as before.
-    if re.search(r"(?<![\w.-])case(?![\w-])|<<|\$\{|[<>]\(", _without_single_quoted(cmd)):  # [<>]( is a process substitution: a shell can sit inside it
+    # (1 Dec 2026, band-tracks: a << inside a double-quoted grep pattern, "^<<<<<<< ", is text too, so the << is looked for with both kinds of quoted word taken out)
+    if re.search(r"(?<![\w.-])case(?![\w-])|\$\{|[<>]\(", _without_single_quoted(cmd)) or "<<" in _without_any_quoted(cmd):  # [<>]( is a process substitution: a shell can sit inside it
         return None  # ($' and $" are found by the reading below, where the $ stands outside any quote: hub case 11, a $ that ends '(glb)$' is not one)
     n = len(cmd)
     out = []
@@ -3603,7 +3654,11 @@ def _blank_data_args(cmd):
         def end_word():
             nonlocal first, word, word_ok, cmd_word, in_word, py_state
             if in_word:
-                if first:
+                if first and word_ok and word in LOOP_KEYWORDS:
+                    # 1 Dec 2026, band-tracks (awk over conflict hunks inside for f in ..; do awk '..' $f; done): do, then and else open a command, so the word after
+                    # one is the command word, as bash reads it; the keyword itself is no command and is not looked at
+                    pass
+                elif first:
                     cmd_word = word if word_ok else ""
                     first = False
                     py_state = "py" if re.fullmatch(r"python[0-9.]*", cmd_word) else None  # (a prefix of VAR=value words before it is not the command word, so it stays None)
