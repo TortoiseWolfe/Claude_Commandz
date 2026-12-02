@@ -415,6 +415,52 @@ class Review399(base.Fixture):
         # a ${name} with no separator in it is plain, and a read-only sed beside a plain $'..' word still passes
         self.allowed("echo $'done'; sed -n '1p' x.txt")
 
+    def test_finding5_round10_redirect_ampersand_parentheses_and_the_program_word(self):
+        # round 10 review of PR 417. The plain-data reading is now an allow-list (letters, digits and a few signs outside quotes, plus ; | || && and a newline), so a construct the
+        # splitter does not know is refused whatever it is. Each shape below is a way the old refuse-list read the text differently from bash.
+        enc = (self.home + "/.claude/settings.json").replace("/", "\\x2f")
+        script = "$'p\\x0aw " + enc + "'"
+        # B1: >&WORD sends output to a file and the sed goes on; the & cut the sed's statement
+        self.refused("sed -n >&echo %s x.txt" % script, self.state)
+        self.refused("sed -n >& echo %s x.txt" % script, self.state)
+        self.refused("sed >&echo -nf /dev/stdin $'x\\ny'", self.state)
+        # B2: a case arm with a space before ), an extglob group, a parenthesis anywhere
+        self.refused("case x in x ) sed -n %s x.txt ;; esac" % script, self.state)
+        self.refused("shopt -s extglob; sed -n @(a| echo ) %s x.txt" % script, self.state)
+        # B3: the sed is not the first word of its segment
+        self.refused("case x in x) sed -n %s x.txt;; esac" % script, self.state)
+        self.refused("f() { sed -n %s x.txt; }; f" % script, self.state)
+        self.refused("coproc sed -n %s x.txt" % script, self.state)
+        self.refused("$'\\x73ed' -n %s x.txt" % script, self.state)
+        # B4: two escaped quotes make the count of quotes even; a backtick; alias
+        self.refused("echo $'\\''; sed -n %s x.txt; echo $'\\''" % script, self.state)
+        self.refused("sed -n `echo` %s x.txt" % script, self.state)
+        self.refused("alias echo=true; sed -n %s x.txt; echo $'x'" % script, self.state)
+        # a read-only sed beside plain words and a pipe stays allowed
+        self.allowed("git log --format=$'%h %s' | sed -n 1,5p; echo $'a b' && sed -n '2p' x.txt")
+
+    def test_finding5_round10_each_clause_of_the_plain_grammar_refuses_on_its_own(self):
+        # round 10 review of PR 417: one test for each clause of _ansi_c_words_are_plain_data / _text_is_plain_shell, written so that clause is the ONLY reason for the refusal
+        # (every other character is plain, and the sed script writes the settings file through a decoded newline, which only the $'..' reading shows)
+        enc = (self.home + "/.claude/settings.json").replace("/", "\\x2f")
+        script = "$'p\\x0aw " + enc + "'"
+        ro = "sed -n 1p x.txt"  # the one sed of the command is read-only; the danger is a $'..' word handed to something else
+        cases = {
+            # the word alias (plain letters and an =): it renames echo to a sed, so `echo $'p\x0aw F'` runs a sed with a decoded script
+            "alias": "alias echo='sed -n'; echo %s x.txt; %s" % (script, ro),
+            # a double-quoted text that holds a $( ), a backtick or a $: bash expands it, and the splitter cannot say where it ends
+            "dq command substitution": 'echo "$(sed -n %s x.txt)" $\'x\'; %s' % (script, ro),
+            "dq backtick": 'echo "`sed -n %s x.txt`" $\'x\'; %s' % (script, ro),
+            "dq dollar": 'echo "a$HOME" $\'x\'; %s' % ro,
+            # an escaped quote anywhere: inside a $'..' word it ends no word, and the quote count after it shifts
+            "escaped quote": "echo $'\\''; %s; echo $'\\''" % ro,
+        }
+        for name, cmd in cases.items():
+            with self.subTest(name):
+                self.refused(cmd, self.state)
+        # the same shapes with no sed script that writes are plain data and stay allowed
+        self.allowed("echo $'x'; sed -n '2p' x.txt; echo \"a b\" $'y'")
+
     def test_finding5_a_hash_after_a_closing_parenthesis_or_redirect_is_refused_too(self):
         # round 9 review (B1): a # starts a comment after ) < > as well as after a space; any # in a command that holds a $'..' word beside a sed is refused, so no list of
         # characters can miss one

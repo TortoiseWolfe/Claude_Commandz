@@ -2935,7 +2935,7 @@ def bash_writes_guarded(command, cwd):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
         sed_args, sed_unreadable = _sed_reader(seg_text, seg_a, seg, args) if prog in ("sed", "gsed") else (args, False)
-        if prog in ("sed", "gsed") and _sed_statement_has_ansi_c_word(seg_text, seg_a):
+        if (prog in ("sed", "gsed") or prog.startswith("$") or any(os.path.basename(a) in ("sed", "gsed") for a in args)) and _sed_statement_has_ansi_c_word(seg_text, seg_a):
             return True  # fourth review of PR 417: $'p\nw FILE' or $'p\x3bw FILE' is a script whose newline or ; bash makes from an escape, so no reader of the written text sees the w command
         if prog not in ("sed", "gsed") and _sed_inside_an_open_quote(seg_text, seg_a, seg):
             return True  # `sh -c 'sed "p;w x" f'`: the quote is closed only by text the split cut away, so the sed script inside it is never read as a sed command's arguments
@@ -3254,22 +3254,52 @@ def _sed_statement_has_ansi_c_word(text, start):
 _ANSI_C_DATA_PROGRAMS = frozenset(("echo", "printf", "git", "cat", "head", "tail", "ls", "sort", "uniq", "wc", "cut", "tr", "date", "grep", "basename", "dirname"))
 
 
+_PLAIN_SHELL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./,:%+=@~ \t-;|\n")
+
+
+def _text_is_plain_shell(text):
+    """True when the text is made of nothing but the plain grammar, outside quotes: letters, digits, `_ . / , : % + = @ ~ - `, a space or tab, ; | || && and a newline, a here-string
+    <<<, and quoted words: '..', "..", and $'..'. A "..", holds no $, backslash or backtick. An escaped quote (\\') anywhere is refused. Nothing else: no parenthesis or brace,
+    $ outside $'..', backtick, #, redirect or lone &, backslash, glob or history sign. In this grammar _statement_end splits exactly where bash does, and the first word of a
+    statement is the program bash runs (round 10 of PR 417)."""
+    if "\\'" in text:
+        return False
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "'" or text.startswith("$'", i):
+            j = text.find("'", i + (2 if c == "$" else 1))
+            if j < 0:
+                return False
+            i = j + 1
+        elif c == '"':
+            j = text.find('"', i + 1)
+            if j < 0 or any(x in text[i + 1:j] for x in "$\\`"):
+                return False
+            i = j + 1
+        elif text.startswith("&&", i):
+            i += 2
+        elif text.startswith("<<<", i):
+            i += 3
+        elif c in _PLAIN_SHELL_CHARS:
+            i += 1
+        else:
+            return False
+    return True
+
+
 def _ansi_c_words_are_plain_data(text, start):
     """True when every $'..' word in the text is plain data for a program from a short list of print-and-read programs (a few have an output option, sort -o or git log --output,
     that no writer list of the wall covers, before or after this change), in a statement of its own that is not the sed's: `echo $'done\\n'`,
     `git log --format=$'%h %s' | sed -n 1,5p`, `printf $'a\\tb\\n' | sed -n 1p` (fifth review of PR 417: a read-only sed beside such a word was refused). Anything else is False and
     keeps the refusal: a $".." word, an escaped quote anywhere (it shifts the quote counts), a statement that cannot be read, a statement whose first word is not in the short list
-    above (an assignment, eval, sh, env, xargs, a group or a loop word), printf -v and git -c (they set a variable or run a command), a $( ` <( or >( in the statement, and a sed
-    that takes its script from a file (-f, --file, so `echo $'p\\nw F' | sed -f /dev/stdin` stays refused)."""
-    if re.search(r"(?:^|[\s;&|(=<>])\$\"", text) or "\\'" in text:
-        return False
-    if re.search(r"\(\s*\)|\bfunction\b|\balias\b", text):  # a name the same command redefines (echo() { sed -n "$1" x; }; echo $'..') is no longer the program it names
-        return False
-    if "#" in text:  # a # comment: _statement_end does not know one, so a quote inside it can merge the sed's line into an echo statement (round 7 of PR 417); any # is refused, because a list of the characters before it (round 9 found ) < >) can always miss one
-        return False
-    if re.search(r"\$\(|`|\$\{|\$\[|\(\(|<\(|>\(", text):  # a separator inside ${..} $(..) $((..)) $[..] does not end a statement in bash, but _statement_end cuts there and hides the sed's own words (round 9 of PR 417)
-        return False
-    if re.search(r"(?<!<)<<(?!<)", text):  # a here-document: its body is plain text to bash, but _statement_end reads the body's quotes as shell and can merge the sed's line into a body line (round 8 of PR 417); a here-string <<< is no here-document
+    above (an assignment, eval, sh, env, xargs, a group or a loop word), git -c (it runs a command through an alias), the word alias (it renames a program the same command
+    then calls), and a sed that takes its script from a file (-f, --file, so `echo $'p\\nw F' | sed -f /dev/stdin` stays refused). A variable set by printf -v needs a $ to be
+    used, and a $ outside a $'..' word is no plain grammar, so no printf -v test is needed here.
+    Round 10 of PR 417 made the first test an allow-list (see _text_is_plain_shell): rounds 6 to 9 each found one more construct that bash reads one way and _statement_end another
+    (a -f spelling, a # comment, a here-document body, a separator inside an expansion, >&WORD, parentheses), so the text must hold nothing but the plain grammar. The escaped-quote
+    test in _text_is_plain_shell is defense in depth: a backslash outside quotes already fails the grammar, and no shape was found where that test alone decides."""
+    if not _text_is_plain_shell(text) or re.search(r"\balias\b", text):
         return False
     sed_end = _statement_end(text, start)
     sed_text = text[start:] if sed_end is None else text[start:sed_end]
@@ -3289,15 +3319,13 @@ def _ansi_c_words_are_plain_data(text, start):
         stmt, pos = text[pos:end], end + 1
         if "$'" not in stmt:
             continue
-        if re.search(r"\$\(|`|<\(|>\(", stmt):
-            return False
         try:
             words = shlex.split(stmt)
         except ValueError:
             return False
         if not words or words[0] not in _ANSI_C_DATA_PROGRAMS:
             return False
-        if (words[0] == "printf" and any(w.startswith("-v") for w in words[1:])) or (words[0] == "git" and any(w in ("-c", "--config-env") or w.startswith("-c") for w in words[1:])):
+        if words[0] == "git" and any(w in ("-c", "--config-env") or w.startswith("-c") for w in words[1:]):
             return False
     return True
 
