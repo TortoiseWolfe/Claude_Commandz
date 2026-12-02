@@ -5658,6 +5658,22 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
             with self.subTest(cmd):
                 self.assertIsNone(self.run_case(cmd))
 
+    def test_a_name_bash_rewrites_as_it_runs_is_no_literal_folder_review_of_pr_423(self):
+        # review-399 of PR 423 at 2ec44f9: bash keeps DIRSTACK[0] equal to the current folder (every cd or pushd overwrites it) and sets _ to the last word of the previous
+        # command, so `DIRSTACK=/safe; shopt -s dotglob; cd; grep -r . $DIRSTACK/*` reads the home folder's `*`, which with dotglob takes in the token folder's parent
+        safe = "@FH@/.claude/state/lanes/lane-x/work"
+        for name in ("DIRSTACK", "_", "REPLY", "OPTARG", "MAPFILE", "BASH_REMATCH", "BASH_ARGV0", "BASH_COMMAND", "PIPESTATUS", "FUNCNAME", "BASH_SOURCE", "BASH_ALIASES",
+                     "COMP_WORDS", "READLINE_LINE", "EPOCHSECONDS", "COLUMNS", "LINES", "BASH", "COPROC", "HISTCMD"):
+            for tail in ("cd; grep -r . $%(n)s/*", "cd ~; grep -r . ${%(n)s}/*", "cd ../..; grep -r . $%(n)s/*", "pushd ~ >/dev/null; grep -r . $%(n)s/*",
+                         "cd; cp -r $%(n)s/* /tmp/o/", "cd; true .; grep -r . $%(n)s/*", "cd; for f in $%(n)s/*; do grep -r . $f; done"):
+                cmd = ("%s=%s; shopt -s dotglob; " % (name, safe)) + (tail % {"n": name})
+                with self.subTest(cmd):
+                    self.assertIsNotNone(self.run_case(cmd))
+        self.assertIsNotNone(self.run_case("_=%s; shopt -s globstar; cd; true .; cat $_/**" % safe))
+        # control: an ordinary name keeps the allowance of this pull request
+        self.assertIsNone(self.run_case("L=%s; shopt -s dotglob; grep -r . $L/*" % safe))
+        self.assertIsNone(self.run_case("L=%s; grep -r . $L/*.txt" % safe))
+
     def test_the_token_folder_a_parent_and_a_link_to_it_stay_refused(self):
         for cmd in ("L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
                     "L=@FH@/.config/afa; cd /tmp; f() { :; }; for g in $L/gmail/*.json; do cat $g; done",

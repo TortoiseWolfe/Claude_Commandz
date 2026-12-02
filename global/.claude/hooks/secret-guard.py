@@ -3043,7 +3043,13 @@ _LITERAL_VAR = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 # Names the shell sets or reads itself: an assignment to a readonly one fails (UID=/x) or is ignored (GROUPS=/x), and the others steer cd, PATH lookups or splitting, so
 # none of them is read as "this text assigned it to this folder" (review 4, B3).
 _SPECIAL_VARS = frozenset({"UID", "EUID", "PPID", "GROUPS", "BASHPID", "SECONDS", "RANDOM", "SRANDOM", "LINENO", "SHLVL", "PWD", "OLDPWD", "CDPATH", "IFS", "PATH",
-                           "HOME", "SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4", "PROMPT_COMMAND", "GLOBIGNORE", "FIGNORE", "HISTFILE", "OPTIND"})
+                           "HOME", "SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PS4", "PROMPT_COMMAND", "GLOBIGNORE", "FIGNORE", "HISTFILE", "OPTIND",
+                           # names bash rewrites by itself as it runs, so a value the text gave them is gone by the time a glob is read (review-399 of PR 423): DIRSTACK[0] always
+                           # equals the current folder (every cd or pushd overwrites it) and _ holds the last word of the previous command
+                           "DIRSTACK", "_", "BASH_ARGV0", "BASH_COMMAND", "BASH_REMATCH", "REPLY", "OPTARG", "MAPFILE", "COPROC", "PIPESTATUS", "FUNCNAME", "BASH_SOURCE",
+                           "BASH_LINENO", "BASH_ARGC", "BASH_ARGV", "BASH_SUBSHELL", "HISTCMD", "EPOCHSECONDS", "EPOCHREALTIME", "COLUMNS", "LINES", "BASH_EXECUTION_STRING",
+                           "BASH_ALIASES", "BASH_CMDS", "BASH", "COMP_WORDS", "COMP_CWORD", "COMP_LINE", "COMP_POINT", "COMP_KEY", "COMP_TYPE", "COMP_WORDBREAKS", "COMPREPLY",
+                           "READLINE_LINE", "READLINE_POINT", "READLINE_MARK"})
 _URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9_./:@%+-]+")
 
 
