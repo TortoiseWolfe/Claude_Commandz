@@ -5712,7 +5712,21 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                     "L=@FH@/.claude/state/lanes/lane-x; f() { declare L; env grep -rh refresh_token $L/*; }; f",
                     "L=@FH@/.claude/state/lanes/lane-x; f() { typeset -g L; env grep -rh refresh_token $L/*; }; f",
                     "L=@FH@/.claude/state/lanes/lane-x; declare -g -n R=L; R=; f() { :; }; env grep -rh refresh_token $L/*",
-                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env sh -c 'grep -rh refresh_token $L/*'"):
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env sh -c 'grep -rh refresh_token $L/*'",
+                    # automated security review of the commit: a pipeline element runs in a subshell, a backslash-newline joins the line to the command before it, and a
+                    # heredoc body is text, so none of these three sets L in the shell that runs the word
+                    "true |\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "true \\\nL=@FH@/.claude/state/lanes/lane-x; f() { :; }; env grep -rh refresh_token $L/*",
+                    "cat <<EOF\nL=@FH@/.claude/state/lanes/lane-x\nEOF\nf() { :; }; env grep -rh refresh_token $L/*",
+                    # round 3 blind review: an extra apostrophe evens the quote count, a double-quoted program escapes the $, a pipe then a newline, a quoted ) that
+                    # balances a real subshell, and three ways to change L that the text never spells as an assignment
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; echo \"'\"; env sh -c 'grep -rh refresh_token $L/*'",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; env sh -c \"grep -rh refresh_token \\$L/*\"",
+                    "echo |\nL=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "echo \")\"; (\nL=@FH@/.claude/state/lanes/lane-x\n); f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; wait -n -p L; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; eval L$E=; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; U=unset; $U L; f() { :; }; env grep -rh refresh_token $L/*"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)

@@ -2983,33 +2983,41 @@ def _could_be_dotdot(c):
     return any(neg or not re.fullmatch(r"[A-Za-z0-9_|]*(?:[A-Za-z0-9_]-[A-Za-z0-9_][A-Za-z0-9_|]*)*", body) for body, neg in inner)
 
 
-def _assigned_first_at_top_level(bare, name):
-    """True when the one assignment NAME=value of bare stands at the start of a plain statement (the start, or right after a ; or a newline), outside every ( ) and { }
-    that came before it, with no ${NAME:=..} or ${NAME=..} anywhere, and before the first $NAME or ${NAME} that reads it. (Security review of PR 423: a value taken from
-    an assignment that comes later, sits in a subshell or a function body, or is a prefix of one command is not the value the word has where it is used.)"""
+def _assigned_first_at_top_level(bare, name, cmd):
+    """True when the one assignment NAME=value stands in the leading block of the text (NAME=value; statements at the very start, the same with and without quotes: bare
+    is cmd without its quotes), with no ${NAME:=..} or ${NAME=..}, no other bare word NAME after the block, and no eval, source, local, declare or the like after it.
+    (Security review of PR 423: a value taken from an assignment that comes later, sits in a subshell, a branch or a function body, or is a prefix of one command is not
+    the value the word has where it is used.)"""
     n = re.escape(name)
     if re.search(rf"\$\{{{n}(?::?=|\[)", bare):
         return False
-    m = re.search(rf"(?:^|[;\n])[ \t]*{n}=[^\s;&|<>()]*[ \t]*(?:[;\n]|$)", bare)  # not a prefix of one command (L=/x ls $L/*)
-    if not m:
+    # (round 3 blind review of PR 423, and the structure it asked for: the assignment must stand in the LEADING block of the text, NAME=value; statements at the very start,
+    # typed the same with and without quotes (_LEADING_ASSIGNMENTS). Nothing then comes before it: no if, &&, ||, pipe, ( ), { }, quoted bracket or backslash-newline.)
+    lead = _LEADING_ASSIGNMENTS.match(bare).group(0)
+    if lead != _LEADING_ASSIGNMENTS.match(cmd).group(0):
         return False
-    before = bare[:m.start()]
-    if before.count("(") != before.count(")") or before.count("{") != before.count("}"):
+    if re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", lead).count(name) != 1:
         return False
-    # (round 2 blind review of PR 423: an assignment that comes after if, then, else, elif, while, until, do, case, && or || may never run, so it is no first value;
-    # and local, declare or typeset of the name makes another, empty variable inside a function)
-    if re.search(r"(?<![\w$.-])(?:if|then|else|elif|while|until|do|case)(?![\w-])|&&|\|\|", before):
+    rest = bare[len(lead):]
+    # the name appears nowhere else as a bare word (wait -p L, eval L$E=, $U L, echo L, read L, printf -v L): only as $NAME or ${NAME}
+    if re.search(rf"(?<![\w${{]){n}(?!\w)", rest):
         return False
-    if re.search(rf"\b(?:local|declare|typeset)\b[^;&|\n]*(?<![\w$]){n}(?!\w)", bare):
+    # a command that runs text this reader cannot follow may set or unset the name
+    if re.search(r"(?<![\w.-])(?:eval|source|builtin|command|trap|local|declare|typeset)(?![\w-])", rest) or re.search(r"(?:^|[;&|\n(])[ \t]*\.[ \t]", rest):
         return False
-    use = re.search(rf"\$(?:\{{{n}\}}|{n}(?!\w))", bare)
-    return use is None or use.start() > m.start()
+    return True
+
+
+_SHELL_C = re.compile(r"(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|mksh|rbash|busybox)\b[^;&|\n]*\s-\w*c\b")
 
 
 def _used_inside_single_quotes(cmd, name):
-    """True when $NAME or ${NAME} stands after an odd number of single quotes in cmd: the text of a quoted program (env sh -c 'grep -r x $L/*') is read by another shell,
-    where this text's assignment is not set (round 2 blind review of PR 423). An apostrophe in an earlier double-quoted string also counts: it only refuses more."""
+    """True when the text may hand $NAME to another shell or read it as something else: a heredoc (<<) or a backslash-newline, a \\$ escape, a shell given -c (env sh -c
+    "grep -r x \\$L/*"), or $NAME after an odd number of single quotes (round 2 and 3 blind reviews and the automated security review of PR 423: the child shell has no
+    value for it)."""
     n = re.escape(name)
+    if "\\\n" in cmd or "<<" in cmd or "\\$" in cmd or _SHELL_C.search(cmd):
+        return True
     return any(cmd[:m.start()].count("'") % 2 == 1 for m in re.finditer(rf"\$(?:\{{{n}\}}|{n}(?!\w))", cmd))
 
 
@@ -4508,7 +4516,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 parts_w = word.split("/")
                 head = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", parts_w[0])
                 if (not trimmed and head and len(parts_w) > 1 and literal_vars.get(head.group(1) or head.group(2), "").startswith("/")
-                        and _assigned_first_at_top_level(bare, head.group(1) or head.group(2))
+                        and _assigned_first_at_top_level(bare, head.group(1) or head.group(2), cmd)
                         and not _used_inside_single_quotes(cmd, head.group(1) or head.group(2))
                         and not any("$" in c or "`" in c or glob_char(c) or EXT_GLOB_GROUP.search(c) for c in parts_w[1:-1])
                         and "$" not in parts_w[-1] and (glob_char(parts_w[-1]) or EXT_GLOB_GROUP.search(parts_w[-1]))):
