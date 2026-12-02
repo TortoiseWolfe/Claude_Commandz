@@ -901,7 +901,14 @@ def _first_word_is_child_only(text):
     if not m:
         return False
     word = m.group(1).rsplit("/", 1)[-1]
-    return word in _CHILD_ONLY or re.fullmatch(r"python[\d.]*", word) is not None
+    if word in _CHILD_ONLY or re.fullmatch(r"python[\d.]*", word) is not None:
+        return True
+    # A word with a slash in it (`~/.claude/scripts/docker-heavy.sh`, `./run.sh`) names a file the shell starts as a child: a builtin or an alias has no slash (bash refuses an alias
+    # name that holds one), and a function can be given one only by a definition, which has `(` after its name (`a/b () {`) or the word `function`, which the rebind check reads.
+    # A word with an expansion in it (`$X/run`) is not read: `$X` may be `source`. Hub, 2 Dec 2026: a long Docker run through docker-heavy.sh ended the trust, so no grep
+    # pattern in the same text was blanked and a `[A-Za-z0-9-]*` in one was read as a wildcard.
+    return (re.fullmatch(r"[A-Za-z0-9_.~+@%,:=/-]*/[A-Za-z0-9_.~+@%,:=/-]*", m.group(1)) is not None
+            and not re.match(r"\s*\(", t[m.end():]))
 
 
 def _subst(text, known):
@@ -2497,7 +2504,9 @@ def _statement_words(command):
             j = command.find(c, i + 1)
             if j < 0:
                 return None
-            if c == '"' and re.search(r"\\|`|\$\(|\$\{", command[i + 1:j]):
+            # Inside double quotes a backslash is literal unless the next character is `"`, `\`, `$`, a backtick or a newline (`"a \| b"` keeps its backslash), so only those
+            # escapes, and a backslash at the very end, can hide a quote mark: a pattern such as "^(WP|WPH)[A-Za-z0-9-]* \|" is read (k17 refusal, 2 Dec 2026).
+            if c == '"' and re.search(r"\\(?:[\"\\$`\n]|\Z)|`|\$\(|\$\{", command[i + 1:j]):
                 return None
             segs.append(("s" if c == "'" else "d", i, j + 1))
             i = j + 1
@@ -2606,7 +2615,10 @@ def _blank_search_patterns(command):
     def _plain_assignments(s):
         ws = s.split()
         return bool(ws) and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=~?[A-Za-z0-9_./@+,:%-]*", x) and x.split("=")[0] not in _SHELL_ACTED_NAMES for x in ws)
-    if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(blanked)):
+    # `2>&1`, `>&2`, `<&3` and `&>file` are redirects, not a second command: the `&` in them cut a statement `1` out, which is no program, so a text with
+    # `> $LOG 2>&1` kept every grep pattern unblanked and a `[a-z]*` in one was read as a wildcard in the list's folder (k17 refusal, 2 Dec 2026).
+    trust_text = re.sub(r"\d*[<>]&(?:\d+-?|-)?|&>>?", " ", blanked)
+    if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(trust_text)):
         return command
     return blanked
 
