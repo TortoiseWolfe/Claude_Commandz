@@ -470,6 +470,27 @@ class Review399(base.Fixture):
             self.refused("echo a;(true%s '\n%s\n(true%s '" % (op, sed, op), self.state)
             self.refused("echo a %s '\n%s\necho a %s '" % (op, sed, op), self.state)
 
+    # ---- round 11 review of PR 417: a slow pattern search and a comment inside a substitution ----
+    def test_round11_a_long_run_of_blanks_after_do_is_read_in_linear_time(self):
+        import time
+        lanes = os.path.join(self.state, "lanes")
+        for blanks in (3000, 20000):
+            cmd = "for x in a; do" + " " * blanks + "true\ndone; find %s -name a" % lanes
+            t0 = time.time()
+            self.refused(cmd)
+            self.assertLess(time.time() - t0, 2.0, "the wall took too long on %d blanks after `do`" % blanks)
+        # a loop on one line with extra blanks around its body is still written out
+        self.allowed("for N in a b; do   echo $N   ; done")
+        self.assertEqual(w._unroll_for_loops("for N in a b; do   echo $N   ; done").count("echo"), 2)
+
+    def test_round11_a_comment_inside_a_substitution_keeps_the_heredoc_after_it_in_view(self):
+        lanes = os.path.join(self.state, "lanes")
+        # `#)` starts a comment inside `$(`, so the substitution does not close on its line: the `<<` after it is not a python heredoc we may drop
+        self.refused("x=$(echo #)\npython3 - <<'EOF')\nfind %s -name a\nEOF" % lanes)
+        self.refused("x=$(echo a #)\npython3 - <<'EOF')\nfind %s -name a\nEOF" % lanes)
+        # the same text without the comment is the plain substitution it always was
+        self.allowed("f=$(ls -t x | head -1); python3 - \"$f\" <<'EOF'\nimport os\nprint(os.getcwd())\nEOF")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -748,7 +748,7 @@ _SHELL_REDEFINES = re.compile(r"(?m)(?<![\w.-])(?:alias|eval|source|builtin|comm
                               r"|(?:^|[;&|({]|\b(?:then|do|else|builtin|command|eval)[ \t])[ \t]*\.(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)")
 
 
-_PLAIN_SUBSTITUTION = re.compile(r"\$\([^()'\"`\\$<>\n]*\)")
+_PLAIN_SUBSTITUTION = re.compile(r"\$\([^()'\"`\\$<>#\n]*\)")  # no `#`: in bash ` #)` inside `$(` starts a comment, so that substitution does not close on its line (round 11 review of PR 417)
 
 
 def _shell_text_unsure(whole):
@@ -3152,7 +3152,10 @@ _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "
 
 
 _FOR_LOOP = re.compile(r"(?P<lead>(?:^|[;&|\n({]|\b(?:then|do|else)\b)[ \t]*)for[ \t]+(?P<var>[A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+"
-                       r"(?P<items>[A-Za-z0-9_.@%+-]+(?:[ \t]+[A-Za-z0-9_.@%+-]+)*)[ \t]*;[ \t]*do[ \t]+(?P<body>[^\n]*?)[ \t]*;[ \t]*done\b")
+                       r"(?P<items>[A-Za-z0-9_.@%+-]+(?:[ \t]+[A-Za-z0-9_.@%+-]+)*)[ \t]*;[ \t]*do[ \t]+(?P<body>[^ \t\n](?:[^\n]*?[^ \t\n])?)[ \t]*;[ \t]*done\b")
+# (the body starts and ends on a non-blank, so no blank can belong to two parts of the pattern: a long run of blanks after `do` with no `; done` on the line
+# cost a cubic number of steps before this; round 11 review of PR 417)
+_UNROLL_MAX_TEXT = 8000  # a longer command keeps its loops as written: unrolling only ever removes refusals, and a long text is the one place its pattern search could be made slow
 _LOOP_BODY_REFUSED = re.compile(r"\b(?:for|while|until|do|done|select|case|esac|break|continue|eval|source|exec|trap|alias|function|cd|pushd|popd|chdir|builtin|command|env|sudo|sh|bash|zsh|dash|ksh|nohup|time|xargs"
                                 r"|read|mapfile|readarray|getopts|declare|typeset|local|export|let|printf|unset|set|shift|wait|coproc|test)\b"
                                 r"|(?:^|[ \t;&|(])\.[ \t]|<<|`|\$\(|\(\(|\[\[|\$\{[^}]*[^A-Za-z0-9_}]|\{[A-Za-z_][A-Za-z0-9_]*\}[<>]")
@@ -3169,6 +3172,8 @@ def _unroll_for_loops(command):
     wall then judges every copy as the plain command it is: a loop variable it could not read (`cp $N/*.json $L/renders/$N/`) kept the destination
     unresolved, and an unresolved destination with a source that could be a settings file was refused (sing-engine, 1 Dec 2026). A copy that writes a
     guarded file is refused exactly as when written out by hand."""
+    if len(command) > _UNROLL_MAX_TEXT:
+        return command
     if _SHELL_REBINDERS.search(command):
         return command  # a function, alias, trap, eval or source anywhere in the command can change what a word of the body runs (PR 417 review): the loop stays as written
     for _ in range(8):
