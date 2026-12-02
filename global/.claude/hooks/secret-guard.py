@@ -2996,7 +2996,10 @@ def _assigned_first_at_top_level(bare, name, cmd):
     lead = _LEADING_ASSIGNMENTS.match(bare).group(0)
     if lead != _LEADING_ASSIGNMENTS.match(cmd).group(0):
         return False
-    if re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", lead).count(name) != 1:
+    # (round 4 blind review: a failing statement before it (UID=0, a readonly name; X=$[1/0], an arithmetic error) makes bash drop the rest of its line, so the
+    # assignment never runs. It must be the FIRST statement of the text; nothing stands before it that could fail.)
+    lead_names = re.findall(r"(?:^|[;&\n])[ \t]*([A-Za-z_]\w*)=", lead)
+    if lead_names.count(name) != 1 or lead_names[0] != name:
         return False
     rest = bare[len(lead):]
     # the name appears nowhere else as a bare word (wait -p L, eval L$E=, $U L, echo L, read L, printf -v L): only as $NAME or ${NAME}

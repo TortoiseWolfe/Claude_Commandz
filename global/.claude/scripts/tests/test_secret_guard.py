@@ -5732,7 +5732,13 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                     "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; unset $'\\x4c'; env grep -rh refresh_token $L/*",
                     "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; printf -v $X x; env grep -rh refresh_token $L/*",
                     "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; read $X </dev/null; env grep -rh refresh_token $L/*",
-                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; (($X=0)); env grep -rh refresh_token $L/*"):
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; (($X=0)); env grep -rh refresh_token $L/*",
+                    # round 4 blind review: the name spelled by an expansion, and a failing statement before the assignment (a readonly name, an arithmetic error) that
+                    # makes bash drop the rest of its line, so L is never set
+                    "L=@FH@/.claude/state/lanes/lane-x; N=l; f() { :; }; unset ${N^}; env grep -rh refresh_token $L/*",
+                    "UID=0; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "X=$[1/0]; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*",
+                    "A=1; L=@FH@/.claude/state/lanes/lane-x\nf() { :; }; env grep -rh refresh_token $L/*"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
