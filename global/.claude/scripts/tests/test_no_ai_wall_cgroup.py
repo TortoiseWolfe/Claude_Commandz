@@ -1,0 +1,87 @@
+"""Two read-only memory checks the hub ran on 2 Dec 2026 were refused by the wall (hub lane, refused-hub-cgroup-2dec.txt). Fake folders only.
+
+1. `ls DIR | grep -E PAT | while read id; do echo "$(( $(cat DIR/$id/x) / 1048576 )) MB"; done | sort -rn | head -12` was refused as "this search would walk
+   into a folder on the no-AI list". A text with a parenthesis (`$(`, `$((`) is read as one group of words, so grep's neighbour `sort -rn` gave grep an `r`
+   (recursive), and the `/` of the division counted as a root that holds every listed folder. The whole-text group is now cut at each pipe outside any
+   parenthesis or quote, when the text has no function, alias, eval, source or heredoc that could pass a flag across a pipe.
+2. `cat > NOTE.txt <<'EOF' ... sort -rn ... / 1048576 ... EOF` followed by `grep -nE PAT FILE | head` was refused as a read of the no-AI list: the body of a
+   heredoc handed to a plain data reader (cat into a document file) was read as commands by the recursive-read check. Its body is dropped there now, as the
+   search reader already does. A heredoc an interpreter runs, or one piped into a shell, keeps its body."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_no_ai_wall as base  # noqa: E402
+
+w = base.w
+
+LS = "ls /sys/fs/cgroup/docker/"
+LOOP = 'while read id; do echo "$(( $(cat /sys/fs/cgroup/docker/$id/memory.current) / 1048576 )) MB ${id:0:12}"; done'
+CMD2 = LS + " | grep -E '^[0-9a-f]{64}$' | " + LOOP + " | sort -rn | head -12"
+GREP_TAIL = "grep -nE 'LOG|STATE|log=|state=|\\.log|jobs' ~/.claude/scripts/docker-heavy.sh | head -12"
+
+
+class CgroupChecks(base.Fixture):
+    run_bash, allowed, refused = base.Issue130Tests.run_bash, base.Issue130Tests.allowed, base.Issue130Tests.refused
+
+    def setUp(self):
+        super().setUp()
+        self.paths(self.p("wall/clientA"), self.p("wall/clientB"))
+        os.makedirs(w.wall_dir(), exist_ok=True)
+        self.lane = self.p("home/.claude/state/lanes/2026-01-01-demo")
+        os.makedirs(self.lane)
+
+    # ---- the false alarms: allowed ----
+
+    def test_the_memory_listing_is_allowed(self):
+        self.allowed(CMD2)
+        self.allowed(CMD2, self.p("work"))
+        self.allowed(CMD2, self.lane)
+
+    def test_a_pipe_after_a_parenthesis_does_not_give_grep_the_next_command_flags(self):
+        self.allowed("ls /d | grep x | " + LOOP + " | sort -rn")
+        self.allowed("ls /d | grep x | " + LOOP + " | sort -nr | head -3")
+        self.allowed("grep x f | echo $(date +%s) | sort -rn")
+        self.allowed("grep -c x f | echo $(( 5 / 2 )) | sort -rn")
+
+    def test_a_note_written_by_cat_with_search_words_in_it_is_allowed_before_a_plain_grep(self):
+        body = "\n".join(["1) a read-only check", CMD2, "2) another: sort -rn and a division $(( 4 / 2 ))"])
+        self.allowed("cat > %s/note.txt <<'EOF'\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
+        self.allowed("cat > %s/note.md <<'EOF'\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
+        self.allowed("cat <<'EOF' > %s/note.txt\n%s\nEOF\n%s" % (self.lane, body, GREP_TAIL))
+
+    # ---- the true refusals stay ----
+
+    def test_a_grep_that_gets_a_recursive_flag_from_a_substitution_stays_refused(self):
+        listed = self.p("wall/clientA")
+        self.refused("grep $(echo -r) x %s | sort -rn | head -3" % listed)
+        self.refused("grep -rn x %s | " % listed + LOOP + " | sort")
+        self.refused('echo "$(( 1 / 2 ))"; grep -rn x %s | head -3' % listed)
+        self.refused('echo "$(date)"; grep -r x / | sort -rn')
+        self.refused('echo "$(( 1 / 2 ))"; grep -r x . | sort -rn', self.tmp)
+
+    def test_a_function_alias_eval_or_source_can_still_pass_a_flag_across_a_pipe(self):
+        listed = self.p("wall/clientA")
+        for text in ('g() { grep "$@" %s; }; echo hi | g -r x; echo $(( 1 / 2 ))' % listed,
+                     'function g { grep "$@" %s; }; echo hi | g -r x; echo $(( 1 / 2 ))' % listed,
+                     'alias g=grep; echo hi | g -r x %s; echo $(( 1 / 2 ))' % listed,
+                     'eval "grep -r x %s" | sort; echo $(( 1 / 2 ))' % listed):
+            self.refused(text)
+
+    def test_a_search_in_a_heredoc_that_a_shell_or_an_interpreter_runs_stays_refused(self):
+        listed = self.p("wall/clientA")
+        self.refused("cat <<'EOF' | bash\ngrep -r x %s\nEOF\n%s" % (listed, GREP_TAIL))
+        self.refused("cat > %s/run.sh <<'EOF'\ngrep -r x %s\nEOF\n%s; bash %s/run.sh" % (self.lane, listed, GREP_TAIL, self.lane))
+        self.refused("cat > %s/note.txt <<'EOF'\ngrep -r x %s\nEOF\nbash %s/note.txt; %s" % (self.lane, listed, self.lane, GREP_TAIL))
+        self.refused("node <<'EOF'\nrequire('child_process').execSync('grep -r x %s')\nEOF\n%s" % (listed, GREP_TAIL))
+
+    def test_a_real_recursive_search_after_a_note_stays_refused(self):
+        listed = self.p("wall/clientA")
+        self.refused("cat > %s/note.txt <<'EOF'\nhello\nEOF\ngrep -rn x %s" % (self.lane, listed))
+        self.refused("cat > %s/note.txt <<'EOF'\nhello\nEOF\ngrep -rn x /" % self.lane)
+        self.refused("cat > %s/note.txt <<'EOF'\nhello\nEOF\ntar -cf - /" % self.lane)
+
+
+if __name__ == "__main__":
+    unittest.main()
