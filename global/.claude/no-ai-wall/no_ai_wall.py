@@ -1037,8 +1037,12 @@ def _group_chars(text):
     """`text` with what cannot start a group or a substitution left out: everything inside single quotes, and inside double quotes everything but a backtick, `$(` and `${`.
     A `(`, `)`, `{` or `}` in the quoted text of `python3 -c "print({1: (2, 3)})"` is a letter the child program reads, not a subshell of this shell (2 Dec 2026, the album-doctor
     lane: a json program in a python3 -c ended the wall's trust in every variable set before it, `cd $RO` then landed nowhere, and the call was refused as a change to the wall).
-    The text is returned as written when a quote is left open, or when it holds `$'` or `$"` (their quoting rules differ), so a doubt keeps the stricter reading."""
-    if "$'" in text or '$"' in text:
+    The text is returned as written when a quote is left open, or when it holds `$'` or `$"` (their quoting rules differ), so a doubt keeps the stricter reading.
+    It is also returned as written when it holds a `#` or a backslash-newline: a `#` comment and a line continuation each hide the rest of a line from bash, and either can
+    carry an unbalanced quote that bash ignores while this helper would honour it and mask the `(){}` or `${` that ends the trust (2 Dec 2026, blind review of this change:
+    `echo a # '` then a `g() { ..; } ; g # '` function that evals a rebind, and a double-quoted `${!n:=..}` split by a backslash-newline after the `$`, let a rebind to the
+    wall folder past `_resolve_vars`)."""
+    if "$'" in text or '$"' in text or "#" in text or "\\\n" in text:
         return text
     out, i, n, quote = [], 0, len(text), ""
     while i < n:

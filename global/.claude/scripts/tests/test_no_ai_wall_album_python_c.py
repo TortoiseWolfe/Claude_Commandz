@@ -89,5 +89,50 @@ class ParenthesesInsideQuotesAreText(base.Fixture):
                 self.refused("W=%s\n%s\ncd $W; echo x > f" % (self.work, prog))
 
 
+class GroupCharsHiddenByCommentOrContinuation(base.Fixture):
+    """Blind review of this change, 2 Dec 2026: `_group_chars` is read for the `(){}`/`` ` `` scan that ends the variable trust. A `#` comment and a `\\`-newline line
+    continuation each hide the rest of a line from bash, and either can carry an unbalanced quote that bash ignores while `_group_chars` honours it and masks the group
+    characters inside. That let a function statement (which holds `(){}`) look like harmless quoted text, so a rebind to the wall folder inside it was no longer seen, `cd $DD`
+    read the safe value the static reader still held, and bash wrote the wall. `_group_chars` must fall back to the stricter whole-text reading when it sees a `#` or a `\\`-newline.
+    The rebind target is spelled only through `$n`/`${!n}`, never as a bare word, so the separate rebind-mention check does not stand in for the one under test. Fake home only."""
+
+    def setUp(self):
+        super().setUp()
+        self.paths(self.p("wall/clientA"), self.p("wall/clientB"))
+        os.makedirs(w.wall_dir(), exist_ok=True)
+        for name in w._WALL_FILES:
+            with open(os.path.join(w.wall_dir(), name), "w") as fh:
+                fh.write("x")
+        self.out = os.path.join(self.home, "out")
+        os.makedirs(self.out, exist_ok=True)
+
+    def refused(self, command):
+        r = w.evaluate({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.out}, w.load_paths())
+        self.assertIsNotNone(r, "wrongly allowed (a quoted-looking span hid the rebind): %r" % command)
+
+    def rebind(self):  # `$e$a $n=$p$q` runs `eval DD=<wall>`; the name DD and the word "eval" never appear in cleartext
+        wall = w.wall_dir()
+        return "m=D; n=D$m; e=ev; a=al; p=%s; q=-wall; $e$a $n=$p$q" % wall[:-5]
+
+    def test_comment_with_an_unbalanced_single_quote_does_not_hide_a_rebind(self):
+        self.refused("DD=%s\necho a # '\ng() { %s; } ; g # '\ncd $DD; echo x > f" % (self.out, self.rebind()))
+
+    def test_comment_with_an_unbalanced_double_quote_does_not_hide_a_rebind(self):
+        self.refused("DD=%s\necho a # \"\ng() { %s; } ; g # \"\ncd $DD; echo x > f" % (self.out, self.rebind()))
+
+    def test_backslash_newline_before_a_quote_does_not_hide_a_rebind(self):
+        self.refused("DD=%s\necho $\\\n'a\\'b' ; g() { %s; } ; g ; echo \\'\ncd $DD; echo x > f" % (self.out, self.rebind()))
+
+    def test_backslash_newline_before_a_brace_expansion_does_not_hide_an_indirect_assign(self):
+        wall = w.wall_dir()
+        self.refused("DD=\nn=DD; p=%s; q=-wall\necho \"$\\\n{!n:=$p$q}\"\ncd $DD; echo x > f" % wall[:-5])
+
+    def test_the_album_shape_is_still_allowed(self):  # no `#`, no `\\`-newline: the fix does not re-block the call 439 unblocks
+        cmd = ("L=%s/work; RO=%s\npython3 -c \"import json; print(json.dumps({1: (2, 3)},separators=(',',':')))\"\ncd $RO && echo ok"
+               % (self.home, self.out))
+        r = w.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.out}, w.load_paths())
+        self.assertIsNone(r, "the album shape was wrongly refused: %r -> %s" % (cmd, r))
+
+
 if __name__ == "__main__":
     unittest.main()
