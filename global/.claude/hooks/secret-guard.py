@@ -3005,6 +3005,11 @@ def _assigned_first_at_top_level(bare, name, cmd):
     # a command that runs text this reader cannot follow may set or unset the name
     if re.search(r"(?<![\w.-])(?:eval|source|builtin|command|trap|local|declare|typeset)(?![\w-])", rest) or re.search(r"(?:^|[;&|\n(])[ \t]*\.[ \t]", rest):
         return False
+    # (automated security review of the round 4 commit: a command that takes a variable NAME can be given it through another variable (X=L; unset $X), an ANSI-C string
+    # ($'\x4c') or an arithmetic ((X=0)), none of which shows the name as a bare word: with any of them after the block, no variable is read this way)
+    if (re.search(r"(?<![\w.-])(?:read|mapfile|readarray|wait|getopts|unset|export|readonly|let|compgen)(?![\w-])|printf\s+-v", rest)
+            or "((" in rest or "$'" in cmd[len(lead):]):
+        return False
     return True
 
 

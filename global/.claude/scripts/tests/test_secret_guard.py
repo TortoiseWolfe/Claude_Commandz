@@ -5726,7 +5726,13 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                     "echo \")\"; (\nL=@FH@/.claude/state/lanes/lane-x\n); f() { :; }; env grep -rh refresh_token $L/*",
                     "L=@FH@/.claude/state/lanes/lane-x; wait -n -p L; f() { :; }; env grep -rh refresh_token $L/*",
                     "L=@FH@/.claude/state/lanes/lane-x; eval L$E=; f() { :; }; env grep -rh refresh_token $L/*",
-                    "L=@FH@/.claude/state/lanes/lane-x; U=unset; $U L; f() { :; }; env grep -rh refresh_token $L/*"):
+                    "L=@FH@/.claude/state/lanes/lane-x; U=unset; $U L; f() { :; }; env grep -rh refresh_token $L/*",
+                    # automated security review of the round 4 commit: a name held in another variable or spelled as an ANSI-C string never shows L as a bare word
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; unset $X; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { :; }; unset $'\\x4c'; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; printf -v $X x; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; read $X </dev/null; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; X=L; f() { :; }; (($X=0)); env grep -rh refresh_token $L/*"):
             with self.subTest(cmd):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
