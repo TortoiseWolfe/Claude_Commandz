@@ -3024,7 +3024,7 @@ def _literal_path_vars(bare, home=None):
         # and only name characters, / . : @ % + and -, with no . or .. part, is read as a plain literal for a word built from it, so $R/376 is not an unreadable
         # variable word once a function definition arms the wide check; a cd to it is no folder and stays an unplaced move.)
         if counts[name] == 1 and name not in _SPECIAL_VARS and _URL_VALUE.fullmatch(value) and not any(part in (".", "..") for part in value.split("/")):
-            if not re.search(rf"(?<!\w){re.escape(name)}\+=|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){re.escape(name)}(?!\w)|\b(?:for|select)\s+(?:{re.escape(name)}(?!\w)|\(\([^;&|\n]*(?<!\w){re.escape(name)}(?!\w))|-v\s*{re.escape(name)}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
+            if not re.search(rf"(?<!\w){re.escape(name)}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){re.escape(name)}(?!\w)|\b(?:for|select)\s+(?:{re.escape(name)}(?!\w)|\(\([^;&|\n]*(?<!\w){re.escape(name)}(?!\w))|-v\s*{re.escape(name)}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|local\s+-\w*n|export\s+-\w*n", bare):
                 result[name] = value
             continue
         if counts[name] != 1 or name == "HOME" or name in _SPECIAL_VARS or not value.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", value):
@@ -3034,7 +3034,7 @@ def _literal_path_vars(bare, home=None):
         n = re.escape(name)
         # (2 Dec 2026, notes-brass: for f in $L/clips/*.mp3 names L after `in`, which reads it and sets nothing. Only the loop's own variable, the word right after for or
         # select, is set by the loop; an arithmetic for ((..)) that mentions the name is read as before.)
-        if re.search(rf"(?<!\w){n}\+=|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|export\s+-\w*n", bare):
+        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|declare\s+-\w*n|typeset\s+-\w*n|local\s+-\w*n|export\s+-\w*n", bare):
             continue
         result[name] = value
     return result
@@ -4454,6 +4454,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         for word, wordq in {(tok, tokq)} | {(tok[i:], tokq[i:]) for i in starts}:
             # hub case 2 of 1 Dec 2026 (sh-secret, SpokeToWork 145): the pattern of ${name##*/}, ${name%/*}, ${name#x*} is text bash cuts off the value with; it is no glob
             # of this word and no path. The word is read as ${name}, which still holds its $ and so counts exactly as $name does.
+            trimmed = _PARAM_TRIM.search(word) is not None  # PR 423 review: a word cut by ${L%pat} is not the whole of L, so the last-part-glob reading below skips it
             word = _PARAM_TRIM.sub(r"${\1}", word)
             if "$" in word and "$" not in wordq:
                 rest_of_word = re.sub(r"\x01\{[^{}]*\}", "", wordq)  # (the inside of a protected ${..} is a parameter pattern, not a glob of this word)
@@ -4490,7 +4491,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 # glob (_literal_path_vars allows none). Any other shape keeps the wide reading.
                 parts_w = word.split("/")
                 head = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", parts_w[0])
-                if (head and len(parts_w) > 1 and literal_vars.get(head.group(1) or head.group(2), "").startswith("/")
+                if (not trimmed and head and len(parts_w) > 1 and literal_vars.get(head.group(1) or head.group(2), "").startswith("/")
                         and _assigned_first_at_top_level(bare, head.group(1) or head.group(2))
                         and not any("$" in c or "`" in c or glob_char(c) or EXT_GLOB_GROUP.search(c) for c in parts_w[1:-1])
                         and "$" not in parts_w[-1] and (glob_char(parts_w[-1]) or EXT_GLOB_GROUP.search(parts_w[-1]))):

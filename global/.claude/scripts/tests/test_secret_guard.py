@@ -5692,6 +5692,16 @@ class RuleGLiteralFolderVariableBeforeALastPartGlob(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    def test_a_trimmed_variable_an_array_write_and_a_name_reference_are_not_the_whole_value(self):
+        # blind review of PR 423: ${L%/*/*/*} is a parent of L, L[0]= changes $L, and local -n R=L lets R= rebind L
+        for cmd in ("L=@FH@/.claude/state; f() { :; }; env LC_ALL=C grep -rh refresh_token ${L%/*/*/*}/*",
+                    "L=@FH@/.claude/state; L[0]=${L%/*/*/*}; f() { :; }; env grep -rh refresh_token $L/*",
+                    "L=@FH@/.claude/state/lanes/lane-x; f() { local -n R=L; R=@FH@/.config/afa/gmail; ls $L/*.json; }; f"):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
     def test_a_variable_the_loop_or_the_text_changes_is_not_read_as_its_first_value(self):
         for cmd in ("L=@FH@/.claude/state/lanes/lane-x; cd /tmp; f() { :; }; for L in @FH@/.config/afa/gmail; do cat $L/*.json; done",
                     "L=@FH@/.claude/state/lanes/lane-x; L=@FH@/.config/afa/gmail; cd /tmp; f() { :; }; for g in $L/*.json; do cat $g; done",
