@@ -404,6 +404,26 @@ class Review399(base.Fixture):
         self.allowed("cat <<< 'a b'; sed -n '1p' x.txt; echo $'done'")
         self.allowed("grep -c a <<< $'x\\ny'; sed -n '1p' x.txt")
 
+    def test_finding5_a_separator_inside_an_expansion_cannot_cut_the_sed_statement(self):
+        # round 9 review of PR 417 (B2): _statement_end ends a statement at ; & | or a newline outside quotes, but bash does not inside ${..}, $(..), $((..)) or $[..]. A cut inside
+        # the sed's own statement leaves a part with no $'..' (never looked at) and a next part that starts with a listed program and carries the sed's script as an argument.
+        enc = (self.home + "/.claude/settings.json").replace("/", "\\x2f")
+        script = "$'p\\x0aw " + enc + "'"
+        for inner in ("${x:+q; echo }", "${x:+q& echo }", "${x:+q\n echo }", "${x:+q| echo }", "$(true; echo )", "$((1;echo))", "$[1;echo]"):
+            self.refused("sed -n %s %s x.txt" % (inner, script), self.state)
+            self.refused("sed %s -n %s x.txt" % (inner, script), self.state)
+        # a ${name} with no separator in it is plain, and a read-only sed beside a plain $'..' word still passes
+        self.allowed("echo $'done'; sed -n '1p' x.txt")
+
+    def test_finding5_a_hash_after_a_closing_parenthesis_or_redirect_is_refused_too(self):
+        # round 9 review (B1): a # starts a comment after ) < > as well as after a space; any # in a command that holds a $'..' word beside a sed is refused, so no list of
+        # characters can miss one
+        enc = (self.home + "/.claude/settings.json").replace("/", "\\x2f")
+        sed = "sed -n $'p\\x0aw " + enc + "' x.txt"
+        for op in (")#", ">#", "<#"):
+            self.refused("echo a;(true%s '\n%s\n(true%s '" % (op, sed, op), self.state)
+            self.refused("echo a %s '\n%s\necho a %s '" % (op, sed, op), self.state)
+
 
 if __name__ == "__main__":
     unittest.main()
