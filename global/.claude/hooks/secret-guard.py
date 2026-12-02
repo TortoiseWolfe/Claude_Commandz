@@ -1506,6 +1506,39 @@ def _mask_quoted(s):
     return _QUOTED_OR_ESCAPED.sub(lambda m: " " * len(m.group()), s)
 
 
+def _simple_command_words(prefix):
+    """The words of the simple command that ends at the end of prefix, which is the text before a word under test. The command starts after the last separator; an & or
+    | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the { of a named file number ({fd}>f . ./f). Raises ValueError
+    where the words do not split (an open quote)."""
+    masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
+    cut = max((k for k, ch in enumerate(masked)
+               if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
+                   or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
+    return shlex.split(prefix[cut + 1:], posix=True)
+
+
+def _open_quote_inner(prefix):
+    """The text after the quote that is still open at the end of prefix (read as bash reads quotes: a backslash escapes outside quotes and inside double ones, a single
+    quote ends only at a single quote), or None when no quote is open."""
+    state, start, i = None, 0, 0
+    while i < len(prefix):
+        ch = prefix[i]
+        if state is None:
+            if ch == "\\":
+                i += 1
+            elif ch in "'\"":
+                state, start = ch, i
+        elif state == "'":
+            if ch == "'":
+                state = None
+        elif ch == "\\":
+            i += 1
+        elif ch == '"':
+            state = None
+        i += 1
+    return prefix[start + 1:] if state else None
+
+
 def _dot_sources(text, _depth=0, word=None, _dq=None):
     """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
     before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
@@ -1527,17 +1560,19 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
             return True
     for m in word.finditer(text):
         prefix = text[:m.start()]
-        # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the
-        # { of a named file number ({fd}>f . ./f)
-        masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
-        cut = max((k for k, ch in enumerate(masked)
-                   if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
-                       or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
-        prefix = prefix[cut + 1:]
         try:
-            toks = shlex.split(prefix, posix=True)
+            toks = _simple_command_words(prefix)
         except ValueError:
-            return True
+            # the dot stands inside a quoted string (sh -c '... -s . ...'): its text before the dot ends in an open quote, which does not split. The quoted text is a
+            # script of its own, so its words are read the same way, from the opening quote on (2 Dec 2026, review-399: a dot argument of python3 inside a quoted
+            # docker sh -c script read as the source command). Where that does not split either, the dot reads as a source.
+            inner = _open_quote_inner(prefix)
+            if inner is None:
+                return True
+            try:
+                toks = _simple_command_words(inner)
+            except ValueError:
+                return True
         i = 0
         while i < len(toks):
             t = toks[i]
@@ -4131,6 +4166,12 @@ def _alias_definer_hit(text, raw=None, bare=None):
             while head and re.match(r"[A-Za-z_]\w*=", head[0]):
                 head.pop(0)
             if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
+                continue
+            # 2 Dec 2026, review-399: python3 -m unittest discover -s . -p "test_x*.py" (also inside a quoted docker sh -c script): the dot is the value of -s, the start folder
+            # of the test discovery, and the word after it is the option -p of discover. Only a python command word, -m unittest, discover and -s right before the dot count
+            if (head and re.fullmatch(r"python[\d.]*", os.path.basename(head[0])) and head[-1] in ("-s", "--start-directory") and "-c" not in head
+                    and any(head[k:k + 3] == ["-m", "unittest", "discover"] for k in range(1, len(head) - 2))
+                    and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1])):
                 continue
         return True
     return False
