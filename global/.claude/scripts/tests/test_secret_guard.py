@@ -6201,6 +6201,57 @@ class RuleGArithmeticBuildsAGlobOption(Base):
             with self.subTest(cmd):
                 self.refused_by_the_reading(cmd + self.WALK)
 
+    def test_a_substitution_in_a_numeric_test_that_prints_this_texts_pieces_is_refused(self):
+        """Security review of the fourth commit, finding 1: a substitution inside [[ .. -eq .. ]] is evaluated as arithmetic too; one that is not a plain number command is read."""
+        for cmd in ("a=GLOB b=IGNORE; [[ $(echo $a$b=1) -eq 0 ]]", "[[ $(basename -a GLOB IGNORE | paste -sd '') -eq 1 ]]", "[[ 1 -eq $(python3 -c 'print(\"GLOB\" + \"IGNORE\")') ]]",
+                    ": $(( $(basename -a GLOB IGNORE | paste -sd '') = 1 ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_a_value_made_by_a_program_that_joins_its_arguments_is_refused(self):
+        """Security review of the fourth commit, finding 2: a value that is one substitution counts as a number only when its commands are known to print numbers or file text
+        (an allowlist), not when they are merely not echo or printf."""
+        for cmd in ("x=$(basename -a GLOB IGNORE | paste -sd ''); : $(( $x = 1 ))", "x=$(awk 'BEGIN{print \"GLOB\" \"IGNORE\"}'); (( x = 1 ))",
+                    "x=$(python3 -c 'print(\"GLOB\"+\"IGNORE\")'); (( $x = 1 ))", "a=GLOB b=IGNORE; x=$(basename $a$b=1); : $(( x ))", "a=GLOB b=IGNORE; x=`dirname $a$b=1/x`; : $(( x ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_declare_options_with_a_plus_flag_before_the_integer_flag_are_read(self):
+        """Security review of the fourth commit, finding 3: declare +x -i, typeset +r -i, local +x -i, and a -- between the flags."""
+        for cmd in ("a=GLOB b=IGNORE; declare +x -i y; y=$a$b=1", "a=GLOB b=IGNORE; typeset +r -i y; y=$a$b=1", "a=GLOB b=IGNORE; f() { local +x -i y; y=$a$b=1; }",
+                    "a=GLOB b=IGNORE; declare -x -- -i y; y=$a$b=1", "a=GLOB b=IGNORE; declare +x -i y=$a$b=1"):
+            with self.subTest(cmd):
+                self.assertTrue(sg._arith_builds_name(cmd + self.WALK), cmd)
+
+    def test_a_command_that_prints_its_own_arguments_is_no_number(self):
+        """Security review of the fifth commit, finding 1: date +FORMAT, stat -c FORMAT, find -printf, git log --format and the like print the pieces they are given, so a
+        substitution of one with a piece of this text in its arguments is not a number. A reader (cat, wc, grep ...) prints a file's text and stays a number."""
+        for cmd in ("a=GLOB b=IGNORE; (( $(date +$a$b=1) ))", "a=GLOB b=IGNORE; : $(( $(stat -c $a$b=1 f) ))", "a=GLOB b=IGNORE; [[ $(find . -maxdepth 0 -printf $a$b=1) -eq 0 ]]",
+                    "a=GLOB b=IGNORE; x=$(git log -1 --format=$a$b=1); : $(( x ))", "a=GLOB b=IGNORE; x=$(docker inspect --format $a$b=1 c); : $(( $x ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_a_redirect_before_the_command_word_hides_no_command(self):
+        """Security review of the fifth commit, finding 2: `<f date +$a$b=1`, `0<f date ...`, `2>x date ...` and `< f date ...` start with a redirect, and the command word after it
+        is the one the allowlist reads."""
+        for cmd in ("a=GLOB b=IGNORE; (( $(<f date +$a$b=1) ))", "a=GLOB b=IGNORE; (( $(0<f date +$a$b=1) ))", "a=GLOB b=IGNORE; (( $(2>x date +$a$b=1) ))",
+                    "a=GLOB b=IGNORE; (( $(< f date +$a$b=1) ))", "a=GLOB b=IGNORE; (( $(>x basename $a$b=1) ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
+    def test_a_reader_with_a_piece_of_this_text_in_its_arguments_is_still_a_number(self):
+        for cmd in ("for d in docker/*/; do echo $(( $(cat $d/m) * 2 )); done", "n=$(wc -l < $f); (( n > 3 ))", "n=$(grep -c $p $f); (( n ))", "(( $(<f wc -l) > 3 ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
+    def test_numeric_commands_in_a_substitution_stay_allowed(self):
+        for cmd in ("n=$(wc -l < f); (( n > 3 ))", "echo $(( $(date +%s) - 5 ))", "n=$(ls | wc -l); echo $(( n + 1 ))", "n=$(du -sk d | cut -f1); (( n > 3 ))",
+                    "n=$(git rev-list --count HEAD); echo $(( n * 2 ))", "[[ $(nproc) -gt 2 ]] && echo big", "n=$(grep -c x f || echo 0); (( n ))"):
+            full = cmd + self.WALK
+            with self.subTest(full):
+                self.assertIsNone(self.run_case(full))
+
     def test_rows_that_older_patterns_might_refuse_are_decided_by_the_reading(self):
         """Fourth blind review, finding 4: these arithmetic rows must be refused by _arith_builds_name itself, not by another pattern."""
         for cmd in ("x=$a$b=1; (( $x ))", "x=$a$b=1; for (( $x; 0; )); do :; done", "x=GLOB; y=IGNORE; (( $x$y = 1 ))", "x=GLOB; y=IGNORE; (( $x$y += 1 ))",

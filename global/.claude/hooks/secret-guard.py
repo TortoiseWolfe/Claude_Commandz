@@ -4457,9 +4457,46 @@ def _prints_own_text(span):
     return bool(re.search(r"\b(?:echo|printf|builtin|command|eval|exec)\b|<<", rest))
 
 
+# the commands a substitution may run and still stand for a number or a file's text: none of them joins its own arguments into a new word (basename, dirname, paste, awk, sed, a
+# language runtime, a shell and the like are left out, so what they print is read as this text's own pieces)
+_READER_COMMANDS = frozenset("cat wc nproc uptime free sort uniq head tail cut tr grep egrep fgrep comm test true false pgrep".split())  # print what a file or a stream holds, never their own arguments
+_ARGUMENT_PRINTING_COMMANDS = frozenset("date seq id stat du ls find git docker ps df cmp diff".split())  # a format, a name or a path in their arguments can come back in what they print (date +$a$b, stat -c $f, find -printf $f)
+_NUMBER_COMMANDS = _READER_COMMANDS | _ARGUMENT_PRINTING_COMMANDS
+_NOT_NUMBER_WORDS = r"(?<![\w-])(?:run|exec|compose|alias|sh|bash|dash|zsh|awk|gawk|sed|perl|python\d*|node|ruby|php|xargs|env|paste|basename|dirname|rev|fold|expr|eval|source)(?![\w-])|-exec\b"
+
+
+def _numeric_substitution(span):
+    """True for one command substitution (or backtick span) whose commands are all on the allowlist above: a pipeline or list of them, their own redirects, and an echo or
+    printf of a bare number. Any other command (and any word that runs a program or a shell) makes the span read as printing this text's own pieces."""
+    if _prints_own_text(span):
+        return False
+    body = span[2:-1] if span.startswith("$(") else span[1:-1]
+    body = re.sub(r"\b(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*-?\d+(?=[ \t]*(?:[)`;&|]|$))", "", body)
+    if re.search(_NOT_NUMBER_WORDS, body) or re.search(_SUBST_SPAN, body) or "(" in body or "{" in body:
+        return False
+    for seg in re.split(r"\|\||&&|[|;&\n]", body):
+        words = seg.split()
+        while words and (re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]) or words[0] in ("!", "time", "timeout") or re.fullmatch(r"-?\d+[smhd]?", words[0])):
+            words.pop(0)
+        while words and re.fullmatch(r"[0-9]*[<>]+(?:&[0-9-]*)?\S*", words[0]):  # a redirect first (<f, 2>x, 0<f, 2>&1, or a bare < or > with its target as the next word) is no command word
+            bare = re.fullmatch(r"[0-9]*[<>]+", words[0]) is not None
+            words.pop(0)
+            if bare and words:
+                words.pop(0)
+        if not words:
+            continue
+        cmd_word = words[0].rsplit("/", 1)[-1]
+        if cmd_word not in _NUMBER_COMMANDS:
+            return False
+        if cmd_word in _ARGUMENT_PRINTING_COMMANDS and re.search(r"[$`=]", " ".join(words[1:])):  # such a command echoes its arguments, so a piece of this text there comes back as text
+            return False
+    return True
+
+
 def _one_substitution(value):
-    """True for a value that is wholly one command substitution (or backtick span) that prints no piece of this text: what a program or a file prints is not in this text."""
-    return bool(re.fullmatch(_SUBST_SPAN, value)) and not _prints_own_text(value)
+    """True for a value that is wholly one command substitution (or backtick span) of commands that print a number or a file's text (see _numeric_substitution): what such a
+    program prints is not made of this text's pieces."""
+    return bool(re.fullmatch(_SUBST_SPAN, value)) and _numeric_substitution(value)
 
 
 _VALUE_WORD = r"(?:" + _ARITH_SPAN + r"|" + _SUBST_SPAN + r"|\$(?!\()|[^\s;&|)`$])*"  # the text after NAME=: spans that hold blanks stay whole, a ) outside a span ends it
@@ -4547,8 +4584,10 @@ def _arith_contexts(t):
         out.append(balanced(m.end(), "{", "}"))
     # the two operands of a numeric comparison inside [[ ]] (a command substitution there prints text this one does not hold, so it stands for a number)
     for m in re.finditer(r"\[\[(.*?)\]\]", t, re.S):
-        body = re.sub(r"\$\((?!\()[^()]*\)", "0", m.group(1))
-        out += [x for cmp in re.finditer(r"(?<!\S)(\S+)[ \t]+-(?:eq|ne|lt|gt|le|ge)[ \t]+(\S+)", body) for x in cmp.groups()]
+        body = re.sub(_SUBST_SPAN, lambda sp: "0" if _numeric_substitution(sp.group(0)) else sp.group(0), m.group(1))
+        if re.search(_SUBST_SPAN, body):  # a substitution of other commands prints text that is evaluated here as arithmetic: the whole test is read
+            out.append(body)
+        out +=[x for cmp in re.finditer(r"(?<!\S)(\S+)[ \t]+-(?:eq|ne|lt|gt|le|ge)[ \t]+(\S+)", body) for x in cmp.groups()]
     return out
 
 
@@ -4561,7 +4600,9 @@ def _arith_builds_name(cmd):
     names = _non_number_names(t)
     for ctx in _arith_contexts(t):
         # the command a substitution runs reads its own words ($d in $(( $(cat $d/x) / 2 ))), not this arithmetic; one of echo or printf prints this text's own pieces, so it stays
-        ctx = re.sub(_SUBST_SPAN, lambda sp: sp.group(0) if _prints_own_text(sp.group(0)) else " ", ctx)
+        ctx = re.sub(_SUBST_SPAN, lambda sp: " " if _numeric_substitution(sp.group(0)) else sp.group(0), ctx)
+        if re.search(_SUBST_SPAN, ctx):  # what a command of any other kind prints is evaluated here as arithmetic: it may be a name of this text's pieces, so it counts
+            return True
         for m in re.finditer(r"\$\{([^}]*)\}", ctx):
             inner = m.group(1)
             if re.fullmatch(r"#\w+(?:\[[@*]\])?", inner):  # a length is a number
@@ -4576,8 +4617,8 @@ def _arith_builds_name(cmd):
             return True
     # an integer variable (declare -i, typeset -i, local -i, with other options before or after) evaluates what it is given: one that is given a value that is not a
     # number, here or in a plain assignment elsewhere in the text, is arithmetic
-    for m in re.finditer(r"(?<![\w.-])(?:declare|typeset|local)\b((?:[ \t]+-[a-zA-Z]+)+)([^;&|\n]*)", t):
-        if "i" not in m.group(1):
+    for m in re.finditer(r"(?<![\w.-])(?:declare|typeset|local)\b((?:[ \t]+(?:[-+][a-zA-Z]+|--))+)([^;&|\n]*)", t):
+        if not re.search(r"(?:^|\s)-[a-zA-Z]*i", m.group(1)):  # a +i takes the flag off; any other option word, a + one or a -- among them, does not hide a -i
             continue
         for word in re.findall(r"(?:" + _SUBST_SPAN + r"|\S)+", m.group(2)):
             name, eq, value = word.partition("=")
