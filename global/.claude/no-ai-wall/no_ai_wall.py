@@ -2932,8 +2932,8 @@ def bash_writes_guarded(command, cwd):
         if _INLINE_PROGRAM.match(prog) and any(a in ("-c", "-e", "-r", "-E", "--eval") for a in args):
             if (seg_cur is None and any("/" in a for a in args if not a.startswith("-"))) or any(_touches(t, base, []) for a in args for t in text_paths(a)):  # code in the command line that names one of them
                 return True
-        if prog in ("sed", "gsed") and any(_SED_RUNS_OR_OPENS.search(a) and any(_touches(t, base, []) for t in _SED_PATH.findall(a)) for a in args):
-            return True  # a sed script that reads or writes a file (r, R, w, W, e, s///w) and names a guarded one, however the file name is glued on (`1,3w/path`): PR 417 review
+        if prog in ("sed", "gsed") and any(lost(n) or "$" in _HOME_VAR.sub("", n) or "`" in n or _touches(n, base, places, folders=True) for a in args for n in _sed_file_names(a)):
+            return True  # a sed script that reads or writes a file (r, R, w, W, e, s///w) names a guarded one, or one that cannot be resolved here (relative in an unknown folder, a $VAR, `..`): PR 417 review
         if prog == "mv" and _wall_file_into_unresolved(operands, _copy_targets(prog, args) or operands[-1:], True):
             return True
         if prog in _WRITE_PROGRAMS and any(lost(a) or _touches(a, base, places) for a in operands):
@@ -3140,6 +3140,9 @@ _LOOP_BODY_REFUSED = re.compile(r"\b(?:for|while|until|do|done|select|case|esac|
 # (a body that can bind a name another way than `NAME=` (printf -v, read, mapfile, getopts, declare, let, (( )), {NAME}> ) makes $NAME mean something the written-out copies do not say: that loop stays as written)
 
 
+_SHELL_REBINDERS = re.compile(r"[\w.:@%+-][ \t]*\([ \t]*\)|\b(?:function|trap|alias|eval|source|enable|hash|shopt|export[ \t]+-\w*f|declare[ \t]+-\w*f|typeset[ \t]+-\w*f|BASH_ENV|ENV|PATH|exec|coproc)\b|(?:^|[ \t;&|(])\.[ \t]")
+
+
 def _unroll_for_loops(command):
     """The command with each plain `for NAME in a b c; do BODY; done` written out as BODY once for each word, with $NAME and ${NAME} read as that word. A
     loop is rewritten only when its words are plain names (no wildcard, quote, variable or substitution), its body is one line that holds no other
@@ -3147,6 +3150,8 @@ def _unroll_for_loops(command):
     wall then judges every copy as the plain command it is: a loop variable it could not read (`cp $N/*.json $L/renders/$N/`) kept the destination
     unresolved, and an unresolved destination with a source that could be a settings file was refused (sing-engine, 1 Dec 2026). A copy that writes a
     guarded file is refused exactly as when written out by hand."""
+    if _SHELL_REBINDERS.search(command):
+        return command  # a function, alias, trap, eval or source anywhere in the command can change what a word of the body runs (PR 417 review): the loop stays as written
     for _ in range(8):
         m = _FOR_LOOP.search(command)
         if not m:
@@ -3163,7 +3168,6 @@ def _unroll_for_loops(command):
     return command
 
 
-_SED_PATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})?/[^\s'\"`;|&<>()\[\]{},]+")  # a path in a sed script, even with the command letter glued on (`1,3w/path`)
 _SED_AWK = {"sed": "sed", "gsed": "sed", "awk": "awk", "gawk": "awk", "mawk": "awk", "nawk": "awk"}
 _SED_PLAIN_FLAGS = set("EnrszuNb")  # sed's options that take no value and change nothing the reader follows (-i, -f and the rest end the reading of that command)
 _AWK_PLAIN_FLAGS = set("")
@@ -3172,6 +3176,22 @@ _AWK_PLAIN_FLAGS = set("")
 _SED_RUNS_OR_OPENS = re.compile(r"(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][ \t]+\S|(?:^|[;{}\n!/,$0-9 \t])[ewrEWR][/~.$]|(?<=[0-9$}])[ewrEWR][A-Za-z_]"
                                 r"|[/#|,:@][gIiMmp0-9]*[ew][gIiMmp0-9]*(?:[/~.$ \t]\S|\s*$)")
 _AWK_RUNS_OR_OPENS = re.compile(r"\b(?:system|getline|popen)\b|[|<>]|@include")
+_SED_COMMAND_LETTERS = "ewrEWR"
+
+
+def _sed_file_names(script):
+    """The file names a sed script (one argument) hands to r, R, w, W, e or the w flag of s///: the rest of the line after the command letter (sed reads a file name to the end
+    of the line), whole and word by word, with a trailing `;` or `}` cut off. Empty when the argument holds no such command (PR 417 review: a relative name, `../x`, or a `$VAR`
+    after the letter named nothing the wall could resolve; the caller resolves each name against the segment's working folder and refuses what it cannot)."""
+    out = []
+    for m in _SED_RUNS_OR_OPENS.finditer(script):
+        idx = next(i for i, ch in enumerate(m.group(0)) if ch in _SED_COMMAND_LETTERS)
+        tail = script[m.start() + idx + 1:].split("\n", 1)[0].strip()
+        for cand in [tail] + tail.split():
+            cand = cand.strip().rstrip(";}").strip("'\"")
+            if cand and cand not in out:
+                out.append(cand)
+    return out
 
 
 def _blank_text_scripts(command):

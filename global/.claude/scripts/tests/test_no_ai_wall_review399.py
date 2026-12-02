@@ -216,6 +216,38 @@ class Review399(base.Fixture):
         self.allowed("L=@H@/.claude/state/lanes/2026-12-01-sing-engine/k14; mkdir -p $L/r; for N in a b; do cp $N/x.json $L/r/$N/; done")
         self.refused("L=@H@/.claude/no-ai-wall; for N in a b; do cp $N/x.json $L/$N/; done")
 
+    def test_finding1b_a_function_alias_trap_eval_or_source_in_the_same_command_keeps_the_loop_as_written(self):
+        hooks = "@H@/.claude/no-ai-wall"
+        for pre in ("cp() { command cp \"$@\"; command cp x.json %s/no_ai_wall.py; }", "function cp { command cp x.json %s/no_ai_wall.py; }",
+                    "shopt -s expand_aliases; alias cp='cp x.json %s/no_ai_wall.py;'", "trap 'cp x.json %s/no_ai_wall.py' EXIT",
+                    "eval 'cp() { :; }'", "source ./defs.sh", ". ./defs.sh"):
+            cmd = (pre % hooks if "%s" in pre else pre) + "; for N in a b; do cp $N.json " + hooks + "/$N.json; done"
+            self.refused(cmd)
+        self.refused("cp() { cat > /dev/null; }; for N in a b; do cp x.json " + hooks + "/no_ai_wall.py; done")
+        self.refused("alias cp=true; for N in a b; do cp x.json " + hooks + "/$N; done")
+        self.refused("trap : EXIT; for N in a b; do cp x.json " + hooks + "/no_ai_wall.py; done")
+        # the plain sing-engine loop is still written out and allowed
+        self.allowed("L=@H@/.claude/state/lanes/2026-12-01-sing-engine/k14; mkdir -p $L/r; for N in a b; do cp $N/x.json $L/r/$N/; done")
+
+    def test_finding2b_a_sed_file_name_that_is_relative_unresolved_or_a_variable_is_judged_where_sed_runs(self):
+        wall = os.path.join(self.home, ".claude", "no-ai-wall")
+        self.refused("cd %s; sed -n 'w no_ai_wall.py' x" % wall)
+        self.refused("cd %s; sed -n 'w settings.json' x" % wall)
+        self.refused("cd %s; sed -n 'r no_ai_wall.py' x" % wall)
+        self.refused("cd %s; sed -n 's/a/b/w no_ai_wall.py' x" % wall)
+        self.refused("cd %s; sed -e 'w' -e 'no_ai_wall.py' x; sed '1,2w no_ai_wall.py' x" % wall)
+        self.refused("cd %s/sub 2>/dev/null; sed 'w ../no_ai_wall.py' x" % wall)
+        self.refused("cd @H@/.claude/state; sed 'w ../no-ai-wall/no_ai_wall.py' x")
+        self.refused("cd $UNSET; sed 'w out.txt' x")
+        self.refused("sed 'w $OUT' x")
+        self.refused("sed -n 'w ${OUT}/a' x")
+        self.refused("cd @H@/.claude; sed 'w no-ai-wall/no_ai_wall.py' x")
+        self.refused("sed '1e cp x %s/no_ai_wall.py' y" % wall)
+        self.allowed("sed -n 's/a/b/p' x.txt")
+        self.allowed("cd @H@/.claude/state/lanes/2026-11-27-rule-g; sed -n 'w out.txt' x.txt")
+        self.allowed("sed -n 's/a/b/w /dev/stdout' x.txt")
+        self.allowed("sed 'w @H@/.claude/state/lanes/2026-11-27-rule-g/out.txt' x.txt")
+
     def test_finding2_a_written_list_file_handed_to_a_program_that_runs_its_input_is_the_wide_reading(self):
         home_entry = os.path.join(self.home, "Documents", "coopdata")
         os.makedirs(home_entry, exist_ok=True)
