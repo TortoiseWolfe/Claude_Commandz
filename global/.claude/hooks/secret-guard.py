@@ -4468,19 +4468,40 @@ _NOT_NUMBER_WORDS = r"(?<![\w-])(?:run|exec|compose|alias|sh|bash|dash|zsh|awk|g
 _STDIN_READERS = frozenset("cat wc sort uniq head tail cut tr grep egrep fgrep comm".split())
 
 
-def _reads_a_file(args, seg):
-    """True when a reader's arguments name a file: a < redirect, or a word with a / . or ~ in it (conservative: a bare word may be a pattern or a number)."""
-    return bool(re.search(r"(?<![<>])<(?![<(&])", seg)) or any(re.search(r"[/.~]", a) and not a.startswith("-") for a in args)
+_STDIN_NAME = r"(?:-|/dev/stdin|/dev/fd/\S*|/proc/(?:self|\d+)/fd/\S*)"
+_VALUE_OPTIONS = frozenset("-d -t -f -k -n -c -e -m -s -A -B -C".split())  # options that take the next word as their value (it is no file)
+_SAFE_VALUE_OPTIONS = frozenset("-n -c -m -k -f -e -A -B -C".split())  # a $ word after one of these is a number or a pattern, which no reader prints back
 
 
-def _reader_prints_arguments(args):
-    """True when a reader's arguments can print a piece of this text: an = or a backtick anywhere (--output-delimiter=, --label=), a --option that takes its own text
-    (--output-delimiter X, --label X, -d X), or a word with a $ right after one."""
-    if re.search(r"[=`]", " ".join(args)):
+def _reads_a_file(cmd_word, args, seg):
+    """True when a reader names a real file to read: a < redirect from a path that is not the standard input, or an operand with a / in it (a path) that is not the standard input,
+    not the value of an option and, for grep, not its pattern. tr reads only the standard input. Conservative: a bare word may be a pattern, a number or a set."""
+    if re.search(r"(?<![<>])<(?![<(&])[ \t]*(?!" + _STDIN_NAME + r"(?:\s|$))\S", seg):
+        return True
+    if cmd_word == "tr":
+        return False
+    prev, skip_pattern = "", cmd_word in ("grep", "egrep", "fgrep")
+    for a in args:
+        if a.startswith("-") or prev in _VALUE_OPTIONS:
+            prev = a
+            continue
+        prev = a
+        if skip_pattern:
+            skip_pattern = False
+            continue
+        if "/" in a and not re.fullmatch(_STDIN_NAME, a):
+            return True
+    return False
+
+
+def _reader_prints_arguments(cmd_word, args):
+    """True when a reader's arguments can print a piece of this text: an = or a backtick anywhere (--output-delimiter=, --label=), any $ in tr's arguments (its sets are what it
+    prints), a $ in an option word (-d$x) or in the word after an option that is not a numeric or pattern one (-d X, -t X, --label X), or one of the options that print or read their own text."""
+    if re.search(r"[=`]", " ".join(args)) or (cmd_word == "tr" and any("$" in a for a in args)):
         return True
     prev = ""
     for a in args:
-        if "$" in a and prev.startswith("-") and (prev.startswith("--") or prev in ("-d", "-t", "-s")):
+        if "$" in a and (a.startswith("-") or (prev.startswith("-") and prev not in _SAFE_VALUE_OPTIONS)):
             return True
         prev = a
     return any(re.match(r"--(?:output-delimiter|label|files0-from|separator)", a) for a in args)
@@ -4527,9 +4548,9 @@ def _numeric_substitution(span, mode=(False, False)):
         args = words[1:]
         if cmd_word in _ARGUMENT_PRINTING_COMMANDS and (re.search(r"[$`=]", " ".join(args)) or any(re.fullmatch(r"-{1,2}(?:f?printf|fprint\w*|format|pretty|template)", a) for a in args)):
             return False  # such a command echoes its arguments, so a piece of this text there comes back as text; a format option decodes escapes (stat --printf, find -printf, git %x47)
-        if cmd_word in _READER_COMMANDS and _reader_prints_arguments(args):
+        if cmd_word in _READER_COMMANDS and _reader_prints_arguments(cmd_word, args):
             return False
-        if fed and first and cmd_word in _STDIN_READERS and not _reads_a_file(args, seg):
+        if fed and first and cmd_word in _STDIN_READERS and not _reads_a_file(cmd_word, args, seg):
             return False  # it reads the standard input, which this text fills with a pipe, a here-string or a here-document written outside the span
     return True
 

@@ -6267,6 +6267,15 @@ class RuleGArithmeticBuildsAGlobOption(Base):
             with self.subTest(cmd):
                 self.refused_by_the_reading(cmd + self.WALK)
 
+    def test_the_standard_input_is_no_file_and_a_pattern_or_set_is_no_file_either(self):
+        """Security review of the seventh round: `-`, /dev/stdin, /dev/fd/N and /proc/self/fd/N name the standard input; grep's pattern and tr's sets are not files; $ in an
+        attached option value (-d$x), in tr's sets or after a value option that prints (-d X) is a piece of this text coming back."""
+        for cmd in ("a=GLOB b=IGNORE; echo $a$b=1 | (( $(cat -) ))", "a=GLOB b=IGNORE; echo $a$b=1 | (( $(cat /dev/stdin) ))", "a=GLOB b=IGNORE; echo $a$b=1 | (( $(cat /dev/fd/0) ))",
+                    "a=GLOB b=IGNORE; echo $a$b=1 | (( $(cat < /dev/stdin) ))", "a=GLOB b=IGNORE; echo $a$b=1 | (( $(grep ./ ) ))", "a=GLOB b=IGNORE; echo x | (( $(tr x $a$b=1) ))",
+                    "a=GLOB b=IGNORE; echo x | (( $(tr x $a$b) ))", "a=GLOB b=IGNORE; (( $(cut -d$a f) ))", "a=GLOB b=IGNORE; (( $(sort -t $a f) ))", "a=GLOB b=IGNORE; (( $(sort -t$a f) ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
     def test_readers_with_a_file_and_pipes_beside_them_stay_allowed(self):
         for cmd in ("n=$(ls d | wc -l); echo a | cat; (( n > 3 ))", "echo $(( $(cat $d/m) * 2 )) | cat", "(( $(stat -c %s f) > 0 ))", "n=$(wc -l < f); echo x | tr x y; (( n ))"):
             full = cmd + self.WALK
