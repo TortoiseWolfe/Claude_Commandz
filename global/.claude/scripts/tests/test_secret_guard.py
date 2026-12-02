@@ -6053,6 +6053,63 @@ class RuleGDotInsideAQuotedScriptIsAnArgument(Base):
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
 
+    # Blind review of PR 433 (2 Dec 2026). The discover excuse read only the command with its quotes removed, where a value that merely holds the words of a test
+    # run, followed by a real dot-source, reads the same as the test run. bash sources ./f in each row below, and ./f can turn on the glob options the next line needs.
+    VALUE_TEXT_ROWS = (
+        "A='x python3 -m unittest discover -s' . ./f",
+        "A='x python3 -m unittest discover '-s . ./f",
+        "A='x; python3 -m unittest discover -s' . ./f",
+        "A='x\npython3 -m unittest discover -s' . ./f",
+        "A='x\tpython3 -m unittest discover -s' . ./f",
+        'A="x python3 -m unittest discover -s" . ./f',
+        "A=x\\ python3\\ -m\\ unittest\\ discover\\ -s . ./f",
+        "X=1 python3 -m unittest discover -s . ./f",
+        ">|/tmp/python3' -m unittest discover -s' . ./f",
+        ">&/tmp/python3' -m unittest discover -s' . ./f",
+        "a+=/python3' -m unittest discover -s' . ./f",
+        "a[0]=/python3' -m unittest discover -s' . ./f",
+        ": # it's\nA='x python3 -m unittest discover '-s . ./f",
+    )
+
+    def test_a_test_run_that_is_only_the_text_of_a_value_leaves_the_dot_a_source(self):
+        for row in self.VALUE_TEXT_ROWS:
+            for after in ("cd @FH@ && cat **/token.json", "cd @FH@ && cat */*/*/token.json"):
+                cmd = row + "\n" + after
+                with self.subTest(cmd):
+                    r = self.run_case(cmd)
+                    self.assertIsNotNone(r, "should refuse " + cmd)
+                    self.assertEqual(r[0], "G", cmd)
+
+    def test_the_typed_text_at_the_dot_decides_the_start_folder(self):
+        for raw, want in (("python3 -m unittest discover -s . -p t.py", True),
+                          ("cd /w && PYTHONPATH=. /usr/bin/python3.13 -m unittest discover --start-directory . -p t.py", True),
+                          ("sh -c 'cd /w && python3 -m unittest discover -s . -p t.py'", True),
+                          ("A='x python3 -m unittest discover -s' . ./f", False),
+                          ("A=x\\ python3\\ -m\\ unittest\\ discover\\ -s . ./f", False),
+                          ("X=1 python3 -m unittest discover -s . ./f", False),
+                          (">|/tmp/python3 -m unittest discover -s . ./f", False),
+                          ("python3 -m unittest discover $x -s . ./f", False),
+                          ("python3 -c x -m unittest discover -s . ./f", False),
+                          ("echo python3 -m unittest discover -s . ./f", False)):
+            with self.subTest(raw):
+                self.assertEqual(sg._typed_discover_dot(raw, raw.index(" . ") + 1), want, raw)
+
+    def test_the_plain_test_runs_stay_allowed(self):
+        for cmd in ('S=/tmp; c=1; python3 -m unittest discover -s . -p "test_x*.py" > $S/unit-$c.out 2>&1',
+                    'S=/tmp; c=1; PYTHONPATH=. python3 -m unittest discover -s . -p "test_x*.py" > $S/unit-$c.out 2>&1',
+                    'S=/tmp; c=1; cd /tmp && /usr/bin/python3.13 -m unittest discover --start-directory . -p "test_x*.py" > $S/unit-$c.out 2>&1',
+                    "S=/tmp; c=1; sh -c 'cd /tmp && python3 -m unittest discover -s . -p \"t*.py\"' > $S/unit-$c.out 2>&1",
+                    "S=/tmp; c=1; sh -c 'cd /tmp && python3 -m unittest discover -s . -p \"t*.py\"' > $S/unit-$c.out 2>&1 # the unit run"):
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_a_quote_bash_never_reads_opens_no_script(self):
+        # the open-quote reading counted a quote inside a # comment or a heredoc body, which bash never reads as a quote, and a quote inside ${..}, which bash reads by
+        # rules of its own: the text before the dot then looked like the inside of a quoted script whose plain command word made the dot an argument
+        for text in (": # it's\nA='x 'y . ./f", "cat <<E\nit's\nE\nA='x 'y . ./f", "A=\"${x#'\"'y}\"z . ./f"):
+            with self.subTest(text):
+                self.assertTrue(sg._dot_sources(text), text)
+
 
 
 
