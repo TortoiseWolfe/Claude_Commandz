@@ -1274,7 +1274,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         # command word, env, export, declare, sh -c and the rest, still has its NAME=value words judged as before.)
         # (blind review of PR 419: not when the command text can rebind the name grep, a function grep() { export "$1"; } or an alias or an eval, as that makes every word after
         # grep an assignment again, so the exemption is off whenever the whole command holds one of the detectors the quote-blind reading is switched on by)
-        pattern_arg = i > ci and os.path.basename(words[ci]).lstrip("({!") in SEARCH_PROGRAMS and not _name_rebindable(_command_text)
+        # (the command word must be exactly a search program's name: a basename would let a leading redirection word such as >x/grep pass for it, and then the words
+        # after it, which bash reads as the real command and its assignments, would escape the checks below; blind review of PR 419, round 2)
+        pattern_arg = i > ci and words[ci].lstrip("({!") in SEARCH_PROGRAMS and not _name_rebindable(_command_text)
         if re.match(r"[A-Za-z_]\w*=", w) and after_eq and not pattern_arg and not after_eq.startswith(("/", "~", "$")) and GMAIL_GLOB.search(after_eq) \
                 and any(GMAIL_GLOB.search(piece) and from_bases(piece) for piece in (after_eq.split() or [after_eq])):
             return True

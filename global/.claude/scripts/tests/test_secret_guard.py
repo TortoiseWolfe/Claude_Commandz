@@ -5540,6 +5540,15 @@ class RuleGSearchPatternWithEquals(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(cmd)
 
+    def test_a_leading_redirection_that_ends_in_a_search_name_is_no_search_command(self):
+        # blind review of PR 419, round 2: bash reads >x/grep as a redirection, so p=$HOME after it is a real assignment; the exemption must not take its basename for grep.
+        # None of these names the folder literally: only the glob-assignment check decides them.
+        for cmd in (">/tmp/grep p=$HOME; >/tmp/grep x=.?onfig; >/tmp/grep y=a?a; >/tmp/grep z=g?ail; cat $p/$x/$y/$z/token.json",
+                    ">>/tmp/rg x=.?onfig; >>/tmp/rg y=a?a; cat ~/$x/$y/g?ail/token.json",
+                    "2>/tmp/egrep x=.?onfig; 2>/tmp/egrep y=a?a; cat ~/$x/$y/g?ail/token.json"):
+            with self.subTest(cmd=cmd):
+                self.blocked(cmd)
+
     def test_a_search_with_an_equals_in_its_pattern_and_no_rebinding_is_allowed_beside_other_commands(self):
         self.allowed("grep -o 'x=.?onfig' notes.md; grep -c 'y=a?a' notes.md | head -3; ls")
 
