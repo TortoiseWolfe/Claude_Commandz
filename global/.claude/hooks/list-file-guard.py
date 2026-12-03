@@ -866,9 +866,12 @@ def without_redirects(args):
     return kept
 
 
-def copy_parts(verb, args):
-    """(destinations, sources) of one cp, rsync or install command, as written (braces and wildcards unexpanded)."""
-    args = without_redirects(args)
+def copy_parts(verb, args, strip=True):
+    """(destinations, sources) of one cp, rsync or install command, as written (braces and wildcards unexpanded).
+
+    strip=False keeps redirect and "#" words as ordinary words, for a second reading (see check_copy)."""
+    if strip:
+        args = without_redirects(args)
     positional, target = [], []
     i = 0
     plain = False
@@ -925,8 +928,16 @@ def source_may_hold_a_merge_script(tok):
 
 
 def check_copy(verb, args, bases, dots):
-    """The merge script a cp, rsync or install would overwrite, or None. Sources are only read."""
-    dests, sources = copy_parts(verb, args)
+    """The merge script a cp, rsync or install would overwrite, or None. Sources are only read.
+
+    Read twice: once with redirections and a trailing comment taken out, once with them left in as plain words. A quoted
+    '#' or '>' is an ordinary file name to the shell, and the first reading would drop the real destination behind it;
+    a hit in either reading refuses."""
+    return _check_copy(verb, args, bases, dots, True) or _check_copy(verb, args, bases, dots, False)
+
+
+def _check_copy(verb, args, bases, dots, strip):
+    dests, sources = copy_parts(verb, args, strip)
     into_folder = False
     # A recursive copy lands a whole tree, so a destination that holds the scripts folder (~/.claude, ~, /) can carry a
     # scripts/lane_merge.py in with it, without any source being named like one.
