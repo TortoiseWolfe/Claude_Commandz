@@ -824,7 +824,7 @@ def _plain_last_segment(prefix):
             if c in "\\`" or prefix.startswith(("$(", "${"), i):
                 return None
             q = None if c == '"' else q
-        elif c in "\\`" or prefix.startswith(("$(", "${", "$'", '$"', "<(", ">("), i):  # (a ${..} word runs over lines and keeps its quotes live; $'..' has its own escapes)
+        elif c in "\\`()" or prefix.startswith(("${", "$'", '$"'), i):  # (any parenthesis: a subshell, a case arm, an arithmetic or substitution word; a ${..} word runs over lines and keeps its quotes live; $'..' has its own escapes)
             return None
         elif c in "'\"":
             q = c
