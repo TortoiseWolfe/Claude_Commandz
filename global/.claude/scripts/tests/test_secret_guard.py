@@ -6355,6 +6355,7 @@ class RuleGMktempFolderUnderALiteralFolder(Base):
         os.environ["HOME"] = self.home
         os.makedirs(os.path.join(self.home, "scratchpad"))
         os.makedirs(os.path.join(self.home, ".config/afa/gmail"))
+        os.symlink(os.path.join(self.home, ".config/afa"), os.path.join(self.home, "scratchpad/lnk"))
 
     def tearDown(self):
         if self._old_home is None:
@@ -6366,7 +6367,7 @@ class RuleGMktempFolderUnderALiteralFolder(Base):
     def run_case(self, cmd):
         return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": self.home + "/repos"})
 
-    MK = ('S=@FH@/scratchpad; R=@FH@/repos/proj; mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos $H/.claude/hooks $H/.claude/scripts $H/.claude/state/c6; '
+    MK =('S=@FH@/scratchpad; R=@FH@/repos/proj; mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos $H/.claude/hooks $H/.claude/scripts $H/.claude/state/c6; '
           'ln -s $R $H/repos/proj; cp ~/.claude/state/c6/go-tools.sh $H/.claude/state/c6/; '
           'git -C $R show $1:global/.claude/hooks/docker-first-guard.py > $H/.claude/hooks/docker-first-guard.py; '
           'git -C $R show $1:global/.claude/scripts/docker-heavy.sh > $H/.claude/scripts/docker-heavy.sh; chmod 755 $H/.claude/scripts/docker-heavy.sh; }\n')
@@ -6399,7 +6400,66 @@ class RuleGMktempFolderUnderALiteralFolder(Base):
                            ("the same walk with a script run from the new folder", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); echo $1:a/b; }; mk x; bash $H/s.sh; cat $H/../../.config/afa/gmail/token.json'),
                            ("a bare variable as the command word, built by the function", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); }; $H cd @FH@/.config/afa/gmail; cat token.json'),
                            ("a plain read of the token folder","S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk; cat %s/token.json" % tok),
+                           # review of the mktemp row (2 Dec 2026)
+                           ("the variable is assigned by ${H:=...} before mk runs", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; : ${H:=cd @FH@/.config}; $H/afa; cat g*/t*"),
+                           ("the variable is assigned by ${H=...}", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; : ${H=cd @FH@/.config}; $H/afa; cat g*/t*"),
+                           ("the mktemp is only the front of the value", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX")/../../.config/afa/gmail; }; mk; cat $H/token.json'),
+                           ("the mktemp is only the front of the value, a walk to a glob", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX")/../../.config; }; mk; cd $H; cat afa/g*/t*'),
+                           ("the folder is a link to the token folder's parent, then a .. glob", "S=@FH@/scratchpad/lnk; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk; ls $H/../*"),
+                           ("a pipeline runs mk in a subshell, then a word from $H", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk | cat; $H/../../.config/afa/gmail/x; cat $H/../../.config/afa/gmail/token.json"),
                            ("a python heredoc that reads the token folder", "S=@FH@/scratchpad; H=$(mktemp -d \"$S/home-XXXXXX\"); python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
+            with self.subTest(label):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+
+class RuleGSedProgramHoldingAnEquals(Base):
+    """2 Dec 2026, the hub's ci-check row (refused-hub-2026-12-02-ci-check-after-3bb08d1.txt): s=.../ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s was refused
+    as the token's folder. The word s/^p448=.*/p448=0/ has a = after a /, so it is a program text or a path, never an assignment, and the part after the = (.*/p448=0/,
+    a relative glob word with a .* part) is no word of its own. A word with no / in front of its first = (x=.*/y) is still split there, and every word that reaches the token
+    folder still refuses."""
+
+    def setUp(self):
+        self._old_home = os.environ.get("HOME")
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self._home_dir.name)
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, "scratchpad"))
+        os.makedirs(os.path.join(self.home, "repos"))
+        os.makedirs(os.path.join(self.home, ".config/afa/gmail"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": self.home + "/repos"})
+
+    HEAD = "s=@FH@/scratchpad/ci_done.sh; printf '#!/bin/sh\\np448=1\\necho 448, 450, main\\n' > $s; chmod +x $s; "
+
+    def test_the_hubs_ci_check_call_is_allowed(self):  # rebuilt from the refused text kept in the lane folder
+        cmd = (self.HEAD + "sed -i -e 's/^p448=.*/p448=0/' -e '/448 has a failing check/d' -e 's/448, 450, main/450 and main/' $s; $s; echo \"exit=$?\"; "
+               "cat >> @FH@/scratchpad/replay-note.md <<'EOF'\n- replay of the refused ci-check form after 3bb08d1\nEOF\necho appended")
+        self.assertIsNone(self.run_case(cmd))
+
+    def test_the_smallest_forms_are_allowed(self):
+        for label, body in (("one program", "sed -i -e 's/^p448=.*/p448=0/' $s; $s"), ("no anchor", "sed -i 's/p448=.*/p448=0/' $s; $s"),
+                            ("sed -n and a p", "sed -n -e 's/^p448=.*/p448=0/p' $s; $s"), ("a file that is not the script", "sed -i -e 's/^p448=.*/p448=0/' @FH@/scratchpad/f; $s")):
+            with self.subTest(label):
+                self.assertIsNone(self.run_case("s=@FH@/scratchpad/ci_done.sh; " + body), body)
+
+    def test_a_word_that_reaches_the_token_folder_stays_refused(self):
+        tok = "@FH@/.config/afa/gmail"
+        for label, cmd in (("the same sed, then a token read", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s; cat %s/token.json" % tok),
+                           ("the same sed, then a glob into the token folder", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s; cat @FH@/.config/afa/g*/t*"),
+                           ("a path with a = and a .. walk", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/a=b/c/' $s; $s; cat @FH@/scratchpad/a=b/../../.config/afa/gmail/token.json"),
+                           ("a word with no / before its first =, glob after it", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; cat d=.*/.config/afa/gmail/token.json"),
+                           ("an option word with no / before its =, glob after it", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; cat --from=.*/.config/afa/gmail/token.json"),
+                           ("a python heredoc that reads the token folder", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s; python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
             with self.subTest(label):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + label)

@@ -3195,7 +3195,8 @@ def _literal_path_vars(bare, home=None, mktemp_names=None):
     # function armed the wide check and $H could not be read. A variable assigned once from mktemp -d whose template, or whose -p folder, is a literal absolute path is a
     # new empty folder DIRECTLY inside that literal folder, whatever name mktemp picks, so it is read as DIR/<template with its X's>: the word is then judged as that
     # absolute path, and a literal folder that is, or links into, the token folder still refuses. mktemp with no literal folder ($TMPDIR is read) is never read this way.)
-    for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=\$\(\s*mktemp\s+([^()`;&|<>]*)\)", bare):
+    for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=\$\(\s*mktemp\s+([^()`;&|<>]*)\)(?=$|[\s;&|)])", bare):
+        # (the lookahead: $(mktemp ...) must be the WHOLE value; H=$(mktemp -d /x/y-XXXXXX)/../../.config/afa/gmail is a different folder)
         name = m.group(1)
         if counts.get(name) != 1 or name == "HOME" or name in _SPECIAL_VARS:
             continue
@@ -3221,6 +3222,9 @@ def _literal_path_vars(bare, home=None, mktemp_names=None):
             continue
         n = re.escape(name)
         if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
+            continue
+        # (review of the mktemp row: ${H:=cd /x} and ${H=...} assign H unseen, ${H:?..} and eval can too: a variable named in any of them is left unread)
+        if re.search(rf"\$\{{{n}:?[=?]|\{{{n}\}}>|\beval\b", bare):
             continue
         result[name] = folder.rstrip("/") + "/" + template
         if mktemp_names is not None:
@@ -4712,7 +4716,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             text = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
             text = _LITERAL_VAR.sub(lambda m: inert.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
             # (2 Dec 2026, mktemp row: a word that starts with $H/ or ${H}/ is a path, never the word cd, whether the variable holds the folder or is still empty, so a mktemp -d
-            # variable assigned inside a function (not in the leading block above) is read as its folder at the FRONT of a word, and nowhere else: a bare $H could be empty)
+            # variable assigned inside a function (not in the leading block above) is read as its folder at the FRONT of a word, and nowhere else: a bare $H could be empty.
+            # _literal_path_vars leaves out a variable that ${H:=..}, ${H=..}, ${H:?..}, {H}> or eval can assign unseen, and a mktemp that is not the whole value)
             if mktemp_names:
                 text = re.sub(r"^\$(?:\{(\w+)\}|(\w+))(?=/)", lambda m: literal_vars[m.group(1) or m.group(2)] if (m.group(1) or m.group(2)) in mktemp_names else m.group(0), text)
             if cd_info:  # $PWD starts with a / and is never the word cd (a text that sets PWD never has a placed cd: _cd_folders returns None)
@@ -4760,7 +4765,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         # (a path list x=a:~/... is split at its colons too: bash expands the ~ after each one in an assignment)
         # with IFS set, bash splits the result of an expansion or of an assignment's value on any character, so /home/... after a q is a word of its own
         # (literal text on the command line is never split by IFS)
-        starts = {i + 1 for i, ch in enumerate(tok) if ch in "=(:,"} | ({i for i, ch in enumerate(tok) if ch in "/~"} if ifs else set())
+        # (2 Dec 2026, the hub's ci-check row: sed -i -e 's/^p448=.*/p448=0/' $s; $s was refused because the text after the = of the sed program, .*/p448=0/, was read as a word of
+        # its own: a relative glob word with a .* part. A word whose first = comes after a / is a path or a program text, never an assignment, an option or an array
+        # (a name has no /), so no = of it starts another word; the other starts ( : , are kept, and a word like x=.*/y or --dir=../x, with no / in front of its first =, is read as before)
+        eq_first = tok.find("=")
+        eq_in_path = eq_first > 0 and "/" in tok[:eq_first]
+        starts = {i + 1 for i, ch in enumerate(tok) if ch in "=(:," and not (ch == "=" and eq_in_path)} | ({i for i, ch in enumerate(tok) if ch in "/~"} if ifs else set())
         budget -= len(tok) * (len(starts) + 1)
         if budget < 0:
             return True
