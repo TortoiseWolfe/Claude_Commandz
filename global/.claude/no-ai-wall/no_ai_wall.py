@@ -2917,6 +2917,9 @@ def _var_names_a_guarded_file(a):
     return _tail_can_name_guarded_file(re.sub(r"[\"'\\]", "", a).rstrip("/").rsplit("/", 1)[-1])
 
 
+_CONTROL_KEYWORDS = frozenset(("if", "then", "else", "elif", "while", "until", "do", "!", "{", "}"))  # words that open a shell statement and are no program
+
+
 _STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "command", "builtin", "exec", "nohup", "env", "sudo", "xargs"}
 _LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
 
@@ -3043,6 +3046,12 @@ def bash_writes_guarded(command, cwd):
             continue
         if any(os.path.basename(x) in ("cd", "pushd", "popd", "chdir") for x in words):
             cur = None  # a directory change behind a keyword, brace, wrapper or assignment (`then cd x`, `{ cd x; }`, `time cd x`)
+        # 2 Dec 2026 (ship-copy lane's call): a segment that starts with a shell keyword (`do cp x $S/$f`, `then rm -rf <wall folder>`, `{ cp .. }`, `! cp ..`) names its program
+        # after the keyword. Before this, the keyword was read as the program and the real one went unread: `for f in a; do rm -rf <the wall's folder>; done` was allowed.
+        while words and words[0] in _CONTROL_KEYWORDS:
+            words = words[1:]
+        if not words:
+            continue
         i = _skip_wrappers(words)
         if i >= len(words):
             continue
