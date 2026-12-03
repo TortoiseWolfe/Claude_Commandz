@@ -88,6 +88,20 @@ class BareBase32(unittest.TestCase):
         self.assertIn('id="wfls-qr-code-text"', out)
         self.assertIn("readonly", out)
 
+    def test_key_field_whose_base32_letters_spell_a_credential_word_is_masked(self):
+        """Review 399, item 12: a base32 setup key that holds the letters P, W, D in a row (or SECRET, TOKEN) was taken for a label and printed. CI drew one at random; these are fixed."""
+        for b in ("ABCDEFGPWDHIJKLMNOPQRSTUVWXYZ234", "ABSECRETCDEFGHIJKLMNOPQRSTUVWXYZ", "2345TOKENABCDEFGHIJKLMNOPQRSTUV", "abcdefgpwdhijklmnopqrstuvwxyz234"):
+            with self.subTest(b):
+                page = '<input id="wfls-qr-code-text" class="wfls-center" type="text" value="%s" onclick="this.select();" size="32" readonly>' % b
+                out, n = scrub(page)
+                self.assertEqual(n, 1)
+                self.assertNotIn(b, out)
+
+    def test_key_field_holding_a_label_or_an_environment_name_is_still_kept(self):
+        for page in ('<input name="apiKey" value="access_token">', '<input name="apiKey" value="SUPABASE_JWT_SECRET">', '<input type="password" name="pwd1" value="password">'):
+            with self.subTest(page):
+                self.assertEqual(scrub(page)[0], page)
+
 
 class SpacedGroups(unittest.TestCase):
     def test_four_by_four_base32_under_a_qr_code(self):
