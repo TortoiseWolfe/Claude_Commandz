@@ -4733,7 +4733,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                         return m.group(0)
                     # (security review of PR 451: a rest that holds a glob, a brace, a $ or ~ expansion, a backtick or a backslash can spell /dev/stdin when $H is empty:
                     # bash $H/d*/stdin, bash $H/$X, bash $H/{dev,x}/stdin. Only a plain rest is swapped; any other keeps the $ and the word stays unplain)
-                    if re.search(r"[*?\[\]{}$~`\\]", rest):
+                    if not re.fullmatch(r"(?:/[A-Za-z0-9._-]*)*", rest):  # an allowlist: an extglob @(dev), +(d) or !(x), a space or any other character keeps the $
                         return m.group(0)
                     return literal_vars[nm]
                 text = re.sub(r"^\$(?:\{(\w+)\}|(\w+))(?=/)", _mk_swap, text)
