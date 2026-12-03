@@ -2238,6 +2238,69 @@ def _runs_code_that_writes(words, stdin_counts=True):
     return False
 
 
+def _cd_only_to_plain_folders(text, flat_text, path_dirs):
+    """3 Dec 2026 (the hub's /session-prime post, refused after the d6e3cc9 install): `cd ~/repos && n=/tmp/note.md && cat > $n <<'EOF'` was read as a possible plant
+    of a tool under a name built at run time in the folder the cd leads to, so its heredoc body counted as shell and an apostrophe in the prose refused the call. That
+    reading matters only when the cd can lead into a folder PATH reads. True when EVERY cd, pushd or popd word of the text (counted again with quotes and backslashes
+    stripped, so c''d cannot hide one) is `cd TARGET` with TARGET a literal folder that EXISTS now (/ first, or ~/ while nothing in the text can change HOME), no . or ..
+    part (bash walks `..` through a link, realpath does not), nothing built at run time in it, and its real path not a PATH folder. Blind review of this fix (3 Dec):
+    a folder a command in front of the cd makes (ln -s ... /tmp/lk; cd /tmp/lk/bin) does not exist when the hook reads it, so the cd must be the first statement, or follow
+    only leading NAME=value statements and other such cds, as _cd_folders requires. A pushd, a popd, `cd -`, `cd ..`, a relative or variable target, or one more cd
+    word than targets: False, as before."""
+    words = _CD_WORD.findall(text)
+    spans = list(_CD_TARGET.finditer(text))
+    if not words or len(words) != len(spans) or len(_CD_WORD.findall(flat_text)) != len(words):
+        return False
+    pos = _LEADING_ASSIGNMENTS.match(text).end()
+    for m in spans:
+        if not re.fullmatch(r"(?:\s|;|&&|\|\||\()*", text[pos:m.start()]):
+            return False  # something runs in front of this cd: it may have made the folder, or a link, that the cd then enters
+        pos = m.end()
+    for m in spans:
+        target = m.group(1)
+        if target.startswith("$") or _DYNAMIC.search(target):
+            return False
+        if target.startswith("~/"):
+            if _home_may_change(text):
+                return False
+            target = os.path.expanduser(target)
+        target = target.rstrip("/")
+        if not target.startswith("/") or any(part in (".", "..") for part in target.split("/")[1:]):
+            return False
+        if not os.path.isdir(target) or not os.access(target, os.X_OK):
+            return False
+        real = os.path.realpath(target)
+        if any(d == real or d.startswith(real.rstrip("/") + "/") for d in path_dirs):
+            return False  # the folder is a PATH folder, or holds one: a write by a relative name (cat > bin/cat) after the cd could plant a tool there
+    return True
+
+
+def _relative_folder_reaches_path(text, folder, path_dirs):
+    """Blind review of 3ef6c53: after a cd the hook's own working folder is not where a relative target lands, the last cd folder is. True when the folder part of a
+    relative write target (bin/cat -> bin) has a .. part, or, taken from the last literal cd target of the text, is a PATH folder or holds one (a link inside the cd
+    folder is followed: realpath). False when the text has no cd (the caller's own reading of the hook's folder stands)."""
+    spans = list(_CD_TARGET.finditer(text))
+    if not spans:
+        return False
+    parts = [p for p in folder.split("/") if p]
+    if ".." in parts:
+        return True
+    # Second blind review (of 785b66a): a folder part built at run time (l?, l*, l$d, a quote or a backslash) is not a name this can resolve, so it is refused.
+    if _DYNAMIC.search(folder) or re.search(r"[\"'\\]", folder):
+        return True
+    # Automated review of 785b66a: the folder is read as it stands when the hook runs. A word that makes, links, moves or removes folders (cd d; ln -s $P bin;
+    # cat > bin/cat) can change what the name leads to before the write, so such a text keeps the strict reading.
+    if re.search(r"(?:^|[\s;&|(])(?:ln|mv|rm|rmdir|mkdir|cp|install|rsync)\s", text):
+        return True
+    # Second blind review: every cd target is tried, not only the last (cd /plain && (cd /var) && cat > lk/cat writes in /plain).
+    for m in spans:
+        base = os.path.realpath(os.path.expanduser(m.group(1)))
+        joined = os.path.realpath(os.path.join(base, *parts))
+        if any(d == joined or d.startswith(joined.rstrip("/") + "/") for d in path_dirs):
+            return True
+    return False
+
+
 def _could_plant_tool(text, prior=None):
     """Issue 265, gap 1: True when a command in text writes a file that could stand under the name of a storing tool in a folder PATH reads, and so be run in its
     place by the heredoc that follows: a copy, move, link or download (PLANT_WRITERS) or a redirect, tee or install whose target's file name holds $, a backtick,
@@ -2298,10 +2361,12 @@ def _could_plant_tool(text, prior=None):
                 continue
             relative = not t.startswith(("/", "~", "$"))  # a relative target stands in the folder a cd (or the hook's own) leads to
             if "/" not in t.rstrip("/") or relative:
-                if cwd_on_path or _CD_WORD.search(text) or _CD_WORD.search(flat_text):
+                if cwd_on_path or ((_CD_WORD.search(text) or _CD_WORD.search(flat_text)) and not _cd_only_to_plain_folders(text, flat_text, path_dirs)):
                     return True
                 if "/" not in t.rstrip("/"):
                     continue
+                if _relative_folder_reaches_path(text, t.rstrip("/").rsplit("/", 1)[0], path_dirs):
+                    return True  # cd /tmp && cat > ../home/u/.local/bin/cat, or a link inside the cd folder: the target stands in a PATH folder
             folder = t.rstrip("/").rsplit("/", 1)[0]
             m = _DYNAMIC.search(folder)
             lit = folder[:m.start()] if m else folder

@@ -3549,12 +3549,118 @@ _TEXT_VALUE_PROGRAMS = ("gh", "git")  # programs whose title, body and message f
 _TEXT_VALUE_FLAGS = ("--title", "--body", "--message", "-m", "-t", "-b")
 
 
-def reads_content_recursively(words):
+_TAR_MODES = frozenset("Acdrtux")  # tar's one operating mode per call: append, create, diff, append files, list, update, extract
+_TAR_LONG_MODES = {"--extract": "x", "--get": "x", "--create": "c", "--append": "r", "--update": "u", "--list": "t", "--diff": "d", "--compare": "d", "--concatenate": "A", "--catenate": "A"}
+_TAR_ARG_LETTERS = frozenset("fCTXbLKNVgH")  # short options that take the next word as their argument (M, R and s take none; I and F run a program and are refused above)
+# Long options an extract may carry, and that cannot run a program. Anything else (--to-command, --use-compress-program, --checkpoint-action, --info-script, --new-volume-script,
+# --rsh-command, --rmt-command, and any option this list does not know) leaves tar a reader, as before 3 Dec 2026.
+_TAR_VALUE_LONG = frozenset(("--file", "--directory", "--files-from", "--exclude-from", "--transform", "--xform", "--exclude", "--strip-components", "--owner", "--group", "--mode",
+                             "--index-file", "--label", "--one-top-level", "--warning", "--occurrence", "--newer-mtime", "--format", "--blocking-factor", "--volno-file"))
+_TAR_PLAIN_LONG = frozenset(("--verbose", "--gzip", "--gunzip", "--ungzip", "--bzip2", "--xz", "--zstd", "--lzma", "--lzop", "--compress", "--uncompress", "--auto-compress",
+                             "--keep-old-files", "--skip-old-files", "--overwrite", "--overwrite-dir", "--no-overwrite-dir", "--no-same-owner", "--same-owner", "--same-permissions",
+                             "--preserve-permissions", "--no-same-permissions", "--numeric-owner", "--wildcards", "--no-wildcards", "--wildcards-match-slash", "--no-wildcards-match-slash",
+                             "--anchored", "--no-anchored", "--ignore-case", "--no-ignore-case", "--totals", "--keep-newer-files", "--keep-directory-symlink", "--touch", "--no-recursion",
+                             "--recursion", "--sparse", "--delay-directory-restore", "--no-delay-directory-restore", "--unlink-first", "--recursive-unlink", "--null", "--no-null",
+                             "--show-omitted-dirs", "--same-order", "--preserve-order", "--ignore-zeros", "--read-full-records", "--no-auto-compress", "--absolute-names", "--no-selinux",
+                             "--no-xattrs", "--xattrs", "--acls", "--no-acls", "--quiet", "--exclude-vcs", "--exclude-backups", "--exclude-caches", "--ignore-failed-read",
+                             "--extract", "--get"))
+_TAR_PATH_LETTERS = frozenset("fCTX")  # of those, the ones whose value is a file or a folder: archive, -C folder, name lists
+_TAR_PATH_LONG = ("--file", "--directory", "--files-from", "--exclude-from")
+
+
+def _tar_only_extracts(rest, vals=None):
+    """3 Dec 2026 (the lanewatch-flake lane's refusal 4: `git archive HEAD global .github | tar -x -C $S/orig`): True when the options right after `tar` make it extract
+    and nothing else. An extract reads only the archive it is given (stdin or the -f file) and writes under -C; it never reads a folder's content, so it is not a search of any
+    root. The options are read from the words straight after tar, up to its first operand: a bundle of letters (-xf, -xzvf, or old style xzf) or a long option (--extract, --get);
+    one letter of Acdrtu next to the x, an option word it cannot read, or no mode at all gives False, which keeps tar a search as before. Writing into a guarded folder is a
+    different check (tar is in _WRITERS). `vals`, when given, is filled with the words those options took as their values (-C DIR, -f FILE): the caller still refuses an extract
+    whose value is the no-AI list or a folder above it, as it did when every tar was a search."""
+    modes = set()
+    got = []
+    k = 0
+    while k < len(rest):
+        w = rest[k]
+        if w.startswith("--"):
+            name = w.split("=", 1)[0]
+            if name in _TAR_LONG_MODES:
+                modes.add(_TAR_LONG_MODES[name])
+            elif name in _TAR_VALUE_LONG:
+                path_value = name in _TAR_PATH_LONG  # --strip-components=1 and the like carry no path
+                if "=" in w:
+                    got.extend([w.split("=", 1)[1]] if path_value else [])
+                else:
+                    k += 1  # the next word is this option's value
+                    got.extend(rest[k:k + 1] if path_value else [])
+            elif name not in _TAR_PLAIN_LONG:
+                return False  # a long option not on the two lists may run a program (--checkpoint-action=exec=.., --info-script, --rsh-command): tar stays a reader
+        elif w.startswith("-") and len(w) > 1:
+            letters = w[1:]
+            if not letters.isalpha() or "I" in letters or "F" in letters:
+                return False  # -I PROGRAM (compress program) and -F SCRIPT (info script) run what they are given
+            for pos, ch in enumerate(letters):
+                if ch in _TAR_MODES:
+                    modes.add(ch)
+                if ch in _TAR_ARG_LETTERS:
+                    if pos == len(letters) - 1:
+                        k += 1  # -xf FILE, -C DIR: the value is the next word
+                        got.extend(rest[k:k + 1] if ch in _TAR_PATH_LETTERS else [])
+                    elif ch in _TAR_PATH_LETTERS:
+                        got.append(letters[pos + 1:])  # -Cdir: the rest of the bundle is this option's value
+                    break
+        elif k == 0 and w.isalpha():
+            # old style: `tar xzf a.tar` (letters without a dash, as the first word); an f or C in it takes the words after, in order
+            if "I" in w or "F" in w:
+                return False  # tar xIf PROG a.tar: the same program-running letters as the dash branch above
+            for ch in w:
+                if ch in _TAR_MODES:
+                    modes.add(ch)
+            arg_letters = [ch for ch in w if ch in _TAR_ARG_LETTERS]
+            got.extend(v for ch, v in zip(arg_letters, rest[k + 1:]) if ch in _TAR_PATH_LETTERS)
+            k += len(arg_letters)
+        else:
+            break
+        k += 1
+    # GNU tar also reads options that stand after its first operand (`tar -x member --to-command='rg . DIR'`): look at the rest of this command, up to its end, for the ones that run a program
+    for w in rest[k:]:
+        if re.search(r"--(?:to-command|use-compress-program|checkpoint-action|info-script|new-volume-script|rsh-command|rmt-command)", w) or re.fullmatch(r"-[A-Za-z]*[IF][A-Za-z]*", w):
+            return False
+        # GNU tar takes any unique start of a long option (--to-com, --use-compress), so a word after the operand that is not on the known-safe lists keeps tar a reader; and a
+        # short bundle with an I or F in it (-xIprog, -F/bin/sh) runs a program however the rest of the word is spelled
+        # A -C DIR, -f FILE, -T or -X after the operand (and the long spellings of those) names a folder or file the value check above never sees (GNU tar applies -C in order to the
+        # members after it), so a word like that after the operand keeps tar a reader (blind review of 3ef6c53).
+        if w.startswith("--"):
+            name = w.split("=", 1)[0]
+            if len(w) > 2 and (name in _TAR_PATH_LONG or (name not in _TAR_LONG_MODES and name not in _TAR_VALUE_LONG and name not in _TAR_PLAIN_LONG)):
+                return False
+        elif w.startswith("-") and re.match(r"-[A-Za-z]*[IFCfTX]", w):
+            return False
+        if any(c in w for c in ";&|\n"):
+            break
+    if modes != {"x"}:
+        return False
+    if vals is not None:
+        vals.extend(got)
+    return True
+
+
+def _tar_extract_values(words):
+    """The values (-C DIR, -f FILE) of every extract-only tar in one command's words; reads_content_recursively no longer counts those tars as searches."""
+    out = []
+    for i, w in enumerate(words):
+        if os.path.basename(w) == "tar":
+            _tar_only_extracts(words[i + 1:], out)
+    return out
+
+
+def reads_content_recursively(words, tar_exempt=True):
     """True for a shell command that reads or copies the CONTENT of every file under the folders it is given (a name-only listing such
-    as `find -name`, `tree` or `du` is not one)."""
+    as `find -name`, `tree` or `du` is not one). tar_exempt=False (the text names TAR_OPTIONS, which GNU tar puts in front of its own options, so
+    `TAR_OPTIONS=--to-command=... tar -xf a` runs a program) keeps every tar a search."""
     for i, w in enumerate(words):
         base = os.path.basename(w)
         rest = words[i + 1:]
+        if tar_exempt and base == "tar" and _tar_only_extracts(rest):
+            continue
         if base in ("rg", "ag", "ack", "tar", "zip", "rsync", "scp"):
             return True
         if base in ("find", "fd", "fdfind") and any(x in ("-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fls", "-x", "--exec", "-X", "--exec-batch") for x in rest):
@@ -3580,6 +3686,33 @@ def _strings(value, depth=0):
 
 
 _SUBAGENT_TOOLS = ("Agent", "Task")
+
+
+def _tar_options_possible(command):
+    """True when the text may set TAR_OPTIONS for a tar in it (GNU tar reads that variable in front of its own options, so `TAR_OPTIONS=--to-command=... tar -xf a`
+    runs a program). Fail closed: the name is looked for with the quotes, backslashes, $ and braces taken out (TAR_O''PTIONS, TAR\\_OPTIONS), and anything but a
+    plain text of known-safe programs counts (see the allowlist below). Automated and second to fifth blind review of 785b66a, 7b4299e, aed9da0 and 4cd7e6a."""
+    squashed = re.sub(r"[\\'\"${}]", "", command)
+    if "TAR_OPTIONS" in squashed:
+        return True
+    # An allowlist, not a list of spellings (five blind reviews and the automated security review each found one more way to set the variable: a sourced file, a
+    # startup file, a name built by printf and xargs, a value read into a variable). The exemption holds only when the whole text is plain, so no name can be
+    # built or carried at run time: (1) every character is a letter, digit, space, newline, one of `_ . / = , : + @ % ^ - < >` or a command separator `; & |`
+    # (no quote, backslash, `$`, backtick, brace, parenthesis, glob, tilde or `!`, so nothing expands or hides a word); (2) the first word of every command
+    # segment is a program from _TAR_SAFE_WORDS, none of which can pass an environment variable to another program or source a file (no env, xargs, sh, bash,
+    # export, eval, source, `.`, read, command, exec, nohup, sudo or find -exec). A word with `=` first is an assignment and so is not on the list.
+    text = re.sub(r"\d*>&\d+", " ", command)  # 2>&1
+    if re.search(r"[^A-Za-z0-9 \t\n_./=,:+@%^<>;&|-]", text):
+        return True
+    for segment in re.split(r"[;&|\n]+", text):
+        words = segment.split()
+        if words and words[0] not in _TAR_SAFE_WORDS:
+            return True
+    return False
+
+
+_TAR_SAFE_WORDS = frozenset(("tar", "git", "cd", "mkdir", "ls", "pwd", "true", "false", "echo", "cat", "head", "tail", "wc", "cp", "mv", "rm", "touch", "gzip", "gunzip",
+                             "sha256sum", "md5sum", "diff", "cmp", "stat", "file", "test", "sort", "uniq", "cut", "grep", "rg"))
 
 
 def evaluate(payload, paths=None):
@@ -3701,10 +3834,16 @@ def evaluate(payload, paths=None):
             # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
             # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
             unread = _strip_heredocs(unread, python_only=True, plain_data=True)
-            if any(reads_content_recursively(g) for g in _command_word_groups(unread)):
+            groups = _command_word_groups(unread)
+            # Automated review of 785b66a: the name is looked for with the quotes, backslashes and $ { } taken out (TAR_O''PTIONS=...), and a name built at run time
+            # (export $a$b=..., eval) counts as TAR_OPTIONS, so a tar there stays a search.
+            if any(reads_content_recursively(g, tar_exempt=not _tar_options_possible(command)) for g in groups):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
                     return deny_list_search()
+            # An extract-only `tar` is not a search, but the folder it is told to write into (-C) or the archive it reads (-f) is still refused when it is the list or a folder above it.
+            if any(reads_list(v) for g in groups for v in _tar_extract_values(g) if v):
+                return deny_list_search()
         return None
 
     # An MCP tool or any tool this module does not know: its arguments could name a listed path in any field, so every string

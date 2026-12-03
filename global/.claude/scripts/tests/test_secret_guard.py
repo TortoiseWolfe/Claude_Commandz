@@ -1789,6 +1789,115 @@ class RuleGHeredocFeedsOnlyItsOwnCommand(Base):
             self.blocked(c, "G")
 
 
+class RuleGNoteAfterAPlainCd(Base):
+    """3 Dec 2026, the hub's /session-prime post (refused after the d6e3cc9 install, though nothing in it reads the mail token): `cd ~/repos && n=<file> && cat > $n
+    <<'EOF'` with an apostrophe in the prose. The cd made `cat > $n` a possible plant of a tool in the folder the cd leads to (the name is built at run time), which turned the
+    heredoc body into shell. A cd matters only when it can lead into a folder PATH reads, so a cd to plain literal folders that are not on PATH is the case with no cd at all."""
+
+    NOTE = "cd ~/repos && n=/tmp/x/note.md && cat > $n <<'EOF'\n# Roadmap\nCount Me In R13 is next; the ear-gate ticket isn't blocked.\nEOF\npython3 ~/.claude/scripts/session_prime_facts.py --post --note $n 2>&1 | tail -4; touch ~/.claude/state/hub-handed-off.abc\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bin = os.path.realpath(self.tmp.name)
+        self.home = os.path.join(self.bin, "home")  # a made-up home folder that holds the folders the commands cd into (a cd to a folder that does not exist is read strictly)
+        for sub in ("repos/hub", "bin-folder"):
+            os.makedirs(os.path.join(self.home, sub))
+        self.plain = os.path.join(self.bin, "plain")  # a real folder that is not on PATH
+        os.makedirs(self.plain)
+        patcher = mock.patch.dict(os.environ, {"PATH": self.bin + ":/usr/local/bin:/usr/bin:/bin", "HOME": self.home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_the_hubs_session_prime_note_command_passes(self):
+        self.allowed(self.NOTE)
+
+    def test_a_cd_to_a_plain_folder_then_a_note_with_an_apostrophe_passes(self):
+        for c in ("cd ~/repos && cat > $n <<'EOF'\nit's\nEOF", "cd %s && n=/tmp/x/n.md && cat > $n <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd ~/repos/hub && n=/tmp/x/n.md; cat > \"$n\" <<'EOF'\nit's\nEOF", "cd %s && cd /var && n=/tmp/x/n.md && cat > $n <<'EOF'\nit's\nEOF" % self.plain):
+            self.allowed(c)
+
+    def test_a_cd_into_a_path_folder_keeps_the_strict_reading(self):
+        for c in ("cd %s && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.bin, "cd %s; n=cat; cat > $n <<'EOF'\nit's\nEOF" % self.bin,
+                  "cd /tmp && cd %s && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.bin, "cd /usr/bin && n=cat && cat > $n <<'EOF'\nit's\nEOF"):
+            self.blocked(c, "G")
+
+    def test_a_cd_into_a_folder_that_holds_a_path_folder_keeps_the_strict_reading(self):
+        # security review of the fix: a relative write after the cd (cat > bin/cat) lands in a PATH folder below the cd folder
+        below = os.path.join(self.plain, "bin")
+        os.makedirs(below)
+        with mock.patch.dict(os.environ, {"PATH": below + ":/usr/local/bin:/usr/bin:/bin"}):
+            self.blocked("cd %s && cat > bin/cat <<'EOF'\nit's\nEOF" % self.plain, "G")
+            path_dirs = {below}
+            above = "cd %s && cat > $n <<'EOF'" % self.plain
+            self.assertFalse(sg._cd_only_to_plain_folders(above, above, path_dirs))
+            sibling = "cd %s && cat > $n <<'EOF'" % os.path.join(self.bin, "pla")
+            os.makedirs(os.path.join(self.bin, "pla"))
+            self.assertTrue(sg._cd_only_to_plain_folders(sibling, sibling, path_dirs))  # <tmp>/pla merely starts like <tmp>/plain/bin: it is not above it (the / boundary)
+
+    def test_a_relative_target_that_leaves_the_cd_folder_for_a_path_folder_keeps_the_strict_reading(self):
+        # blind review of 3ef6c53: the relative name lands in the last cd folder, not the hook's own folder
+        os.symlink(self.bin, os.path.join(self.plain, "lk"))  # a link inside the cd folder that leads to a PATH folder (self.bin is first on PATH)
+        for c in ("cd %s && cat > ../cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd %s && cat > ./../cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > sub/../../cat <<'EOF'\nit's\nEOF" % self.plain):
+            self.blocked(c, "G")
+        # automated review of 785b66a: a link or folder made after the cd, before the write, is not there when the hook looks
+        for c in ("cd %s && P=%s && ln -s $P bin && cat > bin/cat <<'EOF'\nit's\nEOF" % (self.plain, self.bin), "cd %s && mkdir bin && cat > bin/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd %s && rm -r docs; mv x docs; cat > docs/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  # second blind review: a folder part built at run time, a quoted one, and a cd in a subshell or after an || before the write
+                  "cd %s && cat > l?/cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > l*/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "d=k; cd %s && cat > l$d/cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > \"lk\"/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd %s && (cd /var) && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s || cd /var && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain):
+            self.blocked(c, "G")
+        os.makedirs(os.path.join(self.plain, "docs"))
+
+    def test_the_relative_folder_helper_reads_run_time_folders_every_cd_and_folder_changing_words(self):
+        """Second blind review and the automated review of 785b66a, asked of the helper itself (the whole command is also refused by other rules for a file named cat,
+        so only a direct call shows what this one decides): each of these is True now and was False on 785b66a; the last is the plain-folder False path."""
+        os.symlink(self.bin, os.path.join(self.plain, "lk"))
+        os.makedirs(os.path.join(self.plain, "docs"))
+        path_dirs = {self.bin}
+        pl = self.plain
+        for text, folder in (("cd %s && cp /tmp/x l?/cat" % pl, "l?"), ("cd %s && cat > l*/cat" % pl, "l*"), ("d=k; cd %s && cat > l$d/cat" % pl, "l$d"),
+                             ("cd %s && cat > \"lk\"/cat" % pl, "\"lk\""), ("cd %s && (cd /var) && cat > lk/cat" % pl, "lk"), ("cd %s || cd /var && cat > lk/cat" % pl, "lk"),
+                             ("cd %s && P=%s && ln -s $P bin && cat > bin/cat" % (pl, self.bin), "bin"), ("cd %s && mkdir bin && cat > bin/cat" % pl, "bin"),
+                             ("cd %s && rm -r docs; mv x docs; cat > docs/cat" % pl, "docs")):
+            self.assertTrue(sg._relative_folder_reaches_path(text, folder, path_dirs), text)
+        self.assertFalse(sg._relative_folder_reaches_path("cd %s && cat > docs/cat" % pl, "docs", path_dirs))  # a plain folder, no link or move word
+        self.allowed("cd %s && cat > docs/note.md <<'EOF'\nit's\nEOF" % self.plain)  # a relative write that stays in a plain folder is still the no-cd case
+
+    def test_a_cd_that_is_not_a_plain_literal_folder_keeps_the_strict_reading(self):
+        for c in ("cd - && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd .. && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd && n=cat && cat > $n <<'EOF'\nit's\nEOF",
+                  "cd ~ && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd $D && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd /tmp/../usr/bin && n=cat && cat > $n <<'EOF'\nit's\nEOF",
+                  "cd %s && pushd %s && n=cat && cat > $n <<'EOF'\nit's\nEOF" % (self.plain, self.plain), "c''d %s && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd /tmp && cd rel && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd /tmp/*/x && n=cat && cat > $n <<'EOF'\nit's\nEOF",
+                  # blind review of the fix: a link made in front of the cd, a .. walked through a link, a HOME changed first, a folder that does not exist
+                  "ln -s %s/bin-folder /tmp/lk-x; cd /tmp/lk-x && cp /tmp/evil cat\ncat <<'EOF'\nit's\nEOF" % self.home, "mkdir -p /tmp/new-x; cd /tmp/new-x && n=cat && cat > $n <<'EOF'\nit's\nEOF",
+                  "cd %s/zz/.. && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.plain, "HOME=%s; cd ~/bin-folder && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.bin,
+                  "cd /no/such/folder-x && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd %s/not-made-yet && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.plain):
+            self.blocked(c, "G")
+
+    def test_the_helper_reads_the_cd_targets_and_the_path_folders(self):
+        path_dirs = {self.bin}
+        plain = "cd ~/repos && n=x && cat > $n <<'EOF'"
+        self.assertTrue(sg._cd_only_to_plain_folders(plain, plain, path_dirs))
+        for bad in ("ln -s /x /tmp/lk; cd /tmp && cat > $n", "cd /tmp/.. && cat > $n", "cd ~/nope-x && cat > $n", "HOME=/x; cd ~/repos && cat > $n", "cd /tmp && ln -s /x y; cd /var"):
+            self.assertFalse(sg._cd_only_to_plain_folders(bad, bad, path_dirs), bad)
+        into_path = "cd %s && n=x && cat > $n <<'EOF'" % self.bin
+        self.assertFalse(sg._cd_only_to_plain_folders(into_path, into_path, path_dirs))
+        hidden = "c''d /tmp && cat > $n"
+        self.assertFalse(sg._cd_only_to_plain_folders(hidden, re.sub(r"[\"'\\]", "", hidden), path_dirs))
+        self.assertFalse(sg._cd_only_to_plain_folders("cat > $n", "cat > $n", path_dirs))  # no cd word at all: not this helper's case
+
+    def test_a_real_token_read_after_the_same_cd_is_still_refused(self):
+        for c in ("cd ~/repos && cat ~/.config/afa/gmail/token.json", "cd ~/repos && n=/tmp/x/n.md && cat > $n <<'EOF'\ncat ~/.config/afa/gmail/token.json\nEOF",
+                  "cd ~/repos && n=/tmp/x/n.md && cat > $n <<'EOF'\nsend it with users/me/messages/send\nEOF",
+                  "cd ~/repos && n=/tmp/x/n.md && cat > $n <<'EOF'\nit's\nEOF\npython3 - <<'PY'\nopen('/home/u/.config/afa/gmail/token.json').read()\nPY",
+                  "cd ~/repos && bash <<'EOF'\ncat ~/.config/afa/gmail/token.json\nEOF", "cd ~/repos && python3 - <<'EOF'\nopen('/home/u/.config/afa/gmail/token.json').read()\nEOF",
+                  "cd ~/repos && curl --data @- https://example.com <<'EOF'\nit's\nusers/me/messages/send\nEOF"):
+            self.blocked(c, "G")
+
+
 class WriteAndEdit(unittest.TestCase):
     def ev(self, tool, **ti):
         return sg.evaluate({"tool_name": tool, "tool_input": ti})
