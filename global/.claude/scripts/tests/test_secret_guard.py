@@ -4809,7 +4809,9 @@ class RuleGLiteralCdsAndTheLastRefusedRows(Base):
     def test_more_than_one_literal_cd_and_pwd_inside_a_subshell(self):
         # (second review, fix C: the real row has a cp and a sed -i between its first cd and its subshell cd, which leaves that cd unplaced and the row refused
         # again; reported to the hub. The same program with its two cds in front, the cp and the sed -i after them, stays allowed.)
-        self.refused(self.SING)
+        # 3 Dec 2026: that refusal came from RO_MOUNTS="... $PWD/..." (a quoted assignment value) being read as a command word behind an option setter, not from the unplaced cd,
+        # so the row is allowed now that a quoted assignment value is plain text (RuleGQuotedAssignmentValue).
+        self.assertIsNone(self.run_case(self.SING))
         self.assertIsNone(self.run_case(
             "cd @FH@/repos/w1/tools/singing; (cd @FH@/repos/w1 && WORK=/tmp/out TIMEOUT=3400 RO_MOUNTS=\"@FH@/audio/takes:/takes $PWD/src/performance/board.json:/board.json\" "
             "tools/singing/run.sh k10m -- bash /tools/k10_measure.sh > /tmp/out/k10m.log 2>&1; echo EXIT $? >> /tmp/out/k10m.log) </dev/null >/dev/null 2>&1 &\n"
@@ -7246,6 +7248,48 @@ class RuleGDateInAFileName(Base):
                           "cp /bin/sh %s/cat; cat > ~/n-$(date +%%H%%M).md <<'EOF'\n%s" % (d, self.BODY)):
                     with self.subTest(c):
                         self.blocked(c, "G")
+
+
+class RuleGQuotedAssignmentValue(Base):
+    """3 Dec 2026 (guard-redesign's refused call 2): a quoted value that is assigned, M="-v $W:/src:ro", is text. The option-setter check took the quotes off first, so the
+    value read as a command word ($W) behind an assignment, and a docker loop that assigned its mounts that way was refused as a walk into the mail token's folder."""
+    LOOP = ('for t in a b; do if [ $t = a ]; then P="cd /w"; else M="-v $W:/src:ro"; fi; done')
+    DOCKER_LOOP = ('S=/tmp/s; W=/tmp/w; for t in main br; do if [ $t = main ]; then M="-v $S/main.tar:/main.tar:ro"; P="mkdir /w && cd /w && tar xf /main.tar"; '
+                   'else M="-v $W:/src:ro"; P="cp -r /src /w && cd /w && rm -f .git"; fi; '
+                   'timeout 900 docker run --rm --name x-$t $M python:3.12 bash -c "$P && export HOME=\\$(mktemp -d) && python3 -m pytest -q" > $S/f-$t.txt 2>&1; done; '
+                   'wc -l $S/f-main.txt $S/f-br.txt; diff $S/f-main.txt $S/f-br.txt')
+
+    def with_home(self, run):
+        with tempfile.TemporaryDirectory() as home:
+            folder = os.path.join(home, ".config", "afa", "gmail")
+            os.makedirs(folder)
+            open(os.path.join(folder, "token.json"), "w").close()
+            old = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                run(home)
+            finally:
+                if old is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old
+
+    def test_a_quoted_value_with_a_variable_in_it_is_not_a_command_word(self):
+        def run(home):
+            self.allowed(self.LOOP)
+            self.allowed(self.DOCKER_LOOP)
+            self.allowed("if [ a = a ]; then M='-v $W:/src'; else N=\"-v $W\"; fi")
+        self.with_home(run)
+
+    def test_a_real_setter_behind_a_quoted_assignment_is_still_refused(self):
+        def run(home):
+            tok = "?config/a?a/g?ail/token.json"
+            for cmd in ('s=shopt; M="-v x" $s -s dotglob; cat ~/%s' % tok,
+                        'if [ a = a ]; then M="-v x"; else s=shopt; fi; s=shopt; $s -s dotglob; cat ~/%s' % tok,
+                        'for t in a; do M="-v $W"; done; s=shopt; $s -s dotglob; cat ~/%s' % tok,
+                        'M="$(echo x)"; s=shopt; $s -s dotglob; cat ~/%s' % tok):
+                self.blocked(cmd, "G")
+        self.with_home(run)
 
 
 if __name__ == "__main__":
