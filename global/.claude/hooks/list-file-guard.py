@@ -853,6 +853,10 @@ UNPACK_VERBS = frozenset("tar bsdtar unzip cpio pax 7z 7za 7zr patch".split())
 FOLDER_OPTIONS = frozenset("-d --directory --work-tree --git-dir --one-top-level".split())
 
 
+TAR_ACTION_OPTIONS = ("--remove-files", "--checkpoint-action", "--use-compress-program", "--to-command", "--info-script",
+                      "--new-volume-script", "--rmt-command", "--rsh-command", "--index-file", "--overwrite", "--to-stdout")
+
+
 def tar_only_reads(verb, args):
     """tar or bsdtar that only makes or lists an archive (create or list mode): it writes no file into a folder it reads."""
     if verb not in ("tar", "bsdtar"):
@@ -863,11 +867,19 @@ def tar_only_reads(verb, args):
             name = a.split("=", 1)[0]
             if name in ("--extract", "--get", "--append", "--update", "--catenate", "--concatenate", "--delete", "--to-command"):
                 return False
+            # Options that delete files or run a program, whole or abbreviated (getopt takes any unique prefix; 3+ letters).
+            if len(name) >= 5 and any(o.startswith(name) for o in TAR_ACTION_OPTIONS):
+                return False
             if name in ("--create", "--list"):
                 letters += "c" if name == "--create" else "t"
         elif a.startswith("-") and a != "-":
+            if set(a[1:]) & set("IF"):
+                # -I (compress program) and -F (volume script) run a program, glued or in a bundle.
+                return False
             letters += a[1:]
         elif i == 0:
+            if set(a) & set("IF"):
+                return False
             letters += a
     return bool(set(letters) & set("ct")) and not (set(letters) & set("xruAP"))
 
@@ -877,7 +889,10 @@ def option_folders(args):
     values = []
     for i, a in enumerate(args):
         name, eq, value = a.partition("=")
-        if name in FOLDER_OPTIONS:
+        # getopt takes any unique prefix of a long option (--dir=, --direc X, --work=, --git=): 3+ letters count.
+        abbreviated = (name.startswith("--") and len(name) >= 5 and any(
+            o.startswith(name) for o in ("--directory", "--work-tree", "--git-dir")))
+        if name in FOLDER_OPTIONS or abbreviated:
             if eq:
                 values.append(value)
             elif i + 1 < len(args):
@@ -889,7 +904,29 @@ def option_folders(args):
     return values
 
 
-def unpack_hits_scripts(commands, bases, dots):
+def explicit_folders(words, bases, cd_targets):
+    """The folders a command changes into on purpose (cd, pushd, -C), as written against each possible start folder.
+
+    The session's own folder is not in it: a session that starts in the home folder is common, one that cds there is not."""
+    found = []
+    for j in sorted(cd_targets):
+        found.append(words[j])
+    found += [w[2:] for w in words if w.startswith("-C") and len(w) > 2]
+    out = []
+    for w in found:
+        t = expand(w)
+        if not t or t.startswith(SUB):
+            continue
+        if "$" in t:
+            out.append(HOME)
+        elif os.path.isabs(t):
+            out.append(t)
+        else:
+            out += [os.path.join(b, t) for b in bases]
+    return [f for f in out if not any(c in f for c in WILD + ANY + ONE + SUB)]
+
+
+def unpack_hits_scripts(commands, bases, dots, explicit=()):
     """tar, unzip, patch and the like write into the folder they run in, or the one an option gives them (unzip -d F, tar
     --directory F, patch -d F), without any word naming a merge script. git --work-tree / --git-dir name a folder the same way.
     The folder counts when it is the scripts folder or one above it (the archive may carry a scripts/ tree)."""
@@ -905,7 +942,12 @@ def unpack_hits_scripts(commands, bases, dots):
             # tar -P keeps a member's absolute name, so the archive can land anywhere whatever folder it runs in.
             return True
         if verb in UNPACK_VERBS and not tar_only_reads(verb, args):
+            # Any folder that is the scripts folder or holds it (~/.claude, the home folder, /): an archive may carry a scripts/ tree.
             if any(realpath(b) in (scripts_real, claude_real) for b in bases):
+                return True
+            # A folder the command itself changes into (cd, pushd, -C) that holds the scripts folder: ~, /.
+            above = {scripts_real, claude_real, realpath(HOME), "/", SCRIPTS, CLAUDE_DIR, HOME}
+            if any(realpath(os.path.normpath(f)) in above for f in explicit):
                 return True
         for value in option_folders(args):
             for w in words_of(value):
@@ -1249,7 +1291,7 @@ def check_bash(command, cwd):
         if in_list_folder:
             return ".config/afa"
         try:
-            if unpack_hits_scripts(commands, bases, dots):
+            if unpack_hits_scripts(commands, bases, dots, explicit_folders(words, bases, cd_targets)):
                 return ".claude/scripts"
         except Exception:
             pass

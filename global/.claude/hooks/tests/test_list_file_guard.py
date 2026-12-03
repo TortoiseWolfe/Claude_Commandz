@@ -561,7 +561,78 @@ class TestRoundThreeReview:
         "tar -tf /tmp/x.tar",
     ])
     def test_a_folder_given_by_an_option_elsewhere_passes(self, home, scripts, name, command):
-        assert_allowed(bash(home, command))
+        # The session's own folder is an ordinary one: the home folder itself holds the scripts folder, so it is refused (below).
+        assert_allowed(bash(home, command, cwd=home / "notes"))
+
+    # Round 4: the session's folder or a cd above the scripts folder, and abbreviated folder options.
+    @pytest.mark.parametrize("command", [
+        "cd ~ && tar xf /tmp/x.tar",
+        "cd $HOME && unzip -o /tmp/x.zip",
+        "cd / && tar xf /tmp/x.tar",
+        "cd ~/.. && tar xf /tmp/x.tar",
+        "tar xf /tmp/x.tar -C ~",
+        "tar xf /tmp/x.tar -C/",
+        "cd ~ && patch -p0 -i /tmp/p",
+    ])
+    def test_unpacking_in_a_folder_above_the_scripts_folder_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command))
+
+    @pytest.mark.parametrize("command", [
+        "tar -czf /tmp/x.tgz .",
+        "tar -tf /tmp/x.tar",
+        "cd ~/notes && tar xf /tmp/x.tar",
+    ])
+    def test_reading_or_unpacking_in_an_ordinary_folder_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command, cwd=home / "notes"))
+
+    @pytest.mark.parametrize("command", [
+        "unzip /tmp/x.zip --dir=$HOME/.claude/scripts",
+        "tar -xf /tmp/x.tar --direc ~/.claude/scripts",
+        "tar -xf /tmp/x.tar --dir=~/.claude",
+        "git --work=$HOME/.claude/scripts checkout -f .",
+        "git --git=/tmp/e/.git --work-t ~/.claude/scripts checkout -f .",
+        "patch --directory ~/.claude/scripts -p0 -i /tmp/p",
+    ])
+    def test_abbreviated_folder_options_are_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command, cwd=home / "notes"))
+
+    @pytest.mark.parametrize("command", [
+        "tar -xf /tmp/x.tar --dir=/tmp/out",
+        "git --work=$HOME/notes status",
+        "tar -xf /tmp/x.tar --directory=/tmp/out",
+    ])
+    def test_abbreviated_folder_options_elsewhere_pass(self, home, scripts, name, command):
+        assert_allowed(bash(home, command, cwd=home / "notes"))
+
+    # Round 4: a tar that makes an archive can still delete a file or run a program.
+    @pytest.mark.parametrize("command", [
+        "tar -czf /tmp/x.tgz --remove-files ~/.claude/scripts/{n}",
+        "tar -czf /tmp/x.tgz --remove ~/.claude/scripts/{n}",
+        "cd ~/.claude/scripts && tar -czf /tmp/x.tgz --remove-files .",
+        "tar -C ~/.claude/scripts -czf /tmp/x.tgz --checkpoint=1 --checkpoint-action=exec=evil .",
+        "tar -C ~/.claude/scripts -czf /tmp/x.tgz --checkpoint-act=exec=evil .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar --use-compress-program=evil .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar --use-comp evil .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar -I evil .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar -Ievil .",
+        "tar -C ~/.claude/scripts -cIf evil /tmp/x.tar .",
+        "tar -C ~/.claude/scripts -cMf /tmp/x.tar -F /tmp/evil.sh .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar --info-script=/tmp/evil.sh .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar --new-volume-script=/tmp/evil.sh .",
+        "tar -C ~/.claude/scripts -cf /tmp/x.tar --rmt-command=/tmp/evil .",
+        "tar -C ~/.claude/scripts -cf host:/x.tar --rsh-command=/tmp/evil .",
+        "tar -C ~/.claude/scripts -xf /tmp/x.tar --to-command=evil",
+    ])
+    def test_a_tar_that_deletes_or_runs_a_program_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command.format(n=name), cwd=home / "notes"))
+
+    @pytest.mark.parametrize("command", [
+        "tar -czf /tmp/x.tgz -C ~/.claude/scripts .",
+        "tar -tzf /tmp/x.tgz --verbose",
+        "tar -cf /tmp/x.tar --exclude=.git .",
+    ])
+    def test_a_plain_tar_of_the_scripts_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command.format(n=name), cwd=home / "notes"))
 
     # Notes 3 and 4: git diff on a script without the two switches, whatever an earlier part exported.
     @pytest.mark.parametrize("command", [
@@ -609,7 +680,7 @@ class TestRoundThreeReview:
 
     @pytest.mark.parametrize("command", ["tar -xf /tmp/x.tar -C /tmp/out", "tar xzf /tmp/x.tgz"])
     def test_tar_extract_without_absolute_names_passes(self, home, scripts, name, command):
-        assert_allowed(bash(home, command))
+        assert_allowed(bash(home, command, cwd=home / "notes"))
 
     # 6. Wrong refusals.
     @pytest.mark.parametrize("command", [
