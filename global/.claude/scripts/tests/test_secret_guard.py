@@ -6459,6 +6459,8 @@ class RuleGSedProgramHoldingAnEquals(Base):
                            ("a path with a = and a .. walk", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/a=b/c/' $s; $s; cat @FH@/scratchpad/a=b/../../.config/afa/gmail/token.json"),
                            ("a word with no / before its first =, glob after it", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; cat d=.*/.config/afa/gmail/token.json"),
                            ("an option word with no / before its =, glob after it", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; cat --from=.*/.config/afa/gmail/token.json"),
+                           ("an array assignment with a / in its subscript", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; declare a[x/y]=.*/.config/afa/gmail/token.json"),
+                           ("an array append with a / in its subscript", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; a[x/y]+=.*/.config/afa/gmail/token.json"),
                            ("a python heredoc that reads the token folder", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s; python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
             with self.subTest(label):
                 r = self.run_case(cmd)

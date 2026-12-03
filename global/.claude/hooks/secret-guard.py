@@ -4769,7 +4769,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         # its own: a relative glob word with a .* part. A word whose first = comes after a / is a path or a program text, never an assignment, an option or an array
         # (a name has no /), so no = of it starts another word; the other starts ( : , are kept, and a word like x=.*/y or --dir=../x, with no / in front of its first =, is read as before)
         eq_first = tok.find("=")
-        eq_in_path = eq_first > 0 and "/" in tok[:eq_first]
+        # (security review of the commit: a[x/y]=.*/.. and a[/]+=.. are assignments whose subscript holds a /: a front that is a name, a subscript and a + is kept as an assignment)
+        eq_in_path = eq_first > 0 and "/" in tok[:eq_first] and not re.fullmatch(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?", tok[:eq_first])
         starts = {i + 1 for i, ch in enumerate(tok) if ch in "=(:," and not (ch == "=" and eq_in_path)} | ({i for i, ch in enumerate(tok) if ch in "/~"} if ifs else set())
         budget -= len(tok) * (len(starts) + 1)
         if budget < 0:
