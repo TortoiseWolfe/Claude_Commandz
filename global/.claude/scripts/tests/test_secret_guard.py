@@ -6409,6 +6409,10 @@ class RuleGMktempFolderUnderALiteralFolder(Base):
                            # blind review: $H is empty when mk never runs, so a shell's script word bash $H/dev/stdin reads its program from stdin; only a command word reads H as a folder
                            ("a shell reads its program from stdin through $H/dev/stdin", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | bash $H/dev/stdin"),
                            ("the same through sh and $H/proc/self/fd/0", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | sh $H/proc/self/fd/0"),
+                           # security review of PR 451: a glob, an expansion or a brace in the rest of $H/.. can spell /dev/stdin when $H is empty
+                           ("a shell reads stdin through a glob rest $H/d*/stdin", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | bash $H/d*/stdin"),
+                           ("a shell reads stdin through a variable rest $H/$X", "S=@FH@/scratchpad; X=dev/stdin; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | bash $H/$X"),
+                           ("a shell reads stdin through a brace rest $H/{dev,x}/stdin", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | bash $H/{dev,x}/stdin"),
                            ("a pipeline runs mk in a subshell, then a word from $H", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk | cat; $H/../../.config/afa/gmail/x; cat $H/../../.config/afa/gmail/token.json"),
                            ("a python heredoc that reads the token folder", "S=@FH@/scratchpad; H=$(mktemp -d \"$S/home-XXXXXX\"); python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
             with self.subTest(label):
