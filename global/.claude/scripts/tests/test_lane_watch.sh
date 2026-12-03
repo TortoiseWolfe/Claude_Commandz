@@ -621,5 +621,43 @@ LANE_WATCH_JOB_IDLE_MIN=90 job_case "LANE_WATCH_JOB_IDLE_MIN raises the line (45
 rm -f "$rl_dir"/.jobidle-*; : > "$JOB_FILE"; rl_reset
 echo "ok   (job-idle cases done)"
 
+# 2 Dec 2026 (hub job, notes-ivory cap9): a capture run through docker-heavy.sh died early and nothing woke the lane for 30 minutes, because the
+# lane had armed no Monitor on the log and the 20-minute idle reminder was the only watcher. capture_end_check names a lane that has sat idle
+# LANE_WATCH_CAP_IDLE_MIN (default 5) minutes, shows no "still running" footer (no Monitor, no shell), and has a *.log under its folder's work/
+# that was last written after the lane went idle, more than LANE_WATCH_CAP_QUIET_SECS (default 90) seconds ago and less than 6 hours ago, with no
+# process holding it open. Once per log and write time (mark .capend-<lane>).
+mkdir -p "$rl_hand/work"; : > "$rl_hand/report.md"
+cap_log="$rl_hand/work/cap9.log"; cap_holder=""
+cap_case() { # cap_case <label> <want yes|no> <idle min> <log written N seconds ago> [pane] [open: hold]
+  local label=$1 want=$2 got=no
+  rl_reset; rm -f "$rl_dir"/.capend-*; : > "$JOB_FILE"
+  printf 'TypeError: cannot read properties of undefined\n' > "$cap_log"; touch -d "-$4 sec" "$cap_log"
+  if [ -n "${5:-}" ]; then printf '%s\n' "$5" > "$RC_PANE"; else job_pane "$3" > "$RC_PANE"; fi
+  if [ "${6:-}" = hold ]; then ( exec sleep 12 >> "$cap_log" ) & cap_holder=$!; fi
+  rl_watch 95 5 "$TMP/cap-out"
+  [ -z "$cap_holder" ] || { kill "$cap_holder" 2>/dev/null; wait "$cap_holder" 2>/dev/null || true; cap_holder=""; }
+  grep -q '^capture ended: rl ' "$TMP/cap-out" && got=yes
+  if [ "$got" = "$want" ]; then echo "ok   $label"; else echo "FAIL $label: want $want, got $got: $(cat "$TMP/cap-out")"; failures=$((failures + 1)); fi
+}
+cap_case "an idle lane with an ended capture log (idle 10 min, log quiet 3 min) wakes the hub" yes 10 180
+grep -q 'cap9.log' "$TMP/cap-out" && echo "ok   the line names the log" || { echo "FAIL capture line does not name the log: $(cat "$TMP/cap-out")"; failures=$((failures + 1)); }
+rl_watch 95 5 "$TMP/cap-out2"
+if ! grep -q '^capture ended:' "$TMP/cap-out2"; then echo "ok   the same log and write time is named once, across a re-armed watcher"; else echo "FAIL capture named twice: $(cat "$TMP/cap-out2")"; failures=$((failures + 1)); fi
+touch -d "-120 sec" "$cap_log"
+rl_watch 95 5 "$TMP/cap-out3"
+if grep -q '^capture ended:' "$TMP/cap-out3"; then echo "ok   the same log written again is named again"; else echo "FAIL rewritten log not named: $(cat "$TMP/cap-out3")"; failures=$((failures + 1)); fi
+cap_case "a log last written before the lane went idle is left alone" no 10 1200
+cap_case "a log still being written (20 seconds ago) is left alone" no 10 20
+cap_case "a log a process still holds open is left alone" no 10 180 "" hold
+cap_case "a lane idle only 3 minutes is left alone" no 3 120
+cap_case "a lane with a Monitor armed (footer says monitors still running) is left alone" no 0 180 "$(printf '%s\n' '⏺ Watching the capture.' "✻ Worked for 1m 9s · done $(date -d '-10 min' '+%-I:%M %p') · 1 monitor still running" '❯ ')"
+cap_case "a lane still working (spinner) is left alone" no 0 180 "$(printf '%s\n' '⏺ Waiting' '✻ Thinking… (12s · esc to interrupt)' "✻ Worked for 1m 9s · done $(date -d '-10 min' '+%-I:%M %p')" '❯ ')"
+cap_case "a lane stuck on a dialog is left to the dialog check" no 0 180 "$(printf '%s\n' "✻ Worked for 1m 9s · done $(date -d '-10 min' '+%-I:%M %p')" 'Do you want to proceed?' 'Esc to cancel')"
+cap_case "a log over 6 hours old is left alone" no 420 25000
+LANE_WATCH_CAP_IDLE_MIN=0 cap_case "LANE_WATCH_CAP_IDLE_MIN=0 turns the check off" no 10 180
+LANE_WATCH_CAP_IDLE_MIN=20 cap_case "LANE_WATCH_CAP_IDLE_MIN raises the line (10 min is under 20)" no 10 180
+rm -rf "$rl_hand"; rm -f "$rl_dir"/.capend-*; rl_reset
+echo "ok   (capture-end cases done)"
+
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all lane_watch tests passed"

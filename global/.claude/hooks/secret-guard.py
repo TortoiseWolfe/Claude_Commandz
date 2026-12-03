@@ -806,6 +806,84 @@ def _archiver_index(words):
     return len(words)
 
 
+_QUOTED_HEREDOC = re.compile(r"<<-?[ \t]*(['\"])([A-Za-z_]\w*)\1")
+_PYTHON_HEAD = re.compile(r"[ \t]*(?:[A-Za-z_]\w*=[\w./:,+@%-]*[ \t]+)*python[\d.]*(?=[ \t]|$)")  # (an assignment value is plain characters: a quote or $ in it could hold a space and the word python, `X='a python3 ' bash <<'PY'`: security notice on 8bac851. Space and tab only: bash splits words on nothing else, and \s also matches CR, form feed, vertical tab and a no-break space: fourth review)
+_HEREDOC_REST = re.compile(r"(?:[ \t]*[0-9]?>>?[ \t]*[\w./~-]+|[ \t]*[0-9]?>&[0-9-])*[ \t]*(?:;|&&|&)?[ \t]*")
+
+
+def _plain_last_segment(prefix):
+    """The last simple command of prefix (split on ; & | and newline outside quotes), or None when the text is not plain: it ends inside a quote (a quote may span
+    lines, so prefix is all the text before the heredoc, not one line), or holds a backslash, a backtick, $( , <( or >( ; a comment (an unquoted # at a word start) is
+    skipped to its line end. Anything in which the shell could read the text differently from this scan gives None (second review of PR 451)."""
+    q, start, i = None, 0, 0
+    while i < len(prefix):
+        c = prefix[i]
+        if q == "'":
+            q = None if c == "'" else q
+        elif q == '"':
+            if c in "\\`" or prefix.startswith(("$(", "${"), i):
+                return None
+            q = None if c == '"' else q
+        elif c in "\\`()" or prefix.startswith(("${", "$'", '$"'), i):  # (any parenthesis: a subshell, a case arm, an arithmetic or substitution word; a ${..} word runs over lines and keeps its quotes live; $'..' has its own escapes)
+            return None
+        elif c in "'\"":
+            q = c
+        elif prefix.startswith(("$[", "((", "[["), i):
+            return None  # arithmetic and test words are balanced units, and a # in them is not a comment (security notice on 840c054)
+        elif c == "#" and not (i == 0 or prefix[i - 1] in " \t\n;&|("):
+            return None  # a # inside a word, or right after ) } ]: it may start a comment (`(true)#`) or be part of a word; this scan cannot tell, so no stripping
+        elif c == "#":
+            nl = prefix.find("\n", i)
+            if nl < 0:
+                return None  # the comment runs to the end of the text before the heredoc, so it swallows the `<<'PY'` too: there is no heredoc (fifth review)
+            if any(x in prefix[i:nl] for x in "'\"`$(){}[]\\"):
+                return None  # a comment that holds a quote or a bracket may be no comment in a construct this scan does not read: no stripping
+            i = nl - 1  # the newline itself is read next, as a separator
+        elif c in ";&|\n":
+            start = i + 1
+        i += 1
+    return None if q else prefix[start:]
+
+
+def _quoted_python_heredoc(line, before=""):
+    """The match of the quoted delimiter when line is, on its own, `[NAME=v ..] python[N.N] [args] <<'DELIM'` with only redirections, ; or && after it; else None.
+    before is the text of the lines in front of it (it must be plain too: an open quote there would make this line a part of a string)."""
+    if line.endswith("\\") or line.count("<<") != 1 or "<<<" in line:
+        return None
+    m = _QUOTED_HEREDOC.search(line)
+    seg = _plain_last_segment(before + line[:m.start()]) if m else None
+    if seg is None or not _PYTHON_HEAD.match(seg) or not _HEREDOC_REST.fullmatch(line[m.end():]):
+        return None
+    return m
+
+
+def _without_quoted_python_bodies(text):
+    """text with the body (and terminator line) of a heredoc taken out that is fed to python and has a quoted delimiter (<<'PY'): the shell expands nothing in such a
+    body and python's words are not shell words. Only a line that is, in whole, one python command (a bare python, python3 or python3.13 word, no path) with that one
+    heredoc counts (_quoted_python_heredoc); a line that continues on the next one with a backslash, a line with a second heredoc, any heredoc line already seen that was
+    not taken out (its body may hold the line, or end after it), a body with no terminator line, a delimiter that is not quoted, and a heredoc for anything else
+    (bash, sh, source, cat, curl) stay in the text. When in doubt the text stays (blind review of PR 451)."""
+    lines = text.split("\n")
+    out, k, other_heredoc, continued = [], 0, False, False
+    while k < len(lines):
+        line = lines[k]
+        out.append(line)
+        k += 1
+        m = None if continued or other_heredoc else _quoted_python_heredoc(line, "".join(x + "\n" for x in out[:-1]))
+        continued = line.endswith("\\")
+        end = None
+        if m:
+            dash = "<<-" in line[m.start():m.end()]
+            # bash ends the body at the delimiter alone on a line, or with leading tabs only for <<-: no other white space, no carriage return (second review of PR 451)
+            end = next((j for j in range(k, len(lines)) if (lines[j].lstrip("\t") if dash else lines[j]) == m.group(2)), None)
+        if end is not None:
+            k = end + 1  # the body and the terminator line are left out
+            continued = False
+        elif "<<" in line:
+            other_heredoc = True
+    return "\n".join(out)
+
+
 def _tar_only_extracts(words, lead, target=None):
     """True only when the whole tar command is plainly an extraction: a fail-closed allowlist (blind review of PR 362). Every word is read; one that is not on
     the list gives False, so a create run can never be taken for an extract run.
@@ -822,9 +900,12 @@ def _tar_only_extracts(words, lead, target=None):
         return False  # a -C that stands before the tar word is a wrapper's own option (env -C DIR tar ...), not tar's; a negative index would also pick the wrong word (review 2 of PR 365)
     # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
     # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
-    plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
+    # 2 Dec 2026 (lanewatch-flake lane's call, refused three times): the text that is read for those words leaves out the body of a python heredoc with a quoted delimiter.
+    # Its words (a comment saying "set", a .read()) are python's, never the shell's, and python cannot set TAR_OPTIONS or rebind tar for the shell that runs it.
+    text_read = _without_quoted_python_bodies(_command_text)
+    plain = re.sub(r"[\"'\\]", "", text_read + " " + " ".join(words))
     # (also: alias, a function named tar, mapfile, local, trap, command, builtin, . as a command word, and the $'..' and $".." forms, which spell a word by escapes)
-    raw = _command_text + " " + " ".join(words)
+    raw = text_read + " " + " ".join(words)
     if ("TAR_OPTIONS" in plain or "$'" in raw or '$"' in raw
             or re.search(r"(?<![\w./:=-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|unalias|mapfile|readarray|local|trap|function|command|builtin)(?![\w./:=-])", plain)
             or re.search(r"(?:^|[\s;&|(])\S*/(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|mapfile|readarray)(?=[\s;&|)]|$)", plain)  # /usr/bin/env, /bin/printf
@@ -1439,7 +1520,7 @@ def _heredoc_line_is_data(line, extra=()):
 ECHO_WORDS = frozenset({"echo", "printf"})
 # a command that defines a function or alias, or toggles builtins, can make echo or printf run anything: then no line counts as echo prose
 ECHO_SHADOW = re.compile(r"\b(?:echo|printf)\s*\(|\bfunction\b|\balias\b|\bunalias\b|\benable\b|\bdeclare\b|\btypeset\b|\bcommand\b|\bbuiltin\b"
-                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|(?:^|[\s;&|({])set\s"
+                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV"
                          )
 _DOT_WORD = re.compile(r"(?:^|(?<=[\s;&|({]))(?:\\\.|'\.'|\"\.\"|\.)(?=\s)")  # \. '.' and "." are the source command too
 _DOT_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "time", "!", "{"})
@@ -1506,6 +1587,67 @@ def _mask_quoted(s):
     return _QUOTED_OR_ESCAPED.sub(lambda m: " " * len(m.group()), s)
 
 
+def _simple_command_words(prefix):
+    """The words of the simple command that ends at the end of prefix, which is the text before a word under test. The command starts after the last separator; an & or
+    | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the { of a named file number ({fd}>f . ./f). Raises ValueError
+    where the words do not split (an open quote)."""
+    masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
+    cut = max((k for k, ch in enumerate(masked)
+               if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
+                   or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
+    return shlex.split(prefix[cut + 1:], posix=True)
+
+
+def _open_quote_inner(prefix):
+    """The text after the quote that is still open at the end of prefix (read as bash reads quotes: a backslash escapes outside quotes and inside double ones, a single
+    quote ends only at a single quote), or None when no quote is open."""
+    state, start, i = None, 0, 0
+    while i < len(prefix):
+        ch = prefix[i]
+        if state is None:
+            if ch == "\\":
+                i += 1
+            elif ch in "'\"":
+                state, start = ch, i
+        elif state == "'":
+            if ch == "'":
+                state = None
+        elif ch == "\\":
+            i += 1
+        elif ch == '"':
+            state = None
+        i += 1
+    return prefix[start + 1:] if state else None
+
+
+_HEREDOC_OP =re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
+
+
+def _closed_quote_spans(text):
+    """(start, end) of every quoted span of text when its quote reading can be trusted, else []. Trusted means: every quote closes (an open one means the
+    parity is off, as a lone apostrophe in a heredoc body does it), no comment starts outside a span, and no heredoc operator is followed by its own
+    delimiter line (a body is in the text, and its quotes could shift the parity). A dot or source word inside such a span is an argument of a command."""
+    if re.search(r"\$['\"]", text):
+        return []  # security review of PR 443: $'..' reads \' as an escape, so its quotes pair differently from this scan
+    spans = []
+    for m in _QUOTED_OR_ESCAPED.finditer(text):
+        g = m.group()
+        if g[0] in "'\"":
+            if len(g) < 2 or g[-1] != g[0]:
+                return []
+            spans.append((m.start(), m.end()))
+    masked = _mask_quoted(text)
+    if not spans or re.search(r"(?:^|[\s;&|(])#", masked):
+        return []
+    ops = list(_HEREDOC_OP.finditer(text))
+    if masked.count("<<") != len(ops):
+        return []  # a here-string, \EOF, a partly quoted or oddly spelled delimiter: not read here (security review of PR 443)
+    for m in ops:
+        if re.search(r"^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", text[m.end():], re.M):
+            return []
+    return spans
+
+
 def _dot_sources(text, _depth=0, word=None, _dq=None):
     """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
     before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
@@ -1525,19 +1667,33 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
         text, bodies = cut_text
         if any(_dot_sources(b, _depth + 1, word, _dq) for b in bodies):
             return True
+    inside = _closed_quote_spans(text)
     for m in word.finditer(text):
         prefix = text[:m.start()]
-        # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the
-        # { of a named file number ({fd}>f . ./f)
-        masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
-        cut = max((k for k, ch in enumerate(masked)
-                   if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
-                       or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
-        prefix = prefix[cut + 1:]
         try:
-            toks = shlex.split(prefix, posix=True)
+            toks = _simple_command_words(prefix)
         except ValueError:
-            return True
+            # the dot stands inside a quoted string (sh -c '... -s . ...'): its text before the dot ends in an open quote, which does not split. The quoted text is a
+            # script of its own, so its words are read the same way, from the opening quote on (2 Dec 2026, review-399: a dot argument of python3 inside a quoted
+            # docker sh -c script read as the source command). Where that does not split either, the dot reads as a source.
+            # a $'..' or $".." word (where a backslash can escape a single quote) or a backtick makes the quote state ambiguous: read as a source (automated security review of PR 433)
+            # a # comment or a heredoc body can hold a quote bash never reads (: # it's), and a ${..} or an unclosed $( reads its quotes by rules of its own: the
+            # quote state is then not known either, so the dot reads as a source, as it did before this reading (blind review of PR 433)
+            if re.search(r"\$['\"({]|`", prefix):
+                return True  # (a # or a heredoc that could shift the quote pairing is judged by the trust check just below, which reads them on the masked text)
+            # PR 443's trust check decides whether the quote pairing can be relied on: a dot that does not stand inside a span _closed_quote_spans trusts (an open quote, a
+            # comment, a heredoc whose body is in the text, a here-string, $'..') is read the strict way, a source, as before both PRs. A dot inside a trusted span is read as
+            # the quoted text's own script, below (PR 433), so `echo "x . y"` is an argument and `sh -c 'echo x; . ./f'` is a source. Neither PR's reading alone is used: the
+            # skip of PR 443 took every dot inside a closed quote for text, which made the second one an argument (merge of PRs 433 and 443, 2 Dec 2026).
+            if not any(s < m.start() < e - 1 for s, e in inside):
+                return True
+            inner = _open_quote_inner(prefix)
+            if inner is None:
+                return True
+            try:
+                toks = _simple_command_words(inner)
+            except ValueError:
+                return True
         i = 0
         while i < len(toks):
             t = toks[i]
@@ -1558,6 +1714,56 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
 _ECHO_SHADOW_ARGS = re.compile(ECHO_SHADOW.pattern.replace(r"|\bsource\b", "").replace(r"|\bexec\b", ""))
 
 
+_SET_WORD = re.compile(r"(?<![\w.-])set(?=[\s<>$]|$)")
+_SET_KEYWORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "time", "in"})
+_SET_ASSIGN = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
+_SET_REDIR = re.compile(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<(?!<)|<<-?<?|>_|<_|>&|<&|&>>?|>\||<>)")  # >_ and <_ are >& <& >| <| after the rewrite below
+
+
+def _set_builtin(cmd):
+    """True when the word set could be the shell builtin: it is where a command starts. The builtin turns on shell options and rewrites the positional parameters,
+    so it stays among the words that make a command read strictly. Written as an argument (report_line.py set report.md, git config set, gh variable set) it is no
+    builtin. Hub case 12, 3 Dec 2026, lane rec-137: that argument made the whole command strict, and an apostrophe in a note heredoc later in it was refused as a
+    walk into the mail token's folder. Read per command (split_segments), the words read the way bash reads them, so quotes and backslashes cannot hide it
+    ('set', s\\et); a keyword, !, time and its options, NAME=value words (quoted values too) and redirections ahead of it do not make it an argument. Any doubt
+    (a substitution, backtick, bracket or brace in the command, words that do not split) counts as the builtin."""
+    # an & or | that is part of a redirection (2>&1, <&0, >|f, &>f) is no separator: split_segments would cut `2>&1 set -f` in front of the set
+    cmd = re.sub(r"((?:^|[^\\])[<>])[&|]", r"\1_", cmd)  # (a < or > with any backslash before it is left alone: \< is a plain word and its & a separator, and \\< is a doubt, so the strict reading it always had stays)
+    for seg in split_segments(cmd):
+        if not _SET_WORD.search(re.sub(r"[\"'\\]", "", seg)):
+            continue
+        masked = _mask_quoted(seg)
+        # (a quote that spans a newline, a heredoc operator, a comment start or a $'..' / $".." word: the quote reading of this text cannot be trusted, since a comment or
+        # a heredoc body with an apostrophe can put it out of step with bash's; second security review of the set-word fix)
+        if "$(" in seg or "`" in seg or re.search(r"[(){}\[]", masked) or "\n" in seg or "<<" in masked or re.search(r"(?:^|\s)#", masked) or re.search(r"\$['\"]", seg):
+            return True
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return True
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if w == "coproc":
+                return True  # coproc [NAME] command: not followed through
+            if w in _SET_KEYWORDS or _SET_ASSIGN.match(w):
+                i += 1
+                if w == "time":
+                    while i < len(words) and words[i].startswith("-"):
+                        i += 1  # time -p
+            elif _SET_REDIR.fullmatch(w):
+                i += 2  # a bare operator takes the next word as its target
+            elif _SET_REDIR.match(w) or re.match(r"\d*(?:[<>]|&>)", w):
+                i += 1  # >f, 2>&1, <<<x
+            else:
+                if w == "" or re.search(r"[$*?]", w):
+                    return True  # a command word that may expand to nothing or to eval/builtin ($x set, * set where a file is named eval): set is then the command
+                break
+        if i < len(words) and re.fullmatch(r"set(?:[<>$].*)?", words[i], re.S):
+            return True
+    return False
+
+
 def _echo_shadowed(cmd, cmdpos_words=False):
     """True when the command could redefine echo or printf (a function, alias, eval, source, builtin toggle). Searched on the text with quotes
     and backslashes removed, so al""ias, al\\ias and 'alias' are seen as alias. With cmdpos_words, exec and source count only where a command can start (fourth
@@ -1568,7 +1774,7 @@ def _echo_shadowed(cmd, cmdpos_words=False):
                  or _dot_sources(cmd, word=_EXSRC_WORD) or _dot_sources(flat, word=_EXSRC_WORD))  # (the command-position reading the dot gets)
     else:
         words = ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(flat)
-    return bool(words or _dot_sources(cmd) or _dot_sources(flat))  # (."" ./f and \. ./f are the source command)
+    return bool(words or _set_builtin(cmd) or _dot_sources(cmd) or _dot_sources(flat))  # (."" ./f and \. ./f are the source command)
 
 
 def _echo_line_is_data(text):
@@ -2082,6 +2288,69 @@ def _runs_code_that_writes(words, stdin_counts=True):
     return False
 
 
+def _cd_only_to_plain_folders(text, flat_text, path_dirs):
+    """3 Dec 2026 (the hub's /session-prime post, refused after the d6e3cc9 install): `cd ~/repos && n=/tmp/note.md && cat > $n <<'EOF'` was read as a possible plant
+    of a tool under a name built at run time in the folder the cd leads to, so its heredoc body counted as shell and an apostrophe in the prose refused the call. That
+    reading matters only when the cd can lead into a folder PATH reads. True when EVERY cd, pushd or popd word of the text (counted again with quotes and backslashes
+    stripped, so c''d cannot hide one) is `cd TARGET` with TARGET a literal folder that EXISTS now (/ first, or ~/ while nothing in the text can change HOME), no . or ..
+    part (bash walks `..` through a link, realpath does not), nothing built at run time in it, and its real path not a PATH folder. Blind review of this fix (3 Dec):
+    a folder a command in front of the cd makes (ln -s ... /tmp/lk; cd /tmp/lk/bin) does not exist when the hook reads it, so the cd must be the first statement, or follow
+    only leading NAME=value statements and other such cds, as _cd_folders requires. A pushd, a popd, `cd -`, `cd ..`, a relative or variable target, or one more cd
+    word than targets: False, as before."""
+    words = _CD_WORD.findall(text)
+    spans = list(_CD_TARGET.finditer(text))
+    if not words or len(words) != len(spans) or len(_CD_WORD.findall(flat_text)) != len(words):
+        return False
+    pos = _LEADING_ASSIGNMENTS.match(text).end()
+    for m in spans:
+        if not re.fullmatch(r"(?:\s|;|&&|\|\||\()*", text[pos:m.start()]):
+            return False  # something runs in front of this cd: it may have made the folder, or a link, that the cd then enters
+        pos = m.end()
+    for m in spans:
+        target = m.group(1)
+        if target.startswith("$") or _DYNAMIC.search(target):
+            return False
+        if target.startswith("~/"):
+            if _home_may_change(text):
+                return False
+            target = os.path.expanduser(target)
+        target = target.rstrip("/")
+        if not target.startswith("/") or any(part in (".", "..") for part in target.split("/")[1:]):
+            return False
+        if not os.path.isdir(target) or not os.access(target, os.X_OK):
+            return False
+        real = os.path.realpath(target)
+        if any(d == real or d.startswith(real.rstrip("/") + "/") for d in path_dirs):
+            return False  # the folder is a PATH folder, or holds one: a write by a relative name (cat > bin/cat) after the cd could plant a tool there
+    return True
+
+
+def _relative_folder_reaches_path(text, folder, path_dirs):
+    """Blind review of 3ef6c53: after a cd the hook's own working folder is not where a relative target lands, the last cd folder is. True when the folder part of a
+    relative write target (bin/cat -> bin) has a .. part, or, taken from the last literal cd target of the text, is a PATH folder or holds one (a link inside the cd
+    folder is followed: realpath). False when the text has no cd (the caller's own reading of the hook's folder stands)."""
+    spans = list(_CD_TARGET.finditer(text))
+    if not spans:
+        return False
+    parts = [p for p in folder.split("/") if p]
+    if ".." in parts:
+        return True
+    # Second blind review (of 785b66a): a folder part built at run time (l?, l*, l$d, a quote or a backslash) is not a name this can resolve, so it is refused.
+    if _DYNAMIC.search(folder) or re.search(r"[\"'\\]", folder):
+        return True
+    # Automated review of 785b66a: the folder is read as it stands when the hook runs. A word that makes, links, moves or removes folders (cd d; ln -s $P bin;
+    # cat > bin/cat) can change what the name leads to before the write, so such a text keeps the strict reading.
+    if re.search(r"(?:^|[\s;&|(])(?:ln|mv|rm|rmdir|mkdir|cp|install|rsync)\s", text):
+        return True
+    # Second blind review: every cd target is tried, not only the last (cd /plain && (cd /var) && cat > lk/cat writes in /plain).
+    for m in spans:
+        base = os.path.realpath(os.path.expanduser(m.group(1)))
+        joined = os.path.realpath(os.path.join(base, *parts))
+        if any(d == joined or d.startswith(joined.rstrip("/") + "/") for d in path_dirs):
+            return True
+    return False
+
+
 def _could_plant_tool(text, prior=None):
     """Issue 265, gap 1: True when a command in text writes a file that could stand under the name of a storing tool in a folder PATH reads, and so be run in its
     place by the heredoc that follows: a copy, move, link or download (PLANT_WRITERS) or a redirect, tee or install whose target's file name holds $, a backtick,
@@ -2142,10 +2411,12 @@ def _could_plant_tool(text, prior=None):
                 continue
             relative = not t.startswith(("/", "~", "$"))  # a relative target stands in the folder a cd (or the hook's own) leads to
             if "/" not in t.rstrip("/") or relative:
-                if cwd_on_path or _CD_WORD.search(text) or _CD_WORD.search(flat_text):
+                if cwd_on_path or ((_CD_WORD.search(text) or _CD_WORD.search(flat_text)) and not _cd_only_to_plain_folders(text, flat_text, path_dirs)):
                     return True
                 if "/" not in t.rstrip("/"):
                     continue
+                if _relative_folder_reaches_path(text, t.rstrip("/").rsplit("/", 1)[0], path_dirs):
+                    return True  # cd /tmp && cat > ../home/u/.local/bin/cat, or a link inside the cd folder: the target stands in a PATH folder
             folder = t.rstrip("/").rsplit("/", 1)[0]
             m = _DYNAMIC.search(folder)
             lit = folder[:m.start()] if m else folder
@@ -2551,6 +2822,46 @@ LITERAL_BRACE_GROUP = re.compile(r"(?<!\$)\{(?:(?!\.\.)[^{},$`\\])*\}")
 def glob_char(word):
     """GMAIL_GLOB.search over word with its literal brace groups taken out: the first glob character of what bash would really treat as a pattern."""
     return GMAIL_GLOB.search(LITERAL_BRACE_GROUP.sub("", word))
+
+
+def _glob_comp_cannot_name(comp, folder):
+    """True when the FIRST part of a word (comp) holds a literal colon outside its brackets and, read as a glob pattern, matches no name on the way to the token folder
+    (its parts, ., .., and every name inside it): the part [PR](https: of a markdown link [PR](https://github.com/..), or 452](https: of its second half, is that,
+    so a word that starts with it reaches nothing (a name made only to hold a colon, or a link to the folder under such a name, is read by _glob_comp_names_a_start_entry, and the call site lets only a URL first part, http: or https:, use this at all).
+    Any $, backtick, backslash, brace, extglob group or [:class:] makes it unreadable here, and then it is False (2 Dec 2026, the hub's gh issue create with a
+    backtick word and a markdown link in its heredoc body, refused as a walk into the mail token's folder). Only the first part is read: a colon name inside the
+    token folder itself is a path the guard still judges as before. The fnmatch below only looks at names ON the token folder's own path, and none of them holds a colon,
+    so by itself it clears every colon part: what protects the skip is _glob_comp_names_a_start_entry (names that exist where the word starts; a link named x:y to the
+    home folder is one). A bracket negation [!x] or [^x] returns False: fnmatch reads [^x] as the set ^ and x, bash as not x."""
+    if re.search(r"[$`\\{}]", comp) or EXT_GLOB_GROUP.search(comp) or re.search(r"\[[:=.]", comp):
+        return False
+    if re.search(r"\[[!^]", comp):
+        return False  # bash negates a bracket with [!x] and [^x]; fnmatch reads [^x] as the set ^ and x, so a negated bracket is not modelled here (security notice on d7046d4)
+    if ":" not in re.sub(r"\[[^\]]+\]", "", comp):
+        return False
+    names = {".", ".."} | {part for part in folder.split(os.sep) if part}
+    for _root, dirs, files in os.walk(folder):
+        names.update(dirs)
+        names.update(files)
+    pattern = comp.lower()
+    return not any(fnmatch.fnmatchcase(name.lower(), pattern) for name in names)
+
+
+def _glob_comp_names_a_start_entry(comp, absolute_start, bases, folder):
+    """True when the first part of a word (comp), read as a glob, matches a name that EXISTS (dot names too) in a folder the word can start from: / for an absolute word,
+    otherwise the working folders (bases) and, because a cd the text does not place can go anywhere, the home folder and the token folder's parents. Such a name could be a
+    link (ln -s / x:y) that carries the glob to the token folder, as the old reading followed through realpath (sixth blind review of d7046d4). The colon filter in
+    _glob_comp_cannot_name only looks at names ON the token folder's own path, so this is what protects the skip. An unreadable folder counts as a match (no skip)."""
+    starts = [absolute_start] if absolute_start else list(bases) + [os.path.expanduser("~"), os.path.dirname(folder), os.path.dirname(os.path.dirname(folder))]
+    pattern = comp.lower()
+    for start in starts:
+        try:
+            names = os.listdir(start)
+        except OSError:
+            return True
+        if any(fnmatch.fnmatchcase(name.lower(), pattern) for name in names):
+            return True
+    return False
 # In the text with quotes and backslashes removed, a tab written IFS=$'\t' reads as IFS=$t; there (and only there) a $ and t, n or r are the escape, so that
 # ordinary line is not flagged. The raw text is searched with the strict pattern, so a real IFS=$t or IFS=t is still caught.
 _TAB_SPELLING = "|[,:|]*)[ \\t]+"
@@ -2564,7 +2875,11 @@ assert GLOB_OPTION_BARE.pattern != GLOB_OPTION.pattern and IFS_SET_BARE.pattern 
 # ({ ( [[ if while until for case select, a newline or a comment before it allowed). A definition of the name shopt can set an option; a call such as
 # x.read() or the text of a sed script cannot (hub case 6, 28 Nov 2026: sed -i 's/\.click()/.click({ x })/g' tripped the wide check).
 FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\{|\(|\[\[|(?:if|while|until|for|case|select)(?![\w-])))")
-OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])\(|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
+# The second parenthesis of `$(( .. ))` is arithmetic, not a subshell, when a `))` closes it (parentheses nested up to two deep inside are counted):
+# `$(( $(cat f) / 2 ))` opens no command, while `$(( $k x ) )` (a subshell in a substitution) does (hub memory check, 2 Dec 2026).
+_PAREN_RUN_1 = r"(?:\([^()]*\)|[^()])*"
+_PAREN_RUN_2 = r"(?:\(" + _PAREN_RUN_1 + r"\)|[^()])*"
+OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])(?:(?<!\$\()\(|\((?!" + _PAREN_RUN_2 + r"\)\)))|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
                            r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"  # command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
@@ -2592,7 +2907,11 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, a comment, or a ${..} that holds a paren: not read here
+# a heredoc, a case, a comment, or a ${..} that holds a paren: not read here. A here-string (<<<, exactly three) is read like any other redirection: it has no body lines
+# after it, so the words after it are placed the usual way. Its word is read as the masker reads every word, and a here-string that feeds a shell is judged by the
+# callers that look for one (2 Dec 2026, fix (c): `cat <<< x` in front of echo "$(a)" "$(b)" made the masker give up, so OPTION_SETTER read `) $(b)` as a command
+# word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")
 # An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
 # a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
 # taken for one, the substitutions of the whole command went unplaced, and a for-loop over $(git worktree list ... awk '{print $2}') followed by that
@@ -2607,7 +2926,27 @@ def _span_inside(text, i, j, c):
     is placed when the inside is read again (security review of PR 282)."""
     if c == "`":
         return re.sub(r"\\([`\\$])", r"\1", text[i + 1:j - 1])
-    return text[i + 2:j - 1]
+    inside = text[i + 2:j - 1]
+    arith = _arithmetic_body(inside)
+    return inside if arith is None else ": " + arith  # ": " keeps the first word of an arithmetic body from reading as a command position
+
+
+def _arithmetic_body(inside):
+    """For the inside of a $(..) span that is really $(( body )): body, when the span's `(` at the start and `)` at the end close each other and nothing in
+    between is a backslash, a backtick or an unbalanced quote; None otherwise (a subshell in a substitution, `$( (cmd) )`, `$(( $k ) )`, keeps the old reading).
+    Hub memory check, 2 Dec 2026: the inside `( $(cat f) / 1048576 )` of an arithmetic span was read as a subshell whose first word is a substitution."""
+    if not (inside.startswith("(") and inside.endswith(")")) or "\\" in inside or "`" in inside:
+        return None
+    body = inside[1:-1]
+    plain = re.sub(r'"[^"]*"|\'[^\']*\'', "", body)
+    if '"' in plain or "'" in plain:
+        return None
+    depth = 0
+    for ch in plain:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return None
+    return body if depth == 0 else None
 
 
 def _mask_quoted_substitutions(text, inners=None):
@@ -3056,7 +3395,7 @@ _SPECIAL_VARS = frozenset({"UID", "EUID", "PPID", "GROUPS", "BASHPID", "SECONDS"
 _URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9_./:@%+-]+")
 
 
-def _literal_path_vars(bare, home=None):
+def _literal_path_vars(bare, home=None, mktemp_names=None):
     """Variables that the command assigns exactly once, to a literal absolute path (no glob character, no expansion, no ~, no . or .. part, not HOME or another name
     the shell sets or reads itself: _SPECIAL_VARS holds PWD, OLDPWD, UID, EUID, PPID, GROUPS and the like) or to a web address (a plain word, never a folder: _cd_folders turns a cd to one down), and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes.
     home: the home folder to read a leading ~/ as (hub case 8, 30 Nov 2026: L=~/.claude/scripts/lane.sh; $L --send ...), given only when the command does not
@@ -3088,6 +3427,47 @@ def _literal_path_vars(bare, home=None):
         if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
             continue
         result[name] = value
+    # (2 Dec 2026, review-399's install test: mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos ...; }; HOME=$H bash ... was refused as the token folder because the
+    # function armed the wide check and $H could not be read. A variable assigned once from mktemp -d whose template, or whose -p folder, is a literal absolute path is a
+    # new empty folder DIRECTLY inside that literal folder, whatever name mktemp picks, so it is read as DIR/<template with its X's>: the word is then judged as that
+    # absolute path, and a literal folder that is, or links into, the token folder still refuses. mktemp with no literal folder ($TMPDIR is read) is never read this way.)
+    # (blind review: a caller that does not pass mktemp_names, and so cannot limit the reading to the front of a command word, gets no mktemp variable: $H may be empty)
+    if mktemp_names is None:
+        return result
+    for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=\$\(\s*mktemp\s+([^()`;&|<>]*)\)(?=$|[\s;&|)])", bare):
+        # (the lookahead: $(mktemp ...) must be the WHOLE value; H=$(mktemp -d /x/y-XXXXXX)/../../.config/afa/gmail is a different folder)
+        name = m.group(1)
+        if counts.get(name) != 1 or name == "HOME" or name in _SPECIAL_VARS:
+            continue
+        args = m.group(2).split()
+        if args.count("-d") != 1:
+            continue
+        rest = [a for a in args if a != "-d"]
+        folder, template = None, None
+        if len(rest) >= 2 and rest[0] == "-p":
+            folder, template = rest[1], (rest[2] if len(rest) == 3 else "tmp.XXXXXXXXXX")
+            if len(rest) > 3 or "/" in template:
+                continue
+        elif len(rest) == 1 and not rest[0].startswith("-"):
+            folder, _, template = rest[0].rpartition("/")
+            if not folder.startswith(("/", "$")):
+                continue
+        else:
+            continue
+        folder = _LITERAL_VAR.sub(lambda mm: result.get(mm.group(1) or mm.group(2), mm.group(0)), folder)
+        if not folder.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", folder) or any(part in (".", "..") for part in folder.split("/")):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_.-]*X{3,}", template) or template in (".", ".."):
+            continue
+        n = re.escape(name)
+        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
+            continue
+        # (review of the mktemp row: ${H:=cd /x} and ${H=...} assign H unseen, ${H:?..} and eval can too: a variable named in any of them is left unread)
+        if re.search(rf"\$\{{{n}:?[=?]|\{{{n}\}}>|\beval\b", bare):
+            continue
+        result[name] = folder.rstrip("/") + "/" + template
+        if mktemp_names is not None:
+            mktemp_names.add(name)
     return result
 
 
@@ -3448,7 +3828,8 @@ def _command_words_plain(raw, subst):
     return finish(frames[0]) and seg_end(frames[0])
 _LEADING_ASSIGNMENTS = re.compile(r"\A(?:[ \t]*[A-Za-z_]\w*=[^\s;&|<>()`\\]*[ \t]*(?:;|&&|\n))*")  # NAME=value statements at the very start of the text, each ended by ; && or a newline
 _CD_WORD = re.compile(r"(?<![\w.$-])(?:cd|pushd|popd)(?![\w-])")
-_CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+|\$\{\w+\})(?=\s*(?:;|&&|\|\||\n|\)|$))")
+_CD_VAR_SUBPATH = r"(?:/[\w@%+=,.-]+)*"  # notes-brass, 2 Dec 2026: cd $L/work. Plain parts only (letters, digits, _ @ % + = , . -); a part of . or .. is turned away in _cd_folders
+_CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+" + _CD_VAR_SUBPATH + r"|\$\{\w+\}" + _CD_VAR_SUBPATH + r")(?=\s*(?:;|&&|\|\||\n|\)|$))")
 
 
 def _in_quotes(text, pos):
@@ -3516,7 +3897,9 @@ def _cd_folders(bare, raw, literal_vars, home=None):
     for m, raw_m in zip(spans, raw_spans):
         target = m.group(1)
         if target.startswith("$"):
-            name = target.strip("${}")
+            var_part = re.match(r"\$(?:\{(\w+)\}|(\w+))", target)
+            name = var_part.group(1) or var_part.group(2)
+            subpath = target[var_part.end():]  # "/work" in cd $L/work: plain parts only (the pattern), and the folder VALUE + subpath must exist as spelled
             value = literal_vars.get(name)
             first = re.search(rf"(?<![\w$]){re.escape(name)}=", bare)
             if value is None or first is None or first.end() > prefix or first.start() > m.start() or name not in names:
@@ -3536,6 +3919,7 @@ def _cd_folders(bare, raw, literal_vars, home=None):
             target = value
             if not target.startswith("/"):
                 return None  # (review 4: a web address that _literal_path_vars reads as plain text is no folder; a relative cd also goes through CDPATH)
+            target = target.rstrip("/") + subpath
         elif target.startswith("~/"):
             # cd ~/.claude/scripts (hub-jobs, 1 Dec 2026): a literal folder under the home folder, read the way bash expands the ~ (only while the command does not change HOME)
             if not home:
@@ -3624,14 +4008,23 @@ def _python_program_starts_nothing(prog):
 
 def _plain_variable_values(cmd):
     """Names this command assigns exactly once, at the start of a command, to a plain word (letters, digits and / . : @ % + , = - only), for reading a $NAME inside a
-    double-quoted python program as the text it holds. A name assigned twice, to anything else, or by export or declare is left out."""
-    seen, values = {}, {}
+    double-quoted python program as the text it holds. A name assigned twice, to anything else, or by export or declare is left out. A $NAME or ${NAME} inside a value is
+    put in first when that name is assigned once, earlier in the text, to a plain value (M=/a; C=$M/b gives C=/a/b); any other reference leaves the value out."""
+    seen, values, found = {}, {}, []
     head = re.split(r"[\"'`]|\$\(", cmd, maxsplit=1)[0]  # only what stands before the first quote: an assignment-looking line inside a quoted program is text
     for m in re.finditer(r"(?:^|[;&|\n(])[ \t]*([A-Za-z_]\w*)=([^\s;&|()<>]*)", head):
         seen[m.group(1)] = seen.get(m.group(1), 0) + 1
-        if re.fullmatch(r"[\w/.:@%+,=-]*", m.group(2)):
-            values[m.group(1)] = m.group(2)
-    return {k: v for k, v in values.items() if seen[k] == 1}
+        found.append((m.group(1), m.group(2)))
+    # 2 Dec 2026 (fix (c), album-breath-overture): M=/a/b; C=$M/work/checks; then "$C/x.json" in a double-quoted program. A $NAME or ${NAME} in a value is put in when
+    # that name is assigned exactly once in the command and has a plain value of its own EARLIER in the text (so C=$C/x, a name set again later, a name the command
+    # never assigns, and a forward reference all stay unresolved, and the value is dropped as before)
+    for name, raw in found:
+        if seen[name] != 1:
+            continue
+        value = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda r: values.get(r.group(1) or r.group(2), r.group(0)) if seen.get(r.group(1) or r.group(2)) == 1 else r.group(0), raw)
+        if re.fullmatch(r"[\w/.:@%+,=-]*", value):
+            values[name] = value
+    return values
 
 
 def _double_quoted_python_program_starts_nothing(cmd, i, values):
@@ -4109,6 +4502,51 @@ def _for_list_excused(text, raw, matches):
     return excused
 
 
+_DISCOVER_START = ("-s", "--start-directory")
+
+
+def _discover_words(words):
+    """True when words (the words of a command before a dot, leading NAME=value words dropped) are a python command word, -m unittest discover and -s right at the end."""
+    return bool(words and re.fullmatch(r"python[\d.]*", os.path.basename(words[0])) and words[-1] in _DISCOVER_START and "-c" not in words
+                and any(words[k:k + 3] == ["-m", "unittest", "discover"] for k in range(1, len(words) - 2)))
+
+
+def _typed_discover_dot(raw, at):
+    """True when the dot at raw[at] is, as typed, the start folder of python -m unittest discover. Blind review of PR 433: the excuse read only the text with its
+    quotes removed, where A='x python3 -m unittest discover -s' . ./f (one assignment word, then a real source) reads the same as the test run. So the typed text from
+    the last ; & | ( ) or newline up to the dot must hold no quote, backslash, expansion, comment mark or redirect, only spaces and tabs between its words (a no-break
+    space joins two words for bash and splits them for str.split), and that separator must not be the & or | of a redirect (>&f, >|f). The words there are then bash's own:
+    if the separator is quoted, so is the dot; if it is not, the python word is the command word and the dot is its argument."""
+    start = max(raw.rfind(c, 0, at) for c in ";&|\n()") + 1
+    seg = raw[start:at]
+    if re.search(r"[\"'\\`{}$#<>]|[^\S \t]", seg) or (start >= 2 and raw[start - 1] in "&|" and raw[start - 2] in "<>"):
+        return False
+    words = [w for w in re.split(r"[ \t]+", seg) if w]
+    while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+        words.pop(0)
+    return _discover_words(words)
+
+
+def _discover_dot_ends(text, raw, bare=None):
+    """The offsets in text just after each dot-source match that is a typed discover start folder (see _typed_discover_dot), found at the dot's own place in raw the way
+    _clean_dot_ends finds it: text must be raw with its quotes and backslashes removed, and a decoded text is excused only where its text from the dot to the end is the
+    decoded text from a dot excused in the stripped copy."""
+    ends = set()
+    kept = [i for i, c in enumerate(raw) if c not in "\"'\\"]
+    if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if _typed_discover_dot(raw, kept[at]):
+                ends.add(at + 1)
+    elif bare is not None:
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw)}
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if text[at:] in tails:
+                ends.add(at + 1)
+    return ends
+
+
 def _alias_definer_hit(text, raw=None, bare=None):
     """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
     simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
@@ -4119,6 +4557,7 @@ def _alias_definer_hit(text, raw=None, bare=None):
     if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
+    discover = None  # worked out only when a dot looks like a discover start folder
     for_words = _for_list_excused(text, raw, matches)
     for i, m in enumerate(matches):
         if i in for_words:
@@ -4132,6 +4571,14 @@ def _alias_definer_hit(text, raw=None, bare=None):
                 head.pop(0)
             if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
                 continue
+            # 2 Dec 2026, review-399: python3 -m unittest discover -s . -p "test_x*.py" (also inside a quoted docker sh -c script): the dot is the value of -s, the start folder
+            # of the test discovery, and the word after it is the option -p of discover. Only a python command word, -m unittest, discover and -s right before the dot count,
+            # and only where the command as typed says the same at this dot's own place (_typed_discover_dot: blind review of PR 433)
+            if _discover_words(head) and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
+                if discover is None:
+                    discover = _discover_dot_ends(text, raw, bare)
+                if _dot_pos(m) + 1 in discover:
+                    continue
         return True
     return False
 
@@ -4413,6 +4860,16 @@ _PLAIN_PARAM = re.compile(r"\$\{\w+(?::?[-=+?][^{}$*?\[\]()!@+\\`]*)?\}")  # ${n
 _PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
 
 
+def _dot_part_may_match_dotdot(part):
+    """Notes-brass lane, 2 Dec 2026 (refused after the 59444ea install): a path part that starts with a dot and holds a glob character, read with globskipdots off, matches
+    `..` only when the glob really matches those two dots. The part `.*mean_volume` of the sed script s/.*mean_volume/mean/ must end in mean_volume, so it can never be `..`;
+    only `.*`, `.?`, `.*.`, `..*` and the like can. The exact fnmatch of `..` against the part decides, and only for a part made of plain characters, `*` and `?`: a part with a
+    bracket, a brace, a paren (an extglob group), a $ or a backtick is something fnmatch does not read as bash does, so it is still taken to be able to match `..`."""
+    if re.search(r"[\[\]{}()$`\\]", part):
+        return True
+    return fnmatch.fnmatchcase("..", part)
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -4462,8 +4919,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # 1 Dec 2026, the last refused rows: the same holds when every cd of the text is to a literal folder (_cd_folders): a second cd, one in a subshell, `cd $W` after W=/abs.
     # A relative word is then judged from every folder the cds can leave the shell in and from the payload's own (a cd can fail), never as an unplaced move.
     home_trusted = not (re.search(r"(?<![$\w{])HOME(?!\w)", bare) or re.search(BUILT_NAME, bare))  # HOME= or export HOME or a built name: $HOME is not the folder it was
-    literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None)
-    cd_info = _cd_folders(bare, cmd, literal_vars, os.path.expanduser("~") if home_trusted else None)
+    mktemp_names = set()  # the variables of literal_vars that hold a new folder from mktemp -d (only read at the front of a command word, see _read_vars)
+    literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None, mktemp_names)
+    cd_info =_cd_folders(bare, cmd, literal_vars, os.path.expanduser("~") if home_trusted else None)
     mover_text = bare
     if cd_info:
         pieces, last = [], 0
@@ -4496,6 +4954,25 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         def _read_vars(text):
             text = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
             text = _LITERAL_VAR.sub(lambda m: inert.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
+            # (2 Dec 2026, mktemp row: a word that starts with $H/ or ${H}/ is a path, never the word cd, whether the variable holds the folder or is still empty, so a mktemp -d
+            # variable assigned inside a function (not in the leading block above) is read as its folder at the FRONT of a word, and nowhere else: a bare $H could be empty.
+            # _literal_path_vars leaves out a variable that ${H:=..}, ${H=..}, ${H:?..}, {H}> or eval can assign unseen, and a mktemp that is not the whole value)
+            # (blind review: $H is empty at run time when mk never runs or fails, so bash $H/dev/stdin reads its program from stdin. A word whose rest, read as if $H were empty,
+            # has a .. part or starts with /dev or /proc is not swapped: the $ stays and the text is unplain, as before)
+            if mktemp_names:
+                def _mk_swap(m):
+                    nm = m.group(1) or m.group(2)
+                    if nm not in mktemp_names:
+                        return m.group(0)
+                    rest = re.sub(r"/+", "/", text[m.end():])
+                    if ".." in rest.split("/") or os.path.normpath(rest).startswith(("/dev/", "/proc/")) or os.path.normpath(rest) in ("/dev", "/proc"):
+                        return m.group(0)
+                    # (security review of PR 451: a rest that holds a glob, a brace, a $ or ~ expansion, a backtick or a backslash can spell /dev/stdin when $H is empty:
+                    # bash $H/d*/stdin, bash $H/$X, bash $H/{dev,x}/stdin. Only a plain rest is swapped; any other keeps the $ and the word stays unplain)
+                    if not re.fullmatch(r"(?:/[A-Za-z0-9._-]*)*", rest):  # an allowlist: an extglob @(dev), +(d) or !(x), a space or any other character keeps the $
+                        return m.group(0)
+                    return literal_vars[nm]
+                text = re.sub(r"^\$(?:\{(\w+)\}|(\w+))(?=/)", _mk_swap, text)
             if cd_info:  # $PWD starts with a / and is never the word cd (a text that sets PWD never has a placed cd: _cd_folders returns None)
                 text = re.sub(r"\$(?:PWD(?!\w)|\{PWD\})", "/pwd", text)
             return text
@@ -4541,7 +5018,13 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         # (a path list x=a:~/... is split at its colons too: bash expands the ~ after each one in an assignment)
         # with IFS set, bash splits the result of an expansion or of an assignment's value on any character, so /home/... after a q is a word of its own
         # (literal text on the command line is never split by IFS)
-        starts = {i + 1 for i, ch in enumerate(tok) if ch in "=(:,"} | ({i for i, ch in enumerate(tok) if ch in "/~"} if ifs else set())
+        # (2 Dec 2026, the hub's ci-check row: sed -i -e 's/^p448=.*/p448=0/' $s; $s was refused because the text after the = of the sed program, .*/p448=0/, was read as a word of
+        # its own: a relative glob word with a .* part. A word whose first = comes after a / is a path or a program text, never an assignment, an option or an array
+        # (a name has no /), so no = of it starts another word; the other starts ( : , are kept, and a word like x=.*/y or --dir=../x, with no / in front of its first =, is read as before)
+        eq_first = tok.find("=")
+        # (security review of the commit: a[x/y]=.*/.. and a[/]+=.. are assignments whose subscript holds a /: a front that is a name, a subscript and a + is kept as an assignment)
+        eq_in_path = eq_first > 0 and "/" in tok[:eq_first] and not re.fullmatch(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?", tok[:eq_first])
+        starts = {i + 1 for i, ch in enumerate(tok) if ch in "=(:," and not (ch == "=" and eq_in_path)} | ({i for i, ch in enumerate(tok) if ch in "/~"} if ifs else set())
         budget -= len(tok) * (len(starts) + 1)
         if budget < 0:
             return True
@@ -4604,7 +5087,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             if len(comps) > 1 and any(_could_be_dotdot(c) for c in comps):
                 return True
             # (a word with one part only (.[] in a jq filter, .* alone) names no path through ..: it is not read here, the false refusal of the jq filter test of PR 261)
-            if skipdots and len(comps) > 1 and any(c.startswith(".") and glob_char(c) for c in comps):
+            if skipdots and len(comps) > 1 and any(c.startswith(".") and glob_char(c) and _dot_part_may_match_dotdot(c) for c in comps):
                 return True  # with globskipdots off a .* or .? component anywhere matches ..
             # a variable can hold the home folder, any parent of the token folder or ..: $d/*/?config/... and /tmp/$u/home/*/?config/... are refused while an
             # option is named, a glob after a variable anywhere in the front; only a glob in the last part ("$OUT"/*.tmp, "$d"/*.json) is the ordinary loop and passes
@@ -4635,6 +5118,13 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                         break
                     front.append(comp)
                 fixed = "/".join(front)
+                first_part = next((c for c in one.split("/") if c), "")
+                # (security notice on 2f0edc9: the skip is for the URL of a markdown link only, [text](https://.. or https://..: the first part is http: or https: (after ]( or alone) and a /
+                # follows it, as in no name a person makes. A link made by the same call is not on disk when the hook runs: the old reading never saw it either)
+                if (first_part and re.search(r"(?:^|\]\()https?:$", first_part) and one.startswith(first_part + "/")
+                        and "$" not in one and "`" not in one and _glob_comp_cannot_name(first_part, folder)
+                        and not _glob_comp_names_a_start_entry(first_part, "/" if os.path.isabs(one) else None, bases, folder)):  # (a word with an expansion keeps its old reading: a variable can hold a .. or a glob)
+                    continue  # the first part of the word can name nothing on the way to the token folder: nothing below it, and no folder above it, is reached through it
                 if os.path.isabs(one):
                     if reaches(fixed or "/"):
                         return True
