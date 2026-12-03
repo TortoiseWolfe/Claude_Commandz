@@ -6636,6 +6636,25 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                 self.assertIsNotNone(r, "should refuse " + label)
                 self.assertEqual(r[0], "G", label)
 
+    def test_a_link_whose_name_holds_a_colon_still_carries_the_glob(self):  # sixth blind review of d7046d4: ln -s ~ x:y, then shopt -s dotglob; cat x:y/*/a*/g*/t*
+        os.symlink(self.home, os.path.join(self.home, "repos", "x:y"))
+        for label, cmd in (("a link to the home folder, dotglob named", "shopt -s dotglob; cat x:y/*/a*/g*/t*"),
+                           ("the same after a cd in a backtick call", "`do` x; cd ~/repos; cat x:y/*/a*/g*/t*"),
+                           ("the same after a cd to the home folder", "`do` x; cd ~; cd repos; shopt -s dotglob; cat x:y/*/a*/g*/t*")):
+            with self.subTest(label):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_a_negated_bracket_is_not_read_the_python_way(self):  # security notice on d7046d4: bash negates with [^x] and [!x]; fnmatch reads [^x] as the set ^ and x
+        os.symlink(os.path.join(self.home, ".config/afa/gmail"), os.path.join(self.home, "repos", "x:"))
+        for label, cmd in (("a caret negation", "`do` x; cd ~/repos; cat [^a]:/token.json"), ("a bang negation", "`do` x; cd ~/repos; cat [!a]:/token.json"),
+                           ("a caret negation and a star", "`do` x; cd ~/repos; cat [^a]*:/token.json")):
+            with self.subTest(label):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -836,9 +836,9 @@ def _plain_last_segment(prefix):
             nl = prefix.find("\n", i)
             if nl < 0:
                 return None  # the comment runs to the end of the text before the heredoc, so it swallows the `<<'PY'` too: there is no heredoc (fifth review)
-            if any(x in prefix[i:] if nl < 0 else x in prefix[i:nl] for x in "'\"`$(){}[]\\"):
+            if any(x in prefix[i:nl] for x in "'\"`$(){}[]\\"):
                 return None  # a comment that holds a quote or a bracket may be no comment in a construct this scan does not read: no stripping
-            i = len(prefix) if nl < 0 else nl - 1  # the newline itself is read next, as a separator
+            i = nl - 1  # the newline itself is read next, as a separator
         elif c in ";&|\n":
             start = i + 1
         i += 1
@@ -2715,9 +2715,13 @@ def _glob_comp_cannot_name(comp, folder):
     so a word that starts with it reaches nothing (a name made only to hold a colon, or a link to the folder under such a name, is the one case this does not read).
     Any $, backtick, backslash, brace, extglob group or [:class:] makes it unreadable here, and then it is False (2 Dec 2026, the hub's gh issue create with a
     backtick word and a markdown link in its heredoc body, refused as a walk into the mail token's folder). Only the first part is read: a colon name inside the
-    token folder itself is a path the guard still judges as before."""
+    token folder itself is a path the guard still judges as before. The fnmatch below only looks at names ON the token folder's own path, and none of them holds a colon,
+    so by itself it clears every colon part: what protects the skip is _glob_comp_names_a_start_entry (names that exist where the word starts; a link named x:y to the
+    home folder is one). A bracket negation [!x] or [^x] returns False: fnmatch reads [^x] as the set ^ and x, bash as not x."""
     if re.search(r"[$`\\{}]", comp) or EXT_GLOB_GROUP.search(comp) or re.search(r"\[[:=.]", comp):
         return False
+    if re.search(r"\[[!^]", comp):
+        return False  # bash negates a bracket with [!x] and [^x]; fnmatch reads [^x] as the set ^ and x, so a negated bracket is not modelled here (security notice on d7046d4)
     if ":" not in re.sub(r"\[[^\]]+\]", "", comp):
         return False
     names = {".", ".."} | {part for part in folder.split(os.sep) if part}
@@ -2726,6 +2730,23 @@ def _glob_comp_cannot_name(comp, folder):
         names.update(files)
     pattern = comp.lower()
     return not any(fnmatch.fnmatchcase(name.lower(), pattern) for name in names)
+
+
+def _glob_comp_names_a_start_entry(comp, absolute_start, bases, folder):
+    """True when the first part of a word (comp), read as a glob, matches a name that EXISTS (dot names too) in a folder the word can start from: / for an absolute word,
+    otherwise the working folders (bases) and, because a cd the text does not place can go anywhere, the home folder and the token folder's parents. Such a name could be a
+    link (ln -s / x:y) that carries the glob to the token folder, as the old reading followed through realpath (sixth blind review of d7046d4). The colon filter in
+    _glob_comp_cannot_name only looks at names ON the token folder's own path, so this is what protects the skip. An unreadable folder counts as a match (no skip)."""
+    starts = [absolute_start] if absolute_start else list(bases) + [os.path.expanduser("~"), os.path.dirname(folder), os.path.dirname(os.path.dirname(folder))]
+    pattern = comp.lower()
+    for start in starts:
+        try:
+            names = os.listdir(start)
+        except OSError:
+            return True
+        if any(fnmatch.fnmatchcase(name.lower(), pattern) for name in names):
+            return True
+    return False
 # In the text with quotes and backslashes removed, a tab written IFS=$'\t' reads as IFS=$t; there (and only there) a $ and t, n or r are the escape, so that
 # ordinary line is not flagged. The raw text is searched with the strict pattern, so a real IFS=$t or IFS=t is still caught.
 _TAB_SPELLING = "|[,:|]*)[ \\t]+"
@@ -4983,7 +5004,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                     front.append(comp)
                 fixed = "/".join(front)
                 first_part = next((c for c in one.split("/") if c), "")
-                if first_part and "$" not in one and "`" not in one and _glob_comp_cannot_name(first_part, folder):  # (a word with an expansion keeps its old reading: a variable can hold a .. or a glob)
+                if (first_part and "$" not in one and "`" not in one and _glob_comp_cannot_name(first_part, folder)
+                        and not _glob_comp_names_a_start_entry(first_part, "/" if os.path.isabs(one) else None, bases, folder)):  # (a word with an expansion keeps its old reading: a variable can hold a .. or a glob)
                     continue  # the first part of the word can name nothing on the way to the token folder: nothing below it, and no folder above it, is reached through it
                 if os.path.isabs(one):
                     if reaches(fixed or "/"):
