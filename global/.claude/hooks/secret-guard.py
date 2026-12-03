@@ -4468,7 +4468,7 @@ _NOT_NUMBER_WORDS = r"(?<![\w-])(?:run|exec|compose|alias|sh|bash|dash|zsh|awk|g
 _STDIN_READERS = frozenset("cat wc sort uniq head tail cut tr grep egrep fgrep comm".split())
 
 
-_STDIN_NAME = r"(?:-|/dev/stdin|/dev/fd/\S*|/proc/(?:self|\d+)/fd/\S*)"
+_STDIN_NAME = r"(?:-|/dev/stdin|/dev/fd/\d+|/proc/(?:self|\d+)/fd/\d+)"  # a descriptor number only: /dev/fd/../../x climbs out of the folder and names a file
 _VALUE_OPTIONS = frozenset("-d -t -f -k -n -c -e -m -s -A -B -C".split())  # options that take the next word as their value (it is no file)
 _SAFE_VALUE_OPTIONS = frozenset("-n -c -m -k -f -e -A -B -C".split())  # a $ word after one of these is a number or a pattern, which no reader prints back
 
@@ -4530,6 +4530,8 @@ def _numeric_substitution(span, mode=(False, False)):
         return False
     pieces = [(i == 0, seg) for lst in re.split(r"\|\||&&|[;&\n]", body) for i, seg in enumerate(lst.split("|"))]  # (first in its pipeline, command)
     for first, seg in pieces:
+        if re.search(r"(?:^|[\s<>=])[^\s<>]*/(?:dev|proc)/[^\s<>]*\.\.", seg):  # /dev/fd/../../x, /proc/self/fd/../x: a path that climbs inside /dev or /proc may name the standard input or a file; unclear, so refused
+            return False
         words = seg.split()
         while words and (re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]) or words[0] in ("!", "time", "timeout") or re.fullmatch(r"-?\d+[smhd]?", words[0])):
             if re.match(r"(?:PATH|BASH_ENV|ENV)\+?=", words[0]):  # PATH=/tmp date runs the date that /tmp holds

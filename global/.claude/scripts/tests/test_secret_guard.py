@@ -6276,6 +6276,15 @@ class RuleGArithmeticBuildsAGlobOption(Base):
             with self.subTest(cmd):
                 self.refused_by_the_reading(cmd + self.WALK)
 
+    def test_a_path_that_climbs_out_of_the_fd_folder_is_a_file_and_a_name_printing_option_prints_the_text(self):
+        """Security review of the seventh commit: /dev/fd/../../x and /proc/self/fd/../x are paths to files, not the standard input; -H, -l, -L, -v and --with-filename print the
+        file-name operands, which may be a piece of this text."""
+        for cmd in ("a=GLOB b=IGNORE; (( $(cat /dev/fd/../../tmp/x) ))", "a=GLOB b=IGNORE; (( $(cat < /dev/fd/../../tmp/x) ))", "a=GLOB b=IGNORE; (( $(cat /proc/self/fd/../x) ))",
+                    "a=GLOB b=IGNORE; (( $(head -v $a$b=1) ))", "a=GLOB b=IGNORE; (( $(grep -H x $a$b=1) ))", "a=GLOB b=IGNORE; (( $(grep -l x $a$b=1) ))",
+                    "a=GLOB b=IGNORE; (( $(grep --with-filename x $a$b=1) ))"):
+            with self.subTest(cmd):
+                self.refused_by_the_reading(cmd + self.WALK)
+
     def test_readers_with_a_file_and_pipes_beside_them_stay_allowed(self):
         for cmd in ("n=$(ls d | wc -l); echo a | cat; (( n > 3 ))", "echo $(( $(cat $d/m) * 2 )) | cat", "(( $(stat -c %s f) > 0 ))", "n=$(wc -l < f); echo x | tr x y; (( n ))"):
             full = cmd + self.WALK
