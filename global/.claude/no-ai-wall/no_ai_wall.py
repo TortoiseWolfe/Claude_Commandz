@@ -3691,9 +3691,11 @@ _SUBAGENT_TOOLS = ("Agent", "Task")
 def _tar_options_possible(command):
     """True when the text may set TAR_OPTIONS for a tar in it (GNU tar reads that variable in front of its own options, so `TAR_OPTIONS=--to-command=... tar -xf a`
     runs a program). The name is looked for with the quotes, backslashes, $ and braces taken out (TAR_O''PTIONS, TAR\\_OPTIONS), and a name built at run time
-    (export $a$b=..., eval, printf -v) counts. Automated and second blind review of 785b66a."""
+    (export $a$b=..., eval, printf -v) counts, and so does any command substitution or backtick (the name may come out of it) and a sourced file (`. f`, `source f`
+    may set the variable). Automated and second blind review of 785b66a; third blind review of 7b4299e."""
     squashed = re.sub(r"[\\'\"${}]", "", command)
-    return "TAR_OPTIONS" in squashed or re.search(r"\beval\b|printf\s+-v|(?:^|\s)[^\s=]*\$[^\s=]*=", command) is not None
+    return ("TAR_OPTIONS" in squashed or "`" in command or "$(" in command
+            or re.search(r"\beval\b|\bsource\b|printf\s+-v|(?:^|[;&|(\n]\s*)\.\s+\S|(?:^|\s)[^\s=]*\$[^\s=]*=", command) is not None)
 
 
 def evaluate(payload, paths=None):

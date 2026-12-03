@@ -84,6 +84,9 @@ class TarExtractIsNotASearch(base.Fixture):
                     # automated review of 785b66a: the name split by quotes or a backslash, or built at run time, is still TAR_OPTIONS
                     "TAR_O''PTIONS='--to-command=rg . %s' tar -xf a.tar ." % d, "export \"TAR_OPT\"IONS='--to-command=rg . %s'; tar -xf a.tar ." % d,
                     "a=TAR_; b=OPTIONS; export $a$b='--to-command=rg . %s'; tar -xf a.tar ." % d, "eval \"$S\"; tar -xf a.tar .", "export TAR''_OPTIONS='--to-command=rg . %s'; tar -xf a.tar ." % d, "env TAR\\_OPTIONS='--to-command=rg . %s' tar -xf a.tar ." % d,"TAR_\\OPTIONS='--to-command=rg . %s' tar -xf a.tar ." % d,
+                    # third blind review of 7b4299e: a name built by a backtick or $( ), or set by a sourced file
+                    "export `printf TAR_`OPTIONS='--to-command=rg . %s'; tar -xf a.tar ." % d, "export $(printf TAR_)OPTIONS='--to-command=rg . %s'; tar -xf a.tar ." % d,
+                    ". ./o.sh; tar -xf a.tar .", "source ./o.sh; tar -xf a.tar .",
                     "tar -xf a.tar keep -C %s %s" % (d, os.path.basename(self.pfile)), "tar -x keep --directory=%s ." % d, "tar -x keep -Cdir .", "tar -x keep -f a.tar ."):
             self.refused(cmd, self.tmp)  # (a search needs a root to read: the "." or the folder named is it; the helper's False is what makes tar one)
         # an operand followed by words on the known-safe lists (none of them takes a path) is still an extract
@@ -97,7 +100,10 @@ class TarExtractIsNotASearch(base.Fixture):
         for name in ("TAR_OPTIONS", "TAR_O''PTIONS", "TAR''_OPTIONS", "TAR\\_OPTIONS", "\"TAR_OPT\"IONS", "${TAR_OPTIONS}"):
             for cmd in ("%s=-v tar -xf a.tar -C %s" % (name, out), "export %s=-v; tar -xf a.tar -C %s" % (name, out), "env %s=-v tar -xf a.tar -C %s" % (name, out)):
                 self.assertTrue(w._tar_options_possible(cmd), cmd)
-        for cmd in ("a=TAR_; b=OPTIONS; export $a$b=-v; tar -xf a.tar -C %s" % out, "eval \"$S\"; tar -xf a.tar -C %s" % out, "printf -v n TAR_OPTIONS; tar -xf a.tar -C %s" % out):
+        for cmd in ("a=TAR_; b=OPTIONS; export $a$b=-v; tar -xf a.tar -C %s" % out, "eval \"$S\"; tar -xf a.tar -C %s" % out, "printf -v n TAR_OPTIONS; tar -xf a.tar -C %s" % out,
+                    # third blind review of 7b4299e: the name built by a backtick or $( ), or set by a sourced file, is not in this call's text
+                    "export `printf TAR_`OPTIONS=-v; tar -xf a.tar -C %s" % out, "export $(printf TAR_)OPTIONS=-v; tar -xf a.tar -C %s" % out,
+                    ". ./o.sh; tar -xf a.tar -C %s" % out, "source ./o.sh; tar -xf a.tar -C %s" % out, "true && . ./o.sh && tar -xf a.tar -C %s" % out):
             self.assertTrue(w._tar_options_possible(cmd), cmd)
         for cmd in ("tar -xf a.tar -C %s" % out, "git archive HEAD t | tar -x -C %s" % out, "tar --directory=%s -xf a.tar" % out, "tar -xf a.tar --strip-components=1 -C %s" % out):
             self.assertFalse(w._tar_options_possible(cmd), cmd)
