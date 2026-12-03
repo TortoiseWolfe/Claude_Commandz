@@ -87,9 +87,30 @@ class CopyLoopWithChecksums(base.Fixture):
                            ("case arm and a wrapper", "case a in a) timeout 5 rm -rf %s;; esac" % wall),
                            ("function and two wrappers", "function f { nice -n 1 sudo cp x %s; }; f" % settings),
                            ("settings behind a keyword", "for f in a; do cp x %s; done" % settings),
-                           ("a cd and a keyword in one segment", "if true; then cd %s && rm -rf .; fi" % wall)):
+                           ("a cd and a keyword in one segment", "if true; then cd %s && rm -rf .; fi" % wall),
+                           # blind review of 79e435b: three shapes that were allowed on main and are still in this PR's scope
+                           ("case arm with a space before the )", "case a in b) :;; a ) rm -rf %s;; esac" % wall),
+                           ("case arm with a quoted pattern holding a space", "case a in 'a b') rm -rf %s;; esac" % wall),
+                           ("function name with ::", "std::rm () { rm -rf %s; }; std::rm" % wall),
+                           ("a quoted redirect target holding a space", ">\"/tmp/a b\" rm -rf %s" % wall),
+                           # security notice on 79e435b: other spellings of a wrapper that moves the working folder
+                           ("coproc and /usr/bin/env -C", "coproc /usr/bin/env -C %s rm -rf new.py" % wall),
+                           ("coproc and env -iC", "coproc env -iC %s rm -rf new.py" % wall),
+                           ("coproc and env --ch=", "coproc env --ch=%s rm -rf new.py" % wall),
+                           ("coproc and sudo -D", "coproc sudo -D %s rm -rf new.py" % wall),
+                           ("plain env -iC", "env -iC %s rm -rf new.py" % wall),
+                           ("plain sudo -D", "sudo -D %s rm -rf new.py" % wall),
+                           ("plain /usr/bin/env --ch=", "/usr/bin/env --ch=%s rm -rf new.py" % wall)):
             with self.subTest(label):
                 self.assertIsNotNone(self.run_bash(cmd), "wrongly allowed: %r" % cmd)
+
+    def test_a_loop_over_a_variable_name_into_a_variable_name_is_refused_on_purpose(self):
+        """Blind review of 79e435b: `for f in *.txt; do mv "$f" "${f%.txt}.md"; done` was allowed on main only because `do` hid the program; the program is read now, and
+        the rule that already refused `mv "$f" "..$f.."` outside a loop (a source ending in a variable, a destination with a variable: the wall's folder could be named)
+        applies. That is the wall's choice (fail closed); a literal path, or a folder the text names, is allowed (the tests above)."""
+        for cmd in ("for f in *.txt; do mv \"$f\" \"${f%.txt}.md\"; done", "for f in *.png; do cp \"$f\" \"out/$f\"; done"):
+            with self.subTest(cmd):
+                self.assertIsNotNone(self.run_bash(cmd), "was allowed, the pin is stale: %r" % cmd)
 
     def test_the_same_shapes_outside_the_walls_folder_are_allowed(self):
         for label, cmd in (("leading redirect", ">/dev/null cp x %s/a.png" % self.work), ("case arm", "case a in a) cp x %s/a.png;; esac" % self.work),

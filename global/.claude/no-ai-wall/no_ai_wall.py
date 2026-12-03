@@ -2236,7 +2236,7 @@ def _skip_wrappers(words, scan=True):
     """Index of the program a command really runs, past sudo, env, VAR=x and the like. A wrapper's own options and values (`sudo -u root rm`,
     `env -C dir find`, `timeout 5 rm`) are skipped too: the program is the first known one after them, inline interpreters included."""
     i = 0
-    while i < len(words) and (words[i] in _WRAPPERS or re.fullmatch(r"\w+=\S*", words[i])):
+    while i < len(words) and (words[i] in _WRAPPERS or os.path.basename(words[i]) in _WRAPPERS or re.fullmatch(r"\w+=\S*", words[i])):  # (/usr/bin/env is env: blind review of 79e435b)
         i += 1
     if scan and i and i < len(words) and not _known_program(words[i]) and re.fullmatch(r"\w+=\S*", words[i - 1]) is None:
         for k in range(i, len(words)):
@@ -2264,8 +2264,17 @@ def _rsync_values(args):
 
 
 def _changes_folder(words):
-    """True for a command line that moves the working folder with a wrapper option (`env -C dir`, `env --chdir=dir`)."""
-    return "env" in words and any(w == "-C" or w == "--chdir" or w.startswith(("--chdir=", "-C")) for w in words)
+    """True for words in front of a program that may move the working folder with a wrapper option: env -C dir, env -iC dir, env --chdir=dir, GNU's unambiguous prefix
+    of it (--ch=dir), sudo -D dir. It fails closed: any wrapper word of a short cluster holding C or D, or a long option that is a prefix of --chdir, counts, whatever
+    the wrapper is called (security notice on PR 452; a path such as /usr/bin/env is a wrapper too)."""
+    for w in words:
+        if w.startswith("--"):
+            name = w[2:].split("=")[0]
+            if name and "chdir".startswith(name):
+                return True
+        elif w.startswith("-") and len(w) > 1 and ("C" in w[1:] or "D" in w[1:]):
+            return True
+    return False
 
 
 def _is_launcher(seg):
@@ -3004,8 +3013,8 @@ def _launcher_var_folder(arg, command):
 
 
 _HEAD_KEYWORD = re.compile(r"\s*(?:if|then|else|elif|while|until|do|!|\{|\})(?=\s|$)")
-_HEAD_REDIRECT = re.compile(r"\s*(?:\d+|&)?(?:>>|>\||>&|>|<<<|<<|<&|<)\s*[^\s;&|<>]*|\s*\d+(?=\s+\S)")  # (the second form: the `1` that is left when the `&` of `2>&1` cuts the segment)
-_HEAD_HIDING = re.compile(r"\s*(?:(?:case|coproc|function|select)(?=\s|$)|[^\s;&|]*\)|[\w.-]+\s*\(\s*\))")
+_HEAD_REDIRECT = re.compile(r"\s*(?:\d+|&)?(?:>>|>\||>&|>|<<<|<<|<&|<)\s*(?:\"[^\"]*\"|'[^']*'|[^\s;&|<>])*|\s*\d+(?=\s+\S)")  # (the second form: the `1` that is left when the `&` of `2>&1` cuts the segment; a quoted target may hold a space)
+_HEAD_HIDING = re.compile(r"\s*(?:(?:case|coproc|function|select)(?=\s|$)|[^;&|()]*\)|[\w.:-]+\s*\(\s*\))")  # (a case pattern may stand apart from its `)` or be quoted with a space; a function name may hold ::)
 
 
 def _strip_head(seg):
