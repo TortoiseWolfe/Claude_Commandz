@@ -6834,7 +6834,7 @@ class RuleGSetAsAnArgument(Base):
 
 class RuleGDateInAFileName(Base):
     """Issue 456 (3 Dec 2026, the hub's hand-off note): `cat > ~/n-$(date +%H%M).md <<'EOF'` with an apostrophe in the body was refused as a walk into the mail
-    token's folder. `date` with a plain format prints digits and letters only, so the call is read as if the name were typed out. Everything else stays as strict as before."""
+    token's folder. `date` with a plain format prints digits, colons, dashes and underscores only, never a letter, so the call is read as if the name were typed out. Everything else stays as strict as before."""
 
     BODY = "it's a note\nEOF"
 
