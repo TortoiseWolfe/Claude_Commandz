@@ -3512,7 +3512,8 @@ def _command_words_plain(raw, subst):
     return finish(frames[0]) and seg_end(frames[0])
 _LEADING_ASSIGNMENTS = re.compile(r"\A(?:[ \t]*[A-Za-z_]\w*=[^\s;&|<>()`\\]*[ \t]*(?:;|&&|\n))*")  # NAME=value statements at the very start of the text, each ended by ; && or a newline
 _CD_WORD = re.compile(r"(?<![\w.$-])(?:cd|pushd|popd)(?![\w-])")
-_CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+|\$\{\w+\})(?=\s*(?:;|&&|\|\||\n|\)|$))")
+_CD_VAR_SUBPATH = r"(?:/[\w@%+=,.-]+)*"  # notes-brass, 2 Dec 2026: cd $L/work. Plain parts only (letters, digits, _ @ % + = , . -); a part of . or .. is turned away in _cd_folders
+_CD_TARGET = re.compile(r"(?<![\w.$-])cd[ \t]+((?:/|~/)[^\s;&|<>()$`*?\[\]{}~\\!\"']*|\$\w+" + _CD_VAR_SUBPATH + r"|\$\{\w+\}" + _CD_VAR_SUBPATH + r")(?=\s*(?:;|&&|\|\||\n|\)|$))")
 
 
 def _in_quotes(text, pos):
@@ -3580,7 +3581,9 @@ def _cd_folders(bare, raw, literal_vars, home=None):
     for m, raw_m in zip(spans, raw_spans):
         target = m.group(1)
         if target.startswith("$"):
-            name = target.strip("${}")
+            var_part = re.match(r"\$(?:\{(\w+)\}|(\w+))", target)
+            name = var_part.group(1) or var_part.group(2)
+            subpath = target[var_part.end():]  # "/work" in cd $L/work: plain parts only (the pattern), and the folder VALUE + subpath must exist as spelled
             value = literal_vars.get(name)
             first = re.search(rf"(?<![\w$]){re.escape(name)}=", bare)
             if value is None or first is None or first.end() > prefix or first.start() > m.start() or name not in names:
@@ -3600,6 +3603,7 @@ def _cd_folders(bare, raw, literal_vars, home=None):
             target = value
             if not target.startswith("/"):
                 return None  # (review 4: a web address that _literal_path_vars reads as plain text is no folder; a relative cd also goes through CDPATH)
+            target = target.rstrip("/") + subpath
         elif target.startswith("~/"):
             # cd ~/.claude/scripts (hub-jobs, 1 Dec 2026): a literal folder under the home folder, read the way bash expands the ~ (only while the command does not change HOME)
             if not home:
@@ -4531,6 +4535,16 @@ _PLAIN_PARAM = re.compile(r"\$\{\w+(?::?[-=+?][^{}$*?\[\]()!@+\\`]*)?\}")  # ${n
 _PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
 
 
+def _dot_part_may_match_dotdot(part):
+    """Notes-brass lane, 2 Dec 2026 (refused after the 59444ea install): a path part that starts with a dot and holds a glob character, read with globskipdots off, matches
+    `..` only when the glob really matches those two dots. The part `.*mean_volume` of the sed script s/.*mean_volume/mean/ must end in mean_volume, so it can never be `..`;
+    only `.*`, `.?`, `.*.`, `..*` and the like can. The exact fnmatch of `..` against the part decides, and only for a part made of plain characters, `*` and `?`: a part with a
+    bracket, a brace, a paren (an extglob group), a $ or a backtick is something fnmatch does not read as bash does, so it is still taken to be able to match `..`."""
+    if re.search(r"[\[\]{}()$`\\]", part):
+        return True
+    return fnmatch.fnmatchcase("..", part)
+
+
 def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     """True when cmd sets (or could set) a glob-changing shell option and holds a glob word whose fixed front (the folders before the first glob
     character) is the token folder, one of its parents or a folder inside it. A relative glob word starts at the working folder: the payload's
@@ -4722,7 +4736,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             if len(comps) > 1 and any(_could_be_dotdot(c) for c in comps):
                 return True
             # (a word with one part only (.[] in a jq filter, .* alone) names no path through ..: it is not read here, the false refusal of the jq filter test of PR 261)
-            if skipdots and len(comps) > 1 and any(c.startswith(".") and glob_char(c) for c in comps):
+            if skipdots and len(comps) > 1 and any(c.startswith(".") and glob_char(c) and _dot_part_may_match_dotdot(c) for c in comps):
                 return True  # with globskipdots off a .* or .? component anywhere matches ..
             # a variable can hold the home folder, any parent of the token folder or ..: $d/*/?config/... and /tmp/$u/home/*/?config/... are refused while an
             # option is named, a glob after a variable anywhere in the front; only a glob in the last part ("$OUT"/*.tmp, "$d"/*.json) is the ordinary loop and passes
