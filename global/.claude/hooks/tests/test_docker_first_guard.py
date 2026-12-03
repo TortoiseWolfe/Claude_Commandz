@@ -735,6 +735,35 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("a=([1<<2]=5)\nnpm test\n2]=5")
         self.refused("a[x<<2]=5\nnpm test\n2]=5")
 
+    def test_a_test_command_before_a_heredoc_is_not_an_array_subscript(self):
+        # 2 Dec 2026, peer-inbox line 370: the tower hub's /handoff roadmap edit (gh issue view, a [ "$now" = ... ] check, a python3 heredoc whose
+        # text says "Next session should", gh issue edit --body-file) was refused. The bare [ in SHIFT_CONTEXT read the test command as an array
+        # subscript, so the heredoc after it was "ambiguous", and the word next in the heredoc's text is a watched word. Invented names.
+        roadmap = (
+            "cd ~/repos; T=/tmp/job; now=$(gh issue view 1 -R me/workspace --json updatedAt --jq .updatedAt); "
+            "[ \"$now\" = \"2026-12-02T04:08:37Z\" ] || { echo \"MOVED $now\"; exit 6; }\n"
+            "python3 - \"$T\" <<'EOF'\nlines = open(T + '/body.md').read().split('\\n')[1:]\n"
+            "i = lines.index('### Next session should (X)')\nopen(T + '/new.md', 'w').write('\\n'.join(lines))\nEOF\n"
+            "gh issue edit 1 -R me/workspace --body-file $T/new.md >/dev/null && echo edited")
+        self.allowed(roadmap)
+        self.allowed("[ -f x ] && echo ok\ncat <<'EOF'\nthe next step\nEOF")
+        self.allowed("if [ -f x ]; then echo ok; fi\ncat <<'EOF'\nthe next step\nEOF")
+        # a real subscript or arithmetic shift, and a test that holds a shift, still make the heredoc ambiguous
+        self.refused("[ -f x ] && a[1<<2]=5\nnpm test\n2]=5")
+        self.refused("[ 1<<2 ]\nnpm test\n2")
+        self.refused("[[ -f x ]]\na[1<<2]=5\nnpm test\n2]=5")
+        # security review of PR 445: a test that opens an expansion or a quote it does not close must not be blanked, or the guard would read a
+        # later << as a heredoc (and strip its body) where bash reads it as part of the expansion or the string and then runs the body
+        self.refused("[ ${x:- ]\n<<EOF} ]\nnpm test\nEOF}")
+        self.refused("[ $(( 1 ]\n<<2 ))\nnpm test\n2")
+        self.refused("[ $(echo ]\n<<EOF)\nnpm test\nEOF")
+        self.refused("[ \"a ]\n<<EOF\" ]\nnpm test\nEOF")
+        self.refused("[ 'a ]\n<<EOF' ]\nnpm test\nEOF")
+        self.refused("[ `echo ]\n<<EOF` ]\nnpm test\nEOF")
+        # a plain host run after a test command is still refused
+        self.refused("[ -f x ] && npm test")
+        self.refused("[ -f x ]\ncat <<'EOF'\nthe next step\nEOF\nnpm test")
+
     def test_the_ambiguous_shift_reads_a_watched_word_the_way_the_shell_joins_it(self):
         # security review of round 8: the word scan must see n""pm, \npm and NPM
         self.refused("a[1<<2]=5\nn\"\"pm test\n2]=5")
