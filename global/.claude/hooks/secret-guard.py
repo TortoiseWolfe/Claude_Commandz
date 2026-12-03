@@ -1539,6 +1539,34 @@ def _open_quote_inner(prefix):
     return prefix[start + 1:] if state else None
 
 
+_HEREDOC_OP =re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
+
+
+def _closed_quote_spans(text):
+    """(start, end) of every quoted span of text when its quote reading can be trusted, else []. Trusted means: every quote closes (an open one means the
+    parity is off, as a lone apostrophe in a heredoc body does it), no comment starts outside a span, and no heredoc operator is followed by its own
+    delimiter line (a body is in the text, and its quotes could shift the parity). A dot or source word inside such a span is an argument of a command."""
+    if re.search(r"\$['\"]", text):
+        return []  # security review of PR 443: $'..' reads \' as an escape, so its quotes pair differently from this scan
+    spans = []
+    for m in _QUOTED_OR_ESCAPED.finditer(text):
+        g = m.group()
+        if g[0] in "'\"":
+            if len(g) < 2 or g[-1] != g[0]:
+                return []
+            spans.append((m.start(), m.end()))
+    masked = _mask_quoted(text)
+    if not spans or re.search(r"(?:^|[\s;&|(])#", masked):
+        return []
+    ops = list(_HEREDOC_OP.finditer(text))
+    if masked.count("<<") != len(ops):
+        return []  # a here-string, \EOF, a partly quoted or oddly spelled delimiter: not read here (security review of PR 443)
+    for m in ops:
+        if re.search(r"^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", text[m.end():], re.M):
+            return []
+    return spans
+
+
 def _dot_sources(text, _depth=0, word=None, _dq=None):
     """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
     before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
@@ -1558,6 +1586,7 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
         text, bodies = cut_text
         if any(_dot_sources(b, _depth + 1, word, _dq) for b in bodies):
             return True
+    inside = _closed_quote_spans(text)
     for m in word.finditer(text):
         prefix = text[:m.start()]
         try:
@@ -1569,7 +1598,13 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
             # a $'..' or $".." word (where a backslash can escape a single quote) or a backtick makes the quote state ambiguous: read as a source (automated security review of PR 433)
             # a # comment or a heredoc body can hold a quote bash never reads (: # it's), and a ${..} or an unclosed $( reads its quotes by rules of its own: the
             # quote state is then not known either, so the dot reads as a source, as it did before this reading (blind review of PR 433)
-            if re.search(r"\$['\"({]|`|#|<<", prefix):
+            if re.search(r"\$['\"({]|`", prefix):
+                return True  # (a # or a heredoc that could shift the quote pairing is judged by the trust check just below, which reads them on the masked text)
+            # PR 443's trust check decides whether the quote pairing can be relied on: a dot that does not stand inside a span _closed_quote_spans trusts (an open quote, a
+            # comment, a heredoc whose body is in the text, a here-string, $'..') is read the strict way, a source, as before both PRs. A dot inside a trusted span is read as
+            # the quoted text's own script, below (PR 433), so `echo "x . y"` is an argument and `sh -c 'echo x; . ./f'` is a source. Neither PR's reading alone is used: the
+            # skip of PR 443 took every dot inside a closed quote for text, which made the second one an argument (merge of PRs 433 and 443, 2 Dec 2026).
+            if not any(s < m.start() < e - 1 for s, e in inside):
                 return True
             inner = _open_quote_inner(prefix)
             if inner is None:
