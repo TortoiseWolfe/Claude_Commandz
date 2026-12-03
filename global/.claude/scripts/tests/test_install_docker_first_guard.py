@@ -42,13 +42,21 @@ class Base(unittest.TestCase):
         self.settings.write_bytes(self.before)
         self.fake_home = self.root / "fakehome"  # the process HOME: a real one must never be touched
         self.fake_home.mkdir()
+        # A stand-in guard corpus that always passes: the real one takes minutes, and these tests are about the install steps.
+        # RealCorpusTests runs the real corpus once; the failing-corpus tests pass their own --corpus-root.
+        self.pass_root = self.root / "pass-corpus"
+        (self.pass_root / "scripts").mkdir(parents=True)
+        (self.pass_root / "scripts" / "guard_corpus_check.py").write_text(
+            'print("CORPUS PASS 1 cases")\n', encoding="utf-8")
 
-    def run_cli(self, *args, source=None):
+    def run_cli(self, *args, source=None, timeout=120):
         argv = [sys.executable, str(SCRIPT), "--home", str(self.home)]
         if source:
             argv += ["--source", str(source)]
+        if "--corpus-root" not in args:
+            argv += ["--corpus-root", str(self.pass_root)]
         env = dict(os.environ, HOME=str(self.fake_home))
-        r = subprocess.run(argv + list(args), capture_output=True, text=True, env=env, timeout=120)
+        r = subprocess.run(argv + list(args), capture_output=True, text=True, env=env, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
 
     def live(self):
@@ -174,6 +182,13 @@ class RefusalTests(Base):
         self.assertTrue(self.last(out).startswith("FAIL"))
         self.assertFalse(self.settings.exists())
         self.assertFalse((self.home / "hooks" / "docker-first-guard.py").exists())
+
+    def test_the_real_guard_corpus_passes_and_the_install_goes_ahead(self):
+        # The one test that runs the real corpus against this repo's guards, as a live install does.
+        code, out, _ = self.run_cli("--corpus-root", str(HERE.parents[1]), timeout=900)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.last(out).startswith("PASS"), out)
+        self.assertEqual(entry_count(self.live()), 1)
 
     def test_a_failing_guard_corpus_changes_no_file_and_no_setting(self):
         fake = self.root / "fakeroot"
