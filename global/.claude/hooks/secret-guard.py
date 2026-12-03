@@ -3155,7 +3155,7 @@ _SPECIAL_VARS = frozenset({"UID", "EUID", "PPID", "GROUPS", "BASHPID", "SECONDS"
 _URL_VALUE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9_./:@%+-]+")
 
 
-def _literal_path_vars(bare, home=None):
+def _literal_path_vars(bare, home=None, mktemp_names=None):
     """Variables that the command assigns exactly once, to a literal absolute path (no glob character, no expansion, no ~, no . or .. part, not HOME or another name
     the shell sets or reads itself: _SPECIAL_VARS holds PWD, OLDPWD, UID, EUID, PPID, GROUPS and the like) or to a web address (a plain word, never a folder: _cd_folders turns a cd to one down), and never changes another way (+=, read, for, mapfile, printf -v, declare -n, unset, export -n). bare is the command without its quotes.
     home: the home folder to read a leading ~/ as (hub case 8, 30 Nov 2026: L=~/.claude/scripts/lane.sh; $L --send ...), given only when the command does not
@@ -3187,6 +3187,40 @@ def _literal_path_vars(bare, home=None):
         if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
             continue
         result[name] = value
+    # (2 Dec 2026, review-399's install test: mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos ...; }; HOME=$H bash ... was refused as the token folder because the
+    # function armed the wide check and $H could not be read. A variable assigned once from mktemp -d whose template, or whose -p folder, is a literal absolute path is a
+    # new empty folder DIRECTLY inside that literal folder, whatever name mktemp picks, so it is read as DIR/<template with its X's>: the word is then judged as that
+    # absolute path, and a literal folder that is, or links into, the token folder still refuses. mktemp with no literal folder ($TMPDIR is read) is never read this way.)
+    for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=\$\(\s*mktemp\s+([^()`;&|<>]*)\)", bare):
+        name = m.group(1)
+        if counts.get(name) != 1 or name == "HOME" or name in _SPECIAL_VARS:
+            continue
+        args = m.group(2).split()
+        if args.count("-d") != 1:
+            continue
+        rest = [a for a in args if a != "-d"]
+        folder, template = None, None
+        if len(rest) >= 2 and rest[0] == "-p":
+            folder, template = rest[1], (rest[2] if len(rest) == 3 else "tmp.XXXXXXXXXX")
+            if len(rest) > 3 or "/" in template:
+                continue
+        elif len(rest) == 1 and not rest[0].startswith("-"):
+            folder, _, template = rest[0].rpartition("/")
+            if not folder.startswith(("/", "$")):
+                continue
+        else:
+            continue
+        folder = _LITERAL_VAR.sub(lambda mm: result.get(mm.group(1) or mm.group(2), mm.group(0)), folder)
+        if not folder.startswith("/") or re.search(r"[*?\[\]{}$`~\\!]", folder) or any(part in (".", "..") for part in folder.split("/")):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_.-]*X{3,}", template) or template in (".", ".."):
+            continue
+        n = re.escape(name)
+        if re.search(rf"(?<!\w){n}(?:\+=|\[)|\b(?:read|mapfile|readarray|getopts|unset)\b[^;&|\n]*(?<!\w){n}(?!\w)|\b(?:for|select)\s+(?:{n}(?!\w)|\(\([^;&|\n]*(?<!\w){n}(?!\w))|-v\s*{n}(?!\w)|\b(?:declare|typeset|local|export)\b[^;&|\n]*\s-\w*n", bare):
+            continue
+        result[name] = folder.rstrip("/") + "/" + template
+        if mktemp_names is not None:
+            mktemp_names.add(name)
     return result
 
 
@@ -4629,8 +4663,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # 1 Dec 2026, the last refused rows: the same holds when every cd of the text is to a literal folder (_cd_folders): a second cd, one in a subshell, `cd $W` after W=/abs.
     # A relative word is then judged from every folder the cds can leave the shell in and from the payload's own (a cd can fail), never as an unplaced move.
     home_trusted = not (re.search(r"(?<![$\w{])HOME(?!\w)", bare) or re.search(BUILT_NAME, bare))  # HOME= or export HOME or a built name: $HOME is not the folder it was
-    literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None)
-    cd_info = _cd_folders(bare, cmd, literal_vars, os.path.expanduser("~") if home_trusted else None)
+    mktemp_names = set()  # the variables of literal_vars that hold a new folder from mktemp -d (only read at the front of a command word, see _read_vars)
+    literal_vars = _literal_path_vars(bare, os.path.expanduser("~") if home_trusted else None, mktemp_names)
+    cd_info =_cd_folders(bare, cmd, literal_vars, os.path.expanduser("~") if home_trusted else None)
     mover_text = bare
     if cd_info:
         pieces, last = [], 0
@@ -4663,6 +4698,10 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
         def _read_vars(text):
             text = _LITERAL_VAR.sub(lambda m: literal_vars.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
             text = _LITERAL_VAR.sub(lambda m: inert.get(m.group(1) or m.group(2), m.group(0)) if (m.group(1) or m.group(2)) in lead_names else m.group(0), text)
+            # (2 Dec 2026, mktemp row: a word that starts with $H/ or ${H}/ is a path, never the word cd, whether the variable holds the folder or is still empty, so a mktemp -d
+            # variable assigned inside a function (not in the leading block above) is read as its folder at the FRONT of a word, and nowhere else: a bare $H could be empty)
+            if mktemp_names:
+                text = re.sub(r"^\$(?:\{(\w+)\}|(\w+))(?=/)", lambda m: literal_vars[m.group(1) or m.group(2)] if (m.group(1) or m.group(2)) in mktemp_names else m.group(0), text)
             if cd_info:  # $PWD starts with a / and is never the word cd (a text that sets PWD never has a placed cd: _cd_folders returns None)
                 text = re.sub(r"\$(?:PWD(?!\w)|\{PWD\})", "/pwd", text)
             return text

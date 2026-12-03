@@ -6268,5 +6268,69 @@ class RuleGDotInsideQuotesNeedsATrustedQuotePairing(unittest.TestCase):
                 self.assertTrue(sg._dot_sources(text), text)
 
 
+class RuleGMktempFolderUnderALiteralFolder(Base):
+    """2 Dec 2026, review-399's install test of go-tools.sh (the hub's mktemp row): mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos ...; }; ... HOME=$H bash ...
+    was refused as the mail token's folder, because the function definition armed the wide glob check and $H could not be read. A variable assigned once from
+    mktemp -d whose template, or whose -p folder, is a literal absolute path is a new empty folder directly inside that folder, so it is read as that path. A mktemp
+    with no literal folder (it reads $TMPDIR), a folder that is or reaches the token folder, a .. part and a variable that is assigned again stay refused."""
+
+    def setUp(self):
+        self._old_home = os.environ.get("HOME")
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self._home_dir.name)
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, "scratchpad"))
+        os.makedirs(os.path.join(self.home, ".config/afa/gmail"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": self.home + "/repos"})
+
+    MK = ('S=@FH@/scratchpad; R=@FH@/repos/proj; mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos $H/.claude/hooks $H/.claude/scripts $H/.claude/state/c6; '
+          'ln -s $R $H/repos/proj; cp ~/.claude/state/c6/go-tools.sh $H/.claude/state/c6/; '
+          'git -C $R show $1:global/.claude/hooks/docker-first-guard.py > $H/.claude/hooks/docker-first-guard.py; '
+          'git -C $R show $1:global/.claude/scripts/docker-heavy.sh > $H/.claude/scripts/docker-heavy.sh; chmod 755 $H/.claude/scripts/docker-heavy.sh; }\n')
+
+    def test_the_hubs_throwaway_home_install_test_is_allowed(self):  # rebuilt from the refused text kept in the review-399 lane folder
+        cmd = (self.MK + "mk da5e6ba; HOME=$H bash $H/.claude/state/c6/go-tools.sh ab9d978; "
+               "for f in hooks/docker-first-guard.py scripts/docker-heavy.sh; do git -C $R show ab9d978:global/.claude/$f | cmp -s - $H/.claude/$f && echo \"  $f\"; done; "
+               "stat -c '%a %n' $H/.claude/scripts/docker-heavy.sh; ls $H/.claude/state/backups; ls -a $H/.claude/hooks $H/.claude/scripts\n"
+               "mk ab9d978; HOME=$H bash $H/.claude/state/c6/go-tools.sh da5e6ba | tail -2")
+        self.assertIsNone(self.run_case(cmd))
+
+    def test_the_forms_of_mktemp_under_a_literal_folder_are_allowed(self):
+        for label, assign in (("template", 'H=$(mktemp -d "$S/home-XXXXXX")'), ("template, no quotes", "H=$(mktemp -d $S/home-XXXXXX)"),
+                              ("literal template", "H=$(mktemp -d @FH@/scratchpad/home-XXXXXX)"), ("-p folder", "H=$(mktemp -d -p $S)"),
+                              ("-p folder and name", "H=$(mktemp -d -p $S home-XXXXXX)"), ("-d after the template", 'H=$(mktemp "$S/home-XXXXXX" -d)')):
+            with self.subTest(label):
+                cmd = "S=@FH@/scratchpad; mk() { " + assign + "; mkdir -p $H/repos; ls $H/repos; }; mk; HOME=$H bash $H/s.sh"
+                self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_a_folder_that_is_not_a_new_literal_one_stays_refused(self):
+        tok = "@FH@/.config/afa/gmail"
+        for label, cmd in (("no folder, $TMPDIR is read", 'mk() { H=$(mktemp -d); mkdir -p $H/repos; }; mk; HOME=$H bash $H/s.sh'),
+                           ("a variable folder that is not literal", 'mk() { H=$(mktemp -d "$S/home-XXXXXX"); mkdir -p $H/repos; }; mk; HOME=$H bash $H/s.sh'),
+                           ("the token folder itself", "S=%s; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); mkdir -p $H/repos; }; mk; ls $S/../gmail/*; HOME=$H bash $H/s.sh" % tok),
+                           ("a .. part in the template", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/../.config/afa/gmail/home-XXXXXX"); mkdir -p $H/repos; }; mk; cat $H/../token.json'),
+                           ("a .. part in the -p folder", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d -p $S/..); ls $H/../.config/afa/gmail; }; mk'),
+                           ("the variable is assigned again", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); H=@FH@/.config/afa/gmail; mkdir -p $H/repos; }; mk; cat $H/token.json'),
+                           ("the variable is read in", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); read H; mkdir -p $H/repos; }; mk; HOME=$H bash $H/s.sh; cat $H/token.json'),
+                           ("a .. walk out of the new folder to the token file", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); }; mk; cat $H/../../.config/afa/gmail/token.json'),
+                           ("the same walk with a script run from the new folder", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); echo $1:a/b; }; mk x; bash $H/s.sh; cat $H/../../.config/afa/gmail/token.json'),
+                           ("a bare variable as the command word, built by the function", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX"); }; $H cd @FH@/.config/afa/gmail; cat token.json'),
+                           ("a plain read of the token folder","S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk; cat %s/token.json" % tok),
+                           ("a python heredoc that reads the token folder", "S=@FH@/scratchpad; H=$(mktemp -d \"$S/home-XXXXXX\"); python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
+            with self.subTest(label):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+
 if __name__ == "__main__":
     unittest.main()
