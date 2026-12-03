@@ -95,6 +95,11 @@ def case_cwd(home, case):
 
 def run_hook(home, hook_path, case):
     """The hook's exit code, or the word 'timeout' or 'crash'. The case's command goes in as text on stdin only."""
+    return run_hook_detail(home, hook_path, case)[0]
+
+
+def run_hook_detail(home, hook_path, case):
+    """(code, first stderr line): the one hook runner. The code is the exit code, or the word 'timeout' or 'crash'."""
     cwd = case_cwd(home, case)
     if cwd is None:
         raise ValueError("cwd outside the made-up home")
@@ -106,10 +111,11 @@ def run_hook(home, hook_path, case):
         r = subprocess.run([sys.executable, "-I", str(hook_path)], input=payload, capture_output=True, text=True,
                            timeout=TIMEOUT, cwd=str(home), env=env)
     except subprocess.TimeoutExpired:
-        return "timeout"
+        return "timeout", ""
     except OSError:
-        return "crash"
-    return r.returncode
+        return "crash", ""
+    lines = (r.stderr or "").strip().splitlines()
+    return r.returncode, (lines[0] if lines else "")
 
 
 def run_all(home, root, case):
