@@ -93,6 +93,9 @@ class CopyLoopWithChecksums(base.Fixture):
                            ("case arm with a quoted pattern holding a space", "case a in 'a b') rm -rf %s;; esac" % wall),
                            ("function name with ::", "std::rm () { rm -rf %s; }; std::rm" % wall),
                            ("a quoted redirect target holding a space", ">\"/tmp/a b\" rm -rf %s" % wall),
+                           ("third review: a redirect glued to do", "for f in a; do>/dev/null rm -rf %s; done" % wall),
+                           ("third review: a case arm with a leading parenthesis", "case a in (b) :;; (a) rm -rf %s;; esac" % wall),
+                           ("third review: a redirect target with an escaped space", ">/tmp/a\\ b rm -rf %s" % wall),
                            # security notice on 79e435b: other spellings of a wrapper that moves the working folder
                            ("coproc and /usr/bin/env -C", "coproc /usr/bin/env -C %s rm -rf new.py" % wall),
                            ("coproc and env -iC", "coproc env -iC %s rm -rf new.py" % wall),
