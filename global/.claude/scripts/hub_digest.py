@@ -310,6 +310,45 @@ def report_first_line(path, limit=140):
     return one_line(fallback, limit)
 
 
+_MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_DAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+_WD = r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?"
+LATER_DATE_FLAG = "[date is the lane's plan, not Jonathan's; check it against his ask before relaying]"
+
+
+def later_date(line, now):
+    """True when a lane report's line 1 names a finish day or date LATER than today: 'Mon 7 Dec', 'Dec 10', '2026-12-09', '12/8',
+    'by Friday', 'tomorrow', 'next week'. Today's own date and past dates are not flagged. 2 Dec 2026: band-review's 'Mon 7 Dec' was relayed
+    as settled when Jonathan's words were 'we need them all done tonight'. A bare weekday counts only after by, until, till, on, before, due,
+    ETA, done, ready, finish or lands, and only when it is not today's weekday ('sat idle' and 'Monitor' are no dates)."""
+    today = now.date()
+    text = line or ""
+    if re.search(r"\b(tomorrow|next (week|month))\b", text, re.I):
+        return True
+    dates = []
+    for m in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
+        dates.append((int(m[1]), int(m[2]), int(m[3])))
+    for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})\b(?!/)", text):
+        dates.append((today.year, int(m[1]), int(m[2])))
+    for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + _MON + r"(?![a-z])", text, re.I):
+        dates.append((today.year, _MONTHS[m[2].lower()], int(m[1])))
+    for m in re.finditer(r"\b" + _MON + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b", text, re.I):
+        dates.append((today.year, _MONTHS[m[1].lower()], int(m[2])))
+    for y, mo, d in dates:
+        try:
+            if datetime(y, mo, d).date() > today:
+                return True
+        except ValueError:
+            continue
+    for m in re.finditer(r"\b(?:by|until|till|on|before|due|ETA|done|ready|finish(?:es|ed)?|lands?)\s+" + _WD + r"\b", text, re.I):
+        if m[1].lower() not in _DAYS or not m[0].split()[-1][0].isupper():
+            continue
+        if _DAYS[m[1].lower()] != today.weekday():
+            return True
+    return False
+
+
 def lane_reports(lanes_dir, now, hours):
     """-> [(mtime, lane name, first line)] newest first, for report.md or fresh handoff.md files."""
     out = []
@@ -1458,7 +1497,8 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
     sections.append(spend_section(spend))
 
     reps = lane_reports(lanes_dir, now, report_hours)
-    rl = [scrub(f"- {mt.strftime('%a %-I:%M %p')} {name}: {one_line(first, 105) or 'report written'}") for mt, name, first in reps[:8]]
+    rl = [scrub(f"- {mt.strftime('%a %-I:%M %p')} {name}: {one_line(first, 105) or 'report written'}"
+                + (" " + LATER_DATE_FLAG if later_date(first, now) else "")) for mt, name, first in reps[:8]]
     if len(reps) > 8:
         rl.append(f"- and {len(reps) - 8} more reports in the last {report_hours} h")
     sections.append((f"Lane reports, last {report_hours} h (first line; the file has the rest)", rl or ["- none"]))
