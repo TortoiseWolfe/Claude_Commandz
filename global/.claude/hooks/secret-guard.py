@@ -5687,8 +5687,10 @@ def prints_sensitive(cmd):
 # Blind and automated reviews of 629f1b7: a letter or a dot written in the format is printed as written, so `tok$(date +en).json` spelled `token.json` and `+..` printed
 # a parent folder. The format may hold only conversions that print digits (and the sign of %z), with `-`, `:`, `_` and digits written between them, and it is required:
 # a bare `date` prints words and spaces. Nothing here can print a letter, a dot, a slash or a space.
-_DATE_FORMAT = r"\s+\+(?:[0-9:_-]|%[YymdHMSjsUWuwIGgNTFRz])+"
-_PLAIN_DATE_SUBST = re.compile(r"\$\(\s*date(?:\s+-u)?" + _DATE_FORMAT + r"\s*\)|`\s*date(?:\s+-u)?" + _DATE_FORMAT + r"\s*`")
+# Only spaces and tabs may stand inside the substitution (a newline ends a command in bash), and the format's own `-` `:` `_` are kept when it is written out (a
+# dash makes a range and colons a class inside a glob bracket), each conversion becoming a 0. (Second blind review of 629f1b7.)
+_DATE_FORMAT = r"[ \t]+\+((?:[0-9:_-]|%[YymdHMSjsUWuwIGgNTFRz])+)"
+_PLAIN_DATE_SUBST = re.compile(r"\$\([ \t]*date(?:[ \t]+-u)?" + _DATE_FORMAT + r"[ \t]*\)|`[ \t]*date(?:[ \t]+-u)?" + _DATE_FORMAT + r"[ \t]*`")
 # a file named date written or linked anywhere (a path word, an assignment, a redirect target, or the target of a copy, move, link, install, download or tee)
 _DATE_PLANTED = re.compile(r"[/=]date(?![\w-])|>\s*date(?![\w-])|(?<![\w.-])(?:cp|mv|ln|install|tee|curl|wget|rsync|dd|ditto)\b[^\n;&|]*(?<![\w.-])date(?![\w-])")
 
@@ -5710,7 +5712,9 @@ def _blank_plain_date(cmd):
         before = cmd[m.start() - 1] if m.start() else " "
         after = cmd[m.end()] if m.end() < len(cmd) else " "
         edge = " \t\n;&|(){}<>=\"'"  # (a quote or an equals sign also stands at a word's edge: "$(date +%H)", x=$(date +%s))
-        return m.group(0) if before in edge and after in edge else "0"
+        if before in edge and after in edge:
+            return m.group(0)
+        return re.sub(r"%.", "0", m.group(1) or m.group(2))  # (%H-%M is written 0-0: the format's own literal characters stay)
 
     norm = _PLAIN_DATE_SUBST.sub(blank, cmd)
     if norm == cmd or _path_shadows_tool() or _path_shadows_tool({"date"}):  # (a date planted ahead of the system one by an earlier call)

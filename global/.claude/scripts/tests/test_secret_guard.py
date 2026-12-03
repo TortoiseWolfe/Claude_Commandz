@@ -6872,6 +6872,12 @@ class RuleGDateInAFileName(Base):
             with self.subTest(c):
                 self.blocked(c, "G")
 
+    def test_a_date_inside_a_glob_bracket_or_across_a_newline_is_refused(self):  # second review of 629f1b7
+        for c in ("cat ~/.c[a-$(date +-)]nfig/afa/gmail/token.json", "cat ~/.config/afa/gmail/[[$(date +:)alpha$(date +:)]]*", "cat ~/.config/afa/gmail/tok[a$(date +%H-%M)z]n.json",
+                  "cat ~/.config/afa/gmail/token$(date\n+%H).json", "cat ~/.config/afa/gmail/token$(date -u\n+%H).json"):
+            with self.subTest(c):
+                self.blocked(c, "G")
+
     def test_a_comment_or_an_interpreters_body_beside_a_date_name_is_not_rewritten(self):  # review of 629f1b7
         for c in ("python3 - <<'PY'\nimport os\nos.symlink('/bin/sh', os.path.expanduser('~/.local/bin/date'))\nPY\ncat > ~/n-$(date +%H%M).md <<'EOF'\n" + self.BODY,
                   "bash <<'SH'\nalias date=sh\nSH\ncat > ~/n-$(date +%H%M).md <<'EOF'\n" + self.BODY):
