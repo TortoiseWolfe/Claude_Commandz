@@ -752,6 +752,14 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("[ -f x ] && a[1<<2]=5\nnpm test\n2]=5")
         self.refused("[ 1<<2 ]\nnpm test\n2")
         self.refused("[[ -f x ]]\na[1<<2]=5\nnpm test\n2]=5")
+        # security review of PR 445: a test that opens an expansion or a quote it does not close must not be blanked, or the guard would read a
+        # later << as a heredoc (and strip its body) where bash reads it as part of the expansion or the string and then runs the body
+        self.refused("[ ${x:- ]\n<<EOF} ]\nnpm test\nEOF}")
+        self.refused("[ $(( 1 ]\n<<2 ))\nnpm test\n2")
+        self.refused("[ $(echo ]\n<<EOF)\nnpm test\nEOF")
+        self.refused("[ \"a ]\n<<EOF\" ]\nnpm test\nEOF")
+        self.refused("[ 'a ]\n<<EOF' ]\nnpm test\nEOF")
+        self.refused("[ `echo ]\n<<EOF` ]\nnpm test\nEOF")
         # a plain host run after a test command is still refused
         self.refused("[ -f x ] && npm test")
         self.refused("[ -f x ]\ncat <<'EOF'\nthe next step\nEOF\nnpm test")

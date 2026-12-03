@@ -129,7 +129,12 @@ SHIFT_OP = re.compile(r"(?<!<)<<(?!<)")
 # blank, close with a blank and ], and hold no [ ] or < (a shift or a subscript inside it stays a context). 2 Dec 2026, peer-inbox line 370:
 # the bare [ in SHIFT_CONTEXT made every heredoc after a test "ambiguous", and the word next in a heredoc's text then refused a roadmap edit.
 # Group 1 is the text kept in front of the test.
-TEST_COMMAND = re.compile(r"((?:^|[;&|{\n]|\b(?:if|then|elif|else|while|until|do))[ \t]*)\[[ \t][^\[\]<\n]*[ \t]\]", re.M)
+# Inside it only plain words and balanced quotes count: no ( ) { } ` or backslash, no $( ${ $[ expansion opener, and a quote must close on the same
+# line, so a test can never hide an unclosed expansion or quote that swallows the next line (security review of this change: [ ${x:- ]\n<<EOF} ]).
+_TEST_WORD = r"""[^\[\]<\n(){}"'`\\$]|\$(?![{(\[])"""
+TEST_COMMAND = re.compile(
+    r"((?:^|[;&|{\n]|\b(?:if|then|elif|else|while|until|do))[ \t]*)\[[ \t](?:" + _TEST_WORD + r"""|"(?:[^"\n\\`$]|\$(?![{(\[]))*"|'[^'\n]*')*[ \t]\]""",
+    re.M)
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
