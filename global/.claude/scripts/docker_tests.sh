@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# docker_test.sh RECIPE WORKTREE WORKDIR OUTFILE TESTPATH...: run a repo's tests in a throwaway Docker container and print three lines.
+# docker_tests.sh RECIPE WORKTREE WORKDIR OUTFILE TESTPATH...: run a repo's tests in a throwaway Docker container and print three lines.
 #
 # Use when: you would otherwise type a long "docker run ... sh -c '...'" line, or one with a shell variable, to run a worktree's tests. This is one
 # plain command with literal absolute paths, so the guards read it as the routine job it is. The recipe text is fixed in this file; the test paths
@@ -8,7 +8,7 @@
 # Limit: python-pytest cannot run tests that enter the closed room (this repo's scripts/tests, through its conftest.py). For those, use CI
 # until the unprivileged-namespace recipe lands.
 #
-# Usage: docker_test.sh python-pytest /abs/path/to/worktree rel/workdir /tmp/claude-UID/.../out.txt tests/test_x.py [more paths]
+# Usage: docker_tests.sh python-pytest /abs/path/to/worktree rel/workdir /tmp/claude-UID/.../out.txt tests/test_x.py [more paths]
 #   RECIPE    only python-pytest for now (python:3.12-slim, git and pytest installed quietly, an empty /box as TMPDIR).
 #   WORKTREE  absolute, no symlink, one level under $HOME/repos/.worktrees/ (a worktree only, never a main checkout). Mounted read-only at /repo.
 #   WORKDIR   relative folder inside WORKTREE. TESTPATH: relative, letters digits _ . / : - only, no .. segment, no leading / or -.
@@ -35,7 +35,7 @@ relative_ok() {
   esac
 }
 
-[ "$#" -ge 5 ] || refuse "usage: docker_test.sh RECIPE WORKTREE WORKDIR OUTFILE TESTPATH..."
+[ "$#" -ge 5 ] || refuse "usage: docker_tests.sh RECIPE WORKTREE WORKDIR OUTFILE TESTPATH..."
 recipe=$1
 worktree=$2
 workdir=$3

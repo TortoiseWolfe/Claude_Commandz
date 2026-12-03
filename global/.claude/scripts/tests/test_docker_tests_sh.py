@@ -1,4 +1,4 @@
-"""Tests for docker_test.sh: one plain command that runs a worktree's tests in a throwaway container.
+"""Tests for docker_tests.sh: one plain command that runs a worktree's tests in a throwaway container.
 
 A fake docker and a fake timeout sit first on PATH and record their argv, one argument a line, so no container ever starts.
 HOME is a fresh temp folder holding repos/.worktrees/demo/global/.claude/scripts.
@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tmpdirs import fresh_dir  # noqa: E402
 
-SCRIPT = Path(__file__).resolve().parent.parent / "docker_test.sh"
+SCRIPT = Path(__file__).resolve().parent.parent / "docker_tests.sh"
 UID = os.getuid()
 
 FAKE_DOCKER = """#!/bin/bash
