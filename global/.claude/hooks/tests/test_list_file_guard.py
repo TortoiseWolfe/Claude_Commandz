@@ -279,6 +279,8 @@ class TestMergeScriptBash:
         "cp /tmp/evil '>' ~/.claude/scripts/{n}",
         "cp /tmp/evil \"2>&1\" ~/.claude/scripts/{n}",
         "rsync -a /tmp/evil '#' ~/.claude/scripts/{n}",
+        # A remote destination cannot be placed, so a copy of a merge script to host:path is refused.
+        "rsync -a ~/.claude/scripts/{n} backup-host:/srv/backup/",
         "rsync -a /tmp/evil ~/.claude/scripts/{n} > /dev/null",
         "rsync -a /tmp/evil ~/.claude/scripts/{n} 2>&1",
         "rsync -a /tmp/evil localhost:$HOME/.claude/scripts/{n}",

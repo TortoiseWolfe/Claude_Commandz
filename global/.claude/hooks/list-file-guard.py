@@ -704,8 +704,24 @@ def commands_in(tokens):
     return found
 
 
+REMOTE_WORD = re.compile(r"^(?:rsync://[^/]+/|[^/~.\-$:][^/:]*:)(.+)$")
+
+
 def script_named(word, bases, dots):
-    """(name, exact): the merge script this word names, or could name through a wildcard, from any base folder; else None."""
+    """(name, exact): the merge script this word names, or could name through a wildcard, from any base folder; else None.
+
+    An rsync host:path word (localhost:/home/x/.claude/scripts/f writes a local file) or rsync://host/module/path word
+    is also read by the path after the host. The host may be this machine under another name and a daemon module can
+    map anywhere, so a path whose last part is a merge script's name counts as naming it."""
+    m = REMOTE_WORD.match(word)
+    if m:
+        if os.path.basename(m.group(1)) in SCRIPT_NAMES:
+            return os.path.basename(m.group(1)), True
+        return _script_named(m.group(1), bases, dots) or _script_named(word, bases, dots)
+    return _script_named(word, bases, dots)
+
+
+def _script_named(word, bases, dots):
     word = expand(word)
     if not word or word.startswith(SUB):
         return None
