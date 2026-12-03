@@ -2269,8 +2269,9 @@ def _cd_only_to_plain_folders(text, flat_text, path_dirs):
             return False
         if not os.path.isdir(target) or not os.access(target, os.X_OK):
             return False
-        if os.path.realpath(target) in path_dirs:
-            return False
+        real = os.path.realpath(target)
+        if any(d == real or d.startswith(real.rstrip("/") + "/") for d in path_dirs):
+            return False  # the folder is a PATH folder, or holds one: a write by a relative name (cat > bin/cat) after the cd could plant a tool there
     return True
 
 

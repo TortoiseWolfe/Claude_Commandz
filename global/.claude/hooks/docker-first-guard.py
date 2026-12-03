@@ -878,8 +878,12 @@ def check_dollar_paren(command, cwd, exemptions):
 # memory-index line `- [Title](file.md) - ...` this way). 3 Dec 2026: the [ in that quoted text counted as an array subscript for a later <<'PY', and
 # the word next in the prose then refused a hub call that ran no project code. Only LEADING lines of that shape are blanked in shift_ambiguous: bash
 # is surely in command state there (no earlier alias, open quote or comment), the line closes every quote it opens, and echo runs nothing.
-_ECHO_WORD = r"[A-Za-z0-9_./:@%+,=~-]+"
-_PLAIN_ECHO_LINE = re.compile(r"[ \t]*echo(?:[ \t]+(?:-[neE]+|" + _ECHO_WORD + "|" + _PLAIN_DQ + "|" + _PLAIN_SQ + r"))*(?:[ \t]*>>?[ \t]*" + _ECHO_WORD + r")?[ \t]*(?:\n|\Z)")
+_ECHO_WORD = r"[A-Za-z0-9_./:@%+,=~-]+(?![A-Za-z0-9_./:@%+,=~-])"
+# A $name in the quoted text takes ALL its letters ((?!\w)), and an echo flag is just a word: with two ways to read the same letters (the old -[neE]+ beside the
+# word pattern, a $name that could stop early and hand its tail to the next character) a line that failed to match late cost 2^k steps, the hook ran past its
+# timeout, and a timeout lets the command run (blind review of row C, 3 Dec 2026).
+_ECHO_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*(?!\w))*"'
+_PLAIN_ECHO_LINE = re.compile(r"[ \t]*echo(?:[ \t]+(?:" + _ECHO_WORD + "|" + _ECHO_DQ + "|" + _PLAIN_SQ + r"))*(?:[ \t]*>>?[ \t]*" + _ECHO_WORD + r")?[ \t]*(?:\n|\Z)")
 
 
 def _blank_leading_echo_lines(text):
@@ -902,6 +906,8 @@ def shift_ambiguous(text):
     # message command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
     # command state (message_owner and simple_prefix), so a quote cannot belong to an alias, a comment or a string left open.
     text = text.replace("\\\n", "")
+    if "<<" not in text:
+        return False  # no << to read as a shift or a heredoc: nothing is ambiguous (and the echo reading below never runs on an ordinary command)
     text = _blank_leading_echo_lines(text)
     head, newline, rest = text.partition("\n")
     p = head.find("$(")

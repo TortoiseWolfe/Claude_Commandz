@@ -1822,6 +1822,19 @@ class RuleGNoteAfterAPlainCd(Base):
                   "cd /tmp && cd %s && n=cat && cat > $n <<'EOF'\nit's\nEOF" % self.bin, "cd /usr/bin && n=cat && cat > $n <<'EOF'\nit's\nEOF"):
             self.blocked(c, "G")
 
+    def test_a_cd_into_a_folder_that_holds_a_path_folder_keeps_the_strict_reading(self):
+        # security review of the fix: a relative write after the cd (cat > bin/cat) lands in a PATH folder below the cd folder
+        below = os.path.join(self.plain, "bin")
+        os.makedirs(below)
+        with mock.patch.dict(os.environ, {"PATH": below + ":/usr/local/bin:/usr/bin:/bin"}):
+            self.blocked("cd %s && cat > bin/cat <<'EOF'\nit's\nEOF" % self.plain, "G")
+            path_dirs = {below}
+            above = "cd %s && cat > $n <<'EOF'" % self.plain
+            self.assertFalse(sg._cd_only_to_plain_folders(above, above, path_dirs))
+            sibling = "cd %s && cat > $n <<'EOF'" % os.path.join(self.bin, "bin-folder-x")
+            os.makedirs(os.path.join(self.bin, "bin-folder-x"))
+            self.assertTrue(sg._cd_only_to_plain_folders(sibling, sibling, path_dirs))  # a name that merely starts the same is not above it
+
     def test_a_cd_that_is_not_a_plain_literal_folder_keeps_the_strict_reading(self):
         for c in ("cd - && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd .. && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd && n=cat && cat > $n <<'EOF'\nit's\nEOF",
                   "cd ~ && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd $D && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd /tmp/../usr/bin && n=cat && cat > $n <<'EOF'\nit's\nEOF",

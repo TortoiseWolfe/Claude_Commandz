@@ -787,6 +787,18 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         self.refused("echo \"- [A](a.md) - x\" >> m.md\nbash <<'EOF'\nnpm test\nEOF")
         self.refused("echo \"- [A](a.md) - x\" >> m.md\npython3 -I - <<'PY'\nPY\nnpx vite")
 
+    def test_a_long_echo_line_that_fails_to_match_late_is_read_in_linear_time(self):
+        # blind review of row C, 3 Dec 2026: `echo -n -n ... ;npm test` (24 flags 3.8 s, doubling per flag) and `echo "$aaaaaaaaaa$aaaaaaaaaa..." ;npm test`
+        # (8 names 21 s) backtracked exponentially, and the hook's timeout lets the command run. Each must be refused, and quickly.
+        import time
+        for command in ("echo " + "-n " * 40 + ";npm test", 'echo "' + ("$" + "a" * 12) * 6 + '" ;npm test',
+                        'echo "' + ("$" + "a" * 10) * 12 + '" ;npm test', "echo " + "-n " * 40 + "\ncat <<'EOF'\nthe next step\nEOF\n;npm test"):
+            start = time.monotonic()
+            self.refused(command)
+            self.assertLess(time.monotonic() - start, 3.0, command[:60])
+        # an echo flag is just a word: the plain echo line is still blanked with flags and with $names in its text
+        self.allowed("echo -n -e \"- [A](a.md) - $x next\" >> m.md\ncat <<'EOF'\nthe next step\nEOF")
+
     def test_the_ambiguous_shift_reads_a_watched_word_the_way_the_shell_joins_it(self):
         # security review of round 8: the word scan must see n""pm, \npm and NPM
         self.refused("a[1<<2]=5\nn\"\"pm test\n2]=5")

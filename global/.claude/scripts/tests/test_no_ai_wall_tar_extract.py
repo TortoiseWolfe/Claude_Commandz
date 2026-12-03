@@ -72,6 +72,18 @@ class TarExtractIsNotASearch(base.Fixture):
                     "tar -xf a.tar --to-command=rg ."):
             self.refused(cmd, self.tmp)
 
+    def test_program_running_letters_and_abbreviated_long_options_keep_tar_a_search(self):
+        """Security review of the fix (3 Dec 2026): the old-style first word (tar xIf PROG a.tar) and any word after the operand (an abbreviated long option such as
+        --to-com or --use-compress, or a short bundle with an I or F in it) are read like the dash branch and the known-safe lists, not by a name regex alone."""
+        d = os.path.dirname(self.pfile)
+        for cmd in ("tar xIf 'rg . %s' a.tar" % d, "tar xFf 'rg . %s' a.tar" % d, "tar xfI a.tar 'rg . %s'" % d,
+                    "tar -x member --to-com='rg . %s'" % d, "tar -x member --use-compress='rg . %s'" % d, "tar -x member --checkpoint-act=exec='rg . %s'" % d,
+                    "tar -x member --info-s='rg . %s'" % d, "tar -x member -xI'rg . %s'" % d, "tar -x member -F'rg . %s'" % d, "tar -x member -xvF/bin/sh ."):  # a search needs a root to read: the helper's False is what makes the "." one
+            self.refused(cmd, self.tmp)
+        # an operand followed by words on the known-safe lists is still an extract
+        for cmd in ("tar -xf a.tar member --verbose --strip-components=1 -C %s", "tar -x member --gzip -v -f a.tar -C %s"):
+            self.allowed(cmd % self.p("scratch/out"), self.tmp)
+
     def test_other_recursive_readers_beside_an_extract_are_still_refused(self):
         for cmd in ("tar -xf a.tar -C %s; grep -r x ." % self.p("scratch"), "tar -xf a.tar && rg x", "tar -xf a.tar; tar -cf o.tar .", "tar -xf a.tar; cp -r . %s" % self.p("scratch"),
                     "git archive HEAD t | tar -x -C %s | grep -r x ." % self.p("scratch")):
@@ -90,7 +102,8 @@ class TarExtractIsNotASearch(base.Fixture):
             got = []
             self.assertTrue(f(words, got), words)
             self.assertEqual(got, vals, words)
-        for words in ([], ["-c"], ["-xc"], ["-t"], ["xt"],["--create"], ["-f", "a.tar", "."], ["-x%"], ["--bad_opt", "-x"]):
+        for words in ([], ["-c"], ["-xc"], ["-t"], ["xt"],["--create"], ["-f", "a.tar", "."], ["-x%"], ["--bad_opt", "-x"], ["xIf", "p", "a"], ["xFf", "p", "a"],
+                      ["-x", "m", "--to-com=p"], ["-x", "m", "--newname"], ["-x", "m", "-xIp"], ["-x", "m", "-F/bin/sh"]):
             self.assertFalse(f(words), words)
 
 

@@ -3609,6 +3609,8 @@ def _tar_only_extracts(rest, vals=None):
                     break
         elif k == 0 and w.isalpha():
             # old style: `tar xzf a.tar` (letters without a dash, as the first word); an f or C in it takes the words after, in order
+            if "I" in w or "F" in w:
+                return False  # tar xIf PROG a.tar: the same program-running letters as the dash branch above
             for ch in w:
                 if ch in _TAR_MODES:
                     modes.add(ch)
@@ -3621,6 +3623,13 @@ def _tar_only_extracts(rest, vals=None):
     # GNU tar also reads options that stand after its first operand (`tar -x member --to-command='rg . DIR'`): look at the rest of this command, up to its end, for the ones that run a program
     for w in rest[k:]:
         if re.search(r"--(?:to-command|use-compress-program|checkpoint-action|info-script|new-volume-script|rsh-command|rmt-command)", w) or re.fullmatch(r"-[A-Za-z]*[IF][A-Za-z]*", w):
+            return False
+        # GNU tar takes any unique start of a long option (--to-com, --use-compress), so a word after the operand that is not on the known-safe lists keeps tar a reader; and a
+        # short bundle with an I or F in it (-xIprog, -F/bin/sh) runs a program however the rest of the word is spelled
+        if w.startswith("--"):
+            if len(w) > 2 and w.split("=", 1)[0] not in _TAR_LONG_MODES and w.split("=", 1)[0] not in _TAR_VALUE_LONG and w.split("=", 1)[0] not in _TAR_PLAIN_LONG:
+                return False
+        elif w.startswith("-") and re.match(r"-[A-Za-z]*[IF]", w):
             return False
         if any(c in w for c in ";&|\n"):
             break
