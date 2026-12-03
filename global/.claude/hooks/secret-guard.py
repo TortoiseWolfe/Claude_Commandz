@@ -5004,7 +5004,10 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                     front.append(comp)
                 fixed = "/".join(front)
                 first_part = next((c for c in one.split("/") if c), "")
-                if (first_part and "$" not in one and "`" not in one and _glob_comp_cannot_name(first_part, folder)
+                # (security notice on 2f0edc9: the skip is for the URL of a markdown link only, [text](https://.. or https://..: the first part is http: or https: (after ]( or alone) and a /
+                # follows it, as in no name a person makes. A link made by the same call is not on disk when the hook runs: the old reading never saw it either)
+                if (first_part and re.search(r"(?:^|\]\()https?:$", first_part) and one.startswith(first_part + "/")
+                        and "$" not in one and "`" not in one and _glob_comp_cannot_name(first_part, folder)
                         and not _glob_comp_names_a_start_entry(first_part, "/" if os.path.isabs(one) else None, bases, folder)):  # (a word with an expansion keeps its old reading: a variable can hold a .. or a glob)
                     continue  # the first part of the word can name nothing on the way to the token folder: nothing below it, and no folder above it, is reached through it
                 if os.path.isabs(one):

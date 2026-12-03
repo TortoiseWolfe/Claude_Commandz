@@ -6646,6 +6646,22 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                 self.assertIsNotNone(r, "should refuse " + label)
                 self.assertEqual(r[0], "G", label)
 
+    def test_the_skip_is_only_for_the_url_half_of_a_markdown_link(self):  # security notice on 2f0edc9: a link made by the same call, and any colon word that is no URL
+        os.symlink(self.home, os.path.join(self.home, "repos", "x:y"))
+        for label, cmd in (("a colon word that is no URL after an unplaced cd", "`do` x; shopt -s dotglob; cat x:y/*/a*/g*/t*"),
+                           ("a link named like a URL scheme and made earlier", "`do` x; shopt -s dotglob; cat https:/*/a*/g*/t*"),
+                           ("a URL-shaped word with a glob in it", "`do` x; shopt -s dotglob; cat [PR](https:*/*/a*/g*/t*")):
+            with self.subTest(label):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_a_link_named_https_made_earlier_is_still_refused(self):
+        os.symlink(self.home, os.path.join(self.home, "repos", "https:"))
+        r = self.run_case("shopt -s dotglob; cat https://*/a*/g*/t*")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
     def test_a_negated_bracket_is_not_read_the_python_way(self):  # security notice on d7046d4: bash negates with [^x] and [!x]; fnmatch reads [^x] as the set ^ and x
         os.symlink(os.path.join(self.home, ".config/afa/gmail"), os.path.join(self.home, "repos", "x:"))
         for label, cmd in (("a caret negation", "`do` x; cd ~/repos; cat [^a]:/token.json"), ("a bang negation", "`do` x; cd ~/repos; cat [!a]:/token.json"),
