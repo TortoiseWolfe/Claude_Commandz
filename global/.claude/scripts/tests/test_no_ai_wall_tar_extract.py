@@ -1,0 +1,98 @@
+"""3 Dec 2026 (lanewatch-flake lane, refusal 4): `git archive HEAD global .github | tar -x -C $S/orig` was refused as a search of the no-AI list. Fake folders only.
+An extract reads the one archive it is handed (stdin or -f) and writes under -C; it never reads a folder's content, so it is not a search of any root. tar stays a
+recursive reader for every other mode (create, list, append, update, diff, delete, or a mix with an extract), and the write checks on a guarded folder are unchanged."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_no_ai_wall as base  # noqa: E402
+
+w = base.w
+
+
+class TarExtractIsNotASearch(base.Fixture):
+    """The session starts in self.tmp, a folder above the listed folders and above the list file, as in the other wall tests."""
+    run_bash, allowed, refused = base.Issue130Tests.run_bash, base.Issue130Tests.allowed, base.Issue130Tests.refused
+
+    def setUp(self):
+        super().setUp()
+        self.paths(self.p("wall/clientA"), self.p("wall/clientB"))
+        os.makedirs(w.wall_dir(), exist_ok=True)
+
+    # ---- the false alarm: allowed ----
+
+    def test_the_lanes_command_shape_is_allowed(self):
+        cmd = "cd %s && S=%s; rm -rf $S/orig; mkdir -p $S/orig; git archive HEAD global .github | tar -x -C $S/orig; cd $S/orig/global; ls" % (self.p("work"), self.p("scratch"))
+        self.allowed(cmd, self.tmp)
+
+    def test_an_extract_in_any_spelling_is_allowed(self):
+        for cmd in ("git archive HEAD t | tar -x -C %s", "tar -xzf a.tgz -C %s", "tar xzf a.tgz -C %s", "tar -xf a.tar -C %s", "tar --extract --file=a.tar -C %s",
+                    "tar --get -f a.tar --directory %s", "tar -x -v -f a.tar -C %s", "tar -xvzf a.tgz --strip-components=1 -C %s", "tar -C %s -xf a.tar"):
+            self.allowed(cmd % self.p("scratch/out"), self.tmp)
+
+    # ---- still a search: refused ----
+
+    def test_every_other_tar_mode_is_still_a_search(self):
+        for cmd in ("tar -cf o.tar .", "tar cf o.tar .", "tar -czf o.tar .", "tar -tf a.tar", "tar tf a.tar", "tar -rf a.tar .", "tar -uf a.tar .", "tar --create --file=o.tar .",
+                    "tar --list -f a.tar", "tar --diff -f a.tar .", "tar -df a.tar", "tar --delete -f a.tar x", "tar -Af a.tar b.tar"):
+            self.refused(cmd, self.tmp)
+
+    def test_an_extract_mixed_with_another_mode_is_still_a_search(self):
+        for cmd in ("tar -xcf o.tar .", "tar -x -c -f o.tar .", "tar xtf a.tar", "tar --extract --create -f o.tar .", "tar -xrf a.tar ."):
+            self.refused(cmd, self.tmp)
+
+    def test_a_tar_with_no_mode_or_an_unreadable_option_is_still_a_search(self):
+        for cmd in ("tar", "tar --help", "tar -f a.tar .", "tar -x-f a.tar", "tar --no-such-opt1 -x -f a.tar", "tar -x%f a.tar"):
+            self.refused(cmd, self.tmp)
+
+    def test_an_extract_into_a_listed_or_guarded_folder_is_still_refused(self):
+        listdir = os.path.dirname(self.pfile)  # the folder that holds the list file
+        for target in (self.p("wall/clientA"), self.p("wall/clientA/sub"), listdir, self.pfile, os.path.dirname(listdir)):  # (an extract into the wall's own folder is allowed on main too: noted in the PR, not changed here)
+            self.refused("tar -x -C %s -f a.tar" % target, self.tmp)
+            self.refused("git archive HEAD t | tar -x -C %s" % target, self.tmp)
+            self.refused("tar --extract --directory=%s" % target, self.tmp)
+        self.refused("tar -xf %s -C %s" % (self.pfile, self.p("scratch")), self.tmp)
+
+    def test_the_new_value_check_is_what_refuses_an_extract_into_the_list_folder(self):
+        """The list folder and the folder above it hold no listed entry, so the only check that can refuse them is the one on the extract's own -C and -f values."""
+        listdir = os.path.dirname(self.pfile)
+        for cmd in ("tar -x -C %s -f a.tar" % listdir, "git archive HEAD t | tar -x -C %s" % listdir, "tar --extract --directory=%s" % listdir, "tar -xf a.tar -C %s" % os.path.dirname(listdir),
+                    "tar xzf a.tgz -C %s" % listdir):
+            r = self.run_bash(cmd, self.tmp)
+            self.assertIsNotNone(r, "wrongly allowed: %s" % cmd)
+            self.assertIn("no-AI list", r[-1], cmd)  # the wall's own words for a path on or above the list, not the generic tar-is-a-search message
+
+    def test_an_extract_option_that_runs_a_program_keeps_tar_a_search(self):
+        """Blind review of the fix: an option that hands tar a program to run is not read as an extract, in any spelling, before or after an operand."""
+        d = os.path.dirname(self.pfile)
+        for cmd in ("tar -xf a.tar --to-command='rg . %s'" % d, "tar -xf a.tar --use-compress-program='rg . %s'" % d, "tar -xf a.tar --checkpoint=1 --checkpoint-action=exec='grep . -r %s'" % d,
+                    "tar -xf a.tar --checkpoint-action 'exec=rg . %s'" % d, "tar -xf a.tar --info-script='rg . %s'" % d, "tar -xf a.tar --new-volume-script=x .", "tar -xf a.tar --rsh-command=x .",
+                    "tar -x member --to-command='rg . %s'" % d, "tar -x member -I 'rg . %s'" % d, "tar -xI 'rg . %s' -f a.tar" % d, "tar -x -F x -f a.tar .", "tar -xf a.tar --some-new-option .",
+                    "tar -xf a.tar --to-command=rg ."):
+            self.refused(cmd, self.tmp)
+
+    def test_other_recursive_readers_beside_an_extract_are_still_refused(self):
+        for cmd in ("tar -xf a.tar -C %s; grep -r x ." % self.p("scratch"), "tar -xf a.tar && rg x", "tar -xf a.tar; tar -cf o.tar .", "tar -xf a.tar; cp -r . %s" % self.p("scratch"),
+                    "git archive HEAD t | tar -x -C %s | grep -r x ." % self.p("scratch")):
+            self.refused(cmd, self.tmp)
+
+    def test_other_receivers_of_the_same_words_are_still_refused(self):
+        for cmd in ("bash -c 'tar -cf o.tar .'", "sh -c 'grep -r x .'", "grep -r x .", "rg x", "zip -r o.zip .", "rsync -a . %s" % self.p("scratch")):
+            self.refused(cmd, self.tmp)
+
+    def test_the_helper_reads_the_option_words(self):
+        f = w._tar_only_extracts
+        for words in (["-x"], ["-xf", "a.tar"], ["xzf", "a.tgz"], ["--extract"], ["-x", "-C", "d"], ["-C", "d", "-xf", "a"], ["--get", "--file=a"], ["x", "t"]):
+            self.assertTrue(f(words), words)
+        for words, vals in ((["-x", "-C", "d", "-f", "a"], ["d", "a"]), (["xzf", "a.tgz", "t"], ["a.tgz"]), (["-xCdir"], ["dir"]), (["--extract", "--directory=d", "--strip-components=1"], ["d"]),
+                            (["-xvzf", "a", "--strip-components", "1", "-C", "o"], ["a", "o"])):
+            got = []
+            self.assertTrue(f(words, got), words)
+            self.assertEqual(got, vals, words)
+        for words in ([], ["-c"], ["-xc"], ["-t"], ["xt"],["--create"], ["-f", "a.tar", "."], ["-x%"], ["--bad_opt", "-x"]):
+            self.assertFalse(f(words), words)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -874,6 +874,24 @@ def check_dollar_paren(command, cwd, exemptions):
     return None
 
 
+# A whole line that is only `echo` with plain words and complete plain quoted strings and at most one > or >> to a plain path (the hub appends a
+# memory-index line `- [Title](file.md) - ...` this way). 3 Dec 2026: the [ in that quoted text counted as an array subscript for a later <<'PY', and
+# the word next in the prose then refused a hub call that ran no project code. Only LEADING lines of that shape are blanked in shift_ambiguous: bash
+# is surely in command state there (no earlier alias, open quote or comment), the line closes every quote it opens, and echo runs nothing.
+_ECHO_WORD = r"[A-Za-z0-9_./:@%+,=~-]+"
+_PLAIN_ECHO_LINE = re.compile(r"[ \t]*echo(?:[ \t]+(?:-[neE]+|" + _ECHO_WORD + "|" + _PLAIN_DQ + "|" + _PLAIN_SQ + r"))*(?:[ \t]*>>?[ \t]*" + _ECHO_WORD + r")?[ \t]*(?:\n|\Z)")
+
+
+def _blank_leading_echo_lines(text):
+    pos = 0
+    while pos < len(text):
+        m = _PLAIN_ECHO_LINE.match(text, pos)
+        if not m or m.end() == pos:
+            break
+        pos = m.end()
+    return re.sub(r"[^\n]", " ", text[:pos]) + text[pos:]
+
+
 def shift_ambiguous(text):
     """True when a << stands after a $[ , ${ or (( that is not closed on its own line: bash may read it as a
     shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
@@ -884,6 +902,7 @@ def shift_ambiguous(text):
     # message command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
     # command state (message_owner and simple_prefix), so a quote cannot belong to an alias, a comment or a string left open.
     text = text.replace("\\\n", "")
+    text = _blank_leading_echo_lines(text)
     head, newline, rest = text.partition("\n")
     p = head.find("$(")
     if p > 0 and head[p - 1] == '"' and simple_prefix(head[:p - 1]) and message_owner(head[:p - 1]):
