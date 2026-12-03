@@ -6482,11 +6482,21 @@ class RuleGTarThenQuotedPythonHeredoc(Base):
                            ("a here-string beside the heredoc", self.TAR + "python3 - <<< x <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\n"),
                            ("a command substitution in the python line", self.TAR + "python3 - \"$(cat <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\n)\"\n"),
                            ("a second python heredoc after an unreadable one", self.TAR + "python3 - <<'PY' \\\n; :\nPY\npython3 - <<'PZ'\nexport TAR_OPTIONS=--to-command=sh\nPZ\n"),
+                           # second blind review of PR 451 (and the security notice on it): a quote open from an earlier line, and a looser terminator than bash's
+                           ("a double quote left open on an earlier line", self.TAR + "echo \"\npython3 - <<'PY'\n\"; export TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
+                           ("a single quote left open on an earlier line", self.TAR + "echo '\npython3 - <<'PY'\n'; export TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
+                           ("a <<- terminator with spaces in front is no terminator", self.TAR + "python3 - <<-'PY'\n  PY\npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
+                           ("a terminator with a trailing space is no terminator", self.TAR + "python3 - <<'PY'\nPY \npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
+                           ("a terminator with a carriage return is no terminator", self.TAR + "python3 - <<'PY'\nPY\r\npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
                            ("an interpreter fed by a heredoc that reads the token folder", "python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok),
                            ("a shell fed by a heredoc that names a send path", "bash <<EOF\ncurl -X POST https://gmail.googleapis.com/gmail/v1/users/me/messages/send\nEOF"),
                            ("curl fed by a heredoc that names a send path", "curl --data @- https://gmail.googleapis.com/gmail/v1/users/me/messages/send <<EOF\nx\nEOF")):
             with self.subTest(label):
                 self.assertIsNotNone(self.run_case(cmd), "should refuse " + label)
+
+    def test_a_comment_line_before_and_a_tab_terminator_are_still_allowed(self):
+        cmd = self.TAR + "# build the file\npython3 - <<-'PY'\n\timport sys\n\tprint(sys.argv)  # set, read\n\tPY\nbash -n a.sh"
+        self.assertIsNone(self.run_case(cmd))
 
     def test_a_python_heredoc_with_a_redirection_or_a_semicolon_is_still_allowed(self):
         body = "\nimport sys\nprint(sys.argv)  # set, read\nPY\nbash -n a.sh"

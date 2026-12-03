@@ -812,10 +812,12 @@ _HEREDOC_REST = re.compile(r"(?:\s*[0-9]?>>?\s*[\w./~-]+|\s*[0-9]?>&[0-9-])*\s*(
 
 
 def _plain_last_segment(prefix):
-    """The last simple command of prefix (split on ; & | outside quotes), or None when the text is not plain: it ends inside a quote, or holds a backslash, a backtick,
-    $( , <( , >( or an unquoted # (a comment), anything in which the shell could read the line differently from this scan."""
-    q, start = None, 0
-    for i, c in enumerate(prefix):
+    """The last simple command of prefix (split on ; & | and newline outside quotes), or None when the text is not plain: it ends inside a quote (a quote may span
+    lines, so prefix is all the text before the heredoc, not one line), or holds a backslash, a backtick, $( , <( or >( ; a comment (an unquoted # at a word start) is
+    skipped to its line end. Anything in which the shell could read the text differently from this scan gives None (second review of PR 451)."""
+    q, start, i = None, 0, 0
+    while i < len(prefix):
+        c = prefix[i]
         if q == "'":
             q = None if c == "'" else q
         elif q == '"':
@@ -826,19 +828,22 @@ def _plain_last_segment(prefix):
             return None
         elif c in "'\"":
             q = c
-        elif c == "#" and (i == 0 or prefix[i - 1] in " \t;&|("):
-            return None
-        elif c in ";&|":
+        elif c == "#" and (i == 0 or prefix[i - 1] in " \t\n;&|("):
+            nl = prefix.find("\n", i)
+            i = len(prefix) if nl < 0 else nl - 1  # the newline itself is read next, as a separator
+        elif c in ";&|\n":
             start = i + 1
+        i += 1
     return None if q else prefix[start:]
 
 
-def _quoted_python_heredoc(line):
-    """The match of the quoted delimiter when line is, on its own, `[NAME=v ..] python[N.N] [args] <<'DELIM'` with only redirections, ; or && after it; else None."""
+def _quoted_python_heredoc(line, before=""):
+    """The match of the quoted delimiter when line is, on its own, `[NAME=v ..] python[N.N] [args] <<'DELIM'` with only redirections, ; or && after it; else None.
+    before is the text of the lines in front of it (it must be plain too: an open quote there would make this line a part of a string)."""
     if line.endswith("\\") or line.count("<<") != 1 or "<<<" in line:
         return None
     m = _QUOTED_HEREDOC.search(line)
-    seg = _plain_last_segment(line[:m.start()]) if m else None
+    seg = _plain_last_segment(before + line[:m.start()]) if m else None
     if seg is None or not _PYTHON_HEAD.match(seg) or not _HEREDOC_REST.fullmatch(line[m.end():]):
         return None
     return m
@@ -856,11 +861,13 @@ def _without_quoted_python_bodies(text):
         line = lines[k]
         out.append(line)
         k += 1
-        m = None if continued or other_heredoc else _quoted_python_heredoc(line)
+        m = None if continued or other_heredoc else _quoted_python_heredoc(line, "".join(x + "\n" for x in out[:-1]))
         continued = line.endswith("\\")
         end = None
         if m:
-            end = next((j for j in range(k, len(lines)) if lines[j].strip() == m.group(2) and (lines[j] == m.group(2) or "<<-" in line[m.start():m.end()])), None)
+            dash = "<<-" in line[m.start():m.end()]
+            # bash ends the body at the delimiter alone on a line, or with leading tabs only for <<-: no other white space, no carriage return (second review of PR 451)
+            end = next((j for j in range(k, len(lines)) if (lines[j].lstrip("\t") if dash else lines[j]) == m.group(2)), None)
         if end is not None:
             k = end + 1  # the body and the terminator line are left out
             continued = False
