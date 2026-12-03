@@ -807,25 +807,65 @@ def _archiver_index(words):
 
 
 _QUOTED_HEREDOC = re.compile(r"<<-?[ \t]*(['\"])([A-Za-z_]\w*)\1")
-_PYTHON_HEAD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:\S*/)?python[\d.]*(?=\s|$)")
+_PYTHON_HEAD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*python[\d.]*(?=\s|$)")
+_HEREDOC_REST = re.compile(r"(?:\s*[0-9]?>>?\s*[\w./~-]+|\s*[0-9]?>&[0-9-])*\s*(?:;|&&|&)?\s*")
+
+
+def _plain_last_segment(prefix):
+    """The last simple command of prefix (split on ; & | outside quotes), or None when the text is not plain: it ends inside a quote, or holds a backslash, a backtick,
+    $( , <( , >( or an unquoted # (a comment), anything in which the shell could read the line differently from this scan."""
+    q, start = None, 0
+    for i, c in enumerate(prefix):
+        if q == "'":
+            q = None if c == "'" else q
+        elif q == '"':
+            if c in "\\`" or prefix.startswith("$(", i):
+                return None
+            q = None if c == '"' else q
+        elif c in "\\`" or prefix.startswith(("$(", "<(", ">("), i):
+            return None
+        elif c in "'\"":
+            q = c
+        elif c == "#" and (i == 0 or prefix[i - 1] in " \t;&|("):
+            return None
+        elif c in ";&|":
+            start = i + 1
+    return None if q else prefix[start:]
+
+
+def _quoted_python_heredoc(line):
+    """The match of the quoted delimiter when line is, on its own, `[NAME=v ..] python[N.N] [args] <<'DELIM'` with only redirections, ; or && after it; else None."""
+    if line.endswith("\\") or line.count("<<") != 1 or "<<<" in line:
+        return None
+    m = _QUOTED_HEREDOC.search(line)
+    seg = _plain_last_segment(line[:m.start()]) if m else None
+    if seg is None or not _PYTHON_HEAD.match(seg) or not _HEREDOC_REST.fullmatch(line[m.end():]):
+        return None
+    return m
 
 
 def _without_quoted_python_bodies(text):
-    """text with the body (and terminator line) of every heredoc taken out that is fed to python and has a quoted delimiter (<<'PY'): the shell expands nothing in such a
-    body and python's words are not shell words. Only a line whose last command (after ; & |) is python, python3 or python3.13 counts; a body with no terminator line, a
-    delimiter that is not quoted, and a heredoc for anything else (bash, sh, source, cat) stay in the text, so nothing is loosened for them."""
+    """text with the body (and terminator line) of a heredoc taken out that is fed to python and has a quoted delimiter (<<'PY'): the shell expands nothing in such a
+    body and python's words are not shell words. Only a line that is, in whole, one python command (a bare python, python3 or python3.13 word, no path) with that one
+    heredoc counts (_quoted_python_heredoc); a line that continues on the next one with a backslash, a line with a second heredoc, any heredoc line already seen that was
+    not taken out (its body may hold the line, or end after it), a body with no terminator line, a delimiter that is not quoted, and a heredoc for anything else
+    (bash, sh, source, cat, curl) stay in the text. When in doubt the text stays (blind review of PR 451)."""
     lines = text.split("\n")
-    out, k = [], 0
+    out, k, other_heredoc, continued = [], 0, False, False
     while k < len(lines):
         line = lines[k]
         out.append(line)
         k += 1
-        m = _QUOTED_HEREDOC.search(line)
-        if not m or not _PYTHON_HEAD.match(re.split(r"[;&|]", line[:m.start()])[-1]):
-            continue
-        end = next((j for j in range(k, len(lines)) if lines[j].strip() == m.group(2) and (lines[j] == m.group(2) or "<<-" in line[m.start():m.end()])), None)
+        m = None if continued or other_heredoc else _quoted_python_heredoc(line)
+        continued = line.endswith("\\")
+        end = None
+        if m:
+            end = next((j for j in range(k, len(lines)) if lines[j].strip() == m.group(2) and (lines[j] == m.group(2) or "<<-" in line[m.start():m.end()])), None)
         if end is not None:
             k = end + 1  # the body and the terminator line are left out
+            continued = False
+        elif "<<" in line:
+            other_heredoc = True
     return "\n".join(out)
 
 

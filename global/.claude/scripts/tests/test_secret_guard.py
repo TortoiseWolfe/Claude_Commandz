@@ -6468,9 +6468,32 @@ class RuleGTarThenQuotedPythonHeredoc(Base):
                            ("the python body reads the token folder", self.TAR + "python3 - <<'PY'\nimport os\nprint(open(os.path.expanduser('~/.config/afa/gmail/token.json')).read())\nPY\n"),
                            ("a python body that reads it by a literal path", self.TAR + "python3 - <<'PY'\nprint(open('%s/token.json').read())\nPY\n" % tok),
                            ("a python heredoc without a terminator", self.TAR + "python3 - <<'PY'\nset read\n"),
-                           ("a cat of the token after the call", self.TAR + self.PY + "\ncat %s/token.json" % tok)):
+                           ("a cat of the token after the call", self.TAR + self.PY + "\ncat %s/token.json" % tok),
+                           # blind review of PR 451, 2 Dec 2026: two holes in the first helper
+                           ("hole 1: a backslash continues the python line, so the next line runs", self.TAR + "python3 - <<'PY' \\\n; export TAR_OPTIONS=--to-command=sh; tar(){ :; }\npass\nPY\ntar -x -C $S -f a.tar"),
+                           ("hole 2: an earlier heredoc on the same line reads first", self.TAR + "bash <<SH; python3 - <<'PY'\nexport TAR_OPTIONS=--to-command=sh; tar -x -C $D -f a.tar\nSH\npass\nPY\n"),
+                           ("hole 2: the earlier delimiter is spelled <<\\SH", self.TAR + "bash <<\\SH; python3 - <<'PY'\nexport TAR_OPTIONS=--to-command=sh; tar -x -C $D -f a.tar\nSH\npass\nPY\n"),
+                           ("hole 2: the earlier delimiter is spelled <<'S-H'", self.TAR + "bash <<'S-H'; python3 - <<'PY'\nexport TAR_OPTIONS=--to-command=sh; tar -x -C $D -f a.tar\nS-H\npass\nPY\n"),
+                           ("an earlier heredoc line that is not taken out may hold the line", self.TAR + "bash <<SH\npython3 - <<'PY'\nSH\nexport TAR_OPTIONS=--to-command=sh\ntar -x -C $D -f a.tar\nPY\n"),
+                           ("python by a path keeps its body", self.TAR + "/usr/bin/python3 - <<'PY'\n# set\nPY\n"),
+                           ("the python line is inside a quote", self.TAR + "echo \"python3 - <<'PY'\"\nexport TAR_OPTIONS=--to-command=sh\nPY\n"),
+                           ("the python line is a comment", self.TAR + "# python3 - <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\n"),
+                           ("the python output goes into a shell", self.TAR + "python3 - <<'PY' | bash\nexport TAR_OPTIONS=--to-command=sh\nPY\n"),
+                           ("a here-string beside the heredoc", self.TAR + "python3 - <<< x <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\n"),
+                           ("a command substitution in the python line", self.TAR + "python3 - \"$(cat <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\n)\"\n"),
+                           ("a second python heredoc after an unreadable one", self.TAR + "python3 - <<'PY' \\\n; :\nPY\npython3 - <<'PZ'\nexport TAR_OPTIONS=--to-command=sh\nPZ\n"),
+                           ("an interpreter fed by a heredoc that reads the token folder", "python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok),
+                           ("a shell fed by a heredoc that names a send path", "bash <<EOF\ncurl -X POST https://gmail.googleapis.com/gmail/v1/users/me/messages/send\nEOF"),
+                           ("curl fed by a heredoc that names a send path", "curl --data @- https://gmail.googleapis.com/gmail/v1/users/me/messages/send <<EOF\nx\nEOF")):
             with self.subTest(label):
                 self.assertIsNotNone(self.run_case(cmd), "should refuse " + label)
+
+    def test_a_python_heredoc_with_a_redirection_or_a_semicolon_is_still_allowed(self):
+        body = "\nimport sys\nprint(sys.argv)  # set, read\nPY\nbash -n a.sh"
+        for label, head in (("a redirection", "python3 -I - \"$PWD/x\" <<'PY' > out.txt"), ("a stderr redirection", "python3 - <<'PY' 2>&1"),
+                            ("a semicolon", "python3.13 - <<'PY' ;"), ("an environment word", "PYTHONHASHSEED=0 python3 - <<'PY'")):
+            with self.subTest(label):
+                self.assertIsNone(self.run_case(self.TAR + head + body))
 
 
 class RuleGSedProgramHoldingAnEquals(Base):
