@@ -79,6 +79,10 @@ class CopyLoopWithChecksums(base.Fixture):
                            ("coproc", "coproc rm -rf %s" % wall),
                            ("function keyword", "function f { cp x %s/n.py; }; f" % wall),
                            ("function parens", "f() { rm -rf %s; }; f" % wall),
+                           ("coproc and a wrapper", "coproc env cp x %s/n.py" % wall),
+                           ("coproc and a program that is no write before the write", "coproc ls cp x %s/n.py" % wall),
+                           ("case arm and a wrapper", "case a in a) timeout 5 rm -rf %s;; esac" % wall),
+                           ("function and two wrappers", "function f { nice -n 1 sudo cp x %s; }; f" % settings),
                            ("settings behind a keyword", "for f in a; do cp x %s; done" % settings),
                            ("a cd and a keyword in one segment", "if true; then cd %s && rm -rf .; fi" % wall)):
             with self.subTest(label):

@@ -3075,9 +3075,13 @@ def bash_writes_guarded(command, cwd):
         if not words:
             continue
         if hidden:
-            i = next((k for k, x in enumerate(words) if _known_program(x)), len(words))
-        else:
-            i = _skip_wrappers(words)
+            # security review of 73c6778: not only the first known program: each one in the segment is read as the program that runs (the words from it on, wrappers
+            # skipped by the same check), after a popd when the working folder is already unknown so a relative operand still fails closed
+            for k, x in enumerate(words):
+                if _known_program(x) and bash_writes_guarded(("popd; " if cur is None else "") + " ".join(shlex.quote(y) for y in words[k:]), cur or start):
+                    return True
+            continue
+        i = _skip_wrappers(words)
         if i >= len(words):
             continue
         seg_cur = None if _changes_folder(words[:i]) else cur
