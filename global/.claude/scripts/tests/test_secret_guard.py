@@ -6801,7 +6801,10 @@ class RuleGSetAsAnArgument(Base):
 
     def test_set_where_a_command_can_start_still_makes_the_reading_strict(self):
         for head in ("set -o posix", "set -f", "true && set -f", "true; set -f", "if true; then set -f; fi", "! set -f", "A=1 set -f", "x=1 y=2 set -f",
-                     "(set -f)", "{ set -f; }", "echo hi | set -f", "`set -f`", "$(set -f)", "time set -f", "'set' -f", "s\\et -f", "command set -f", "builtin set -f"):
+                     "(set -f)", "{ set -f; }", "echo hi | set -f", "`set -f`", "$(set -f)", "time set -f", "'set' -f", "s\\et -f", "command set -f", "builtin set -f",
+                     # the automated security review of 691bd24: a redirection, a quoted assignment, time -p, ! after a keyword and coproc ahead of set
+                     ">f set -f", "> f set -f", "2>&1 set -f", "&>f set -f", "&>>f set -f", ">|f set -f", "<&0 set -f", "2>/dev/null set -f", "x=1 2>&1 y=2 set -f", "in set -f", "$x set -f", "${x} set -f", "\"$x\" set -f", "$(true) set -f", "{fd}>f set -f", "<<<x set -f", "A=\"a b\" set -f", "A+=x set -f", "A[1]=x set -f", "time -p set -f",
+                     "if ! set -f; then :; fi", "while ! set -f; do :; done", "coproc set -f", "echo \"$(set -f)\"", "echo hi\n\tset -f", "x=1\\\nset -f"):
             with self.subTest(head):
                 self.blocked(head + "\n" + self.NOTE, "G")
 

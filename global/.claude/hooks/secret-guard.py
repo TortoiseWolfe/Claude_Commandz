@@ -1518,14 +1518,9 @@ def _heredoc_line_is_data(line, extra=()):
 
 
 ECHO_WORDS = frozenset({"echo", "printf"})
-# The word set is the shell builtin only where a command can start: after a separator, a group opener, a backtick, !, a keyword (then, do, if, time ...) or
-# NAME=value words. Written as an argument (report_line.py set report.md, git config set, gh variable set) it is no builtin. Hub case 12, 3 Dec 2026: the
-# argument made the whole command read strictly, and an apostrophe in a note heredoc later in it was then refused as a walk into the mail token's folder.
-# (command set, builtin set, eval set and exec set stay caught by their own words; quotes and backslashes are removed before the second search.)
-_SET_BUILTIN = r"(?:^|[;&|(){`\n])[ \t]*(?:!\s*)?(?:(?:\w+=\S*|then|do|else|elif|if|while|until|time)\s+)*set\s"
 # a command that defines a function or alias, or toggles builtins, can make echo or printf run anything: then no line counts as echo prose
 ECHO_SHADOW = re.compile(r"\b(?:echo|printf)\s*\(|\bfunction\b|\balias\b|\bunalias\b|\benable\b|\bdeclare\b|\btypeset\b|\bcommand\b|\bbuiltin\b"
-                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|" + _SET_BUILTIN
+                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV"
                          )
 _DOT_WORD = re.compile(r"(?:^|(?<=[\s;&|({]))(?:\\\.|'\.'|\"\.\"|\.)(?=\s)")  # \. '.' and "." are the source command too
 _DOT_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "time", "!", "{"})
@@ -1719,6 +1714,53 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
 _ECHO_SHADOW_ARGS = re.compile(ECHO_SHADOW.pattern.replace(r"|\bsource\b", "").replace(r"|\bexec\b", ""))
 
 
+_SET_WORD = re.compile(r"(?<![\w.-])set(?=\s|$)")
+_SET_KEYWORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "time", "in"})
+_SET_ASSIGN = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
+_SET_REDIR = re.compile(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<<?<?|>&|<&|&>>?|>\||<>)")
+
+
+def _set_builtin(cmd):
+    """True when the word set could be the shell builtin: it is where a command starts. The builtin turns on shell options and rewrites the positional parameters,
+    so it stays among the words that make a command read strictly. Written as an argument (report_line.py set report.md, git config set, gh variable set) it is no
+    builtin. Hub case 12, 3 Dec 2026, lane rec-137: that argument made the whole command strict, and an apostrophe in a note heredoc later in it was refused as a
+    walk into the mail token's folder. Read per command (split_segments), the words read the way bash reads them, so quotes and backslashes cannot hide it
+    ('set', s\\et); a keyword, !, time and its options, NAME=value words (quoted values too) and redirections ahead of it do not make it an argument. Any doubt
+    (a substitution, backtick, bracket or brace in the command, words that do not split) counts as the builtin."""
+    # an & or | that is part of a redirection (2>&1, <&0, >|f, &>f) is no separator: split_segments would cut `2>&1 set -f` in front of the set
+    cmd = re.sub(r"&(?=>)", "1", re.sub(r"(?<=[<>])[&|]", "_", cmd))
+    for seg in split_segments(cmd):
+        if not _SET_WORD.search(re.sub(r"[\"'\\]", "", seg)):
+            continue
+        if "$(" in seg or "`" in seg or re.search(r"[(){}]", _mask_quoted(seg)):
+            return True
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return True
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if w == "coproc":
+                return True  # coproc [NAME] command: not followed through
+            if w in _SET_KEYWORDS or _SET_ASSIGN.match(w):
+                i += 1
+                if w == "time":
+                    while i < len(words) and words[i].startswith("-"):
+                        i += 1  # time -p
+            elif _SET_REDIR.fullmatch(w):
+                i += 2  # a bare operator takes the next word as its target
+            elif _SET_REDIR.match(w) or re.match(r"\d*(?:[<>]|&>)", w):
+                i += 1  # >f, 2>&1, <<<x
+            else:
+                if w == "" or "$" in w:
+                    return True  # a command word that may expand to nothing ($x set): set is then the command
+                break
+        if i < len(words) and words[i] == "set":
+            return True
+    return False
+
+
 def _echo_shadowed(cmd, cmdpos_words=False):
     """True when the command could redefine echo or printf (a function, alias, eval, source, builtin toggle). Searched on the text with quotes
     and backslashes removed, so al""ias, al\\ias and 'alias' are seen as alias. With cmdpos_words, exec and source count only where a command can start (fourth
@@ -1729,7 +1771,7 @@ def _echo_shadowed(cmd, cmdpos_words=False):
                  or _dot_sources(cmd, word=_EXSRC_WORD) or _dot_sources(flat, word=_EXSRC_WORD))  # (the command-position reading the dot gets)
     else:
         words = ECHO_SHADOW.search(cmd) or ECHO_SHADOW.search(flat)
-    return bool(words or _dot_sources(cmd) or _dot_sources(flat))  # (."" ./f and \. ./f are the source command)
+    return bool(words or _set_builtin(cmd) or _dot_sources(cmd) or _dot_sources(flat))  # (."" ./f and \. ./f are the source command)
 
 
 def _echo_line_is_data(text):
