@@ -154,7 +154,9 @@ for item in ${check#NEW}; do [[ "$item" == cc:* ]] || { touch "$ACTIVE"; break; 
 ALLOW="Read,Grep,Glob,\
 mcp__claude_ai_Gmail__list_drafts,mcp__claude_ai_Gmail__get_draft,mcp__claude_ai_Gmail__search_threads,\
 mcp__claude_ai_Gmail__get_message,mcp__claude_ai_Gmail__get_thread,mcp__claude_ai_Gmail__create_draft,\
-Bash($S/peer_poll_record.sh:*)"
+Bash($S/peer_poll_record.sh:*),Bash($S/lane_send.sh:*)"
+# lane_send.sh (a checked wrapper over lane.sh --send: no lane start, no recycle, no --model, no flag reaches lane.sh) lets the handler hand a [NX-01>NCC-74656] order to a named lane on this
+# machine (3 Dec 2026: an order for lane rec-137 died in the queue because the handler could not message a lane).
 # The handler is handed the check result: without it the prompt's "check result" did not exist, and the handler rebuilt the list from
 # Gmail itself and ignored peer-files-waiting.txt (25-26 Nov 2026: one note queued five times).
 HANDLE_PROMPT="$(cat "$S/peer_poll.handle.prompt")
