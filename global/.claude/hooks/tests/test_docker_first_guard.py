@@ -777,7 +777,8 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         # the blanking is only for echo lines at the very start that close every quote and run nothing: each other shape keeps the strict reading
         self.refused("true\necho \"- [A](a.md) - next\" >> m.md\ncat <<'EOF'\nthe next step\nEOF")  # not at the start
         self.refused("echo \"$[1 [a] next\" >> m.md\ncat <<'EOF'\nthe next step\nEOF")  # a real $[ in the text
-        self.refused("echo \"[a] next >> m.md\ncat <<'EOF'\nthe next step\nEOF\"")  # a quote left open
+        self.refused("echo \"[a] next >> m.md\ncat <<'EOF'\nthe next step\nEOF")  # a quote left open
+        self.allowed("echo \"[a] next >> m.md\ncat <<'EOF'\nthe next step\nEOF\"")  # the same text with its quote closed is one string: a << in it is text
         self.refused("echo \"[a] next\" > $f\ncat <<'EOF'\nthe next step\nEOF")  # a path that expands
         self.refused("echo \"[a] next\" ; a[1<<2]=5\nnpm test\n2]=5")  # a second statement on the line
         self.refused("echo \"[a]\" \\\n<<'EOF'\nthe next step\nEOF")  # a heredoc joined onto the line by a backslash-newline
