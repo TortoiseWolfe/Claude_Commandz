@@ -2671,7 +2671,11 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")  # a heredoc, a case, a comment, or a ${..} that holds a paren: not read here
+# a heredoc, a case, a comment, or a ${..} that holds a paren: not read here. A here-string (<<<, exactly three) is read like any other redirection: it has no body lines
+# after it, so the words after it are placed the usual way. Its word is read as the masker reads every word, and a here-string that feeds a shell is judged by the
+# callers that look for one (2 Dec 2026, fix (c): `cat <<< x` in front of echo "$(a)" "$(b)" made the masker give up, so OPTION_SETTER read `) $(b)` as a command
+# word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")
 # An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
 # a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
 # taken for one, the substitutions of the whole command went unplaced, and a for-loop over $(git worktree list ... awk '{print $2}') followed by that
@@ -3761,14 +3765,23 @@ def _python_program_starts_nothing(prog):
 
 def _plain_variable_values(cmd):
     """Names this command assigns exactly once, at the start of a command, to a plain word (letters, digits and / . : @ % + , = - only), for reading a $NAME inside a
-    double-quoted python program as the text it holds. A name assigned twice, to anything else, or by export or declare is left out."""
-    seen, values = {}, {}
+    double-quoted python program as the text it holds. A name assigned twice, to anything else, or by export or declare is left out. A $NAME or ${NAME} inside a value is
+    put in first when that name is assigned once, earlier in the text, to a plain value (M=/a; C=$M/b gives C=/a/b); any other reference leaves the value out."""
+    seen, values, found = {}, {}, []
     head = re.split(r"[\"'`]|\$\(", cmd, maxsplit=1)[0]  # only what stands before the first quote: an assignment-looking line inside a quoted program is text
     for m in re.finditer(r"(?:^|[;&|\n(])[ \t]*([A-Za-z_]\w*)=([^\s;&|()<>]*)", head):
         seen[m.group(1)] = seen.get(m.group(1), 0) + 1
-        if re.fullmatch(r"[\w/.:@%+,=-]*", m.group(2)):
-            values[m.group(1)] = m.group(2)
-    return {k: v for k, v in values.items() if seen[k] == 1}
+        found.append((m.group(1), m.group(2)))
+    # 2 Dec 2026 (fix (c), album-breath-overture): M=/a/b; C=$M/work/checks; then "$C/x.json" in a double-quoted program. A $NAME or ${NAME} in a value is put in when
+    # that name is assigned exactly once in the command and has a plain value of its own EARLIER in the text (so C=$C/x, a name set again later, a name the command
+    # never assigns, and a forward reference all stay unresolved, and the value is dropped as before)
+    for name, raw in found:
+        if seen[name] != 1:
+            continue
+        value = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda r: values.get(r.group(1) or r.group(2), r.group(0)) if seen.get(r.group(1) or r.group(2)) == 1 else r.group(0), raw)
+        if re.fullmatch(r"[\w/.:@%+,=-]*", value):
+            values[name] = value
+    return values
 
 
 def _double_quoted_python_program_starts_nothing(cmd, i, values):
