@@ -76,6 +76,31 @@ def test_good_call_builds_the_expected_argv(env):
     assert "3 passed" in env["out"].read_text()
 
 
+ROOM_FLAGS = ["--cap-add", "SYS_ADMIN", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined"]
+
+
+def test_room_recipe_has_exactly_the_three_flags(env):
+    r = run(env, recipe="python-pytest-room")
+    assert r.returncode == 0, r.stderr
+    argv = env["argv"].read_text().splitlines()
+    i = argv.index("--cap-add")
+    assert argv[i:i + 6] == ROOM_FLAGS
+    assert argv.count("--cap-add") == 1 and argv.count("--security-opt") == 2
+    assert "%s:/repo:ro" % env["wt"] in argv
+    assert not any("privileged" in a for a in argv)
+    assert "PKGS=git util-linux" in argv
+
+
+def test_plain_recipe_has_none_of_them(env):
+    r = run(env)
+    assert r.returncode == 0, r.stderr
+    argv = env["argv"].read_text().splitlines()
+    for flag in ("--cap-add", "--security-opt", "--privileged"):
+        assert flag not in argv
+    assert not any("SYS_ADMIN" in a or "unconfined" in a for a in argv)
+    assert "PKGS=git" in argv
+
+
 def test_exit_code_is_the_containers(env):
     env["env"]["FAKE_DOCKER_EXIT"] = "5"
     r = run(env)

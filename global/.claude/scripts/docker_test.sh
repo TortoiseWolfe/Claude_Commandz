@@ -6,7 +6,10 @@
 # reach the container's shell only as positional parameters, never inside the script text.
 #
 # Usage: docker_test.sh python-pytest /abs/path/to/worktree rel/workdir /tmp/claude-UID/.../out.txt tests/test_x.py [more paths]
-#   RECIPE    only python-pytest for now (python:3.12-slim, git and pytest installed quietly, an empty /box as TMPDIR).
+#   RECIPE    python-pytest: python:3.12-slim, git and pytest installed quietly, an empty /box as TMPDIR, no added capabilities.
+#             python-pytest-room: the same plus util-linux and, on docker run, --cap-add SYS_ADMIN, seccomp=unconfined and apparmor=unconfined
+#             (never --privileged; the mount stays :ro). Use the room recipe for repos whose tests/conftest.py enters closed_room (this repo's
+#             own tests); use python-pytest for every other repo.
 #   WORKTREE  absolute, no symlink, one level under $HOME/repos/.worktrees/ (a worktree only, never a main checkout). Mounted read-only at /repo.
 #   WORKDIR   relative folder inside WORKTREE. TESTPATH: relative, letters digits _ . / : - only, no .. segment, no leading / or -.
 #   OUTFILE   absolute; its folder must sit under /tmp/claude-UID/; never a symlink. All the container's output goes there.
@@ -39,7 +42,16 @@ workdir=$3
 outfile=$4
 shift 4
 
-[ "$recipe" = "python-pytest" ] || refuse "unknown recipe (only python-pytest)"
+caps=()
+packages="git"
+case $recipe in
+  python-pytest) ;;
+  python-pytest-room)
+    caps=(--cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined)
+    packages="git util-linux"
+    ;;
+  *) refuse "unknown recipe (python-pytest or python-pytest-room)" ;;
+esac
 
 [ -n "${HOME:-}" ] || refuse "HOME is not set"
 [[ $worktree == /* ]] || refuse "WORKTREE is not absolute"
@@ -76,9 +88,9 @@ name="dt-$base-$hex"
 
 # The fixed recipe. TESTPATHs arrive as "$@" and nowhere else.
 # shellcheck disable=SC2016
-recipe_text='apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq git >/dev/null 2>&1; pip install -q pytest >/dev/null 2>&1; mkdir -p /box; TMPDIR=/box python3 -m pytest "$@" -q -p no:cacheprovider -rs; rc=$?; echo "left in temp: $(ls -A /box | wc -l)"; exit $rc'
+recipe_text='apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq $PKGS >/dev/null 2>&1; pip install -q pytest >/dev/null 2>&1; mkdir -p /box; TMPDIR=/box python3 -m pytest "$@" -q -p no:cacheprovider -rs; rc=$?; echo "left in temp: $(ls -A /box | wc -l)"; exit $rc'
 
-timeout 900 docker run --rm --name "$name" -v "$worktree":/repo:ro -w "/repo/$workdir" python:3.12-slim sh -c "$recipe_text" sh "$@" >"$outfile" 2>&1
+timeout 900 docker run --rm --name "$name" "${caps[@]}" -e PKGS="$packages" -v "$worktree":/repo:ro -w "/repo/$workdir" python:3.12-slim sh -c "$recipe_text" sh "$@" >"$outfile" 2>&1
 code=$?
 
 summary=$(grep -E ' in [0-9.]+s( \(.*\))?( =+)?$' "$outfile" 2>/dev/null | tail -n 1)
