@@ -8,7 +8,7 @@ Usage: guard_replay.py --root ABS/global/.claude CASE_JSON
   CASE_JSON  a file in the corpus case format (hooks/tests/corpus/README.md); its realpath under $HOME/.claude/state/lanes/,
              /tmp/claude-UID/ or ROOT/hooks/tests/corpus/cases/.
 Prints one line per hook, "<guard>: allow" or "<guard>: refuse", and for a refusal the hook's first stderr line cut to 300 characters.
-It never prints the command. Exit 0 always, except 64 when an argument is refused (one line "REFUSED <reason>" on stderr).
+It never prints the command itself, but a hook's refusal line may quote part of it. Exit 0 always, except 64 when an argument is refused (one line "REFUSED <reason>" on stderr).
 """
 import argparse
 import importlib.util

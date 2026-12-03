@@ -5,6 +5,9 @@
 # plain command with literal absolute paths, so the guards read it as the routine job it is. The recipe text is fixed in this file; the test paths
 # reach the container's shell only as positional parameters, never inside the script text.
 #
+# Limit: python-pytest cannot run tests that enter the closed room (this repo's scripts/tests, through its conftest.py). For those, use CI
+# until the unprivileged-namespace recipe lands.
+#
 # Usage: docker_test.sh python-pytest /abs/path/to/worktree rel/workdir /tmp/claude-UID/.../out.txt tests/test_x.py [more paths]
 #   RECIPE    only python-pytest for now (python:3.12-slim, git and pytest installed quietly, an empty /box as TMPDIR).
 #   WORKTREE  absolute, no symlink, one level under $HOME/repos/.worktrees/ (a worktree only, never a main checkout). Mounted read-only at /repo.
@@ -47,6 +50,7 @@ shift 4
 real_wt=$(realpath -- "$worktree") || refuse "WORKTREE cannot be resolved"
 [ "$real_wt" = "$worktree" ] || refuse "WORKTREE is not its own realpath (symlink or trailing part)"
 [ "$(dirname -- "$worktree")" = "$HOME/repos/.worktrees" ] || refuse "WORKTREE is not directly under \$HOME/repos/.worktrees/"
+[[ $(basename -- "$worktree") =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "WORKTREE name has a character outside A-Z a-z 0-9 . _ - or does not start with a letter or digit"
 
 relative_ok "$workdir" "WORKDIR"
 real_wd=$(realpath -- "$worktree/$workdir") 2>/dev/null || refuse "WORKDIR is not a folder in WORKTREE"
@@ -63,6 +67,10 @@ done
 [[ $outfile == /* ]] || refuse "OUTFILE is not absolute"
 [[ $outfile =~ ^[A-Za-z0-9_./:@+-]+$ ]] || refuse "OUTFILE has an unusual character"
 [ ! -L "$outfile" ] || refuse "OUTFILE is a symlink"
+if [ -e "$outfile" ]; then
+  [ -f "$outfile" ] || refuse "OUTFILE exists and is not a regular file"
+  [ "$(stat -c %h -- "$outfile")" = "1" ] || refuse "OUTFILE has more than one hard link"
+fi
 out_parent=$(realpath -- "$(dirname -- "$outfile")") 2>/dev/null || refuse "OUTFILE folder does not exist"
 uid=$(id -u)
 case $out_parent in

@@ -145,6 +145,26 @@ def test_outfile_a_symlink(env):
     assert_refused(env, run(env, out=link))
 
 
+def test_outfile_hard_linked(env):
+    target = env["out_dir"] / "real.txt"
+    target.write_text("x")
+    link = env["out_dir"] / "hard.txt"
+    os.link(target, link)
+    assert_refused(env, run(env, out=link))
+
+
+def test_outfile_a_fifo(env):
+    fifo = env["out_dir"] / "pipe.txt"
+    os.mkfifo(fifo)
+    assert_refused(env, run(env, out=fifo))
+
+
+def test_worktree_name_with_a_colon(env):
+    odd = env["home"] / "repos" / ".worktrees" / "a:b"
+    (odd / "global").mkdir(parents=True)
+    assert_refused(env, run(env, wt=odd, workdir="global"))
+
+
 def test_outfile_folder_symlinked_out(env):
     link = env["out_dir"] / "sub"
     link.symlink_to(env["root"])
