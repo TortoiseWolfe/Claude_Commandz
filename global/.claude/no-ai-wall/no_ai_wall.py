@@ -24,6 +24,7 @@ Where it lives: ~/.claude/no-ai-wall/ holds only the wall's own files (this modu
 guard below covers that folder, the list, and the settings*.json files, and nothing else under ~/.claude, so ordinary tooling in
 ~/.claude/scripts and ~/.claude/hooks installs without anyone's hands. The hook loads this file by absolute path from its own folder.
 """
+import ast
 import datetime
 import fnmatch
 import glob as _glob
@@ -914,11 +915,15 @@ _ASSIGN = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)=((?:[A-Za-z0-9_./:@%+=,~-]
 _ASSIGN_REF = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_./:@%+=,~-]|\$HOME|\$\{HOME\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*[ \t]*\Z")
 _SHELL_SET_NAMES = {"PWD", "OLDPWD", "_", "RANDOM", "SECONDS", "LINENO", "SHLVL", "PPID", "UID", "EUID"}
 _BLOCK_START = re.compile(r"[ \t]*(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|select|function|!|\{|\})(?![\w-])")
+# `printf` is safe only when the word after it is a plain format that cannot be an option: a bare word with no `-`, `$`, quote, backslash or glob, or a whole single- or
+# double-quoted string that does not start with `-` or `$`, and then ends the word. Anything else (`-v`, `''-v`, `"-"v`, `\-v`, `$'-v'`, `$o`, `-[v]`, `--`) may be `printf -v NAME`,
+# which assigns the variable another word names, so it ends the trust (blind review of the rule-g wall change, rounds 2 and 3: a list of spellings of `-v` is a race it loses).
+_PRINTF_FORMAT_FIRST = (r"(?:[ \t]+(?:[A-Za-z0-9_%./:@+,=]+|'[^'\-][^']*'|\"[^\"$`\\\-][^\"]*\")(?=[ \t;&|)\n]|\Z)|[ \t]*(?=[;&|)\n]|\Z))")
 # a statement that can bind a variable without naming it, or through a name held in another: `. file`, source, eval, read, mapfile, declare -n,
 # printf -v, getopts, let, a process substitution. The first one ends the trust in every value _resolve_vars knows.
 _UNSEEN_REBIND = re.compile(r"(?:^|[\s;&|({`])[\\'\"]*(?:\.|source|eval|read|mapfile|readarray|getopts|let|declare|typeset|local|export|readonly|unset"
                             r"|trap|alias|shopt|enable|function)[\\'\"]*(?=[\s;&|)}`]|$)"
-                            r"|\bprintf\b[^;&|\n]*?\s['\"]?-[A-Za-z]*v|\bwait\b[^;&|\n]*?\s-[A-Za-z]*p"  # printf -v NAME and printf -vNAME, wait -p NAME
+                            r"|\bprintf\b(?!" + _PRINTF_FORMAT_FIRST + r")|\bwait\b[^;&|\n]*?\s-[A-Za-z]*p"  # printf -v NAME and printf -vNAME, wait -p NAME
                             r"|[<>]\(|\$\(\(|\(\(")  # (a builtin's name quoted or backslashed is still the builtin: 'read' W, \eval x)
 
 
@@ -927,7 +932,7 @@ _UNSEEN_REBIND = re.compile(r"(?:^|[\s;&|({`])[\\'\"]*(?:\.|source|eval|read|map
 _CHILD_ONLY = {"cd", "pushd", "popd", "echo", "printf", "cat", "ls", "pwd", "true", "false", ":", "head", "tail", "wc", "sort", "uniq", "grep", "egrep",
                "fgrep", "rg", "find", "fd", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "chmod", "chown", "ln", "tee", "sed", "awk", "diff", "stat", "du",
                "tar", "zip", "unzip", "gzip", "rsync", "curl", "wget", "git", "gh", "docker", "node", "bash", "sh", "timeout", "sleep", "date", "jq", "tr",
-               "cut", "basename", "dirname", "readlink", "realpath", "mktemp", "perl", "ruby", "php", "xargs", "env", "sudo", "gitleaks"}
+               "cut", "basename", "dirname", "readlink", "realpath", "mktemp", "perl", "ruby", "php", "xargs", "env", "sudo", "gitleaks", "lane.sh"}  # lane.sh is a script on disk: a child process, so it cannot rebind a name in this shell
 _LEADING_ASSIGN = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+")
 
 
@@ -1003,6 +1008,63 @@ _FILE_HEREDOC = re.compile(
 _QUIET_FIRST = {"echo", "printf", "cat", "grep", "egrep", "fgrep", "head", "tail", "wc", "cut", "tr", "nl", "ls", "cd", "pwd", "true", "false", ":", "date", "sleep", "mkdir", "touch"}
 
 
+# 2 Dec 2026 (the rule-g lane's own refused call): `cat > /ABS/FILE.py <<'TAG' ... TAG` followed by `python3 -I /ABS/FILE.py` writes a small program whose strings may spell a search
+# (`git grep -n x -- .`). Only the SEARCH reading (bash_hits) skips such a body; every listed-path, protected-file and write check still reads the whole text, body included,
+# exactly as for `python3 - <<'TAG'` (blind reviews of the first version, which folded the body before any check). The body is dropped only when it parses as Python, names no
+# way to start a program (_code_commands, _PYTHON_STARTS_A_PROGRAM, and exec/eval/compile/builtins), the file is an absolute path named once besides its one run, that run
+# comes AFTER the heredoc and is `python3 -I [-B -s -S -u] FILE [plain words]`, and nothing else in the command can run it: every other statement starts with a quiet program or
+# is a lone `X=word` assignment to a 1-2 letter name (never HOME, PATH, PYTHON*, LD_* ...), and no `( ) { }` stands in the rest (a function named `cat` would take the body).
+_PY_FILE_HEREDOC = re.compile(
+    r"(?P<lead>(?:^|(?<=[;&|\n]))[ \t]*cat[ \t]*>>?[ \t]*(?P<file>/[A-Za-z0-9_./@+,:%-]+\.py)[ \t]*<<'(?P<tag>[A-Za-z_][A-Za-z0-9_]*)'[ \t]*\n)"
+    r"(?P<body>(?:(?!(?P=tag)\n)[^\n]*\n)*)(?P=tag)(?=\n|\Z)")
+_PYTHON_RUNS_FILE = re.compile(r"[ \t]*python[\d.]*(?:[ \t]+-[BsSu])*[ \t]+-I(?:[ \t]+-[BsSu])*[ \t]+(?P<file>/[A-Za-z0-9_./@+,:%-]+\.py)(?:[ \t]+[A-Za-z0-9_./~@+,:%=$-]+)*[ \t]*")
+_LANE_ASSIGNMENT = re.compile(r"[A-Za-z][A-Za-z0-9]?=[A-Za-z0-9_./~@+,:%=-]*")
+_PY_FILE_EXTRA = re.compile(r"\b(?:exec|eval|compile|builtins|__builtins__|globals|vars|__dict__|breakpoint)\b")
+
+
+def _plain_python_program(body):
+    """True when `body` is Python source that parses and names no way to start another program (the test `python3 - <<'TAG'` gets, plus exec, eval and compile)."""
+    if _code_commands(body) or _PYTHON_STARTS_A_PROGRAM.search(body) or _PY_FILE_EXTRA.search(body):
+        return False
+    try:
+        ast.parse(body)
+    except Exception:  # SyntaxError, ValueError (a null byte), RecursionError, MemoryError: not a program we can vouch for
+        return False
+    return True
+
+
+def _drop_python_file_bodies(command):
+    """`command` with the body of each `cat > /ABS/FILE.py <<'TAG'` heredoc left out when nothing but a plain `python3 -I FILE` can run it (see _PY_FILE_HEREDOC). Used for the
+    search reading only; the text every other check reads keeps the body."""
+    def drop(m):
+        text = m.string
+        before, after = text[:m.start()], text[m.end():]
+        if "<<" in before or "\\" in before or "`" in before or "#" in before or not _quotes_closed(before):
+            return m.group(0)
+        if not _plain_python_program(m.group("body")):
+            return m.group(0)
+        if re.search(r"\$\(|`|<\(|>\(|\$\{|<<|\\|[(){}]", before + "\n" + after):
+            return m.group(0)
+        runs = 0
+        for part, is_after in ((before, False), (after, True)):
+            for seg in _segments(part):
+                run = _PYTHON_RUNS_FILE.fullmatch(seg)
+                if run and is_after and run.group("file") == m.group("file"):
+                    runs += 1  # python3 -I runs the very file whose text was just judged a plain program
+                    continue
+                if _LANE_ASSIGNMENT.fullmatch(seg.strip()):
+                    continue
+                first = re.match(r"[ \t]*([^\s;&|()<>\\'\"$]+)", seg)
+                if seg.strip() and (not first or first.group(1) not in _QUIET_FIRST):
+                    return m.group(0)
+        if text.count(m.group("file")) != 1 + runs:
+            return m.group(0)
+        # the whole write is read as `true`: a redirect to a .py file would make _searches give up (text written to a file that could be a script), and the write is
+        # judged in full by every other check, which reads the original text
+        return "true"
+    return _PY_FILE_HEREDOC.sub(drop, command)
+
+
 def _fold_message_heredocs(command):
     """Fold only a message heredoc that bash certainly reads as one: nothing before it may be able to change what its text means, so no earlier heredoc (`<<`, whose body
     could end inside ours), backslash, backtick or odd quote. Otherwise the command is read whole, as before (PR 389 review). A `cat > FILE <<'TAG'` note body is folded the
@@ -1076,6 +1138,74 @@ def _group_chars(text):
     return text if quote else "".join(out)
 
 
+_FOR_HEADER = re.compile(r"[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in(?:[ \t]+[^$`(){}<>\\\n]*)?[ \t]*\Z")
+_LOOP_DO = re.compile(r"[ \t]*do(?![\w-])[ \t]*")
+_LOOP_DONE = re.compile(r"[ \t]*done[ \t]*")  # `done` and nothing after it: a redirect or a word there is read by the shell
+_SET_POSITIONALS = re.compile(r"[ \t]*set[ \t]+--(?:[ \t]+\$?[A-Za-z0-9_./:@%+=,-]+)*[ \t]*")  # `set -- $p` and plain words only: no quote, brace, parenthesis or redirect
+
+
+def _plain_for_loop_end(statements, start, known):
+    """The index of the `done` statement that closes the `for NAME in plain words` loop starting at statements[start], or None when that statement is no such loop or
+    the loop is not plain. 2 Dec 2026 (the rule-g lane's own refused loop, and album-lockstep's copy loop): a `for` statement ended the trust in every value known so far
+    (it is no plain program, so it could be a function), and a later `cd $W` or `cp $D/$1 ..` was read with an unknown $W or $D. A `for` loop is a keyword, never a function.
+    The values stay trusted through it only when the whole loop (up to its `done`, nested `for` loops included) is plain: the word list has no variable, substitution,
+    redirect or glob-free quoting trick; every statement of the body is a plain program (the same test as outside a loop) or `set -- ...`, which changes only the numbered
+    parameters; nothing in it can bind a name without naming it (`read`, `eval`, `.`, `export` ... as everywhere); and no known name is written anywhere in it, so a value
+    cannot change from one pass to the next (`for i in 1 2; do cd $W; W=/wall; done` reads the first $W as it was before, the second as /wall: that loop is not plain)."""
+    head = statements[start][0]
+    if head is _BODY or not _FOR_HEADER.match(head):
+        return None
+    depth, texts = 0, []
+    for j in range(start, len(statements)):
+        text = statements[j][0]
+        if text is _BODY:
+            return None
+        texts.append(text)
+        do = _LOOP_DO.match(text)
+        core = text[do.end():] if do else text
+        if _FOR_HEADER.match(core):
+            depth += 1
+            continue
+        if _LOOP_DONE.fullmatch(core):
+            depth -= 1
+            if depth == 0:
+                break
+            continue
+        if not core.strip() or _SET_POSITIONALS.fullmatch(core):
+            continue
+        if _UNSEEN_REBIND.search(core) or not _first_word_is_child_only(core) or re.search(r"[(){}`]", _group_chars(core)):
+            return None
+    else:
+        return None  # no `done` ends it
+    whole = "\n".join(texts)
+    for name in known:
+        # the name as written, and with every quote taken out (`W""W` is the name WW once bash has read it)
+        for seen in (whole, re.sub(r"['\"]", "", whole)):
+            if re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", seen)):
+                return None
+    return j
+
+
+def _inside_plain_quotes(before):
+    """True when the text `before` ends inside a single or double quote that opened cleanly: no `#`, backslash-newline, `$'`, `$"`, backtick or `$(` anywhere in it
+    (any of those could change what a quote means or start a command that reads on), and no heredoc operator. A doubt answers False, the old reading."""
+    if re.search(r"\$['\"(]|#|`|\\\n|<<", before):
+        return False
+    quote, i, n = "", 0, len(before)
+    while i < n:
+        c = before[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        i += 1
+    return quote != ""
+
+
 def _resolve_vars(command, in_groups=False):
     """The command with `$NAME` written out for every plain assignment (`W=/abs/dir; cd $W`) that runs unconditionally before the use: the
     statements up to the first one that sits inside a block, subshell or heredoc, leaving out any assignment that stands behind && || | or &
@@ -1089,6 +1219,8 @@ def _resolve_vars(command, in_groups=False):
         return command
     known, out, collecting, lead = {}, [], True, ""
     heredoc = _HEREDOC.search(command)
+    if heredoc and "\n" not in command[heredoc.start():] and _inside_plain_quotes(command[:heredoc.start()]):
+        heredoc = None  # `<<'EOF'` in the quoted text of a lane message, with no line after it for a body: it is a letter, not a heredoc, and the statements before it still resolve
     body = after = None
     if heredoc and len(_HEREDOC.findall(command)) == 1:
         # Case 16 (1 Dec 2026, band-tracks): one heredoc, its body data to the parent shell, ended by its tag line; the lines after it run as plainly as the lines before it,
@@ -1124,11 +1256,16 @@ def _resolve_vars(command, in_groups=False):
         cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
         head, tail = command[:cut], command[cut:]
         statements = list(_split_statements(head))
-    for text, sep in statements:
+    safe_until = -1  # statements up to this index belong to a plain `for` loop that cannot change a known name (_plain_for_loop_end)
+    for idx, (text, sep) in enumerate(statements):
         if text is _BODY:
             out.append(body)
             continue
-        if re.search(r"[()`]", text) and not in_groups:
+        if idx > safe_until:
+            end = _plain_for_loop_end(statements, idx, known)
+            if end is not None:
+                safe_until = end
+        if re.search(r"[()`]", _group_chars(text)) and not in_groups:  # a `(` in quoted text (a lane message, a python -c program) starts no subshell
             # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
             # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
             # statement in this reading: its $NAME stays as written. The write check does NOT fail closed on that (it lets an operand that starts with `$` through);
@@ -1158,7 +1295,7 @@ def _resolve_vars(command, in_groups=False):
         if m:
             known[m.group(1)] = m.group(2)
         else:
-            if _UNSEEN_REBIND.search(text) or not _first_word_is_child_only(text) or re.search(r"[(){}`]", _group_chars(text)):
+            if idx > safe_until and (_UNSEEN_REBIND.search(text) or _UNSEEN_REBIND.search(s) or not _first_word_is_child_only(s) or re.search(r"[(){}`]", _group_chars(text))):
                 # a sourced file, eval, read, `<(`, a trap, an alias, or a call to something that is no plain program (a function) can set any
                 # variable without naming it: nothing known is trusted past here
                 known.clear()
@@ -1694,7 +1831,7 @@ def bash_hits(command, cwd, paths):
     cwd = _cwd_after_leading_cd(command, cwd or os.getcwd())
     runner_bodies = []
     receivers = {}
-    stripped = _strip_heredocs(command, runner_bodies, receivers)
+    stripped = _drop_python_file_bodies(_strip_heredocs(command, runner_bodies, receivers))
     info = _searches(stripped, cwd, bodies=runner_bodies, heredocs=receivers)
     if info is None:
         segs = _segments(command)
@@ -2204,13 +2341,26 @@ _GIT_SAFE_LONG = {"--all", "--force", "--force-with-lease", "--set-upstream", "-
                   "--update", "--intent-to-add", "--prune", "--delete", "--no-verify"}
 
 
+_PLAIN_ASSIGNMENT = re.compile(r"[A-Za-z][A-Za-z0-9]?=[A-Za-z0-9_./~@+,:%=-]*")
+
+
+def _lone_plain_assignment(command, d):
+    """True for a statement that is only `NAME=value`: a 1-2 letter name (never PATH, HOME, IFS, ENV, BASH_ENV, LD_* ... which are longer) and a plain value with no quote, `$`,
+    backtick or space. It runs no program and writes nothing, so it cannot read a stored message back; the lane.sh path a lane message is sent through is held this way
+    (`L=~/.claude/scripts/lane.sh; $L --send NAME "TEXT"`, which the variable reading has already written out). `X=1 grep ...` (a word after it) is not lone."""
+    first = d["first"]
+    if not first or d.get("at") is None or d.get("end") is None or d["writes"] or d["spans"] or d["bodies"]:
+        return False
+    return _PLAIN_ASSIGNMENT.fullmatch(first) is not None and command[d["at"]:d["end"]].strip() == first
+
+
 def _quiet_neighbour(command, d, is_carrier):
     """True when command `d`, anywhere in the text, cannot read a carrier's stored message back and run it. git and gh keep a message after
     the command ends (`git log -1 --format=%B | bash`, `bash .git/COMMIT_EDITMSG`, `gh issue view N --json body -q .body | sh`), so a message
     is data only when every other command here is a `cd`, a stdin filter, another carrier, or a git subcommand that runs nothing. A replay
     made in a second Bash call is outside what the wall can see, and the spec accepts that."""
     first = d["first"]
-    if first == "cd" or first in _STDIN_FILTERS or is_carrier:
+    if first == "cd" or first in _STDIN_FILTERS or is_carrier or _lone_plain_assignment(command, d):
         return True
     if first != "git":
         return False
@@ -2484,7 +2634,7 @@ def _quoted_text_as_text(command, messages_only=False):
     everything = [c for p in pipelines for c in p]
     # One command anywhere in the text whose program cannot be read as a plain name (quoted, escaped, a variable, after a redirect), that
     # sets a variable (`PATH=...`, `X=1 grep`), or that can change what a name runs, turns the relaxing off for the whole text.
-    if any(not c["first"] or "=" in c["first"] or c["first"] in _REDEFINERS or c["first"] in _COMPOUND_WORDS for c in everything):
+    if any(not c["first"] or ("=" in c["first"] and not _lone_plain_assignment(command, c)) or c["first"] in _REDEFINERS or c["first"] in _COMPOUND_WORDS for c in everything):
         return command
     for c in everything:  # two of the filters can fill a file without a redirect: `sort -o FILE` and `uniq INPUT OUTPUT`
         if c["first"] in ("sort", "uniq"):
@@ -2522,7 +2672,7 @@ def _quoted_text_as_text(command, messages_only=False):
             for a, b in carrier[id(c)]:
                 for k in range(a, b):
                     out[k] = " "
-    if messages_only:
+    if messages_only or any("=" in (c["first"] or "") for c in everything):  # a lone assignment lets a message stand as text only; the pipelines below keep the stricter reading they always had
         return "".join(out)
     for p in pipelines:
         if not all(c["first"] in _STDIN_FILTERS for c in p):
@@ -2712,6 +2862,24 @@ def _tail_can_name_guarded_file(tail, extra=()):
     return False
 
 
+_VARIABLE_WORD = re.compile(r"\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9@*#?!$-])")
+
+
+def _variable_tail_can_name_guarded(tail, folders=()):
+    """True when a last path part that holds a variable (quotes already removed) could be a wall file, the no-AI list, a settings*.json or one of `folders`, whatever the
+    variable holds (it may be empty, or any text, a slash included). Only the literal text after the LAST variable is fixed: the name ends with it. A part that ends in a
+    variable proves nothing and counts. `$1.render.mp3` ends in `.render.mp3`, which no wall name, folder or settings*.json ends with, so it can never name one; `$N.py`,
+    `$N.json`, `$N_wall.py` and `a$N` can."""
+    ends = [m.end() for m in _VARIABLE_WORD.finditer(tail)] or [0]
+    for m in _HOME_VAR.finditer(tail):
+        ends.append(m.end())
+    literal = tail[max(ends):].lower()  # (a name is compared without case: a drvfs folder ignores it, and a wider match only refuses more)
+    if not literal:
+        return True
+    names = {os.path.basename(f).lower() for f in protected_files()} | {"settings.json", "settings.local.json"} | {f.lower() for f in folders}
+    return literal.endswith(".json") or ".json".endswith(literal) or any(n.endswith(literal) for n in names)
+
+
 def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=False, sources=None):
     """True when a copy, move or link names a wall file as a source and its destination holds a variable the text could not resolve (`cp x/no_ai_wall.py $D/`: $D may be
     the wall's folder, and a folder destination has no file name to judge). Copying a wall file somewhere named in plain text stays allowed (PR 389 review).
@@ -2727,8 +2895,11 @@ def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=F
         plain = re.sub(r"[\"'\\]", "", o)
         tail = plain.rstrip("/").rsplit("/", 1)[-1]
         if "$" in _HOME_VAR.sub("", tail):
-            return True  # the last part is a variable (`x/$N`): its value could be a wall file or folder (security review of the first version of this fix)
-        if tail in folders or _tail_can_name_guarded_file(tail):
+            # the last part holds a variable (`x/$N`): its value could be a wall file or folder (security review of the first version of this fix). A last part that ends in
+            # literal text no wall name, folder or settings*.json ends with (`$1.render.mp3`, 2 Dec 2026, album-lockstep) cannot be one of them, whatever the variable holds.
+            if _variable_tail_can_name_guarded(tail, folders):
+                return True
+        elif tail in folders or _tail_can_name_guarded_file(tail):
             return True
         if recursive and (tail in (".", "..", "") or contents_only == "all" or (contents_only == "slash" and plain.endswith("/"))):
             return True  # `dir/.`, `..`, `/` and rsync's `dir/` copy what is IN the folder, so its own name never shows
