@@ -1,0 +1,1 @@
+{"id": "dfg-testdoc", "source": "c6 dfg_probe.py testdoc (PR 445), Dec 2026", "tool": "Bash", "tool_input": {"command": "[ -f x ] && echo ok\ncat <<'EOF'\nthe next step\nEOF"}, "cwd": "__HOME__/repos/Claude_Commandz", "guard": "docker-first", "expect": "allow", "why": "The word next inside a heredoc's text is not the next command (PR 445).", "issue": null}
