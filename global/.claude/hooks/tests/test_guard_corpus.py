@@ -12,12 +12,9 @@ Assertions (no skip, no xfail, no deselect):
   b. expect "allow", id not in corpus/known-open.txt: every hook exits 0.
   c. id in known-open.txt: the case has expect "allow", its named guard still exits 2 and every other hook exits 0 (a fixed case must leave the list).
 """
+import importlib.util
 import json
-import os
 import re
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -26,10 +23,13 @@ HOOKS = Path(__file__).resolve().parents[1]
 GLOBAL_CLAUDE = HOOKS.parent
 CORPUS = Path(__file__).resolve().parent / "corpus"
 CASES_DIR = CORPUS / "cases"
-KNOWN_OPEN = CORPUS / "known-open.txt"
-WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py")
+
+# One source of truth: the case loading, the made-up home and the hook running live in the installer gate script.
+_spec = importlib.util.spec_from_file_location("guard_corpus_check", GLOBAL_CLAUDE / "scripts" / "guard_corpus_check.py")
+gcc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gcc)
+
 KEYS = ("id", "source", "tool", "tool_input", "cwd", "guard", "expect", "why", "issue")
-GUARDS = ("wall", "secret-guard", "docker-first")
 # Any machine's home folder, written out or in the dashed form Claude Code uses for its project folders.
 HOME_SHAPES = re.compile(r"/home/|/Users/|/root/|-home-|-Users-")
 TOKEN_SHAPES = (
@@ -50,63 +50,24 @@ def looks_like_key(run):
     return any(c.isdigit() for c in run) and any(c.isalpha() for c in run)
 
 
-def load_cases():
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(CASES_DIR.glob("*.json"))]
-
-
-def load_known_open():
-    out = {}
-    for line in KNOWN_OPEN.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        cid, issue = line.split()
-        out[cid] = int(issue)
-    return out
-
-
-CASES = load_cases()
-KNOWN = load_known_open()
+CASES = gcc.load_cases(CORPUS)
+KNOWN = gcc.load_known_open(CORPUS)
 IDS = [c["id"] for c in CASES]
+GUARDS = gcc.GUARDS
 
 
 @pytest.fixture(scope="module")
 def made_up_home(tmp_path_factory):
-    home = tmp_path_factory.mktemp("corpus-home")
-    wall = home / ".claude" / "no-ai-wall"
-    wall.mkdir(parents=True)
-    for name in WALL_FILES:
-        shutil.copy2(GLOBAL_CLAUDE / "no-ai-wall" / name, wall / name)
-    afa = home / ".config" / "afa"
-    (afa / "gmail").mkdir(parents=True)
-    (afa / "no-ai-paths.txt").write_text(str(home / "made-up-private-album") + "\n", encoding="utf-8")
-    (afa / "gmail" / "token.json").write_text('{"made_up": true}\n', encoding="utf-8")
-    return home
+    return gcc.make_home(tmp_path_factory.mktemp("corpus-home") / "home", GLOBAL_CLAUDE)
 
 
 _results = {}
 
 
-def run_hook(home, hook_argv, case):
-    assert case["cwd"].startswith("__HOME__"), "%s: cwd must start with __HOME__" % case["id"]
-    cwd = case["cwd"].replace("__HOME__", str(home))
-    command = case["tool_input"]["command"].replace("__HOME__", str(home))
-    os.makedirs(cwd, exist_ok=True)
-    payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": case["tool"], "tool_input": {"command": command}, "cwd": cwd})
-    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DOCKER_FIRST_LOG": os.devnull, "PYTHONUTF8": "1"}
-    r = subprocess.run([sys.executable, "-I"] + hook_argv, input=payload, capture_output=True, text=True, timeout=120, cwd=str(home), env=env)
-    return r.returncode
-
-
 def run_all(home, case):
     key = (str(home), case["id"])
     if key not in _results:
-        hooks = {
-            "wall": [str(home / ".claude" / "no-ai-wall" / "no-ai-wall-guard.py")],
-            "secret-guard": [str(HOOKS / "secret-guard.py")],
-            "docker-first": [str(HOOKS / "docker-first-guard.py")],
-        }
-        _results[key] = {name: run_hook(home, argv, case) for name, argv in hooks.items()}
+        _results[key] = gcc.run_all(home, GLOBAL_CLAUDE, case)
     return _results[key]
 
 

@@ -20,6 +20,10 @@ Write every home path as `__HOME__` and a session's scratch folder as `/tmp/clau
 
 What the test checks in each case file, and nothing more: no home-folder shape (`/home/`, `/Users/`, `/root/`, `-home-`, `-Users-`), no text shaped like a token or key (GitHub, OpenAI-style, AWS, Slack, Google, a private key header, or a run of 32 or more key characters that mixes letters and digits), and a `cwd` that starts with `__HOME__`. It cannot see client names, people's names, private paths written another way or a secret of some other shape. A PERSON reads every new case for those before it is committed.
 
+## The installer gate
+
+`scripts/guard_corpus_check.py --root <a global/.claude folder>` runs the same cases with the same three assertions (a known-open case is never a failure there) and ends with `CORPUS PASS <n> cases` or `CORPUS FAIL <case id>: <reason>`. `no-ai-wall/install.sh` and `scripts/install_docker_first_guard.py` run it first and install nothing on a CORPUS FAIL. `test_guard_corpus.py` imports its loading and hook running, so there is one source of truth.
+
 ## The three assertions
 
 No skip, xfail or deselect.

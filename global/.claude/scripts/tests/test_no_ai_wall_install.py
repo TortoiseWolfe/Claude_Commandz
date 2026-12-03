@@ -26,6 +26,8 @@ OLD_SETTINGS = {
 OLD_LANE = "#!/usr/bin/env bash\n# old launcher\n. \"$SCRIPT_DIR/no_ai_wall.sh\"\n"
 NEW_LANE = "#!/usr/bin/env bash\n# new launcher\n. \"$HOME/.claude/no-ai-wall/no_ai_wall.sh\"\n"
 NO_WALL_LANE = "#!/usr/bin/env bash\n# a launcher that does not read the wall at all\n"
+PASSING_CHECK = "import sys\nprint('stand-in guard corpus check: pass')\nsys.exit(0)\n"
+FAILING_CHECK = "import sys\nprint('case stand-in-1: the wall allowed a must-refuse case')\nsys.exit(1)\n"
 
 
 def run(cmd, **kw):
@@ -53,6 +55,10 @@ class InstallTests(unittest.TestCase):
         for f in WALL_FILES + ("smoke.py", "install.sh"):
             self.put_repo("no-ai-wall/" + f, open(os.path.join(WALL_SRC, f)).read())
         self.put_repo("scripts/lane.sh", NEW_LANE)
+        # install.sh runs the commit's guard corpus check before it changes anything. This fixture's hooks are stand-ins, so the check is
+        # a stand-in that passes; the real check has its own tests (test_guard_corpus_check.py), and the two tests below the good run
+        # cover a commit with no check and a check that fails.
+        self.put_repo("scripts/guard_corpus_check.py", PASSING_CHECK)
         for gone in ("hooks/no-ai-wall-guard.py", "scripts/no_ai_wall.py", "scripts/no_ai_wall.sh"):
             os.remove(os.path.join(self.repo, "global/.claude", gone))
         self.B = self.commit("new layout")
@@ -315,6 +321,27 @@ class InstallTests(unittest.TestCase):
         r = self.install(bad)
         self.assertRegex(self.last(r), r"^WALL FAILED .* after undoing itself$")
         self.assertEqual(self.snapshot(), before)
+
+    # -- the guard corpus gate runs before any live file changes
+    def test_a_commit_with_no_guard_corpus_check_changes_nothing(self):
+        os.remove(os.path.join(self.repo, "global/.claude/scripts/guard_corpus_check.py"))
+        bad = self.commit("no corpus check")
+        before = self.snapshot()
+        r = self.install(bad)
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(self.last(r), r"^WALL FAILED commit %s has no scripts/guard_corpus_check\.py; nothing had been changed yet$" % bad[:7])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_failing_guard_corpus_check_changes_nothing(self):
+        self.put_repo("scripts/guard_corpus_check.py", FAILING_CHECK)
+        bad = self.commit("corpus check fails")
+        before = self.snapshot()
+        r = self.install(bad)
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(self.last(r), r"^WALL FAILED the guard corpus failed: case stand-in-1: .*; nothing had been changed yet$")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.backups(), [])
 
     def test_no_argument_is_a_usage_failure(self):
         env = dict(os.environ, HOME=self.home, WALL_INSTALL_REPO=self.repo)
