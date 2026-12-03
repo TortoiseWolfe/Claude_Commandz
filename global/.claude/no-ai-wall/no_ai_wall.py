@@ -1859,13 +1859,18 @@ def bash_hits(command, cwd, paths):
     return _info_hit(info, cwd, paths, stripped)
 
 
-_INLINE_PYTHON = re.compile(r"""(?<![\w./-])(python[\d.]*(?:[ \t]+-[BEIOsSuvx]+)*[ \t]+-c[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*')""")
+# python must be the command word: at the start of the text, after ; & | ( or a newline, or after do / then / else. `grep -r x python3 -c "/"` has python3 as an argument of grep.
+_INLINE_PYTHON = re.compile(r"""(?:^|(?<=[;&|(\n])|(?<=\bdo)|(?<=\bthen)|(?<=\belse))([ \t]*python[\d.]*(?:[ \t]+-[BEIOsSuvx]+)*[ \t]+-c[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*')""", re.M)
+# Text that can make the word python3 mean something else (a function, an alias, a changed PATH): then nothing is blanked.
+_REBINDS_A_COMMAND_NAME = re.compile(r"\balias\b|\bfunction\b|\(\s*\)|\bPATH\s*=|\b(?:BASH_ENV|ENV)\s*=|\bhash\b|\benable\b|\beval\b|\bcommand_not_found")
 
 
 def _blank_plain_inline_python(text):
     """`text` with the code of every plain `python3 [-I -B ...] -c "..."` emptied, so a word in it (`x.split('/')`) is not read as a root a recursive search
     walks. Same test as a plain heredoc (_python_reads_its_heredoc): code that names a way to start another program (os.system, subprocess ...) stays, and
     so does code with a `$(` or a backtick in it, which the shell runs. The wide reading and the path-names check still read the whole text."""
+    if _REBINDS_A_COMMAND_NAME.search(text):
+        return text
     def blank(m):
         body = m.group(2)[1:-1]
         if "$(" in body or "`" in body or _code_commands(body) or _PYTHON_STARTS_A_PROGRAM.search(body):

@@ -74,6 +74,20 @@ class InlineCodeRoots(base.Fixture):
     def test_a_substitution_inside_the_double_quotes_is_run_by_the_shell(self):
         self.refused("python3 -c \"$(echo /)\"; grep -rn x src")
 
+    def test_python_as_an_argument_of_another_program_is_not_blanked(self):
+        # automated review of e7187c2: `python3 -c "/"` after grep's own words is grep's root, not python's code
+        self.refused("grep -rn x python3 -c \"/\"")
+        self.refused("echo go | grep -r x python3 -c '/'")
+        self.refused("find python3 -c \"/\" -name x")
+        self.allowed("cd src; python3 -c \"print('/')\"")
+        self.allowed("true && python3 -c \"print('/')\"; grep -rn x src")
+        self.allowed("if true; then python3 -c \"print('/')\"; fi; grep -rn x src")
+
+    def test_a_command_name_that_can_be_rebound_blanks_nothing(self):
+        # automated review of e7187c2: a function, an alias or a changed PATH can make the word python3 a grep
+        self.refused("python3() { grep -r x \"$@\"; }; python3 -c \"/\"")
+        self.refused("PATH=/tmp/bin:$PATH; python3 -c \"/\"; grep -rn x src")
+
     def test_a_real_root_beside_a_plain_python_heredoc(self):
         self.refused(self.heredoc("x='~'") + "grep -rn x /\n")
         self.refused(self.heredoc("x='~'") + self.docker_step().replace("cp -r /src /w", "cp -r / /w"))
