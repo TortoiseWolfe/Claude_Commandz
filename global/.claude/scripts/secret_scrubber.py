@@ -261,9 +261,16 @@ def _keyish(name):
     return bool(words & KEY_WORDS) and not (words & NAME_SKIP_WORDS)
 
 
-def _html_value_secret(v):
-    """A value worth masking: no spaces (a button label is not a key), not a number, label, placeholder or reference."""
+BASE32_KEY = re.compile(r"[A-Za-z2-7]{16,}={0,6}")  # a setup key (RFC 4648 base32); it has no underscore, so it is never an identifier or an environment name
+
+
+def _html_value_secret(v, key_field=False):
+    """A value worth masking: no spaces (a button label is not a key), not a number, label, placeholder or reference. In a field the tag itself names a key (id wfls-qr-code-text,
+    type password), a base32 value is a setup key even when its letters happen to spell a credential word (PWD, SECRET, TOKEN: about 1 draw in 1,100 for "pwd" alone), so the
+    label test does not apply to it (review 399, item 12)."""
     v = v.strip()
+    if key_field and len(v) >= MIN_HTML_SECRET and BASE32_KEY.fullmatch(v) and not re.search(r"redacted", v, re.I):
+        return True
     return len(v) >= MIN_HTML_SECRET and not re.search(r"\s", v) and literal_secret(v, False)
 
 
@@ -280,7 +287,7 @@ def _otp_tag(m, count):
     for a in attrs:
         nm = a.group("name").lower()
         hit = ((tag_is_key and nm in own) or (nm not in ("name", "id", "class", "for", "type") and _keyish(nm)))
-        if not hit or not _html_value_secret(a.group("val")):
+        if not hit or not _html_value_secret(a.group("val"), tag_is_key and nm in own):
             continue
         s, e = a.start("val") + shift, a.end("val") + shift
         body = body[:s] + _mask("html-field") + body[e:]
