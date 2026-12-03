@@ -1506,6 +1506,34 @@ def _mask_quoted(s):
     return _QUOTED_OR_ESCAPED.sub(lambda m: " " * len(m.group()), s)
 
 
+_HEREDOC_OP = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
+
+
+def _closed_quote_spans(text):
+    """(start, end) of every quoted span of text when its quote reading can be trusted, else []. Trusted means: every quote closes (an open one means the
+    parity is off, as a lone apostrophe in a heredoc body does it), no comment starts outside a span, and no heredoc operator is followed by its own
+    delimiter line (a body is in the text, and its quotes could shift the parity). A dot or source word inside such a span is an argument of a command."""
+    if re.search(r"\$['\"]", text):
+        return []  # security review of PR 443: $'..' reads \' as an escape, so its quotes pair differently from this scan
+    spans = []
+    for m in _QUOTED_OR_ESCAPED.finditer(text):
+        g = m.group()
+        if g[0] in "'\"":
+            if len(g) < 2 or g[-1] != g[0]:
+                return []
+            spans.append((m.start(), m.end()))
+    masked = _mask_quoted(text)
+    if not spans or re.search(r"(?:^|[\s;&|(])#", masked):
+        return []
+    ops = list(_HEREDOC_OP.finditer(text))
+    if masked.count("<<") != len(ops):
+        return []  # a here-string, \EOF, a partly quoted or oddly spelled delimiter: not read here (security review of PR 443)
+    for m in ops:
+        if re.search(r"^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", text[m.end():], re.M):
+            return []
+    return spans
+
+
 def _dot_sources(text, _depth=0, word=None, _dq=None):
     """Issue 265 gap 3 (and the reviews of PR 319): True when a . word could be the source command. It is an argument, not a source, when a plain command word comes
     before it in the same simple command (git add ., find . -name x). Keywords, NAME=value words (quoted or escaped values too) and redirects in front do not count
@@ -1525,7 +1553,10 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
         text, bodies = cut_text
         if any(_dot_sources(b, _depth + 1, word, _dq) for b in bodies):
             return True
+    inside = _closed_quote_spans(text)
     for m in word.finditer(text):
+        if any(s < m.start() < e - 1 for s, e in inside):
+            continue  # 2 Dec 2026 (hub clip-page refusal): a dot word inside a closed quoted message is text, not the source command
         prefix = text[:m.start()]
         # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the
         # { of a named file number ({fd}>f . ./f)
