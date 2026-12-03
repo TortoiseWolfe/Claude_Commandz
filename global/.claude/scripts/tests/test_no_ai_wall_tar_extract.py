@@ -105,6 +105,23 @@ class TarExtractIsNotASearch(base.Fixture):
                     "export `printf TAR_`OPTIONS=-v; tar -xf a.tar -C %s" % out, "export $(printf TAR_)OPTIONS=-v; tar -xf a.tar -C %s" % out,
                     ". ./o.sh; tar -xf a.tar -C %s" % out, "source ./o.sh; tar -xf a.tar -C %s" % out, "true && . ./o.sh && tar -xf a.tar -C %s" % out):
             self.assertTrue(w._tar_options_possible(cmd), cmd)
+        # fourth blind review of aed9da0 and the automated security review: a sourced file after a brace, a keyword or a prefix word; a shell startup file; a
+        # NAME=value that arrives whole out of an expansion, a read or a nameref. Each is fail closed.
+        for cmd in ("{ . ./o.sh; }; tar -xf a.tar -C %s" % out, "if . ./o.sh; then tar -xf a.tar -C %s; fi" % out, "command . ./o.sh; tar -xf a.tar -C %s" % out,
+                    "! . ./o.sh; tar -xf a.tar -C %s" % out, "X=1 . ./o.sh; tar -xf a.tar -C %s" % out, "builtin . ./o.sh; tar -xf a.tar -C %s" % out,
+                    "BASH_ENV=./o.sh bash -c 'tar -xf a.tar -C %s'" % out, "bash --rcfile f -ic 'tar -xf a.tar -C %s'" % out, "bash --init-file f -ic 'tar -xf a.tar -C %s'" % out,
+                    "read -r v < o.txt; env \"$v\" tar -xf a.tar -C %s" % out, "read -r v < o.txt; export \"$v\"; tar -xf a.tar -C %s" % out,
+                    "a=TAR_OPTI; b='ONS=--to-command=sh -c x'; env \"$a$b\" tar -xf a.tar -C %s" % out, "declare -n r=$n; r=--to-command=x; export \"$n\"; tar -xf a.tar -C %s" % out,
+                    "mapfile -t v < o.txt; env \"${v[0]}\" tar -xf a.tar -C %s" % out):
+            self.assertTrue(w._tar_options_possible(cmd), cmd)
+        # a `$` in a path with no variable-setting builtin is still a plain extract; so is a file whose name only starts like a keyword
+        for cmd in ("tar -xf a.tar -C $HOME/out", "tar -xf a.tar -C \"$OUT\"", "tar -xzf data.tar.gz -C %s" % out):
+            self.assertFalse(w._tar_options_possible(cmd), cmd)
+        # a long word of dollar signs is read in linear time
+        import time
+        t0 = time.time()
+        w._tar_options_possible("tar -x " + "$" * 50000)
+        self.assertLess(time.time() - t0, 3.0)
         for cmd in ("tar -xf a.tar -C %s" % out, "git archive HEAD t | tar -x -C %s" % out, "tar --directory=%s -xf a.tar" % out, "tar -xf a.tar --strip-components=1 -C %s" % out):
             self.assertFalse(w._tar_options_possible(cmd), cmd)
             self.allowed(cmd, self.tmp)  # the plain extracts are still allowed through evaluate
