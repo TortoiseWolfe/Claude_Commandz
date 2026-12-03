@@ -821,10 +821,10 @@ def _plain_last_segment(prefix):
         if q == "'":
             q = None if c == "'" else q
         elif q == '"':
-            if c in "\\`" or prefix.startswith("$(", i):
+            if c in "\\`" or prefix.startswith(("$(", "${"), i):
                 return None
             q = None if c == '"' else q
-        elif c in "\\`" or prefix.startswith(("$(", "<(", ">("), i):
+        elif c in "\\`" or prefix.startswith(("$(", "${", "$'", '$"', "<(", ">("), i):  # (a ${..} word runs over lines and keeps its quotes live; $'..' has its own escapes)
             return None
         elif c in "'\"":
             q = c

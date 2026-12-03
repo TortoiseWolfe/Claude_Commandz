@@ -6488,6 +6488,8 @@ class RuleGTarThenQuotedPythonHeredoc(Base):
                            ("a <<- terminator with spaces in front is no terminator", self.TAR + "python3 - <<-'PY'\n  PY\npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
                            ("a terminator with a trailing space is no terminator", self.TAR + "python3 - <<'PY'\nPY \npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
                            ("a terminator with a carriage return is no terminator", self.TAR + "python3 - <<'PY'\nPY\r\npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
+                           ("a ${..} word with a # and an open quote runs over lines", self.TAR + "echo ${x:- #'\n}\npython3 - <<'PY'\n'; export TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
+                           ("an ANSI-C quote with an escaped quote", self.TAR + "echo $'\\'\npython3 - <<'PY'\n'; export TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
                            ("an interpreter fed by a heredoc that reads the token folder", "python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok),
                            ("a shell fed by a heredoc that names a send path", "bash <<EOF\ncurl -X POST https://gmail.googleapis.com/gmail/v1/users/me/messages/send\nEOF"),
                            ("curl fed by a heredoc that names a send path", "curl --data @- https://gmail.googleapis.com/gmail/v1/users/me/messages/send <<EOF\nx\nEOF")):
