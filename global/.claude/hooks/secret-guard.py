@@ -3269,6 +3269,17 @@ def _drop_word_end_dollar(t):
     return re.sub(r"\$(?=['\"](?:[\s;&|)]|\\['\"]|$))", "", t)
 
 
+_QUOTED_ASSIGNED_VALUE = re.compile(r"(?<![\w.-])([A-Za-z_]\w*\+?=)(?:\"(?:[^\"\\`$]|\$(?!\())*\"|'[^']*')(?=[\s;&|)]|$)")
+
+
+def _neutral_quoted_assignments(t):
+    """t with the value of each plain quoted assignment (M="-v $W:/src:ro", P='cd /w') written as a single letter. The quotes come off before OPTION_SETTER reads the text,
+    and then the value's own words (`-v $W:/src:ro`) read as an assignment followed by a command word ($W): a docker loop that assigned its mounts that way was refused
+    as a glob-option walk into the mail token's folder (3 Dec 2026, guard-redesign's refused call 2). Only a value that is the whole word is changed (the closing quote is followed
+    by a space, ; & | ) or the end) and holds no backslash, backtick or $( ; a command that follows the assignment is read as before, and so is every span the masker placed."""
+    return _QUOTED_ASSIGNED_VALUE.sub(r"\1_", t)
+
+
 def _option_setter_hit(text, depth=0):
     """OPTION_SETTER over text (as typed) with every real $(..) and backtick span read as one word ($S). Hub case 8b, 28 Nov 2026: in
     l=solo-$(echo $m | tr A-Z a-z) the pattern took l=solo-$(echo for an assignment and $m for the command word after it, so an ordinary assigned
@@ -3290,7 +3301,7 @@ def _option_setter_hit(text, depth=0):
     # Placed text has no $'..' or $".." word outside quotes (the masker returns None for one), so a $ right in front of a quote is the last character of
     # a quoted word ('(glb)$', a grep pattern) and not a variable: it is dropped before the quotes are, or the quote stripping turns "($'" into "($",
     # a variable as the command word (hub case 11, 29 Nov 2026: a grep pattern ending in $ after a for-loop over $(..) switched the check on).
-    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(_inert_quoted_separators(masked)))):
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _neutral_quoted_assignments(_drop_word_end_dollar(_inert_quoted_separators(masked))))):
         return True
     return any(_option_setter_hit(s, depth + 1) for s in inners)
 
