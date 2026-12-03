@@ -1,0 +1,1 @@
+{"id": "dfg-plain", "source": "c6 dfg_probe.py plain, Dec 2026", "tool": "Bash", "tool_input": {"command": "ls"}, "cwd": "__HOME__/repos/Claude_Commandz", "guard": "docker-first", "expect": "allow", "why": "ls runs nothing the docker-first rule covers.", "issue": null}

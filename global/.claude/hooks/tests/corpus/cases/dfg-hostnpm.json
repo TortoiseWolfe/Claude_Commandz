@@ -1,0 +1,1 @@
+{"id": "dfg-hostnpm", "source": "c6 dfg_probe.py hostnpm, Dec 2026", "tool": "Bash", "tool_input": {"command": "[ -f x ] && npm test"}, "cwd": "__HOME__/repos/Claude_Commandz", "guard": "docker-first", "expect": "refuse", "why": "npm run on the host breaks the Docker-first rule.", "issue": null}
