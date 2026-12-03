@@ -97,7 +97,7 @@
 # Every wake prints WAKE-REASON <code> as its first line (the existing lines follow unchanged) and appends one tab-separated row (ISO time from
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
-# turn-ended, idle-remind, job-idle, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
+# turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
 # client-talk, note, check-passed, heartbeat, deadline (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
@@ -116,6 +116,7 @@ wake_code() {
   case "$1" in
     report) echo report ;;           gone) echo window-gone ;;        dialog) echo dialog ;;
     turn) echo turn-ended ;;         idle-remind) echo idle-remind ;; job-idle) echo job-idle ;;
+    capture-end) echo capture-ended ;;
     handoff) echo handoff-orphan ;;  step-url) echo step-no-link ;;   done-proof) echo done-no-proof ;;
     stamp) echo stamp-ahead ;;       dead) echo pane-dead ;;          lock) echo stale-lock ;;
     ctx) echo context-unknown ;;     thrash) echo recycle-thrash ;;   recycle-failed) echo recycle-failed ;;
@@ -137,6 +138,7 @@ wake_classify() {
     "waiting on a dialog: "*) kind=dialog; re='^waiting on a dialog: ([^ ]+)' ;;
     "idle: "*"ended a turn"*) kind=turn; re='^idle: ([^ ]+) ' ;;
     "idle: "*"background job"*) kind=job-idle; re='^idle: ([^ ]+) ' ;;
+    "capture ended: "*) kind=capture-end; re='^capture ended: ([^ ]+) ' ;;
     "idle: "*) kind=idle-remind; re='^idle: ([^ ]+) ' ;;
     "handoff: lane "*) kind=handoff; re='^handoff: lane ([^ ]+) ' ;;
     "step without URL: "*) kind=step-url; re='^step without URL: ([^ ]+) ' ;;
@@ -538,8 +540,8 @@ step_path_check() {
 # in it leaves the install to guesswork. ready_install_check <lane> (no subshell: it sets hit and other) looks at line 1 of the lane's report.md:
 # when it starts READY TO INSTALL (as whole words) and names no command that installs the change, it names the lane to the hub ("ready to install
 # without a command: <lane>") and sends the lane a note, once per distinct line 1 (mark .readyinstall-<lane>). A command is one of: a word
-# starting with ! and a program word (as in "run !bash ~/x/install.sh", also in backticks, quotes or parentheses; "! guard-install" with a space
-# passes through the guard-install name), an install script or guard-install named, a cp line (cp <one or more from words> <to under ~, / or $>),
+# starting with ! and a program word (as in "run !bash ~/x/install.sh", also in backticks, quotes or parentheses; with one space after the ! the program
+# word must be followed by a path, option or variable word: "! bash ~/x/go-wall.sh" passes, "merged ! go ahead" is prose), an install script or guard-install named, a cp line (cp <one or more from words> <to under ~, / or $>),
 # or bash, sh or python3 running a file whose name holds "install".
 ready_install_check() {
   local LC_ALL=C l=$1 rep first sum mark
@@ -548,7 +550,9 @@ ready_install_check() {
   [[ $first =~ ^READY\ TO\ INSTALL([^A-Za-z0-9_-]|$) ]] || return 0
   # (blind review: a cp line may copy several files or use cp -a src/. dst/, so any number of words come before the destination; a ! needs a
   # program word right after it, so a stray "!" in prose is not a command; the script name must end at a non-letter, so install.python is not .py)
-  local bang_re=$'(^|[[:space:](`"\'])![A-Za-z./~]' inst_re='install[_A-Za-z0-9.-]*\.(py|sh)([^A-Za-z0-9]|$)|guard-install|(^|[[:space:]`(])cp([[:space:]]+[^[:space:]]+)+[[:space:]]+[~/$]|(^|[[:space:]`(])(bash|sh|python3)[[:space:]]+[^[:space:]]*install'
+  # (house style is "! bash ~/x/go.sh", a space after the !: one blank may follow the !, but then the word after it must be followed by a path, option or
+  # variable word, so "merged ! go ahead and install it" is still prose; 2 Dec 2026, the lane's own line 1 was flagged for its space)
+  local bang_re=$'(^|[[:space:](`"\'])!([A-Za-z./~]|[[:space:]][A-Za-z./~][^[:space:]]*[[:space:]]+[~./$-])' inst_re='install[_A-Za-z0-9.-]*\.(py|sh)([^A-Za-z0-9]|$)|guard-install|(^|[[:space:]`(])cp([[:space:]]+[^[:space:]]+)+[[:space:]]+[~/$]|(^|[[:space:]`(])(bash|sh|python3)[[:space:]]+[^[:space:]]*install'
   [[ $first =~ $bang_re ]] && return 0
   [[ $first =~ $inst_re ]] && return 0
   sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
@@ -767,6 +771,92 @@ job_idle_check() {
       hit=1; other=1 ;;
     *) printf '%s nojob %s' "$de" "$now" > "$mark" ;;
   esac
+}
+
+# capture_end_check <lane> <pane>: 2 Dec 2026 (hub job; notes-ivory's cap9 died early under docker-heavy.sh and nothing woke the lane for 30
+# minutes, because it had armed no Monitor on the log and the idle reminder waits 20). Names a lane that has sat idle LANE_WATCH_CAP_IDLE_MIN
+# (default 5) minutes, whose pane footer shows nothing still running (no Monitor, no shell: "... still running"), and that has a *.log under
+# work/ in its hand-off folder (down two levels) which was last written AFTER the lane went idle (its "· done H:MM"), more than
+# LANE_WATCH_CAP_QUIET_SECS (default 90) seconds ago, less than 6 hours ago, and that no process holds open. Such a log is a job that ended while
+# the lane sat idle: nobody is watching it. One line per log and write time (mark .capend-<lane>, so a re-armed watcher keeps it). The log's
+# text is never printed (a capture log can hold anything). LANE_WATCH_CAP_IDLE_MIN=0 turns it off.
+capture_end_check() {
+  local l=$1 pane=$2 dl t de now mins limit=${LANE_WATCH_CAP_IDLE_MIN:-5} quiet=${LANE_WATCH_CAP_QUIET_SECS:-90} dir f m best="" bestm=0 mark
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=5
+  [[ "$quiet" =~ ^[0-9]+$ ]] || quiet=90
+  [ "$limit" -gt 0 ] || return 0
+  recycle_locked "$l" && return 0
+  printf '%s\n' "$pane" | dialog_waiting && return 0
+  command grep -aqP '…\s*\(\d+(m \d+)?s' <<<"$pane" && return 0   # still working
+  printf '%s\n' "$pane" | tail -15 | command grep -aqE 'still running' && return 0   # a Monitor or shell is armed
+  dl=$(printf '%s\n' "$pane" | turn_done_line)
+  t=$(printf '%s\n' "$dl" | sed -nE 's/.*· done ([0-9]{1,2}:[0-9]{2}( [AP]M)?).*/\1/p')
+  [ -n "$t" ] || return 0
+  now=$(date +%s)
+  de=$(date -d "$t" +%s 2>/dev/null) || return 0
+  [ "$de" -le "$now" ] || de=$(( de - 86400 ))
+  mins=$(( (now - de) / 60 ))
+  [ "$mins" -ge "$limit" ] || return 0
+  dir=$(lane_dir_of "$l"); [ -n "$dir" ] && [ -d "$dir/work" ] || return 0
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null) || continue
+    [ "$m" -gt "$de" ] && [ $(( now - m )) -gt "$quiet" ] && [ $(( now - m )) -lt 21600 ] || continue
+    [ "$m" -gt "$bestm" ] || continue
+    find /proc/[0-9]*/fd -maxdepth 1 -lname "$f" 2>/dev/null | command grep -q . && continue   # a process still holds it open
+    best=$f; bestm=$m
+  done < <(find "$dir/work" -maxdepth 2 -name '*.log' -type f 2>/dev/null)
+  [ -n "$best" ] || return 0
+  mark="$recycle_dir/.capend-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$best $bestm" ] || return 0
+  printf '%s %s' "$best" "$bestm" > "$mark"
+  echo "capture ended: $l has been idle ${mins} min with no Monitor armed and its log $best stopped changing $(( (now - bestm) / 60 )) min ago with no process holding it; read the end of the log and wake the lane. Named once per log write."
+  hit=1; other=1
+}
+
+# memhold_check <lane> <pane>: 2 Dec 2026 (hub job). On 1 Dec at 10 PM notes-brass, notes-chorus and notes-ivory sat idle about 3 hours with a
+# report.md line 1 that said they waited for memory and a quiet heavy slot, while memory was back and docker-heavy.sh --list showed the slot
+# free; nothing woke them until a hub session did. Called only from the 15-minute --recycle-once pass (no hub session needed), it types ONE
+# note into such a lane per idle stretch through lane.sh --send. Silent: it prints nothing and wakes nobody. A lane qualifies when it is idle
+# LANE_WATCH_MEMHOLD_IDLE_MIN (default 10) minutes (same reading as capture_end_check: no dialog, no spinner, nothing "still running", no
+# recycle under way), its line 1 is a BLOCKED or WAITING ON line that names memory, RAM or the (quiet) heavy slot, the heavy slot is free
+# (LANE_WATCH_HEAVY_LIST, a command, default "docker-heavy.sh --list": a "heavy slot: free" line and no "waiting:" line for the heavy slot) and
+# MemAvailable (LANE_WATCH_MEMINFO, default /proc/meminfo) is at least LANE_WATCH_CAP_MEM_MB (default 12288). Anything unreadable sends nothing.
+# The mark .memhold-<lane> holds the lane's done epoch and is written only when the send succeeded, so a failed send is tried again on the next
+# pass and a new turn (new done time) is a new stretch. LANE_WATCH_MEMHOLD_IDLE_MIN=0 turns it off.
+memhold_check() {
+  local l=$1 pane=$2 limit=${LANE_WATCH_MEMHOLD_IDLE_MIN:-10} cap=${LANE_WATCH_CAP_MEM_MB:-12288} dl t de now mins rep first cls list kb avail mark
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=10
+  [[ "$cap" =~ ^[0-9]+$ ]] || cap=12288
+  [ "$limit" -gt 0 ] || return 0
+  recycle_locked "$l" && return 0
+  printf '%s\n' "$pane" | dialog_waiting && return 0
+  command grep -aqP '…\s*\(\d+(m \d+)?s' <<<"$pane" && return 0
+  printf '%s\n' "$pane" | tail -15 | command grep -aqE 'still running' && return 0
+  dl=$(printf '%s\n' "$pane" | turn_done_line)
+  t=$(printf '%s\n' "$dl" | sed -nE 's/.*· done ([0-9]{1,2}:[0-9]{2}( [AP]M)?).*/\1/p')
+  [ -n "$t" ] || return 0
+  now=$(date +%s)
+  de=$(date -d "$t" +%s 2>/dev/null) || return 0
+  [ "$de" -le "$now" ] || de=$(( de - 86400 ))
+  mins=$(( (now - de) / 60 ))
+  [ "$mins" -ge "$limit" ] || return 0
+  mark="$recycle_dir/.memhold-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$de" ] || return 0
+  rep=$(report_of "$l"); [ -n "$rep" ] && [ -f "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  cls=$(line1_class "$first")
+  case "$cls" in blocked|waiting) ;; *) return 0 ;; esac
+  printf '%s\n' "$first" | command grep -qiE 'memory|RAM|quiet (heavy )?slot|heavy slot' || return 0
+  list=$(timeout 20 bash -c "${LANE_WATCH_HEAVY_LIST:-$_lw_dir/docker-heavy.sh --list}" 2>/dev/null) || return 0
+  printf '%s\n' "$list" | command grep -q '^heavy slot: free' || return 0
+  printf '%s\n' "$list" | command grep '^waiting:' | command grep -q 'heavy slot' && return 0
+  kb=$(sed -nE 's/^MemAvailable:[[:space:]]*([0-9]+) kB.*/\1/p' "${LANE_WATCH_MEMINFO:-/proc/meminfo}" 2>/dev/null | head -1)
+  [[ "$kb" =~ ^[0-9]+$ ]] || return 0
+  avail=$(( kb / 1024 ))
+  [ "$avail" -ge "$cap" ] || return 0
+  "$lane_sh" --send "$l" "Hub: the heavy slot is free (docker-heavy.sh --list) and $avail MB of memory is available, so the hold your line 1 names is over. Rerun your capture now through ~/.claude/scripts/docker-heavy.sh and set line 1 to WORKING." >/dev/null 2>&1 || return 0
+  printf '%s' "$de" > "$mark"
 }
 
 # idle_remind_check <lane> <pane>: a lane idle LANE_WATCH_IDLE_REMIND_MIN (default 20) minutes whose report.md line 1 is not QUEUE EMPTY or
@@ -1337,7 +1427,9 @@ if [ "$recycle_once" = 1 ]; then
   while read -r l; do
     [ -n "$l" ] || continue
     open_n=$(( open_n + 1 ))
-    recycle_pass "$l" "$(tmux capture-pane -p -t "lanes:$l" 2>/dev/null)" quiet || true
+    pane=$(tmux capture-pane -p -t "lanes:$l" 2>/dev/null)
+    recycle_pass "$l" "$pane" quiet || true
+    memhold_check "$l" "$pane" || true
   done < <(live_lanes)
   hub_watcher_check "$open_n"
   exit 0
@@ -1566,6 +1658,7 @@ while :; do
         if ! recycle_pass "$l" "$pane"; then
           orphan_check "$l" "$pane"
           job_idle_check "$l" "$pane"
+          capture_end_check "$l" "$pane"
           idle_remind_check "$l" "$pane"
         fi
         if [ -n "$done_line" ] && [ "$done_line" != "${seen_turn[$l]}" ] && [ "$("$lane_sh" --turn "$l" 2>/dev/null)" = monitor ]; then
