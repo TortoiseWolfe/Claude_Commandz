@@ -124,6 +124,12 @@ ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
 SHIFT_CONTEXT = re.compile(r"\$\[|\$\{|\(\(|\[")  # the last one: an array subscript, a[1<<2]=5, is arithmetic too
 SHIFT_OP = re.compile(r"(?<!<)<<(?!<)")
+# A test command, [ -f x ] or [ "$now" = "a" ], at the start of a command: bash runs [ as a program, so it is no array subscript and holds
+# no arithmetic. It must start a command (the line start, after ; & | { or after if, then, elif, else, while, until, do), be followed by a
+# blank, close with a blank and ], and hold no [ ] or < (a shift or a subscript inside it stays a context). 2 Dec 2026, peer-inbox line 370:
+# the bare [ in SHIFT_CONTEXT made every heredoc after a test "ambiguous", and the word next in a heredoc's text then refused a roadmap edit.
+# Group 1 is the text kept in front of the test.
+TEST_COMMAND = re.compile(r"((?:^|[;&|{\n]|\b(?:if|then|elif|else|while|until|do))[ \t]*)\[[ \t][^\[\]<\n]*[ \t]\]", re.M)
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
@@ -878,6 +884,7 @@ def shift_ambiguous(text):
     if p > 0 and head[p - 1] == '"' and simple_prefix(head[:p - 1]) and message_owner(head[:p - 1]):
         head = re.sub(_PLAIN_SQ + "|" + _PLAIN_DQ, lambda m: " " * len(m.group(0)), head[:p - 1]) + head[p - 1:]
     plain = head + newline + rest
+    plain = TEST_COMMAND.sub(lambda m: m.group(1) + " " * (len(m.group(0)) - len(m.group(1))), plain)
     context = SHIFT_CONTEXT.search(plain)
     return bool(context and SHIFT_OP.search(plain, context.end()))
 
