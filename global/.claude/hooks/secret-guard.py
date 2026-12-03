@@ -807,7 +807,7 @@ def _archiver_index(words):
 
 
 _QUOTED_HEREDOC = re.compile(r"<<-?[ \t]*(['\"])([A-Za-z_]\w*)\1")
-_PYTHON_HEAD = re.compile(r"[ \t]*(?:[A-Za-z_]\w*=[^\s]*[ \t]+)*python[\d.]*(?=[ \t]|$)")  # (space and tab only: bash splits words on nothing else, and \s also matches CR, form feed, vertical tab and a no-break space: fourth review)
+_PYTHON_HEAD = re.compile(r"[ \t]*(?:[A-Za-z_]\w*=[\w./:,+@%-]*[ \t]+)*python[\d.]*(?=[ \t]|$)")  # (an assignment value is plain characters: a quote or $ in it could hold a space and the word python, `X='a python3 ' bash <<'PY'`: security notice on 8bac851. Space and tab only: bash splits words on nothing else, and \s also matches CR, form feed, vertical tab and a no-break space: fourth review)
 _HEREDOC_REST = re.compile(r"(?:[ \t]*[0-9]?>>?[ \t]*[\w./~-]+|[ \t]*[0-9]?>&[0-9-])*[ \t]*(?:;|&&|&)?[ \t]*")
 
 
