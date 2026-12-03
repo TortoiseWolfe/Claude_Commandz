@@ -34,6 +34,12 @@ playing). Four more refusals, all read from the page's own folder:
   3. the singing: "vocal_track" is the recording's vocal track name, or null when it has none (the key is required). If it names a track
      and no member plays "recording" of that track: REFUSE.
   4. banned label words anywhere on the page: "stock instruments", "General MIDI", "notes check".
+No sound gets past rule 1 by sitting where the check does not look: an <audio>, <video> or <source> with a src outside every clip is
+REFUSEd, a <video> inside a clip needs its record like an <audio>, an <embed>, <object>, <iframe> or <bgsound> anywhere is REFUSEd (it
+can play something this check cannot read), and so is a <base href> (the browser would fetch the sound files from another place than
+the folder read here). A sound a script starts cannot be seen by reading the page; that is outside this check.
+The record's own words are read too: FluidSynth, the album-midi render program or a banned label word in any key or string of the
+record is rule 2's refusal, and a record where every member sits out is REFUSEd (the clip has sound, so somebody plays).
 Record shape (members is a map of name -> value; a value is a string or an object with "plays"):
   {"sha256": "<64 hex>", "program": "tools/performance-playback/capture.mjs", "vocal_track": "vocals" | null,
    "members": {"Chorus": {"plays": "recording", "track": "vocals"},
@@ -61,6 +67,8 @@ BANNED_WORDS = re.compile(r"stock[\s_-]+instruments?|general[\s_-]+midi|notes[\s
 SOUND_FONT = re.compile(r"\.(?:sf2|sf3|sfz|sfark|dls)\b|fluidr3", re.I)
 SYNTH_PROGRAM = re.compile(r"album-midi/render\.py|fluidsynth", re.I)
 NOTES_CHECK = "a notes check render never goes to his ear"
+SOUND_TAGS = ("audio", "video", "source")           # a src here is a sound file: it belongs to a clip and needs a record
+EMBED_TAGS = ("embed", "object", "iframe", "bgsound")  # these play something the check cannot read: refused anywhere on the page
 
 
 class _Clips(HTMLParser):
@@ -69,27 +77,38 @@ class _Clips(HTMLParser):
         self.clips = []   # dicts: name, build, claims, text, srcs
         self.text = []    # every visible text piece on the page, plus the title and the sound file names
         self._open = []   # (clip dict, depth) for clips still open
+        self.loose = []   # sound files played outside every clip
+        self.embeds = []  # tags that play something this check cannot read (embed, object, iframe, bgsound)
+        self.base = ""    # <base href>: the browser would fetch the sound files from somewhere else
         self._depth = 0
         self._hidden = 0  # inside <script> or <style>
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
-        if tag in ("audio", "source") and a.get("src"):
-            self.text.append(a["src"])
+        src = a.get("src") if tag in SOUND_TAGS else None
+        own_clip = "data-clip" in a and tag not in VOID
+        if src:
+            self.text.append(src)
             if self._open:
-                self._open[-1][0]["srcs"].append(a["src"])
+                self._open[-1][0]["srcs"].append(src)
+            elif not own_clip:
+                self.loose.append(src)
+        if tag in EMBED_TAGS:
+            self.embeds.append(tag)
+        if tag == "base" and a.get("href"):
+            self.base = a["href"]
         if tag in VOID:
             return
         self._depth += 1
         if tag in ("script", "style"):
             self._hidden += 1
-        if "data-clip" in a:
+        if own_clip:
             clip = {"name": a.get("data-clip") or "?", "build": (a.get("data-build") or "").strip(),
                     "claims": (a.get("data-claims") or "").strip(), "text": "", "srcs": []}
             self.clips.append(clip)
             self._open.append((clip, self._depth))
-            if tag in ("audio", "source") and a.get("src"):
-                clip["srcs"].append(a["src"])
+            if src:
+                clip["srcs"].append(src)
 
     def handle_endtag(self, tag):
         if tag in VOID:
@@ -101,11 +120,10 @@ class _Clips(HTMLParser):
         self._depth = max(0, self._depth - 1)
 
     def handle_data(self, data):
-        if self._hidden:
-            return
-        self.text.append(data)
-        for clip, _ in self._open:
+        for clip, _ in self._open:  # a script or style inside a clip too: the live-words check read them before 2 Dec and still does
             clip["text"] += data + " "
+        if not self._hidden:
+            self.text.append(data)
 
 
 def same_build(a, b):
@@ -192,9 +210,10 @@ def _record_refusal(who, rec, sha):
     if SYNTH_PROGRAM.search(program.replace("\\", "/")):
         return "%s: made by %s; %s" % (who, program, NOTES_CHECK)
     for s in _strings(rec):
-        m = SOUND_FONT.search(s)
-        if m:
+        if SOUND_FONT.search(s):
             return "%s: the record names a sound font (%s); %s" % (who, s.strip()[:80], NOTES_CHECK)
+        if SYNTH_PROGRAM.search(s.replace("\\", "/")) or BANNED_WORDS.search(s):
+            return "%s: the record says %r; %s" % (who, s.strip()[:80], NOTES_CHECK)
     members = rec.get("members")
     if not isinstance(members, dict) or not members:
         return "%s: its plays.json has no members (one entry per band member saying what plays)" % who
@@ -214,6 +233,8 @@ def _record_refusal(who, rec, sha):
                 return "%s: member %s plays \"notes on recorded samples\" but does not name the sample set and where Jonathan's vote on it is" % (who, name)
         elif plays != "sits out":
             return "%s: member %s has %r, which is not one of recording, notes on recorded samples, sits out" % (who, name, plays or value)
+    if all(_member(v)[0] == "sits out" for v in members.values()):
+        return "%s: every member sits out, so the record says nothing plays in a clip that has sound" % who
     if "vocal_track" not in rec:
         return "%s: its plays.json does not say whether the recording has a vocal track (vocal_track: its name, or null)" % who
     vocal = rec["vocal_track"]
@@ -248,6 +269,8 @@ def _clip_file_refusal(clip, src, base_dir):
 def plays_refusal(html_or_parsed, base_dir):
     """Rules 1 to 3: "" or the first message. Every clip needs a sound file and a true record beside it."""
     p = html_or_parsed if isinstance(html_or_parsed, _Clips) else _parse(html_or_parsed)
+    if p.base:
+        return "the page sets a base address (<base href=\"%s\">), so the browser would not play the files in the page's folder that this check reads; take it out" % p.base[:80]
     for c in p.clips:
         if not c["srcs"]:
             return "clip %s has no sound file (an <audio> or <source> with a src), so there is nothing to say what plays in it" % c["name"]
@@ -255,6 +278,10 @@ def plays_refusal(html_or_parsed, base_dir):
             msg = _clip_file_refusal(c, src, base_dir)
             if msg:
                 return msg
+    if p.loose:
+        return "the page plays a sound (file %s) outside every clip, so nothing says which build it is or what plays in it; put it inside an element with data-clip, or take it out" % p.loose[0]
+    if p.embeds:
+        return "the page has an <%s>, which can play something this check cannot read; play every sound with <audio> inside its clip" % p.embeds[0]
     return ""
 
 
