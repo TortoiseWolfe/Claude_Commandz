@@ -1831,9 +1831,18 @@ class RuleGNoteAfterAPlainCd(Base):
             path_dirs = {below}
             above = "cd %s && cat > $n <<'EOF'" % self.plain
             self.assertFalse(sg._cd_only_to_plain_folders(above, above, path_dirs))
-            sibling = "cd %s && cat > $n <<'EOF'" % os.path.join(self.bin, "bin-folder-x")
-            os.makedirs(os.path.join(self.bin, "bin-folder-x"))
-            self.assertTrue(sg._cd_only_to_plain_folders(sibling, sibling, path_dirs))  # a name that merely starts the same is not above it
+            sibling = "cd %s && cat > $n <<'EOF'" % os.path.join(self.bin, "pla")
+            os.makedirs(os.path.join(self.bin, "pla"))
+            self.assertTrue(sg._cd_only_to_plain_folders(sibling, sibling, path_dirs))  # <tmp>/pla merely starts like <tmp>/plain/bin: it is not above it (the / boundary)
+
+    def test_a_relative_target_that_leaves_the_cd_folder_for_a_path_folder_keeps_the_strict_reading(self):
+        # blind review of 3ef6c53: the relative name lands in the last cd folder, not the hook's own folder
+        os.symlink(self.bin, os.path.join(self.plain, "lk"))  # a link inside the cd folder that leads to a PATH folder (self.bin is first on PATH)
+        for c in ("cd %s && cat > ../cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd %s && cat > ./../cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > sub/../../cat <<'EOF'\nit's\nEOF" % self.plain):
+            self.blocked(c, "G")
+        os.makedirs(os.path.join(self.plain, "docs"))
+        self.allowed("cd %s && cat > docs/note.md <<'EOF'\nit's\nEOF" % self.plain)  # a relative write that stays in a plain folder is still the no-cd case
 
     def test_a_cd_that_is_not_a_plain_literal_folder_keeps_the_strict_reading(self):
         for c in ("cd - && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd .. && n=cat && cat > $n <<'EOF'\nit's\nEOF", "cd && n=cat && cat > $n <<'EOF'\nit's\nEOF",

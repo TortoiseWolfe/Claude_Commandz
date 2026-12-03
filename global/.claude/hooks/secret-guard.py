@@ -2275,6 +2275,21 @@ def _cd_only_to_plain_folders(text, flat_text, path_dirs):
     return True
 
 
+def _relative_folder_reaches_path(text, folder, path_dirs):
+    """Blind review of 3ef6c53: after a cd the hook's own working folder is not where a relative target lands, the last cd folder is. True when the folder part of a
+    relative write target (bin/cat -> bin) has a .. part, or, taken from the last literal cd target of the text, is a PATH folder or holds one (a link inside the cd
+    folder is followed: realpath). False when the text has no cd (the caller's own reading of the hook's folder stands)."""
+    spans = list(_CD_TARGET.finditer(text))
+    if not spans:
+        return False
+    parts = [p for p in folder.split("/") if p]
+    if ".." in parts:
+        return True
+    base = os.path.realpath(os.path.expanduser(spans[-1].group(1)))
+    joined = os.path.realpath(os.path.join(base, *parts))
+    return any(d == joined or d.startswith(joined.rstrip("/") + "/") for d in path_dirs)
+
+
 def _could_plant_tool(text, prior=None):
     """Issue 265, gap 1: True when a command in text writes a file that could stand under the name of a storing tool in a folder PATH reads, and so be run in its
     place by the heredoc that follows: a copy, move, link or download (PLANT_WRITERS) or a redirect, tee or install whose target's file name holds $, a backtick,
@@ -2339,6 +2354,8 @@ def _could_plant_tool(text, prior=None):
                     return True
                 if "/" not in t.rstrip("/"):
                     continue
+                if _relative_folder_reaches_path(text, t.rstrip("/").rsplit("/", 1)[0], path_dirs):
+                    return True  # cd /tmp && cat > ../home/u/.local/bin/cat, or a link inside the cd folder: the target stands in a PATH folder
             folder = t.rstrip("/").rsplit("/", 1)[0]
             m = _DYNAMIC.search(folder)
             lit = folder[:m.start()] if m else folder

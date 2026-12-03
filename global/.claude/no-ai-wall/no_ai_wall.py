@@ -3626,10 +3626,13 @@ def _tar_only_extracts(rest, vals=None):
             return False
         # GNU tar takes any unique start of a long option (--to-com, --use-compress), so a word after the operand that is not on the known-safe lists keeps tar a reader; and a
         # short bundle with an I or F in it (-xIprog, -F/bin/sh) runs a program however the rest of the word is spelled
+        # A -C DIR, -f FILE, -T or -X after the operand (and the long spellings of those) names a folder or file the value check above never sees (GNU tar applies -C in order to the
+        # members after it), so a word like that after the operand keeps tar a reader (blind review of 3ef6c53).
         if w.startswith("--"):
-            if len(w) > 2 and w.split("=", 1)[0] not in _TAR_LONG_MODES and w.split("=", 1)[0] not in _TAR_VALUE_LONG and w.split("=", 1)[0] not in _TAR_PLAIN_LONG:
+            name = w.split("=", 1)[0]
+            if len(w) > 2 and (name in _TAR_PATH_LONG or (name not in _TAR_LONG_MODES and name not in _TAR_VALUE_LONG and name not in _TAR_PLAIN_LONG)):
                 return False
-        elif w.startswith("-") and re.match(r"-[A-Za-z]*[IF]", w):
+        elif w.startswith("-") and re.match(r"-[A-Za-z]*[IFCfTX]", w):
             return False
         if any(c in w for c in ";&|\n"):
             break
@@ -3649,13 +3652,14 @@ def _tar_extract_values(words):
     return out
 
 
-def reads_content_recursively(words):
+def reads_content_recursively(words, tar_exempt=True):
     """True for a shell command that reads or copies the CONTENT of every file under the folders it is given (a name-only listing such
-    as `find -name`, `tree` or `du` is not one)."""
+    as `find -name`, `tree` or `du` is not one). tar_exempt=False (the text names TAR_OPTIONS, which GNU tar puts in front of its own options, so
+    `TAR_OPTIONS=--to-command=... tar -xf a` runs a program) keeps every tar a search."""
     for i, w in enumerate(words):
         base = os.path.basename(w)
         rest = words[i + 1:]
-        if base == "tar" and _tar_only_extracts(rest):
+        if tar_exempt and base == "tar" and _tar_only_extracts(rest):
             continue
         if base in ("rg", "ag", "ack", "tar", "zip", "rsync", "scp"):
             return True
@@ -3804,7 +3808,7 @@ def evaluate(payload, paths=None):
             # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
             unread = _strip_heredocs(unread, python_only=True, plain_data=True)
             groups = _command_word_groups(unread)
-            if any(reads_content_recursively(g) for g in groups):
+            if any(reads_content_recursively(g, tar_exempt="TAR_OPTIONS" not in command) for g in groups):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
                     return deny_list_search()

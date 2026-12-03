@@ -623,7 +623,7 @@ CASE_WORD = re.compile(r"\bcase\b")
 # word inside ONE open double quote, after nothing but plain words and complete quoted strings. A string is
 # plain when it holds no backslash, backtick, $( or ${ (a $NAME is fine); an apostrophe or # inside a double
 # quote is text; nothing else may carry a quote, backslash, #, <, a paren, a brace, a backtick or an odd $.
-_PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*)*"'
+_PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*(?!\w))*"'  # (?!\w): a $name takes ALL its letters, so the same letters cannot be read two ways (exponential on an unclosed quote, blind review of 3ef6c53)
 _PLAIN_SQ = r"'[^']*'"
 # A newline outside a string is bad too: bash parses a whole line before running any of it, but an earlier
 # line may already have defined an alias that changes how this one is read (alias q='echo '"'"; q "$(cat ...).
@@ -882,7 +882,7 @@ _ECHO_WORD = r"[A-Za-z0-9_./:@%+,=~-]+(?![A-Za-z0-9_./:@%+,=~-])"
 # A $name in the quoted text takes ALL its letters ((?!\w)), and an echo flag is just a word: with two ways to read the same letters (the old -[neE]+ beside the
 # word pattern, a $name that could stop early and hand its tail to the next character) a line that failed to match late cost 2^k steps, the hook ran past its
 # timeout, and a timeout lets the command run (blind review of row C, 3 Dec 2026).
-_ECHO_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*(?!\w))*"'
+_ECHO_DQ = _PLAIN_DQ
 _PLAIN_ECHO_LINE = re.compile(r"[ \t]*echo(?:[ \t]+(?:" + _ECHO_WORD + "|" + _ECHO_DQ + "|" + _PLAIN_SQ + r"))*(?:[ \t]*>>?[ \t]*" + _ECHO_WORD + r")?[ \t]*(?:\n|\Z)")
 
 

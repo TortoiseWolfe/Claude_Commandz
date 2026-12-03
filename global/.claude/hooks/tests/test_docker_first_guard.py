@@ -791,8 +791,11 @@ class MessageHeredocInsideASubstitutionIsText(Base):
         # blind review of row C, 3 Dec 2026: `echo -n -n ... ;npm test` (24 flags 3.8 s, doubling per flag) and `echo "$aaaaaaaaaa$aaaaaaaaaa..." ;npm test`
         # (8 names 21 s) backtracked exponentially, and the hook's timeout lets the command run. Each must be refused, and quickly.
         import time
-        for command in ("echo " + "-n " * 40 + ";npm test", 'echo "' + ("$" + "a" * 12) * 6 + '" ;npm test',
-                        'echo "' + ("$" + "a" * 10) * 12 + '" ;npm test', "echo " + "-n " * 40 + "\ncat <<'EOF'\nthe next step\nEOF\n;npm test"):
+        # each carries a << (without one shift_ambiguous returns before the echo reader runs) and fails late; the last two reach simple_prefix through an unclosed quote
+        names = "$" + "a" * 10
+        for command in ("echo " + "-n " * 40 + ";npm test <<x\nx\n", 'echo "' + names * 12 + '" ;npm test\ncat <<\'EOF\'\nx\nEOF\n',
+                        "echo " + "-n " * 40 + "\ncat <<'EOF'\nthe next step\nEOF\n;npm test",
+                        'git commit -m "' + names * 8 + '"$(npm test)\ntrue', 'git commit -m "' + names * 12 + "\n$(npm test)\ntrue"):
             start = time.monotonic()
             self.refused(command)
             self.assertLess(time.monotonic() - start, 3.0, command[:60])

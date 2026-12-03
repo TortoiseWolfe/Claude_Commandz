@@ -78,10 +78,13 @@ class TarExtractIsNotASearch(base.Fixture):
         d = os.path.dirname(self.pfile)
         for cmd in ("tar xIf 'rg . %s' a.tar" % d, "tar xFf 'rg . %s' a.tar" % d, "tar xfI a.tar 'rg . %s'" % d,
                     "tar -x member --to-com='rg . %s'" % d, "tar -x member --use-compress='rg . %s'" % d, "tar -x member --checkpoint-act=exec='rg . %s'" % d,
-                    "tar -x member --info-s='rg . %s'" % d, "tar -x member -xI'rg . %s'" % d, "tar -x member -F'rg . %s'" % d, "tar -x member -xvF/bin/sh ."):  # a search needs a root to read: the helper's False is what makes the "." one
-            self.refused(cmd, self.tmp)
-        # an operand followed by words on the known-safe lists is still an extract
-        for cmd in ("tar -xf a.tar member --verbose --strip-components=1 -C %s", "tar -x member --gzip -v -f a.tar -C %s"):
+                    "tar -x member --info-s='rg . %s'" % d, "tar -x member -xI'rg . %s'" % d, "tar -x member -F'rg . %s'" % d, "tar -x member -xvF/bin/sh .",
+                    # blind review of 3ef6c53: TAR_OPTIONS is read by GNU tar in front of its own options; a -C or -f after the operand names a folder or file the value check never sees
+                    "TAR_OPTIONS='--to-command=rg . %s' tar -xf a.tar ." % d, "export TAR_OPTIONS='--to-command=rg . %s'; tar -xf a.tar ." % d,
+                    "tar -xf a.tar keep -C %s %s" % (d, os.path.basename(self.pfile)), "tar -x keep --directory=%s ." % d, "tar -x keep -Cdir .", "tar -x keep -f a.tar ."):
+            self.refused(cmd, self.tmp)  # (a search needs a root to read: the "." or the folder named is it; the helper's False is what makes tar one)
+        # an operand followed by words on the known-safe lists (none of them takes a path) is still an extract
+        for cmd in ("tar -x -C %s member --verbose --strip-components=1", "tar -x -C %s member --gzip -v"):
             self.allowed(cmd % self.p("scratch/out"), self.tmp)
 
     def test_other_recursive_readers_beside_an_extract_are_still_refused(self):
@@ -103,7 +106,8 @@ class TarExtractIsNotASearch(base.Fixture):
             self.assertTrue(f(words, got), words)
             self.assertEqual(got, vals, words)
         for words in ([], ["-c"], ["-xc"], ["-t"], ["xt"],["--create"], ["-f", "a.tar", "."], ["-x%"], ["--bad_opt", "-x"], ["xIf", "p", "a"], ["xFf", "p", "a"],
-                      ["-x", "m", "--to-com=p"], ["-x", "m", "--newname"], ["-x", "m", "-xIp"], ["-x", "m", "-F/bin/sh"]):
+                      ["-x", "m", "--to-com=p"], ["-x", "m", "--newname"], ["-x", "m", "-xIp"], ["-x", "m", "-F/bin/sh"],
+                      ["-x", "m", "-C", "d"], ["-x", "m", "-Cd"], ["-x", "m", "-f", "a"], ["-x", "m", "--directory=d"], ["-x", "m", "--file", "a"], ["-x", "m", "-xvf", "a"]):
             self.assertFalse(f(words), words)
 
 
