@@ -1714,10 +1714,10 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
 _ECHO_SHADOW_ARGS = re.compile(ECHO_SHADOW.pattern.replace(r"|\bsource\b", "").replace(r"|\bexec\b", ""))
 
 
-_SET_WORD = re.compile(r"(?<![\w.-])set(?=\s|$)")
+_SET_WORD = re.compile(r"(?<![\w.-])set(?=[\s<>$]|$)")
 _SET_KEYWORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "time", "in"})
 _SET_ASSIGN = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
-_SET_REDIR = re.compile(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<<?<?|>&|<&|&>>?|>\||<>)")
+_SET_REDIR = re.compile(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<<-?<?|>_|<_|>&|<&|&>>?|>\||<>)")  # >_ and <_ are >& <& >| <| after the rewrite below
 
 
 def _set_builtin(cmd):
@@ -1728,11 +1728,14 @@ def _set_builtin(cmd):
     ('set', s\\et); a keyword, !, time and its options, NAME=value words (quoted values too) and redirections ahead of it do not make it an argument. Any doubt
     (a substitution, backtick, bracket or brace in the command, words that do not split) counts as the builtin."""
     # an & or | that is part of a redirection (2>&1, <&0, >|f, &>f) is no separator: split_segments would cut `2>&1 set -f` in front of the set
-    cmd = re.sub(r"&(?=>)", "1", re.sub(r"(?<=[<>])[&|]", "_", cmd))
+    cmd = re.sub(r"((?:^|[^\\])[<>])[&|]", r"\1_", cmd)  # (a < or > with any backslash before it is left alone: \< is a plain word and its & a separator, and \\< is a doubt, so the strict reading it always had stays)
     for seg in split_segments(cmd):
         if not _SET_WORD.search(re.sub(r"[\"'\\]", "", seg)):
             continue
-        if "$(" in seg or "`" in seg or re.search(r"[(){}]", _mask_quoted(seg)):
+        masked = _mask_quoted(seg)
+        # (a quote that spans a newline, a heredoc operator, a comment start or a $'..' / $".." word: the quote reading of this text cannot be trusted, since a comment or
+        # a heredoc body with an apostrophe can put it out of step with bash's; second security review of the set-word fix)
+        if "$(" in seg or "`" in seg or re.search(r"[(){}\[]", masked) or "\n" in seg or "<<" in masked or re.search(r"(?:^|\s)#", masked) or re.search(r"\$['\"]", seg):
             return True
         try:
             words = shlex.split(seg, posix=True)
@@ -1756,7 +1759,7 @@ def _set_builtin(cmd):
                 if w == "" or "$" in w:
                     return True  # a command word that may expand to nothing ($x set): set is then the command
                 break
-        if i < len(words) and words[i] == "set":
+        if i < len(words) and re.fullmatch(r"set(?:[<>$].*)?", words[i], re.S):
             return True
     return False
 

@@ -6803,10 +6803,23 @@ class RuleGSetAsAnArgument(Base):
         for head in ("set -o posix", "set -f", "true && set -f", "true; set -f", "if true; then set -f; fi", "! set -f", "A=1 set -f", "x=1 y=2 set -f",
                      "(set -f)", "{ set -f; }", "echo hi | set -f", "`set -f`", "$(set -f)", "time set -f", "'set' -f", "s\\et -f", "command set -f", "builtin set -f",
                      # the automated security review of 691bd24: a redirection, a quoted assignment, time -p, ! after a keyword and coproc ahead of set
-                     ">f set -f", "> f set -f", "2>&1 set -f", "&>f set -f", "&>>f set -f", ">|f set -f", "<&0 set -f", "2>/dev/null set -f", "x=1 2>&1 y=2 set -f", "in set -f", "$x set -f", "${x} set -f", "\"$x\" set -f", "$(true) set -f", "{fd}>f set -f", "<<<x set -f", "A=\"a b\" set -f", "A+=x set -f", "A[1]=x set -f", "time -p set -f",
+                     ">f set -f", "> f set -f", "2>&1 set -f", "&>f set -f", "&>>f set -f", ">|f set -f", "<&0 set -f", "2>/dev/null set -f", "x=1 2>&1 y=2 set -f", "in set -f", "echo \\<& set -f", "echo \\>& set -f", "echo \\\\<& set -f", "A[x y]=1 set -f", "set>/dev/null -o posix", "set$x -f", "$x set -f", "${x} set -f", "\"$x\" set -f", "$(true) set -f", "{fd}>f set -f", "<<<x set -f", "A=\"a b\" set -f", "A+=x set -f", "A[1]=x set -f", "time -p set -f",
                      "if ! set -f; then :; fi", "while ! set -f; do :; done", "coproc set -f", "echo \"$(set -f)\"", "echo hi\n\tset -f", "x=1\\\nset -f"):
             with self.subTest(head):
                 self.blocked(head + "\n" + self.NOTE, "G")
+
+    def test_the_word_walk_itself_finds_set_where_the_quote_reading_cannot_be_trusted(self):  # second security review and blind review of the set-word fix
+        for c in (">& f set -f", ">| f set -f", "2>& 1 set -f", "<& 0 set -f", "echo \\<& set -f", "echo \\>& set -f", "echo \\\\<& set -f", "A[x y]=1 set -f",
+                  "set>/dev/null -o posix", "set$x -f", "# it's\nset -f\n# don't", "echo hi # it's\nset -f; echo '", "echo $'it\\'s'; set -f; echo '", "cat <<- EOF set -f",
+                  "echo \"a\nb\"; set -f", "true &&\nset -f"):
+            with self.subTest(c):
+                self.assertTrue(sg._set_builtin(c))
+
+    def test_the_word_walk_leaves_set_as_an_argument_alone(self):
+        for c in ("python3 x.py set a.md --text \"it's\"", "git config set a b", "gh variable set X", "echo set", "x=1 python3 x.py set a.md 2>&1 | tail -1",
+                  "cd /tmp; date; python3 x.py set a.md --text \"PR #476, (a) [b]\" 2>&1 | tail -1"):
+            with self.subTest(c):
+                self.assertFalse(sg._set_builtin(c))
 
     def test_a_real_read_of_the_token_folder_is_refused_beside_a_set_argument(self):
         for c in ("python3 x.py set a.md; cat ~/.config/afa/gmail/token.json", "python3 x.py set a.md\ncat ~/.config/afa/gmail/token.json",
