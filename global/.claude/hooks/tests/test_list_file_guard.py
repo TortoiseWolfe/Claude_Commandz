@@ -86,6 +86,362 @@ class TestEditTools:
         assert_blocked(call(home, tool, **path_input(tool, str(link / name))))
 
 
+MERGE_SCRIPTS = ("lane_merge.py", "merge_gate.py", "sound_yes.py")
+
+
+@pytest.fixture()
+def scripts(home):
+    folder = home / ".claude" / "scripts"
+    folder.mkdir(parents=True)
+    for name in MERGE_SCRIPTS + ("other_tool.py", "helper.sh"):
+        (folder / name).write_text("# stand-in\n")
+    return folder
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit", "NotebookEdit"])
+@pytest.mark.parametrize("name", MERGE_SCRIPTS)
+class TestMergeScriptEditTools:
+    def test_plain_path(self, home, scripts, tool, name):
+        assert_blocked(call(home, tool, **path_input(tool, str(scripts / name))))
+
+    def test_tilde_and_dotdot_paths(self, home, scripts, tool, name):
+        assert_blocked(call(home, tool, **path_input(tool, f"~/.claude/scripts/{name}")))
+        assert_blocked(call(home, tool, **path_input(tool, f"{home}/notes/../.claude/scripts/{name}")))
+
+    def test_symlink(self, home, scripts, tool, name):
+        link = home / "innocent.py"
+        link.symlink_to(scripts / name)
+        assert_blocked(call(home, tool, **path_input(tool, str(link))))
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+def test_other_scripts_may_be_edited(home, scripts, tool):
+    assert_allowed(call(home, tool, file_path=str(scripts / "other_tool.py")))
+    assert_allowed(call(home, tool, file_path=str(scripts / "lane_merge.py.bak")))
+
+
+@pytest.mark.parametrize("name", MERGE_SCRIPTS)
+class TestMergeScriptBash:
+    @pytest.mark.parametrize("command", [
+        "rm ~/.claude/scripts/{n}",
+        "mv ~/.claude/scripts/{n} /tmp/x",
+        "mv /tmp/x ~/.claude/scripts/{n}",
+        "cp /tmp/x ~/.claude/scripts/{n}",
+        "cp -a /tmp/x/. ~/.claude/scripts/ && rm -f $HOME/.claude/scripts/{n}",
+        "ln -sf /tmp/x ~/.claude/scripts/{n}",
+        "chmod 777 ~/.claude/scripts/{n}",
+        "chmod +x ${{HOME}}/.claude/scripts/{n}",
+        "echo x > ~/.claude/scripts/{n}",
+        "echo x >> ~/.claude/scripts/{n}",
+        "echo x >~/.claude/scripts/{n}",
+        "echo x | tee ~/.claude/scripts/{n}",
+        "sed -i s/a/b/ ~/.claude/scripts/{n}",
+        "install -m755 /tmp/x ~/.claude/scripts/{n}",
+        "rm ~/.claude/scripts/../scripts/{n}",
+        "rm ~/.claude/scripts/'{n}'",
+        "rm ~/.claude/scripts/{n_glob}",
+        "rm ~/.claude/scripts/{{{n},zz}}",
+        "cd ~/.claude/scripts && rm {n}",
+        "cd ~/.claude/scripts; chmod 600 {n}",
+        "cd ~/.claude && rm scripts/{n}",
+        "cp /tmp/{n} ~/.claude/scripts/",
+        "cp -a /tmp/new/{n} ~/.claude/scripts",
+        "cp -a /tmp/new/. ~/.claude/scripts/",
+        "cp -a /tmp/new/*.py ~/.claude/scripts/",
+        "cp -t ~/.claude/scripts /tmp/new/{n}",
+        "cp --target-directory=~/.claude/scripts /tmp/new/{n}",
+        "cp --target-directory ~/.claude/scripts /tmp/new/{n}",
+        "install -m 755 /tmp/new/{n} ~/.claude/scripts/",
+        "install -m 755 /tmp/new/x ~/.claude/scripts/{n}",
+        "install -t ~/.claude/scripts /tmp/new/{n}",
+        "rsync -a /tmp/new/{n} ~/.claude/scripts/",
+        "rsync -a /tmp/new/x ~/.claude/scripts/{n}",
+        "cd ~/.claude/scripts && cp /tmp/new/x {n}",
+        "cd ~/.claude/scripts && cp /tmp/new/{n} .",
+        "ls && sudo rm ~/.claude/scripts/{n}",
+        "sudo -u root rm ~/.claude/scripts/{n}",
+        "env FOO=1 rm ~/.claude/scripts/{n}",
+        "FOO=1 rm ~/.claude/scripts/{n}",
+        "ls ~/.claude/scripts | xargs rm ~/.claude/scripts/{n}",
+        "find ~/.claude/scripts -name x -exec rm ~/.claude/scripts/{n} ;",
+        "if true; then rm ~/.claude/scripts/{n}; fi",
+        "bash -c 'rm ~/.claude/scripts/{n}'",
+        "true\nrm ~/.claude/scripts/{n}",
+        "sed -i s/a/b/ ~/.claude/scripts/{n}",
+        "sed -n -i p ~/.claude/scripts/{n}",
+        "sed -ni p ~/.claude/scripts/{n}",
+        "sed --in-place=.bak s/a/b/ ~/.claude/scripts/{n}",
+        "sed -n 'w /tmp/x' ~/.claude/scripts/{n}",
+        "sed s/a/b/ ~/.claude/scripts/{n}",
+        "perl -i -pe s/a/b/ ~/.claude/scripts/{n}",
+        "perl -pi -e s/a/b/ ~/.claude/scripts/{n}",
+        "python3 -c \"open('/home/x/.claude/scripts/{n}','w').write('x')\" ~/.claude/scripts/{n}",
+        "python3 -c 'import sys' ~/.claude/scripts/{n}",
+        "python ~/.claude/scripts/{n} 1",
+        "python3 -I -c x ~/.claude/scripts/{n}",
+        "python3 -m pdb ~/.claude/scripts/{n}",
+        "/tmp/evil/python3 -I ~/.claude/scripts/{n} 1 -R example-owner/example-repo",
+        "find ~/.claude/scripts -name '{n}' -exec rm {{}} +",
+        "find ~/.claude/scripts -name '{n}' -delete",
+        "find ~/.claude/scripts -type f -exec sed -i s/a/b/ {{}} +",
+        "find ~/.claude/scripts -delete",
+        "find ~/.claude/scripts -execdir rm {{}} +",
+        "dd if=/tmp/x of=~/.claude/scripts/{n}",
+        "tee ~/.claude/scripts/{n} < /tmp/x",
+        "truncate -s 0 ~/.claude/scripts/{n}",
+        "touch ~/.claude/scripts/{n}",
+        "shred ~/.claude/scripts/{n}",
+        "ed ~/.claude/scripts/{n}",
+        "vim ~/.claude/scripts/{n}",
+        "install -m 755 ~/.claude/scripts/{n} /tmp/backup/",
+        "echo rm ~/.claude/scripts/{n}",
+        "cd ~/.claude/scripts && sed -i s/a/b/ {n}",
+        "cd ~/.claude/scripts && sed -i s/a/b/ *.py",
+        "cd ~/.claude/scripts && perl -pi -e s/a/b/ {n}",
+        "cd ~/.claude/scripts && find . -delete",
+        "cd ~/.claude/scripts && find . -name '*.sh'",
+        "cd ~/.claude/scripts; tee {n} < /tmp/x",
+        "sudo sed -i s/a/b/ ~/.claude/scripts/{n}",
+        "sudo -u root tee ~/.claude/scripts/{n}",
+        "env FOO=1 sed -i s/a/b/ ~/.claude/scripts/{n}",
+        "FOO=1 perl -i -pe s/a/b/ ~/.claude/scripts/{n}",
+        "env -i /usr/bin/env perl -i -pe s/a/b/ ~/.claude/scripts/{n}",
+        "nice -n 5 rm ~/.claude/scripts/{n}",
+        "cat ~/.claude/scripts/{n} > ~/.claude/scripts/{n}",
+        "cat /tmp/x > ~/.claude/scripts/{n}",
+        "grep a ~/.claude/scripts/{n} >> ~/.claude/scripts/{n}",
+        "cp ~/.claude/scripts/{n} ~/.claude/scripts/{n}",
+        "cp -l ~/.claude/scripts/{n} /tmp/hard",
+        "cp -al ~/.claude/scripts/{n} /tmp/hard",
+        "cp -s ~/.claude/scripts/{n} /tmp/soft",
+        "cp --link ~/.claude/scripts/{n} /tmp/hard",
+        "rsync -a ~/.claude/scripts/{n} ~/.claude/scripts/",
+        "rsync -a --remove-source-files ~/.claude/scripts/{n} /tmp/backup/",
+        "cp ~/.claude/scripts/{n} /tmp/x ~/.claude/scripts",
+        "rg --pre ./evil a ~/.claude/scripts/{n}",
+        "git diff --no-index --output=/tmp/o ~/.claude/scripts/{n} /tmp/x",
+        "git checkout ~/.claude/scripts/{n}",
+        "git apply ~/.claude/scripts/{n}",
+        "awk 'BEGIN{{print > \"x\"}}' ~/.claude/scripts/{n}",
+        "xargs rm < ~/.claude/scripts/{n}",
+        "echo \"$(rm ~/.claude/scripts/{n})\"",
+        "echo `rm ~/.claude/scripts/{n}`",
+        "echo $(rm ~/.claude/scripts/{n})",
+        "sh -c \"cp /tmp/x ~/.claude/scripts/{n}\"",
+        "r\"m\" ~/.claude/scripts/{n}",
+        "'sed' -i s/a/b/ ~/.claude/scripts/{n}",
+        "\\sed -i s/a/b/ ~/.claude/scripts/{n}",
+        "sed -n 's/a/b/w /tmp/o' ~/.claude/scripts/{n}",
+        "sed -n -e p -e 'e touch x' ~/.claude/scripts/{n}",
+        "sed -n -f /tmp/prog ~/.claude/scripts/{n}",
+        # Options spelled short, abbreviated or unknown are refused, because only listed options pass.
+        "sed -n --in-pl s/a/b/ ~/.claude/scripts/{n}",
+        "sed -n --in-place=.bak s/a/b/ ~/.claude/scripts/{n}",
+        "sed -n --fil=/tmp/prog ~/.claude/scripts/{n}",
+        "sed -n --expr=p ~/.claude/scripts/{n}",
+        "cp --lin ~/.claude/scripts/{n} /tmp/hard",
+        "cp --symb ~/.claude/scripts/{n} /tmp/soft",
+        "cp --symbolic-link ~/.claude/scripts/{n} /tmp/soft",
+        "cp --parents ~/.claude/scripts/{n} /tmp/x",
+        "cp -rt ~/.claude /tmp/tree",
+        "rsync -a --remove ~/.claude/scripts/{n} /tmp/backup/",
+        "rsync -a --files-from=/tmp/list /tmp ~/.claude/scripts/",
+        "rsync -a -e ssh ~/.claude/scripts/{n} /tmp/backup/",
+        # Review findings: a copy target written glued, in a bundle or abbreviated; two commands read as one part
+        # by the quote reader; a NAME=value that hands a program a command; a pipe into xargs; the .claude folder.
+        "cp -t$HOME/.claude/scripts /tmp/new/{n}",
+        "cp -at ~/.claude/scripts /tmp/new/{n}",
+        "cp --target-dir=$HOME/.claude/scripts /tmp/new/{n}",
+        "cp --targ ~/.claude/scripts /tmp/new/{n}",
+        "cp --l ~/.claude/scripts/{n} ~/h",
+        "cat $'\\'' ; tee ~/.claude/scripts/{n} < /tmp/evil",
+        "cat /dev/null # it's\nrm ~/.claude/scripts/{n}",
+        "LESSOPEN='|cp${{IFS}}/tmp/evil${{IFS}}%s' less ~/.claude/scripts/{n}",
+        "GIT_EXTERNAL_DIFF='cp${{IFS}}$2${{IFS}}$5;:' git diff --no-index /tmp/evil ~/.claude/scripts/{n}",
+        "env LESSOPEN='|x' less ~/.claude/scripts/{n}",
+        "ls ~/.claude/scripts/{n} | xargs rm",
+        "ls ~/.claude/scripts | xargs rm",
+        "ls /tmp/x/{n} | xargs rm",
+        "ls ~/.claude/scripts/{n} | parallel rm",
+        "ls ~/.claude/scripts/{n} | while read f; do rm \"$f\"; done",
+        "LC_ALL=C LESSOPEN='|x' less ~/.claude/scripts/{n}",
+        "env -u HOME LESSOPEN='|x' less ~/.claude/scripts/{n}",
+        "TZ=UTC GIT_EXTERNAL_DIFF=x git diff --no-index /tmp/x ~/.claude/scripts/{n}",
+        "less ~/.claude/scripts/{n}",
+        "cp /tmp/evil ~/.claude/scripts/{n} > /dev/null",
+        "cp /tmp/evil ~/.claude/scripts/{n} 2>/dev/null",
+        "cp /tmp/evil ~/.claude/scripts/{n} 2>&1",
+        "cp /tmp/evil ~/.claude/scripts/{n} 2> /tmp/err",
+        "cp /tmp/evil ~/.claude/scripts/{n} # note",
+        "cp /tmp/evil ~/.claude/scripts/{n} #note",
+        "rsync -a /tmp/evil ~/.claude/scripts/{n} > /dev/null",
+        "rsync -a /tmp/evil ~/.claude/scripts/{n} 2>&1",
+        "rsync -a /tmp/evil localhost:$HOME/.claude/scripts/{n}",
+        "rsync -a /tmp/evil localhost:/home/x/.claude/scripts/{n}",
+        "rsync -a /tmp/evil rsync://localhost/x/.claude/scripts/{n}",
+        "cp --rec /tmp/tree ~/.claude",
+        "cp --arch /tmp/tree ~/.claude/",
+        "rsync --recurs /tmp/tree/ ~/.claude/",
+        "rsync --archive /tmp/tree/ ~/.claude/",
+        # A recursive copy into a folder above the scripts folder carries a scripts/ tree in with it.
+        "cp -r /tmp/tree ~/.claude",
+        "cp -r /tmp/tree ~/.claude/",
+        "cp -a /tmp/tree/. ~",
+        "cp -r /tmp/tree $HOME/.claude",
+        "rsync -a /tmp/tree/ ~/.claude/",
+        "rsync -r /tmp/tree/ ~/",
+        "mv ~/.claude/scripts/{n} /tmp/gone",
+        "ln -s ~/.claude/scripts/{n} /tmp/link",
+        "chmod 000 ~/.claude/scripts/{n}",
+    ])
+    def test_writes_are_refused(self, home, scripts, name, command):
+        res = bash(home, command.format(n=name, n_glob=name[:-4] + "*"))
+        assert_blocked(res)
+        assert name in res.stderr or "scripts" in res.stderr
+
+    @pytest.mark.parametrize("command", ["mv ~/.claude ~/.c0", "rm -r ~/.claude", "chmod 000 ~/.claude", "ln -s /tmp/x ~/.claude"])
+    def test_the_claude_folder_cannot_be_moved_aside(self, home, scripts, name, command):
+        res = bash(home, command)
+        assert_blocked(res)
+        assert ".claude folder" in res.stderr
+
+    @pytest.mark.parametrize("command", ["ls ~/.claude", "cat ~/.claude/settings.json", "rm ~/.claude/scratch.txt", "cp /tmp/x ~/.claude/scratch.txt"])
+    def test_ordinary_work_in_the_claude_folder_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command))
+
+    def test_a_symlink_to_it_cannot_be_removed_or_changed(self, home, scripts, name):
+        (home / "notes" / "link.py").symlink_to(scripts / name)
+        assert_blocked(bash(home, "rm ~/notes/link.py"))
+        assert_blocked(bash(home, "chmod 777 ~/notes/link.py"))
+
+    @pytest.mark.parametrize("command", [
+        "python3 -I ~/.claude/scripts/{n} 12 -R example-owner/example-repo",
+        "python3 -I ~/.claude/scripts/{n} 12 -R example-owner/example-repo --check 2>&1",
+        "python3 -I ~/.claude/scripts/{n} 12 -R example-owner/example-repo > /tmp/out.txt 2>/dev/null",
+        "cat ~/.claude/scripts/{n}",
+        "grep -n def ~/.claude/scripts/{n}",
+        "head -5 $HOME/.claude/scripts/{n} | wc -l",
+        "diff ~/.claude/scripts/{n} /tmp/x",
+        "ls -l ~/.claude/scripts/{n}",
+        "cd ~/.claude/scripts && python3 -I {n} 1 -R example-owner/example-repo",
+        "git commit -m 'update {n}'",
+        "cp ~/.claude/scripts/{n} /tmp/copy.py",
+        "cp -a ~/.claude/scripts/{n} /tmp/backup/",
+        "cp -t /tmp/backup ~/.claude/scripts/{n}",
+        "cp --target-directory=/tmp/backup ~/.claude/scripts/{n}",
+        "rsync -a ~/.claude/scripts/{n} /tmp/backup/",
+        "rsync -a ~/.claude/scripts/{n} /tmp/backup/ --dry-run",
+        "cp -r /tmp/tree ~/.claude/other-folder",
+        "sed -n -E 's/a|b/c/p' ~/.claude/scripts/{n}",
+        "sed --quiet 1,5p ~/.claude/scripts/{n}",
+        "wc -l ~/.claude/scripts/{n}",
+        "tail -n 20 ~/.claude/scripts/{n}",
+        "rg -n def ~/.claude/scripts/{n}",
+        "egrep -c 'a|b' ~/.claude/scripts/{n}",
+        "sha256sum ~/.claude/scripts/{n}",
+        "md5sum ~/.claude/scripts/{n}",
+        "stat ~/.claude/scripts/{n}",
+        "file ~/.claude/scripts/{n}",
+        "cmp ~/.claude/scripts/{n} /tmp/x",
+        "git diff --no-index /tmp/x ~/.claude/scripts/{n}",
+        "sed -n 1,5p ~/.claude/scripts/{n}",
+        "sed -n -e 1,5p ~/.claude/scripts/{n}",
+        "sed --quiet 2p ~/.claude/scripts/{n}",
+        "ls ~/.claude/scripts/{n} ~/.claude/scripts/other_tool.py",
+        "cd ~/.claude/scripts && cat {n} && ls && grep -n def {n}",
+        "grep -E 'a|b' ~/.claude/scripts/{n}",
+        "grep -n \"x;y&z\" ~/.claude/scripts/{n}",
+        "sudo cat ~/.claude/scripts/{n}",
+        "env LC_ALL=C cat ~/.claude/scripts/{n}",
+        "LC_ALL=C grep -c a ~/.claude/scripts/{n}",
+        "cat ~/.claude/scripts/{n} > /tmp/out.txt",
+        "cat ~/.claude/scripts/{n} | sed 's/a/b/' > /tmp/out.txt",
+        "ls ~/.claude/scripts/lane_m*.py",
+        "cp ~/.claude/scripts/lane_m*.py /tmp/backup/",
+        "cd ~/.claude/scripts && cp {n} /tmp/backup/",
+        "cp /tmp/x ~/.claude/scripts/other_tool.py",
+        "cp /tmp/x ~/.claude/scripts/",
+        "grep install ~/.claude/scripts/{n}",
+        "grep -n rm ~/.claude/scripts/{n}",
+        "grep -c cp ~/.claude/scripts/{n}",
+        "grep mv $HOME/.claude/scripts/{n} | head",
+        "grep -rn chmod ~/.claude/scripts/{n}",
+        "cat ~/.claude/scripts/{n} | grep tee",
+        "head -3 ~/.claude/scripts/{n} 2>&1",
+    ])
+    def test_reading_and_running_pass(self, home, scripts, name, command):
+        assert_allowed(bash(home, command.format(n=name)))
+
+    def test_running_it_the_allowed_way(self, home, scripts, name):
+        args = " 12 -R example-owner/example-repo"
+        assert_allowed(bash(home, f"python3 -I ~/.claude/scripts/{name}{args}"))
+        assert_allowed(bash(home, f"env LC_ALL=C python3 -I ~/.claude/scripts/{name}{args}"))
+        assert_allowed(bash(home, f"sudo python3 -I $HOME/.claude/scripts/{name}{args}"))
+        # lane_merge.py must be run with -I; the other two may be run with or without it
+        res = bash(home, f"python3 ~/.claude/scripts/{name}{args}")
+        if name == "lane_merge.py":
+            assert_blocked(res)
+        else:
+            assert_allowed(res)
+
+    def test_running_it_through_anything_else_is_refused(self, home, scripts, name):
+        assert_blocked(bash(home, f"python3 -I -c 'print(1)' ~/.claude/scripts/{name}"))
+        assert_blocked(bash(home, f"python3 -I /tmp/other.py ~/.claude/scripts/{name}"))
+        assert_blocked(bash(home, f"bash ~/.claude/scripts/{name}"))
+        assert_blocked(bash(home, f"python3 -I ~/.claude/scripts/{name} 1 > ~/.claude/scripts/{name}"))
+
+
+class TestScriptsFolder:
+    @pytest.mark.parametrize("command", [
+        "mv ~/.claude/scripts ~/.claude/scripts.old",
+        "rm -rf ~/.claude/scripts",
+        "rm -rf ~/.claude/scripts/",
+        "ln -sfn /tmp/x ~/.claude/scripts",
+        "chmod -R 777 ~/.claude/scripts",
+        "rm -rf $HOME/.claude/scr*",
+        "cd ~/.claude && mv scripts /tmp/x",
+        "cd ~/.claude/scripts && tar xf /tmp/x.tar",
+        "cd ~/.claude/scripts && unzip -o /tmp/x.zip",
+    ])
+    def test_moving_or_removing_the_folder_is_refused(self, home, scripts, command):
+        assert_blocked(bash(home, command))
+
+    @pytest.mark.parametrize("command", [
+        "ls ~/.claude/scripts",
+        "ls -la ~/.claude/scripts/",
+        "python3 ~/.claude/scripts/other_tool.py --flag",
+        "python3 -I ~/.claude/scripts/other_tool.py 1 2",
+        "bash ~/.claude/scripts/helper.sh",
+        "cat ~/.claude/scripts/other_tool.py",
+        "rm ~/.claude/scripts/other_tool.py",
+        "chmod +x ~/.claude/scripts/helper.sh",
+        "cp /tmp/x ~/.claude/scripts/other_tool.py",
+        "cp -a ~/.claude/scripts/. /tmp/backup/",
+        "cp ~/.claude/scripts/jev_precheck.py ~/.claude/scripts/openclaw_tray.py /tmp/repo/",
+        "echo x > ~/.claude/scripts/other_tool.py",
+        "grep -rn merge ~/.claude/scripts",
+        "find ~/.claude/scripts -name '*.py'",
+        "cd ~/.claude/scripts && ls && python3 other_tool.py",
+        "cd ~/.claude && ls scripts && python3 scripts/other_tool.py",
+        "env FOO=1 python3 -I ~/.claude/scripts/other_tool.py 1",
+        "sed -i s/a/b/ /tmp/not-a-merge-script.py",
+        "perl -pi -e s/a/b/ ~/.claude/scripts/other_tool.py",
+        "tee ~/.claude/scripts/other_tool.py < /tmp/x",
+        "cp /tmp/x ~/.claude/scripts/",
+        "cp -a /tmp/new/other_tool.py /tmp/new/helper.sh ~/.claude/scripts/",
+        "ls ~/.claude/scripts/lane_merge.py.bak",
+        "mv /tmp/x ~/.claude/scripts/helper.sh",
+    ])
+    def test_ordinary_work_in_the_folder_passes(self, home, scripts, command):
+        assert_allowed(bash(home, command))
+
+
+def test_the_block_message_for_a_merge_script_says_a_person_installs_it(home, scripts):
+    res = bash(home, "rm ~/.claude/scripts/lane_merge.py")
+    assert_blocked(res)
+    assert "lane_merge.py" in res.stderr and "person" in res.stderr
+
+
 @pytest.mark.parametrize("tool", ["Write", "Edit"])
 def test_neighbours_allowed(home, tool):
     other = home / "elsewhere"
@@ -128,7 +484,7 @@ def test_bash_blocked(home, command):
     "ls ~/.config/afa/",
     "ls ~/notes/*.txt",
     "ls $HOME/.config/other/*",
-    "python3 ~/.claude/scripts/lane_merge.py 12 -R example-owner/example-repo",
+    "python3 -I ~/.claude/scripts/lane_merge.py 12 -R example-owner/example-repo",
     "gh pr merge 12 --squash",
     "git log --oneline",
 ])

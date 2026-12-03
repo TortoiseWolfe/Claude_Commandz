@@ -49,6 +49,22 @@ Bash is refused when the command:
     links or re-permissions it.
 A verb counts however it is written: rm, /bin/rm, ./rm, \\rm or "rm".
 
+The installed merge scripts ~/.claude/scripts/lane_merge.py, merge_gate.py and sound_yes.py are protected the same way
+(the allow rule runs lane_merge.py unasked, so a session may not rewrite it or what it loads), by an allowlist, not a list of
+writing verbs. They are refused for Write/Edit. In Bash, a command part that has a word resolving to one (any spelling,
+symlink, wildcard, folder change) passes only as (a) a run: "python3 -I" for lane_merge.py, "python3" or "python3 -I" for
+the other two; (b) a read: cat, head, tail, less, wc, grep, rg, sha256sum, md5sum, ls, stat, file, diff, cmp,
+"git diff --no-index" or "sed -n" without -i, -f or a w/e command, and no ">" redirect onto a protected path; or (c) a
+copy out: cp or rsync whose destination is neither a protected path nor the scripts folder. Everything else is
+refused (sed -i, perl -i, python3 -c, tee, dd, find -delete or -exec, cp into the folder, env and sudo wrappers).
+Options are an allowlist too: sed, cp and rsync take only the options listed in SED_*, CP_* and RSYNC_* below, so an
+abbreviated long option (--in-pl, --lin, --expr=) is refused like an unknown one. A NAME=value in front of such a
+command is refused unless it is LANG, LC_*, TZ, COLUMNS, LINES, NO_COLOR or TERM (LESSOPEN, GIT_EXTERNAL_DIFF and the
+like hand a program a command). A recursive cp or rsync into a folder that holds the scripts folder (~/.claude, ~, /)
+is refused, and so is rsync --files-from into the scripts folder. A command that names a merge script and pipes into
+xargs is refused. Moving, removing, linking or re-permissioning the ~/.claude folder or the ~/.claude/scripts folder
+itself is refused too; ls, cat, grep, python3 and running other scripts in the folder pass.
+
 Message text is checked like any other words. The text after "git commit -m" or
 "gh pr create --body" is not skipped, because every way of skipping it also skipped a live
 command: a quote that is not where a message starts (inside another quote, after a "#" or
@@ -76,6 +92,8 @@ checking one word skips that word after one line on stderr and the other words a
 checked, so a fault here cannot stop every shell call and one odd word cannot switch the
 checks off; the plain name check runs first and has nothing in it that can fail.
 """
+import fnmatch
+import functools
 import json
 import os
 import pwd
@@ -85,17 +103,35 @@ import signal
 import sys
 import warnings
 
+@functools.lru_cache(maxsize=65536)
+def realpath(path):
+    """os.path.realpath, remembered for the length of one check. A long command repeats the same words, and each
+    word is resolved against every protected path, so without this a padded command spends its 3 seconds in lstat.
+    decide() clears it first, so a symlink changed between two calls (the tests do this) is never read stale."""
+    return os.path.realpath(path)
+
+
 HOME = os.path.expanduser("~")
-AFA = os.path.join(HOME, ".config", "afa")
+AFA =os.path.join(HOME, ".config", "afa")
 CONFIG = os.path.join(HOME, ".config")
+CLAUDE_DIR = os.path.join(HOME, ".claude")
 HOOKS = os.path.join(HOME, ".claude", "hooks")
+SCRIPTS = os.path.join(HOME, ".claude", "scripts")
 PROTECTED = (
     os.path.join(AFA, "merge-repos.txt"),
     os.path.join(AFA, "own-review-repos.txt"),
     os.path.join(AFA, "identity-guard-hosts.txt"),  # the sites he approved his address going to (issue 167): a session never approves its own
+    # The live merge scripts. The one allow rule lets lane_merge.py run unasked, so a session may not rewrite it or the
+    # two scripts it loads. Reading and running them stay allowed: these are checked only beside a writing verb.
+    os.path.join(SCRIPTS, "lane_merge.py"),
+    os.path.join(SCRIPTS, "merge_gate.py"),
+    os.path.join(SCRIPTS, "sound_yes.py"),
 )
+MERGE_SCRIPTS = frozenset(PROTECTED[3:])
 SELF = os.path.join(HOOKS, "list-file-guard.py")
-BASE_NAMES = tuple(os.path.basename(p) for p in PROTECTED)
+# Names refused anywhere in a command: the list files only. A script's name may be read, run or searched for.
+BASE_NAMES = tuple(os.path.basename(p) for p in PROTECTED if p not in MERGE_SCRIPTS)
+SCRIPT_NAMES = frozenset(os.path.basename(p) for p in MERGE_SCRIPTS)
 EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 # Each relative folder change doubles the list of folders a later word may start from; 64 leaves room for six.
 MAX_FOLDERS = 64
@@ -107,6 +143,45 @@ PARENT_VERB_NAMES = frozenset("mv rm rmdir ln chmod chown chattr setfacl rename 
 # into ("unzip x.zip -d folder"), they write its files without naming those either, so they count for both.
 CWD_VERB_NAMES = frozenset("tar bsdtar unzip cpio pax 7z 7za 7zr patch find".split())
 AFA_VERB_NAMES = PARENT_VERB_NAMES | CWD_VERB_NAMES | frozenset("cp rsync install".split())
+# A command part (cut at ; & | ( ) a backtick or a new line) that names an installed merge script, or runs in the
+# scripts folder, passes only as one of: a run of the script, a read (READ_VERBS, sed -n, git diff --no-index), or a
+# copy out (cp or rsync with a destination that is neither a merge script nor the scripts folder). Everything else is
+# refused, whatever the verb. A verb counts only in command position (first word of a command, after env/sudo/xargs
+# and the like, and after find -exec or a shell's -c).
+READ_VERBS = frozenset("cat head tail wc grep egrep fgrep rg sha256sum md5sum ls stat file diff cmp".split())
+# Words that change nothing, allowed in a part that only runs in the scripts folder.
+HARMLESS_VERBS = frozenset("cd pushd popd pwd echo printf true false test [ :".split())
+INTERPRETERS = frozenset("python3 python bash sh node".split())
+SHELLS = frozenset("sh bash dash zsh ksh".split())
+FIND_ACTIONS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls")
+# Verbs that copy: a merge script is refused only as the destination (the last argument, or the -t folder), or when the
+# destination is the scripts folder and a source has a merge script's name (or is a whole folder or a wildcard that could).
+COPY_VERB_NAMES = frozenset("cp rsync install".split())
+# The only options a read with sed and a copy out with cp or rsync may carry (anything else, however spelled or
+# abbreviated, is refused). None of them takes a value, except cp -t / --target-directory and sed -e.
+SED_SHORT_LETTERS = frozenset("nErszu")
+SED_LONG_OPTIONS = frozenset("--quiet --silent --regexp-extended --separate --null-data --unbuffered --posix".split())
+CP_SHORT_LETTERS = frozenset("rRpvnuaPLHxf")
+CP_LONG_OPTIONS = frozenset("--recursive --preserve --verbose --no-clobber --update --archive --force --dereference --no-dereference --target-directory".split())
+RSYNC_SHORT_LETTERS = frozenset("arvtpogunhzcLPHxi")
+RSYNC_LONG_OPTIONS = frozenset("--archive --recursive --verbose --times --perms --owner --group --dry-run --update --human-readable --progress --itemize-changes --checksum".split())
+# Copy options that take a value as the next word.
+COPY_VALUE_OPTIONS = frozenset("-t -S -m -o -g -e --target-directory --suffix --mode --owner --group --exclude --include --rsh".split())
+# Words after which the next word starts a command, and words that only prefix one.
+SEGMENT_SPLIT = re.compile(r"[;&|\n()`]+")
+COMMAND_STARTERS = frozenset("-exec -execdir -ok -okdir -c".split())
+PREFIX_NAMES = frozenset(
+    "env sudo doas command nice nohup time exec builtin setsid ionice stdbuf timeout xargs eval watch then do else elif if while until ! {".split())
+PREFIX_VALUE_OPTIONS = frozenset("-u -g -h -p -C -D -r -t -T -U -n -I -P -L -d -E -s".split())
+STANDARD_DIRS = frozenset(("/usr/bin", "/bin", "/usr/local/bin"))
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# The only NAME=value words allowed in front of a command that names a merge script: none of them can hand a program a command.
+SAFE_ASSIGNMENT = re.compile(r"(LANG|LC_[A-Z]+|TZ|COLUMNS|LINES|NO_COLOR|TERM)=")
+# A sed program that writes a file or runs a command: the w, W, e and E commands and the s///w, s///e flags.
+SED_WRITES = re.compile(r"(?<![A-Za-z0-9_\\])[wWeE](?![A-Za-z0-9_])\s*\S")
+SED_S_FLAGS = re.compile(r"(?:^|[;{}\s])s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[0-9gpiImM]*[we]")
+# The word after a ">" or ">>" is a file the shell writes ("2>&1" and ">&2" name no file).
+REDIRECT = re.compile(r">>?\|?[ \t]*([^\s;&|()<>]+)")
 FOLDER_CHANGERS = ("cd", "pushd", "-C")
 # A cd or pushd with nothing after it goes to the home folder.
 BARE_CD = re.compile(r"(?<![\w./-])(?:cd|pushd)(?:[ \t]+--)?[ \t]*(?:$|[;&|)}#\n])")
@@ -149,7 +224,7 @@ class TooManyWords(Exception):
 def forms(path):
     """The path as written and with symlinks followed."""
     out = [os.path.abspath(path)]
-    real = os.path.realpath(path)
+    real = realpath(path)
     if real not in out:
         out.append(real)
     return out
@@ -171,6 +246,12 @@ def reason_for(what):
             "BLOCKED: this command changes folder too many times for the merge-list guard to follow. "
             "Split it into separate commands."
         )
+    if what in SCRIPT_NAMES:
+        return (
+            f"BLOCKED: {what} is one of the installed merge scripts; a session may not write, replace, move, "
+            "link, re-permission or remove it. Reading and running it stay allowed. A person installs it in a "
+            "plain terminal (guard-install)."
+        )
     if what in BASE_NAMES:
         return (
             f"BLOCKED: {what} is one of the merge lists; a session may not change or name it "
@@ -190,9 +271,9 @@ def check_path(tool_input):
     if not isinstance(raw, str) or not raw:
         return None
     lexical = os.path.abspath(os.path.expanduser(raw))
-    real = os.path.realpath(lexical)
+    real = realpath(lexical)
     for protected in PROTECTED + (SELF,):
-        if lexical == os.path.abspath(protected) or real == os.path.realpath(protected):
+        if lexical == os.path.abspath(protected) or real == realpath(protected):
             return "self" if protected == SELF else os.path.basename(protected)
     return None
 
@@ -442,7 +523,7 @@ def wild_patterns(candidate, dots):
     out = [pattern]
     pieces = [p for p in pattern.split("/") if p]
     first = next((i for i, p in enumerate(pieces) if any(c in p for c in WILD + ANY + ONE + SUB)), len(pieces))
-    real = "/".join([os.path.realpath("/" + "/".join(pieces[:first]))] + pieces[first:])
+    real = "/".join([realpath("/" + "/".join(pieces[:first]))] + pieces[first:])
     if real not in out:
         out.append(real)
     return [glob_regex(p, dots) for p in out]
@@ -493,7 +574,7 @@ def folders_of(words, cwd, home_too):
     return bases, targets
 
 
-def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False):
+def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False, script_verb=False):
     word = expand(word)
     if not word or word.startswith(SUB):
         # A word that begins with a command's output is a path this hook cannot read (the honest limit above).
@@ -504,6 +585,8 @@ def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False):
         if wild:
             regexes = wild_patterns(candidate, dots)
             for protected in PROTECTED:
+                if protected in MERGE_SCRIPTS and not script_verb:
+                    continue
                 if could_name(regexes, protected):
                     return os.path.basename(protected)
             if could_name(regexes, SELF):
@@ -514,6 +597,8 @@ def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False):
                 return ".config"
             if parent_verb and could_name(regexes, HOOKS):
                 return ".claude/hooks"
+            if parent_verb and could_name(regexes, SCRIPTS):
+                return ".claude/scripts"
             continue
         path = os.path.normpath(candidate)
         if not os.path.lexists(path):
@@ -521,20 +606,27 @@ def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False):
             real = path
         else:
             lexical_only = False
-            real = os.path.realpath(path)
+            real = realpath(path)
         for protected in PROTECTED:
-            if real == os.path.realpath(protected) or path == os.path.abspath(protected):
+            if protected in MERGE_SCRIPTS and not script_verb:
+                continue
+            if real == realpath(protected) or path == os.path.abspath(protected):
                 return os.path.basename(protected)
-        if real == os.path.realpath(SELF) or path == os.path.abspath(SELF):
+        if real == realpath(SELF) or path == os.path.abspath(SELF):
             return "self"
-        if is_cd_target or (lexical_only and path not in (AFA, CONFIG, HOOKS)):
+        if is_cd_target or (lexical_only and path not in (AFA, CONFIG, HOOKS, SCRIPTS, CLAUDE_DIR)):
             continue
-        if afa_verb and (real == os.path.realpath(AFA) or path == AFA):
+        if afa_verb and (real == realpath(AFA) or path == AFA):
             return ".config/afa"
-        if parent_verb and (real == os.path.realpath(CONFIG) or path == CONFIG):
+        if parent_verb and (real == realpath(CONFIG) or path == CONFIG):
             return ".config"
-        if parent_verb and (real == os.path.realpath(HOOKS) or path == HOOKS):
+        if parent_verb and (real == realpath(HOOKS) or path == HOOKS):
             return ".claude/hooks"
+        if parent_verb and (real == realpath(SCRIPTS) or path == SCRIPTS):
+            return ".claude/scripts"
+        # The folder that holds hooks and scripts: moving it aside (mv ~/.claude ~/.c0) and rebuilding it gets round them.
+        if parent_verb and (real == realpath(CLAUDE_DIR) or path == CLAUDE_DIR):
+            return ".claude"
     return None
 
 
@@ -551,8 +643,325 @@ def readings(command):
     return texts
 
 
+def split_parts(text):
+    """The text cut into command parts at ; & | ( ) backtick and new lines that are not inside quotes. Inside double
+    quotes a backtick or "$(" still starts a command, so those cut there too."""
+    parts, cur = [], []
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and quote != "'":
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"' and (ch == "`" or text.startswith("$(", i)):
+                parts.append("".join(cur))
+                cur = []
+            cur.append(ch)
+        elif ch in "\"'":
+            quote = ch
+            cur.append(ch)
+        elif ch in ";&|()`\n":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def commands_in(tokens):
+    """(verb, arguments) for each command that starts in this run of words: the first word that is not a prefix word
+    or a NAME=value, and any word after -exec, -c and the like."""
+    found = []
+    expecting, prefixed, skip = True, False, False
+    current = ""
+    for i, tok in enumerate(tokens):
+        if skip:
+            skip = False
+            continue
+        # A program run by path from any other folder is not the one its name says: the whole path is the verb then.
+        base = os.path.basename(tok) if "/" not in tok or os.path.dirname(tok) in STANDARD_DIRS else tok
+        if expecting:
+            if ASSIGNMENT.match(tok):
+                continue
+            if prefixed and tok.startswith("-"):
+                skip = tok in PREFIX_VALUE_OPTIONS
+                continue
+            if base in PREFIX_NAMES:
+                prefixed = True
+                continue
+            found.append((base, tokens[i + 1:]))
+            current = base
+            expecting, prefixed = False, False
+        elif tok in COMMAND_STARTERS and ((tok == "-c" and current in SHELLS) or (tok != "-c" and current == "find")):
+            expecting, prefixed = True, False
+    return found
+
+
+def script_named(word, bases, dots):
+    """(name, exact): the merge script this word names, or could name through a wildcard, from any base folder; else None."""
+    word = expand(word)
+    if not word or word.startswith(SUB):
+        return None
+    wild = any(c in word for c in WILD + ANY + ONE + SUB)
+    for base in ([None] if os.path.isabs(word) else bases):
+        candidate = word if base is None else os.path.join(base, word)
+        if wild:
+            regexes = wild_patterns(candidate, dots)
+            for protected in PROTECTED[3:]:
+                if could_name(regexes, protected):
+                    return os.path.basename(protected), False
+            continue
+        path = os.path.normpath(candidate)
+        real = realpath(path)
+        for protected in PROTECTED[3:]:
+            if real == realpath(protected) or path == os.path.abspath(protected):
+                return os.path.basename(protected), True
+    return None
+
+
+def names_scripts_folder(word, bases):
+    word = expand(word)
+    if not word or any(c in word for c in WILD + ANY + ONE + SUB):
+        return False
+    target = realpath(SCRIPTS)
+    candidates = [word] if os.path.isabs(word) else [os.path.join(b, word) for b in bases]
+    return any(realpath(os.path.normpath(c)) == target for c in candidates)
+
+
+def run_ok(args, bases, dots):
+    """python3 -I <merge script> ... (lane_merge.py needs the -I; the other two take it or not), and nothing else."""
+    rest = list(args)
+    isolated = bool(rest) and rest[0] == "-I"
+    if isolated:
+        rest = rest[1:]
+    if not rest:
+        return False
+    words = words_of(rest[0])
+    if len(words) != 1:
+        return False
+    got = script_named(words[0], bases, dots)
+    if not got or not got[1]:
+        return False
+    return isolated or got[0] != "lane_merge.py"
+
+
+def reader_ok(verb, args):
+    if verb in READ_VERBS:
+        return not (verb == "rg" and any(a == "--pre" or a.startswith("--pre=") for a in args))
+    if verb == "git":
+        return args[:1] == ["diff"] and "--no-index" in args and not any(a.startswith("--output") for a in args)
+    if verb == "sed":
+        # Only listed options pass, so an abbreviated long option (--in-pl, --fil) or an unknown one is refused.
+        shorts = [a for a in args if a.startswith("-") and not a.startswith("--") and a != "-"]
+        longs = [a for a in args if a.startswith("--")]
+        if any(a != "-e" and set(a[1:]) - SED_SHORT_LETTERS for a in shorts) or any(a not in SED_LONG_OPTIONS for a in longs):
+            return False
+        if not (any("n" in a[1:] for a in shorts) or "--quiet" in longs or "--silent" in longs):
+            return False
+        # Every word that is not an option (and each -e value) is read as program text, file names too: a false
+        # alarm on an odd file name is better than a w or e command missed in a program split across words.
+        text = " ".join([a for a in args if not a.startswith("-")] + [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-e"])
+        return not (SED_WRITES.search(text) or SED_S_FLAGS.search(text))
+    return False
+
+
+def copy_out_ok(verb, args, bases, dots):
+    if verb not in ("cp", "rsync"):
+        return False
+    # Only listed options pass: a link option written short or abbreviated (--lin, --symbolic), --remove-source-files
+    # and any option that takes a value this reader would misplace are not on the lists, so they are refused.
+    short_ok = CP_SHORT_LETTERS if verb == "cp" else RSYNC_SHORT_LETTERS
+    long_ok = CP_LONG_OPTIONS if verb == "cp" else RSYNC_LONG_OPTIONS
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            if a.split("=", 1)[0] not in long_ok:
+                return False
+        elif a.startswith("-") and a != "-":
+            if a == "-t" and verb == "cp":
+                continue
+            if set(a[1:]) - short_ok:
+                return False
+    # A word with a colon before any slash (host:path, localhost:/home/x/.claude/scripts/f, rsync://host/x) names a
+    # destination this reader cannot place: rsync to localhost writes a local file. Refuse it.
+    if verb == "rsync" and any(re.match(r"^[^/~.\-][^/]*:", a) for a in without_redirects(args)):
+        return False
+    return check_copy(verb, args, bases, dots) is None
+
+
+def command_ok(verb, args, bases, dots):
+    if verb == "python3":
+        return run_ok(args, bases, dots)
+    if verb in ("cp", "rsync"):
+        return copy_out_ok(verb, args, bases, dots)
+    return reader_ok(verb, args)
+
+
+def check_part(part, bases, dots):
+    """The refusal for one command part, or None. See READ_VERBS above for what passes."""
+    tokens = [QUOTES.sub("", t) for t in part.split()]
+    commands = commands_in(tokens)
+    named = None
+    for word in words_of(part):
+        named = script_named(word, bases, dots)
+        if named:
+            break
+    in_scripts = any(realpath(b) == realpath(SCRIPTS) for b in bases)
+    for verb, args in commands:
+        if verb == "find" and any(a.startswith(FIND_ACTIONS) for a in args) and (
+                in_scripts or any(names_scripts_folder(w, bases) for w in words_of(part))):
+            return ".claude/scripts"
+    if not named and not in_scripts:
+        return None
+    why = named[0] if named else ".claude/scripts"
+    if named and not commands:
+        return why
+    if named:
+        # A NAME=value in front of the verb can hand a program a command to run (LESSOPEN, GIT_EXTERNAL_DIFF, PAGER).
+        # Every word in front of the first verb is looked at (prefix words, their option values, other assignments).
+        first_args = commands[0][1]
+        for tok in tokens[:len(tokens) - len(first_args) - 1]:
+            if ASSIGNMENT.match(tok) and not SAFE_ASSIGNMENT.match(tok):
+                return why
+    for verb, args in commands:
+        if command_ok(verb, args, bases, dots):
+            continue
+        if not named and (verb in HARMLESS_VERBS or (
+                verb in INTERPRETERS and [a for a in args if a != "-I"][:1] and not [a for a in args if a != "-I"][0].startswith("-"))):
+            continue
+        return why
+    return None
+
+
+REDIRECT_WORD = re.compile(r"^[0-9]*(?:>>?|<|&>>?|>&|<&)")
+
+
+def without_redirects(args):
+    """The words of a command with its redirections and trailing comment taken out, so they are not counted as files.
+
+    Only for finding which word is the destination; every word is still checked by name elsewhere."""
+    kept = []
+    skip_next = False
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a.startswith("#"):
+            break
+        m = REDIRECT_WORD.match(a)
+        if m:
+            # ">" alone, "2>" or ">>" takes the next word; "2>&1", ">/dev/null" and "&>x" carry their own target.
+            if m.end() == len(a):
+                skip_next = True
+            continue
+        kept.append(a)
+    return kept
+
+
+def copy_parts(verb, args):
+    """(destinations, sources) of one cp, rsync or install command, as written (braces and wildcards unexpanded)."""
+    args = without_redirects(args)
+    positional, target = [], []
+    i = 0
+    plain = False
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if plain or not a.startswith("-") or a == "-":
+            positional.append(a)
+            continue
+        if a == "--":
+            plain = True
+            continue
+        if verb != "rsync" and a in ("-t", "--target-directory") and i < len(args):
+            target.append(args[i])
+            i += 1
+        elif a.startswith("--target-directory="):
+            target.append(a.split("=", 1)[1])
+        elif verb != "rsync" and a.startswith("--t") and "--target-directory".startswith(a.split("=", 1)[0]):
+            # An abbreviated long option (--target-dir=X, --targ X): getopt accepts any unique prefix.
+            if "=" in a:
+                target.append(a.split("=", 1)[1])
+            elif i < len(args):
+                target.append(args[i])
+                i += 1
+        elif verb != "rsync" and not a.startswith("--") and "t" in a[1:]:
+            # A bundle holding t (-rt DIR, -tDIR, -at DIR): the letter takes the rest of the word, else the next word.
+            rest = a[a.index("t", 1) + 1:]
+            if rest:
+                target.append(rest)
+            elif i < len(args):
+                target.append(args[i])
+                i += 1
+        elif a in COPY_VALUE_OPTIONS and not (verb == "rsync" and a in ("-t", "-o", "-g")):
+            i += 1
+    if target:
+        return target, positional
+    if any("{" in a for a in positional):
+        # A brace word may stand for several names; any word could be the destination.
+        return positional, positional
+    return positional[-1:], positional[:-1]
+
+
+def source_may_hold_a_merge_script(tok):
+    base = os.path.basename(tok.rstrip("/")) if tok not in ("/", "") else ""
+    if tok.endswith("/") or tok.endswith("/.") or tok == "." or base in ("", "."):
+        return True
+    for word in words_of(tok):
+        name = os.path.basename(word)
+        if name in SCRIPT_NAMES:
+            return True
+        if any(c in name for c in WILD + ANY + ONE + SUB) and any(fnmatch.fnmatchcase(n, name) for n in SCRIPT_NAMES):
+            return True
+    return False
+
+
+def check_copy(verb, args, bases, dots):
+    """The merge script a cp, rsync or install would overwrite, or None. Sources are only read."""
+    dests, sources = copy_parts(verb, args)
+    into_folder = False
+    # A recursive copy lands a whole tree, so a destination that holds the scripts folder (~/.claude, ~, /) can carry a
+    # scripts/lane_merge.py in with it, without any source being named like one.
+    # A long option counts when it is a prefix of --recursive or --archive (getopt takes --rec, --arch).
+    recursive = verb in ("cp", "rsync") and any(
+        (a.startswith("--") and len(a.split("=", 1)[0]) >= 3 and ("--recursive".startswith(a.split("=", 1)[0])
+                                                             or "--archive".startswith(a.split("=", 1)[0])))
+        or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRa"))
+        for a in args)
+    scripts_real = realpath(SCRIPTS)
+    for dest in dests:
+        for word in words_of(dest):
+            hit = check_word(word, bases, False, False, False, dots, True)
+            if hit:
+                return hit
+            word = expand(word)
+            if not word or word.startswith(SUB) or any(c in word for c in WILD + ANY + ONE):
+                continue
+            candidates = [word] if os.path.isabs(word) else [os.path.join(b, word) for b in bases]
+            for c in candidates:
+                real = realpath(os.path.normpath(c))
+                if real == scripts_real:
+                    into_folder = True
+                elif recursive and scripts_real.startswith(real.rstrip("/") + "/"):
+                    return sorted(SCRIPT_NAMES)[0]
+    # rsync --files-from reads the names to copy from a file, so no source word shows what lands in the folder.
+    if into_folder and any(a.startswith("--files-from") for a in args):
+        return sorted(SCRIPT_NAMES)[0]
+    if into_folder and any(source_may_hold_a_merge_script(s) for s in sources):
+        return sorted(SCRIPT_NAMES)[0]
+    return None
+
+
 def is_list_folder(folder):
-    return folder == AFA or os.path.realpath(folder) == os.path.realpath(AFA)
+    return folder == AFA or realpath(folder) == realpath(AFA)
 
 
 def check_bash(command, cwd):
@@ -580,6 +989,24 @@ def check_bash(command, cwd):
     afa_verb = bool(names & AFA_VERB_NAMES)
     parent_verb = bool(names & PARENT_VERB_NAMES)
     cwd_verb = bool(names & CWD_VERB_NAMES)
+    unpack_verb = bool(names & (CWD_VERB_NAMES - {"find"}))
+    commands = [c for text in texts for seg in SEGMENT_SPLIT.split(text) for c in commands_in(seg.split())]
+    parts = []
+    # Parts come from the readings that still hold their quotes, cut where the shell would cut; a command with command
+    # substitution or backticks is also cut the plain way, so a command hidden in a quoted "$(...)" is seen.
+    for text in (CONTROL.sub(" ", command), CONTROL.sub("", command)):
+        text = text.replace("\\\n", "")
+        for reading in (text, fold_groups(text)):
+            cut = split_parts(reading)
+            # Also cut the plain way when a quote could be read two ways ($'..' with an escaped quote, a quote after a
+            # "#", an odd number of quotes): the quote reader may then run two commands together as one part.
+            if "$(" in reading or "`" in reading or "$'" in reading or "#" in reading or reading.count("'") % 2 or reading.count('"') % 2:
+                cut += SEGMENT_SPLIT.split(reading)
+            for part in cut:
+                if part.strip() and part not in parts:
+                    parts.append(part)
+    copies =[(verb, args) for verb, args in commands if verb in COPY_VERB_NAMES]
+    redirects = [m.group(1) for text in texts for m in REDIRECT.finditer(text)]
     # A command that sets one of these lets "*" match names that start with a dot.
     dots = bool(names & {"dotglob", "GLOBIGNORE"})
     warned = False
@@ -595,6 +1022,8 @@ def check_bash(command, cwd):
             return "folders"
         if in_list_folder:
             return ".config/afa"
+        if unpack_verb and any(realpath(b) == realpath(SCRIPTS) for b in bases):
+            return ".claude/scripts"
         for i, word in enumerate(words):
             try:
                 hit = check_word(word, bases, afa_verb, parent_verb, i in cd_targets, dots)
@@ -609,11 +1038,45 @@ def check_bash(command, cwd):
                 continue
             if hit:
                 return hit
+        for target in redirects:
+            try:
+                hit = check_word(target, bases, False, False, False, dots, True)
+            except Exception:
+                continue
+            if hit:
+                return hit
+        for verb, args in copies:
+            try:
+                hit = check_copy(verb, args, bases, dots)
+            except Exception:
+                continue
+            if hit:
+                return hit
+        # A merge script's name piped into xargs: the part that runs the verb does not name the script, so it is not
+        # judged as one that does.
+        try:
+            if (names & {"xargs", "parallel"} or {"while", "read"} <= names) and any(
+                    os.path.basename(w) in SCRIPT_NAMES or script_named(w, bases, dots) or names_scripts_folder(w, bases)
+                    for w in words):
+                return sorted(SCRIPT_NAMES)[0]
+        except Exception:
+            pass
+        for part in parts:
+            try:
+                hit = check_part(part, bases, dots)
+            except Exception as exc:
+                if not warned:
+                    print(f"list-file-guard internal error: {type(exc).__name__}", file=sys.stderr)
+                    warned = True
+                continue
+            if hit:
+                return hit
     return None
 
 
 def decide(payload):
     """Exit code for one tool call: 2 with the reason on stderr, or 0."""
+    realpath.cache_clear()
     tool = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):

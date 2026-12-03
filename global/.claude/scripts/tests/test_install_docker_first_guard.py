@@ -37,13 +37,15 @@ class Base(unittest.TestCase):
         # the repo's real settings, minus our entry: what a machine has before the install
         d = json.loads(DOTFILES.read_text())
         idg.remove_entry(d)
+        self.rule = idg.ALLOW_RULE
+        idg.remove_allow(d, self.rule)
         self.before_dict = d
         self.before = idg.dump(d, DOTFILES.read_bytes())
         self.settings.write_bytes(self.before)
         self.fake_home = self.root / "fakehome"  # the process HOME: a real one must never be touched
         self.fake_home.mkdir()
         # A stand-in guard corpus that always passes: the real one takes minutes, and these tests are about the install steps.
-        # test_the_real_guard_corpus_passes_and_the_install_goes_ahead runs the real corpus once; the failing-corpus tests pass their own --corpus-root.
+        # RealCorpusTests runs the real corpus once; the failing-corpus tests pass their own --corpus-root.
         self.pass_root = self.root / "pass-corpus"
         (self.pass_root / "scripts").mkdir(parents=True)
         (self.pass_root / "scripts" / "guard_corpus_check.py").write_text(
@@ -82,10 +84,13 @@ class InstallTests(Base):
         groups = after["hooks"]["PreToolUse"]
         self.assertEqual(groups[-1], idg.ENTRY)
         after["hooks"]["PreToolUse"] = groups[:-1]
+        self.assertEqual(after["permissions"]["allow"][-1], self.rule)
+        after["permissions"]["allow"] = after["permissions"]["allow"][:-1]
         self.assertEqual(after, self.before_dict)
 
     def test_result_equals_the_dotfiles_copy_in_this_repo(self):
-        # the repo's settings.json mirror carries the same entry the installer adds, byte for byte
+        # the repo's settings.json mirror carries the same entry and rule the installer adds, byte for byte
+        # (the rule is the same literal string live and in the mirror: tilde, no home folder written out)
         self.run_cli()
         self.assertEqual(self.settings.read_bytes(), DOTFILES.read_bytes())
 
@@ -348,6 +353,84 @@ class UninstallTests(Base):
         code, out, _ = self.run_cli()
         self.assertEqual(code, 0, out)
         self.assertEqual(entry_count(self.live()), 1)
+
+
+class AllowRuleTests(Base):
+    def allow(self):
+        return self.live()["permissions"]["allow"]
+
+    def test_the_rule_is_exactly_one_path_bound_string(self):
+        exact = "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)"
+        self.assertEqual(idg.ALLOW_RULE, exact)
+        self.assertEqual(self.rule, exact)
+        self.assertEqual(json.loads(DOTFILES.read_text())["permissions"]["allow"].count(exact), 1)
+
+    def test_the_docs_show_the_same_command_form_as_the_rule(self):
+        form = "python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO"
+        self.assertTrue(idg.ALLOW_RULE.startswith("Bash(python3 -I ~/.claude/scripts/lane_merge.py "))
+        root = Path(__file__).resolve().parents[4]
+        for rel in ("CLAUDE.md", "README.md", "global/.claude/scripts/lane_merge.py"):
+            self.assertIn(form, (root / rel).read_text(), rel)
+
+    def test_added_once_and_a_second_run_changes_nothing(self):
+        self.run_cli()
+        self.assertEqual(self.allow().count(self.rule), 1)
+        once = self.settings.read_bytes()
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.settings.read_bytes(), once)
+        self.assertIn("already allowed", out)
+
+    def test_kept_when_already_there(self):
+        d = json.loads(json.dumps(self.before_dict))
+        d["permissions"]["allow"].insert(2, self.rule)
+        self.settings.write_bytes(idg.dump(d, self.before))
+        before = self.settings.read_bytes()
+        self.run_cli()
+        self.assertEqual(self.allow(), d["permissions"]["allow"])
+        self.assertEqual(self.live()["permissions"], d["permissions"])
+        self.assertEqual(before, idg.dump(d, self.before))
+
+    def test_other_allow_strings_keep_their_order(self):
+        d = json.loads(json.dumps(self.before_dict))
+        d["permissions"]["allow"] = ["Bash(zeta:*)", "Bash(alpha:*)", "WebSearch"]
+        self.settings.write_bytes(idg.dump(d, self.before))
+        self.run_cli()
+        self.assertEqual(self.allow(), ["Bash(zeta:*)", "Bash(alpha:*)", "WebSearch", self.rule])
+
+    def test_no_permissions_section_gets_only_this_rule(self):
+        self.settings.write_text(json.dumps({"cleanupPeriodDays": 90}, indent=2) + "\n")
+        self.run_cli()
+        self.assertEqual(self.live()["permissions"], {"allow": [self.rule]})
+
+    def test_uninstall_removes_only_the_rule(self):
+        d = json.loads(json.dumps(self.before_dict))
+        d["permissions"]["allow"] = ["Bash(zeta:*)", self.rule, "Bash(alpha:*)"]
+        self.settings.write_bytes(idg.dump(d, self.before))
+        self.run_cli()
+        code, out, _ = self.run_cli("--uninstall")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.allow(), ["Bash(zeta:*)", "Bash(alpha:*)"])
+        self.assertEqual(self.live()["hooks"], self.before_dict["hooks"])
+
+    def test_dry_run_prints_the_rule_and_changes_nothing(self):
+        code, out, _ = self.run_cli("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn(self.rule, out)
+        self.assertEqual(self.settings.read_bytes(), self.before)
+
+    def test_an_odd_shape_is_left_alone(self):
+        for odd in ({"allow": "Bash(ls:*)"}, ["Bash(ls:*)"], {"allow": {"a": 1}}):
+            d = json.loads(json.dumps(self.before_dict))
+            d["permissions"] = odd
+            self.settings.write_bytes(idg.dump(d, self.before))
+            raw = self.settings.read_bytes()
+            for args in ((), ("--uninstall",)):
+                code, out, err = self.run_cli(*args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("unexpected shape", out + err)
+                self.assertEqual(self.settings.read_bytes(), raw)
+            self.assertFalse((self.home / "hooks" / "docker-first-guard.py").exists())
 
 
 class ScopeTests(unittest.TestCase):

@@ -54,6 +54,11 @@ COMMAND = "python3 -I ~/.claude/hooks/docker-first-guard.py"
 LEGACY_COMMAND = "python3 ~/.claude/hooks/docker-first-guard.py"  # written before issue 82; upgraded in place, removed by --uninstall
 ENTRY = {"matcher": "Bash", "hooks": [{"type": "command", "command": COMMAND, "timeout": 5}]}
 RULE = "always Docker first! for all our projects"
+# The one permission rule the install adds (auto mode sends a merge to its classifier; this narrow, path-bound rule skips it
+# while lane_merge.py's own gate and the PreToolUse guards still run). The string is literal, tilde and all: Claude Code matches a
+# Bash rule against the whole command text with "*" as any text and does not expand "~" or normalize the path, so it is the
+# one command form a lane types. -I makes python ignore the current folder and PYTHON variables; lane_merge.py refuses without it.
+ALLOW_RULE = "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)"
 PLACEHOLDER_RE = re.compile(rb"@example\.(?:com|org|net)|REDACTED|<redacted|PLACEHOLDER", re.I)
 
 
@@ -120,7 +125,28 @@ def parse_settings(raw, path):
             raise Stop(f"{path}: a PreToolUse group has an unexpected shape; left alone")
         if any(not isinstance(h, dict) for h in group.get("hooks", [])):
             raise Stop(f"{path}: a PreToolUse hook has an unexpected shape; left alone")
+    perms = settings.get("permissions", {})
+    if not isinstance(perms, dict) or not isinstance(perms.get("allow", []), list):
+        raise Stop(f"{path}: permissions or permissions.allow has an unexpected shape; left alone")
     return settings
+
+
+def add_allow(settings, rule):
+    """True when the rule was added at the end of permissions.allow; one already there (or another rule kept in order) is left as is."""
+    allow = settings.setdefault("permissions", {}).setdefault("allow", [])
+    if rule in allow:
+        return False
+    allow.append(rule)
+    return True
+
+
+def remove_allow(settings, rule):
+    """True when the rule was removed; every other string stays, in order."""
+    allow = settings.get("permissions", {}).get("allow", [])
+    if rule not in allow:
+        return False
+    allow[:] = [a for a in allow if a != rule]
+    return True
 
 
 def indent_of(raw):
@@ -377,10 +403,14 @@ def install(home, source, dry, hooks_src=None, repo=None):
         raise Stop(f"{settings_path} is missing; this is not a set-up ~/.claude (use --home to point at one)")
     settings = parse_settings(settings_before, settings_path)
     new_settings = json.loads(json.dumps(settings))
+    rule = ALLOW_RULE
     added = add_entry(new_settings)
+    rule_added = add_allow(new_settings, rule)
+    added = added or rule_added
     copy_needed = hook_before != src
     print(f"hook file:      {'copy to ' + hook if copy_needed else 'already current at ' + hook}")
     print(f"settings entry: {'add to ' + settings_path if added else 'already registered in ' + settings_path}")
+    print(f"allow rule:     {'add ' + rule if rule_added else 'already allowed: ' + rule}")
     todo, notes = plan_hooks(home, hooks_src, repo)
     for item in todo:
         print(f"other hook:     refresh {item['live']} from the repo copy")
@@ -430,8 +460,12 @@ def uninstall(home, dry):
         raise Stop(f"{settings_path} is missing; nothing to remove from")
     settings = parse_settings(settings_before, settings_path)
     new_settings = json.loads(json.dumps(settings))
+    rule = ALLOW_RULE
     removed = remove_entry(new_settings)
+    rule_removed = remove_allow(new_settings, rule)
+    removed = removed or rule_removed
     print(f"settings entry: {'remove from ' + settings_path if removed else 'not registered in ' + settings_path}")
+    print(f"allow rule:     {'remove ' + rule if rule_removed else 'not present: ' + rule}")
     print(f"hook file:      {'remove ' + hook if hook_before is not None else 'not present at ' + hook}")
     if dry:
         return "DRY-RUN nothing changed"
@@ -444,7 +478,7 @@ def uninstall(home, dry):
         if hook_before is not None:
             os.remove(hook)
         left = parse_settings(read_bytes(settings_path), settings_path)
-        if registered(left) or os.path.exists(hook):
+        if registered(left) or rule in left.get("permissions", {}).get("allow", []) or os.path.exists(hook):
             raise Stop("the entry or the file is still there after removal")
     except Exception as e:
         restore(hook, settings_path, hook_before, settings_before)

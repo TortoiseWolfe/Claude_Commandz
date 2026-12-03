@@ -73,7 +73,8 @@
       "WebFetch(domain:github.com)",
       "WebFetch(domain:api.github.com)",
       "WebFetch(domain:raw.githubusercontent.com)",
-      "WebFetch(domain:scripthammer.com)"
+      "WebFetch(domain:scripthammer.com)",
+      "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)"
     ],
     "deny": [
       "Read(**/*.p8)",
