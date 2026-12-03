@@ -1862,7 +1862,9 @@ def bash_hits(command, cwd, paths):
 # python must be the command word: at the start of the text, after ; & | ( or a newline, or after do / then / else. `grep -r x python3 -c "/"` has python3 as an argument of grep.
 _INLINE_PYTHON = re.compile(r"""(?:^|(?<=[;&|(\n])|(?<=\bdo)|(?<=\bthen)|(?<=\belse))([ \t]*python[\d.]*(?:[ \t]+-[BEIOsSuvx]+)*[ \t]+-c[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*')""", re.M)
 # Text that can make the word python3 mean something else (a function, an alias, a changed PATH): then nothing is blanked.
-_REBINDS_A_COMMAND_NAME = re.compile(r"\balias\b|\bfunction\b|\(\s*\)|\bPATH\s*=|\b(?:BASH_ENV|ENV)\s*=|\bhash\b|\benable\b|\beval\b|\bcommand_not_found")
+# Fails toward the old reading (more refusals): any PATH assignment form (PATH=, PATH+=, export, declare), a sourced file (source, a leading dot), shopt, declare, typeset.
+_REBINDS_A_COMMAND_NAME = re.compile(r"\balias\b|\bfunction\b|\(\s*\)|\bPATH\s*\+?=|\b(?:BASH_ENV|ENV)\s*\+?=|\bBASH_FUNC_|\bhash\b|\benable\b|\beval\b|\bcommand_not_found"
+                                     r"|\b(?:source|shopt|declare|typeset)\b|(?:^|[;&|(\n]|\b(?:do|then|else))[ \t]*\.[ \t]+\S")
 
 
 def _blank_plain_inline_python(text):

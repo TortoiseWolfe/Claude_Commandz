@@ -87,6 +87,13 @@ class InlineCodeRoots(base.Fixture):
         # automated review of e7187c2: a function, an alias or a changed PATH can make the word python3 a grep
         self.refused("python3() { grep -r x \"$@\"; }; python3 -c \"/\"")
         self.refused("PATH=/tmp/bin:$PATH; python3 -c \"/\"; grep -rn x src")
+        # automated review of 08b03b5: the other ways to change the name lookup
+        self.refused("PATH+=:/tmp/bin; python3 -c \"/\"; grep -rn x src")
+        self.refused("export PATH=/tmp/bin:$PATH; python3 -c \"/\"; grep -rn x src")
+        self.refused("source ./defs.sh; python3 -c \"/\"; grep -rn x src")
+        self.refused(". ./defs.sh; python3 -c \"/\"; grep -rn x src")
+        self.refused("shopt -s expand_aliases; python3 -c \"/\"; grep -rn x src")
+        self.refused("declare -x PATH=/tmp/bin; python3 -c \"/\"; grep -rn x src")
 
     def test_a_real_root_beside_a_plain_python_heredoc(self):
         self.refused(self.heredoc("x='~'") + "grep -rn x /\n")
