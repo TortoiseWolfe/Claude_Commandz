@@ -10,7 +10,7 @@ text; nothing here runs it.
 Assertions (no skip, no xfail, no deselect):
   a. expect "refuse": the named guard exits 2.
   b. expect "allow", id not in corpus/known-open.txt: every hook exits 0.
-  c. id in known-open.txt: the case has expect "allow" and at least one hook still exits 2 (a fixed case must leave the list).
+  c. id in known-open.txt: the case has expect "allow", its named guard still exits 2 and every other hook exits 0 (a fixed case must leave the list).
 """
 import json
 import os
@@ -30,15 +30,24 @@ KNOWN_OPEN = CORPUS / "known-open.txt"
 WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py")
 KEYS = ("id", "source", "tool", "tool_input", "cwd", "guard", "expect", "why", "issue")
 GUARDS = ("wall", "secret-guard", "docker-first")
-REAL_HOME = "/home/" + "turtle_wolfe"  # written in two parts so this file never holds the literal itself
+# Any machine's home folder, written out or in the dashed form Claude Code uses for its project folders.
+HOME_SHAPES = re.compile(r"/home/|/Users/|/root/|-home-|-Users-")
 TOKEN_SHAPES = (
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bsk-[A-Za-z0-9]{16,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"AKIA[0-9A-Z]{12,}"),
     re.compile(r"xox[abpr]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"[A-Za-z0-9+]{32,}"),
-    re.compile(r"[0-9a-fA-F]{32,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
 )
+# A run of 32 or more key characters that mixes letters and digits (a random key or hash). A "/" ends a run, so a folder path such as
+# /tmp/claude-1000/__SCRATCH__/scratchpad is read segment by segment, and a long all-letter name is not a key.
+LONG_RUN = re.compile(r"[A-Za-z0-9+_-]{32,}")
+
+
+def looks_like_key(run):
+    return any(c.isdigit() for c in run) and any(c.isalpha() for c in run)
 
 
 def load_cases():
@@ -79,6 +88,7 @@ _results = {}
 
 
 def run_hook(home, hook_argv, case):
+    assert case["cwd"].startswith("__HOME__"), "%s: cwd must start with __HOME__" % case["id"]
     cwd = case["cwd"].replace("__HOME__", str(home))
     command = case["tool_input"]["command"].replace("__HOME__", str(home))
     os.makedirs(cwd, exist_ok=True)
@@ -107,7 +117,9 @@ def test_case(case, made_up_home):
     cid = case["id"]
     if cid in KNOWN:
         assert case["expect"] == "allow", "known-open case %s must have expect allow" % cid
-        assert 2 in codes.values(), "known-open case %s is no longer refused by any hook (%r): remove it from known-open.txt" % (cid, codes)
+        assert codes[case["guard"]] == 2, "known-open case %s is no longer refused by %s (%r): remove it from known-open.txt" % (cid, case["guard"], codes)
+        others = {k: v for k, v in codes.items() if k != case["guard"]}
+        assert all(c == 0 for c in others.values()), "known-open case %s is also refused by another hook: %r" % (cid, others)
     elif case["expect"] == "refuse":
         assert codes[case["guard"]] == 2, "%s should be refused by %s: %r" % (cid, case["guard"], codes)
     else:
@@ -134,8 +146,17 @@ def test_case_files_are_valid_and_clean():
         assert isinstance(case["tool_input"].get("command"), str) and case["tool_input"]["command"]
         assert case["issue"] is None or isinstance(case["issue"], int)
         assert isinstance(case["why"], str) and case["why"] and isinstance(case["source"], str) and isinstance(case["cwd"], str)
+        assert case["cwd"].startswith("__HOME__"), "%s: cwd must start with __HOME__" % path.name
         text = path.read_text(encoding="utf-8")
-        assert REAL_HOME not in text, "%s holds the real home path; write __HOME__" % path.name
+        assert not HOME_SHAPES.search(text), "%s holds a home folder path; write __HOME__" % path.name
         for shape in TOKEN_SHAPES:
-            m = shape.search(case["tool_input"]["command"] + " " + case["cwd"] + " " + case["why"] + " " + case["source"])
+            m = shape.search(text)
             assert not m, "%s: text that looks like a token (%s)" % (path.name, shape.pattern)
+        keys = [r for r in LONG_RUN.findall(text) if looks_like_key(r)]
+        assert not keys, "%s: a long run of letters and digits that looks like a key" % path.name
+
+
+def test_long_run_check_catches_keys_not_paths():
+    made_up = "Ab3" * 12
+    assert [r for r in LONG_RUN.findall("x=" + made_up) if looks_like_key(r)]
+    assert not [r for r in LONG_RUN.findall("/tmp/claude-1000/__SCRATCH__/scratchpad/probe Claude_Commandz--lanewatch-flake") if looks_like_key(r)]

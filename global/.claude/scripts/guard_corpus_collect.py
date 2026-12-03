@@ -10,15 +10,30 @@ For each "== Exact command, verbatim ==" block (up to the next "== ... ==" headi
 home folder written as __HOME__, expect "unlabelled", the guard guessed from the guard words (else "unlabelled"), and the guard's own words
 kept in "guard_words". A person labels each case (guard, expect, why, issue) and moves it into the corpus by hand.
 
-It prints only counts: files read, cases written, files with no command block. It never runs a command, never prints a command, and refuses
+It prints only counts: files read, cases written, files with no command block, secret values masked (every command and guard-words block goes through secret_scrubber.py first). It never runs a command, never prints a command, and refuses
 an --out that is inside a git repository, so nothing is staged into a checkout by accident. --home defaults to this account's home.
 Exit 0 done, 2 bad arguments or --out refused.
 """
 import argparse
+import importlib.util
 import json
 import os
 import re
 import sys
+
+
+def _load_scrubber():
+    """secret_scrubber.py from this script's own folder (loaded by path: python3 -I does not put the script's folder on sys.path)."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "secret_scrubber.py")
+    spec = importlib.util.spec_from_file_location("secret_scrubber", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def mask(text):
+    """(text with every secret value secret_scrubber finds masked, count). A staged case never carries a value it can recognise."""
+    return _load_scrubber().scrub_text(text)
 
 CMD_HEAD = "== Exact command"
 WORDS_HEAD = "== Guard words"
@@ -82,7 +97,7 @@ def slug(text):
 
 
 def collect(files, out_dir, home):
-    read = written = nocmd = 0
+    read = written = nocmd = masked = 0
     used = set()
     for path in files:
         try:
@@ -104,22 +119,25 @@ def collect(files, out_dir, home):
             while cid in used or os.path.exists(os.path.join(out_dir, cid + ".json")):
                 cid += "-x"
             used.add(cid)
+            masked_command, n1 = mask(command)
+            masked_words, n2 = mask(words)
+            masked += n1 + n2
             case = {
                 "id": cid,
                 "source": folder,
                 "tool": "Bash",
-                "tool_input": {"command": command.replace(home, "__HOME__")},
+                "tool_input": {"command": masked_command.replace(home, "__HOME__")},
                 "cwd": "__HOME__",
                 "guard": guess_guard(words),
                 "expect": "unlabelled",
                 "why": "",
                 "issue": None,
-                "guard_words": words.replace(home, "__HOME__"),
+                "guard_words": masked_words.replace(home, "__HOME__"),
             }
             with open(os.path.join(out_dir, cid + ".json"), "w", encoding="utf-8") as f:
                 f.write(json.dumps(case) + "\n")
             written += 1
-    return read, written, nocmd
+    return read, written, nocmd, masked
 
 
 def main(argv=None):
@@ -134,10 +152,13 @@ def main(argv=None):
     if inside_git_repo(args.out):
         print("refused: --out is inside a git repository; stage into a folder outside any checkout", file=sys.stderr)
         return 2
+    home = args.home.rstrip("/")
+    if not home.startswith("/") or home.count("/") < 2:
+        print("refused: --home must be an absolute folder at least two levels deep (it is replaced by __HOME__ everywhere)", file=sys.stderr)
+        return 2
     os.makedirs(args.out, exist_ok=True)
-    home = args.home.rstrip("/") or "/"
-    read, written, nocmd = collect(args.files, args.out, home)
-    print("files read: %d, cases written: %d, files with no command block: %d" % (read, written, nocmd))
+    read, written, nocmd, masked = collect(args.files, args.out, home)
+    print("files read: %d, cases written: %d, files with no command block: %d, secret values masked: %d" % (read, written, nocmd, masked))
     return 0
 
 
