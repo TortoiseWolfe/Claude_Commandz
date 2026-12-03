@@ -5709,7 +5709,8 @@ def _blank_plain_date(cmd):
         # n-$(date +%H%M).md, is a part of a name. Review of 629f1b7: `$(date +%H); cat ...` reads as a number, but a planted date could print any word there.
         before = cmd[m.start() - 1] if m.start() else " "
         after = cmd[m.end()] if m.end() < len(cmd) else " "
-        return m.group(0) if before in " \t\n;&|(){}<>" and after in " \t\n;&|(){}<>" else "0"
+        edge = " \t\n;&|(){}<>=\"'"  # (a quote or an equals sign also stands at a word's edge: "$(date +%H)", x=$(date +%s))
+        return m.group(0) if before in edge and after in edge else "0"
 
     norm = _PLAIN_DATE_SUBST.sub(blank, cmd)
     if norm == cmd or _path_shadows_tool() or _path_shadows_tool({"date"}):  # (a date planted ahead of the system one by an earlier call)

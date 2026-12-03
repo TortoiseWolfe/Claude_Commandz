@@ -6867,6 +6867,7 @@ class RuleGDateInAFileName(Base):
 
     def test_a_date_that_stands_as_a_word_or_a_split_planted_name_is_refused(self):  # review of 629f1b7
         for c in ("$(date +shopt) -s $(date +dotglob); cat ~/*/*/*/token.json", "$(date +cd); cat .c*/a*/g*/t*", "$(date +%H); cat .c*/a*/g*/t*",
+                  "\"$(date +%H)\"; cat .c*/a*/g*/t*", "x=$(date +%H); cat .c*/a*/g*/t*",
                   "printf 'x' > ~/.local/bin/da''te; chmod +x ~/.local/bin/da''te; $(date +%H); cat .c*/a*/g*/t*"):
             with self.subTest(c):
                 self.blocked(c, "G")
