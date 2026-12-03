@@ -2712,7 +2712,7 @@ def glob_char(word):
 def _glob_comp_cannot_name(comp, folder):
     """True when the FIRST part of a word (comp) holds a literal colon outside its brackets and, read as a glob pattern, matches no name on the way to the token folder
     (its parts, ., .., and every name inside it): the part [PR](https: of a markdown link [PR](https://github.com/..), or 452](https: of its second half, is that,
-    so a word that starts with it reaches nothing (a name made only to hold a colon, or a link to the folder under such a name, is the one case this does not read).
+    so a word that starts with it reaches nothing (a name made only to hold a colon, or a link to the folder under such a name, is read by _glob_comp_names_a_start_entry, and the call site lets only a URL first part, http: or https:, use this at all).
     Any $, backtick, backslash, brace, extglob group or [:class:] makes it unreadable here, and then it is False (2 Dec 2026, the hub's gh issue create with a
     backtick word and a markdown link in its heredoc body, refused as a walk into the mail token's folder). Only the first part is read: a colon name inside the
     token folder itself is a path the guard still judges as before. The fnmatch below only looks at names ON the token folder's own path, and none of them holds a colon,
