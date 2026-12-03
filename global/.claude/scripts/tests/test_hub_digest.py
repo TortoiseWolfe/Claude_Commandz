@@ -296,6 +296,40 @@ class Parts(unittest.TestCase):
             self.assertEqual([g[1] for g in got], ["new-lane", "mid-lane"])
             self.assertEqual(got[0][2], "2026-10-16-new-lane says hello.")
 
+    # 2 Dec 2026, hub job: on 1 Dec band-review's line 1 gave "Mon 7 Dec" and it was relayed as settled; Jonathan's words were "we need them
+    # all done tonight". A finish day later than today on a lane's line 1 now carries a flag on the page line. Invented lanes.
+    FLAG = "[date is the lane's plan, not Jonathan's; check it against his ask before relaying]"
+    TUE = datetime(2026, 12, 1, 21, 0)   # a Tuesday
+
+    def test_later_date_flag_names_what_it_flags(self):
+        for line in ("WORKING 9:00 PM | all four songs done Mon 7 Dec", "WORKING | mix ready by Friday", "WORKING | back tomorrow",
+                     "WORKING | the rest lands next week", "WORKING | finish 2026-12-09", "WORKING | due Dec 10", "WORKING | ETA 12/8"):
+            self.assertTrue(hd.later_date(line, self.TUE), line)
+
+    def test_later_date_flag_leaves_today_and_the_past_alone(self):
+        for line in ("WORKING 9:00 PM | all four songs done tonight", "WORKING | done Tue 1 Dec", "WORKING | done by Tuesday",
+                     "WORKING | shipped Mon 30 Nov", "WORKING | merged 2026-11-28", "WORKING | sat idle, see Monitor tick", "DONE | items 1 to 4"):
+            self.assertFalse(hd.later_date(line, self.TUE), line)
+
+    def test_the_page_line_carries_the_flag_after_the_cut_line(self):
+        d = Path(fresh_dir(self))
+        for name, line in (("2026-12-01-band-review", "WORKING 9:00 PM | all four songs done Mon 7 Dec"),
+                           ("2026-12-01-band-sync", "WORKING 9:00 PM | all four songs done tonight")):
+            (d / name).mkdir()
+            p = d / name / "report.md"
+            p.write_text(line + "\n")
+            t = (self.TUE - timedelta(hours=1)).timestamp()
+            os.utime(p, (t, t))
+        secs = dict(hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=str(d), inbox_text="", git_log="",
+                                      tidy_text=TIDY, budget="Week resets Wed: used 1%", now=self.TUE))
+        rows = [r for k, v in secs.items() if k.startswith("Lane reports") for r in v]
+        review = [r for r in rows if "band-review" in r]
+        sync = [r for r in rows if "band-sync" in r]
+        self.assertEqual(len(review), 1)
+        self.assertTrue(review[0].endswith(self.FLAG), review[0])
+        self.assertEqual(len(sync), 1)
+        self.assertNotIn(self.FLAG, sync[0])
+
     def test_lane_reports_uses_handoff_when_newer(self):
         d = Path(fresh_dir(self))
         name = "2026-10-27-handoff-lane"

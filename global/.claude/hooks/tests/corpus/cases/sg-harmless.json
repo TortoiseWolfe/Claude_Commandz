@@ -1,0 +1,1 @@
+{"id": "sg-harmless", "source": "c6 sg_probe.py harmless, Dec 2026", "tool": "Bash", "tool_input": {"command": "echo hello"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "allow", "why": "A plain echo reads nothing private.", "issue": null}
