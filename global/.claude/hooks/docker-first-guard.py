@@ -124,6 +124,17 @@ ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 HEREDOC_OP = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*([^\s;|&<>()]+)")
 SHIFT_CONTEXT = re.compile(r"\$\[|\$\{|\(\(|\[")  # the last one: an array subscript, a[1<<2]=5, is arithmetic too
 SHIFT_OP = re.compile(r"(?<!<)<<(?!<)")
+# A test command, [ -f x ] or [ "$now" = "a" ], at the start of a command: bash runs [ as a program, so it is no array subscript and holds
+# no arithmetic. It must start a command (the line start, after ; & | { or after if, then, elif, else, while, until, do), be followed by a
+# blank, close with a blank and ], and hold no [ ] or < (a shift or a subscript inside it stays a context). 2 Dec 2026, peer-inbox line 370:
+# the bare [ in SHIFT_CONTEXT made every heredoc after a test "ambiguous", and the word next in a heredoc's text then refused a roadmap edit.
+# Group 1 is the text kept in front of the test.
+# Inside it only plain words and balanced quotes count: no ( ) { } ` or backslash, no $( ${ $[ expansion opener, and a quote must close on the same
+# line, so a test can never hide an unclosed expansion or quote that swallows the next line (security review of this change: [ ${x:- ]\n<<EOF} ]).
+_TEST_WORD = r"""[^\[\]<\n(){}"'`\\$]|\$(?![{(\[])"""
+TEST_COMMAND = re.compile(
+    r"((?:^|[;&|{\n]|\b(?:if|then|elif|else|while|until|do))[ \t]*)\[[ \t](?:" + _TEST_WORD + r"""|"(?:[^"\n\\`$]|\$(?![{(\[]))*"|'[^'\n]*')*[ \t]\]""",
+    re.M)
 # A # starts a comment at the start of a word: after whitespace, an operator or a parenthesis. Masking
 # too much is the safe side: a << hidden in a mask is not stripped, so its lines are checked as
 # commands (at worst a false refusal, as for echo $(date)#<<EOF). Masking too little would strip a
@@ -612,7 +623,7 @@ CASE_WORD = re.compile(r"\bcase\b")
 # word inside ONE open double quote, after nothing but plain words and complete quoted strings. A string is
 # plain when it holds no backslash, backtick, $( or ${ (a $NAME is fine); an apostrophe or # inside a double
 # quote is text; nothing else may carry a quote, backslash, #, <, a paren, a brace, a backtick or an odd $.
-_PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*)*"'
+_PLAIN_DQ = r'"(?:[^"\\$`]|\$[A-Za-z_]\w*(?!\w))*"'  # (?!\w): a $name takes ALL its letters, so the same letters cannot be read two ways (exponential on an unclosed quote, blind review of 3ef6c53)
 _PLAIN_SQ = r"'[^']*'"
 # A newline outside a string is bad too: bash parses a whole line before running any of it, but an earlier
 # line may already have defined an alias that changes how this one is read (alias q='echo '"'"; q "$(cat ...).
@@ -863,6 +874,28 @@ def check_dollar_paren(command, cwd, exemptions):
     return None
 
 
+# A whole line that is only `echo` with plain words and complete plain quoted strings and at most one > or >> to a plain path (the hub appends a
+# memory-index line `- [Title](file.md) - ...` this way). 3 Dec 2026: the [ in that quoted text counted as an array subscript for a later <<'PY', and
+# the word next in the prose then refused a hub call that ran no project code. Only LEADING lines of that shape are blanked in shift_ambiguous: bash
+# is surely in command state there (no earlier alias, open quote or comment), the line closes every quote it opens, and echo runs nothing.
+_ECHO_WORD = r"[A-Za-z0-9_./:@%+,=~-]+(?![A-Za-z0-9_./:@%+,=~-])"
+# A $name in the quoted text takes ALL its letters ((?!\w)), and an echo flag is just a word: with two ways to read the same letters (the old -[neE]+ beside the
+# word pattern, a $name that could stop early and hand its tail to the next character) a line that failed to match late cost 2^k steps, the hook ran past its
+# timeout, and a timeout lets the command run (blind review of row C, 3 Dec 2026).
+_ECHO_DQ = _PLAIN_DQ
+_PLAIN_ECHO_LINE = re.compile(r"[ \t]*echo(?:[ \t]+(?:" + _ECHO_WORD + "|" + _ECHO_DQ + "|" + _PLAIN_SQ + r"))*(?:[ \t]*>>?[ \t]*" + _ECHO_WORD + r")?[ \t]*(?:\n|\Z)")
+
+
+def _blank_leading_echo_lines(text):
+    pos = 0
+    while pos < len(text):
+        m = _PLAIN_ECHO_LINE.match(text, pos)
+        if not m or m.end() == pos:
+            break
+        pos = m.end()
+    return re.sub(r"[^\n]", " ", text[:pos]) + text[pos:]
+
+
 def shift_ambiguous(text):
     """True when a << stands after a $[ , ${ or (( that is not closed on its own line: bash may read it as a
     shift in arithmetic (no heredoc) while the guard reads a heredoc, or the reverse, and lines in between
@@ -873,11 +906,15 @@ def shift_ambiguous(text):
     # message command's own first line, up to the "$( that opens its message (git commit -m "[WIP] x" ... ): there bash is surely in
     # command state (message_owner and simple_prefix), so a quote cannot belong to an alias, a comment or a string left open.
     text = text.replace("\\\n", "")
+    if "<<" not in text:
+        return False  # no << to read as a shift or a heredoc: nothing is ambiguous (and the echo reading below never runs on an ordinary command)
+    text = _blank_leading_echo_lines(text)
     head, newline, rest = text.partition("\n")
     p = head.find("$(")
     if p > 0 and head[p - 1] == '"' and simple_prefix(head[:p - 1]) and message_owner(head[:p - 1]):
         head = re.sub(_PLAIN_SQ + "|" + _PLAIN_DQ, lambda m: " " * len(m.group(0)), head[:p - 1]) + head[p - 1:]
     plain = head + newline + rest
+    plain = TEST_COMMAND.sub(lambda m: m.group(1) + " " * (len(m.group(0)) - len(m.group(1))), plain)
     context = SHIFT_CONTEXT.search(plain)
     return bool(context and SHIFT_OP.search(plain, context.end()))
 
