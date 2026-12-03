@@ -2432,7 +2432,7 @@ def _could_plant_tool(text, prior=None):
     return False
 
 
-def _path_shadows_tool():
+def _path_shadows_tool(names=None):
     """Issue 265, gap 1 across calls: True when a folder ahead of the system folders in PATH (or a relative one) holds a file named like a storing tool
     (HEREDOC_DATA_WORDS, gh, git) that also stands in a system folder: an earlier call could have planted it. A tool found only outside the system folders
     (gh in ~/.local/bin) is not a shadow of anything. KNOWN COST, accepted: on a machine whose git or gh stands in a folder ahead of the system one (Homebrew on
@@ -2440,7 +2440,7 @@ def _path_shadows_tool():
     the tests' PATH. A name change made by an earlier call outside PATH (a function in a sourced snapshot file) is not seen either."""
     dirs = [d or "." for d in os.environ.get("PATH", "").split(":")]
     system = {os.path.realpath(d) for d in _SYSTEM_BIN}
-    for name in HEREDOC_DATA_WORDS | {"gh", "git"}:
+    for name in names or HEREDOC_DATA_WORDS | {"gh", "git"}:  # (names: another tool to judge the same way, date for issue 456)
         hits = [d for d in dirs if os.path.isfile(os.path.join(d, name)) and os.access(os.path.join(d, name), os.X_OK)]
         first = next((k for k, d in enumerate(hits) if os.path.realpath(d) in system), None)
         if first is not None and first > 0:  # a system copy exists and a non-system one comes before it
@@ -5682,13 +5682,20 @@ def prints_sensitive(cmd):
     return None
 
 
-# Issue 456: `date` with a plain format prints digits, letters, colons, dashes and dots, never a slash, a space or a newline. A format may use only the single-letter
-# conversions that print those (not %D %x %c %r %X %v, which print slashes, not %n %t, not %%), and the only option is -u. So `~/n-$(date +%H%M).md` names one file in
-# one folder, exactly as `~/n-1234.md` does.
-_DATE_FORMAT = r"(?:\s+\+(?:[A-Za-z0-9:_.-]|%[YymdHMSjsaAbBUWuwIlkeyGgNTFRZzp])+)?"
+# Issue 456: `date` with a plain format prints digits, colons and dashes only, never a slash, a dot, a letter, a space or a newline, and the only option is -u. So
+# `~/n-$(date +%H%M).md` names one file in one folder, exactly as `~/n-1234.md` does.
+# Blind and automated reviews of 629f1b7: a letter or a dot written in the format is printed as written, so `tok$(date +en).json` spelled `token.json` and `+..` printed
+# a parent folder. The format may hold only conversions that print digits (and the sign of %z), with `-`, `:`, `_` and digits written between them, and it is required:
+# a bare `date` prints words and spaces. Nothing here can print a letter, a dot, a slash or a space.
+_DATE_FORMAT = r"\s+\+(?:[0-9:_-]|%[YymdHMSjsUWuwIGgNTFRz])+"
 _PLAIN_DATE_SUBST = re.compile(r"\$\(\s*date(?:\s+-u)?" + _DATE_FORMAT + r"\s*\)|`\s*date(?:\s+-u)?" + _DATE_FORMAT + r"\s*`")
 # a file named date written or linked anywhere (a path word, an assignment, a redirect target, or the target of a copy, move, link, install, download or tee)
 _DATE_PLANTED = re.compile(r"[/=]date(?![\w-])|>\s*date(?![\w-])|(?<![\w.-])(?:cp|mv|ln|install|tee|curl|wget|rsync|dd|ditto)\b[^\n;&|]*(?<![\w.-])date(?![\w-])")
+
+
+# Something that makes a body code and not a note: punctuation code needs, a path, or a word that plants, links, redefines or runs. KNOWN COST, accepted: a
+# variable-named note that holds one of these (a path, a parenthesis) keeps the old strict reading when its file name has a date in it.
+_OPAQUE_CODE_SIGN = re.compile(r"[()\[\]{}$`;|&<>=\\/~*]|\b(?:ln|cp|mv|install|tee|alias|function|eval|source|export|exec|PATH|import|open|date)\b", re.I)
 
 
 def _blank_plain_date(cmd):
@@ -5697,11 +5704,23 @@ def _blank_plain_date(cmd):
     named date planted or linked, a tool planted for a heredoc) or reads strictly for any other reason."""
     if "date" not in cmd:
         return cmd
-    norm = _PLAIN_DATE_SUBST.sub("0", cmd)
-    if norm == cmd or _path_shadows_tool():
+    def blank(m):
+        # A substitution that stands as a whole word (a command word, a glob option, a cd target) is left as written: only one glued into a word, as in
+        # n-$(date +%H%M).md, is a part of a name. Review of 629f1b7: `$(date +%H); cat ...` reads as a number, but a planted date could print any word there.
+        before = cmd[m.start() - 1] if m.start() else " "
+        after = cmd[m.end()] if m.end() < len(cmd) else " "
+        return m.group(0) if before in " \t\n;&|(){}<>" and after in " \t\n;&|(){}<>" else "0"
+
+    norm = _PLAIN_DATE_SUBST.sub(blank, cmd)
+    if norm == cmd or _path_shadows_tool() or _path_shadows_tool({"date"}):  # (a date planted ahead of the system one by an earlier call)
         return cmd
-    code = split_data_heredocs(norm)[0]  # the command lines alone: a quote in a note's body must not make these two tests fail closed on the whole text
-    if _DATE_PLANTED.search(code) or not _names_cannot_change(code) or _could_plant_tool(code):
+    # The command lines alone: a quote in a note's body must not make these tests fail closed on the whole text. A comment or a heredoc body that is not a known
+    # note (`opaque`: a variable-named note's body, an interpreter's or a shell's code) could plant or redefine date where these tests do not look (review of
+    # 629f1b7), so the rewrite is made only when every such row is plain prose: no code punctuation, no path, no word that plants or redefines a tool.
+    code, _bodies, opaque, _send = split_data_heredocs(norm)
+    if any(_OPAQUE_CODE_SIGN.search(row) for row in opaque):
+        return cmd
+    if _DATE_PLANTED.search(code) or _DATE_PLANTED.search(re.sub(r"[\\'\"]", "", code)) or not _names_cannot_change(code) or _could_plant_tool(code):
         return cmd
     return norm
 
