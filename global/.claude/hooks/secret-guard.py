@@ -3195,6 +3195,9 @@ def _literal_path_vars(bare, home=None, mktemp_names=None):
     # function armed the wide check and $H could not be read. A variable assigned once from mktemp -d whose template, or whose -p folder, is a literal absolute path is a
     # new empty folder DIRECTLY inside that literal folder, whatever name mktemp picks, so it is read as DIR/<template with its X's>: the word is then judged as that
     # absolute path, and a literal folder that is, or links into, the token folder still refuses. mktemp with no literal folder ($TMPDIR is read) is never read this way.)
+    # (blind review: a caller that does not pass mktemp_names, and so cannot limit the reading to the front of a command word, gets no mktemp variable: $H may be empty)
+    if mktemp_names is None:
+        return result
     for m in re.finditer(r"(?:^|[\s;&|(])(?:(?:export|declare|local|readonly|typeset)\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=\$\(\s*mktemp\s+([^()`;&|<>]*)\)(?=$|[\s;&|)])", bare):
         # (the lookahead: $(mktemp ...) must be the WHOLE value; H=$(mktemp -d /x/y-XXXXXX)/../../.config/afa/gmail is a different folder)
         name = m.group(1)
@@ -4718,8 +4721,18 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
             # (2 Dec 2026, mktemp row: a word that starts with $H/ or ${H}/ is a path, never the word cd, whether the variable holds the folder or is still empty, so a mktemp -d
             # variable assigned inside a function (not in the leading block above) is read as its folder at the FRONT of a word, and nowhere else: a bare $H could be empty.
             # _literal_path_vars leaves out a variable that ${H:=..}, ${H=..}, ${H:?..}, {H}> or eval can assign unseen, and a mktemp that is not the whole value)
+            # (blind review: $H is empty at run time when mk never runs or fails, so bash $H/dev/stdin reads its program from stdin. A word whose rest, read as if $H were empty,
+            # has a .. part or starts with /dev or /proc is not swapped: the $ stays and the text is unplain, as before)
             if mktemp_names:
-                text = re.sub(r"^\$(?:\{(\w+)\}|(\w+))(?=/)", lambda m: literal_vars[m.group(1) or m.group(2)] if (m.group(1) or m.group(2)) in mktemp_names else m.group(0), text)
+                def _mk_swap(m):
+                    nm = m.group(1) or m.group(2)
+                    if nm not in mktemp_names:
+                        return m.group(0)
+                    rest = re.sub(r"/+", "/", text[m.end():])
+                    if ".." in rest.split("/") or os.path.normpath(rest).startswith(("/dev/", "/proc/")) or os.path.normpath(rest) in ("/dev", "/proc"):
+                        return m.group(0)
+                    return literal_vars[nm]
+                text = re.sub(r"^\$(?:\{(\w+)\}|(\w+))(?=/)", _mk_swap, text)
             if cd_info:  # $PWD starts with a / and is never the word cd (a text that sets PWD never has a placed cd: _cd_folders returns None)
                 text = re.sub(r"\$(?:PWD(?!\w)|\{PWD\})", "/pwd", text)
             return text

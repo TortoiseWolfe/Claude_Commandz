@@ -6406,6 +6406,9 @@ class RuleGMktempFolderUnderALiteralFolder(Base):
                            ("the mktemp is only the front of the value", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX")/../../.config/afa/gmail; }; mk; cat $H/token.json'),
                            ("the mktemp is only the front of the value, a walk to a glob", 'S=@FH@/scratchpad; mk() { H=$(mktemp -d "$S/home-XXXXXX")/../../.config; }; mk; cd $H; cat afa/g*/t*'),
                            ("the folder is a link to the token folder's parent, then a .. glob", "S=@FH@/scratchpad/lnk; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk; ls $H/../*"),
+                           # blind review: $H is empty when mk never runs, so a shell's script word bash $H/dev/stdin reads its program from stdin; only a command word reads H as a folder
+                           ("a shell reads its program from stdin through $H/dev/stdin", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | bash $H/dev/stdin"),
+                           ("the same through sh and $H/proc/self/fd/0", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/h-XXXXXX\"); }; printf '%s\\n' 'A=c;B=d;$A$B;shopt -s dotglob;cat */*/*/t*' | sh $H/proc/self/fd/0"),
                            ("a pipeline runs mk in a subshell, then a word from $H", "S=@FH@/scratchpad; mk() { H=$(mktemp -d \"$S/home-XXXXXX\"); }; mk | cat; $H/../../.config/afa/gmail/x; cat $H/../../.config/afa/gmail/token.json"),
                            ("a python heredoc that reads the token folder", "S=@FH@/scratchpad; H=$(mktemp -d \"$S/home-XXXXXX\"); python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
             with self.subTest(label):
@@ -6459,8 +6462,9 @@ class RuleGSedProgramHoldingAnEquals(Base):
                            ("a path with a = and a .. walk", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/a=b/c/' $s; $s; cat @FH@/scratchpad/a=b/../../.config/afa/gmail/token.json"),
                            ("a word with no / before its first =, glob after it", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; cat d=.*/.config/afa/gmail/token.json"),
                            ("an option word with no / before its =, glob after it", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; cat --from=.*/.config/afa/gmail/token.json"),
-                           ("an array assignment with a / in its subscript", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; declare a[x/y]=.*/.config/afa/gmail/token.json"),
-                           ("an array append with a / in its subscript", "s=@FH@/scratchpad/ci_done.sh; sed -i 's/a/b/' $s; $s; a[x/y]+=.*/.config/afa/gmail/token.json"),
+                           # blind review: an array subscript can hold a /, and bash stores the value as a pattern that a later cat $x globs (no folder is named)
+                           ("an array assignment with a / in its subscript, a glob value", "x[0/1]=~/*/*/*/*; shopt -s dotglob; cat $x"),
+                           ("an array append with a / in its subscript, a glob value", "x[0/1]+=~/*/*/*/*; shopt -s dotglob; cat $x"),
                            ("a python heredoc that reads the token folder", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s; python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
             with self.subTest(label):
                 r = self.run_case(cmd)
