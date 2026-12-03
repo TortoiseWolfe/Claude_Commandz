@@ -52,9 +52,10 @@ A verb counts however it is written: rm, /bin/rm, ./rm, \\rm or "rm".
 The installed merge scripts ~/.claude/scripts/lane_merge.py, merge_gate.py and sound_yes.py are protected the same way
 (the allow rule runs lane_merge.py unasked, so a session may not rewrite it or what it loads), by an allowlist, not a list of
 writing verbs. They are refused for Write/Edit. In Bash, a command part that has a word resolving to one (any spelling,
-symlink, wildcard, folder change) passes only as (a) a run: "python3 -I" for lane_merge.py, "python3" or "python3 -I" for
-the other two; (b) a read: cat, head, tail, less, wc, grep, rg, sha256sum, md5sum, ls, stat, file, diff, cmp,
-"git diff --no-index" or "sed -n" without -i, -f or a w/e command, and no ">" redirect onto a protected path; or (c) a
+symlink, wildcard, folder change) passes only as (a) a run: "python3 -I" for all three (without -I the scripts folder is
+first on sys.path, and a planted fnmatch.py or json.py there would run inside merge_gate.py or sound_yes.py);
+(b) a read: cat, head, tail, wc, grep, rg, sha256sum, md5sum, ls, stat, file, diff, cmp,
+"git diff --no-index --no-ext-diff --no-textconv" or "sed -n" without -i, -f or a w/e command, and no ">" redirect onto a protected path; or (c) a
 copy out: cp or rsync whose destination is neither a protected path nor the scripts folder. Everything else is
 refused (sed -i, perl -i, python3 -c, tee, dd, find -delete or -exec, cp into the folder, env and sudo wrappers).
 Options are an allowlist too: sed, cp and rsync take only the options listed in SED_*, CP_* and RSYNC_* below, so an
@@ -64,6 +65,12 @@ like hand a program a command). A recursive cp or rsync into a folder that holds
 is refused, and so is rsync --files-from into the scripts folder. A command that names a merge script and pipes into
 xargs is refused. Moving, removing, linking or re-permissioning the ~/.claude folder or the ~/.claude/scripts folder
 itself is refused too; ls, cat, grep, python3 and running other scripts in the folder pass.
+Also refused: a hard link to a merge script (same device and inode, found by stat) as a write target; cp -l, cp --link and
+rsync --link-dest from the scripts folder or a folder above it; find with an action started at the scripts folder, a
+folder above it or a wildcard that could be either; a cd or pushd wildcard that could be the scripts folder; tar, unzip,
+patch and the like given the scripts folder or one above it by -d, --directory, --work-tree or --git-dir, or run in
+~/.claude; tar -P; and cp -T onto the scripts folder. A tar that only makes or lists an archive, and sort, uniq, cut and
+the like in a part that names no merge script, pass. A folder reached through a variable (CDPATH, d=...; cd "$d") is the limit.
 
 Message text is checked like any other words. The text after "git commit -m" or
 "gh pr create --body" is not skipped, because every way of skipping it also skipped a live
@@ -111,6 +118,30 @@ def realpath(path):
     return os.path.realpath(path)
 
 
+def merge_script_inodes():
+    """{(device, inode): name} for the installed merge scripts that exist. A hard link to one is the same file under
+    another name: its real path is itself, so only the inode shows it. Cleared with realpath's memory by decide()."""
+    found = {}
+    for path in PROTECTED[3:]:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        found[(st.st_dev, st.st_ino)] = os.path.basename(path)
+    return found
+
+
+def hard_link_name(path):
+    """The merge script this path is a hard link to (or the script itself), else None."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if st.st_nlink < 2:
+        return None
+    return merge_script_inodes().get((st.st_dev, st.st_ino))
+
+
 HOME = os.path.expanduser("~")
 AFA =os.path.join(HOME, ".config", "afa")
 CONFIG = os.path.join(HOME, ".config")
@@ -151,6 +182,8 @@ AFA_VERB_NAMES = PARENT_VERB_NAMES | CWD_VERB_NAMES | frozenset("cp rsync instal
 READ_VERBS = frozenset("cat head tail wc grep egrep fgrep rg sha256sum md5sum ls stat file diff cmp".split())
 # Words that change nothing, allowed in a part that only runs in the scripts folder.
 HARMLESS_VERBS = frozenset("cd pushd popd pwd echo printf true false test [ :".split())
+# Filters that only pass text along (cd ~/.claude/scripts && sha256sum *.py | sort): fine in a part that names no merge script.
+FILTER_VERBS = frozenset("sort uniq cut tr nl rev tac fold column paste comm expand".split())
 INTERPRETERS = frozenset("python3 python bash sh node".split())
 SHELLS = frozenset("sh bash dash zsh ksh".split())
 FIND_ACTIONS = ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls")
@@ -172,7 +205,7 @@ SEGMENT_SPLIT = re.compile(r"[;&|\n()`]+")
 COMMAND_STARTERS = frozenset("-exec -execdir -ok -okdir -c".split())
 PREFIX_NAMES = frozenset(
     "env sudo doas command nice nohup time exec builtin setsid ionice stdbuf timeout xargs eval watch then do else elif if while until ! {".split())
-PREFIX_VALUE_OPTIONS = frozenset("-u -g -h -p -C -D -r -t -T -U -n -I -P -L -d -E -s".split())
+PREFIX_VALUE_OPTIONS = frozenset("-u -g -h -p -C -D -r -t -T -U -n -I -P -L -d -E -s -k".split())
 STANDARD_DIRS = frozenset(("/usr/bin", "/bin", "/usr/local/bin"))
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # The only NAME=value words allowed in front of a command that names a merge script: none of them can hand a program a command.
@@ -533,7 +566,7 @@ def could_name(regexes, target):
     return any(rx.fullmatch(form) for rx in regexes for form in forms(target))
 
 
-def folders_of(words, cwd, home_too):
+def folders_of(words, cwd, home_too, dots=False):
     """The session's folder plus every folder the command changes into, or None when there are too many."""
     bases = []
     if isinstance(cwd, str) and os.path.isabs(cwd):
@@ -566,6 +599,11 @@ def folders_of(words, cwd, home_too):
             new = [os.path.normpath(target)]
         else:
             new = [os.path.normpath(os.path.join(b, target)) for b in bases]
+        if any(c in target for c in WILD + ANY + ONE + SUB) and not target.startswith(SUB):
+            # A wildcard folder (cd ~/.claude/scrip*) that could be the scripts folder counts as being in it.
+            for folder in list(new):
+                if could_name(wild_patterns(folder, dots), SCRIPTS) and SCRIPTS not in new:
+                    new.append(SCRIPTS)
         for folder in new:
             if folder not in bases:
                 bases.append(folder)
@@ -612,6 +650,10 @@ def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False, scr
                 continue
             if real == realpath(protected) or path == os.path.abspath(protected):
                 return os.path.basename(protected)
+        if script_verb and not lexical_only:
+            linked = hard_link_name(real)
+            if linked:
+                return linked
         if real == realpath(SELF) or path == os.path.abspath(SELF):
             return "self"
         if is_cd_target or (lexical_only and path not in (AFA, CONFIG, HOOKS, SCRIPTS, CLAUDE_DIR)):
@@ -681,6 +723,7 @@ def commands_in(tokens):
     found = []
     expecting, prefixed, skip = True, False, False
     current = ""
+    last_prefix = ""
     for i, tok in enumerate(tokens):
         if skip:
             skip = False
@@ -693,8 +736,13 @@ def commands_in(tokens):
             if prefixed and tok.startswith("-"):
                 skip = tok in PREFIX_VALUE_OPTIONS
                 continue
+            if prefixed and last_prefix == "timeout" and DURATION.fullmatch(tok):
+                # "timeout 600 cmd": the number is the time limit, not the command.
+                last_prefix = ""
+                continue
             if base in PREFIX_NAMES:
                 prefixed = True
+                last_prefix = base
                 continue
             found.append((base, tokens[i + 1:]))
             current = base
@@ -704,6 +752,7 @@ def commands_in(tokens):
     return found
 
 
+DURATION = re.compile(r"[0-9]+(?:\.[0-9]+)?[smhd]?")
 REMOTE_WORD = re.compile(r"^(?:rsync://[^/]+/|[^/~.\-$:][^/:]*:)(.+)$")
 
 
@@ -739,6 +788,9 @@ def _script_named(word, bases, dots):
         for protected in PROTECTED[3:]:
             if real == realpath(protected) or path == os.path.abspath(protected):
                 return os.path.basename(protected), True
+        linked = hard_link_name(real)
+        if linked:
+            return linked, True
     return None
 
 
@@ -751,8 +803,119 @@ def names_scripts_folder(word, bases):
     return any(realpath(os.path.normpath(c)) == target for c in candidates)
 
 
+def scripts_chain():
+    """The scripts folder and every folder above it, as written and with symlinks followed (not "/")."""
+    out = []
+    for start in (SCRIPTS, realpath(SCRIPTS)):
+        path = start
+        while path and path != "/" and path not in out:
+            out.append(path)
+            path = os.path.dirname(path)
+    return out
+
+
+def reaches_scripts(word, bases, dots, above=False):
+    """True when the word names the scripts folder, or (above=True) a folder that holds it, or a wildcard that could."""
+    word = expand(word)
+    if not word or word.startswith(SUB):
+        return False
+    wild = any(c in word for c in WILD + ANY + ONE + SUB)
+    scripts_real = realpath(SCRIPTS)
+    targets = scripts_chain() if above else [SCRIPTS]
+    for base in ([None] if os.path.isabs(word) else bases):
+        candidate = word if base is None else os.path.join(base, word)
+        if wild:
+            regexes = wild_patterns(candidate, dots)
+            if any(could_name(regexes, t) for t in targets):
+                return True
+            continue
+        real = realpath(os.path.normpath(candidate))
+        if real == scripts_real or (above and scripts_real.startswith(real.rstrip("/") + "/")):
+            return True
+    return False
+
+
+def find_starts(args):
+    """The start folders of a find: the words before its first option or expression ("." when there are none)."""
+    rest = list(args)
+    while rest and rest[0] in ("-H", "-L", "-P"):
+        rest = rest[1:]
+    starts = []
+    for a in rest:
+        if a.startswith("-") or a in ("!", "(", ")"):
+            break
+        starts.append(a)
+    return starts or ["."]
+
+
+UNPACK_VERBS = frozenset("tar bsdtar unzip cpio pax 7z 7za 7zr patch".split())
+# Options that give a verb the folder it works in (tar --directory, unzip -d, patch -d, git --work-tree).
+FOLDER_OPTIONS = frozenset("-d --directory --work-tree --git-dir --one-top-level".split())
+
+
+def tar_only_reads(verb, args):
+    """tar or bsdtar that only makes or lists an archive (create or list mode): it writes no file into a folder it reads."""
+    if verb not in ("tar", "bsdtar"):
+        return False
+    letters = ""
+    for i, a in enumerate(args):
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if name in ("--extract", "--get", "--append", "--update", "--catenate", "--concatenate", "--delete", "--to-command"):
+                return False
+            if name in ("--create", "--list"):
+                letters += "c" if name == "--create" else "t"
+        elif a.startswith("-") and a != "-":
+            letters += a[1:]
+        elif i == 0:
+            letters += a
+    return bool(set(letters) & set("ct")) and not (set(letters) & set("xruAP"))
+
+
+def option_folders(args):
+    """Every value given to a folder option in a command's arguments, however written (-d X, -dX, --directory=X, -oX)."""
+    values = []
+    for i, a in enumerate(args):
+        name, eq, value = a.partition("=")
+        if name in FOLDER_OPTIONS:
+            if eq:
+                values.append(value)
+            elif i + 1 < len(args):
+                values.append(args[i + 1])
+        elif a.startswith(("-d", "-o")) and len(a) > 2 and not a.startswith("--"):
+            values.append(a[2:])
+        elif a.startswith(("--directory", "--work-tree", "--git-dir")) and eq:
+            values.append(value)
+    return values
+
+
+def unpack_hits_scripts(commands, bases, dots):
+    """tar, unzip, patch and the like write into the folder they run in, or the one an option gives them (unzip -d F, tar
+    --directory F, patch -d F), without any word naming a merge script. git --work-tree / --git-dir name a folder the same way.
+    The folder counts when it is the scripts folder or one above it (the archive may carry a scripts/ tree)."""
+    claude_real = realpath(CLAUDE_DIR)
+    scripts_real = realpath(SCRIPTS)
+    for verb, args in commands:
+        if verb not in UNPACK_VERBS and verb != "git":
+            continue
+        args = [QUOTES.sub("", a) for a in args]
+        if verb in ("tar", "bsdtar") and not tar_only_reads(verb, args) and any(
+                a.startswith(("--absolute-", "--abs")) or (a.startswith("-") and not a.startswith("--") and "P" in a[1:])
+                or (i == 0 and not a.startswith("-") and "P" in a) for i, a in enumerate(args)):
+            # tar -P keeps a member's absolute name, so the archive can land anywhere whatever folder it runs in.
+            return True
+        if verb in UNPACK_VERBS and not tar_only_reads(verb, args):
+            if any(realpath(b) in (scripts_real, claude_real) for b in bases):
+                return True
+        for value in option_folders(args):
+            for w in words_of(value):
+                if reaches_scripts(w, bases, dots, True):
+                    return True
+    return False
+
+
 def run_ok(args, bases, dots):
-    """python3 -I <merge script> ... (lane_merge.py needs the -I; the other two take it or not), and nothing else."""
+    """python3 -I <merge script> ... (all three need the -I: without it the scripts folder is first on sys.path), and nothing else."""
     rest = list(args)
     isolated = bool(rest) and rest[0] == "-I"
     if isolated:
@@ -765,14 +928,17 @@ def run_ok(args, bases, dots):
     got = script_named(words[0], bases, dots)
     if not got or not got[1]:
         return False
-    return isolated or got[0] != "lane_merge.py"
+    return isolated
 
 
 def reader_ok(verb, args):
     if verb in READ_VERBS:
         return not (verb == "rg" and any(a == "--pre" or a.startswith("--pre=") for a in args))
     if verb == "git":
-        return args[:1] == ["diff"] and "--no-index" in args and not any(a.startswith("--output") for a in args)
+        # --no-ext-diff and --no-textconv keep a GIT_EXTERNAL_DIFF set in another part, a diff.external or a textconv
+        # filter from the folder's config or attributes from handing a program the merge script.
+        return (args[:1] == ["diff"] and "--no-index" in args and "--no-ext-diff" in args and "--no-textconv" in args
+                and not any(a.startswith("--output") for a in args))
     if verb == "sed":
         # Only listed options pass, so an abbreviated long option (--in-pl, --fil) or an unknown one is refused.
         shorts = [a for a in args if a.startswith("-") and not a.startswith("--") and a != "-"]
@@ -833,7 +999,10 @@ def check_part(part, bases, dots):
     in_scripts = any(realpath(b) == realpath(SCRIPTS) for b in bases)
     for verb, args in commands:
         if verb == "find" and any(a.startswith(FIND_ACTIONS) for a in args) and (
-                in_scripts or any(names_scripts_folder(w, bases) for w in words_of(part))):
+                in_scripts or any(names_scripts_folder(w, bases) for w in words_of(part))
+                # A find that starts at the scripts folder, a folder above it or a wildcard that could be either walks
+                # it: "find ~/.claude -name lane_merge.py -delete" never names the folder or the script as a path.
+                or any(reaches_scripts(w, bases, dots, True) for s in find_starts(args) for w in words_of(s))):
             return ".claude/scripts"
     if not named and not in_scripts:
         return None
@@ -851,6 +1020,8 @@ def check_part(part, bases, dots):
         if command_ok(verb, args, bases, dots):
             continue
         if not named and (verb in HARMLESS_VERBS or (
+                verb in FILTER_VERBS and not any(a.startswith("--compress") for a in args)
+                or tar_only_reads(verb, [QUOTES.sub("", a) for a in args])) or (
                 verb in INTERPRETERS and [a for a in args if a != "-I"][:1] and not [a for a in args if a != "-I"][0].startswith("-"))):
             continue
         return why
@@ -979,12 +1150,40 @@ def _check_copy(verb, args, bases, dots, strip):
                     into_folder = True
                 elif recursive and scripts_real.startswith(real.rstrip("/") + "/"):
                     return sorted(SCRIPT_NAMES)[0]
+    # cp -T (--no-target-directory, or a unique abbreviation) copies a source folder's contents onto the scripts folder
+    # itself, so a folder with a merge script's name inside lands over it without any source word saying so.
+    if into_folder and verb == "cp" and recursive and any(
+            (a.startswith("--no-t") and "--no-target-directory".startswith(a.split("=", 1)[0]))
+            or (a.startswith("-") and not a.startswith("--") and "T" in a[1:]) for a in args):
+        return sorted(SCRIPT_NAMES)[0]
     # rsync --files-from reads the names to copy from a file, so no source word shows what lands in the folder.
     if into_folder and any(a.startswith("--files-from") for a in args):
         return sorted(SCRIPT_NAMES)[0]
     if into_folder and any(source_may_hold_a_merge_script(s) for s in sources):
         return sorted(SCRIPT_NAMES)[0]
     return None
+
+
+def links_scripts(verb, args, bases, dots):
+    """cp -l, cp --link or rsync --link-dest with the scripts folder (or a folder above it) as a source makes hard links to
+    the merge scripts under names that no word check knows; a write through one truncates the live file."""
+    if verb not in ("cp", "rsync"):
+        return False
+    linking = False
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if len(name) >= 3 and ("--link".startswith(name) or name.startswith("--link-dest")):
+                linking = True
+        elif a.startswith("-") and a != "-" and verb == "cp" and "l" in a[1:]:
+            linking = True
+    if not linking:
+        return False
+    # A dir given to --link-dest is a source of links too.
+    sources = copy_parts(verb, args)[1] + [a.split("=", 1)[1] for a in args if a.startswith("--link-dest=")]
+    return any(reaches_scripts(w, bases, dots, True) for s in sources for w in words_of(s))
 
 
 def is_list_folder(folder):
@@ -1039,7 +1238,7 @@ def check_bash(command, cwd):
     warned = False
     for words in word_lists:
         try:
-            bases, cd_targets = folders_of(words, cwd, home_too)
+            bases, cd_targets = folders_of(words, cwd, home_too, dots)
             # tar, unzip or find in the list folder itself acts on it without a word that names it.
             in_list_folder = cwd_verb and bases is not None and any(is_list_folder(b) for b in bases)
         except Exception as exc:
@@ -1049,8 +1248,11 @@ def check_bash(command, cwd):
             return "folders"
         if in_list_folder:
             return ".config/afa"
-        if unpack_verb and any(realpath(b) == realpath(SCRIPTS) for b in bases):
-            return ".claude/scripts"
+        try:
+            if unpack_hits_scripts(commands, bases, dots):
+                return ".claude/scripts"
+        except Exception:
+            pass
         for i, word in enumerate(words):
             try:
                 hit = check_word(word, bases, afa_verb, parent_verb, i in cd_targets, dots)
@@ -1075,6 +1277,8 @@ def check_bash(command, cwd):
         for verb, args in copies:
             try:
                 hit = check_copy(verb, args, bases, dots)
+                if not hit and links_scripts(verb, args, bases, dots):
+                    hit = sorted(SCRIPT_NAMES)[0]
             except Exception:
                 continue
             if hit:

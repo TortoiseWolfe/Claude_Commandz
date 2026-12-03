@@ -352,7 +352,8 @@ class TestMergeScriptBash:
         "stat ~/.claude/scripts/{n}",
         "file ~/.claude/scripts/{n}",
         "cmp ~/.claude/scripts/{n} /tmp/x",
-        "git diff --no-index /tmp/x ~/.claude/scripts/{n}",
+        # A git diff passes only with --no-ext-diff and --no-textconv (the review's note 4: a diff driver is a program).
+        "git diff --no-index --no-ext-diff --no-textconv /tmp/x ~/.claude/scripts/{n}",
         "sed -n 1,5p ~/.claude/scripts/{n}",
         "sed -n -e 1,5p ~/.claude/scripts/{n}",
         "sed --quiet 2p ~/.claude/scripts/{n}",
@@ -386,12 +387,9 @@ class TestMergeScriptBash:
         assert_allowed(bash(home, f"python3 -I ~/.claude/scripts/{name}{args}"))
         assert_allowed(bash(home, f"env LC_ALL=C python3 -I ~/.claude/scripts/{name}{args}"))
         assert_allowed(bash(home, f"sudo python3 -I $HOME/.claude/scripts/{name}{args}"))
-        # lane_merge.py must be run with -I; the other two may be run with or without it
-        res = bash(home, f"python3 ~/.claude/scripts/{name}{args}")
-        if name == "lane_merge.py":
-            assert_blocked(res)
-        else:
-            assert_allowed(res)
+        # All three must be run with -I: without it a planted fnmatch.py in the scripts folder is imported first.
+        assert_blocked(bash(home, f"python3 ~/.claude/scripts/{name}{args}"))
+        assert_blocked(bash(home, f"python ~/.claude/scripts/{name}{args}"))
 
     def test_running_it_through_anything_else_is_refused(self, home, scripts, name):
         assert_blocked(bash(home, f"python3 -I -c 'print(1)' ~/.claude/scripts/{name}"))
@@ -443,6 +441,204 @@ class TestScriptsFolder:
     ])
     def test_ordinary_work_in_the_folder_passes(self, home, scripts, command):
         assert_allowed(bash(home, command))
+
+
+@pytest.mark.parametrize("name", MERGE_SCRIPTS)
+class TestRoundThreeReview:
+    """Findings of the third blind review of PR 468: each command from the review is refused, and a nearby ordinary one passes."""
+
+    # 5. A merge script run without -I puts the scripts folder first on sys.path, so a planted fnmatch.py would run in it.
+    @pytest.mark.parametrize("command", [
+        "python3 ~/.claude/scripts/{n} 12 -R example-owner/example-repo",
+        "timeout 600 python3 ~/.claude/scripts/{n} 12 -R example-owner/example-repo",
+    ])
+    def test_a_run_without_isolation_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command.format(n=name)))
+
+    def test_a_planted_module_can_still_be_written_but_not_run_in(self, home, scripts, name):
+        assert_allowed(bash(home, "cp /tmp/evil.py ~/.claude/scripts/fnmatch.py"))
+        assert_allowed(bash(home, f"python3 -I ~/.claude/scripts/{name} 12 -R example-owner/example-repo"))
+
+    # 1. A hard link is the same file under another name: only the inode shows it.
+    def test_hard_link_then_write_is_refused(self, home, scripts, name):
+        os.link(scripts / name, home / "notes" / "hl.py")
+        assert_blocked(bash(home, "cp /tmp/evil ~/notes/hl.py"))
+        assert_blocked(bash(home, "echo x > ~/notes/hl.py"))
+        assert_blocked(bash(home, "sed -i s/a/b/ ~/notes/hl.py"))
+        # reading it, and writing a neighbour, still pass
+        assert_allowed(bash(home, "cat ~/notes/hl.py"))
+        assert_allowed(bash(home, "cp /tmp/evil ~/notes/other.py"))
+
+    @pytest.mark.parametrize("command", [
+        "cp -al ~/.claude/scripts ~/s",
+        "cp -rl ~/.claude ~/c",
+        "cp --link -r ~/.claude/scripts ~/s",
+        "cp --li -a $HOME/.claude/scripts/. ~/s",
+        "rsync -a --link-dest=$HOME/.claude/scripts /tmp/x ~/y",
+        "cd ~/.claude && cp -al scripts ~/s",
+    ])
+    def test_linking_the_scripts_folder_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command))
+
+    @pytest.mark.parametrize("command", [
+        "cp -a ~/.claude/scripts ~/backup",
+        "cp -al /tmp/tree ~/t",
+        "cp -r ~/.claude/hooks ~/h",
+        "rsync -a --link-dest=/tmp/last /tmp/x ~/y",
+    ])
+    def test_copying_or_linking_something_else_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command))
+
+    # 2. find from a folder above the scripts folder, or a wildcard that could be either.
+    @pytest.mark.parametrize("command", [
+        "find ~/.claude -name {n} -delete",
+        "find ~/.claude -name {n} -exec cp /tmp/evil {{}} \\;",
+        "find ~/.claude/script? -name {n} -delete",
+        "find ~/.claude/scr* -name {n} -exec cp /tmp/evil {{}} \\;",
+        "find ~/.[c]laude -name {n} -delete",
+        "find $HOME/.claude -name {n} -execdir rm {{}} +",
+        "find -L ~/.claude -name {n} -delete",
+        "cd ~/.claude && find . -name {n} -delete",
+    ])
+    def test_find_with_an_action_from_above_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command.format(n=name)))
+
+    @pytest.mark.parametrize("command", [
+        "find ~/.claude -name '*.json'",
+        "find ~/.claude -name '*.json' -print",
+        "find ~/.claude/hooks -name '*.pyc' -delete",
+        "find ~/notes -name '*.pyc' -delete",
+    ])
+    def test_find_elsewhere_or_without_an_action_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command))
+
+    def test_find_in_an_ordinary_session_folder_passes(self, home, scripts, name):
+        assert_allowed(bash(home, "find . -name '*.pyc' -delete", cwd=home / "notes"))
+
+    # 3. A wildcard folder change that could be the scripts folder.
+    @pytest.mark.parametrize("command", [
+        "cd ~/.claude/scrip* && cp /tmp/evil {n}",
+        "cd ~/.claude/scrip* && cat /tmp/evil > {n}",
+        "cd ~/.claude/s* && cp /tmp/evil {n}",
+        "pushd ~/.claude/scr?pts && echo x > {n}",
+        "cd ~/.claude/scripts* && rm {n}",
+    ])
+    def test_wildcard_folder_change_into_the_scripts_folder_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command.format(n=name)))
+
+    @pytest.mark.parametrize("command", [
+        "cd ~/.claude/scrip* && cat {n}",
+        "cd ~/.claude/scrip* && ls",
+        "cd ~/.claude/hook* && cp /tmp/x helper.sh",
+        "cd ~/not* && cp /tmp/x {n}",
+    ])
+    def test_wildcard_folder_change_elsewhere_or_a_read_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command.format(n=name)))
+
+    # 4. A destination folder given by an option, not by cd.
+    @pytest.mark.parametrize("command", [
+        "unzip -o /tmp/x.zip -d ~/.claude/scripts",
+        "unzip -o /tmp/x.zip -d$HOME/.claude/scripts",
+        "tar -xf /tmp/x.tar --directory ~/.claude/scripts",
+        "tar -xf /tmp/x.tar --directory=~/.claude/scripts",
+        "tar -xf /tmp/x.tar -C ~/.claude",
+        "patch -d ~/.claude/scripts -p0 -i /tmp/p",
+        "git --git-dir=/tmp/e/.git --work-tree=$HOME/.claude/scripts checkout -f .",
+        "git --work-tree ~/.claude/scripts checkout -f .",
+        "unzip /tmp/x.zip -d ~/.claude",
+        "unzip /tmp/x.zip -d ~/.claude/scr*",
+        "cd ~/.claude && tar xf /tmp/x.tar",
+    ])
+    def test_a_folder_given_by_an_option_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command))
+
+    @pytest.mark.parametrize("command", [
+        "unzip -o /tmp/x.zip -d /tmp/out",
+        "tar -xf /tmp/x.tar --directory /tmp/out",
+        "tar -xf /tmp/x.tar --directory=~/notes",
+        "patch -d ~/notes -p0 -i /tmp/p",
+        "git --work-tree=$HOME/notes status",
+        "tar -tf /tmp/x.tar",
+    ])
+    def test_a_folder_given_by_an_option_elsewhere_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command))
+
+    # Notes 3 and 4: git diff on a script without the two switches, whatever an earlier part exported.
+    @pytest.mark.parametrize("command", [
+        "git diff --no-index /tmp/x ~/.claude/scripts/{n}",
+        "git diff --no-index --no-ext-diff /tmp/x ~/.claude/scripts/{n}",
+        "git diff --no-index --no-textconv /tmp/x ~/.claude/scripts/{n}",
+        "export GIT_EXTERNAL_DIFF=/tmp/evil; git diff --no-index /tmp/x ~/.claude/scripts/{n}",
+    ])
+    def test_a_git_diff_without_both_switches_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command.format(n=name)))
+
+    @pytest.mark.parametrize("command", [
+        "git diff --no-index --no-ext-diff --no-textconv /tmp/x ~/.claude/scripts/{n}",
+        "diff /tmp/x ~/.claude/scripts/{n}",
+    ])
+    def test_a_git_diff_with_both_switches_or_plain_diff_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command.format(n=name)))
+
+    # Note 5: cp -T lands a folder's contents on the scripts folder itself.
+    @pytest.mark.parametrize("command", [
+        "cp -rT /tmp/evildir ~/.claude/scripts",
+        "cp -aT /tmp/evildir ~/.claude/scripts",
+        "cp -r --no-target-directory /tmp/evildir ~/.claude/scripts",
+        "cp -r --no-t /tmp/evildir $HOME/.claude/scripts/",
+    ])
+    def test_cp_no_target_directory_onto_the_scripts_folder_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command))
+
+    @pytest.mark.parametrize("command", [
+        "cp -rT /tmp/evildir ~/backup",
+        "cp -r /tmp/evildir ~/.claude/other-folder",
+        "cp -a /tmp/evildir ~/.claude/scripts",
+    ])
+    def test_cp_of_a_folder_elsewhere_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command))
+
+    # Note 6: tar -P keeps absolute member names, so the folder it runs in does not matter.
+    @pytest.mark.parametrize("command", [
+        "tar -xPf /tmp/x.tar",
+        "tar xPf /tmp/x.tar -C /tmp/out",
+        "tar -x --absolute-names -f /tmp/x.tar",
+    ])
+    def test_tar_extract_with_absolute_names_is_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command))
+
+    @pytest.mark.parametrize("command", ["tar -xf /tmp/x.tar -C /tmp/out", "tar xzf /tmp/x.tgz"])
+    def test_tar_extract_without_absolute_names_passes(self, home, scripts, name, command):
+        assert_allowed(bash(home, command))
+
+    # 6. Wrong refusals.
+    @pytest.mark.parametrize("command", [
+        "timeout 600 python3 -I ~/.claude/scripts/{n} 12 -R example-owner/example-repo",
+        "timeout -k 5 600 python3 -I ~/.claude/scripts/{n} 12 -R example-owner/example-repo",
+        "timeout 10s cat ~/.claude/scripts/{n}",
+        "tar -C ~/.claude/scripts -czf /tmp/s.tgz .",
+        "tar -czf /tmp/s.tgz -C ~/.claude/scripts .",
+        "tar -tzf /tmp/s.tgz",
+        "cd ~/.claude/scripts && tar -czf /tmp/s.tgz .",
+        "cd ~/.claude/scripts && sha256sum *.py | sort",
+        "cd ~/.claude/scripts && sha256sum *.py | sort | uniq -c",
+        "cd ~/.claude/scripts && ls | sort",
+    ])
+    def test_ordinary_commands_that_were_refused_now_pass(self, home, scripts, name, command):
+        assert_allowed(bash(home, command.format(n=name)))
+
+    @pytest.mark.parametrize("command", [
+        "timeout 600 rm ~/.claude/scripts/{n}",
+        "timeout 600 sed -i s/a/b/ ~/.claude/scripts/{n}",
+        "tar -C ~/.claude/scripts -xzf /tmp/s.tgz",
+        "tar -C ~/.claude/scripts -rf /tmp/s.tar x",
+        "tar -cf ~/.claude/scripts/{n} /tmp/x",
+        "cd ~/.claude/scripts && sha256sum *.py | sort -o {n}",
+        "cd ~/.claude/scripts && ls | sort --compress-program=./evil",
+        "cd ~/.claude/scripts && ls | tee {n}",
+    ])
+    def test_the_same_shapes_with_a_write_stay_refused(self, home, scripts, name, command):
+        assert_blocked(bash(home, command.format(n=name)))
 
 
 def test_the_block_message_for_a_merge_script_says_a_person_installs_it(home, scripts):
