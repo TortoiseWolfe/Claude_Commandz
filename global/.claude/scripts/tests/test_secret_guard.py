@@ -1841,7 +1841,29 @@ class RuleGNoteAfterAPlainCd(Base):
         for c in ("cd %s && cat > ../cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain,
                   "cd %s && cat > ./../cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > sub/../../cat <<'EOF'\nit's\nEOF" % self.plain):
             self.blocked(c, "G")
+        # automated review of 785b66a: a link or folder made after the cd, before the write, is not there when the hook looks
+        for c in ("cd %s && P=%s && ln -s $P bin && cat > bin/cat <<'EOF'\nit's\nEOF" % (self.plain, self.bin), "cd %s && mkdir bin && cat > bin/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd %s && rm -r docs; mv x docs; cat > docs/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  # second blind review: a folder part built at run time, a quoted one, and a cd in a subshell or after an || before the write
+                  "cd %s && cat > l?/cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > l*/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "d=k; cd %s && cat > l$d/cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s && cat > \"lk\"/cat <<'EOF'\nit's\nEOF" % self.plain,
+                  "cd %s && (cd /var) && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain, "cd %s || cd /var && cat > lk/cat <<'EOF'\nit's\nEOF" % self.plain):
+            self.blocked(c, "G")
         os.makedirs(os.path.join(self.plain, "docs"))
+
+    def test_the_relative_folder_helper_reads_run_time_folders_every_cd_and_folder_changing_words(self):
+        """Second blind review and the automated review of 785b66a, asked of the helper itself (the whole command is also refused by other rules for a file named cat,
+        so only a direct call shows what this one decides): each of these is True now and was False on 785b66a; the last is the plain-folder False path."""
+        os.symlink(self.bin, os.path.join(self.plain, "lk"))
+        os.makedirs(os.path.join(self.plain, "docs"))
+        path_dirs = {self.bin}
+        pl = self.plain
+        for text, folder in (("cd %s && cp /tmp/x l?/cat" % pl, "l?"), ("cd %s && cat > l*/cat" % pl, "l*"), ("d=k; cd %s && cat > l$d/cat" % pl, "l$d"),
+                             ("cd %s && cat > \"lk\"/cat" % pl, "\"lk\""), ("cd %s && (cd /var) && cat > lk/cat" % pl, "lk"), ("cd %s || cd /var && cat > lk/cat" % pl, "lk"),
+                             ("cd %s && P=%s && ln -s $P bin && cat > bin/cat" % (pl, self.bin), "bin"), ("cd %s && mkdir bin && cat > bin/cat" % pl, "bin"),
+                             ("cd %s && rm -r docs; mv x docs; cat > docs/cat" % pl, "docs")):
+            self.assertTrue(sg._relative_folder_reaches_path(text, folder, path_dirs), text)
+        self.assertFalse(sg._relative_folder_reaches_path("cd %s && cat > docs/cat" % pl, "docs", path_dirs))  # a plain folder, no link or move word
         self.allowed("cd %s && cat > docs/note.md <<'EOF'\nit's\nEOF" % self.plain)  # a relative write that stays in a plain folder is still the no-cd case
 
     def test_a_cd_that_is_not_a_plain_literal_folder_keeps_the_strict_reading(self):

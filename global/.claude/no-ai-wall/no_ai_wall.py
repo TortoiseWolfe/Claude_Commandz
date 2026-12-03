@@ -3688,6 +3688,14 @@ def _strings(value, depth=0):
 _SUBAGENT_TOOLS = ("Agent", "Task")
 
 
+def _tar_options_possible(command):
+    """True when the text may set TAR_OPTIONS for a tar in it (GNU tar reads that variable in front of its own options, so `TAR_OPTIONS=--to-command=... tar -xf a`
+    runs a program). The name is looked for with the quotes, backslashes, $ and braces taken out (TAR_O''PTIONS, TAR\\_OPTIONS), and a name built at run time
+    (export $a$b=..., eval, printf -v) counts. Automated and second blind review of 785b66a."""
+    squashed = re.sub(r"[\\'\"${}]", "", command)
+    return "TAR_OPTIONS" in squashed or re.search(r"\beval\b|printf\s+-v|(?:^|\s)[^\s=]*\$[^\s=]*=", command) is not None
+
+
 def evaluate(payload, paths=None):
     """The hook's decision for one tool call. -> None to allow, else (tool, entry, message) to deny. `entry` is "entry N" (the list
     position), never the listed path: the refusal reaches a model's context and the log is a file a model could open."""
@@ -3808,7 +3816,9 @@ def evaluate(payload, paths=None):
             # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
             unread = _strip_heredocs(unread, python_only=True, plain_data=True)
             groups = _command_word_groups(unread)
-            if any(reads_content_recursively(g, tar_exempt="TAR_OPTIONS" not in command) for g in groups):
+            # Automated review of 785b66a: the name is looked for with the quotes, backslashes and $ { } taken out (TAR_O''PTIONS=...), and a name built at run time
+            # (export $a$b=..., eval) counts as TAR_OPTIONS, so a tar there stays a search.
+            if any(reads_content_recursively(g, tar_exempt=not _tar_options_possible(command)) for g in groups):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
                     return deny_list_search()

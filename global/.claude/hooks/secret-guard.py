@@ -2285,9 +2285,20 @@ def _relative_folder_reaches_path(text, folder, path_dirs):
     parts = [p for p in folder.split("/") if p]
     if ".." in parts:
         return True
-    base = os.path.realpath(os.path.expanduser(spans[-1].group(1)))
-    joined = os.path.realpath(os.path.join(base, *parts))
-    return any(d == joined or d.startswith(joined.rstrip("/") + "/") for d in path_dirs)
+    # Second blind review (of 785b66a): a folder part built at run time (l?, l*, l$d, a quote or a backslash) is not a name this can resolve, so it is refused.
+    if _DYNAMIC.search(folder) or re.search(r"[\"'\\]", folder):
+        return True
+    # Automated review of 785b66a: the folder is read as it stands when the hook runs. A word that makes, links, moves or removes folders (cd d; ln -s $P bin;
+    # cat > bin/cat) can change what the name leads to before the write, so such a text keeps the strict reading.
+    if re.search(r"(?:^|[\s;&|(])(?:ln|mv|rm|rmdir|mkdir|cp|install|rsync)\s", text):
+        return True
+    # Second blind review: every cd target is tried, not only the last (cd /plain && (cd /var) && cat > lk/cat writes in /plain).
+    for m in spans:
+        base = os.path.realpath(os.path.expanduser(m.group(1)))
+        joined = os.path.realpath(os.path.join(base, *parts))
+        if any(d == joined or d.startswith(joined.rstrip("/") + "/") for d in path_dirs):
+            return True
+    return False
 
 
 def _could_plant_tool(text, prior=None):
