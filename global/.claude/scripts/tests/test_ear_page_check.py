@@ -351,6 +351,72 @@ class WhatPlays(unittest.TestCase):
         self.assertEqual(epc.refusal(html, base_dir=os.path.dirname(path)), "")
 
 
+OTHER = "clips/other.mp3"
+
+
+class NoSoundOutsideTheCheck(unittest.TestCase):
+    """Review of pull request 444: a sound the page plays must not sit where rule 1 does not look."""
+
+    def test_a_sound_outside_every_clip_is_refused_even_with_a_record(self):
+        for extra in ('<audio controls src="%s"></audio>', '<audio controls><source src="%s"></audio>', '<video controls src="%s"></video>'):
+            with self.subTest(extra=extra):
+                msg, _ = run(PAGE % (CLIP + extra % OTHER))
+                self.assertIn("outside every clip", msg)
+                self.assertIn(OTHER, msg)
+
+    def test_a_stray_end_tag_does_not_hide_a_second_sound(self):
+        html = PAGE % CLIP.replace("</audio>", '</audio></p><audio controls src="%s"></audio>' % OTHER)
+        self.assertIn("outside every clip", run(html)[0])
+
+    def test_a_video_inside_a_clip_needs_its_record_like_an_audio(self):
+        html = PAGE % CLIP.replace("</audio>", '</audio><video controls src="clips/take.mp4"></video>')
+        # with no record of its own the video falls back to the clip's record (lockstep.plays.json), whose sha256 is the audio's
+        msg, _ = run(html, {"clips/take.mp4": None})
+        self.assertIn("clips/take.mp4", msg)
+        self.assertIn("sha256", msg)
+        self.assertEqual(run(html)[0], "")
+
+    def test_an_embedded_player_or_page_is_refused_inside_a_clip_or_outside(self):
+        for tag in ('<embed src="%s">', '<object data="%s"></object>', '<iframe src="%s"></iframe>', '<bgsound src="%s">'):
+            for html in (PAGE % CLIP.replace("</audio>", "</audio>" + tag % OTHER), PAGE % (CLIP + tag % OTHER)):
+                with self.subTest(tag=tag, html=html):
+                    msg, _ = run(html)
+                    self.assertIn("cannot read", msg)
+                    self.assertIn(tag.split(" ")[0], msg)
+
+    def test_a_base_address_is_refused_because_the_browser_would_play_other_files(self):
+        msg, _ = run(PAGE % ('<base href="elsewhere/">' + CLIP))
+        self.assertIn("base address", msg)
+        self.assertIn("elsewhere/", msg)
+        self.assertEqual(run(PAGE % ('<base target="_blank">' + CLIP))[0], "")
+
+    def test_a_clip_named_on_the_audio_element_itself_still_passes_and_still_needs_its_record(self):
+        html = PAGE % '<audio data-clip="lockstep" data-build="first-fix-16caee7" controls src="clips/lockstep.mp3"></audio>'
+        self.assertEqual(run(html)[0], "")
+        self.assertIn("lockstep.plays.json", run(html, {SRC: None})[0])
+
+    def test_live_words_in_a_script_or_style_inside_a_clip_are_still_refused_as_they_were_on_main(self):
+        for hidden in ('<script>document.write("what is live now")</script>', '<style>h2:after{content:"live now"}</style>'):
+            with self.subTest(hidden=hidden):
+                html = '<section data-clip="A" data-build="67d5d46">%s<h2>A</h2><audio src="a.mp3"></audio></section>' % hidden
+                self.assertIn("data-claims", epc.label_refusal(html, live_build=LIVE))
+                self.assertIn("data-claims", run(html)[0])
+
+    def test_the_records_own_words_are_read_for_the_synth_and_the_banned_words(self):
+        reed = {"plays": "notes on recorded samples", "vote": "votes/reed-v1.md"}
+        for over in ({"engine": "FluidSynth"}, {"made_with": "tools\\album-midi\\render.py"}, {"note": "a notes check render"},
+                     {"members": {"Chorus": {"plays": "recording", "track": "vocals"}, "Reed": dict(reed, sample_set="General MIDI")}},
+                     {"members": {"Chorus": {"plays": "recording", "track": "vocals", "detail": "stock instruments"}}},
+                     {"notes_check": True}):
+            with self.subTest(over=over):
+                msg, _ = run(PAGE % CLIP, {SRC: good_record(SRC, **over)})
+                self.assertIn("a notes check render never goes to his ear", msg)
+
+    def test_a_record_where_every_member_sits_out_is_refused(self):
+        rec = good_record(SRC, vocal_track=None, members={"Crash": "sits out", "Brass": {"plays": "Sits out"}})
+        self.assertIn("every member sits out", run(PAGE % CLIP, {SRC: rec})[0])
+
+
 class WhatPlaysCli(unittest.TestCase):
     def test_a_good_page_passes(self):
         code, out = cli(site(PAGE % CLIP))
