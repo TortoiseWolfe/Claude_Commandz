@@ -1506,7 +1506,40 @@ def _mask_quoted(s):
     return _QUOTED_OR_ESCAPED.sub(lambda m: " " * len(m.group()), s)
 
 
-_HEREDOC_OP = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
+def _simple_command_words(prefix):
+    """The words of the simple command that ends at the end of prefix, which is the text before a word under test. The command starts after the last separator; an & or
+    | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the { of a named file number ({fd}>f . ./f). Raises ValueError
+    where the words do not split (an open quote)."""
+    masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
+    cut = max((k for k, ch in enumerate(masked)
+               if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
+                   or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
+    return shlex.split(prefix[cut + 1:], posix=True)
+
+
+def _open_quote_inner(prefix):
+    """The text after the quote that is still open at the end of prefix (read as bash reads quotes: a backslash escapes outside quotes and inside double ones, a single
+    quote ends only at a single quote), or None when no quote is open."""
+    state, start, i = None, 0, 0
+    while i < len(prefix):
+        ch = prefix[i]
+        if state is None:
+            if ch == "\\":
+                i += 1
+            elif ch in "'\"":
+                state, start = ch, i
+        elif state == "'":
+            if ch == "'":
+                state = None
+        elif ch == "\\":
+            i += 1
+        elif ch == '"':
+            state = None
+        i += 1
+    return prefix[start + 1:] if state else None
+
+
+_HEREDOC_OP =re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_]\w*)\1")
 
 
 def _closed_quote_spans(text):
@@ -1555,20 +1588,31 @@ def _dot_sources(text, _depth=0, word=None, _dq=None):
             return True
     inside = _closed_quote_spans(text)
     for m in word.finditer(text):
-        if any(s < m.start() < e - 1 for s, e in inside):
-            continue  # 2 Dec 2026 (hub clip-page refusal): a dot word inside a closed quoted message is text, not the source command
         prefix = text[:m.start()]
-        # the command starts after the last separator; an & or | that belongs to a redirect (2>&1, >|f, &>f, <&0) is not one (third review of PR 319), and nor is the
-        # { of a named file number ({fd}>f . ./f)
-        masked = _mask_quoted(prefix)  # (a separator inside quotes or after a backslash is not one: A=\;\ x . ./f)
-        cut = max((k for k, ch in enumerate(masked)
-                   if (ch in ";()\n" or (ch == "{" and not (k and masked[k - 1] == "$") and not re.match(r"\{[A-Za-z_]\w*\}[<>]", masked[k:]))
-                       or (ch in "&|" and not (k and masked[k - 1] in "<>") and not (ch == "&" and masked[k + 1:k + 2] == ">")))), default=-1)
-        prefix = prefix[cut + 1:]
         try:
-            toks = shlex.split(prefix, posix=True)
+            toks = _simple_command_words(prefix)
         except ValueError:
-            return True
+            # the dot stands inside a quoted string (sh -c '... -s . ...'): its text before the dot ends in an open quote, which does not split. The quoted text is a
+            # script of its own, so its words are read the same way, from the opening quote on (2 Dec 2026, review-399: a dot argument of python3 inside a quoted
+            # docker sh -c script read as the source command). Where that does not split either, the dot reads as a source.
+            # a $'..' or $".." word (where a backslash can escape a single quote) or a backtick makes the quote state ambiguous: read as a source (automated security review of PR 433)
+            # a # comment or a heredoc body can hold a quote bash never reads (: # it's), and a ${..} or an unclosed $( reads its quotes by rules of its own: the
+            # quote state is then not known either, so the dot reads as a source, as it did before this reading (blind review of PR 433)
+            if re.search(r"\$['\"({]|`", prefix):
+                return True  # (a # or a heredoc that could shift the quote pairing is judged by the trust check just below, which reads them on the masked text)
+            # PR 443's trust check decides whether the quote pairing can be relied on: a dot that does not stand inside a span _closed_quote_spans trusts (an open quote, a
+            # comment, a heredoc whose body is in the text, a here-string, $'..') is read the strict way, a source, as before both PRs. A dot inside a trusted span is read as
+            # the quoted text's own script, below (PR 433), so `echo "x . y"` is an argument and `sh -c 'echo x; . ./f'` is a source. Neither PR's reading alone is used: the
+            # skip of PR 443 took every dot inside a closed quote for text, which made the second one an argument (merge of PRs 433 and 443, 2 Dec 2026).
+            if not any(s < m.start() < e - 1 for s, e in inside):
+                return True
+            inner = _open_quote_inner(prefix)
+            if inner is None:
+                return True
+            try:
+                toks = _simple_command_words(inner)
+            except ValueError:
+                return True
         i = 0
         while i < len(toks):
             t = toks[i]
@@ -4168,6 +4212,51 @@ def _for_list_excused(text, raw, matches):
     return excused
 
 
+_DISCOVER_START = ("-s", "--start-directory")
+
+
+def _discover_words(words):
+    """True when words (the words of a command before a dot, leading NAME=value words dropped) are a python command word, -m unittest discover and -s right at the end."""
+    return bool(words and re.fullmatch(r"python[\d.]*", os.path.basename(words[0])) and words[-1] in _DISCOVER_START and "-c" not in words
+                and any(words[k:k + 3] == ["-m", "unittest", "discover"] for k in range(1, len(words) - 2)))
+
+
+def _typed_discover_dot(raw, at):
+    """True when the dot at raw[at] is, as typed, the start folder of python -m unittest discover. Blind review of PR 433: the excuse read only the text with its
+    quotes removed, where A='x python3 -m unittest discover -s' . ./f (one assignment word, then a real source) reads the same as the test run. So the typed text from
+    the last ; & | ( ) or newline up to the dot must hold no quote, backslash, expansion, comment mark or redirect, only spaces and tabs between its words (a no-break
+    space joins two words for bash and splits them for str.split), and that separator must not be the & or | of a redirect (>&f, >|f). The words there are then bash's own:
+    if the separator is quoted, so is the dot; if it is not, the python word is the command word and the dot is its argument."""
+    start = max(raw.rfind(c, 0, at) for c in ";&|\n()") + 1
+    seg = raw[start:at]
+    if re.search(r"[\"'\\`{}$#<>]|[^\S \t]", seg) or (start >= 2 and raw[start - 1] in "&|" and raw[start - 2] in "<>"):
+        return False
+    words = [w for w in re.split(r"[ \t]+", seg) if w]
+    while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+        words.pop(0)
+    return _discover_words(words)
+
+
+def _discover_dot_ends(text, raw, bare=None):
+    """The offsets in text just after each dot-source match that is a typed discover start folder (see _typed_discover_dot), found at the dot's own place in raw the way
+    _clean_dot_ends finds it: text must be raw with its quotes and backslashes removed, and a decoded text is excused only where its text from the dot to the end is the
+    decoded text from a dot excused in the stripped copy."""
+    ends = set()
+    kept = [i for i, c in enumerate(raw) if c not in "\"'\\"]
+    if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if _typed_discover_dot(raw, kept[at]):
+                ends.add(at + 1)
+    elif bare is not None:
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw)}
+        for m in _dot_source_matches(text):
+            at = _dot_pos(m)
+            if text[at:] in tails:
+                ends.add(at + 1)
+    return ends
+
+
 def _alias_definer_hit(text, raw=None, bare=None):
     """ALIAS_DEFINER over text, except a dot-source match whose dot is an argument of a command in DOT_ARG_COMMANDS (grep -c . ~/x), or whose dot is followed only by
     simple redirections (gitleaks detect --source . 2>&1): that dot is not a source. text is usually the command with its quotes and backslashes removed, which would
@@ -4178,6 +4267,7 @@ def _alias_definer_hit(text, raw=None, bare=None):
     if sum(1 for m in matches if re.match(r"[\s;&|(]?\.\s", m.group(0))) > MAX_EXCUSED_DOTS:
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
+    discover = None  # worked out only when a dot looks like a discover start folder
     for_words = _for_list_excused(text, raw, matches)
     for i, m in enumerate(matches):
         if i in for_words:
@@ -4191,6 +4281,14 @@ def _alias_definer_hit(text, raw=None, bare=None):
                 head.pop(0)
             if head and os.path.basename(head[0]) in DOT_ARG_COMMANDS and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
                 continue
+            # 2 Dec 2026, review-399: python3 -m unittest discover -s . -p "test_x*.py" (also inside a quoted docker sh -c script): the dot is the value of -s, the start folder
+            # of the test discovery, and the word after it is the option -p of discover. Only a python command word, -m unittest, discover and -s right before the dot count,
+            # and only where the command as typed says the same at this dot's own place (_typed_discover_dot: blind review of PR 433)
+            if _discover_words(head) and not re.search(r"[`{$]", re.split(r"[;&|\n()]", prefix)[-1]):
+                if discover is None:
+                    discover = _discover_dot_ends(text, raw, bare)
+                if _dot_pos(m) + 1 in discover:
+                    continue
         return True
     return False
 
