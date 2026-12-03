@@ -806,6 +806,29 @@ def _archiver_index(words):
     return len(words)
 
 
+_QUOTED_HEREDOC = re.compile(r"<<-?[ \t]*(['\"])([A-Za-z_]\w*)\1")
+_PYTHON_HEAD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:\S*/)?python[\d.]*(?=\s|$)")
+
+
+def _without_quoted_python_bodies(text):
+    """text with the body (and terminator line) of every heredoc taken out that is fed to python and has a quoted delimiter (<<'PY'): the shell expands nothing in such a
+    body and python's words are not shell words. Only a line whose last command (after ; & |) is python, python3 or python3.13 counts; a body with no terminator line, a
+    delimiter that is not quoted, and a heredoc for anything else (bash, sh, source, cat) stay in the text, so nothing is loosened for them."""
+    lines = text.split("\n")
+    out, k = [], 0
+    while k < len(lines):
+        line = lines[k]
+        out.append(line)
+        k += 1
+        m = _QUOTED_HEREDOC.search(line)
+        if not m or not _PYTHON_HEAD.match(re.split(r"[;&|]", line[:m.start()])[-1]):
+            continue
+        end = next((j for j in range(k, len(lines)) if lines[j].strip() == m.group(2) and (lines[j] == m.group(2) or "<<-" in line[m.start():m.end()])), None)
+        if end is not None:
+            k = end + 1  # the body and the terminator line are left out
+    return "\n".join(out)
+
+
 def _tar_only_extracts(words, lead, target=None):
     """True only when the whole tar command is plainly an extraction: a fail-closed allowlist (blind review of PR 362). Every word is read; one that is not on
     the list gives False, so a create run can never be taken for an extract run.
@@ -822,9 +845,12 @@ def _tar_only_extracts(words, lead, target=None):
         return False  # a -C that stands before the tar word is a wrapper's own option (env -C DIR tar ...), not tar's; a negative index would also pick the wrong word (review 2 of PR 365)
     # TAR_OPTIONS adds options of its own. The text is read with its quotes and backslashes removed (TAR_OP""TIONS is that name), and a command that sets, exports
     # or builds a variable by any route (export, declare, env, set -a, printf -v, read, eval, source) is not given this exemption at all (security review of PR 362)
-    plain = re.sub(r"[\"'\\]", "", _command_text + " " + " ".join(words))
+    # 2 Dec 2026 (lanewatch-flake lane's call, refused three times): the text that is read for those words leaves out the body of a python heredoc with a quoted delimiter.
+    # Its words (a comment saying "set", a .read()) are python's, never the shell's, and python cannot set TAR_OPTIONS or rebind tar for the shell that runs it.
+    text_read = _without_quoted_python_bodies(_command_text)
+    plain = re.sub(r"[\"'\\]", "", text_read + " " + " ".join(words))
     # (also: alias, a function named tar, mapfile, local, trap, command, builtin, . as a command word, and the $'..' and $".." forms, which spell a word by escapes)
-    raw = _command_text + " " + " ".join(words)
+    raw = text_read + " " + " ".join(words)
     if ("TAR_OPTIONS" in plain or "$'" in raw or '$"' in raw
             or re.search(r"(?<![\w./:=-])(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|unalias|mapfile|readarray|local|trap|function|command|builtin)(?![\w./:=-])", plain)
             or re.search(r"(?:^|[\s;&|(])\S*/(?:export|declare|typeset|readonly|env|eval|source|printf|read|set|exec|alias|mapfile|readarray)(?=[\s;&|)]|$)", plain)  # /usr/bin/env, /bin/printf

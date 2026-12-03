@@ -6422,6 +6422,57 @@ class RuleGMktempFolderUnderALiteralFolder(Base):
                 self.assertEqual(r[0], "G", label)
 
 
+class RuleGTarThenQuotedPythonHeredoc(Base):
+    """2 Dec 2026, the lanewatch-flake lane's call (refused-call.txt, refused three times, the third on 3bb08d1): `git archive HEAD global .github | tar -x -C $S/orig` and
+    later a python3 heredoc with a quoted delimiter. _tar_only_extracts reads the whole command text for the words export, set, read, function ... that could set TAR_OPTIONS
+    or rebind tar, and the python body held `set` in a comment and `.read()`, so the extraction was no longer plain and `-C $S/orig` (a folder this text does not say)
+    was a refusal. The body of a python heredoc with a quoted delimiter is python's text, not the shell's, and is left out of that reading. Any other heredoc stays in it."""
+
+    def setUp(self):
+        self._old_home = os.environ.get("HOME")
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self._home_dir.name)
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, "scratchpad"))
+        os.makedirs(os.path.join(self.home, "repos/wt"))
+        os.makedirs(os.path.join(self.home, ".config/afa/gmail"))
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": self.home + "/repos/wt"})
+
+    TAR = "cd @FH@/repos/wt && S=@FH@/scratchpad; rm -rf $S/orig; mkdir -p $S/orig; git archive HEAD global .github | tar -x -C $S/orig; cd $S/orig/global/tests; "
+    PY = ("python3 -I - \"$PWD/test_lane_watch.sh\" <<'PY'\nimport sys\nsrc = open(sys.argv[1]).read().split(\"\\n\")\nhead = src[0:5]   # shebang, comment, set, closed_room_guard\n"
+          "open(\"test_dead_lane_loop.sh\", \"w\").write(\"\\n\".join(head) + \"\\n\")\nPY\nbash -n test_dead_lane_loop.sh && echo syntax-ok")
+
+    def test_the_lanewatch_call_is_allowed(self):
+        self.assertIsNone(self.run_case(self.TAR + self.PY))
+
+    def test_the_same_call_with_the_scratch_folder_in_tmp_is_allowed(self):
+        self.assertIsNone(self.run_case(self.TAR.replace("S=@FH@/scratchpad", "S=/tmp/claude-1000/x/scratchpad") + self.PY))
+
+    def test_what_still_refuses(self):
+        tok = "@FH@/.config/afa/gmail"
+        for label, cmd in (("TAR_OPTIONS exported in the code", "export TAR_OPTIONS=--to-command=x; " + self.TAR + self.PY),
+                           ("set in the code, outside the body", "set -a; " + self.TAR + self.PY),
+                           ("a bash heredoc that exports TAR_OPTIONS", self.TAR + "bash <<'SH'\nexport TAR_OPTIONS=--to-command=x\nSH\n"),
+                           ("a heredoc with an unquoted delimiter keeps its words", self.TAR + "python3 - <<PY\n# set, read\nPY\n"),
+                           ("a cat heredoc keeps its words", self.TAR + "cat <<'EOF'\nexport TAR_OPTIONS=x\nEOF\n"),
+                           ("a tar into the token folder", "S=%s; tar -x -C $S/orig; tar -cf o.tgz -C $S ." % tok),
+                           ("the python body reads the token folder", self.TAR + "python3 - <<'PY'\nimport os\nprint(open(os.path.expanduser('~/.config/afa/gmail/token.json')).read())\nPY\n"),
+                           ("a python body that reads it by a literal path", self.TAR + "python3 - <<'PY'\nprint(open('%s/token.json').read())\nPY\n" % tok),
+                           ("a python heredoc without a terminator", self.TAR + "python3 - <<'PY'\nset read\n"),
+                           ("a cat of the token after the call", self.TAR + self.PY + "\ncat %s/token.json" % tok)):
+            with self.subTest(label):
+                self.assertIsNotNone(self.run_case(cmd), "should refuse " + label)
+
+
 class RuleGSedProgramHoldingAnEquals(Base):
     """2 Dec 2026, the hub's ci-check row (refused-hub-2026-12-02-ci-check-after-3bb08d1.txt): s=.../ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s was refused
     as the token's folder. The word s/^p448=.*/p448=0/ has a = after a /, so it is a program text or a path, never an assignment, and the part after the = (.*/p448=0/,
