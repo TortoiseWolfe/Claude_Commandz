@@ -39,8 +39,10 @@ Exit 0 = PASS, 1 = FAIL (after undoing itself), 2 = could not start (nothing cha
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -450,6 +452,15 @@ def uninstall(home, dry):
     return "PASS the guard is switched off: entry and file removed" + (f" (backup {folder})" if folder else "")
 
 
+def file_sha256(path):
+    """The file's sha256, or None when it cannot be read (the install then fails at its own read)."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def corpus_gate(root):
     """Stop (nothing changed) unless guard_corpus_check.py says CORPUS PASS for the guards under root. Runs before any live file is touched."""
     checker = os.path.join(root, "scripts", "guard_corpus_check.py")
@@ -489,15 +500,23 @@ def main(argv=None):
             repo = None
     try:
         if not a.uninstall:
-            live = os.path.realpath(home) == os.path.realpath(os.path.expanduser("~/.claude"))
+            # Live means the HOME environment's .claude OR the account's own (from the password database), so setting HOME
+            # to another folder cannot drop the pins below for the real one.
+            live_homes = {os.path.realpath(os.path.expanduser("~/.claude")), os.path.realpath(os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".claude"))}
+            live = os.path.realpath(home) in live_homes
             corpus_root = os.path.abspath(a.corpus_root)
             if live:
-                # A live install is checked against the guards beside this script, and installs the hook that check ran on.
+                # A live install is checked against the guards beside this script, and installs only hooks that check ran on.
                 if os.path.realpath(corpus_root) != os.path.realpath(ap.get_default("corpus_root")):
                     raise Stop("--corpus-root is for tests only; a live install runs the corpus beside this script")
                 if os.path.realpath(a.source) != os.path.realpath(os.path.join(corpus_root, "hooks", HOOK_NAME)):
                     raise Stop("a live install copies only the hook the guard corpus checked (--source must be the default)")
+                if hooks_src is not None and os.path.realpath(hooks_src) != os.path.realpath(os.path.join(corpus_root, "hooks")):
+                    raise Stop("a live install refreshes only hooks the guard corpus checked (--hooks-src must be the default or none)")
+            source_sha = file_sha256(a.source)
             corpus_gate(corpus_root)
+            if file_sha256(a.source) != source_sha:
+                raise Stop("the hook changed while the guard corpus ran; run the install again")
         line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo)
     except Stop as e:
         print(f"FAIL {e}")

@@ -209,6 +209,23 @@ class RefusalTests(Base):
         self.assertEqual(self.last(out), "FAIL a live install copies only the hook the guard corpus checked (--source must be the default)")
         self.assertFalse(live.exists())
 
+    def test_a_live_install_refuses_another_hooks_src(self):
+        other = self.root / "other-hooks"
+        other.mkdir()
+        code, out, live = self.run_live("--hooks-src", str(other))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.last(out), "FAIL a live install refreshes only hooks the guard corpus checked (--hooks-src must be the default or none)")
+        self.assertFalse(live.exists())
+
+    def test_setting_home_elsewhere_does_not_drop_the_pins_for_the_accounts_own_claude_folder(self):
+        # --corpus-root points at an empty folder, so even a wrong answer here stops at the corpus gate and changes nothing.
+        import pwd
+        own = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".claude")
+        argv = [sys.executable, str(SCRIPT), "--home", own, "--corpus-root", str(self.root / "empty")]
+        r = subprocess.run(argv, capture_output=True, text=True, env=dict(os.environ, HOME=str(self.fake_home)), timeout=120)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(self.last(r.stdout), "FAIL --corpus-root is for tests only; a live install runs the corpus beside this script")
+
     def test_a_root_with_no_corpus_check_changes_nothing(self):
         code, out, _ = self.run_cli("--corpus-root", str(self.root / "empty"))
         self.assertEqual(code, 2, out)

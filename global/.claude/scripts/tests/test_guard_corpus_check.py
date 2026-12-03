@@ -2,6 +2,7 @@
 
 Each failing run works on a small copy of the global/.claude folder (the hooks, the wall and the corpus), so the real files are never changed."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -78,8 +79,19 @@ class CheckTests(Base):
         (self.corpus / "cases" / (case["id"] + ".json")).write_text(json.dumps(case), encoding="utf-8")
         code, out = run(self.root)
         self.assertEqual(code, 1, out)
-        self.assertIn("CORPUS FAIL " + case["id"] + ": cwd must start with __HOME__", out)
+        self.assertIn("CORPUS FAIL " + case["id"] + ": cwd must start with __HOME__ and stay inside it", out)
         self.assertFalse(outside.exists())
+
+    def test_a_case_whose_cwd_climbs_out_of_the_made_up_home_with_dotdot_fails_and_no_folder_is_made(self):
+        case = self.must_refuse_docker_case()
+        name = "corpus-escape-" + os.path.basename(self._t.name)
+        # The check's made-up home is <temp folder>/guard-corpus-XXXX/home, so two '..' land in the temp folder itself.
+        case["cwd"] = "__HOME__/../../" + name
+        (self.corpus / "cases" / (case["id"] + ".json")).write_text(json.dumps(case), encoding="utf-8")
+        code, out = run(self.root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("CORPUS FAIL " + case["id"] + ": cwd must start with __HOME__ and stay inside it", out)
+        self.assertFalse(os.path.exists(os.path.join(tempfile.gettempdir(), name)))
 
     def test_a_missing_hook_fails(self):
         (self.root / "hooks" / "docker-first-guard.py").unlink()

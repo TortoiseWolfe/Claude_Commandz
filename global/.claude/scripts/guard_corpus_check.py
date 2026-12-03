@@ -81,9 +81,23 @@ def missing_files(root, corpus):
     return out
 
 
+def case_cwd(home, case):
+    """The case's working folder inside the made-up home, or None when it starts elsewhere or climbs out of it with '..'."""
+    raw = case["cwd"]
+    if not raw.startswith("__HOME__"):
+        return None
+    cwd = os.path.normpath(raw.replace("__HOME__", str(home), 1))
+    base = os.path.normpath(str(home))
+    if cwd != base and not cwd.startswith(base + os.sep):
+        return None
+    return cwd
+
+
 def run_hook(home, hook_path, case):
     """The hook's exit code, or the word 'timeout' or 'crash'. The case's command goes in as text on stdin only."""
-    cwd = case["cwd"].replace("__HOME__", str(home))
+    cwd = case_cwd(home, case)
+    if cwd is None:
+        raise ValueError("cwd outside the made-up home")
     command = case["tool_input"]["command"].replace("__HOME__", str(home))
     os.makedirs(cwd, exist_ok=True)
     payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": case["tool"], "tool_input": {"command": command}, "cwd": cwd})
@@ -123,8 +137,8 @@ def check(root):
         for case in cases:
             try:
                 cid, expect, guard = case["id"], case["expect"], case["guard"]
-                if not case["cwd"].startswith("__HOME__"):
-                    fails.append("%s: cwd must start with __HOME__" % cid)
+                if case_cwd(home, case) is None:
+                    fails.append("%s: cwd must start with __HOME__ and stay inside it" % cid)
                     continue
                 codes = run_all(home, root, case)
             except (KeyError, TypeError, AttributeError, OSError):
