@@ -6832,5 +6832,55 @@ class RuleGSetAsAnArgument(Base):
                 self.blocked(c, "G")
 
 
+class RuleGDateInAFileName(Base):
+    """Issue 456 (3 Dec 2026, the hub's hand-off note): `cat > ~/n-$(date +%H%M).md <<'EOF'` with an apostrophe in the body was refused as a walk into the mail
+    token's folder. `date` with a plain format prints digits and letters only, so the call is read as if the name were typed out. Everything else stays as strict as before."""
+
+    BODY = "it's a note\nEOF"
+
+    def test_a_plain_date_in_the_file_name_passes(self):
+        for head in ("cat > ~/n-$(date +%H%M).md <<'EOF'", "cat > ~/n-`date +%H%M`.md <<'EOF'", "cat >> ~/n-$(date +%Y-%m-%d).md <<'EOF'",
+                     "cat > ~/n-$(date -u +%s).txt <<'EOF'", "cat > ~/n-$(date).md <<'EOF'", "cat > \"$HOME/n-$(date +%H%M).md\" <<'EOF'",
+                     "f=~/n-$(date +%H%M).md; cat > $f <<'EOF'", "cat > n-$(date +%H%M).md <<'EOF'", "tee ~/n-$(date +%H%M).md <<'EOF'",
+                     "cat > ~/n-$(date +%H%M).md <<EOF", "mkdir -p ~/d; cat > ~/d/n-$(date +%Y%m%d-%H%M%S).md <<'EOF'"):
+            with self.subTest(head):
+                self.allowed(head + "\n" + self.BODY)
+
+    def test_the_same_call_with_the_name_typed_out_still_passes(self):
+        self.allowed("cat > ~/n-1234.md <<'EOF'\n" + self.BODY)
+
+    def test_a_date_format_that_can_print_a_slash_or_a_word_is_not_trusted(self):
+        for head in ("cat > ~/n-$(date +%D).md <<'EOF'", "cat > ~/n-$(date +%x).md <<'EOF'", "cat > ~/n-$(date +%c).md <<'EOF'", "cat > ~/n-$(date +/%H).md <<'EOF'",
+                     "cat > ~/n-$(date +%H%M; ls).md <<'EOF'", "cat > ~/n-$(date -f x).md <<'EOF'", "cat > ~/n-$(date +%H%M | cat).md <<'EOF'",
+                     "cat > ~/n-$(echo ../.local/bin/x).md <<'EOF'", "cat > ~/n-$(dirname $x).md <<'EOF'"):
+            with self.subTest(head):
+                self.blocked(head + "\n" + self.BODY, "G")
+
+    def test_a_date_beside_a_planted_or_redefined_date_is_not_trusted(self):
+        for pre in ("cp /bin/sh ~/.local/bin/date; ", "alias date=sh; ", "date() { sh; }; ", "PATH=/tmp:$PATH; ", "ln -s /bin/sh ~/.local/bin/date; ",
+                    "hash -p /bin/sh date; ", "eval x; "):
+            with self.subTest(pre):
+                self.blocked(pre + "cat > ~/n-$(date +%H%M).md <<'EOF'\n" + self.BODY, "G")
+
+    def test_a_real_read_or_send_beside_a_date_name_is_still_refused(self):
+        for c in ("cat > ~/n-$(date +%H%M).md <<'EOF'\n" + self.BODY + "\ncat ~/.config/afa/gmail/token.json",
+                  "cat > ~/n-$(date +%H%M).md <<'EOF'\nsee ~/.config/afa/gmail/token.json, it's here\nEOF\ncat ~/n-*.md",
+                  "bash <<'EOF'\ncat ~/.config/afa/gmail/token.json\necho it's $(date +%H)\nEOF",
+                  "cat ~/.config/afa/gmail/token-$(date +%H%M).json",
+                  "python3 - <<'EOF'\nopen('/home/u/.config/afa/gmail/token.json').read()  # it's $(date +%H)\nEOF",
+                  ):
+            with self.subTest(c):
+                self.blocked(c, "G")
+
+    def test_a_tool_written_into_a_path_folder_beside_a_date_name_is_still_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"PATH": d + ":/usr/local/bin:/usr/bin:/bin"}):
+                for c in ("cat > %s/cat <<'EOF'\n%s\ncat > ~/n-$(date +%%H%%M).md <<'EOF'\n%s" % (d, self.BODY, self.BODY),
+                          "cat > ~/n-$(date +%%H%%M).md <<'EOF'\n%s\ncat > %s/cat <<'EOF'\n%s" % (self.BODY, d, self.BODY),
+                          "cp /bin/sh %s/cat; cat > ~/n-$(date +%%H%%M).md <<'EOF'\n%s" % (d, self.BODY)):
+                    with self.subTest(c):
+                        self.blocked(c, "G")
+
+
 if __name__ == "__main__":
     unittest.main()

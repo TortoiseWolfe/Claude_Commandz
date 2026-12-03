@@ -5682,6 +5682,30 @@ def prints_sensitive(cmd):
     return None
 
 
+# Issue 456: `date` with a plain format prints digits, letters, colons, dashes and dots, never a slash, a space or a newline. A format may use only the single-letter
+# conversions that print those (not %D %x %c %r %X %v, which print slashes, not %n %t, not %%), and the only option is -u. So `~/n-$(date +%H%M).md` names one file in
+# one folder, exactly as `~/n-1234.md` does.
+_DATE_FORMAT = r"(?:\s+\+(?:[A-Za-z0-9:_.-]|%[YymdHMSjsaAbBUWuwIlkeyGgNTFRZzp])+)?"
+_PLAIN_DATE_SUBST = re.compile(r"\$\(\s*date(?:\s+-u)?" + _DATE_FORMAT + r"\s*\)|`\s*date(?:\s+-u)?" + _DATE_FORMAT + r"\s*`")
+# a file named date written or linked anywhere (a path word, an assignment, a redirect target, or the target of a copy, move, link, install, download or tee)
+_DATE_PLANTED = re.compile(r"[/=]date(?![\w-])|>\s*date(?![\w-])|(?<![\w.-])(?:cp|mv|ln|install|tee|curl|wget|rsync|dd|ditto)\b[^\n;&|]*(?<![\w.-])date(?![\w-])")
+
+
+def _blank_plain_date(cmd):
+    """cmd with each `$(date FORMAT)` or backtick `date FORMAT` (plain format, see _PLAIN_DATE_SUBST) written as a digit, so the reading below sees the name typed
+    out; cmd itself when there is none, or when the command could make `date` something else (an alias, a function, a changed search path or hash, a file
+    named date planted or linked, a tool planted for a heredoc) or reads strictly for any other reason."""
+    if "date" not in cmd:
+        return cmd
+    norm = _PLAIN_DATE_SUBST.sub("0", cmd)
+    if norm == cmd or _path_shadows_tool():
+        return cmd
+    code = split_data_heredocs(norm)[0]  # the command lines alone: a quote in a note's body must not make these two tests fail closed on the whole text
+    if _DATE_PLANTED.search(code) or not _names_cannot_change(code) or _could_plant_tool(code):
+        return cmd
+    return norm
+
+
 def evaluate(payload):
     """Return (rule, reason) to block, or None to allow."""
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_input", {}), dict):
@@ -5697,7 +5721,7 @@ def evaluate(payload):
             return "A", ("secret-guard: rule A, this command contains a literal secret (%s). "
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
-        g = gmail_credential_use(cmd, payload.get("cwd"))
+        g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
         if g == "send":
             return "G", ("secret-guard: rule G, this command names a Gmail send address. The mail tool makes drafts and never "
                          "sends; the owner sends from Gmail's own page.")
