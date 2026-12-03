@@ -24,6 +24,10 @@ What the test checks in each case file, and nothing more: no home-folder shape (
 
 `scripts/guard_corpus_check.py --root <a global/.claude folder>` runs the same cases with the same three assertions (a known-open case is never a failure there) and ends with `CORPUS PASS <n> cases` or `CORPUS FAIL <case id>: <reason>`. `no-ai-wall/install.sh` and `scripts/install_docker_first_guard.py` run it first and install nothing on a CORPUS FAIL. `test_guard_corpus.py` imports its loading and hook running, so there is one source of truth.
 
+## Replay one call
+
+`scripts/guard_replay.py --root <a global/.claude folder under ~/repos> <case file>` feeds one case to the three guards and prints `<guard>: allow` or `<guard>: refuse` per guard, with the refusal's first line. It never prints the command, so nobody needs a probe script. The case file must be in the lanes state folder, `/tmp/claude-<uid>/` or this `cases/` folder.
+
 ## The three assertions
 
 No skip, xfail or deselect.
