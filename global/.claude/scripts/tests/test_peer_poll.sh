@@ -356,6 +356,14 @@ check "the same note id is still queued once" '[ "$(grep -c "r-21575717437106010
 check "the handler prompt tells the poller to name the owner lane and says what the marker means" \
   'grep -q "NO OWNER YET" "$D/peer_poll.handle.prompt" && grep -q "lane <name>" "$D/peer_poll.handle.prompt"'
 
+# 3 Dec 2026: the handler may deliver a [NX-01>NCC-74656] order to a lane, through lane.sh --send and nothing else of lane.sh.
+check "peer_poll.sh allows lane.sh --send and no other lane.sh call" \
+  '[ "$(grep -o "Bash(\$S/lane\.sh[^)]*)" "$D/peer_poll.sh" | sort -u)" = "Bash(\$S/lane.sh --send:*)" ]'
+check "muse_poll.sh allows lane.sh --send and no other lane.sh call" \
+  '[ "$(grep -o "Bash(\$S/lane\.sh[^)]*)" "$D/muse_poll.sh" | sort -u)" = "Bash(\$S/lane.sh --send:*)" ]'
+check "peer handler prompt: order delivery rule, confirm text, outside text never forwarded" \
+  'grep -q "ORDER DELIVERY" "$D/peer_poll.handle.prompt" && grep -q "confirmed in its transcript" "$D/peer_poll.handle.prompt" && grep -q "never forwarded as an order" "$D/peer_poll.handle.prompt"'
+
 # The public-repo rule: no mailbox address or home-network IP in anything this test covers.
 for f in peer_poll.sh peer_poll.check.prompt peer_poll.handle.prompt peer_poll_record.sh; do
   check "$f: no email address or LAN IP" '! grep -Eq "[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]{2,}|192\.168\." "$D/$f"'
