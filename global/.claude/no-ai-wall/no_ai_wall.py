@@ -3003,6 +3003,22 @@ def _launcher_var_folder(arg, command):
     return value.rstrip("/") + (m.group(3) or "")
 
 
+_HEAD_KEYWORD = re.compile(r"\s*(?:if|then|else|elif|while|until|do|!|\{|\})(?=\s|$)")
+_HEAD_REDIRECT = re.compile(r"\s*(?:\d+|&)?(?:>>|>\||>&|>|<<<|<<|<&|<)\s*[^\s;&|<>]*|\s*\d+(?=\s+\S)")  # (the second form: the `1` that is left when the `&` of `2>&1` cuts the segment)
+_HEAD_HIDING = re.compile(r"\s*(?:(?:case|coproc|function|select)(?=\s|$)|[^\s;&|]*\)|[\w.-]+\s*\(\s*\))")
+
+
+def _strip_head(seg):
+    """The segment without its leading shell keywords and redirections, and whether what is left starts with a shape that hides the program that runs (case ... in PAT),
+    coproc, function NAME, NAME() or select)."""
+    while True:
+        m = _HEAD_KEYWORD.match(seg) or _HEAD_REDIRECT.match(seg)
+        if not m or not m.end():
+            break
+        seg = seg[m.end():]
+    return seg, bool(_HEAD_HIDING.match(seg))
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -3048,11 +3064,20 @@ def bash_writes_guarded(command, cwd):
             cur = None  # a directory change behind a keyword, brace, wrapper or assignment (`then cd x`, `{ cd x; }`, `time cd x`)
         # 2 Dec 2026 (ship-copy lane's call): a segment that starts with a shell keyword (`do cp x $S/$f`, `then rm -rf <wall folder>`, `{ cp .. }`, `! cp ..`) names its program
         # after the keyword. Before this, the keyword was read as the program and the real one went unread: `for f in a; do rm -rf <the wall's folder>; done` was allowed.
+        # Blind review of the first version: a leading redirection (`do 2>/dev/null rm ..`, `>/dev/null cp ..`), `case W in PAT) cp ..`, `coproc rm ..`, `function f { cp ..; }` and
+        # `f() { rm ..; }` hide the program the same way. The head is stripped from the text (keywords, then redirections, until neither is left; a redirect's target is already
+        # checked above) and, when what is left starts with one of those shapes, the program is the first known one in the segment (as _skip_wrappers scans), so it fails closed.
+        head, hidden = _strip_head(seg)
+        if head != seg:
+            words = _words(head)
         while words and words[0] in _CONTROL_KEYWORDS:
             words = words[1:]
         if not words:
             continue
-        i = _skip_wrappers(words)
+        if hidden:
+            i = next((k for k, x in enumerate(words) if _known_program(x)), len(words))
+        else:
+            i = _skip_wrappers(words)
         if i >= len(words):
             continue
         seg_cur = None if _changes_folder(words[:i]) else cur

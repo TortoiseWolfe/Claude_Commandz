@@ -53,7 +53,8 @@ class CopyLoopWithChecksums(base.Fixture):
         self.assertIsNone(r, "wrongly refused: %s" % (r,))
 
     def test_a_write_to_the_walls_folder_behind_a_shell_keyword_is_refused(self):
-        # red on e70ee03: the keyword (do, then, else, {, !) was read as the program and the real one after it went unread
+        # red on e70ee03 for the rm -rf, cp, chmod, ln, install and rsync bodies: the keyword (do, then, else, {, !) was read as the program and the real one after it went
+        # unread. The bodies that name the module file itself (rm, mv, sed -i of no_ai_wall.py) were already refused by the protected-file check and only keep that true.
         wall = w.wall_dir()
         for body in ("rm -rf %s", "rm %s/no_ai_wall.py", "cp x %s/new.py", "mv x %s/no_ai_wall.py", "chmod 000 %s", "tee %s/new.py < x", "sed -i s/a/b/ %s/no_ai_wall.py",
                      "ln -sf x %s/new.py", "install -m 644 x %s/new.py", "rsync --delete empty/ %s/"):
@@ -63,6 +64,33 @@ class CopyLoopWithChecksums(base.Fixture):
                 cmd = form % b
                 with self.subTest(cmd):
                     self.assertIsNotNone(self.run_bash(cmd), "wrongly allowed: %r" % cmd)
+
+    def test_other_shapes_that_hide_the_program_are_refused(self):
+        # blind review of the first version: each of these left the real program unread (red on the first version)
+        wall = w.wall_dir()
+        settings = os.path.join(self.home, ".claude", "settings.json")
+        for label, cmd in (("leading redirect after do", "for f in a; do 2>/dev/null rm -rf %s; done" % wall),
+                           ("leading redirect alone", ">/dev/null cp x %s/new.py" % wall),
+                           ("leading redirect on settings", ">/dev/null cp x %s" % settings),
+                           ("leading redirect and a keyword", "if true; then >/dev/null 2>&1 chmod 000 %s; fi" % wall),
+                           ("case arm", "case a in a) cp x %s;; esac" % settings),
+                           ("case arm with an alternative", "case a in b|a) rm -rf %s;; esac" % wall),
+                           ("case arm, wall file", "case a in a) cp x %s/new.py;; esac" % wall),
+                           ("coproc", "coproc rm -rf %s" % wall),
+                           ("function keyword", "function f { cp x %s/n.py; }; f" % wall),
+                           ("function parens", "f() { rm -rf %s; }; f" % wall),
+                           ("settings behind a keyword", "for f in a; do cp x %s; done" % settings),
+                           ("a cd and a keyword in one segment", "if true; then cd %s && rm -rf .; fi" % wall)):
+            with self.subTest(label):
+                self.assertIsNotNone(self.run_bash(cmd), "wrongly allowed: %r" % cmd)
+
+    def test_the_same_shapes_outside_the_walls_folder_are_allowed(self):
+        for label, cmd in (("leading redirect", ">/dev/null cp x %s/a.png" % self.work), ("case arm", "case a in a) cp x %s/a.png;; esac" % self.work),
+                           ("function", "f() { rm -rf %s/old; }; f" % self.work), ("coproc", "coproc rm -rf %s/old" % self.work),
+                           ("redirect after do", "for f in a; do 2>/dev/null rm -rf %s/old; done" % self.work)):
+            with self.subTest(label):
+                r = self.run_bash(cmd)
+                self.assertIsNone(r, "wrongly refused: %r -> %s" % (cmd, r))
 
     def test_a_write_behind_a_shell_keyword_outside_the_walls_folder_is_allowed(self):
         for body in ("cp x %s/shipped/a.png", "rm -rf %s/shipped/old", "mv x %s/shipped/a.png", "tee %s/shipped/log.txt < x", "sed -i s/a/b/ %s/shipped/a.txt"):
