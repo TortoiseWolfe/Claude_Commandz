@@ -2236,7 +2236,7 @@ def _skip_wrappers(words, scan=True):
     """Index of the program a command really runs, past sudo, env, VAR=x and the like. A wrapper's own options and values (`sudo -u root rm`,
     `env -C dir find`, `timeout 5 rm`) are skipped too: the program is the first known one after them, inline interpreters included."""
     i = 0
-    while i < len(words) and (words[i] in _WRAPPERS or re.fullmatch(r"\w+=\S*", words[i])):
+    while i < len(words) and (words[i] in _WRAPPERS or os.path.basename(words[i]) in _WRAPPERS or re.fullmatch(r"\w+=\S*", words[i])):  # (/usr/bin/env is env: blind review of 79e435b)
         i += 1
     if scan and i and i < len(words) and not _known_program(words[i]) and re.fullmatch(r"\w+=\S*", words[i - 1]) is None:
         for k in range(i, len(words)):
@@ -2264,8 +2264,17 @@ def _rsync_values(args):
 
 
 def _changes_folder(words):
-    """True for a command line that moves the working folder with a wrapper option (`env -C dir`, `env --chdir=dir`)."""
-    return "env" in words and any(w == "-C" or w == "--chdir" or w.startswith(("--chdir=", "-C")) for w in words)
+    """True for words in front of a program that may move the working folder with a wrapper option: env -C dir, env -iC dir, env --chdir=dir, GNU's unambiguous prefix
+    of it (--ch=dir), sudo -D dir. It fails closed: any wrapper word of a short cluster holding C or D, or a long option that is a prefix of --chdir, counts, whatever
+    the wrapper is called (security notice on PR 452; a path such as /usr/bin/env is a wrapper too)."""
+    for w in words:
+        if w.startswith("--"):
+            name = w[2:].split("=")[0]
+            if name and "chdir".startswith(name):
+                return True
+        elif w.startswith("-") and len(w) > 1 and ("C" in w[1:] or "D" in w[1:]):
+            return True
+    return False
 
 
 def _is_launcher(seg):
@@ -2917,6 +2926,9 @@ def _var_names_a_guarded_file(a):
     return _tail_can_name_guarded_file(re.sub(r"[\"'\\]", "", a).rstrip("/").rsplit("/", 1)[-1])
 
 
+_CONTROL_KEYWORDS = frozenset(("if", "then", "else", "elif", "while", "until", "do", "!", "{", "}"))  # words that open a shell statement and are no program
+
+
 _STATEMENT_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "command", "builtin", "exec", "nohup", "env", "sudo", "xargs"}
 _LAUNCHER_VAR_CD = re.compile(r"\$(?:\{(CLAUDE_[A-Z0-9_]+)\}|(CLAUDE_[A-Z0-9_]+)(?![A-Za-z0-9_]))(/[A-Za-z0-9_.@+,:=%/-]*)?\Z")
 
@@ -3000,6 +3012,22 @@ def _launcher_var_folder(arg, command):
     return value.rstrip("/") + (m.group(3) or "")
 
 
+_HEAD_KEYWORD = re.compile(r"\s*(?:if|then|else|elif|while|until|do|!|\{|\})(?=\s|$|[<>])")  # (`do>/dev/null rm ..`: a redirect may follow the keyword with no space)
+_HEAD_REDIRECT = re.compile(r"\s*(?:\d+|&)?(?:>>|>\||>&|>|<<<|<<|<&|<)\s*(?:\"[^\"]*\"|'[^']*'|\\.|[^\s;&|<>\\])*|\s*\d+(?=\s+\S)")  # (the second form: the `1` that is left when the `&` of `2>&1` cuts the segment; a quoted target may hold a space)
+_HEAD_HIDING = re.compile(r"\s*(?:(?:case|coproc|function|select)(?=\s|$)|[^;&|()]*\)|\([^\s;&|()]*\)(?=\s+\S)|[\w.:-]+\s*\(\s*\))")  # (a case pattern may stand apart from its `)` or be quoted with a space; a function name may hold ::)
+
+
+def _strip_head(seg):
+    """The segment without its leading shell keywords and redirections, and whether what is left starts with a shape that hides the program that runs (case ... in PAT),
+    coproc, function NAME, NAME() or select)."""
+    while True:
+        m = _HEAD_KEYWORD.match(seg) or _HEAD_REDIRECT.match(seg)
+        if not m or not m.end():
+            break
+        seg = seg[m.end():]
+    return seg, bool(_HEAD_HIDING.match(seg))
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -3043,6 +3071,27 @@ def bash_writes_guarded(command, cwd):
             continue
         if any(os.path.basename(x) in ("cd", "pushd", "popd", "chdir") for x in words):
             cur = None  # a directory change behind a keyword, brace, wrapper or assignment (`then cd x`, `{ cd x; }`, `time cd x`)
+        # 2 Dec 2026 (ship-copy lane's call): a segment that starts with a shell keyword (`do cp x $S/$f`, `then rm -rf <wall folder>`, `{ cp .. }`, `! cp ..`) names its program
+        # after the keyword. Before this, the keyword was read as the program and the real one went unread: `for f in a; do rm -rf <the wall's folder>; done` was allowed.
+        # Blind review of the first version: a leading redirection (`do 2>/dev/null rm ..`, `>/dev/null cp ..`), `case W in PAT) cp ..`, `coproc rm ..`, `function f { cp ..; }` and
+        # `f() { rm ..; }` hide the program the same way. The head is stripped from the text (keywords, then redirections, until neither is left; a redirect's target is already
+        # checked above) and, when what is left starts with one of those shapes, the program is the first known one in the segment (as _skip_wrappers scans), so it fails closed.
+        head, hidden = _strip_head(seg)
+        if head != seg:
+            words = _words(head)
+        while words and words[0] in _CONTROL_KEYWORDS:
+            words = words[1:]
+        if not words:
+            continue
+        if hidden:
+            # security review of 73c6778: not only the first known program: each one in the segment is read as the program that runs (the words from it on, wrappers
+            # skipped by the same check), after a popd when the working folder is already unknown so a relative operand still fails closed
+            for k, x in enumerate(words):
+                # (and when a word before it moves the folder, `coproc env -C DIR rm -rf x`, the folder is unknown too: security review of 4390259)
+                unknown_dir = cur is None or _changes_folder(words[:k])
+                if _known_program(x) and bash_writes_guarded(("popd; " if unknown_dir else "") + " ".join(shlex.quote(y) for y in words[k:]), cur or start):
+                    return True
+            continue
         i = _skip_wrappers(words)
         if i >= len(words):
             continue
