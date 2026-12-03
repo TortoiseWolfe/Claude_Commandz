@@ -3690,21 +3690,29 @@ _SUBAGENT_TOOLS = ("Agent", "Task")
 
 def _tar_options_possible(command):
     """True when the text may set TAR_OPTIONS for a tar in it (GNU tar reads that variable in front of its own options, so `TAR_OPTIONS=--to-command=... tar -xf a`
-    runs a program). The name is looked for with the quotes, backslashes, $ and braces taken out (TAR_O''PTIONS, TAR\\_OPTIONS), and a name built at run time
-    (export $a$b=..., eval, printf -v) counts, and so does any command substitution or backtick (the name may come out of it) and a sourced file (`. f`, `source f`
-    may set the variable). Automated and second blind review of 785b66a; third blind review of 7b4299e."""
+    runs a program). Fail closed: the name is looked for with the quotes, backslashes, $ and braces taken out (TAR_O''PTIONS, TAR\\_OPTIONS), and anything but a
+    plain text of known-safe programs counts (see the allowlist below). Automated and second to fifth blind review of 785b66a, 7b4299e, aed9da0 and 4cd7e6a."""
     squashed = re.sub(r"[\\'\"${}]", "", command)
-    if "TAR_OPTIONS" in squashed or "`" in command or "$(" in command:
+    if "TAR_OPTIONS" in squashed:
         return True
-    # Fail closed: a word this check cannot read statically may set the variable, so every one of these drops the exemption (a plain extract has none).
-    # eval, a sourced file (`source f`, or a standalone `.` followed by a word, wherever it stands: after `{`, `!`, `then`, `command`, an assignment), a shell
-    # started with a startup file (BASH_ENV, --rcfile, --init-file), a value read into a variable, a name built with printf -v, and a `$` beside a builtin that
-    # sets or passes variables (export, declare, typeset, readonly, local, env, setenv, let; the nameref and the `env "$v"` forms).
-    # Third and fourth blind reviews of 7b4299e and aed9da0, and the automated security review.
-    if re.search(r"\beval\b|\bsource\b|BASH_ENV|--rcfile|--init-file|printf\s+-v|\bread\b|\bmapfile\b|\breadarray\b|\bdeclare\b|\btypeset\b"
-                 r"|(?:^|\s)\.\s+[^\s;&|)]|(?:^|\s)[^\s=$]*\$[^\s=]*=", command):
+    # An allowlist, not a list of spellings (five blind reviews and the automated security review each found one more way to set the variable: a sourced file, a
+    # startup file, a name built by printf and xargs, a value read into a variable). The exemption holds only when the whole text is plain, so no name can be
+    # built or carried at run time: (1) every character is a letter, digit, space, newline, one of `_ . / = , : + @ % ^ - < >` or a command separator `; & |`
+    # (no quote, backslash, `$`, backtick, brace, parenthesis, glob, tilde or `!`, so nothing expands or hides a word); (2) the first word of every command
+    # segment is a program from _TAR_SAFE_WORDS, none of which can pass an environment variable to another program or source a file (no env, xargs, sh, bash,
+    # export, eval, source, `.`, read, command, exec, nohup, sudo or find -exec). A word with `=` first is an assignment and so is not on the list.
+    text = re.sub(r"\d*>&\d+", " ", command)  # 2>&1
+    if re.search(r"[^A-Za-z0-9 \t\n_./=,:+@%^<>;&|-]", text):
         return True
-    return "$" in command and re.search(r"\b(?:export|readonly|local|env|setenv|let)\b", command) is not None
+    for segment in re.split(r"[;&|\n]+", text):
+        words = segment.split()
+        if words and words[0] not in _TAR_SAFE_WORDS:
+            return True
+    return False
+
+
+_TAR_SAFE_WORDS = frozenset(("tar", "git", "cd", "mkdir", "ls", "pwd", "true", "false", "echo", "cat", "head", "tail", "wc", "cp", "mv", "rm", "touch", "gzip", "gunzip",
+                             "sha256sum", "md5sum", "diff", "cmp", "stat", "file", "test", "sort", "uniq", "cut", "grep", "rg"))
 
 
 def evaluate(payload, paths=None):

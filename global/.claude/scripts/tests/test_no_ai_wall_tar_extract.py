@@ -114,8 +114,16 @@ class TarExtractIsNotASearch(base.Fixture):
                     "a=TAR_OPTI; b='ONS=--to-command=sh -c x'; env \"$a$b\" tar -xf a.tar -C %s" % out, "declare -n r=$n; r=--to-command=x; export \"$n\"; tar -xf a.tar -C %s" % out,
                     "mapfile -t v < o.txt; env \"${v[0]}\" tar -xf a.tar -C %s" % out):
             self.assertTrue(w._tar_options_possible(cmd), cmd)
-        # a `$` in a path with no variable-setting builtin is still a plain extract; so is a file whose name only starts like a keyword
-        for cmd in ("tar -xf a.tar -C $HOME/out", "tar -xf a.tar -C \"$OUT\"", "tar -xzf data.tar.gz -C %s" % out):
+        # fifth blind review of 4cd7e6a: a name built by printf and carried by xargs and env, and a shell startup file reached through HOME, ENV or ZDOTDIR
+        for cmd in ("printf 'TAR_OPTION\\x53=--to-command=sh -c x\\n' | xargs -I X env X tar -xf a.tar -C %s" % out,
+                    "echo TAR_OPTIONx | sed s/x/S=--to-command=sh/ | xargs env tar -xf a.tar -C %s" % out,
+                    "HOME=. bash -ic 'tar -xf a.tar -C %s'" % out, "ENV=./o.sh sh -ic 'tar -xf a.tar -C %s'" % out, "ZDOTDIR=. zsh -ic 'tar -xf a.tar -C %s'" % out,
+                    "bash -l -c 'tar -xf a.tar -C %s'" % out, "env -S 'A=1' tar -xf a.tar -C %s" % out, "nohup tar -xf a.tar -C %s" % out,
+                    "tar -xf a.tar -C $HOME/out", "tar -xf a.tar -C \"$OUT\"", "tar -xf a.tar -C ~/out", "tar -xf a.tar -C out/*"):
+            self.assertTrue(w._tar_options_possible(cmd), cmd)
+        # a plain text of known-safe programs is still a plain extract, even a file named like a keyword
+        for cmd in ("tar -xzf data.tar.gz -C %s" % out, "tar -xf readme.tar -C %s" % out, "tar -xf read.tar -C %s" % out, "mkdir -p %s && tar -xf a.tar -C %s 2>&1 | tail -3" % (out, out),
+                    "cd %s && tar -xf a.tar --strip-components=1" % out, "tar -xf source.tar -C %s; ls %s" % (out, out)):
             self.assertFalse(w._tar_options_possible(cmd), cmd)
         # a long word of dollar signs is read in linear time
         import time
