@@ -3078,7 +3078,9 @@ def bash_writes_guarded(command, cwd):
             # security review of 73c6778: not only the first known program: each one in the segment is read as the program that runs (the words from it on, wrappers
             # skipped by the same check), after a popd when the working folder is already unknown so a relative operand still fails closed
             for k, x in enumerate(words):
-                if _known_program(x) and bash_writes_guarded(("popd; " if cur is None else "") + " ".join(shlex.quote(y) for y in words[k:]), cur or start):
+                # (and when a word before it moves the folder, `coproc env -C DIR rm -rf x`, the folder is unknown too: security review of 4390259)
+                unknown_dir = cur is None or _changes_folder(words[:k])
+                if _known_program(x) and bash_writes_guarded(("popd; " if unknown_dir else "") + " ".join(shlex.quote(y) for y in words[k:]), cur or start):
                     return True
             continue
         i = _skip_wrappers(words)
