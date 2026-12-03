@@ -1,6 +1,7 @@
 """Tests for guard_corpus_collect.py. Made-up note files in tmp_path only; no command is ever run."""
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -8,10 +9,20 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 
 import guard_corpus_collect as gcc  # noqa: E402
+from tmpdirs import fresh_dir  # noqa: E402
 
 HOME = "/made/up/home"
+
+
+@pytest.fixture
+def tmp_path():
+    """Shadows pytest's tmp_path: its pytest-of-<user> folder would stay in the temp folder (test_no_tmp_leak.py fails on that)."""
+    d = Path(fresh_dir())
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
