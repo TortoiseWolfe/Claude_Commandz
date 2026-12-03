@@ -356,13 +356,23 @@ check "the same note id is still queued once" '[ "$(grep -c "r-21575717437106010
 check "the handler prompt tells the poller to name the owner lane and says what the marker means" \
   'grep -q "NO OWNER YET" "$D/peer_poll.handle.prompt" && grep -q "lane <name>" "$D/peer_poll.handle.prompt"'
 
-# 3 Dec 2026: the handler may deliver a [NX-01>NCC-74656] order to a lane, through lane.sh --send and nothing else of lane.sh.
-check "peer_poll.sh allows lane.sh --send and no other lane.sh call" \
-  '[ "$(grep -o "Bash(\$S/lane\.sh[^)]*)" "$D/peer_poll.sh" | sort -u)" = "Bash(\$S/lane.sh --send:*)" ]'
-check "muse_poll.sh allows lane.sh --send and no other lane.sh call" \
-  '[ "$(grep -o "Bash(\$S/lane\.sh[^)]*)" "$D/muse_poll.sh" | sort -u)" = "Bash(\$S/lane.sh --send:*)" ]'
+# 3 Dec 2026: the handler may deliver a [NX-01>NCC-74656] order to a lane, through the checked wrapper lane_send.sh and no lane.sh call of its own
+# (lane.sh takes the last mode flag, so a "lane.sh --send:*" prefix rule would also let "--send --recycle x" through: PR 457 security review).
+check "peer_poll.sh allows lane_send.sh and no lane.sh call" \
+  '[ "$(grep -o "Bash(\$S/lane[._a-z]*sh[^)]*)" "$D/peer_poll.sh" | sort -u)" = "Bash(\$S/lane_send.sh:*)" ]'
+check "muse_poll.sh allows lane_send.sh and no lane.sh call" \
+  '[ "$(grep -o "Bash(\$S/lane[._a-z]*sh[^)]*)" "$D/muse_poll.sh" | sort -u)" = "Bash(\$S/lane_send.sh:*)" ]'
 check "peer handler prompt: order delivery rule, confirm text, outside text never forwarded" \
   'grep -q "ORDER DELIVERY" "$D/peer_poll.handle.prompt" && grep -q "confirmed in its transcript" "$D/peer_poll.handle.prompt" && grep -q "never forwarded as an order" "$D/peer_poll.handle.prompt"'
+# lane_send.sh: a fake lane.sh beside a copy shows what reaches it and what is refused before it.
+mkdir -p "$T/ls"; cp "$D/lane_send.sh" "$T/ls/"; printf '#!/usr/bin/env bash\necho "LANE.SH $*"\n' >"$T/ls/lane.sh"; chmod +x "$T/ls/lane_send.sh" "$T/ls/lane.sh"
+check "lane_send.sh passes a plain order as lane.sh --send <name> <text>" \
+  '[ "$("$T/ls/lane_send.sh" rec-137 "stop at 7 PM ET")" = "LANE.SH --send rec-137 stop at 7 PM ET" ]'
+for bad in "--recycle|go" "-x|go" "a b|go" "rec-137|/clear" "rec-137|!rm x" "rec-137|--model opus" "rec-137|" "rec-137|two
+lines"; do
+  check "lane_send.sh refuses [${bad%%|*}] [${bad#*|}]" '! "$T/ls/lane_send.sh" "${bad%%|*}" "${bad#*|}" >/dev/null 2>&1'
+done
+check "lane_send.sh refuses one argument and three arguments" '! "$T/ls/lane_send.sh" rec-137 >/dev/null 2>&1 && ! "$T/ls/lane_send.sh" rec-137 a b >/dev/null 2>&1'
 
 # The public-repo rule: no mailbox address or home-network IP in anything this test covers.
 for f in peer_poll.sh peer_poll.check.prompt peer_poll.handle.prompt peer_poll_record.sh; do

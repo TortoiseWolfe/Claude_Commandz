@@ -326,7 +326,7 @@ ALLOW="Read,Grep,Glob,\
 mcp__claude_ai_Gmail__list_drafts,mcp__claude_ai_Gmail__get_draft,mcp__claude_ai_Gmail__search_threads,\
 mcp__claude_ai_Gmail__get_message,mcp__claude_ai_Gmail__get_thread,mcp__claude_ai_Gmail__create_draft,\
 mcp__claude_ai_Gmail__label_message,\
-Bash($S/muse_poll_record.sh:*),Bash($S/lane.sh --send:*),Bash($S/muse_poll_roadmap.sh),Bash(python3 $S/openclaw_tray.py notify:*),Bash(python3 $S/muse_jev.py request),Edit(/$JEV_REQ)"
+Bash($S/muse_poll_record.sh:*),Bash($S/lane_send.sh:*),Bash($S/muse_poll_roadmap.sh),Bash(python3 $S/openclaw_tray.py notify:*),Bash(python3 $S/muse_jev.py request),Edit(/$JEV_REQ)"
 # The handler is told the exact ids the check called NEW (they passed the id-shape filter above). Without them it searched on its own, and on
 # 6 Nov 2026 (#251) it never searched for a tower note the check had found, exited 0 with "No new notes", and the note was given up on.
 HANDLE_PROMPT="$(cat "$S/muse_poll.handle.prompt")
