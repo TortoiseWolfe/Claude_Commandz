@@ -38,11 +38,16 @@
 # - Waits for the local Ollama model to unload when the machine is short of memory (2 Dec 2026: Ollama held qwen3:8b-ctx16k, 7.8 GB of RAM, while
 #   a capture and render ran beside it: 1 GB free, swap full, load 54). After the job has taken its slot and before it starts, it asks Ollama
 #   (http://127.0.0.1:11434/api/ps) which models are loaded and reads MemAvailable from /proc/meminfo. It waits only when a model is loaded AND
-#   the available memory is below what this job may use (--mem, default 12g heavy, 4g light), checking every 10 s and saying so once on stderr.
+#   the available memory is below what this job may use (--mem, default 12g heavy, 4g light) PLUS a reserve for the rest of the machine
+#   (DOCKER_HEAVY_OLLAMA_RESERVE, default 3072 MB; 0 gives back the cap-only rule: 1 Dec 2026 a job that fit its cap still left 1 GB free),
+#   checking every 10 s and saying so once on stderr.
 #   It waits at most DOCKER_HEAVY_OLLAMA_WAIT seconds (default 1200, 20 minutes; this comes on top of any queue wait, and the job holds its slot
 #   meanwhile). When that runs out it starts nothing and exits 75 ("gave up"), like the queue's own give-up, and the caller runs it again
 #   later. DOCKER_HEAVY_OLLAMA_WAIT=0 skips the check. It never unloads the model itself (a model unloads by itself OLLAMA_KEEP_ALIVE after its
 #   last request, 1m in the openclaw compose file). Ollama not answering, or /proc/meminfo unreadable, counts as nothing loaded: the job starts.
+# - Names what bypassed it. At the start of every job (stderr) and in --list it prints one "outside docker-heavy.sh: NAME uses N MB" line for each running
+#   container of DOCKER_HEAVY_OUTSIDE_MB (default 2048, 0 turns it off) or more that has no docker-heavy label, except names matching
+#   DOCKER_HEAVY_OUTSIDE_IGNORE (default ollama). A notice only: the job starts either way. (1 Dec 2026: a game capture and a render ran with plain docker run.)
 # - Stops its container however it ends. A container outlives its docker client: on 2026-10-11 an
 #   outer `timeout` killed this script mid-run, its container ran on, and the slot's holder file
 #   was gone while it did. `docker run` gets a label of its own (docker-heavy=<this run>), and on
@@ -91,6 +96,26 @@ ticket_of() {
   echo "$t"
 }
 
+# outside_heavy: one line "NAME<TAB>MB" for each running container that holds DOCKER_HEAVY_OUTSIDE_MB (default 2048) or more and was not started through
+# this script (no docker-heavy label), except a container whose name matches DOCKER_HEAVY_OUTSIDE_IGNORE (default ollama: it has its own wait above).
+# 1 Dec 2026: a real-game capture and a render ran with plain docker run beside the loaded model. Prints nothing when docker does not answer; never fails.
+outside_heavy() {
+  local min="${DOCKER_HEAVY_OUTSIDE_MB:-2048}" ign="${DOCKER_HEAVY_OUTSIDE_IGNORE-ollama}" rows
+  [[ "$min" =~ ^[0-9]+$ ]] && [ "$min" -gt 0 ] || return 0
+  rows=$(timeout 10 docker ps --format '{{.Names}}	{{.Label "docker-heavy"}}' 2>/dev/null) || return 0
+  timeout 20 docker stats --no-stream --format '{{.Name}}	{{.MemUsage}}' 2>/dev/null | awk -F'\t' -v min="$min" -v ign="$ign" -v rows="$rows" '
+    BEGIN { n = split(rows, r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, "\t"); if (f[2] != "") tagged[f[1]] = 1 } }
+    { split($2, u, " / "); v = u[1]; num = v + 0; unit = v; sub(/^[0-9.]+/, "", unit)
+      mb = (unit ~ /^(GiB|GB)$/) ? num * 1024 : (unit ~ /^(MiB|MB)$/) ? num : (unit ~ /^(KiB|kB)$/) ? num / 1024 : (unit ~ /^(TiB|TB)$/) ? num * 1048576 : 0
+      if (mb >= min && !($1 in tagged) && !(ign != "" && $1 ~ ign)) printf "%s\t%d\n", $1, mb }' || true
+}
+outside_notice() {
+  local name mb
+  while IFS=$'\t' read -r name mb; do
+    [ -z "$name" ] || echo "outside docker-heavy.sh: $name uses $mb MB and was not started through docker-heavy.sh (it does not queue behind the slot or wait for the Ollama model)"
+  done < <(outside_heavy)
+}
+
 if [ "$ACTION" = list ]; then
   for slot in heavy light; do
     lock="$DIR/lock"; [ "$slot" = light ] && lock="$DIR/light.lock"
@@ -102,6 +127,7 @@ if [ "$ACTION" = list ]; then
     [ "$(job_field "$f" 2)" = waiting ] || continue
     echo "waiting: $(basename "$f" .job) ($(job_field "$f" 3) slot) since $(date -d "@$(job_field "$f" 5)" '+%F %H:%M') pid $(job_field "$f" 1)"
   done
+  outside_notice
   exit 0
 fi
 
@@ -226,8 +252,9 @@ printf '%s\trunning\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$$" "$RUN_SLOT" "$(date +%s)
 printf 'tag %s since %s pid %s in %s: %s%s\n' "$TAG" "$(date '+%F %H:%M')" "$$" "$PWD" "${*:1:6}" "$([ "$RUN_SLOT" = "$SLOT" ] || echo ' (a light job on the free heavy slot)')" > "$RUN_LOCK.holder"
 # Wait for the Ollama model to unload when memory is short (see the header). The slot is ours, so only one job at a time polls Ollama.
 OLLAMA_URL="${DOCKER_HEAVY_OLLAMA_URL:-http://127.0.0.1:11434}" OLLAMA_WAIT="${DOCKER_HEAVY_OLLAMA_WAIT:-1200}"
-OLLAMA_POLL="${DOCKER_HEAVY_OLLAMA_POLL:-10}" MEMINFO="${DOCKER_HEAVY_MEMINFO:-/proc/meminfo}"
+OLLAMA_POLL="${DOCKER_HEAVY_OLLAMA_POLL:-10}" MEMINFO="${DOCKER_HEAVY_MEMINFO:-/proc/meminfo}" OLLAMA_RESERVE="${DOCKER_HEAVY_OLLAMA_RESERVE:-3072}"
 [[ "$OLLAMA_WAIT" =~ ^[0-9]+$ ]] && [[ "$OLLAMA_POLL" =~ ^[0-9]+$ ]] && [ "$OLLAMA_POLL" -gt 0 ] || { echo "docker-heavy.sh: DOCKER_HEAVY_OLLAMA_WAIT and DOCKER_HEAVY_OLLAMA_POLL must be numbers of seconds (poll above 0)" >&2; exit 2; }
+[[ "$OLLAMA_RESERVE" =~ ^[0-9]+$ ]] || { echo "docker-heavy.sh: DOCKER_HEAVY_OLLAMA_RESERVE must be a number of MB" >&2; exit 2; }
 # mem_mb 12g|4g|512m|1.5g|bytes: a docker memory size in whole MB (0 when it cannot be read).
 mem_mb() { awk -v v="$1" 'BEGIN { n = v + 0; u = tolower(substr(v, length(v))); if (u == "g") n *= 1024; else if (u == "m") n *= 1; else if (u == "k") n /= 1024; else n /= 1048576; print int(n) }'; }
 # ollama_loaded_mb: total memory of the models Ollama has loaded, in MB; 0 when none, or when Ollama does not answer.
@@ -239,22 +266,24 @@ except Exception: print(0)' 2>/dev/null || true   # python always prints one num
 avail_mb() { awk '/^MemAvailable:/ { print int($2 / 1024); f = 1 } END { if (!f) print 0 }' "$MEMINFO" 2>/dev/null || echo 0; }
 if [ "$OLLAMA_WAIT" -gt 0 ]; then
   need=$(mem_mb "$MEM") o_start=$(date +%s) o_said=0
+  need_all=$(( need + OLLAMA_RESERVE ))   # the job's cap plus what the rest of the machine keeps (1 Dec: a 12g job beside a 7.3 GB model left 1 GB free)
   while :; do
     loaded=$(ollama_loaded_mb); avail=$(avail_mb)
-    if [ "${loaded:-0}" -le 0 ] || [ "${avail:-0}" -le 0 ] || [ "$avail" -ge "$need" ]; then
+    if [ "${loaded:-0}" -le 0 ] || [ "${avail:-0}" -le 0 ] || [ "$avail" -ge "$need_all" ]; then
       [ "$o_said" = 0 ] || echo "docker-heavy.sh: Ollama memory is clear after $(( $(date +%s) - o_start )) s (model ${loaded:-0} MB, available ${avail:-0} MB); starting." >&2
       break
     fi
     if [ "$o_said" = 0 ]; then
-      echo "docker-heavy.sh: waiting for the Ollama model to unload: it holds ${loaded} MB, ${avail} MB of memory is available and this job may use ${need} MB. Checking every ${OLLAMA_POLL} s for up to ${OLLAMA_WAIT} s (DOCKER_HEAVY_OLLAMA_WAIT)." >&2; o_said=1
+      echo "docker-heavy.sh: waiting for the Ollama model to unload: it holds ${loaded} MB, ${avail} MB of memory is available and this job may use ${need} MB plus a ${OLLAMA_RESERVE} MB reserve (${need_all} MB). Checking every ${OLLAMA_POLL} s for up to ${OLLAMA_WAIT} s (DOCKER_HEAVY_OLLAMA_WAIT)." >&2; o_said=1
     fi
     if [ $(( $(date +%s) - o_start )) -ge "$OLLAMA_WAIT" ]; then
-      echo "docker-heavy.sh: gave up: after ${OLLAMA_WAIT} s Ollama still holds ${loaded} MB and only ${avail} MB is available for a job that may use ${need} MB. Nothing was started. Run it again later, or set DOCKER_HEAVY_OLLAMA_WAIT=0 if you know the memory is free." >&2
+      echo "docker-heavy.sh: gave up: after ${OLLAMA_WAIT} s Ollama still holds ${loaded} MB and only ${avail} MB is available for a job that may use ${need} MB plus a ${OLLAMA_RESERVE} MB reserve (${need_all} MB). Nothing was started. Run it again later, or set DOCKER_HEAVY_OLLAMA_WAIT=0 if you know the memory is free." >&2
       exit 75
     fi
     sleep "$OLLAMA_POLL"
   done
 fi
+outside_notice >&2   # a notice only: the job starts either way
 # in the background and waited on, so a signal to this script runs cleanup at once (bash holds a
 # trap until a foreground child ends); stdin passed on explicitly (a background job gets /dev/null).
 # The timeout starts here, after the slot is taken: it counts run time only.
