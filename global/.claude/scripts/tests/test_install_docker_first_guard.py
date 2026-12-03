@@ -43,7 +43,7 @@ class Base(unittest.TestCase):
         self.fake_home = self.root / "fakehome"  # the process HOME: a real one must never be touched
         self.fake_home.mkdir()
         # A stand-in guard corpus that always passes: the real one takes minutes, and these tests are about the install steps.
-        # RealCorpusTests runs the real corpus once; the failing-corpus tests pass their own --corpus-root.
+        # test_the_real_guard_corpus_passes_and_the_install_goes_ahead runs the real corpus once; the failing-corpus tests pass their own --corpus-root.
         self.pass_root = self.root / "pass-corpus"
         (self.pass_root / "scripts").mkdir(parents=True)
         (self.pass_root / "scripts" / "guard_corpus_check.py").write_text(
