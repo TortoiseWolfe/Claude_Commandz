@@ -79,6 +79,8 @@ for f in no_ai_wall.py no-ai-wall-guard.py wall_cleanup.py smoke.py; do
   python3 -I -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$SRC/no-ai-wall/$f" 2>/dev/null || no_change "no-ai-wall/$f does not compile"
 done
 bash -n "$SRC/no-ai-wall/no_ai_wall.sh" 2>/dev/null || no_change "no-ai-wall/no_ai_wall.sh has a syntax error"
+[ -f "$SRC/scripts/guard_corpus_check.py" ] || no_change "commit $SHORT has no scripts/guard_corpus_check.py"
+CORPUS_OUT="$(python3 -I "$SRC/scripts/guard_corpus_check.py" --root "$SRC" 2>&1)" || no_change "the guard corpus failed: $(printf '%s\n' "$CORPUS_OUT" | tail -n 1)"
 [ -f "$LIVE/settings.json" ] || no_change "$LIVE/settings.json is missing"
 
 # 2. Back up every live file this run could replace; undo.sh puts them back. The manifest is one `restore <path>` or `remove <path>`

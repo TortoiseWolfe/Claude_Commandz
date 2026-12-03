@@ -450,6 +450,20 @@ def uninstall(home, dry):
     return "PASS the guard is switched off: entry and file removed" + (f" (backup {folder})" if folder else "")
 
 
+def corpus_gate(root):
+    """Stop (nothing changed) unless guard_corpus_check.py says CORPUS PASS for the guards under root. Runs before any live file is touched."""
+    checker = os.path.join(root, "scripts", "guard_corpus_check.py")
+    if not os.path.isfile(checker):
+        raise Stop(f"the guard corpus failed: {checker} is missing")
+    try:
+        r = subprocess.run([sys.executable, "-I", checker, "--root", root], capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Stop(f"the guard corpus failed: the check could not finish ({type(e).__name__})")
+    if r.returncode != 0:
+        lines = (r.stdout or "").strip().splitlines()
+        raise Stop("the guard corpus failed: " + (lines[-1] if lines else "no output from the check"))
+
+
 def main(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
@@ -457,6 +471,8 @@ def main(argv=None):
     ap.add_argument("--source", default=os.path.join(here, "..", "hooks", HOOK_NAME), help="the hook file to copy")
     ap.add_argument("--hooks-src", default=None, help="the repo's hooks folder whose already-live, changed hooks are refreshed too "
                     "(default: the hooks folder beside this script, only when --source is not given; 'none' turns the phase off)")
+    ap.add_argument("--corpus-root", default=os.path.join(here, ".."), help="the global/.claude folder whose guards the guard corpus is run against "
+                    "before anything is installed (default: the folder this script is in)")
     ap.add_argument("--uninstall", action="store_true", help="the off switch: remove the entry, then the file")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
@@ -472,6 +488,16 @@ def main(argv=None):
         except (RuntimeError, OSError, subprocess.TimeoutExpired):
             repo = None
     try:
+        if not a.uninstall:
+            live = os.path.realpath(home) == os.path.realpath(os.path.expanduser("~/.claude"))
+            corpus_root = os.path.abspath(a.corpus_root)
+            if live:
+                # A live install is checked against the guards beside this script, and installs the hook that check ran on.
+                if os.path.realpath(corpus_root) != os.path.realpath(ap.get_default("corpus_root")):
+                    raise Stop("--corpus-root is for tests only; a live install runs the corpus beside this script")
+                if os.path.realpath(a.source) != os.path.realpath(os.path.join(corpus_root, "hooks", HOOK_NAME)):
+                    raise Stop("a live install copies only the hook the guard corpus checked (--source must be the default)")
+            corpus_gate(corpus_root)
         line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo)
     except Stop as e:
         print(f"FAIL {e}")

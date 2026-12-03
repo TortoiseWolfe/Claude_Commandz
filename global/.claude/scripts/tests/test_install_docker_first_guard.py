@@ -175,6 +175,47 @@ class RefusalTests(Base):
         self.assertFalse(self.settings.exists())
         self.assertFalse((self.home / "hooks" / "docker-first-guard.py").exists())
 
+    def test_a_failing_guard_corpus_changes_no_file_and_no_setting(self):
+        fake = self.root / "fakeroot"
+        (fake / "scripts").mkdir(parents=True)
+        (fake / "scripts" / "guard_corpus_check.py").write_text(
+            'print("CORPUS FAIL made-up-case: a guard allowed it")\nraise SystemExit(1)\n', encoding="utf-8")
+        before_files = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*"))
+        code, out, _ = self.run_cli("--corpus-root", str(fake))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.last(out), "FAIL the guard corpus failed: CORPUS FAIL made-up-case: a guard allowed it")
+        self.assertEqual(self.settings.read_bytes(), self.before)
+        self.assertFalse((self.home / "hooks" / "docker-first-guard.py").exists())
+        self.assertEqual(sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*")), before_files)
+
+    def run_live(self, *args):
+        """The installer with --home set to the process HOME's own .claude (the made-up fakehome), as a live install would be."""
+        live = self.fake_home / ".claude"
+        argv = [sys.executable, str(SCRIPT), "--home", str(live)] + list(args)
+        r = subprocess.run(argv, capture_output=True, text=True, env=dict(os.environ, HOME=str(self.fake_home)), timeout=120)
+        return r.returncode, r.stdout, live
+
+    def test_a_live_install_refuses_another_corpus_root(self):
+        code, out, live = self.run_live("--corpus-root", str(self.root / "empty"))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.last(out), "FAIL --corpus-root is for tests only; a live install runs the corpus beside this script")
+        self.assertFalse(live.exists())
+
+    def test_a_live_install_refuses_a_hook_the_corpus_did_not_check(self):
+        other = self.root / "other-guard.py"
+        other.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        code, out, live = self.run_live("--source", str(other))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.last(out), "FAIL a live install copies only the hook the guard corpus checked (--source must be the default)")
+        self.assertFalse(live.exists())
+
+    def test_a_root_with_no_corpus_check_changes_nothing(self):
+        code, out, _ = self.run_cli("--corpus-root", str(self.root / "empty"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("the guard corpus failed", self.last(out))
+        self.assertEqual(self.settings.read_bytes(), self.before)
+        self.assertFalse((self.home / "hooks" / "docker-first-guard.py").exists())
+
     def test_invalid_json_is_left_alone(self):
         bad = b'{"hooks": {"PreToolUse": [ // a comment\n]}}'
         self.settings.write_bytes(bad)
