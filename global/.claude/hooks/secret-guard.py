@@ -807,8 +807,8 @@ def _archiver_index(words):
 
 
 _QUOTED_HEREDOC = re.compile(r"<<-?[ \t]*(['\"])([A-Za-z_]\w*)\1")
-_PYTHON_HEAD = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*python[\d.]*(?=\s|$)")
-_HEREDOC_REST = re.compile(r"(?:\s*[0-9]?>>?\s*[\w./~-]+|\s*[0-9]?>&[0-9-])*\s*(?:;|&&|&)?\s*")
+_PYTHON_HEAD = re.compile(r"[ \t]*(?:[A-Za-z_]\w*=[^\s]*[ \t]+)*python[\d.]*(?=[ \t]|$)")  # (space and tab only: bash splits words on nothing else, and \s also matches CR, form feed, vertical tab and a no-break space: fourth review)
+_HEREDOC_REST = re.compile(r"(?:[ \t]*[0-9]?>>?[ \t]*[\w./~-]+|[ \t]*[0-9]?>&[0-9-])*[ \t]*(?:;|&&|&)?[ \t]*")
 
 
 def _plain_last_segment(prefix):
