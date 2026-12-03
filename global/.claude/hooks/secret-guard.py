@@ -834,6 +834,8 @@ def _plain_last_segment(prefix):
             return None  # a # inside a word, or right after ) } ]: it may start a comment (`(true)#`) or be part of a word; this scan cannot tell, so no stripping
         elif c == "#":
             nl = prefix.find("\n", i)
+            if nl < 0:
+                return None  # the comment runs to the end of the text before the heredoc, so it swallows the `<<'PY'` too: there is no heredoc (fifth review)
             if any(x in prefix[i:] if nl < 0 else x in prefix[i:nl] for x in "'\"`$(){}[]\\"):
                 return None  # a comment that holds a quote or a bracket may be no comment in a construct this scan does not read: no stripping
             i = len(prefix) if nl < 0 else nl - 1  # the newline itself is read next, as a separator
@@ -2705,6 +2707,25 @@ LITERAL_BRACE_GROUP = re.compile(r"(?<!\$)\{(?:(?!\.\.)[^{},$`\\])*\}")
 def glob_char(word):
     """GMAIL_GLOB.search over word with its literal brace groups taken out: the first glob character of what bash would really treat as a pattern."""
     return GMAIL_GLOB.search(LITERAL_BRACE_GROUP.sub("", word))
+
+
+def _glob_comp_cannot_name(comp, folder):
+    """True when the FIRST part of a word (comp) holds a literal colon outside its brackets and, read as a glob pattern, matches no name on the way to the token folder
+    (its parts, ., .., and every name inside it): the part [PR](https: of a markdown link [PR](https://github.com/..), or 452](https: of its second half, is that,
+    so a word that starts with it reaches nothing (a name made only to hold a colon, or a link to the folder under such a name, is the one case this does not read).
+    Any $, backtick, backslash, brace, extglob group or [:class:] makes it unreadable here, and then it is False (2 Dec 2026, the hub's gh issue create with a
+    backtick word and a markdown link in its heredoc body, refused as a walk into the mail token's folder). Only the first part is read: a colon name inside the
+    token folder itself is a path the guard still judges as before."""
+    if re.search(r"[$`\\{}]", comp) or EXT_GLOB_GROUP.search(comp) or re.search(r"\[[:=.]", comp):
+        return False
+    if ":" not in re.sub(r"\[[^\]]+\]", "", comp):
+        return False
+    names = {".", ".."} | {part for part in folder.split(os.sep) if part}
+    for _root, dirs, files in os.walk(folder):
+        names.update(dirs)
+        names.update(files)
+    pattern = comp.lower()
+    return not any(fnmatch.fnmatchcase(name.lower(), pattern) for name in names)
 # In the text with quotes and backslashes removed, a tab written IFS=$'\t' reads as IFS=$t; there (and only there) a $ and t, n or r are the escape, so that
 # ordinary line is not flagged. The raw text is searched with the strict pattern, so a real IFS=$t or IFS=t is still caught.
 _TAB_SPELLING = "|[,:|]*)[ \\t]+"
@@ -4961,6 +4982,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                         break
                     front.append(comp)
                 fixed = "/".join(front)
+                first_part = next((c for c in one.split("/") if c), "")
+                if first_part and "$" not in one and "`" not in one and _glob_comp_cannot_name(first_part, folder):  # (a word with an expansion keeps its old reading: a variable can hold a .. or a glob)
+                    continue  # the first part of the word can name nothing on the way to the token folder: nothing below it, and no folder above it, is reached through it
                 if os.path.isabs(one):
                     if reaches(fixed or "/"):
                         return True

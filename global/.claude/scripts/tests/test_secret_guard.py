@@ -6488,6 +6488,8 @@ class RuleGTarThenQuotedPythonHeredoc(Base):
                            ("a <<- terminator with spaces in front is no terminator", self.TAR + "python3 - <<-'PY'\n  PY\npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
                            ("a terminator with a trailing space is no terminator", self.TAR + "python3 - <<'PY'\nPY \npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
                            ("a terminator with a carriage return is no terminator", self.TAR + "python3 - <<'PY'\nPY\r\npython3 - <<'X'\nPY\nexport TAR_OPTIONS=--to-command=sh\nX\ntar -x -C $DIR -f a.tar"),
+                           ("fifth review: a # after python comments out the heredoc itself", self.TAR + "python3 # <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
+                           ("fifth review: a # glued to the heredoc operator", self.TAR + "python3 #<<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
                            ("security notice: python inside a quoted assignment value, the real program is bash", self.TAR + "X='a python3 ' bash <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
                            ("security notice: python inside a double-quoted assignment value", self.TAR + "X=\"a python3 \" sh <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
                            ("security notice: python after a substitution in an assignment value", self.TAR + "X=$(echo a python3 ) bash <<'PY'\nexport TAR_OPTIONS=--to-command=sh\nPY\ntar -x -C $DIR -f a.tar"),
@@ -6570,6 +6572,65 @@ class RuleGSedProgramHoldingAnEquals(Base):
                            ("an array assignment with a / in its subscript, a glob value", "x[0/1]=~/*/*/*/*; shopt -s dotglob; cat $x"),
                            ("an array append with a / in its subscript, a glob value", "x[0/1]+=~/*/*/*/*; shopt -s dotglob; cat $x"),
                            ("a python heredoc that reads the token folder", "s=@FH@/scratchpad/ci_done.sh; sed -i -e 's/^p448=.*/p448=0/' $s; $s; python3 - <<EOF\nopen('%s/token.json').read()\nEOF" % tok)):
+            with self.subTest(label):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+
+class RuleGMarkdownLinkInAnIssueBody(Base):
+    """2 Dec 2026, the hub's gh issue create (refused-hub-2026-12-02-issue-create.txt): a body in `"$(cat <<'EOF' .. EOF)"` that holds a backtick word (the guard reads a
+    substitution quote-blind, so the backticks could change folder) and a markdown link **[PR 452](https://github.com/..)** was refused as the token's folder: the word
+    [PR](https:/github.com/.. is a relative glob after a possible cd. Its first part holds a literal colon outside its brackets and matches no name on the way to the
+    token folder, so the word reaches nothing. A glob that can match such a name, a part with $ or backticks, a colon inside brackets or in an extglob group, and every
+    word that names the folder still refuse."""
+
+    def setUp(self):
+        self._old_home = os.environ.get("HOME")
+        self._home_dir = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self._home_dir.name)
+        os.environ["HOME"] = self.home
+        os.makedirs(os.path.join(self.home, "repos"))
+        os.makedirs(os.path.join(self.home, ".config/afa/gmail"))
+        with open(os.path.join(self.home, ".config/afa/gmail/token.json"), "w") as fh:
+            fh.write("x")
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        self._home_dir.cleanup()
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd.replace("@FH@", self.home)}, "cwd": self.home + "/repos"})
+
+    URL = "https://github.com/TortoiseWolfe/Claude_Commandz/pull/452"
+
+    def issue(self, body):
+        return "cd ~/repos && gh issue create -R TortoiseWolfe/Claude_Commandz --title \"t\" --body \"$(cat <<'EOF'\n" + body + "\nEOF\n)\" 2>&1 | tail -1"
+
+    def test_the_hubs_issue_create_call_is_allowed(self):  # rebuilt from the refused text kept in the lane folder
+        body = ("**Found by:** the rule-g lane while replaying the ship-copy refusal on the wall at e70ee03 (PR 450).\n\n**What happened:** the wall read a shell keyword at the "
+                "start of a segment (`do`, `then`, `else`, `{`, `!`) as the program. A loop such as `for f in a; do rm -rf <the wall's own folder>; done` was allowed.\n\n"
+                "**Fix:** **[PR 452](" + self.URL + ")** (also covers redirects, `case`, `coproc` and function heads). Close this when 452 merges and the install reports `RESULT: PASS`.")
+        self.assertIsNone(self.run_case(self.issue(body)))
+
+    def test_the_smallest_forms_are_allowed(self):
+        for label, body in (("a backtick pair and a markdown link", "`do` [PR](" + self.URL + ")"), ("a bold link", "`do` **[PR 452](" + self.URL + ")**"),
+                            ("two links", "`a` [x](" + self.URL + ") and [y](http://example.org/z)"), ("a link with a title", "`a` [x](" + self.URL + " \"t\")")):
+            with self.subTest(label):
+                self.assertIsNone(self.run_case(self.issue(body)), label)
+
+    def test_a_word_that_can_reach_the_token_folder_stays_refused(self):
+        for label, cmd in (("a backtick word and a glob that names the folder", "`do` x; cat [.]config/afa/gmail/token.json"),
+                           ("a glob with no colon after a cd in a backtick", "`cd ..`; cat */[.]config/afa/gmail/token.json"),
+                           ("a colon inside brackets", "`do` x; cat [.]config[:]x/afa/gmail/token.json; cat [.]c[o:]nfig/afa/*/t*"),
+                           ("a colon beside a variable", "`do` x; cat $d:[.]config/afa/gmail/token.json"),
+                           ("a colon in an extglob group", "`do` x; cat @(.config|a:b)/afa/gmail/token.json"),
+                           ("a colon after a backtick substitution", "`do` x; cat [.]c*`echo :`/afa/gmail/token.json"),
+                           ("a glob that matches .config and holds no colon", "`do` x; cat [.]*/afa/gmail/token.json"),
+                           ("the folder named in full after a link", "`do` [PR](" + self.URL + ") x; cat @FH@/.config/afa/gmail/token.json")):
             with self.subTest(label):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + label)
