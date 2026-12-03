@@ -6781,5 +6781,39 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                 self.assertEqual(r[0], "G", label)
 
 
+class RuleGSetAsAnArgument(Base):
+    """Hub case 12 (3 Dec 2026, lane rec-137): `python3 report_line.py set report.md ...` and then `cat >> status.md <<'EOF'` with an apostrophe in the note was
+    refused as a walk into the mail token's folder. The word `set` written as an argument is not the shell builtin; only a `set` where a command can start is.
+    Each refusal below was already a refusal before this change and stays one."""
+
+    NOTE = "cat >> status.md <<'EOF'\n- the capture plays the album's own stems (as recorded)\nEOF"
+    REC137 = ("cd /home/u/.claude/state/lanes/x; date; python3 ~/.claude/scripts/report_line.py set report.md --state WORKING --text \"PR 476 beats the live game's balance\" 2>&1 | tail -1\n"
+              + NOTE)
+
+    def test_the_rec137_command_passes(self):
+        self.allowed(self.REC137)
+
+    def test_set_as_an_argument_of_any_command_then_a_note_with_an_apostrophe_passes(self):
+        for head in ("python3 x.py set a.md", "echo set a.md", "ls set", "git config set a b", "gh variable set X", "docker compose run app set up",
+                     "python3 x.py --set a.md", "true && python3 x.py set a.md", "x=1 python3 x.py set a.md"):
+            with self.subTest(head):
+                self.allowed(head + "\n" + self.NOTE)
+
+    def test_set_where_a_command_can_start_still_makes_the_reading_strict(self):
+        for head in ("set -o posix", "set -f", "true && set -f", "true; set -f", "if true; then set -f; fi", "! set -f", "A=1 set -f", "x=1 y=2 set -f",
+                     "(set -f)", "{ set -f; }", "echo hi | set -f", "`set -f`", "$(set -f)", "time set -f", "'set' -f", "s\\et -f", "command set -f", "builtin set -f"):
+            with self.subTest(head):
+                self.blocked(head + "\n" + self.NOTE, "G")
+
+    def test_a_real_read_of_the_token_folder_is_refused_beside_a_set_argument(self):
+        for c in ("python3 x.py set a.md; cat ~/.config/afa/gmail/token.json", "python3 x.py set a.md\ncat ~/.config/afa/gmail/token.json",
+                  "python3 x.py set a.md\ncat >> s.md <<'EOF'\nsee ~/.config/afa/gmail/token.json\nEOF",
+                  "python3 x.py set a.md\nbash <<'EOF'\ncat ~/.config/afa/gmail/token.json\nEOF",
+                  "python3 x.py set a.md\npython3 - <<'EOF'\nopen('/home/u/.config/afa/gmail/token.json').read()\nEOF",
+                  "python3 x.py set a.md; S=/tmp/x && cat > $S/n <<'EOF'\nsend it with users/me/messages/send\nEOF"):
+            with self.subTest(c):
+                self.blocked(c, "G")
+
+
 if __name__ == "__main__":
     unittest.main()

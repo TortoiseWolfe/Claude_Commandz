@@ -1518,9 +1518,14 @@ def _heredoc_line_is_data(line, extra=()):
 
 
 ECHO_WORDS = frozenset({"echo", "printf"})
+# The word set is the shell builtin only where a command can start: after a separator, a group opener, a backtick, !, a keyword (then, do, if, time ...) or
+# NAME=value words. Written as an argument (report_line.py set report.md, git config set, gh variable set) it is no builtin. Hub case 12, 3 Dec 2026: the
+# argument made the whole command read strictly, and an apostrophe in a note heredoc later in it was then refused as a walk into the mail token's folder.
+# (command set, builtin set, eval set and exec set stay caught by their own words; quotes and backslashes are removed before the second search.)
+_SET_BUILTIN = r"(?:^|[;&|(){`\n])[ \t]*(?:!\s*)?(?:(?:\w+=\S*|then|do|else|elif|if|while|until|time)\s+)*set\s"
 # a command that defines a function or alias, or toggles builtins, can make echo or printf run anything: then no line counts as echo prose
 ECHO_SHADOW = re.compile(r"\b(?:echo|printf)\s*\(|\bfunction\b|\balias\b|\bunalias\b|\benable\b|\bdeclare\b|\btypeset\b|\bcommand\b|\bbuiltin\b"
-                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|(?:^|[\s;&|({])set\s"
+                         r"|\beval\b|\bsource\b|\bshopt\b|\btrap\b|\bexec\b|BASH_ALIASES|BASH_FUNC|BASH_ENV|" + _SET_BUILTIN
                          )
 _DOT_WORD = re.compile(r"(?:^|(?<=[\s;&|({]))(?:\\\.|'\.'|\"\.\"|\.)(?=\s)")  # \. '.' and "." are the source command too
 _DOT_KEYWORDS = frozenset({"then", "do", "else", "elif", "if", "while", "until", "time", "!", "{"})
