@@ -1859,6 +1859,21 @@ def bash_hits(command, cwd, paths):
     return _info_hit(info, cwd, paths, stripped)
 
 
+_INLINE_PYTHON = re.compile(r"""(?<![\w./-])(python[\d.]*(?:[ \t]+-[BEIOsSuvx]+)*[ \t]+-c[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*')""")
+
+
+def _blank_plain_inline_python(text):
+    """`text` with the code of every plain `python3 [-I -B ...] -c "..."` emptied, so a word in it (`x.split('/')`) is not read as a root a recursive search
+    walks. Same test as a plain heredoc (_python_reads_its_heredoc): code that names a way to start another program (os.system, subprocess ...) stays, and
+    so does code with a `$(` or a backtick in it, which the shell runs. The wide reading and the path-names check still read the whole text."""
+    def blank(m):
+        body = m.group(2)[1:-1]
+        if "$(" in body or "`" in body or _code_commands(body) or _PYTHON_STARTS_A_PROGRAM.search(body):
+            return m.group(0)  # the shell runs a substitution inside double quotes; the code may start a program
+        return m.group(1) + "''"
+    return _INLINE_PYTHON.sub(blank, text)
+
+
 _SEARCH_WORD = re.compile(r"\b(?:grep|egrep|fgrep|zgrep|rg|ag|ack|fd|fdfind|find|tree|du|ls|locate|plocate|mlocate)\b")
 
 
@@ -3834,6 +3849,8 @@ def evaluate(payload, paths=None):
             # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
             # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
             unread = _strip_heredocs(unread, python_only=True, plain_data=True)
+            # The code of a plain `python3 -c "..."` is that program's text, as a plain heredoc's body is: `'/'` in `x.split('/')` is no root for a `grep -r` beside it.
+            unread = _blank_plain_inline_python(unread)
             groups = _command_word_groups(unread)
             # Automated review of 785b66a: the name is looked for with the quotes, backslashes and $ { } taken out (TAR_O''PTIONS=...), and a name built at run time
             # (export $a$b=..., eval) counts as TAR_OPTIONS, so a tar there stays a search.
