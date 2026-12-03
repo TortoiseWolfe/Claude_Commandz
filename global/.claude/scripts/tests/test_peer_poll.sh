@@ -368,7 +368,7 @@ check "peer handler prompt: order delivery rule, confirm text, outside text neve
 mkdir -p "$T/ls"; cp "$D/lane_send.sh" "$T/ls/"; printf '#!/usr/bin/env bash\necho "LANE.SH $*"\n' >"$T/ls/lane.sh"; chmod +x "$T/ls/lane_send.sh" "$T/ls/lane.sh"
 check "lane_send.sh passes a plain order as lane.sh --send <name> <text>" \
   '[ "$("$T/ls/lane_send.sh" rec-137 "stop at 7 PM ET")" = "LANE.SH --send rec-137 stop at 7 PM ET" ]'
-for bad in "--recycle|go" "-x|go" "a b|go" "rec-137|/clear" "rec-137|!rm x" "rec-137|--model opus" "rec-137|" "rec-137|two
+for bad in "--recycle|go" "-x|go" "a b|go" "rec-137|/clear" "rec-137|!rm x" "rec-137|--model opus" "rec-137|" "rec-137|#note" "rec-137|@file" "rec-137|&bg" "rec-137|?help" "rec-137| leading space" "rec-137| nbsp start" "rec-137|two
 lines"; do
   check "lane_send.sh refuses [${bad%%|*}] [${bad#*|}]" '! "$T/ls/lane_send.sh" "${bad%%|*}" "${bad#*|}" >/dev/null 2>&1'
 done
