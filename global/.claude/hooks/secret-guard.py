@@ -1717,7 +1717,7 @@ _ECHO_SHADOW_ARGS = re.compile(ECHO_SHADOW.pattern.replace(r"|\bsource\b", "").r
 _SET_WORD = re.compile(r"(?<![\w.-])set(?=[\s<>$]|$)")
 _SET_KEYWORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "time", "in"})
 _SET_ASSIGN = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
-_SET_REDIR = re.compile(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<<-?<?|>_|<_|>&|<&|&>>?|>\||<>)")  # >_ and <_ are >& <& >| <| after the rewrite below
+_SET_REDIR = re.compile(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<(?!<)|<<-?<?|>_|<_|>&|<&|&>>?|>\||<>)")  # >_ and <_ are >& <& >| <| after the rewrite below
 
 
 def _set_builtin(cmd):
@@ -1756,8 +1756,8 @@ def _set_builtin(cmd):
             elif _SET_REDIR.match(w) or re.match(r"\d*(?:[<>]|&>)", w):
                 i += 1  # >f, 2>&1, <<<x
             else:
-                if w == "" or "$" in w:
-                    return True  # a command word that may expand to nothing ($x set): set is then the command
+                if w == "" or re.search(r"[$*?]", w):
+                    return True  # a command word that may expand to nothing or to eval/builtin ($x set, * set where a file is named eval): set is then the command
                 break
         if i < len(words) and re.fullmatch(r"set(?:[<>$].*)?", words[i], re.S):
             return True
