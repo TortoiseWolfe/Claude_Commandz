@@ -828,8 +828,14 @@ def _plain_last_segment(prefix):
             return None
         elif c in "'\"":
             q = c
-        elif c == "#" and (i == 0 or prefix[i - 1] in " \t\n;&|("):
+        elif prefix.startswith(("$[", "((", "[["), i):
+            return None  # arithmetic and test words are balanced units, and a # in them is not a comment (security notice on 840c054)
+        elif c == "#" and not (i == 0 or prefix[i - 1] in " \t\n;&|("):
+            return None  # a # inside a word, or right after ) } ]: it may start a comment (`(true)#`) or be part of a word; this scan cannot tell, so no stripping
+        elif c == "#":
             nl = prefix.find("\n", i)
+            if any(x in prefix[i:] if nl < 0 else x in prefix[i:nl] for x in "'\"`$(){}[]\\"):
+                return None  # a comment that holds a quote or a bracket may be no comment in a construct this scan does not read: no stripping
             i = len(prefix) if nl < 0 else nl - 1  # the newline itself is read next, as a separator
         elif c in ";&|\n":
             start = i + 1
