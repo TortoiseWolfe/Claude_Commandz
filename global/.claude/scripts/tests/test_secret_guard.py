@@ -7848,6 +7848,52 @@ class RuleGPythonInForLoop(Base):
         self.run_in(run)
 
 
+class RuleGTestCommandInSubstitution(Base):
+    """Hub refusal 22, 4 Dec 2026: a sha256 compare of the live hooks, `a=$(sha256sum ..)` ... `echo "$([ "$a" = "$b" ] && echo MATCH)"` after a cd. The `[` right after
+    the `(` of a substitution was read as an array subscript, so the variables of the same text counted as names a built-up arithmetic could assign, and the cd then left
+    every relative word unplaced. A `[` after a `(` that is not an assignment's (z=( , z+=( ) and followed by a space is the test command, which takes its words as text.
+    Every real subscript and the -v and -R tests (which read a name and its subscript) keep the strict reading."""
+    CMP = 'cd ~/repos/x && a=$(sha256sum ~/.claude/hooks/y | cut -c1-12); b=$(sha256sum z | cut -c1-12); echo "$h live=$a main=$b $([ "$a" = "$b" ] && echo MATCH || echo DIFFERS)"'
+    REAL = ("cd ~/repos/.worktrees/R--install-main 2>/dev/null && git fetch -q origin main && for h in secret-guard.py sound-gate-guard.py; do "
+            "a=$(sha256sum ~/.claude/hooks/$h 2>/dev/null | cut -c1-12); b=$(git show origin/main:global/.claude/hooks/$h 2>/dev/null | sha256sum | cut -c1-12); "
+            "echo \"$h live=$a main=$b $([ \"$a\" = \"$b\" ] && echo MATCH || echo DIFFERS)\"; done; "
+            "stat -c '%y %n' ~/.claude/hooks/secret-guard.py ~/.claude/hooks/sound-gate-guard.py | cut -c1-16,36-")
+
+    def run_in(self, fn):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                fn()
+
+    def test_the_refused_call_passes(self):
+        self.run_in(lambda: self.allowed(self.REAL))
+
+    def test_a_test_command_in_a_substitution_is_not_a_subscript(self):
+        def run():
+            self.allowed(self.CMP)
+            self.allowed('a=$(x); cd ~/repos/y; echo "$([ -f "$a" ] && echo yes)"')
+            self.allowed('a=$(x); cd ~/repos/y; ( [ "$a" = b ] ) && echo ok')
+            self.assertFalse(sg._arith_builds_name('a=$(x); echo "$([ "$a" = "$b" ] && echo MATCH)"'))
+        self.run_in(run)
+
+    def test_a_real_subscript_still_counts(self):
+        def run():
+            self.assertTrue(sg._arith_builds_name('a=$(x); x[$a]=1'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); (( x[$a] = 1 ))'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); z=([$a]=0)'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); z=([ $a ]=0)'))  # a space inside an assignment's own parentheses is still an index
+            self.assertTrue(sg._arith_builds_name('a=$(x); z+=([ $a ]=0)'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); echo "$([ -v x[$a] ] && echo SET)"'))
+        self.run_in(run)
+
+    def test_the_rest_of_the_command_keeps_its_reading(self):
+        def run():
+            self.blocked(self.CMP + "; cat ~/.config/afa/gmail/token.json", "G")
+            self.blocked(self.CMP + "; shopt -s dotglob; cat ~/.config/afa/g*/*.json", "G")
+            self.blocked('a=$(x); cd ~/repos/y; x=([ $a ]=1); cat ~/.config/*/gm*/token.json', "G")
+            self.blocked('a=$(x); cd ~/repos/y; echo "$([ -v x[$a] ] && echo SET)"; cat ~/.config/afa/gmail/token.json', "G")
+        self.run_in(run)
+
+
 class _TempHome(Base):
     """A made-up HOME: repos/Svc/.env (made-up names, no real value), a lane folder, the afa folder with a token file, and many lane notes."""
     NOTES = 788

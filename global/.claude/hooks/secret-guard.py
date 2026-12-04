@@ -5633,6 +5633,11 @@ def _arith_contexts(t, mode=(False, False)):
             k += 1
         return t[start:k]
     for m in re.finditer(r"(?<=[\w}(])\[", t):  # an array subscript, with a nested [ ] or ${..} inside it read whole
+        # Hub refusal 22 (4 Dec 2026, a sha256 compare of the live hooks): the `[` right after a `(` that does not close an assignment (z=( , z+=( ) is the test command
+        # at the start of a command, $([ "$a" = "$b" ] && echo MATCH), ( [ .. ] ), <( [ .. ] ): it is followed by a space, takes its words as text and never evaluates them
+        # as arithmetic (-v and -R, which read a name and its subscript, are read below). The compound assignment's own [idx]=value is found by the next loop
+        if m.start() > 0 and t[m.start() - 1] == "(" and not t[:m.start() - 1].endswith("=") and t[m.end():m.end() + 1] in (" ", "\t"):
+            continue
         out.append(balanced(m.end(), "[", "]"))
     for m in re.finditer(r"(?<=[(\s])\[(?=[^\]\[]*\]=)", t):  # a subscript in a compound assignment: z=( [$x]=0 )
         out.append(balanced(m.end(), "[", "]"))
