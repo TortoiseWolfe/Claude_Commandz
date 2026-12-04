@@ -1859,6 +1859,28 @@ def bash_hits(command, cwd, paths):
     return _info_hit(info, cwd, paths, stripped)
 
 
+# python must be the command word: at the start of the text, after ; & | ( or a newline, or after do / then / else. `grep -r x python3 -c "/"` has python3 as an argument of grep.
+_INLINE_PYTHON = re.compile(r"""(?:^|(?<=[;&|(\n])|(?<=\bdo)|(?<=\bthen)|(?<=\belse))([ \t]*python[\d.]*(?:[ \t]+-[BEIOsSuvx]+)*[ \t]+-c[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*')""", re.M)
+# Text that can make the word python3 mean something else (a function, an alias, a changed PATH): then nothing is blanked.
+# Fails toward the old reading (more refusals): any PATH assignment form (PATH=, PATH+=, export, declare), a sourced file (source, a leading dot), shopt, declare, typeset.
+_REBINDS_A_COMMAND_NAME = re.compile(r"\balias\b|\bfunction\b|\(\s*\)|\bPATH\s*\+?=|\b(?:BASH_ENV|ENV)\s*\+?=|\bBASH_FUNC_|\bhash\b|\benable\b|\beval\b|\bcommand_not_found"
+                                     r"|\b(?:source|shopt|declare|typeset)\b|(?:^|[;&|(\n]|\b(?:do|then|else))[ \t]*\.[ \t]+\S")
+
+
+def _blank_plain_inline_python(text):
+    """`text` with the code of every plain `python3 [-I -B ...] -c "..."` emptied, so a word in it (`x.split('/')`) is not read as a root a recursive search
+    walks. Same test as a plain heredoc (_python_reads_its_heredoc): code that names a way to start another program (os.system, subprocess ...) stays, and
+    so does code with a `$(` or a backtick in it, which the shell runs. The wide reading and the path-names check still read the whole text."""
+    if _REBINDS_A_COMMAND_NAME.search(text):
+        return text
+    def blank(m):
+        body = m.group(2)[1:-1]
+        if "$(" in body or "`" in body or _code_commands(body) or _PYTHON_STARTS_A_PROGRAM.search(body):
+            return m.group(0)  # the shell runs a substitution inside double quotes; the code may start a program
+        return m.group(1) + "''"
+    return _INLINE_PYTHON.sub(blank, text)
+
+
 _SEARCH_WORD = re.compile(r"\b(?:grep|egrep|fgrep|zgrep|rg|ag|ack|fd|fdfind|find|tree|du|ls|locate|plocate|mlocate)\b")
 
 
@@ -3335,6 +3357,8 @@ def _literal_chdir_folders(seg, words, here):
 
 
 _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "nohup")
+# A path written in full and in plain letters: it starts a word (after a space, a quote or `=`) with `/` and holds no expansion, wildcard, quote or space.
+_ABSOLUTE_LITERAL_PATH = re.compile(r"(?<![^\s'\"=])/[^\s$`*?\[\]{}()'\"\\;|&<>]+")
 
 
 def _list_read_by_relative_name(command, cwd, files):
@@ -3378,8 +3402,12 @@ def _list_read_by_relative_name(command, cwd, files):
             continue  # `ls -la no-ai-paths.txt` after a cd: a listing, a size or a hash, as the plain form is allowed
         if words[0] in _FIND_PROGRAMS:
             continue  # its words are name patterns (`find -name '*.py'`), not files it reads; -exec, -delete and the like are the write check's
+        # A file's own name written with no folder part means "the file in the folder the shell is in". A literal absolute path (`cp /repo/wt/no_ai_wall.py /tmp/x.py`)
+        # names its folder itself, and the word check below judges it exactly (normalised, symlinks resolved), so it is not read as a bare name here (item 7, 2 Dec 2026:
+        # the copy of a repo file with the wall's file name was refused whenever a quoted script in the same command held a `cd`).
+        bare = _ABSOLUTE_LITERAL_PATH.sub(" ", seg)
         for folder in seg_here:
-            if any(os.path.basename(f) in seg and os.path.dirname(os.path.normpath(f)) == folder for f in files):
+            if any(os.path.basename(f) in bare and os.path.dirname(os.path.normpath(f)) == folder for f in files):
                 hit = True
             # every word, the first too: the reader drops a redirect sign, so `<afa/x cat` and `exec <f` start with the file and not the program
             for w in words:
@@ -3834,6 +3862,8 @@ def evaluate(payload, paths=None):
             # in one of its strings is not a search. bash_hits above already reads what such a program starts (_code_commands) and the roots it names.
             # That list of ways to start a program is best effort, not a proof: os.__dict__['sys'+'tem'], vars(os) and exec(var) get through it.
             unread = _strip_heredocs(unread, python_only=True, plain_data=True)
+            # The code of a plain `python3 -c "..."` is that program's text, as a plain heredoc's body is: `'/'` in `x.split('/')` is no root for a `grep -r` beside it.
+            unread = _blank_plain_inline_python(unread)
             groups = _command_word_groups(unread)
             # Automated review of 785b66a: the name is looked for with the quotes, backslashes and $ { } taken out (TAR_O''PTIONS=...), and a name built at run time
             # (export $a$b=..., eval) counts as TAR_OPTIONS, so a tar there stays a search.
