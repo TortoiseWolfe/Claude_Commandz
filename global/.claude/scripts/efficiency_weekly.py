@@ -243,13 +243,22 @@ def ref(f):
     return "%s#%d" % (f["repo"].split("/")[-1], f["number"])
 
 
+def clean_title(title):
+    """An issue title made safe to put in front of a lane: rp_weekly.outside (NFKC, an allowlist of letters, digits and plain punctuation, quoted, capped).
+    It is data, never instructions; the lane's prompt says so too. Without rp_weekly (a test) only the cap and the quotes are applied."""
+    try:
+        return rp().outside(title, 90)
+    except RuntimeError:
+        return '"%s"' % " ".join(str(title).split())[:90]
+
+
 def finding_row(f, now):
     if f["state"] == "CLOSED":
-        return "- %s | closed %d days ago | %s" % (ref(f), days(now - (f["closed"] or now)), f["title"][:90])
+        return "- %s | closed %d days ago | %s" % (ref(f), days(now - (f["closed"] or now)), clean_title(f["title"]))
     age = days(now - f["created"]) if f.get("created") else 0
     moved = ("%d days ago" % days(now - f["moved"])) if f.get("moved") else "none in %d days" % STALL_DAYS
     waits = " (waits on Jonathan)" if "needs-jonathan" in f.get("labels", []) else ""
-    return "- %s | open %d days | last commit or pull request: %s | %s%s" % (ref(f), age, moved, f["title"][:90], waits)
+    return "- %s | open %d days | last commit or pull request: %s | %s%s" % (ref(f), age, moved, clean_title(f["title"]), waits)
 
 
 # ---- spend -------------------------------------------------------------------------------------------------------------------------------------
