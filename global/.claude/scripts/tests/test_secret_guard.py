@@ -7956,6 +7956,9 @@ class RuleGCommentWithApostrophe(Base):
         self.assertIsNone(sg._real_comment_lines("echo ${x:-1} # a"))
         self.assertIsNone(sg._real_comment_lines("cat <<EOF\n# a\nEOF"))  # an unquoted heredoc word: expanded
         self.assertIsNone(sg._real_comment_lines("cat <<'EOF'x\n# a\nEOF"))  # more word text stuck to the closing quote: not the word EOF
+        self.assertIsNone(sg._real_comment_lines("cat <<'EOF'.x\n# a\nEOF"))  # <<'EOF'.x is the word EOF.x (security review of the commit)
+        self.assertIsNone(sg._real_comment_lines("cat <<'EOF'-x\n# a\nEOF"))
+        self.assertEqual(sg._real_comment_lines("cat <<'EOF'>f\n# a\nEOF\n# b"), ["# b"])  # an operator after the word is fine
         self.assertEqual(sg._real_comment_lines("cat <<<'x' # b"), ["# b"])  # a here-string is no heredoc
         self.assertFalse(sg._all_copies_are_comments("# it's", "# it's\necho '\n# it's; ls"))  # a copy that bash does not read as a comment
         self.assertTrue(sg._all_copies_are_comments("# it's", "# it's\nls"))

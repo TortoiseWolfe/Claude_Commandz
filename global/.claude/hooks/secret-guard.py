@@ -1452,8 +1452,8 @@ def _real_comment_lines(cmd):
             i, at_word = i + 3, False
         elif c == "<" and cmd.startswith("<<", i):
             m = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n$`\\]+)\")").match(cmd, i)
-            if not m or re.match(r"[\w'\"]", cmd[m.end():m.end() + 1]):
-                return None  # an unquoted heredoc word, or one with more word text stuck to its closing quote: its body is expanded, so it is not read here
+            if not m or (m.end() < n and cmd[m.end()] not in " \t\n;&|<>()"):
+                return None  # an unquoted heredoc word, or one with anything but a blank or an operator after its closing quote (<<'EOF'.x is the word EOF.x): its body is expanded, so it is not read here
             pending.append((m.group(2) or m.group(3), bool(m.group(1))))
             i, at_word = m.end(), False
         elif c == "\n":
