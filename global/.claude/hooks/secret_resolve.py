@@ -796,6 +796,8 @@ def _cmd_reader(name, args, ctx, cmd):
         ctx.check_real(ctx.cwd, True, "the folder %s searches by default" % name)
     if name == "ls" and not pos:
         ctx.check_real(ctx.cwd, False, "the folder ls lists")
+    if name == "uniq" and len(pos) > 1:
+        raise Bail("uniq with an output operand writes that file")
     for w in pos:
         _strict_paths(w, ctx, recursive=recursive, why=name, write=writes)
 
@@ -1167,11 +1169,21 @@ def _analyze(cmds, ctx):
     if has_cd and any(c.op in ("||", "|") for c in cmds):
         raise Bail("a cd beside || or a pipe: it may or may not run, so a relative word could mean either folder")
     prev_pipe = False
+    prev_op, prev_name = ";", None
     for c in cmds:
-        if has_cd and c.words and c.words[0].literal() == "cd" and (c.op == "|" or prev_pipe):
+        name = c.words[0].literal() if c.words else None
+        if has_cd and name == "cd" and (c.op == "|" or prev_pipe):
             raise Bail("a cd inside a pipeline")
+        # A command that changes what later words mean (a cd, an export, a bare assignment) must be one that surely runs in this shell: not after && or ||
+        # (the left side decides whether it runs) and not inside a pipeline or in the background (a subshell). `cd A && cd B` is the one chain read, since a
+        # cd that cannot run ends the whole && list and A was found to exist. (review of 4 Dec 2026, items 1 and 2)
+        if not c.words or name in ("cd", "export"):
+            chained = prev_op == "&&" and name == "cd" and prev_name == "cd"
+            if (prev_op in ("&&", "||", "|", "&") and not chained) or c.op in ("|", "&"):
+                raise Bail("a cd, export or assignment that may not run in this shell (after &&, ||, in a pipe or in the background)")
         _command(c, ctx)
         prev_pipe = c.op == "|"
+        prev_op, prev_name = c.op, name
 
 
 def _check_scripts(ctx):

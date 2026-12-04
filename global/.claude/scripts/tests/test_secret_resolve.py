@@ -238,6 +238,34 @@ class NotProved(FakeHome):
         self.not_proved("cd ~/.config/afa/gmail | cat token.json")
         self.not_proved("cd ~/.config/afa/gmail & cat token.json")
 
+    def test_a_cd_after_and_or_a_pipe_may_not_run(self):
+        # review of 4 Dec 2026, item 2: `false && cd X; cat token.json` leaves the shell where it was, so the relative word means the other folder
+        self.not_proved("false && cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("false || cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("echo | cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("true && cd ~/repo && true; cat token.json", cwd=self.folder)
+        self.proved("cd ~/repo && cat notes.md")
+        self.proved("cd ~/repo; cat notes.md")
+        self.proved("cd ~/repo && cd ~/repo && cat notes.md")
+
+    def test_an_assignment_that_may_not_run_or_runs_in_a_subshell_sets_nothing_known(self):
+        # review of 4 Dec 2026, item 1: the walk must not read `false && D=x` as a D that holds x, nor `echo | D=x` as a D set in this shell
+        self.not_proved("D=~/.config/afa; false && D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; true || D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; echo | D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; false && export D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; echo | export D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; D=x | cat; cat $D/gmail/token.json")
+        self.proved("D=repo; E=notes.md; cat ~/$D/$E")
+        self.proved("D=~/repo && cat $D/notes.md")
+
+    def test_a_reader_with_an_output_operand_is_not_read(self):
+        # review of 4 Dec 2026, item 3: `uniq IN OUT` writes OUT
+        self.not_proved("uniq notes.md out")
+        self.not_proved("uniq -c notes.md ~/.claude/scripts/report_line.py")
+        self.proved("uniq notes.md")
+        self.proved("uniq -c notes.md")
+
     def test_dangerous_options_of_known_commands(self):
         self.not_proved("sort -o out notes.md")
         self.not_proved("sort --output=out notes.md")
