@@ -16,7 +16,7 @@ this hook. Reading any of them with the Read tool stays allowed.
 Bash is refused when the command:
   - contains either list file's name, anywhere, also when quotes or backslashes are
     written inside the name;
-  - has a word that resolves to a list file or to the installed copy of this hook. A word
+  - has a word that resolves to a list file. A word
     is read the way a shell reads it (quotes and backslashes taken out, so a path glued
     from quoted pieces is one word) and is resolved against the session's folder and
     against every folder the command changes into (cd, pushd, -C), with ~, $HOME, ".."
@@ -49,8 +49,10 @@ Bash is refused when the command:
     links or re-permissions it.
 A verb counts however it is written: rm, /bin/rm, ./rm, \\rm or "rm".
 
-The installed merge scripts ~/.claude/scripts/lane_merge.py, merge_gate.py and sound_yes.py are protected the same way
-(the allow rule runs lane_merge.py unasked, so a session may not rewrite it or what it loads), by an allowlist, not a list of
+The installed merge scripts ~/.claude/scripts/lane_merge.py, merge_gate.py and sound_yes.py, and this hook's own installed copy
+~/.claude/hooks/list-file-guard.py, are protected the same way (the allow rule runs lane_merge.py unasked, so a session may not
+rewrite it or what it loads; a read-only look at the hooks folder, "ls ~/.claude/hooks | grep x" or "grep -l x ~/.claude/hooks/*.py",
+is a read and passes, 4 Dec 2026), by an allowlist, not a list of
 writing verbs. They are refused for Write/Edit. In Bash, a command part that has a word resolving to one (any spelling,
 symlink, wildcard, folder change) passes only as (a) a run: "python3 -I" for all three (without -I the scripts folder is
 first on sys.path, and a planted fnmatch.py or json.py there would run inside merge_gate.py or sound_yes.py);
@@ -148,6 +150,7 @@ CONFIG = os.path.join(HOME, ".config")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
 HOOKS = os.path.join(HOME, ".claude", "hooks")
 SCRIPTS = os.path.join(HOME, ".claude", "scripts")
+SELF = os.path.join(HOOKS, "list-file-guard.py")
 PROTECTED = (
     os.path.join(AFA, "merge-repos.txt"),
     os.path.join(AFA, "own-review-repos.txt"),
@@ -157,9 +160,12 @@ PROTECTED = (
     os.path.join(SCRIPTS, "lane_merge.py"),
     os.path.join(SCRIPTS, "merge_gate.py"),
     os.path.join(SCRIPTS, "sound_yes.py"),
+    # This hook's own installed copy is protected the same way, by the same allowlist: written, moved, linked or run any way but
+    # "python3 -I" it is refused, but cat, grep, ls and the other readers may look at it (4 Dec 2026, hub job: a read-only ls of the
+    # hooks folder and a grep -l over its .py files was refused as "the installed copy of list-file-guard.py; a session may not change it").
+    SELF,
 )
 MERGE_SCRIPTS = frozenset(PROTECTED[3:])
-SELF = os.path.join(HOOKS, "list-file-guard.py")
 # Names refused anywhere in a command: the list files only. A script's name may be read, run or searched for.
 BASE_NAMES = tuple(os.path.basename(p) for p in PROTECTED if p not in MERGE_SCRIPTS)
 SCRIPT_NAMES = frozenset(os.path.basename(p) for p in MERGE_SCRIPTS)
@@ -264,7 +270,7 @@ def forms(path):
 
 
 def reason_for(what):
-    if what == "self":
+    if what == "self" or what == os.path.basename(SELF):
         return (
             "BLOCKED: this is the installed copy of list-file-guard.py; a session may not change it. "
             "A person copies hooks in a plain terminal."
@@ -305,7 +311,7 @@ def check_path(tool_input):
         return None
     lexical = os.path.abspath(os.path.expanduser(raw))
     real = realpath(lexical)
-    for protected in PROTECTED + (SELF,):
+    for protected in PROTECTED:
         if lexical == os.path.abspath(protected) or real == realpath(protected):
             return "self" if protected == SELF else os.path.basename(protected)
     return None
@@ -627,8 +633,6 @@ def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False, scr
                     continue
                 if could_name(regexes, protected):
                     return os.path.basename(protected)
-            if could_name(regexes, SELF):
-                return "self"
             if afa_verb and could_name(regexes, AFA):
                 return ".config/afa"
             if parent_verb and could_name(regexes, CONFIG):
@@ -654,8 +658,6 @@ def check_word(word, bases, afa_verb, parent_verb, is_cd_target, dots=False, scr
             linked = hard_link_name(real)
             if linked:
                 return linked
-        if real == realpath(SELF) or path == os.path.abspath(SELF):
-            return "self"
         if is_cd_target or (lexical_only and path not in (AFA, CONFIG, HOOKS, SCRIPTS, CLAUDE_DIR)):
             continue
         if afa_verb and (real == realpath(AFA) or path == AFA):
@@ -1042,7 +1044,9 @@ def check_part(part, bases, dots):
     tokens = [QUOTES.sub("", t) for t in part.split()]
     commands = commands_in(tokens)
     named = None
-    for word in words_of(part):
+    # The words as written, and again with the quotes and backslashes taken out the way a shell does, so a path glued
+    # from quoted pieces (~/.claude/"hooks"/list-file-guard.py) names the same file as the plain one.
+    for word in words_of(part) + words_of(QUOTES.sub("", part)):
         named = script_named(word, bases, dots)
         if named:
             break

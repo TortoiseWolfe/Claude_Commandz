@@ -2,6 +2,7 @@
 """Read-only Swarm status through Portainer: services, replicas, failing tasks. Never credentials.
 
     portainer_status.py --env <repo>/.env --prefix PORTAINER [--match REGEX]
+    portainer_status.py --env <repo>/.env --prefix PORTAINER --nodes [--match REGEX]   # node sizes, GET only
 
 Loads <PREFIX>_URL/_USER/_PASSWORD/_ENDPOINT_ID inside this process (never printed or put on a
 command line). One POST to /api/auth for a session token, then GET requests only. Prints service
@@ -56,6 +57,89 @@ def call(method, url, token=None, body=None):
         return e.code, None
 
 
+def node_rows(nodes, tasks):
+    """Counts, names and sizes only: one dict per Swarm node. No labels, no addresses, no env."""
+    running = {}
+    for t in tasks:
+        if (t.get("Status") or {}).get("State") == "running":
+            running[t.get("NodeID")] = running.get(t.get("NodeID"), 0) + 1
+    rows = []
+    for n in nodes:
+        desc = n.get("Description") or {}
+        res = desc.get("Resources") or {}
+        generic = []
+        for g in res.get("GenericResources") or []:
+            spec = g.get("NamedResourceSpec") or g.get("DiscreteResourceSpec") or {}
+            generic.append(f"{spec.get('Kind', '?')}={spec.get('Value', '?')}")
+        rows.append({
+            "hostname": desc.get("Hostname", "?"),
+            "role": (n.get("Spec") or {}).get("Role", "?"),
+            "availability": (n.get("Spec") or {}).get("Availability", "?"),
+            "state": (n.get("Status") or {}).get("State", "?"),
+            "cpus": round((res.get("NanoCPUs") or 0) / 1e9, 2),
+            "mem_gib": round((res.get("MemoryBytes") or 0) / 2 ** 30, 1),
+            "generic": generic,
+            "running_tasks": running.get(n.get("ID"), 0),
+        })
+    return sorted(rows, key=lambda r: r["hostname"])
+
+
+def _gib(b):
+    return "none" if not b else f"{b / 2 ** 30:.2f} GiB"
+
+
+def _cpu(n):
+    return "none" if not n else f"{n / 1e9:g} CPU"
+
+
+def service_placement(services, tasks, nodes, rx):
+    """For services matching rx: the node each running task sits on and its CPU and memory limits
+    and reservations (numbers only). Nothing else of the service spec is read out."""
+    host = {n.get("ID"): (n.get("Description") or {}).get("Hostname", "?") for n in nodes}
+    out = []
+    for s in services:
+        name = s["Spec"]["Name"]
+        if not rx.search(name):
+            continue
+        res = (s["Spec"].get("TaskTemplate") or {}).get("Resources") or {}
+        lim, rsv = res.get("Limits") or {}, res.get("Reservations") or {}
+        where = sorted(host.get(t.get("NodeID"), "?") for t in tasks
+                       if t.get("ServiceID") == s["ID"] and (t.get("Status") or {}).get("State") == "running")
+        out.append((name, where,
+                    f"limit {_cpu(lim.get('NanoCPUs'))} / {_gib(lim.get('MemoryBytes'))}, "
+                    f"reserved {_cpu(rsv.get('NanoCPUs'))} / {_gib(rsv.get('MemoryBytes'))}"))
+    return sorted(out)
+
+
+def show_nodes(a):
+    """GET only: /nodes, /tasks and (for --match) /services."""
+    c = read_env(a.env, a.prefix)
+    base = c["URL"].rstrip("/")
+    st, auth = call("POST", base + "/api/auth", body={"username": c["USER"], "password": c["PASSWORD"]})
+    if st != 200 or not auth or "jwt" not in auth:
+        print(f"__PORTAINER=error__ auth HTTP {st}")
+        return 1
+    tok, ep = auth["jwt"], c["ENDPOINT_ID"]
+    d = f"{base}/api/endpoints/{ep}/docker"
+    st1, nodes = call("GET", d + "/nodes", tok)
+    st2, tasks = call("GET", d + "/tasks", tok)
+    st3, services = call("GET", d + "/services", tok)
+    if st1 != 200 or st2 != 200 or st3 != 200:
+        print(f"__PORTAINER=error__ nodes HTTP {st1}, tasks HTTP {st2}, services HTTP {st3}")
+        return 1
+    rows = node_rows(nodes, tasks)
+    print(f"__PORTAINER=ok__ {len(rows)} nodes")
+    for r in rows:
+        gen = ",".join(r["generic"]) or "none"
+        print(f"{r['hostname']}  role {r['role']}  {r['availability']}/{r['state']}  "
+              f"cpus {r['cpus']:g}  mem {r['mem_gib']:g} GiB  generic {gen}  running tasks {r['running_tasks']}")
+    if a.match != ".":
+        rx = re.compile(a.match, re.I)
+        for name, where, sizes in service_placement(services, tasks, nodes, rx):
+            print(f"service {name}  on {','.join(where) or 'no running task'}  {sizes}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", required=True)
@@ -66,7 +150,12 @@ def main(argv=None):
     ap.add_argument("--since", type=int, default=0, help="unix seconds; only logs after this")
     ap.add_argument("--force-rerun", metavar="SERVICE",
                     help="WRITE: re-run one allowlisted one-shot staging service (ForceUpdate+1)")
+    ap.add_argument("--nodes", action="store_true",
+                    help="READ: every Swarm node (hostname, role, CPUs, memory, generic resources, running task count); "
+                         "with --match REGEX also where matching services run and their CPU/memory limits")
     a = ap.parse_args(argv)
+    if a.nodes:
+        return show_nodes(a)
     if a.force_rerun:
         return force_rerun(a)
     if a.logs:
