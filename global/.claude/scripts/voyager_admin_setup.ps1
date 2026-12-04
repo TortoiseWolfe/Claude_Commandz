@@ -40,9 +40,13 @@ if (Test-Path $Root) { Stop-Here "$Root already exists (a standard user may have
 if (-not (Test-Path $Sshd)) { Stop-Here "$Sshd not found" }
 if (-not (Test-Path $PublicKeyFile)) { Stop-Here "key file $PublicKeyFile not found" }
 $keyLines = @(Get-Content -LiteralPath $PublicKeyFile | Where-Object { $_.Trim() -ne '' })
-if ($keyLines.Count -ne 1 -or $keyLines[0] -notmatch '^ssh-ed25519 [A-Za-z0-9+/=]+( [^\r\n]*)?$') { Stop-Here 'the key file must hold exactly one ssh-ed25519 public key line' }
-$fp = (& $Keygen -l -E sha256 -f $PublicKeyFile) -join ' '
-if ($fp -notmatch [regex]::Escape($ExpectedFingerprint)) { Stop-Here "key fingerprint is not $ExpectedFingerprint (got: $fp)" }
+if ($keyLines.Count -ne 1 -or $keyLines[0].Trim() -cnotmatch '^(ssh-ed25519) ([A-Za-z0-9+/]{1,200}={0,2})( [A-Za-z0-9@._-]{0,80})?$') { Stop-Here 'the key file must hold exactly one ssh-ed25519 public key line (comment: letters, digits, @ . _ - only)' }
+# The fingerprint is computed here, from the very text that will be written, so a file changed after this check cannot slip in.
+$keyText = $keyLines[0].Trim()
+$blob = [Convert]::FromBase64String(($keyText -split ' ')[1])
+$sha = [Security.Cryptography.SHA256]::Create().ComputeHash($blob)
+$fp = 'SHA256:' + [Convert]::ToBase64String($sha).TrimEnd('=')
+if ($fp -cne $ExpectedFingerprint) { Stop-Here "key fingerprint is not $ExpectedFingerprint (got: $fp)" }
 if (Get-LocalUser -Name 'nx01' -ErrorAction SilentlyContinue) { Stop-Here 'a local account nx01 already exists' }
 $sshdText = [IO.File]::ReadAllText($Sshd)
 if ($sshdText -notmatch '(?m)^[ \t]*AllowUsers[ \t]+delta[ \t]*\r?$') { Stop-Here 'the AllowUsers line is not exactly "AllowUsers delta"; edit by hand' }
@@ -67,11 +71,11 @@ Remove-Variable pw, bytes
 # voyager: nx01 may only look. inbox: list, create files, read and write the files it made; no delete, no subfolders.
 Icacls-Run @($Root, '/grant', 'nx01:(RX)')
 Icacls-Run @($Inbox, '/grant', 'nx01:(RD,WD,REA,RA,S)')
-Icacls-Run @($Inbox, '/grant', 'nx01:(OI)(IO)(RD,WD,AD,REA,WEA,RA,WA,S)')
+Icacls-Run @($Inbox, '/grant', '*S-1-3-0:(OI)(IO)(RD,WD,AD,REA,WEA,RA,WA,S)')   # CREATOR OWNER: on a new file this becomes whoever made it, so nx01 touches only its own files
 Icacls-Run @($Inbox, '/grant', '*S-1-3-4:(OI)(CI)(R)')   # OWNER RIGHTS read-only: a file's owner cannot change its ACL
 
 # 4. The key, owned by Administrators; nx01 can read it, never write it
-$line = 'restrict,from="' + $SenderAddress + '" ' + $keyLines[0]
+$line = 'restrict,from="' + $SenderAddress + '" ' + $keyText
 [IO.File]::WriteAllText($KeyFile, $line + "`r`n", (New-Object Text.UTF8Encoding $false))
 Icacls-Run @($KeyFile, '/setowner', 'Administrators')
 Icacls-Run @($KeyFile, '/inheritance:r')
@@ -117,7 +121,12 @@ if (Test-Path 'C:\voyager-bootstrap') {
         Icacls-Run @('C:\voyager-bootstrap', '/setowner', 'Administrators')
         Icacls-Run @('C:\voyager-bootstrap', '/inheritance:r')
         Icacls-Run @('C:\voyager-bootstrap', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
-        Write-Host 'C:\voyager-bootstrap is locked.'
+        # Children keep their own entries (some give any signed-in user write): reset them to inherit from the locked folder, then own them.
+        Icacls-Run @('C:\voyager-bootstrap\*', '/reset', '/T', '/C')
+        Icacls-Run @('C:\voyager-bootstrap', '/setowner', 'Administrators', '/T', '/C')
+        $open = @(Get-ChildItem -LiteralPath 'C:\voyager-bootstrap' -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { (Get-Acl -LiteralPath $_.FullName).Owner -notmatch 'Administrators|SYSTEM' })
+        if ($open.Count -gt 0) { Write-Host "WARNING: $($open.Count) items under C:\voyager-bootstrap are not owned by Administrators or SYSTEM; look at them by hand" -ForegroundColor Yellow }
+        else { Write-Host 'C:\voyager-bootstrap is locked, children included.' }
     }
 }
 
