@@ -3,3 +3,4 @@
 # When a fix lands the case starts passing, the test fails, and the line is removed.
 # Issue 0 means no issue is filed yet.
 guard-redesign-1 459
+guard-redesign-5 479
