@@ -7521,16 +7521,12 @@ class RuleBTextEditHeredoc(Base):
             os.makedirs(os.path.join(home, ".claude", "state", "lanes", "x"))
             os.makedirs(os.path.join(home, "repos", "r", ".claude"))
             for f in (os.path.join(home, ".claude", self.SET), os.path.join(home, "repos", "r", ".claude", self.SET), os.path.join(home, ".claude", "state", "lanes", "x", "lock-steps.sh")):
-                open(f, "w").write("{}")
-            old = os.environ.get("HOME")
-            os.environ["HOME"] = home
-            try:
+                with open(f, "w") as fh:
+                    fh.write("{}")
+            # PATH is pinned to the system folders: a CI runner puts its own python3 (setup-python's toolcache) ahead of /usr/bin/python3, which the guard
+            # rightly reads as a possible plant (_path_shadows_tool) and then keeps the old strict answer (PR 485 CI, 4 Dec 2026)
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
                 run()
-            finally:
-                if old is None:
-                    os.environ.pop("HOME", None)
-                else:
-                    os.environ["HOME"] = old
 
     def test_the_refused_edit_passes(self):
         def run():
@@ -7538,6 +7534,20 @@ class RuleBTextEditHeredoc(Base):
                         "'for f in \"$HOME\"/repos/*/.claude/settings*.json; do'", "'ls -l \"$HOME/.claude/%s\"'" % self.SET, "'cat ~/.claude/%s'" % self.SET):
                 self.allowed(self.HEAD + "s=s.replace('a',%s)\ns=s.replace('b','c',1)\n" % new + self.TAIL)
             self.allowed(self.HEAD + "s=s.replace('~/.claude/%s','X')\n" % self.SET + self.TAIL)
+        self.in_home(run)
+
+    def test_a_python3_ahead_of_the_system_one_keeps_the_old_answer(self):
+        edit = self.HEAD + "s=s.replace('a','ls ~/.claude/%s')\n" % self.SET + self.TAIL
+        def run():
+            self.allowed(edit)
+            plant = os.path.join(os.environ["HOME"], "bin")
+            os.makedirs(plant)
+            for name in ("python3", "python"):
+                with open(os.path.join(plant, name), "w") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(os.path.join(plant, name), 0o755)
+            with mock.patch.dict(os.environ, {"PATH": plant + ":/usr/local/bin:/usr/bin:/bin"}):
+                self.blocked(edit, "B")
         self.in_home(run)
 
     def test_the_text_edit_test(self):
