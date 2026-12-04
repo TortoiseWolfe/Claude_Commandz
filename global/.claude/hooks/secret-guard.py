@@ -3118,7 +3118,10 @@ def _mask_substitutions(text):
 # after it, so the words after it are placed the usual way. Its word is read as the masker reads every word, and a here-string that feeds a shell is judged by the
 # callers that look for one (2 Dec 2026, fix (c): `cat <<< x` in front of echo "$(a)" "$(b)" made the masker give up, so OPTION_SETTER read `) $(b)` as a command
 # word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")
+# (a # inside a single-quoted word is text, not a comment: it is looked for in the text with those words taken out, _without_single_quoted, which gives the text back
+# whole whenever it cannot read the quotes with certainty; hub case, 4 Dec 2026, the sed script s|^## Done$|## Done\n- x| made the masker give up)
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|\$\{[^}]*[()]")
+_MASK_COMMENT = re.compile(r"(?:^|[\s;&|(])#")
 # An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
 # a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
 # taken for one, the substitutions of the whole command went unplaced, and a for-loop over $(git worktree list ... awk '{print $2}') followed by that
@@ -3161,7 +3164,7 @@ def _mask_quoted_substitutions(text, inners=None):
     None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
     span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
     real $( or backtick opens one. Each masked span's inside (outermost spans only) is appended to inners when a list is given."""
-    if _MASK_UNPLACED.search(text):
+    if _MASK_UNPLACED.search(text) or _MASK_COMMENT.search(_without_single_quoted(text)):
         return None
     if inners is None:
         inners = []
@@ -3316,6 +3319,54 @@ INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator r
 _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
 
 
+_SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
+
+
+def _outside_quotes_at(text, end):
+    """True when bash is outside every quote and every backslash escape at text[end], reading text[:end] from the start the way bash pairs quotes: a backslash outside
+    single quotes escapes the next character, a ' ends at the next ', a " ends at the next unescaped ". False as soon as it cannot tell: a $' or $" word, a backtick or a
+    ${ or $( (which read quotes by rules of their own) or a heredoc operator in front of the position, or a # that starts a comment outside every quote (it can hold a quote bash never reads)."""
+    before = text[:end]
+    if "$'" in before or '$"' in before or "`" in before or "${" in before or "$(" in before or "<<" in before:
+        return False
+    i = 0
+    while i < end:
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0 or j >= end:
+                return False
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < end and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            if i >= end:
+                return False
+            i += 1
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
+            return False  # a comment outside every quote: it can hold a quote bash never reads
+        else:
+            i += 1
+    return i == end
+
+
+def _without_sed_scripts(text):
+    """text with the inside of every single-quoted word that is only a sed substitution script (_SED_SUBSTITUTION, right after the word sed and its plain options) written
+    as underscores. What the script says (the word read, cp, tee in a replacement line) is sed's text: it starts no command and rebinds no name, so _INERT_UNSAFE does not
+    look at it (hub case, 4 Dec 2026: "read it back live" in a sed replacement kept every | of the script live, and the | in front of "$f" read as a pipe into a variable
+    command word). A script is blanked only where the text in front of its word sed leaves bash outside every quote (_outside_quotes_at: automated review of the first
+    draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
+    def blank(m):
+        body = m.group(3)
+        if _SED_SUBSTITUTION.fullmatch(body) is None or not _outside_quotes_at(text, m.start()):
+            return m.group(0)
+        return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
+    return _SED_WORD_WITH_SCRIPT.sub(blank, text)
+
+
 def _inert_quoted_separators(text):
     """text (as typed, with the $(..) spans already $S) where every ; & | ( ) { } ! and newline that bash reads as plain text is written as _: the ones
     inside single quotes, inside double quotes and after a backslash outside quotes. Stripping the quote characters afterwards (OPTION_SETTER's
@@ -3339,7 +3390,7 @@ def _inert_quoted_separators(text):
         if _feeds_shell(text, ignore=("python", "python3"), scripts=True, inline_heads=True, literal_vars=script_vars):
             return text
         py_only = True
-    if _INERT_UNSAFE.search(text) or _brace_with_quote(text):
+    if _INERT_UNSAFE.search(_without_sed_scripts(text)) or _brace_with_quote(text):
         return text
     out, i, n = [], 0, len(text)
     first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0
