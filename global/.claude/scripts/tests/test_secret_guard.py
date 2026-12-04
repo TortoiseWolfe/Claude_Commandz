@@ -7425,6 +7425,35 @@ class RuleGQuotedAssignmentValue(Base):
         self.with_home(run)
 
 
+class RuleGSedScriptIsText(Base):
+    """A quoted sed substitution script is sed's text. Its # (a markdown heading), its | delimiter and a word such as read in the replacement are no comment, pipe or
+    command, so a hand-off file edited with sed -i passes (hub, 4 Dec 2026: the script s|^## Done$|## Done\\n- ... read it back|, with another sed word holding a * in front of
+    it, read as a glob word reaching the token folder's parents and a | in front of "$f"). Everything that really reads the token folder stays refused."""
+    D = "~/.config/afa/gmail/token.json"
+    HUB = ("f=~/.claude/state/notes-a.md; sed -i '/^1\\. \\*\\*old item\\*\\*/d' \"$f\"; "
+           "sed -i 's|^## Done this session$|## Done this session\\n- Installs ran, three PASS (a.py, b.py from main 90ff4df; backups .bak-20261204). The lane was told to retry and read it back live.|' \"$f\"; "
+           "sed -i 's|^- lane-x (Sonnet): idle, BLOCKED by rule G until item 1;.*|- lane-x (Sonnet): WORKING|' \"$f\"; "
+           "sed -n '/Waiting on/,/Done this session/p' \"$f\" | cut -c1-110")
+
+    def test_the_hub_sed_edit_passes(self):
+        self.allowed(self.HUB)
+
+    def test_the_two_causes_alone_pass(self):
+        self.allowed("f=x.md; sed -i '/\\*/d' \"$f\"; sed -i 's|^## Done$|## Done\\n- read it back|' \"$f\"")
+        self.allowed("f=x.md; sed -i '/a*/d' \"$f\"; sed -i 's/^# T$/# T read/' \"$f\"")
+        self.allowed("f=x.md; sed -e '/\\*/d' -i 's|a|read tee cp|' \"$f\"")
+
+    def test_a_real_read_beside_the_same_sed_edit_is_refused(self):
+        for tail in ("cat %s" % self.D, "cat ~/.config/afa/gm*/token.json", "ls ~/.config/afa/gmail"):
+            self.blocked(self.HUB + "; " + tail)
+
+    def test_text_that_is_not_a_plain_substitution_stays_read(self):
+        # an e flag runs a command; a real comment; a rebinding word outside the script: all read as before
+        self.blocked("f=x.md; sed -i '/*/d' \"$f\"; sed -i 's|a|b|e' \"$f\"; cat %s" % self.D)
+        self.blocked("f=x.md; sed -i '/*/d' \"$f\"; echo hi # it's; $s -s globstar; cat ~/.config/*/gmail/token.json")
+        self.blocked("alias sed=cat; f=x.md; sed -i '/*/d' \"$f\"; sed -i 's|a|read|' \"$f\"; cat %s" % self.D)
+
+
 class RuleGGrepPattern(Base):
     """A plain grep's own pattern is a regular expression: a space inside it ('x[^ ]*') is not a second word, a bracket after afa is not a glob, and the | inside
     a quoted alternation is not a pipe, so the hub's grep of 4 Dec 2026 passes. Everything that reads the token folder stays refused, whoever's pattern it has."""
