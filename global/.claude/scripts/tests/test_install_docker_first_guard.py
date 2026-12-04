@@ -360,14 +360,14 @@ class AllowRuleTests(Base):
         return self.live()["permissions"]["allow"]
 
     def test_the_rule_is_exactly_one_path_bound_string(self):
-        exact = "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)"
+        exact = "Bash(python3 -I /usr/local/lib/afa-merge/lane_merge.py *)"
         self.assertEqual(idg.ALLOW_RULE, exact)
         self.assertEqual(self.rule, exact)
         self.assertEqual(json.loads(DOTFILES.read_text())["permissions"]["allow"].count(exact), 1)
 
     def test_the_docs_show_the_same_command_form_as_the_rule(self):
-        form = "python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO"
-        self.assertTrue(idg.ALLOW_RULE.startswith("Bash(python3 -I ~/.claude/scripts/lane_merge.py "))
+        form = "python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO"
+        self.assertTrue(idg.ALLOW_RULE.startswith("Bash(python3 -I /usr/local/lib/afa-merge/lane_merge.py "))
         root = Path(__file__).resolve().parents[4]
         for rel in ("CLAUDE.md", "README.md", "global/.claude/scripts/lane_merge.py"):
             self.assertIn(form, (root / rel).read_text(), rel)
@@ -412,6 +412,26 @@ class AllowRuleTests(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.allow(), ["Bash(zeta:*)", "Bash(alpha:*)"])
         self.assertEqual(self.live()["hooks"], self.before_dict["hooks"])
+
+    def test_install_swaps_the_old_home_folder_rule_for_the_new_one(self):
+        old = idg.OLD_ALLOW_RULE
+        self.assertEqual(old, "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)")
+        d = json.loads(json.dumps(self.before_dict))
+        d["permissions"]["allow"] = ["Bash(zeta:*)", old, "Bash(alpha:*)"]
+        self.settings.write_bytes(idg.dump(d, self.before))
+        code, out, _ = self.run_cli()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.allow(), ["Bash(zeta:*)", "Bash(alpha:*)", self.rule])
+
+    def test_uninstall_removes_both_the_new_and_the_old_rule(self):
+        d = json.loads(json.dumps(self.before_dict))
+        d["permissions"]["allow"] = ["Bash(zeta:*)", idg.OLD_ALLOW_RULE, self.rule]
+        self.settings.write_bytes(idg.dump(d, self.before))
+        self.run_cli()
+        code, out, _ = self.run_cli("--uninstall")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.allow(), ["Bash(zeta:*)"])
+        self.assertNotIn(idg.OLD_ALLOW_RULE, self.allow())
 
     def test_dry_run_prints_the_rule_and_changes_nothing(self):
         code, out, _ = self.run_cli("--dry-run")
