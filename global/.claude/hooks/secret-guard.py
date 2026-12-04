@@ -5752,6 +5752,83 @@ def _blind_join_differs(text):
     return blind if blind != _join_shell_continuations(text) else None
 
 
+CLIP_SINKS = frozenset({"clip.exe", "clip", "xclip", "xsel", "wl-copy", "pbcopy"})  # programs that put their input on the clipboard: they open no file and run no text
+
+
+def _unquoted_rest(seg, hole="Q"):
+    """seg with every quoted word replaced by hole (Q; "" to read a name the quotes may split), read left to right the way bash pairs quotes; None when a double-quoted word holds a $, a backtick or a backslash escape
+    (it is not plain text), a backslash stands outside quotes (it can escape a quote), or a quote never closes."""
+    out, i, n = [], 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if c == "'":
+            j = seg.find("'", i + 1)
+            if j < 0:
+                return None
+            out.append(hole)
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and seg[j] != '"':
+                if seg[j] in "$`":
+                    return None
+                if seg[j] == "\\":  # a backslash before any other character stays in the text ("%s\n"); before $ ` " \ or a newline it is an escape: not read here
+                    if j + 1 >= n or seg[j + 1] in '$`"\\\n':
+                        return None
+                    j += 1
+                j += 1
+            if j >= n:
+                return None
+            out.append(hole)
+            i = j + 1
+        elif c == "\\":
+            return None
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _quotes_trusted(cmd):
+    """True when bash pairs the quotes of cmd the way _unquoted_rest does, and nothing outside them can rebind a name: no here-document, $' or $" word, comment or
+    backslash outside quotes, no double-quoted $ or backtick, and _name_rebindable finds nothing in the command with its quoted words taken out (a name split by
+    quotes reads whole there). An alias, a dot or a source written inside quotes is only text then."""
+    if "<<" in cmd or "$'" in cmd or '$"' in cmd:
+        return False
+    whole = _unquoted_rest(cmd, "")
+    return whole is not None and not re.search(r"(?:^|\s)#", whole) and not _name_rebindable(whole)
+
+
+def _quoted_print_only(segs, ops, k, cmd, prose_ok):
+    """Hub case, 4 Dec 2026 (a printf of one single-quoted line, a command for Jonathan to paste, piped to clip.exe, was refused for the afa config folder named inside
+    the quotes): True when segment k only prints text and nothing in the command can open or run that text. The segment's command word is exactly echo or printf, every
+    argument is quoted text or a plain option or word (no $, backtick, backslash, redirect, glob, ~ or bracket outside quotes), prose_ok (no shell, interpreter or xargs
+    is fed), _quotes_trusted, and every command the output is piped into is a clipboard program (CLIP_SINKS) with only plain words of its own. The folder's name or a cd
+    written in such text is then only text: GMAIL_DIR (afa/gmail), a glob that reaches the folder and every real read, copy, cd or glob of it are looked at as before."""
+    if not prose_ok or not _quotes_trusted(cmd):
+        return False
+    seg = segs[k]
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    if not words or words[0] not in ECHO_WORDS:
+        return False
+    rest = _unquoted_rest(seg)
+    if rest is None or re.search(r"[^\w.%:=@/+,\sQ-]", rest) or re.match(r"\s*(?:\w+=)", rest):
+        return False
+    j = k + 1
+    while j < len(segs) and ops[j] == "|":
+        try:
+            sink = shlex.split(segs[j], posix=True)
+        except ValueError:
+            return False
+        if not sink or sink[0] not in CLIP_SINKS or re.search(r"[^\w.\s-]", segs[j]):
+            return False
+        j += 1
+    return j > k + 1  # (a bare echo or printf with no clipboard program after it keeps the old reading: only the hub's clipboard put is let through)
+
+
 def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
@@ -5793,21 +5870,27 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         if _body_names_folder(body):
             return "folder"
     after_cd, prose_ok = False, not _feeds_shell(cmd)
-    for seg in split_segments(cmd):
+    segs_all, ops_all = split_segments_ops(cmd)
+    printed_text = False  # some segment is only quoted text going to the clipboard (_quoted_print_only), and the quotes are read as bash reads them
+    for k, seg in enumerate(segs_all):
         norm = gmail_norm(seg)
         # (a plain grep's own pattern is a regular expression: .config/afa[^ ]* is text it looks for, not a glob it expands; hub case, 4 Dec 2026. The name
         # afa/gmail written in a pattern is still refused by GMAIL_DIR above, and so is every file word.)
         glob_norm = gmail_norm(_without_grep_pattern(seg, grep_ok))
-        if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(glob_norm) or GMAIL_CD_CONFIG.search(glob_norm)
-                or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok)) and not gmail_segment_ok(seg, cmd):
+        # (an echo or printf of quoted text piped only to a clipboard program opens nothing: the config folder's name or a cd written in it is text; hub case, 4 Dec 2026)
+        text_only = _quoted_print_only(segs_all, ops_all, k, cmd, prose_ok)
+        printed_text = printed_text or text_only
+        if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(glob_norm)
+                or not text_only and (GMAIL_CD_CONFIG.search(glob_norm)
+                                      or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok))) and not gmail_segment_ok(seg, cmd):
             return "folder"
         after_cd = after_cd or _is_cd_segment(seg)
     # (when no detector of a rebound name fires once a plain grep's single-quoted patterns are taken out (grep_ok), the command is read without them
     # here: the | inside '(a[^ ]*|no-ai[^ ]*)' is not a pipe, and the quote-blind pieces below are cut from the same text. Any other command is read as it is)
     read = _without_inert_patterns(cmd) if grep_ok else cmd
     bare = re.sub(r"[\"'\\]", "", read)
-    if ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(read) or _echo_shadowed(read) or VARIABLE_COMMAND_WORD.search(bare) \
-            or NAME_SHADOW.search(bare) or QUOTE_SHIFTER.search(read):
+    if (ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(read) or _echo_shadowed(read) or VARIABLE_COMMAND_WORD.search(bare)
+            or NAME_SHADOW.search(bare) or QUOTE_SHIFTER.search(read)) and not printed_text:  # (printed_text: the detectors then fired only on quoted text, as _quotes_trusted has read)
         # Claude_Commandz issue 241: an alias (or BASH_ALIASES, eval, source, a startup file) can hold an open quote, so bash's quote state
         # then differs from the one split_segments read from the text and a quoted-looking glob runs as a command. Such a command is read
         # quote-blind: cut at every ; & | and newline whatever the quotes, each piece checked as a row of an interpreter's heredoc is. There is
