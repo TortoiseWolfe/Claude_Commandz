@@ -951,8 +951,23 @@ def _first_word_is_child_only(text):
     m = re.match(r"[ \t]*[\\'\"]*([^\s;&|()<>\\'\"]+)", t)
     if not m:
         return False
+    # The word must end there. The reader above stops at a quote or a backslash, so `'echo'1`, `"cat"x` and `echo\x` would read as echo and cat although the shell runs the words
+    # echo1, catx and echox (second security review of the item 4 change). Only the closing quotes of the quotes that opened the word may follow it.
+    opened = sum(c in "'\"" for c in re.match(r"[ \t]*([\\'\"]*)", t).group(1))
+    rest = re.sub(r"\A['\"]{0,%d}" % opened, "", t[m.end():])
+    if rest and rest[0] not in " \t\n;&|()<>":
+        return False
     word = m.group(1).rsplit("/", 1)[-1]
-    return word in _CHILD_ONLY or re.fullmatch(r"python[\d.]*", word) is not None
+    if word in _CHILD_ONLY or re.fullmatch(r"python[\d.]*", word) is not None:
+        return True
+    # A word with a slash in it (`~/.claude/scripts/docker-heavy.sh`, `./run.sh`) names a file the shell starts as a child: a builtin or an alias has no slash (bash refuses an alias
+    # name that holds one), and a function can be given one only by a definition, which has `(` after its name (`a/b () {`) or the word `function`, which the rebind check reads.
+    # A word with an expansion in it (`$X/run`) is not read: `$X` may be `source`. Hub, 2 Dec 2026: a long Docker run through docker-heavy.sh ended the trust, so no grep
+    # pattern in the same text was blanked and a `[A-Za-z0-9-]*` in one was read as a wildcard.
+    # A word that starts `NAME=` is an assignment, which `_plain_assignments` judges (a shell-acted name such as IFS or PATH ends the trust), never a program by its path.
+    return (re.fullmatch(r"[A-Za-z0-9_.~+@%,:=/-]*/[A-Za-z0-9_.~+@%,:=/-]*", m.group(1)) is not None
+            and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", m.group(1)) is None
+            and not re.match(r"\s*\(", t[m.end():]))
 
 
 def _subst(text, known):
@@ -2885,7 +2900,9 @@ def _statement_words(command):
             j = command.find(c, i + 1)
             if j < 0:
                 return None
-            if c == '"' and re.search(r"\\|`|\$\(|\$\{", command[i + 1:j]):
+            # Inside double quotes a backslash is literal unless the next character is `"`, `\`, `$`, a backtick or a newline (`"a \| b"` keeps its backslash), so only those
+            # escapes, and a backslash at the very end, can hide a quote mark: a pattern such as "^(WP|WPH)[A-Za-z0-9-]* \|" is read (k17 refusal, 2 Dec 2026).
+            if c == '"' and re.search(r"\\(?:[\"\\$`\n]|\Z)|`|\$\(|\$\{", command[i + 1:j]):
                 return None
             segs.append(("s" if c == "'" else "d", i, j + 1))
             i = j + 1
@@ -2994,7 +3011,12 @@ def _blank_search_patterns(command):
     def _plain_assignments(s):
         ws = s.split()
         return bool(ws) and all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=~?[A-Za-z0-9_./@+,:%-]*", x) and x.split("=")[0] not in _SHELL_ACTED_NAMES for x in ws)
-    if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(blanked)):
+    # `2>&1`, `>&2`, `<&3` and `&>file` are redirects, not a second command: the `&` in them cut a statement `1` out, which is no program, so a text with
+    # `> $LOG 2>&1` kept every grep pattern unblanked and a `[a-z]*` in one was read as a wildcard in the list's folder (k17 refusal, 2 Dec 2026).
+    # The target word goes out with the sign (`&>/dev/null alias x=y` must not start a statement with `/dev/null`; `>&file` is a redirect to a file, not a copy of a descriptor).
+    # A digit counts as a descriptor number only when no word letter stands before it: in `echo1>&2` the 1 ends the program name echo1, and reading it as a number would leave `echo`.
+    trust_text = re.sub(r"(?:(?<![^\s;&|()])\d+(?=[<>]&))?[<>]&[ \t]*[^\s;&|()<>]*|&>>?[ \t]*[^\s;&|()<>]*", " ", blanked)
+    if _UNSEEN_REBIND.search(blanked) or not all(_first_word_is_child_only(s) or _plain_assignments(s) for s in _segments(trust_text)):
         return command
     return blanked
 
