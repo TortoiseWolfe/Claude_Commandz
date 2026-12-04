@@ -2896,7 +2896,7 @@ FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[
 _PAREN_RUN_1 = r"(?:\([^()]*\)|[^()])*"
 _PAREN_RUN_2 = r"(?:\(" + _PAREN_RUN_1 + r"\)|[^()])*"
 OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])(?:(?<!\$\()\(|\((?!" + _PAREN_RUN_2 + r"\)\)))|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
-                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"  # command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
+                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{(?=[^}]*(?:,|\.\.)))"  # a brace that builds a word holds a comma or a .. (sho{p,q}t); END{print r} in an awk program builds none (hub case, 2 Dec 2026, 3:09 PM). command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
 
@@ -3285,6 +3285,17 @@ def _drop_word_end_dollar(t):
     return re.sub(r"\$(?=['\"](?:[\s;&|)]|\\['\"]|$))", "", t)
 
 
+_QUOTED_ASSIGNED_VALUE = re.compile(r"(?<![\w.-])([A-Za-z_]\w*\+?=)(?:\"(?:[^\"\\`$]|\$(?!\())*\"|'[^']*')(?=[\s;&|)]|$)")
+
+
+def _neutral_quoted_assignments(t):
+    """t with the value of each plain quoted assignment (M="-v $W:/src:ro", P='cd /w') written as a single letter. The quotes come off before OPTION_SETTER reads the text,
+    and then the value's own words (`-v $W:/src:ro`) read as an assignment followed by a command word ($W): a docker loop that assigned its mounts that way was refused
+    as a glob-option walk into the mail token's folder (3 Dec 2026, guard-redesign's refused call 2). Only a value that is the whole word is changed (the closing quote is followed
+    by a space, ; & | ) or the end) and holds no backslash, backtick or $( ; a command that follows the assignment is read as before, and so is every span the masker placed."""
+    return _QUOTED_ASSIGNED_VALUE.sub(r"\1_", t)
+
+
 def _option_setter_hit(text, depth=0):
     """OPTION_SETTER over text (as typed) with every real $(..) and backtick span read as one word ($S). Hub case 8b, 28 Nov 2026: in
     l=solo-$(echo $m | tr A-Z a-z) the pattern took l=solo-$(echo for an assignment and $m for the command word after it, so an ordinary assigned
@@ -3306,7 +3317,7 @@ def _option_setter_hit(text, depth=0):
     # Placed text has no $'..' or $".." word outside quotes (the masker returns None for one), so a $ right in front of a quote is the last character of
     # a quoted word ('(glb)$', a grep pattern) and not a variable: it is dropped before the quotes are, or the quote stripping turns "($'" into "($",
     # a variable as the command word (hub case 11, 29 Nov 2026: a grep pattern ending in $ after a for-loop over $(..) switched the check on).
-    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _drop_word_end_dollar(_inert_quoted_separators(masked)))):
+    if OPTION_SETTER.search(re.sub(r"[\"'\\]", "", _neutral_quoted_assignments(_drop_word_end_dollar(_inert_quoted_separators(masked))))):
         return True
     return any(_option_setter_hit(s, depth + 1) for s in inners)
 
@@ -4882,6 +4893,267 @@ _PLAIN_PARAM = re.compile(r"\$\{\w+(?::?[-=+?][^{}$*?\[\]()!@+\\`]*)?\}")  # ${n
 _PARAM_TRIM = re.compile(r"\$\{(\w+)(?:##?|%%?)[^{}$]*\}")  # ${name#pat} ${name##pat} ${name%pat} ${name%%pat}: a pattern with no $, no brace, no quote (quotes are already taken out)
 
 
+# Gap 5 (review-399, 2 Dec 2026): an option name built at run time and set through arithmetic. bash evaluates the text of an arithmetic context (( )), $(( )), $[ ],
+# let, an array subscript, a ${v:off} offset, an integer variable (declare -i) and the operands of -eq -ne -lt -gt -le -ge inside [[ ]], and an assignment there
+# sets a variable by name: a=GLOB b=IGNORE; x=$a$b=1; : $(( $x )) sets GLOBIGNORE with no option name in the text. So an arithmetic context that refers to a
+# variable which the same text gave a value that is not a plain number (or to a ${..} with an operator, a positional parameter) names a glob option the way
+# BUILT_NAME does. What a command substitution prints is read only when the command is echo or printf given a word with a $, an = or a + (it prints this text's own pieces:
+# x=$(printf %s%s=1 GLOB IGNORE)); what a file or another program prints is a class of its own, NOT covered here (filed, not read). A variable the text never assigns is
+# the process environment's (a call does not keep a shell from the call before it) and counts as plain; so do loop counters over numbers and values that are numbers or arithmetic results.
+_ARITH_SPAN = r"\$\(\((?:[^()]|\([^()]*\))*\)\)"  # $(( .. )) with one level of parentheses inside
+_NUMBER_VALUE = re.compile(r"-?\d+|" + _ARITH_SPAN + r"|\$\{#[\w@*\[\]]+\}")
+_DEFAULT_NUMBER = re.compile(r"\$\{([A-Za-z_]\w*):?[-=]-?\d+\}")  # ${n:-0}: a number only while n itself holds none of this text's pieces
+_SUBST_SPAN = r"\$\((?!\()(?:[^()]|\([^()]*\))*\)|`[^`]*`"  # one $( .. ) or backtick span (an arithmetic $(( )) is no such span)
+
+
+def _prints_own_text(span):
+    """True for a command substitution that runs echo, printf, builtin, command, eval or exec, or holds a here-document or here-string: what it prints is built from this
+    text's own pieces. An echo or printf of a bare number (n=$(cat f || echo 0)) prints none."""
+    rest = re.sub(r"\b(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*-?\d+(?=[ \t]*(?:[)`;&|]|$))", "", span)
+    return bool(re.search(r"\b(?:echo|printf|builtin|command|eval|exec)\b|<<", rest))
+
+
+# the commands a substitution may run and still stand for a number or a file's text: none of them joins its own arguments into a new word (basename, dirname, paste, awk, sed, a
+# language runtime, a shell and the like are left out, so what they print is read as this text's own pieces)
+_READER_COMMANDS = frozenset("cat wc nproc uptime free sort uniq head tail cut tr grep egrep fgrep comm test true false pgrep".split())  # print what a file or a stream holds, never their own arguments
+_ARGUMENT_PRINTING_COMMANDS = frozenset("date seq id stat du ls find git docker ps df cmp diff".split())  # a format, a name or a path in their arguments can come back in what they print (date +$a$b, stat -c $f, find -printf $f)
+_NUMBER_COMMANDS = _READER_COMMANDS | _ARGUMENT_PRINTING_COMMANDS
+_NOT_NUMBER_WORDS = r"(?<![\w-])(?:run|exec|compose|alias|sh|bash|dash|zsh|awk|gawk|sed|perl|python\d*|node|ruby|php|xargs|env|paste|basename|dirname|rev|fold|expr|eval|source)(?![\w-])|-exec\b"
+
+
+_STDIN_READERS = frozenset("cat wc sort uniq head tail cut tr grep egrep fgrep comm".split())
+
+
+_STDIN_NAME = r"(?:-|/dev/stdin|/dev/fd/\d+|/proc/(?:self|\d+)/fd/\d+)"  # a descriptor number only: /dev/fd/../../x climbs out of the folder and names a file
+_VALUE_OPTIONS = frozenset("-d -t -f -k -n -c -e -m -s -A -B -C".split())  # options that take the next word as their value (it is no file)
+_SAFE_VALUE_OPTIONS = frozenset("-n -c -m -k -f -e -A -B -C".split())  # a $ word after one of these is a number or a pattern, which no reader prints back
+
+
+def _reads_a_file(cmd_word, args, seg):
+    """True when a reader names a real file to read: a < redirect from a path that is not the standard input, or an operand with a / in it (a path) that is not the standard input,
+    not the value of an option and, for grep, not its pattern. tr reads only the standard input. Conservative: a bare word may be a pattern, a number or a set."""
+    if re.search(r"(?<![<>])<(?![<(&])[ \t]*(?!" + _STDIN_NAME + r"(?:\s|$))\S", seg):
+        return True
+    if cmd_word == "tr":
+        return False
+    prev, skip_pattern = "", cmd_word in ("grep", "egrep", "fgrep")
+    for a in args:
+        if a.startswith("-") or prev in _VALUE_OPTIONS:
+            prev = a
+            continue
+        prev = a
+        if skip_pattern:
+            skip_pattern = False
+            continue
+        if "/" in a and not re.fullmatch(_STDIN_NAME, a):
+            return True
+    return False
+
+
+def _reader_prints_arguments(cmd_word, args):
+    """True when a reader's arguments can print a piece of this text: an = or a backtick anywhere (--output-delimiter=, --label=), any $ in tr's arguments (its sets are what it
+    prints), a $ in an option word (-d$x) or in the word after an option that is not a numeric or pattern one (-d X, -t X, --label X), or one of the options that print or read their own text."""
+    if re.search(r"[=`]", " ".join(args)) or (cmd_word == "tr" and any("$" in a for a in args)):
+        return True
+    prev = ""
+    for a in args:
+        if "$" in a and (a.startswith("-") or (prev.startswith("-") and prev not in _SAFE_VALUE_OPTIONS)):
+            return True
+        prev = a
+    return any(re.match(r"--(?:output-delimiter|label|files0-from|separator)", a) for a in args)
+
+
+def _span_mode(t):
+    """(fed, hostile) for the text t: fed when it can fill a standard input (a here-string or here-document, a process substitution, a pipe); hostile when it changes what
+    a command word means (PATH set, a function, an alias or a command hash), so no substitution is read as a number there."""
+    fed = "<<" in t or "<(" in t or bool(re.search(r"(?<!\|)\|(?!\|)", t))
+    # a PATH (or BASH_ENV, ENV) that is set as a statement of its own, or exported, outlives the next command; one in front of a command (PATH=$d:$PATH make test) lasts for that command
+    standing = r"(?:^|[;&|\n({])[ \t]*(?:(?:export|declare|typeset|local)[ \t]+(?:-\w+[ \t]+)*)?(?:PATH|BASH_ENV|ENV)\+?=\S*?[ \t]*(?:[;&|\n)}]|$)"
+    hostile = bool(re.search(standing, t) or re.search(r"(?<![\w.-])export[ \t]+(?:-\w+[ \t]+)*(?:PATH|BASH_ENV|ENV)\b", t)
+                   or re.search(r"(?<![\w.-])(?:alias|function|hash|enable)\b", t) or FUNCTION_DEFINITION.search(t))
+    return fed, hostile
+
+
+def _numeric_substitution(span, mode=(False, False)):
+    """True for one command substitution (or backtick span) whose commands are all on the allowlist above: a pipeline or list of them, their own redirects, and an echo or
+    printf of a bare number. Any other command (and any word that runs a program or a shell) makes the span read as printing this text's own pieces."""
+    fed, hostile = mode
+    if hostile or _prints_own_text(span):  # (hostile: the text changes what a command word means, see _span_mode)
+        return False
+    body = span[2:-1] if span.startswith("$(") else span[1:-1]
+    body = re.sub(r"\b(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*-?\d+(?=[ \t]*(?:[)`;&|]|$))", "", body)
+    if re.search(_NOT_NUMBER_WORDS, body) or re.search(_SUBST_SPAN, body) or "(" in body or "{" in body:
+        return False
+    pieces = [(i == 0, seg) for lst in re.split(r"\|\||&&|[;&\n]", body) for i, seg in enumerate(lst.split("|"))]  # (first in its pipeline, command)
+    for first, seg in pieces:
+        for w in re.findall(r"[^\s<>]*/(?:dev|proc)/[^\s<>]*", seg):  # a /dev or /proc path may name the standard input in many spellings; only the plain ones are read, any other is unclear and refused
+            if re.search(r"//|/\./|\.\.|thread-self|/task/", w) or ("/fd/" in w and not re.fullmatch(_STDIN_NAME, w)):  # /dev/fd/../../x, /dev/./fd/0, //dev//fd/0, /proc/thread-self/fd/0, /proc/self/task/N/fd/0
+                return False
+        words = seg.split()
+        while words and (re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0]) or words[0] in ("!", "time", "timeout") or re.fullmatch(r"-?\d+[smhd]?", words[0])):
+            if re.match(r"(?:PATH|BASH_ENV|ENV)\+?=", words[0]):  # PATH=/tmp date runs the date that /tmp holds
+                return False
+            words.pop(0)
+        while words and re.fullmatch(r"[0-9]*[<>]+(?:&[0-9-]*)?\S*", words[0]):  # a redirect first (<f, 2>x, 0<f, 2>&1, or a bare < or > with its target as the next word) is no command word
+            bare = re.fullmatch(r"[0-9]*[<>]+", words[0]) is not None
+            words.pop(0)
+            if bare and words:
+                words.pop(0)
+        if not words:
+            continue
+        cmd_word = words[0]  # a bare word only: ./date, /tmp/date and a date found through a PATH the text set are not the program the list means
+        if cmd_word not in _NUMBER_COMMANDS:
+            return False
+        args = words[1:]
+        if cmd_word in _ARGUMENT_PRINTING_COMMANDS and (re.search(r"[$`=]", " ".join(args)) or any(re.fullmatch(r"-{1,2}(?:f?printf|fprint\w*|format|pretty|template)", a) for a in args)):
+            return False  # such a command echoes its arguments, so a piece of this text there comes back as text; a format option decodes escapes (stat --printf, find -printf, git %x47)
+        if cmd_word in _READER_COMMANDS and _reader_prints_arguments(cmd_word, args):
+            return False
+        if fed and first and cmd_word in _STDIN_READERS and not _reads_a_file(cmd_word, args, seg):
+            return False  # it reads the standard input, which this text fills with a pipe, a here-string or a here-document written outside the span
+    return True
+
+
+def _one_substitution(value, mode=(False, False)):
+    """True for a value that is wholly one command substitution (or backtick span) of commands that print a number or a file's text (see _numeric_substitution): what such a
+    program prints is not made of this text's pieces."""
+    return bool(re.fullmatch(_SUBST_SPAN, value)) and _numeric_substitution(value, mode)
+
+
+_VALUE_WORD = r"(?:" + _ARITH_SPAN + r"|" + _SUBST_SPAN + r"|\$(?!\()|[^\s;&|)`$])*"  # the text after NAME=: spans that hold blanks stay whole, a ) outside a span ends it
+# over this many characters or openers the reading below is not attempted: it refuses (every opener is scanned to the end of the text, so the cost is the square)
+_ARITH_MAX_CHARS, _ARITH_MAX_OPENERS = 20000, 60
+_CALLER_FILLED_NAMES = {"_", "REPLY", "MAPFILE", "OPTARG", "BASH_REMATCH"}  # variables bash fills from words of this text with no NAME= in it (the last argument, read, mapfile, getopts, =~)
+
+
+def _non_number_names(t):
+    """The names t gives a value that is not a plain number: NAME=value, NAME+=value, NAME[i]=value, for NAME in words, and the names printf -v fills. t is the text
+    with its quotes removed. A value that is wholly one command substitution or backtick span (n=$(cat f)) is left out: the text such a command prints is not in this
+    text (a value with text after the span, x=$(echo 1)GLOB, is not; nor is a span of echo or printf that is given a $ word, an = or a +). Also the names bash fills from the
+    words of this text with no NAME= in it: $_, REPLY, MAPFILE, OPTARG, BASH_REMATCH, ${x:=..}, the names of read and mapfile when the text has a here-string, and the name of
+    a for with no in."""
+    names = set(_CALLER_FILLED_NAMES)
+    mode = _span_mode(t)
+    for m in re.finditer(r"\$\{([A-Za-z_]\w*):?=", t):
+        names.add(m.group(1))
+    for m in re.finditer(r"(?<![\w.-])for[ \t]+([A-Za-z_]\w*)[ \t]*(?:;|\n)[ \t]*do\b", t):
+        names.add(m.group(1))
+    assigned = []
+    for m in re.finditer(r"(?<![\w.$-])([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=(?!=)(" + _VALUE_WORD + ")", t):
+        value = m.group(2)
+        if t.startswith("(", m.start(2)):
+            # an array literal: its elements are file names or words of their own; one with a $, a backtick or an = holds this text's pieces
+            close = t.find(")", m.start(2))
+            value = "(" if re.search(r"[$`=]", t[m.start(2):close if close >= 0 else len(t)]) else "0"
+        assigned.append((m.group(1), value))
+    for name, value in assigned:
+        if not _NUMBER_VALUE.fullmatch(value) and not _DEFAULT_NUMBER.fullmatch(value) and not _one_substitution(value, mode):
+            names.add(name)
+    # n=${y:-0} is a number only while y holds none of this text's pieces (a name that is a number or a parameter, ${1:-0}, is not): repeat until no more names join
+    grew = True
+    while grew:
+        grew = False
+        for name, value in assigned:
+            d = _DEFAULT_NUMBER.fullmatch(value)
+            if d and name not in names and (d.group(1) in names):
+                names.add(name)
+                grew = True
+    # the indices of an array (${!arr[@]}) are numbers, unless the text declares an associative array (its keys are words)
+    index_list = r"-?\d+|\{-?\d+\.\.-?\d+(?:\.\.\d+)?\}|\$\(seq(?:[ \t]+-?\d+)+\)"
+    if "${!" in t and not re.search(r"\b(?:declare|typeset|local)[ \t]+-[a-zA-Z]*A", t):
+        index_list += r"|\$\{![\w]+\[[@*]\]\}"
+    for m in re.finditer(r"(?<![\w.-])(?:for|select)[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([^;\n]*)", t):
+        if not all(re.fullmatch(index_list, w) for w in m.group(2).split()):
+            names.add(m.group(1))
+    for m in re.finditer(r"(?<![\w.-])printf[ \t]+-v\b([^;&|\n]*)", t):
+        names.update(re.findall(r"[A-Za-z_]\w*", m.group(1)))
+    # read, mapfile and readarray take the text of this very command when it holds a here-string or a here-document, a process substitution, or an echo or printf piped in:
+    # their names count then (an input that is a file or another program's output is the class left open)
+    if mode[0]:
+        for m in re.finditer(r"(?<![\w.-])(?:read|mapfile|readarray)\b([^;&|\n<]*)", t):
+            names.update(w for w in re.findall(r"(?<![\w-])[A-Za-z_]\w*", m.group(1)))
+    return names
+
+
+def _arith_contexts(t, mode=(False, False)):
+    """The texts bash reads as arithmetic in t: (( )) and $(( )) to the matching )), $[ ] to its ], let to the end of the command, an array subscript, a ${v:off}
+    offset, and a [[ .. ]] that has a numeric comparison operator. Each is cut from t on its own; a nest inside another is also read inside the outer one."""
+    out = []
+    for m in re.finditer(r"\(\(", t):
+        depth, k = 2, m.end()
+        while k < len(t) and depth > 0:
+            depth += {"(": 1, ")": -1}.get(t[k], 0)
+            k += 1
+        out.append(t[m.end():k])
+    for m in re.finditer(r"\$\[", t):
+        depth, k = 1, m.end()
+        while k < len(t) and depth > 0:
+            depth += {"[": 1, "]": -1}.get(t[k], 0)
+            k += 1
+        out.append(t[m.end():k])
+    out += [m.group(1) for m in re.finditer(r"(?<![\w.-])let\b([^;&|\n]*)", t)]
+    def balanced(start, opener, closer):  # the text from start to the closer that matches the opener before it (to the end of t when none does)
+        depth, k = 1, start
+        while k < len(t) and depth > 0:
+            depth += 1 if t[k] == opener else -1 if t[k] == closer else 0
+            k += 1
+        return t[start:k]
+    for m in re.finditer(r"(?<=[\w}(])\[", t):  # an array subscript, with a nested [ ] or ${..} inside it read whole
+        out.append(balanced(m.end(), "[", "]"))
+    for m in re.finditer(r"(?<=[(\s])\[(?=[^\]\[]*\]=)", t):  # a subscript in a compound assignment: z=( [$x]=0 )
+        out.append(balanced(m.end(), "[", "]"))
+    for m in re.finditer(r"\$\{(?:!?\w+(?:\[[^\]]*\])?|[@*]):(?![-=+?])", t):  # ${v:off}, ${v[0]:off}, ${@:off}, ${v[@]:off}, ${!v:off}; a nested ${..} inside the offset is read whole
+        out.append(balanced(m.end(), "{", "}"))
+    # the two operands of a numeric comparison inside [[ ]] (a command substitution there prints text this one does not hold, so it stands for a number)
+    for m in re.finditer(r"\[\[(.*?)\]\]", t, re.S):
+        body = re.sub(_SUBST_SPAN, lambda sp: "0" if _numeric_substitution(sp.group(0), mode) else sp.group(0), m.group(1))
+        if re.search(_SUBST_SPAN, body):  # a substitution of other commands prints text that is evaluated here as arithmetic: the whole test is read
+            out.append(body)
+        out +=[x for cmp in re.finditer(r"(?<!\S)(\S+)[ \t]+-(?:eq|ne|lt|gt|le|ge)[ \t]+(\S+)", body) for x in cmp.groups()]
+    return out
+
+
+def _arith_builds_name(cmd):
+    """True when an arithmetic context of cmd could assign a variable by a name the text builds (see above). Reads the text with its quotes removed; over-reading is the
+    safe side."""
+    t = re.sub(r"[\"'\\]", "", cmd.replace("\\\n", ""))  # a backslash and a newline join the lines before bash reads the words
+    if len(t) > _ARITH_MAX_CHARS or t.count("((") + t.count("$[") + t.count("[") + t.count("${") + t.count("let") > _ARITH_MAX_OPENERS:
+        return True
+    names = _non_number_names(t)
+    mode = _span_mode(t)
+    for ctx in _arith_contexts(t, mode):
+        # the command a substitution runs reads its own words ($d in $(( $(cat $d/x) / 2 ))), not this arithmetic; one of echo or printf prints this text's own pieces, so it stays
+        ctx = re.sub(_SUBST_SPAN, lambda sp: " " if _numeric_substitution(sp.group(0), mode) else sp.group(0), ctx)
+        if re.search(_SUBST_SPAN, ctx):  # what a command of any other kind prints is evaluated here as arithmetic: it may be a name of this text's pieces, so it counts
+            return True
+        for m in re.finditer(r"\$\{([^}]*)\}", ctx):
+            inner = m.group(1)
+            if re.fullmatch(r"#\w+(?:\[[@*]\])?", inner):  # a length is a number
+                continue
+            plain = re.fullmatch(r"(\w+)(?:\[[^\]]*\]|:?[-=]-?\d+)?", inner)  # ${v}, ${v[i]}, ${v:-0}
+            if plain is None or plain.group(1) in names or plain.group(1).isdigit():
+                return True
+        if re.search(r"\$[0-9@*]", ctx):
+            return True
+        refs = re.findall(r"\$([A-Za-z_]\w*)", ctx) + re.findall(r"(?<![\w$#])([A-Za-z_]\w*)(?![\w(])", re.sub(r"\$\{[^}]*\}|\$\w+", " ", ctx))
+        if any(r in names for r in refs):
+            return True
+    # an integer variable (declare -i, typeset -i, local -i, with other options before or after) evaluates what it is given: one that is given a value that is not a
+    # number, here or in a plain assignment elsewhere in the text, is arithmetic
+    for m in re.finditer(r"(?<![\w.-])(?:declare|typeset|local)\b((?:[ \t]+(?:[-+][a-zA-Z]+|--))+)([^;&|\n]*)", t):
+        if not re.search(r"(?:^|\s)-[a-zA-Z]*i", m.group(1)):  # a +i takes the flag off; any other option word, a + one or a -- among them, does not hide a -i
+            continue
+        for word in re.findall(r"(?:" + _SUBST_SPAN + r"|\S)+", m.group(2)):
+            name, eq, value = word.partition("=")
+            if eq and not _NUMBER_VALUE.fullmatch(value) and not _one_substitution(value, mode) and not (_DEFAULT_NUMBER.fullmatch(value) and _DEFAULT_NUMBER.fullmatch(value).group(1) not in names) or not eq and name in names:
+                return True
+    # a name that holds a subscript is evaluated when it is expanded indirectly (${!x}), tested (-v), unset or made a nameref: one of the text's built names there is arithmetic too
+    for m in re.finditer(r"\$\{!([A-Za-z_]\w*)\}|(?:(?:\[\[?|\btest)[ \t]+-v|\bunset(?:[ \t]+-\w+)*|\b(?:declare|typeset|local)[ \t]+-[a-zA-Z]*n[ \t]+\w+=)[ \t]*\$\{?([A-Za-z_]\w*)", t):
+        if (m.group(1) or m.group(2)) in names:
+            return True
+    return False
+
+
 def _dot_part_may_match_dotdot(part):
     """Notes-brass lane, 2 Dec 2026 (refused after the 59444ea install): a path part that starts with a dot and holds a glob character, read with globskipdots off, matches
     `..` only when the glob really matches those two dots. The part `.*mean_volume` of the sed script s/.*mean_volume/mean/ must end in mean_volume, so it can never be `..`;
@@ -4906,6 +5178,12 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     emptied = re.sub(r"[\"'\\]", "", re.sub(r"\$\{[^{}]*\}|\$\w+", "", cmd))
     # zsh ignores underscores anywhere in an option name (G_LOB_DOTS), so the text without them is read too (no zsh is installed on our machines; this is cheap insurance)
     named = bool(GLOB_OPTION_BARE.search(bare) or GLOB_OPTION_BARE.search(bare.replace("_", "")) or GLOB_OPTION.search(decoded) or GLOB_OPTION_BARE.search(emptied) or GLOB_OPTION.search(cmd))
+    # gap 5: arithmetic that could set a variable by a built name names an option the way a built name in declare does (a relative word after a cd is then refused too).
+    # It is read outside the quoted data arguments, since a python or awk program holds a[i] and x=y that are no bash arithmetic
+    if wide and not named:
+        arith_text = _blank_data_args(cmd)
+        # a $[ .. ] inside a double-quoted argument is still evaluated by bash, so a text that holds one is read whole
+        named = _arith_builds_name(cmd if "$[" in cmd else arith_text if arith_text is not None else (_neutral_echo_text(cmd) or cmd))
     # what could only make an option possible (a variable command word, a word that can define an alias) is looked for outside the quoted arguments of
     # echo and grep (hub cases 1 and 2, 28 Nov 2026); what names an option is looked for in the whole text, as before
     blanked = _blank_data_args(cmd) if wide and not named else None
