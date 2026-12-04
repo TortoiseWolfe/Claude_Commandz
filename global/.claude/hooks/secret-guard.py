@@ -6228,7 +6228,7 @@ def _outside_runs_nothing(outside):
                 return False
         elif word not in _OUTSIDE_PLAIN:
             return False
-        if re.search(r"[$`]|[<>]\(", blank_quotes(seg)):
+        if re.search(r"`|\$\(|[<>]\(", seg) or re.search(r"[$`]|[<>]\(", blank_quotes(seg)):  # (the raw text first: fail closed whatever the quoting; third security review of PR 485)
             return False  # (also <( and >( : a process substitution runs its command; security review 2 of PR 485)  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick, and echo "$(cmd)" runs cmd)
         args = words[i + 1:]
         if word == "sed":

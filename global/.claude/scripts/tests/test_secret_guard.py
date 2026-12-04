@@ -7588,7 +7588,7 @@ class RuleBTextEditHeredoc(Base):
             # security review of the commit (4 Dec 2026): a command that runs a program from inside a "plain reader"
             # (no tail names the settings file itself: the edit alone is allowed only by the exemption, so a refusal here shows the exemption was withheld)
             self.allowed(edit + "; echo done; sed -n '2,5p' lock-steps.sh | head -3")
-            for tail in ("diff <(date) lock-steps.sh", "cat lock-steps.sh | tee >(date)", "grep x < <(date)", "echo \"$(date)\"","echo `date`", "echo \"${x:-$(date)}\"",
+            for tail in ("echo \"<(date)\" ; echo '$(date)'", "echo \"a\"'b'<(date)", "echo '`date`'", "diff <(date) lock-steps.sh","cat lock-steps.sh | tee >(date)", "grep x < <(date)", "echo \"$(date)\"","echo `date`", "echo \"${x:-$(date)}\"",
                          "sed -n '1e date' lock-steps.sh", "sed -n 's/a/b/e' lock-steps.sh", "sed -n '1p;1w x' lock-steps.sh",
                          "sed 's/x/y/' lock-steps.sh", "sed -n -f s.sed lock-steps.sh", "sort --compress-program=./x lock-steps.sh", "sort -o x lock-steps.sh"):
                 self.blocked(edit + "; " + tail, "B")
