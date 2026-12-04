@@ -10,7 +10,7 @@ What it does, in this order, stopping at the first thing that is not as expected
   4. Puts the key in C:\ProgramData\ssh\nx01_authorized_keys as restrict,from="100.78.128.6" (Administrators own it; nx01 can only read it).
   5. Edits sshd_config on a copy: AllowUsers delta nx01@100.78.128.6, and a LAST Match User nx01 block (internal-sftp, chroot, no tty, no forwarding). Runs sshd -t on the copy and compares delta's effective settings before and after; any difference or error stops here, nothing live has changed.
   6. Asks before it restarts sshd (the restart drops Hatch's open ssh sessions; do it when Muse has none). If sshd does not come back, the old file is put back.
-  7. Locks C:\voyager-bootstrap to SYSTEM and Administrators (asks first).
+  7. Moves C:\voyager-bootstrap into C:\ProgramData\voyager-quarantine (SYSTEM and Administrators only, checked) (asks first); never walks or re-permissions it in place.
   8. Prints the tower's ed25519 host key fingerprint for NX-01 to pin (voyagerpin), and the checks that must hold afterwards.
 It never prints the nx01 password and never reads anything under a user's profile.
 #>
@@ -115,29 +115,28 @@ if ((Get-Service sshd).Status -ne 'Running') {
 }
 Write-Host 'sshd is running with the new file.'
 
-# 7. Lock the old setup-script folder (asks first)
+# 7. Move the old setup-script folder out of reach (asks first). No user-writable tree is ever walked or re-permissioned in place:
+# any signed-in user can write C:\voyager-bootstrap today, so a link, junction or hard link may sit inside it. A rename on the
+# same volume touches only the top folder, so there is nothing to race.
 if (Test-Path 'C:\voyager-bootstrap') {
-    if (Ask 'Lock C:\voyager-bootstrap to SYSTEM and Administrators (any signed-in user can write it today)') {
+    if (Ask 'Move C:\voyager-bootstrap into an administrators-only folder (any signed-in user can write it today)') {
         $bs = 'C:\voyager-bootstrap'
-        # Any signed-in user can write here today, so a link or junction may sit inside it. Never let icacls follow one:
-        # every item is handled on its own with /L (the link itself, not its target), a link is never entered, and a folder is
-        # locked BEFORE its contents are listed, so nobody can swap an entry between the check and the reset.
         if ((Get-Item -LiteralPath $bs -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-Here "$bs is itself a link or junction; look at it by hand" }
-        Icacls-Run @($bs, '/setowner', 'Administrators', '/L')
-        Icacls-Run @($bs, '/inheritance:r', '/L')
-        Icacls-Run @($bs, '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/L')
-        $script:links = @()
-        function Lock-Tree([string]$dir) {
-            foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)) {
-                Icacls-Run @($c.FullName, '/reset', '/L')                          # drop its own entries; it now inherits the locked folder's
-                Icacls-Run @($c.FullName, '/setowner', 'Administrators', '/L')
-                if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { $script:links += $c.FullName; continue }   # the link itself is locked; never entered
-                if ($c.PSIsContainer) { Lock-Tree $c.FullName }
-            }
+        $quar = 'C:\ProgramData\voyager-quarantine'
+        if (-not (Test-Path -LiteralPath $quar)) {
+            New-Item -ItemType Directory -Path $quar | Out-Null
+            Icacls-Run @($quar, '/setowner', 'Administrators')
+            Icacls-Run @($quar, '/inheritance:r')
+            Icacls-Run @($quar, '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
         }
-        Lock-Tree $bs
-        Write-Host "$bs is locked, children included."
-        if ($script:links.Count -gt 0) { Write-Host "NOTE: $($script:links.Count) links or junctions were found, locked as links and not entered; look at where they point:`n  $($script:links -join "`n  ")" -ForegroundColor Yellow }
+        # the quarantine folder must be admin-only before anything goes in: read its ACL back and refuse on any other entry
+        $acl = Get-Acl -LiteralPath $quar
+        $extra = @($acl.Access | Where-Object { $_.IdentityReference.Value -notin @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators') })
+        if ($extra.Count -gt 0 -or $acl.Owner -ne 'BUILTIN\Administrators') { Stop-Here "$quar is not administrators-only (owner $($acl.Owner), extra: $($extra.IdentityReference -join ', ')); fix it by hand and run again" }
+        $dest = Join-Path $quar "voyager-bootstrap-$stamp"
+        Move-Item -LiteralPath $bs -Destination $dest -ErrorAction Stop
+        if (Test-Path -LiteralPath $bs) { Stop-Here "$bs is still there after the move" }
+        Write-Host "$bs was moved to $dest, out of reach of standard users. Its contents were NOT changed or trusted: read them as untrusted files, and delete the folder when nothing needs it." -ForegroundColor Yellow
     }
 }
 
