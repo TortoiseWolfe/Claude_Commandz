@@ -48,7 +48,7 @@ import json  # noqa: E402
 import stat  # noqa: E402
 import time  # noqa: E402
 
-MANIFEST = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py")
+MANIFEST = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
 IN_FLIGHT = tuple("." + n + ".new" for n in MANIFEST)
 USAGE = "usage: python3 -I wall_cleanup.py [--apply]\n"
 HASH_LIMIT = 1024 * 1024

@@ -18,9 +18,13 @@ Command line (used by the bash helper no_ai_wall.sh):
   no_ai_wall.py status                       counts only
   no_ai_wall.py check-path [--cwd D] P...    exit 0 = none listed, 3 = one is listed (or the list is unreadable)
   no_ai_wall.py check-text FILE              exit 3 when the text names a listed path
-Environment overrides (tests): NO_AI_PATHS_FILE, NO_AI_REFUSAL_LOG.
+  no_ai_wall.py shapes                       counts of refused and proof-allowed shell calls by kind and shape (no text, no paths)
+Environment overrides (tests): NO_AI_PATHS_FILE, NO_AI_REFUSAL_LOG, NO_AI_SHAPE_LOG.
 
-Where it lives: ~/.claude/no-ai-wall/ holds only the wall's own files (this module, no_ai_wall.sh, no-ai-wall-guard.py, wall_cleanup.py). The tamper
+Proof before a "walk into a folder" refusal (issue 491): secret_resolve.py, one copy beside this file, reads a call like a shell. When the wall's reading ends in that one
+refusal and the resolver proves that no file the call opens is on the list, the call is allowed. Every other refusal is as it was.
+
+Where it lives: ~/.claude/no-ai-wall/ holds only the wall's own files (this module, no_ai_wall.sh, no-ai-wall-guard.py, secret_resolve.py, wall_cleanup.py). The tamper
 guard below covers that folder, the list, and the settings*.json files, and nothing else under ~/.claude, so ordinary tooling in
 ~/.claude/scripts and ~/.claude/hooks installs without anyone's hands. The hook loads this file by absolute path from its own folder.
 """
@@ -28,6 +32,7 @@ import ast
 import datetime
 import fnmatch
 import glob as _glob
+import importlib.util
 import os
 import re
 import shlex
@@ -47,7 +52,7 @@ def paths_file():
 
 
 WALL_FOLDER = "no-ai-wall"
-_WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py")
+_WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
 
 
 def wall_dir():
@@ -4080,6 +4085,139 @@ _TAR_SAFE_WORDS = frozenset(("tar", "git", "cd", "mkdir", "ls", "pwd", "true", "
                              "sha256sum", "md5sum", "diff", "cmp", "stat", "file", "test", "sort", "uniq", "cut", "grep", "rg"))
 
 
+# ---- proof before a "walk into a folder" refusal (issue 491) ----------------------------------------------------------------
+# The wall's own reading ends in deny_root when any command of a call recurses and any word of the call is a folder above a listed one. Only that one refusal may
+# be turned into an allow, and only when secret_resolve.py (the resolver, one copy beside this file) reads the call like a shell and proves that no file it opens is
+# on the list. No proof, no module, an error: the refusal stands as it was. The module is loaded from this file's own folder and never from ~/.claude/hooks, which a
+# session can write; the folder holds only the wall's own files, and a session cannot change them.
+_RESOLVER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "secret_resolve.py")
+_RESOLVER = {}
+_SYSTEM_BIN = ("/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin", "/sbin")
+
+
+def _resolver():
+    if _RESOLVER.get("path") != _RESOLVER_PATH:
+        mod = None
+        try:
+            if os.path.isfile(_RESOLVER_PATH) and not os.path.islink(_RESOLVER_PATH):
+                spec = importlib.util.spec_from_file_location("secret_resolve_in_wall", _RESOLVER_PATH)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+        except Exception:
+            mod = None
+        _RESOLVER.update(path=_RESOLVER_PATH, mod=mod)
+    return _RESOLVER["mod"]
+
+
+def _name_is_shadowed(names):
+    """True when a command name could run a file other than the system's: a folder that is not a system folder (or is relative) stands ahead of the system folder that
+    holds it on PATH. A tool found only outside the system folders shadows nothing. names None (a here-document body might be run as code): True, no proof is given."""
+    if names is None:
+        return True
+    dirs = [d or "." for d in os.environ.get("PATH", "").split(":")]
+    system = {os.path.realpath(d) for d in _SYSTEM_BIN}
+    for name in names:
+        hits = [d for d in dirs if os.path.isfile(os.path.join(d, name)) and os.access(os.path.join(d, name), os.X_OK)]
+        first = next((k for k, d in enumerate(hits) if os.path.realpath(d) in system), None)
+        if first is not None and first > 0:
+            return True
+    return False
+
+
+def wall_judge_proof(command, cwd, paths, texts=()):
+    """-> (True, reason) only when the resolver proves that no file the call opens is on the list; else (False, why). `texts` are the other forms of the call the wall
+    reads (with $HOME and ~ written out, braces expanded): a listed path named in any of them is no proof either."""
+    try:
+        mod = _resolver()
+        if mod is None:
+            return False, "the resolver is not installed beside the wall"
+        # The resolver does not read message text (git -m, gh --body) or a container's program, so a listed path named there is not seen by its naming check. The wall's
+        # refusal for such a call may be the "folder above" one, found before the "listed path" one: no proof when the whole call, as typed, names a listed path.
+        if any(text_names_listed_path(t, paths) for t in (command, *texts)):
+            return False, "the call names a listed path in text the proof does not read"
+        judge = mod.WallJudge(paths, lambda t: text_names_listed_path(t, paths), protected_files())
+        return mod.allow_proof(command, cwd=cwd, home=home(), shadowed=_name_is_shadowed, judge=judge)
+    except Exception as e:  # a crash is no proof
+        return False, "internal error: %s" % type(e).__name__
+
+
+# ---- shape log: what kind of command lines are refused, and which of them the resolver proves harmless --------------------------------------------------------
+# One line per Bash call that ends in a refusal or in a proof-allow: time, decision, kind, shape. The shape is the command names with their flag letters and the CLASS
+# of each operand (home, absolute, relative, variable, glob, url): never a word of the command, a path or a variable name.
+def shape_log():
+    return os.environ.get("NO_AI_SHAPE_LOG") or os.path.join(home(), ".claude", "state", "no-ai-shapes.log")
+
+
+_SHAPE_NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,31}$")
+
+
+_SHAPE_PROGRAMS = frozenset("""awk basename bash cat cd chmod cmp cp curl cut date df diff dirname docker du echo env export file find gh git go grep gzip head jq kill ln ls make
+mkdir mv node npm npx pip pip3 printf ps pwd python python3 rg rm rmdir rsync scp sed sh sleep sort ssh stat tail tar tee test timeout touch tr true unzip uniq wc wget xargs
+zip""".split())  # the only names a shape may carry: a word typed as a command that is not one of these is logged as ?
+
+
+def command_shape(command):
+    """Program names from a fixed set, flag letters, and the class of each operand. The text is read the way a shell reads it (a quoted `;` or a heredoc line is no command),
+    and a quoted word is only ever a class. A text that cannot be read that way, or that holds a heredoc, is logged as ?."""
+    command = str(command)
+    cmds = None if "<<" in command else _shell_commands(command)
+    if not cmds:
+        return "?"
+    out = []
+    for cmd in cmds[:12]:
+        words = [(x, q) for x, q in cmd if q or not re.match(r"[A-Za-z_]\w*=", x)]
+        if not words:
+            continue
+        first, first_quoted = words[0]
+        base = os.path.basename(first)
+        name = base if not first_quoted and base in _SHAPE_PROGRAMS else "?"
+        words = [x if not q else "'" for x, q in words]  # a quoted word is data: the class loop below sees a mark, not its text
+        words[0] = name
+        flags, classes = set(), []
+        for x in words[1:9]:
+            if x == "'":
+                classes.append("rel")
+            elif re.match(r"-[A-Za-z]+$", x):
+                flags.update(x[1:])
+            elif re.match(r"--[a-z][a-z-]{0,19}(=|$)", x):
+                flags.add(x.split("=")[0])
+            elif "://" in x:
+                classes.append("url")
+            elif x.startswith(("~", "$HOME", "${HOME")):
+                classes.append("home")
+            elif x.startswith("$"):
+                classes.append("var")
+            elif any(ch in x for ch in "*?[{"):
+                classes.append("glob")
+            elif x.startswith("/"):
+                classes.append("abs")
+            else:
+                classes.append("rel")
+        out.append("%s[%s]%s" % (name if _SHAPE_NAME.match(name) else "?", "".join(sorted(f for f in flags if len(f) == 1)), ":" + ",".join(classes) if classes else ""))
+    return " ".join(out) or "-"
+
+
+def log_shape(decision, kind, command):
+    """A logging failure never changes the decision."""
+    try:
+        path = shape_log()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("%s\t%s\t%s\t%s\n" % (datetime.datetime.now().astimezone().isoformat(timespec="seconds"), decision, kind, command_shape(command)))
+    except Exception:
+        pass
+
+
+def shape_counts(text):
+    """Counts only: how often each decision, kind and shape appears in the log's text."""
+    counts = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 4:
+            counts[tuple(parts[1:])] = counts.get(tuple(parts[1:]), 0) + 1
+    return counts
+
+
 def evaluate(payload, paths=None):
     """The hook's decision for one tool call. -> None to allow, else (tool, entry, message) to deny. `entry` is "entry N" (the list
     position), never the listed path: the refusal reaches a model's context and the log is a file a model could open."""
@@ -4172,27 +4310,49 @@ def evaluate(payload, paths=None):
         resolved.extend(x for x in (_resolve_vars(raw, in_groups=True),) if x not in resolved)
         # Every text the shell may run (issue 187): as written, with `${HOME:0}` and its kind read as `$HOME` and as their operand, and each of those
         # with its brace words written out (the shell makes two paths of `{a,b}`). A brace list cut short or left unexpanded is refused, never judged part by part.
+        raw_command = str(ti.get("command") or "")
+
+        def refuse(result, kind):
+            log_shape("refused", kind, raw_command)
+            return result
+
         texts = []
         for command in resolved:
             for variant in _home_variants(command):
                 written, whole = _brace_expanded(variant)
                 if not whole:
-                    return deny_protected()
+                    return refuse(deny_protected(), "protected")
                 texts.extend(x for x in (variant, written) if x and x not in texts)
+        proof = []  # the resolver is asked at most once per call (issue 491)
+        asked = []  # which refusals the proof turned into allows
+
+        def proved(kind):
+            """True when the resolver proves that no file the call opens is a listed path, a folder searched above one, or the list and the wall's own files. Asked only for
+            the "walk into a folder" (root) refusal. The refusals about a listed path named, the list being private config, a change to a protected file and the rest are
+            never asked."""
+            if not proof:
+                proof.append(wall_judge_proof(raw_command, cwd, paths, texts))
+            if proof[0][0] and kind not in asked:
+                asked.append(kind)
+            return proof[0][0]
+
         for command in texts:
             r = bash_hits(command, cwd, paths)
-            if r:
-                return deny_root(r[0]) if r[1] == "root" else deny_path(r[0])
+            if r and r[1] == "root":
+                if not proved("root"):
+                    return refuse(deny_root(r[0]), "root")
+            elif r:
+                return refuse(deny_path(r[0]), "path")
             listing = _read_only_listing(command)
             # A message handed to git commit, gh or lane.sh --send is text, not a path (a note to a lane that says where to copy a file names the wall's folder and touches nothing).
             unread = _quoted_text_as_text(command, messages_only=True)
             if any(_is_protected(t, cwd, protected_files()) for t in _command_tokens(unread, cwd)) and not listing:
-                return deny_protected()
+                return refuse(deny_protected(), "protected")
             if bash_writes_guarded(command, cwd):
-                return deny_protected()
+                return refuse(deny_protected(), "protected")
             hit, visited = _list_read_by_relative_name(unread, cwd, protected_files()) if not listing else (False, set())
             if hit:  # the list read by a relative name after a `cd` or from its own folder (issue 187)
-                return deny_protected()
+                return refuse(deny_protected(), "protected")
             # `grep -r`, `rg`, `tar` and the like over the list's folder or one above it. Read from `unread`: a search phrase and a bare `~`
             # inside the message handed to git commit, gh or lane.sh --send is text, and nothing runs it (issue 345).
             # The body of a heredoc fed to a plain `python3 [-I] [-]` is that program's text, not a command line (issue 363): `tar -x -C $L/w/h`
@@ -4207,10 +4367,12 @@ def evaluate(payload, paths=None):
             if any(reads_content_recursively(g, tar_exempt=not _tar_options_possible(command)) for g in groups):
                 roots = (_command_tokens(unread, cwd) or [cwd]) + sorted(visited - {cwd})
                 if any(reads_list(t) for t in roots):
-                    return deny_list_search()
+                    return refuse(deny_list_search(), "list")
             # An extract-only `tar` is not a search, but the folder it is told to write into (-C) or the archive it reads (-f) is still refused when it is the list or a folder above it.
             if any(reads_list(v) for g in groups for v in _tar_extract_values(g) if v):
-                return deny_list_search()
+                return refuse(deny_list_search(), "list")
+        for kind in asked:
+            log_shape("proved-allow", kind, raw_command)
         return None
 
     # An MCP tool or any tool this module does not know: its arguments could name a listed path in any field, so every string
@@ -4246,6 +4408,22 @@ def main(argv):
     pl = load_paths()
     if cmd == "status":
         print("paths: %s%s" % (pl.status, ", %d entries" % len(pl.entries) if pl.status == "ok" else (" (%s)" % pl.reason if pl.reason else "")))
+        return 0
+    if cmd == "shapes":  # counts only: refusals and proof-allows by kind and shape (no command text, no paths)
+        try:
+            with open(shape_log(), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        counts = shape_counts(text)
+        totals = {}
+        for (decision, kind, _shape), n in counts.items():
+            totals[(decision, kind)] = totals.get((decision, kind), 0) + n
+        for (decision, kind), n in sorted(totals.items()):
+            print("%5d  %s  %s" % (n, decision, kind))
+        print("by shape (decision, kind, shape):")
+        for (decision, kind, shape), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            print("%5d  %s  %s  %s" % (n, decision, kind, shape))
         return 0
     if cmd == "check-path":
         cwd = None
