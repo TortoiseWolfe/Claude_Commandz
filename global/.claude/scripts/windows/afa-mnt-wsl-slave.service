@@ -1,0 +1,22 @@
+# Installed inside the OpenClawGateway WSL distro as /etc/systemd/system/afa-mnt-wsl-slave.service by install-openclaw-mount-slave.sh (issue 470).
+#
+# Why: /mnt/wsl is one tmpfs that every WSL distro and Docker Desktop's helper distro share in ONE mount peer group ("shared:1" in
+# /proc/self/mountinfo). When this distro's systemd shuts down it unmounts everything under /mnt/wsl (Docker Desktop's docker-desktop/ and
+# docker-desktop-bind-mounts/<distro>/ mounts), and because the group is shared those unmounts are applied in the other distros too: Debian lost its Docker
+# integration. A slave mount still receives new mounts from the group but its own unmounts stay inside this distro.
+#
+# DefaultDependencies=no and Before=sysinit.target: runs early, before the services that could touch /mnt/wsl, and is not stopped by the shutdown conflicts
+# that ordinary units get. Nothing to undo on stop, so there is no ExecStop.
+[Unit]
+Description=Make /mnt/wsl a slave mount so this distro's unmounts stop reaching other distros
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount --make-rslave /mnt/wsl
+
+[Install]
+WantedBy=sysinit.target

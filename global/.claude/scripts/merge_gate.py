@@ -367,9 +367,13 @@ def queue_line(repo, pr, tip):
 def sound_block(repo, pr):
     """None when the PR may merge as far as sound goes, else the NEEDS-EAR line. The rules live in sound_yes.py, which the hook shares."""
     try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import sound_yes
-    except ImportError:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sound_yes.py")
+        spec = importlib.util.spec_from_file_location("sound_yes", path)
+        sound_yes = importlib.util.module_from_spec(spec)
+        sys.modules["sound_yes"] = sound_yes
+        spec.loader.exec_module(sound_yes)
+    except (ImportError, OSError, AttributeError):
         return ("NEEDS-EAR: sound_yes.py is not installed beside merge_gate.py, so whether this pull request touches sound cannot be checked; "
                 "install it (cp global/.claude/scripts/sound_yes.py ~/.claude/scripts/)")
     try:

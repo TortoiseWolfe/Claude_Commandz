@@ -586,7 +586,7 @@ class NoWayAround(Base):
             self.assertEqual(self.merges(), [], flag)
 
     def test_the_repo_flag_is_required(self):
-        r = subprocess.run([sys.executable, TOOL, "51"], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-I", TOOL, "51"], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
 
     def test_no_environment_variable_turns_a_check_off(self):
@@ -604,17 +604,37 @@ class NoWayAround(Base):
         env = dict(os.environ, HOME=str(home), PATH=str(empty), GH=str(self.gh), LANE_MERGE_OWN_REVIEW=str(self.listfile),
                    LANE_MERGE_REPOS=str(self.allowfile), LANE_MERGE_STATE_DIR=str(self.state),
                    FAKE_GH_SCENARIO=str(self.d / "scenario.json"), FAKE_GH_CALLS=str(self.calls), MERGE_GATE_NOW="8:05 PM")
-        r = subprocess.run([sys.executable, TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env)
+        r = subprocess.run([sys.executable, "-I", TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env)
         self.refused(r, "own-review list not found at", str(home / ".config" / "afa" / "own-review-repos.txt"))
         (home / ".config" / "afa" / "own-review-repos.txt").write_text("example-org/other-*\n")
-        r = subprocess.run([sys.executable, TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env)
+        r = subprocess.run([sys.executable, "-I", TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env)
         self.refused(r, "list of repos we merge in not found at", str(home / ".config" / "afa" / "merge-repos.txt"))
         # With both real lists in place the script goes on to gh, and it is the gh on the PATH (none here), not the one in GH.
         (home / ".config" / "afa" / "merge-repos.txt").write_text("example-org/*\n")
-        r = subprocess.run([sys.executable, TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env)
+        r = subprocess.run([sys.executable, "-I", TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env)
         self.refused(r, "could not read the pull request", "cannot run gh")
         self.assertEqual(self.calls_made(), [], "the gh named in the environment must never be run")
         self.assertFalse(self.state.exists())
+
+    def test_it_refuses_to_run_without_the_isolated_flag(self):
+        r = subprocess.run([sys.executable, TOOL, "51", "-R", REPO], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO", r.stdout)
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1)
+
+    def test_a_shadow_module_in_the_folder_or_on_pythonpath_is_never_imported(self):
+        shadows = self.d / "shadows"
+        shadows.mkdir()
+        mark = self.d / "shadow-ran"
+        for name in ("json", "subprocess", "merge_gate", "sound_yes"):
+            (shadows / (name + ".py")).write_text("open(%r, 'a').write(%r)\nraise SystemExit(99)\n" % (str(mark), name))
+        home = self.d / "home"
+        home.mkdir(exist_ok=True)
+        env = dict(os.environ, HOME=str(home), PYTHONPATH=str(shadows))
+        r = subprocess.run([sys.executable, "-I", TOOL, "51", "-R", REPO], capture_output=True, text=True, env=env, cwd=str(shadows))
+        self.assertFalse(mark.exists(), "a shadow module was imported")
+        self.assertNotEqual(r.returncode, 99)
+        self.assertIn("REFUSED", r.stdout)
 
     def test_a_bad_repo_name_is_refused_before_anything_runs(self):
         r = self.go(None, repo="not-a-repo")
