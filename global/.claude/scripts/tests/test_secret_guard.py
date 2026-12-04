@@ -7929,6 +7929,23 @@ class RuleGCommentWithApostrophe(Base):
             self.blocked("cd ~/repos/x && echo 'a #b' it's", "G")  # a # inside quotes starts no comment
         self.run_in(run)
 
+    def test_blind_review_cases_still_refuse(self):
+        # blind review of PR 508: a # that bash does not read as a comment, and text after it that runs
+        def run():
+            self.blocked('echo "${x:-" #\'"}"\ncat ~/.c?nfig/[a,]fa/gm?il/t*', "G")
+            self.blocked("echo $'\\'' #\ncat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            self.blocked('echo "${x:-"\n# it\'s $(cat ~/.c?nfig/[a,]fa/gm?il/t*)\'"}"', "G")  # a comment line that holds an expansion is no comment
+            self.blocked("# it's\ncd ~/.config/afa && cat gmail/token.json", "G")  # a cd in the lines under the comment
+            self.blocked("# it's\necho 'a' ; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")  # the quote the apostrophe opens swallows the second line: it is read as the shell does
+            self.blocked("# it's\nsed -e 'x' f | cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+        self.run_in(run)
+
+    def test_the_comment_before_a_real_command_passes(self):
+        def run():
+            self.allowed("# it's a note\nsed -e '/^# a/d' -e '/^# b/d' ~/repos/y/f > g")  # the apostrophe pairs with the next line's quote, as in the hub's call
+            self.allowed("cd ~/repos/x && ls\n# it's\nsed -e 's/a/b/' ~/repos/y/f > g")
+        self.run_in(run)
+
     def test_a_read_of_the_folder_around_a_comment_still_refuses(self):
         def run():
             self.blocked("cd ~/repos/x && ls # it's ~/.?onfig/a?a/g?ail/token.json", "G")

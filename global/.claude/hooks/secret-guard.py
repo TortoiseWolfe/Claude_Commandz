@@ -1416,7 +1416,7 @@ def _without_grep_pattern(seg, grep_ok=False):
     return shlex.join([w for k, w in enumerate(words) if k not in skip]) if skip else seg
 
 
-def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False):
+def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
     """True when a word of the segment, once globs are expanded and symlinks followed, is the token folder or lands inside it,
     or the segment is a cd/pushd into the folder or one of its parents (~/.config/afa, ~/.config). This looks at the real
     file system, so a spelling the text patterns miss (a symlink, a glob, a ./ or ../ path) is still seen.
@@ -1429,17 +1429,23 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     except ValueError:
         if not tolerant:
             # Hub refusal 24 (4 Dec 2026, a scaffolding command: cd ~/repos/x && ..., then a line "# gitignore: grimglow's minus the sections"): a comment with a lone
-            # apostrophe can't be split as shell, but bash never parses it. When everything in front of the segment's first word-start # splits cleanly (so that # is outside
-            # every quote, a real comment), the segment is read as an interpreter's row is: cut at every # and quote, each piece still checked as a path. Any other
-            # segment that can't be split can't be checked and is refused.
-            hash_at = re.search(r"(?:^|(?<=\s))#", seg)
-            try:
-                if hash_at is None:
-                    raise ValueError
-                shlex.split(seg[:hash_at.start()], posix=True)
-            except ValueError:
+            # apostrophe can't be split as shell, but bash never parses it (and the segment splitter, which pairs quotes naively, then reads the apostrophe as a quote
+            # that swallows the lines after it, so the comment and the real command under it arrive as ONE segment). Only a segment that STARTS with a # is taken this
+            # way: its first line is the comment, which holds nothing that runs (no $, backtick or process substitution) and is still checked tolerantly as a row of text;
+            # everything after the first newline is read again as the shell reads it, as segments of their own, each split and checked with no tolerance (a part that
+            # can't be split is refused), and a cd in it is refused. A # after some command text is not trusted (blind review of PR 508: a # inside a nested quote of
+            # ${x:-" #'"} is no comment and the lines after it run), so any other segment that can't be split can't be checked and is refused.
+            first, nl, rest = seg.partition("\n")
+            if not re.match(r"[ \t]*#", first) or re.search(r"[$`\\]|[<>]\(", first) or _cmt > 20:
                 return True  # a segment that can't be split can't be checked
-            tolerant = True
+            if gmail_resolves_into_folder(first, True, rel, prose_ok, level + 1, strict, grep_ok):
+                return True
+            for inner in (split_segments(rest) if rest.strip() else []):
+                if not inner.strip():
+                    continue
+                if _is_cd_segment(inner) or gmail_resolves_into_folder(inner, False, rel, prose_ok, level, strict, grep_ok, _cmt + 1):
+                    return True
+            return False
         words = []
         # a row with a lone apostrophe, usually in a trailing comment: split what comes before each # or quote that could start the unsplittable
         # part, so a quoted glob in front (cat ~/.?on"f"ig/a?a/g?ail/token.json # it's) is still read as the shell reads it
