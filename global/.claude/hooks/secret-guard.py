@@ -6431,6 +6431,38 @@ def _blank_plain_date(cmd):
     return norm
 
 
+_RESOLVE_MODULE = []
+
+
+def _resolve_module():
+    """secret_resolve.py beside this file, loaded once. None when it is missing or does not load: the old rules then decide alone, as before it existed."""
+    if not _RESOLVE_MODULE:
+        mod = None
+        try:
+            path =os.path.join(os.path.dirname(os.path.realpath(__file__)), "secret_resolve.py")
+            spec = importlib.util.spec_from_file_location("secret_resolve", path)
+            if spec and spec.loader and os.path.isfile(path):
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+        except Exception:
+            mod = None
+        _RESOLVE_MODULE.append(mod)
+    return _RESOLVE_MODULE[0]
+
+
+def _resolver_allows(cmd, cwd):
+    """Resolve, then decide (the lane's cause-and-design.md). True only when secret_resolve.allow_proof reads the whole command and proves that no file it opens
+    is the mail token's folder, so a rule G refusal that came from the words alone is lifted. It never adds a refusal, and any error or doubt is False."""
+    try:
+        mod = _resolve_module()
+        if mod is None:
+            return False
+        ok, _why = mod.allow_proof(cmd, cwd=cwd, home=os.path.expanduser("~"), shadowed=_path_shadows_tool)
+        return bool(ok)
+    except Exception:
+        return False
+
+
 def evaluate(payload):
     """Return (rule, reason) to block, or None to allow."""
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_input", {}), dict):
@@ -6447,6 +6479,8 @@ def evaluate(payload):
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
         g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
+        if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
+            g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
         if g == "send":
             return "G", ("secret-guard: rule G, this command names a Gmail send address. The mail tool makes drafts and never "
                          "sends; the owner sends from Gmail's own page.")

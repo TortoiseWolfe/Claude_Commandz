@@ -1,0 +1,1327 @@
+"""secret_resolve.py: resolve, then decide. An allow-proof for secret-guard rule G.
+
+Rule G of secret-guard.py decides by WORDS in the command text: it looks for the mail token folder's name anywhere in the text and then tries to excuse the
+places where text is only data. That is why a status line, a commit message or a grep pattern that merely names the folder keeps being refused (about 56 rule G
+fixes in a week; see the lane's cause-and-design.md). This module decides by the FILES a command opens.
+
+allow_proof(cmd) reads the command like a shell (one pass, real quote state) into simple commands. It returns (True, reason) only when
+  - every simple command is one of a small table of commands whose operands it understands (readers, writers, git, gh, a script run, cd, echo ...);
+  - every file operand resolves to a concrete real path (~ and $HOME expanded, globs matched against the real folder, symlinks followed) that is not the
+    mail token's folder, nothing inside it, and (for a command that recurses) not a folder above it;
+  - text operands (echo and printf arguments, a grep pattern, a commit message, a gh title or body) are never searched: they are data.
+Anything else (an unknown command, an unresolved variable, a backtick, a compound command, a here-document fed to an interpreter, a script written by the same
+call) gives (False, why), and the old rules decide as they do today. The module can therefore only turn a rule G refusal into an allow, never the reverse, and
+the whole risk lives in the small table below, which is data and is tested row by row (tests/test_secret_resolve.py).
+"""
+import fnmatch
+import glob as _glob
+import os
+import re
+
+# A copy of the folder's name patterns that secret-guard.py (GMAIL_DIR) refuses, matched on a real path that exists (a copy of the token elsewhere).
+NAME_HIT = re.compile(r"(?<![\w-])afa/gmail(?![\w-])|(?<![\w-])gmail/(?:token|client|calendar-token)[\w.-]*\.json")
+MAX_LEN = 20000
+MAX_CMDS = 200
+MAX_MATCHES = 3000
+MAX_DEPTH = 6
+
+
+class Bail(Exception):
+    """Something the module cannot read with certainty: no proof, the old rules decide."""
+
+
+class _Unknown:
+    def __repr__(self):
+        return "UNKNOWN"
+
+
+UNKNOWN = _Unknown()
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------------------------
+# Reading the command: words, redirections, simple commands
+# ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+class Word:
+    """parts: ('lit', text, quoted) | ('var', NAME, quoted) | ('sub', [Cmd], quoted) | ('num', [Cmd], quoted) (a $(( )) result, digits only).
+    span: (start, end) in the command text for a top-level word, else None (a word inside a substitution is never exempt from the mention scan)."""
+    def __init__(self):
+        self.parts = []
+        self.span = None
+
+    def add(self, kind, val, quoted):
+        if kind == "lit" and self.parts and self.parts[-1][0] == "lit" and self.parts[-1][2] == quoted:
+            self.parts[-1] = ("lit", self.parts[-1][1] + val, quoted)
+        else:
+            self.parts.append((kind, val, quoted))
+
+    def literal(self):
+        """The text when the word is made of literal parts only, else None."""
+        if all(p[0] == "lit" for p in self.parts):
+            return "".join(p[1] for p in self.parts)
+        return None
+
+    def quoted_any(self):
+        return any(p[2] for p in self.parts)
+
+    def subs(self):
+        for p in self.parts:
+            if p[0] == "sub":
+                yield p[1]
+            elif p[0] == "num":
+                for inner in p[1]:
+                    yield inner
+
+
+class Cmd:
+    def __init__(self):
+        self.assigns = []   # (name, Word)
+        self.words = []     # Word list, words[0] is the command name
+        self.redirs = []    # dicts: op, fd, target (Word|None), body (str|None), expands (bool)
+        self.op = ""        # the operator that follows: ; && || | \n or "" at the end
+
+    def empty(self):
+        return not (self.assigns or self.words or self.redirs)
+
+
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_BREAK = " \t\n;&|<>()"
+
+
+def _skip_heredoc_body(t, i, tag, dash):
+    n = len(t)
+    while i <= n:
+        j = t.find("\n", i)
+        line = t[i: j if j != -1 else n]
+        if (line.lstrip("\t") if dash else line) == tag:
+            return (j + 1) if j != -1 else n
+        if j == -1:
+            raise Bail("a here-document with no end line")
+        i = j + 1
+    raise Bail("a here-document with no end line")
+
+
+def _read_heredoc_tag(t, j):
+    """At j, just after << (and the optional -): returns (tag, quoted, index after the tag)."""
+    n = len(t)
+    while j < n and t[j] in " \t":
+        j += 1
+    if j >= n:
+        raise Bail("a here-document with no tag")
+    if t[j] in "'\"":
+        k = t.find(t[j], j + 1)
+        if k < 0:
+            raise Bail("an unclosed quote in a here-document tag")
+        if k + 1 < n and t[k + 1] not in _BREAK:
+            raise Bail("a here-document tag with more word after its quote")
+        return t[j + 1:k], True, k + 1
+    k = j
+    while k < n and t[k] not in _BREAK and t[k] not in "'\"\\$`":
+        k += 1
+    if k == j or (k < n and t[k] in "'\"\\$`"):
+        raise Bail("a here-document tag that is not plain")
+    return t[j:k], False, k
+
+
+def _skip_dq(t, i):
+    """i is just after an opening double quote; returns the index after the closing one."""
+    n = len(t)
+    while i < n:
+        c = t[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == '"':
+            return i + 1
+        if c == "`":
+            raise Bail("a backtick")
+        if c == "$" and t.startswith("$(", i):
+            i = _find_close(t, i + 2, 1) + 1
+            continue
+        if c == "$" and t.startswith("${", i):
+            j = t.find("}", i)
+            if j < 0:
+                raise Bail("an unclosed ${")
+            i = j + 1
+            continue
+        i += 1
+    raise Bail("an unclosed double quote")
+
+
+def _find_close(t, i, depth):
+    """i is just after $( (depth 1) or $(( (depth 2); returns the index of the closing parenthesis."""
+    n = len(t)
+    pend = []
+    while i < n:
+        c = t[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = t.find("'", i + 1)
+            if j < 0:
+                raise Bail("an unclosed single quote")
+            i = j + 1
+            continue
+        if c == '"':
+            i = _skip_dq(t, i + 1)
+            continue
+        if c == "`":
+            raise Bail("a backtick")
+        if c == "#" and (i == 0 or t[i - 1] in " \t\n;&|("):
+            raise Bail("a comment inside a substitution")
+        if c == "$" and t.startswith("$(", i):
+            depth += 1
+            i += 2
+            continue
+        if c == "$" and t.startswith("${", i):
+            j = t.find("}", i)
+            if j < 0:
+                raise Bail("an unclosed ${")
+            i = j + 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        elif c == "<" and t.startswith("<<", i) and not t.startswith("<<<", i):
+            j = i + 2
+            dash = False
+            if j < n and t[j] == "-":
+                dash = True
+                j += 1
+            tag, _q, j = _read_heredoc_tag(t, j)
+            pend.append((tag, dash))
+            i = j
+            continue
+        elif c == "\n" and pend:
+            i += 1
+            for tag, dash in pend:
+                i = _skip_heredoc_body(t, i, tag, dash)
+            pend = []
+            continue
+        i += 1
+    raise Bail("an unclosed substitution")
+
+
+class _Lexer:
+    def __init__(self, text, depth):
+        if depth > MAX_DEPTH:
+            raise Bail("substitutions nested too deep")
+        self.t = text
+        self.n = len(text)
+        self.i = 0
+        self.depth = depth
+
+    # -- words
+    def _dollar(self, word, quoted):
+        """self.i is at a $; adds the part it makes."""
+        t, i = self.t, self.i
+        if t.startswith("$((", i):
+            end = _find_close(t, i + 3, 2)
+            if t[end - 1] != ")":
+                raise Bail("a subshell inside $(( ))")
+            inner = t[i + 3:end - 1]
+            skeleton, subs = self._arith_skeleton(inner)
+            if not re.fullmatch(r"[\d\s+\-*/%()]+", skeleton):
+                raise Bail("arithmetic that is not plain numbers")
+            word.add("num", subs, quoted)
+            self.i = end + 1
+            return
+        if t.startswith("$(", i):
+            end = _find_close(t, i + 2, 1)
+            word.add("sub", parse(t[i + 2:end], self.depth + 1), quoted)
+            self.i = end + 1
+            return
+        if t.startswith("${", i):
+            m = re.compile(r"\$\{(" + _NAME.pattern + r")\}").match(t, i)
+            if not m:
+                raise Bail("a ${ } that is not a plain name")
+            word.add("var", m.group(1), quoted)
+            self.i = m.end()
+            return
+        m = re.compile(r"\$(" + _NAME.pattern + r")").match(t, i)
+        if m:
+            word.add("var", m.group(1), quoted)
+            self.i = m.end()
+            return
+        if t.startswith("$'", i) or t.startswith('$"', i):
+            raise Bail("a $'..' or $\"..\" word")
+        if i + 1 < self.n and t[i + 1] in "?#$!-0123456789@*":
+            word.add("var", "?", quoted)  # a special parameter: value unknown
+            self.i = i + 2
+            return
+        word.add("lit", "$", quoted)
+        self.i = i + 1
+
+    def _arith_skeleton(self, inner):
+        out, subs, k, n = [], [], 0, len(inner)
+        while k < n:
+            if inner.startswith("$(", k):
+                end = _find_close(inner, k + 2, 1)
+                cmds = parse(inner[k + 2:end], self.depth + 1)
+                if not _numeric_sub(cmds):
+                    raise Bail("a substitution inside $(( )) that is not known to print a number")
+                subs.append(cmds)
+                out.append("1")
+                k = end + 1
+            elif inner[k] in "$`'\"\\" or inner[k].isalpha() or inner[k] == "_":
+                raise Bail("a name or quote inside $(( ))")
+            else:
+                out.append(inner[k])
+                k += 1
+        return "".join(out), subs
+
+    def word(self):
+        w = Word()
+        t = self.t
+        start = self.i
+        try:
+            return self._word(w, t)
+        finally:
+            if self.depth == 0:
+                w.span = (start, self.i)
+
+    def _word(self, w, t):
+        while self.i < self.n:
+            c = t[self.i]
+            if c in _BREAK:
+                break
+            if c == "'":
+                j = t.find("'", self.i + 1)
+                if j < 0:
+                    raise Bail("an unclosed single quote")
+                w.add("lit", t[self.i + 1:j], True)
+                self.i = j + 1
+            elif c == '"':
+                self.i += 1
+                self._dq(w)
+            elif c == "\\":
+                if self.i + 1 >= self.n:
+                    raise Bail("a trailing backslash")
+                if t[self.i + 1] == "\n":
+                    self.i += 2
+                else:
+                    w.add("lit", t[self.i + 1], True)
+                    self.i += 2
+            elif c == "`":
+                raise Bail("a backtick")
+            elif c == "$":
+                self._dollar(w, False)
+            else:
+                w.add("lit", c, False)
+                self.i += 1
+        return w
+
+    def _dq(self, w):
+        t = self.t
+        while self.i < self.n:
+            c = t[self.i]
+            if c == '"':
+                self.i += 1
+                if not w.parts or w.parts[-1][2] is not True:
+                    w.add("lit", "", True)  # an empty "" is still a word
+                return
+            if c == "\\":
+                if self.i + 1 >= self.n:
+                    raise Bail("an unclosed double quote")
+                nxt = t[self.i + 1]
+                if nxt == "\n":
+                    self.i += 2
+                elif nxt in "$`\"\\":
+                    w.add("lit", nxt, True)
+                    self.i += 2
+                else:
+                    w.add("lit", "\\", True)
+                    self.i += 1
+            elif c == "`":
+                raise Bail("a backtick")
+            elif c == "$":
+                self._dollar(w, True)
+            else:
+                w.add("lit", c, True)
+                self.i += 1
+        raise Bail("an unclosed double quote")
+
+    # -- redirections
+    def _redirect(self, cur, pending):
+        t, n = self.t, self.n
+        fd = None
+        m = re.compile(r"(\d+)(?=[<>])").match(t, self.i)
+        if m:
+            fd = m.group(1)
+            self.i = m.end()
+        for op in ("&>>", "&>", ">>", ">&", ">|", "<<<", "<<-", "<<", "<&", "<>", ">", "<"):
+            if t.startswith(op, self.i):
+                break
+        else:
+            raise Bail("a redirection I cannot read")
+        self.i += len(op)
+        if op in ("<<", "<<-"):
+            tag, quoted, j = _read_heredoc_tag(t, self.i)
+            self.i = j
+            r = {"op": "<<", "fd": fd, "target": None, "body": None, "tag": tag, "dash": op == "<<-", "expands": not quoted}
+            cur.redirs.append(r)
+            pending.append(r)
+            return
+        while self.i < n and t[self.i] in " \t":
+            self.i += 1
+        if self.i >= n or t[self.i] in "\n;&|()":
+            raise Bail("a redirection with no target")
+        if t[self.i] in "<>":
+            raise Bail("process substitution")
+        w = self.word()
+        if op in (">&", "<&"):
+            lit = w.literal()
+            if lit is not None and re.fullmatch(r"\d+|-", lit):
+                return  # a descriptor copy: no file
+            raise Bail("a redirection to a word that is not a descriptor")
+        cur.redirs.append({"op": op, "fd": fd, "target": w, "body": None, "expands": False})
+
+    # -- commands
+    def commands(self):
+        t, n = self.t, self.n
+        cmds, cur, pending = [], Cmd(), []
+
+        def end(op):
+            nonlocal cur
+            if cur.empty():
+                if op in ("&&", "||", "|", ";"):
+                    raise Bail("an operator with no command before it")
+            else:
+                cur.op = op
+                cmds.append(cur)
+                if len(cmds) > MAX_CMDS:
+                    raise Bail("too many commands")
+            cur = Cmd()
+
+        while True:
+            while self.i < n and (t[self.i] in " \t" or t.startswith("\\\n", self.i)):
+                self.i += 2 if t[self.i] == "\\" else 1
+            if self.i >= n:
+                break
+            c = t[self.i]
+            if c == "#":
+                j = t.find("\n", self.i)
+                self.i = n if j < 0 else j
+                continue
+            if c == "\n":
+                self.i += 1
+                for r in pending:
+                    start = self.i
+                    self.i = _skip_heredoc_body(t, self.i, r["tag"], r["dash"])
+                    r["span"] = (start, self.i) if self.depth == 0 else None
+                    body = t[start:self.i]
+                    r["body"] = body[:body.rfind(r["tag"])] if body.endswith(r["tag"]) or body.endswith(r["tag"] + "\n") else body
+                pending = []
+                end("\n")
+                continue
+            two = t[self.i:self.i + 2]
+            if two == "&>":
+                self._redirect(cur, pending)
+                continue
+            if c in ";&|":
+                if two == "&&":
+                    op = "&&"
+                elif two == "||":
+                    op = "||"
+                elif c == ";" and two == ";;":
+                    raise Bail("a case terminator")
+                elif two == "|&":
+                    raise Bail("|&")
+                elif c == "&":
+                    raise Bail("a background command")
+                else:
+                    op = c
+                self.i += len(op)
+                end(op)
+                continue
+            if c in "<>" or (c.isdigit() and re.compile(r"\d+[<>]").match(t, self.i)):
+                self._redirect(cur, pending)
+                continue
+            if c in "()":
+                raise Bail("a subshell, group or function")
+            w = self.word()
+            if not w.parts:
+                raise Bail("an empty word")
+            if not cur.words:
+                lit0 = w.parts[0][1] if w.parts[0][0] == "lit" and not w.parts[0][2] else None
+                if lit0 and _ASSIGN.match(lit0):
+                    name, _, rest = lit0.partition("=")
+                    v = Word()
+                    if rest:
+                        v.add("lit", rest, False)
+                    for p in w.parts[1:]:
+                        v.add(*p)
+                    cur.assigns.append((name, v))
+                    continue
+            cur.words.append(w)
+        if pending:
+            raise Bail("a here-document with no body")
+        end("")
+        return cmds
+
+
+def parse(text, depth=0):
+    return _Lexer(text, depth).commands()
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------------------------
+# Resolving words to real paths and judging them
+# ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+_FORBIDDEN_ENV = re.compile(
+    r"^(HOME|PATH|IFS|ENV|BASH_ENV|CDPATH|PWD|OLDPWD|SHELL|SHELLOPTS|BASHOPTS|GLOBIGNORE|PS[0-9]|PROMPT_COMMAND|TMPDIR|PAGER|EDITOR|VISUAL|LANG|LC_\w*|"
+    r"GIT_\w*|GH_\w*|GITHUB_\w*|LD_\w*|DYLD_\w*|PYTHON\w*|NODE\w*|PERL\w*|RUBY\w*|BASH\w*|SSH\w*|XDG_\w*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|"
+    r"http_proxy|https_proxy|all_proxy|no_proxy|CURL\w*|DOCKER\w*|COMPOSE\w*|TERM|USER|LOGNAME|MAIL\w*|TZ|COLUMNS|LINES)$")
+
+
+class Ctx:
+    def __init__(self, home, cwd, shadowed):
+        self.home = os.path.realpath(home) if home else ""
+        self.home_text = home
+        self.cwd = os.path.realpath(cwd) if cwd else os.getcwd()
+        self.env = {}
+        self.shadowed = shadowed
+        self.written = set()
+        self.scripts = []
+        self.names = set()
+        self.count = 0
+        self.paths = 0
+        self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
+        self.exempt = []        # (start, end) spans of the command text that are data for git or gh and need not pass the mention scan
+        self.top = True         # False inside a substitution: its words have no span in the command text
+        self.links = False      # ln, mv, pushd or popd came before this point
+        self.fs_change = False  # mkdir, rm, rmdir, cp or install came before this point
+        self.heredoc = False    # a here-document stands in the command: every storing tool name is then judged for a plant
+        self.tree_change = False  # a git command that rewrites the working tree came before this point
+        self._path_dirs = None
+
+    def child(self):
+        c = Ctx.__new__(Ctx)
+        c.__dict__.update(self.__dict__)
+        c.env = dict(self.env)
+        c.top = False
+        return c
+
+    def exempt_span(self, span):
+        if self.top and span:
+            self.exempt.append(span)
+
+    def path_dirs(self):
+        if self._path_dirs is None:
+            dirs = set()
+            for d in os.environ.get("PATH", "").split(":"):
+                try:
+                    dirs.add(os.path.realpath(self.abs(d or ".")))
+                except (OSError, ValueError):
+                    pass
+            self._path_dirs = dirs
+        return self._path_dirs
+
+    def value(self, name):
+        if name == "HOME":
+            return self.home_text
+        v = self.env.get(name, UNKNOWN)
+        return v
+
+    # -- the judgement of one resolved path
+    def hit(self, real, recursive):
+        f = self.folder
+        if real == f or real.startswith(f + os.sep):
+            return True
+        if NAME_HIT.search(real):
+            return True
+        if recursive:
+            r = real.rstrip(os.sep)
+            if f == r or f.startswith(r + os.sep) or real == os.sep:
+                return True
+        return False
+
+    def check_real(self, path, recursive, why=""):
+        self.paths += 1
+        try:
+            real = os.path.realpath(path)
+        except (OSError, ValueError):
+            real = os.path.normpath(path)  # a name the system cannot resolve (too long) is not the folder
+        if self.hit(real, recursive):
+            raise Bail("%s resolves into or above the mail token's folder: %s" % (why or "a word", _short(real)))
+        return real
+
+    def abs(self, p):
+        return p if os.path.isabs(p) else os.path.join(self.cwd, p)
+
+    def _could_reach(self, p, recursive):
+        """True when a glob pattern, read as text, could name the token folder (or something inside it, or, for a command that recurses, a folder above it),
+        whether or not the folder stands there today. A pattern the module cannot model (.. beside a glob, **) is read as reaching it."""
+        segs = [s for s in p.split(os.sep) if s and s != "."]
+        if ".." in segs or "**" in segs:
+            return True
+        segs = ["*" if "[" in s else s for s in segs]  # a bracket expression (class, collating, broken) is read as matching anything
+        for folder in {self.folder, os.path.join(self.home_text or "", ".config", "afa", "gmail")}:
+            fsegs = [s for s in folder.split(os.sep) if s]
+            n = len(fsegs)
+            if len(segs) >= n and all(fnmatch.fnmatchcase(fsegs[i], segs[i]) for i in range(n)):
+                return True
+            if recursive and len(segs) < n and all(fnmatch.fnmatchcase(fsegs[i], segs[i]) for i in range(len(segs))):
+                return True
+        return False
+
+    def globbed(self, pattern, recursive=False):
+        p = self.abs(pattern)
+        if _glob.has_magic(p):
+            found = _glob.glob(p)
+            if len(found) > MAX_MATCHES:
+                raise Bail("a glob with too many matches")
+            if self._could_reach(p, recursive):
+                found.append(self.folder)  # a pattern that can land on the folder is read as landing there, whatever stands in the folder today
+            if found:
+                return sorted(found)
+        return [p]
+
+
+def _short(p):
+    return p if len(p) < 70 else "..." + p[-60:]
+
+
+def _brace_risky(word):
+    """True when the word, with its quoted parts and its variables read as one unknown character, could be a brace list or range the shell writes out as two
+    words (g{"",}mail, {$A,x}, a{1..3}). The check runs over the whole word: a quote or a variable in the middle must not hide the braces from it."""
+    s = ""
+    for kind, val, quoted in word.parts:
+        if kind == "lit":
+            if not quoted:
+                s += val
+            else:
+                s += "\1"
+        else:
+            s += "\1"
+    return "{" in s and ("," in s or ".." in s)
+
+
+def _strict_text(word, ctx):
+    """The pattern text of a word that must be a path: quoted globs escaped, ~ and variables filled in. Bail on what is not known."""
+    if _brace_risky(word):
+        raise Bail("brace expansion in a path word")
+    out = []
+    for k, (kind, val, quoted) in enumerate(word.parts):
+        if kind == "lit":
+            if quoted:
+                out.append(_glob.escape(val))
+                continue
+            if "{" in val and ("," in val or ".." in val):
+                raise Bail("brace expansion in a path word")
+            if k == 0 and val.startswith("~"):
+                rest = val[1:]
+                head = re.match(r"[^/]*", rest).group(0)
+                if head:
+                    raise Bail("~user")
+                if not ctx.home_text:
+                    raise Bail("no home")
+                out.append(_glob.escape(ctx.home_text) + rest)
+                continue
+            out.append(val)
+        elif kind == "var":
+            v = ctx.value(val)
+            if v is UNKNOWN:
+                raise Bail("a variable (%s) whose value is not known" % val)
+            if not quoted and (re.search(r"\s", v) or _glob.has_magic(v) or v == ""):
+                raise Bail("a variable that would be split or globbed")
+            out.append(_glob.escape(v))
+        else:
+            raise Bail("a command substitution where a path is expected")
+    return "".join(out)
+
+
+def _strict_paths(word, ctx, recursive=False, why="", write=False):
+    """Resolve a word that is a file operand; judge every path it names. Returns the real paths."""
+    pattern = _strict_text(word, ctx)
+    if write == "redirect" and _glob.has_magic(pattern):
+        raise Bail("a redirection to a glob")
+    if write == "redirect" and (ctx.links or (ctx.fs_change and not os.path.isabs(pattern))):
+        raise Bail("a redirected write after a link, a move or a folder change in the same command")
+    reals = []
+    for p in ctx.globbed(pattern, recursive):
+        real = ctx.check_real(p, recursive, why)
+        reals.append(real)
+        if write:
+            if os.path.dirname(real) in ctx.path_dirs() or real in ctx.path_dirs():
+                raise Bail("a write into a folder that PATH reads: it could plant a tool")
+            ctx.written.add(real)
+    return reals
+
+
+_SPLIT = re.compile(r"[=@:,]")
+
+
+def _loose_paths(word, ctx, recursive=True, why="", write=False):
+    """A word that is data to a command the module does not read in detail (a script's argument, a git or gh word): it is judged only when, taken whole or
+    split at = @ : or ',' (a --file=PATH, an @PATH, a REV:PATH), it IS a path into the folder; a sentence that names the folder is data. ~ and variables are
+    filled in even inside quotes, since the program may expand them itself."""
+    if _brace_risky(word):
+        raise Bail("brace expansion in a word handed to a command")
+    s = ""
+    for kind, val, quoted in word.parts:
+        if kind == "lit":
+            s += val
+        elif kind == "var":
+            v = ctx.value(val)
+            s += "\0" if v is UNKNOWN else v
+        else:
+            s += "\0"
+    if "\0" in s:
+        # a variable or substitution whose value is not known may be the folder, or a path into it (blind review of 4 Dec 2026, item 1)
+        raise Bail("a word handed to a command holds a value the module cannot read")
+    pieces = {s}
+    pieces.update(_SPLIT.split(s))
+    for p in pieces:
+        if not p:
+            continue
+        if p == "~" or p.startswith("~/"):
+            p = (ctx.home_text or "") + p[1:]
+        for q in ctx.globbed(p, recursive):
+            real = ctx.check_real(q, recursive, why)
+            if write:
+                ctx.written.add(real)
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------------------------
+# The table of commands the module understands
+# ----------------------------------------------------------------------------------------------------------------------------------------------------
+
+_SHORT = re.compile(r"-[A-Za-z0-9]+$")
+_LONG = re.compile(r"--[A-Za-z][A-Za-z0-9-]*(=.*)?$", re.S)
+_DENY_LONG = {"output", "compress-program", "files0-from", "temporary-directory", "tmpdir", "exec-path", "upload-pack", "receive-pack", "ext-diff",
+              "textconv", "open-files-in-pager", "git-dir", "work-tree", "config-env", "exec", "dereference-recursive", "directories", "in-place"}
+
+DATA_CMDS = {"echo", "printf", "true", "false", ":", "sleep", "exit", "tr", "basename", "dirname", "seq", "uname", "whoami", "id", "hostname", "pwd", "wait"}
+LOOSE_CMDS = {"date", "which", "mktemp"}
+
+# name: (letters allowed (None = any), letters refused, letters that recurse, long names that recurse, writes its operands, stdin heredoc is data)
+READERS = {
+    "cat": (None, "", "", (), False), "head": (None, "", "", (), False), "tail": (None, "", "", (), False), "wc": (None, "", "", (), False),
+    "ls": (None, "LH", "R", ("recursive",), False), "stat": (None, "", "", (), False), "diff": (None, "", "rN", ("recursive",), False),
+    "cmp": (None, "", "", (), False), "uniq": (None, "", "", (), False), "cut": (None, "", "", (), False), "sort": (None, "oT", "", (), False),
+    "nl": (None, "", "", (), False), "tac": (None, "", "", (), False), "md5sum": (None, "", "", (), False), "sha1sum": (None, "", "", (), False),
+    "sha256sum": (None, "", "", (), False),
+    "cp": ("pfvinu", "", "", (), True), "mkdir": ("pv", "", "", (), True), "touch": ("cam", "", "", (), True), "rm": ("fvi", "", "", (), True),
+    "tee": ("ai", "", "", (), True), "chmod": ("", "", "", (), True),
+}
+GIT_SUBS = {"status", "log", "diff", "show", "branch", "add", "commit", "push", "pull", "fetch", "checkout", "switch", "restore", "worktree", "remote",
+            "rev-parse", "merge-base", "ls-files", "ls-remote", "rev-list", "describe", "tag", "merge", "rebase", "reset", "cherry-pick", "stash", "apply",
+            "blame", "shortlog", "diff-tree", "show-ref", "mv", "rm"}
+# Git verbs known to leave the working tree's files alone. Any other verb counts as a rewrite of the tree (a new verb is a rewrite until it is listed here).
+GIT_NO_TREE_SUBS = {"status", "log", "diff", "show", "rev-parse", "merge-base", "ls-files", "ls-remote", "rev-list", "describe", "show-ref", "blame",
+                    "shortlog", "diff-tree", "add", "commit", "push", "fetch", "branch", "tag", "remote"}
+# gh verbs known to leave the local checkout alone (gh pr merge and gh pr close can switch the branch and pull; gh pr create can push)
+GH_NO_TREE = {("pr", v) for v in ("view", "list", "checks", "status", "diff", "comment", "edit", "ready", "review", "reopen")} | \
+             {("issue", v) for v in ("view", "list", "status", "comment", "create", "close", "edit", "reopen")} | \
+             {("run", v) for v in ("view", "list", "watch", "rerun")} | {("repo", "view"), ("repo", "list")} | {("release", "view"), ("release", "list")} | \
+             {("workflow", "list"), ("workflow", "view")}
+GIT_MESSAGE_SUBS = {"commit", "tag", "merge", "stash", "branch"}
+BUILTINS = {"cd", "echo", "printf", "test", "[", "export", "true", "false", ":", "exit", "pwd", "wait"}
+GIT_DATA_LONG = {"message", "author", "format", "pretty", "date", "since", "until", "grep", "committer", "subject", "reason", "m", "after", "before"}
+GH_SUBS = {"pr": {"view", "list", "checks", "status", "diff", "comment", "create", "merge", "close", "edit", "ready", "review", "reopen"},
+           "issue": {"view", "list", "status", "comment", "create", "close", "edit", "reopen"},
+           "run": {"view", "list", "watch", "rerun"}, "repo": {"view", "list"}, "release": {"view", "list"}, "workflow": {"list", "view"}}
+GH_DATA_FLAGS = {"body", "title", "subject", "jq", "template", "json", "repo", "base", "head", "label", "assignee", "reviewer", "milestone", "limit", "state",
+                 "search", "author", "branch", "workflow", "status", "event", "commit", "user", "name"}
+GH_DATA_LETTERS = set("btqRBHlaLsSAw")
+INTERPRETERS = {"python3": r"[IuBEsSOq]", "python": r"[IuBEsSOq]", "bash": r"[exuvn]", "sh": r"[exuvn]", "node": "", "perl": "", "ruby": ""}
+SED_PRINT = re.compile(r"(\d+|\$)(,(\+?\d+|\$))?[pd]")
+SED_SUBST = re.compile(r"(\d+(,\d+)?)?s(?P<d>[/|#,])(?:(?!(?P=d))[^\\\n]|\\.)*(?P=d)(?:(?!(?P=d))[^\\\n]|\\.)*(?P=d)[gIip0-9]*")
+AWK_PROG = (re.compile(r"\$\d+\s*(==|!=|<=|>=|<|>)\s*\d+"),
+            re.compile(r"(NR|\$\d+)\s*(==|<=|>=|<|>)\s*\d+(\s*\{\s*print(\s+\$\d+)*\s*\})?"),
+            re.compile(r"\{\s*print(\s+\$\d+(\s*,\s*\$\d+)*)?\s*\}"))
+
+
+def _flag_kind(word):
+    lit = word.literal()
+    if lit is None or not lit.startswith("-") or lit == "-":
+        return None, lit
+    if lit == "--":
+        return "dd", lit
+    if _SHORT.match(lit):
+        return "short", lit
+    if _LONG.match(lit):
+        return "long", lit
+    return None, lit
+
+
+def _analyze_subs(word, ctx):
+    for sub in word.subs():
+        child = ctx.child()
+        _analyze(sub, child)
+        # what the substitution did to the files (a link, a folder change, a git rewrite, a here-document) holds for the rest of the call, so it comes back up
+        # (security review of 4 Dec 2026, item 1)
+        ctx.links = ctx.links or child.links
+        ctx.fs_change = ctx.fs_change or child.fs_change
+        ctx.heredoc = ctx.heredoc or child.heredoc
+        ctx.tree_change = ctx.tree_change or child.tree_change
+
+
+def _numeric_sub(cmds):
+    """True when a substitution's pipeline is of a shape that can only print line numbers: `grep -n PATTERN FILE` (exactly one file, or none and stdin), then
+    `cut -d: -f1`, then optionally head or tail with a count. A filename or text from anywhere else could be run as a sed command (r FILE, w FILE)."""
+    if not cmds or len(cmds) > 4 or any(c.assigns or c.redirs for c in cmds):
+        return False
+    if any(c.op not in ("|", "") for c in cmds) or cmds[-1].op != "":
+        return False
+    if any(p[0] not in ("lit", "var") for c in cmds for w in c.words for p in w.parts):
+        return False  # a nested substitution is not read here
+    words = [[w.literal() if w.literal() is not None else "\0" for w in c.words] for c in cmds]  # a variable word is a file operand, judged by the walk
+    if any(not ws for ws in words):
+        return False
+    first = words[0]
+    if first[0] != "grep" or "-n" not in first[1:]:
+        return False
+    flags = [w for w in first[1:] if w.startswith("-") and w != "--"]
+    if any(f not in ("-n", "-i", "-E", "-F", "-w", "-x", "-m1") for f in flags):
+        return False
+    if len([w for w in first[1:] if not w.startswith("-")]) != 2:  # the pattern and exactly one file
+        return False
+    if len(cmds) < 2 or words[1] not in (["cut", "-d:", "-f1"], ["cut", "-d", ":", "-f1"]):
+        return False
+    for ws in words[2:]:
+        if not (ws[0] in ("head", "tail") and len(ws) == 2 and re.fullmatch(r"-\d+|-n\d+", ws[1])):
+            return False
+    return True
+
+
+def _skeleton(word):
+    """A sed or awk program word with every $(( )) number and every line-number substitution written as 1. Any other command substitution or a variable inside
+    a program is no proof: its text would be run as program (sed 'r FILE' reads a file), and what it prints is not known here."""
+    s = ""
+    for kind, val, quoted in word.parts:
+        if kind == "lit":
+            s += val
+        elif kind == "num" or (kind == "sub" and _numeric_sub(val)):
+            s += "1"
+        else:
+            raise Bail("a substitution or variable inside a program word")
+    return s
+
+
+def _cmd_reader(name, args, ctx, cmd):
+    allow, deny, rec_letters, rec_long, writes = READERS[name]
+    recursive = name == "du"
+    pos = []
+    dd = False
+    for w in args:
+        kind, lit = (None, None) if dd else _flag_kind(w)
+        if kind == "dd":
+            dd = True
+        elif kind == "short":
+            letters = lit[1:]
+            if allow is not None and any(ch not in allow for ch in letters if not ch.isdigit()) or any(ch in deny for ch in letters):
+                raise Bail("an option of %s the module does not read: %s" % (name, lit))
+            if any(ch in rec_letters for ch in letters):
+                recursive = True
+        elif kind == "long":
+            base, _, val = lit[2:].partition("=")
+            if base in _DENY_LONG or allow is not None:
+                raise Bail("a long option of %s the module does not read: %s" % (name, lit))
+            if base in rec_long:
+                recursive = True
+            if val:
+                _loose_paths(_lit_word(val), ctx, why=name + " option value")
+        else:
+            pos.append(w)
+    if not pos and recursive:
+        ctx.check_real(ctx.cwd, True, "the folder %s searches by default" % name)
+    if name == "ls" and not pos:
+        ctx.check_real(ctx.cwd, False, "the folder ls lists")
+    if name == "uniq" and len(pos) > 1:
+        raise Bail("uniq with an output operand writes that file")
+    total = 0
+    for w in pos:
+        total += len(_strict_paths(w, ctx, recursive=recursive, why=name, write=writes))
+    if name == "uniq" and total > 1:
+        raise Bail("uniq with a word that is two operands writes the second")
+
+
+def _lit_word(text):
+    w = Word()
+    w.add("lit", text, False)
+    return w
+
+
+def _cmd_test(args, ctx):
+    for w in args:
+        _loose_paths(w, ctx, recursive=False, why="test")
+
+
+def _cmd_grep(name, args, ctx):
+    # GNU grep takes -e and -f after a word too; then no operand is the pattern and every one is a file (review of 4 Dec 2026, item 2)
+    lits = [w.literal() for w in args]
+    has_pattern_option = any(l is not None and (re.fullmatch(r"-[A-Za-z]*[ef][A-Za-z]*", l) or l.startswith(("--regexp", "--file"))) for l in lits)
+    recursive, pattern_seen, expect_pattern = False, has_pattern_option, False
+    pos = []
+    dd = False
+    for w in args:
+        if expect_pattern:
+            expect_pattern = False
+            continue
+        kind, lit = (None, None) if dd else _flag_kind(w)
+        if kind == "dd":
+            dd = True
+        elif kind == "short":
+            letters = lit[1:]
+            if "R" in letters or "d" in letters:
+                raise Bail("grep -R or -d is not read")
+            if "r" in letters:
+                recursive = True
+            if "e" in letters and letters.endswith("e"):
+                expect_pattern = True
+                pattern_seen = True
+            elif "e" in letters:
+                pattern_seen = True  # -ePATTERN style: the rest of the word is the pattern
+            if "f" in letters:
+                pattern_seen = True
+        elif kind == "long":
+            base, _, val = lit[2:].partition("=")
+            if base in _DENY_LONG:
+                raise Bail("a long option of grep the module does not read: %s" % lit)
+            if base == "recursive":
+                recursive = True
+            if base in ("regexp",):
+                pattern_seen = True
+                if not val:
+                    expect_pattern = True
+            elif base == "file":
+                pattern_seen = True
+                if val:
+                    _loose_paths(_lit_word(val), ctx, why="grep --file")
+            elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
+                _loose_paths(_lit_word(val), ctx, why="grep option value")
+        else:
+            if not pattern_seen:
+                pattern_seen = True  # the first operand is the pattern: data, never searched
+                continue
+            pos.append(w)
+    if recursive and not pos:
+        ctx.check_real(ctx.cwd, True, "the folder grep -r searches by default")
+    for w in pos:
+        _strict_paths(w, ctx, recursive=recursive, why="grep")
+
+
+def _cmd_sed(args, ctx):
+    pos, dd, inplace = [], False, False
+    for w in args:
+        kind, lit = (None, None) if dd else _flag_kind(w)
+        if kind == "dd":
+            dd = True
+        elif kind == "short":
+            if any(ch not in "nEirsz" for ch in lit[1:]):
+                raise Bail("an option of sed the module does not read: %s" % lit)
+            if "i" in lit[1:]:
+                inplace = True
+        elif kind == "long":
+            raise Bail("a long option of sed")
+        else:
+            pos.append(w)
+    if not pos:
+        raise Bail("sed with no program")
+    prog = _skeleton(pos[0])
+    if not (SED_PRINT.fullmatch(prog) or SED_SUBST.fullmatch(prog)):
+        raise Bail("a sed program the module does not read")
+    for w in pos[1:]:
+        _strict_paths(w, ctx, why="sed", write=inplace)
+
+
+def _cmd_awk(args, ctx):
+    pos, expect_sep = [], False
+    for w in args:
+        if expect_sep:
+            expect_sep = False
+            continue
+        lit = w.literal()
+        if lit == "-F":
+            expect_sep = True
+        elif lit is not None and lit.startswith("-F"):
+            continue
+        elif lit is not None and lit.startswith("-"):
+            raise Bail("an option of awk the module does not read")
+        else:
+            pos.append(w)
+    if not pos:
+        raise Bail("awk with no program")
+    prog = _skeleton(pos[0]).strip()
+    if not any(p.fullmatch(prog) for p in AWK_PROG):
+        raise Bail("an awk program the module does not read")
+    for w in pos[1:]:
+        _strict_paths(w, ctx, why="awk")
+
+
+def _exempt_heredocs(cmd, ctx):
+    for r in cmd.redirs:
+        if r["op"] == "<<":
+            ctx.exempt_span(r.get("span"))
+
+
+def _cmd_git(args, ctx, cmd):
+    if not args:
+        raise Bail("git with no subcommand")
+    sub = args[0].literal()
+    if sub is None or sub not in GIT_SUBS:
+        raise Bail("a git subcommand the module does not read")
+    if sub not in GIT_NO_TREE_SUBS:
+        ctx.tree_change = True  # a script file may be written or replaced here: one run later in the same call is not read
+    lits = [w.literal() for w in args]
+    if sub in GIT_MESSAGE_SUBS and any(lits[k] in ("-F", "--file") and lits[k + 1:k + 2] == ["-"] for k in range(len(lits))):
+        _exempt_heredocs(cmd, ctx)  # the body of `git commit -F - <<'EOF'` is the message: git stores it and never runs it
+    skip, dd = False, False
+    for w in args[1:]:
+        if skip:
+            skip = False
+            ctx.exempt_span(w.span)  # a message word is data
+            continue
+        kind, lit = (None, None) if dd else _flag_kind(w)
+        if kind == "dd":
+            dd = True
+        elif kind == "short":
+            if sub in GIT_MESSAGE_SUBS and (lit.endswith("m") or (lit.endswith("C") and sub == "commit")):
+                skip = True  # -m MESSAGE (or -C COMMIT): data, never searched
+        elif kind == "long":
+            base, _, val = lit[2:].partition("=")
+            if base in _DENY_LONG:
+                raise Bail("a long option of git the module does not read: %s" % lit)
+            if base in GIT_DATA_LONG:
+                skip = not val
+                if val:
+                    ctx.exempt_span(w.span)
+            elif val:
+                _loose_paths(_lit_word(val), ctx, why="git option value")
+        else:
+            _loose_paths(w, ctx, why="git")
+
+
+def _cmd_gh(args, ctx, cmd):
+    if len(args) < 2:
+        raise Bail("gh with no subcommand")
+    a, b = args[0].literal(), args[1].literal()
+    if a not in GH_SUBS or b not in GH_SUBS[a]:
+        raise Bail("a gh subcommand the module does not read")
+    if (a, b) not in GH_NO_TREE:
+        ctx.tree_change = True  # gh pr merge or close may switch the local branch and pull
+    lits = [w.literal() for w in args]
+    if any(lits[k] in ("--body-file", "-F") and lits[k + 1:k + 2] == ["-"] for k in range(len(lits))):
+        _exempt_heredocs(cmd, ctx)  # gh posts the body text and never runs it
+    skip, dd = False, False
+    for w in args[2:]:
+        if skip:
+            skip = False
+            ctx.exempt_span(w.span)
+            continue
+        kind, lit = (None, None) if dd else _flag_kind(w)
+        if kind == "dd":
+            dd = True
+        elif kind == "short":
+            if lit[-1] in GH_DATA_LETTERS:
+                skip = True
+        elif kind == "long":
+            base, _, val = lit[2:].partition("=")
+            if base in GH_DATA_FLAGS:
+                skip = not val
+                if val:
+                    ctx.exempt_span(w.span)
+            elif val:
+                _loose_paths(_lit_word(val), ctx, why="gh option value")
+        else:
+            _loose_paths(w, ctx, why="gh")
+
+
+def _cmd_script(name, args, ctx, cmd):
+    letters = INTERPRETERS[name]
+    check_only = name in ("bash", "sh") and any(w.literal() and w.literal().startswith("-") and "n" in w.literal() for w in args)
+    i = 0
+    while i < len(args):
+        kind, lit = _flag_kind(args[i])
+        if kind == "dd":
+            i += 1
+            break
+        if kind == "short" and letters and all(re.fullmatch(letters, ch) for ch in lit[1:]):
+            i += 1
+            continue
+        if kind is not None:
+            raise Bail("an option of %s the module does not read: %s" % (name, lit))
+        break
+    if i >= len(args):
+        raise Bail("%s with no script file" % name)
+    if args[i].literal() == "-":
+        raise Bail("%s - runs its standard input" % name)
+    if ctx.tree_change:
+        raise Bail("a script run after git rewrote the working tree")
+    if any(r["op"] == "<<" for r in cmd.redirs):
+        raise Bail("a here-document fed to an interpreter")
+    reals = _strict_paths(args[i], ctx, why="the script file")
+    if len(reals) != 1 or not os.path.isfile(reals[0]):
+        raise Bail("the script file is not an existing file")
+    if not check_only:
+        ctx.scripts.append(reals[0])
+    for w in args[i + 1:]:
+        if check_only:
+            _strict_paths(w, ctx, why=name)
+        else:
+            _loose_paths(w, ctx, why="a script argument")
+
+
+def _cmd_cd(args, ctx):
+    if os.environ.get("CDPATH"):
+        raise Bail("CDPATH is set: a cd may go to another folder")
+    pos = []
+    for w in args:
+        kind, lit = _flag_kind(w)
+        if kind == "short" and lit in ("-L", "-P"):
+            continue
+        if lit == "-":
+            raise Bail("cd -")
+        if kind is not None:
+            raise Bail("an option of cd")
+        pos.append(w)
+    if len(pos) > 1:
+        raise Bail("cd with two words")
+    if not pos:
+        raise Bail("a bare cd (to the home folder)")
+    else:
+        if ".." in (pos[0].literal() or "").split("/"):
+            raise Bail("a cd with .. in it")
+        text = _strict_text(pos[0], ctx)
+        if not (text.startswith("/") or text in (".", "..") or text.startswith("./") or text.startswith("../")):
+            # the shell looks a word that is not rooted up in its own CDPATH, which this process cannot see (security review of 4 Dec 2026, item 3)
+            raise Bail("a cd to a word that is not rooted (/, ./ or ../): the shell's CDPATH may send it elsewhere")
+        reals = _strict_paths(pos[0], ctx, why="cd")
+        if len(reals) != 1:
+            raise Bail("cd into a glob")
+        target = reals[0]
+    if not os.path.isdir(target):
+        raise Bail("cd into a folder that does not exist")
+    if target == ctx.home:
+        raise Bail("a cd to the home folder itself")
+    ctx.cwd = target
+
+
+def _set_env(name, value_word, ctx):
+    if _FORBIDDEN_ENV.match(name):
+        raise Bail("an assignment to %s changes how names or paths are read" % name)
+    v = ""
+    for k, (kind, val, quoted) in enumerate(value_word.parts):
+        if kind == "lit":
+            if k == 0 and not quoted and val.startswith("~") and (len(val) == 1 or val[1] == "/"):
+                val = (ctx.home_text or "") + val[1:]
+            elif k == 0 and not quoted and val.startswith("~"):
+                return UNKNOWN  # ~user is another person's home, which the module does not look up
+            v += val
+        elif kind == "var":
+            x = ctx.value(val)
+            if x is UNKNOWN:
+                return UNKNOWN
+            v += x
+        else:
+            return UNKNOWN
+    return v
+
+
+def _command(c, ctx):
+    ctx.count += 1
+    for _, w in c.assigns:
+        _analyze_subs(w, ctx)
+    for w in c.words:
+        _analyze_subs(w, ctx)
+    for r in c.redirs:
+        if r["target"] is not None:
+            _analyze_subs(r["target"], ctx)
+        if r["op"] == "<<":
+            ctx.heredoc = True
+            if r["expands"] and r["body"] and ("$" in r["body"] or "`" in r["body"]):
+                raise Bail("a here-document that expands")
+    # redirections: a target is a file operand; a write is remembered so a script written here is not trusted
+    for r in c.redirs:
+        if r["op"] == "<<":
+            continue
+        if r["op"] == "<<<":
+            continue
+        _strict_paths(r["target"], ctx, why="a redirection", write="redirect" if r["op"] not in ("<",) else False)
+    if not c.words:
+        for name, w in c.assigns:
+            ctx.env[name] = _set_env(name, w, ctx)
+        return
+    for name, _w in c.assigns:
+        if _FORBIDDEN_ENV.match(name):
+            raise Bail("a %s=.. prefix changes how names or paths are read" % name)
+    name = c.words[0].literal()
+    if name is None or "/" in name or len(c.words[0].parts) != 1 or c.words[0].parts[0][2]:
+        raise Bail("a command name that is not a plain word")
+    args = c.words[1:]
+    if name == "timeout":
+        if len(args) < 2 or not re.fullmatch(r"\d+[smhd]?", args[0].literal() or ""):
+            raise Bail("timeout the module does not read")
+        if args[1].literal() in ("cd", "export", "pushd", "popd", "exit", "source", ".", "eval", "exec", "set", "unset", "alias", "unalias", "hash", "umask", "read"):
+            raise Bail("timeout in front of a shell builtin")
+        inner = Cmd()
+        inner.words, inner.redirs, inner.assigns = args[1:], c.redirs, []
+        c2 = inner
+        ctx.count -= 1
+        return _command_named(c2, ctx)
+    return _command_named(c, ctx)
+
+
+def _command_named(c, ctx):
+    name = c.words[0].literal()
+    if name is None or "/" in name:
+        raise Bail("a command name that is not a plain word")
+    args = c.words[1:]
+    if name in ("ln", "mv", "pushd", "popd"):
+        ctx.links = True   # a link or a move can turn a later path into another folder
+    if name in ("mkdir", "rm", "rmdir", "cp", "install"):
+        ctx.fs_change = True  # a folder made or removed in front of a relative write is not there for the module to look at
+    if name not in BUILTINS:
+        ctx.names.add(name)  # a builtin cannot be shadowed by a file on PATH; every other name can
+    has_here = any(r["op"] == "<<" for r in c.redirs)
+    if name in INTERPRETERS or re.fullmatch(r"python3\.\d+", name):
+        return _cmd_script("python3" if name.startswith("python3.") else name, args, ctx, c)
+    if has_here and name not in READERS and name not in ("grep", "egrep", "fgrep", "sed", "awk", "git", "gh", "cat", "tr", "test"):
+        raise Bail("a here-document fed to a command the module does not read")
+    if name in DATA_CMDS:
+        return
+    if name == "cd":
+        return _cmd_cd(args, ctx)
+    if name == "export":
+        for w in args:
+            lit = w.parts[0][1] if w.parts and w.parts[0][0] == "lit" and not w.parts[0][2] else ""
+            if not _ASSIGN.match(lit):
+                raise Bail("export of a name")
+            nm, _, rest = lit.partition("=")
+            v = Word()
+            if rest:
+                v.add("lit", rest, False)
+            for p in w.parts[1:]:
+                v.add(*p)
+            ctx.env[nm] = _set_env(nm, v, ctx)
+        return
+    if name in READERS:
+        return _cmd_reader(name, args, ctx, c)
+    if name in ("grep", "egrep", "fgrep"):
+        return _cmd_grep(name, args, ctx)
+    if name == "sed":
+        return _cmd_sed(args, ctx)
+    if name == "awk":
+        return _cmd_awk(args, ctx)
+    if name in ("test", "["):
+        return _cmd_test(args, ctx)
+    if name in LOOSE_CMDS:
+        for w in args:
+            _loose_paths(w, ctx, why=name)
+        return
+    if name == "git":
+        return _cmd_git(args, ctx, c)
+    if name == "gh":
+        return _cmd_gh(args, ctx, c)
+    raise Bail("a command the module does not know: %s" % name)
+
+
+def _analyze(cmds, ctx):
+    has_cd = any(c.words and c.words[0].literal() == "cd" for c in cmds)
+    if has_cd and any(c.op in ("||", "|") for c in cmds):
+        raise Bail("a cd beside || or a pipe: it may or may not run, so a relative word could mean either folder")
+    prev_pipe = False
+    prev_op, prev_name = ";", None
+    for c in cmds:
+        name = c.words[0].literal() if c.words else None
+        if has_cd and name == "cd" and (c.op == "|" or prev_pipe):
+            raise Bail("a cd inside a pipeline")
+        # A command that changes what later words mean (a cd, an export, a bare assignment) must be one that surely runs in this shell: not after && or ||
+        # (the left side decides whether it runs) and not inside a pipeline or in the background (a subshell). `cd A && cd B` is the one chain read, since a
+        # cd that cannot run ends the whole && list and A was found to exist. (review of 4 Dec 2026, items 1 and 2)
+        if not c.words or name in ("cd", "export"):
+            chained = prev_op == "&&" and name == "cd" and prev_name == "cd"
+            if (prev_op in ("&&", "||", "|", "&") and not chained) or c.op in ("|", "&"):
+                raise Bail("a cd, export or assignment that may not run in this shell (after &&, ||, in a pipe or in the background)")
+        _command(c, ctx)
+        prev_pipe = c.op == "|"
+        prev_op, prev_name = c.op, name
+
+
+def _check_scripts(ctx):
+    for s in ctx.scripts:
+        if s in ctx.written:
+            raise Bail("a script this same call writes is then run")
+
+
+NAME_MENTION = re.compile(r"afa\s*/+\s*gmail|gmail\s*/+\s*(?:token|client|calendar)", re.I)
+_FOLDER_SEGS = (".config", "afa", "gmail", None)  # None: anything inside the folder
+_TOKEN_SPLIT = re.compile(r"[\s;|&<>()'\"`=,:{}]+")
+
+
+def _seg_matches(pattern, name):
+    if name is None:
+        return True
+    if "[" in pattern:
+        return True  # a bracket expression (even a broken one) is read as matching anything
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _glob_spelled(text):
+    """True when a word in the text, read as a glob, could spell two folder names in a row of ~/.config/afa/gmail/<anything> (g*/t*, .?onfig/a?a)."""
+    for tok in _TOKEN_SPLIT.split(text):
+        if not tok or not re.search(r"[*?\[]", tok):
+            continue
+        segs = [s for s in tok.split("/") if s not in ("", ".", "~", "$HOME", "${HOME}")]
+        for i in range(len(segs) - 1):
+            for j in range(len(_FOLDER_SEGS) - 1):
+                if _seg_matches(segs[i], _FOLDER_SEGS[j]) and _seg_matches(segs[i + 1], _FOLDER_SEGS[j + 1]):
+                    return True
+    return False
+
+
+def mentions(text, normalize=None):
+    """True when the text names the mail token's folder or spells it with a glob, anywhere: a word, a comment, a here-document body. The old rules refuse such text
+    even as data (it can be stored in a file, or fed to a shell, by a later call), so the proof is never given for it. Quote- and backslash-split spellings are
+    read as the word they make, and so is the text after the guard's own normalising (the optional callable)."""
+    variants = {text, re.sub(r"[\\'\"`]", "", text)}
+    if normalize is not None:
+        try:
+            n = normalize(text)
+            variants.update({n, re.sub(r"[\\'\"`]", "", n)})
+        except Exception:
+            return True
+    return any(NAME_MENTION.search(v) or _glob_spelled(v) for v in variants)
+
+
+def _blank(text, spans):
+    chars = list(text)
+    for a, b in spans:
+        for k in range(max(0, a), min(len(chars), b)):
+            chars[k] = " "
+    return "".join(chars)
+
+
+def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None):
+    """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why)."""
+    try:
+        if not isinstance(cmd, str) or not cmd.strip():
+            return False, "no command"
+        if len(cmd) > MAX_LEN:
+            return False, "command too long to read"
+        home = home or os.environ.get("HOME") or os.path.expanduser("~")
+        ctx = Ctx(home, cwd, shadowed)
+        cmds = parse(cmd)
+        if not cmds:
+            return False, "nothing to read"
+        _analyze(cmds, ctx)
+        _check_scripts(ctx)
+        if shadowed is not None:
+            if ctx.names and shadowed(set(ctx.names)):
+                return False, "a command name stands behind another one on PATH"
+            if ctx.heredoc and shadowed(None):
+                return False, "a storing tool's name stands behind another one on PATH, so a here-document body may be run"
+        if mentions(_blank(cmd, ctx.exempt), normalize):
+            return False, "the text names the mail token's folder (or spells it with a glob) where it is not git or gh message text"
+        return True, "checked %d commands and %d paths; none opens the mail token's folder" % (ctx.count, ctx.paths)
+    except Bail as e:
+        return False, str(e)
+    except Exception as e:  # a crash is no proof
+        return False, "internal error: %s" % type(e).__name__

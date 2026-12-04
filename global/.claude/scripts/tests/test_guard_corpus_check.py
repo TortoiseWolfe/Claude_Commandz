@@ -27,7 +27,7 @@ class Base(unittest.TestCase):
         self.root = Path(self._t.name) / "claude"
         shutil.copytree(REAL_ROOT / "no-ai-wall", self.root / "no-ai-wall", ignore=shutil.ignore_patterns("__pycache__", "tests"))
         (self.root / "hooks").mkdir()
-        for name in ("secret-guard.py", "docker-first-guard.py"):
+        for name in ("secret-guard.py", "secret_resolve.py", "docker-first-guard.py"):
             shutil.copy2(REAL_ROOT / "hooks" / name, self.root / "hooks" / name)
         shutil.copytree(REAL_ROOT / "hooks" / "tests" / "corpus", self.root / "hooks" / "tests" / "corpus")
         self.corpus = self.root / "hooks" / "tests" / "corpus"
