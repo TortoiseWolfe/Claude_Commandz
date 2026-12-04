@@ -6228,10 +6228,19 @@ def _outside_runs_nothing(outside):
                 return False
         elif word not in _OUTSIDE_PLAIN:
             return False
-        if word == "sed" and any(re.fullmatch(r"-\w*[ifs]\w*|--in-place|--file.*|--separate", w) for w in words[i + 1:]):
+        if re.search(r"[$`]", blank_quotes(seg)):
+            return False  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick, and echo "$(cmd)" runs cmd)
+        args = words[i + 1:]
+        if word == "sed":
+            # print-only: sed -n ADDRESS[,ADDRESS]p FILE.. ; any other script can hold an e or w command or an s///e flag (security review, 4 Dec 2026)
+            addr = r"(?:\d+|\$|/[^/\\]*/)"
+            if len(args) < 2 or args[0] != "-n" or not re.fullmatch(addr + "(?:," + addr + ")?p", args[1]) or any(a.startswith("-") for a in args[2:]):
+                return False
+        elif word == "sort" and any(a.startswith("-") for a in args):
+            return False  # (--compress-program runs a program; -o writes a file)
+        elif word in ("uniq", "stat", "ls", "diff", "cmp", "cut", "head", "tail", "wc", "grep", "egrep", "fgrep", "cd", "pwd", "true", "echo", "printf") and any(
+                re.match(r"--(?:output|compress|exec|to-command|pre|files-from)\b", a) for a in args):
             return False
-        if re.search(r"[$`]", blank_quotes(seg)) and word != "echo":
-            return False  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick)
     return True
 
 
