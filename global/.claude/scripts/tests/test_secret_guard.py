@@ -7944,6 +7944,9 @@ class RuleGCommentWithApostrophe(Base):
             # third round: the same comment text again, where the quote opened on the line between has closed (bash runs the rest of that line)
             self.blocked("# it's\necho '\n# it's; cd; cd .co?fig; cd a?a; cat g?ail/t?ken.json", "G")
             self.blocked("# it's\necho '\n# it's; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            # fourth round: bash does not read a # as a comment in these places, and the end word of a heredoc can be longer than the quoted part
+            self.blocked("# it's\n[[ a =~ (\n# it's\n) ]]\ncat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            self.blocked("# it's\ncat <<'E'.\nE\n# it's\n\"\ncat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
         self.run_in(run)
 
     def test_the_comment_reading_of_the_whole_command(self):
@@ -7959,6 +7962,10 @@ class RuleGCommentWithApostrophe(Base):
         self.assertIsNone(sg._real_comment_lines("cat <<'EOF'.x\n# a\nEOF"))  # <<'EOF'.x is the word EOF.x (security review of the commit)
         self.assertIsNone(sg._real_comment_lines("cat <<'EOF'-x\n# a\nEOF"))
         self.assertEqual(sg._real_comment_lines("cat <<'EOF'>f\n# a\nEOF\n# b"), ["# b"])  # an operator after the word is fine
+        self.assertIsNone(sg._real_comment_lines("cat <<'E\\x'\n# a\nE\\x"))  # a backslash in the end word: quote removal not reproduced
+        self.assertIsNone(sg._real_comment_lines("[[ a =~ (\n# it's\n) ]]"))  # inside a =~ group a # is no comment (fourth blind review)
+        self.assertIsNone(sg._real_comment_lines("case a in\n# it's\nesac"))
+        self.assertIsNone(sg._real_comment_lines("ls @(a|b) # c"))
         self.assertEqual(sg._real_comment_lines("cat <<<'x' # b"), ["# b"])  # a here-string is no heredoc
         self.assertFalse(sg._all_copies_are_comments("# it's", "# it's\necho '\n# it's; ls"))  # a copy that bash does not read as a comment
         self.assertTrue(sg._all_copies_are_comments("# it's", "# it's\nls"))

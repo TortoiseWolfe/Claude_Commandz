@@ -1454,6 +1454,8 @@ def _real_comment_lines(cmd):
             m = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n$`\\]+)\")").match(cmd, i)
             if not m or (m.end() < n and cmd[m.end()] not in " \t\n;&|<>()"):
                 return None  # an unquoted heredoc word, or one with anything but a blank or an operator after its closing quote (<<'EOF'.x is the word EOF.x): its body is expanded, so it is not read here
+            if "\\" in (m.group(2) or m.group(3)) or "$" in (m.group(2) or m.group(3)):
+                return None  # bash's quote removal on such an end word is not reproduced here (as _split_data_heredocs)
             pending.append((m.group(2) or m.group(3), bool(m.group(1))))
             i, at_word = m.end(), False
         elif c == "\n":
@@ -1472,6 +1474,10 @@ def _real_comment_lines(cmd):
             pending = []
             at_word = True
         elif c == "#" and at_word:
+            # (fourth blind review of PR 508: inside a [[ =~ ( group, an extglob group or the body of case, coproc, select or function, bash does not read a # as a
+            # comment and a quote opens; _split_data_heredocs gives up on the same text, line "also $[ ] legacy arithmetic", so nothing is trusted here either)
+            if re.search(r"[@?*+!<>]\(|\[\[|\(\(|\$\[|=~|(?<![\w.-])(?:case|coproc|select|function)(?![\w.-])", cmd[:i].replace("\\\n", "")):
+                return None
             j = cmd.find("\n", i)
             comments.append((cmd[i:] if j < 0 else cmd[i:j]).strip())
             i = n if j < 0 else j
@@ -1483,7 +1489,8 @@ def _real_comment_lines(cmd):
 
 def _all_copies_are_comments(line, cmd):
     """True when line is a comment bash reads in cmd AND every place the same text stands in cmd is such a comment: the segment gives no offset, so a copy of the
-    comment's text inside a quote (second blind review of PR 508, third round) can't be told from the real one, and then nothing is trusted."""
+    comment's text inside a quote (second blind review of PR 508, third round) can't be told from the real one, and then nothing is trusted.
+    (With a heredoc in the command the segments come from the continuation-joined code part but this walk reads the text as it stands: its backslash rule only errs toward refusing.)"""
     found = _real_comment_lines(cmd)
     return bool(found) and line in found and cmd.count(line) == found.count(line)
 
