@@ -14,6 +14,7 @@ What it does, in this order, stopping at the first thing that is not as expected
   7. Restarts sshd inside try/catch. If it will not start, the old sshd_config is put back, sshd is started again, and everything this run made is undone, so the script can be run again. If sshd is still stopped after that, it says so loudly.
   8. Asks, then moves C:\voyager-bootstrap into C:\ProgramData\voyager-quarantine (administrators-only, checked). The moved folder keeps its old permissions, so this is not a lock.
   9. Prints the ed25519 host key fingerprint for NX-01 to pin (voyagerpin), the checks that must hold, and the Tailscale rule to add by hand. Then RESULT: PASS only if sshd is Running, nx01 is not an administrator, delta's settings are unchanged, and nx01's effective ForceCommand is internal-sftp.
+Uploads must write the final name directly: a client that uploads to a temp name and then renames fails, because nx01 cannot delete (voyager_send.py puts straight to /inbox/NAME). nx01 can list the file names in the inbox, though it cannot read other people's files.
 It never prints the nx01 password. It reads only the one key file in the voyager-admin folder, nothing else under a user's profile.
 #>
 param(
@@ -40,6 +41,8 @@ function Stop-Here($why) {
     Write-Host "RESULT: FAIL - $why" -ForegroundColor Red
     exit 1
 }
+# Catch-all: any other error ends here with the undo and a RESULT line, never half-way. Stop-Here ends with exit 1, so this cannot fall through.
+trap { Stop-Here "unexpected error: $($_.Exception.Message)" }
 function Ask($q) { return ((Read-Host "$q (type yes)") -eq 'yes') }
 function Icacls-Run([string[]]$a) { & icacls.exe @a | Out-Null; if ($LASTEXITCODE -ne 0) { Stop-Here "icacls failed: $($a -join ' ')" } }
 function Is-Link([string]$p) { return [bool]((Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) }
@@ -112,6 +115,8 @@ if (-not (Ask 'Has Hatch (Muse) been told, and does Muse have NO open ssh sessio
 }
 
 # 4. Folders first, locked before the account exists
+# the question above may have waited a long time; any signed-in user can create folders in C:\ProgramData, so look again
+if (Test-Path -LiteralPath $Root) { Stop-Here "$Root appeared while the question was waiting (a standard user can create folders in C:\ProgramData); look at it first. Nothing was changed." }
 New-Item -ItemType Directory -Path $Root | Out-Null
 [void]$script:undo.Add({ if (Test-Path -LiteralPath $Root) { [IO.Directory]::Delete($Root, $false) } })   # non-recursive: refuses if anything else is in it
 New-Item -ItemType Directory -Path $Inbox | Out-Null
@@ -142,7 +147,7 @@ Icacls-Run @($Inbox, '/grant', '*S-1-3-0:(OI)(IO)(RD,WD,AD,REA,WEA,RA,WA,S)')   
 Icacls-Run @($Inbox, '/grant', '*S-1-3-4:(OI)(CI)(R)')   # OWNER RIGHTS read-only: a file's owner cannot change its ACL
 
 # 6. The key, owned by Administrators; nx01 can read it, never write it
-if ($keyFileBackup) { Copy-Item -LiteralPath $KeyFile -Destination $keyFileBackup; $kb = $keyFileBackup; [void]$script:undo.Add({ Copy-Item -LiteralPath $kb -Destination $KeyFile -Force }) }
+if ($keyFileBackup) { Copy-Item -LiteralPath $KeyFile -Destination $keyFileBackup; $kb = $keyFileBackup; [void]$script:undo.Add({ Copy-Item -LiteralPath $kb -Destination $KeyFile -Force; & icacls.exe $KeyFile /remove nx01 | Out-Null }) }
 else { [void]$script:undo.Add({ if (Test-Path -LiteralPath $KeyFile) { Remove-Item -LiteralPath $KeyFile -Force } }) }
 $line = 'restrict,from="' + $SenderAddress + '" ' + $keyText
 [IO.File]::WriteAllText($KeyFile, $line + "`r`n", (New-Object Text.UTF8Encoding $false))
@@ -164,7 +169,7 @@ try {
 }
 if ($restartError) {
     Copy-Item -LiteralPath $backup -Destination $Sshd -Force
-    try { Start-Service sshd -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { }
+    try { Restart-Service sshd -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { }   # restart, not start: if sshd came up on the new file, this makes it load the old one
     if ((Get-Service sshd).Status -ne 'Running') {
         Write-Host '!!! sshd IS STOPPED AND COULD NOT BE STARTED: Hatch has no ssh until it runs. Start it by hand (Start-Service sshd); the old config is back in place. !!!' -ForegroundColor Red
         Stop-Here "sshd did not start with the new file ($restartError), the old file was put back ($backup), and sshd is STILL STOPPED"
@@ -217,8 +222,8 @@ Write-Host '  - BY HAND if you want it: C:\tmp and C:\OneDriveTemp are writable 
 $fail = @()
 if ((Get-Service sshd).Status -ne 'Running') { $fail += 'sshd is not Running' }
 if (@(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*\nx01' }).Count -ne 0) { $fail += 'nx01 is in Administrators' }
-$beforeLive = (& $SshdExe -T -f $Sshd -C $ctx) -join "`n"
-if ((Without-AllowUsers $beforeLive) -ne (Without-AllowUsers $before)) { $fail += "delta's live sshd settings differ from before" }
+$afterLive = (& $SshdExe -T -f $Sshd -C $ctx) -join "`n"
+if ((Without-AllowUsers $afterLive) -ne (Without-AllowUsers $before)) { $fail += "delta's live sshd settings differ from before" }
 $nx = (& $SshdExe -T -f $Sshd -C "user=nx01,host=voyager,addr=$SenderAddress") -join "`n"
 if ($nx -notmatch '(?m)^forcecommand internal-sftp\s*$') { $fail += "nx01's effective ForceCommand is not internal-sftp" }
 Write-Host ''
