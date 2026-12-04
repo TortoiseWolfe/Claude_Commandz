@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Co-op call reader: clean a call transcript by deleting filler, then pull decisions, who owes what, card talk and open questions out of it on a model we run, and check every quote word for word.
 
-  coop_call_actions.py --dir <call folder> [--model qwen3:8b] [--url http://127.0.0.1:11434] [--window-chars 3500]
+  coop_call_actions.py --dir <call folder> [--model qwen3.5:9b] [--url http://127.0.0.1:11434] [--window-chars 3500]
                        [--overlap-chars 500] [--timeout 300] [--report <path>] [--dry-run] [--raw]
   coop_call_actions.py --dir <call folder> --clean [same options]   (clean only: writes transcript-clean.md and clean-report.md, then stops)
   coop_call_actions.py --dir <call folder> --compare                (no model, no network: counts of how transcript.md matches transcript.srt)
@@ -53,7 +53,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DEFAULT_MODEL = "qwen3:8b"
+# qwen3.5:9b needs Ollama 0.40.x or newer (0.15.2 refuses it). On a real co-op call (4 Dec 2026) it kept 12 items in 1m57s to qwen3:8b's 10 in 2m47s, with 0 made-up quotes each; pass --model qwen3:8b on a host still on the old Ollama.
+DEFAULT_MODEL = "qwen3.5:9b"
 DEFAULT_URL = "http://127.0.0.1:11434"
 KINDS = ("decision", "owes", "topic", "open_question")
 WHO = ("Jonathan", "Greg", "William", "unknown")
@@ -962,7 +963,7 @@ def selftest() -> int:
         srv, port = start("other:1b")
         m = run_tool("--dir", str(call), "--url", "http://127.0.0.1:%d" % port, "--report", str(Path(tmp) / "rep2.md"))
         rep = (Path(tmp) / "rep2.md").read_text().splitlines()[0]
-        if m.returncode == 0 or not rep.startswith("BLOCKED") or "ollama pull qwen3:8b" not in rep:
+        if m.returncode == 0 or not rep.startswith("BLOCKED") or "ollama pull qwen3.5:9b" not in rep:
             _fail("missing model: " + rep)
         srv.shutdown()
         # nothing listening: BLOCKED
