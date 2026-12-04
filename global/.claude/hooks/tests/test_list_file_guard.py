@@ -1515,6 +1515,25 @@ def test_the_installed_hook_may_be_read_and_run(home, command):
     assert_allowed(bash(home, command, cwd=home / "notes"))
 
 
+def test_a_plain_script_run_after_cd_into_the_scripts_folder_passes(home, scripts):
+    """Hub job 1335 (c), 4 Dec 2026: cd ~/.claude/scripts && ./muse_poll_record.sh tick "...merge lists..." runs one ordinary script and moved nothing."""
+    (scripts / "muse_poll_record.sh").write_text("# stand-in\n")
+    cmd = 'cd ~/.claude/scripts && ./muse_poll_record.sh tick "Merge lists: carry them" "note: lists root-owned" && ./muse_poll_record.sh tick "b" "c"'
+    assert_allowed(bash(home, cmd, cwd=home / "notes"))
+
+
+@pytest.mark.parametrize("command", [
+    "cd ~/.claude/scripts && ./lane_merge.py 5",
+    "cd ~/.claude/scripts && ./missing.sh tick",
+    "cd ~/.claude/scripts && ./helper.sh lane_merge.py",
+    "cd ~/.claude/scripts && ./../hooks/list-file-guard.py",
+    "cd ~/.claude/scripts && ./helper.sh > lane_merge.py",
+    "cd ~/.claude/scripts && rm ./helper.sh lane_merge.py",
+])
+def test_a_script_run_in_the_scripts_folder_still_refuses_the_merge_scripts(home, scripts, command):
+    assert_blocked(bash(home, command, cwd=home / "notes"))
+
+
 @pytest.mark.parametrize("command", [
     "rm ~/.claude/hooks/list-file-guard.py",
     "mv ~/.claude/hooks/list-file-guard.py /tmp/x",

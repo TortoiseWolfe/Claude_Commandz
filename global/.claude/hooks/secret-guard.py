@@ -541,6 +541,7 @@ def gmail_segment_ok(seg, whole=""):
 _FIND_NEVER_OK = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete|files0-from|mindepth|follow|H|L|D\w*|O\d*)$")
 _FIND_PATH_ARG = re.compile(r"^-(?:i?name|i?path|i?wholename|i?regex|i?lname|regextype|type|xtype|user|group|perm|size|[acm](?:time|min)|newer\w*|samefile|printf)$")
 _FIND_CONSUMERS = frozenset({"sort", "uniq", "head", "tail", "wc", "cut", "tr"})  # print or count the names they are given and never open one
+_FIND_CONSUMER_BAD_WORD = re.compile(r"files0|^-[A-Za-z]*[oTS]|^--(?:output|temporary|compress|random|parallel)|[/~*?\[\]{}$`\\]")
 
 
 def _shallow_find_ok(segs, ops, k, cmd):
@@ -602,6 +603,8 @@ def _shallow_find_ok(segs, ops, k, cmd):
         except ValueError:
             return False
         if not nxt or nxt[0] not in _FIND_CONSUMERS:
+            return False
+        if any(_FIND_CONSUMER_BAD_WORD.search(w) for w in nxt[1:]):  # security review: sort or wc --files0-from opens the names it is fed; sort -o and -T write; a path or glob word names a file
             return False
         n += 1
     return not (n < len(segs) and ops[n] == "|")
@@ -1162,6 +1165,27 @@ def _inline_head_ok(words, i, segs, ops, k):
     return False
 
 
+def _split_with_subs_masked(seg):
+    """The words of seg as shlex reads them after each $( ) span (found with _sub_end: quotes, backslash pairs and nested groups followed, the way bash reads a substitution
+    in a context of its own) is written as one plain word; None when a span never closes or holds a case, a comment or a heredoc, or the words still cannot be read.
+    What a $( ) holds is judged where it is read as a command of its own, as for any quoted substitution that shlex already reads whole."""
+    out, i, n = [], 0, len(seg)
+    while i < n:
+        if seg.startswith("$(", i) and not seg.startswith("$((", i):
+            j = _sub_end(seg, i + 2)
+            if j < 0:
+                return None
+            out.append("SUBST")
+            i = j
+        else:
+            out.append(seg[i])
+            i += 1
+    try:
+        return shlex.split("".join(out), posix=True)
+    except ValueError:
+        return None
+
+
 def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_vars=None):
     """True when some segment of the text runs a shell, an interpreter or xargs: an echoed or here-string text is then code, not prose.
     ignore: command words not counted (issue 307: the trigger reading of _blank_data_args leaves awk out, a child that cannot change this shell's options).
@@ -1172,7 +1196,9 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
         try:
             words = shlex.split(seg, posix=True)
         except ValueError:
-            return True
+            words = _split_with_subs_masked(seg)  # hub job 1335, 4 Dec 2026: a quote inside a $( ) inside double quotes is read in its own context by bash, not by shlex
+            if words is None:
+                return True
         i = _command_index(words)
         if scripts and i < len(words) and words[i] == "nohup" and i + 1 < len(words) and not words[i + 1].startswith("-"):
             # nohup CMD ..: what is read is CMD (2 Dec 2026, album-doctor-listens: nohup bash work/second/verify.sh > verify.log 2>&1 &); nohup takes no option that changes it
@@ -5058,6 +5084,10 @@ def _plain_dotenv(path):
             return False
         if v.startswith(("/", "~", ".")) or _DOTENV_VALUE_REFUSED.search(v):
             return False
+        if re.search(r"[\[\]{}*?]", v):  # security review: curl expands {a,b} and [1-3] in a URL itself unless -g, so a value could spell file:// past the literal check
+            return False
+        if any(s.lower() not in ("http", "https") for s in re.findall(r"([A-Za-z][A-Za-z0-9+.-]*)://", v)):
+            return False
     return True
 
 
@@ -5069,6 +5099,7 @@ _CURL_FLAGS_OK = frozenset({"-s", "-S", "-sS", "-Ss", "-f", "-sf", "-fs", "-fsS"
 def _curl_plain(cmd):
     """True when every curl in cmd takes only flags from _CURL_FLAGS_OK (no -T, -K, -F, -b, --config, --cert and the like, which read a file) and no word of it holds @ (the
     curl @file form) or file:, and -o only to /dev/null. Review of the 4 Dec 2026 change: curl is on the safe-command list only in this shape."""
+    globoff = False
     for seg in split_segments(cmd):
         if not re.search(r"(?<![\w.-])curl(?![\w-])", seg):
             continue
@@ -5079,12 +5110,19 @@ def _curl_plain(cmd):
         if "curl" not in words:
             return False
         args = words[words.index("curl") + 1:]
+        globoff = globoff or any(a in ("-g", "--globoff") for a in args)
+        if any(re.match(r"(?i)(?!https?:)[a-z][a-z0-9+.-]*://", a) for a in args):  # a scheme other than http or https (file, sftp, dict, ldap)
+            return False
         for k, w in enumerate(args):
             if "@" in w or "file:" in w.lower():
                 return False
             if w.startswith("-") and w not in _CURL_FLAGS_OK:
                 return False
             if w in ("-o", "--output") and (k + 1 >= len(args) or args[k + 1] != "/dev/null"):
+                return False
+    if not globoff:  # curl expands {a,b} and [1-3] in a URL itself: a value assigned in this command with such a character could spell file:// past the literal check
+        for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):
+            if re.search(r"[\[\]{}]", m.group(1)):
                 return False
     return True
 

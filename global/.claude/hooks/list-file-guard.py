@@ -1039,6 +1039,22 @@ def command_ok(verb, args, bases, dots):
     return reader_ok(verb, args)
 
 
+PLAIN_SCRIPT_RUN = re.compile(r"^\./([A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:sh|py))$")
+
+
+def plain_script_run(verb):
+    """Hub job 1335 (c), 4 Dec 2026: "cd ~/.claude/scripts && ./muse_poll_record.sh tick ..." was refused although it runs one ordinary script of the folder, which passes
+    by its absolute path. True for ./name.sh or ./name.py when name is an existing regular file of the scripts folder (not a link) that is not a merge script or a hard link
+    to one. The caller has already ruled out any word of the part that names a merge script, so the script's arguments cannot name one either."""
+    m = PLAIN_SCRIPT_RUN.match(verb)
+    if not m or m.group(1) in SCRIPT_NAMES:
+        return False
+    path = os.path.join(SCRIPTS, m.group(1))
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    return not hard_link_name(realpath(path))
+
+
 def check_part(part, bases, dots):
     """The refusal for one command part, or None. See READ_VERBS above for what passes."""
     tokens = [QUOTES.sub("", t) for t in part.split()]
@@ -1072,6 +1088,8 @@ def check_part(part, bases, dots):
                 return why
     for verb, args in commands:
         if command_ok(verb, args, bases, dots):
+            continue
+        if not named and plain_script_run(verb):
             continue
         if not named and (verb in HARMLESS_VERBS or (
                 verb in FILTER_VERBS and not any(a.startswith("--compress") for a in args)
