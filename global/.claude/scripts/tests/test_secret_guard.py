@@ -7694,5 +7694,44 @@ class RuleBTextEditHeredoc(Base):
         self.in_home(run)
 
 
+class RuleGClipboardText(Base):
+    """Hub case, 4 Dec 2026: a printf of one single-quoted line (a command for Jonathan to paste) piped only to clip.exe was refused for the afa config folder named
+    inside the quotes. Text printed to a clipboard program opens nothing; every real read, copy, cd or glob of the folder, and every sink that could run the text, stays refused."""
+    CFG = os.path.expanduser("~") + "/.config/afa"
+    LINE = "! cd " + CFG + " && sha256sum *-repos.txt && explorer.exe ."
+    PUT = "printf '%s\\n' '" + LINE + "' | clip.exe"
+
+    def test_the_hub_clipboard_put_passes(self):
+        self.allowed(self.PUT)
+        self.allowed(self.PUT + "; powershell.exe -NoProfile -Command Get-Clipboard")
+
+    def test_other_quoted_text_to_a_clipboard_program_passes(self):
+        self.allowed("echo '%s' | clip.exe" % self.LINE)
+        self.allowed("printf '%%s\\n' '! cd ~/.config/afa && sha256sum *-repos.txt' | clip.exe")
+        self.allowed('printf "%%s\\n" "! cd %s && sha256sum *-repos.txt" | clip.exe' % self.CFG)
+        self.allowed("echo '%s' | xclip -selection clipboard" % self.LINE)
+
+    def test_a_real_read_of_the_folder_is_still_refused(self):
+        c = self.CFG
+        for cmd in ("cat %s/gmail/token.json | clip.exe" % c, "cd %s && sha256sum *-repos.txt | clip.exe" % c, "cp -r %s /tmp/x" % c,
+                    "echo %s/* | clip.exe" % c, "echo ~/.config/afa/*", "ls %s/.config/a*/g*" % os.path.expanduser("~")):
+            self.blocked(cmd, "G")
+
+    def test_a_put_does_not_excuse_the_rest_of_the_command(self):
+        c = self.CFG
+        for cmd in (self.PUT + "; cat %s/gmail/token.json" % c, self.PUT + "; cd %s && ls *" % c, self.PUT + "; cd %s && cat gmail/token.json" % c,
+                    "X=1 printf '%%s' 'cd %s' | clip.exe" % c, "alias printf=cat; " + self.PUT + "; printf '%s' x",
+                    "cat <<'EOF' | clip.exe\ncd %s\nEOF\ncat %s/gmail/token.json" % (c, c),
+                    "printf '%%s' 'cd %s' \\* | clip.exe; cat %s/*" % (c, c)):
+            self.blocked(cmd, "G")
+
+    def test_text_that_names_the_token_folder_or_reaches_a_shell_is_still_refused(self):
+        c = self.CFG
+        for cmd in ("printf '%%s\\n' 'cat %s/gmail/token.json' | clip.exe" % c, "printf '%%s\\n' '! cd %s && cat *' | bash" % c,
+                    "printf '%%s\\n' 'cd %s; cat *' | powershell.exe -Command -" % c, "printf '%%s\\n' 'cd %s' | tee /tmp/x.sh | clip.exe" % c,
+                    "printf '%%s\\n' 'cd %s' | clip.exe | sh" % c, 'printf "%%s" "$(cat %s/gmail/token.json)" | clip.exe' % c):
+            self.blocked(cmd, "G")
+
+
 if __name__ == "__main__":
     unittest.main()
