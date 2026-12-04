@@ -259,6 +259,12 @@ class ShapeLog(Wall):
             self.refused("mkdir -p $HOME /tmp/c && cp -r /w /tmp/c; %s" % tail)
             self.refused("ls $HOME > /tmp/c/out; cp -r /w /tmp/c; %s" % tail)
 
+    def test_a_listed_path_spelled_with_home_or_tilde_after_the_root_word_is_refused(self):
+        """The wall reads $HOME and ~ as the home folder; the naming check must read the same text (automated review)."""
+        for spelled in ("$HOME/clients/clientA/docs", "${HOME}/clients/clientA", "~/clients/clientA/docs"):
+            self.refused("mkdir -p $HOME /tmp/c && cp -r /w /tmp/c; gh pr comment 5 --body \"see %s\"" % spelled)
+            self.refused("mkdir -p $HOME /tmp/c && cp -r /w /tmp/c; git commit -m 'see %s'" % spelled)
+
     def test_a_listed_path_in_a_container_program_after_the_root_word_is_refused(self):
         listed = "%s/clients/clientA" % self.home
         self.refused("mkdir -p $HOME /tmp/c && cp -r /w /tmp/c; docker run --rm -v /tmp/c:/w:ro python:3.13 bash -c 'ls %s'" % listed)

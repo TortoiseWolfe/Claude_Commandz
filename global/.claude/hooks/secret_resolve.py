@@ -1184,6 +1184,8 @@ def _cmd_docker(args, ctx, cmd):
             elif base == "--mount":
                 if '"' in text or "'" in text:
                     raise Bail("a quoted --mount value")
+                if any(ch.isspace() or ord(ch) < 32 for ch in text):  # Docker reads one CSV record: a newline or control character could end it early
+                    raise Bail("a --mount value with a space or a control character")
                 # Docker lowercases every --mount key, so Type=bind is a bind mount. Read the same way, and give no proof for a key given twice, a
                 # key with no value, a key the module does not know, or a space in a key or value.
                 fields = {}

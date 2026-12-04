@@ -115,6 +115,11 @@ class WallProof(base.Fixture):
                           "source=%s,target=/d,type" % up):
                 self.not_proved("docker run --rm --mount %s python:3.13 true" % spec_)
         self.not_proved("docker run --rm --mount type=volume,source=v,target=/d,bind-nonrecursive=true,bogus=1 python:3.13 true")
+        # Docker reads one CSV record; a control character or a space inside the value could end it early, so none is read (automated review)
+        for ch in ("\n", "\r", "\t", "\x0b", "\x00", " "):
+            self.not_proved("docker run --rm --mount $'type=volume,source=v,target=/d%sbogus' python:3.13 true" % ch)
+            if ch != "\n":  # a backslash before a newline is a line continuation, not part of the value
+                self.not_proved("docker run --rm --mount type=volume,source=v,target=/d\\%s python:3.13 true" % ch)
         self.proved("docker run --rm --mount Type=Volume,Source=cache,Target=/c python:3.13 true")
 
     def test_other_docker_verbs_are_not_proved(self):

@@ -4124,15 +4124,16 @@ def _name_is_shadowed(names):
     return False
 
 
-def wall_judge_proof(command, cwd, paths):
-    """-> (True, reason) only when the resolver proves that no file the call opens is on the list; else (False, why)."""
+def wall_judge_proof(command, cwd, paths, texts=()):
+    """-> (True, reason) only when the resolver proves that no file the call opens is on the list; else (False, why). `texts` are the other forms of the call the wall
+    reads (with $HOME and ~ written out, braces expanded): a listed path named in any of them is no proof either."""
     try:
         mod = _resolver()
         if mod is None:
             return False, "the resolver is not installed beside the wall"
         # The resolver does not read message text (git -m, gh --body) or a container's program, so a listed path named there is not seen by its naming check. The wall's
         # refusal for such a call may be the "folder above" one, found before the "listed path" one: no proof when the whole call, as typed, names a listed path.
-        if text_names_listed_path(command, paths):
+        if any(text_names_listed_path(t, paths) for t in (command, *texts)):
             return False, "the call names a listed path in text the proof does not read"
         judge = mod.WallJudge(paths, lambda t: text_names_listed_path(t, paths), protected_files())
         return mod.allow_proof(command, cwd=cwd, home=home(), shadowed=_name_is_shadowed, judge=judge)
@@ -4330,7 +4331,7 @@ def evaluate(payload, paths=None):
             the "walk into a folder" (root) refusal. The refusals about a listed path named, the list being private config, a change to a protected file and the rest are
             never asked."""
             if not proof:
-                proof.append(wall_judge_proof(raw_command, cwd, paths))
+                proof.append(wall_judge_proof(raw_command, cwd, paths, texts))
             if proof[0][0] and kind not in asked:
                 asked.append(kind)
             return proof[0][0]
