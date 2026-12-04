@@ -743,7 +743,7 @@ stamp_ahead_check() {
   [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
   printf '%s' "$sum" > "$mark"
   wrote=$(date -d "@$mt" '+%-I:%M %p')
-  msg="Hub: line 1 of your report.md says $tok, but the clock read $wrote when you wrote it. Run date '+%-I:%M %p' at the moment you write a time and rewrite line 1 with that. Every time in a report, hand-off or note comes from date, never from memory or an estimate. Put the report's own time right after the status word (WORKING 3:05 PM ...); the watcher reads only that place."
+  msg="Hub: line 1 of your report.md says $tok, but the clock read $wrote when you wrote it. Rewrite line 1 with python3 ~/.claude/scripts/report_line.py set <your report.md> --state STATE --text TEXT, which stamps the time from the clock itself; a time you type on line 1 is refused. Any other time in a report, hand-off or note comes from date '+%-I:%M %p', never from memory or an estimate. Put the report's own time right after the status word (WORKING 3:05 PM ...); the watcher reads only that place."
   rc=0; "$lane_sh" --send "$l" "$msg" >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     echo "stamp ahead: $l wrote $tok at $wrote (line 1 of $rep is $diff minutes ahead of the clock); sent the lane its correction"
