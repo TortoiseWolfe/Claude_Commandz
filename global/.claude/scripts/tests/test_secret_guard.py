@@ -953,6 +953,27 @@ class MailTokenRuleG(Base):
                     "python3 -m pytest tests/test_gmail_api.py -q"):
             self.allowed(cmd)
 
+    def test_a_variable_that_holds_a_script_call_is_not_the_word_cd(self):
+        """4 Dec 2026, the coop-mine lane's Deck call: D="bash $PWD/deck_write.sh"; $D queue ... The command word $D is bash, never cd, so the text moves nothing
+        and its $PWD/deck_write.sh is no unplaced relative path. (The replayed call is also the corpus case deck-queue-182.)"""
+        self.allowed('D="bash $PWD/deck_write.sh"; $D queue 2 due --card 182 --date 2026-12-08T18:00 2>&1 | tail -1 | cut -c1-160; '
+                     '$D queue 2 comment --card 182 --text "the script switch now goes in during tuesday 8 dec\'s night window." 2>&1 | tail -1; $D queue-status | tail -1')
+        self.allowed('D="bash deck_write.sh"; $D queue-status')
+        self.allowed('D="python3 tools/deck.py --dry"; ${D} list')
+
+    def test_a_variable_command_word_that_may_still_be_cd_stays_refused(self):
+        """Only a variable whose first word is a fixed program, with a plain script file after a shell, is read as that program. A cd, a shell given -c, a script
+        path with .., and a call that goes on to read the token folder are each as refused as before."""
+        for cmd in ('D="cd"; cd /tmp; $D; cat .config/afa/gm*/token.json',
+                    'D="cd"; $D %s; cat token.json' % self.D,
+                    'D="bash -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="bash $PWD/../x.sh"; $D; cat %s/token.json' % self.D,
+                    'D="bash $PWD/deck_write.sh"; $D queue 2; cat %s/token.json' % self.D,
+                    'D="bash $PWD/deck_write.sh"; shopt -s dotglob; $D queue; cat ../../../.config/afa/gmail/*.json',
+                    'D="bash deck.sh"; $D queue; cd ..; cat gmail/token.json',
+                    'D="bash deck.sh"; IFS=c; $D queue; cat %s/token.json' % self.D):
+            self.blocked(cmd, "G")
+
 
 class RuleGQuotedHeredocBodies(Base):
     """Claude_Commandz issue 228: the body of a quoted heredoc is data, so prose in it (an apostrophe, a send path in a sentence) is not
