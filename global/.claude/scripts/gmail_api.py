@@ -23,6 +23,7 @@ Stdlib only (urllib, http.server, hashlib): no pip installs on the host.
                              [--inline CID=FILE ...] [--attach FILE ...] [--replace DRAFT_ID | --allow-second]
                              [--allow-duplicate]
       --to/--cc/--bcc take one comma-separated string. --reply-to sets threadId, In-Reply-To and References.
+      --reply-to is refused when To, Cc or Bcc holds anyone on the private ~/.config/afa/new-email-only.txt (people who always get a new email, never a reply).
       --replace DRAFT_ID rewrites that draft in place (same id, same thread): the way to change a draft.
       A new draft on a thread that already holds one is refused (two copies of one reply sitting in Drafts is how
       a client got the same card twice); --allow-second adds another on purpose.
@@ -463,11 +464,45 @@ def recent_duplicate_drafts(to, subject, within_hours=24, skip=None, now=None):
             return ids
 
 
+NEW_EMAIL_ONLY_FILE = "~/.config/afa/new-email-only.txt"
+
+
+def new_email_only_entries():
+    """The private list of people who always get a NEW email, never a reply on a thread (a client who loses replies buried at the end of a long thread; the names stay
+    in the private file, never in this repo). One address per line, a line starting @ is a whole domain, # starts a comment. AFA_NEW_EMAIL_ONLY names another file (tests).
+    No file: no entries. A file that exists but cannot be read raises GmailError."""
+    path = os.path.expanduser(os.environ.get("AFA_NEW_EMAIL_ONLY") or NEW_EMAIL_ONLY_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise GmailError(f"cannot read {path} ({e.__class__.__name__}): a reply draft cannot be checked against the new-email-only list")
+    return [ln.strip().lower() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+def refuse_reply_to_new_email_only(reply_to, *recipient_fields):
+    """A draft made as a reply (--reply-to) is refused when any To, Cc or Bcc address is on the new-email-only list."""
+    if not reply_to:
+        return
+    entries = new_email_only_entries()
+    if not entries:
+        return
+    for field in recipient_fields:
+        for _, addr in email.utils.getaddresses([field] if isinstance(field, str) else (field or [])):
+            a = addr.strip().lower()
+            if a and any(a == e or (e.startswith("@") and a.endswith(e)) for e in entries):
+                raise GmailError("a reply draft (--reply-to) may not go to a person on the new-email-only list (~/.config/afa/new-email-only.txt: these people always get a new "
+                                 "email with its own plain subject, never a reply on a thread). Make a new draft: drop --reply-to, give --subject")
+
+
 def draft_create(to, subject, html_body=None, text_body=None, cc=None, reply_to=None, bcc=None, inline=None, attach=None,
                  replace=None, allow_second=False, allow_duplicate=False):
     """replace: id of a draft to rewrite in place (same id, never a second draft).
     A new draft on a thread that already holds one is refused unless allow_second is set.
     A fleet note ([A>B] subject) that repeats a subject and To made in the last 24 hours is refused unless allow_duplicate."""
+    refuse_reply_to_new_email_only(reply_to, to, cc, bcc)
     thread, reply = None, None
     if reply_to:
         thread, reply = reply_context(reply_to)
