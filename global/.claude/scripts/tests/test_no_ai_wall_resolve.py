@@ -39,6 +39,11 @@ class Wall(base.Fixture):
         self.patch = mock.patch.object(w, "_RESOLVER_PATH", os.path.realpath(RESOLVER))
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        # The wall gives no proof for a command name that a folder outside the system folders could shadow. A CI runner puts its own python3 ahead of /usr/bin on PATH
+        # (setup-python), so the allow tests that run python3 stood on the runner's PATH and were refused there (PR 500, run 47414415781). They run on a fixed PATH.
+        env = mock.patch.dict(os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def run_bash(self, command, cwd=None):
         return w.evaluate({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd or self.lane}, w.load_paths())
