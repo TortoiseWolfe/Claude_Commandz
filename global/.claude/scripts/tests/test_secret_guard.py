@@ -7506,6 +7506,140 @@ class RuleGGrepPattern(Base):
         self.blocked("sh -c 'grep -oE \"x[^ ]*\" y; cat %s'" % self.D, "G")
 
 
+class RuleGPrintfBesideScript(Base):
+    """Guard-redesign refusal 6 (4 Dec 2026): `python3 ~/.claude/scripts/report_line.py set ..; printf '%s\\n' "text naming the config folder" >> status.md`.
+    A python run on a script file that already exists feeds nothing into the shell, so the printf text is only prose. A script written in the same command,
+    or a python fed from stdin, keeps the strict reading."""
+    D = "~/.config/afa/gmail/token.json"
+    CALL = ("cd ~/.claude/state/lanes/x && python3 ~/.claude/scripts/report_line.py set report.md --state READY --text \"ready\" >/dev/null && head -c 300 report.md; echo; "
+            "printf '%s\\n' \"merged; the tower must hold ~/.config/afa lists (not on this machine)\" >> status.md")
+
+    def test_the_refused_call_passes(self):
+        self.allowed(self.CALL)
+        self.allowed("python3 -I ~/.claude/scripts/report_line.py set r.md --text a; printf '%s\\n' \"lists in ~/.config/afa\" >> s.md")
+
+    def test_without_the_script_beside_it_the_same_printf_passed_already(self):
+        self.allowed("printf '%s\\n' \"the tower must hold ~/.config/afa lists\" >> status.md")
+
+    def test_a_script_written_in_the_same_command_keeps_the_strict_reading(self):
+        for cmd in ("printf '%%s\\n' 'cat %s' > t.py; python3 t.py" % self.D,
+                    "printf '%%s\\n' 'cat %s' | tee t.sh; bash t.sh" % self.D,
+                    "cp x.txt t.py; python3 t.py; printf '%%s\\n' 'cat %s' > t.sh; bash t.sh" % self.D,
+                    # blind review, item 4: the target's spelling hides the script extension
+                    "printf '%%s\\n' 'cat %s' > t.txt; mv t.{txt,sh}; bash t.sh" % self.D,
+                    "printf '%%s\\n' 'cat %s' > t.txt; mv t.{txt,py}; python3 t.py" % self.D,
+                    "printf '%%s\\n' 'cat %s' > t.txt; cp t.txt t.p''y; python3 t.py" % self.D,
+                    "n=t.sh; printf '%%s\\n' 'cat %s' > t.txt; mv t.txt $n; bash t.sh" % self.D,
+                    "printf '%%s\\n' 'cat %s' > \"$n\"; python3 t.py" % self.D):
+            self.blocked(cmd, "G")
+
+    def test_a_python_fed_text_keeps_the_strict_reading(self):
+        self.blocked("printf '%%s\\n' 'import os; os.system(\"cat %s\")' | python3 -" % self.D, "G")
+        self.blocked("echo 'cat %s' | bash" % self.D, "G")
+        self.blocked("python3 -c 'print(1)'; echo 'cat %s' | sh" % self.D, "G")
+
+    def test_a_script_run_does_not_open_the_folder(self):
+        self.blocked("python3 ~/.claude/scripts/report_line.py set r.md --text a; cat %s" % self.D, "G")
+        self.blocked("python3 ~/.claude/scripts/report_line.py set r.md --text a; printf x; cat ~/.?onfig/a?a/g?ail/token.json", "G")
+
+
+class RuleBTextEditHeredoc(Base):
+    """Guard-redesign refusal 7 (4 Dec 2026): a python heredoc that only does str.replace on a lane's own script, the new text naming a settings file's path
+    ("$HOME"/repos/*/.claude/settings*.json), printed nothing and read nothing, yet rule B refused it. A program that is provably only read, replace, count and
+    write on one plainly named file is not a read of what its strings say. Anything else in the program, or around it, keeps the old answer."""
+    HEAD = "cd ~/.claude/state/lanes/x && python3 - <<'EOF'\np=\"lock-steps.sh\"\ns=open(p).read()\nn=s.count('git -C \"$REPO\"')\n"
+    TAIL = "open(p,\"w\").write(s)\nEOF\nbash -n lock-steps.sh && echo SYNTAX_OK; sed -n '/step 7/,$p' lock-steps.sh | head -40"
+    SET = "settings.json"
+
+    def in_home(self, run):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude", "state", "lanes", "x"))
+            os.makedirs(os.path.join(home, "repos", "r", ".claude"))
+            for f in (os.path.join(home, ".claude", self.SET), os.path.join(home, "repos", "r", ".claude", self.SET), os.path.join(home, ".claude", "state", "lanes", "x", "lock-steps.sh")):
+                with open(f, "w") as fh:
+                    fh.write("{}")
+            # PATH is pinned to the system folders: a CI runner puts its own python3 (setup-python's toolcache) ahead of /usr/bin/python3, which the guard
+            # rightly reads as a possible plant (_path_shadows_tool) and then keeps the old strict answer (PR 485 CI, 4 Dec 2026)
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                run()
+
+    def test_the_refused_edit_passes(self):
+        def run():
+            for new in ("'\"$HOME\"/repos/*/.claude/settings*.json \"$HOME\"/repos/.worktrees/*/.claude/settings*.json'",
+                        "'for f in \"$HOME\"/repos/*/.claude/settings*.json; do'", "'ls -l \"$HOME/.claude/%s\"'" % self.SET, "'cat ~/.claude/%s'" % self.SET):
+                self.allowed(self.HEAD + "s=s.replace('a',%s)\ns=s.replace('b','c',1)\n" % new + self.TAIL)
+            self.allowed(self.HEAD + "s=s.replace('~/.claude/%s','X')\n" % self.SET + self.TAIL)
+        self.in_home(run)
+
+    def test_a_python3_ahead_of_the_system_one_keeps_the_old_answer(self):
+        edit = self.HEAD + "s=s.replace('a','ls ~/.claude/%s')\n" % self.SET + self.TAIL
+        def run():
+            self.allowed(edit)
+            plant = os.path.join(os.environ["HOME"], "bin")
+            os.makedirs(plant)
+            for name in ("python3", "python"):
+                with open(os.path.join(plant, name), "w") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(os.path.join(plant, name), 0o755)
+            with mock.patch.dict(os.environ, {"PATH": plant + ":/usr/local/bin:/usr/bin:/bin"}):
+                self.blocked(edit, "B")
+        self.in_home(run)
+
+    def test_the_text_edit_test(self):
+        for body in ("p='a.sh'\ns=open(p).read()\ns=s.replace('x','.claude/%s')\nopen(p,'w').write(s)\n" % self.SET,
+                     "p='a.sh'\nn=open(p).read().count('x')\n"):
+            self.assertTrue(sg._text_edit_only(body), body)
+        for body in ("p='.claude/%s'\ns=open(p).read()\nopen(p,'w').write(s)\n" % self.SET,        # the file it opens is the sensitive one
+                     "p='a.sh'\ns=open(p).read()\nprint(s)\n",                                      # prints
+                     "import os\np='a.sh'\ns=open(p).read()\n",                                     # an import
+                     "p='a.sh'\ns=open('.claude/%s').read()\n" % self.SET,                          # the path is not a name
+                     "p='~/a.sh'\ns=open(p).read()\n", "p='a*.sh'\ns=open(p).read()\n",            # a ~ or a glob in the file name
+                     "p='a.sh'\np=open(p).read()\ns=open(p).read()\n",                              # the name is then file text
+                     "p='a.sh'\ns=open(p).read()\ns=s.format(x=1)\n",                               # a method outside read, write, replace, count
+                     "p='a'+'.sh'\ns=open(p).read()\n", "p=f'a.sh'\ns=open(p).read()\n",            # built, not plain
+                     "p='a.sh'\ns=open(p,'r', encoding='x').read()\n", "p='a.sh'\nfor i in x: pass\n", "p='a.sh'\nexec('1')\n", "x ="):
+            self.assertFalse(sg._text_edit_only(body), body)
+
+    def test_any_other_program_keeps_the_old_answer(self):
+        def run():
+            for body in ("p=\"~/.claude/%s\"\ns=open(p).read()\nprint(s)\n" % self.SET,
+                         "p=\"$HOME/.claude/%s\"\nprint(open(p).read())\n" % self.SET,
+                         "import subprocess\nsubprocess.run(['cat','~/.claude/%s'])\n" % self.SET,
+                         "print(open('.claude/%s').read())\n" % self.SET,
+                         "p='lock-steps.sh'\ns=open(p).read()\nprint(s.replace('a','.claude/%s'))\n" % self.SET,
+                         "p='lock-steps.sh'\ns=open(p).read()\nq=p\nprint(open(q).read(), '.claude/%s')\n" % self.SET):
+                self.blocked("cd ~/.claude/state/lanes/x && python3 - <<'EOF'\n" + body + "EOF", "B")
+        self.in_home(run)
+
+    def test_what_stands_around_the_program_is_still_read(self):
+        def run():
+            edit = self.HEAD + "s=s.replace('a','ls ~/.claude/%s')\n" % self.SET + self.TAIL
+            self.blocked(edit + "; cat ~/.claude/%s" % self.SET, "B")
+            self.blocked(edit + "; grep -n x ~/.claude/%s" % self.SET, "B")
+            self.blocked("cat ~/.claude/%s; " % self.SET + edit, "B")
+            self.blocked("alias python3=cat\n" + edit)  # (another rule may answer first; it is refused either way)
+            self.blocked("python3() { cat ~/.claude/%s; }\n" % self.SET + edit)
+            self.blocked(edit.replace("<<'EOF'", "<<EOF"), "B")                                    # an unquoted heredoc: the shell expands it
+            self.blocked(edit.replace("python3 -", "python3 -c 'import os' -"), "B")
+            # blind review items 1 to 3 (4 Dec 2026)
+            self.blocked(edit.replace("\nEOF\n", "\nEOF x\n", 1), "B")                             # a tag line with text after it does not end the heredoc
+            self.blocked(edit.replace("\nEOF\n", "\n  EOF\n", 1), "B")                             # an indented tag line does not end a plain <<
+            self.assertEqual(sg._without_text_edit_programs("x=\"a\n" + edit), "x=\"a\n" + edit)  # an open quote before the heredoc: the program is not cut out
+            self.blocked(edit.replace("bash -n lock-steps.sh", "bash lock-steps.sh"), "B")        # the edited script is then run
+            self.blocked(edit.replace("bash -n lock-steps.sh", "./lock-steps.sh"), "B")
+            self.blocked(edit.replace("bash -n lock-steps.sh", "python3 lock-steps.sh"), "B")
+            self.blocked(edit.replace("bash -n lock-steps.sh", "source lock-steps.sh"), "B")
+            self.blocked(edit.replace("python3 -", "python3 -u -c x; python3 -"), "B")             # a second command on the head line
+            # security review of the commit (4 Dec 2026): a command that runs a program from inside a "plain reader"
+            # (no tail names the settings file itself: the edit alone is allowed only by the exemption, so a refusal here shows the exemption was withheld)
+            self.allowed(edit + "; echo done; sed -n '2,5p' lock-steps.sh | head -3")
+            for tail in ("echo \"<(date)\" ; echo '$(date)'", "echo \"a\"'b'<(date)", "echo '`date`'", "diff <(date) lock-steps.sh","cat lock-steps.sh | tee >(date)", "grep x < <(date)", "echo \"$(date)\"","echo `date`", "echo \"${x:-$(date)}\"",
+                         "sed -n '1e date' lock-steps.sh", "sed -n 's/a/b/e' lock-steps.sh", "sed -n '1p;1w x' lock-steps.sh",
+                         "sed 's/x/y/' lock-steps.sh", "sed -n -f s.sed lock-steps.sh", "sort --compress-program=./x lock-steps.sh", "sort -o x lock-steps.sh"):
+                self.blocked(edit + "; " + tail, "B")
+        self.in_home(run)
+
+
 class RuleGClipboardText(Base):
     """Hub case, 4 Dec 2026: a printf of one single-quoted line (a command for Jonathan to paste) piped only to clip.exe was refused for the afa config folder named
     inside the quotes. Text printed to a clipboard program opens nothing; every real read, copy, cd or glob of the folder, and every sink that could run the text, stays refused."""
