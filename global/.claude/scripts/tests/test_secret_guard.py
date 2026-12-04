@@ -971,7 +971,15 @@ class MailTokenRuleG(Base):
                     'D="bash $PWD/deck_write.sh"; $D queue 2; cat %s/token.json' % self.D,
                     'D="bash $PWD/deck_write.sh"; shopt -s dotglob; $D queue; cat ../../../.config/afa/gmail/*.json',
                     'D="bash deck.sh"; $D queue; cd ..; cat gmail/token.json',
-                    'D="bash deck.sh"; IFS=c; $D queue; cat %s/token.json' % self.D):
+                    'D="bash deck.sh"; IFS=c; $D queue; cat %s/token.json' % self.D,
+                    # security review of 3d9d5f4: a wrapper or multiplexer ahead of the shell hides the -c program
+                    'D="timeout 5 bash -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="nohup bash -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="nice sh -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="busybox sh -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="env bash -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="bash deck.sh bash -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="bash deck"; $D; cd %s; cat token.json' % self.D):
             self.blocked(cmd, "G")
 
 

@@ -3726,6 +3726,7 @@ def _glob_word_may_be_cd(m, v):
 _HEAD_VAR_STATEMENT = re.compile(r"""[ \t]*([A-Za-z_]\w*)=(?:"((?:[^"`\\$!]|\$PWD/)*)"|'([^'$]*)'|([^\s;&|<>()`\\$"']*))[ \t]*(?:;|&&|\n)""")
 _HEAD_PLAIN_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
 _HEAD_ARG_WORD = re.compile(r"[A-Za-z0-9_./=:@%+,-]+")
+_HEAD_WRAPPER_NAMES = frozenset({"busybox", "env", "xargs", "sudo", "doas", "setsid", "chroot", "stdbuf", "timeout", "nohup", "nice", "ionice", "flock", "script", "su", "runuser", "watch", "unshare", "nsenter", "taskset", "command", "builtin", "strace", "ltrace", "parallel", "find", "ssh", "docker", "podman", "nerdctl"})
 
 
 def _command_head_vars(cmd):
@@ -3759,16 +3760,19 @@ def _command_head_vars(cmd):
         head = words[0]
         if head in ("cd", "pushd", "popd", "exec", "watch", "time", "alias", "unalias", "set", "shopt") or head in _RUNTIME_WORD_NAMES or head in _COMMAND_KEYWORDS or head in _C_PROGRAM_RUNNERS:
             continue
+        # security review of 3d9d5f4: a wrapper or multiplexer in the value (timeout 5 bash -c, nohup bash -c, busybox sh -c) hands the program to a shell the head word hides
+        if head in _HEAD_WRAPPER_NAMES or any(w in _SHELL_NAMES or w in _HEAD_WRAPPER_NAMES for w in words[1:]):
+            continue
         script, ok = None, True
         for i, word in enumerate(words[1:]):
             plain = word[len("$PWD/"):] if (i == 0 and word.startswith("$PWD/")) else word
             if not _HEAD_ARG_WORD.fullmatch(plain):
                 ok = False
                 break
+            if head in _SHELL_NAMES and (i == 0 and (plain[0] in "-+/" or ".." in plain.split("/") or not re.search(r"[./]", plain)) or plain[0] == "-"):
+                ok = False
+                break
             if i == 0 and head in _SHELL_NAMES:
-                if plain[0] in "-+/" or ".." in plain.split("/"):
-                    ok = False
-                    break
                 script = plain
         if not ok or (head in _SHELL_NAMES and script is None):
             continue
