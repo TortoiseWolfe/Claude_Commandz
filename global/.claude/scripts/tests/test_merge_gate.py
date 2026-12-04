@@ -465,6 +465,24 @@ class SoundChanges(unittest.TestCase):
         self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
         self.assertNotIn("gh pr merge", r.stdout)
 
+    def test_a_sound_yes_in_the_current_folder_or_on_pythonpath_is_never_imported(self):
+        import shutil
+        lone = self.d / "lone2"
+        lone.mkdir()
+        shutil.copy(TOOL, lone / "merge_gate.py")
+        shadows = self.d / "shadows"
+        shadows.mkdir()
+        mark = self.d / "shadow-ran"
+        (shadows / "sound_yes.py").write_text("open(%r, 'a').write('x')\n" % str(mark))
+        (self.d / "pr.json").write_text(json.dumps(self.pr()))
+        (self.d / "base.txt").write_text("%s %s\n" % BASE_OLD)
+        env = dict(os.environ, GH=str(self.gh), FAKE_GH_JSON=str(self.d / "pr.json"), FAKE_GH_ARGS=str(self.args),
+                   FAKE_GH_BASE=str(self.d / "base.txt"), MERGE_GATE_NOW="9:05 AM", PYTHONPATH=str(shadows))
+        r = subprocess.run([sys.executable, "-I", str(lone / "merge_gate.py"), "7", "-R", STAGE], capture_output=True, text=True,
+                           env=env, cwd=str(shadows))
+        self.assertFalse(mark.exists(), "a shadow sound_yes was imported")
+        self.assertTrue(r.stdout.startswith("NEEDS-EAR:"), r.stdout)
+
 
 class Relation(unittest.TestCase):
     """The merge race: which base-branch files make a pull request's checks out of date."""
