@@ -37,7 +37,7 @@ def wrap(target):
 class Creds(unittest.TestCase):
     def setUp(self):
         self.dir = Path(fresh_dir(self))
-        env = mock.patch.dict(os.environ, {"AFA_GMAIL_DIR": str(self.dir)})
+        env = mock.patch.dict(os.environ, {"AFA_GMAIL_DIR": str(self.dir), "AFA_NEW_EMAIL_ONLY": str(self.dir / "no-such-new-email-only.txt")})
         env.start()
         self.addCleanup(env.stop)
         (self.dir / "client.json").write_text(json.dumps({"installed": {"client_id": "cid.apps.googleusercontent.com", "client_secret": "sec"}}))
@@ -387,6 +387,42 @@ class Commands(Creds):
 
     def posts(self):
         return [c for c in self.fake.log if c[0] == "POST" and c[1] == "/drafts"]
+
+    def new_email_only(self, *lines):
+        f = self.dir / "new-email-only.txt"
+        f.write_text("\n".join(("# made-up people", *lines)) + "\n")
+        p = mock.patch.dict(os.environ, {"AFA_NEW_EMAIL_ONLY": str(f)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_reply_draft_to_a_new_email_only_person_is_refused_and_writes_nothing(self):
+        """4 Dec 2026, hub job: a person who loses replies on a long thread always gets a new email. To, Cc and Bcc are all read, a name part and the case do not matter."""
+        self.new_email_only("client@example.org", "@circle.example")
+        for kwargs in ({"to": "client@example.org"}, {"to": "Client Name <CLIENT@Example.org>"}, {"to": "me@example.com", "cc": "x@y.co, client@example.org"},
+                       {"to": "me@example.com", "bcc": "client@example.org"}, {"to": "me@example.com", "cc": "aide@circle.example"}):
+            with self.reply_to_orig():
+                with self.assertRaisesRegex(g.GmailError, "new-email-only list.*new draft"):
+                    g.draft_create(kwargs.pop("to"), "", "<p>new</p>", reply_to="orig", **kwargs)
+        self.assertEqual(self.posts(), [])
+
+    def test_a_new_email_to_a_new_email_only_person_and_a_reply_to_anyone_else_are_allowed(self):
+        self.new_email_only("client@example.org")
+        g.draft_create("client@example.org", "A plain new subject", "<p>new</p>")
+        with self.reply_to_orig():
+            g.draft_create("me@example.com", "", "<p>reply</p>", reply_to="orig")
+            g.draft_create("someone-else@example.org", "", "<p>reply</p>", reply_to="orig", allow_second=True)
+        self.assertEqual(len(self.posts()), 3)
+
+    def test_no_new_email_only_file_means_no_rule_and_an_unreadable_one_refuses_a_reply(self):
+        with self.reply_to_orig():
+            g.draft_create("client@example.org", "", "<p>reply</p>", reply_to="orig")
+        f = self.dir / "new-email-only.txt"
+        f.mkdir()  # exists but cannot be read as a file
+        with mock.patch.dict(os.environ, {"AFA_NEW_EMAIL_ONLY": str(f)}):
+            with self.reply_to_orig():
+                with self.assertRaisesRegex(g.GmailError, "cannot read"):
+                    g.draft_create("me@example.com", "", "<p>reply</p>", reply_to="orig", allow_second=True)
+            g.draft_create("me@example.com", "A new subject", "<p>no reply, so no check</p>")
 
     def test_create_on_a_thread_with_a_draft_is_refused_and_writes_nothing(self):
         old = self.fake.add(b"Subject: Re: Hello\r\n\r\nold\r\n", thread="TH7")
