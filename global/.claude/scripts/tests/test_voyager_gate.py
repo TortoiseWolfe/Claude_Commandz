@@ -1,13 +1,25 @@
 """voyager_gate.py: the tower's forced command for NX-01's two SSH keys. Stand-in guards in a temporary folder; no real file is touched."""
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tmpdirs import fresh_dir  # noqa: E402
+
 GATE = Path(__file__).resolve().parents[1] / "voyager_gate.py"
+
+
+@pytest.fixture()
+def tmp_path():
+    """Shadows pytest's own tmp_path: that one leaves a pytest-of-<user> folder in the temp folder, which test_no_tmp_leak.py refuses."""
+    d = fresh_dir()
+    yield Path(d)
+    shutil.rmtree(d, ignore_errors=True)
 NAMES = ("secret-guard.py", "list-file-guard.py", "own-review-merge-guard.py", "sound-gate-guard.py", "docker-first-guard.py")
 # A stand-in guard: refuses (exit 2) any command that contains the word BADWORD, the way the real ones refuse on their own rules.
 FAKE = (
