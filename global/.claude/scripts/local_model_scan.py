@@ -196,7 +196,7 @@ def ollama_candidates(rows, today, since, budgets):
             continue
         out.append({"id": "ollama/" + r["name"], "source": "ollama library", "date": updated, "licence": "unchecked", "job": "text",
                     "total_b": total, "active_b": active, "downloads": 0, "fit": fit_for(total, active, budgets, r["name"]),
-                    "url": "https://ollama.com/library/" + r["name"], "note": r["desc"][:200]})
+                    "url": "https://ollama.com/library/" + r["name"], "note": plain(r["desc"], 200)})
     return out
 
 
@@ -259,6 +259,32 @@ def parse_answer(text):
         raise ValueError("no JSON list in the model's answer")
     rows = json.loads(m.group(0))
     return [r for r in rows if isinstance(r, dict) and r.get("id")]
+
+
+JOBS = {"coding", "extraction and drafts", "speech-to-text"}
+
+
+def plain(text, limit):
+    """One short line of plain text: no line breaks, no markdown or link characters, no leading 'PICK |' (the next scan reads that)."""
+    t = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text))
+    t = re.sub(r"[`*_#<>\[\]()|]", "", t)
+    return re.sub(r"\s+", " ", t).strip()[:limit]
+
+
+def check_answers(rows, cands, budgets):
+    """The model's answer is untrusted text that lands in a file the next run reads. Keep only rows naming a candidate we sent and a machine
+    we know; every enumerated field must be an allowed word; the reason is one short plain line."""
+    ids = {c["id"] for c in cands}
+    out = []
+    for r in rows:
+        if r.get("id") not in ids or r.get("machine") not in budgets["machines"]:
+            continue
+        out.append({"id": r["id"], "machine": r["machine"],
+                    "job": r.get("job") if r.get("job") in JOBS else "unclear job",
+                    "beats_current": r.get("beats_current") if r.get("beats_current") in ("yes", "no", "unclear") else "unclear",
+                    "verdict": r.get("verdict") if r.get("verdict") in ("try", "watch", "skip") else "watch",
+                    "reason": plain(r.get("reason", ""), 160)})
+    return out
 
 
 def run_model(prompt, timeout=300):
@@ -366,7 +392,7 @@ def scan(args, fetch=get, model=run_model, record=None, today=None):
     if kept and not args.no_model:
         picks_file, picks = pick_lines(Path(args.out_dir))
         try:
-            answers = parse_answer(model(build_prompt(kept, picks)))
+            answers = check_answers(parse_answer(model(build_prompt(kept, picks))), kept, budgets)
         except Exception as e:
             log("model pass FAILED (%s); state not advanced" % e)
             return 1
