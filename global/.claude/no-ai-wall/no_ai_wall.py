@@ -730,6 +730,10 @@ def _python_reads_its_heredoc(before, body, after=""):
         return False
     holder = _shell_commands(before) or [[]]
     prog, rest = _program_of(holder[-1])
+    if "-" in rest and all(x in _PLAIN_PYTHON_FLAGS for x in rest[:rest.index("-") + 1]):
+        # after the `-` that makes stdin the program, a bare variable is only one more entry of sys.argv (`python3 - "$f" <<'EOF'`, the hub's hand-off edit, 3 Dec 2026): the
+        # words `find` and `grep` in its comments were read as a search of the working folder. Any other operand (`python3 - tar -cf`, issue 363) still keeps the wide reading.
+        rest = [x for x in rest[:rest.index("-") + 1]] + [x for x in rest[rest.index("-") + 1:] if not re.fullmatch(r"\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)", x)]
     return (prog is not None and re.fullmatch(r"python[\d.]*", prog) is not None and all(x in _PLAIN_PYTHON_FLAGS for x in rest)
             and not _code_commands(body) and not _PYTHON_STARTS_A_PROGRAM.search(body))
 
@@ -775,14 +779,18 @@ _SHELL_REDEFINES = re.compile(r"(?m)(?<![\w.-])(?:alias|eval|source|builtin|comm
                               r"|(?:^|[;&|({]|\b(?:then|do|else|builtin|command|eval)[ \t])[ \t]*\.(?=[ \t]|$)|[\w-]+[ \t]*\([ \t]*\)")
 
 
+_SIMPLE_SUBSTITUTION = re.compile(r"\$\([A-Za-z0-9_ \t./,:=%@+|;&*?-]*\)")  # 3 Dec 2026, the hub's hand-off edit: `f=$(ls -t hub-handoff-*.md | head -1); python3 - "$f" <<'EOF'`
+
+
 def _shell_text_unsure(whole):
     """True when the shell text read so far (every shell line before the operator's, and that line whole) holds a construct this reader does not follow, so
     whether a `<<` opens a heredoc is not ours to say: a backslash that ends a line (it joins the next line on) or stands before a `<` (it hides an
     operator), or any `${`, `((`, `$[`, `$(` or backtick at all (a heredoc inside a substitution that closes on its own line has no body in bash; arithmetic and a parameter word keep `<<` as a shift or as text, and their closers are not paired here, so
     none is trusted: the cost is only a refusal of a script that mixes one with a python heredoc). The same holds for an extglob group (`@(..)`, `!(..)`,
     `+(..)`, `*(..)`, `?(..)`) and for `[[`: inside them a `<<` is text, and their closers are not paired here either."""
-    return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in whole for t in ("${", "((", "$[", "`", "$(", "<(", ">(", "[["))
-            or re.search(r"[@!+*?]\(", whole) is not None or _SHELL_REDEFINES.search(whole) is not None)
+    flat = _SIMPLE_SUBSTITUTION.sub(" x ", whole)  # a closed `$(ls -t x | head -1)` with no quote, redirect, backslash or inner paren holds no heredoc and no shift
+    return (any(x.endswith("\\") for x in whole.split("\n")) or "\\<" in whole or any(t in flat for t in ("${", "((", "$[", "`", "$(", "<(", ">(", "[["))
+            or re.search(r"[@!+*?]\(", flat) is not None or _SHELL_REDEFINES.search(whole) is not None)
 
 
 def _strip_heredocs(command, runner_bodies=None, receivers=None, python_only=False, plain_data=False):
@@ -1186,6 +1194,40 @@ def _plain_for_loop_end(statements, start, known):
     return j
 
 
+_LOOP_HEADER_WORDS = re.compile(r"[ \t]*for[ \t]+([A-Za-z_]\w*)[ \t]+in((?:[ \t]+[A-Za-z0-9_.@+,:%=-]+)+)[ \t]*\Z")
+_LOOP_WORD_LIMIT, _LOOP_BODY_LIMIT = 40, 12
+
+
+def _unrolled_plain_loop(statements, start, end):
+    """The statements of the plain `for NAME in w1 w2 ..` loop that _plain_for_loop_end accepted (statements[start] to statements[end]), written out once for each word,
+    as [(text, separator)]; None when the loop is not one the wall can write out with certainty. 3 Dec 2026 (sing-engine's copy loop `for N in r-T-L1 ..; do cp $N/*.json
+    $L/renders/$N/; done`, issue 414): left as written the loop's $N was a name the wall could not resolve, and a copy of `$N/*.json` into `$L/renders/$N/` was refused as a
+    wall file into an unresolved destination. The header words must be plain words (letters, digits and `_ . @ + , : % = -`, no `/`, no `..`, no quote, glob or variable), the
+    loop must hold no other loop, and the name must be read only as `$N` or `${N}` in the body: any other mention of it (N=x, ${N:+..}, a bare N) leaves the loop as written."""
+    m = _LOOP_HEADER_WORDS.match(statements[start][0])
+    if not m or statements[start][1] not in (";", "\n", ""):
+        return None
+    name, words = m.group(1), m.group(2).split()
+    if not words or len(words) > _LOOP_WORD_LIMIT or any(".." in x for x in words) or end - start - 2 > _LOOP_BODY_LIMIT:
+        return None
+    body = []
+    for j in range(start + 1, end):
+        text, sep = statements[j]
+        if text is _BODY:
+            return None
+        do = _LOOP_DO.match(text) if j == start + 1 else None
+        core = text[do.end():] if do else text
+        if j == start + 1 and not do:
+            return None
+        if _FOR_HEADER.match(core) or _LOOP_DONE.fullmatch(core) or re.search(r"(?<![\w$])%s(?!\w)" % name, re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), " ", core)):
+            return None
+        if core.strip():
+            body.append((core, sep))
+    if not body or not _LOOP_DONE.fullmatch(statements[end][0]):
+        return None
+    return [(re.sub(r"\$\{%s\}|\$%s(?!\w)" % (name, name), word, core), sep) for word in words for core, sep in body]
+
+
 def _inside_plain_quotes(before):
     """True when the text `before` ends inside a single or double quote that opened cleanly: no `#`, backslash-newline, `$'`, `$"`, backtick or `$(` anywhere in it
     (any of those could change what a quote means or start a command that reads on), and no heredoc operator. A doubt answers False, the old reading."""
@@ -1256,8 +1298,10 @@ def _resolve_vars(command, in_groups=False):
         cut = command.rfind("\n", 0, heredoc.start()) + 1 if heredoc else len(command)  # no statement from the heredoc's line on is a plain assignment
         head, tail = command[:cut], command[cut:]
         statements = list(_split_statements(head))
-    safe_until = -1  # statements up to this index belong to a plain `for` loop that cannot change a known name (_plain_for_loop_end)
+    safe_until = skip_until = -1  # statements up to safe_until belong to a plain `for` loop that cannot change a known name (_plain_for_loop_end); up to skip_until, one written out
     for idx, (text, sep) in enumerate(statements):
+        if idx <= skip_until:
+            continue
         if text is _BODY:
             out.append(body)
             continue
@@ -1265,6 +1309,12 @@ def _resolve_vars(command, in_groups=False):
             end = _plain_for_loop_end(statements, idx, known)
             if end is not None:
                 safe_until = end
+                unrolled = _unrolled_plain_loop(statements, idx, end)
+                if unrolled is not None:
+                    for t2, sp2 in unrolled:
+                        out.append(_subst(t2, known) + sp2)
+                    skip_until, lead = end, statements[end][1]
+                    continue
         if re.search(r"[()`]", _group_chars(text)) and not in_groups:  # a `(` in quoted text (a lane message, a python -c program) starts no subshell
             # blind and security review of this change: a subshell or substitution can assign a name its parent holds (`W=/safe; (W=/wall; cd $W; ...)`) or bind one
             # without naming it (`(eval "$X=/wall"; cd $W)`), and _split_statements keeps the whole ( .. ) as one statement. No known value is written into such a
@@ -1630,6 +1680,24 @@ def _program_of(cmd):
     return (os.path.basename(ws[i]), ws[i + 1:]) if i < len(ws) else (None, [])
 
 
+def _written_before_last_statement(text):
+    """The files the statements of `text` before its last one write (redirects), or None when that cannot be read with certainty: a text of one statement, a last
+    statement that is a heredoc or holds a quote the split may have cut, or a prefix the reader cannot parse. What the last statement writes is left out: nothing after it
+    in the same text can run it."""
+    segs = _segments(text)
+    if len(segs) < 2:
+        return [] if len(segs) == 1 and "<<" not in text and "\n" not in text.strip() else None
+    last = segs[-1]
+    if "<<" in text or re.search(r"[`$'\"\\()]", last):
+        return None
+    prefix_end = text.rfind(last)
+    if prefix_end < 0:
+        return None
+    before = []
+    cmds = _shell_commands(text[:prefix_end].rstrip(" \t;&|\n"), before, _Meta())
+    return before if cmds is not None else None
+
+
 def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     """-> (recursive, folders, words) for a shell text, or None when it cannot be read with certainty. recursive: some command in it searches
     or copies a folder tree. folders: the working folders of the searches that name no root, which therefore walk their working folder.
@@ -1640,7 +1708,13 @@ def _searches(text, cwd, depth=0, bodies=None, heredocs=None, nested=False):
     if cmds is None or depth > 4:
         return None
     if any(not (t.endswith(_DOC_EXTENSIONS) or t == "/dev/null" or t.isdigit() or t == "-") for t in written):
-        return None  # text written to a file that could be a script may be run later in the text: the wide reading
+        # a file written by the LAST statement is never run by this text (SHA256SUMS at the end of brass-sound's download, 1 Dec 2026): only what an earlier statement wrote counts
+        before = _written_before_last_statement(text)
+        if before is None:
+            return None  # text written to a file that could be a script may be run later in the text: the wide reading
+        written = before
+        if any(not (t.endswith(_DOC_EXTENSIONS) or t == "/dev/null" or t.isdigit() or t == "-") for t in written):
+            return None
     live = [c for c in cmds if not _is_launcher_words([w for w, q in c])]
     progs = [_program_of(c) + (_sets_a_variable_for(c),) for c in live]
     # The give-up is lifted for an interpreter with its own script only when every write in the text is plain document text: a redirect to a
@@ -2930,15 +3004,16 @@ def pure_value(command, seg):
     return seg[0] == "s" or (seg[0] == "d" and "$" not in command[seg[1]:seg[2]])
 
 
-def _tail_can_name_guarded_file(tail, extra=()):
+def _tail_can_name_guarded_file(tail, extra=(), settings=True):
     """True when a last path part (quotes already removed) can be the name of a wall file, the no-AI list or a settings*.json, or of one of `extra`: spelled out, as a brace
-    list (`no_ai_wall.{py,sh}`) or as a glob (`no_ai_wal?.py`, `*.py`, `[a-z]*`) that would match one. A list too long to expand counts as a match."""
-    names = {os.path.basename(f) for f in protected_files()} | {"settings.json", "settings.local.json"} | set(extra)
+    list (`no_ai_wall.{py,sh}`) or as a glob (`no_ai_wal?.py`, `*.py`, `[a-z]*`) that would match one. A list too long to expand counts as a match. With settings=False
+    the settings*.json names are left out (a wall file or the list only)."""
+    names = {os.path.basename(f) for f in protected_files()} | ({"settings.json", "settings.local.json"} if settings else set()) | set(extra)
     cands, complete = _brace_expand(tail)
     if not complete:
         return True
     for c in cands:
-        if c in names or fnmatch.fnmatchcase(c, "settings*.json"):
+        if c in names or (settings and fnmatch.fnmatchcase(c, "settings*.json")):
             return True
         if re.search(r"[*?\[]", c) and any(fnmatch.fnmatchcase(n, c) for n in names):
             return True
@@ -2972,6 +3047,14 @@ def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=F
     if not any("$" in _HOME_VAR.sub("", d) for d in dests):
         return False
     folders = {os.path.basename(wall_dir().rstrip("/")), ".claude"} if recursive else set()
+    # 3 Dec 2026 (sing-engine's copy `cp r-T-L1/*.json $L/renders/r-T-L1/`, issue 414): a settings*.json is guarded only in a folder named .claude (and the wall's own folder),
+    # so a source that can name nothing but a settings file, copied into a destination whose last part is plain literal text that is neither of those, cannot land on one
+    # whatever the variable before it holds. A wall file as a source still counts: a copy of it into a folder INSIDE the wall's folder is a write there.
+    unres = [d for d in dests if "$" in _HOME_VAR.sub("", d)]
+    safe_dest = all(
+        (lambda t: bool(t) and "$" not in t and not re.search(r"[*?\[{}]", t) and t not in (".", "..", ".claude", os.path.basename(wall_dir().rstrip("/")))
+         and not _tail_can_name_guarded_file(t))(re.sub(r"[\"'\\]", "", d).rstrip("/").rsplit("/", 1)[-1])
+        for d in unres)
     for o in operands:
         if o in (dests if sources is None else ()) or (sources is not None and o not in sources):
             continue
@@ -2982,7 +3065,7 @@ def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=F
             # literal text no wall name, folder or settings*.json ends with (`$1.render.mp3`, 2 Dec 2026, album-lockstep) cannot be one of them, whatever the variable holds.
             if _variable_tail_can_name_guarded(tail, folders):
                 return True
-        elif tail in folders or _tail_can_name_guarded_file(tail):
+        elif tail in folders or (_tail_can_name_guarded_file(tail) and not (safe_dest and not recursive and not _tail_can_name_guarded_file(tail, settings=False))):
             return True
         if recursive and (tail in (".", "..", "") or contents_only == "all" or (contents_only == "slash" and plain.endswith("/"))):
             return True  # `dir/.`, `..`, `/` and rsync's `dir/` copy what is IN the folder, so its own name never shows
@@ -3102,6 +3185,118 @@ def _strip_head(seg):
     return seg, bool(_HEAD_HIDING.match(seg))
 
 
+_BARE_VARIABLE = re.compile(r"\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)\Z")
+
+
+def _bare_variable_in_guarded_folder(a, base):
+    """True for a write operand whose last part is one bare unresolved variable (`~/.claude/$N`, `$W/$N` is not: its folder is unresolved too) in a folder that holds a wall
+    file or a settings*.json (the wall's own folder, a `.claude` folder). The value may be `settings.json` however the text got it there (`printf -v N %s settings.json`,
+    `read N`, `declare N=`, `N+=`), and a name the wall can neither read nor resolve is not judged by its tail (_var_names_a_guarded_file), so the folder is what is judged
+    (hub, 3 Dec 2026: the printf -v case of PR 417's review). A variable under any other folder stays allowed (`$L/renders/$N`)."""
+    plain = re.sub(r"[\"'\\]", "", a).rstrip("/")
+    head, _, tail = plain.rpartition("/")
+    if not _BARE_VARIABLE.match(tail) or "$" in _HOME_VAR.sub("", head):
+        return False
+    folder = expand(head or ".", base) if head or not plain.startswith("/") else "/"
+    return any(_is_guarded_config(os.path.join(folder, n), base) for n in ("x.py", "settings.json"))
+
+
+_PARAMETER_VALUE = re.compile(r"\$\{[A-Za-z_]\w*(?::?[-+=?])([^}]*)\}")
+
+
+def _default_value_touches(a, base, places):
+    """True when the value written inside a `${N:+VALUE}`, `${N:-VALUE}`, `${N:=VALUE}` or `${N:?VALUE}` expansion in a write operand is a guarded file: the shell puts VALUE in
+    the operand whenever N is set (or unset), so `cp x.json ${N:+~/.claude/settings.json}` writes it for one of the two (test of PR 417's finding 1)."""
+    return any(_touches(m.group(1).strip("\"'"), base, places) for m in _PARAMETER_VALUE.finditer(a))
+
+
+_SED_WORD = re.compile(r"(?<![\w./-])g?sed(?![\w-])")
+_SED_FILE_COMMAND = re.compile(r"(?:(?<![A-Za-z_])|(?<=\\n))[wW][ \t]*([^\n]*)")  # the `w FILE` and `W FILE` commands (after an address such as `1,3` too), and the `w` flag of `s///w FILE`: the name runs to the end of the line
+_ANSI_C_WORD = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
+_SED_SCRIPT_LIKE = re.compile(r"[\s;{}]|\\n|^[\d$,!]*[wW]")  # a word that holds more than one path-like piece: it may be a whole sed script
+
+
+def _sed_file_command_writes_guarded(command, start):
+    """True when a command that runs sed holds a `w` or `W` file command (a script line `w FILE`, `p;w FILE`, `1,3wFILE`, `s/a/b/w FILE`, one after a newline, however the word is
+    quoted: `$'p\\nw FILE'` is read the way bash reads it) whose FILE is a file or folder the wall guards. sed's `w` writes its file as surely as `sed -i` does (hub, 3 Dec 2026:
+    issue 414, review of PR 417). The name is judged where the shell may be: the working folder and every folder a plain `cd` named (a relative name after a `cd` the text cannot
+    resolve, or one in a script-like word, fails closed). A text with no sed word, or none with a `w` command, is not touched; a command text that cannot be read with certainty
+    is judged by its plain words."""
+    def decode(m):  # `$'p\\nw \\x2ffile'` is the text bash makes of it; a string with a code past ASCII is left as written
+        val = _ansi_c_value(m.group(1))
+        return shlex.quote(val) if val is not None else m.group(0)
+    command = _ANSI_C_WORD.sub(decode, command)  # first, so that `$'\\x73ed'` is the sed word too
+    if not _SED_WORD.search(command):
+        return False
+    cmds = _shell_commands(command)
+    folders, unsure = [start], False
+    for m in re.finditer(r"(?:^|[;&|\n({'\"])[ \t]*(?:cd|pushd|chdir|popd)(?![\w-])[ \t]*([^;&|\n)}'\"]*)", command):  # every plain folder change in the text, read in order, inside a quoted sh -c too
+        arg = m.group(1).strip().strip("'\"")
+        if m.group(0).lstrip(" \t;&|\n({'\"").startswith("popd") or arg == "-" or "$" in arg or "`" in arg:
+            unsure = True
+        elif not arg or arg == "~":
+            folders.append(home())
+        else:
+            folders.append(expand(arg, folders[-1]))
+    if cmds is None:
+        cmds = [[(command, False)]]  # the text cannot be read with certainty: all of it is one script-like word
+    elif "<<" in command:
+        cmds = cmds + [[(command, False)]]  # a here-document body with a lone quote makes the word reader lose its place: the whole text is judged as well
+    for cmd in cmds:
+        words = [x for x, _ in cmd]
+        first_sed = next((i for i, x in enumerate(words) if _SED_WORD.fullmatch(os.path.basename(x))), None)
+        for k, word in enumerate(words):
+            # a plain unquoted word of a command that runs no sed (the path in `cd ~/.claude/no-ai-wall`) is no sed script: only the words after the sed word, a quoted word (an
+            # `sh -c` text or a value a variable carries to the sed) and a word that holds the word sed are read (`-wall` in a folder name looked like the `w` command)
+            if not (cmd[k][1] or (first_sed is not None and k > first_sed) or _SED_WORD.search(word)):
+                continue
+            for part in [word] + ([x for x in _words(word) if x != word] if any(ch in _SHLEX_BLANKS for ch in word) else []):
+                script_like = bool(_SED_SCRIPT_LIKE.search(part))
+                for m in _SED_FILE_COMMAND.finditer(part):
+                    name = m.group(1)
+                    cands = {name, re.split(r"\\n", name)[0], re.split(r"[;}'\"]", name)[0], re.split(r"[;}'\"]", re.split(r"\\n", name)[0])[0]}
+                    if not name.strip() and part is word and k + 1 < len(words):
+                        cands.add(words[k + 1])  # `-e 'p;w' FILE`: a script that ends in w names no file; the next word is judged as the one
+                    for cand in cands:
+                        cand = cand.strip().strip("'\"")
+                        if not cand:
+                            continue
+                        if _var_names_a_guarded_file(cand) or (script_like and "$" in _HOME_VAR.sub("", cand)):
+                            return True  # an unresolved name (`w $OUT`) may be a wall file
+                        if (script_like and unsure and not cand.startswith(("/", "~", "$"))) or any(_touches(cand, f, []) for f in folders):
+                            return True
+        # a script handed over as a file (`sed -f FILE`, `--file=FILE`): read where it can be read; /dev/stdin, a variable or a name that cannot be placed fails closed
+        sed_at = next((i for i, x in enumerate(words) if _SED_WORD.fullmatch(os.path.basename(x))), None)
+        if sed_at is None:
+            continue
+        rest = words[sed_at + 1:]
+        for i, a in enumerate(rest):
+            if a == "--" or not a.startswith("-"):
+                continue
+            if a.startswith("--"):
+                name, eq, val = a.partition("=")
+                if not ("file".startswith(name[2:]) and len(name) > 2):
+                    continue
+                script = val if eq else (rest[i + 1] if i + 1 < len(rest) else "")
+            elif re.fullmatch(r"-[nErszu]*f.*", a):
+                script = a.split("f", 1)[1] or (rest[i + 1] if i + 1 < len(rest) else "")
+            else:
+                continue
+            if not script or script == "-" or script.startswith(("/dev/", "$")) or "`" in script:
+                return True
+            for f in folders:
+                try:
+                    with open(expand(script, f), errors="replace") as fh:
+                        text = fh.read(65536)
+                except OSError:
+                    continue
+                for m in _SED_FILE_COMMAND.finditer(text):
+                    cand = m.group(1).strip().strip("'\"")
+                    if cand and (_var_names_a_guarded_file(cand) or "$" in _HOME_VAR.sub("", cand) or any(_touches(cand, g, []) for g in folders)):
+                        return True
+    return False
+
+
 def bash_writes_guarded(command, cwd):
     """True when a shell command (best effort, from its text) writes a file _is_guarded_config names or empties a folder that holds them: a
     redirection into one, a program that changes its arguments (rm, tee, sed -i, perl -i, mv, chmod ...), the destination of cp, install,
@@ -3113,8 +3308,10 @@ def bash_writes_guarded(command, cwd):
     places = guarded_places()
 
     def unknown(a):  # a relative operand after a directory change the text cannot resolve: it fails closed; so does an unresolved $NAME naming a wall file
-        return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
+        return (cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a) or _bare_variable_in_guarded_folder(a, cur or start)
 
+    if _sed_file_command_writes_guarded(command, start):
+        return True
     command = _quoted_text_as_text(command)  # a `>` inside the quoted pattern of a grep, or in a cat heredoc's body, is text
     for seg in _segments(command.replace(">|", ">")):  # `>|` is a plain redirect; the pipe split would cut it in two
         for m in _REDIRECT.finditer(seg):
@@ -3176,7 +3373,10 @@ def bash_writes_guarded(command, cwd):
         base = seg_cur or start
 
         def lost(a):  # no known working folder for this segment, and the operand is relative; or an unresolved $NAME names a wall file
-            return (seg_cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a)
+            return (seg_cur is None and not a.startswith(("/", "~", "$"))) or _var_names_a_guarded_file(a) or _bare_variable_in_guarded_folder(a, base) or _default_value_touches(a, base, places)
+
+        if _BARE_VARIABLE.match(words[i]) and any(_touches(a, base, places, folders=True) or _var_names_a_guarded_file(a) for a in operands):
+            return True  # `for N in cp mv; do $N x.json ~/.claude/settings.json; done`: the program is a name the text does not resolve, so any operand that is a guarded file is a write
 
         if prog in _DEST_LAST_PROGRAMS:
             flags = _short_flags(args)
@@ -3442,6 +3642,34 @@ def _literal_paths_not_naming(seg, folder, files):
     return _LITERAL_PATH.sub(blank, seg)
 
 
+_PATTERN_PROGRAMS = ("grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack")
+_SED_RUNS_A_COMMAND = re.compile(r"(?<![A-Za-z0-9_])e(?![A-Za-z0-9_])|[^A-Za-z0-9_\s][gpiImMx0-9]*e[gpiImMx0-9]*(?![A-Za-z0-9_])")
+
+
+def _cd_words_in_patterns(command):
+    """How many `cd` words of `command` stand inside the quoted pattern of a grep (or the script of a sed that has no `e` command or flag): text those programs only match
+    or edit, never run (3 Dec 2026, the hub's review of the pr404 diffs: `sed -E "s#^'(cd|W=)[^;&]*[;&]+ *(cd[^;&]*[;&]+ *)?##" x.out` held two `cd` words that no segment took
+    as a command, so the reader widened to the home folder and the list's folder and refused the glob `*` of the same script as a read of the wall). A word with a `$` or a
+    backtick is left out (a double-quoted substitution runs), as is a sed with -f or --file (its script is in a file), and a text the reader cannot parse counts none."""
+    cmds = _shell_commands(command)
+    if cmds is None:
+        return 0
+    total = 0
+    for cmd in cmds:
+        prog, rest = _program_of(cmd)
+        quoted = [w for w, q in cmd if q]
+        if prog in _PATTERN_PROGRAMS:
+            pass
+        elif prog == "sed" and not any(x in ("-f", "--file", "-s", "--separate") or x.startswith("--file=") for x in rest) and not any(_SED_RUNS_A_COMMAND.search(w) for w in quoted):
+            pass
+        else:
+            continue
+        for w in quoted:
+            if "$" not in w and "`" not in w:
+                total += sum(x in _CD_WORDS for x in _words(w))
+    return total
+
+
 def _list_read_by_relative_name(command, cwd, files):
     """-> (hit, folders). hit is True when a word of the command, joined with a folder the shell may be in at that point (the working folder,
     then each `cd` or `pushd` in turn), is one of `files` (or a wildcard that matches one), or when the file's own name is written while the
@@ -3458,7 +3686,7 @@ def _list_read_by_relative_name(command, cwd, files):
         while words and words[0] in _SEGMENT_LEADERS:  # `if x; then cd d; ...`, `{ cd d; }`, `time cd d`, `command cd d`
             words = words[1:]
         segs.append((seg, words))
-    if sum(w in _CD_WORDS for w in _words(command)) > sum(bool(ws) and ws[0] in _CD_WORDS for _, ws in segs):
+    if sum(w in _CD_WORDS for w in _words(command)) - _cd_words_in_patterns(command) > sum(bool(ws) and ws[0] in _CD_WORDS for _, ws in segs):
         # a `cd` the reader did not take as a command of its own (`sh -c 'cd d; cat f'`, `eval "cd d"`): where the shell is is unknown, so the
         # session folder, the home folder and the list's folder all stay possible from the start
         here = here | {home()} | set(list_dirs)
