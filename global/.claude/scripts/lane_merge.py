@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Lane merge: the one narrow merge a lane may run. Checks everything, squash-merges one pull request, writes the roll-up line. No model.
 
-  lane_merge.py PR -R OWNER/REPO            check everything, then squash-merge, then write the roll-up line
-  lane_merge.py PR -R OWNER/REPO --check    check everything and print the verdict; merge nothing, write nothing
+  python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO            check everything, then squash-merge, then write the roll-up line
+  python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO --check    check everything and print the verdict; merge nothing, write nothing
+
+This exact form is the only one the permission allow rule covers, and the file refuses to run without -I (isolated mode).
+It loads merge_gate.py from its own folder by path, never from the current folder or PYTHONPATH.
 
 -R is required. There is no flag or environment variable that skips a check, widens the merge or picks another merge method.
 It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
@@ -38,8 +41,22 @@ import subprocess
 import sys
 from typing import NoReturn
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import merge_gate  # noqa: E402
+import importlib.util
+
+
+def _load_beside(name):
+    """Load name.py from the folder that holds this file (symlinks followed), not from sys.path or the current folder."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+merge_gate = _load_beside("merge_gate")
+
+RUN_FORM = "python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO"
 
 FIELDS = "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,isDraft,headRefOid,baseRefName"
 REPO_RX = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -490,4 +507,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if not sys.flags.isolated:
+        print("REFUSED: run it as: %s (-I keeps a stray file or a PYTHON variable from changing what runs)" % RUN_FORM)
+        sys.exit(2)
     sys.exit(main())
