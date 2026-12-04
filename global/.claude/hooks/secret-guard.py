@@ -1417,14 +1417,14 @@ def _without_grep_pattern(seg, grep_ok=False):
 
 
 def _real_comment_lines(cmd):
-    """The set of lines that bash itself reads as a comment in cmd (the text from a # that starts a word, up to the newline), or None when this plain reading is
+    """The list of lines (one entry for each, so a repeated line counts twice) that bash itself reads as a comment in cmd (the text from a # that starts a word, up to the newline), or None when this plain reading is
     not sure of the command. It walks the text once as bash does: a quote runs to its closing quote, a backslash takes the next character, a heredoc with a
     quoted word is data up to its end word, a # after a blank (or at the start of a line) starts a comment. Anything that can move bash's quotes in a way
     this reading does not follow ($(, ${, $', $", a backtick, <(, >(, (( , an unquoted heredoc word, a quote that never closes) gives None, and the caller then
     refuses (blind review of PR 508, second round: whether a # is a comment is decided from the whole command and never from where the splitter cut it)."""
     if len(cmd) > 20000:
         return None
-    comments, pending, i, n, at_word = set(), [], 0, len(cmd), True
+    comments, pending, i, n, at_word = [], [], 0, len(cmd), True
     while i < n:
         c = cmd[i]
         if c == "\\":
@@ -1448,10 +1448,12 @@ def _real_comment_lines(cmd):
             i, at_word = j + 1, False
         elif c in "`" or cmd.startswith(("$(", "${", "$'", '$"', "<(", ">(", "(("), i):
             return None
-        elif c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
+        elif cmd.startswith("<<<", i):
+            i, at_word = i + 3, False
+        elif c == "<" and cmd.startswith("<<", i):
             m = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n$`\\]+)\")").match(cmd, i)
-            if not m:
-                return None  # an unquoted heredoc word: its body is expanded, so it is not read here
+            if not m or re.match(r"[\w'\"]", cmd[m.end():m.end() + 1]):
+                return None  # an unquoted heredoc word, or one with more word text stuck to its closing quote: its body is expanded, so it is not read here
             pending.append((m.group(2) or m.group(3), bool(m.group(1))))
             i, at_word = m.end(), False
         elif c == "\n":
@@ -1471,12 +1473,19 @@ def _real_comment_lines(cmd):
             at_word = True
         elif c == "#" and at_word:
             j = cmd.find("\n", i)
-            comments.add((cmd[i:] if j < 0 else cmd[i:j]).strip())
+            comments.append((cmd[i:] if j < 0 else cmd[i:j]).strip())
             i = n if j < 0 else j
         else:
             at_word = c in " \t"
             i += 1
     return comments
+
+
+def _all_copies_are_comments(line, cmd):
+    """True when line is a comment bash reads in cmd AND every place the same text stands in cmd is such a comment: the segment gives no offset, so a copy of the
+    comment's text inside a quote (second blind review of PR 508, third round) can't be told from the real one, and then nothing is trusted."""
+    found = _real_comment_lines(cmd)
+    return bool(found) and line in found and cmd.count(line) == found.count(line)
 
 
 def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
@@ -1502,7 +1511,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             # (and the first line must be a line that bash reads as a comment in the WHOLE command, _real_comment_lines: the segment starts where the naive splitter
             # cut, and a # after an earlier comment's apostrophe can sit inside a quote bash sees; second blind review of PR 508)
             if (not re.match(r"[ \t]*#", first) or re.search(r"[$`\\]|[<>]\(", first) or _cmt > 20
-                    or first.strip() not in (_real_comment_lines(_command_text) or ())):
+                    or re.search(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w.-])|[;&|]", first)
+                    or not _all_copies_are_comments(first.strip(), _command_text)):
                 return True  # a segment that can't be split can't be checked
             if gmail_resolves_into_folder(first, True, rel, prose_ok, level + 1, strict, grep_ok):
                 return True

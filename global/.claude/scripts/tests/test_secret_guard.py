@@ -7941,17 +7941,31 @@ class RuleGCommentWithApostrophe(Base):
             # second blind review: the splitter cuts after an earlier comment's apostrophe so that a later # sits inside a quote bash sees
             self.blocked("# it's\nx'; #'; cd; cd .co?fig; cd a?a; cat g?ail/t?ken.json", "G")
             self.blocked("# it's\nx'; #'; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            # third round: the same comment text again, where the quote opened on the line between has closed (bash runs the rest of that line)
+            self.blocked("# it's\necho '\n# it's; cd; cd .co?fig; cd a?a; cat g?ail/t?ken.json", "G")
+            self.blocked("# it's\necho '\n# it's; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
         self.run_in(run)
 
     def test_the_comment_reading_of_the_whole_command(self):
-        self.assertEqual(sg._real_comment_lines("# it's\nsed -e 's/a/b/' f"), {"# it's"})
-        self.assertEqual(sg._real_comment_lines("echo a # b\nls"), {"# b"})
-        self.assertEqual(sg._real_comment_lines("echo a#b"), set())  # no blank before it: no comment
-        self.assertEqual(sg._real_comment_lines("cat >> f <<'EOF'\n# not a comment\nEOF\n# real"), {"# real"})  # a heredoc body is data
-        self.assertEqual(sg._real_comment_lines("# it's\nx'; #'; ls"), {"# it's"})  # the second # is inside the quote: not a comment
+        self.assertEqual(sg._real_comment_lines("# it's\nsed -e 's/a/b/' f"), ["# it's"])
+        self.assertEqual(sg._real_comment_lines("echo a # b\nls"), ["# b"])
+        self.assertEqual(sg._real_comment_lines("echo a#b"), [])  # no blank before it: no comment
+        self.assertEqual(sg._real_comment_lines("cat >> f <<'EOF'\n# not a comment\nEOF\n# real"), ["# real"])  # a heredoc body is data
+        self.assertEqual(sg._real_comment_lines("# it's\nx'; #'; ls"), ["# it's"])  # the second # is inside the quote: not a comment
         self.assertIsNone(sg._real_comment_lines("echo 'a # b"))  # a quote that never closes: not sure
         self.assertIsNone(sg._real_comment_lines("echo ${x:-1} # a"))
         self.assertIsNone(sg._real_comment_lines("cat <<EOF\n# a\nEOF"))  # an unquoted heredoc word: expanded
+        self.assertIsNone(sg._real_comment_lines("cat <<'EOF'x\n# a\nEOF"))  # more word text stuck to the closing quote: not the word EOF
+        self.assertEqual(sg._real_comment_lines("cat <<<'x' # b"), ["# b"])  # a here-string is no heredoc
+        self.assertFalse(sg._all_copies_are_comments("# it's", "# it's\necho '\n# it's; ls"))  # a copy that bash does not read as a comment
+        self.assertTrue(sg._all_copies_are_comments("# it's", "# it's\nls"))
+
+    def test_a_comment_that_holds_cd_or_an_operator_is_not_vouched_for(self):
+        # the resolver itself says "can't check" (True); whether that refuses the call is then up to gmail_segment_ok, as for any segment
+        for cmd, expect in (("# it's cd here\nls", True), ("# it's a; b\nls", True), ("# it's a note\nls", False)):
+            sg._command_text = cmd
+            self.assertEqual(sg.gmail_resolves_into_folder(cmd), expect, cmd)
+        sg._command_text = ""
 
     def test_the_comment_before_a_real_command_passes(self):
         def run():
