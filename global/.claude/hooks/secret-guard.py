@@ -2880,7 +2880,7 @@ FUNCTION_DEFINITION = re.compile(r"(?<![^\s;&|(){}!])[\w.-]+[ \t]*\([ \t]*\)(?=[
 _PAREN_RUN_1 = r"(?:\([^()]*\)|[^()])*"
 _PAREN_RUN_2 = r"(?:\(" + _PAREN_RUN_1 + r"\)|[^()])*"
 OPTION_SETTER = re.compile(r"(?:^|[;&|\n){!]|(?<![\w.-])(?:(?<!\$\()\(|\((?!" + _PAREN_RUN_2 + r"\)\)))|(?<![\w.-])(?:then|do|else|elif|if|while|until)\(?|(?<![\w.-])time(?:[ \t]+-p)?(?:[ \t]+--)?[ \t]*\(?|(?<![\w.-])coproc(?:[ \t]+\w+)?[ \t]*\(?)[ \t]*"
-                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{)"  # command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
+                           r"(?:(?:[A-Za-z_]\w*=\S*|\d*[<>]+&?[ \t]*\S+|(?:command|builtin)(?:[ \t]+-p+)*(?:[ \t]+--)?)[ \t]+)*[\w.-]*(?:[$`]|\w\{(?=[^}]*(?:,|\.\.)))"  # a brace that builds a word holds a comma or a .. (sho{p,q}t); END{print r} in an awk program builds none (hub case, 2 Dec 2026, 3:09 PM). command and builtin may stand before the variable (review-399, 2 Dec 2026: command $k FILE with k=source); -v is left out, it only prints
                            r"|(?<![\w.-])(?:--rcfile|--init-file)(?![\w-])|" + FUNCTION_DEFINITION.pattern)
 
 

@@ -2775,7 +2775,8 @@ class RuleGIssue307FalsePositives(Base):
         self.assertEqual(blanked, "awk '_______________' f | sort")
         self.assertIsNone(sg._blank_data_args("awk 'END{ print $1 }' f | bash"))
         self.assertIsNone(sg._blank_data_args("awk \"END{ print `x` }\" f"))
-        self.assertTrue(sg._option_setter_hit("awk '\nEND{ print $1 }' f"))  # unchanged: only the blanked reading leaves a program out
+        self.assertTrue(sg._option_setter_hit("awk '\nEND{ print $1, $2 }' f"))  # unchanged: only the blanked reading leaves a program out (a brace group with a comma could be a brace expansion; one without, END{ print $1 }, cannot)
+        self.assertFalse(sg._option_setter_hit("awk '\nEND{ print $1 }' f"))
 
     # Security review of PR 309 (three medium findings). The token-folder globs below are text the guard must refuse; nothing here opens, lists or copies a folder.
     GLOB = "~/*/afa/g*/t*"  # a glob that lands on the token folder only once dotglob is on
@@ -6318,6 +6319,29 @@ class RuleGArithmeticParenIsNoCommandPosition(unittest.TestCase):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
+
+
+class RuleGAwkProgramBracesAreNoBraceExpansion(Base):
+    """Hub case of 2 Dec 2026, 3:09 PM (the status loop over the lane index): `d=$(awk '$1==n{r=$7} END{print r}' index.tsv)` inside a for loop, a head of "$d/report.md",
+    then `cd ~/repos`, was refused as a read of the mail token's folder. The quote-blind reading of the setter check took the brace group `{r=$7}` for a command start, `r=$7}`
+    for an assignment and `END{print` for a command word built by brace expansion. A word built by a brace expansion holds a comma or a .. inside its braces (sho{p,q}t);
+    END{print r} holds neither, so it builds no command word. A real brace-built command word is still read."""
+    LOOP = ("cd ~/.claude/state/lanes; for l in a b; do d=$(awk -F'\\t' -v n=\"$l\" '$1==n{r=$7} END{print r}' index.tsv 2>/dev/null); "
+            "head -c 150 \"$d/report.md\" 2>/dev/null | head -1; done; cd ~/repos")
+
+    def test_the_status_loop_is_allowed(self):
+        self.allowed(self.LOOP)
+
+    def test_awk_programs_with_braces_and_no_comma_are_allowed(self):
+        for prog in ("{r=1} END{print r}", "{r=$7} END{print r}", "{x=1} END{n++}", "NR==1{a=$1} END{print a}"):
+            self.allowed("cd ~/.claude/state/lanes; for l in a b; do d=$(awk '" + prog + "' index.tsv); head -c 5 \"$d/report.md\"; done; cd ~/repos")
+
+    def test_a_command_word_built_by_a_brace_expansion_is_still_read(self):
+        for cmd in ("cd ~/.claude/state/lanes; x=1 sho{p,q}t -s extglob; cat ../../.config/afa/g*/t*",
+                    "cd ~/.claude/state/lanes; { r=1 sho{p,q}t -s extglob; }; cat ../../.config/afa/g*/t*",
+                    "cd ~/.claude/state/lanes; r=1 sho{p..q}t -s extglob; cat ../../.config/afa/g*/t*",
+                    "cd ~/.claude/state/lanes; r=1 sho{p{a,b},q}t -s extglob; cat ../../.config/afa/g*/t*"):
+            self.blocked(cmd, "G")
 
 
 class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
