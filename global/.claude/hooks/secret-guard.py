@@ -3744,7 +3744,70 @@ def _glob_word_may_be_cd(m, v):
     return any(fnmatch.fnmatchcase(name, pat) for name in ("cd", "pushd", "popd"))
 
 
-def _command_words_plain(raw, subst):
+_HEAD_VAR_STATEMENT = re.compile(r"""[ \t]*([A-Za-z_]\w*)=(?:"((?:[^"`\\$!]|\$PWD/)*)"|'([^'$]*)'|([^\s;&|<>()`\\$"']*))[ \t]*(?:;|&&|\n)""")
+_HEAD_PLAIN_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
+_HEAD_ARG_WORD = re.compile(r"[A-Za-z0-9_./=:@%+,-]+")
+_HEAD_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "php"})
+_HEAD_WRAPPER_NAMES = frozenset({"busybox", "env", "xargs", "sudo", "doas", "setsid", "chroot", "stdbuf", "timeout", "nohup", "nice", "ionice", "flock", "script", "su", "runuser", "watch", "unshare", "nsenter", "taskset", "command", "builtin", "strace", "ltrace", "parallel", "find", "ssh", "docker", "podman", "nerdctl"})
+
+
+def _command_head_vars(cmd):
+    """4 Dec 2026, the coop-mine lane's deck_write.sh call: D="bash $PWD/deck_write.sh"; $D queue 2 due ..; $D queue-status. The command word $D was read as a word that
+    may be cd, so the text counted as one that moves the shell and rule G refused a call that reads no token folder. A variable that the leading block of the text assigns
+    ONCE to a quoted list of plain words is read as its first word when it stands as a command word: that first word is a fixed program name, never cd, pushd, popd, a
+    keyword, a word that runs text (_RUNTIME_WORD_NAMES, watch, a -c program runner) or exec. When it is a shell (bash), the next word must be a plain script file (no
+    leading - or +, no .. part, no /dev or /proc, $PWD/ only at its front and only when the text never assigns PWD): bash -c, bash -x and bash $PWD/../x stay unread, as
+    before. Returns {name: (head, script)}, script None for a program that is no shell. Nothing in the text may split words another way (IFS) or change the variable."""
+    if re.search(r"(?<![\w$])IFS(?!\w)|(?<![\w$])PWD\s*\+?=", cmd):
+        return {}
+    found, pos = {}, 0
+    while True:
+        m = _HEAD_VAR_STATEMENT.match(cmd, pos)
+        if not m:
+            break
+        pos = m.end()
+        found.setdefault(m.group(1), []).append(next((g for g in m.groups()[1:] if g is not None), ""))
+    result = {}
+    for name, values in found.items():
+        if len(values) != 1:
+            continue
+        n = re.escape(name)
+        if len(re.findall(rf"(?<![\w$]){n}(?:\+?=|\[)", cmd)) != 1:
+            continue
+        if re.search(rf"\b(?:read|mapfile|readarray|getopts|for|select|unset|eval|local|declare|typeset|readonly|export)\b[^;&|\n]*(?<![\w$]){n}(?!\w)|\$\{{{n}(?::?=|[^}}]*[#%/^,@~!:])|-v\s*{n}(?!\w)", cmd):
+            continue
+        words = values[0].split()
+        if not words or not _HEAD_PLAIN_WORD.fullmatch(words[0]):
+            continue
+        head = words[0]
+        if head in ("cd", "pushd", "popd", "exec", "watch", "time", "alias", "unalias", "set", "shopt") or head in _RUNTIME_WORD_NAMES or head in _COMMAND_KEYWORDS or head in _C_PROGRAM_RUNNERS:
+            continue
+        # security review of 3d9d5f4: a wrapper or multiplexer in the value (timeout 5 bash -c, nohup bash -c, busybox sh -c) hands the program to a shell the head word hides
+        # second review: a denylist of wrappers is never complete and /bin/bash is no exact name, so it fails closed: every word is read by its last path part, and a head that
+        # is no shell stands alone or is one of a few interpreters given a plain script file first (D="python3 tools/deck.py --dry"), never any other program with words after it
+        base = [w.rsplit("/", 1)[-1] for w in words]
+        if any(b in _SHELL_NAMES or b in _HEAD_WRAPPER_NAMES for b in base[1:]) or head in _HEAD_WRAPPER_NAMES:
+            continue
+        if head not in _SHELL_NAMES and len(words) > 1 and not (head in _HEAD_INTERPRETERS and re.search(r"[./]", words[1]) and words[1][0] not in "-+/" and ".." not in words[1].split("/")):
+            continue
+        script, ok = None, True
+        for i, word in enumerate(words[1:]):
+            plain = word[len("$PWD/"):] if (i == 0 and word.startswith("$PWD/")) else word
+            if not _HEAD_ARG_WORD.fullmatch(plain):
+                ok = False
+                break
+            if head in _SHELL_NAMES and (i == 0 and (plain[0] in "-+/" or ".." in plain.split("/") or not re.search(r"[./]", plain)) or plain[0] == "-"):
+                ok = False
+                break
+            if i == 0 and head in _SHELL_NAMES:
+                script = plain
+        if not ok or (head in _SHELL_NAMES and script is None):
+            continue
+        result[name] = (head, script)
+    return result
+
+
+def _command_words_plain(raw, subst, head_vars=None):
     """True when every command word of raw is a fixed name (see above). raw is the text as typed; subst(text) reads $NAME / ${NAME} of the variables the text assigns
     once to a literal folder (or to a plain value that holds a non-letter) as their values. A reading that cannot follow the text returns False."""
     n = len(raw)
@@ -3795,6 +3858,12 @@ def _command_words_plain(raw, subst):
             cf["time"] = False
             return True
         sv = subst(v) if w["dollar"] else v  # S=/bin/bash; $S -c 'prog': the word is read as its value, so the name and the flags below are the real ones
+        head_script = None
+        if head_vars and cf["cmdpos"] and w["dollar"] and "\0" not in m and not w["tick"]:
+            hm = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", v)
+            if hm and (hm.group(1) or hm.group(2)) in head_vars:
+                sv, head_script = head_vars[hm.group(1) or hm.group(2)]  # D="bash $PWD/x.sh"; $D args: the word is read as bash, a program, never cd
+                v, w = sv, dict(w, dollar=False)
         name = sv.rsplit("/", 1)[-1]
         # 1 Dec 2026, notes-switch (hub case after n6): docker run IMG sh -c '..' hands the program to a shell INSIDE the container. It cannot change the working folder of this
         # shell, so it is no cd-built word of ours. Only the exact shapes `docker|podman|nerdctl [container|compose] run|exec` are read this way (plain words, nothing built at run
@@ -3809,6 +3878,8 @@ def _command_words_plain(raw, subst):
             # wherever it stands in the command (timeout 5 bash -c ..): the text it is given to run is not read here. A shell runs a program when it gets -c or -s
             # text, or no script file at all (stdin, a here-document or a here-string): all three leave the text unplain, see the lines below and seg_end
             cf["shell"], cf["shell_script"], cf["shell_skip"] = True, False, False
+            if head_script:
+                cf["shell_script"] = True  # the variable's own script file, checked in _command_head_vars
         elif name == "watch":
             return False  # watch 'A=c;B=d;$A$B; ..' runs its argument with sh -c
         elif name in _C_PROGRAM_RUNNERS:
@@ -5468,7 +5539,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
                 text = re.sub(r"\$(?:PWD(?!\w)|\{PWD\})", "/pwd", text)
             return text
 
-        moves = not _command_words_plain(cmd, _read_vars)
+        moves = not _command_words_plain(cmd, _read_vars, _command_head_vars(cmd))
     try:
         cwd_base = os.path.realpath(cwd if isinstance(cwd, str) and cwd else os.getcwd())
         bases = [cwd_base]
