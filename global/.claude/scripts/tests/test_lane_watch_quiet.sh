@@ -21,7 +21,12 @@ mkdir -p "$H/.claude/scripts" "$RDIR" "$TMP/bin"
 cat > "$H/.claude/scripts/lane.sh" <<'SH'
 #!/usr/bin/env bash
 case "$1" in
-  --status) echo "q  report:no  idle"; echo "    dir:/x model:sonnet" ;;
+  --status)
+    if [ -e "${STALE_FLAG:-/nonexistent}" ]; then   # a report the lane has gone past (stale_note reads this)
+      echo "q  report:stale  idle"; echo "    report stale: the lane got input after report.md was written; the report is not its last word"
+    else echo "q  report:no  idle"; fi
+    echo "    dir:/x model:sonnet" ;;
+  --send) printf '%s\t%s\n' "$2" "$3" >> "${SEND_LOG:-/dev/null}" ;;
   --ctx) echo 10 ;;
   --turn) : ;;
   --recycle-point) echo 120 ;;
@@ -81,6 +86,41 @@ out=$(watch 6 5); wait
 ( sleep 2; printf 'BLOCKED need a decision\n' > "$RDIR/report.md" ) &
 out=$(watch 6 5); wait
 if printf '%s\n' "$out" | grep -q '^report: q '; then ok "a routine report followed by a BLOCKED one still wakes"; else bad "BLOCKED after HOURLY missed: $out"; fi
+
+# 2b. 4 Dec 2026 (efficiency plan step 3, lane lw-quiet): a lane rewriting WORKING with new words is progress, not news. The hub is woken for the
+# other status words, for a stale line 1 and for a time ahead of the clock, as before.
+export SEND_LOG="$TMP/send-log" STALE_FLAG="$TMP/stale-flag"
+printf 'import sys\nsys.exit(0)\n' > "$TMP/music-ok.py"; export MUSIC_CARD_CHECK="$TMP/music-ok.py"   # the fake home has no music_card_check.py; a check that cannot run wakes the hub by itself
+wq_case() { # wq_case <label> <first line 1> <new line 1> <want yes|no> [watch env...]
+  local label=$1 old=$2 new=$3 want=$4 got=no; shift 4
+  reset; pane_done "1:05 PM"; : > "$SEND_LOG"
+  printf '%s\nbody\n' "$old" > "$RDIR/report.md"; touch -d '10 minutes ago' "$RDIR/report.md"
+  ( sleep 2; printf '%s\nbody changed\n' "$new" > "$RDIR/report.md" ) &
+  out=$(watch 6 5 "$@"); wait
+  printf '%s\n' "$out" | grep -q '^report: q ' && got=yes
+  if [ "$got" = "$want" ]; then ok "$label"; else bad "$label: want wake=$want, got $got: $out"; fi
+}
+wq_case "WORKING rewritten as WORKING with new words wakes nobody" "WORKING 1:00 PM | step 1 of 5" "WORKING 1:20 PM | step 2 of 5" no
+if [ -z "$out" ]; then ok "... the watcher printed nothing at all (no WAKE-REASON)"; else bad "quiet WORKING rewrite printed: $out"; fi
+if [ "$(cat "$LANES/.reportseen-q" 2>/dev/null)" = "$(stat -c %Y "$RDIR/report.md")" ]; then ok "... and the seen stamp moves on, so a re-armed watcher stays quiet too"; else bad "seen stamp not written for a quiet rewrite"; fi
+out=$(watch 4 5)
+if ! printf '%s\n' "$out" | grep -q '^report:'; then ok "... a re-armed watcher does not wake on that rewrite"; else bad "re-armed watcher woke on a quiet rewrite: $out"; fi
+wq_case "WORKING <time> | x rewritten as WORKING with no time wakes nobody" "WORKING 1:00 PM | a" "WORKING | b" no
+wq_case "a WORKING line that moves to DONE wakes the hub" "WORKING 1:00 PM | a" "DONE shipped, items 0" yes
+wq_case "QUEUE EMPTY wakes the hub" "WORKING 1:00 PM | a" "QUEUE EMPTY items 3" yes
+wq_case "BLOCKED wakes the hub" "WORKING 1:00 PM | a" "BLOCKED (hub: needs the token)" yes
+wq_case "STEP-FOR-JONATHAN wakes the hub" "WORKING 1:00 PM | a" "STEP-FOR-JONATHAN open https://example.com/x and click Approve" yes
+wq_case "QUESTION wakes the hub" "WORKING 1:00 PM | a" "QUESTION which of the two" yes
+wq_case "a lane-made card word (READY FOR OK card) wakes the hub" "WORKING 1:00 PM | a" "READY FOR OK card: the draft is staged" yes
+wq_case "a WORKING line that itself says BLOCKED wakes the hub" "WORKING 1:00 PM | a" "WORKING | BLOCKED on the token, waiting" yes
+wq_case "DONE rewritten as DONE with new words still wakes (a finished lane's new word)" "DONE a, items 0" "DONE b, items 0" yes
+: > "$STALE_FLAG"
+wq_case "a WORKING line whose report is stale still wakes the hub, with the stale note" "WORKING 1:00 PM | a" "WORKING 1:20 PM | b" yes STALE_FLAG="$STALE_FLAG"
+if printf '%s\n' "$out" | grep -q 'report stale:'; then ok "... and the stale note rides on the wake line"; else bad "stale note missing: $out"; fi
+rm -f "$STALE_FLAG"
+ahead=$(date -d '+6 hours' '+%-I:%M %p')
+wq_case "a WORKING line with a time 6 hours ahead of the clock is not wake-by-report" "WORKING 1:00 PM | a" "WORKING $ahead | b" no
+if printf '%s\n' "$out" | grep -q '^stamp ahead: q ' && grep -q 'but the clock read' "$SEND_LOG"; then ok "... but the time-ahead check wakes the hub and sends the lane its correction"; else bad "stamp-ahead lost on a quiet WORKING line: out=$out send=$(cat "$SEND_LOG")"; fi
 
 # 3. A report that landed between the last wake and the next watcher's start is still news, through the seen stamp.
 reset; pane_done "1:05 PM"; echo "DONE a" > "$RDIR/report.md"
