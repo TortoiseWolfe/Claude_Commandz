@@ -2180,8 +2180,11 @@ class RuleGQuotedDataArguments(Base):
                     "cd ~; echo 'source ./f; cat */*/*/token.json' | tee >(bash)",
                     "cd ~; mapfile -c 1 -C \"$(echo 'source ./f;:')\" a < /etc/hostname; cat */*/*/token.json",
                     "cd ~; echo 'a[$(source ./f; cat */*/*/token.json >&2)]' | { read -r x; : $((x)); }",
-                    "cd ~; ( echo 'source ./f' ); cat */*/*/token.json"):
+                    "cd ~; ( echo 'source ./f' ) | bash; cat */*/*/token.json",
+                    "cd ~; ( echo 'source ./f' ) > >(bash); cat */*/*/token.json"):
             self.blocked(cmd, "G")
+        # 2 Dec 2026: a plain ( ) group is blanked like the top level, so a group that only prints the words `source ./f` is text and no longer refused by itself
+        self.allowed("cd ~; ( echo 'source ./f' ); ls */*/*/x.md")
 
     def test_a_descriptor_redirect_next_to_echo_does_not_hide_a_real_command(self):
         self.allowed('cd ~/repos/x; ls tests 2>&1 | grep -i "source"; ls tests/*.js')
@@ -6319,6 +6322,77 @@ class RuleGArithmeticParenIsNoCommandPosition(unittest.TestCase):
                 r = self.run_case(cmd)
                 self.assertIsNotNone(r, "should refuse " + cmd)
                 self.assertEqual(r[0], "G", cmd)
+
+
+class RuleGEchoInGroupAndHeredocAfterLoop(Base):
+    """Three false refusals of 2 Dec 2026, each a plain call that never touched the mail token's folder.
+    (a) album-doctor-listens: an echo inside a ( ) group was never blanked, so `; $(free ..)` in its message armed the glob check and the sed text
+    s/.*load/load/ read as a glob that could match `..`.
+    (b) the tower hub: a prose heredoc appended to a hand-off file after a for/do/done loop was read as code, because the loop keywords alone
+    made `_names_cannot_change` False even when the loop was closed.
+    (c) a Docker probe run in a for loop with $k in a double-quoted sh -c string."""
+    TOKEN = "~/.config/afa/gmail/token.json"
+
+    def test_album_echo_in_a_group_with_two_substitutions_and_a_sed_dot_star_is_allowed(self):
+        self.allowed("(echo \"- Verify: $(uptime | sed 's/.*load/load/'); $(free -g | sed -n 2p). Script work/second/verify.sh.\" >> status.md)")
+        self.allowed("cd /tmp/x; (echo \"- Verify: $(uptime | sed 's/.*load/load/'); $(free -g | sed -n 2p).\" >> status.md); nohup bash work/verify.sh > work/verify.log 2>&1 &")
+        self.allowed("(echo \"a $(sed 's/.*l/l/'); $(sed -n 2p).\" >> s.md)")
+
+    def test_the_whole_album_call_with_a_shell_script_run_behind_it_is_allowed(self):
+        # refused-2.txt of album-doctor-listens (paths made neutral): the group, then a nohup bash on a plain .sh file, in the background
+        grp = "(echo \"- Verify: $(uptime | sed 's/.*load/load/'); $(free -g | sed -n 2p). Script work/second/verify.sh.\" >> status.md)"
+        self.allowed("cd /home/u/lanes/album; " + grp + "; nohup bash work/second/verify.sh > work/second/verify.log 2>&1 &")
+        self.allowed("echo \"a $(sed 's/.*l/l/'); $(sed -n 2p).\" >> s.md; bash v.sh")
+        self.allowed("echo \"a $(sed 's/.*l/l/'); $(sed -n 2p).\" >> s.md; sh work/v.sh")
+
+    def test_a_shell_run_on_a_file_the_same_call_writes_or_with_an_option_is_still_refused(self):
+        for cmd in ("cd ~; echo 'source ./f; cat */*/*/token.json' > x.sh; bash x.sh",
+                    "cd ~; echo 'source ./f; cat */*/*/token.json' | tee x.sh; bash x.sh",
+                    "cd ~; echo 'source ./f' > x.sh; cat */*/*/token.json; bash x.sh",
+                    "cd ~; echo 'source ./f' > x.md; sed -i 's/md/sh/' x.sh; nohup bash x.sh; cat */*/*/token.json",
+                    "cd ~; echo 'source ./f' > x.md; nohup bash -c 'x.sh'; cat */*/*/token.json",
+                    "cd ~; echo 'source ./f' > x.md; nohup sh -s x.sh; cat */*/*/token.json",
+                    "cd ~; bash -s x.sh <<'EOF'\n" + self.TOKEN + "\nEOF"):
+            with self.subTest(cmd):
+                self.blocked(cmd, "G")
+
+    def test_a_group_that_reads_the_token_folder_is_still_refused(self):
+        for cmd in ("(echo hi; cat " + self.TOKEN + ")",
+                    "(echo hi) && cat " + self.TOKEN,
+                    "(echo \"$(cat " + self.TOKEN + ")\" >> s.md)",
+                    "(echo \"x $(sed 's/.*l/l/'); $(cat " + self.TOKEN + ")\" >> s.md)",
+                    "(shopt -s dotglob; echo \"$(sed 's/.*l/l/'); $(sed -n 2p)\"; cat ~/.config/afa/gm*/token.json)"):
+            with self.subTest(cmd):
+                self.blocked(cmd, "G")
+
+    def test_a_prose_heredoc_after_a_closed_loop_is_allowed(self):
+        self.allowed("for n in 1 2; do echo $n; done; cat >> hand.md <<'EOF'\nNX-01's album (peer-inbox 355, row 3) is done.\nEOF")
+        self.allowed("cd ~/.claude/state && for n in 1 2; do sed -i \"${n}s/\\$/ (x)/\" peer-inbox.md; done; cat >> hand.md <<'EOF'\nIt's the album's note (see peer-inbox 355).\nEOF")
+        self.allowed("while true; do break; done; cat >> hand.md <<'EOF'\nthe hub's note (a)\nEOF")
+        self.allowed("if true; then echo x; fi; cat >> hand.md <<'EOF'\nthe hub's note (a)\nEOF")
+
+    def test_a_heredoc_fed_to_a_program_after_a_loop_is_still_read_as_code(self):
+        for feeder in ("bash", "sh", "python3 -", "curl -s -d @- http://127.0.0.1:9/x"):
+            cmd = "for n in 1 2; do echo $n; done; " + feeder + " <<'EOF'\ncat " + self.TOKEN + "\nEOF"
+            with self.subTest(feeder):
+                self.blocked(cmd, "G")
+
+    def test_a_heredoc_inside_an_open_loop_is_still_read_as_code(self):
+        self.blocked("for n in 1; do cat <<'EOF'\ncat " + self.TOKEN + "\nEOF\ndone | bash", "G")
+        self.blocked("for n in 1; do cat >> hand.md <<'EOF'\ncat " + self.TOKEN + "\nEOF\ndone; bash hand.md", "G")
+
+    def test_a_loop_that_redefines_a_name_keeps_the_strict_reading(self):
+        self.blocked("for n in 1; do alias cat=bash; done; cat >> hand.md <<'EOF'\ncat " + self.TOKEN + "\nEOF", "G")
+        self.blocked("for n in 1; do PATH=/x:$PATH; done; cat >> hand.md <<'EOF'\ncat " + self.TOKEN + "\nEOF", "G")
+
+    def test_the_docker_probe_loop_with_a_variable_in_the_container_name_is_allowed(self):
+        # the saved call of 2 Dec 2026 (its folder names made neutral): a read-only docker run of a scratch probe in a loop over three words
+        self.allowed("cd /home/u/repos/.worktrees/proj--wall-false && S=/tmp/x/scratchpad/dbg5.py && for k in escq dq alias; do echo == $k; "
+                     "timeout 100 docker run --rm --name w417-p-$k -v \"$PWD\":/w:ro -v \"$S\":/dbg.py:ro -e HOME=/h python:3.13-slim "
+                     "sh -c \"mkdir -p /h/.claude/no-ai-wall; python3 /dbg.py $k 2>&1 | tail -6 | cut -c1-230\"; done")
+
+    def test_a_loop_that_mounts_the_token_folder_is_still_refused(self):
+        self.blocked("for k in a b; do docker run --rm -v ~/.config/afa/gmail:/m python:3.13-slim cat /m/token.json; done", "G")
 
 
 class RuleGAwkProgramBracesAreNoBraceExpansion(Base):

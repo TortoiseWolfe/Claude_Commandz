@@ -968,7 +968,7 @@ def _is_cd_segment(seg):
     return (i < len(words) and os.path.basename(words[i]).lstrip("({!") in ("cd", "pushd")) or bool(re.search(r"(?<![\w.-])(?:cd|pushd)(?![\w.-])", seg))
 
 
-SCRIPT_RUNNERS = {"python", "python3", "perl", "node", "ruby"}
+SCRIPT_RUNNERS = {"python", "python3", "perl", "node", "ruby", "bash", "sh"}  # bash and sh only on a plain .sh file with no option (2 Dec 2026, album-doctor-listens: nohup bash work/second/verify.sh)
 
 
 def _runs_script_file(words, i, literal_vars=None):
@@ -977,11 +977,14 @@ def _runs_script_file(words, i, literal_vars=None):
     literal_vars (1 Dec 2026, band-tracks n7: python3 -I $S/jsonmerge.py after S=/abs/folder): a leading $NAME or ${NAME} that the command assigns once to one literal
     absolute folder (_literal_path_vars) is that folder, so the word is the plain path it spells; any other variable in the name is still something else."""
     j = i + 1
-    while j < len(words) and re.fullmatch(r"-[IuBEsSqO]+", words[j]):
+    shell = os.path.basename(words[i]) in ("bash", "sh")
+    while not shell and j < len(words) and re.fullmatch(r"-[IuBEsSqO]+", words[j]):  # (for a shell no option is skipped: -s reads the script from stdin, -c is code)
         j += 1
     if j >= len(words):
         return False
     word = words[j]
+    if shell:
+        return bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.sh", word)) and ".." not in word.split("/")
     if literal_vars:
         m = re.match(r"\$(?:\{(\w+)\}|(\w+))(?=/)", word)
         if m and (m.group(1) or m.group(2)) in literal_vars:
@@ -1041,6 +1044,10 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
         except ValueError:
             return True
         i = _command_index(words)
+        if scripts and i < len(words) and words[i] == "nohup" and i + 1 < len(words) and not words[i + 1].startswith("-"):
+            # nohup CMD ..: what is read is CMD (2 Dec 2026, album-doctor-listens: nohup bash work/second/verify.sh > verify.log 2>&1 &); nohup takes no option that changes it
+            words = words[i + 1:]
+            i = _command_index(words)
         if scripts and i < len(words) and words[i] == "timeout":
             # timeout [-k N] [-s SIG] DURATION CMD ..: what is read is CMD (hub case E101, 29 Nov 2026: timeout 580 docker run ..); anything not plain is left as it was
             j = i + 1
@@ -1051,7 +1058,10 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
                 i = _command_index(words)
         if i < len(words) and os.path.basename(words[i]) in SHELLISH and os.path.basename(words[i]) not in ignore:
             if scripts and words[i] in SCRIPT_RUNNERS and _runs_script_file(words, i, literal_vars):
-                continue
+                # a shell script file named in a write of the same text (> f.sh, tee, cp, mv, ln, install, dd, sed -i, a heredoc) may be the very text an echo wrote:
+                # the shell keeps its strict reading then (python's file has always had the one hole noted above; a shell's is closed)
+                if not (os.path.basename(words[i]) in ("bash", "sh") and re.search(r">[^;&|\n]*\.sh\b|\b(?:tee|cp|mv|ln|install|dd|rsync|curl|wget)\b[^;&|\n]*\.sh\b|\bsed\s+(?:-\w*i|--in-place)|<<", text)):
+                    continue
             if inline_heads and _inline_head_ok(words, i, segs, ops, k):
                 continue
             return True
@@ -1834,6 +1844,7 @@ NAME_CHANGERS = re.compile(r"(?<![\w-])(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD|LD_LI
                            r"|(?<![\w.-])(?:read|mapfile|readarray|printf\s+-v|hash|unset)(?![\w-])"
                            r"|[\w.-]+\s*\(\s*\)|\b(?:coproc|select|case|for|while|until)\b"  # a loop that began earlier could run a later redefinition
                            r"|[(){}]|(?<![\w.-])(?:if|then|else|elif|fi|do|done|esac)(?![\w.-])")
+CLOSED_LOOP_WORDS = re.compile(r"(?<![\w.-])(?:for|while|until|if|then|else|elif|fi|do|done)(?![\w.-])")  # the loop and if keywords of NAME_CHANGERS, taken out when _open_compound says they all close
 # the last row: a group, subshell, process substitution or compound command that opens before the heredoc can send its output on after the
 # body (`{ cat <<'EOF'` ... `} | sh`, `sh < <(cat <<'EOF'` ... `)`), which the line holding the operator does not show; such a command keeps the strict reading
 
@@ -1965,6 +1976,11 @@ def _names_cannot_change(cmd):
     seen = _blank_quoted_brackets(cmd)  # brackets inside a quoted note are text (hub case 5)
     flat = re.sub(r"[\"'\\]", "", seen)
     plain, flat_plain = SIMPLE_SUBST.sub("$S", seen), SIMPLE_SUBST.sub("$S", flat)  # a closed plain $(..) is a subshell: it changes no name here
+    if not _open_compound(cmd):
+        # a loop or if that is closed before the heredoc (`for ..; do ..; done; cat >> n.md <<'EOF'`) cannot run a later redefinition or feed the body on;
+        # only its keywords stop counting. Whatever the loop holds (alias, PATH=, read, a function definition, a group) is still searched for below
+        # (hub case of 2 Dec 2026: a prose heredoc after a closed for loop was read as code)
+        plain, flat_plain = (CLOSED_LOOP_WORDS.sub(" ", t) for t in (plain, flat_plain))
     if NAME_CHANGERS.search(plain) or NAME_CHANGERS.search(flat_plain):
         return False
     has_subst = "$(" in cmd or "`" in cmd
@@ -4219,6 +4235,7 @@ def _blank_data_args(cmd):
         lane_state = 0     # 1 after the installed lane.sh as the command word, 2 after its --send, 3 after the lane name: the next quoted word is a message (FA12)
         word_quoted = False  # the word so far holds a quote, a backslash or a $( ): its plain letters are not all of it
         bare_op = -1       # where the last < or > that is a bare operator (not escaped, not quoted) stood: only a & or | right behind that one is part of <& >& >|
+        groups = []        # one entry per open ( ): True for a plain subshell group that opens where a command can start (`(echo ..)`), False for x=( , f( , (( and the like
 
         def end_word():
             nonlocal first, word, word_ok, cmd_word, in_word, py_state, lane_state, word_quoted
@@ -4255,9 +4272,11 @@ def _blank_data_args(cmd):
 
         def blank_ok():  # a quoted word after the command word of echo or grep (never the command word itself), at the top level only:
             # inside $( ), ( ) or a block the output can be reused as code (mapfile -C "$(echo ...)", a subscript), so nothing there is blanked
-            if lane_state == 3 and not first and not in_word and not nested and depth == 0:
+            # (2 Dec 2026, album-doctor-listens: a plain subshell group `(echo "..." >> status.md)` is read like the top level, as a brace block already is: its echo text is
+            # data, so a `; $(..)` in the message no longer reads as a command position. A group that is not plain (x=( , f( , (( ) still blanks nothing)
+            if lane_state == 3 and not first and not in_word and not nested and all(groups):
                 return True  # FA12: the message of the installed lane.sh --send NAME "text" is typed into another session, never run by this shell
-            return not first and cmd_word in DATA_ARG_COMMANDS and not nested and depth == 0
+            return not first and cmd_word in DATA_ARG_COMMANDS and not nested and all(groups)
 
         while i < n:
             ch = cmd[i]
@@ -4278,8 +4297,10 @@ def _blank_data_args(cmd):
                 out.append(ch)
                 i += 1
             elif ch == "(":
+                plain_group = first and not in_word and not (i and cmd[i - 1] == "(")
                 end_word()
                 depth += 1
+                groups.append(plain_group)
                 first, cmd_word, lane_state = True, None, 0
                 out.append(ch)
                 i += 1
@@ -4291,6 +4312,7 @@ def _blank_data_args(cmd):
                         return i + 1
                     return None
                 depth -= 1
+                groups.pop()
                 first, cmd_word, lane_state = True, None, 0
                 out.append(ch)
                 i += 1
