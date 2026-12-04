@@ -586,8 +586,25 @@ def _short(p):
     return p if len(p) < 70 else "..." + p[-60:]
 
 
+def _brace_risky(word):
+    """True when the word, with its quoted parts and its variables read as one unknown character, could be a brace list or range the shell writes out as two
+    words (g{"",}mail, {$A,x}, a{1..3}). The check runs over the whole word: a quote or a variable in the middle must not hide the braces from it."""
+    s = ""
+    for kind, val, quoted in word.parts:
+        if kind == "lit":
+            if not quoted:
+                s += val
+            else:
+                s += "\1"
+        else:
+            s += "\1"
+    return "{" in s and ("," in s or ".." in s)
+
+
 def _strict_text(word, ctx):
     """The pattern text of a word that must be a path: quoted globs escaped, ~ and variables filled in. Bail on what is not known."""
+    if _brace_risky(word):
+        raise Bail("brace expansion in a path word")
     out = []
     for k, (kind, val, quoted) in enumerate(word.parts):
         if kind == "lit":
@@ -643,6 +660,8 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
     """A word that is data to a command the module does not read in detail (a script's argument, a git or gh word): it is judged only when, taken whole or
     split at = @ : or ',' (a --file=PATH, an @PATH, a REV:PATH), it IS a path into the folder; a sentence that names the folder is data. ~ and variables are
     filled in even inside quotes, since the program may expand them itself."""
+    if _brace_risky(word):
+        raise Bail("brace expansion in a word handed to a command")
     s = ""
     for kind, val, quoted in word.parts:
         if kind == "lit":
@@ -652,10 +671,13 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
             s += "\0" if v is UNKNOWN else v
         else:
             s += "\0"
+    if "\0" in s:
+        # a variable or substitution whose value is not known may be the folder, or a path into it (blind review of 4 Dec 2026, item 1)
+        raise Bail("a word handed to a command holds a value the module cannot read")
     pieces = {s}
     pieces.update(_SPLIT.split(s))
     for p in pieces:
-        if not p or "\0" in p:
+        if not p:
             continue
         if p == "~" or p.startswith("~/"):
             p = (ctx.home_text or "") + p[1:]
@@ -798,8 +820,11 @@ def _cmd_reader(name, args, ctx, cmd):
         ctx.check_real(ctx.cwd, False, "the folder ls lists")
     if name == "uniq" and len(pos) > 1:
         raise Bail("uniq with an output operand writes that file")
+    total = 0
     for w in pos:
-        _strict_paths(w, ctx, recursive=recursive, why=name, write=writes)
+        total += len(_strict_paths(w, ctx, recursive=recursive, why=name, write=writes))
+    if name == "uniq" and total > 1:
+        raise Bail("uniq with a word that is two operands writes the second")
 
 
 def _lit_word(text):
@@ -1006,6 +1031,8 @@ def _cmd_script(name, args, ctx, cmd):
         break
     if i >= len(args):
         raise Bail("%s with no script file" % name)
+    if args[i].literal() == "-":
+        raise Bail("%s - runs its standard input" % name)
     if any(r["op"] == "<<" for r in cmd.redirs):
         raise Bail("a here-document fed to an interpreter")
     reals = _strict_paths(args[i], ctx, why="the script file")
@@ -1102,6 +1129,8 @@ def _command(c, ctx):
     if name == "timeout":
         if len(args) < 2 or not re.fullmatch(r"\d+[smhd]?", args[0].literal() or ""):
             raise Bail("timeout the module does not read")
+        if args[1].literal() in ("cd", "export", "pushd", "popd", "exit", "source", ".", "eval", "exec", "set", "unset", "alias", "unalias", "hash", "umask", "read"):
+            raise Bail("timeout in front of a shell builtin")
         inner = Cmd()
         inner.words, inner.redirs, inner.assigns = args[1:], c.redirs, []
         c2 = inner
