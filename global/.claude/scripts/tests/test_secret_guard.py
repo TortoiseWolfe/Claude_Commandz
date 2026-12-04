@@ -7852,7 +7852,7 @@ class RuleGTestCommandInSubstitution(Base):
     """Hub refusal 22, 4 Dec 2026: a sha256 compare of the live hooks, `a=$(sha256sum ..)` ... `echo "$([ "$a" = "$b" ] && echo MATCH)"` after a cd. The `[` right after
     the `(` of a substitution was read as an array subscript, so the variables of the same text counted as names a built-up arithmetic could assign, and the cd then left
     every relative word unplaced. A `[` after a `(` that is not an assignment's (z=( , z+=( ) and followed by a space is the test command, which takes its words as text.
-    Every real subscript and the -v and -R tests (which read a name and its subscript) keep the strict reading."""
+    Every real subscript and a test with a -v word (which evaluates the subscript of the name it is given) keep the strict reading."""
     CMP = 'cd ~/repos/x && a=$(sha256sum ~/.claude/hooks/y | cut -c1-12); b=$(sha256sum z | cut -c1-12); echo "$h live=$a main=$b $([ "$a" = "$b" ] && echo MATCH || echo DIFFERS)"'
     REAL = ("cd ~/repos/.worktrees/R--install-main 2>/dev/null && git fetch -q origin main && for h in secret-guard.py sound-gate-guard.py; do "
             "a=$(sha256sum ~/.claude/hooks/$h 2>/dev/null | cut -c1-12); b=$(git show origin/main:global/.claude/hooks/$h 2>/dev/null | sha256sum | cut -c1-12); "
@@ -7883,6 +7883,9 @@ class RuleGTestCommandInSubstitution(Base):
             self.assertTrue(sg._arith_builds_name('a=$(x); z=([ $a ]=0)'))  # a space inside an assignment's own parentheses is still an index
             self.assertTrue(sg._arith_builds_name('a=$(x); z+=([ $a ]=0)'))
             self.assertTrue(sg._arith_builds_name('a=$(x); echo "$([ -v x[$a] ] && echo SET)"'))
+            for t in ('n=$(x); echo "$([ ! -v $n ] && echo SET)"', 'n=$(x); ([ ! -v $n ]) && echo SET', 'n=$(x); echo "$([ x -a -v $n ] && echo SET)"',
+                      'n=$(x); cat <([ ! -v $n ])'):  # a -v anywhere among the words (blind review of PR 508)
+                self.assertTrue(sg._arith_builds_name(t), t)
         self.run_in(run)
 
     def test_the_rest_of_the_command_keeps_its_reading(self):
