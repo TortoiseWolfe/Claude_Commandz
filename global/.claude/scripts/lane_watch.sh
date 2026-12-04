@@ -9,7 +9,11 @@
 #   - openclaw_dispatch.py open lists an unanswered receptionist question, or a new one is filed. A burst of questions wakes the
 #     hub ONCE: it waits until no new question has come for LANE_WATCH_BATCH_QUIET seconds (default 60), at most LANE_WATCH_BATCH_MAX
 #     (default 180), then prints the whole list. Each wake after the hub's cache has gone cold costs $1.2 to $1.6 against $0.05 warm.
-#   - a watched lane's report.md (newest ~/.claude/state/lanes/<date>-<name>/report.md) is new or changes
+#   - a watched lane's report.md (newest ~/.claude/state/lanes/<date>-<name>/report.md) is new or changes. EXCEPT a plain WORKING line 1 that
+#     is rewritten as another WORKING line (report_quiet; lw-quiet, 4 Dec 2026: 492 report wakes in 7 days, most of them progress notes):
+#     that is progress, not news, so it wakes nobody (the seen stamp still moves on). Every other first word still wakes (DONE, QUEUE EMPTY,
+#     BLOCKED, STEP-FOR-JONATHAN, QUESTION, READY, MERGED, FAILED and any word a lane makes up for a card), and so does a WORKING line that
+#     names STEP-FOR-JONATHAN, BLOCKED, QUESTION or NEED(S)-HUB, a stale one (stale_note) and one with a time ahead of the clock (stamp_ahead_check).
 #   - a watched lane ends a turn without a new report (see turn_done_time), i.e. it may be asking the hub. Not a turn that only answered a
 #     Monitor progress event and asked nothing (lane.sh --turn says monitor): a lane watching a long download would wake the hub every tick.
 #     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
@@ -89,12 +93,16 @@
 # CI wait that hung, or a job whose finish notice never arrived, kept the lane idle with nobody asked. The idle time is read from the pane's
 # "· done H:MM" line; the mark .jobidle-<lane> in the lane state folder keeps a re-armed watcher from naming the same stretch twice, and a lane
 # with no job is not looked up more than once every 5 minutes.
-# A lane idle LANE_WATCH_IDLE_REMIND_MIN (default 20) minutes whose report.md line 1 is not QUEUE EMPTY or BLOCKED is named AGAIN every that many
-# minutes while it stays idle (idle_remind_check; 6 Nov 2026, Jonathan: "we have to big of a backlog to idle on smoke breaks"). Before, the
+# A lane idle LANE_WATCH_IDLE_REMIND_MIN (default 20) minutes whose report.md line 1 is not QUEUE EMPTY or BLOCKED is REMINDED, in its own window
+# (lane.sh --send), every that many minutes while it stays idle; the hub is NOT woken (lw-quiet, 4 Dec 2026: 70 idle-remind wakes in 7 days). The hub is
+# woken only when the send fails, and once when the lane has ignored LANE_WATCH_IDLE_REMIND_MAX (default 3) reminders in a row (idle_remind_check; 6 Nov 2026, Jonathan: "we have to big of a backlog to idle on smoke breaks"). Before, the
 # "ended a turn without a new report" line came once per ended turn and a lane with a backlog could then sit idle for hours. The standing rule
 # every lane is given (lane.sh): finish a step, start the next item; end a turn only with QUEUE EMPTY or BLOCKED (who/what) on line 1.
 # Also left alone (line1_rests): WAITING ON at the start (issue 230), a first word that names who the lane waits on (HUB-ACT, NEED-HUB, STEP-FOR-JONATHAN) and DONE with no counted ask.
 # Also left alone (line1_working_until, peer-inbox 7 Nov): a line 1 that starts with WORKING and names a finish time after about, until, till, around or ETA (not "by", a deadline word), read on the day the report was written, until that time plus 15 minutes (LANE_WATCH_FINISH_GRACE_MIN).
+# A hub-inbox.md line the hub wrote itself wakes nobody (notes_check): the hub runs HUB_INBOX_SELF=1 muse_poll_record.sh inbox "...", which records the
+# board line's cksum in hub-inbox-self.sums beside the board (LANE_WATCH_SELF_SUMS overrides); nothing else on the board says who wrote a line, so
+# a line without the marker still wakes.
 # Every new or changed report is also recorded by the dispatcher's post-reports (nothing goes to his chat; the hub reads the report when this wakes it).
 # Every wake prints WAKE-REASON <code> as its first line (the existing lines follow unchanged) and appends one tab-separated row (ISO time from
 # date -Is, code, lane or -) to $LANE_WATCH_WAKE_LOG (default: wake.log in the lane state folder, $LANE_RECYCLE_DIR); a log that cannot be written
@@ -864,7 +872,8 @@ memhold_check() {
 }
 
 # idle_remind_check <lane> <pane>: a lane idle LANE_WATCH_IDLE_REMIND_MIN (default 20) minutes whose report.md line 1 is not QUEUE EMPTY or
-# BLOCKED is named again, and again every LANE_WATCH_IDLE_REMIND_MIN minutes while it stays idle. 6 Nov 2026 (Jonathan: "we have to big of a
+# BLOCKED is reminded, in its own window, and again every LANE_WATCH_IDLE_REMIND_MIN minutes while it stays idle. The mark now holds
+# "<done epoch> <last sent epoch> <times sent>"; after LANE_WATCH_IDLE_REMIND_MAX (default 3) unanswered reminders the hub is woken once, then the lane is left alone. 6 Nov 2026 (Jonathan: "we have to big of a
 # backlog to idle on smoke breaks"): the "ended a turn without a new report" line above comes once per ended turn, so a lane that stopped with
 # a backlog still queued sat idle for hours after that one line. A lane may end a turn only with QUEUE EMPTY or BLOCKED (who/what) on line 1
 # (the standing rule lane.sh puts in the start and re-prime text); those two are left alone, and so is a line line1_rests accepts. Idle means what job_idle_check means: no dialog,
@@ -913,8 +922,9 @@ line1_working_until() {
 }
 
 idle_remind_check() {
-  local l=$1 pane=$2 dl t de now mins limit=${LANE_WATCH_IDLE_REMIND_MIN:-20} mark prev rep first
+  local l=$1 pane=$2 dl t de now mins limit=${LANE_WATCH_IDLE_REMIND_MIN:-20} mark prev rep first pde pnow pn n maxn=${LANE_WATCH_IDLE_REMIND_MAX:-3}
   [[ "$limit" =~ ^[0-9]+$ ]] || limit=20
+  [[ "$maxn" =~ ^[0-9]+$ ]] || maxn=3
   [ "$limit" -gt 0 ] || return 0
   recycle_locked "$l" && return 0
   printf '%s\n' "$pane" | dialog_waiting && return 0
@@ -932,11 +942,24 @@ idle_remind_check() {
   line1_rests "$first" && return 0
   line1_working_until "$first" "$now" "$(stat -c %Y "$rep" 2>/dev/null)" && return 0
   mark="$recycle_dir/.idleremind-$l"
-  prev=$(cat "$mark" 2>/dev/null)   # "<done epoch> <named epoch>"
-  if [ "${prev%% *}" = "$de" ] && [ -n "${prev##* }" ] && [ $(( now - ${prev##* } )) -lt $(( limit * 60 )) ]; then return 0; fi
+  prev=$(cat "$mark" 2>/dev/null)   # "<done epoch> <named epoch> <times sent>"
+  read -r pde pnow pn <<<"$prev"
+  if [ "${pde:-}" = "$de" ] && [ -n "${pnow:-}" ] && [ $(( now - pnow )) -lt $(( limit * 60 )) ]; then return 0; fi
+  [ "${pde:-}" = "$de" ] && [[ "${pn:-}" =~ ^[0-9]+$ ]] && n=$((pn + 1)) || n=1
   mkdir -p "$recycle_dir" 2>/dev/null
-  printf '%s %s' "$de" "$now" > "$mark" 2>/dev/null || true
-  echo "idle: $l has been idle ${mins} min and its report line 1 is not QUEUE EMPTY or BLOCKED, so it should have a next item; tell it to start the next item in its queue (or to write QUEUE EMPTY or BLOCKED (who/what) on line 1). Named again every ${limit} min while it stays idle."
+  printf '%s %s %s' "$de" "$now" "$n" > "$mark" 2>/dev/null || true
+  # The reminder goes to the lane itself, not to the hub (lw-quiet, 4 Dec 2026: 70 idle-remind wakes in 7 days, each a re-read of the hub's whole
+  # context for a sentence the lane can be told directly). The hub is woken only when the lane cannot be reached, or once, after LANE_WATCH_IDLE_REMIND_MAX
+  # reminders (default 3) in the same idle stretch that the lane has not answered; after that the lane is left alone until it does something.
+  if [ "$n" -gt "$maxn" ]; then
+    [ "$n" -eq $((maxn + 1)) ] || return 0
+    echo "idle: $l has been idle ${mins} min and did not answer $maxn reminders sent to the lane itself; its report line 1 is not QUEUE EMPTY or BLOCKED. Look at its window."
+    hit=1; other=1; return 0
+  fi
+  if "$lane_sh" --send "$l" "Hub: you have been idle ${mins} min and line 1 of your report.md is not QUEUE EMPTY or BLOCKED, so you should have a next item. Start the next item in your queue now, or write QUEUE EMPTY or BLOCKED (who/what) on line 1 with python3 ~/.claude/scripts/report_line.py. Named again every ${limit} min while you stay idle." >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "idle: $l has been idle ${mins} min and its report line 1 is not QUEUE EMPTY or BLOCKED, so it should have a next item; the reminder could not be sent to the lane (lane.sh --send failed). Tell it to start the next item in its queue (or to write QUEUE EMPTY or BLOCKED (who/what) on line 1). Named again every ${limit} min while it stays idle."
   hit=1; other=1
 }
 
@@ -1282,6 +1305,15 @@ seen_stamp_read() {
   cat "$f" 2>/dev/null
 }
 seen_stamp_write() { mkdir -p "$recycle_dir" 2>/dev/null; printf '%s' "$2" > "$recycle_dir/.reportseen-$1" 2>/dev/null || true; }
+# report_quiet <report line 1>: 0 when line 1 is a plain WORKING line, progress that needs nothing from the hub. Every other first word still wakes
+# the hub (DONE, QUEUE EMPTY, BLOCKED, STEP-FOR-JONATHAN, QUESTION, and the lane-made words such as READY, MERGED, FAILED, NEED-HUB, which a lane
+# writes when something waits on the hub or Jonathan). A WORKING line that itself names STEP-FOR-JONATHAN, BLOCKED, QUESTION or NEED-HUB is not quiet.
+# Efficiency plan step 3, 4 Dec 2026: 494 of 1,000 wakes in 7 days were "report:" and most were a lane rewriting WORKING.
+report_quiet() {
+  local first=$1 LC_ALL=C
+  [[ $first =~ ^WORKING([^A-Za-z0-9_-]|$) ]] || return 1
+  [[ ! $first =~ (^|[^A-Za-z0-9_-])(STEP-FOR-JONATHAN|BLOCKED|QUESTION|NEEDS?-HUB)([^A-Za-z0-9_-]|$) ]]
+}
 # routine_report <report.md>: 0 when line 1 starts HOURLY or STATUS (status for the record, not a request for the hub).
 routine_report() {
   case "$(head -n 1 "$1" 2>/dev/null)" in HOURLY*|STATUS*) return 0 ;; esac
@@ -1486,6 +1518,17 @@ notes_check() {
   if [ ! -e "$notes_seen_file" ]; then printf '%s\n' "$cur" >"$notes_seen_file"; return 0; fi
   notes_out=$(printf '%s\n' "$cur" | awk 'NR==FNR { seen[$0]; next } NF && !($0 in seen)' "$notes_seen_file" -)
   printf '%s\n' "$cur" >"$notes_seen_file.new" && mv "$notes_seen_file.new" "$notes_seen_file"
+  # A line the hub session wrote to its own board does not wake the hub (lw-quiet, 4 Dec 2026). The one reliable mark is the writer's: muse_poll_record.sh
+  # inbox, run with HUB_INBOX_SELF=1, adds the cksum of the line it wrote to hub-inbox-self.sums beside the board (LANE_WATCH_SELF_SUMS overrides the
+  # path). The board's own text carries no writer, and a lane's shell has the same environment as the hub's, so nothing else tells them apart.
+  local sums="${LANE_WATCH_SELF_SUMS:-$(dirname "$f")/hub-inbox-self.sums}" nl keep=""
+  if [ -n "$notes_out" ] && [ -s "$sums" ]; then
+    while IFS= read -r nl; do
+      [ -n "$nl" ] || continue
+      command grep -qxF -- "$(printf '%s' "$nl" | cksum | cut -d' ' -f1,2)" "$sums" 2>/dev/null || keep+="$nl"$'\n'
+    done <<<"$notes_out"
+    notes_out=${keep%$'\n'}
+  fi
 }
 dispatch="${OPENCLAW_DISPATCH:-$HOME/.claude/scripts/openclaw_dispatch.py}"
 batch_quiet=${LANE_WATCH_BATCH_QUIET:-60}; batch_cap=${LANE_WATCH_BATCH_MAX:-180}; batch_poll=${LANE_WATCH_BATCH_POLL:-5}
@@ -1629,7 +1672,11 @@ while :; do
     elif [ "$s" != "${seen[$l]}" ]; then
       seen_stamp_write "$l" "$s"
       note=$(stale_note "$l")
-      echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
+      if [ -z "$note" ] && report_quiet "$(head -n 1 "$(report_of "$l")" 2>/dev/null)"; then
+        seen[$l]=$s   # WORKING rewritten with new words: progress, not news (lw-quiet, 4 Dec 2026). The checks below still run and wake on their own.
+      else
+        echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
+      fi
       step_url_check "$l"
       step_secret_check "$l"
       step_path_check "$l"

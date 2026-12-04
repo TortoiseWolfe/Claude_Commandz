@@ -6,27 +6,44 @@ set -euo pipefail
 
 # 6 Nov 2026 (Jonathan: "we have to big of a backlog to idle on smoke breaks"): a lane idle 20+ minutes whose report.md line 1 is not
 # QUEUE EMPTY or BLOCKED is named again every 20 minutes while it stays idle, across re-armed watchers.
+# 4 Dec 2026 (efficiency plan step 3, lane lw-quiet): the reminder is typed into the lane itself (lane.sh --send, logged by the fake in $SEND_LOG) and
+# does not wake the hub. "yes" below means the lane was sent the reminder and the hub heard nothing.
+reminded() { grep -c '^rl.Hub: you have been idle [0-9]* min and line 1 of your report.md is not QUEUE EMPTY or BLOCKED' "$SEND_LOG" 2>/dev/null || true; }
 remind_case() { # remind_case <label> <want yes|no> <idle min> <report line 1> [pane]
   local label=$1 want=$2 got=no
-  mkdir -p "$rl_hand"; rl_reset; rm -f "$rl_dir"/.idleremind-*; printf '%s' "none" > "$JOB_FILE"
+  mkdir -p "$rl_hand"; rl_reset; rm -f "$rl_dir"/.idleremind-*; printf '%s' "none" > "$JOB_FILE"; : > "$SEND_LOG"
   printf '%s\n' "$4" > "$rl_hand/report.md"
   [ -z "${REPORT_TOUCH:-}" ] || touch -d "$REPORT_TOUCH" "$rl_hand/report.md"   # a report written earlier than now
   if [ -n "${5:-}" ]; then printf '%s\n' "$5" > "$RC_PANE"; else job_pane "$3" > "$RC_PANE"; fi
   LANE_WATCH_IDLE_REMIND_MIN="${REMIND_MIN:-20}" rl_watch 95 5 "$TMP/rm-out"
-  grep -q '^idle: rl has been idle [0-9]* min and its report line 1 is not QUEUE EMPTY or BLOCKED' "$TMP/rm-out" && got=yes
+  [ "$(reminded)" -ge 1 ] && got=yes
+  grep -q '^idle: ' "$TMP/rm-out" && got=woke   # the hub must not hear of a reminder the lane could be sent
   if [ "$got" = "$want" ]; then echo "ok   $label"; else echo "FAIL $label: want $want, got $got: $(cat "$TMP/rm-out")"; failures=$((failures + 1)); fi
 }
-remind_case "a lane idle 25 minutes with MERGE on line 1 is named" yes 25 "MERGE Claude_Commandz #1 (green)"
-grep -q 'idle 2[4-6] min' "$TMP/rm-out" && echo "ok   the line names the idle minutes" || { echo "FAIL remind minutes: $(cat "$TMP/rm-out")"; failures=$((failures + 1)); }
+remind_case "a lane idle 25 minutes with MERGE on line 1 is sent the reminder" yes 25 "MERGE Claude_Commandz #1 (green)"
+if ! grep -q 'WAKE-REASON\|^idle:' "$TMP/rm-out"; then echo "ok   the idle reminder wakes nobody (no WAKE-REASON, no idle: line)"; else echo "FAIL idle reminder woke the hub: $(cat "$TMP/rm-out")"; failures=$((failures + 1)); fi
+grep -q 'idle 2[4-6] min' "$SEND_LOG" && echo "ok   the reminder names the idle minutes" || { echo "FAIL remind minutes: $(cat "$SEND_LOG")"; failures=$((failures + 1)); }
+: > "$SEND_LOG"
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/rm-out2"
-if ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/rm-out2"; then echo "ok   a re-armed watcher does not name it again inside the 20 minutes"; else echo "FAIL remind named twice at once: $(cat "$TMP/rm-out2")"; failures=$((failures + 1)); fi
+if [ "$(reminded)" = 0 ]; then echo "ok   a re-armed watcher does not remind it again inside the 20 minutes"; else echo "FAIL reminded twice at once: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 done_epoch=$(cut -d' ' -f1 "$rl_dir/.idleremind-rl")
-printf '%s %s' "$done_epoch" "$(( $(date +%s) - 21 * 60 ))" > "$rl_dir/.idleremind-rl"
+printf '%s %s' "$done_epoch" "$(( $(date +%s) - 21 * 60 ))" > "$rl_dir/.idleremind-rl"; : > "$SEND_LOG"
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/rm-out3"
-if grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/rm-out3"; then echo "ok   21 minutes after the last naming, the same idle stretch is named again"; else echo "FAIL remind not repeated: $(cat "$TMP/rm-out3")"; failures=$((failures + 1)); fi
-printf '%s %s' "$done_epoch" "$(( $(date +%s) - 5 * 60 ))" > "$rl_dir/.idleremind-rl"
+if [ "$(reminded)" = 1 ] && ! grep -q '^idle:' "$TMP/rm-out3"; then echo "ok   21 minutes after the last reminder, the same idle stretch is reminded again, still without a hub wake"; else echo "FAIL remind not repeated: $(cat "$SEND_LOG") / $(cat "$TMP/rm-out3")"; failures=$((failures + 1)); fi
+printf '%s %s' "$done_epoch" "$(( $(date +%s) - 5 * 60 ))" > "$rl_dir/.idleremind-rl"; : > "$SEND_LOG"
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/rm-out4"
-if ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/rm-out4"; then echo "ok   5 minutes after the last naming, it is not named yet"; else echo "FAIL remind too soon: $(cat "$TMP/rm-out4")"; failures=$((failures + 1)); fi
+if [ "$(reminded)" = 0 ]; then echo "ok   5 minutes after the last reminder, it is not reminded yet"; else echo "FAIL remind too soon: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+# A lane that cannot be reached is the one case the hub hears of.
+rm -f "$rl_dir"/.idleremind-*; : > "$SEND_LOG"
+FAKE_SEND_EXIT=1 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/rm-out5"
+if grep -q '^idle: rl has been idle [0-9]* min and its report line 1 is not QUEUE EMPTY or BLOCKED.*could not be sent' "$TMP/rm-out5" && grep -q '^WAKE-REASON idle-remind' "$TMP/rm-out5"; then echo "ok   a reminder lane.sh could not send wakes the hub (idle-remind)"; else echo "FAIL unsendable reminder did not wake: $(cat "$TMP/rm-out5")"; failures=$((failures + 1)); fi
+# A lane that ignores three reminders in the same idle stretch wakes the hub once, then is left alone.
+printf '%s %s %s' "$done_epoch" "$(( $(date +%s) - 21 * 60 ))" 3 > "$rl_dir/.idleremind-rl"; : > "$SEND_LOG"
+LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/rm-out6"
+if [ "$(reminded)" = 0 ] && grep -q '^idle: rl .*did not answer 3 reminders' "$TMP/rm-out6"; then echo "ok   after 3 unanswered reminders the hub is woken once"; else echo "FAIL no wake after 3 reminders: $(cat "$SEND_LOG") / $(cat "$TMP/rm-out6")"; failures=$((failures + 1)); fi
+printf '%s %s %s' "$done_epoch" "$(( $(date +%s) - 21 * 60 ))" 4 > "$rl_dir/.idleremind-rl"; : > "$SEND_LOG"
+LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/rm-out7"
+if [ "$(reminded)" = 0 ] && ! grep -q '^idle:' "$TMP/rm-out7"; then echo "ok   after that the lane is neither reminded nor reported again"; else echo "FAIL kept naming after the give-up: $(cat "$SEND_LOG") / $(cat "$TMP/rm-out7")"; failures=$((failures + 1)); fi
 remind_case "QUEUE EMPTY on line 1 is left alone" no 90 "QUEUE EMPTY: nothing left in the queue"
 remind_case "EMPTY <time> on line 1 (the lane prompts' own wording) is left alone" no 90 "EMPTY 1:30 PM | done: 12 | nothing ready left"
 remind_case "a bare EMPTY on line 1 is left alone" no 90 "EMPTY"
@@ -89,9 +106,9 @@ LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out"
 if grep -q '^idle: rl has been idle [0-9]* min with a background job still running' "$TMP/wj-out" && ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/wj-out"; then echo "ok   WAITING ON with a stuck job: the job-idle line comes, the idle-remind line does not"; else echo "FAIL WAITING ON with a stuck job: $(cat "$TMP/wj-out")"; failures=$((failures + 1)); fi
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out2"
 if ! grep -q '^idle: rl' "$TMP/wj-out2"; then echo "ok   WAITING ON with a stuck job: the same idle stretch is named once, across a re-armed watcher"; else echo "FAIL WAITING ON job named twice: $(cat "$TMP/wj-out2")"; failures=$((failures + 1)); fi
-printf '%s\n' "WORKING (still building)" > "$rl_hand/report.md"; rm -f "$rl_dir"/.idleremind-* "$rl_dir"/.jobidle-*
+printf '%s\n' "WORKING (still building)" > "$rl_hand/report.md"; rm -f "$rl_dir"/.idleremind-* "$rl_dir"/.jobidle-*; : > "$SEND_LOG"
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out3"
-if grep -q 'background job still running' "$TMP/wj-out3" && grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/wj-out3"; then echo "ok   a WORKING line 1 with a stuck job gets both lines"; else echo "FAIL WORKING with a stuck job: $(cat "$TMP/wj-out3")"; failures=$((failures + 1)); fi
+if grep -q 'background job still running' "$TMP/wj-out3" && ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/wj-out3" && [ "$(reminded)" -ge 1 ]; then echo "ok   a WORKING line 1 with a stuck job: the hub gets the job-idle line, the lane gets the idle reminder"; else echo "FAIL WORKING with a stuck job: $(cat "$TMP/wj-out3")"; failures=$((failures + 1)); fi
 printf '%s' "none" > "$JOB_FILE"; rm -f "$rl_dir"/.idleremind-* "$rl_dir"/.jobidle-*
 # Issue 13 (6 Nov 2026): DONE with no counted ask is a finished lane.
 remind_case "DONE <time>. on line 1 is left alone" no 90 "DONE 2:02 PM. Moved: the pull request merged"

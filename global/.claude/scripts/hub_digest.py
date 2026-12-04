@@ -694,10 +694,12 @@ def peer_review_repos(path=None):
     return [l for l in lines if re.fullmatch(r"[\w.-]+/[\w.-]+", l)]
 
 
-def gh_review_since(repos, since, run=subprocess.run):
+def gh_review_since(repos, since, run=None):
     """True when the authenticated gh user submitted a review on a pull request in one of the repos at or after `since` (an aware datetime);
     False when none; None when gh failed (reported on stderr, never raised). gh search prs --reviewed-by finds the candidates (it filters by
-    PR update date, whole days), then the reviews of each are read for the exact submitted_at."""
+    PR update date, whole days), then the reviews of each are read for the exact submitted_at. Repos that gh cannot search are skipped."""
+    if run is None:
+        run = subprocess.run
     def gh(args):
         try:
             r = run(["gh"] + args, capture_output=True, text=True, timeout=10)   # the whole digest build has 60 s
@@ -716,11 +718,13 @@ def gh_review_since(repos, since, run=subprocess.run):
         found = gh(["search", "prs", "--repo", repo, "--reviewed-by", "@me", "--updated", ">=" + since.date().isoformat(),
                     "--json", "number", "--jq", ".[].number", "--limit", "30"])
         if found is None:
-            return None
+            # gh cannot search this repo (e.g., private repo not accessible); skip it
+            continue
         for number in found.split():
             rows = gh(["api", f"repos/{repo}/pulls/{number}/reviews", "--paginate", "--jq", ".[] | [.user.login, .submitted_at] | @tsv"])
             if rows is None:
-                return None
+                # cannot read reviews for this PR; skip to next PR/repo
+                continue
             for row in rows.splitlines():
                 who, _, when = row.partition("\t")
                 try:
@@ -1048,7 +1052,7 @@ def drafts_lines(path=None, now=None):
 # Co-op cards: Jonathan's open Deck cards on boards 2 and 8, and which of them nothing in the inbox covers
 # ---------------------------------------------------------------------------------------------
 
-DECK_BOARDS = (2, 8)
+DECK_BOARDS = (2, 8, 11, 12)
 DECK_USER = "TurtleWolfe"
 DECK_CACHE = HOME / ".claude/state/deck-cards-cache.json"
 PARKED_FILE = HOME / ".config/afa/parked-cards.txt"   # private, one line per dropped card: board/id | date | his words. Only the board/id is read; the words never reach the page.
@@ -1058,6 +1062,7 @@ DECK_CARD_LINE = re.compile(r"^- #(\d+) ")
 DECK_DUE_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DECK_STACK_LINE = re.compile(r"^## (.*) \(\d+\)( \[done column\])?$")
 DECK_DONE_STACK = re.compile(r"(?i)^(?:done|finished)\b")   # a stack of finished cards; the boards have no flag on it, only the name
+DECK_WAITING_STACK = re.compile(r"(?i)^waiting\b")   # a Waiting stack: cards here are stalled, not blocked, even if assigned to us
 DECK_REASON_LIMIT = 90
 DECK_TITLE_KEPT = 60
 DECK_TITLE_SHOWN = 30   # characters of a member-written card title the page shows, in quotes, as data; 0 shows none (the hub's call if a title ever carries an instruction)
@@ -1066,6 +1071,7 @@ CARD_REF = re.compile(r"\bcards?\s+(" + _NUM + r"(?:\s*(?:,|and|&)\s*" + _NUM + 
 HASH_REF = re.compile(r"(?<![\w&])#(\d+)\b")
 CARD_WORDS = re.compile(r"(?i)\bco-?op\b|\bdeck\b|\bC\.D\b|\bcards?\b")   # "#N" counts as a card only on a line that says one of these
 CARD_URL = re.compile(r"deck/(?:#/)?board/\d+/card/(\d+)", re.I)
+STALLED_CARDS_LINE = re.compile(r"(?i)(?:^|\|)\s*stalled[-\s]?cards?\s*[:=]\s*(.+)$")  # "STALLED-CARDS: 118, 156, 171" or "stalled cards = 118 156" at line start or after |
 
 
 def deck_read(board, script=None, env=DECK_ENV, timeout=60):
@@ -1121,8 +1127,9 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
                 dues[int(m.group(1))] = day
             changed = tail[-1][8:] if tail[-1].startswith("changed ") else ""
             title = " | ".join(tail[:-5])[len(m.group(0)):]   # member-written text: cut short and scrubbed before it is kept
+            is_waiting_stack = bool(DECK_WAITING_STACK.match(stack))
             meta[int(m.group(1))] = {"title": plain_title(title, DECK_TITLE_KEPT), "stack": plain_title(stack, 30),
-                                     "changed": changed if DECK_DUE_DAY.match(changed) else ""}
+                                     "changed": changed if DECK_DUE_DAY.match(changed) else "", "waiting_stack": is_waiting_stack}
     return sorted(set(ids)), None, dues, meta
 
 
@@ -1175,7 +1182,8 @@ def deck_cards(now_ts, cache=None, reader=deck_read_dues, ttl=DECK_TTL, dues=Non
 
 def card_numbers(text):
     """Every card number a block of text names, line by line: 'card N', 'cards N and M' / 'N, M (note) and K', 'deck/board/B/card/N',
-    and '#N' on a line that also says co-op, Deck, C.D or card (a GitHub issue number on any other line is not a card)."""
+    and '#N' on a line that also says co-op, Deck, C.D or card (a GitHub issue number on any other line is not a card).
+    Also reads a 'STALLED-CARDS: N, M, K' or 'stalled cards = N M K' line."""
     out = set()
     for line in (text or "").splitlines():
         for m in CARD_REF.finditer(line):
@@ -1183,6 +1191,9 @@ def card_numbers(text):
         out.update(int(n) for n in CARD_URL.findall(line))
         if CARD_WORDS.search(line):
             out.update(int(n) for n in HASH_REF.findall(line))
+        m = STALLED_CARDS_LINE.search(line)
+        if m:
+            out.update(int(n) for n in re.findall(r"\d+", m.group(1)))
     return out
 
 
@@ -1279,7 +1290,8 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts):
     waits: no lane is WORKING on it, and a lane open now (report < 48 h) names it with line 1 BLOCKED or STEP-FOR-JONATHAN: it waits on Jonathan, on a
     production window (with the date the line gives) or on a blocker the line names. A DONE or empty lane moves nothing.
     blocked: an open inbox line < 7 days old names the card, waits on a named person other than Jonathan or the hub, and carries a Gmail id.
-    stalled: everything else (a line that waits on Jonathan is a question to ask, not cover). A past-due card gets a flag on any state."""
+    stalled: everything else (a line that waits on Jonathan is a question to ask, not cover). A past-due card gets a flag on any state.
+    A card in a Waiting stack (assigned to us) is always stalled, never blocked, even if an inbox line names a blocker."""
     lines_by_card = inbox_card_lines(inbox_text)
     newest_lane, moving, waits = lane_card_times(lane_status, lanes_dir, now_ts)
     today = _eastern_day(now_ts)
@@ -1293,6 +1305,7 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts):
             lines = sorted(lines_by_card.get(i, []), key=lambda x: x[0])
             blocked = [x for x in lines if x[1] and x[1] not in NOT_BLOCKERS and x[2]
                        and (datetime.strptime(today, "%Y-%m-%d") - datetime.strptime(x[0], "%Y-%m-%d")).days < BLOCKED_DAYS]
+            in_waiting_stack = info.get("waiting_stack", False)
             if i in moving:
                 name, t = moving[i]
                 out.append(("moving", _eastern_day(t), f"moving   b{b}/{i} lane {name}, report {_short_day(_eastern_day(t))}{flag}"))   # no title: it is moving
@@ -1300,7 +1313,7 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts):
                 name, t, kind, detail = waits[i]
                 what = {"jonathan": "Jonathan", "window": f"window ({detail or 'date not given'})"}.get(kind, "a blocker named on the lane's line 1")
                 out.append(("waits", _eastern_day(t), f"waits    {head} waits on {what} (lane {name}, report {_short_day(_eastern_day(t))}){flag}"))
-            elif blocked:
+            elif blocked and not in_waiting_stack:
                 day, who, _, _ = blocked[-1]
                 out.append(("blocked", day, f"blocked  {head} waits on {who.capitalize()} since {_short_day(day)}{flag}"))
             else:
@@ -1607,10 +1620,11 @@ def render(sections, now, machine, cap):
 
     def protected(t):
         return (t == "Open hub-inbox items" or t.startswith("Open client lines") or t.startswith("New since the last look")
-                or t.startswith("Client mail with no reply") or t.startswith("Deadlines"))
+                or t.startswith("Client mail with no reply") or t.startswith("Deadlines")
+                or t.startswith("Co-op cards") or t.startswith("Lanes running"))
 
-    def held(t):  # the size cap never takes a line from the Deadlines section, not even as the last resort
-        return t.startswith("Deadlines")
+    def held(t):  # the size cap never takes a line from these sections, not even as the last resort
+        return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running")
 
     def text():
         out = [f"# Hub status, built {_stamp(now)} on {machine}",
