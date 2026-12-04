@@ -2425,6 +2425,39 @@ def _is_option_word(option, text):
 _LANE_CONTROL = re.compile(r"[\x00-\x20\x7f]+")  # the control characters lane.sh removes before it types a text, and ASCII blanks
 
 
+_DQ_SIMPLE_EXPANSION = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9@*#?$!-])")
+
+
+def _dq_text_runs_nothing(text):
+    """True when the text inside double quotes can run no program and the first character its expansions leave is still the text's own: no backtick, no `$(`, `$((`, `$[`,
+    `${name:-...}` or any `${` that is not a bare `${NAME}`, and the text does not start with an expansion (a variable could hold `!cmd`, which the lane's input runs). A
+    plain `$NAME`, `${NAME}`, `$1` or a backslash-escaped character inside is only text, so a message that describes a search (`grep -rn x $HOME/src`) is data (hub case, 3 Dec 2026).
+    A `$` that starts no expansion bash knows (`$ `, `$"`, `$'`, `$` last) is a plain character."""
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "`":
+            return False
+        if c == "\\":
+            i += 2
+            continue
+        if c == "$":
+            nxt = text[i + 1:i + 2]
+            if nxt in ("(", "[", "{"):
+                m = _DQ_SIMPLE_EXPANSION.match(text, i)
+                if not m or nxt != "{":
+                    return False
+            else:
+                m = _DQ_SIMPLE_EXPANSION.match(text, i)
+            if m:
+                if not _LANE_CONTROL.sub("", text[:i]):
+                    return False  # the text starts with an expansion: its value could be `!cmd`
+                i = m.end()
+                continue
+        i += 1
+    return True
+
+
 def _lane_text_is_plain(command, span):
     """True when the quoted text of `lane.sh --send NAME TEXT` is plain words: no `$` or backtick inside double quotes (a variable could be
     `!cmd`), and, once the control characters lane.sh removes and the blanks are dropped, the first character is a printable ASCII one other than
@@ -2432,7 +2465,7 @@ def _lane_text_is_plain(command, span):
     zero-width or no-break space) is refused as data too, since the wall cannot tell what the input makes of it."""
     a, b = span
     text = command[a:b]
-    if command[a - 1:a] == '"' and ("$" in text or "`" in text):
+    if command[a - 1:a] == '"' and not _dq_text_runs_nothing(text):
         return False
     first = _LANE_CONTROL.sub("", text[:256])[:1]
     return bool(first) and first not in "!/#" and first.isascii() and first.isprintable()  # `/` runs a built-in command there (/export FILE writes a file), `#` saves a memory
@@ -2459,13 +2492,32 @@ def _lone_plain_assignment(command, d):
     return _PLAIN_ASSIGNMENT.fullmatch(first) is not None and command[d["at"]:d["end"]].strip() == first
 
 
-def _quiet_neighbour(command, d, is_carrier):
+_GIT_LOG_WORD = re.compile(r"--oneline|-[0-9]{1,3}")  # the only words a quiet `git log` may have: it prints subject lines and nothing else
+
+
+def _bare_git_log(command, d, alone):
+    """True for `git log [--oneline] [-N]` that only prints to the terminal: alone in its pipeline (nothing reads its output), no redirect, and not inside a `$(`, backticks,
+    `<(` or a parenthesis. It may show a commit message's subject, but nothing here runs it (a hub commit-and-push call ends with `; git log --oneline -1`).
+    `--format`, `--pretty`, `-p` and every other word keep it a neighbour that could read the stored message back."""
+    if not alone or d["writes"] or d["spans"] or d["bodies"] or d.get("at") is None or d.get("end") is None:
+        return False
+    raw = command[d["at"]:d["end"]]
+    if re.search(r"[{}$`*?\[\\'\"~()<>|&;]", raw):
+        return False
+    words = raw.split()
+    if len(words) < 2 or words[:2] != ["git", "log"] or not all(_GIT_LOG_WORD.fullmatch(w) for w in words[2:]):
+        return False
+    before, after = command[:d["at"]].rstrip(), command[d["end"]:].lstrip()
+    return not before.endswith(("(", "`", "{")) and not after.startswith((")", "`", "}", "|"))
+
+
+def _quiet_neighbour(command, d, is_carrier, alone=False):
     """True when command `d`, anywhere in the text, cannot read a carrier's stored message back and run it. git and gh keep a message after
     the command ends (`git log -1 --format=%B | bash`, `bash .git/COMMIT_EDITMSG`, `gh issue view N --json body -q .body | sh`), so a message
     is data only when every other command here is a `cd`, a stdin filter, another carrier, or a git subcommand that runs nothing. A replay
     made in a second Bash call is outside what the wall can see, and the spec accepts that."""
     first = d["first"]
-    if first == "cd" or first in _STDIN_FILTERS or is_carrier or _lone_plain_assignment(command, d):
+    if first == "cd" or first in _STDIN_FILTERS or is_carrier or _lone_plain_assignment(command, d) or _bare_git_log(command, d, alone):
         return True
     if first != "git":
         return False
@@ -2772,7 +2824,7 @@ def _quoted_text_as_text(command, messages_only=False):
                 continue
             if any(d["writes"] for d in everything) and not all(d is c or d["first"] in _STDIN_FILTERS for d in everything):
                 continue  # a file filled anywhere in the text (a hook, a script) could be run by a later command here
-            if not all(d is c or _quiet_neighbour(command, d, carrier[id(d)]) for d in everything):
+            if not all(d is c or _quiet_neighbour(command, d, carrier[id(d)], any(len(q) == 1 and q[0] is d for q in pipelines)) for d in everything):
                 continue  # another command here could read the stored message back and run it: `git commit -m ".."; git log -1 --format=%B | bash`
             for a, b in carrier[id(c)]:
                 for k in range(a, b):
@@ -3557,6 +3609,37 @@ def _literal_chdir_folders(seg, words, here):
 
 
 _SEGMENT_LEADERS = ("if", "then", "else", "elif", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "nohup")
+# A path written in full and in plain letters: it starts a word (after a space, a quote or `=`) with `/` and holds no expansion, wildcard, quote or space.
+# (3 Dec 2026: also a path with a folder part that starts with ~, ./, ../ or a plain folder name, `global/.claude/no-ai-wall/no_ai_wall.py`.)
+_LITERAL_PATH = re.compile(r"(?<![^\s'\"=])[~\w.@%+-]*/[^\s$`*?\[\]{}()'\"\\;|&<>,]*")
+
+
+def _literal_paths_not_naming(seg, folder, files):
+    """seg with every literal path word (plain letters, a folder part in it) blanked unless, standing in folder, it IS one of files. What is left is the text a bare
+    file name can still be found in. A path that reaches a file from this folder (`../no-ai-wall/no_ai_wall.py` from ~/.claude/scripts) stays, so it is still read."""
+    def blank(m):
+        word = m.group(0)
+        if word.startswith(".") or ".." in word.split("/"):
+            return word  # `./f`, `../f`: where it points depends on a folder the reader may not know, so the name stays
+        if word.startswith(("/proc/", "/dev/")) or (word.startswith("~") and not word.startswith("~/")):
+            return word  # `/proc/self/cwd/f` is the shell's own folder, `~+/f` and `~-/f` are its working or previous folder, `~user/f` is a home we cannot place: the name stays
+        before = seg[:m.start()].split(" ")[-2:-1] if seg[m.start() - 1:m.start()] == " " else []
+        if before and re.fullmatch(r"[\"']?[/~.][^\"']*", before[0]):
+            return word  # the second half of a path with a space in it (`"/my dir/f"`): the folder part is not this word's own
+        try:
+            full = os.path.normpath(os.path.join(folder, os.path.expanduser(word)))
+            if _is_protected(full, folder, files):
+                return word
+            # a written folder part that ends the protected file's own folder (`afa/no-ai-paths.txt`, `no-ai-wall/no_ai_wall.py`) may be that folder reached from a parent
+            # the reader does not follow (`git -C a -C .. add afa/f`), so it stays too; `global/.claude/no-ai-wall/no_ai_wall.py` (a repo path) ends no protected folder
+            written = os.path.dirname(os.path.normpath(word.lstrip("~/"))) if not word.startswith("~") else os.path.dirname(os.path.normpath(word[2:]))
+            for f in files:
+                if os.path.basename(f) == os.path.basename(word) and os.path.dirname(os.path.normpath(f)).endswith("/" + written):
+                    return word
+            return " "
+        except (OSError, ValueError):
+            return word  # a word not understood stays in the text (refused as before)
+    return _LITERAL_PATH.sub(blank, seg)
 
 
 _PATTERN_PROGRAMS = ("grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack")
@@ -3628,8 +3711,15 @@ def _list_read_by_relative_name(command, cwd, files):
             continue  # `ls -la no-ai-paths.txt` after a cd: a listing, a size or a hash, as the plain form is allowed
         if words[0] in _FIND_PROGRAMS:
             continue  # its words are name patterns (`find -name '*.py'`), not files it reads; -exec, -delete and the like are the write check's
+        # A file's own name written with no folder part means "the file in the folder the shell is in". A literal absolute path (`cp /repo/wt/no_ai_wall.py /tmp/x.py`)
+        # names its folder itself, and the word check below judges it exactly (normalised, symlinks resolved), so it is not read as a bare name here (item 7, 2 Dec 2026:
+        # the copy of a repo file with the wall's file name was refused whenever a quoted script in the same command held a `cd`).
         for folder in seg_here:
-            if any(os.path.basename(f) in seg and os.path.dirname(os.path.normpath(f)) == folder for f in files):
+            # Hub case, 3 Dec 2026: a python heredoc that wrote a hand-off note holding the word `cd` and the repo path `global/.claude/no-ai-wall/no_ai_wall.py` was refused as
+            # a read of the wall file from its own folder. A path with a folder part (absolute, ~/, ../ or relative) names its folder itself, so it is no bare name when, joined
+            # with THIS folder, it is not one of the files; the word check below still judges every real word. A path that does reach one of the files here stays in the text.
+            bare = _literal_paths_not_naming(seg, folder, files)
+            if any(os.path.basename(f) in bare and os.path.dirname(os.path.normpath(f)) == folder for f in files):
                 hit = True
             # every word, the first too: the reader drops a redirect sign, so `<afa/x cat` and `exec <f` start with the file and not the program
             for w in words:
@@ -3639,6 +3729,9 @@ def _list_read_by_relative_name(command, cwd, files):
                     full = expand(piece, folder)
                     if any(_is_protected(c, folder, files) for c in [full] + _expand_globs(full)):
                         hit = True
+        # `~-` is the folder the shell was in before its last `cd`: any folder this text visited, not only where it stands now (`cd afa; cd /tmp; cat ~-/no-ai-paths.txt`)
+        if "~-" in seg and any(os.path.basename(f) in seg and os.path.dirname(os.path.normpath(f)) in known for f in files):
+            hit = True
     return hit, known
 
 
