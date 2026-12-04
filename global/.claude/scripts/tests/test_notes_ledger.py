@@ -518,6 +518,59 @@ class Expire(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(closed 2026-11-07: answered)", self.board.read_text())
 
+    DONEBOARD = """- [ ] 2026-11-04 10:00 | Job: finished one, lane donework | detail | e-6666666
+- [ ] 2026-11-04 10:00 | Job: finished but marked keep [keep], lane keepwork | detail | e-6666667
+- [ ] 2026-11-03 10:00 | Job: closed by a note | detail | e-7777777
+  - 2026-11-06 done: yes, shipped
+- [ ] 2026-11-05 10:00 | Job: still working, lane stuckwork | detail | e-5555555
+- [ ] 2026-11-05 10:00 | Job: no evidence at all | detail | e-5555556
+- [ ] 2026-10-20 09:00 | Job: 3 new job mail in /x/lanes/scout/mail-jobs.md | routine | mailjobs-aa
+"""
+
+    def done_setup(self):
+        self.board.write_text(self.DONEBOARD)
+        write_lane(self.lanes, "2026-11-06-donework", "DONE items 2")
+        write_lane(self.lanes, "2026-11-06-keepwork", "QUEUE EMPTY")
+        write_lane(self.lanes, "2026-11-06-stuckwork", "WORKING")
+
+    def test_the_default_dry_run_does_not_look_for_done_lines(self):
+        self.done_setup()
+        r = self.cli("expire")
+        self.assertNotIn("DONE", r.stdout)
+
+    def test_show_done_lists_what_would_close_and_changes_nothing(self):
+        self.done_setup()
+        before = self.board.read_text()
+        r = self.cli("expire", "--show-done")
+        self.assertIn("2 open line(s) the ledger already calls DONE would close", r.stdout)
+        self.assertIn("e-6666666", r.stdout)
+        self.assertNotIn("e-6666667", r.stdout)
+        self.assertEqual(self.board.read_text(), before)
+
+    def test_close_done_ticks_lines_with_checked_done_evidence_and_nothing_else(self):
+        self.done_setup()
+        r = self.cli("expire", "--close-done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("closed 2 line(s) the ledger calls DONE", r.stdout)
+        lines = [l for l in self.board.read_text().splitlines() if l.startswith("- [")]
+        self.assertTrue(lines[0].startswith("- [x] ") and "(closed 2026-11-07: done, lane 2026-11-06-donework: " in lines[0])
+        self.assertTrue(lines[1].startswith("- [ ] "))  # [keep] stays
+        self.assertTrue(lines[2].startswith("- [x] ") and "the item has a done note" in lines[2])
+        self.assertTrue(lines[3].startswith("- [ ] "))  # the lane is still working
+        self.assertTrue(lines[4].startswith("- [ ] "))  # no evidence stays queued
+        self.assertTrue(lines[5].startswith("- [ ] "))  # routine closes only with --close
+
+    def test_close_with_close_done_takes_both_and_never_deletes_a_line(self):
+        self.done_setup()
+        before = len(self.board.read_text().splitlines())
+        r = self.cli("expire", "--close", "--close-done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.board.read_text()
+        self.assertEqual(len(text.splitlines()), before)
+        self.assertEqual(text.count("- [x] "), 3)
+        self.assertIn("(expired 2026-11-07)", text)
+        self.assertEqual(self.cli("expire", "--close", "--close-done").stdout.count("closed 0"), 2)  # a second run finds nothing
+
     def test_the_recorder_dry_run_lists_without_changing(self):
         before = self.board.read_text()
         r = self.run_rec()

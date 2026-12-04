@@ -29,3 +29,15 @@ def test_archive_runs_once_a_day_with_seven_days():
     assert 'ARCHIVE_LAST=$STATE/muse-poll-archive-last.stamp' in text
     assert '>= 86400 - 15' in text
     assert '--days 7' in text
+
+
+def test_daily_close_runs_before_the_archive_only_while_the_flag_file_exists():
+    text = SCRIPT.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    close_call = _line_of(lines, r'notes_ledger\.py" expire --close --close-done')
+    archive_call = _line_of(lines, r'hub_inbox_archive\.py" --days 7')
+    log_set = _line_of(lines, r'^LOG=\$HOME/\.claude/state/muse-poll\.log$')
+    assert log_set < close_call < archive_call, "the close reads $S and $LOG, and must come first so the archive moves what it ticked"
+    assert 'CLOSE_FLAG=$STATE/hub-inbox-autoclose-on' in text
+    assert '[[ -f "$CLOSE_FLAG" ]]' in text
+    assert 'CLOSE_LAST=$STATE/muse-poll-close-last.stamp' in text

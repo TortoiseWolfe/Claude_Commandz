@@ -27,6 +27,9 @@ narrowness of the command.
      (a scrub commit after real values would otherwise pass the history rule). A hook that fails a check is SKIPPED with a warning and
      never overwritten. A hook that is not live is never added, and docker-first-guard.py keeps its own flow above. No settings entry
      changes (these hooks are already registered). --hooks-src none turns this step off.
+     When the whole step is skipped, the last line still starts PASS but ends "; WARNING other hooks were NOT checked: <why>".
+     --require-current-hooks turns that skip into FAIL (exit 2, nothing changed); --uninstall and --hooks-src none ignore it.
+     A repo hook that is NOT live but that a live hook's text names (as a whole word) gets a "NOT LIVE" note; the run never adds it.
 Then it proves the result by running the registered command the way Claude Code does (a Bash payload on stdin, an empty HOME so no
 exemption file can matter): "npm --version" must pass and "npm ci" must be refused with the quoted rule. Each refreshed hook must then
 be byte-equal to the repo file and compile (bash -n for .sh); secret-guard.py is also run as Claude Code runs it (python3 -I, empty
@@ -296,15 +299,16 @@ def hook_skip_reason(repo, path, live_bytes):
 
 
 def plan_hooks(home, hooks_src, repo):
-    """(todo, notes): every tracked hook file (.py or .sh) that is live under home/hooks and differs from the repo file and passes hook_skip_reason."""
+    """(todo, notes, skipped_why): every tracked hook file (.py or .sh) that is live under home/hooks and differs from the repo file and passes hook_skip_reason.
+    skipped_why is the repo_not_ready reason when the whole phase was skipped, else None."""
     todo, notes = [], []
     if not hooks_src or not os.path.isdir(hooks_src):
-        return todo, notes
+        return todo, notes, None
     if repo:
         why = repo_not_ready(repo)
         if why:
             notes.append(f"other hooks: SKIPPED, {why}")
-            return todo, notes
+            return todo, notes, why
     for name in sorted(os.listdir(hooks_src)):
         path = os.path.join(hooks_src, name)
         if name == HOOK_NAME or not name.endswith((".py", ".sh")) or not os.path.isfile(path):
@@ -331,7 +335,29 @@ def plan_hooks(home, hooks_src, repo):
             notes.append(f"hook {name}: SKIPPED, {why}")
             continue
         todo.append({"name": name, "live": live, "before": before, "new": new, "mode": os.stat(live).st_mode & 0o777})
-    return todo, notes
+    notes.extend(not_live_notes(home, hooks_src))
+    return todo, notes, None
+
+
+def not_live_notes(home, hooks_src):
+    """Notes for repo hooks that are not live but that a live hook's repo text names as a whole word."""
+    names = [n for n in sorted(os.listdir(hooks_src)) if n != HOOK_NAME and n.endswith((".py", ".sh")) and os.path.isfile(os.path.join(hooks_src, n))]
+    live_names = [n for n in names if read_bytes(os.path.join(home, "hooks", n)) is not None]
+    texts = {}
+    for g in live_names:
+        raw = read_bytes(os.path.join(hooks_src, g))
+        if raw is not None:
+            texts[g] = raw.decode("utf-8", errors="replace")
+    out = []
+    for f in names:
+        if f in live_names:
+            continue
+        pat = re.compile(r"(?<![\w.-])" + re.escape(f) + r"(?![\w-])")
+        for g, text in texts.items():
+            if pat.search(text):
+                out.append(f"hook {f}: NOT LIVE, but live hook {g} loads it; this run does not add hooks (a person decides: copy it beside {g})")
+                break
+    return out
 
 
 def smoke_hook(item, home):
@@ -395,7 +421,7 @@ def restore(hook, settings_path, hook_before, settings_before):
         write_atomic(settings_path, settings_before)
 
 
-def install(home, source, dry, hooks_src=None, repo=None):
+def install(home, source, dry, hooks_src=None, repo=None, require_current=False):
     src = read_bytes(source)
     if src is None:
         raise Stop(f"the hook file is missing: {source}")
@@ -419,13 +445,16 @@ def install(home, source, dry, hooks_src=None, repo=None):
         print(f"old rule:       remove {OLD_ALLOW_RULE}")
     if not os.path.isfile(os.path.join(LOCK_DIR, "lane_merge.py")):
         print(f"note:           {LOCK_DIR}/lane_merge.py is not installed yet; merges stop until a person installs it (lock-steps)")
-    todo, notes = plan_hooks(home, hooks_src, repo)
+    todo, notes, skipped_why = plan_hooks(home, hooks_src, repo)
+    if skipped_why and require_current:
+        raise Stop(f"other hooks were not checked: {skipped_why}")
+    warn = f"; WARNING other hooks were NOT checked: {skipped_why}" if skipped_why else ""
     for item in todo:
         print(f"other hook:     refresh {item['live']} from the repo copy")
     for note in notes:
         print(note)
     if dry:
-        return "DRY-RUN nothing changed"
+        return "DRY-RUN nothing changed" + warn
     folder = None
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     try:
@@ -459,7 +488,7 @@ def install(home, source, dry, hooks_src=None, repo=None):
             raise Stop(f"{failure}; NOT every file was put back ({'; '.join(problems)}); run sh {where}", 1)
         raise Stop(f"{failure}; all files put back" + (f" (backup {folder})" if folder else ""), 1)
     extra = f"; {len(todo)} other hook(s) refreshed: {', '.join(i['name'] for i in todo)}" if todo else ""
-    return f"PASS the guard is installed and refuses host npm ci{extra}" + (f" (backup {folder})" if folder else " (nothing needed changing)")
+    return f"PASS the guard is installed and refuses host npm ci{extra}" + (f" (backup {folder})" if folder else " (nothing needed changing)") + warn
 
 
 def uninstall(home, dry):
@@ -529,6 +558,7 @@ def main(argv=None):
     ap.add_argument("--corpus-root", default=os.path.join(here, ".."), help="the global/.claude folder whose guards the guard corpus is run against "
                     "before anything is installed (default: the folder this script is in)")
     ap.add_argument("--uninstall", action="store_true", help="the off switch: remove the entry, then the file")
+    ap.add_argument("--require-current-hooks", action="store_true", help="FAIL (nothing changed) when the other-hooks step is skipped because the checkout is not at origin/main")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     home = os.path.abspath(os.path.expanduser(a.home))
@@ -561,7 +591,7 @@ def main(argv=None):
             corpus_gate(corpus_root)
             if file_sha256(a.source) != source_sha:
                 raise Stop("the hook changed while the guard corpus ran; run the install again")
-        line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo)
+        line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo, a.require_current_hooks)
     except Stop as e:
         print(f"FAIL {e}")
         return e.code
