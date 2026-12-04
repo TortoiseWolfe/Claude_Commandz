@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Lane merge: the one narrow merge a lane may run. Checks everything, squash-merges one pull request, writes the roll-up line. No model.
 
-  python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO            check everything, then squash-merge, then write the roll-up line
-  python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO --check    check everything and print the verdict; merge nothing, write nothing
+  python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO            check everything, then squash-merge, then write the roll-up line
+  python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO --check    check everything and print the verdict; merge nothing, write nothing
 
 This exact form is the only one the permission allow rule covers, and the file refuses to run without -I (isolated mode).
 It loads merge_gate.py from its own folder by path, never from the current folder or PYTHONPATH.
@@ -28,7 +28,8 @@ What it cannot see: a known non-test job passes on its green badge alone, and so
 After the merge it re-reads the pull request, and only then appends one line to <state dir>/merge-rollup-YYYY-MM-DD.md.
 Exit codes: 0 = merged (or, with --check, would merge); 1 = refused or not confirmed.
 Fixed in the file, never read from the environment: the gh program (gh on the PATH), the two lists
-(~/.config/afa/own-review-repos.txt and ~/.config/afa/merge-repos.txt) and the state folder (~/.claude/state). The tests load
+(/usr/local/lib/afa-merge/own-review-repos.txt and merge-repos.txt when that root-owned folder exists, else
+~/.config/afa/own-review-repos.txt and ~/.config/afa/merge-repos.txt) and the state folder (~/.claude/state). The tests load
 this file as a module and set those four names. MERGE_GATE_NOW pins only the time printed in the roll-up line.
 """
 import argparse
@@ -56,7 +57,8 @@ def _load_beside(name):
 
 merge_gate = _load_beside("merge_gate")
 
-RUN_FORM = "python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO"
+LOCK_DIR = "/usr/local/lib/afa-merge"
+RUN_FORM = "python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO"
 
 FIELDS = "number,title,state,mergeable,mergeCommit,statusCheckRollup,url,isDraft,headRefOid,baseRefName"
 REPO_RX = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -64,8 +66,11 @@ REPO_RX = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Fixed on purpose: nothing in the environment can point this script at another gh, another list or another state folder.
 # The tests load this file as a module and set these four names; running the file itself always uses the values below.
 GH_PROGRAM = "gh"
-OWN_REVIEW_PATH = "~/.config/afa/own-review-repos.txt"
-MERGE_REPOS_PATH = "~/.config/afa/merge-repos.txt"
+# The root-owned folder LOCK_DIR (issue 474) holds the two lists and this script once a person has locked them; with no such
+# folder at import the old home-folder paths stay in use. There is no environment variable for the folder.
+_LOCKED = os.path.isdir(LOCK_DIR)
+OWN_REVIEW_PATH = LOCK_DIR + "/own-review-repos.txt" if _LOCKED else "~/.config/afa/own-review-repos.txt"
+MERGE_REPOS_PATH = LOCK_DIR + "/merge-repos.txt" if _LOCKED else "~/.config/afa/merge-repos.txt"
 STATE_DIR = "~/.claude/state"
 
 

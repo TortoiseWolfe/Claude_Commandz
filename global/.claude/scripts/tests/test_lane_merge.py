@@ -619,7 +619,7 @@ class NoWayAround(Base):
     def test_it_refuses_to_run_without_the_isolated_flag(self):
         r = subprocess.run([sys.executable, TOOL, "51", "-R", REPO], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("python3 -I ~/.claude/scripts/lane_merge.py <n> -R OWNER/REPO", r.stdout)
+        self.assertIn("python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO", r.stdout)
         self.assertEqual(len(r.stdout.strip().splitlines()), 1)
 
     def test_a_shadow_module_in_the_folder_or_on_pythonpath_is_never_imported(self):

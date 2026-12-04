@@ -33,7 +33,9 @@ import shlex
 import subprocess
 import sys
 
-SCRIPTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+LOCK_DIR = "/usr/local/lib/afa-merge"  # root-owned folder (issue 474); holds sound_yes.py once locked, else the scripts folder beside the hooks
+SCRIPTS = (LOCK_DIR if os.path.isdir(LOCK_DIR)
+           else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 HOME = os.path.expanduser("~")
 
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
@@ -87,8 +89,9 @@ def load_library():
         spec.loader.exec_module(mod)
         return mod
     except Exception as e:
-        raise Refuse("sound_yes.py could not be loaded from %s (%s), so a sound change cannot be checked; install it "
-                     "(cp global/.claude/scripts/sound_yes.py ~/.claude/scripts/)." % (SCRIPTS, type(e).__name__))
+        raise Refuse("sound_yes.py could not be loaded from %s (%s), so a sound change cannot be checked; a person installs it "
+                     "(sudo install -m 755 global/.claude/scripts/sound_yes.py /usr/local/lib/afa-merge/ once that folder exists, "
+                     "else cp it to ~/.claude/scripts/)." % (SCRIPTS, type(e).__name__))
 
 
 def expand(text):

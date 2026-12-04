@@ -58,7 +58,10 @@ RULE = "always Docker first! for all our projects"
 # while lane_merge.py's own gate and the PreToolUse guards still run). The string is literal, tilde and all: Claude Code matches a
 # Bash rule against the whole command text with "*" as any text and does not expand "~" or normalize the path, so it is the
 # one command form a lane types. -I makes python ignore the current folder and PYTHON variables; lane_merge.py refuses without it.
-ALLOW_RULE = "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)"
+# The script now runs from a root-owned folder that a person fills with sudo (issue 474), so a session cannot rewrite it.
+LOCK_DIR = "/usr/local/lib/afa-merge"
+ALLOW_RULE = "Bash(python3 -I /usr/local/lib/afa-merge/lane_merge.py *)"
+OLD_ALLOW_RULE = "Bash(python3 -I ~/.claude/scripts/lane_merge.py *)"  # the home-folder form the install replaces and uninstall also removes
 PLACEHOLDER_RE = re.compile(rb"@example\.(?:com|org|net)|REDACTED|<redacted|PLACEHOLDER", re.I)
 
 
@@ -406,11 +409,16 @@ def install(home, source, dry, hooks_src=None, repo=None):
     rule = ALLOW_RULE
     added = add_entry(new_settings)
     rule_added = add_allow(new_settings, rule)
-    added = added or rule_added
+    old_removed = remove_allow(new_settings, OLD_ALLOW_RULE)
+    added = added or rule_added or old_removed
     copy_needed = hook_before != src
     print(f"hook file:      {'copy to ' + hook if copy_needed else 'already current at ' + hook}")
     print(f"settings entry: {'add to ' + settings_path if added else 'already registered in ' + settings_path}")
     print(f"allow rule:     {'add ' + rule if rule_added else 'already allowed: ' + rule}")
+    if old_removed:
+        print(f"old rule:       remove {OLD_ALLOW_RULE}")
+    if not os.path.isfile(os.path.join(LOCK_DIR, "lane_merge.py")):
+        print(f"note:           {LOCK_DIR}/lane_merge.py is not installed yet; merges stop until a person installs it (lock-steps)")
     todo, notes = plan_hooks(home, hooks_src, repo)
     for item in todo:
         print(f"other hook:     refresh {item['live']} from the repo copy")
@@ -463,7 +471,8 @@ def uninstall(home, dry):
     rule = ALLOW_RULE
     removed = remove_entry(new_settings)
     rule_removed = remove_allow(new_settings, rule)
-    removed = removed or rule_removed
+    old_removed = remove_allow(new_settings, OLD_ALLOW_RULE)
+    removed = removed or rule_removed or old_removed
     print(f"settings entry: {'remove from ' + settings_path if removed else 'not registered in ' + settings_path}")
     print(f"allow rule:     {'remove ' + rule if rule_removed else 'not present: ' + rule}")
     print(f"hook file:      {'remove ' + hook if hook_before is not None else 'not present at ' + hook}")
@@ -478,7 +487,8 @@ def uninstall(home, dry):
         if hook_before is not None:
             os.remove(hook)
         left = parse_settings(read_bytes(settings_path), settings_path)
-        if registered(left) or rule in left.get("permissions", {}).get("allow", []) or os.path.exists(hook):
+        left_allow = left.get("permissions", {}).get("allow", [])
+        if registered(left) or rule in left_allow or OLD_ALLOW_RULE in left_allow or os.path.exists(hook):
             raise Stop("the entry or the file is still there after removal")
     except Exception as e:
         restore(hook, settings_path, hook_before, settings_before)

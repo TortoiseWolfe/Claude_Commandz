@@ -44,7 +44,9 @@ import subprocess
 import sys
 import time
 
-LIST_PATH = os.path.expanduser("~/.config/afa/own-review-repos.txt")
+LOCK_DIR = "/usr/local/lib/afa-merge"  # root-owned folder (issue 474); used when it exists at import, else the old home path
+LIST_PATH = (LOCK_DIR + "/own-review-repos.txt" if os.path.isdir(LOCK_DIR)
+             else os.path.expanduser("~/.config/afa/own-review-repos.txt"))
 HOME = os.path.expanduser("~")
 MAX_FOLDERS = 8
 STARTED = time.monotonic()
