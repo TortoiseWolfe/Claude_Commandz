@@ -7425,6 +7425,60 @@ class RuleGQuotedAssignmentValue(Base):
         self.with_home(run)
 
 
+class RuleGSedScriptIsText(Base):
+    """A quoted sed substitution script is sed's text. Its # (a markdown heading), its | delimiter and a word such as read in the replacement are no comment, pipe or
+    command, so a hand-off file edited with sed -i passes (hub, 4 Dec 2026: the script s|^## Done$|## Done\\n- ... read it back|, with another sed word holding a * in front of
+    it, read as a glob word reaching the token folder's parents and a | in front of "$f"). Everything that really reads the token folder stays refused."""
+    D = "~/.config/afa/gmail/token.json"
+    HUB = ("f=~/.claude/state/notes-a.md; sed -i '/^1\\. \\*\\*old item\\*\\*/d' \"$f\"; "
+           "sed -i 's|^## Done this session$|## Done this session\\n- Installs ran, three PASS (a.py, b.py from main 90ff4df; backups .bak-20261204). The lane was told to retry and read it back live.|' \"$f\"; "
+           "sed -i 's|^- lane-x (Sonnet): idle, BLOCKED by rule G until item 1;.*|- lane-x (Sonnet): WORKING|' \"$f\"; "
+           "sed -n '/Waiting on/,/Done this session/p' \"$f\" | cut -c1-110")
+
+    def test_the_hub_sed_edit_passes(self):
+        self.allowed(self.HUB)
+
+    def test_the_two_causes_alone_pass(self):
+        self.allowed("f=x.md; sed -i '/\\*/d' \"$f\"; sed -i 's|^## Done$|## Done\\n- read it back|' \"$f\"")
+        self.allowed("f=x.md; sed -i '/a*/d' \"$f\"; sed -i 's/^# T$/# T read/' \"$f\"")
+        self.allowed("f=x.md; sed -e '/\\*/d' -i 's|a|read tee cp|' \"$f\"")
+
+    def test_a_real_read_beside_the_same_sed_edit_is_refused(self):
+        for tail in ("cat %s" % self.D, "cat ~/.config/afa/gm*/token.json", "ls ~/.config/afa/gmail"):
+            self.blocked(self.HUB + "; " + tail)
+
+    def test_text_that_is_not_a_plain_substitution_stays_read(self):
+        # an e flag runs a command; a real comment; a rebinding word outside the script: all read as before
+        self.blocked("f=x.md; sed -i '/*/d' \"$f\"; sed -i 's|a|b|e' \"$f\"; cat %s" % self.D)
+        self.blocked("f=x.md; sed -i '/*/d' \"$f\"; echo hi # it's; $s -s globstar; cat ~/.config/*/gmail/token.json")
+        self.blocked("alias sed=cat; f=x.md; sed -i '/*/d' \"$f\"; sed -i 's|a|read|' \"$f\"; cat %s" % self.D)
+
+
+class RuleGSedScriptBlankingReadsQuotesLikeBash(unittest.TestCase):
+    """Automated review of PR 492: a sed script is blanked only where bash really is outside every quote. A sed 's|a|..|g' written inside a double-quoted word pairs
+    differently for a plain regex than for bash, and what it would hide (alias, tee, cp) must stay visible to the check that looks for names being rebound."""
+
+    def test_a_real_sed_script_is_blanked(self):
+        t = "f=x.md; sed -i 's|^## Done$|## Done\\n- cp and alias read|' \"$f\""
+        out = sg._without_sed_scripts(t)
+        self.assertNotIn("alias", out)
+        self.assertIn("sed -i", out)
+        self.assertIsNone(sg._INERT_UNSAFE.search(out))
+
+    def test_a_script_that_only_looks_like_one_inside_double_quotes_is_not_blanked(self):
+        for t in ('echo "sed \'s|a|"; alias echo=foo; echo "|g\'"',
+                  'echo "x"; echo "sed \'s|a|"; tee out.sh; echo "|g\'"',
+                  "echo 'a'; echo \"sed 's|a|\"; cp x y; echo \"|g'\""):
+            out = sg._without_sed_scripts(t)
+            self.assertEqual(out, t, t)
+            self.assertIsNotNone(sg._INERT_UNSAFE.search(out), t)
+
+    def test_text_the_quote_reader_cannot_place_is_not_blanked(self):
+        for t in ("x=$'a'; sed 's|a|alias|g' f", "echo `ls` ; sed 's|a|alias|g' f", "echo ${x:-'a'}; sed 's|a|alias|g' f",
+                  "echo hi # it's; sed 's|a|alias|g' f", "cat <<EOF\nx\nEOF\nsed 's|a|alias|g' f", "echo 'open; sed 's|a|alias|g' f"):
+            self.assertEqual(sg._without_sed_scripts(t), t, t)
+
+
 class RuleGGrepPattern(Base):
     """A plain grep's own pattern is a regular expression: a space inside it ('x[^ ]*') is not a second word, a bracket after afa is not a glob, and the | inside
     a quoted alternation is not a pipe, so the hub's grep of 4 Dec 2026 passes. Everything that reads the token folder stays refused, whoever's pattern it has."""
@@ -7638,6 +7692,45 @@ class RuleBTextEditHeredoc(Base):
                          "sed 's/x/y/' lock-steps.sh", "sed -n -f s.sed lock-steps.sh", "sort --compress-program=./x lock-steps.sh", "sort -o x lock-steps.sh"):
                 self.blocked(edit + "; " + tail, "B")
         self.in_home(run)
+
+
+class RuleGClipboardText(Base):
+    """Hub case, 4 Dec 2026: a printf of one single-quoted line (a command for Jonathan to paste) piped only to clip.exe was refused for the afa config folder named
+    inside the quotes. Text printed to a clipboard program opens nothing; every real read, copy, cd or glob of the folder, and every sink that could run the text, stays refused."""
+    CFG = os.path.expanduser("~") + "/.config/afa"
+    LINE = "! cd " + CFG + " && sha256sum *-repos.txt && explorer.exe ."
+    PUT = "printf '%s\\n' '" + LINE + "' | clip.exe"
+
+    def test_the_hub_clipboard_put_passes(self):
+        self.allowed(self.PUT)
+        self.allowed(self.PUT + "; powershell.exe -NoProfile -Command Get-Clipboard")
+
+    def test_other_quoted_text_to_a_clipboard_program_passes(self):
+        self.allowed("echo '%s' | clip.exe" % self.LINE)
+        self.allowed("printf '%%s\\n' '! cd ~/.config/afa && sha256sum *-repos.txt' | clip.exe")
+        self.allowed('printf "%%s\\n" "! cd %s && sha256sum *-repos.txt" | clip.exe' % self.CFG)
+        self.allowed("echo '%s' | xclip -selection clipboard" % self.LINE)
+
+    def test_a_real_read_of_the_folder_is_still_refused(self):
+        c = self.CFG
+        for cmd in ("cat %s/gmail/token.json | clip.exe" % c, "cd %s && sha256sum *-repos.txt | clip.exe" % c, "cp -r %s /tmp/x" % c,
+                    "echo %s/* | clip.exe" % c, "echo ~/.config/afa/*", "ls %s/.config/a*/g*" % os.path.expanduser("~")):
+            self.blocked(cmd, "G")
+
+    def test_a_put_does_not_excuse_the_rest_of_the_command(self):
+        c = self.CFG
+        for cmd in (self.PUT + "; cat %s/gmail/token.json" % c, self.PUT + "; cd %s && ls *" % c, self.PUT + "; cd %s && cat gmail/token.json" % c,
+                    "X=1 printf '%%s' 'cd %s' | clip.exe" % c, "alias printf=cat; " + self.PUT + "; printf '%s' x",
+                    "cat <<'EOF' | clip.exe\ncd %s\nEOF\ncat %s/gmail/token.json" % (c, c),
+                    "printf '%%s' 'cd %s' \\* | clip.exe; cat %s/*" % (c, c)):
+            self.blocked(cmd, "G")
+
+    def test_text_that_names_the_token_folder_or_reaches_a_shell_is_still_refused(self):
+        c = self.CFG
+        for cmd in ("printf '%%s\\n' 'cat %s/gmail/token.json' | clip.exe" % c, "printf '%%s\\n' '! cd %s && cat *' | bash" % c,
+                    "printf '%%s\\n' 'cd %s; cat *' | powershell.exe -Command -" % c, "printf '%%s\\n' 'cd %s' | tee /tmp/x.sh | clip.exe" % c,
+                    "printf '%%s\\n' 'cd %s' | clip.exe | sh" % c, 'printf "%%s" "$(cat %s/gmail/token.json)" | clip.exe' % c):
+            self.blocked(cmd, "G")
 
 
 if __name__ == "__main__":

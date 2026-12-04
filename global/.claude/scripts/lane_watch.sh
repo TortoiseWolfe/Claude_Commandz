@@ -46,6 +46,8 @@
 #   - a grant or contest date needs the hub (check_deadlines: hub_digest.py --deadlines-check reads ~/repos/hub/deadlines.tsv; a row wakes the hub once per tier
 #     (7 days while nobody owns it, then 2 days, the day before, today, passed), once more when it is inside 48 hours and unowned, and every 30 minutes
 #     while a step of Jonathan's is under 3 hours away; "deadline: <id> <tier> due <when>: <owned|UNOWNED|NEEDS JONATHAN NOW>: <next step>")
+#   - the Docker engine has been down for 30 minutes (check_docker: docker_down_watch.py --check probes the engine at most every 2 minutes and prints one
+#     "docker: ..." line per outage; Claude_Commandz issue 213)
 #   - the weekly budget reading failed (check_calibrate: usage_calibrate.js wrote ok:false to usage-calibrate-status.json; named once per distinct failure)
 #   - a lane has cost over $LANE_SPEND_LIMIT (default 25) dollars of API-equivalent spend today (lane_spend.py, from the usage ledger),
 #     once per lane per day. 21 Oct: $303 went in one day, $85 on one mail lane redrafting a reply, and nothing said so until night.
@@ -99,7 +101,7 @@
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
-# client-talk, note, check-passed, heartbeat, deadline (other for a line the table does not know). A false wake is counted with
+# client-talk, note, check-passed, heartbeat, deadline, docker (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
 # A watcher parses what it reads: no child of it may send long output to a file (big_output.py reads this).
@@ -126,7 +128,8 @@ wake_code() {
     bridge) echo bridge ;;           outbox) echo outbox ;;           undelivered) echo undelivered ;;
     ask-open) echo ask-open ;;       ask-openclaw) echo ask-openclaw ;; budget) echo budget-reading ;;
     talk) echo client-talk ;;        note) echo note ;;               check) echo check-passed ;;
-    heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       *) echo other ;;
+    heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       docker) echo docker ;;
+    *) echo other ;;
   esac
 }
 # wake_classify <first output line>: prints "<code> <lane or ->".
@@ -168,6 +171,7 @@ wake_classify() {
     "check passed: "*) kind=check ;;
     "heartbeat: "*) kind=heartbeat ;;
     "deadline: "*) kind=deadline; re='^deadline: ([^ ]+) ' ;;
+    "docker: "*) kind=docker ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1571,9 +1575,22 @@ check_deadlines() {
   printf '%s\n' "$d"
   wake_exit
 }
+# The Docker engine has been down for 30 minutes (Claude_Commandz issue 213). A stopped engine makes every containerised check fail quietly and nobody
+# finds out until a lane needs one. docker_down_watch.py --check probes at most every two minutes, keeps its own state file, and prints one
+# "docker: ..." line per outage once the engine has been down 30 minutes. A missing or broken script is silent: it never stops the poll.
+docker_watch_py="${DOCKER_DOWN_WATCH_PY:-$_lw_dir/docker_down_watch.py}"
+check_docker() {
+  local d
+  [ -f "$docker_watch_py" ] || return 0
+  d=$(timeout 30 python3 -I "$docker_watch_py" --check 2>/dev/null | grep '^docker: ') || return 0
+  [ -n "$d" ] || return 0
+  printf '%s\n' "$d"
+  wake_exit
+}
 check_bridge
 check_calibrate
 check_deadlines
+check_docker
 check_outbox
 check_undelivered
 check_open_questions
@@ -1596,6 +1613,7 @@ while :; do
   check_bridge
   check_calibrate
   check_deadlines
+  check_docker
   check_outbox
   check_undelivered
   check_open_questions
