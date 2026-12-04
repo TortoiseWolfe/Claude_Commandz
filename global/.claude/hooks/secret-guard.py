@@ -538,6 +538,75 @@ def gmail_segment_ok(seg, whole=""):
     return False
 
 
+_FIND_NEVER_OK = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete|files0-from|mindepth|follow|H|L|D\w*|O\d*)$")
+_FIND_PATH_ARG = re.compile(r"^-(?:i?name|i?path|i?wholename|i?regex|i?lname|regextype|type|xtype|user|group|perm|size|[acm](?:time|min)|newer\w*|samefile|printf)$")
+_FIND_CONSUMERS = frozenset({"sort", "uniq", "head", "tail", "wc", "cut", "tr"})  # print or count the names they are given and never open one
+
+
+def _shallow_find_ok(segs, ops, k, cmd):
+    """Hub job 1335 (b), 4 Dec 2026: segment k is one plain find over a parent of the mail token's folder (the afa folder, the config folder, home) that goes at most one
+    level deep and has no action. It prints the names of that folder's own children and never enters the token folder or opens a file. So it is not a read of it.
+    Everything else stays refused: a start word that is the token folder, below it, a glob, a variable or a symlink to it (every start word is resolved); no -maxdepth, a
+    -maxdepth above 1 or given twice; any action that runs, deletes or writes (-exec, -execdir, -ok, -okdir, -delete, -fprint*, -fls, -files0-from); -L, -H, -follow
+    and -mindepth; a $, backtick, redirect, heredoc or process substitution anywhere in the command (a name this prints could be used by the rest of it); and an output that
+    feeds anything but sort, uniq, head, tail, wc, cut and tr, because a name printed here (the folder's own name) opens the folder as soon as a later command uses it."""
+    if re.search(r"[$`<>]|\n", cmd):
+        return False
+    try:
+        words = shlex.split(segs[k], posix=True)
+    except ValueError:
+        return False
+    if len(words) < 2 or words[0] != "find":
+        return False
+    folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
+    i, starts = 1, []
+    while i < len(words) and not words[i].startswith(("-", "(", "!")):
+        starts.append(words[i])
+        i += 1
+    if not starts or any(GMAIL_GLOB.search(w) or "\\" in w for w in starts):
+        return False
+    for w in starts:
+        real = os.path.realpath(os.path.expanduser(w))
+        if real == folder or real.startswith(folder + os.sep) or not folder.startswith(real.rstrip(os.sep) + os.sep):
+            return False  # the folder, below it, or a place that is not a parent of it
+    depth, rest, j = [], words[i:], 0
+    while j < len(rest):
+        w = rest[j]
+        if _FIND_NEVER_OK.match(w):
+            return False
+        if w == "-maxdepth":
+            if j + 1 >= len(rest) or rest[j + 1] not in ("0", "1"):
+                return False
+            depth.append(rest[j + 1])
+            j += 2
+            continue
+        if _FIND_PATH_ARG.match(w) and j + 1 < len(rest):
+            arg = rest[j + 1]
+            if "/" in arg or arg.startswith("~"):
+                real = os.path.realpath(os.path.expanduser(arg))
+                if real == folder or real.startswith(folder + os.sep):
+                    return False
+            j += 2
+            continue
+        if "/" in w or w.startswith("~"):  # any other path word is judged like a start word
+            real = os.path.realpath(os.path.expanduser(w))
+            if real == folder or real.startswith(folder + os.sep) or GMAIL_GLOB.search(w):
+                return False
+        j += 1
+    if len(depth) != 1:
+        return False
+    n = k + 1
+    while n < len(segs) and ops[n] == "|" and segs[n].strip():  # "||" leaves an empty segment between: that counts as feeding too
+        try:
+            nxt = shlex.split(segs[n], posix=True)
+        except ValueError:
+            return False
+        if not nxt or nxt[0] not in _FIND_CONSUMERS:
+            return False
+        n += 1
+    return not (n < len(segs) and ops[n] == "|")
+
+
 # Claude_Commandz issue 238: Python's glob does not expand what bash expands before it globs: brace lists ({c,x}, {1..3}) and POSIX classes
 # ([[:alpha:]]). bash_glob does both, bounded, and yields None (the caller refuses) for any form it does not understand.
 POSIX_CLASSES = {"alpha": "a-zA-Z", "digit": "0-9", "alnum": "a-zA-Z0-9", "lower": "a-z", "upper": "A-Z", "xdigit": "0-9a-fA-F",
@@ -4955,6 +5024,71 @@ _WRITES_FILE = re.compile(r">|(?<![\w.-])(?:tee|cp|mv|dd|install|ln|truncate|rsy
                           r"|(?<![\w.-])sed\b[^;&|\n]*\s-[A-Za-z]*i|(?<![\w.-])(?:curl|wget)\b[^;&|\n]*\s(?:-[A-Za-z]*[oOcDK]|--(?:output|output-document|dump-header|cookie-jar|config|trace|trace-ascii)\b)")
 
 
+_DOTENV_LINE = re.compile(r"(?:export[ \t]+)?([A-Z][A-Z0-9_]*)=(.*)")
+_DOTENV_NAME_REFUSED = re.compile(r"BASH.*|LD_.*|PATH|IFS|HOME|PWD|OLDPWD|CDPATH|GLOBIGNORE|SHELLOPTS|ENV|PS[1-4]|PROMPT_COMMAND|TMPDIR|POSIXLY_CORRECT|SHELL|USER|FUNCNEST|MAIL.*|TIMEFORMAT|FIGNORE|HISTFILE.*|LANG|LC_.*|TERM.*")
+_DOTENV_VALUE_REFUSED = re.compile(r"afa|gmail|config|token|file:|\.\.", re.I)
+
+
+def _plain_dotenv(path):
+    """True when the file at path holds only blank lines, # comment lines and one-line NAME=value assignments that bash would run as plain text. Review of the 4 Dec 2026 change
+    (a dot-source is trusted only for what is on disk): a dotenv file is shell code, so a cd, a shopt, an alias, a function, a $( ) or a $VAR in it, or a variable that holds a
+    path or a name of the token folder (HOME, IFS, PATH and the shell's own names too), would carry a read of the folder past a command that never names it. So every line must be
+    NAME=value with an upper-case name that is not one of the shell's own, and a value that is one unquoted word of plain characters, or one quoted string with no quote, $, backtick
+    or backslash in it; the value must not start with / ~ or a dot and must not hold afa, gmail, config, token, file: or ..; and the file must be small. Values are never printed."""
+    try:
+        if os.path.getsize(path) > 65536:
+            return False
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except (OSError, ValueError):
+        return False
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = _DOTENV_LINE.fullmatch(s)
+        if not m or _DOTENV_NAME_REFUSED.fullmatch(m.group(1)):
+            return False
+        v = m.group(2)
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+            if re.search(r"[\"'$`\\\n]", v):
+                return False
+        elif not re.fullmatch(r"[A-Za-z0-9_@%+,=:./-]*", v):
+            return False
+        if v.startswith(("/", "~", ".")) or _DOTENV_VALUE_REFUSED.search(v):
+            return False
+    return True
+
+
+_CURL_FLAGS_OK = frozenset({"-s", "-S", "-sS", "-Ss", "-f", "-sf", "-fs", "-fsS", "-sSf", "-L", "-sL", "-sSL", "-sSLf", "-i", "-I", "-k", "-v", "-g", "-G", "-m", "--max-time", "--connect-timeout",
+                            "-X", "-H", "--header", "-w", "--write-out", "-d", "--data", "--data-raw", "--json", "--silent", "--show-error", "--fail", "--location", "--head",
+                            "--insecure", "--globoff", "--get", "-o", "--output"})
+
+
+def _curl_plain(cmd):
+    """True when every curl in cmd takes only flags from _CURL_FLAGS_OK (no -T, -K, -F, -b, --config, --cert and the like, which read a file) and no word of it holds @ (the
+    curl @file form) or file:, and -o only to /dev/null. Review of the 4 Dec 2026 change: curl is on the safe-command list only in this shape."""
+    for seg in split_segments(cmd):
+        if not re.search(r"(?<![\w.-])curl(?![\w-])", seg):
+            continue
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return False
+        if "curl" not in words:
+            return False
+        args = words[words.index("curl") + 1:]
+        for k, w in enumerate(args):
+            if "@" in w or "file:" in w.lower():
+                return False
+            if w.startswith("-") and w not in _CURL_FLAGS_OK:
+                return False
+            if w in ("-o", "--output") and (k + 1 >= len(args) or args[k + 1] != "/dev/null"):
+                return False
+    return True
+
+
 def _runs_string(cmd):
     """True when cmd holds a word that bash reads a quoted string with as code (_RUNS_STRING), not counting a dot or source of one plain existing dotenv file."""
     if not _RUNS_STRING.search(cmd):
@@ -4974,7 +5108,8 @@ def _runs_string(cmd):
         return True
     for m in sources:
         path = os.path.realpath(os.path.expanduser(m.group(1)))
-        if not _ENV_NAME.fullmatch(os.path.basename(m.group(1))) or not os.path.isfile(path) or path.startswith(("/dev/", "/proc/", "/sys/")):
+        if (not _ENV_NAME.fullmatch(os.path.basename(m.group(1))) or not os.path.isfile(path) or path.startswith(("/dev/", "/proc/", "/sys/"))
+                or not _plain_dotenv(path)):
             return True
     rest = _ENV_SOURCE.sub(" ", cmd)
     for _ in range(3):  # uniq -c, grep -c, sort -c, wc -c, head -c, tail -c, cut -c, ls -c, tr -c count or select; they run no string (the -c of bash -c is a shell name's own flag)
@@ -5197,7 +5332,8 @@ def _quote_reading(cmd):
     # automated review of PR 317, fail closed: a quoted $ is read as safe from a glob only when every command in the text is a plain word on a short list of tools that
     # never read a string they are handed as shell code, or a function the text defines itself (name() or function name); any other word (a variable, a path, an
     # interpreter, a wrapper, a shell, a tool not named here) leaves every $ unprotected and the neutral echo text unchanged, as before
-    if (defined and re.search(r"(?<![\w.-])unset(?![\w-])", cmd)) or not all(commands) or _TOOL_RUNS_CODE.search(cmd) or _TIMEOUT_RUNS_OTHER.search(cmd) or (_SED.search(cmd) and _SED_RUNS.search(cmd)):
+    if ((defined and re.search(r"(?<![\w.-])unset(?![\w-])", cmd)) or not all(commands) or _TOOL_RUNS_CODE.search(cmd) or _TIMEOUT_RUNS_OTHER.search(cmd) or (_SED.search(cmd) and _SED_RUNS.search(cmd))
+            or (re.search(r"(?<![\w.-])curl(?![\w-])", cmd) and not _curl_plain(cmd))):  # curl reads a file for @name, -T, -K, -F, -b and the like (review of the 4 Dec 2026 change)
         return None
     protected, neutral = "".join(out), "".join(neut)
     return (protected, neutral) if len(protected) == n == len(neutral) else None
@@ -6002,7 +6138,8 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         printed_text = printed_text or text_only
         if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(glob_norm)
                 or not text_only and (GMAIL_CD_CONFIG.search(glob_norm)
-                                      or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok))) and not gmail_segment_ok(seg, cmd):
+                                      or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok))) and not gmail_segment_ok(seg, cmd) \
+                and not (not after_cd and _shallow_find_ok(segs_all, ops_all, k, cmd)):
             return "folder"
         after_cd = after_cd or _is_cd_segment(seg)
     # (when no detector of a rebound name fires once a plain grep's single-quoted patterns are taken out (grep_ok), the command is read without them
