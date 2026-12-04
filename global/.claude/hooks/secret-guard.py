@@ -1428,7 +1428,18 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         words = shlex.split(seg, posix=True)
     except ValueError:
         if not tolerant:
-            return True  # a segment that can't be split can't be checked
+            # Hub refusal 24 (4 Dec 2026, a scaffolding command: cd ~/repos/x && ..., then a line "# gitignore: grimglow's minus the sections"): a comment with a lone
+            # apostrophe can't be split as shell, but bash never parses it. When everything in front of the segment's first word-start # splits cleanly (so that # is outside
+            # every quote, a real comment), the segment is read as an interpreter's row is: cut at every # and quote, each piece still checked as a path. Any other
+            # segment that can't be split can't be checked and is refused.
+            hash_at = re.search(r"(?:^|(?<=\s))#", seg)
+            try:
+                if hash_at is None:
+                    raise ValueError
+                shlex.split(seg[:hash_at.start()], posix=True)
+            except ValueError:
+                return True  # a segment that can't be split can't be checked
+            tolerant = True
         words = []
         # a row with a lone apostrophe, usually in a trailing comment: split what comes before each # or quote that could start the unsplittable
         # part, so a quoted glob in front (cat ~/.?on"f"ig/a?a/g?ail/token.json # it's) is still read as the shell reads it

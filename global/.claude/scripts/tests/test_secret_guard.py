@@ -7897,6 +7897,53 @@ class RuleGTestCommandInSubstitution(Base):
         self.run_in(run)
 
 
+class RuleGCommentWithApostrophe(Base):
+    """Hub refusal 24, 4 Dec 2026 (a scaffolding command: `cd ~/repos/x && ...`, then a comment line `# gitignore: grimglow's minus the sections`). A comment with a
+    lone apostrophe can't be split as shell, and a segment that can't be split is refused after a cd. Bash never parses a comment, so when everything in front of the
+    segment's first word-start # splits cleanly, the segment is read the way an interpreter's row is (cut at every # and quote, each piece still checked as a path). A
+    segment with no such #, or with an unsplittable part in front of it, is still refused, and so is every real read of the folder written after or around a comment."""
+    SCAFFOLD = ("cd ~/repos/x && mkdir -p .github scripts && sed -e '/^\\*\\.blend /d' ~/repos/y/.gitattributes > .gitattributes && cat >> .gitattributes <<'EOF'\n"
+                "*.sh text eol=lf\nEOF\n"
+                "grep -n \"blend\\|ps1\" .gitattributes; sed -n '/Source code/,$p' .gitattributes | head -30\n"
+                "# gitignore: grimglow's minus the grimglow-only sections\n"
+                "sed -e '/^# Claude/,/^\\.claude/d' ~/repos/y/.gitignore > .gitignore")
+
+    def run_in(self, fn):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                fn()
+
+    def test_the_refused_call_passes(self):
+        self.run_in(lambda: self.allowed(self.SCAFFOLD))
+
+    def test_a_comment_with_an_apostrophe_after_a_cd_passes(self):
+        def run():
+            self.allowed("cd ~/repos/x && ls\n# it's a note")
+            self.allowed("cd ~/repos/x && ls # it's a note")
+        self.run_in(run)
+
+    def test_what_is_not_a_comment_still_refuses(self):
+        def run():
+            self.blocked("cd ~/repos/x && echo it's", "G")  # a lone apostrophe in a word, no comment
+            self.blocked("cd ~/repos/x && echo a#b it's", "G")  # a # inside a word starts no comment
+            self.blocked("cd ~/repos/x && echo 'a #b' it's", "G")  # a # inside quotes starts no comment
+        self.run_in(run)
+
+    def test_a_read_of_the_folder_around_a_comment_still_refuses(self):
+        def run():
+            self.blocked("cd ~/repos/x && ls # it's ~/.?onfig/a?a/g?ail/token.json", "G")
+            self.blocked("cd ~/repos/x && cat ~/.?on\"f\"ig/a?a/g?ail/token.json # it's", "G")
+            self.blocked("cd ~/repos/x\n# it's a note \\\ncat ~/.?onfig/a?a/g?ail/token.json", "G")  # a backslash joins the next line to the comment
+            self.blocked("cd ~/repos/x && ls\n# it's\ncat ~/.config/afa/gmail/token.json", "G")
+            self.blocked("cd ~/.config/afa && cat gmail/token.json # it's", "G")
+            self.blocked("cd ~/.config && cat afa/gmail/token.json # it's", "G")
+            self.blocked("cd ~/.config/afa\n# it's\ncat gmail/token.json", "G")
+            self.blocked("cd ~/.config\n# it's\ncat a?a/g?ail/token.json", "G")
+            self.blocked("cd ~/.config/afa\n# it's\ncp -r . /tmp/x", "G")
+            self.blocked("cat ~/.config/afa/gmail/token.json # it's", "G")
+        self.run_in(run)
+
+
 class _TempHome(Base):
     """A made-up HOME: repos/Svc/.env (made-up names, no real value), a lane folder, the afa folder with a token file, and many lane notes."""
     NOTES = 788
