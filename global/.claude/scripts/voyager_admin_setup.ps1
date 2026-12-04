@@ -118,15 +118,26 @@ Write-Host 'sshd is running with the new file.'
 # 7. Lock the old setup-script folder (asks first)
 if (Test-Path 'C:\voyager-bootstrap') {
     if (Ask 'Lock C:\voyager-bootstrap to SYSTEM and Administrators (any signed-in user can write it today)') {
-        Icacls-Run @('C:\voyager-bootstrap', '/setowner', 'Administrators')
-        Icacls-Run @('C:\voyager-bootstrap', '/inheritance:r')
-        Icacls-Run @('C:\voyager-bootstrap', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
-        # Children keep their own entries (some give any signed-in user write): reset them to inherit from the locked folder, then own them.
-        Icacls-Run @('C:\voyager-bootstrap\*', '/reset', '/T', '/C')
-        Icacls-Run @('C:\voyager-bootstrap', '/setowner', 'Administrators', '/T', '/C')
-        $open = @(Get-ChildItem -LiteralPath 'C:\voyager-bootstrap' -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { (Get-Acl -LiteralPath $_.FullName).Owner -notmatch 'Administrators|SYSTEM' })
-        if ($open.Count -gt 0) { Write-Host "WARNING: $($open.Count) items under C:\voyager-bootstrap are not owned by Administrators or SYSTEM; look at them by hand" -ForegroundColor Yellow }
-        else { Write-Host 'C:\voyager-bootstrap is locked, children included.' }
+        $bs = 'C:\voyager-bootstrap'
+        # Any signed-in user can write here today, so a link or junction may sit inside it. Never let icacls follow one:
+        # every item is handled on its own with /L (the link itself, not its target), a link is never entered, and a folder is
+        # locked BEFORE its contents are listed, so nobody can swap an entry between the check and the reset.
+        if ((Get-Item -LiteralPath $bs -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-Here "$bs is itself a link or junction; look at it by hand" }
+        Icacls-Run @($bs, '/setowner', 'Administrators', '/L')
+        Icacls-Run @($bs, '/inheritance:r', '/L')
+        Icacls-Run @($bs, '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/L')
+        $script:links = @()
+        function Lock-Tree([string]$dir) {
+            foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)) {
+                Icacls-Run @($c.FullName, '/reset', '/L')                          # drop its own entries; it now inherits the locked folder's
+                Icacls-Run @($c.FullName, '/setowner', 'Administrators', '/L')
+                if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { $script:links += $c.FullName; continue }   # the link itself is locked; never entered
+                if ($c.PSIsContainer) { Lock-Tree $c.FullName }
+            }
+        }
+        Lock-Tree $bs
+        Write-Host "$bs is locked, children included."
+        if ($script:links.Count -gt 0) { Write-Host "NOTE: $($script:links.Count) links or junctions were found, locked as links and not entered; look at where they point:`n  $($script:links -join "`n  ")" -ForegroundColor Yellow }
     }
 }
 
