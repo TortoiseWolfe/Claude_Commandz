@@ -7900,8 +7900,14 @@ class RuleGShallowFind(_TempHome):
     def test_a_find_listing_piped_to_a_consumer_with_a_shortened_long_option_is_still_refused(self):
         """PR 509 review: GNU getopt takes any unique prefix of a long option, so every long option after a consumer is refused."""
         for cmd in ("find ~/.config/afa -maxdepth 1 -print0 | sort --fil=-", "find ~/.config/afa -maxdepth 1 | sort --comp=PROG",
-                    "find ~/.config/afa -maxdepth 1 -print0 | wc --f=-", "find ~/.config/afa -maxdepth 1 | sort --reverse"):
+                    "find ~/.config/afa -maxdepth 1 -print0 | wc --f=-", "find ~/.config/afa -maxdepth 1 | sort --rev", "find ~/.config/afa -maxdepth 1 | sort --reverse=x",
+                    "find ~/.config/afa -maxdepth 1 | head --lin=3", "find ~/.config/afa -maxdepth 1 | head --lines=3x", "find ~/.config/afa -maxdepth 1 | sort --reverse --fil=-"):
             self.blocked(cmd, "G")
+
+    def test_a_find_listing_piped_to_a_consumer_with_a_whole_ordering_option_passes(self):
+        """PR 509 second review: an ordinary listing sorted in reverse is not a read. Only whole words of a short list pass, never a prefix."""
+        for tail in ("sort --reverse", "sort --unique", "sort --numeric-sort | uniq --count", "head --lines=5", "wc --lines", "sort --ignore-case"):
+            self.allowed("find ~/.config/afa -maxdepth 1 | " + tail)
 
     def test_the_find_does_not_excuse_the_rest_of_the_command(self):
         f = "find ~/.config/afa -maxdepth 1 -printf '%f\\n'"

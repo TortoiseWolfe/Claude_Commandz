@@ -1534,12 +1534,14 @@ def test_a_script_run_in_the_scripts_folder_still_refuses_the_merge_scripts(home
     assert_blocked(bash(home, command, cwd=home / "notes"))
 
 
-def test_a_script_run_that_is_a_symlink_or_hard_link_to_a_merge_script_is_refused(home, scripts):
-    """PR 509 review: the symlink and hard-link refusals of plain_script_run had no test."""
-    (scripts / "linked.sh").symlink_to(scripts / "lane_merge.py")
-    os.link(scripts / "lane_merge.py", scripts / "hard.sh")
-    for name in ("linked.sh", "hard.sh"):
-        assert_blocked(bash(home, f"cd ~/.claude/scripts && ./{name} 5", cwd=home / "notes"))
+def test_a_script_run_that_is_a_symlink_is_refused(home, scripts, tmp_path):
+    """PR 509 second review: the link points at an ordinary script outside the folder, not at a merge script (the older merge-script check would refuse that one
+    first), so only plain_script_run's own symlink check stands between this command and a pass. A plain file of the folder still passes."""
+    outside = tmp_path / "ordinary.sh"
+    outside.write_text("# ordinary\n")
+    (scripts / "linked.sh").symlink_to(outside)
+    assert_blocked(bash(home, "cd ~/.claude/scripts && ./linked.sh tick", cwd=home / "notes"))
+    assert_allowed(bash(home, "cd ~/.claude/scripts && ./helper.sh tick", cwd=home / "notes"))
 
 
 @pytest.mark.parametrize("command", [

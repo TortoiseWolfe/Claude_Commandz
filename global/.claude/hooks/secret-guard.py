@@ -542,6 +542,8 @@ _FIND_NEVER_OK = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete|fi
 _FIND_PATH_ARG = re.compile(r"^-(?:i?name|i?path|i?wholename|i?regex|i?lname|regextype|type|xtype|user|group|perm|size|[acm](?:time|min)|newer\w*|samefile|printf)$")
 _FIND_CONSUMERS = frozenset({"sort", "uniq", "head", "tail", "wc", "cut", "tr"})  # print or count the names they are given and never open one
 _FIND_CONSUMER_BAD_WORD = re.compile(r"files0|^-[A-Za-z]*[oTS]|^--|[/~*?\[\]{}$`\\]")  # any long option: GNU getopt takes a unique prefix (--fil=- is --files0-from, --comp=PROG is --compress-program), so none is allowed (PR 509 review)
+_FIND_CONSUMER_LONG_OK = frozenset({"--reverse", "--unique", "--numeric-sort", "--ignore-case", "--count", "--lines"})  # whole words only, never a prefix: each only orders or counts the names
+_FIND_CONSUMER_LINES = re.compile(r"^--lines=[0-9]+$")
 
 
 def _shallow_find_ok(segs, ops, k, cmd):
@@ -604,7 +606,7 @@ def _shallow_find_ok(segs, ops, k, cmd):
             return False
         if not nxt or nxt[0] not in _FIND_CONSUMERS:
             return False
-        if any(_FIND_CONSUMER_BAD_WORD.search(w) for w in nxt[1:]):  # security review: sort or wc --files0-from opens the names it is fed; sort -o and -T write; a path or glob word names a file
+        if any(_FIND_CONSUMER_BAD_WORD.search(w) and w not in _FIND_CONSUMER_LONG_OK and not _FIND_CONSUMER_LINES.match(w) for w in nxt[1:]):  # security review: sort or wc --files0-from opens the names it is fed; sort -o and -T write; a path or glob word names a file
             return False
         n += 1
     return not (n < len(segs) and ops[n] == "|")
