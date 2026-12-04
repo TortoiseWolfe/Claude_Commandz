@@ -1496,3 +1496,39 @@ def test_brace_marking_matches_the_plain_reference(home, tmp_path):
         "print('checked 4000, differ', bad)\n"
     ))
     assert res.stdout.strip() == "checked 4000, differ 0", res.stdout[-600:] + res.stderr[-600:]
+
+
+# 4 Dec 2026, hub job: a read-only look at the hooks folder was refused as "the installed copy of list-file-guard.py".
+# The installed copy is now protected by the same allowlist as the merge scripts: readers pass, every change is refused.
+@pytest.mark.parametrize("command", [
+    "ls ~/.claude/hooks/ | grep -i reply; grep -l replyTo ~/.claude/hooks/*.py",
+    "ls ~/.claude/hooks/",
+    "cat ~/.claude/hooks/list-file-guard.py",
+    "grep -n BLOCKED ~/.claude/hooks/list-file-guard.py",
+    "head -5 $HOME/.claude/hooks/list-file-guard.py",
+    "sha256sum ~/.claude/hooks/*.py",
+    "cd ~/.claude/hooks && grep -l x *.py",
+    "python3 -I ~/.claude/hooks/list-file-guard.py",
+    "cp ~/.claude/hooks/list-file-guard.py /tmp/copy.py",
+])
+def test_the_installed_hook_may_be_read_and_run(home, command):
+    assert_allowed(bash(home, command, cwd=home / "notes"))
+
+
+@pytest.mark.parametrize("command", [
+    "rm ~/.claude/hooks/list-file-guard.py",
+    "mv ~/.claude/hooks/list-file-guard.py /tmp/x",
+    "mv /tmp/x ~/.claude/hooks/list-file-guard.py",
+    "sed -i s/a/b/ ~/.claude/hooks/list-file-guard.py",
+    "cp /tmp/x ~/.claude/hooks/list-file-guard.py",
+    "echo x > ~/.claude/hooks/list-file-guard.py",
+    "echo x | tee ~/.claude/hooks/list-file-guard.py",
+    "cd ~/.claude/hooks && rm list-file-guard.py",
+    "cd ~/.claude/hooks && rm list-file-*.py",
+    "rm ~/.claude/hooks/list-file-guard.p?",
+    "ln -sf /tmp/x ~/.claude/hooks/list-file-guard.py",
+    "chmod 000 ~/.claude/hooks/list-file-guard.py",
+    "python3 ~/.claude/hooks/list-file-guard.py",
+])
+def test_the_installed_hook_may_not_be_changed(home, command):
+    assert_blocked(bash(home, command, cwd=home / "notes"))
