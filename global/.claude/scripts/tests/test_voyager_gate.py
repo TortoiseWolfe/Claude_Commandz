@@ -94,6 +94,40 @@ def test_a_scp_without_one_plain_path_is_refused(env):
     assert gate(env[0], "session", "scp -r somewhere").returncode == 126
 
 
+def test_a_split_up_keys_file_name_is_still_seen(env):
+    p = gate(env[0], "session", "cat ~/.ssh/authorized\"\"_keys")
+    assert p.returncode == 126 and b"SSH" in p.stderr.upper()
+
+
+@pytest.mark.parametrize("opts", ["-r -t", "-d -t", "-t -S"])
+def test_scp_options_outside_the_plain_forms_are_refused(env, tmp_path, opts):
+    assert gate(env[0], "session", "scp %s %s/x" % (opts, tmp_path)).returncode == 126
+
+
+def test_scp_may_not_write_into_a_folder(env, tmp_path):
+    p = gate(env[0], "session", "scp -t %s" % tmp_path)
+    assert p.returncode == 126 and b"folder" in p.stderr
+
+
+def test_the_lists_temp_name_is_never_written_through_a_link(env, tmp_path):
+    e, _, afa = env
+    afa.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    (afa / "merge-repos.txt.incoming").symlink_to(victim)
+    assert gate(e, "lists", "put merge-list", b"a/b\n").returncode == 0
+    assert victim.read_text() == "keep"
+
+
+def test_the_lists_folder_may_not_be_a_link(env, tmp_path):
+    e, _, afa = env
+    real = tmp_path / "real"
+    real.mkdir()
+    afa.symlink_to(real)
+    assert gate(e, "lists", "put merge-list", b"a/b\n").returncode == 126
+    assert not any(real.iterdir())
+
+
 def test_lists_key_writes_the_one_named_list_and_prints_its_hash(env):
     e, _, afa = env
     body = b"example-owner/example-repo\n"

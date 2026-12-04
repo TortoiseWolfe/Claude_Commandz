@@ -63,20 +63,28 @@ def check_hooks(command):
 
 def scp_check_text(words):
     """-> a command that the guards read the way scp's server side acts, or None when this is not a scp server command."""
-    if not words or os.path.basename(words[0]) != "scp":
+    if not words or words[0] != "scp":
         return None
-    rest = words[1:]
+    # Only the plain one-path server forms pass: the program is the bare word scp, the options are -t or -f with -p and -v, and a
+    # write target is not a folder (into a folder the sender picks the file name, which the guards could not read first).
     mode = None
     paths = []
-    for w in rest:
-        if w in ("-t", "-f"):
-            mode = w
-        elif w.startswith("-") and not paths:
-            continue
+    ended = False
+    for w in words[1:]:
+        if not ended and w == "--":
+            ended = True
+        elif not ended and w.startswith("-") and len(w) > 1:
+            if not set(w[1:]) <= set("tfpv"):
+                refuse("scp option %s is not offered here" % w)
+            for c in w[1:]:
+                if c in "tf":
+                    mode = "-" + c
         else:
             paths.append(w)
     if mode is None or len(paths) != 1:
         refuse("a scp command that is not a plain single-path -t or -f")
+    if mode == "-t" and os.path.isdir(os.path.expanduser(paths[0])):
+        refuse("scp may not write into a folder; name the file")
     quoted = shlex.quote(paths[0])
     return "cp /dev/null " + quoted if mode == "-t" else "cat " + quoted
 
@@ -84,10 +92,14 @@ def scp_check_text(words):
 def session(command):
     if not command.strip():
         refuse("no command: a login shell is not offered on this key")
+    os.chdir(HOME)  # the guards are told this folder; the command must run in it too
     low = command.lower()
     if low.strip() == "sftp" or "sftp-server" in low:
         refuse("sftp is not offered; use scp -O")
-    if any(w in low for w in SELF_WORDS):
+    # A speed bump, not the wall: quotes and backslashes are dropped so a split-up name is still seen. The wall is the tower's file
+    # permissions on the keys file, the server settings and this gate (a tower step), which no command text can talk its way past.
+    flat = re.sub(r"[\\'\"]", "", low)
+    if any(w in low or w in flat for w in SELF_WORDS):
         refuse("that names the tower's SSH keys, SSH server settings or this gate")
     try:
         words = shlex.split(command)
@@ -97,7 +109,7 @@ def session(command):
     check_hooks(command)
     if scp_text is not None:
         check_hooks(scp_text)
-        os.execvp(words[0], words)
+        os.execvp("scp", words)
     os.execvp("bash", ["bash", "-c", command])
 
 
@@ -115,10 +127,17 @@ def lists(command):
     except UnicodeDecodeError:
         refuse("the list is not text")
     folder = os.environ.get("VOYAGER_AFA_DIR") or os.path.join(HOME, ".config", "afa")
+    if os.path.islink(folder):
+        refuse("the lists folder is a link")
     os.makedirs(folder, mode=0o700, exist_ok=True)
     target = os.path.join(folder, LISTS[m.group(1)])
     tmp = target + ".incoming"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    # O_EXCL and O_NOFOLLOW: never write through a link someone planted at the temp name.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
     os.replace(tmp, target)
