@@ -3301,14 +3301,48 @@ _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(
 _SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
 
 
+def _outside_quotes_at(text, end):
+    """True when bash is outside every quote and every backslash escape at text[end], reading text[:end] from the start the way bash pairs quotes: a backslash outside
+    single quotes escapes the next character, a ' ends at the next ', a " ends at the next unescaped ". False as soon as it cannot tell: a $' or $" word, a backtick or a
+    ${ or $( (which read quotes by rules of their own) or a heredoc operator in front of the position, or a # that starts a comment outside every quote (it can hold a quote bash never reads)."""
+    before = text[:end]
+    if "$'" in before or '$"' in before or "`" in before or "${" in before or "$(" in before or "<<" in before:
+        return False
+    i = 0
+    while i < end:
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0 or j >= end:
+                return False
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < end and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            if i >= end:
+                return False
+            i += 1
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
+            return False  # a comment outside every quote: it can hold a quote bash never reads
+        else:
+            i += 1
+    return i == end
+
+
 def _without_sed_scripts(text):
     """text with the inside of every single-quoted word that is only a sed substitution script (_SED_SUBSTITUTION, right after the word sed and its plain options) written
     as underscores. What the script says (the word read, cp, tee in a replacement line) is sed's text: it starts no command and rebinds no name, so _INERT_UNSAFE does not
     look at it (hub case, 4 Dec 2026: "read it back live" in a sed replacement kept every | of the script live, and the | in front of "$f" read as a pipe into a variable
-    command word). The same scripts are the ones _inert_quoted_separators makes inert; every other word of the text is looked at as before."""
+    command word). A script is blanked only where the text in front of its word sed leaves bash outside every quote (_outside_quotes_at: automated review of the first
+    draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
     def blank(m):
         body = m.group(3)
-        return m.group(0) if _SED_SUBSTITUTION.fullmatch(body) is None else "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
+        if _SED_SUBSTITUTION.fullmatch(body) is None or not _outside_quotes_at(text, m.start()):
+            return m.group(0)
+        return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
     return _SED_WORD_WITH_SCRIPT.sub(blank, text)
 
 

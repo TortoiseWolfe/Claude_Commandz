@@ -7454,6 +7454,31 @@ class RuleGSedScriptIsText(Base):
         self.blocked("alias sed=cat; f=x.md; sed -i '/*/d' \"$f\"; sed -i 's|a|read|' \"$f\"; cat %s" % self.D)
 
 
+class RuleGSedScriptBlankingReadsQuotesLikeBash(unittest.TestCase):
+    """Automated review of PR 492: a sed script is blanked only where bash really is outside every quote. A sed 's|a|..|g' written inside a double-quoted word pairs
+    differently for a plain regex than for bash, and what it would hide (alias, tee, cp) must stay visible to the check that looks for names being rebound."""
+
+    def test_a_real_sed_script_is_blanked(self):
+        t = "f=x.md; sed -i 's|^## Done$|## Done\\n- cp and alias read|' \"$f\""
+        out = sg._without_sed_scripts(t)
+        self.assertNotIn("alias", out)
+        self.assertIn("sed -i", out)
+        self.assertIsNone(sg._INERT_UNSAFE.search(out))
+
+    def test_a_script_that_only_looks_like_one_inside_double_quotes_is_not_blanked(self):
+        for t in ('echo "sed \'s|a|"; alias echo=foo; echo "|g\'"',
+                  'echo "x"; echo "sed \'s|a|"; tee out.sh; echo "|g\'"',
+                  "echo 'a'; echo \"sed 's|a|\"; cp x y; echo \"|g'\""):
+            out = sg._without_sed_scripts(t)
+            self.assertEqual(out, t, t)
+            self.assertIsNotNone(sg._INERT_UNSAFE.search(out), t)
+
+    def test_text_the_quote_reader_cannot_place_is_not_blanked(self):
+        for t in ("x=$'a'; sed 's|a|alias|g' f", "echo `ls` ; sed 's|a|alias|g' f", "echo ${x:-'a'}; sed 's|a|alias|g' f",
+                  "echo hi # it's; sed 's|a|alias|g' f", "cat <<EOF\nx\nEOF\nsed 's|a|alias|g' f", "echo 'open; sed 's|a|alias|g' f"):
+            self.assertEqual(sg._without_sed_scripts(t), t, t)
+
+
 class RuleGGrepPattern(Base):
     """A plain grep's own pattern is a regular expression: a space inside it ('x[^ ]*') is not a second word, a bracket after afa is not a glob, and the | inside
     a quoted alternation is not a pipe, so the hub's grep of 4 Dec 2026 passes. Everything that reads the token folder stays refused, whoever's pattern it has."""
