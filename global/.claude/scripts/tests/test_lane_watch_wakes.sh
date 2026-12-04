@@ -207,6 +207,26 @@ out=$(nt_run)
 if printf '%s\n' "$out" | grep -qx 'note: 2026-11-01 14:00 | Waiting on Hatch: something new | detail | r-4444444444' \
    && ! printf '%s\n' "$out" | grep -q 'Peer line NX-01'; then echo "ok   on NX-01 the watcher reads hub-inbox.md, not peer-inbox.md"
 else echo "FAIL NX-01 inbox choice: $out"; failures=$((failures + 1)); fi
+# 4 Dec 2026 (efficiency plan step 3, lane lw-quiet): a line the hub session wrote to its own board does not wake it. The writer is the real
+# muse_poll_record.sh inbox run with HUB_INBOX_SELF=1 (it records the line's cksum beside the board); a line written without it still wakes.
+nt_rec="$(cd "$(dirname "$SCRIPT")" && pwd -P)/muse_poll_record.sh"
+nt_write() { env -u HUB_INBOX_SELF MUSE_STATE="$nt_home/.claude/state" HUB_INBOX="$nt_hub" bash "$nt_rec" inbox "$NT_TEXT" >/dev/null; }   # a lane's or a poller's write
+nt_write_self() { env HUB_INBOX_SELF=1 MUSE_STATE="$nt_home/.claude/state" HUB_INBOX="$nt_hub" bash "$nt_rec" inbox "$NT_TEXT" >/dev/null; }   # the hub's own
+NT_TEXT='Job: a line the hub queued for itself | detail'; nt_write_self
+out=$(nt_run)
+if ! printf '%s\n' "$out" | grep -q '^note:' && ! printf '%s\n' "$out" | grep -q '^WAKE-REASON note'; then echo "ok   a line the hub wrote itself (HUB_INBOX_SELF=1) wakes nobody (only the max-min 0 heartbeat ends the run)"
+else echo "FAIL hub-written line woke the hub: $out"; failures=$((failures + 1)); fi
+if grep -qF 'Job: a line the hub queued for itself | detail' "$nt_hub" && [ -s "$nt_home/.claude/state/hub-inbox-self.sums" ]; then echo "ok   ... the board line is written as usual, and its cksum sits in hub-inbox-self.sums"
+else echo "FAIL board line or sums file missing"; failures=$((failures + 1)); fi
+NT_TEXT='Job: a line a lane or a poller queued | detail'; nt_write
+out=$(nt_run)
+if printf '%s\n' "$out" | grep -q '^note: .*a line a lane or a poller queued' && printf '%s\n' "$out" | grep -q '^WAKE-REASON note'; then echo "ok   a line written without HUB_INBOX_SELF still wakes the hub"
+else echo "FAIL other writer's line did not wake: $out"; failures=$((failures + 1)); fi
+NT_TEXT='Job: hub line one | x'; nt_write_self
+NT_TEXT='Job: lane line two | x'; nt_write
+out=$(nt_run)
+if [ "$(printf '%s\n' "$out" | grep -c '^note:')" = 1 ] && printf '%s\n' "$out" | grep -q '^note: .*lane line two'; then echo "ok   a hub line and a lane line together: only the lane line is named"
+else echo "FAIL mixed lines: $out"; failures=$((failures + 1)); fi
 
 # 6 Nov 2026: the hub started the watcher inside a lane worktree; the lane removed it after its merge and the watcher died with
 # "getcwd: cannot access parent directories". The watcher leaves its starting folder first thing, so a deleted one cannot kill it.
@@ -553,7 +573,7 @@ wr_case() {
   else echo "FAIL $1: first='$first' row='$row'"; failures=$((failures + 1)); fi
 }
 rm -f "$LANE_WATCH_WAKE_LOG" "$rl_dir"/.reportseen-* "$rl_dir"/.stampahead-*; mkdir -p "$su_dir"
-su_watch "WORKING $(date '+%-I:%M %p') | done: 1" "$TMP/wr-report"
+su_watch "READY-FOR-HUB $(date '+%-I:%M %p') | done: 1" "$TMP/wr-report"   # not a WORKING line: a plain WORKING rewrite wakes nobody (test_lane_watch_quiet.sh)
 wr_case "a new report wakes with WAKE-REASON report and logs the lane" "$(cat "$TMP/wr-report")" report rl
 if [ "$(sed -n 2p "$TMP/wr-report" | cut -c1-12)" = "report: rl (" ]; then echo "ok   the existing report line follows the reason line unchanged"; else echo "FAIL line after the reason: $(cat "$TMP/wr-report")"; failures=$((failures + 1)); fi
 rm -rf "$su_dir"; rm -f "$rl_dir"/.reportseen-* "$rl_dir"/.stepurl-* "$rl_dir"/.stampahead-*

@@ -43,6 +43,9 @@
 #   muse_poll_record.sh deadline list [--all] -> the open rows (--all: done and dropped too). DEADLINES_FILE overrides the list's path
 #                                                (default ~/repos/hub/deadlines.tsv); deadlines.py does the work, the digest shows the section.
 #
+# HUB_INBOX_SELF=1 muse_poll_record.sh inbox "<line>" marks a line the hub wrote for itself: lane_watch.sh does not wake the hub for it (the line's cksum goes to
+# hub-inbox-self.sums beside the board; the board's text is unchanged).
+#
 # The board is ~/.claude/state/hub-inbox.md on NX-01 (it was muse-inbox.md until 21 Oct 2026; that name is now a symlink) and
 # peer-inbox.md on any other machine. HUB_INBOX overrides the path, and the older MUSE_INBOX still works. Every line begins with the owner
 # of the next move: Waiting on Hatch, Waiting on tower, Waiting on NX-01, Waiting on NCC-74656, Job, Client mail, Client alert, Client talk, Question or Hub. Every writer takes
@@ -99,7 +102,13 @@ case "${1:-}" in
     # The whole line is stored. Only a line past 4000 characters is cut, and the cut is marked so nobody reads a half line as whole.
     stored=$line
     (( ${#stored} > 4000 )) && stored="${stored:0:4000} ... [cut]"
-    printf -- '- [ ] %s | %s\n' "$(date '+%F %H:%M')" "$stored" >>"$INBOX"
+    board_line=$(printf -- '- [ ] %s | %s' "$(date '+%F %H:%M')" "$stored")
+    printf -- '%s\n' "$board_line" >>"$INBOX"
+    # HUB_INBOX_SELF=1: the hub session is queuing a line for itself. The line's cksum goes beside the board so lane_watch.sh does not wake the hub for
+    # its own note (lw-quiet, 4 Dec 2026). The board's line is unchanged. A missing or unwritable sums file never fails the write.
+    if [[ "${HUB_INBOX_SELF:-}" == 1 ]]; then
+      printf '%s\n' "$(printf '%s' "$board_line" | cksum | cut -d' ' -f1,2)" >>"$(dirname "$INBOX")/hub-inbox-self.sums" 2>/dev/null || true
+    fi
     ;;
   active)
     touch "$STATE/muse-active.stamp"
