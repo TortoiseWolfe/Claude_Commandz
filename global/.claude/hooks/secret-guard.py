@@ -1416,6 +1416,69 @@ def _without_grep_pattern(seg, grep_ok=False):
     return shlex.join([w for k, w in enumerate(words) if k not in skip]) if skip else seg
 
 
+def _real_comment_lines(cmd):
+    """The set of lines that bash itself reads as a comment in cmd (the text from a # that starts a word, up to the newline), or None when this plain reading is
+    not sure of the command. It walks the text once as bash does: a quote runs to its closing quote, a backslash takes the next character, a heredoc with a
+    quoted word is data up to its end word, a # after a blank (or at the start of a line) starts a comment. Anything that can move bash's quotes in a way
+    this reading does not follow ($(, ${, $', $", a backtick, <(, >(, (( , an unquoted heredoc word, a quote that never closes) gives None, and the caller then
+    refuses (blind review of PR 508, second round: whether a # is a comment is decided from the whole command and never from where the splitter cut it)."""
+    if len(cmd) > 20000:
+        return None
+    comments, pending, i, n, at_word = set(), [], 0, len(cmd), True
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            i += 2
+            at_word = False
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            i, at_word = j + 1, False
+        elif c == '"':
+            j = i + 1
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\":
+                    j += 1
+                elif cmd[j] in "$`":
+                    return None
+                j += 1
+            if j >= n:
+                return None
+            i, at_word = j + 1, False
+        elif c in "`" or cmd.startswith(("$(", "${", "$'", '$"', "<(", ">(", "(("), i):
+            return None
+        elif c == "<" and cmd.startswith("<<", i) and not cmd.startswith("<<<", i):
+            m = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n$`\\]+)\")").match(cmd, i)
+            if not m:
+                return None  # an unquoted heredoc word: its body is expanded, so it is not read here
+            pending.append((m.group(2) or m.group(3), bool(m.group(1))))
+            i, at_word = m.end(), False
+        elif c == "\n":
+            i += 1
+            for word, dash in pending:
+                while i <= n:
+                    j = cmd.find("\n", i)
+                    line = cmd[i:] if j < 0 else cmd[i:j]
+                    i = n + 1 if j < 0 else j + 1
+                    if (line.lstrip("\t") if dash else line) == word:
+                        break
+                else:
+                    return None
+                if i > n:
+                    break
+            pending = []
+            at_word = True
+        elif c == "#" and at_word:
+            j = cmd.find("\n", i)
+            comments.add((cmd[i:] if j < 0 else cmd[i:j]).strip())
+            i = n if j < 0 else j
+        else:
+            at_word = c in " \t"
+            i += 1
+    return comments
+
+
 def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
     """True when a word of the segment, once globs are expanded and symlinks followed, is the token folder or lands inside it,
     or the segment is a cd/pushd into the folder or one of its parents (~/.config/afa, ~/.config). This looks at the real
@@ -1436,7 +1499,10 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
             # can't be split is refused), and a cd in it is refused. A # after some command text is not trusted (blind review of PR 508: a # inside a nested quote of
             # ${x:-" #'"} is no comment and the lines after it run), so any other segment that can't be split can't be checked and is refused.
             first, nl, rest = seg.partition("\n")
-            if not re.match(r"[ \t]*#", first) or re.search(r"[$`\\]|[<>]\(", first) or _cmt > 20:
+            # (and the first line must be a line that bash reads as a comment in the WHOLE command, _real_comment_lines: the segment starts where the naive splitter
+            # cut, and a # after an earlier comment's apostrophe can sit inside a quote bash sees; second blind review of PR 508)
+            if (not re.match(r"[ \t]*#", first) or re.search(r"[$`\\]|[<>]\(", first) or _cmt > 20
+                    or first.strip() not in (_real_comment_lines(_command_text) or ())):
                 return True  # a segment that can't be split can't be checked
             if gmail_resolves_into_folder(first, True, rel, prose_ok, level + 1, strict, grep_ok):
                 return True
