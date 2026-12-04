@@ -926,6 +926,13 @@ def explicit_folders(words, bases, cd_targets):
     return [f for f in out if not any(c in f for c in WILD + ANY + ONE + SUB)]
 
 
+def is_at_or_above(folder, target):
+    """True when folder is target itself or a folder that holds it (/, the home folder, ~/..)."""
+    folder = folder.rstrip("/") or "/"
+    target = target.rstrip("/") or "/"
+    return folder == "/" or target == folder or target.startswith(folder + "/")
+
+
 def unpack_hits_scripts(commands, bases, dots, explicit=()):
     """tar, unzip, patch and the like write into the folder they run in, or the one an option gives them (unzip -d F, tar
     --directory F, patch -d F), without any word naming a merge script. git --work-tree / --git-dir name a folder the same way.
@@ -946,8 +953,9 @@ def unpack_hits_scripts(commands, bases, dots, explicit=()):
             if any(realpath(b) in (scripts_real, claude_real) for b in bases):
                 return True
             # A folder the command itself changes into (cd, pushd, -C) that holds the scripts folder: ~, /.
-            above = {scripts_real, claude_real, realpath(HOME), "/", SCRIPTS, CLAUDE_DIR, HOME}
-            if any(realpath(os.path.normpath(f)) in above for f in explicit):
+            # Any ancestor counts (prefix test), so ~/.. or /home as well as ~ and /.
+            if any(is_at_or_above(realpath(os.path.normpath(f)), p)
+                   for f in explicit for p in (scripts_real, SCRIPTS)):
                 return True
         for value in option_folders(args):
             for w in words_of(value):

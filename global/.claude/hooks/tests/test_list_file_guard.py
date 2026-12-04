@@ -5,8 +5,10 @@ Every case runs the hook as a subprocess with a temporary HOME, so no real file 
 import json
 import os
 import pwd
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,16 @@ ME = pwd.getpwuid(os.getuid()).pw_name
 
 
 @pytest.fixture()
-def home(tmp_path):
+def home(tmp_path_factory):
+    # The test HOME sits outside the system temp folder (/dev/shm when it can be written), so /tmp is not a parent of it:
+    # an unpack into /tmp is ordinary work, while an unpack run from the parent of HOME stays refused.
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        tmp_path = Path(tempfile.mkdtemp(prefix="cc-test-home-", dir=shm))
+        cleanup = lambda: shutil.rmtree(tmp_path, True)  # noqa: E731
+    else:
+        tmp_path = tmp_path_factory.mktemp("home")
+        cleanup = None
     afa = tmp_path / ".config" / "afa"
     afa.mkdir(parents=True)
     for name in NAMES + ("machine",):
@@ -29,7 +40,9 @@ def home(tmp_path):
     (hooks / "secret-guard.py").write_text("# other hook\n")
     (tmp_path / ".config" / "other").mkdir()
     (tmp_path / "notes").mkdir()
-    return tmp_path
+    yield tmp_path
+    if cleanup:
+        cleanup()
 
 
 def run(home, payload, raw=None):
@@ -581,6 +594,7 @@ class TestRoundThreeReview:
         "tar -czf /tmp/x.tgz .",
         "tar -tf /tmp/x.tar",
         "cd ~/notes && tar xf /tmp/x.tar",
+        "cd ~/../elsewhere && tar xf /tmp/x.tar",
     ])
     def test_reading_or_unpacking_in_an_ordinary_folder_passes(self, home, scripts, name, command):
         assert_allowed(bash(home, command, cwd=home / "notes"))
