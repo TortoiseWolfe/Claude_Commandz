@@ -303,6 +303,31 @@ class NotProved(FakeHome):
         with mock.patch.dict(os.environ, {"CDPATH": "/tmp"}):
             self.not_proved("cd ~/repo && cat notes.md")
 
+    def test_security_review_three_of_4_dec(self):
+        # 1. a flag set inside a substitution reaches the call that holds it (the child context used to drop it)
+        self.proved("echo $(git status)")
+        self.not_proved("echo $(git checkout main -- s.py); python3 s.py")
+        self.not_proved("echo $(git restore s.py); bash s.py")
+        self.proved("echo $(mkdir -p sub)")
+        self.not_proved("echo $(mkdir -p sub); echo x > sub/o.txt")
+        self.not_proved("echo $(ln -s a b); echo x > b")
+        # 2. a git or gh verb counts as a tree change unless it is known not to touch the working tree
+        self.not_proved("git worktree add ../w2 && python3 s.py")
+        self.not_proved("git clean -fd && python3 s.py")
+        self.not_proved("gh pr merge 1 --squash --delete-branch && python3 s.py")
+        self.not_proved("gh pr close 1 && python3 s.py")
+        self.proved("git status && git log --oneline -3 && python3 s.py")
+        self.proved("git add -A && git commit -m x && python3 s.py")
+        self.proved("git fetch origin && python3 s.py")
+        self.proved("gh pr view 1 && python3 s.py")
+        self.proved("gh issue comment 1 --body hi && python3 s.py")
+        # 3. a cd word that is not rooted (/, ./ or ../) is searched for in CDPATH by the shell, whatever the hook's own environment holds
+        self.not_proved("cd repo && cat notes.md", cwd=self.home)
+        self.proved("cd ./repo && cat notes.md", cwd=self.home)
+        self.proved("cd %s && cat notes.md" % self.repo, cwd=self.home)
+        self.proved("cd ~/repo && cat notes.md", cwd=self.home)
+        self.proved("R=%s; cd $R && cat notes.md" % self.repo, cwd=self.home)
+
     def test_a_script_named_dash_is_stdin(self):
         # blind review of 4 Dec 2026, item 3: python3 - runs its input, even when a file called - stands in the folder
         with open(os.path.join(self.repo, "-"), "w") as f:

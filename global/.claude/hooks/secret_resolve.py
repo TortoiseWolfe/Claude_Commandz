@@ -713,7 +713,14 @@ READERS = {
 GIT_SUBS = {"status", "log", "diff", "show", "branch", "add", "commit", "push", "pull", "fetch", "checkout", "switch", "restore", "worktree", "remote",
             "rev-parse", "merge-base", "ls-files", "ls-remote", "rev-list", "describe", "tag", "merge", "rebase", "reset", "cherry-pick", "stash", "apply",
             "blame", "shortlog", "diff-tree", "show-ref", "mv", "rm"}
-GIT_TREE_SUBS = {"checkout", "switch", "restore", "apply", "stash", "reset", "merge", "rebase", "cherry-pick", "pull", "mv", "rm"}
+# Git verbs known to leave the working tree's files alone. Any other verb counts as a rewrite of the tree (a new verb is a rewrite until it is listed here).
+GIT_NO_TREE_SUBS = {"status", "log", "diff", "show", "rev-parse", "merge-base", "ls-files", "ls-remote", "rev-list", "describe", "show-ref", "blame",
+                    "shortlog", "diff-tree", "add", "commit", "push", "fetch", "branch", "tag", "remote"}
+# gh verbs known to leave the local checkout alone (gh pr merge and gh pr close can switch the branch and pull; gh pr create can push)
+GH_NO_TREE = {("pr", v) for v in ("view", "list", "checks", "status", "diff", "comment", "edit", "ready", "review", "reopen")} | \
+             {("issue", v) for v in ("view", "list", "status", "comment", "create", "close", "edit", "reopen")} | \
+             {("run", v) for v in ("view", "list", "watch", "rerun")} | {("repo", "view"), ("repo", "list")} | {("release", "view"), ("release", "list")} | \
+             {("workflow", "list"), ("workflow", "view")}
 GIT_MESSAGE_SUBS = {"commit", "tag", "merge", "stash", "branch"}
 BUILTINS = {"cd", "echo", "printf", "test", "[", "export", "true", "false", ":", "exit", "pwd", "wait"}
 GIT_DATA_LONG = {"message", "author", "format", "pretty", "date", "since", "until", "grep", "committer", "subject", "reason", "m", "after", "before"}
@@ -746,7 +753,14 @@ def _flag_kind(word):
 
 def _analyze_subs(word, ctx):
     for sub in word.subs():
-        _analyze(sub, ctx.child())
+        child = ctx.child()
+        _analyze(sub, child)
+        # what the substitution did to the files (a link, a folder change, a git rewrite, a here-document) holds for the rest of the call, so it comes back up
+        # (security review of 4 Dec 2026, item 1)
+        ctx.links = ctx.links or child.links
+        ctx.fs_change = ctx.fs_change or child.fs_change
+        ctx.heredoc = ctx.heredoc or child.heredoc
+        ctx.tree_change = ctx.tree_change or child.tree_change
 
 
 def _numeric_sub(cmds):
@@ -954,7 +968,7 @@ def _cmd_git(args, ctx, cmd):
     sub = args[0].literal()
     if sub is None or sub not in GIT_SUBS:
         raise Bail("a git subcommand the module does not read")
-    if sub in GIT_TREE_SUBS:
+    if sub not in GIT_NO_TREE_SUBS:
         ctx.tree_change = True  # a script file may be written or replaced here: one run later in the same call is not read
     lits = [w.literal() for w in args]
     if sub in GIT_MESSAGE_SUBS and any(lits[k] in ("-F", "--file") and lits[k + 1:k + 2] == ["-"] for k in range(len(lits))):
@@ -991,6 +1005,8 @@ def _cmd_gh(args, ctx, cmd):
     a, b = args[0].literal(), args[1].literal()
     if a not in GH_SUBS or b not in GH_SUBS[a]:
         raise Bail("a gh subcommand the module does not read")
+    if (a, b) not in GH_NO_TREE:
+        ctx.tree_change = True  # gh pr merge or close may switch the local branch and pull
     lits = [w.literal() for w in args]
     if any(lits[k] in ("--body-file", "-F") and lits[k + 1:k + 2] == ["-"] for k in range(len(lits))):
         _exempt_heredocs(cmd, ctx)  # gh posts the body text and never runs it
@@ -1073,6 +1089,10 @@ def _cmd_cd(args, ctx):
     else:
         if ".." in (pos[0].literal() or "").split("/"):
             raise Bail("a cd with .. in it")
+        text = _strict_text(pos[0], ctx)
+        if not (text.startswith("/") or text in (".", "..") or text.startswith("./") or text.startswith("../")):
+            # the shell looks a word that is not rooted up in its own CDPATH, which this process cannot see (security review of 4 Dec 2026, item 3)
+            raise Bail("a cd to a word that is not rooted (/, ./ or ../): the shell's CDPATH may send it elsewhere")
         reals = _strict_paths(pos[0], ctx, why="cd")
         if len(reals) != 1:
             raise Bail("cd into a glob")
