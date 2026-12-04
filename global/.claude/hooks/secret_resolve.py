@@ -1123,6 +1123,8 @@ _DOCKER_FLAGS = {"--rm", "-i", "-t", "-d", "--init", "--read-only", "--interacti
 _DOCKER_IGNORED_VALUES = {"-e", "--env", "-w", "--workdir", "--name", "-p", "--publish", "-u", "--user", "--entrypoint", "--network", "--net", "-m", "--memory",
                           "--cpus", "-h", "--hostname", "--label", "-l", "--restart", "--shm-size", "--tmpfs", "--platform", "--pull", "--add-host", "--ulimit",
                           "--log-driver", "--group-add", "--dns", "--stop-timeout", "--cpuset-cpus", "--pids-limit", "--expose", "--ip", "--stop-signal"}
+_MOUNT_KEYS = {"type", "source", "src", "target", "dst", "destination", "readonly", "ro", "volume-nocopy", "bind-propagation", "bind-nonrecursive",
+               "tmpfs-size", "tmpfs-mode"}  # a key outside this set (volume-opt, volume-driver, volume-subpath ...) gives no proof
 _DOCKER_FILE_VALUES = {"--env-file", "--label-file", "--cidfile"}  # a host file the client reads (or, for --cidfile, writes)
 _DOCKER_NAMED_VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _DOCKER_SOCKET_FOLDERS = {"/", "/var", "/var/run", "/run"}
@@ -1182,8 +1184,18 @@ def _cmd_docker(args, ctx, cmd):
             elif base == "--mount":
                 if '"' in text or "'" in text:
                     raise Bail("a quoted --mount value")
-                fields = dict(f.partition("=")[::2] for f in text.split(",") if f)
-                typ = fields.get("type", "volume")
+                # Docker lowercases every --mount key, so Type=bind is a bind mount. Read the same way, and give no proof for a key given twice, a
+                # key with no value, a key the module does not know, or a space in a key or value.
+                fields = {}
+                for item in text.split(","):
+                    if not item:
+                        continue
+                    key, eq, val = item.partition("=")
+                    key = key.lower()
+                    if not eq or key != key.strip() or val != val.strip() or key not in _MOUNT_KEYS or key in fields:
+                        raise Bail("a --mount key the module does not read")
+                    fields[key] = val
+                typ = fields.get("type", "volume").lower()
                 if typ == "bind":
                     src = fields.get("source") or fields.get("src")
                     if not src:
@@ -1191,7 +1203,7 @@ def _cmd_docker(args, ctx, cmd):
                     _docker_host_source(src, ctx, "docker --mount source")
                 elif typ == "tmpfs":
                     pass
-                elif typ == "volume" and "volume-opt" not in text:
+                elif typ == "volume" and "volume-opt" not in fields and "volume-driver" not in fields:
                     pass
                 else:
                     raise Bail("a --mount type the module does not read")

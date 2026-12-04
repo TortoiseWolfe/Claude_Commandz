@@ -189,8 +189,8 @@ class WithoutAProof(Wall):
                 fh.write("#!/bin/sh\n")
             os.chmod(path, 0o755)
         with mock.patch.dict(os.environ, {"PATH": plant + ":/usr/bin:/bin"}):
-            if os.path.isfile("/bin/cp") or os.path.isfile("/usr/bin/cp"):
-                self.refused("mkdir -p $HOME /tmp/c && cp -r /w/global /tmp/c/")
+            self.assertTrue(os.path.isfile("/bin/cp") or os.path.isfile("/usr/bin/cp"), "the system cp this test stands behind is missing")
+            self.refused("mkdir -p $HOME /tmp/c && cp -r /w/global /tmp/c/")
 
 
 class ListUnderHome(Wall):
@@ -240,6 +240,35 @@ class ShapeLog(Wall):
         shape = w.command_shape("grep -rn secret-word-here $HOME/clients/x /tmp/y ./z https://x.test/p *.txt $V")
         self.assertEqual(shape, "grep[nr]:rel,home,abs,rel,url,glob,var")
         self.assertNotIn("secret", shape)
+
+    def test_the_shape_never_logs_a_word_of_a_quoted_message_a_heredoc_or_a_path_used_as_a_name(self):
+        for call in ('git commit -m "fix; clientA handover"', "git commit -m 'a | clientA && clientB'",
+                     "cat > /tmp/x <<EOF\nclientA notes\nclientB more\nEOF", "/x/clientA/run.sh --go", "clientA --go", "echo hi; ./clientB-tool x",
+                     "mkdir -p /tmp/x\nclientA-step one"):
+            shape = w.command_shape(call)
+            self.assertNotIn("clientA", shape, call)
+            self.assertNotIn("clientB", shape, call)
+            self.assertNotIn("run.sh", shape, call)
+        self.assertEqual(w.command_shape('git commit -m "fix; clientA handover"'), "git[m]:rel,rel")
+
+    # ---- a listed path named in text the proof does not read (blind review of the wall half) ----
+    def test_a_listed_path_in_a_gh_body_or_a_commit_message_after_the_root_word_is_refused(self):
+        listed = "%s/clients/clientA" % self.home
+        for tail in ('gh pr comment 5 --body "see %s/docs"' % listed, "git commit -m 'see %s/docs'" % listed,
+                     "gh issue comment 7 -b 'see %s'" % listed):
+            self.refused("mkdir -p $HOME /tmp/c && cp -r /w /tmp/c; %s" % tail)
+            self.refused("ls $HOME > /tmp/c/out; cp -r /w /tmp/c; %s" % tail)
+
+    def test_a_listed_path_in_a_container_program_after_the_root_word_is_refused(self):
+        listed = "%s/clients/clientA" % self.home
+        self.refused("mkdir -p $HOME /tmp/c && cp -r /w /tmp/c; docker run --rm -v /tmp/c:/w:ro python:3.13 bash -c 'ls %s'" % listed)
+
+    def test_the_resolver_is_loaded_from_the_wall_own_folder_by_default(self):
+        self.patch.stop()
+        try:
+            self.assertEqual(os.path.dirname(os.path.realpath(w._RESOLVER_PATH)), os.path.dirname(os.path.realpath(w.__file__)))
+        finally:
+            self.patch.start()
 
     def test_a_log_that_cannot_be_written_does_not_change_the_decision(self):
         with open(os.path.join(self.tmp, "afile"), "w") as fh:

@@ -100,6 +100,23 @@ class WallProof(base.Fixture):
         self.not_proved("docker run --rm --mount type=volume,source=v,target=/d,volume-opt=device=%s python:3.13 true" % self.p("wall/clientA"))
         self.not_proved("docker run --rm --mount type=weird,source=v,target=/d python:3.13 true")
 
+    def test_a_mount_spelled_in_capitals_or_with_repeated_or_unknown_keys_is_not_proved(self):
+        """Docker lowercases a --mount key, so Type=bind is a bind mount. A key the module does not know, or one given twice, is no proof.
+        The sources never name a listed folder (the work folder's parent holds one), so only the mount reader can refuse them."""
+        for up in ("..", "/"):
+            for spec_ in ("Type=bind,Source=%s,target=/d" % up,
+                          "TYPE=BIND,SRC=%s,DST=/d" % up,
+                          " type=bind,source=%s,target=/d" % up,
+                          "type=bind, source=%s,target=/d" % up,
+                          "type=volume,type=bind,source=%s,target=/d" % up,
+                          "type=bind,source=v,source=%s,target=/d" % up,
+                          "type=volume,source=v,target=/d,Volume-Opt=device=%s" % up,
+                          "type=bind,source=%s,target=/d,bogus=1" % up,
+                          "source=%s,target=/d,type" % up):
+                self.not_proved("docker run --rm --mount %s python:3.13 true" % spec_)
+        self.not_proved("docker run --rm --mount type=volume,source=v,target=/d,bind-nonrecursive=true,bogus=1 python:3.13 true")
+        self.proved("docker run --rm --mount Type=Volume,Source=cache,Target=/c python:3.13 true")
+
     def test_other_docker_verbs_are_not_proved(self):
         for verb in ("exec c cat /x", "compose up", "cp c:/x /tmp", "build .", "run -f x img", "volume create v", "ps"):
             self.not_proved("docker %s" % verb)

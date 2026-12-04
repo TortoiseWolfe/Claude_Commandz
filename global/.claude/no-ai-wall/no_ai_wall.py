@@ -4130,6 +4130,10 @@ def wall_judge_proof(command, cwd, paths):
         mod = _resolver()
         if mod is None:
             return False, "the resolver is not installed beside the wall"
+        # The resolver does not read message text (git -m, gh --body) or a container's program, so a listed path named there is not seen by its naming check. The wall's
+        # refusal for such a call may be the "folder above" one, found before the "listed path" one: no proof when the whole call, as typed, names a listed path.
+        if text_names_listed_path(command, paths):
+            return False, "the call names a listed path in text the proof does not read"
         judge = mod.WallJudge(paths, lambda t: text_names_listed_path(t, paths), protected_files())
         return mod.allow_proof(command, cwd=cwd, home=home(), shadowed=_name_is_shadowed, judge=judge)
     except Exception as e:  # a crash is no proof
@@ -4146,20 +4150,33 @@ def shape_log():
 _SHAPE_NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,31}$")
 
 
+_SHAPE_PROGRAMS = frozenset("""awk basename bash cat cd chmod cmp cp curl cut date df diff dirname docker du echo env export file find gh git go grep gzip head jq kill ln ls make
+mkdir mv node npm npx pip pip3 printf ps pwd python python3 rg rm rmdir rsync scp sed sh sleep sort ssh stat tail tar tee test timeout touch tr true unzip uniq wc wget xargs
+zip""".split())  # the only names a shape may carry: a word typed as a command that is not one of these is logged as ?
+
+
 def command_shape(command):
+    """Program names from a fixed set, flag letters, and the class of each operand. The text is read the way a shell reads it (a quoted `;` or a heredoc line is no command),
+    and a quoted word is only ever a class. A text that cannot be read that way, or that holds a heredoc, is logged as ?."""
+    command = str(command)
+    cmds = None if "<<" in command else _shell_commands(command)
+    if not cmds:
+        return "?"
     out = []
-    for seg in _segments(str(command))[:12]:
-        try:
-            words = shlex.split(seg, comments=False, posix=True)
-        except ValueError:
-            words = seg.split()
-        words = [x for x in words if not re.match(r"[A-Za-z_]\w*=", x)]
+    for cmd in cmds[:12]:
+        words = [(x, q) for x, q in cmd if q or not re.match(r"[A-Za-z_]\w*=", x)]
         if not words:
             continue
-        name = os.path.basename(words[0])
+        first, first_quoted = words[0]
+        base = os.path.basename(first)
+        name = base if not first_quoted and base in _SHAPE_PROGRAMS else "?"
+        words = [x if not q else "'" for x, q in words]  # a quoted word is data: the class loop below sees a mark, not its text
+        words[0] = name
         flags, classes = set(), []
         for x in words[1:9]:
-            if re.match(r"-[A-Za-z]+$", x):
+            if x == "'":
+                classes.append("rel")
+            elif re.match(r"-[A-Za-z]+$", x):
                 flags.update(x[1:])
             elif re.match(r"--[a-z][a-z-]{0,19}(=|$)", x):
                 flags.add(x.split("=")[0])
@@ -4309,9 +4326,9 @@ def evaluate(payload, paths=None):
         asked = []  # which refusals the proof turned into allows
 
         def proved(kind):
-            """True when the resolver proves that no file the call opens is a listed path, a folder searched above one, or the list and the wall's own files. Asked only for a
-            "walk into a folder" refusal and for the list-is-private-config refusal that a recursive command's words raise: the same widening of one command's reading to every
-            word of the call. The refusals about a listed path named, a change to a protected file and the rest are never asked."""
+            """True when the resolver proves that no file the call opens is a listed path, a folder searched above one, or the list and the wall's own files. Asked only for
+            the "walk into a folder" (root) refusal. The refusals about a listed path named, the list being private config, a change to a protected file and the rest are
+            never asked."""
             if not proof:
                 proof.append(wall_judge_proof(raw_command, cwd, paths))
             if proof[0][0] and kind not in asked:
