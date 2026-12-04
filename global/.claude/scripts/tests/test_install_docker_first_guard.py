@@ -831,6 +831,67 @@ class OtherHooksTests(Base):
         self.assertEqual(live.read_text(), "# v1\n")
         self.assertIn("SKIPPED", out)
 
+    # --- a skipped other-hooks step is loud; --require-current-hooks; the not-live note ---
+    def _stale(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD~1")
+        return self.live_hook("rules_reminder.py", "# v1\n")
+
+    def _tree_bytes(self):
+        return {str(p): p.read_bytes() for p in sorted(self.home.rglob("*")) if p.is_file()}
+
+    def test_a_skipped_step_puts_a_warning_on_the_last_line(self):
+        self._stale()
+        for extra in ([], ["--dry-run"]):
+            code, out, _ = self.run_h(*extra)
+            self.assertEqual(code, 0, out)
+            last = self.last(out)
+            self.assertTrue(last.startswith(("PASS", "DRY-RUN")), out)
+            self.assertIn("WARNING other hooks were NOT checked", last)
+
+    def test_require_current_hooks_fails_a_skipped_step_and_changes_nothing(self):
+        self._stale()
+        before = self._tree_bytes()
+        for extra in ([], ["--dry-run"]):
+            code, out, _ = self.run_h("--require-current-hooks", *extra)
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("FAIL other hooks were not checked", out)
+            self.assertEqual(self._tree_bytes(), before)
+
+    def test_require_current_hooks_passes_at_origin_main_without_a_warning(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h("--require-current-hooks")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("WARNING", out)
+
+    def test_require_current_hooks_with_hooks_src_none_is_not_a_skip(self):
+        self._stale()
+        code, out, _ = self.run_cli("--hooks-src", "none", "--require-current-hooks")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("WARNING", out)
+
+    def test_a_not_live_hook_that_a_live_hook_loads_gets_a_note_and_is_not_added(self):
+        self.commit("loader_mod.py", "# helper\n")
+        self.commit("other_idle.py", "# nothing names me\n")
+        self.commit("hook_a.py", "import loader_mod.py\n")
+        self.live_hook("hook_a.py", "import loader_mod.py\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertIn("hook loader_mod.py: NOT LIVE, but live hook hook_a.py loads it", out)
+        self.assertNotIn("hook other_idle.py: NOT LIVE", out)
+        self.assertFalse((self.home / "hooks" / "loader_mod.py").exists())
+        self.assertFalse((self.home / "hooks" / "other_idle.py").exists())
+
+    def test_the_not_live_note_needs_the_whole_file_name(self):
+        self.commit("loader_mod.py", "# helper\n")
+        self.commit("hook_a.py", "import xloader_mod.py\n")
+        self.live_hook("hook_a.py", "import xloader_mod.py\n")
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("NOT LIVE", out)
+
 
 if __name__ == "__main__":
     unittest.main()

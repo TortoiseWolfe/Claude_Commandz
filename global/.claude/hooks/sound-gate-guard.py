@@ -308,7 +308,7 @@ def check_yes_writes(tool, tool_input, command):
     if tool != "Bash":
         path = tool_input.get("file_path") or tool_input.get("path") or ""
         if isinstance(path, str) and YES_FOLDER.search(expand(path)):
-            raise Refuse("his recorded yes is written by the hub with `python3 -I ~/.claude/scripts/sound_yes.py record`, from his own words; "
+            raise Refuse("his recorded yes is written by the hub with `python3 -I /usr/local/lib/afa-merge/sound_yes.py record`, from his own words; "
                          "a file in the sound-yes folder is never written by hand.")
         return
     if not YES_FOLDER.search(command):
@@ -320,7 +320,7 @@ def check_yes_writes(tool, tool_input, command):
         first = os.path.basename(words[0]) if words else ""
         if first in READ_ONLY and ">" not in part:
             continue
-        raise Refuse("his recorded yes is written by the hub with `python3 -I ~/.claude/scripts/sound_yes.py record`, from his own words; "
+        raise Refuse("his recorded yes is written by the hub with `python3 -I /usr/local/lib/afa-merge/sound_yes.py record`, from his own words; "
                      "no other command changes the sound-yes folder (reading it with ls or cat is fine).")
 
 
