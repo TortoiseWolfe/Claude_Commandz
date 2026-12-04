@@ -497,6 +497,7 @@ class Ctx:
         self.links = False      # ln, mv, pushd or popd came before this point
         self.fs_change = False  # mkdir, rm, rmdir, cp or install came before this point
         self.heredoc = False    # a here-document stands in the command: every storing tool name is then judged for a plant
+        self.tree_change = False  # a git command that rewrites the working tree came before this point
         self._path_dirs = None
 
     def child(self):
@@ -712,6 +713,7 @@ READERS = {
 GIT_SUBS = {"status", "log", "diff", "show", "branch", "add", "commit", "push", "pull", "fetch", "checkout", "switch", "restore", "worktree", "remote",
             "rev-parse", "merge-base", "ls-files", "ls-remote", "rev-list", "describe", "tag", "merge", "rebase", "reset", "cherry-pick", "stash", "apply",
             "blame", "shortlog", "diff-tree", "show-ref", "mv", "rm"}
+GIT_TREE_SUBS = {"checkout", "switch", "restore", "apply", "stash", "reset", "merge", "rebase", "cherry-pick", "pull", "mv", "rm"}
 GIT_MESSAGE_SUBS = {"commit", "tag", "merge", "stash", "branch"}
 BUILTINS = {"cd", "echo", "printf", "test", "[", "export", "true", "false", ":", "exit", "pwd", "wait"}
 GIT_DATA_LONG = {"message", "author", "format", "pretty", "date", "since", "until", "grep", "committer", "subject", "reason", "m", "after", "before"}
@@ -952,6 +954,8 @@ def _cmd_git(args, ctx, cmd):
     sub = args[0].literal()
     if sub is None or sub not in GIT_SUBS:
         raise Bail("a git subcommand the module does not read")
+    if sub in GIT_TREE_SUBS:
+        ctx.tree_change = True  # a script file may be written or replaced here: one run later in the same call is not read
     lits = [w.literal() for w in args]
     if sub in GIT_MESSAGE_SUBS and any(lits[k] in ("-F", "--file") and lits[k + 1:k + 2] == ["-"] for k in range(len(lits))):
         _exempt_heredocs(cmd, ctx)  # the body of `git commit -F - <<'EOF'` is the message: git stores it and never runs it
@@ -1033,6 +1037,8 @@ def _cmd_script(name, args, ctx, cmd):
         raise Bail("%s with no script file" % name)
     if args[i].literal() == "-":
         raise Bail("%s - runs its standard input" % name)
+    if ctx.tree_change:
+        raise Bail("a script run after git rewrote the working tree")
     if any(r["op"] == "<<" for r in cmd.redirs):
         raise Bail("a here-document fed to an interpreter")
     reals = _strict_paths(args[i], ctx, why="the script file")
@@ -1048,6 +1054,8 @@ def _cmd_script(name, args, ctx, cmd):
 
 
 def _cmd_cd(args, ctx):
+    if os.environ.get("CDPATH"):
+        raise Bail("CDPATH is set: a cd may go to another folder")
     pos = []
     for w in args:
         kind, lit = _flag_kind(w)
@@ -1084,6 +1092,8 @@ def _set_env(name, value_word, ctx):
         if kind == "lit":
             if k == 0 and not quoted and val.startswith("~") and (len(val) == 1 or val[1] == "/"):
                 val = (ctx.home_text or "") + val[1:]
+            elif k == 0 and not quoted and val.startswith("~"):
+                return UNKNOWN  # ~user is another person's home, which the module does not look up
             v += val
         elif kind == "var":
             x = ctx.value(val)

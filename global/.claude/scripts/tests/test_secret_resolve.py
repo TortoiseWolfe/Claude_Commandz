@@ -291,6 +291,18 @@ class NotProved(FakeHome):
         self.not_proved("gh pr comment 1 -F ~/.config/afa/g{,}mail/token.json")
         self.not_proved("git diff --no-index /dev/null ~/.config/afa/g{,}mail/token.json")
 
+    def test_nits_of_the_blind_review(self):
+        # git can write a script file (checkout, restore, apply, ...) that the same call then runs
+        self.not_proved("git checkout main -- s.py && python3 s.py")
+        self.not_proved("git restore s.py; python3 s.py")
+        self.proved("git status; python3 s.py")
+        self.proved("python3 s.py; git checkout main")
+        # ~user in an assignment is another person's home
+        self.not_proved("D=~root/x; cat $D/notes.md")
+        # CDPATH in the caller's environment can send a cd elsewhere
+        with mock.patch.dict(os.environ, {"CDPATH": "/tmp"}):
+            self.not_proved("cd ~/repo && cat notes.md")
+
     def test_a_script_named_dash_is_stdin(self):
         # blind review of 4 Dec 2026, item 3: python3 - runs its input, even when a file called - stands in the folder
         with open(os.path.join(self.repo, "-"), "w") as f:
