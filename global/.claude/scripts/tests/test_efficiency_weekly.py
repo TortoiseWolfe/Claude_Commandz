@@ -218,7 +218,13 @@ class Run(unittest.TestCase):
         self.state = self.tmp.name
         self.saved = (ew.RP.copy(), ew.gh, os.environ.copy())
         os.environ.update({"RP_WEEKLY_STATE": self.state, "EFFICIENCY_WEEKLY_NOW": str(NOW), "EFFICIENCY_WEEKLY_SPEND": json.dumps(SPEND),
-                           "EFFICIENCY_WEEKLY_GAUGE": str(Path(self.state) / "none.json")})
+                           "EFFICIENCY_WEEKLY_GAUGE": str(Path(self.state) / "none.json"),
+                           "GUARD_REFUSALS_LOG": str(Path(self.state) / "guard-refusals.jsonl"),
+                           "EFFICIENCY_WEEKLY_NO_AI_LOG": str(Path(self.state) / "legacy-no-ai.log"),
+                           "EFFICIENCY_WEEKLY_SECRET_LOG": str(Path(self.state) / "legacy-secret.log"),
+                           "EFFICIENCY_WEEKLY_DOCKER_LOG": str(Path(self.state) / "legacy-docker.log"),
+                           "EFFICIENCY_WEEKLY_COOP_CASES": str(Path(self.state) / "no-coop-cases"),
+                           "EFFICIENCY_WEEKLY_GCL_CASES": str(Path(self.state) / "no-gcl-cases")})
         self.gh_calls = []
         ew.gh = self.fake_gh
         self.lane_sh = Path(self.state) / "lane.sh"
@@ -326,6 +332,107 @@ class Run(unittest.TestCase):
         self.assertFalse((Path(self.state) / "efficiency-weekly").exists())
         self.assertFalse([c for c in self.gh_calls if c[:2] in (["issue", "edit"], ["label", "create"])])
         self.assertFalse((Path(self.state) / "lane-args").exists())
+
+
+class GuardReview(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old = os.environ.copy()
+        root = Path(self.tmp.name)
+        os.environ.update({
+            "RP_WEEKLY_STATE": str(root / "state"),
+            "GUARD_REFUSALS_LOG": str(root / "state/guard-refusals.jsonl"),
+            "EFFICIENCY_WEEKLY_NO_AI_LOG": str(root / "old-no-ai.log"),
+            "EFFICIENCY_WEEKLY_SECRET_LOG": str(root / "old-secret.log"),
+            "EFFICIENCY_WEEKLY_DOCKER_LOG": str(root / "old-docker.log"),
+            "EFFICIENCY_WEEKLY_COOP_CASES": str(root / "coop-cases"),
+            "EFFICIENCY_WEEKLY_GCL_CASES": str(root / "gcl-cases"),
+            "REDACT_VIEW_REPOS": str(root / "repos"),
+            "KNOWN_SECRETS_DIR": str(root / "secrets"),
+            "REDACT_VIEW_IGNORE": str(root / "ignore.txt"),
+        })
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old)
+        self.tmp.cleanup()
+
+    def test_six_refusals_two_marks_produce_the_weekly_line_and_hide_coop_command(self):
+        helper = ew.guard_log_module()
+        root = Path(self.tmp.name)
+        refusals = []
+        for i in range(6):
+            guard = "docker-first-guard" if i < 4 else "secret-guard" if i == 4 else "no-ai-wall"
+            lane = "2026-11-29-coop-mine" if i == 4 else "lane-%d" % i
+            os.environ["AFA_LANE_FOLDER"] = str(root / "lanes" / lane)
+            command = "co-op-private-command" if i == 4 else ("npm run dev" if i == 0 else None)
+            rid = helper.record(guard, "rule", "Bash", command, "/work", "session-%d" % i,
+                                timestamp="2026-12-08T12:00:00Z")
+            refusals.append(rid)
+        helper.mark_refusal(refusals[0], cost="step", timestamp="2026-12-08T12:01:00Z", lane="lane-0")
+        helper.mark_refusal(refusals[4], cost="blocked", timestamp="2026-12-08T12:02:00Z",
+                            lane="2026-11-29-coop-mine")
+        data = ew.guard_data(NOW, dry=True)
+        summary = ew.guard_summary(data, NOW)
+        self.assertIn("Guards: 6 refusals", summary["headline"])
+        self.assertIn("2 false alarms, 1 became steps for Jonathan, 1 lanes blocked", summary["headline"])
+        digest = ew.build_digest("2026-12-09", NOW, [], {}, ew.spend_row("k", NOW, {}, None), None, [], data)
+        self.assertIn("## Guards", digest)
+        self.assertNotIn("co-op-private-command", digest)
+        self.assertIn("ready-made corpus case", digest)
+
+    def test_backfill_reads_only_case_first_lines_and_is_idempotent(self):
+        root = Path(self.tmp.name)
+        state = root / "state"
+        state.mkdir()
+        (state / "no-ai-refusals.log").write_text("2026-12-04T10:00:00-05:00\tBash\t7\n")
+        (root / "old-secret.log").write_text(json.dumps({
+            "time": "2026-12-04T10:10:00", "rule": "G", "tool": "Bash",
+            "command": "cat --token synthetic", "payload_cwd": "/work"
+        }) + "\n")
+        (root / "old-docker.log").write_text("2026-12-04 10:20:00-0500\trefused\tnpm\t/work\n")
+        coop = root / "coop-cases"
+        gcl = root / "gcl-cases"
+        coop.mkdir()
+        gcl.mkdir()
+        for i, guard in enumerate(("no-AI wall", "secret-guard", "docker-first-guard")):
+            (coop / ("guard-refusal-4dec-%d.txt" % i)).write_text("Guard: %s\nSECOND-LINE-PRIVATE-COMMAND\n" % guard)
+        for i, guard in enumerate(("list-file-guard", "ask-card-guard")):
+            (gcl / ("hub-refusals-4dec-%d.txt" % i)).write_text("Guard: %s\nSECOND-LINE-PRIVATE-COMMAND\n" % guard)
+        os.environ["EFFICIENCY_WEEKLY_COOP_CASES"] = str(coop)
+        os.environ["EFFICIENCY_WEEKLY_GCL_CASES"] = str(gcl)
+        data = ew.guard_data(NOW, dry=True)
+        self.assertEqual(len([r for r in data["rows"] if r["event"] == "refusal"]), 8)
+        self.assertFalse((state / "guard-refusals.jsonl").exists())
+        self.assertNotIn("SECOND-LINE-PRIVATE-COMMAND", json.dumps(data))
+        first = ew.guard_data(NOW, dry=False)
+        second = ew.guard_data(NOW, dry=False)
+        self.assertEqual(len([r for r in first["rows"] if r["event"] == "refusal"]), 8)
+        self.assertEqual(len([r for r in second["rows"] if r["event"] == "refusal"]), 8)
+        self.assertEqual(stat.S_IMODE((state / "guard-refusals.jsonl").stat().st_mode), 0o600)
+
+    def test_redacted_legacy_command_is_a_case_but_manual_cases_stay_metadata_only(self):
+        root = Path(self.tmp.name)
+        old_secret = root / "old-secret.log"
+        old_secret.write_text(json.dumps({
+            "time": "2026-12-08T10:10:00Z", "rule": "G", "tool": "Bash",
+            "command": "cat --token synthetic", "payload_cwd": "/work"
+        }) + "\n")
+        os.environ["EFFICIENCY_WEEKLY_SECRET_LOG"] = str(old_secret)
+        coop = root / "coop-cases"
+        coop.mkdir()
+        (coop / "guard-refusal-4dec-1.txt").write_text("Guard: no-AI wall\nPRIVATE-COMMAND\n")
+        os.environ["EFFICIENCY_WEEKLY_COOP_CASES"] = str(coop)
+        data = ew.guard_data(NOW, dry=False)
+        refusal = next(row for row in data["rows"] if row.get("guard") == "secret-guard" and row["event"] == "refusal")
+        ew.guard_log_module().mark_refusal(refusal["id"], cost="none")
+        data = ew.guard_data(NOW, dry=False)
+        digest = ew.build_digest("2026-12-09", NOW, [], {}, ew.spend_row("k", NOW, {}, None), None, [], data)
+        self.assertIn("ready-made corpus case", digest)
+        self.assertIn("<redacted:8>", digest)
+        self.assertNotIn("synthetic", digest)
+        self.assertIn("metadata-only backfill; command omitted", digest)
+        self.assertNotIn("PRIVATE-COMMAND", digest)
 
 
 if __name__ == "__main__":

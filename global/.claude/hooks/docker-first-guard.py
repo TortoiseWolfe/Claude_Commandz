@@ -1308,15 +1308,29 @@ def main():
         reason = check_command(command, cwd, read_exemptions())
     except RecursionError:
         # a command nested deeper than the parser can follow is not a message; refuse, never allow
+        record_guard_refusal(payload, "unreadable")
         print(REFUSAL_MESSAGE, file=sys.stderr)
         return 2
     except Exception as e:
         print(f"docker-first-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
         return 0
     if reason:
+        record_guard_refusal(payload, "docker-first")
         print(reason, file=sys.stderr)
         return 2
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("docker-first-guard", rule, payload)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

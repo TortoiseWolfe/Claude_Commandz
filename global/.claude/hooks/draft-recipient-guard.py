@@ -18,6 +18,7 @@ Gmail draft is denied: a guard that cannot tell who "Jonathan himself" is must n
   same rule: To must be named and be Jonathan's.
 """
 import email.utils
+import importlib.util
 import json
 import os
 import sys
@@ -93,16 +94,30 @@ def check(payload):
     return None
 
 
+def record_guard_refusal(payload, rule):
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("draft-recipient-guard", rule, payload)
+    except Exception:
+        pass
+
+
 def main():
+    payload = {}
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
     except Exception as e:
+        record_guard_refusal(payload, "unreadable-payload")
         print("BLOCKED: draft guard could not read the hook payload (%s)" % e, file=sys.stderr)
         return 2
     reason = check(payload)
     if reason:
+        record_guard_refusal(payload, "outbound-draft")
         print("BLOCKED: " + reason, file=sys.stderr)
         return 2
     return 0

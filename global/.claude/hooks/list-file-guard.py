@@ -1374,9 +1374,22 @@ def decide(payload):
         if isinstance(command, str):
             hit = check_bash(command, payload.get("cwd"))
     if hit:
+        record_guard_refusal(payload, hit)
         print(reason_for(hit), file=sys.stderr)
         return 2
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("list-file-guard", rule, payload)
+    except Exception:
+        pass
 
 
 def decide_in_time(payload):
@@ -1411,6 +1424,7 @@ def decide_in_time(payload):
     if not ended:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
+        record_guard_refusal(payload, "slow")
         print(reason_for("slow"), file=sys.stderr)
         return 2
     _, status = os.waitpid(pid, 0)

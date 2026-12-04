@@ -133,6 +133,18 @@ def check(payload):
     return "line 1 of %s would hold a time you typed (%s). %s" % (os.path.basename(os.path.dirname(path)) + "/report.md", found, WHY)
 
 
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("report-time-guard", rule, payload)
+    except Exception:
+        pass
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -142,6 +154,7 @@ def main():
     except Exception:
         return 0
     if reason:
+        record_guard_refusal(payload, "typed-time")
         print("BLOCKED: " + reason, file=sys.stderr)
         return 2
     return 0

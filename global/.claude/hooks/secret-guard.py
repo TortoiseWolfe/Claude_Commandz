@@ -202,7 +202,7 @@ RULE_E = ("secret-guard: rule E, %s holds a real secret value (%s). Don't print 
           "python3 ~/.claude/scripts/scrub_known_secrets.py --min-age 0 <file>")
 
 
-def log_error(msg):
+def log_error(msg, refused_payload=None):
     try:
         path = os.environ.get("SECRET_GUARD_LOG") or os.path.expanduser(
             "~/.local/share/claude-hooks/secret-guard.log")
@@ -213,6 +213,8 @@ def log_error(msg):
             fh.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg.replace("\n", " ")[:300]))
     except Exception:
         pass
+    if refused_payload is not None:
+        record_guard_refusal(refused_payload, "unreadable")
 
 
 def log_block(payload, res):
@@ -237,6 +239,17 @@ def log_block(payload, res):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write("\n".join(old + [json.dumps(row)]) + "\n")
+    except Exception:
+        pass
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("secret-guard", rule, payload)
     except Exception:
         pass
 
@@ -6868,12 +6881,13 @@ def main():
     except Exception as e:
         # A call the guard could not read is refused, never allowed: a command built to make the reading crash must not get past it
         # (workspace issue 93). The cause goes to the log, never the command text.
-        log_error("secret-guard internal error: %s: %s" % (type(e).__name__, e))
+        log_error("secret-guard internal error: %s: %s" % (type(e).__name__, e), payload)
         print("secret-guard: this call could not be read safely, so it is refused. Make the command simpler, or read the file "
               "with python3 ~/.claude/scripts/redact_view.py. The cause is in ~/.local/share/claude-hooks/secret-guard.log.", file=sys.stderr)
         return 2
     if res:
         log_block(payload, res)
+        record_guard_refusal(payload, res[0])
         print(res[1], file=sys.stderr)
         return 2
     return 0
