@@ -14,6 +14,8 @@ trap 'rm -rf "$TMP"' EXIT
 # The watcher runs wsl_bridge_watchdog.py from every poll: tests get a fake one and their own state folder, never the live VM or state.
 export WSL_BRIDGE_WATCHDOG="$TMP/fake-watchdog.py" WSL_BRIDGE_STATE="$TMP/bridge-state"
 export WATCHDOG_RAN="$TMP/watchdog-ran"
+# The watcher probes the Docker engine from every poll (check_docker, issue 213): tests point it at a script that is not there, so no test asks real Docker.
+export DOCKER_DOWN_WATCH_PY="$TMP/no-docker-watch.py"
 printf 'import os\nopen(os.environ["WATCHDOG_RAN"], "a").write("ran\\n")\n' > "$WSL_BRIDGE_WATCHDOG"
 source "$SCRIPT"
 

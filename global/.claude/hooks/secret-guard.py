@@ -3118,7 +3118,10 @@ def _mask_substitutions(text):
 # after it, so the words after it are placed the usual way. Its word is read as the masker reads every word, and a here-string that feeds a shell is judged by the
 # callers that look for one (2 Dec 2026, fix (c): `cat <<< x` in front of echo "$(a)" "$(b)" made the masker give up, so OPTION_SETTER read `) $(b)` as a command
 # word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|(?:^|[\s;&|(])#|\$\{[^}]*[()]")
+# (a # inside a single-quoted word is text, not a comment: it is looked for in the text with those words taken out, _without_single_quoted, which gives the text back
+# whole whenever it cannot read the quotes with certainty; hub case, 4 Dec 2026, the sed script s|^## Done$|## Done\n- x| made the masker give up)
+_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|\$\{[^}]*[()]")
+_MASK_COMMENT = re.compile(r"(?:^|[\s;&|(])#")
 # An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
 # a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
 # taken for one, the substitutions of the whole command went unplaced, and a for-loop over $(git worktree list ... awk '{print $2}') followed by that
@@ -3161,7 +3164,7 @@ def _mask_quoted_substitutions(text, inners=None):
     None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
     span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
     real $( or backtick opens one. Each masked span's inside (outermost spans only) is appended to inners when a list is given."""
-    if _MASK_UNPLACED.search(text):
+    if _MASK_UNPLACED.search(text) or _MASK_COMMENT.search(_without_single_quoted(text)):
         return None
     if inners is None:
         inners = []
@@ -3316,6 +3319,54 @@ INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator r
 _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
 
 
+_SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
+
+
+def _outside_quotes_at(text, end):
+    """True when bash is outside every quote and every backslash escape at text[end], reading text[:end] from the start the way bash pairs quotes: a backslash outside
+    single quotes escapes the next character, a ' ends at the next ', a " ends at the next unescaped ". False as soon as it cannot tell: a $' or $" word, a backtick or a
+    ${ or $( (which read quotes by rules of their own) or a heredoc operator in front of the position, or a # that starts a comment outside every quote (it can hold a quote bash never reads)."""
+    before = text[:end]
+    if "$'" in before or '$"' in before or "`" in before or "${" in before or "$(" in before or "<<" in before:
+        return False
+    i = 0
+    while i < end:
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0 or j >= end:
+                return False
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < end and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            if i >= end:
+                return False
+            i += 1
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()<>"):
+            return False  # a comment outside every quote: it can hold a quote bash never reads
+        else:
+            i += 1
+    return i == end
+
+
+def _without_sed_scripts(text):
+    """text with the inside of every single-quoted word that is only a sed substitution script (_SED_SUBSTITUTION, right after the word sed and its plain options) written
+    as underscores. What the script says (the word read, cp, tee in a replacement line) is sed's text: it starts no command and rebinds no name, so _INERT_UNSAFE does not
+    look at it (hub case, 4 Dec 2026: "read it back live" in a sed replacement kept every | of the script live, and the | in front of "$f" read as a pipe into a variable
+    command word). A script is blanked only where the text in front of its word sed leaves bash outside every quote (_outside_quotes_at: automated review of the first
+    draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
+    def blank(m):
+        body = m.group(3)
+        if _SED_SUBSTITUTION.fullmatch(body) is None or not _outside_quotes_at(text, m.start()):
+            return m.group(0)
+        return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
+    return _SED_WORD_WITH_SCRIPT.sub(blank, text)
+
+
 def _inert_quoted_separators(text):
     """text (as typed, with the $(..) spans already $S) where every ; & | ( ) { } ! and newline that bash reads as plain text is written as _: the ones
     inside single quotes, inside double quotes and after a backslash outside quotes. Stripping the quote characters afterwards (OPTION_SETTER's
@@ -3339,7 +3390,7 @@ def _inert_quoted_separators(text):
         if _feeds_shell(text, ignore=("python", "python3"), scripts=True, inline_heads=True, literal_vars=script_vars):
             return text
         py_only = True
-    if _INERT_UNSAFE.search(text) or _brace_with_quote(text):
+    if _INERT_UNSAFE.search(_without_sed_scripts(text)) or _brace_with_quote(text):
         return text
     out, i, n = [], 0, len(text)
     first, cmd_word, word, word_ok, in_word, depth = True, None, "", True, False, 0
@@ -5773,6 +5824,83 @@ def _blind_join_differs(text):
     return blind if blind != _join_shell_continuations(text) else None
 
 
+CLIP_SINKS = frozenset({"clip.exe", "clip", "xclip", "xsel", "wl-copy", "pbcopy"})  # programs that put their input on the clipboard: they open no file and run no text
+
+
+def _unquoted_rest(seg, hole="Q"):
+    """seg with every quoted word replaced by hole (Q; "" to read a name the quotes may split), read left to right the way bash pairs quotes; None when a double-quoted word holds a $, a backtick or a backslash escape
+    (it is not plain text), a backslash stands outside quotes (it can escape a quote), or a quote never closes."""
+    out, i, n = [], 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if c == "'":
+            j = seg.find("'", i + 1)
+            if j < 0:
+                return None
+            out.append(hole)
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and seg[j] != '"':
+                if seg[j] in "$`":
+                    return None
+                if seg[j] == "\\":  # a backslash before any other character stays in the text ("%s\n"); before $ ` " \ or a newline it is an escape: not read here
+                    if j + 1 >= n or seg[j + 1] in '$`"\\\n':
+                        return None
+                    j += 1
+                j += 1
+            if j >= n:
+                return None
+            out.append(hole)
+            i = j + 1
+        elif c == "\\":
+            return None
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _quotes_trusted(cmd):
+    """True when bash pairs the quotes of cmd the way _unquoted_rest does, and nothing outside them can rebind a name: no here-document, $' or $" word, comment or
+    backslash outside quotes, no double-quoted $ or backtick, and _name_rebindable finds nothing in the command with its quoted words taken out (a name split by
+    quotes reads whole there). An alias, a dot or a source written inside quotes is only text then."""
+    if "<<" in cmd or "$'" in cmd or '$"' in cmd:
+        return False
+    whole = _unquoted_rest(cmd, "")
+    return whole is not None and not re.search(r"(?:^|\s)#", whole) and not _name_rebindable(whole)
+
+
+def _quoted_print_only(segs, ops, k, cmd, prose_ok):
+    """Hub case, 4 Dec 2026 (a printf of one single-quoted line, a command for Jonathan to paste, piped to clip.exe, was refused for the afa config folder named inside
+    the quotes): True when segment k only prints text and nothing in the command can open or run that text. The segment's command word is exactly echo or printf, every
+    argument is quoted text or a plain option or word (no $, backtick, backslash, redirect, glob, ~ or bracket outside quotes), prose_ok (no shell, interpreter or xargs
+    is fed), _quotes_trusted, and every command the output is piped into is a clipboard program (CLIP_SINKS) with only plain words of its own. The folder's name or a cd
+    written in such text is then only text: GMAIL_DIR (afa/gmail), a glob that reaches the folder and every real read, copy, cd or glob of it are looked at as before."""
+    if not prose_ok or not _quotes_trusted(cmd):
+        return False
+    seg = segs[k]
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    if not words or words[0] not in ECHO_WORDS:
+        return False
+    rest = _unquoted_rest(seg)
+    if rest is None or re.search(r"[^\w.%:=@/+,\sQ-]", rest) or re.match(r"\s*(?:\w+=)", rest):
+        return False
+    j = k + 1
+    while j < len(segs) and ops[j] == "|":
+        try:
+            sink = shlex.split(segs[j], posix=True)
+        except ValueError:
+            return False
+        if not sink or sink[0] not in CLIP_SINKS or re.search(r"[^\w.\s-]", segs[j]):
+            return False
+        j += 1
+    return j > k + 1  # (a bare echo or printf with no clipboard program after it keeps the old reading: only the hub's clipboard put is let through)
+
+
 def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
@@ -5814,21 +5942,27 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         if _body_names_folder(body):
             return "folder"
     after_cd, prose_ok = False, not _feeds_shell(cmd, scripts=not _script_file_written(cmd))
-    for seg in split_segments(cmd):
+    segs_all, ops_all = split_segments_ops(cmd)
+    printed_text = False  # some segment is only quoted text going to the clipboard (_quoted_print_only), and the quotes are read as bash reads them
+    for k, seg in enumerate(segs_all):
         norm = gmail_norm(seg)
         # (a plain grep's own pattern is a regular expression: .config/afa[^ ]* is text it looks for, not a glob it expands; hub case, 4 Dec 2026. The name
         # afa/gmail written in a pattern is still refused by GMAIL_DIR above, and so is every file word.)
         glob_norm = gmail_norm(_without_grep_pattern(seg, grep_ok))
-        if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(glob_norm) or GMAIL_CD_CONFIG.search(glob_norm)
-                or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok)) and not gmail_segment_ok(seg, cmd):
+        # (an echo or printf of quoted text piped only to a clipboard program opens nothing: the config folder's name or a cd written in it is text; hub case, 4 Dec 2026)
+        text_only = _quoted_print_only(segs_all, ops_all, k, cmd, prose_ok)
+        printed_text = printed_text or text_only
+        if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(glob_norm)
+                or not text_only and (GMAIL_CD_CONFIG.search(glob_norm)
+                                      or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok))) and not gmail_segment_ok(seg, cmd):
             return "folder"
         after_cd = after_cd or _is_cd_segment(seg)
     # (when no detector of a rebound name fires once a plain grep's single-quoted patterns are taken out (grep_ok), the command is read without them
     # here: the | inside '(a[^ ]*|no-ai[^ ]*)' is not a pipe, and the quote-blind pieces below are cut from the same text. Any other command is read as it is)
     read = _without_inert_patterns(cmd) if grep_ok else cmd
     bare = re.sub(r"[\"'\\]", "", read)
-    if ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(read) or _echo_shadowed(read) or VARIABLE_COMMAND_WORD.search(bare) \
-            or NAME_SHADOW.search(bare) or QUOTE_SHIFTER.search(read):
+    if (ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(read) or _echo_shadowed(read) or VARIABLE_COMMAND_WORD.search(bare)
+            or NAME_SHADOW.search(bare) or QUOTE_SHIFTER.search(read)) and not printed_text:  # (printed_text: the detectors then fired only on quoted text, as _quotes_trusted has read)
         # Claude_Commandz issue 241: an alias (or BASH_ALIASES, eval, source, a startup file) can hold an open quote, so bash's quote state
         # then differs from the one split_segments read from the text and a quoted-looking glob runs as a command. Such a command is read
         # quote-blind: cut at every ; & | and newline whatever the quotes, each piece checked as a row of an interpreter's heredoc is. There is

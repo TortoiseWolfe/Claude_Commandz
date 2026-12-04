@@ -130,6 +130,17 @@ S=$HOME/.claude/scripts
 LOG=$HOME/.claude/state/muse-poll.log
 ts() { date '+%F %T'; }
 
+# Daily hub inbox close (issue 29, 4 Dec 2026): tick the routine machine lines older than 7 days and the lines the ledger already calls DONE from
+# checked facts (notes_ledger.py expire --close --close-done), so the archive below can move them. Nothing ever closed an open line before, so the board
+# held about 1,040. It runs only while the flag file exists: closing about 64 lines for the first time is Jonathan's call, and his one step is
+# touch ~/.claude/state/hub-inbox-autoclose-on (rm it to stop). The board is never deleted from; every close says why on its own line.
+CLOSE_FLAG=$STATE/hub-inbox-autoclose-on
+CLOSE_LAST=$STATE/muse-poll-close-last.stamp
+if [[ -f "$CLOSE_FLAG" ]] && (($(age "$CLOSE_LAST") >= 86400 - 15)); then
+  touch "$CLOSE_LAST"
+  timeout 300 python3 -I "$S/notes_ledger.py" expire --close --close-done >>"$LOG" 2>&1
+  echo "$(ts) close: done" >>"$LOG"
+fi
 # Daily hub inbox archive (issue 29): move done blocks older than 7 days to monthly archive.
 # Runs once per day; tracked by a stamp file. Placed after S and LOG are set (set -u would stop the poll otherwise).
 ARCHIVE_LAST=$STATE/muse-poll-archive-last.stamp

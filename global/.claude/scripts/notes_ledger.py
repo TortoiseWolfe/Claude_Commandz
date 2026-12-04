@@ -8,12 +8,16 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
   notes_ledger.py order  [--match S] [--owner P] [--state S,S] [--include-stale] [--limit N]
                                                      ONE block per open item: state, the decision already made, the deadline, the evidence
   notes_ledger.py risk                               one escalation line per at-risk item (empty output = nothing at risk)
-  notes_ledger.py expire [--days 7] [--close] [--close-id ID --reason WHY]
+  notes_ledger.py expire [--days 7] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
                                                      routine machine lines (ScoutJob check-ins, new-job-mail lines, recovery and wake notes) with no
                                                      person's words, client, money or dated event in them, older than N days and not marked "[keep]".
                                                      A dry run counts them by kind; --close ticks them "[x]" and appends " (expired YYYY-MM-DD)".
                                                      Every other open line stays; the dry run lists those older than 30 days, and --close-id ticks one
                                                      of them with " (closed YYYY-MM-DD: WHY)". Never deletes text; --close and --close-id take hub-inbox.lock.
+                                                     --close-done (issue 29, 4 Dec 2026) also ticks the open lines this script already calls DONE from
+                                                     checked facts (a lane whose report line 1 starts DONE or QUEUE EMPTY, a named pull request that
+                                                     merged, a "done" note), appending " (closed YYYY-MM-DD: done, <the evidence>)"; a "[keep]" line stays.
+                                                     Before this, nothing ever closed such a line: the ledger said "close it" and the board grew.
 
 Common flags: --inbox F  --lanes-dir D  --now "YYYY-MM-DD HH:MM" (tests)  --no-net
 
@@ -484,6 +488,20 @@ def rewrite_board(p, pre, items, marks):
     os.replace(tmp, p)
 
 
+def done_hits(a, now, items, routine):
+    """-> [(item, evaluation)] of the open lines the ledger calls DONE from checked facts, minus [keep] lines and lines the routine
+    expiry already takes. Asks GitHub only about a pull request a line names (--no-net turns that off)."""
+    folders = lane_folders(a.lanes_dir)
+    out = []
+    for i in items:
+        if not (i.ok and i.open) or i in routine or "[keep]" in i.full_text():
+            continue
+        e = evaluate(i, now, folders, gh_resolver, net=not a.no_net)
+        if e["state"] == "DONE":
+            out.append((i, e))
+    return out
+
+
 def cmd_expire(a):
     now = datetime.strptime(a.now, "%Y-%m-%d %H:%M") if a.now else datetime.now().replace(second=0, microsecond=0)
     today = now.strftime("%Y-%m-%d")
@@ -515,10 +533,22 @@ def cmd_expire(a):
             print("closed %s: %s" % (a.close_id, short(hit[0].text, 100)))
             return 0
         hits = [i for i in items if expirable(i, now, a.days)]
+        done = done_hits(a, now, items, hits) if (a.close_done or a.show_done) else []
+        if a.close_done and not a.close:
+            marks = {i: " (closed %s: done, %s)" % (today, e["evidence"]) for i, e in done}
+            if marks:
+                rewrite_board(p, pre, items, marks)
+            print("closed %d line(s) the ledger calls DONE (closed %s)" % (len(marks), today))
+            return 0
         if a.close:
-            if hits:
-                rewrite_board(p, pre, items, {i: " (expired %s)" % today for i in hits})
+            marks = {i: " (expired %s)" % today for i in hits}
+            if a.close_done:
+                marks.update({i: " (closed %s: done, %s)" % (today, e["evidence"]) for i, e in done})
+            if marks:
+                rewrite_board(p, pre, items, marks)
             print("closed %d routine line(s) older than %d days (expired %s)" % (len(hits), a.days, today))
+            if a.close_done:
+                print("closed %d line(s) the ledger calls DONE (closed %s)" % (len(done), today))
             return 0
         if hits:
             kinds = {}
@@ -531,7 +561,12 @@ def cmd_expire(a):
                 print("  %d x %s, oldest %s" % (n, label, oldest.strftime("%Y-%m-%d")))
         else:
             print("no routine lines older than %d days" % a.days)
-        waiting = [i for i in items if i.ok and i.open and i not in hits and (age_days(i, now) or 0) > a.list_days]
+        if done:
+            print("%d open line(s) the ledger already calls DONE would close with: expire --close-done" % len(done))
+            for i, e in done:
+                print("  %s | %s | %s" % (i.id, short(i.text, 100), e["evidence"]))
+        doneset = {i for i, _ in done}
+        waiting = [i for i in items if i.ok and i.open and i not in hits and i not in doneset and (age_days(i, now) or 0) > a.list_days]
         waiting.sort(key=lambda i: i.last_touch())
         print("%d open line(s) older than %d days that never close on their own (a person closes each: expire --close-id ID --reason \"why\"):"
               % (len(waiting), a.list_days))
@@ -628,6 +663,8 @@ def main(argv=None):
     ap.add_argument("--days", type=int, default=int(os.environ.get("HUB_EXPIRE_DAYS", 7)), help="expire: age in days for a routine line (default 7)")
     ap.add_argument("--list-days", type=int, default=LIST_DAYS, help="expire: the dry run lists other open lines older than this (default 30)")
     ap.add_argument("--close", action="store_true", help="expire: tick the listed routine lines (the default is a dry run)")
+    ap.add_argument("--close-done", action="store_true", help="expire: also tick the open lines the ledger calls DONE (checked facts only)")
+    ap.add_argument("--show-done", action="store_true", help="expire: the dry run also lists the open lines the ledger calls DONE (it may ask GitHub)")
     ap.add_argument("--close-id", help="expire: tick this one open line (its id from the dry run); needs --reason")
     ap.add_argument("--reason", help="expire: why --close-id closes the line")
     a = ap.parse_args(argv)
