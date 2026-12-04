@@ -398,7 +398,7 @@ class Commands(Creds):
     def test_a_reply_draft_to_a_new_email_only_person_is_refused_and_writes_nothing(self):
         """4 Dec 2026, hub job: a person who loses replies on a long thread always gets a new email. To, Cc and Bcc are all read, a name part and the case do not matter."""
         self.new_email_only("client@example.org", "@circle.example")
-        for kwargs in ({"to": "client@example.org"}, {"to": "Client Name <CLIENT@Example.org>"}, {"to": "me@example.com", "cc": "x@y.co, client@example.org"},
+        for kwargs in ({"to": "client@example.org"}, {"to": "Client Name <CLIENT@Example.org>"}, {"to": "me@example.com", "cc": "x@example.org, client@example.org"},
                        {"to": "me@example.com", "bcc": "client@example.org"}, {"to": "me@example.com", "cc": "aide@circle.example"}):
             with self.reply_to_orig():
                 with self.assertRaisesRegex(g.GmailError, "new-email-only list.*new draft"):
