@@ -7733,5 +7733,120 @@ class RuleGClipboardText(Base):
             self.blocked(cmd, "G")
 
 
+class RuleGPythonInForLoop(Base):
+    """Hub refusal 18, 4 Dec 2026: the hub read three lane transcripts with `for f in $(ls -t $p/*.jsonl | head -3); do python3 - "$f" <<'EOF'` and a python body that
+    prints the tool calls a guard refused. The pipe made the $(..) not "simple", so the split of heredoc bodies gave up and the python text stayed in the code, where its
+    b['id'] brackets read as shell globs; and the open loop and the $( made the body a shell's. A python stdin heredoc that is the whole body of a plain for loop (the list
+    plain words or a read-only pipeline, `done` right after the terminator, nothing piped on) is python's text, read as any python heredoc is. Every other shape keeps the strict reading."""
+    P = "p=~/.claude/projects/-home-x-repos--worktrees-R--topic"
+    LIST = "$(ls -t $p/*.jsonl | head -3)"
+    BODY = ("import json,sys\nf=sys.argv[1]; uses={}\nfor l in open(f):\n    try: o=json.loads(l)\n    except: continue\n    c=o.get('message',{}).get('content')\n"
+            "    for b in c:\n        if b.get('type')=='tool_use': uses[b['id']]=b\n"
+            "        if b.get('type')=='tool_result':\n            t=b.get('content')\n"
+            "            if t.lstrip().startswith(('secret-guard','\"secret-guard')) or ('secret-guard: rule G' in t and b.get('is_error')):\n"
+            "                u=uses.get(b['tool_use_id'],{})\n                print('FILE',f.split('/')[-1]); print(json.dumps(u.get('input'))[:2500])\n")
+
+    def loop(self, items=None, body=None, head="python3 - \"$f\" <<'EOF'", pre=None, tail="done", var="f", do="do"):
+        return "%s; for %s in %s; %s %s\n%sEOF\n%s" % (self.P if pre is None else pre, var, items or self.LIST, do, head, body if body is not None else self.BODY, tail)
+
+    def run_in(self, fn):
+        with tempfile.TemporaryDirectory() as home:
+            # PATH is pinned to the system folders, as in RuleBTextEditHeredoc: a CI runner's own python3 ahead of /usr/bin is a possible plant
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                fn()
+
+    def test_the_refused_call_passes(self):
+        self.run_in(lambda: self.allowed(self.loop()))
+
+    def test_other_plain_loops_of_the_same_shape_pass(self):
+        def run():
+            self.allowed(self.loop(items="a.jsonl b.jsonl"))
+            self.allowed(self.loop(items="$p/*.jsonl"))
+            self.allowed(self.loop(items="$(ls -t $p/*.jsonl)"))
+            self.allowed(self.loop(items="$(ls $p | grep jsonl | head -3 | tail -1)", var="file", head="python3 - \"$file\" <<'EOF'"))
+            self.allowed(self.loop(head="python3.13 - \"$f\" <<'EOF'"))
+            self.allowed(self.loop(head="python3 - <<'EOF'"))
+            self.allowed(self.loop(tail="done; echo finished"))
+            self.allowed(self.loop(tail="done && echo finished"))
+        self.run_in(run)
+
+    def test_a_body_that_names_the_token_folder_or_a_send_is_still_refused(self):
+        def run():
+            self.blocked(self.loop(body="print(open('/home/x/.config/afa/gmail/token.json').read())\n"), "G")
+            self.blocked(self.loop(body="import os\nprint(open(os.path.expanduser('~/.config/afa/gmail/token.json')).read())\n"), "G")
+            self.blocked(self.loop(body="svc.users().messages().send(userId='me', body=m).execute()\n"), "G")
+            self.blocked(self.loop(body=self.BODY + "print(open('.config/afa/gmail/credentials.json').read())\n"), "G")
+        self.run_in(run)
+
+    def test_the_list_reaching_the_token_folder_is_still_refused(self):
+        def run():
+            self.blocked(self.loop(items="$(cat ~/.config/afa/gmail/token.json | head -3)"), "G")
+            self.blocked(self.loop(items="$(ls ~/.config/afa/gmail/ | head -3)"), "G")
+            self.blocked(self.loop(items="~/.config/afa/gmail/*"), "G")
+            self.blocked(self.loop(items="$(ls ~/.config/afa/*/ | head -3)"), "G")
+        self.run_in(run)
+
+    def test_a_loop_that_is_not_just_this_one_python_command_keeps_the_strict_reading(self):
+        def run():
+            self.blocked(self.loop(tail="done | bash"), "G")                                  # what python prints runs as shell
+            self.blocked(self.loop(tail="done | sh -s"), "G")
+            self.blocked(self.loop(tail="done > out.txt"), "G")
+            self.blocked(self.loop(tail="done &"), "G")
+            self.blocked(self.loop(tail="echo x; done"), "G")                                # something else in the loop after the heredoc
+            self.blocked(self.loop(head="echo x; python3 - \"$f\" <<'EOF'"), "G")             # something else in the loop before it
+            self.blocked(self.loop(head="bash - \"$f\" <<'EOF'"), "G")                        # a shell, not python
+            self.blocked(self.loop(head="python3 -c x - \"$f\" <<'EOF'"), "G")
+            self.blocked(self.loop(head="python3 - \"$f\" | bash <<'EOF'"), "G")
+            self.blocked(self.loop(head="python3 - \"$f\" <<EOF"), "G")                       # an unquoted word: the shell expands the body
+            self.blocked(self.loop(head="python3 - \"$f\" <<'EOF' | bash"), "G")
+            self.blocked(self.loop(head="python3 - \"$(cat x)\" <<'EOF'"), "G")
+            self.blocked(self.loop(head="/tmp/python3 - \"$f\" <<'EOF'"), "G")                # a path: not the python word
+            self.blocked(self.loop(var="PATH"), "G")                                          # the loop variable steers the lookup
+            self.blocked(self.loop(pre="p=x; PATH=/tmp:/bin"), "G")                           # a name lookup path changed in the same line, and on an earlier one
+            self.blocked("PATH=/tmp:/bin\n" + self.loop(), "G")
+            self.blocked("alias python3=sh\n" + self.loop(), "G")
+            self.blocked("python3() { sh; }\n" + self.loop(), "G")
+            self.blocked("cp /bin/sh ~/.local/bin/head\n" + self.loop(), "G")                  # a shell planted under a name the list or a body uses
+            self.blocked("n=ea; cp /bin/sh ~/.local/bin/h${n}d\n" + self.loop(), "G")
+            self.blocked("{\n" + self.loop(tail="done\n} | bash"), "G")                       # a group open on an earlier line: what python prints is fed on
+            self.blocked("(\n" + self.loop(tail="done\n) | sh"), "G")
+            self.blocked("if true; then\n" + self.loop(tail="done\nfi | sh"), "G")
+            self.blocked("while read x; do\n" + self.loop(tail="done\ndone | bash"), "G")
+            self.blocked("x=$(ls | head -3); python3 - \"$x\" <<'EOF'\n" + self.BODY + "EOF")   # the same list outside a for loop is not stepped over
+            self.blocked("while true; do python3 - \"$f\" <<'EOF'\n" + self.BODY + "EOF\ndone")
+            self.blocked("for g in x; do " + self.loop(tail="done; done"), "G")               # a second loop around it
+            self.blocked("{ " + self.loop(tail="done; } | bash"), "G")
+        self.run_in(run)
+
+    def test_a_changed_home_keeps_the_strict_reading(self):
+        # blind review of the change: with HOME=/home the ~ in the list reaches the token folder at run time, where the check read it under the real home
+        def run():
+            self.blocked(self.loop(pre="HOME=/home", items="$(ls -d ~/*/.*/*/*/* | head -20)"), "G")
+            self.blocked(self.loop(pre="p=x; HOME=/home", items="~/*/.*/*/*/*"), "G")
+            self.blocked(self.loop(var="HOME"), "G")
+        self.run_in(run)
+
+    def test_other_ways_of_naming_the_token_folder_in_the_list_are_refused(self):
+        def run():
+            self.blocked(self.loop(pre="p=~/.config/afa", items="$(ls -d $p/*/* | head)"), "G")
+            self.blocked(self.loop(pre="p=~/.config", items="$(ls -d $p/*/* | head)"), "G")
+            self.blocked(self.loop(items="$(ls $HOME/.config/afa/gmail | head)"), "G")
+            self.blocked(self.loop(items="$(ls ~/.config/afa/../afa/gm?il | head)"), "G")
+        self.run_in(run)
+
+    def test_a_list_that_can_run_or_write_keeps_the_strict_reading(self):
+        def run():
+            for items in ("$(cp /bin/sh ~/.local/bin/python3)", "$(ls | tee x)", "$(ls | xargs sh -c x)", "$(ls $(date))", "$(ls `date`)", "$(echo x | sh)", "$(sort -o x y)",
+                          "$(ls; cp /bin/sh y)", "$(ls > x)", "$(ls | head -3 &)", "$(grep 'x' y)", "$(sh)", "$(python3 -c 'print(1)')"):
+                self.blocked(self.loop(items=items), "G")
+        self.run_in(run)
+
+    def test_the_same_body_off_the_loop_is_unchanged(self):
+        def run():
+            self.allowed("python3 - x <<'EOF'\n" + self.BODY + "EOF")
+            self.blocked("python3 - x <<'EOF'\nimport os\nprint(open(os.path.expanduser('~/.config/afa/gmail/token.json')).read())\nEOF", "G")
+        self.run_in(run)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2257,6 +2257,40 @@ def _name_changed_earlier(text):
     return bool(_echo_shadowed(text, cmdpos_words=True) or NAME_SHADOW.search(text) or NAME_SHADOW.search(flat) or _NAME_CHANGE_VARS.search(text) or _NAME_CHANGE_VARS.search(flat))
 
 
+# Hub refusal 18, 4 Dec 2026: `for f in $(ls -t $p/*.jsonl | head -3); do python3 - "$f" <<'EOF'` with a python body (b['id'], .get(..)). The pipe in the $(..) is not a
+# SIMPLE_SUBST, so the split gave up and the python text stayed in the code, where its brackets read as shell globs; and the open loop and the $( made the body a shell's.
+# A python stdin heredoc that is the whole body of one plain for loop is python's text, as a top-level python heredoc is: the list holds plain words or one closed
+# read-only pipeline, the loop closes right after the terminator and nothing is piped on, and no name could have changed (_python_for_loop_heredoc). Every other shape stays strict.
+_FOR_ARG = r"(?:[\w./~*?:@%+,=-]|\$[A-Za-z_]\w*)+"
+_FOR_STAGE = r"(?:ls|head|tail|wc|cat|grep|basename|dirname|stat|readlink|realpath)(?:[ \t]+" + _FOR_ARG + r")*"  # read-only: none of these runs or writes a file named on its line
+FOR_LIST_SUBST = re.compile(r"\$\([ \t]*" + _FOR_STAGE + r"(?:[ \t]*\|[ \t]*" + _FOR_STAGE + r")*[ \t]*\)")
+_FOR_LIST_PLAIN = re.compile(_FOR_ARG + r"(?:[ \t]+" + _FOR_ARG + r")*")
+_FOR_HEADER_END = re.compile(r"(?:^|;)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in[ \t]+$")  # the text on this line up to a $( that is the first word of a for loop's list
+_PY_FOR_LINE = re.compile(r"(?P<pre>(?:[A-Za-z_]\w*=[\w./~:,+@%-]*[ \t]*;[ \t]*)*)for[ \t]+(?P<var>[A-Za-z_]\w*)[ \t]+in[ \t]+(?P<items>[^\n;]+?)[ \t]*;[ \t]*do[ \t]+"
+                          r"python[\d.]*[ \t]+-(?:[ \t]+(?:\"\$[A-Za-z_]\w*\"|\$[A-Za-z_]\w*|[\w./~:=@%+-]+))*[ \t]+(?P<op><<[ \t]*'\w+')")
+
+
+def _python_for_loop_heredoc(text, op, prior, rest):
+    """True when the logical line `text` (its heredoc operator `op`, the lines before it `prior`, the text after the terminator `rest`) is exactly
+    `[NAME=plain; ..] for VAR in LIST; do python[N.N] - [plain args] <<'WORD'` and nothing else, LIST being plain words or one closed read-only pipeline
+    (FOR_LIST_SUBST), the loop is the only thing open before the heredoc and `done` comes right after the terminator with only ; && or the line end behind it
+    (so nothing is fed what python prints), and no name could have been changed (an alias, a function, PATH, a plant under a tool's name, a loop variable that steers lookup)."""
+    m = _PY_FOR_LINE.fullmatch(text.strip())
+    if not m or m.group("op") != op:
+        return False
+    items = m.group("items")
+    if not (FOR_LIST_SUBST.fullmatch(items) or _FOR_LIST_PLAIN.fullmatch(items)):
+        return False
+    if _NAME_CHANGE_VARS.search(m.group("var")) or not re.match(r"[ \t]*done[ \t]*(?:;|&&|\n|$)", rest):
+        return False
+    before = prior + m.group("pre")
+    if m.group("var") == "HOME" or re.search(r"(?:^|;)[ \t]*HOME=", m.group("pre")):  # a changed HOME moves every ~ in the list away from where the check read it (blind review of this change)
+        return False
+    if _open_compound(prior) or not _open_compound(prior + text) or _open_compound(prior + text + "done\n"):
+        return False
+    return not (_name_changed_earlier(before) or _could_plant_tool(before, prior) or _path_shadows_tool())
+
+
 def _dq_end(text, i):
     """Index just after the " that closes a double-quoted span whose body starts at i, read the way bash reads it: a $( ... ), a backtick pair and a ${ ... } inside
     it have quoting of their own. -1 when the span never closes (a note heredoc opened inside "$(cat ... is the usual case); -2 when what is inside cannot be
@@ -2769,6 +2803,8 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             continue
         if c == "`" or (c == "$" and i + 1 < n and cmd[i + 1] in "('\"{"):
             sub = SIMPLE_SUBST.match(cmd, i) if c == "$" and cmd[i + 1] == "(" else None
+            if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _FOR_HEADER_END.search("".join(line)):
+                sub = FOR_LIST_SUBST.match(cmd, i)  # the list of a for loop: a closed read-only pipeline (refusal 18). It stays in the code text, checked there; only the heredoc after it is judged by _python_for_loop_heredoc
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(":
                 # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
                 # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
@@ -2873,6 +2909,9 @@ def _split_data_heredocs(cmd, shadow_text, probe):
                     body.append(row)
                 if not found:
                     return cmd, [], [], cmd
+                if quoted and _python_for_loop_heredoc(text, op, prior, cmd[i:]):
+                    opaque.append("\n".join(body))  # python's text, never a shell's: its rows are still checked for the token folder and a send, as a top-level python heredoc's are
+                    continue
                 if quoted and data_line:
                     note = _note_write_target(_own_heredoc_segment(text, op), op)
                     if note:
