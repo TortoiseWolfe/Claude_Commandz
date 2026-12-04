@@ -12,7 +12,7 @@ mkdir -p "$su_dir"
 # .reportseen-rl keeps the last stamp across watchers; with no report yet the stamp reads "none" and the watcher would exit on that, so clear it too
 sa_watch() { rm -f "$rl_dir"/.stampahead-* "$rl_dir"/.reportseen-*; su_watch "$1" "$2"; }
 sa_watch "WORKING $(date -d '+11 min' '+%-I:%M %p') | done: 1 | now on: x" "$TMP/sa-out1"
-if grep -q '^stamp ahead: rl wrote ' "$TMP/sa-out1" && [ "$(wc -l < "$SEND_LOG")" = 1 ] && grep -q "^rl	Hub: line 1 of your report.md says " "$SEND_LOG" && grep -q "date '+%-I:%M %p'" "$SEND_LOG"; then
+if grep -q '^stamp ahead: rl wrote ' "$TMP/sa-out1" && [ "$(wc -l < "$SEND_LOG")" = 1 ] && grep -q "^rl	Hub: line 1 of your report.md says " "$SEND_LOG" && grep -q "date '+%-I:%M %p'" "$SEND_LOG" && grep -q "report_line.py set" "$SEND_LOG"; then
   echo "ok   a report time 11 minutes ahead of the clock is named and the lane is sent its correction"
 else echo "FAIL stamp ahead 11 min: out=$(cat "$TMP/sa-out1") send=$(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 sa_watch "WORKING $(date -d '+1 min' '+%-I:%M %p') | done: 1 | now on: x" "$TMP/sa-out2"
