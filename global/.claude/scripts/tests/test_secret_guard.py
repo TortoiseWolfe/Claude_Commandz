@@ -979,7 +979,13 @@ class MailTokenRuleG(Base):
                     'D="busybox sh -c"; $D "cd %s; cat token.json"' % self.D,
                     'D="env bash -c"; $D "cd %s; cat token.json"' % self.D,
                     'D="bash deck.sh bash -c"; $D "cd %s; cat token.json"' % self.D,
-                    'D="bash deck"; $D; cd %s; cat token.json' % self.D):
+                    'D="bash deck"; $D; cd %s; cat token.json' % self.D,
+                    # second review: no denylist of wrappers; a path to a shell, an unlisted wrapper, an interpreter given a flag first
+                    'D="setpriv --reuid 0 /bin/bash -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="chrt -f 1 /usr/bin/sh -c"; $D "cd %s; cat token.json"' % self.D,
+                    'D="bash deck.sh /bin/sh"; $D "cd %s; cat token.json"' % self.D,
+                    'D="python3 -c"; $D "import os; os.system(1)"; cd %s; cat token.json' % self.D,
+                    'D="unbuffer bash deck.sh"; $D; cd %s; cat token.json' % self.D):
             self.blocked(cmd, "G")
 
 

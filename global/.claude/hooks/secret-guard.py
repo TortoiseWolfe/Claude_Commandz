@@ -3726,6 +3726,7 @@ def _glob_word_may_be_cd(m, v):
 _HEAD_VAR_STATEMENT = re.compile(r"""[ \t]*([A-Za-z_]\w*)=(?:"((?:[^"`\\$!]|\$PWD/)*)"|'([^'$]*)'|([^\s;&|<>()`\\$"']*))[ \t]*(?:;|&&|\n)""")
 _HEAD_PLAIN_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*")
 _HEAD_ARG_WORD = re.compile(r"[A-Za-z0-9_./=:@%+,-]+")
+_HEAD_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "php"})
 _HEAD_WRAPPER_NAMES = frozenset({"busybox", "env", "xargs", "sudo", "doas", "setsid", "chroot", "stdbuf", "timeout", "nohup", "nice", "ionice", "flock", "script", "su", "runuser", "watch", "unshare", "nsenter", "taskset", "command", "builtin", "strace", "ltrace", "parallel", "find", "ssh", "docker", "podman", "nerdctl"})
 
 
@@ -3761,7 +3762,12 @@ def _command_head_vars(cmd):
         if head in ("cd", "pushd", "popd", "exec", "watch", "time", "alias", "unalias", "set", "shopt") or head in _RUNTIME_WORD_NAMES or head in _COMMAND_KEYWORDS or head in _C_PROGRAM_RUNNERS:
             continue
         # security review of 3d9d5f4: a wrapper or multiplexer in the value (timeout 5 bash -c, nohup bash -c, busybox sh -c) hands the program to a shell the head word hides
-        if head in _HEAD_WRAPPER_NAMES or any(w in _SHELL_NAMES or w in _HEAD_WRAPPER_NAMES for w in words[1:]):
+        # second review: a denylist of wrappers is never complete and /bin/bash is no exact name, so it fails closed: every word is read by its last path part, and a head that
+        # is no shell stands alone or is one of a few interpreters given a plain script file first (D="python3 tools/deck.py --dry"), never any other program with words after it
+        base = [w.rsplit("/", 1)[-1] for w in words]
+        if any(b in _SHELL_NAMES or b in _HEAD_WRAPPER_NAMES for b in base[1:]) or head in _HEAD_WRAPPER_NAMES:
+            continue
+        if head not in _SHELL_NAMES and len(words) > 1 and not (head in _HEAD_INTERPRETERS and re.search(r"[./]", words[1]) and words[1][0] not in "-+/" and ".." not in words[1].split("/")):
             continue
         script, ok = None, True
         for i, word in enumerate(words[1:]):
