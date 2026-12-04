@@ -21,7 +21,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 WALL_SRC = os.path.normpath(os.path.join(HERE, "..", "..", "no-ai-wall"))
 SCRIPT_SRC = os.path.join(WALL_SRC, "wall_cleanup.py")
-MANIFEST = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py")
+MANIFEST = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
 
 
 def sha(path):

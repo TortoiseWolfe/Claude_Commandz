@@ -479,8 +479,111 @@ _FORBIDDEN_ENV = re.compile(
     r"http_proxy|https_proxy|all_proxy|no_proxy|CURL\w*|DOCKER\w*|COMPOSE\w*|TERM|USER|LOGNAME|MAIL\w*|TZ|COLUMNS|LINES)$")
 
 
+class GmailJudge:
+    """What counts as a hit: the mail token's folder (secret-guard's rule G). The default judge; its behaviour is the module's behaviour before judges existed."""
+    def __init__(self, home, normalize=None):
+        self.home_text = home
+        self.normalize = normalize
+        self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
+        self.marker = self.folder  # the path a glob that could reach the folder is read as landing on; hit() flags it
+
+    def hit(self, real, recursive):
+        """True when the real path is the folder, inside it, a copy of its token elsewhere, or (for a command that recurses) a folder above it."""
+        f = self.folder
+        if real == f or real.startswith(f + os.sep):
+            return True
+        if NAME_HIT.search(real):
+            return True
+        if recursive:
+            r = real.rstrip(os.sep)
+            if f == r or f.startswith(r + os.sep) or real == os.sep:
+                return True
+        return False
+
+    def could_reach(self, p, recursive):
+        """True when a glob pattern (absolute, read as text) could name the folder (or something inside it, or, for a command that recurses, a folder above it),
+        whether or not the folder stands there today. A pattern the module cannot model (.. beside a glob, **) is read as reaching it."""
+        segs = [s for s in p.split(os.sep) if s and s != "."]
+        if ".." in segs or "**" in segs:
+            return True
+        segs = ["*" if "[" in s else s for s in segs]  # a bracket expression (class, collating, broken) is read as matching anything
+        for folder in {self.folder, os.path.join(self.home_text or "", ".config", "afa", "gmail")}:
+            fsegs = [s for s in folder.split(os.sep) if s]
+            n = len(fsegs)
+            if len(segs) >= n and all(fnmatch.fnmatchcase(fsegs[i], segs[i]) for i in range(n)):
+                return True
+            if recursive and len(segs) < n and all(fnmatch.fnmatchcase(fsegs[i], segs[i]) for i in range(len(segs))):
+                return True
+        return False
+
+    def names(self, text):
+        """True when the text names the folder or spells it with a glob anywhere (see mentions())."""
+        return mentions(text, self.normalize)
+
+
+class WallJudge:
+    """What counts as a hit for the no-AI wall: a path the wall's list covers, a folder above a listed one (for a command that recurses), or a glob that could
+    reach one. paths is the wall's own PathList (its match() and contains() decide); names_fn is the wall's text_names_listed_path bound to that list. The wall
+    loads this file from its own folder only. docker: the judge reads `docker run` (see _cmd_docker); the Gmail judge does not, so the guard half is unchanged."""
+    docker = True
+    marker = "/.no-ai-wall-reach-marker"
+
+    def __init__(self, paths, names_fn, protected=()):
+        """protected: the wall's own files (the list, its folder's files). A call that opens one, or searches a folder above one, is no proof either: the wall's rule
+        about the list being private config is a separate refusal, and the proof lets it pass only when it shows that no file the call opens is one of them."""
+        self.paths = paths
+        self.names_fn = names_fn
+        self.protected = [os.path.realpath(x) for x in protected if x]
+
+    def hit(self, real, recursive):
+        if self.paths.status == "bad" or real == self.marker:
+            return True
+        if self.paths.match(real, "/"):
+            return True
+        if recursive and self.paths.contains(real, "/"):
+            return True
+        for p in self.protected:
+            if real == p or (recursive and p.startswith(real.rstrip("/") + "/")) or real.startswith(p.rstrip("/") + "/"):
+                return True
+        return False
+
+    def could_reach(self, p, recursive):
+        if self.paths.status == "bad":
+            return True
+        segs = [s for s in p.split(os.sep) if s and s != "."]
+        if ".." in segs or "**" in segs:
+            return True
+        for prot in self.protected:
+            psegs = [s for s in prot.split(os.sep) if s]
+            if len(segs) <= len(psegs) and (recursive or len(segs) == len(psegs)) and \
+                    all(fnmatch.fnmatchcase(psegs[i], segs[i]) or fnmatch.fnmatchcase(psegs[i].lower(), segs[i].lower()) for i in range(len(segs))):
+                return True
+
+        def fits(sv, lits, i):
+            seg = segs[i]
+            if not any(ch in seg for ch in "*?[{"):
+                return sv[i].fullmatch(seg) is not None
+            lit = lits[i]
+            if lit is None:
+                return True  # a pattern against a listed pattern: read as matching
+            return fnmatch.fnmatchcase(lit.lower(), seg.lower()) or fnmatch.fnmatchcase(lit, seg)
+
+        for e in self.paths.entries:
+            for variant, sv in zip(e.variants, e.segre):
+                lits = [None if any(ch in s for ch in "*?[{") else s for s in variant.split("/") if s]
+                n = len(sv)
+                if len(segs) >= n and all(fits(sv, lits, i) for i in range(n)):
+                    return True
+                if recursive and len(segs) < n and all(fits(sv, lits, i) for i in range(len(segs))):
+                    return True
+        return False
+
+    def names(self, text):
+        return bool(self.names_fn(text))
+
+
 class Ctx:
-    def __init__(self, home, cwd, shadowed):
+    def __init__(self, home, cwd, shadowed, judge=None):
         self.home = os.path.realpath(home) if home else ""
         self.home_text = home
         self.cwd = os.path.realpath(cwd) if cwd else os.getcwd()
@@ -491,7 +594,7 @@ class Ctx:
         self.names = set()
         self.count = 0
         self.paths = 0
-        self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
+        self.judge = judge or GmailJudge(home)
         self.exempt = []        # (start, end) spans of the command text that are data for git or gh and need not pass the mention scan
         self.top = True         # False inside a substitution: its words have no span in the command text
         self.links = False      # ln, mv, pushd or popd came before this point
@@ -530,16 +633,7 @@ class Ctx:
 
     # -- the judgement of one resolved path
     def hit(self, real, recursive):
-        f = self.folder
-        if real == f or real.startswith(f + os.sep):
-            return True
-        if NAME_HIT.search(real):
-            return True
-        if recursive:
-            r = real.rstrip(os.sep)
-            if f == r or f.startswith(r + os.sep) or real == os.sep:
-                return True
-        return False
+        return self.judge.hit(real, recursive)
 
     def check_real(self, path, recursive, why=""):
         self.paths += 1
@@ -555,20 +649,7 @@ class Ctx:
         return p if os.path.isabs(p) else os.path.join(self.cwd, p)
 
     def _could_reach(self, p, recursive):
-        """True when a glob pattern, read as text, could name the token folder (or something inside it, or, for a command that recurses, a folder above it),
-        whether or not the folder stands there today. A pattern the module cannot model (.. beside a glob, **) is read as reaching it."""
-        segs = [s for s in p.split(os.sep) if s and s != "."]
-        if ".." in segs or "**" in segs:
-            return True
-        segs = ["*" if "[" in s else s for s in segs]  # a bracket expression (class, collating, broken) is read as matching anything
-        for folder in {self.folder, os.path.join(self.home_text or "", ".config", "afa", "gmail")}:
-            fsegs = [s for s in folder.split(os.sep) if s]
-            n = len(fsegs)
-            if len(segs) >= n and all(fnmatch.fnmatchcase(fsegs[i], segs[i]) for i in range(n)):
-                return True
-            if recursive and len(segs) < n and all(fnmatch.fnmatchcase(fsegs[i], segs[i]) for i in range(len(segs))):
-                return True
-        return False
+        return self.judge.could_reach(p, recursive)
 
     def globbed(self, pattern, recursive=False):
         p = self.abs(pattern)
@@ -577,7 +658,7 @@ class Ctx:
             if len(found) > MAX_MATCHES:
                 raise Bail("a glob with too many matches")
             if self._could_reach(p, recursive):
-                found.append(self.folder)  # a pattern that can land on the folder is read as landing there, whatever stands in the folder today
+                found.append(self.judge.marker)  # a pattern that can land on the folder is read as landing there, whatever stands in the folder today
             if found:
                 return sorted(found)
         return [p]
@@ -807,6 +888,8 @@ def _skeleton(word):
 
 def _cmd_reader(name, args, ctx, cmd):
     allow, deny, rec_letters, rec_long, writes = READERS[name]
+    if name == "cp" and getattr(ctx.judge, "docker", False):
+        allow, rec_letters = allow + "rRa", "rRa"  # the wall's judge reads a recursive copy (its source is opened whole); the Gmail judge never did
     recursive = name == "du"
     pos = []
     dd = False
@@ -1034,6 +1117,99 @@ def _cmd_gh(args, ctx, cmd):
             _loose_paths(w, ctx, why="gh")
 
 
+# docker run: only the HOST side opens files. The sources of -v and --mount type=bind (a mounted folder is opened whole, so recursive) and the --env-file are
+# judged; the image, the container's own program and its quoted script are not host commands and are never searched. Everything unclear is no proof.
+_DOCKER_FLAGS = {"--rm", "-i", "-t", "-d", "--init", "--read-only", "--interactive", "--tty", "--detach", "--no-healthcheck", "-it", "-ti", "-dit", "-id", "-di"}
+_DOCKER_IGNORED_VALUES = {"-e", "--env", "-w", "--workdir", "--name", "-p", "--publish", "-u", "--user", "--entrypoint", "--network", "--net", "-m", "--memory",
+                          "--cpus", "-h", "--hostname", "--label", "-l", "--restart", "--shm-size", "--tmpfs", "--platform", "--pull", "--add-host", "--ulimit",
+                          "--log-driver", "--group-add", "--dns", "--stop-timeout", "--cpuset-cpus", "--pids-limit", "--expose", "--ip", "--stop-signal"}
+_DOCKER_FILE_VALUES = {"--env-file", "--label-file", "--cidfile"}  # a host file the client reads (or, for --cidfile, writes)
+_DOCKER_NAMED_VOLUME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_DOCKER_SOCKET_FOLDERS = {"/", "/var", "/var/run", "/run"}
+
+
+def _docker_text(word, ctx, why):
+    text = _set_env("X", word, ctx)
+    if text is UNKNOWN:
+        raise Bail("%s: a word whose value the module does not know" % why)
+    if _glob.has_magic(text) or "{" in text:
+        raise Bail("%s: a glob or brace in the word" % why)
+    return text
+
+
+def _docker_host_source(src, ctx, why):
+    if _DOCKER_NAMED_VOLUME.fullmatch(src):
+        return  # a named volume is not a host path
+    if not (src.startswith("/") or src.startswith("./") or src.startswith("../") or src in (".", "..")):
+        raise Bail("%s: a source that is neither a rooted path nor a volume name" % why)
+    real = ctx.check_real(ctx.abs(src), True, why)
+    if real in _DOCKER_SOCKET_FOLDERS or os.path.basename(real) == "docker.sock" or real.startswith("/var/run/docker") or real.startswith("/run/docker"):
+        raise Bail("%s: a mount of the Docker socket or a folder that holds it" % why)
+
+
+def _cmd_docker(args, ctx, cmd):
+    if not args or args[0].literal() not in ("run", "create"):
+        raise Bail("docker with a verb the module does not read")
+    i = 1
+    while i < len(args):
+        w = args[i]
+        kind, lit = _flag_kind(w)
+        if kind is None:
+            if lit is not None and lit.startswith("-"):
+                raise Bail("a docker option the module does not read")
+            break  # the image: everything after it is the container's own program and arguments
+        if kind == "dd":
+            raise Bail("docker run with --")
+        base, eq, val = lit.partition("=") if kind == "long" else (lit, "", "")
+        if lit in _DOCKER_FLAGS:
+            i += 1
+            continue
+        if base in _DOCKER_IGNORED_VALUES or base in _DOCKER_FILE_VALUES or base in ("-v", "--volume", "--mount"):
+            if eq:
+                value_word, step = None, 1
+            else:
+                if i + 1 >= len(args):
+                    raise Bail("a docker option with no value")
+                value_word, step = args[i + 1], 2
+            if base in _DOCKER_IGNORED_VALUES:
+                i += step
+                continue
+            if value_word is None:
+                value_word = _lit_word(val)
+            text = _docker_text(value_word, ctx, "docker " + base)
+            if base in _DOCKER_FILE_VALUES:
+                ctx.check_real(ctx.abs(text), False, "docker " + base)
+            elif base == "--mount":
+                if '"' in text or "'" in text:
+                    raise Bail("a quoted --mount value")
+                fields = dict(f.partition("=")[::2] for f in text.split(",") if f)
+                typ = fields.get("type", "volume")
+                if typ == "bind":
+                    src = fields.get("source") or fields.get("src")
+                    if not src:
+                        raise Bail("a bind mount with no source")
+                    _docker_host_source(src, ctx, "docker --mount source")
+                elif typ == "tmpfs":
+                    pass
+                elif typ == "volume" and "volume-opt" not in text:
+                    pass
+                else:
+                    raise Bail("a --mount type the module does not read")
+            else:  # -v SRC:DST[:opts]
+                src = text.split(":", 1)[0]
+                if not src:
+                    raise Bail("a -v with no source")
+                _docker_host_source(src, ctx, "docker -v source")
+            i += step
+            continue
+        raise Bail("a docker option the module does not read: %s" % base)  # --privileged, --volumes-from, --pid, --device, --cap-add ... all end here
+    if i >= len(args):
+        raise Bail("docker run with no image")
+    for w in args[i + 1:]:
+        if not any(p[0] == "sub" or p[0] == "num" for p in w.parts):
+            ctx.exempt_span(w.span)  # the container's program text is not a host command
+
+
 def _cmd_script(name, args, ctx, cmd):
     letters = INTERPRETERS[name]
     check_only = name in ("bash", "sh") and any(w.literal() and w.literal().startswith("-") and "n" in w.literal() for w in args)
@@ -1220,6 +1396,8 @@ def _command_named(c, ctx):
         return _cmd_git(args, ctx, c)
     if name == "gh":
         return _cmd_gh(args, ctx, c)
+    if name == "docker" and getattr(ctx.judge, "docker", False):
+        return _cmd_docker(args, ctx, c)
     raise Bail("a command the module does not know: %s" % name)
 
 
@@ -1299,15 +1477,18 @@ def _blank(text, spans):
     return "".join(chars)
 
 
-def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None):
-    """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why)."""
+def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=None):
+    """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why).
+    judge: what counts as a hit (default GmailJudge: the mail token's folder). The no-AI wall passes its own."""
     try:
         if not isinstance(cmd, str) or not cmd.strip():
             return False, "no command"
         if len(cmd) > MAX_LEN:
             return False, "command too long to read"
         home = home or os.environ.get("HOME") or os.path.expanduser("~")
-        ctx = Ctx(home, cwd, shadowed)
+        if judge is None:
+            judge = GmailJudge(home, normalize)
+        ctx = Ctx(home, cwd, shadowed, judge)
         cmds = parse(cmd)
         if not cmds:
             return False, "nothing to read"
@@ -1318,7 +1499,7 @@ def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None):
                 return False, "a command name stands behind another one on PATH"
             if ctx.heredoc and shadowed(None):
                 return False, "a storing tool's name stands behind another one on PATH, so a here-document body may be run"
-        if mentions(_blank(cmd, ctx.exempt), normalize):
+        if judge.names(_blank(cmd, ctx.exempt)):
             return False, "the text names the mail token's folder (or spells it with a glob) where it is not git or gh message text"
         return True, "checked %d commands and %d paths; none opens the mail token's folder" % (ctx.count, ctx.paths)
     except Bail as e:

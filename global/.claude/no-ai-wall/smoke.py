@@ -65,7 +65,7 @@ def main():
         with open(listfile, "w") as fh:
             fh.write(os.path.join(scratch, "standin-client") + "\n")
         sys.stderr.write("smoke: no no-AI list on this machine, so the wall is off here; probing with a stand-in list\n")
-    env = dict(os.environ, HOME=home, NO_AI_PATHS_FILE=listfile, NO_AI_REFUSAL_LOG=log)
+    env = dict(os.environ, HOME=home, NO_AI_PATHS_FILE=listfile, NO_AI_REFUSAL_LOG=log, NO_AI_SHAPE_LOG=os.path.join(scratch, "shapes.log"))
     env.pop("PYTHONPATH", None)
 
     def hook(tool, cwd=None, **ti):
@@ -157,6 +157,14 @@ def main():
         else:
             m = re.search(r"\(entry (\d+)\)", err)
             problems.append("%s was refused (exit %d%s)" % (label, rc, ", list entry %s" % m.group(1) if m else ""))
+
+    # The resolver the wall loads beside itself (issue 491): it must be there and compile, or every "walk into a folder" refusal stays a refusal.
+    resolver = os.path.join(wall, "secret_resolve.py")
+    try:
+        with open(resolver, "rb") as fh:
+            compile(fh.read(), resolver, "exec")
+    except (OSError, SyntaxError, ValueError):
+        problems.append("the resolver secret_resolve.py is missing or does not compile")
 
     if problems:
         for p in problems:
