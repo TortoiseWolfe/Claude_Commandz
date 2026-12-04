@@ -7897,6 +7897,12 @@ class RuleGShallowFind(_TempHome):
             self.blocked(f + tail, "G")
         self.allowed(f + "sort | head -5")
 
+    def test_a_find_listing_piped_to_a_consumer_with_a_shortened_long_option_is_still_refused(self):
+        """PR 509 review: GNU getopt takes any unique prefix of a long option, so every long option after a consumer is refused."""
+        for cmd in ("find ~/.config/afa -maxdepth 1 -print0 | sort --fil=-", "find ~/.config/afa -maxdepth 1 | sort --comp=PROG",
+                    "find ~/.config/afa -maxdepth 1 -print0 | wc --f=-", "find ~/.config/afa -maxdepth 1 | sort --reverse"):
+            self.blocked(cmd, "G")
+
     def test_the_find_does_not_excuse_the_rest_of_the_command(self):
         f = "find ~/.config/afa -maxdepth 1 -printf '%f\\n'"
         for cmd in (f + " | xargs cat", f + "; cat ~/.config/afa/gmail/token.json", f + "; cd ~/.config/afa/gmail && cat *", "X=$(%s); cat ~/.config/afa/gmail/*" % f):

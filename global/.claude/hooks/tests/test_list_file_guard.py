@@ -1534,6 +1534,14 @@ def test_a_script_run_in_the_scripts_folder_still_refuses_the_merge_scripts(home
     assert_blocked(bash(home, command, cwd=home / "notes"))
 
 
+def test_a_script_run_that_is_a_symlink_or_hard_link_to_a_merge_script_is_refused(home, scripts):
+    """PR 509 review: the symlink and hard-link refusals of plain_script_run had no test."""
+    (scripts / "linked.sh").symlink_to(scripts / "lane_merge.py")
+    os.link(scripts / "lane_merge.py", scripts / "hard.sh")
+    for name in ("linked.sh", "hard.sh"):
+        assert_blocked(bash(home, f"cd ~/.claude/scripts && ./{name} 5", cwd=home / "notes"))
+
+
 @pytest.mark.parametrize("command", [
     "rm ~/.claude/hooks/list-file-guard.py",
     "mv ~/.claude/hooks/list-file-guard.py /tmp/x",

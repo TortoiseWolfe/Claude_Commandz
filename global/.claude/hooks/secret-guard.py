@@ -541,7 +541,7 @@ def gmail_segment_ok(seg, whole=""):
 _FIND_NEVER_OK = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete|files0-from|mindepth|follow|H|L|D\w*|O\d*)$")
 _FIND_PATH_ARG = re.compile(r"^-(?:i?name|i?path|i?wholename|i?regex|i?lname|regextype|type|xtype|user|group|perm|size|[acm](?:time|min)|newer\w*|samefile|printf)$")
 _FIND_CONSUMERS = frozenset({"sort", "uniq", "head", "tail", "wc", "cut", "tr"})  # print or count the names they are given and never open one
-_FIND_CONSUMER_BAD_WORD = re.compile(r"files0|^-[A-Za-z]*[oTS]|^--(?:output|temporary|compress|random|parallel)|[/~*?\[\]{}$`\\]")
+_FIND_CONSUMER_BAD_WORD = re.compile(r"files0|^-[A-Za-z]*[oTS]|^--|[/~*?\[\]{}$`\\]")  # any long option: GNU getopt takes a unique prefix (--fil=- is --files0-from, --comp=PROG is --compress-program), so none is allowed (PR 509 review)
 
 
 def _shallow_find_ok(segs, ops, k, cmd):
