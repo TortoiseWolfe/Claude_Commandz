@@ -10,7 +10,7 @@ What it does, in this order, stopping at the first thing that is not as expected
   4. Puts the key in C:\ProgramData\ssh\nx01_authorized_keys as restrict,from="100.78.128.6" (Administrators own it; nx01 can only read it).
   5. Edits sshd_config on a copy: AllowUsers delta nx01@100.78.128.6, and a LAST Match User nx01 block (internal-sftp, chroot, no tty, no forwarding). Runs sshd -t on the copy and compares delta's effective settings before and after; any difference or error stops here, nothing live has changed.
   6. Asks before it restarts sshd (the restart drops Hatch's open ssh sessions; do it when Muse has none). If sshd does not come back, the old file is put back.
-  7. Moves C:\voyager-bootstrap into C:\ProgramData\voyager-quarantine (SYSTEM and Administrators only, checked) (asks first); never walks or re-permissions it in place.
+  7. Moves C:\voyager-bootstrap into C:\ProgramData\voyager-quarantine (SYSTEM and Administrators only, checked) (asks first); never walks or re-permissions it in place. The contents keep their old permissions, so they stay untrusted.
   8. Prints the tower's ed25519 host key fingerprint for NX-01 to pin (voyagerpin), and the checks that must hold afterwards.
 It never prints the nx01 password and never reads anything under a user's profile.
 #>
@@ -136,7 +136,7 @@ if (Test-Path 'C:\voyager-bootstrap') {
         $dest = Join-Path $quar "voyager-bootstrap-$stamp"
         Move-Item -LiteralPath $bs -Destination $dest -ErrorAction Stop
         if (Test-Path -LiteralPath $bs) { Stop-Here "$bs is still there after the move" }
-        Write-Host "$bs was moved to $dest, out of reach of standard users. Its contents were NOT changed or trusted: read them as untrusted files, and delete the folder when nothing needs it." -ForegroundColor Yellow
+        Write-Host "$bs was moved to $dest. The folder itself is administrators-only, but its contents keep their old permissions, and Windows lets a user who already knows an exact file path open it without listing the folders above it. So this is NOT a lock: treat everything in it as untrusted, run nothing from it, and delete it when nothing needs it." -ForegroundColor Yellow
     }
 }
 
