@@ -5,6 +5,7 @@ stdin: {"tool_name": ..., "tool_input": {...}}
 block: reason on stderr, exit 2.  allow: exit 0.  internal error: allow + log.
 The reason never echoes a matched secret.
 """
+import ast
 import bisect
 import fnmatch
 import glob
@@ -1030,6 +1031,26 @@ def _runs_script_file(words, i, literal_vars=None):
         if m and (m.group(1) or m.group(2)) in literal_vars:
             word = literal_vars[m.group(1) or m.group(2)] + word[m.end():]
     return bool(re.fullmatch(r"(?:~|/)?[\w./-]*[\w-]\.(?:py|pl|js|mjs|rb)", word)) and ".." not in word.split("/")
+
+
+def _script_file_written(text):
+    """True when the same command writes or edits a script file (a redirect, tee, cp, mv, ln, install, dd, rsync, curl, wget, sed -i or a heredoc aimed at a
+    .py .pl .js .mjs .rb or .sh name, or any heredoc at all): an interpreter run on a script file may then be running the very text an echo or printf wrote, so the
+    text keeps its strict reading. Without such a write, `python3 ~/dir/tool.py ...` runs a file that is already there and a printf beside it is only prose
+    (guard-redesign refusal 6, 4 Dec 2026: report_line.py set .. ; printf '..' "text naming the config folder" >> status.md)."""
+    ext = r"\.(?:py|pl|js|mjs|rb|sh)\b"
+    if re.search(r">[^;&|\n]*" + ext + r"|\b(?:tee|cp|mv|ln|install|dd|rsync|curl|wget|ditto|truncate|patch)\b|\bsed\s+(?:-\w*i|--in-place)|<<", text):
+        return True  # (blind review, item 4: any copy, move or link counts, whatever its target's spelling: mv t.{txt,sh}, cp t.txt t.p''y, mv t.txt $n)
+    for m in re.finditer(r">>?[ \t]*([^\s;&|<>()]*)", text):
+        target = m.group(1)
+        if not target:
+            if text[m.end():m.end() + 1] != "&":
+                return True
+        elif target.startswith("&"):
+            continue
+        elif not re.fullmatch(r"[\w./~-]+", target):
+            return True  # a redirect target that is not a plain literal name (a quote, a variable, a brace)
+    return False
 
 
 def _inline_head_ok(words, i, segs, ops, k):
@@ -5721,7 +5742,7 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
             continue  # prose stored in a notes file that nothing else in the command touches (hub case 3)
         if _body_names_folder(body):
             return "folder"
-    after_cd, prose_ok = False, not _feeds_shell(cmd)
+    after_cd, prose_ok = False, not _feeds_shell(cmd, scripts=not _script_file_written(cmd))
     for seg in split_segments(cmd):
         norm = gmail_norm(seg)
         # (a plain grep's own pattern is a regular expression: .config/afa[^ ]* is text it looks for, not a glob it expands; hub case, 4 Dec 2026. The name
@@ -6122,7 +6143,130 @@ def _quoted_viewer_path(seg):
     return False
 
 
+_TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?python3?[ \t]+(?:-[IuB][ \t]+)*-[ \t]+<<[ \t]*(?P<q>['\"])(?P<tag>\w+)(?P=q))\n(?P<body>(?:(?!(?P=tag)$)[^\n]*\n)*)(?P=tag)$")
+_TEXT_EDIT_METHODS = {"read", "write", "replace", "count"}
+
+
+def _text_edit_only(body):
+    """True when a python program (a heredoc body) can do nothing but read one named file, replace and count text in it and write it back: no print, no import,
+    no name, call or expression beyond that, and the file name is a plain string that names no sensitive file. Such a program cannot show or read a credential
+    file, whatever its replacement strings say (guard-redesign refusal 7, 4 Dec 2026: str.replace on lock-steps.sh, the new text naming a settings file's path).
+    The path a file is opened by must be a name whose every assignment is a plain string without a ~, $, glob character or sensitive word."""
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return False
+    paths = {}  # name -> every constant assigned to it, or None when anything else is
+    def plain_expr(node):
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, int)) and not isinstance(node.value, bool) or node.value is None
+        if isinstance(node, ast.Name):
+            return isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.Call):
+            f = node.func
+            if node.keywords:
+                return False
+            if isinstance(f, ast.Name) and f.id == "open":
+                if not (1 <= len(node.args) <= 2) or not isinstance(node.args[0], ast.Name):
+                    return False
+                if len(node.args) == 2 and not (isinstance(node.args[1], ast.Constant) and node.args[1].value in ("r", "w", "a")):
+                    return False
+                return True
+            if isinstance(f, ast.Attribute) and f.attr in _TEXT_EDIT_METHODS and plain_expr(f.value):
+                return all(plain_expr(a) for a in node.args)
+        return False
+    opened = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
+            opened.add(node.args[0].id if node.args and isinstance(node.args[0], ast.Name) else None)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name) or not (isinstance(stmt.value, ast.Constant) or isinstance(stmt.value, ast.Call)):
+                return False
+            if not plain_expr(stmt.value):
+                return False
+            name = stmt.targets[0].id
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str) and paths.get(name, []) is not None:
+                paths.setdefault(name, []).append(stmt.value.value)
+            else:
+                paths[name] = None  # a name that is ever given anything but a plain string is no safe file name
+        elif isinstance(stmt, ast.Expr):
+            if not plain_expr(stmt.value):
+                return False
+        else:
+            return False
+    for name in opened:
+        values = paths.get(name)
+        if name is None or not values:
+            return False
+        for value in values:
+            if not value or re.search(r"[~$*?\[\]{}`\\]|\.\.", value) or sensitive_in(value):
+                return False
+    return True
+
+
+_OUTSIDE_PLAIN = {"cd", "echo", "printf", "grep", "egrep", "fgrep", "sed", "head", "tail", "wc", "ls", "cut", "sort", "uniq", "true", "pwd", "diff", "cmp", "stat"}
+
+
+def _outside_runs_nothing(outside):
+    """True when every command of the text around a text-edit heredoc is a plain reader (cd, echo, grep, sed without -i, head, wc, ls ..) or a shell run only for a
+    syntax check (bash -n FILE): nothing there can run the file the program just wrote (blind review of 4 Dec 2026, item 3: `bash lock-steps.sh` after the edit).
+    A command word with a slash, a variable or anything not listed here keeps the old answer."""
+    for seg in split_segments(outside):
+        if not seg.strip():
+            continue
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return False
+        i = _command_index(words)
+        if i >= len(words):
+            continue
+        word = words[i]
+        if word in ("bash", "sh"):
+            if words[i + 1:i + 2] != ["-n"]:
+                return False
+        elif word not in _OUTSIDE_PLAIN:
+            return False
+        if word == "sed" and any(re.fullmatch(r"-\w*[ifs]\w*|--in-place|--file.*|--separate", w) for w in words[i + 1:]):
+            return False
+        if re.search(r"[$`]", blank_quotes(seg)) and word != "echo":
+            return False  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick)
+    return True
+
+
+def _without_text_edit_programs(cmd):
+    """cmd with the body of each quoted python heredoc that is only a text edit (_text_edit_only) taken out; cmd as it was when the command could make python
+    something else, or when there is no such body.
+    Blind review of 4 Dec 2026: the heredoc ends at the first line that is exactly its tag (as bash ends it, an empty body included); its first line is
+    python3 [options] - alone, after at most one cd, with nothing after the tag; the lines before it are balanced quotes with no other heredoc (else the
+    'heredoc' is inside a quoted string or another body); and the commands around it run nothing (_outside_runs_nothing)."""
+    if "<<" not in cmd or "python" not in cmd:
+        return cmd
+    matches = list(_TEXT_EDIT_HEREDOC.finditer(cmd))
+    if not matches:
+        return cmd
+    outside = _TEXT_EDIT_HEREDOC.sub(lambda m: m.group("head") + "\n" + m.group("tag"), cmd)  # (the command lines alone: a body's own read() is no shadowing)
+    rest = _TEXT_EDIT_HEREDOC.sub("", cmd)  # (everything but the programs and their python3 - lines)
+    if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest):
+        return cmd
+    out, last = [], 0
+    for m in matches:
+        before = cmd[last:m.start()]
+        try:
+            shlex.split(cmd[:m.start()], posix=True)
+        except ValueError:
+            return cmd
+        if "<<" in cmd[:m.start()] or not _text_edit_only(m.group("body")):
+            out.append(cmd[last:m.end()])
+        else:
+            out.append(before + m.group("head") + "\n" + m.group("tag"))
+        last = m.end()
+    return "".join(out) + cmd[last:]
+
+
 def prints_sensitive(cmd):
+    cmd = _without_text_edit_programs(cmd)
     if viewer_output_only(cmd):
         return None
     all_segs, all_ops = split_segments_ops(cmd)
