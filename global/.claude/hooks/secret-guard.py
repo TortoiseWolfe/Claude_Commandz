@@ -6228,8 +6228,8 @@ def _outside_runs_nothing(outside):
                 return False
         elif word not in _OUTSIDE_PLAIN:
             return False
-        if re.search(r"[$`]", blank_quotes(seg)):
-            return False  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick, and echo "$(cmd)" runs cmd)
+        if re.search(r"[$`]|[<>]\(", blank_quotes(seg)):
+            return False  # (also <( and >( : a process substitution runs its command; security review 2 of PR 485)  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick, and echo "$(cmd)" runs cmd)
         args = words[i + 1:]
         if word == "sed":
             # print-only: sed -n ADDRESS[,ADDRESS]p FILE.. ; any other script can hold an e or w command or an s///e flag (security review, 4 Dec 2026)
