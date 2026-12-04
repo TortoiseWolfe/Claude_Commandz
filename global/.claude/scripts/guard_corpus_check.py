@@ -20,7 +20,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py")
+WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
+
+
+def wall_src(root, name):
+    """Where the repo keeps a wall file: the resolver is authored in hooks/, the rest in no-ai-wall/."""
+    return Path(root) / ("hooks" if name == "secret_resolve.py" else "no-ai-wall") / name
 GUARDS = ("wall", "secret-guard", "docker-first")
 TIMEOUT = 120
 
@@ -45,12 +50,12 @@ def load_known_open(corpus):
 
 
 def make_home(home, root):
-    """Fill the made-up HOME: the wall's four files under .claude/no-ai-wall, a made-up no-AI list entry, a made-up mail token file."""
+    """Fill the made-up HOME: the wall's five files under .claude/no-ai-wall, a made-up no-AI list entry, a made-up mail token file."""
     home = Path(home)
     wall = home / ".claude" / "no-ai-wall"
     wall.mkdir(parents=True)
     for name in WALL_FILES:
-        shutil.copy2(Path(root) / "no-ai-wall" / name, wall / name)
+        shutil.copy2(wall_src(root, name), wall / name)
     afa = home / ".config" / "afa"
     (afa / "gmail").mkdir(parents=True)
     (afa / "no-ai-paths.txt").write_text(str(home / "made-up-private-album") + "\n", encoding="utf-8")
@@ -73,8 +78,8 @@ def missing_files(root, corpus):
     if not (Path(corpus) / "known-open.txt").is_file():
         out.append("known-open.txt is missing")
     for name in WALL_FILES:
-        if not (Path(root) / "no-ai-wall" / name).is_file():
-            out.append("no-ai-wall/%s is missing" % name)
+        if not wall_src(root, name).is_file():
+            out.append("%s/%s is missing" % (wall_src(root, name).parent.name, name))
     for name in ("secret-guard.py", "docker-first-guard.py"):
         if not (Path(root) / "hooks" / name).is_file():
             out.append("hooks/%s is missing" % name)

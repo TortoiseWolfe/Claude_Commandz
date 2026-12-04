@@ -17,7 +17,16 @@ GLOBAL = os.path.normpath(os.path.join(HERE, "..", ".."))          # .../global/
 WALL_SRC = os.path.join(GLOBAL, "no-ai-wall")
 INSTALL = os.path.join(WALL_SRC, "install.sh")
 INSTALL_GLOBAL = os.path.join(GLOBAL, "scripts", "install_global.py")
-WALL_FILES = ("no_ai_wall.py", "no_ai_wall.sh", "no-ai-wall-guard.py", "wall_cleanup.py")
+WALL_FILES = ("no_ai_wall.py", "no_ai_wall.sh", "no-ai-wall-guard.py", "secret_resolve.py", "wall_cleanup.py")
+
+
+def repo_rel(name):
+    """Where the repo keeps a wall file: the resolver is authored in hooks/, the rest in no-ai-wall/."""
+    return "hooks/" + name if name == "secret_resolve.py" else "no-ai-wall/" + name
+
+
+def src_path(name):
+    return os.path.join(GLOBAL, repo_rel(name))
 
 OLD_SETTINGS = {
     "model": "keep-me",
@@ -53,7 +62,8 @@ class InstallTests(unittest.TestCase):
         self.A = self.commit("old layout")
         # commit B: the new layout, the real files from this checkout
         for f in WALL_FILES + ("smoke.py", "install.sh"):
-            self.put_repo("no-ai-wall/" + f, open(os.path.join(WALL_SRC, f)).read())
+            with open(src_path(f)) as fh:
+                self.put_repo(repo_rel(f), fh.read())
         self.put_repo("scripts/lane.sh", NEW_LANE)
         # install.sh runs the commit's guard corpus check before it changes anything. This fixture's hooks are stand-ins, so the check is
         # a stand-in that passes; the real check has its own tests (test_guard_corpus_check.py), and the two tests below the good run
@@ -112,7 +122,7 @@ class InstallTests(unittest.TestCase):
     def install(self, sha=None, script=INSTALL, flags=("--with-tooling",)):
         """Runs the installer. Most tests here exercise step 6 (the other global files), which only runs with --with-tooling, so that is the
         default for this helper; install_default() runs it the way the one command does, wall only."""
-        env = {k: v for k, v in os.environ.items() if k not in ("NO_AI_PATHS_FILE", "NO_AI_REFUSAL_LOG", "PYTHONPATH")}
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_AI_PATHS_FILE", "NO_AI_REFUSAL_LOG", "NO_AI_SHAPE_LOG", "PYTHONPATH")}
         env.update(HOME=self.home, WALL_INSTALL_REPO=self.repo)
         return run(["bash", script, *flags, sha or self.B], env=env, cwd=self.tmp)
 
@@ -135,9 +145,9 @@ class InstallTests(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(int(m.group(1)) if m else 0, 2 + 1 + 14)  # two list entries, the bash helper, fourteen tamper probes
         wall = os.path.join(self.live, "no-ai-wall")
-        self.assertEqual(sorted(os.listdir(wall)), sorted(WALL_FILES))  # the wall's four files and nothing else
+        self.assertEqual(sorted(os.listdir(wall)), sorted(WALL_FILES))  # the wall's five files and nothing else
         for f in WALL_FILES:
-            self.assertEqual(open(os.path.join(wall, f)).read(), open(os.path.join(WALL_SRC, f)).read())
+            self.assertEqual(open(os.path.join(wall, f)).read(), open(src_path(f)).read())
         for gone in ("hooks/no-ai-wall-guard.py", "scripts/no_ai_wall.py", "scripts/no_ai_wall.sh"):
             self.assertFalse(os.path.exists(os.path.join(self.live, gone)), gone)
         self.assertEqual(open(os.path.join(self.live, "scripts/lane.sh")).read(), NEW_LANE)  # the other global files came along
