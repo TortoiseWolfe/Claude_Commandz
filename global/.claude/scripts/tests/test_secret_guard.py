@@ -7390,5 +7390,86 @@ class RuleGQuotedAssignmentValue(Base):
         self.with_home(run)
 
 
+class RuleGGrepPattern(Base):
+    """A plain grep's own pattern is a regular expression: a space inside it ('x[^ ]*') is not a second word, a bracket after afa is not a glob, and the | inside
+    a quoted alternation is not a pipe, so the hub's grep of 4 Dec 2026 passes. Everything that reads the token folder stays refused, whoever's pattern it has."""
+    D = "~/.config/afa/gmail/token.json"
+    HUB = ("d=~/.claude/state/lanes/2026-12-03-guard-redesign; ls -t $d | head -8; f=$(ls -t $d/refused-call-*.txt 2>/dev/null | head -1); echo \"== $f\"; "
+           "wc -c \"$f\"; grep -oE '(\\.config/afa[^ ]*|no-ai[^ ]*|settings[^ ]*|\\.claude/[a-z-]+)' \"$f\" | sort | uniq -c | head; wc -l $d/lock-steps.sh")
+
+    def test_the_hub_grep_passes(self):
+        self.allowed(self.HUB)
+        self.allowed("grep -oE '\\.config/afa[^ ]*' x.txt")
+        self.allowed("egrep -c 'foo[^ ]*|bar[^ ]*' x.txt")
+        self.allowed("grep -e 'a b' -e 'c d' x.txt")
+        self.allowed("f=$(ls -t /tmp | head -1); grep -oE 'x[^ ]*' \"$f\"")
+
+    def test_a_file_word_or_the_token_folder_is_still_refused(self):
+        for cmd in ("grep x %s" % self.D, "grep 'a b' %s" % self.D, "grep -oE '\\.config/afa[^ ]*' %s" % self.D, "grep -r x ~/.config",
+                    "grep -f %s x" % self.D, "grep -f 'a b' %s" % self.D, "grep -e 'a b' %s" % self.D, "grep 'a b' ~/.?onfig/a?a/g?ail/token.json",
+                    "cat %s | grep 'a b'" % self.D, "grep 'a b' x; cd ~/.config/afa && cat gmail/token.json", "cat %s" % self.D):
+            self.blocked(cmd, "G")
+
+    def test_a_pattern_that_names_the_folder_is_still_refused(self):
+        self.blocked("grep -oE 'afa/gmail[^ ]*' x.txt", "G")
+        self.blocked("grep -oE '~/.config/afa/gmail/token.json' x.txt", "G")
+
+    def test_an_option_not_read_here_keeps_the_old_answer(self):
+        self.blocked("grep --weird 'x[^ ]*' %s" % self.D, "G")
+        self.blocked("grep -ePAT 'a b' %s" % self.D, "G")
+
+    def test_a_program_that_is_not_plain_grep_keeps_the_old_answer(self):
+        self.blocked("rg 'x[^ ]*' ~/.config/afa/gmail", "G")
+        self.blocked("bash -c 'cat %s'" % self.D, "G")
+
+    def test_a_rebound_grep_is_still_read_strictly(self):
+        self.blocked("grep() { cat \"$2\"; }; grep -oE 'x[^ ]*' %s" % self.D, "G")
+        self.blocked("alias grep=cat; grep -oE 'x[^ ]*' %s" % self.D, "G")
+
+    def test_a_substitution_that_is_not_plain_still_reads_quote_blind(self):
+        for cmd in ("f=$(cat %s); echo $f" % self.D, "f=$(cat ~/.?onfig/a?a/g?ail/token.json); echo $f",
+                    "echo \"$(cat ~/.?onfig/a?a/g?ail/token.json)\"; grep -oE 'x[^ ]*' y",
+                    "echo `cat ~/.?onfig/a?a/g?ail/token.json`; grep -oE 'x[^ ]*' y",
+                    "# it's\nf=\"$(cat ~/.?onfig/a?a/g?ail/token.json)\"\n# don't\ngrep -oE 'x[^ ]*' y",
+                    "f=$(echo hi); cat $(echo %s) ; grep -oE 'x[^ ]*' y" % self.D,
+                    "x=$(ls); cd ~/.config/afa; cat gmail/token.json; grep -oE 'x[^ ]*' y"):
+            self.blocked(cmd, "G")
+
+    def test_plain_substitutions(self):
+        self.assertTrue(sg._plain_substitutions("f=$(ls -t $d/x-*.txt 2>/dev/null | head -1); echo \"== $f\""))
+        for text in ("echo \"$(cat x)\"", "echo `cat x`", "echo $'a'", "f=$(cat 'x')", "cat <<EOF\nx\nEOF", "# it's\nf=$(ls)", "echo 'a", "f=$(ls",
+                     "echo ${x:-\"a)\"}; f=$(ls)", "f=$(case x in a) ls;; esac); echo $f"):  # (review of 4 Dec 2026, item 4)
+            self.assertFalse(sg._plain_substitutions(text), text)
+
+    def test_only_the_pattern_at_its_own_place_is_taken_out(self):
+        """Review of 4 Dec 2026, blocking item 1: a look-alike '...' elsewhere in the command is never the pattern that gets removed."""
+        self.assertEqual(sg._without_inert_patterns("grep 'x[^ ]*' f.txt"), "grep  f.txt")
+        for cmd in ("grep P f; echo a'P'b", "grep P f; echo a'P'$(ls)", "grep \"P\" f", "grep P'Q' f", "grep x 'x' f"):
+            self.assertEqual(sg._without_inert_patterns(cmd), cmd, cmd)
+        self.blocked("grep PAT f; echo a'PAT'\"$(cat ~/.?onfig/a?a/g?ail/token.json)\"", "G")
+        self.blocked("grep PAT f; echo \"a\"'PAT'$(cat ~/.?onfig/a?a/g?ail/token.json)", "G")
+
+    def test_an_option_after_the_first_word_is_not_read_here(self):
+        """Review of 4 Dec 2026, blocking item 2: GNU grep takes -e and -f after a word too, then the first word is a file, not the pattern."""
+        self.assertEqual(sg._grep_parse(["grep", "x", "-e", "y", "f"]), set())
+        self.assertEqual(sg._grep_parse(["grep", "x", "f", "-f", "p"]), set())
+        self.assertEqual(sg._grep_parse(["grep", "--", "-x", "f"]), {2})
+        self.assertEqual(sg._grep_parse(["grep", "x", "f"]), {1})
+        for cmd in ("grep ~/.?onfig/a?a/g?ail/tok* -e y", "grep 'a b' f -e %s" % self.D, "grep 'a b' %s -f x" % self.D):
+            self.blocked(cmd, "G")
+
+    def test_a_quote_inside_a_brace_word_hides_no_command_in_a_pattern(self):
+        """Blind review round 2 (4 Dec 2026): bash reads a quote inside "${x:-..}" as a quote and shlex does not, so what looks like grep's pattern is code to bash.
+        The exemption is off whenever the text has a quote the two readers could cut differently, whether or not a $( is there."""
+        self.blocked("echo \"${x:-\"; grep '\"}\"; cat ~/.?onfig/a?a/g?ail/t?ken.json; echo ' f\\'", "G")
+        self.blocked("echo \"${x#'\"; grep 'a b'; cat ~/.?onfig/a?a/g?ail/t?ken.json; echo ' f\\'", "G")
+
+    def test_a_grep_inside_a_shell_heredoc_or_a_shell_word_gets_no_exemption(self):
+        """Review of 4 Dec 2026, blocking item 3: the exemption belongs to the top-level segments of a command read whole, not to a body or a nested reading."""
+        self.blocked("bash <<'EOF'\ngrep -oE 'x[^ ]*' y\ncat ~/.?onfig/a?a/g?ail/token.json\nEOF", "G")
+        self.blocked("bash -c \"grep 'a b' ~/.?onfig/a?a/g?ail/token.json\"", "G")
+        self.blocked("sh -c 'grep -oE \"x[^ ]*\" y; cat %s'" % self.D, "G")
+
+
 if __name__ == "__main__":
     unittest.main()

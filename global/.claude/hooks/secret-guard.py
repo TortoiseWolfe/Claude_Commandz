@@ -762,7 +762,47 @@ LOOP_KEYWORDS = {"do", "then", "else"}  # shell keywords that stand where a comm
 SEARCH_PROGRAMS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}  # programs whose words after the name are a pattern and files, never shell assignments
 
 
-def _name_rebindable(text):
+def _plain_substitutions(text):
+    """True when every command substitution in the text is a plain one, so the quote state the text reader sees is the one the shell has: each $( stands outside
+    any quotes, its body (up to the matching parenthesis) holds no quote, backslash or backtick and no $' or $", and the text has no backtick, no $' or $" anywhere
+    outside it, no comment (a # starting a word, whose apostrophe the shell never reads as a quote) and no here-document. A quote opened and not closed counts as
+    not plain. f=$(ls -t $d/x-*.txt | head -1) is plain; echo "$(cat x)" and `cat x` are not (issues 236, 237)."""
+    if "<<" in text or re.search(r"(?:^|[\s;&|(])#", text) or re.search(r"\$\{[^}]*[\"']", text):
+        return False  # (a quote inside ${..}, as in ${x:-"a)"}, is read by the shell and by this scan in different places)
+    state, i, n = "", 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and state != "'":
+            i += 2
+            continue
+        if state == "'":
+            state = "" if c == "'" else state
+        elif state == '"':
+            if c == '"':
+                state = ""
+            elif c == "`" or text.startswith("$(", i):
+                return False
+        elif c in "'\"":
+            state = c
+        elif c == "`" or text.startswith(("$'", '$"'), i):
+            return False
+        elif text.startswith("$(", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                d = text[j]
+                if d in "'\"`\\" or text.startswith(("$'", '$"'), j):
+                    return False
+                depth += (d == "(") - (d == ")")
+                j += 1
+            if depth or re.search(r"(?<![\w.-])case(?![\w-])", text[i + 2:j]):
+                return False  # (a case pattern's ) closes nothing, so the matching parenthesis found above would be the wrong one)
+            i = j
+            continue
+        i += 1
+    return state == ""
+
+
+def _name_rebindable(text, plain_ok=False):
     """True when the whole command text could change what a command name means: a function definition, an alias, eval, source, a startup file, export, hash, enable,
     a PATH or ENV assignment, a variable as the command word, or a quote that can shift. Empty text (no whole command known) counts as rebindable, so the exemption for
     the words after a search program is off whenever the caller did not say what the command was."""
@@ -770,7 +810,7 @@ def _name_rebindable(text):
         return True
     bare = re.sub(r"[\"'\\]", "", text)
     return bool(ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(text) or _echo_shadowed(text) or VARIABLE_COMMAND_WORD.search(bare) or NAME_SHADOW.search(bare)
-                or QUOTE_SHIFTER.search(text) or FUNCTION_DEFINITION.search(text) or re.search(r"(?<![\w.-])(?:declare|typeset|readonly|local)(?![\w-])", bare))
+                or (QUOTE_SHIFTER.search(text) and not (plain_ok and _plain_substitutions(text))) or FUNCTION_DEFINITION.search(text) or re.search(r"(?<![\w.-])(?:declare|typeset|readonly|local)(?![\w-])", bare))
 
 
 def _command_index(words):
@@ -1157,7 +1197,136 @@ def _rel_variants(w):
     return {w, norm, os.sep.join(parts)} - {""}
 
 
-def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False):
+GREP_NAMES = {"grep", "egrep", "fgrep"}
+GREP_PLAIN_LONG = {"--color", "--colour", "--line-number", "--count", "--only-matching", "--ignore-case", "--extended-regexp", "--fixed-strings",
+                   "--no-filename", "--with-filename", "--files-with-matches", "--files-without-match", "--quiet", "--silent", "--invert-match",
+                   "--word-regexp", "--line-regexp", "--recursive", "--no-messages", "--null", "--text", "--binary", "--perl-regexp", "--basic-regexp"}
+
+
+def _grep_parse(words):
+    """Indexes of the words that are the PATTERN of a plain grep, egrep or fgrep: the first word that is not an option, or the argument of each -e. A pattern is a
+    regular expression, so a space inside it (grep -oE 'x[^ ]*' f) does not start a second word and its pieces are not paths. Only the command word spelled
+    exactly grep, egrep or fgrep counts. Any option this reader does not know leaves the set empty, so the words are judged as they were before. The files after
+    the pattern, and the argument of -f (a file of patterns, read), are never in the set."""
+    ci = _command_index(words)
+    if ci >= len(words) or words[ci] not in GREP_NAMES:
+        return set()
+    out, file_given, i, dashdash = set(), False, ci + 1, False
+    while i < len(words):
+        w = words[i]
+        if w == "--":
+            i += 1
+            dashdash = True
+            break
+        if w.startswith("--"):
+            if w not in GREP_PLAIN_LONG:
+                return set()
+            i += 1
+            continue
+        if w.startswith("-") and len(w) > 1:
+            for k, ch in enumerate(w[1:], 1):
+                if ch in "efmABCdD":
+                    rest = w[k + 1:]
+                    if ch == "e":
+                        if rest or i + 1 >= len(words):
+                            return set()  # -ePATTERN glued to its flag, or nothing after it: not read here
+                        out.add(i + 1)
+                    if ch == "f":
+                        file_given = True
+                    if not rest:
+                        i += 1  # the separate argument
+                    break
+                if not ch.isalpha():
+                    return set()
+            i += 1
+            continue
+        break
+    if not out and not file_given and i < len(words):
+        if not dashdash and any(x.startswith("-") and len(x) > 1 for x in words[i + 1:]):
+            return set()  # GNU grep reads an option after the first word too (grep x -e y f): then which word is the pattern is not read here
+        out.add(i)
+    return out
+
+
+def _word_spans(seg):
+    """[(start, end)] of each word of the segment as shlex.split(posix=True) cuts it: a run up to an unquoted space, quotes and backslashes kept inside the span."""
+    spans, start, quote, i, n = [], None, "", 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c.isspace():
+            if start is not None:
+                spans.append((start, i))
+                start = None
+        else:
+            if start is None:
+                start = i
+            if c == "\\":
+                i += 1
+            elif c in "'\"":
+                quote = c
+        i += 1
+    if start is not None:
+        spans.append((start, n))
+    return spans
+
+
+def _grep_pattern_spans(seg):
+    """(words, spans, pattern word indexes) of a segment that is a plain grep, with each span checked to be exactly its word; None when the segment is not one,
+    or its words and the spans do not agree (then nothing in it is taken as an inert pattern)."""
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return None
+    spans = _word_spans(seg)
+    if len(spans) != len(words):
+        return None
+    try:
+        if any(shlex.split(seg[a:b], posix=True) != [w] for (a, b), w in zip(spans, words)):
+            return None
+    except ValueError:
+        return None
+    return words, spans, _grep_parse(words)
+
+
+def _without_inert_patterns(cmd):
+    """The command with every plain grep's single-quoted pattern taken out. The detectors in _name_rebindable read the text quote-blind, so the | inside a quoted
+    alternation ('(a[^ ]*|no-ai[^ ]*)') looks like a pipe in front of a command word that holds a glob. A pattern counts only at its own place: the word of its own
+    segment that is exactly '...' (no quote inside it, nothing joined to it on either side), the segment standing once in the command; a pattern written any other
+    way (double quotes, bare, or joined to other text) stays in the text, and so does a look-alike '...' anywhere else (review of 4 Dec 2026, blocking item 1)."""
+    for seg in split_segments(cmd):
+        got = _grep_pattern_spans(seg)
+        if not got or not got[2] or cmd.count(seg) != 1:
+            continue
+        words, spans, pats = got
+        reduced = seg
+        for k in sorted(pats, reverse=True):
+            a, b = spans[k]
+            if "'" not in words[k] and seg[a:b] == "'" + words[k] + "'":
+                reduced = reduced[:a] + reduced[b:]
+        if reduced != seg:
+            cmd = cmd.replace(seg, reduced, 1)
+    return cmd
+
+
+def _without_grep_pattern(seg, grep_ok=False):
+    """The segment with the pattern word of a plain grep left out, only when grep_ok (the caller read the whole command and no detector of a rebound name fired
+    on it: gmail_credential_use); any other segment is returned as it is."""
+    if not grep_ok:
+        return seg
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return seg
+    skip = _grep_parse(words)
+    return shlex.join([w for k, w in enumerate(words) if k not in skip]) if skip else seg
+
+
+def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False):
     """True when a word of the segment, once globs are expanded and symlinks followed, is the token folder or lands inside it,
     or the segment is a cd/pushd into the folder or one of its parents (~/.config/afa, ~/.config). This looks at the real
     file system, so a spelling the text patterns miss (a symlink, a glob, a ./ or ../ path) is still seen.
@@ -1195,7 +1364,8 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
     if not prose:
         # (the same word twice is one word: a row the shell could not split is cut at every quote above, and each cut repeats the words in front of it, so six
         # quoted strings with spaces and a lone apostrophe made 33 of them and passed the cap below; hub job 30 Nov 2026)
-        spaced = list(dict.fromkeys(w for w in words if re.search(r"\s", w)))
+        skip_at = _grep_parse(words) if grep_ok and not tolerant else set()  # a grep's own pattern is a regex, not a command line (hub case, 4 Dec 2026)
+        spaced = list(dict.fromkeys(w for k, w in enumerate(words) if re.search(r"\s", w) and k not in skip_at))
         n_own = len(words)
         for gi, w in enumerate(spaced):
             for piece in re.split(r"[\s;&|]+", w):
@@ -5522,6 +5692,7 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
     cmd = _join_continuations(cmd)
     global _command_text
     _command_text = cmd
+    grep_ok = bool(cmd) and _plain_substitutions(cmd) and not _name_rebindable(_without_inert_patterns(cmd), True)  # (plain substitutions shift no quote: _plain_substitutions)
     split = split_data_heredocs(cmd)
     if "<<" in cmd:  # the code part joined as bash reads it, now that the heredoc bodies are out of it (hub case 2, 30 Nov 2026)
         blind_code = _blind_join_differs(split[0])  # (security review of the push: the quote-blind reading also covers the code beside a heredoc)
@@ -5553,13 +5724,19 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
     after_cd, prose_ok = False, not _feeds_shell(cmd)
     for seg in split_segments(cmd):
         norm = gmail_norm(seg)
-        if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm)
-                or gmail_resolves_into_folder(seg, False, after_cd, prose_ok)) and not gmail_segment_ok(seg, cmd):
+        # (a plain grep's own pattern is a regular expression: .config/afa[^ ]* is text it looks for, not a glob it expands; hub case, 4 Dec 2026. The name
+        # afa/gmail written in a pattern is still refused by GMAIL_DIR above, and so is every file word.)
+        glob_norm = gmail_norm(_without_grep_pattern(seg, grep_ok))
+        if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(glob_norm) or GMAIL_CD_CONFIG.search(glob_norm)
+                or gmail_resolves_into_folder(seg, False, after_cd, prose_ok, grep_ok=grep_ok)) and not gmail_segment_ok(seg, cmd):
             return "folder"
         after_cd = after_cd or _is_cd_segment(seg)
-    bare = re.sub(r"[\"'\\]", "", cmd)
-    if ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(cmd) or _echo_shadowed(cmd) or VARIABLE_COMMAND_WORD.search(bare) \
-            or NAME_SHADOW.search(bare) or QUOTE_SHIFTER.search(cmd):
+    # (when no detector of a rebound name fires once a plain grep's single-quoted patterns are taken out (grep_ok), the command is read without them
+    # here: the | inside '(a[^ ]*|no-ai[^ ]*)' is not a pipe, and the quote-blind pieces below are cut from the same text. Any other command is read as it is)
+    read = _without_inert_patterns(cmd) if grep_ok else cmd
+    bare = re.sub(r"[\"'\\]", "", read)
+    if ALIAS_DEFINER.search(bare) or ALIAS_DEFINER.search(read) or _echo_shadowed(read) or VARIABLE_COMMAND_WORD.search(bare) \
+            or NAME_SHADOW.search(bare) or QUOTE_SHIFTER.search(read):
         # Claude_Commandz issue 241: an alias (or BASH_ALIASES, eval, source, a startup file) can hold an open quote, so bash's quote state
         # then differs from the one split_segments read from the text and a quoted-looking glob runs as a command. Such a command is read
         # quote-blind: cut at every ; & | and newline whatever the quotes, each piece checked as a row of an interpreter's heredoc is. There is
@@ -5569,7 +5746,7 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         # Issues 237 and 236: a command substitution inside double quotes ("$(cat ...)", a backtick) runs as a command but reads as part of one
         # quoted word, and an ANSI-C or locale quoted word ($'..', $"..") ends at a different quote than the text reader thinks. Both are read
         # the same way, and the pieces are also cut at ( ) and the backtick so a substitution's inside is a piece of its own.
-        for seg in re.split(r"[;&|\n]", cmd) + re.split(r"[;&|\n()`]", cmd):
+        for seg in re.split(r"[;&|\n]", read) + re.split(r"[;&|\n()`]", read):
             norm = gmail_norm(seg)
             if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm)
                     or gmail_resolves_into_folder(seg, True, True, False)):
