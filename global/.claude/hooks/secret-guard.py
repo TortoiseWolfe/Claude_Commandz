@@ -1430,13 +1430,13 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         up = os.path.dirname(up)
         bases.add(up)
 
-    def glob_inside(cand, cap_hit=True, below=False):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
+    def glob_inside(cand, cap_hit=True, below=False, limit=500):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
         n = 0                                          # and so are too many matches unless cap_hit is False (then the first 500 are checked, the rest left alone)
         for m in bash_glob(os.path.expanduser(gmail_norm(cand))):
             n += 1
             if m is None or inside(m, below):
                 return True
-            if n > 500:
+            if n > limit:
                 return cap_hit
         return False
 
@@ -1641,7 +1641,9 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
                     continue
                 if GMAIL_GLOB.search(cand):
                     if cand.startswith(("/", "~")):
-                        if glob_inside(cand):
+                        # 4 Dec 2026, coop-mine: a glob of the lane notes (a year-month folder, then *.md) matches 788 real files, and more than 500 matches was a refusal.
+                        # Every match is still looked at (a symlink into the folder is followed), up to 5000 of them; a glob with more than that is still refused
+                        if glob_inside(cand, limit=5000):
                             return True
                     else:
                         # hub case, 29 Nov 2026 (the hub's lane.sh --send message, refused only when the hook ran in ~/repos): a relative glob such as */node_modules/*
@@ -4939,6 +4941,47 @@ _PROTECT_BAIL = re.compile(r"<<|`|[<>]\(|\$['\"]|(?:^|[\s;&|()<>])#|(?<![\w.-])c
 _RUNS_STRING = re.compile(r"(?<![\w.-])(?:eval|source|trap|bash|sh|zsh|dash|ksh|su|sudo|doas|ssh|parallel|runuser|watch|tmux|screen|script|env|xargs|nohup|setsid)(?![\w-])"
                           r"|(?:^|[;&|({\n])\s*(?:at|batch)(?![\w-])"  # at and batch read their commands from the text piped in
                           r"|(?:^|[\s;&|({])\.\s|(?<![\w-])-(?:[A-Za-z]*c|S|exec|execdir|ok|okdir)(?![\w-])|--(?:command|split-string)(?![\w-])")
+# 4 Dec 2026, coop-mine (guard-refusal-4dec.txt): ". ~/repos/Chattanooga-Digital/.env; curl .. "$U/api/.."" was refused as a read of the mail token's folder. A dot-source
+# counted as a command that runs a quoted string, so no $ of the text was protected and "$U/api/x" was read as a relative word that a sourced cd could carry to the folder.
+# A dot or source of one plain dotenv file (a literal ~/ or / path with no $, quote or glob, named .env, *.env or .env.*, an existing regular file) runs that FILE, never
+# a string of this command, so it no longer counts as one, provided this command writes no file that could be it (no redirect, tee, cp, mv, dd, install, ln, truncate,
+# rsync, sponge, interpreter, sed -i, curl or wget output flag): then the file on disk is not text this command made. The dot-source itself stays unplain elsewhere.
+_ENV_SOURCE = re.compile(r"(?:(?<![\w.-])source|(?:^|(?<=[\s;&|({]))\.)[ \t]+((?:~|/)[A-Za-z0-9_./~+@%-]*)(?=[ \t]*(?:;|&&|\|\||\n|$))")
+_REDIRECT_TARGET = re.compile(r"[0-9]*>>?[ \t]*(?P<t>[A-Za-z0-9_./+@%-]+)(?![\w$*?\[\]{}~`'\"=.-])")
+_TEE_TARGETS = re.compile(r"(?<![\w.-])tee(?:[ \t]+-[A-Za-z]+)*(?P<t>(?:[ \t]+[A-Za-z0-9_./+@%-]+)+)(?=[ \t]*(?:[;&|\n)]|$))")
+_COUNT_FLAG = re.compile(r"((?<![\w.-])(?:uniq|grep|egrep|fgrep|sort|wc|cut|head|tail|ls|tr)(?![\w-])[^;&|\n]*?\s)-[A-Za-z]*c(?![\w-])")
+_ENV_NAME = re.compile(r"(?:\.env|[\w.-]*\.env|\.env\.[\w.-]+)")
+_WRITES_FILE = re.compile(r">|(?<![\w.-])(?:tee|cp|mv|dd|install|ln|truncate|rsync|sponge|python[\d.]*|perl|ruby|node|nodejs|awk|gawk|mawk|php|lua|tclsh|osascript)(?![\w-])"
+                          r"|(?<![\w.-])sed\b[^;&|\n]*\s-[A-Za-z]*i|(?<![\w.-])(?:curl|wget)\b[^;&|\n]*\s(?:-[A-Za-z]*[oOcDK]|--(?:output|output-document|dump-header|cookie-jar|config|trace|trace-ascii)\b)")
+
+
+def _runs_string(cmd):
+    """True when cmd holds a word that bash reads a quoted string with as code (_RUNS_STRING), not counting a dot or source of one plain existing dotenv file."""
+    if not _RUNS_STRING.search(cmd):
+        return False
+    sources = list(_ENV_SOURCE.finditer(cmd))
+    if not sources:
+        return True
+    names = {os.path.basename(m.group(1)) for m in sources}
+
+    def _plain_target(m):  # a redirect or tee target that is one plain word whose name cannot be a dotenv file or one of the sourced files: no write to the file that was sourced
+        t = os.path.basename(m.group("t"))
+        return " " if t and t not in names and not _ENV_NAME.fullmatch(t) else m.group(0)
+    text = re.sub(r"[0-9]*>&[0-9-]+", " ", cmd)
+    text = _REDIRECT_TARGET.sub(_plain_target, text)
+    text = _TEE_TARGETS.sub(lambda m: " " if all(_plain_target(re.match(r"(?P<t>.*)", t)) == " " for t in m.group("t").split()) else m.group(0), text)
+    if _WRITES_FILE.search(text):
+        return True
+    for m in sources:
+        path = os.path.realpath(os.path.expanduser(m.group(1)))
+        if not _ENV_NAME.fullmatch(os.path.basename(m.group(1))) or not os.path.isfile(path) or path.startswith(("/dev/", "/proc/", "/sys/")):
+            return True
+    rest = _ENV_SOURCE.sub(" ", cmd)
+    for _ in range(3):  # uniq -c, grep -c, sort -c, wc -c, head -c, tail -c, cut -c, ls -c, tr -c count or select; they run no string (the -c of bash -c is a shell name's own flag)
+        rest = _COUNT_FLAG.sub(r"\1", rest)
+    return bool(_RUNS_STRING.search(rest))
+
+
 _ASSIGN_START = re.compile(r"[A-Za-z_]\w*=(?!\()")  # name=value (not name+=value, not an array name=(..))
 _STATEMENT_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "time", "{"}
 # Tools that are on the list but take a command or a script to run. timeout runs the word after its duration: that word must be on the list too. A sed e command or
@@ -4948,14 +4991,16 @@ _TOOL_RUNS_CODE = re.compile(r"(?<![\w.-])git(?![\w-])[^;&|\n]*?(?<![\w-])(?:reb
                              r"|(?<![\w.-])git(?![\w-])[^;&|\n]*?(?<![\w-])(?:config|alias|-O|--open-files-in-pager)(?![\w-])"
                              r"|(?<![\w])(?:GIT_[A-Z_]+|PAGER|EDITOR|VISUAL|LESSOPEN)="
                              r"|(?<![\w.-])gh(?![\w-])[^;&|\n]*?(?<![\w-])(?:alias|extension)(?![\w-])")
-_TIMEOUT_RUNS_OTHER = re.compile(r"(?<![\w.-])timeout(?![\w-])(?!\s+(?:-{1,2}[\w=.-]+\s+)*[\d.]+[smhd]?\s+(?:cd|ls|pwd|echo|cat|head|tail|wc|sort|uniq|cut|tr|grep|egrep|fgrep|find|git|gh|docker|python3?|cp|mv|rm|mkdir|touch|diff|cmp|stat|du|df|jq|tee|chmod|ln|sleep|date|true|false)(?=[\s;&|)]|$))")
+_TIMEOUT_RUNS_OTHER = re.compile(r"(?<![\w.-])timeout(?![\w-])(?!\s+(?:-{1,2}[\w=.-]+\s+)*[\d.]+[smhd]?\s+(?:cd|ls|pwd|echo|cat|head|tail|wc|sort|uniq|cut|tr|grep|egrep|fgrep|find|git|gh|docker|python3?|cp|mv|rm|mkdir|touch|diff|cmp|stat|du|df|jq|tee|chmod|ln|sleep|date|true|false|curl)(?=[\s;&|)]|$))")
 _SED = re.compile(r"(?<![\w.-])sed(?![\w-])")
 _SED_RUNS = re.compile(r"(?<![\w.-])s([^\w\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z]*e"
                        r"|(?<![\w-])[\d$,!]*e(?![\w-])|(?<![\w-])(?:-[a-zA-Z]*f|--file|--expression)(?![\w-])")  # any bare e (a command, a flag after !, /pattern/e) or a script file: fail closed
 _SAFE_COMMANDS = frozenset({
     "cd", "ls", "pwd", "echo", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "sed", "find", "git", "gh", "docker", "timeout",
     "cp", "mv", "rm", "mkdir", "touch", "test", "true", "false", "read", "sleep", "date", "python", "python3", "diff", "cmp", "stat", "basename", "dirname", "du", "df",
-    "for", "done", "fi", "esac", "}", ":", "exit", "return", "break", "continue", "shift", "local", "unset", "wait", "jq", "tee", "chmod", "ln", "readlink", "realpath", "declare", "export", "typeset", "function"})
+    "for", "done", "fi", "esac", "}", ":", "exit", "return", "break", "continue", "shift", "local", "unset", "wait", "jq", "tee", "chmod", "ln", "readlink", "realpath", "declare", "export", "typeset", "function",
+    # 4 Dec 2026 (coop-mine row): curl takes a quoted URL as text and runs no shell; set -a / set +a only change what the shell exports (set -o and the like change no word it reads)
+    "curl", "set"})
 _DOLLAR_EXPANSION = re.compile(r"\$(?=[\w{@*#?!$-])")
 
 
@@ -4988,8 +5033,9 @@ def _neutral_echo_text(cmd):
 
 def _quote_reading(cmd):
     """(protected, neutral) for _protected_expansions and _neutral_echo_text, or None. Both keep the length of cmd."""
-    if _PROTECT_BAIL.search(cmd) or _RUNS_STRING.search(cmd):
+    if _PROTECT_BAIL.search(cmd) or _runs_string(cmd):
         return None
+    env_sourced = bool(_ENV_SOURCE.search(cmd))  # _runs_string has checked that every dot or source word of the text is a plain dotenv file (the 4 Dec 2026 coop-mine row)
     n = len(cmd)
     out = list(cmd)
     neut = list(cmd)
@@ -5065,7 +5111,7 @@ def _quote_reading(cmd):
             if in_word and at_start and not assign and not redir and word not in _STATEMENT_KEYWORDS:
                 at_start = False
                 cmd_word = word if re.fullmatch(r"[\w.:}-]+", word) else ""
-                commands.append(bool(cmd_word) and cmd_word in _SAFE_COMMANDS or cmd_word in defined and bool(cmd_word))
+                commands.append(bool(cmd_word) and cmd_word in _SAFE_COMMANDS or cmd_word in defined and bool(cmd_word) or env_sourced and cmd_word in (".", "source"))
                 fn_keyword = cmd_word == "function"
             elif in_word and not at_start and not redir and cmd_word is not None:
                 if fn_keyword and not args_seen and re.fullmatch(r"[\w.-]+", word) and top_level():
@@ -5484,6 +5530,8 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     text and is refused. The option counts as possibly set when the command word is a variable, a function or alias could stand in for shopt
     (OPTION_SETTER, ALIAS_DEFINER; looked at only with wide, on the command text without its data heredoc bodies), a shopt or
     bash -O argument is built at run time, or a variable name is (BUILT_NAME). One budget covers the whole call."""
+    # a single-quoted sed substitution script (_SED_SUBSTITUTION: no e or w flag) is sed's text, never a glob word of bash (coop-mine, 4 Dec 2026: sed 's#//.*staging#..#' after a dot-source)
+    cmd = _without_sed_scripts(cmd)
     bare = re.sub(r"[\"'\\]", "", cmd)
     decoded = re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
     # an option name spelled around an expansion that is empty (GLOB${e}IGNORE=x, dot${e}glob) is read with every expansion removed too

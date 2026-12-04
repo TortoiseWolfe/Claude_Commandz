@@ -7733,5 +7733,93 @@ class RuleGClipboardText(Base):
             self.blocked(cmd, "G")
 
 
+class _TempHome(Base):
+    """A made-up HOME: repos/Svc/.env (made-up names, no real value), a lane folder, the afa folder with a token file, and many lane notes."""
+    NOTES = 788
+
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self._t.name)
+        os.makedirs(os.path.join(self.home, "repos", "Svc"))
+        with open(os.path.join(self.home, "repos", "Svc", ".env"), "w") as f:
+            f.write("SVC_URL=https://example.invalid\nSVC_ID=1\n")
+        with open(os.path.join(self.home, "repos", "Svc", "notes.txt"), "w") as f:
+            f.write("not a dotenv file\n")
+        os.makedirs(os.path.join(self.home, ".config", "afa", "gmail"))
+        with open(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), "w") as f:
+            f.write("{}")
+        self.lane = os.path.join(self.home, ".claude", "state", "lanes", "lane-a")
+        os.makedirs(self.lane)
+        self.notes = os.path.join(self.home, ".claude", "state", "lanes", "2026-11")
+        os.makedirs(self.notes)
+        for i in range(self.NOTES):
+            open(os.path.join(self.notes, "n%d.md" % i), "w").close()
+        self._old = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+
+    def tearDown(self):
+        if self._old is None:
+            del os.environ["HOME"]
+        else:
+            os.environ["HOME"] = self._old
+        self._t.cleanup()
+
+
+class RuleGDotenvSource(_TempHome):
+    """coop-mine, 4 Dec 2026 (log 15:13:32): cd into a lane folder, set -a, dot-source one plain dotenv file, set +a, then curl with "$U/api/.." and a sed script.
+    It reads no token folder; a dot-source of a plain existing dotenv file runs that file, not a string of this command. Every other shape stays refused."""
+
+    def portainer(self, env="~/repos/Svc/.env"):
+        return ('cd ~/.claude/state/lanes/lane-a; ls -la .jwt-staging; set -a; . %s; set +a; U="$SVC_URL"; echo "$U" | sed \'s#//.*staging#//...staging#\' ; '
+                'TOK=$(cat .jwt-staging); curl -sS --max-time 40 "$U/api/endpoints/$SVC_ID/docker/containers/json" -H "Authorization: Bearer $TOK" '
+                '| jq -r \'.[]|.Labels["x"]\' | grep -i "civi\\|cron" | sort | uniq -c') % env
+
+    def test_the_logged_command_passes(self):
+        self.allowed(self.portainer())
+        self.allowed(self.portainer(os.path.join(self.home, "repos", "Svc", ".env")))
+
+    def test_a_shorter_dot_source_then_curl_passes(self):
+        self.allowed('. ~/repos/Svc/.env; curl -s "$SVC_URL/api/x"')
+
+    def test_a_dot_source_of_anything_but_a_plain_existing_dotenv_file_is_still_a_string_runner(self):
+        for env in ("~/repos/Svc/notes.txt", "~/repos/Svc/missing.env", "~/repos/Svc/$X/.env", "~/repos/Svc/*.env", "~/repos/Svc/.env.d/../notes.txt"):
+            self.blocked(self.portainer(env), "G")
+
+    def test_a_command_that_could_write_the_sourced_file_is_still_refused(self):
+        c = '. ~/repos/Svc/.env; curl -s "$SVC_URL/api/x"'
+        for pre in ("echo 'cd ~/.config/afa' > ~/repos/Svc/.env; ", "tee ~/repos/Svc/.env <<<'cd ~/.config/afa'; ", "cp /tmp/x ~/repos/Svc/.env; ", "python3 -c 'pass'; "):
+            self.blocked(pre + c + "; cat *", "G")
+
+    def test_a_real_read_of_the_token_folder_after_a_dot_source_is_still_refused(self):
+        a = "~/.config/afa"
+        for tail in ("cat %s/gmail/token.json" % a, "cd %s/gmail && cat tok*" % a, "cd %s; cat */token.json" % a, "cd %s && cat *" % a,
+                     'cat "$HOME/.config/afa/gmail/token.json"', "cp -r %s /tmp/x" % a):
+            self.blocked(". ~/repos/Svc/.env; curl -s \"$SVC_URL/api/x\"; " + tail, "G")
+            self.blocked("set -a; . ~/repos/Svc/.env; set +a; " + tail, "G")
+
+    def test_a_quoted_command_word_after_the_dot_source_is_still_refused(self):
+        self.blocked('. ~/repos/Svc/.env; "$SVC_URL/px.sh"', "G")
+        self.blocked('X="cd ~/.config/afa"; . ~/repos/Svc/.env; eval "$X"; cat *', "G")
+        self.blocked('. ~/repos/Svc/.env; bash -c "cd ~/.config/afa; cat *"', "G")
+
+
+class RuleGManyMatches(_TempHome):
+    """coop-mine, 4 Dec 2026: a glob of the lane notes (an absolute year-month folder, then *.md) matches 788 real files, and more than 500 matches was a refusal.
+    Every match is still looked at up to 5000; a symlink into the token folder among them, or a glob with more than 5000, is still refused."""
+
+    def test_a_glob_of_788_plain_notes_passes(self):
+        self.allowed("cat ~/.claude/state/lanes/*/*.md")
+        self.allowed("cat %s/.claude/state/lanes/2026-1*/*.md | head -5" % self.home)
+
+    def test_a_symlink_into_the_token_folder_among_the_matches_is_still_refused(self):
+        os.symlink(os.path.join(self.home, ".config", "afa", "gmail", "token.json"), os.path.join(self.notes, "zz.md"))
+        self.blocked("cat ~/.claude/state/lanes/*/*.md", "G")
+
+    def test_a_glob_with_more_than_5000_matches_is_still_refused(self):
+        for i in range(self.NOTES, 5100):
+            open(os.path.join(self.notes, "n%d.md" % i), "w").close()
+        self.blocked("cat ~/.claude/state/lanes/*/*.md", "G")
+
+
 if __name__ == "__main__":
     unittest.main()
