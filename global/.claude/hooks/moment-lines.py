@@ -298,6 +298,7 @@ def run_stop(payload):
     if not write_shown(sfile, shown | {r["id"] for r in todo}):
         return 0  # memory not writable: never risk blocking twice
     lines = "\n".join("- %s (%s)" % (r["line"], r["id"]) for r in todo)
+    record_guard_refusal(payload, ",".join(r["id"] for r in todo))
     print(json.dumps({"decision": "block", "reason": "Moment of need, before this reply stands:\n" + lines +
                       "\nRewrite the reply to cover these."}, ensure_ascii=False))
     return 0
@@ -359,6 +360,7 @@ def run():
         if any(is_refusal and row["action"] == "once" for row, is_refusal in ordered):
             head += " This is a one-time reminder: cover it, then repeat the call."
         lines = ["- %s (%s)" % (row["line"], row["id"]) for row, _ in ordered]
+        record_guard_refusal(payload, ",".join(row["id"] for row, is_refusal in ordered if is_refusal))
         print(head + "\n" + "\n".join(lines), file=sys.stderr)
         return 2
     lines = ["- %s (%s)" % (row["line"], row["id"]) for row, _ in ordered]
@@ -366,6 +368,18 @@ def run():
         "hookEventName": event,
         "additionalContext": "Moment of need:\n" + "\n".join(lines)}}, ensure_ascii=False))
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("moment-lines", rule, payload)
+    except Exception:
+        pass
 
 
 def main():

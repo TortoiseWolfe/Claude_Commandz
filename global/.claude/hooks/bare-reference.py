@@ -88,6 +88,17 @@ def load_turn():
     return module.turn
 
 
+def record_guard_refusal(payload, rule):
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("bare-reference", rule, payload)
+    except Exception:
+        pass
+
+
 def main():
     try:
         if os.environ.get("BARE_REFERENCE") == "off" or os.environ.get("AFA_LANE_UNATTENDED") == "1":
@@ -105,6 +116,7 @@ def main():
             return 0
         shown = "\n".join("  " + line[:120] for line in bad[:MAX_SHOWN])
         reason = REASON_HEAD.format(n=len(bad)) + "\n" + shown + "\n" + REASON_TAIL
+        record_guard_refusal(payload, "bare-reference")
         print(json.dumps({"decision": "block", "reason": reason}))
     except Exception:
         return 0

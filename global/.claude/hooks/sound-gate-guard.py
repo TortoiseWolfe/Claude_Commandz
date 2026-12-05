@@ -347,12 +347,25 @@ def main():
             check_merges(command, cwd)
             check_publish(command, cwd)
     except Refuse as r:
+        record_guard_refusal(payload, "sound-gate")
         print("BLOCKED (sound gate): %s" % r, file=sys.stderr)
         return 2
     except Exception as e:  # a recognised merge or publish that could not be checked is refused
+        record_guard_refusal(payload, "check-error")
         print("BLOCKED (sound gate): the check itself failed (%s), so the call is refused rather than guessed." % type(e).__name__, file=sys.stderr)
         return 2
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("sound-gate-guard", rule, payload)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
