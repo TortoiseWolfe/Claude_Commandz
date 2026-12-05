@@ -722,7 +722,11 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
     if write == "redirect" and (ctx.links or (ctx.fs_change and not os.path.isabs(pattern))):
         raise Bail("a redirected write after a link, a move or a folder change in the same command")
     reals = []
-    for p in ctx.globbed(pattern, recursive):
+    cands = list(ctx.globbed(pattern, recursive))
+    rest = _stuck_rest(pattern)
+    if rest:
+        cands += ctx.globbed(rest, recursive)  # -F/path: the program may read the rest of the word as the file
+    for p in cands:
         real = ctx.check_real(p, recursive, why)
         reals.append(real)
         if write:
@@ -733,6 +737,14 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
 
 
 _SPLIT = re.compile(r"[=@:,]")
+_STUCK = re.compile(r"-[A-Za-z].")
+
+
+def _stuck_rest(text):
+    """The text after a short option's letter when a file name is stuck on it (-F/path, -ftoken.json); None for a plain flag word such as -n5 or -la."""
+    if _STUCK.match(text) and not re.fullmatch(r"-[A-Za-z0-9]+", text):
+        return text[2:]
+    return None
 
 
 def _loose_paths(word, ctx, recursive=True, why="", write=False):
@@ -755,6 +767,11 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
         raise Bail("a word handed to a command holds a value the module cannot read")
     pieces = {s}
     pieces.update(_SPLIT.split(s))
+    rest = _stuck_rest(s)
+    if rest is not None:
+        # a short option with its file stuck on (-F/path, -ftoken.json): the program reads the rest of the word as the file
+        pieces.add(rest)
+        pieces.update(_SPLIT.split(rest))
     for p in pieces:
         if not p:
             continue
@@ -978,6 +995,12 @@ def _cmd_grep(name, args, ctx):
             elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
                 _loose_paths(_lit_word(val), ctx, why="grep option value")
         else:
+            head = w.parts[0][1] if w.parts and w.parts[0][0] == "lit" and not dd else ""
+            if _STUCK.match(head):
+                # -fFILE or -ePATTERN with the value stuck on: read the rest as a file, and what follows is not the pattern
+                pattern_seen = True
+                _loose_paths(w, ctx, why="grep option value")
+                continue
             if not pattern_seen:
                 pattern_seen = True  # the first operand is the pattern: data, never searched
                 continue

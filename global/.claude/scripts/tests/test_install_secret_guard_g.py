@@ -3,6 +3,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install_secret_guard_g.py"
 spec = importlib.util.spec_from_file_location("install_secret_guard_g", SCRIPT)
@@ -20,6 +21,10 @@ class InstallerTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"{folder}/{name}\n")
         self.home.mkdir(parents=True)
+        for name in ("require_origin_main", "corpus_gate"):
+            patcher = mock.patch.object(installer, name, lambda root: None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -78,6 +83,37 @@ class InstallerTests(unittest.TestCase):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source_root / folder / name, dest)
         self.assertIsNone(installer.prove(str(self.home)))
+
+    def test_the_proof_tells_the_new_hook_from_the_old_one(self):
+        # An old hook refused any path spelling the folder's name; the probe set includes a copy of the name elsewhere, which only the new hook passes.
+        source_root = SCRIPT.parents[1]
+        hook = self.home / "hooks" / "secret-guard.py"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source_root / "hooks" / "secret-guard.py", hook)
+        old_resolver = self.home / "hooks" / "secret_resolve.py"
+        old_resolver.write_text("def allow_proof(*a, **k):\n    return (False, 'old')\n")
+        self.assertIsNotNone(installer.prove(str(self.home)))
+
+    def test_a_failing_corpus_stops_before_any_copy(self):
+        with mock.patch.object(installer, "corpus_gate", side_effect=installer.Stop("the guard corpus failed: CORPUS FAIL x")):
+            with self.assertRaises(installer.Stop):
+                installer.install(str(self.home), str(self.root), False)
+        self.assertFalse((self.home / "hooks").exists())
+
+    def test_a_checkout_not_at_origin_main_stops_before_any_copy(self):
+        with mock.patch.object(installer, "require_origin_main", side_effect=installer.Stop("this checkout is not at origin/main")):
+            with self.assertRaises(installer.Stop):
+                installer.install(str(self.home), str(self.root), True)
+        self.assertFalse((self.home / "hooks").exists())
+
+    def test_a_file_that_reads_back_different_rolls_back(self):
+        real = installer.write_atomic
+        def lying(path, data, mode):
+            real(path, b"tampered\n" if path.endswith("secret_resolve.py") else data, mode)
+        with mock.patch.object(installer, "write_atomic", lying), mock.patch.object(installer, "prove", lambda _h: None):
+            with self.assertRaises(installer.Stop) as caught:
+                installer.install(str(self.home), str(self.root), False)
+        self.assertIn("read back", str(caught.exception))
 
 
 if __name__ == "__main__":
