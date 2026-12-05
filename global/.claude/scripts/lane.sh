@@ -49,7 +49,7 @@
 # the next provider takes the same prompt, until none is left. Both keyed free tiers train on the input, so besides the client guard above it refuses ~/repos itself (which holds client repos). It works
 # like Codex/Copilot: git, tests and the report are the lane's own. Order for his own-repo code lanes: agy, codex, copilot, opencode, then Claude Sonnet.
 # --engine local runs local_lane.sh (beside this script): the same OpenCode, on an Ollama server on this machine (LOCAL_LANE_URL, default
-# http://127.0.0.1:11434), so no prompt, file or key leaves the machine and there is no quota. Model: ollama/<name> (default ollama/qwen3-coder:30b);
+# http://127.0.0.1:11434), so no prompt, file or key leaves the machine and there is no quota. Model: ollama/<name> (default ollama/qwen3.5:9b);
 # any other model name (a Claude alias) becomes that default. It never falls back to a hosted API: with no server, or the model not pulled, it stops
 # with "local: ..." in out.log. Same client guard as the others for now; the ~/repos rule does not apply (nothing is sent out). Not in the dispatcher's
 # engine order (it is chosen by hand). Pilot numbers: the PR that added it.
@@ -1146,7 +1146,7 @@ opencode_model() {
 local_model() {
   case "$1" in
     ollama/?*) printf '%s' "$1" ;;
-    *) printf 'ollama/qwen3-coder:30b' ;;
+    *) printf 'ollama/qwen3.5:9b' ;;
   esac
 }
 
@@ -3353,9 +3353,10 @@ if [ "$engine" != claude ]; then
     if ! is_claude_model "$model"; then cmd+=" --model $(printf %q "$model")"; fi
     cmd+=" >$out_cmd 2>&1"
   fi
-  # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), and an engine that
+  # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), a local run that exits 0 with
+  # no report.md gets "DONE local exit 0, HEAD <sha> ..." (4 Dec 2026), the helper runs on every exit and never touches a report the engine wrote, and an engine that
   # says it is out of quota with a reset time is refused at the next start until then (#234: agy sat dead for 70 minutes unnoticed).
-  cmd+="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" >>$out_cmd; [ \"\$lane_rc\" -eq 0 ] || python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") || true; exit \"\$lane_rc\""
+  cmd+="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" >>$out_cmd; python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") $(printf %q "$dir") || true; exit \"\$lane_rc\""
   # Issue 332: one rule for every engine that is not Claude. The whole command runs behind lane_hide_secrets.sh, which scans the prompt and the hand-off
   # folder for real secret values, hides every settings file (env files, key files, sealed-key folders, ~/.config/afa/secrets, rotated test users) with a
   # mount namespace, drops capabilities and only then starts the engine. If it cannot set that up, the engine does not run. The per-engine denies

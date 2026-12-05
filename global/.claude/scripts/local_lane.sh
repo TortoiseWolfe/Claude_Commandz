@@ -4,7 +4,7 @@
 #
 #   local_lane.sh <dir> <hand-off-folder> <model> <prompt-file>
 #
-# <model> is ollama/<tag> (ollama/qwen3-coder:30b); lane.sh passes its default when the lane was given a Claude alias.
+# <model> is ollama/<tag> (ollama/qwen3.5:9b); lane.sh passes its default when the lane was given a Claude alias.
 # The server is LOCAL_LANE_URL (default http://127.0.0.1:11434, the port the openclaw-local compose file publishes). The server's context
 # length must be large enough for OpenCode's own prompt plus the task: start it with OLLAMA_CONTEXT_LENGTH=32768 or more.
 #
