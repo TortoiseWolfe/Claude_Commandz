@@ -17,7 +17,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pytest:
+  # The job named "pytest" is the one branch protection requires. It is now the last job below and passes only when this suite and the temp-folder
+  # leak check (next job) both passed. The leak check starts a second, full run of tests/ inside the first and took 394 of the job's 1100 seconds
+  # (5 Dec 2026, PR 510: the job ran at 18 to 20 minutes against its 20-minute limit and was cancelled), so it now runs on its own runner beside this one.
+  pytest-suite:
+    name: pytest suite
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -35,6 +39,9 @@ jobs:
           unshare -Urm true && echo "user namespaces work"
       - name: pytest (skipped or deselected tests fail the job)
         working-directory: global/.claude/scripts
+        env:
+          # test_no_tmp_leak.py runs as the job "pytest-leak"; here it only checks that job exists (a second whole-suite run took 394 seconds).
+          TMP_LEAK_OWN_JOB: "1"
         run: |
           # GitHub's default shell has no pipefail, so without this a failing pytest piped into tee left the job green.
           set -o pipefail
@@ -42,7 +49,7 @@ jobs:
           # A test file that collected nothing (or was ignored) never runs; every file this suite must run needs at least one collected test.
           python3 -m pytest tests test_*.py --collect-only -q -p no:cacheprovider > "$RUNNER_TEMP/collected.out"
           python3 "$GITHUB_WORKSPACE/.github/scripts/ci_test_coverage.py" pytest-ran "$RUNNER_TEMP/collected.out" scripts
-          python3 -m pytest tests test_*.py -v --durations=40 -p no:cacheprovider -rs | tee "$RUNNER_TEMP/pytest.out" || true  # DIAGNOSTIC ONLY, revert before merge
+          python3 -m pytest tests test_*.py -q -p no:cacheprovider -rs | tee "$RUNNER_TEMP/pytest.out"
           # A skipped test is not a passing test; class-list behavior uses temporary test files.
           skips="$(grep -c '^SKIPPED' "$RUNNER_TEMP/pytest.out" || true)"
           if [ "$skips" != 0 ]; then echo "::error::unexpected skipped tests: $skips"; exit 1; fi
@@ -75,6 +82,49 @@ jobs:
           summary="$(grep -E '^[0-9]+ (passed|failed|skipped)' "$RUNNER_TEMP/hooks-pytest.out" | tail -n 1)"
           if [ -z "$summary" ]; then echo "::error::hook pytest summary missing"; exit 1; fi
           echo "Hook pytest summary: $summary; $skips skipped; 0 deselected"
+
+  pytest-leak:
+    name: pytest leak
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python3 -m pip install pytest
+      - name: allow user namespaces (ticket 81)
+        run: |
+          # The inner run starts again inside closed_room.sh, like the suite job (see the comment there).
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "sysctl not present; checking directly below"
+          unshare -Urm true && echo "user namespaces work"
+      - name: a whole suite run leaves the temp folder empty (skipped or deselected tests fail the job)
+        working-directory: global/.claude/scripts
+        run: |
+          set -o pipefail
+          export HOME="$(mktemp -d)"
+          python3 -m pytest tests/test_no_tmp_leak.py -q -p no:cacheprovider -rs | tee "$RUNNER_TEMP/leak-pytest.out"
+          skips="$(grep -c '^SKIPPED' "$RUNNER_TEMP/leak-pytest.out" || true)"
+          if [ "$skips" != 0 ]; then echo "::error::the leak test was skipped: $skips"; exit 1; fi
+          if grep -qE '[0-9]+ deselected' "$RUNNER_TEMP/leak-pytest.out"; then echo "::error::the leak test was deselected"; exit 1; fi
+          summary="$(grep -E '^[0-9]+ passed' "$RUNNER_TEMP/leak-pytest.out" | tail -n 1)"
+          if [ -z "$summary" ]; then echo "::error::the leak test did not pass"; exit 1; fi
+          echo "Leak pytest summary: $summary; $skips skipped; 0 deselected"
+
+  pytest:
+    needs: [pytest-suite, pytest-leak]
+    # always(): without it a failed or cancelled job above would leave this one "skipped", and GitHub counts a skipped required check as passed.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: the suite and the leak check both passed
+        env:
+          SUITE_RESULT: ${{ needs.pytest-suite.result }}
+          LEAK_RESULT: ${{ needs.pytest-leak.result }}
+        run: |
+          echo "pytest suite: $SUITE_RESULT; pytest leak: $LEAK_RESULT"
+          if [ "$SUITE_RESULT" != "success" ] || [ "$LEAK_RESULT" != "success" ]; then echo "::error::pytest suite ended as $SUITE_RESULT and pytest leak as $LEAK_RESULT; both must be success"; exit 1; fi
 
   # Issue 72: one job running every shell test in a row took 19 minutes 59 seconds of its 20-minute limit on main, so the next added test
   # cancelled the job. The shell tests now run as three slices side by side, each on its own runner (so no two tests share a machine, the
