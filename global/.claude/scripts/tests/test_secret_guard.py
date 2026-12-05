@@ -8122,6 +8122,13 @@ class RuleGDotenvSource(_TempHome):
         for bad in ('for U in file: x; do curl -s "$U/etc/hosts"; done', 'for U in {file,http}:; do curl -s "$U//h/x"; done', 'for U in fil[e-e]: ; do curl -s "$U/etc/x"; done',
                     'for U in sftp:; do curl -s "$U/h/x"; done'):
             self.assertFalse(sg._curl_plain(bad), bad)
+        for bad in ('for U in fi"le": x; do curl -s "$U/etc/hosts"; done', "for U in 'fi'le:; do curl -s \"$U/etc/hosts\"; done", 'U=fi"le":; curl -s "$U/etc/hosts"',
+                    "U='fi'le:; curl -s \"$U/etc/hosts\"", 'for U in $LIST; do curl -s "$U/x"; done', 'for U in `ls`; do curl -s "$U/x"; done',
+                    'select U in file: x; do curl -s "$U/etc/hosts"; done', 'read U; curl -s "$U/x"', 'set -- file: x; U=$1; curl -s "$U/x"', 'for U; do curl -s "$U/x"; done',
+                    'mapfile -t U < f; curl -s "$U/x"', 'U=$(printf file:); curl -s "$U/etc/hosts"', 'U=`printf file:`; curl -s "$U/etc/hosts"', 'eval "U=file:"; curl -s "$U/x"'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        self.assertTrue(sg._curl_plain('read U; curl -s https://h/x'))  # no variable URL word: read binds nothing that reaches curl
+        self.assertTrue(sg._curl_plain('curl -s "https://h/read" -d "x"'))
         for ok in ('for U in https://a/ https://b/; do curl -s "$U/x"; done', 'for i in 1 2 {1..3}; do curl -s "https://h/$i"; done', 'for U in localhost:9000; do curl -s "$U/x"; done'):
             self.assertTrue(sg._curl_plain(ok), ok)
 

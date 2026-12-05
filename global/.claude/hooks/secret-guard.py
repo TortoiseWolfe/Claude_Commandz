@@ -5270,13 +5270,24 @@ _CURL_VALUE_FLAGS = frozenset({"-m", "--max-time", "--connect-timeout", "-X", "-
 _CURL_URL_START = re.compile(r"(?i)(?:https?://|\$(?:\w+|\{\w+\})/)")
 
 
-_FOR_LIST = re.compile(r"(?<![\w-])for\s+[A-Za-z_]\w*\s+in\s+([^;\n]*?)\s*(?:;|\n|\bdo\b)")  # the words a for loop's variable takes
+_FOR_LIST = re.compile(r"(?<![\w-])(?:for|select)\s+[A-Za-z_]\w*\s+in\s+([^;\n]*?)\s*(?:;|\n|\bdo\b)")  # the words a for or select variable takes
+# Other ways a variable gets a value the hook cannot see, as a command word: set --, shift, eval, and a for loop with no list (it takes the script's arguments). Second review of
+# PR 511: a curl URL word that starts with a variable is not plain when one of them is in the command. read, mapfile and getopts are looked at by the name they set.
+_OTHER_BINDERS = re.compile(r"(?:^|[;&|(\n])\s*(?:(?:shift|eval)\b|set\s+--|for\s+[A-Za-z_]\w*\s*(?:;|\n|do\b))")
+_CURL_ASSIGN = re.compile(r"(?<![\w-])([A-Za-z_]\w*)=((?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])*)")  # name=value, the value a whole shell word (quoted pieces joined: 'fi'le:)
+_READ_BINDERS = re.compile(r"(?:^|[;&|(\n])\s*(?:read|mapfile|readarray|getopts)\b([^;&|\n]*)")
+
+
+def _scheme_like_not_http(v):
+    """True when v starts like a URL scheme (name:, not host:port) that is not http or https."""
+    return bool(re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v)) and not re.match(r"(?i)https?:", v)
 
 
 def _curl_plain(cmd):
     """True when every curl in cmd takes only flags from _CURL_FLAGS_OK (no -T, -K, -F, -b, --config, --cert and the like, which read a file) and no word of it holds @ (the
     curl @file form) or file:, and -o only to /dev/null. Review of the 4 Dec 2026 change: curl is on the safe-command list only in this shape."""
     globoff = False
+    url_vars = set()  # the names of the variables a curl URL word starts with
     for seg in split_segments(cmd):
         if not re.search(r"(?<![\w.-])curl(?![\w-])", seg):
             continue
@@ -5296,11 +5307,13 @@ def _curl_plain(cmd):
                 continue
             # PR 509 hub review: a URL word starts with a literal http:// or https:// (a scheme written in pieces, fil[e-e]:// or $A:///$C$D, never passes), or with one
             # variable and a slash ($U/api). What is checked about that variable's value: a sourced dotenv (_plain_dotenv), an assignment in this command and the word list of a
-            # for loop (all three below). What is NOT checked: a value from read, from a command substitution, or from the environment the hook cannot see. Rule G and the
-            # file: and @ test on the literal words still apply to those, and the slash that follows the variable cannot end a scheme, but the value itself is not looked at here.
+            # for or select list (all three below, read as bash reads the quotes). A value that a read, mapfile, getopts, set --, shift, eval, a for loop with no list or a
+            # command substitution gives is not looked at, so with a URL word that starts with a variable the command is not plain when it holds one of them.
             # Curl expands {a,b} and [1-3] in a URL itself unless -g, so no such character is allowed in a URL word without it.
             if not _CURL_URL_START.match(w) or (not seg_globoff and re.search(r"[\[\]{}]", re.sub(r"^\$\{\w+\}", "", w))):
                 return False
+            if w.startswith("$"):
+                url_vars.add(re.match(r"\$\{?(\w+)", w).group(1))
         for k, w in enumerate(args):
             if "@" in w or "file:" in w.lower():
                 return False
@@ -5309,18 +5322,28 @@ def _curl_plain(cmd):
             if w in ("-o", "--output") and (k + 1 >= len(args) or args[k + 1] != "/dev/null"):
                 return False
     if not globoff:  # curl expands {a,b} and [1-3] in a URL itself: a value assigned in this command with such a character could spell file:// past the literal check
-        for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):
-            if re.search(r"[\[\]{}]", m.group(1)):
+        for m in _CURL_ASSIGN.finditer(cmd):
+            if re.search(r"[\[\]{}]", m.group(2)):
                 return False
-    for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):  # a value that starts like a scheme must be http or https
-        v = m.group(1).strip("\"'")
-        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v):
+    if any(n.isdigit() or n in ("@", "*") for n in url_vars):  # $1/x: a positional parameter, set by whoever runs the command
+        return False
+    for m in _CURL_ASSIGN.finditer(cmd):  # a value that starts like a scheme must be http or https
+        try:
+            v = "".join(shlex.split(m.group(2), posix=True))  # the value as bash reads it: fi"le": is file:
+        except ValueError:
+            return False
+        if _scheme_like_not_http(v) or (m.group(1) in url_vars and re.search(r"\$\(|`|\$[0-9@*]", v)):  # a value the URL variable takes from a command or an argument is unknown
             return False
     for m in _FOR_LIST.finditer(cmd):  # review of PR 509: a for loop's variable takes each word of its list, so each word is held to the same rule as an assigned value
-        for w in re.sub(r"\{\d+\.\.\d+\}", " ", m.group(1)).split():
-            v = w.strip("\"'")
-            if re.search(r"[\[\]{}]", v) or (re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v)):
+        try:
+            list_words = shlex.split(re.sub(r"\{\d+\.\.\d+\}", " ", m.group(1)), posix=True)
+        except ValueError:
+            return False
+        for v in list_words:  # an expansion in the list ($X, `cmd`) is a value the hook cannot see
+            if re.search(r"[\[\]{}$`]", v) or _scheme_like_not_http(v):
                 return False
+    if url_vars and (_OTHER_BINDERS.search(cmd) or any(n in re.findall(r"\w+", b.group(1)) for b in _READ_BINDERS.finditer(cmd) for n in url_vars)):
+        return False
     return True
 
 
