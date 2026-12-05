@@ -481,9 +481,8 @@ _FORBIDDEN_ENV = re.compile(
 
 class GmailJudge:
     """What counts as a hit: the mail token's folder (secret-guard's rule G). The default judge; its behaviour is the module's behaviour before judges existed."""
-    def __init__(self, home, normalize=None):
+    def __init__(self, home):
         self.home_text = home
-        self.normalize = normalize
         self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
         self.marker = self.folder  # the path a glob that could reach the folder is read as landing on; hit() flags it
 
@@ -518,7 +517,7 @@ class GmailJudge:
 
     def names(self, text):
         """True when the text names the folder or spells it with a glob anywhere (see mentions())."""
-        return mentions(text, self.normalize)
+        return mentions(text)
 
 
 class WallJudge:
@@ -725,7 +724,10 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
     if write == "redirect" and (ctx.links or (ctx.fs_change and not os.path.isabs(pattern))):
         raise Bail("a redirected write after a link, a move or a folder change in the same command")
     reals = []
-    for p in ctx.globbed(pattern, recursive):
+    cands = list(ctx.globbed(pattern, recursive))
+    for rest in _stuck_rests(pattern):
+        cands += ctx.globbed(rest, recursive)  # -F/path, -uf/path: the program may read what follows the option letters as the file
+    for p in cands:
         real = ctx.check_real(p, recursive, why)
         reals.append(real)
         if write:
@@ -736,6 +738,17 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
 
 
 _SPLIT = re.compile(r"[=@:,]")
+_OPT_RUN = re.compile(r"-([A-Za-z0-9]*)")
+
+
+def _stuck_rests(text):
+    """Every text a short option may take as its value when the value is stuck on: for -uf/path the texts uf/path, f/path and /path (the text after each
+    letter of the run of option letters, and after the run). A plain flag word (-n5, -la) and a long option have none. A getopt program reads any of
+    them as a file, so each is judged as a path as well as the whole word (blind re-review of PR 518, 5 Dec 2026: -uf$HOME/.., -qF$HOME/.., -nf$HOME/..)."""
+    if not text.startswith("-") or text.startswith("--") or re.fullmatch(r"-[A-Za-z0-9]*", text):
+        return []
+    run = _OPT_RUN.match(text).end()
+    return [text[k:] for k in range(1, run + 1) if text[k:]]
 
 
 def _loose_paths(word, ctx, recursive=True, why="", write=False):
@@ -758,6 +771,9 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
         raise Bail("a word handed to a command holds a value the module cannot read")
     pieces = {s}
     pieces.update(_SPLIT.split(s))
+    for rest in _stuck_rests(s):
+        pieces.add(rest)
+        pieces.update(_SPLIT.split(rest))
     for p in pieces:
         if not p:
             continue
@@ -981,6 +997,12 @@ def _cmd_grep(name, args, ctx):
             elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
                 _loose_paths(_lit_word(val), ctx, why="grep option value")
         else:
+            if not dd and len(w.parts) > 0 and w.parts[0][0] == "lit" and w.parts[0][1].startswith("-") and w.parts[0][1] != "-":
+                # a dash word that is no plain flag: -fFILE, -ePATTERN, -nf$HOME/.. or -f"$HOME/..": an option with its value stuck on, or with a variable inside it.
+                # The whole text and every text after the option letters are judged, and the pattern is then given (PR 518, blind re-review)
+                _loose_paths(w, ctx, why="grep option value")
+                pattern_seen = True
+                continue
             if not pattern_seen:
                 pattern_seen = True  # the first operand is the pattern: data, never searched
                 continue
@@ -1469,17 +1491,11 @@ def _glob_spelled(text):
     return False
 
 
-def mentions(text, normalize=None):
+def mentions(text):
     """True when the text names the mail token's folder or spells it with a glob, anywhere: a word, a comment, a here-document body. The old rules refuse such text
     even as data (it can be stored in a file, or fed to a shell, by a later call), so the proof is never given for it. Quote- and backslash-split spellings are
-    read as the word they make, and so is the text after the guard's own normalising (the optional callable)."""
+    read as the word they make."""
     variants = {text, re.sub(r"[\\'\"`]", "", text)}
-    if normalize is not None:
-        try:
-            n = normalize(text)
-            variants.update({n, re.sub(r"[\\'\"`]", "", n)})
-        except Exception:
-            return True
     return any(NAME_MENTION.search(v) or _glob_spelled(v) for v in variants)
 
 
@@ -1491,7 +1507,7 @@ def _blank(text, spans):
     return "".join(chars)
 
 
-def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=None):
+def allow_proof(cmd, cwd=None, home=None, shadowed=None, judge=None):
     """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why).
     judge: what counts as a hit (default GmailJudge: the mail token's folder). The no-AI wall passes its own."""
     try:
@@ -1501,7 +1517,7 @@ def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=N
             return False, "command too long to read"
         home = home or os.environ.get("HOME") or os.path.expanduser("~")
         if judge is None:
-            judge = GmailJudge(home, normalize)
+            judge = GmailJudge(home)
         ctx = Ctx(home, cwd, shadowed, judge)
         cmds = parse(cmd)
         if not cmds:

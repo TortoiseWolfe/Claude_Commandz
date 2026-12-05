@@ -51,6 +51,14 @@ class FakeHome(unittest.TestCase):
         for n in ("notes.md", "f.py", "s.py", "report.md", "status.md", "msg.txt"):
             with open(os.path.join(self.repo, n), "w") as f:
                 f.write("x\n")
+        self.state = os.path.join(self.home, ".claude", "state")
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "deck-cards-cache.json"), "w") as f:
+            f.write("{}\n")
+        copied_token = os.path.join(self.repo, "afa", "gmail", "token.json")
+        os.makedirs(os.path.dirname(copied_token))
+        with open(copied_token, "w") as f:
+            f.write("{}\n")
         scripts = os.path.join(self.home, ".claude", "scripts")
         os.makedirs(scripts)
         with open(os.path.join(scripts, "report_line.py"), "w") as f:
@@ -110,6 +118,10 @@ class Proved(FakeHome):
         self.proved("cd ~/.config && ls")
         self.proved("ls ~/.config/afa")
 
+    def test_the_state_cache_is_not_the_token_folder(self):
+        self.proved("cat ~/.claude/state/deck-cards-cache.json")
+        self.not_proved("cat %s/afa/gmail/token.json" % self.repo)  # a copy of the token's name elsewhere stays refused, as before (hub order, 5 Dec 2026)
+
     def test_plain_reads_and_writes_elsewhere(self):
         self.proved("cat notes.md | head -3 | wc -l")
         self.proved("cp notes.md status.md.bak && mkdir -p out && touch out/x")
@@ -143,6 +155,34 @@ class NotProved(FakeHome):
         self.not_proved("cat < ~/.config/afa/gmail/token.json")
         self.not_proved("sed -n 1p ~/.config/afa/gmail/token.json")
         self.not_proved("grep x ~/.config/afa/gmail/token.json")
+
+    def test_a_short_option_with_the_token_file_stuck_on(self):
+        # review of 5 Dec 2026, blocking 1: -F<path> is the option -F and its file in one word
+        self.not_proved("gh issue comment 1 -F~/.config/afa/gmail/token.json")
+        self.not_proved('gh issue comment 1 -F"$HOME/.config/afa/gmail/token.json"')
+        self.not_proved("git commit --allow-empty -F%s/token.json" % self.folder)
+        self.not_proved("date -f~/.config/afa/gmail/token.json")
+        self.not_proved("python3 -I s.py -f%s/token.json" % self.folder)
+        self.not_proved("grep -f~/.config/afa/gmail/token.json notes.md")
+        self.not_proved("grep -f%s/token.json notes.md" % self.folder)
+        self.not_proved("sort -o%s/token.json notes.md" % self.folder)
+        self.not_proved("gh issue comment 1 -Ftoken.json", cwd=self.folder)
+
+    def test_a_run_of_option_letters_with_the_token_file_stuck_on(self):
+        # blind re-review of PR 518, 5 Dec 2026: -uf$HOME/.., -qF$HOME/.., -nf$HOME/.. (letters before the file letter), in the $HOME form too
+        t = "$HOME/.config/afa/gmail/token.json"
+        self.not_proved("date -uf" + t)
+        self.not_proved("git commit --allow-empty -qF" + t)
+        self.not_proved("grep -nf" + t + " notes.md")
+        self.not_proved('grep -f"' + t + '" notes.md')
+        self.not_proved("sort -no" + t + " notes.md")
+        self.not_proved("date -uf~/.config/afa/gmail/token.json")
+        self.not_proved("grep -nf%s/token.json notes.md" % self.folder)
+
+    def test_a_plain_option_word_is_still_proved(self):
+        self.proved("grep -n x notes.md")
+        self.proved("head -n5 notes.md")
+        self.proved("grep -e x notes.md")
 
     def test_globs_and_symlinks_that_land_in_the_folder(self):
         self.not_proved("cat ~/.?onfig/a?a/g?ail/token.json")
@@ -381,6 +421,17 @@ class Wiring(FakeHome):
         self.assertIsNotNone(r)
         self.assertEqual(r[0], "G")
 
+    def test_state_cache_is_not_the_token_folder_and_a_copied_name_is_still_refused(self):
+        with mock.patch.object(sg, "gmail_credential_use", return_value="folder"):
+            self.assertIsNone(self.bash("cat ~/.claude/state/deck-cards-cache.json"))
+            self.assertEqual(self.bash("cat %s/afa/gmail/token.json" % self.repo)[0], "G")
+        state_path = os.path.join(self.state, "deck-cards-cache.json")
+        self.assertIsNone(sg.evaluate({"tool_name": "Read", "tool_input": {"file_path": state_path}}))
+        self.assertIsNone(sg.evaluate({"tool_name": "Grep", "tool_input": {
+            "pattern": "x", "path": self.state, "output_mode": "content"}}))
+        self.assertEqual(sg.evaluate({"tool_name": "Read", "tool_input": {
+            "file_path": os.path.join(self.folder, "token.json")}})[0], "G")
+
     def test_other_rules_still_decide_after_a_proof(self):
         # A proof waives rule G only: a literal secret in the same call is still rule A.
         token = "gho_" + "a1B2" * 10
@@ -412,6 +463,27 @@ class Wiring(FakeHome):
             r = self.bash("echo hi")
         self.assertIsNotNone(r)
         self.assertEqual(r[0], "G")
+
+    def test_a_stuck_on_option_file_is_still_refused(self):
+        for cmd in ("gh issue comment 1 -F~/.config/afa/gmail/token.json", "git commit --allow-empty -F$HOME/.config/afa/gmail/token.json",
+                    "date -f~/.config/afa/gmail/token.json", "python3 -I s.py -f$HOME/.config/afa/gmail/token.json"):
+            r = self.bash(cmd)
+            self.assertIsNotNone(r, cmd)
+            self.assertEqual(r[0], "G", cmd)
+
+    def test_a_run_of_option_letters_with_the_file_stuck_on_is_refused(self):
+        t = "$HOME/.config/afa/gmail/token.json"
+        for cmd in ("date -uf" + t, "git commit --allow-empty -qF" + t, "grep -nf" + t + " notes.md", 'grep -f"' + t + '" notes.md', "sort -no" + t + " notes.md"):
+            r = self.bash(cmd)
+            self.assertIsNotNone(r, cmd)
+            self.assertEqual(r[0], "G", cmd)
+
+    def test_a_case_after_a_substitution_does_not_make_the_masker_give_up(self):
+        # issue 517: the masker used to return None for any case, so b=$(basename $f) was read as an assignment prefix and $f as a command word
+        cmd = ("for f in a.py; do b=$(basename $f); case $f in *w*) live=~/.claude/no-ai-wall/$b;; *) live=~/.claude/hooks/$b;; esac; sha256sum $live; done")
+        self.assertIsNone(self.bash(cmd))
+        self.assertIsNotNone(sg._mask_quoted_substitutions("echo $(basename $f); case $f in *) ;; esac"))
+        self.assertIsNone(sg._mask_quoted_substitutions("echo $(case $f in *) ;; esac)"))  # a case inside a span is still not placed
 
     def test_the_module_only_ever_removes_a_refusal(self):
         # For every must-refuse shape above, the guard still refuses: a proof is never given for them, and the old rules are unchanged.
