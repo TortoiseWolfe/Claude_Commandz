@@ -226,6 +226,10 @@ class NotProved(FakeHome):
             self.assertFalse(ok, cmd)
         self.proved('git commit --allow-empty -m "$(echo hi)"')
         self.proved('git commit --allow-empty -am "a message"')
+        # automatic security review: a run with a letter the module does not know before the data letter does not skip (fails closed)
+        for cmd in ("gh issue comment 1 -rb lnk/tok", "git commit --allow-empty -Tm lnk/tok"):  # git merge words are branch names, never files
+            self.refused_by_path(cmd)
+        self.proved("gh issue comment 1 -b lnk/tok")  # a plain -b value is data
         self.proved('M="x y"; git commit --allow-empty -m "$M"')
         self.proved('P="x y"; grep -e "$P" notes.md')  # quoted, it is one word
         # automatic security review of PR 518: an unquoted variable set outside the command is just as free to hold a space
