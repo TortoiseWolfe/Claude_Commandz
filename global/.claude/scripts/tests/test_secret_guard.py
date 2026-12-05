@@ -6907,6 +6907,49 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                 "**Fix:** **[PR 452](" + self.URL + ")** (also covers redirects, `case`, `coproc` and function heads). Close this when 452 merges and the install reports `RESULT: PASS`.")
         self.assertIsNone(self.run_case(self.issue(body)))
 
+    def pr(self, body):  # the shape of corpus case wall-false-31: a cd into a worktree, then the note of a pull request in $(cat <<'EOF' .. EOF)
+        return "cd ~/repos/.worktrees/o--x && gh pr create -R o/r --body \"$(cat <<'EOF'\n" + body + "\nEOF\n)\" 2>&1 | tail -1"
+
+    def run_pr(self, body):  # the payload's cwd is that worktree too, made here as the corpus runner makes it, and the process stands in the home folder
+        work = self.home + "/repos/.worktrees/o--x"
+        os.makedirs(work, exist_ok=True)
+        old = os.getcwd()
+        os.chdir(self.home)
+        try:
+            return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": self.pr(body).replace("@FH@", self.home)}, "cwd": work})
+        finally:
+            os.chdir(old)
+
+    def test_a_file_name_in_backticks_at_the_start_of_a_note_line_is_allowed(self):  # 5 Dec 2026, wall-false-31
+        body = ("Closes #60.\n\n`.gitleaks.toml` had no `[extend]` block, so gitleaks loaded no rules and the scan passed on anything. This adds `[extend] useDefault = true`.\n\n"
+                "Checked in `unity-ci.yml` and `README.md`.")
+        self.assertIsNone(self.run_pr(body))
+        self.assertIsNone(self.run_pr("`.gitleaks.toml` had no `[extend]` block"))
+
+    def test_a_backtick_word_that_is_not_a_plain_file_name_stays_refused(self):
+        tok = "[.]config/afa/gmail/token.json"
+        for label, body in (("a variable in a span", "`$s` -s dotglob; cat " + tok),
+                            ("a span with a space", "`echo shopt` -s dotglob; cat " + tok),
+                            ("a span with a slash", "`./x.sh` -s dotglob; cat " + tok),
+                            ("a span with a glob character", "`*.sh` -s dotglob; cat " + tok),
+                            ("a word with no dot", "`do` -s dotglob; cat " + tok),
+                            ("a span with a $ after a file name", "`a.b$s` -s dotglob; cat " + tok),
+                            ("a file name beside a real span", "`.gitleaks.toml` x\n`$s` -s dotglob; cat " + tok),
+                            ("an escaped backtick", "\\`a.b` x; `$s` -s dotglob; cat " + tok),
+                            ("a span that is never closed", "`a.b x; `$s` -s dotglob; cat " + tok)):
+            with self.subTest(label):
+                r = self.run_pr(body)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_a_note_that_names_the_token_folder_beside_a_file_name_stays_refused(self):
+        for label, body in (("the folder in full", "`.gitleaks.toml` x; cat @FH@/.config/afa/gmail/token.json"),
+                            ("a tilde word", "`.gitleaks.toml` x; cat ~/.config/afa/gmail/token.json")):
+            with self.subTest(label):
+                r = self.run_pr(body)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
     def test_the_smallest_forms_are_allowed(self):
         for label, body in (("a backtick pair and a markdown link", "`do` [PR](" + self.URL + ")"), ("a bold link", "`do` **[PR 452](" + self.URL + ")**"),
                             ("two links", "`a` [x](" + self.URL + ") and [y](http://example.org/z)"), ("a link with a title", "`a` [x](" + self.URL + " \"t\")")):

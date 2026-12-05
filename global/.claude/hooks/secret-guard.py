@@ -2523,6 +2523,36 @@ def _heredoc_subst(cmd, i):
     return None
 
 
+_FILE_NAME_SPAN = re.compile(r"[\w-]*(?:\.[\w-]+)+")  # .gitleaks.toml, unity-ci.yml, README.md: no space, slash, quote, $ or glob character
+
+
+def _plain_file_name_spans(body):
+    """The text of a note stepped over by $(cat <<'EOF' ... EOF) with each backtick span that holds only a dotted file name (`.gitleaks.toml`, `unity-ci.yml`) written as the
+    plain word F. A markdown note names files that way, and a span at the start of a line was read as a command word built at run time, which switched the glob-option
+    check on: with a `cd` before the call, the `[extend]` that followed in the same note read as a glob that could reach the token folder (hub case, 5 Dec 2026, corpus
+    case wall-false-31). Only that shape is changed: a span with a space, a slash, a $, a quote or a glob character, a span that holds a word such as `do` (no dot), and
+    a backtick that is escaped or never closed all stay as they were. The name is looked for in the text, never run: the one command that could stand behind such a
+    span is a script or function of that name made earlier in the same call, and a function or alias made there is found by the other checks."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\" and i + 1 < n:
+            out.append(body[i:i + 2])
+            i += 2
+            continue
+        if c == "`":
+            j = i + 1
+            while j < n and body[j] != "`" and body[j] != "\\":
+                j += 1
+            if j < n and body[j] == "`" and _FILE_NAME_SPAN.fullmatch(body[i + 1:j]):
+                out.append("F")
+                i = j + 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 _NAME_CHANGE_VARS = re.compile(r"(?<![\w-])(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD|LD_LIBRARY_PATH|SHELLOPTS|BASHOPTS|BASH_CMDS)(?![\w-])"
                                r"|(?<![\w.-])(?:read|mapfile|readarray|printf\s+-v|hash|unset)(?![\w-])")
 
@@ -3256,7 +3286,7 @@ def _opaque_use(opaque):
     """"folder", "send" or None for comments and heredoc bodies that are not data: each row on its own (no quote state carries over, so one
     unsplittable row cannot hide the others), and a ShellBody also as one block."""
     for body in opaque:
-        if isinstance(body, SubstBody) and _glob_option_reaches_folder(str(body), None, wide=True):
+        if isinstance(body, SubstBody) and _glob_option_reaches_folder(_plain_file_name_spans(str(body)), None, wide=True):
             return "folder"
         for row in _body_rows(body):
             for seg in split_segments(row):
@@ -6478,7 +6508,7 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
     cmd, bodies, opaque, send_cmd = split
     # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
-    if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
+    if _glob_option_reaches_folder(cmd + "".join("\n" + _plain_file_name_spans(str(o)) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):
