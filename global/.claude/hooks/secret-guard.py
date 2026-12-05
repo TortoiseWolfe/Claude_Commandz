@@ -202,7 +202,7 @@ RULE_E = ("secret-guard: rule E, %s holds a real secret value (%s). Don't print 
           "python3 ~/.claude/scripts/scrub_known_secrets.py --min-age 0 <file>")
 
 
-def log_error(msg):
+def log_error(msg, refused_payload=None):
     try:
         path = os.environ.get("SECRET_GUARD_LOG") or os.path.expanduser(
             "~/.local/share/claude-hooks/secret-guard.log")
@@ -213,6 +213,8 @@ def log_error(msg):
             fh.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg.replace("\n", " ")[:300]))
     except Exception:
         pass
+    if refused_payload is not None:
+        record_guard_refusal(refused_payload, "unreadable")
 
 
 def log_block(payload, res):
@@ -237,6 +239,17 @@ def log_block(payload, res):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write("\n".join(old + [json.dumps(row)]) + "\n")
+    except Exception:
+        pass
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("secret-guard", rule, payload)
     except Exception:
         pass
 
@@ -2447,6 +2460,45 @@ def _own_heredoc_segment(text, op):
 HEREDOC_SUBST_HEAD = re.compile(r"\$\([ \t]*cat[ \t]+<<[ \t]*(?:'([\w.-]+)'|\"([\w.-]+)\")[ \t]*\n")
 
 
+def _blank_prose_strings(text):
+    """text with every closed double-quoted string that holds a blank and no $, backtick, backslash or newline replaced by "" : such a string is plain words, so it is no
+    command name, and what could run it (eval, source, alias, bash -c, a PATH or BASH_ENV assignment) is still in the text and still read. Only whole words are blanked:
+    r"ead" and "read" PATH stay as they are. Used for the text before a note inside double quotes (--title "... read in the weekly review" --body "$(cat <<'EOF')."
+    The text is walked as bash reads quotes (a single-quoted piece and a backslash pair are copied through), so a quote inside another quote never opens a string (security
+    review of PR 512: 'a "b' ; read PATH ; echo "c d" must keep its read). Anything the walk cannot follow (a quote that never closes, $'..', $"..", a heredoc, a comment, a
+    string over a newline) gives the text back unchanged, and then nothing is blanked."""
+    if "<<" in text or "$'" in text or '$"' in text or "#" in text:
+        return text
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return text
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] in "$`\\\n":
+                    return text  # an expansion, an escape or a newline inside the string: not plain words, and the closing quote is not certain
+                j += 1
+            if j >= n:
+                return text
+            inner = text[i + 1:j]
+            whole = not (out and re.search(r"[\w\\\"]$", out[-1])) and not re.match(r"[\w\"]", text[j + 1:j + 2])
+            out.append('""' if whole and re.search(r"[ \t]", inner) else text[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _heredoc_subst(cmd, i):
     """cmd[i:] starts a command substitution that is exactly `$(cat <<'WORD'` + newline + body + newline + WORD + newline + `)`, the word quoted
     so bash expands nothing in the body: return (index after the closing paren, body text), else None. No <<-, no unquoted or escaped word,
@@ -3013,6 +3065,21 @@ def _split_data_heredocs(cmd, shadow_text, probe):
 
     while i < n:
         c = cmd[i]
+        if q == '"' and c == "$" and echo_ok and cmd.startswith("$(", i):
+            # Hub case, 4 Dec 2026 (guard-push, refused twice): gh pr create --body "$(cat <<'EOF' ... EOF\n)" . The note is inside double quotes, and the quotes in its
+            # text ("I can't ...", a ; in a sentence) were read as the command's own, so the note was cut into pieces and a piece with an odd ' was refused. Bash reads the
+            # note as the substitution's own text, with its own quote state; it is the same quoted $(cat <<'EOF' ... EOF) note as above and is stepped over the same way.
+            # (the text before the note is read with its closed multi-word "..." strings blanked: a title that says "read in the weekly review" is not a read command)
+            hs = _heredoc_subst(cmd, i) if _names_cannot_change(_blank_prose_strings("".join(code) + "".join(line) + '"')) else None
+            if hs:
+                end, body = hs
+                if probe is not None:
+                    probe.append((i, end))
+                bodies.append(body)
+                opaque.append(SubstBody(body))
+                line.append("$(cat)")
+                i = end
+                continue
         if q:
             line.append(c)
             if c == "\\" and q == '"' and i + 1 < n:
@@ -5270,10 +5337,26 @@ _CURL_VALUE_FLAGS = frozenset({"-m", "--max-time", "--connect-timeout", "-X", "-
 _CURL_URL_START = re.compile(r"(?i)(?:https?://|\$(?:\w+|\{\w+\})/)")
 
 
+_FOR_LIST = re.compile(r"(?<![\w-])(?:for|select)\s+[A-Za-z_]\w*\s+in\s+([^;\n]*?)\s*(?:;|\n|\bdo\b)")  # the words a for or select variable takes
+# Other ways a variable gets a value the hook cannot see: set with words (set -- a b, set a b; set -a, set +a and set -o name are not), shift, eval, printf -v, a name
+# reference (declare -n), and a for loop with no list (it takes the script's arguments). Second and third review of PR 511: a curl URL word that starts with a variable is
+# not plain when one of them is in the command. read, mapfile and getopts are looked at by the names they set, where they stand.
+_OTHER_BINDERS = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else)\b)\s*(?:(?:shift|eval)(?![\w-])|set(?![\w-])(?![ \t]*(?:(?:[-+][A-Za-z]*o[ \t]+\w+|[-+][A-Za-z]+)[ \t]*)*(?:[;&|)\n]|$))"
+                            r"|for[ \t]+[A-Za-z_]\w*[ \t]*(?:;|\n|do\b))|(?<![\w-])printf[ \t]+-v\b|(?<![\w-])(?:declare|local|typeset)(?![\w-])")  # fourth review: any declare, local or typeset (a name reference hides in any option word, quoted or joined), so no option parsing
+_CURL_ASSIGN = re.compile(r"(?<![\w-])([A-Za-z_]\w*)(\+?)=((?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])*)")  # name=value or name+=value, the value a whole shell word (quoted pieces joined: 'fi'le:)
+_READ_BINDERS = re.compile(r"(?<![\w-])(?:read|mapfile|readarray|getopts)(?![\w-])([^;&|\n]*)")
+
+
+def _scheme_like_not_http(v):
+    """True when v starts like a URL scheme (name:, not host:port) that is not http or https."""
+    return bool(re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v)) and not re.match(r"(?i)https?:", v)
+
+
 def _curl_plain(cmd):
     """True when every curl in cmd takes only flags from _CURL_FLAGS_OK (no -T, -K, -F, -b, --config, --cert and the like, which read a file) and no word of it holds @ (the
     curl @file form) or file:, and -o only to /dev/null. Review of the 4 Dec 2026 change: curl is on the safe-command list only in this shape."""
     globoff = False
+    url_vars = set()  # the names of the variables a curl URL word starts with
     for seg in split_segments(cmd):
         if not re.search(r"(?<![\w.-])curl(?![\w-])", seg):
             continue
@@ -5292,10 +5375,14 @@ def _curl_plain(cmd):
             if w.startswith("-") or (k and args[k - 1] in _CURL_VALUE_FLAGS):
                 continue
             # PR 509 hub review: a URL word starts with a literal http:// or https:// (a scheme written in pieces, fil[e-e]:// or $A:///$C$D, never passes), or with one
-            # variable and a slash ($U/api: the variable's value comes from a checked dotenv or an assignment checked below, and the slash follows it, so it cannot end a scheme).
+            # variable and a slash ($U/api). What is checked about that variable's value: a sourced dotenv (_plain_dotenv), an assignment in this command and the word list of a
+            # for or select list (all three below, read as bash reads the quotes). A value that a read, mapfile, getopts, set --, shift, eval, a for loop with no list or a
+            # command substitution gives is not looked at, so with a URL word that starts with a variable the command is not plain when it holds one of them.
             # Curl expands {a,b} and [1-3] in a URL itself unless -g, so no such character is allowed in a URL word without it.
             if not _CURL_URL_START.match(w) or (not seg_globoff and re.search(r"[\[\]{}]", re.sub(r"^\$\{\w+\}", "", w))):
                 return False
+            if w.startswith("$"):
+                url_vars.add(re.match(r"\$\{?(\w+)", w).group(1))
         for k, w in enumerate(args):
             if "@" in w or "file:" in w.lower():
                 return False
@@ -5304,13 +5391,54 @@ def _curl_plain(cmd):
             if w in ("-o", "--output") and (k + 1 >= len(args) or args[k + 1] != "/dev/null"):
                 return False
     if not globoff:  # curl expands {a,b} and [1-3] in a URL itself: a value assigned in this command with such a character could spell file:// past the literal check
-        for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):
-            if re.search(r"[\[\]{}]", m.group(1)):
+        for m in _CURL_ASSIGN.finditer(cmd):
+            if re.search(r"[\[\]{}]", m.group(3)):
                 return False
-    for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):  # a value that starts like a scheme must be http or https
-        v = m.group(1).strip("\"'")
-        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v):
+    values = {}  # the value of each name assigned in this command (the last one, as bash reads the quotes)
+    for m in _CURL_ASSIGN.finditer(cmd):  # a value that starts like a scheme must be http or https
+        try:
+            v = "".join(shlex.split(m.group(3), posix=True))  # the value as bash reads it: fi"le": is file:
+        except ValueError:
             return False
+        if _scheme_like_not_http(v):
+            return False
+        if m.group(2):  # name+=value joins pieces: a URL variable built that way is not read
+            values.setdefault(m.group(1), []).append(None)
+        else:
+            values.setdefault(m.group(1), []).append(v)
+    # Third review of PR 511: a URL variable's value must be a literal, or exactly one other variable ($V or ${V}, which is then held to the same rule), never a piece made
+    # of expansions ($V$W, ${V}le:, ${V:=x}, $1, $@, $(..)): those can spell file: out of parts that each pass alone. Every name the check reaches is a URL variable.
+    todo, seen = list(url_vars), set()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        # Fourth review: a name that bash sets itself from text the hook cannot read ($_, REPLY, OPTARG, MAPFILE, BASH_REMATCH ...) is not a plain URL variable, whatever
+        # the command assigns or loops over (a later assignment or for variable of that name does not clear it). Other unassigned names are environment variables, as before.
+        if re.match(r"(?:BASH|COMP|READLINE)|(?:REPLY|MAPFILE|OPTARG|OPTIND|PIPESTATUS|FUNCNAME)$", n):
+            return False  # a name bash sets itself: never a plain URL variable, whatever else the command assigns or loops over (fifth review: no exemption)
+        if n.isdigit() or n == "_" or re.search(r"(?<![\w-])" + re.escape(n) + r"\+=|\$\{" + re.escape(n) + r"(?::?=|[:#%/^,@*!\[])", cmd):
+            return False  # a positional parameter, an append, or an expansion that assigns or edits the variable
+        for v in values.get(n, ()):
+            if v is None:
+                return False
+            if re.search(r"\$|`", v):
+                one = re.fullmatch(r"\$(\w+)|\$\{(\w+)\}", v)
+                if not one:
+                    return False
+                todo.append(one.group(1) or one.group(2))
+    url_vars = seen
+    for m in _FOR_LIST.finditer(cmd):  # review of PR 509: a for loop's variable takes each word of its list, so each word is held to the same rule as an assigned value
+        try:
+            list_words = shlex.split(re.sub(r"\{\d+\.\.\d+\}", " ", m.group(1)), posix=True)
+        except ValueError:
+            return False
+        for v in list_words:  # an expansion in the list ($X, `cmd`) is a value the hook cannot see
+            if re.search(r"[\[\]{}$`]", v) or _scheme_like_not_http(v):
+                return False
+    if url_vars and (_OTHER_BINDERS.search(cmd) or any(n in re.findall(r"\w+", b.group(1)) for b in _READ_BINDERS.finditer(cmd) for n in url_vars)):
+        return False
     return True
 
 
@@ -7100,12 +7228,13 @@ def main():
     except Exception as e:
         # A call the guard could not read is refused, never allowed: a command built to make the reading crash must not get past it
         # (workspace issue 93). The cause goes to the log, never the command text.
-        log_error("secret-guard internal error: %s: %s" % (type(e).__name__, e))
+        log_error("secret-guard internal error: %s: %s" % (type(e).__name__, e), payload)
         print("secret-guard: this call could not be read safely, so it is refused. Make the command simpler, or read the file "
               "with python3 ~/.claude/scripts/redact_view.py. The cause is in ~/.local/share/claude-hooks/secret-guard.log.", file=sys.stderr)
         return 2
     if res:
         log_block(payload, res)
+        record_guard_refusal(payload, res[0])
         print(res[1], file=sys.stderr)
         return 2
     return 0

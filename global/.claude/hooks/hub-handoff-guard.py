@@ -83,15 +83,30 @@ def decide(payload):
 def main():
     if os.environ.get("HUB_HANDOFF_GUARD", "").lower() == "off":
         return 0
+    payload = None
     try:
-        reason = decide(json.loads(sys.stdin.read()))
+        payload = json.loads(sys.stdin.read())
+        reason = decide(payload)
     except Exception as e:  # a fault here must never stop the hub's work
         print(f"hub-handoff-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
         return 0
     if reason:
+        record_guard_refusal(payload, "handoff-check")
         print(reason, file=sys.stderr)
         return 2
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("hub-handoff-guard", rule, payload)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

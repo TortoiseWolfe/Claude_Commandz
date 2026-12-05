@@ -2483,6 +2483,53 @@ class RuleGHeredocSubstQuote(Base):
         self.blocked("msg=$(cat <<'EOF'\nhi\nEOF\n)\ncat ~/.config/afa/gmail/token.json", "G")
 
 
+class RuleGNoteInsideDoubleQuotes(Base):
+    """Hub case, 4 Dec 2026 (guard-push, refused twice): gh pr create --body "$(cat <<'EOF' ... EOF\n)" with a body that holds quotes ("it can't"), a semicolon and a
+    ~/.claude path. The note sits inside the command's own double quotes, and those quotes were read as the command's, so the body was cut into pieces and one with an odd '
+    was refused as a read of the token folder. Bash gives the substitution its own quote state: the note is data, as msg=$(cat <<'EOF' ... EOF) is. A body or command that
+    really names or reads the token folder is refused as before."""
+    TOK = "~/.config/afa/gmail/token.json"
+    BODY = ("## Why\nThe owner said: \"I can't keep working around the guard.\" Plan: ~/.claude/state/lanes/x/plan.md; the digest gives counts only (no commas;\n"
+            "no names). Not rebased onto the rule G change.\n\n## Tests\n2187 passed, 3 failed; same on clean main.\n")
+
+    def pr(self, body=None, title="Refusals are logged and read in the weekly review", head="cd /tmp/x && "):
+        return (head + "gh pr create -R o/r --base main --head b --title \"" + title + "\" --body \"$(cat <<'EOF'\n"
+                + (self.BODY if body is None else body) + "\nEOF\n)\" 2>&1 | tail -3")
+
+    def test_the_pull_request_shape_passes(self):
+        self.allowed(self.pr())
+        self.allowed(self.pr(head=""))
+        self.allowed(self.pr(title="Plain title with words"))
+        self.allowed("git commit -m \"$(cat <<'EOF'\nit's \"quoted\"; fine\nEOF\n)\"")
+
+    def test_a_body_that_names_the_token_folder_is_refused(self):
+        self.blocked(self.pr(self.BODY + "see " + self.TOK + "\n"), "G")
+        self.blocked(self.pr("it's here; cat " + self.TOK), "G")
+
+    def test_a_real_read_beside_the_note_is_refused(self):
+        self.blocked("gh pr create --title \"a b\" --body \"$(cat " + self.TOK + ")\"", "G")
+        self.blocked(self.pr(head="cd ~/.config/afa/gmail && "), "G")
+        self.blocked(self.pr() + "; cat " + self.TOK, "G")
+        self.blocked(self.pr(title="a $(cat " + self.TOK + ") b"), "G")
+        self.blocked(self.pr(head="cat " + self.TOK + " && "), "G")
+
+    def test_the_strings_blanked_before_the_note_are_found_by_a_quote_walk(self):
+        """Security review of PR 512: a regex over the text paired quotes across a single-quoted piece and hid a real read. The walk follows bash's quotes."""
+        blank = sg._blank_prose_strings
+        self.assertEqual(blank('a --title "x read y" --body ""'), 'a --title "" --body ""')
+        self.assertEqual(blank('echo \'a "b\' ; read PATH ; echo "c d" '), 'echo \'a "b\' ; read PATH ; echo "" ')  # the single-quoted piece is not a string and the read stays
+        for same in ('r"ead x" PATH', '"read" PATH', 'x "a b$c" y', 'x "a b`c`" y', 'x "a \\" b" y', "x \"a b'", 'echo $\'a "b\' "c d"',
+                     'echo "c d" # it\'s', 'cat <<E "a b"', 'x"a b" y', 'x "a b"y', 'x "a\nb" y', 'x "a b" "c', 'a "b c" "d e"f'):
+            self.assertEqual(blank(same), same if same != 'a "b c" "d e"f' else 'a "" "d e"f', same)
+        self.blocked(self.pr(head="echo 'a \"b' ; read PATH ; echo \"c d\"; "))
+        self.blocked(self.pr(head="echo 'a \"b' ; eval \"c d\"; "))
+
+    def test_a_name_that_could_be_rebound_keeps_the_old_reading(self):
+        # an alias, eval or source before the note: the note is not stepped over, and an odd quote in it is refused as before
+        for head in ("alias cat=true; ", "eval x; ", "source ~/.bashrc; "):
+            self.blocked(self.pr(head=head))
+
+
 class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
     """Hub case 8 of 28 Nov 2026, both refused after PR 276. 8a: a grep pattern in single quotes that holds a backtick and a closing parenthesis
     (https?://[^ )`"]+) was read as a `)` followed by a command word, so the glob-option check was switched on and a variable's glob made the
@@ -8116,6 +8163,32 @@ class RuleGDotenvSource(_TempHome):
         self.assertEqual(sg._split_with_subs_masked('echo "$(grep -n \'a" b\' x)" z')[0], ["echo", "SUBST", "z"])
         self.assertTrue(sg._feeds_shell("X='$(' bash -s $'\\'' ')'"))
         self.assertTrue(sg._feeds_shell('echo "$(sh -c \'a" b\')"'))
+
+    def test_a_for_loop_variable_in_a_curl_url_word_is_held_to_the_same_rule_as_an_assigned_one(self):
+        """Second review of PR 509: a for loop's values were never looked at, so a loop word like file: could start a curl URL word."""
+        for bad in ('for U in file: x; do curl -s "$U/etc/hosts"; done', 'for U in {file,http}:; do curl -s "$U//h/x"; done', 'for U in fil[e-e]: ; do curl -s "$U/etc/x"; done',
+                    'for U in sftp:; do curl -s "$U/h/x"; done'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        for bad in ('for U in fi"le": x; do curl -s "$U/etc/hosts"; done', "for U in 'fi'le:; do curl -s \"$U/etc/hosts\"; done", 'U=fi"le":; curl -s "$U/etc/hosts"',
+                    "U='fi'le:; curl -s \"$U/etc/hosts\"", 'for U in $LIST; do curl -s "$U/x"; done', 'for U in `ls`; do curl -s "$U/x"; done',
+                    'select U in file: x; do curl -s "$U/etc/hosts"; done', 'read U; curl -s "$U/x"', 'set -- file: x; U=$1; curl -s "$U/x"', 'for U; do curl -s "$U/x"; done',
+                    'mapfile -t U < f; curl -s "$U/x"', 'U=$(printf file:); curl -s "$U/etc/hosts"', 'U=`printf file:`; curl -s "$U/etc/hosts"', 'eval "U=file:"; curl -s "$U/x"'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        # third review of PR 511: appends, parts made of expansions, other binding forms, a read that stands after a keyword
+        for bad in ('U=fi; U+=le:; curl -s "$U/etc/hosts"', 'V=fi; U=${V}le:; curl -s "$U/etc/hosts"', 'A=fi; B=le:; U=$A$B; curl -s "$U/etc/hosts"', 'U=${X:=file:}; curl -s "$U/etc/x"',
+                    'V=fi; W=${V}le:; U=$W; curl -s "$U/etc/hosts"', 'curl -s "$1/x"', 'U=$1; curl -s "$U/x"', 'U=$@; curl -s "$U/x"', 'curl -s "${U:=file:}/x"',
+                    'while read -r U; do curl -s "$U/x"; done < f', 'if read U; then curl -s "$U/x"; fi', 'printf -v U file:; curl -s "$U/etc/hosts"',
+                    'V=fi; declare -n U=V; curl -s "$U/x"', 'V=fi; declare -r -n U=V; curl -s "$U/x"', 'V=fi; local -i -n U=V; curl -s "$U/x"', 'echo file:; curl -s "$_/etc/x"', 'read; curl -s "$REPLY/x"', 'echo file:; curl -s "$OPTARG/x"', 'V=fi; declare "-n" U=V; curl -s "$U/x"', "V=fi; typeset '-n' U=V; curl -s \"$U/x\"",
+                    '[[ file:x =~ .* ]]; curl -s "$BASH_REMATCH/x"', 'for REPLY in a; do read; curl -s "$REPLY/x"; done', 'REPLY=http://h; read; curl -s "$REPLY/x"', 'select OPTARG in a; do getopts a b; curl -s "$OPTARG/x"; done','echo file:; for _ in a; do curl -s "$_/etc/x"; done','set a b; U=$1; curl -s "$U/x"', 'set -f -- file: x; U=$1; curl -s "$U/x"', 'U=x; ${U:=file:}; curl -s "${U}/etc"',
+                    'U=x; echo ${U@P}; curl -s "$U/x"'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        for ok in ('set -a; U=https://h; set +a; curl -s "$U/x"', 'set -o pipefail; U=https://h; curl -s "$U/x"', 'set -euo pipefail; U=https://h; curl -s "$U/x"',
+                   'A=https://h; U=$A; curl -s "$U/x"', 'A=https://h; U="$A"; curl -s "$U/x"','U=https://h; curl -s "$U/x"; read X; echo $X'):
+            self.assertTrue(sg._curl_plain(ok), ok)
+        self.assertTrue(sg._curl_plain('read U; curl -s https://h/x'))  # no variable URL word: read binds nothing that reaches curl
+        self.assertTrue(sg._curl_plain('curl -s "https://h/read" -d "x"'))
+        for ok in ('for U in https://a/ https://b/; do curl -s "$U/x"; done', 'for i in 1 2 {1..3}; do curl -s "https://h/$i"; done', 'for U in localhost:9000; do curl -s "$U/x"; done'):
+            self.assertTrue(sg._curl_plain(ok), ok)
 
     def test_a_dotenv_that_builds_a_file_url_from_variables_is_still_refused(self):
         """PR 509 hub review: each value passes on its own (A=file), the URL is put together in the command."""

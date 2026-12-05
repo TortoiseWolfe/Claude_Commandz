@@ -223,6 +223,17 @@ def check_music_card(first, text):
     return [msg] if msg else []
 
 
+def record_guard_refusal(payload, rule):
+    try:
+        path = Path(__file__).resolve().with_name("guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("ask-card-guard", rule, payload)
+    except Exception:
+        pass
+
+
 def main():
     if os.environ.get("ASK_CARD_GUARD", "").strip().lower() == "off":
         return 0
@@ -232,6 +243,7 @@ def main():
             return 0
         questions, first, text = card_parts(payload)
         if os.environ.get("AFA_LANE") == "1" and not is_blast_card(questions):
+            record_guard_refusal(payload, "lane-card")
             print(LANE_REFUSAL, file=sys.stderr)
             return 2
         problems =check_one_question(questions) + check_hold_first(first)
@@ -240,6 +252,7 @@ def main():
     except Exception:
         return 0
     if problems:
+        record_guard_refusal(payload, "card-rules")
         print("BLOCKED: this decision card breaks the card rules. Fix all of these and ask again:\n"
               + "\n".join("- " + p for p in problems), file=sys.stderr)
         return 2

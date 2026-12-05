@@ -337,9 +337,22 @@ def main():
         except Exception as exc:
             print("own-review-merge-guard internal error: %s" % type(exc).__name__, file=sys.stderr)
     if reason:
+        record_guard_refusal(payload, "own-review")
         print(reason, file=sys.stderr)
         return 2
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("own-review-merge-guard", rule, payload)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

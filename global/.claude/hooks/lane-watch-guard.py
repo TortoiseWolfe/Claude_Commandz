@@ -244,10 +244,23 @@ def main():
                     f"its marker is missing: this session's id is {session_id}, so run "
                     f"touch {marker} instead of re-arming, and finish the turn."
                 )
+        record_guard_refusal(payload, "watcher-not-running")
         print(json.dumps({"decision": "block", "reason": reason}))
     except Exception:
         return 0
     return 0
+
+
+def record_guard_refusal(payload, rule):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record_hook("lane-watch-guard", rule, payload)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

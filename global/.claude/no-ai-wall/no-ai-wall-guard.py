@@ -53,6 +53,18 @@ def load_wall():
     return mod
 
 
+def record_guard_refusal(tool, entry, payload):
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "hooks", "guard_log.py")
+        spec = importlib.util.spec_from_file_location("guard_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.record("no-ai-wall", entry, tool, session_id=payload.get("session_id"))
+    except Exception:
+        pass
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
@@ -75,6 +87,7 @@ def main():
         return 0
     tool, entry, message = verdict
     w.log_refusal(tool, entry)
+    record_guard_refusal(tool, entry, payload)
     sys.stderr.write(message + "\n")
     return 2
 
