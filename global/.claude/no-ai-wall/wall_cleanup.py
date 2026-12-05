@@ -224,6 +224,8 @@ def main(argv):
 
     wall = os.path.dirname(os.path.realpath(__file__))
     base = os.path.dirname(wall)
+    if os.path.basename(wall) == "afa-wall":
+        return refuse("the wall is under the OS lock (a root-owned folder nothing in a session can add to), so there is nothing to clean")
     if os.path.basename(wall) != "no-ai-wall" or os.path.basename(base) != ".claude":
         return refuse("this is not an installed wall folder")
     try:

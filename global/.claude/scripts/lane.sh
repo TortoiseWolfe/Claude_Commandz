@@ -363,7 +363,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # The no-AI wall's bash helper (reads the same private lists as the hook, the poller and the digest). It lives in the wall's own folder,
 # ~/.claude/no-ai-wall, by absolute path (a run from a repo checkout, which has no home copy, uses the checkout's mirror of that folder).
 # A lane launcher that cannot load it must not start lanes: with no helper the wall would silently be off.
-NO_AI_WALL_SH="${HOME:-/nonexistent}/.claude/no-ai-wall/no_ai_wall.sh"
+# A machine with the OS lock (install_wall_lock.py) keeps the wall in the root-owned /usr/local/lib/afa-wall, and that copy wins: a home copy is a folder a session can
+# write, so it is never read once the locked one exists.
+NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose: a variable a session can set here would point the wall at a folder it wrote
+[ -r "$NO_AI_WALL_SH" ] || NO_AI_WALL_SH="${HOME:-/nonexistent}/.claude/no-ai-wall/no_ai_wall.sh"
 [ -r "$NO_AI_WALL_SH" ] || NO_AI_WALL_SH="$SCRIPT_DIR/../no-ai-wall/no_ai_wall.sh"
 [ -r "$NO_AI_WALL_SH" ] || { echo "refusing: ~/.claude/no-ai-wall/no_ai_wall.sh is missing, so the no-AI wall cannot be checked" >&2; exit 1; }
 # shellcheck source=../no-ai-wall/no_ai_wall.sh

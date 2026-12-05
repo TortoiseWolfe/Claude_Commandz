@@ -35,7 +35,9 @@ import glob as _glob
 import importlib.util
 import os
 import re
+import json
 import shlex
+import stat
 import sys
 
 UNREADABLE = "(unreadable no-AI list)"
@@ -55,8 +57,94 @@ WALL_FOLDER = "no-ai-wall"
 _WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
 
 
+# The OS lock (4 Dec 2026, Jonathan's pick "Lock with the OS"): the wall's own files can sit in a folder the operating system keeps from a session,
+# /usr/local/lib/afa-wall, owned by root with no parent a user can write to, and the hook is registered in the managed settings file
+# /etc/claude-code/managed-settings.json (root-owned; Claude Code merges its hooks over user, project and --settings ones and none of those can remove them).
+# When both hold, a session's write to the wall's files fails in the kernel, so os_locked() lets the text checks about "a change to the wall's own folder" step
+# aside. They are nothing but guesses about shell text and refused ordinary calls (issue 499). The settings*.json guard and the private list's guard stay as they were.
+# Nothing here reads the environment: a session cannot move these paths. Tests set the module attributes.
+LOCKED_DIR = "/usr/local/lib/afa-wall"
+MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
+LOCK_OWNER_UID = 0
+LOCK_TRUST_ROOT = "/"  # the folder every checked chain starts from; tests point it at a temporary folder they own
+_lock_cache = []
+
+
+def _owner_only(path, want_dir=False, want_file=False):
+    """True when path is not a symlink, is owned by LOCK_OWNER_UID and no group or other can write it (and, when asked, is a folder or a plain file)."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != LOCK_OWNER_UID or st.st_mode & 0o022:
+        return False
+    if want_dir and not stat.S_ISDIR(st.st_mode):
+        return False
+    if want_file and not stat.S_ISREG(st.st_mode):
+        return False
+    return True
+
+
+def _chain_locked(path):
+    """True when path and every folder above it, up to LOCK_TRUST_ROOT, are owner-only: a root-owned file inside a folder a user can write can still be renamed away."""
+    p = os.path.abspath(path)
+    top = os.path.abspath(LOCK_TRUST_ROOT)
+    if os.path.realpath(p) != p:
+        return False
+    while True:
+        if not _owner_only(p, want_dir=True):
+            return False
+        if p == top or os.path.dirname(p) == p:
+            return True
+        p = os.path.dirname(p)
+
+
+def _managed_names_hook():
+    """True when the managed settings file (root-owned, in a root-owned chain) registers the wall's hook from the locked folder as a PreToolUse command."""
+    if not _chain_locked(os.path.dirname(MANAGED_SETTINGS)) or not _owner_only(MANAGED_SETTINGS, want_file=True):
+        return False
+    with open(MANAGED_SETTINGS, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    want = os.path.join(LOCKED_DIR, "no-ai-wall-guard.py")
+    groups = (cfg.get("hooks") or {}).get("PreToolUse") or []
+    for g in groups:
+        for h in (g.get("hooks") or []) if isinstance(g, dict) else []:
+            cmd = h.get("command") if isinstance(h, dict) else None
+            words = cmd.split() if isinstance(cmd, str) else []
+            # the interpreter word is an absolute path to a root-owned file in a root-owned chain: a bare python3 is found through the user's PATH,
+            # where a session can put a program that exits 0 for this hook's own arguments and the wall would be off while this check still said locked
+            if want in words and words[0].startswith("/") and _interpreter_locked(words[0]):
+                return True
+    return False
+
+
+def _interpreter_locked(path):
+    real = os.path.realpath(path)
+    return os.path.isfile(real) and _owner_only(real, want_file=True) and _chain_locked(os.path.dirname(real))
+
+
+def os_locked():
+    """True only when all of this holds right now: this module is the copy in LOCKED_DIR; that folder and each of its parents is owned by root with no group or
+    other write; all five wall files are there as root-owned plain files and nothing else is; and the managed settings file registers the hook from that folder.
+    Any doubt, any error, a symlink anywhere: False, and the wall guards its own folder by text as before. Read once per process."""
+    if _lock_cache:
+        return _lock_cache[0]
+    ok = False
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        locked = os.path.realpath(LOCKED_DIR)
+        if here == locked == os.path.abspath(LOCKED_DIR) and _chain_locked(locked):
+            names = sorted(os.listdir(locked))
+            if "__pycache__" in names and _owner_only(os.path.join(locked, "__pycache__"), want_dir=True):
+                names.remove("__pycache__")  # a root-run `import no_ai_wall` leaves one; the hook compiles the source and never reads it
+            ok = names == sorted(_WALL_FILES) and all(_owner_only(os.path.join(locked, n), want_file=True) for n in names) and _managed_names_hook()
+    except (OSError, ValueError, TypeError, AttributeError, NameError):
+        ok = False
+    _lock_cache.append(ok)
+    return ok
+
+
 def wall_dir():
-    """The live folder that holds only the wall's own files."""
+    """The live folder that holds only the wall's own files: the root-owned LOCKED_DIR when the OS lock holds, else ~/.claude/no-ai-wall."""
+    if os_locked():
+        return LOCKED_DIR
     return os.path.join(home(), ".claude", WALL_FOLDER)
 
 
@@ -2125,6 +2213,8 @@ def protected_files():
     the wall lived before that folder existed count too, while a file is still there (a machine not yet moved runs from them); once the
     install has moved them away, ~/.claude/scripts and ~/.claude/hooks hold no wall file and are ordinary folders. A session that could edit
     a protected file could turn the wall off. They are checked by realpath, so a symlink to one counts too."""
+    if os_locked():  # the operating system keeps a session from the wall's files; only the list is guarded by name
+        return [paths_file()]
     base = os.path.join(home(), ".claude")
     legacy = [os.path.join(base, "hooks", "no-ai-wall-guard.py"), os.path.join(base, "scripts", "no_ai_wall.py"), os.path.join(base, "scripts", "no_ai_wall.sh")]
     return [paths_file()] + [os.path.join(wall_dir(), n) for n in _WALL_FILES] + [f for f in legacy if os.path.lexists(f)]
@@ -2155,7 +2245,7 @@ def _is_guarded_config(path, cwd):
     files too) and the settings*.json files that register the hook, in ~/.claude and in any project's .claude folder. Other files under
     ~/.claude/scripts and ~/.claude/hooks are ordinary tooling and are not guarded: the hook compiles the module from the wall's folder by
     absolute path, so nothing beside it can stand in for it. Writes only; reading and running them stays open."""
-    folders = {os.path.normpath(wall_dir()), os.path.realpath(wall_dir())}
+    folders = set() if os_locked() else {os.path.normpath(wall_dir()), os.path.realpath(wall_dir())}
     folders_c = {_fold(d) for d in folders}
     for c in PathList()._candidates(path, cwd):
         c = _fold(c)  # a Windows drive: /mnt/c/Users/X/.CLAUDE/Settings.JSON is the same file
@@ -2171,7 +2261,7 @@ def guarded_places():
     """The files and folders whose loss would unguard the wall: the protected files, the wall's own folder, and the home settings files.
     An operand of rm, mv or chmod that IS one of them or lies above one (renaming ~/.claude away) is a write."""
     base = os.path.join(home(), ".claude")
-    return protected_files() + [wall_dir(), os.path.join(base, "settings.json"), os.path.join(base, "settings.local.json")]
+    return protected_files() + ([] if os_locked() else [wall_dir()]) + [os.path.join(base, "settings.json"), os.path.join(base, "settings.local.json")]
 
 
 _WRITE_PROGRAMS = {"rm", "unlink", "shred", "truncate", "tee", "touch", "chmod", "chown", "chgrp", "mv", "dd", "patch", "sponge"}
@@ -2261,7 +2351,12 @@ def _glob_reaches(pattern, files):
 
 
 def _guarded_folders():
-    return [wall_dir()]
+    return [] if os_locked() else [wall_dir()]
+
+
+def _wall_name():
+    """The name of the wall's folder as the text guards look for it, or None when the OS lock keeps a session out of it."""
+    return None if os_locked() else os.path.basename(wall_dir().rstrip("/"))
 
 
 def _operand_forms(arg, cur):
@@ -3073,13 +3168,13 @@ def _wall_file_into_unresolved(operands, dests, recursive=False, contents_only=F
     folder named by the option as `dests`.)"""
     if not any("$" in _HOME_VAR.sub("", d) for d in dests):
         return False
-    folders = {os.path.basename(wall_dir().rstrip("/")), ".claude"} if recursive else set()
+    folders = {n for n in (_wall_name(), ".claude") if n} if recursive else set()
     # 3 Dec 2026 (sing-engine's copy `cp r-T-L1/*.json $L/renders/r-T-L1/`, issue 414): a settings*.json is guarded only in a folder named .claude (and the wall's own folder),
     # so a source that can name nothing but a settings file, copied into a destination whose last part is plain literal text that is neither of those, cannot land on one
     # whatever the variable before it holds. A wall file as a source still counts: a copy of it into a folder INSIDE the wall's folder is a write there.
     unres = [d for d in dests if "$" in _HOME_VAR.sub("", d)]
     safe_dest = all(
-        (lambda t: bool(t) and "$" not in t and not re.search(r"[*?\[{}]", t) and t not in (".", "..", ".claude", os.path.basename(wall_dir().rstrip("/")))
+        (lambda t: bool(t) and "$" not in t and not re.search(r"[*?\[{}]", t) and t not in (".", "..", ".claude", _wall_name())
          and not _tail_can_name_guarded_file(t))(re.sub(r"[\"'\\]", "", d).rstrip("/").rsplit("/", 1)[-1])
         for d in unres)
     for o in operands:

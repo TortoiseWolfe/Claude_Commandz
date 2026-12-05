@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GLOBAL = os.path.normpath(os.path.join(HERE, "..", ".."))          # .../global/.claude
@@ -51,6 +52,10 @@ class InstallTests(unittest.TestCase):
         self.home = os.path.join(self.tmp, "home")
         self.live = os.path.join(self.home, ".claude")
         self.list = os.path.join(self.home, ".config", "afa", "no-ai-paths.txt")
+        self.locked = os.path.join(self.tmp, "locked-wall")  # stands in for /usr/local/lib/afa-wall, so a machine that has the OS lock does not change these tests
+        patch = mock.patch.dict(os.environ, {"WALL_LOCKED_DIR": self.locked})
+        patch.start()
+        self.addCleanup(patch.stop)
         os.makedirs(self.repo)
         self.git("init", "-q")
         # commit A: the old layout
@@ -193,6 +198,17 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertRegex(self.last(r), r"^WALL FAILED .*lane\.sh.* after undoing itself$")
         self.assertEqual(self.snapshot(), before)
+
+    def test_a_machine_with_the_os_lock_is_refused_before_anything_changes(self):
+        # the lock keeps the wall in a root-owned folder; this installer would put a second, session-writable copy back in ~/.claude/no-ai-wall
+        os.makedirs(self.locked)
+        with open(os.path.join(self.locked, "no_ai_wall.py"), "w") as fh:
+            fh.write("# locked copy\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(self.last(r), r"^WALL FAILED the wall is under the OS lock .*install_wall_lock\.py.*; nothing had been changed yet$")
+        self.assertFalse(os.path.exists(os.path.join(self.live, "no-ai-wall")))
+        self.assertFalse(os.path.exists(os.path.join(self.live, "state", "no-ai-wall-backups")))
 
     def test_the_flag_alone_is_a_usage_failure(self):
         env = dict(os.environ, HOME=self.home, WALL_INSTALL_REPO=self.repo)
