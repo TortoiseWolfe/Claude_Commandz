@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Install the rule G path fix and Copilot lane access on a person-run machine.
+"""Install the rule G path fix (secret_resolve.py and secret-guard.py) on a person-run machine.
 
-Run after merge:
+A person runs it in a terminal, from a checkout that stands exactly at origin/main (the merged commit). A session never runs it against the live ~/.claude.
+
   python3 global/.claude/scripts/install_secret_guard_g.py --check
   python3 global/.claude/scripts/install_secret_guard_g.py
   python3 global/.claude/scripts/prove_secret_guard_g.py
 
-The check makes no changes. Installation backs up the three files and writes
-undo.sh before copying. Any failed proof restores every destination.
+Before any live file is touched it checks the checkout is at origin/main with the two files clean, and runs guard_corpus_check.py over
+the guards in this checkout (CORPUS PASS or nothing is installed). The check (--check) makes no changes but runs both gates. Installation backs up
+the two files and writes undo.sh before copying. It then runs the installed hook as Claude Code runs it: a read of the real token folder
+must be refused, a state-cache read and a copy of the name outside the folder (which the old hook refused) must pass. Any failed proof
+restores every destination. The last lines print the sha256 of the installed files read back from disk.
 """
 import argparse
 import datetime
@@ -21,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-FILES = (("hooks", "secret_resolve.py"), ("hooks", "secret-guard.py"), ("scripts", "lane.sh"))
+FILES = (("hooks", "secret_resolve.py"), ("hooks", "secret-guard.py"))
 PLACEHOLDER_KEY = re.compile(rb"<redacted:([A-Za-z0-9_.-]+)>", re.I)
 
 
@@ -140,18 +144,55 @@ def prove(home):
         "print(p.read_text())\n"
         "PY"
     )
+    # The old hook refused any path that spelled the folder's name; the new one judges the real path, so a copy of the name elsewhere passes.
+    # This probe is the one that tells the new hook from the old one.
+    copy_elsewhere = "cat ~/copy/afa/gmail/token.json"
     refused = "cat ~/.config/afa/gmail/token.json"
-    failure = probe(hook, home, allowed, 0)
-    if failure:
-        return failure
-    failure = probe(hook, home, refused, 2)
-    if failure:
-        return failure
+    refused_stuck = "gh issue comment 1 -F~/.config/afa/gmail/token.json"
+    for command, expected in ((allowed, 0), (copy_elsewhere, 0), (refused, 2), (refused_stuck, 2)):
+        failure = probe(hook, home, command, expected)
+        if failure:
+            return failure
     return None
 
 
+def corpus_gate(root):
+    """Stop (nothing changed) unless guard_corpus_check.py says CORPUS PASS for the guards under root. Runs before any live file is touched."""
+    checker = os.path.join(root, "scripts", "guard_corpus_check.py")
+    if not os.path.isfile(checker):
+        raise Stop(f"the guard corpus failed: {checker} is missing")
+    try:
+        r = subprocess.run([sys.executable, "-I", checker, "--root", root], capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Stop(f"the guard corpus failed: the check could not finish ({type(e).__name__})")
+    if r.returncode != 0:
+        lines = (r.stdout or "").strip().splitlines()
+        raise Stop("the guard corpus failed: " + (lines[-1] if lines else "no output from the check"))
+
+
+def require_origin_main(root):
+    """Stop unless the checkout holding root stands exactly at origin/main with the installed files clean: a branch not yet merged must not go live."""
+    def git(*args):
+        r = subprocess.run(["git", "--literal-pathspecs", "-C", root] + list(args), capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip()[:150])
+        return r.stdout.strip()
+    try:
+        head = git("rev-parse", "HEAD")
+        origin = git("rev-parse", "--verify", "-q", "refs/remotes/origin/main")
+        dirty = git("status", "--porcelain", "--", *[os.path.join(folder, name) for folder, name in FILES])
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        raise Stop("this checkout has no origin/main to compare with (run: git fetch origin main)")
+    if head != origin:
+        raise Stop("this checkout is not at origin/main (run: git fetch origin main, then check out origin/main)")
+    if dirty:
+        raise Stop("a file to install has changes that are not committed")
+
+
 def install(home, root, check):
+    require_origin_main(root)
     files = sources(root)
+    corpus_gate(root)
     before, changes = {}, []
     for folder, name, data in files:
         dest = os.path.join(home, folder, name)
@@ -174,6 +215,11 @@ def install(home, root, check):
                 old_mode = os.stat(dest).st_mode if os.path.exists(dest) else (0o755 if dest.endswith(".sh") else 0o644)
                 write_atomic(dest, data, stat.S_IMODE(old_mode))
         failure = prove(home)
+        if not failure:
+            for dest, data, _changed in changes:
+                if read_bytes(dest) != data:
+                    failure = f"{os.path.basename(dest)} read back from disk is not the source file"
+                    break
     except Exception as e:
         failure = f"{type(e).__name__}: {e}"
     if failure:
@@ -183,14 +229,13 @@ def install(home, root, check):
             raise Stop(f"{failure}; rollback failed: {type(e).__name__}: {e}", 1)
         raise Stop(f"{failure}; all destinations rolled back" + (f" (backup {backup_dir})" if backup_dir else ""), 1)
     for dest, data, changed in changes:
-        if changed:
-            print(f"sha256 {hashlib.sha256(data).hexdigest()}  {os.path.basename(dest)}")
-    return "PASS rule G and Copilot lane files installed" + (f" (backup {backup_dir})" if backup_dir else " (already current)")
+        print(f"sha256 {hashlib.sha256(read_bytes(dest) or b'').hexdigest()}  {os.path.basename(dest)}  (installed, read back)")
+    return "PASS rule G files installed" + (f" (backup {backup_dir})" if backup_dir else " (already current)")
 
 
 def main(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))
-    parser = argparse.ArgumentParser(description="Install the secret-guard rule G fix and Copilot lane access.")
+    parser = argparse.ArgumentParser(description="Install the secret-guard rule G fix (a person runs this; a session never does).")
     parser.add_argument("--home", default=os.path.expanduser("~/.claude"))
     parser.add_argument("--source", default=os.path.abspath(os.path.join(here, "..")))
     parser.add_argument("--check", action="store_true", help="validate and show changes without writing")

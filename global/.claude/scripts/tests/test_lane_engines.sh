@@ -20,7 +20,7 @@ PROTECTED_REPO="$HOME_TEST/repos/protected-worktree-repo"
 PROTECTED_WORKTREE="$TMP/worktrees/protected-topic"
 UNPROTECTED_REPO="$TMP/unprotected-worktree-repo"
 UNPROTECTED_WORKTREE="$TMP/worktrees/unprotected-topic"
-mkdir -p "$BIN" "$HOME_TEST/repos/hub" "$HOME_TEST/repos/.worktrees" "$HOME_TEST/repos/sample-client-repo" \
+mkdir -p "$BIN" "$HOME_TEST/repos/hub" "$HOME_TEST/repos/sample-client-repo" \
   "$HOME_TEST/repos/listed-only-repo/nested" "$HOME_TEST/repos/commented-client-repo" \
   "$HOME_TEST/repos/CD/nested" "$REPO" "$TMP/repo_dir" "$PROTECTED_REPO" \
   "$UNPROTECTED_REPO" "$TMP/worktrees"
@@ -199,8 +199,6 @@ assert_contains "$LAST_COMMAND" 'copilot -p ' 'Copilot uses prompt mode'
 assert_contains "$LAST_COMMAND" '--allow-all-tools --log-dir ' 'Copilot gets tool access and its log directory'
 COPILOT_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-copilot-lane"
 assert_contains "$LAST_COMMAND" "--add-dir $(printf %q "$COPILOT_HAND")" 'Copilot gets write access to the lane folder'
-assert_contains "$LAST_COMMAND" "--add-dir $(printf %q "$(dirname "$SCRIPT")")" 'Copilot gets access to the helper scripts folder'
-assert_contains "$LAST_COMMAND" "--add-dir $(printf %q "$HOME_TEST/repos/.worktrees")" 'Copilot gets access to the worktrees folder'
 assert_not_contains "$LAST_COMMAND" '--model ' 'Copilot omits Claude model names'
 assert_contains "$LAST_COMMAND" 'out.log' 'Copilot output goes to out.log'
 assert_contains "$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-copilot-lane/out.log")" 'exit 0' 'Copilot exit code is recorded in out.log'

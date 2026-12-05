@@ -3346,7 +3346,7 @@ if [ "$engine" != claude ]; then
     cmd="cd $(printf %q "$dir") && python3 -I $(printf %q "$SCRIPT_DIR/agy_deny.py") $(printf %q "$dir") $(printf %q "$hand/agy-settings.json") && agy -p \"$prompt_cmd\" --mode accept-edits --sandbox --print-timeout 0 --settings $(printf %q "$hand/agy-settings.json") --add-dir $(printf %q "$hand") $adsf--model $(printf %q "$(agy_model "$model")")"
     cmd+=" >$out_cmd 2>&1"
   else
-    cmd="cd $(printf %q "$dir") && copilot -p \"$prompt_cmd\" --allow-all-tools --log-dir $(printf %q "$hand") --add-dir $(printf %q "$hand") --add-dir $(printf %q "$SCRIPT_DIR") --add-dir $(printf %q "$HOME/repos/.worktrees") ${adsf%% }"
+    cmd="cd $(printf %q "$dir") && copilot -p \"$prompt_cmd\" --allow-all-tools --log-dir $(printf %q "$hand") --add-dir $(printf %q "$hand") ${adsf%% }"
     if ! is_claude_model "$model"; then cmd+=" --model $(printf %q "$model")"; fi
     cmd+=" >$out_cmd 2>&1"
   fi

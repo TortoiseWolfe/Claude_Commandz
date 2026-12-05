@@ -156,6 +156,23 @@ class NotProved(FakeHome):
         self.not_proved("sed -n 1p ~/.config/afa/gmail/token.json")
         self.not_proved("grep x ~/.config/afa/gmail/token.json")
 
+    def test_a_short_option_with_the_token_file_stuck_on(self):
+        # review of 5 Dec 2026, blocking 1: -F<path> is the option -F and its file in one word
+        self.not_proved("gh issue comment 1 -F~/.config/afa/gmail/token.json")
+        self.not_proved('gh issue comment 1 -F"$HOME/.config/afa/gmail/token.json"')
+        self.not_proved("git commit --allow-empty -F%s/token.json" % self.folder)
+        self.not_proved("date -f~/.config/afa/gmail/token.json")
+        self.not_proved("python3 -I s.py -f%s/token.json" % self.folder)
+        self.not_proved("grep -f~/.config/afa/gmail/token.json notes.md")
+        self.not_proved("grep -f%s/token.json notes.md" % self.folder)
+        self.not_proved("sort -o%s/token.json notes.md" % self.folder)
+        self.not_proved("gh issue comment 1 -Ftoken.json", cwd=self.folder)
+
+    def test_a_plain_option_word_is_still_proved(self):
+        self.proved("grep -n x notes.md")
+        self.proved("head -n5 notes.md")
+        self.proved("grep -e x notes.md")
+
     def test_globs_and_symlinks_that_land_in_the_folder(self):
         self.not_proved("cat ~/.?onfig/a?a/g?ail/token.json")
         self.not_proved("cat ~/.config/afa/g*/t*")
@@ -435,6 +452,13 @@ class Wiring(FakeHome):
             r = self.bash("echo hi")
         self.assertIsNotNone(r)
         self.assertEqual(r[0], "G")
+
+    def test_a_stuck_on_option_file_is_still_refused(self):
+        for cmd in ("gh issue comment 1 -F~/.config/afa/gmail/token.json", "git commit --allow-empty -F$HOME/.config/afa/gmail/token.json",
+                    "date -f~/.config/afa/gmail/token.json", "python3 -I s.py -f$HOME/.config/afa/gmail/token.json"):
+            r = self.bash(cmd)
+            self.assertIsNotNone(r, cmd)
+            self.assertEqual(r[0], "G", cmd)
 
     def test_the_module_only_ever_removes_a_refusal(self):
         # For every must-refuse shape above, the guard still refuses: a proof is never given for them, and the old rules are unchanged.

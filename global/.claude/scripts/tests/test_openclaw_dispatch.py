@@ -2739,7 +2739,7 @@ class FollowUp17Oct(Base):
             self.assertFalse(p.is_symlink(), p)
         lane_sh = (Path(dp.__file__).resolve().parent / "lane.sh").read_text()
         self.assertRegex(lane_sh, r'hand="\$HOME/\.claude/state/lanes/\$\(date \+%F\)-\$name"')
-        self.assertRegex(lane_sh, r'copilot -p .*--add-dir \$\(printf %q "\$hand"\).*--add-dir \$\(printf %q "\$SCRIPT_DIR"\).*--add-dir \$\(printf %q "\$HOME/repos/\.worktrees"\)')
+        self.assertRegex(lane_sh, r'copilot -p .*--add-dir \$\(printf %q "\$hand"\)')  # the only folder outside the repo it may read
         self.assertEqual(hand.name, "%s-%s" % (time.strftime("%F", time.localtime(NOW)), self.host.started[1][0]))
 
     def test_the_dispatch_pass_path_carries_the_same_context(self):
