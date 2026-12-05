@@ -1168,22 +1168,46 @@ def _inline_head_ok(words, i, segs, ops, k):
 
 
 def _split_with_subs_masked(seg):
-    """The words of seg as shlex reads them after each $( ) span (found with _sub_end: quotes, backslash pairs and nested groups followed, the way bash reads a substitution
-    in a context of its own) is written as one plain word; None when a span never closes or holds a case, a comment or a heredoc, or the words still cannot be read.
-    What a $( ) holds is judged where it is read as a command of its own, as for any quoted substitution that shlex already reads whole."""
-    out, i, n = [], 0, len(seg)
+    """(words, bodies) of seg as shlex reads it after each $( ) span outside single quotes is written as one plain word, and the bodies of those spans; None when a span never
+    closes or holds a case, a comment or a heredoc, or the words still cannot be read. Single-quoted text and $'..' text are copied through untouched (a $( there is only
+    characters: PR 509 hub review), so a quote that bash reads differently from shlex still fails the split and the caller fails closed. A $( ) in double quotes or bare is
+    read by bash in a context of its own; its body is returned so the caller judges it as a command of its own."""
+    out, bodies, i, n, dq = [], [], 0, len(seg), False
     while i < n:
-        if seg.startswith("$(", i) and not seg.startswith("$((", i):
+        c = seg[i]
+        if c == "\\":
+            out.append(seg[i:i + 2])
+            i += 2
+        elif not dq and c == "'":
+            j = seg.find("'", i + 1)
+            if j < 0:
+                return None
+            out.append(seg[i:j + 1])
+            i = j + 1
+        elif not dq and seg.startswith("$'", i):
+            j = i + 2
+            while j < n and seg[j] != "'":
+                j += 2 if seg[j] == "\\" else 1
+            if j >= n:
+                return None
+            out.append(seg[i:j + 1])
+            i = j + 1
+        elif c == '"':
+            dq = not dq
+            out.append(c)
+            i += 1
+        elif seg.startswith("$(", i) and not seg.startswith("$((", i):
             j = _sub_end(seg, i + 2)
             if j < 0:
                 return None
+            bodies.append(seg[i + 2:j - 1])
             out.append("SUBST")
             i = j
         else:
-            out.append(seg[i])
+            out.append(c)
             i += 1
     try:
-        return shlex.split("".join(out), posix=True)
+        return shlex.split("".join(out), posix=True), bodies
     except ValueError:
         return None
 
@@ -1198,8 +1222,11 @@ def _feeds_shell(text, ignore=(), scripts=False, inline_heads=False, literal_var
         try:
             words = shlex.split(seg, posix=True)
         except ValueError:
-            words = _split_with_subs_masked(seg)  # hub job 1335, 4 Dec 2026: a quote inside a $( ) inside double quotes is read in its own context by bash, not by shlex
-            if words is None:
+            masked = _split_with_subs_masked(seg)  # hub job 1335, 4 Dec 2026: a quote inside a $( ) inside double quotes is read in its own context by bash, not by shlex
+            if masked is None:
+                return True
+            words, bodies = masked
+            if any(_feeds_shell(b, ignore, scripts, inline_heads, literal_vars) for b in bodies):  # (PR 509 hub review: what a masked $( ) holds is judged too)
                 return True
         i = _command_index(words)
         if scripts and i < len(words) and words[i] == "nohup" and i + 1 < len(words) and not words[i + 1].startswith("-"):
@@ -5090,12 +5117,18 @@ def _plain_dotenv(path):
             return False
         if any(s.lower() not in ("http", "https") for s in re.findall(r"([A-Za-z][A-Za-z0-9+.-]*)://", v)):
             return False
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v):  # PR 509 hub review: a scheme-like start without // (file:/x) is not plain either
+            return False
     return True
 
 
 _CURL_FLAGS_OK = frozenset({"-s", "-S", "-sS", "-Ss", "-f", "-sf", "-fs", "-fsS", "-sSf", "-L", "-sL", "-sSL", "-sSLf", "-i", "-I", "-k", "-v", "-g", "-G", "-m", "--max-time", "--connect-timeout",
                             "-X", "-H", "--header", "-w", "--write-out", "-d", "--data", "--data-raw", "--json", "--silent", "--show-error", "--fail", "--location", "--head",
                             "--insecure", "--globoff", "--get", "-o", "--output"})
+
+
+_CURL_VALUE_FLAGS = frozenset({"-m", "--max-time", "--connect-timeout", "-X", "-H", "--header", "-w", "--write-out", "-d", "--data", "--data-raw", "--json", "-o", "--output"})
+_CURL_URL_START = re.compile(r"(?i)(?:https?://|\$(?:\w+|\{\w+\})/)")
 
 
 def _curl_plain(cmd):
@@ -5112,9 +5145,18 @@ def _curl_plain(cmd):
         if "curl" not in words:
             return False
         args = words[words.index("curl") + 1:]
-        globoff = globoff or any(a in ("-g", "--globoff") for a in args)
+        seg_globoff = any(a in ("-g", "--globoff") for a in args)
+        globoff = globoff or seg_globoff
         if any(re.match(r"(?i)(?!https?:)[a-z][a-z0-9+.-]*://", a) for a in args):  # a scheme other than http or https (file, sftp, dict, ldap)
             return False
+        for k, w in enumerate(args):
+            if w.startswith("-") or (k and args[k - 1] in _CURL_VALUE_FLAGS):
+                continue
+            # PR 509 hub review: a URL word starts with a literal http:// or https:// (a scheme written in pieces, fil[e-e]:// or $A:///$C$D, never passes), or with one
+            # variable and a slash ($U/api: the variable's value comes from a checked dotenv or an assignment checked below, and the slash follows it, so it cannot end a scheme).
+            # Curl expands {a,b} and [1-3] in a URL itself unless -g, so no such character is allowed in a URL word without it.
+            if not _CURL_URL_START.match(w) or (not seg_globoff and re.search(r"[\[\]{}]", re.sub(r"^\$\{\w+\}", "", w))):
+                return False
         for k, w in enumerate(args):
             if "@" in w or "file:" in w.lower():
                 return False
@@ -5126,6 +5168,10 @@ def _curl_plain(cmd):
         for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):
             if re.search(r"[\[\]{}]", m.group(1)):
                 return False
+    for m in re.finditer(r"(?<![\w-])[A-Za-z_]\w*=(\"[^\"]*\"|'[^']*'|\S*)", cmd):  # a value that starts like a scheme must be http or https
+        v = m.group(1).strip("\"'")
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v):
+            return False
     return True
 
 
