@@ -85,13 +85,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIsNone(installer.prove(str(self.home)))
 
     def test_the_proof_tells_the_new_hook_from_the_old_one(self):
-        # An old hook refused any path spelling the folder's name; the probe set includes a copy of the name elsewhere, which only the new hook passes.
-        source_root = SCRIPT.parents[1]
+        # An old hook refused a loop with a case after a command substitution (issue 517); the probe set includes that loop, so a hook that refuses it fails the proof.
         hook = self.home / "hooks" / "secret-guard.py"
         hook.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source_root / "hooks" / "secret-guard.py", hook)
-        old_resolver = self.home / "hooks" / "secret_resolve.py"
-        old_resolver.write_text("def allow_proof(*a, **k):\n    return (False, 'old')\n")
+        hook.write_text("import sys\nsys.stderr.write('secret-guard: rule G, this would read or copy the mail token')\nsys.exit(2)\n")
         self.assertIsNotNone(installer.prove(str(self.home)))
 
     def test_a_failing_corpus_stops_before_any_copy(self):

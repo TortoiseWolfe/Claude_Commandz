@@ -18,6 +18,8 @@ import glob as _glob
 import os
 import re
 
+# A copy of the folder's name patterns that secret-guard.py (GMAIL_DIR) refuses, matched on a real path that exists (a copy of the token elsewhere).
+NAME_HIT = re.compile(r"(?<![\w-])afa/gmail(?![\w-])|(?<![\w-])gmail/(?:token|client|calendar-token)[\w.-]*\.json")
 MAX_LEN = 20000
 MAX_CMDS = 200
 MAX_MATCHES = 3000
@@ -479,16 +481,17 @@ _FORBIDDEN_ENV = re.compile(
 
 class GmailJudge:
     """What counts as a hit: the mail token's folder (secret-guard's rule G). The default judge; its behaviour is the module's behaviour before judges existed."""
-    def __init__(self, home, normalize=None):
+    def __init__(self, home):
         self.home_text = home
-        self.normalize = normalize
         self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
         self.marker = self.folder  # the path a glob that could reach the folder is read as landing on; hit() flags it
 
     def hit(self, real, recursive):
-        """True when the real path is the token folder, inside it, or a recursive ancestor of it."""
+        """True when the real path is the folder, inside it, a copy of its token elsewhere, or (for a command that recurses) a folder above it."""
         f = self.folder
         if real == f or real.startswith(f + os.sep):
+            return True
+        if NAME_HIT.search(real):
             return True
         if recursive:
             r = real.rstrip(os.sep)
@@ -513,9 +516,8 @@ class GmailJudge:
         return False
 
     def names(self, text):
-        # G is about files actually opened. Resolved path operands are checked
-        # during analysis; words in messages and other data are not paths.
-        return False
+        """True when the text names the folder or spells it with a glob anywhere (see mentions())."""
+        return mentions(text)
 
 
 class WallJudge:
@@ -723,9 +725,8 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
         raise Bail("a redirected write after a link, a move or a folder change in the same command")
     reals = []
     cands = list(ctx.globbed(pattern, recursive))
-    rest = _stuck_rest(pattern)
-    if rest:
-        cands += ctx.globbed(rest, recursive)  # -F/path: the program may read the rest of the word as the file
+    for rest in _stuck_rests(pattern):
+        cands += ctx.globbed(rest, recursive)  # -F/path, -uf/path: the program may read what follows the option letters as the file
     for p in cands:
         real = ctx.check_real(p, recursive, why)
         reals.append(real)
@@ -737,14 +738,17 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
 
 
 _SPLIT = re.compile(r"[=@:,]")
-_STUCK = re.compile(r"-[A-Za-z].")
+_OPT_RUN = re.compile(r"-([A-Za-z0-9]*)")
 
 
-def _stuck_rest(text):
-    """The text after a short option's letter when a file name is stuck on it (-F/path, -ftoken.json); None for a plain flag word such as -n5 or -la."""
-    if _STUCK.match(text) and not re.fullmatch(r"-[A-Za-z0-9]+", text):
-        return text[2:]
-    return None
+def _stuck_rests(text):
+    """Every text a short option may take as its value when the value is stuck on: for -uf/path the texts uf/path, f/path and /path (the text after each
+    letter of the run of option letters, and after the run). A plain flag word (-n5, -la) and a long option have none. A getopt program reads any of
+    them as a file, so each is judged as a path as well as the whole word (blind re-review of PR 518, 5 Dec 2026: -uf$HOME/.., -qF$HOME/.., -nf$HOME/..)."""
+    if not text.startswith("-") or text.startswith("--") or re.fullmatch(r"-[A-Za-z0-9]*", text):
+        return []
+    run = _OPT_RUN.match(text).end()
+    return [text[k:] for k in range(1, run + 1) if text[k:]]
 
 
 def _loose_paths(word, ctx, recursive=True, why="", write=False):
@@ -767,9 +771,7 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
         raise Bail("a word handed to a command holds a value the module cannot read")
     pieces = {s}
     pieces.update(_SPLIT.split(s))
-    rest = _stuck_rest(s)
-    if rest is not None:
-        # a short option with its file stuck on (-F/path, -ftoken.json): the program reads the rest of the word as the file
+    for rest in _stuck_rests(s):
         pieces.add(rest)
         pieces.update(_SPLIT.split(rest))
     for p in pieces:
@@ -995,11 +997,11 @@ def _cmd_grep(name, args, ctx):
             elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
                 _loose_paths(_lit_word(val), ctx, why="grep option value")
         else:
-            head = w.parts[0][1] if w.parts and w.parts[0][0] == "lit" and not dd else ""
-            if _STUCK.match(head):
-                # -fFILE or -ePATTERN with the value stuck on: read the rest as a file, and what follows is not the pattern
-                pattern_seen = True
+            if not dd and len(w.parts) > 0 and w.parts[0][0] == "lit" and w.parts[0][1].startswith("-") and w.parts[0][1] != "-":
+                # a dash word that is no plain flag: -fFILE, -ePATTERN, -nf$HOME/.. or -f"$HOME/..": an option with its value stuck on, or with a variable inside it.
+                # The whole text and every text after the option letters are judged, and the pattern is then given (PR 518, blind re-review)
                 _loose_paths(w, ctx, why="grep option value")
+                pattern_seen = True
                 continue
             if not pattern_seen:
                 pattern_seen = True  # the first operand is the pattern: data, never searched
@@ -1463,6 +1465,40 @@ def _check_scripts(ctx):
             raise Bail("a script this same call writes is then run")
 
 
+NAME_MENTION = re.compile(r"afa\s*/+\s*gmail|gmail\s*/+\s*(?:token|client|calendar)", re.I)
+_FOLDER_SEGS = (".config", "afa", "gmail", None)  # None: anything inside the folder
+_TOKEN_SPLIT = re.compile(r"[\s;|&<>()'\"`=,:{}]+")
+
+
+def _seg_matches(pattern, name):
+    if name is None:
+        return True
+    if "[" in pattern:
+        return True  # a bracket expression (even a broken one) is read as matching anything
+    return fnmatch.fnmatchcase(name, pattern)
+
+
+def _glob_spelled(text):
+    """True when a word in the text, read as a glob, could spell two folder names in a row of ~/.config/afa/gmail/<anything> (g*/t*, .?onfig/a?a)."""
+    for tok in _TOKEN_SPLIT.split(text):
+        if not tok or not re.search(r"[*?\[]", tok):
+            continue
+        segs = [s for s in tok.split("/") if s not in ("", ".", "~", "$HOME", "${HOME}")]
+        for i in range(len(segs) - 1):
+            for j in range(len(_FOLDER_SEGS) - 1):
+                if _seg_matches(segs[i], _FOLDER_SEGS[j]) and _seg_matches(segs[i + 1], _FOLDER_SEGS[j + 1]):
+                    return True
+    return False
+
+
+def mentions(text):
+    """True when the text names the mail token's folder or spells it with a glob, anywhere: a word, a comment, a here-document body. The old rules refuse such text
+    even as data (it can be stored in a file, or fed to a shell, by a later call), so the proof is never given for it. Quote- and backslash-split spellings are
+    read as the word they make."""
+    variants = {text, re.sub(r"[\\'\"`]", "", text)}
+    return any(NAME_MENTION.search(v) or _glob_spelled(v) for v in variants)
+
+
 def _blank(text, spans):
     chars = list(text)
     for a, b in spans:
@@ -1471,7 +1507,7 @@ def _blank(text, spans):
     return "".join(chars)
 
 
-def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=None):
+def allow_proof(cmd, cwd=None, home=None, shadowed=None, judge=None):
     """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why).
     judge: what counts as a hit (default GmailJudge: the mail token's folder). The no-AI wall passes its own."""
     try:
@@ -1481,7 +1517,7 @@ def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=N
             return False, "command too long to read"
         home = home or os.environ.get("HOME") or os.path.expanduser("~")
         if judge is None:
-            judge = GmailJudge(home, normalize)
+            judge = GmailJudge(home)
         ctx = Ctx(home, cwd, shadowed, judge)
         cmds = parse(cmd)
         if not cmds:
