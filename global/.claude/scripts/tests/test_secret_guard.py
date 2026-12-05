@@ -8164,6 +8164,32 @@ class RuleGDotenvSource(_TempHome):
         self.assertTrue(sg._feeds_shell("X='$(' bash -s $'\\'' ')'"))
         self.assertTrue(sg._feeds_shell('echo "$(sh -c \'a" b\')"'))
 
+    def test_a_for_loop_variable_in_a_curl_url_word_is_held_to_the_same_rule_as_an_assigned_one(self):
+        """Second review of PR 509: a for loop's values were never looked at, so a loop word like file: could start a curl URL word."""
+        for bad in ('for U in file: x; do curl -s "$U/etc/hosts"; done', 'for U in {file,http}:; do curl -s "$U//h/x"; done', 'for U in fil[e-e]: ; do curl -s "$U/etc/x"; done',
+                    'for U in sftp:; do curl -s "$U/h/x"; done'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        for bad in ('for U in fi"le": x; do curl -s "$U/etc/hosts"; done', "for U in 'fi'le:; do curl -s \"$U/etc/hosts\"; done", 'U=fi"le":; curl -s "$U/etc/hosts"',
+                    "U='fi'le:; curl -s \"$U/etc/hosts\"", 'for U in $LIST; do curl -s "$U/x"; done', 'for U in `ls`; do curl -s "$U/x"; done',
+                    'select U in file: x; do curl -s "$U/etc/hosts"; done', 'read U; curl -s "$U/x"', 'set -- file: x; U=$1; curl -s "$U/x"', 'for U; do curl -s "$U/x"; done',
+                    'mapfile -t U < f; curl -s "$U/x"', 'U=$(printf file:); curl -s "$U/etc/hosts"', 'U=`printf file:`; curl -s "$U/etc/hosts"', 'eval "U=file:"; curl -s "$U/x"'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        # third review of PR 511: appends, parts made of expansions, other binding forms, a read that stands after a keyword
+        for bad in ('U=fi; U+=le:; curl -s "$U/etc/hosts"', 'V=fi; U=${V}le:; curl -s "$U/etc/hosts"', 'A=fi; B=le:; U=$A$B; curl -s "$U/etc/hosts"', 'U=${X:=file:}; curl -s "$U/etc/x"',
+                    'V=fi; W=${V}le:; U=$W; curl -s "$U/etc/hosts"', 'curl -s "$1/x"', 'U=$1; curl -s "$U/x"', 'U=$@; curl -s "$U/x"', 'curl -s "${U:=file:}/x"',
+                    'while read -r U; do curl -s "$U/x"; done < f', 'if read U; then curl -s "$U/x"; fi', 'printf -v U file:; curl -s "$U/etc/hosts"',
+                    'V=fi; declare -n U=V; curl -s "$U/x"', 'V=fi; declare -r -n U=V; curl -s "$U/x"', 'V=fi; local -i -n U=V; curl -s "$U/x"', 'echo file:; curl -s "$_/etc/x"', 'read; curl -s "$REPLY/x"', 'echo file:; curl -s "$OPTARG/x"', 'V=fi; declare "-n" U=V; curl -s "$U/x"', "V=fi; typeset '-n' U=V; curl -s \"$U/x\"",
+                    '[[ file:x =~ .* ]]; curl -s "$BASH_REMATCH/x"', 'for REPLY in a; do read; curl -s "$REPLY/x"; done', 'REPLY=http://h; read; curl -s "$REPLY/x"', 'select OPTARG in a; do getopts a b; curl -s "$OPTARG/x"; done','echo file:; for _ in a; do curl -s "$_/etc/x"; done','set a b; U=$1; curl -s "$U/x"', 'set -f -- file: x; U=$1; curl -s "$U/x"', 'U=x; ${U:=file:}; curl -s "${U}/etc"',
+                    'U=x; echo ${U@P}; curl -s "$U/x"'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        for ok in ('set -a; U=https://h; set +a; curl -s "$U/x"', 'set -o pipefail; U=https://h; curl -s "$U/x"', 'set -euo pipefail; U=https://h; curl -s "$U/x"',
+                   'A=https://h; U=$A; curl -s "$U/x"', 'A=https://h; U="$A"; curl -s "$U/x"','U=https://h; curl -s "$U/x"; read X; echo $X'):
+            self.assertTrue(sg._curl_plain(ok), ok)
+        self.assertTrue(sg._curl_plain('read U; curl -s https://h/x'))  # no variable URL word: read binds nothing that reaches curl
+        self.assertTrue(sg._curl_plain('curl -s "https://h/read" -d "x"'))
+        for ok in ('for U in https://a/ https://b/; do curl -s "$U/x"; done', 'for i in 1 2 {1..3}; do curl -s "https://h/$i"; done', 'for U in localhost:9000; do curl -s "$U/x"; done'):
+            self.assertTrue(sg._curl_plain(ok), ok)
+
     def test_a_dotenv_that_builds_a_file_url_from_variables_is_still_refused(self):
         """PR 509 hub review: each value passes on its own (A=file), the URL is put together in the command."""
         self._env("A=file\nC=etc\nD=passwd\n")
