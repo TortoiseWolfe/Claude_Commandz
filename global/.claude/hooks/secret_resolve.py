@@ -1181,6 +1181,7 @@ def _cmd_git(args, ctx, cmd):
         _exempt_heredocs(cmd, ctx)  # the body of `git commit -F - <<'EOF'` is the message: git stores it and never runs it
     skip, dd = False, False
     for w in args[1:]:
+        _split_hazard(w, ctx)  # a skipped data word or an option value may still split into more words, one of them a file option (review of PR 518)
         if skip:
             skip = False
             ctx.exempt_span(w.span)  # a message word is data
@@ -1219,6 +1220,7 @@ def _cmd_gh(args, ctx, cmd):
         _exempt_heredocs(cmd, ctx)  # gh posts the body text and never runs it
     skip, dd = False, False
     for w in args[2:]:
+        _split_hazard(w, ctx)  # same as git: a skipped word may split into more words
         if skip:
             skip = False
             ctx.exempt_span(w.span)

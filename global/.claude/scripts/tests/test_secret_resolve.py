@@ -213,6 +213,13 @@ class NotProved(FakeHome):
                     'A="1 -F lnk/token.json"; gh issue comment $A', 'A="-f tok"; date $A'):
             ok, why = sr.allow_proof(cmd, cwd=self.repo)
             self.assertFalse(ok, cmd)
+        # fifth fresh blind review: the word a gh or git option skips as data, and an option's own value, can split too
+        for cmd in ('R="me/repo -F lnk/tok"; gh issue comment 1 -R $R', 'D="now -F lnk/tok"; git commit --allow-empty --date $D',
+                    'D="now -F lnk/tok"; git commit --allow-empty --date=$D', 'M="x -F lnk/tok"; git commit --allow-empty -m $M',
+                    'P=$(printf "x %s" lnk/tok); grep -re $P notes.md'):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+        self.proved('M="x y"; git commit --allow-empty -m "$M"')
         self.proved('P="x y"; grep -e "$P" notes.md')  # quoted, it is one word
         # automatic security review of PR 518: an unquoted variable set outside the command is just as free to hold a space
         for cmd in ("grep -re $OUTSIDE_PATTERN notes.md", "grep $OUTSIDE_PATTERN notes.md", "gh issue comment 1 $OUTSIDE_ARGS"):
