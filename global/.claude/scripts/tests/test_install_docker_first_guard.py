@@ -707,6 +707,75 @@ class OtherHooksTests(Base):
         self.assertIn("rules_reminder.py: SKIPPED", out)
         self.assertIn("placeholder", out)
 
+    # ---- --require-hook: a run for one hook that skips that hook is FAIL, never PASS (5 Dec 2026, secret-guard.py) ----
+
+    def _scrubbed_pair(self):
+        self.commit("rules_reminder.py", "KEY = 'real'\n")
+        self.commit("rules_reminder.py", "KEY = 'REDACTED'\nMAIL = 'a@example.com'\n")
+        return self.live_hook("rules_reminder.py", "KEY = 'real'\n")
+
+    def test_require_hook_fails_when_the_named_hook_is_skipped_as_scrubbed_and_changes_nothing(self):
+        live = self._scrubbed_pair()
+        before = self._tree_bytes()
+        for extra in ([], ["--dry-run"]):
+            code, out, _ = self.run_h("--require-hook", "rules_reminder.py", *extra)
+            self.assertNotEqual(code, 0, out)
+            last = self.last(out)
+            self.assertTrue(last.startswith("FAIL the hook rules_reminder.py was asked for"), out)
+            self.assertIn("SKIPPED", last)
+            self.assertNotIn("PASS", last)
+            self.assertEqual(self._tree_bytes(), before)
+        self.assertEqual(live.read_text(), "KEY = 'real'\n")
+
+    def test_the_same_skip_without_require_hook_is_still_a_pass_with_a_note(self):
+        self._scrubbed_pair()
+        code, out, _ = self.run_h()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.last(out).startswith("PASS"), out)
+
+    def test_require_hook_passes_when_the_named_hook_is_refreshed(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h("--require-hook", "rules_reminder.py", "--require-current-hooks")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.last(out).startswith("PASS"), out)
+        self.assertEqual(live.read_text(), "# v2\n")
+
+    def test_require_hook_passes_when_the_named_hook_is_already_current(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h("--require-hook", "rules_reminder.py")
+        self.assertEqual(code, 0, out)
+
+    def test_require_hook_only_the_named_hooks_decide(self):
+        """Another hook skipped as scrubbed stays a note; the named one is refreshed: PASS."""
+        self.commit("other_hook.py", "KEY = 'real'\n")
+        self.commit("other_hook.py", "KEY = 'REDACTED'\n")
+        self.commit("rules_reminder.py", "# v1\n")
+        self.commit("rules_reminder.py", "# v2\n")
+        other = self.live_hook("other_hook.py", "KEY = 'real'\n")
+        live = self.live_hook("rules_reminder.py", "# v1\n")
+        code, out, _ = self.run_h("--require-hook", "rules_reminder.py")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(live.read_text(), "# v2\n")
+        self.assertEqual(other.read_text(), "KEY = 'real'\n")
+
+    def test_require_hook_fails_for_a_hook_that_is_not_live_or_not_in_the_repo(self):
+        self.commit("rules_reminder.py", "# v1\n")
+        self.live_hook("rules_reminder.py", "# v1\n")
+        self.commit("not_live.py", "# x\n")
+        for name in ("not_live.py", "no_such_hook.py"):
+            code, out, _ = self.run_h("--require-hook", name)
+            self.assertNotEqual(code, 0, out)
+            self.assertTrue(self.last(out).startswith("FAIL the hook " + name), out)
+
+    def test_require_hook_fails_when_the_checkout_is_not_at_origin_main(self):
+        self._stale()
+        code, out, _ = self.run_h("--require-hook", "rules_reminder.py")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("other hooks were not checked", self.last(out))
+
     def test_a_hook_that_already_names_those_words_is_still_refreshed(self):
         """secret-guard.py itself mentions REDACTED and PLACEHOLDER: only placeholder text the live copy did not have counts."""
         self.commit("rules_reminder.py", "# REDACTED means masked\nX = 1\n")
