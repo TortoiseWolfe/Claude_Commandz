@@ -5341,17 +5341,16 @@ def _curl_plain(cmd):
             values.setdefault(m.group(1), []).append(v)
     # Third review of PR 511: a URL variable's value must be a literal, or exactly one other variable ($V or ${V}, which is then held to the same rule), never a piece made
     # of expansions ($V$W, ${V}le:, ${V:=x}, $1, $@, $(..)): those can spell file: out of parts that each pass alone. Every name the check reaches is a URL variable.
-    for_vars = {m.group(1) for m in re.finditer(r"(?<![\w-])(?:for|select)\s+([A-Za-z_]\w*)\s+in\s", cmd)}
     todo, seen = list(url_vars), set()
     while todo:
         n = todo.pop()
         if n in seen:
             continue
         seen.add(n)
-        # Fourth review: a name that bash sets itself from text the hook cannot read ($_, REPLY, OPTARG, MAPFILE, BASH_REMATCH ...) is not a plain URL variable unless the
-        # command assigns it or uses it as a for or select variable (checked below like any other). Other unassigned names are environment variables, as before.
-        if n not in values and n not in for_vars and re.match(r"(?:BASH|COMP|READLINE)|(?:REPLY|MAPFILE|OPTARG|OPTIND|PIPESTATUS|FUNCNAME)$", n):
-            return False  # a name bash sets itself, with no assignment to read: an environment variable (U, TOKEN) is fine, these are not
+        # Fourth review: a name that bash sets itself from text the hook cannot read ($_, REPLY, OPTARG, MAPFILE, BASH_REMATCH ...) is not a plain URL variable, whatever
+        # the command assigns or loops over (a later assignment or for variable of that name does not clear it). Other unassigned names are environment variables, as before.
+        if re.match(r"(?:BASH|COMP|READLINE)|(?:REPLY|MAPFILE|OPTARG|OPTIND|PIPESTATUS|FUNCNAME)$", n):
+            return False  # a name bash sets itself: never a plain URL variable, whatever else the command assigns or loops over (fifth review: no exemption)
         if n.isdigit() or n == "_" or re.search(r"(?<![\w-])" + re.escape(n) + r"\+=|\$\{" + re.escape(n) + r"(?::?=|[:#%/^,@*!\[])", cmd):
             return False  # a positional parameter, an append, or an expansion that assigns or edits the variable
         for v in values.get(n, ()):
