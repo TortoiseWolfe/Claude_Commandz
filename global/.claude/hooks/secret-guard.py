@@ -2523,6 +2523,81 @@ def _heredoc_subst(cmd, i):
     return None
 
 
+_FILE_NAME_SPAN = re.compile(r"[\w-]*(?:\.[\w-]+)+")  # .gitleaks.toml, unity-ci.yml, README.md: no space, slash, quote, $ or glob character
+
+
+_NOTE_PLAIN_COMMANDS = {"cd", "sleep", "tail", "head", "true"}
+_NOTE_GIT_SUBCOMMANDS = {"add", "commit", "push", "status", "diff", "log"}
+_NOTE_GH_AREAS = {"pr": {"create", "comment", "edit", "view", "checks", "list", "status"}, "issue": {"create", "comment", "edit", "view", "list", "status"}}
+_NOTE_GIT_RUNNING_OPTIONS = re.compile(r"^(?:-c|--config|--exec|--exec-path|--receive-pack|--upload-pack|--ext-cmd)(?:$|=)|^-c.")
+# Third security review of PR 520: git accepts any unambiguous start of a long option (--rec= is --receive-pack=), so a list of bad names cannot be complete. A git word that
+# starts with - must be on this short list of options that run nothing (a bundle of one-letter options without c, a number such as -5, or a named flag); any other is able to run the note.
+_NOTE_GIT_SAFE_OPTION = re.compile(r"^(?:-[A-Za-bd-z0-9]+|--(?:amend|no-edit|oneline|stat|short|cached|staged|all|dry-run|no-verify|set-upstream|signoff|quiet|verbose|porcelain|name-only|name-status|graph|decorate)?)$")
+_NOTE_SUBST_SYNTAX = re.compile(r"\$|`|<\(|>\(|\(|\)")  # a substitution, a process substitution, a variable, a group or a subshell: any of them can start a program the list does not see
+_NOTE_PLACEHOLDER = "$(cat)"  # what a stepped-over note leaves in the call's code
+
+
+def _note_could_run(code):
+    """True unless every command of the call's own code (the note taken out) is on a short list that cannot start the note's text as code: cd, sleep, tail,
+    head, true, git add/commit/push/status/diff/log with none of the options that run a program, and gh pr or issue with an ordinary subcommand. Everything
+    else counts as able to run it (a shell, an interpreter, eval, source, xargs, env, a command word built at run time, a quoted or escaped word, anything
+    that cannot be split), so the list fails closed. Security review of PR 520, twice: a file name in backticks is read as a plain word only when the call is
+    this plain, so a script of that name that prints a setter cannot be started by the note."""
+    flat = re.sub(r"\d*[<>]&\d+", " ", code)  # 2>&1 is no separator
+    for seg in split_segments(flat):
+        if not seg.strip():
+            continue
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            return True
+        if re.search(r"[\"'\\]", seg.split(None, 1)[0]):  # a quoted or escaped command word (b"as"h): not the word it spells
+            return True
+        if not words:
+            continue
+        if _NOTE_SUBST_SYNTAX.search(seg.replace(_NOTE_PLACEHOLDER, "")) or re.search(r"[<>]", seg):  # (a substitution anywhere in a word, or a redirection)
+            return True
+        head, rest = words[0], words[1:]
+        if head in _NOTE_PLAIN_COMMANDS:
+            continue
+        if (head == "git" and rest and rest[0] in _NOTE_GIT_SUBCOMMANDS and not any(_NOTE_GIT_RUNNING_OPTIONS.search(w) for w in rest)
+                and all(_NOTE_GIT_SAFE_OPTION.match(w) for w in rest[1:] if w.startswith("-"))):
+            continue
+        if head == "gh":
+            args = [w for w in rest if not w.startswith("-")]
+            if len(args) >= 2 and args[0] in _NOTE_GH_AREAS and args[1] in _NOTE_GH_AREAS[args[0]] and rest[0] == args[0]:
+                continue
+        return True
+    return False
+
+
+def _plain_file_name_spans(body):
+    """The text of a note stepped over by $(cat <<'EOF' ... EOF) with each backtick span that holds only a dotted file name (`.gitleaks.toml`, `unity-ci.yml`) written as the
+    plain word F. A markdown note names files that way, and a span at the start of a line was read as a command word built at run time, which switched the glob-option
+    check on: with a `cd` before the call, the `[extend]` that followed in the same note read as a glob that could reach the token folder (hub case, 5 Dec 2026, corpus
+    case wall-false-31). Only that shape is changed: a span with a space, a slash, a $, a quote or a glob character, a span that holds a word such as `do` (no dot), and
+    a backtick that is escaped or never closed all stay as they were. The name is looked for in the text, never run: the one command that could stand behind such a
+    span is a script or function of that name made earlier in the same call, and a function or alias made there is found by the other checks."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        c = body[i]
+        if c == "\\" and i + 1 < n:
+            out.append(body[i:i + 2])
+            i += 2
+            continue
+        if c == "`":
+            j = i + 1
+            while j < n and body[j] != "`" and body[j] != "\\":
+                j += 1
+            if j < n and body[j] == "`" and _FILE_NAME_SPAN.fullmatch(body[i + 1:j]):
+                out.append("F")
+                i = j + 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 _NAME_CHANGE_VARS = re.compile(r"(?<![\w-])(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD|LD_LIBRARY_PATH|SHELLOPTS|BASHOPTS|BASH_CMDS)(?![\w-])"
                                r"|(?<![\w.-])(?:read|mapfile|readarray|printf\s+-v|hash|unset)(?![\w-])")
 
@@ -3252,11 +3327,12 @@ def _body_rows(body):
     return rows + joined
 
 
-def _opaque_use(opaque):
+def _opaque_use(opaque, plain_names=False):
     """"folder", "send" or None for comments and heredoc bodies that are not data: each row on its own (no quote state carries over, so one
-    unsplittable row cannot hide the others), and a ShellBody also as one block."""
+    unsplittable row cannot hide the others), and a ShellBody also as one block. plain_names: a SubstBody note is read with its dotted file-name
+    backtick spans as plain words (_plain_file_name_spans); the caller says so only when nothing in the call could run the note."""
     for body in opaque:
-        if isinstance(body, SubstBody) and _glob_option_reaches_folder(str(body), None, wide=True):
+        if isinstance(body, SubstBody) and _glob_option_reaches_folder(_plain_file_name_spans(str(body)) if plain_names else str(body), None, wide=True):
             return "folder"
         for row in _body_rows(body):
             for seg in split_segments(row):
@@ -6478,7 +6554,8 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
     cmd, bodies, opaque, send_cmd = split
     # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
-    if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
+    plain = not _note_could_run(cmd)
+    if _glob_option_reaches_folder(cmd + "".join("\n" + (_plain_file_name_spans(str(o)) if plain else str(o)) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):
@@ -6522,7 +6599,7 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
             if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm)
                     or gmail_resolves_into_folder(seg, True, True, False)):
                 return "folder"
-    hit = _opaque_use(opaque)  # a comment or an interpreter's code: no allowlist and no quoted-mention exemption, any hit is refused
+    hit = _opaque_use(opaque, plain)  # a comment or an interpreter's code: no allowlist and no quoted-mention exemption, any hit is refused
     if hit:
         return hit
     for seg in split_segments(send_cmd):

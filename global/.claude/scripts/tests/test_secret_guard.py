@@ -6907,6 +6907,89 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                 "**Fix:** **[PR 452](" + self.URL + ")** (also covers redirects, `case`, `coproc` and function heads). Close this when 452 merges and the install reports `RESULT: PASS`.")
         self.assertIsNone(self.run_case(self.issue(body)))
 
+    def pr(self, body):  # the shape of corpus case wall-false-31: a cd into a worktree, then the note of a pull request in $(cat <<'EOF' .. EOF)
+        return "cd ~/repos/.worktrees/o--x && gh pr create -R o/r --body \"$(cat <<'EOF'\n" + body + "\nEOF\n)\" 2>&1 | tail -1"
+
+    def run_pr(self, body, tail=""):  # the payload's cwd is that worktree too, made here as the corpus runner makes it, and the process stands in the home folder
+        work = self.home + "/repos/.worktrees/o--x"
+        os.makedirs(work, exist_ok=True)
+        old = os.getcwd()
+        os.chdir(self.home)
+        try:
+            return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": self.pr(body).replace("@FH@", self.home) + tail}, "cwd": work})
+        finally:
+            os.chdir(old)
+
+    def test_a_file_name_in_backticks_at_the_start_of_a_note_line_is_allowed(self):  # 5 Dec 2026, wall-false-31
+        body = ("Closes #60.\n\n`.gitleaks.toml` had no `[extend]` block, so gitleaks loaded no rules and the scan passed on anything. This adds `[extend] useDefault = true`.\n\n"
+                "Checked in `unity-ci.yml` and `README.md`.")
+        self.assertIsNone(self.run_pr(body))
+        self.assertIsNone(self.run_pr("`.gitleaks.toml` had no `[extend]` block"))
+
+    def test_a_backtick_word_that_is_not_a_plain_file_name_stays_refused(self):
+        tok = "[.]config/afa/gmail/token.json"
+        for label, body in (("a variable in a span", "`$s` -s dotglob; cat " + tok),
+                            ("a span with a space", "`echo shopt` -s dotglob; cat " + tok),
+                            ("a span with a slash", "`./x.sh` -s dotglob; cat " + tok),
+                            ("a span with a glob character", "`*.sh` -s dotglob; cat " + tok),
+                            ("a word with no dot", "`do` -s dotglob; cat " + tok),
+                            ("a span with a $ after a file name", "`a.b$s` -s dotglob; cat " + tok),
+                            ("a file name beside a real span", "`.gitleaks.toml` x\n`$s` -s dotglob; cat " + tok),
+                            ("an escaped backtick", "\\`a.b` x; `$s` -s dotglob; cat " + tok),
+                            ("a span that is never closed", "`a.b x; `$s` -s dotglob; cat " + tok)):
+            with self.subTest(label):
+                r = self.run_pr(body)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_a_file_name_is_not_a_plain_word_when_the_call_could_run_the_note(self):  # security review of PR 520
+        note = "`.gitleaks.toml` had no `[extend]` block"
+        self.assertIsNone(self.run_pr(note))  # the same call with nothing that runs the note is allowed
+        for label, tail in (("a variable as the command word", "; $x y"), ("a shell", "; bash -c true"), ("xargs", "; xargs true"),
+                            ("an interpreter", "; python3 -c 1"), ("awk", "; awk 1"), ("env", "; env x"), ("a quoted command word", "; b\"as\"h -c true"),
+                            ("an escaped command word", "; ba\\sh -c true"), ("an assignment before the command", "; A=1 true"),
+                            ("a group", "; { true; }")):
+            with self.subTest(label):
+                r = self.run_pr(note, tail)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_the_list_of_calls_that_cannot_run_a_note(self):
+        plain = ("cd ~/repos/.worktrees/o--x && gh pr create -R o/r --body \"$(cat)\" 2>&1 | tail -1",
+                 "git add a.toml && git commit -q -m \"x\" -m \"y\" && git push -q; sleep 60; gh pr checks -R o/r b 2>&1 | head -20",
+                 "gh issue create -R o/r --title t --body \"$(cat)\"")
+        for cmd in plain:
+            with self.subTest(cmd):
+                self.assertFalse(sg._note_could_run(cmd))
+        runs = ("git -c alias.x=!sh x", "git commit --exec=x", "git push --receive-pack=x", "git -C d commit", "git config alias.x y", "gh alias set a b", "gh api x",
+                "gh -R o/r pr create", "gh pr", "python3 -c 1", "awk 1", "env x", "nohup x", "timeout 5 x", "find . -exec x", "sudo x", "ssh h x", "b\"as\"h -c true",
+                "ba\\sh -c true", "$x y", "`x` y", "A=1 true", "{ true; }", "( true )", "x() { true; }", "for i in 1; do true; done", "echo hi", "unterminated 'quote")
+        for cmd in runs:
+            with self.subTest(cmd):
+                self.assertTrue(sg._note_could_run(cmd))
+
+    def test_the_list_fails_closed_on_what_the_third_review_of_pr_520_named(self):
+        # a substitution or a process substitution in an argument, a variable, a redirection, and an abbreviated git option that runs a program (git takes --rec= for --receive-pack=)
+        runs = ("tail $(echo x) \"$(cat)\"", "head `echo x` \"$(cat)\"", "tail <(echo x) \"$(cat)\"", "tail >(echo x) \"$(cat)\"", "tail $X \"$(cat)\"", "tail ${X} \"$(cat)\"",
+                "git add $(echo x) && git commit -m \"$(cat)\"", "git commit -m \"$(cat)\" > out.txt", "git commit -m \"$(cat)\" >> out.txt", "git commit -m \"$(cat)\" &> out.txt",
+                "git push --rec=\"$(cat)\" origin main", "git push --rece \"$(cat)\" origin main", "git log --ext=\"$(cat)\"", "git commit --conf \"$(cat)\"",
+                "git push --up=x origin main", "git push --exec=x", "git push --exec-p=x")
+        for cmd in runs:
+            with self.subTest(cmd):
+                self.assertTrue(sg._note_could_run(cmd))
+        plain = ("git commit -m \"$(cat)\"", "git commit -q --amend --no-edit", "git commit -am \"$(cat)\"", "git push -u origin main", "git log --oneline -5", "git diff --stat", "git status --short")
+        for cmd in plain:
+            with self.subTest(cmd):
+                self.assertFalse(sg._note_could_run(cmd))
+
+    def test_a_note_that_names_the_token_folder_beside_a_file_name_stays_refused(self):
+        for label, body in (("the folder in full", "`.gitleaks.toml` x; cat @FH@/.config/afa/gmail/token.json"),
+                            ("a tilde word", "`.gitleaks.toml` x; cat ~/.config/afa/gmail/token.json")):
+            with self.subTest(label):
+                r = self.run_pr(body)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
     def test_the_smallest_forms_are_allowed(self):
         for label, body in (("a backtick pair and a markdown link", "`do` [PR](" + self.URL + ")"), ("a bold link", "`do` **[PR 452](" + self.URL + ")**"),
                             ("two links", "`a` [x](" + self.URL + ") and [y](http://example.org/z)"), ("a link with a title", "`a` [x](" + self.URL + " \"t\")")):
