@@ -127,7 +127,7 @@ exit 0
 STUB
 cat >"$BIN/curl" <<'STUB'
 #!/usr/bin/env bash
-printf '{"models":[{"name":"qwen3-coder:30b"}]}'
+printf '{"models":[{"name":"qwen3.5:9b"}]}'
 STUB
 chmod +x "$BIN/tmux" "$BIN/sleep" "$BIN/curl"
 

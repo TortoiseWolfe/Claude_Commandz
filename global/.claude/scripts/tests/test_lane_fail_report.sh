@@ -79,11 +79,38 @@ python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 claude "$STATE"
 lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 P="$TMP/p.md"; echo 'Fix the lint errors.' >"$P"
 
-# The command a headless lane runs calls the helper after a failed run, and only then.
+# 4 Dec 2026: a local lane that exits 0 without writing report.md left no line 1 (lane local-proof, commit 057c4e2, found only in out.log), so the
+# watcher never woke the hub. For the local engine only, a clean exit with no report gets "DONE local exit 0, HEAD <sha> (branch <name>), items 1" and
+# a Proof section; a report the engine wrote itself is left alone; a non-zero exit still gets FAILED.
+G="$TMP/git"; mkdir -p "$G"; git -C "$G" init -q -b feature-x; git -C "$G" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+SHA="$(git -C "$G" rev-parse --short HEAD)"
+printf 'local: model ollama/qwen3.5:9b on http://127.0.0.1:11434\nexit 0\n' >"$H/out.log"
+rm -f "$H/report.md"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
+assert_eq "$(head -1 "$H/report.md")" "DONE local exit 0, HEAD $SHA (branch feature-x), items 1" 'a local exit 0 with no report gets a DONE line 1 with the HEAD sha and branch'
+assert_contains "$(cat "$H/report.md")" "## Proof" 'the DONE report has a Proof section'
+assert_contains "$(cat "$H/report.md")" "- $H/out.log" 'the proof line is the full path of out.log'
+: >"$H/report.md"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
+assert_eq "$(head -1 "$H/report.md")" "DONE local exit 0, HEAD $SHA (branch feature-x), items 1" 'an empty report counts as missing for a local exit 0'
+printf 'BLOCKED the engine wrote this\n' >"$H/report.md"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
+assert_eq "$(cat "$H/report.md")" 'BLOCKED the engine wrote this' "a local engine's own report is left alone on exit 0"
+rm -f "$H/report.md"; python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$TMP/not-a-repo"
+assert_eq "$(head -1 "$H/report.md")" 'DONE local exit 0, HEAD unknown, items 1' 'a folder git cannot read says unknown, not a guess'
+rm -f "$H/report.md"; printf 'local: no Ollama server answers\nexit 69\n' >"$H/out.log"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 69 local "$STATE" "$G"
+assert_eq "$(cat "$H/report.md")" 'FAILED exit 69 | local: no Ollama server answers' 'a local non-zero exit still gets FAILED'
+rm -f "$H/report.md"; python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 opencode "$STATE" "$G"
+[ ! -e "$H/report.md" ] || fail 'another engine exiting 0 with no report is not given a DONE line'; ok
+rm -f "$H/report.md"; rm -rf "$STATE/engine-out"
+
+# The command a headless lane runs calls the helper after every run, so a clean local exit can be seen.
 lane --dry-run --engine agy fr-ok "$OWN" sonnet "$P"
 assert_eq "$LAST_RC" 0 'an agy lane starts when no quota marker exists'
 assert_contains "$LAST_OUT" 'lane_fail_report.py' 'the lane command calls the failure helper'
-assert_contains "$LAST_OUT" '\"\$lane_rc\"\ -eq\ 0\ \]\ \|\|\ python3' 'the helper runs only when the engine exited non-zero (tmux send-keys shows it shell-escaped)'
+case "$LAST_OUT" in *'-eq\ 0\ \]\ \|\|\ python3'*) fail 'the helper must run on a clean exit too' ;; esac; ok
+assert_contains "$LAST_OUT" 'lane_rc=\$\?\;\ printf' 'the lane command records the exit code, then calls the helper (tmux send-keys shows it shell-escaped)'
 
 # A live quota marker refuses that engine, names the reset time, and leaves other engines alone.
 mkdir -p "$STATE/engine-out"; echo $(( $(date +%s) + 3600 )) >"$STATE/engine-out/agy.until"

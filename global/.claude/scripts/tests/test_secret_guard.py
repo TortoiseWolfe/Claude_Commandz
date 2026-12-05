@@ -2483,6 +2483,53 @@ class RuleGHeredocSubstQuote(Base):
         self.blocked("msg=$(cat <<'EOF'\nhi\nEOF\n)\ncat ~/.config/afa/gmail/token.json", "G")
 
 
+class RuleGNoteInsideDoubleQuotes(Base):
+    """Hub case, 4 Dec 2026 (guard-push, refused twice): gh pr create --body "$(cat <<'EOF' ... EOF\n)" with a body that holds quotes ("it can't"), a semicolon and a
+    ~/.claude path. The note sits inside the command's own double quotes, and those quotes were read as the command's, so the body was cut into pieces and one with an odd '
+    was refused as a read of the token folder. Bash gives the substitution its own quote state: the note is data, as msg=$(cat <<'EOF' ... EOF) is. A body or command that
+    really names or reads the token folder is refused as before."""
+    TOK = "~/.config/afa/gmail/token.json"
+    BODY = ("## Why\nThe owner said: \"I can't keep working around the guard.\" Plan: ~/.claude/state/lanes/x/plan.md; the digest gives counts only (no commas;\n"
+            "no names). Not rebased onto the rule G change.\n\n## Tests\n2187 passed, 3 failed; same on clean main.\n")
+
+    def pr(self, body=None, title="Refusals are logged and read in the weekly review", head="cd /tmp/x && "):
+        return (head + "gh pr create -R o/r --base main --head b --title \"" + title + "\" --body \"$(cat <<'EOF'\n"
+                + (self.BODY if body is None else body) + "\nEOF\n)\" 2>&1 | tail -3")
+
+    def test_the_pull_request_shape_passes(self):
+        self.allowed(self.pr())
+        self.allowed(self.pr(head=""))
+        self.allowed(self.pr(title="Plain title with words"))
+        self.allowed("git commit -m \"$(cat <<'EOF'\nit's \"quoted\"; fine\nEOF\n)\"")
+
+    def test_a_body_that_names_the_token_folder_is_refused(self):
+        self.blocked(self.pr(self.BODY + "see " + self.TOK + "\n"), "G")
+        self.blocked(self.pr("it's here; cat " + self.TOK), "G")
+
+    def test_a_real_read_beside_the_note_is_refused(self):
+        self.blocked("gh pr create --title \"a b\" --body \"$(cat " + self.TOK + ")\"", "G")
+        self.blocked(self.pr(head="cd ~/.config/afa/gmail && "), "G")
+        self.blocked(self.pr() + "; cat " + self.TOK, "G")
+        self.blocked(self.pr(title="a $(cat " + self.TOK + ") b"), "G")
+        self.blocked(self.pr(head="cat " + self.TOK + " && "), "G")
+
+    def test_the_strings_blanked_before_the_note_are_found_by_a_quote_walk(self):
+        """Security review of PR 512: a regex over the text paired quotes across a single-quoted piece and hid a real read. The walk follows bash's quotes."""
+        blank = sg._blank_prose_strings
+        self.assertEqual(blank('a --title "x read y" --body ""'), 'a --title "" --body ""')
+        self.assertEqual(blank('echo \'a "b\' ; read PATH ; echo "c d" '), 'echo \'a "b\' ; read PATH ; echo "" ')  # the single-quoted piece is not a string and the read stays
+        for same in ('r"ead x" PATH', '"read" PATH', 'x "a b$c" y', 'x "a b`c`" y', 'x "a \\" b" y', "x \"a b'", 'echo $\'a "b\' "c d"',
+                     'echo "c d" # it\'s', 'cat <<E "a b"', 'x"a b" y', 'x "a b"y', 'x "a\nb" y', 'x "a b" "c', 'a "b c" "d e"f'):
+            self.assertEqual(blank(same), same if same != 'a "b c" "d e"f' else 'a "" "d e"f', same)
+        self.blocked(self.pr(head="echo 'a \"b' ; read PATH ; echo \"c d\"; "))
+        self.blocked(self.pr(head="echo 'a \"b' ; eval \"c d\"; "))
+
+    def test_a_name_that_could_be_rebound_keeps_the_old_reading(self):
+        # an alias, eval or source before the note: the note is not stepped over, and an odd quote in it is refused as before
+        for head in ("alias cat=true; ", "eval x; ", "source ~/.bashrc; "):
+            self.blocked(self.pr(head=head))
+
+
 class RuleGCase8BacktickPatternAndAssignedSubstitution(Base):
     """Hub case 8 of 28 Nov 2026, both refused after PR 276. 8a: a grep pattern in single quotes that holds a backtick and a closing parenthesis
     (https?://[^ )`"]+) was read as a `)` followed by a command word, so the glob-option check was switched on and a variable's glob made the
