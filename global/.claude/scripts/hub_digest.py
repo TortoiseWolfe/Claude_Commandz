@@ -1614,6 +1614,20 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
     return sections
 
 
+HELD_LINE_WIDTHS = (170, 140, 115, 95, 80, 65, 55)  # the widths a held section's lines step down through when the page is over its cap
+HELD_FOLD_SOURCES = (("Deadlines", "hub/deadlines.tsv"), ("Co-op cards", "the Deck board"), ("Lanes running", "~/.claude/state/lanes/"))  # where a folded held section's other lines live
+HELD_NARROW_ORDER = (("Lanes running", 55), ("Co-op cards", 55), ("Deadlines", 80))  # (section, narrowest width); a deadline keeps its date and name
+
+
+def _narrow(line, limit):
+    """line cut to at most limit characters at a word end, indent kept, with the one-line texts' own " ..." mark."""
+    if len(line) <= limit:
+        return line
+    room = max(limit - 4, 1)  # " ..." is part of the limit, so a narrowed line is never longer than it and is not narrowed again
+    t = line[:room].rsplit(" ", 1)[0].rstrip(" ,;:-(")
+    return (t or line[:room]) + " ..."
+
+
 def render(sections, now, machine, cap):
     sections = [(t, list(ls)) for t, ls in sections]
     cut = [0] * len(sections)  # lines cut from each section so far; a section that lost any ends with one mark line
@@ -1623,7 +1637,7 @@ def render(sections, now, machine, cap):
                 or t.startswith("Client mail with no reply") or t.startswith("Deadlines")
                 or t.startswith("Co-op cards") or t.startswith("Lanes running"))
 
-    def held(t):  # the size cap never takes a line from these sections, not even as the last resort
+    def held(t):  # the size cap does not cut these sections' lines: it narrows them, and only as the last step before the byte cut folds the last line into "(N more: <file>)"
         return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running")
 
     def text():
@@ -1640,7 +1654,10 @@ def render(sections, now, machine, cap):
         for k, (title, lines) in enumerate(sections):
             out.append(f"## {title}")
             out.extend(lines)
-            if cut[k]:
+            if cut[k] and held(title):
+                src = next((f for p, f in HELD_FOLD_SOURCES if title.startswith(p)), "its source")
+                out.append(f"- ({cut[k]} more: {src})")
+            elif cut[k]:
                 out.append(f"- ({cut[k]} line{'' if cut[k] == 1 else 's'} cut to fit the page)")
             out.append("")
         return clock12("\n".join(out).rstrip() + "\n")  # last pass: whatever a source wrote, the page has no 24-hour clock
@@ -1670,15 +1687,44 @@ def render(sections, now, machine, cap):
                         return True
         return False
 
+    def narrow_held():
+        # Held sections keep every line, but a long line gives up its tail (2 Dec to 5 Dec 2026: deadline names and next steps had grown
+        # to 200+ characters, and with every other section at its floor the byte cut at the end took the last three headings).
+        # One section at a time, the least dated first (Lanes running, then Co-op cards, then Deadlines); each steps its width down to
+        # its own floor, so a deadline keeps its date and name while the co-op cards' repeated "waits on a blocker..." tails go first.
+        for prefix, floor in HELD_NARROW_ORDER:
+            for k, (title, lines) in enumerate(sections):
+                if not title.startswith(prefix):
+                    continue
+                cur = max((len(l) for l in lines), default=0)
+                for lim in HELD_LINE_WIDTHS:
+                    if lim >= floor and lim < cur:
+                        sections[k] = (title, [_narrow(l, lim) for l in lines])
+                        return True
+        return False
+
+    def fold_held():
+        # Last resort before the byte cut: the held section with the most lines gives up its last line (the date furthest away, for Deadlines),
+        # and the section ends with one "(N more: <file>)" line. A section is never left empty; its first line (the count or the newest row) stays.
+        best = max((k for k in range(len(sections)) if held(sections[k][0]) and len(sections[k][1]) > 1),
+                   key=lambda k: len(sections[k][1]), default=None)
+        if best is None:
+            return False
+        sections[best][1].pop()
+        cut[best] += 1
+        return True
+
     s = text()
     while len(s.encode()) > cap:
         if pop_one(False) or shorten_new_block():
             s = text()
             continue
-        if not pop_one(True):
-            s = s.encode()[:cap].decode(errors="ignore")
-            break
-        s = text()
+        if pop_one(True) or narrow_held() or fold_held():
+            s = text()
+            continue
+        # Nothing is left to cut but the headings themselves (a cap below the page's own skeleton): the old byte cut, for a one-off look.
+        s = s.encode()[:cap].decode(errors="ignore")
+        break
     return s
 
 

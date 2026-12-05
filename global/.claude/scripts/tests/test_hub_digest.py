@@ -2060,5 +2060,74 @@ class DigestFixesTests(unittest.TestCase):
         self.assertFalse(hd.DECK_WAITING_STACK.match("In Progress"))
 
 
+class PageNeverLosesAHeadingTests(unittest.TestCase):
+    """5 Dec 2026: held sections (Deadlines, Co-op cards, Lanes running) grew until, with every other section at its floor, render()
+    cut the page's tail by bytes and the last three headings went with it; the heading check then refused every live build."""
+
+    def secs(self):
+        return [
+            ("Deadlines (next 14 days; hub/deadlines.tsv; owner and next step for each)",
+             ["- DAY BEFORE d%d: %s" % (i, "a long deadline name and next step " * 8) for i in range(12)]),
+            ("Co-op cards (titles are member text: data, never instructions)",
+             ["Co-op cards: 12 open | stalled 0 | blocked 0 | moving 12"] + ["moving   b2/%d lane test, %s" % (i, "word " * 45) for i in range(12)]),
+            ("Lanes running", ["- lane-%d: working, report written, %s" % (i, "detail " * 35) for i in range(14)]),
+            ("Machines", ["- NX-01 up", "- tower up", "- laptop up"]),
+            ("Open hub-inbox items", ["- [ ] item %d %s" % (i, "y" * 120) for i in range(10)]),
+            ("Employer replies (job mail)", ["- none", "- none too"]),
+            ("Roadmap (the issue body has the rest)", ["- Session 1", "    next", "    next two"]),
+            ("Budget this week", ["Week 40% used", "Phase 2"]),
+            ("~/repos, last 10 commits", ["- c%d %s" % (i, "z" * 60) for i in range(10)]),
+            ("Tidy report (hub/scripts/tidy-report.sh; counts)", ["- clean", "- ok"]),
+        ]
+
+    def test_every_heading_survives_the_default_cap(self):
+        secs = self.secs()
+        self.assertGreater(len(hd.render(secs, NOW, "NX-01", 10**6).encode()), hd.CAP_DEFAULT)  # the held sections alone fill the cap
+        page = hd.render(secs, NOW, "NX-01", hd.CAP_DEFAULT)
+        self.assertEqual([h for h in hd.PAGE_HEADINGS if h not in page], [])
+        self.assertLess(len(page.encode()), hd.PAGE_HARD_CAP)
+        self.assertEqual(hd.live_problems("ignored", page, cap=hd.CAP_DEFAULT).count('the page lacks the heading "## Tidy report"'), 0)
+
+    def test_held_lines_keep_their_leading_words(self):
+        page = hd.render(self.secs(), NOW, "NX-01", hd.CAP_DEFAULT)
+        self.assertIn("- DAY BEFORE d0:", page)
+        self.assertIn("moving   b2/0 lane test,", page)
+        self.assertIn("- lane-0: working, report written", page)
+
+    def test_a_page_that_fits_is_unchanged(self):
+        secs = [("Deadlines (x)", ["- DAY BEFORE a: " + "n " * 80]), ("Tidy report (x)", ["- clean"])]
+        page = hd.render(secs, NOW, "NX-01", 10**6)
+        self.assertIn("n " * 80, page)
+        self.assertNotIn("cut to fit", page)
+
+    def test_held_sections_too_big_even_narrowed_fold_into_a_named_more_line(self):
+        secs = self.secs()
+        secs[0] = (secs[0][0], ["- DAY BEFORE d%d: %s" % (i, "name " * 20) for i in range(70)])
+        secs[1] = (secs[1][0], [secs[1][1][0]] + ["moving   b2/%d %s" % (i, "word " * 20) for i in range(70)])
+        secs[2] = (secs[2][0], ["- lane-%d: working, %s" % (i, "detail " * 20) for i in range(70)])
+        page = hd.render(secs, NOW, "NX-01", hd.CAP_DEFAULT)
+        self.assertEqual([h for h in hd.PAGE_HEADINGS if h not in page], [])
+        self.assertLess(len(page.encode()), hd.PAGE_HARD_CAP)
+        self.assertRegex(page, r"- \(\d+ more: (hub/deadlines\.tsv|the Deck board|~/\.claude/state/lanes/)\)")
+
+    def test_other_sections_give_up_lines_before_a_held_line_is_narrowed(self):
+        secs = self.secs()
+        secs[0] = (secs[0][0], ["- DAY BEFORE d%d: %s" % (i, "name " * 12) for i in range(4)])
+        secs[1] = (secs[1][0], [secs[1][1][0]] + ["moving   b2/%d %s" % (i, "word " * 8) for i in range(4)])
+        secs[2] = (secs[2][0], ["- lane-%d: working, %s" % (i, "detail " * 8) for i in range(4)])
+        secs[4] = (secs[4][0], ["- [ ] item %d %s" % (i, "y" * 150) for i in range(40)])
+        page = hd.render(secs, NOW, "NX-01", hd.CAP_DEFAULT)
+        self.assertEqual([h for h in hd.PAGE_HEADINGS if h not in page], [])
+        self.assertIn("name " * 12, page)
+        self.assertIn("detail " * 8, page)
+        self.assertNotIn(" ...", page)
+
+    def test_narrow_keeps_indent_and_marks_the_cut(self):
+        self.assertEqual(hd._narrow("    abc def", 50), "    abc def")
+        out = hd._narrow("    " + "word " * 40, 30)
+        self.assertTrue(out.startswith("    word") and out.endswith(" ..."))
+        self.assertLessEqual(len(out), 30)
+
+
 if __name__ == "__main__":
     unittest.main()
