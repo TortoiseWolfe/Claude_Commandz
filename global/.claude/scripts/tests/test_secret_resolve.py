@@ -207,6 +207,19 @@ class NotProved(FakeHome):
         self.proved("git log -n5")
         self.proved("date -u")
 
+    def test_a_split_variable_is_no_proof_after_a_pattern_option_or_in_a_handed_word(self):
+        # fourth fresh blind review of PR 518: -e $P with P holding a space is two words, and the second is a file; so is a word handed to date, gh or git
+        for cmd in ('P="x lnk/tok"; grep -re $P notes.md', 'P="x lnk/tok"; grep --regexp $P notes.md', "P='x lnk/*'; grep -re $P notes.md",
+                    'A="1 -F lnk/token.json"; gh issue comment $A', 'A="-f tok"; date $A'):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+        self.proved('P="x y"; grep -e "$P" notes.md')  # quoted, it is one word
+
+    def test_a_very_long_run_of_option_letters_is_refused_before_any_globbing(self):
+        ok, why = sr.allow_proof("date -" + "a" * 5000 + "f", cwd=self.repo)
+        self.assertFalse(ok)
+        self.assertIn("more than 64 option letters", why)
+
     def test_a_grep_option_word_spelled_with_a_variable(self):
         # the word starts with a variable (known or not), so it is no literal dash word: it is read as the text it makes
         self.refused_by_path("O=-f; grep $O$HOME/repo/lnk/token.json notes.md")
