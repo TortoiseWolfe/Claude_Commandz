@@ -262,10 +262,27 @@ def write_atomic(path, data, mode, uid, gid):
         raise
 
 
-def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied):
+def run_as_user(args, argv, data=None):
+    """Run argv as the ordinary user (dropped from root; a plain call when already that user) and return the completed process.
+    Every touch of a path inside the user's folder goes through here, so a link the user swaps in while root is installing can only
+    ever make the user change the user's own files."""
+    kw = {}
+    if os.geteuid() != args.user_uid:
+        kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid)
+    return subprocess.run(argv, input=data, capture_output=True, timeout=120, **kw)
+
+
+def as_user_script(args):
+    """The shell words undo.sh puts before a command so it runs as the ordinary user."""
+    return "setpriv --reuid=%d --regid=%d --clear-groups" % (args.user_uid, args.user_gid)
+
+
+def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied, settings_mode=0o600):
     q = shlex.quote
-    own = "%d:%d" % (args.user_uid, args.user_gid)
-    lines = ["#!/usr/bin/env bash", "# Puts ~/.claude and the system folders back as they were before install_wall_lock.py --apply. Run as root.", "set -u"]
+    as_user = "$AS"
+    lines = ["#!/usr/bin/env bash", "# Puts ~/.claude and the system folders back as they were before install_wall_lock.py --apply. Run as root.", "set -u",
+             # run as root, the lines that touch the user's home drop to the ordinary user; run by anyone else they already are that user
+             'AS=""; if [ "$(id -u)" = 0 ]; then AS="%s"; fi' % as_user_script(args)]
     lines.append("rm -rf %s %s" % (q(args.lib_dir), q(args.lib_dir + ".new")))
     if had_lib:
         lines.append("mv %s %s" % (q(os.path.join(bk, "lib-before")), q(args.lib_dir)))
@@ -274,15 +291,15 @@ def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied):
     else:
         lines.append("rm -f %s" % q(args.managed))
     if settings_copied:
-        # --remove-destination puts a new file where the old one was, so a link left there is replaced and never written through
-        settings = q(os.path.join(args.home, ".claude", "settings.json"))
-        lines.append("cp --remove-destination -p %s %s" % (q(os.path.join(bk, "settings.before.json")), settings))
-        lines.append("chown -h %s %s" % (own, settings))
+        # root reads the backup and the ordinary user writes into the user's folder, so no path under the home is ever followed as root;
+        # mv replaces a link left at the old name instead of writing through it
+        settings = os.path.join(args.home, ".claude", "settings.json")
+        lines.append("%s sh -c 'umask 077; rm -f \"$2\"; cat > \"$2\" && chmod \"$1\" \"$2\" && mv -fT \"$2\" \"$3\"' _ %o %s %s < %s" % (
+            as_user, settings_mode & 0o7777, q(settings + ".restore"), q(settings), q(os.path.join(bk, "settings.before.json"))))
     if had_old_folder:
-        old = q(os.path.join(args.home, ".claude", "no-ai-wall"))
-        lines.append("rm -rf %s" % old)
-        lines.append("cp -a %s %s" % (q(os.path.join(bk, "no-ai-wall-before")), old))
-        lines.append("chown -R -h %s %s" % (own, old))
+        old = os.path.join(args.home, ".claude", "no-ai-wall")
+        lines.append("tar -C %s -cf - no-ai-wall-before | %s sh -c 'rm -rf \"$1\" \"$1.restore\" && mkdir \"$1.restore\" && tar -xf - -C \"$1.restore\" --strip-components=1 && mv -T \"$1.restore\" \"$1\"' _ %s" % (
+            q(bk), as_user, q(old)))
     lines.append("echo undone")
     path = os.path.join(bk, "undo.sh")
     # root's file in root's folder (bk is 0700 under the backup root): this script runs as root, so a session must not be able to change it
@@ -392,10 +409,20 @@ def apply(args, sources):
     for p in (os.path.join(home, ".claude"), settings_path, os.path.join(home, ".claude", "no-ai-wall")):
         if os.path.islink(p):
             raise Stop("%s is a symlink, and this installer, which runs as root, will not follow one in the user's folder" % p)
-    try:
-        text = open(settings_path, encoding="utf-8").read()
-    except OSError:
+    # read as the ordinary user: a link swapped in after the check above can then never make root hand a root-only file to the user's settings
+    r = run_as_user(args, ["cat", "--", settings_path])
+    if r.returncode != 0:
         raise Stop("~/.claude/settings.json cannot be read")
+    settings_bytes = r.stdout
+    try:
+        text = settings_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Stop("~/.claude/settings.json is not UTF-8 text")
+    m = run_as_user(args, ["stat", "-c", "%a", "--", settings_path])
+    try:
+        settings_mode = int(m.stdout.decode().strip(), 8)
+    except ValueError:
+        settings_mode = 0o600
     style = roundtrip_style(text)
     if style is None:
         raise Stop("~/.claude/settings.json does not write back byte for byte")
@@ -427,8 +454,9 @@ def apply(args, sources):
     os.chown(bk, args.owner_uid, args.owner_gid)
     if had_managed:
         shutil.copy2(managed, os.path.join(bk, "managed-settings.before.json"))
-    shutil.copy2(settings_path, os.path.join(bk, "settings.before.json"))
-    undo = make_undo(bk, args, had_lib, had_managed, had_old, True)
+    with open(os.path.join(bk, "settings.before.json"), "wb") as fh:
+        fh.write(settings_bytes)
+    undo = make_undo(bk, args, had_lib, had_managed, had_old, True, settings_mode)
     try:
         # 3. the wall folder
         stage = lib + ".new"
@@ -459,11 +487,18 @@ def apply(args, sources):
         # 5. the user's settings and the old folder
         if n_old:
             ind, ascii_, nl = style
-            write_atomic(settings_path, (json.dumps(new_cfg, indent=ind, ensure_ascii=ascii_) + nl).encode(), os.lstat(settings_path).st_mode & 0o7777, args.user_uid, args.user_gid)
+            # written and moved into place by the ordinary user, never by root, so a link swapped in meanwhile only affects the user's own files
+            data = (json.dumps(new_cfg, indent=ind, ensure_ascii=ascii_) + nl).encode()
+            w = run_as_user(args, ["sh", "-c", 'umask 077; rm -f "$2"; cat > "$2" && chmod "$1" "$2" && mv -fT "$2" "$3"', "_",
+                                   "%o" % settings_mode, settings_path + ".new-lock", settings_path], data)
+            if w.returncode != 0:
+                raise Stop("the user's settings file could not be written")
         if had_old:
-            # copied with its links as links (never followed), then removed; shutil.rmtree does not follow a link either
+            # root only READS the old folder (links copied as links, never followed) into root's backup; the user removes it
             shutil.copytree(old_folder, os.path.join(bk, "no-ai-wall-before"), symlinks=True)
-            shutil.rmtree(old_folder)
+            d = run_as_user(args, ["rm", "-rf", "--", old_folder])
+            if d.returncode != 0 or os.path.lexists(old_folder):
+                raise Stop("the old wall folder could not be removed")
         # 6. proof
         ok, n, dok, dn, probs = prove(args, sources)
         if probs:

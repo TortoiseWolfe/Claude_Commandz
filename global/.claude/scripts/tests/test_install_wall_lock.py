@@ -486,11 +486,21 @@ class Helpers(unittest.TestCase):
             self.assertIn("rm -rf /x/lib /x/lib.new", text)
             self.assertIn("mv %s/lib-before /x/lib" % tmp, text)
             self.assertIn("cp -p %s/managed-settings.before.json /x/etc/managed.json" % tmp, text)
-            # a link left where the user's file was is replaced, never written through, and the restored files go back to the user
-            self.assertIn("cp --remove-destination -p %s/settings.before.json /x/home/.claude/settings.json" % tmp, text)
-            self.assertIn("chown -h %d:%d /x/home/.claude/settings.json" % (os.getuid(), os.getgid()), text)
-            self.assertIn("cp -a %s/no-ai-wall-before /x/home/.claude/no-ai-wall" % tmp, text)
-            self.assertIn("chown -R -h %d:%d /x/home/.claude/no-ai-wall" % (os.getuid(), os.getgid()), text)
+            # root only reads the backup; everything inside the user's home is written by the ordinary user (setpriv), so a link swapped in
+            # while undo runs as root can only make the user change the user's own files, and mv -T replaces a link instead of writing through it
+            who = "setpriv --reuid=%d --regid=%d --clear-groups" % (os.getuid(), os.getgid())
+            self.assertIn('if [ "$(id -u)" = 0 ]; then AS="%s"; fi' % who, text)
+            self.assertIn("$AS sh -c", text)
+            self.assertIn("< %s/settings.before.json" % tmp, text)
+            self.assertIn("mv -fT", text)
+            self.assertIn("/x/home/.claude/settings.json", text)
+            self.assertIn("tar -C %s -cf - no-ai-wall-before | $AS" % tmp, text)
+            self.assertIn("/x/home/.claude/no-ai-wall", text)
+            for line in text.splitlines():
+                if "/x/home/" in line:
+                    self.assertIn("$AS", line)     # no line touches the home as root
+                    self.assertNotIn("chown", line)
+                    self.assertFalse(line.startswith(("cp ", "rm ", "mv ", "chown ")))
             self.assertTrue(os.access(path, os.X_OK))
             # root's script: nobody but its owner can read or change it
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o700)
