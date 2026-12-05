@@ -29,6 +29,8 @@ narrowness of the command.
      changes (these hooks are already registered). --hooks-src none turns this step off.
      When the whole step is skipped, the last line still starts PASS but ends "; WARNING other hooks were NOT checked: <why>".
      --require-current-hooks turns that skip into FAIL (exit 2, nothing changed); --uninstall and --hooks-src none ignore it.
+     --require-hook NAME (repeatable, e.g. --require-hook secret-guard.py) names the hook the run is for: when it does not end byte-equal to the repo copy (skipped as a scrubbed
+     copy or a live-only edit, not live, or not refreshed) the run is FAIL, exit 2, nothing changed, never PASS. Other hooks that are skipped stay a note; only the named ones decide.
      A repo hook that is NOT live but that a live hook's text names (as a whole word) gets a "NOT LIVE" note; the run never adds it.
 Then it proves the result by running the registered command the way Claude Code does (a Bash payload on stdin, an empty HOME so no
 exemption file can matter): "npm --version" must pass and "npm ci" must be refused with the quoted rule. Each refreshed hook must then
@@ -421,7 +423,27 @@ def restore(hook, settings_path, hook_before, settings_before):
         write_atomic(settings_path, settings_before)
 
 
-def install(home, source, dry, hooks_src=None, repo=None, require_current=False):
+def required_hook_problem(name, home, hooks_src, todo, notes):
+    """None when the hook the run was asked for (--require-hook) ends it current: refreshed by this run, or already byte-equal to the repo copy. Otherwise the reason it is not.
+    5 Dec 2026: a run for secret-guard.py printed PASS while it skipped that very hook (an unrelated word in new code looked like scrub text), so the fix looked installed and was not."""
+    if name == HOOK_NAME:
+        return None  # the guard this script installs keeps its own flow (copied first, proved by the smoke test)
+    if not hooks_src:
+        return f"{name} cannot be checked: the other-hooks step is off (--hooks-src none)"
+    new, live = read_bytes(os.path.join(hooks_src, name)), read_bytes(os.path.join(home, "hooks", name))
+    if new is None:
+        return f"{name} is not in the repo hooks folder {hooks_src}"
+    if live is None:
+        return f"{name} is not live under {os.path.join(home, 'hooks')} (this run adds no hook)"
+    if new == live or any(item["name"] == name for item in todo):
+        return None
+    for note in notes:
+        if note.startswith(f"hook {name}: SKIPPED"):
+            return note
+    return f"{name} differs from the repo copy and this run did not refresh it"
+
+
+def install(home, source, dry, hooks_src=None, repo=None, require_current=False, require_hooks=()):
     src = read_bytes(source)
     if src is None:
         raise Stop(f"the hook file is missing: {source}")
@@ -453,6 +475,10 @@ def install(home, source, dry, hooks_src=None, repo=None, require_current=False)
         print(f"other hook:     refresh {item['live']} from the repo copy")
     for note in notes:
         print(note)
+    for name in require_hooks:  # before any write: a run asked for a hook it did not bring current is a FAIL and changes nothing
+        problem = skipped_why and f"other hooks were not checked: {skipped_why}" or required_hook_problem(name, home, hooks_src, todo, notes)
+        if problem:
+            raise Stop(f"the hook {name} was asked for (--require-hook) and is not current: {problem}")
     if dry:
         return "DRY-RUN nothing changed" + warn
     folder = None
@@ -559,6 +585,8 @@ def main(argv=None):
                     "before anything is installed (default: the folder this script is in)")
     ap.add_argument("--uninstall", action="store_true", help="the off switch: remove the entry, then the file")
     ap.add_argument("--require-current-hooks", action="store_true", help="FAIL (nothing changed) when the other-hooks step is skipped because the checkout is not at origin/main")
+    ap.add_argument("--require-hook", action="append", default=[], metavar="NAME", help="FAIL (nothing changed) unless this hook (for example secret-guard.py) ends the run byte-equal to the repo copy; "
+                    "a SKIPPED hook is no PASS. Repeat the flag for more than one hook")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     home = os.path.abspath(os.path.expanduser(a.home))
@@ -591,7 +619,7 @@ def main(argv=None):
             corpus_gate(corpus_root)
             if file_sha256(a.source) != source_sha:
                 raise Stop("the hook changed while the guard corpus ran; run the install again")
-        line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo, a.require_current_hooks)
+        line = uninstall(home, a.dry_run) if a.uninstall else install(home, os.path.abspath(a.source), a.dry_run, hooks_src, repo, a.require_current_hooks, tuple(a.require_hook))
     except Stop as e:
         print(f"FAIL {e}")
         return e.code
