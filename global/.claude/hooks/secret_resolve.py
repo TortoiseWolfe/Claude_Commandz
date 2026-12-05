@@ -749,6 +749,8 @@ def _stuck_rests(text):
     if not text.startswith("-") or text.startswith("--"):
         return []
     run = _OPT_RUN.match(text).end()
+    if run > 64:
+        raise Bail("a run of more than 64 option letters")  # every rest is globbed; a very long run would make the proof slow (review of PR 518)
     return [text[k:] for k in range(1, run + 1) if text[k:]]
 
 
@@ -758,6 +760,7 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
     filled in even inside quotes, since the program may expand them itself."""
     if _brace_risky(word):
         raise Bail("brace expansion in a word handed to a command")
+    _split_hazard(word, ctx)  # an unquoted variable that holds a space is several words to the shell (review of PR 518, 5 Dec 2026)
     s = ""
     for kind, val, quoted in word.parts:
         if kind == "lit":
@@ -1039,6 +1042,7 @@ def _cmd_grep(name, args, ctx):
     for w in args:
         if expect_pattern:
             expect_pattern = False
+            _split_hazard(w, ctx)  # a value that splits (-e $P) is more than one word: the later ones are files
             continue
         kind, lit = (None, None) if dd else _flag_kind(w)
         if kind == "dd":
