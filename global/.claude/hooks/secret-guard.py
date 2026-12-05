@@ -1416,7 +1416,86 @@ def _without_grep_pattern(seg, grep_ok=False):
     return shlex.join([w for k, w in enumerate(words) if k not in skip]) if skip else seg
 
 
-def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False):
+def _real_comment_lines(cmd):
+    """The list of lines (one entry for each, so a repeated line counts twice) that bash itself reads as a comment in cmd (the text from a # that starts a word, up to the newline), or None when this plain reading is
+    not sure of the command. It walks the text once as bash does: a quote runs to its closing quote, a backslash takes the next character, a heredoc with a
+    quoted word is data up to its end word, a # after a blank (or at the start of a line) starts a comment. Anything that can move bash's quotes in a way
+    this reading does not follow ($(, ${, $', $", a backtick, <(, >(, (( , an unquoted heredoc word, a quote that never closes) gives None, and the caller then
+    refuses (blind review of PR 508, second round: whether a # is a comment is decided from the whole command and never from where the splitter cut it)."""
+    if len(cmd) > 20000:
+        return None
+    comments, pending, i, n, at_word = [], [], 0, len(cmd), True
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            i += 2
+            at_word = False
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            i, at_word = j + 1, False
+        elif c == '"':
+            j = i + 1
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\":
+                    j += 1
+                elif cmd[j] in "$`":
+                    return None
+                j += 1
+            if j >= n:
+                return None
+            i, at_word = j + 1, False
+        elif c in "`" or cmd.startswith(("$(", "${", "$'", '$"', "<(", ">(", "(("), i):
+            return None
+        elif cmd.startswith("<<<", i):
+            i, at_word = i + 3, False
+        elif c == "<" and cmd.startswith("<<", i):
+            m = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n$`\\]+)\")").match(cmd, i)
+            if not m or (m.end() < n and cmd[m.end()] not in " \t\n;&|<>()"):
+                return None  # an unquoted heredoc word, or one with anything but a blank or an operator after its closing quote (<<'EOF'.x is the word EOF.x): its body is expanded, so it is not read here
+            if "\\" in (m.group(2) or m.group(3)) or "$" in (m.group(2) or m.group(3)):
+                return None  # bash's quote removal on such an end word is not reproduced here (as _split_data_heredocs)
+            pending.append((m.group(2) or m.group(3), bool(m.group(1))))
+            i, at_word = m.end(), False
+        elif c == "\n":
+            i += 1
+            for word, dash in pending:
+                while i <= n:
+                    j = cmd.find("\n", i)
+                    line = cmd[i:] if j < 0 else cmd[i:j]
+                    i = n + 1 if j < 0 else j + 1
+                    if (line.lstrip("\t") if dash else line) == word:
+                        break
+                else:
+                    return None
+                if i > n:
+                    break
+            pending = []
+            at_word = True
+        elif c == "#" and at_word:
+            # (fourth blind review of PR 508: inside a [[ =~ ( group, an extglob group or the body of case, coproc, select or function, bash does not read a # as a
+            # comment and a quote opens; _split_data_heredocs gives up on the same text, line "also $[ ] legacy arithmetic", so nothing is trusted here either)
+            if re.search(r"[@?*+!<>]\(|\[\[|\(\(|\$\[|=~|(?<![\w.-])(?:case|coproc|select|function)(?![\w.-])", cmd[:i].replace("\\\n", "")):
+                return None
+            j = cmd.find("\n", i)
+            comments.append((cmd[i:] if j < 0 else cmd[i:j]).strip())
+            i = n if j < 0 else j
+        else:
+            at_word = c in " \t"
+            i += 1
+    return comments
+
+
+def _all_copies_are_comments(line, cmd):
+    """True when line is a comment bash reads in cmd AND every place the same text stands in cmd is such a comment: the segment gives no offset, so a copy of the
+    comment's text inside a quote (second blind review of PR 508, third round) can't be told from the real one, and then nothing is trusted.
+    (With a heredoc in the command the segments come from the continuation-joined code part but this walk reads the text as it stands: its backslash rule only errs toward refusing.)"""
+    found = _real_comment_lines(cmd)
+    return bool(found) and line in found and cmd.count(line) == found.count(line)
+
+
+def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
     """True when a word of the segment, once globs are expanded and symlinks followed, is the token folder or lands inside it,
     or the segment is a cd/pushd into the folder or one of its parents (~/.config/afa, ~/.config). This looks at the real
     file system, so a spelling the text patterns miss (a symlink, a glob, a ./ or ../ path) is still seen.
@@ -1428,7 +1507,28 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         words = shlex.split(seg, posix=True)
     except ValueError:
         if not tolerant:
-            return True  # a segment that can't be split can't be checked
+            # Hub refusal 24 (4 Dec 2026, a scaffolding command: cd ~/repos/x && ..., then a line "# gitignore: grimglow's minus the sections"): a comment with a lone
+            # apostrophe can't be split as shell, but bash never parses it (and the segment splitter, which pairs quotes naively, then reads the apostrophe as a quote
+            # that swallows the lines after it, so the comment and the real command under it arrive as ONE segment). Only a segment that STARTS with a # is taken this
+            # way: its first line is the comment, which holds nothing that runs (no $, backtick or process substitution) and is still checked tolerantly as a row of text;
+            # everything after the first newline is read again as the shell reads it, as segments of their own, each split and checked with no tolerance (a part that
+            # can't be split is refused), and a cd in it is refused. A # after some command text is not trusted (blind review of PR 508: a # inside a nested quote of
+            # ${x:-" #'"} is no comment and the lines after it run), so any other segment that can't be split can't be checked and is refused.
+            first, nl, rest = seg.partition("\n")
+            # (and the first line must be a line that bash reads as a comment in the WHOLE command, _real_comment_lines: the segment starts where the naive splitter
+            # cut, and a # after an earlier comment's apostrophe can sit inside a quote bash sees; second blind review of PR 508)
+            if (not re.match(r"[ \t]*#", first) or re.search(r"[$`\\]|[<>]\(", first) or _cmt > 20
+                    or re.search(r"(?<![\w.-])(?:cd|pushd|popd)(?![\w.-])|[;&|]", first)
+                    or not _all_copies_are_comments(first.strip(), _command_text)):
+                return True  # a segment that can't be split can't be checked
+            if gmail_resolves_into_folder(first, True, rel, prose_ok, level + 1, strict, grep_ok):
+                return True
+            for inner in (split_segments(rest) if rest.strip() else []):
+                if not inner.strip():
+                    continue
+                if _is_cd_segment(inner) or gmail_resolves_into_folder(inner, False, rel, prose_ok, level, strict, grep_ok, _cmt + 1):
+                    return True
+            return False
         words = []
         # a row with a lone apostrophe, usually in a trailing comment: split what comes before each # or quote that could start the unsplittable
         # part, so a quoted glob in front (cat ~/.?on"f"ig/a?a/g?ail/token.json # it's) is still read as the shell reads it
@@ -2328,6 +2428,40 @@ def _name_changed_earlier(text):
     return bool(_echo_shadowed(text, cmdpos_words=True) or NAME_SHADOW.search(text) or NAME_SHADOW.search(flat) or _NAME_CHANGE_VARS.search(text) or _NAME_CHANGE_VARS.search(flat))
 
 
+# Hub refusal 18, 4 Dec 2026: `for f in $(ls -t $p/*.jsonl | head -3); do python3 - "$f" <<'EOF'` with a python body (b['id'], .get(..)). The pipe in the $(..) is not a
+# SIMPLE_SUBST, so the split gave up and the python text stayed in the code, where its brackets read as shell globs; and the open loop and the $( made the body a shell's.
+# A python stdin heredoc that is the whole body of one plain for loop is python's text, as a top-level python heredoc is: the list holds plain words or one closed
+# read-only pipeline, the loop closes right after the terminator and nothing is piped on, and no name could have changed (_python_for_loop_heredoc). Every other shape stays strict.
+_FOR_ARG = r"(?:[\w./~*?:@%+,=-]|\$[A-Za-z_]\w*)+"
+_FOR_STAGE = r"(?:ls|head|tail|wc|cat|grep|basename|dirname|stat|readlink|realpath)(?:[ \t]+" + _FOR_ARG + r")*"  # read-only: none of these runs or writes a file named on its line
+FOR_LIST_SUBST = re.compile(r"\$\([ \t]*" + _FOR_STAGE + r"(?:[ \t]*\|[ \t]*" + _FOR_STAGE + r")*[ \t]*\)")
+_FOR_LIST_PLAIN = re.compile(_FOR_ARG + r"(?:[ \t]+" + _FOR_ARG + r")*")
+_FOR_HEADER_END = re.compile(r"(?:^|;)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in[ \t]+$")  # the text on this line up to a $( that is the first word of a for loop's list
+_PY_FOR_LINE = re.compile(r"(?P<pre>(?:[A-Za-z_]\w*=[\w./~:,+@%-]*[ \t]*;[ \t]*)*)for[ \t]+(?P<var>[A-Za-z_]\w*)[ \t]+in[ \t]+(?P<items>[^\n;]+?)[ \t]*;[ \t]*do[ \t]+"
+                          r"python[\d.]*[ \t]+-(?:[ \t]+(?:\"\$[A-Za-z_]\w*\"|\$[A-Za-z_]\w*|[\w./~:=@%+-]+))*[ \t]+(?P<op><<[ \t]*'\w+')")
+
+
+def _python_for_loop_heredoc(text, op, prior, rest):
+    """True when the logical line `text` (its heredoc operator `op`, the lines before it `prior`, the text after the terminator `rest`) is exactly
+    `[NAME=plain; ..] for VAR in LIST; do python[N.N] - [plain args] <<'WORD'` and nothing else, LIST being plain words or one closed read-only pipeline
+    (FOR_LIST_SUBST), the loop is the only thing open before the heredoc and `done` comes right after the terminator with only ; && or the line end behind it
+    (so nothing is fed what python prints), and no name could have been changed (an alias, a function, PATH, a plant under a tool's name, a loop variable that steers lookup)."""
+    m = _PY_FOR_LINE.fullmatch(text.strip())
+    if not m or m.group("op") != op:
+        return False
+    items = m.group("items")
+    if not (FOR_LIST_SUBST.fullmatch(items) or _FOR_LIST_PLAIN.fullmatch(items)):
+        return False
+    if _NAME_CHANGE_VARS.search(m.group("var")) or not re.match(r"[ \t]*done[ \t]*(?:;|&&|\n|$)", rest):
+        return False
+    before = prior + m.group("pre")
+    if m.group("var") == "HOME" or re.search(r"(?:^|;)[ \t]*HOME=", m.group("pre")):  # a changed HOME moves every ~ in the list away from where the check read it (blind review of this change)
+        return False
+    if _open_compound(prior) or not _open_compound(prior + text) or _open_compound(prior + text + "done\n"):
+        return False
+    return not (_name_changed_earlier(before) or _could_plant_tool(before, prior) or _path_shadows_tool())
+
+
 def _dq_end(text, i):
     """Index just after the " that closes a double-quoted span whose body starts at i, read the way bash reads it: a $( ... ), a backtick pair and a ${ ... } inside
     it have quoting of their own. -1 when the span never closes (a note heredoc opened inside "$(cat ... is the usual case); -2 when what is inside cannot be
@@ -2840,6 +2974,8 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             continue
         if c == "`" or (c == "$" and i + 1 < n and cmd[i + 1] in "('\"{"):
             sub = SIMPLE_SUBST.match(cmd, i) if c == "$" and cmd[i + 1] == "(" else None
+            if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _FOR_HEADER_END.search("".join(line)):
+                sub = FOR_LIST_SUBST.match(cmd, i)  # the list of a for loop: a closed read-only pipeline (refusal 18). It stays in the code text, checked there; only the heredoc after it is judged by _python_for_loop_heredoc
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(":
                 # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
                 # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
@@ -2944,6 +3080,9 @@ def _split_data_heredocs(cmd, shadow_text, probe):
                     body.append(row)
                 if not found:
                     return cmd, [], [], cmd
+                if quoted and _python_for_loop_heredoc(text, op, prior, cmd[i:]):
+                    opaque.append("\n".join(body))  # python's text, never a shell's: its rows are still checked for the token folder and a send, as a top-level python heredoc's are
+                    continue
                 if quoted and data_line:
                     note = _note_write_target(_own_heredoc_segment(text, op), op)
                     if note:
@@ -5594,6 +5733,13 @@ def _arith_contexts(t, mode=(False, False)):
             k += 1
         return t[start:k]
     for m in re.finditer(r"(?<=[\w}(])\[", t):  # an array subscript, with a nested [ ] or ${..} inside it read whole
+        # Hub refusal 22 (4 Dec 2026, a sha256 compare of the live hooks): the `[` right after a `(` that does not close an assignment (z=( , z+=( ) is the test command
+        # at the start of a command, $([ "$a" = "$b" ] && echo MATCH), ( [ .. ] ), <( [ .. ] ): it is followed by a space, takes its words as text and never evaluates them
+        # as arithmetic, except -v, which evaluates the subscript of the name it is given: a test with a -v word anywhere in its brackets keeps the reading (blind review:
+        # [ ! -v $n ] and [ x -a -v $n ] are not found by the -v pattern below, which wants -v right after the opener). The compound assignment's own [idx]=value is found by the next loop
+        if (m.start() > 0 and t[m.start() - 1] == "(" and not t[:m.start() - 1].endswith("=") and t[m.end():m.end() + 1] in (" ", "\t")
+                and not re.search(r"(?<!\S)-v(?!\S)", balanced(m.end(), "[", "]"))):
+            continue
         out.append(balanced(m.end(), "[", "]"))
     for m in re.finditer(r"(?<=[(\s])\[(?=[^\]\[]*\]=)", t):  # a subscript in a compound assignment: z=( [$x]=0 )
         out.append(balanced(m.end(), "[", "]"))

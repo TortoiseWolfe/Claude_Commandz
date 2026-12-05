@@ -7733,6 +7733,271 @@ class RuleGClipboardText(Base):
             self.blocked(cmd, "G")
 
 
+class RuleGPythonInForLoop(Base):
+    """Hub refusal 18, 4 Dec 2026: the hub read three lane transcripts with `for f in $(ls -t $p/*.jsonl | head -3); do python3 - "$f" <<'EOF'` and a python body that
+    prints the tool calls a guard refused. The pipe made the $(..) not "simple", so the split of heredoc bodies gave up and the python text stayed in the code, where its
+    b['id'] brackets read as shell globs; and the open loop and the $( made the body a shell's. A python stdin heredoc that is the whole body of a plain for loop (the list
+    plain words or a read-only pipeline, `done` right after the terminator, nothing piped on) is python's text, read as any python heredoc is. Every other shape keeps the strict reading."""
+    P = "p=~/.claude/projects/-home-x-repos--worktrees-R--topic"
+    LIST = "$(ls -t $p/*.jsonl | head -3)"
+    BODY = ("import json,sys\nf=sys.argv[1]; uses={}\nfor l in open(f):\n    try: o=json.loads(l)\n    except: continue\n    c=o.get('message',{}).get('content')\n"
+            "    for b in c:\n        if b.get('type')=='tool_use': uses[b['id']]=b\n"
+            "        if b.get('type')=='tool_result':\n            t=b.get('content')\n"
+            "            if t.lstrip().startswith(('secret-guard','\"secret-guard')) or ('secret-guard: rule G' in t and b.get('is_error')):\n"
+            "                u=uses.get(b['tool_use_id'],{})\n                print('FILE',f.split('/')[-1]); print(json.dumps(u.get('input'))[:2500])\n")
+
+    def loop(self, items=None, body=None, head="python3 - \"$f\" <<'EOF'", pre=None, tail="done", var="f", do="do"):
+        return "%s; for %s in %s; %s %s\n%sEOF\n%s" % (self.P if pre is None else pre, var, items or self.LIST, do, head, body if body is not None else self.BODY, tail)
+
+    def run_in(self, fn):
+        with tempfile.TemporaryDirectory() as home:
+            # PATH is pinned to the system folders, as in RuleBTextEditHeredoc: a CI runner's own python3 ahead of /usr/bin is a possible plant
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                fn()
+
+    def test_the_refused_call_passes(self):
+        self.run_in(lambda: self.allowed(self.loop()))
+
+    def test_other_plain_loops_of_the_same_shape_pass(self):
+        def run():
+            self.allowed(self.loop(items="a.jsonl b.jsonl"))
+            self.allowed(self.loop(items="$p/*.jsonl"))
+            self.allowed(self.loop(items="$(ls -t $p/*.jsonl)"))
+            self.allowed(self.loop(items="$(ls $p | grep jsonl | head -3 | tail -1)", var="file", head="python3 - \"$file\" <<'EOF'"))
+            self.allowed(self.loop(head="python3.13 - \"$f\" <<'EOF'"))
+            self.allowed(self.loop(head="python3 - <<'EOF'"))
+            self.allowed(self.loop(tail="done; echo finished"))
+            self.allowed(self.loop(tail="done && echo finished"))
+        self.run_in(run)
+
+    def test_a_body_that_names_the_token_folder_or_a_send_is_still_refused(self):
+        def run():
+            self.blocked(self.loop(body="print(open('/home/x/.config/afa/gmail/token.json').read())\n"), "G")
+            self.blocked(self.loop(body="import os\nprint(open(os.path.expanduser('~/.config/afa/gmail/token.json')).read())\n"), "G")
+            self.blocked(self.loop(body="svc.users().messages().send(userId='me', body=m).execute()\n"), "G")
+            self.blocked(self.loop(body=self.BODY + "print(open('.config/afa/gmail/credentials.json').read())\n"), "G")
+        self.run_in(run)
+
+    def test_the_list_reaching_the_token_folder_is_still_refused(self):
+        def run():
+            self.blocked(self.loop(items="$(cat ~/.config/afa/gmail/token.json | head -3)"), "G")
+            self.blocked(self.loop(items="$(ls ~/.config/afa/gmail/ | head -3)"), "G")
+            self.blocked(self.loop(items="~/.config/afa/gmail/*"), "G")
+            self.blocked(self.loop(items="$(ls ~/.config/afa/*/ | head -3)"), "G")
+        self.run_in(run)
+
+    def test_a_loop_that_is_not_just_this_one_python_command_keeps_the_strict_reading(self):
+        def run():
+            self.blocked(self.loop(tail="done | bash"), "G")                                  # what python prints runs as shell
+            self.blocked(self.loop(tail="done | sh -s"), "G")
+            self.blocked(self.loop(tail="done > out.txt"), "G")
+            self.blocked(self.loop(tail="done &"), "G")
+            self.blocked(self.loop(tail="echo x; done"), "G")                                # something else in the loop after the heredoc
+            self.blocked(self.loop(head="echo x; python3 - \"$f\" <<'EOF'"), "G")             # something else in the loop before it
+            self.blocked(self.loop(head="bash - \"$f\" <<'EOF'"), "G")                        # a shell, not python
+            self.blocked(self.loop(head="python3 -c x - \"$f\" <<'EOF'"), "G")
+            self.blocked(self.loop(head="python3 - \"$f\" | bash <<'EOF'"), "G")
+            self.blocked(self.loop(head="python3 - \"$f\" <<EOF"), "G")                       # an unquoted word: the shell expands the body
+            self.blocked(self.loop(head="python3 - \"$f\" <<'EOF' | bash"), "G")
+            self.blocked(self.loop(head="python3 - \"$(cat x)\" <<'EOF'"), "G")
+            self.blocked(self.loop(head="/tmp/python3 - \"$f\" <<'EOF'"), "G")                # a path: not the python word
+            self.blocked(self.loop(var="PATH"), "G")                                          # the loop variable steers the lookup
+            self.blocked(self.loop(pre="p=x; PATH=/tmp:/bin"), "G")                           # a name lookup path changed in the same line, and on an earlier one
+            self.blocked("PATH=/tmp:/bin\n" + self.loop(), "G")
+            self.blocked("alias python3=sh\n" + self.loop(), "G")
+            self.blocked("python3() { sh; }\n" + self.loop(), "G")
+            self.blocked("cp /bin/sh ~/.local/bin/head\n" + self.loop(), "G")                  # a shell planted under a name the list or a body uses
+            self.blocked("n=ea; cp /bin/sh ~/.local/bin/h${n}d\n" + self.loop(), "G")
+            self.blocked("{\n" + self.loop(tail="done\n} | bash"), "G")                       # a group open on an earlier line: what python prints is fed on
+            self.blocked("(\n" + self.loop(tail="done\n) | sh"), "G")
+            self.blocked("if true; then\n" + self.loop(tail="done\nfi | sh"), "G")
+            self.blocked("while read x; do\n" + self.loop(tail="done\ndone | bash"), "G")
+            self.blocked("x=$(ls | head -3); python3 - \"$x\" <<'EOF'\n" + self.BODY + "EOF")   # the same list outside a for loop is not stepped over
+            self.blocked("while true; do python3 - \"$f\" <<'EOF'\n" + self.BODY + "EOF\ndone")
+            self.blocked("for g in x; do " + self.loop(tail="done; done"), "G")               # a second loop around it
+            self.blocked("{ " + self.loop(tail="done; } | bash"), "G")
+        self.run_in(run)
+
+    def test_a_changed_home_keeps_the_strict_reading(self):
+        # blind review of the change: with HOME=/home the ~ in the list reaches the token folder at run time, where the check read it under the real home
+        def run():
+            self.blocked(self.loop(pre="HOME=/home", items="$(ls -d ~/*/.*/*/*/* | head -20)"), "G")
+            self.blocked(self.loop(pre="p=x; HOME=/home", items="~/*/.*/*/*/*"), "G")
+            self.blocked(self.loop(var="HOME"), "G")
+        self.run_in(run)
+
+    def test_other_ways_of_naming_the_token_folder_in_the_list_are_refused(self):
+        def run():
+            self.blocked(self.loop(pre="p=~/.config/afa", items="$(ls -d $p/*/* | head)"), "G")
+            self.blocked(self.loop(pre="p=~/.config", items="$(ls -d $p/*/* | head)"), "G")
+            self.blocked(self.loop(items="$(ls $HOME/.config/afa/gmail | head)"), "G")
+            self.blocked(self.loop(items="$(ls ~/.config/afa/../afa/gm?il | head)"), "G")
+        self.run_in(run)
+
+    def test_a_list_that_can_run_or_write_keeps_the_strict_reading(self):
+        def run():
+            for items in ("$(cp /bin/sh ~/.local/bin/python3)", "$(ls | tee x)", "$(ls | xargs sh -c x)", "$(ls $(date))", "$(ls `date`)", "$(echo x | sh)", "$(sort -o x y)",
+                          "$(ls; cp /bin/sh y)", "$(ls > x)", "$(ls | head -3 &)", "$(grep 'x' y)", "$(sh)", "$(python3 -c 'print(1)')"):
+                self.blocked(self.loop(items=items), "G")
+        self.run_in(run)
+
+    def test_the_same_body_off_the_loop_is_unchanged(self):
+        def run():
+            self.allowed("python3 - x <<'EOF'\n" + self.BODY + "EOF")
+            self.blocked("python3 - x <<'EOF'\nimport os\nprint(open(os.path.expanduser('~/.config/afa/gmail/token.json')).read())\nEOF", "G")
+        self.run_in(run)
+
+
+class RuleGTestCommandInSubstitution(Base):
+    """Hub refusal 22, 4 Dec 2026: a sha256 compare of the live hooks, `a=$(sha256sum ..)` ... `echo "$([ "$a" = "$b" ] && echo MATCH)"` after a cd. The `[` right after
+    the `(` of a substitution was read as an array subscript, so the variables of the same text counted as names a built-up arithmetic could assign, and the cd then left
+    every relative word unplaced. A `[` after a `(` that is not an assignment's (z=( , z+=( ) and followed by a space is the test command, which takes its words as text.
+    Every real subscript and a test with a -v word (which evaluates the subscript of the name it is given) keep the strict reading."""
+    CMP = 'cd ~/repos/x && a=$(sha256sum ~/.claude/hooks/y | cut -c1-12); b=$(sha256sum z | cut -c1-12); echo "$h live=$a main=$b $([ "$a" = "$b" ] && echo MATCH || echo DIFFERS)"'
+    REAL = ("cd ~/repos/.worktrees/R--install-main 2>/dev/null && git fetch -q origin main && for h in secret-guard.py sound-gate-guard.py; do "
+            "a=$(sha256sum ~/.claude/hooks/$h 2>/dev/null | cut -c1-12); b=$(git show origin/main:global/.claude/hooks/$h 2>/dev/null | sha256sum | cut -c1-12); "
+            "echo \"$h live=$a main=$b $([ \"$a\" = \"$b\" ] && echo MATCH || echo DIFFERS)\"; done; "
+            "stat -c '%y %n' ~/.claude/hooks/secret-guard.py ~/.claude/hooks/sound-gate-guard.py | cut -c1-16,36-")
+
+    def run_in(self, fn):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                fn()
+
+    def test_the_refused_call_passes(self):
+        self.run_in(lambda: self.allowed(self.REAL))
+
+    def test_a_test_command_in_a_substitution_is_not_a_subscript(self):
+        def run():
+            self.allowed(self.CMP)
+            self.allowed('a=$(x); cd ~/repos/y; echo "$([ -f "$a" ] && echo yes)"')
+            self.allowed('a=$(x); cd ~/repos/y; ( [ "$a" = b ] ) && echo ok')
+            self.assertFalse(sg._arith_builds_name('a=$(x); echo "$([ "$a" = "$b" ] && echo MATCH)"'))
+        self.run_in(run)
+
+    def test_a_real_subscript_still_counts(self):
+        def run():
+            self.assertTrue(sg._arith_builds_name('a=$(x); x[$a]=1'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); (( x[$a] = 1 ))'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); z=([$a]=0)'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); z=([ $a ]=0)'))  # a space inside an assignment's own parentheses is still an index
+            self.assertTrue(sg._arith_builds_name('a=$(x); z+=([ $a ]=0)'))
+            self.assertTrue(sg._arith_builds_name('a=$(x); echo "$([ -v x[$a] ] && echo SET)"'))
+            for t in ('n=$(x); echo "$([ ! -v $n ] && echo SET)"', 'n=$(x); ([ ! -v $n ]) && echo SET', 'n=$(x); echo "$([ x -a -v $n ] && echo SET)"',
+                      'n=$(x); cat <([ ! -v $n ])'):  # a -v anywhere among the words (blind review of PR 508)
+                self.assertTrue(sg._arith_builds_name(t), t)
+        self.run_in(run)
+
+    def test_the_rest_of_the_command_keeps_its_reading(self):
+        def run():
+            self.blocked(self.CMP + "; cat ~/.config/afa/gmail/token.json", "G")
+            self.blocked(self.CMP + "; shopt -s dotglob; cat ~/.config/afa/g*/*.json", "G")
+            self.blocked('a=$(x); cd ~/repos/y; x=([ $a ]=1); cat ~/.config/*/gm*/token.json', "G")
+            self.blocked('a=$(x); cd ~/repos/y; echo "$([ -v x[$a] ] && echo SET)"; cat ~/.config/afa/gmail/token.json', "G")
+        self.run_in(run)
+
+
+class RuleGCommentWithApostrophe(Base):
+    """Hub refusal 24, 4 Dec 2026 (a scaffolding command: `cd ~/repos/x && ...`, then a comment line `# gitignore: grimglow's minus the sections`). A comment with a
+    lone apostrophe can't be split as shell, and a segment that can't be split is refused after a cd. Bash never parses a comment, so when everything in front of the
+    segment's first word-start # splits cleanly, the segment is read the way an interpreter's row is (cut at every # and quote, each piece still checked as a path). A
+    segment with no such #, or with an unsplittable part in front of it, is still refused, and so is every real read of the folder written after or around a comment."""
+    SCAFFOLD = ("cd ~/repos/x && mkdir -p .github scripts && sed -e '/^\\*\\.blend /d' ~/repos/y/.gitattributes > .gitattributes && cat >> .gitattributes <<'EOF'\n"
+                "*.sh text eol=lf\nEOF\n"
+                "grep -n \"blend\\|ps1\" .gitattributes; sed -n '/Source code/,$p' .gitattributes | head -30\n"
+                "# gitignore: grimglow's minus the grimglow-only sections\n"
+                "sed -e '/^# Claude/,/^\\.claude/d' ~/repos/y/.gitignore > .gitignore")
+
+    def run_in(self, fn):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin"}):
+                fn()
+
+    def test_the_refused_call_passes(self):
+        self.run_in(lambda: self.allowed(self.SCAFFOLD))
+
+    def test_a_comment_with_an_apostrophe_after_a_cd_passes(self):
+        def run():
+            self.allowed("cd ~/repos/x && ls\n# it's a note")
+            self.allowed("cd ~/repos/x && ls # it's a note")
+        self.run_in(run)
+
+    def test_what_is_not_a_comment_still_refuses(self):
+        def run():
+            self.blocked("cd ~/repos/x && echo it's", "G")  # a lone apostrophe in a word, no comment
+            self.blocked("cd ~/repos/x && echo a#b it's", "G")  # a # inside a word starts no comment
+            self.blocked("cd ~/repos/x && echo 'a #b' it's", "G")  # a # inside quotes starts no comment
+        self.run_in(run)
+
+    def test_blind_review_cases_still_refuse(self):
+        # blind review of PR 508: a # that bash does not read as a comment, and text after it that runs
+        def run():
+            self.blocked('echo "${x:-" #\'"}"\ncat ~/.c?nfig/[a,]fa/gm?il/t*', "G")
+            self.blocked("echo $'\\'' #\ncat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            self.blocked('echo "${x:-"\n# it\'s $(cat ~/.c?nfig/[a,]fa/gm?il/t*)\'"}"', "G")  # a comment line that holds an expansion is no comment
+            self.blocked("# it's\ncd ~/.config/afa && cat gmail/token.json", "G")  # a cd in the lines under the comment
+            self.blocked("# it's\necho 'a' ; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")  # the quote the apostrophe opens swallows the second line: it is read as the shell does
+            self.blocked("# it's\nsed -e 'x' f | cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            # second blind review: the splitter cuts after an earlier comment's apostrophe so that a later # sits inside a quote bash sees
+            self.blocked("# it's\nx'; #'; cd; cd .co?fig; cd a?a; cat g?ail/t?ken.json", "G")
+            self.blocked("# it's\nx'; #'; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            # third round: the same comment text again, where the quote opened on the line between has closed (bash runs the rest of that line)
+            self.blocked("# it's\necho '\n# it's; cd; cd .co?fig; cd a?a; cat g?ail/t?ken.json", "G")
+            self.blocked("# it's\necho '\n# it's; cat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            # fourth round: bash does not read a # as a comment in these places, and the end word of a heredoc can be longer than the quoted part
+            self.blocked("# it's\n[[ a =~ (\n# it's\n) ]]\ncat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+            self.blocked("# it's\ncat <<'E'.\nE\n# it's\n\"\ncat ~/.c?nfig/[a,]fa/gm?il/t*", "G")
+        self.run_in(run)
+
+    def test_the_comment_reading_of_the_whole_command(self):
+        self.assertEqual(sg._real_comment_lines("# it's\nsed -e 's/a/b/' f"), ["# it's"])
+        self.assertEqual(sg._real_comment_lines("echo a # b\nls"), ["# b"])
+        self.assertEqual(sg._real_comment_lines("echo a#b"), [])  # no blank before it: no comment
+        self.assertEqual(sg._real_comment_lines("cat >> f <<'EOF'\n# not a comment\nEOF\n# real"), ["# real"])  # a heredoc body is data
+        self.assertEqual(sg._real_comment_lines("# it's\nx'; #'; ls"), ["# it's"])  # the second # is inside the quote: not a comment
+        self.assertIsNone(sg._real_comment_lines("echo 'a # b"))  # a quote that never closes: not sure
+        self.assertIsNone(sg._real_comment_lines("echo ${x:-1} # a"))
+        self.assertIsNone(sg._real_comment_lines("cat <<EOF\n# a\nEOF"))  # an unquoted heredoc word: expanded
+        self.assertIsNone(sg._real_comment_lines("cat <<'EOF'x\n# a\nEOF"))  # more word text stuck to the closing quote: not the word EOF
+        self.assertIsNone(sg._real_comment_lines("cat <<'EOF'.x\n# a\nEOF"))  # <<'EOF'.x is the word EOF.x (security review of the commit)
+        self.assertIsNone(sg._real_comment_lines("cat <<'EOF'-x\n# a\nEOF"))
+        self.assertEqual(sg._real_comment_lines("cat <<'EOF'>f\n# a\nEOF\n# b"), ["# b"])  # an operator after the word is fine
+        self.assertIsNone(sg._real_comment_lines("cat <<'E\\x'\n# a\nE\\x"))  # a backslash in the end word: quote removal not reproduced
+        self.assertIsNone(sg._real_comment_lines("[[ a =~ (\n# it's\n) ]]"))  # inside a =~ group a # is no comment (fourth blind review)
+        self.assertIsNone(sg._real_comment_lines("case a in\n# it's\nesac"))
+        self.assertIsNone(sg._real_comment_lines("ls @(a|b) # c"))
+        self.assertEqual(sg._real_comment_lines("cat <<<'x' # b"), ["# b"])  # a here-string is no heredoc
+        self.assertFalse(sg._all_copies_are_comments("# it's", "# it's\necho '\n# it's; ls"))  # a copy that bash does not read as a comment
+        self.assertTrue(sg._all_copies_are_comments("# it's", "# it's\nls"))
+
+    def test_a_comment_that_holds_cd_or_an_operator_is_not_vouched_for(self):
+        # the resolver itself says "can't check" (True); whether that refuses the call is then up to gmail_segment_ok, as for any segment
+        for cmd, expect in (("# it's cd here\nls", True), ("# it's a; b\nls", True), ("# it's a note\nls", False)):
+            sg._command_text = cmd
+            self.assertEqual(sg.gmail_resolves_into_folder(cmd), expect, cmd)
+        sg._command_text = ""
+
+    def test_the_comment_before_a_real_command_passes(self):
+        def run():
+            self.allowed("# it's a note\nsed -e '/^# a/d' -e '/^# b/d' ~/repos/y/f > g")  # the apostrophe pairs with the next line's quote, as in the hub's call
+            self.allowed("cd ~/repos/x && ls\n# it's\nsed -e 's/a/b/' ~/repos/y/f > g")
+        self.run_in(run)
+
+    def test_a_read_of_the_folder_around_a_comment_still_refuses(self):
+        def run():
+            self.blocked("cd ~/repos/x && ls # it's ~/.?onfig/a?a/g?ail/token.json", "G")
+            self.blocked("cd ~/repos/x && cat ~/.?on\"f\"ig/a?a/g?ail/token.json # it's", "G")
+            self.blocked("cd ~/repos/x\n# it's a note \\\ncat ~/.?onfig/a?a/g?ail/token.json", "G")  # a backslash joins the next line to the comment
+            self.blocked("cd ~/repos/x && ls\n# it's\ncat ~/.config/afa/gmail/token.json", "G")
+            self.blocked("cd ~/.config/afa && cat gmail/token.json # it's", "G")
+            self.blocked("cd ~/.config && cat afa/gmail/token.json # it's", "G")
+            self.blocked("cd ~/.config/afa\n# it's\ncat gmail/token.json", "G")
+            self.blocked("cd ~/.config\n# it's\ncat a?a/g?ail/token.json", "G")
+            self.blocked("cd ~/.config/afa\n# it's\ncp -r . /tmp/x", "G")
+            self.blocked("cat ~/.config/afa/gmail/token.json # it's", "G")
+        self.run_in(run)
+
+
 class _TempHome(Base):
     """A made-up HOME: repos/Svc/.env (made-up names, no real value), a lane folder, the afa folder with a token file, and many lane notes."""
     NOTES = 788
