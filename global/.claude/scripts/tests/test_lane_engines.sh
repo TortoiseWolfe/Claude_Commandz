@@ -108,7 +108,7 @@ cat >"$BIN/curl" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$CURL_CALLS"
 [ "${LOCAL_STUB_DOWN:-0}" = 1 ] && exit 7
-if [ -n "${LOCAL_STUB_TAGS:-}" ]; then printf '{"models":[%s]}' "$LOCAL_STUB_TAGS"; else printf '{"models":[{"name":"qwen3-coder:30b"},{"name":"gpt-oss:20b"}]}'; fi
+if [ -n "${LOCAL_STUB_TAGS:-}" ]; then printf '{"models":[%s]}' "$LOCAL_STUB_TAGS"; else printf '{"models":[{"name":"qwen3.5:9b"},{"name":"gpt-oss:20b"}]}'; fi
 STUB
 chmod +x "$BIN/tmux" "$BIN/sleep" "$BIN/codex" "$BIN/copilot" "$BIN/agy" "$BIN/opencode" "$BIN/curl"
 
@@ -413,14 +413,16 @@ run_lane --engine local lo-lane "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'local lane starts'
 LO_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-lo-lane"
 assert_contains "$LAST_COMMAND" 'local_lane.sh' 'local runs through its wrapper'
-assert_contains "$LAST_COMMAND" 'ollama/qwen3-coder:30b' 'a Claude alias becomes the default local model'
+assert_contains "$LAST_COMMAND" 'ollama/qwen3.5:9b' 'a Claude alias becomes the default local model'
 assert_contains "$LAST_COMMAND" "$(printf %q "$LO_HAND/prompt.md")" 'the local prompt is a file the wrapper reads at run time'
 assert_not_contains "$LAST_COMMAND" 'touch injected' 'the local prompt is not interpolated into the shell command'
 assert_not_contains "$LAST_COMMAND" 'API_KEY' 'no key variable is named in the local command'
-assert_contains "$(cat "$LO_HAND/out.log")" 'local: model ollama/qwen3-coder:30b on http://127.0.0.1:11434' 'the wrapper says which model and server ran'
+assert_contains "$(cat "$LO_HAND/out.log")" 'local: model ollama/qwen3.5:9b on http://127.0.0.1:11434' 'the wrapper says which model and server ran'
 assert_contains "$(cat "$LO_HAND/out.log")" 'exit 0' 'local exit code is recorded in out.log'
+# 4 Dec 2026: the engine wrote no report.md and exited 0, so lane_fail_report.py (now run on every exit) gives the watcher a line 1 to wake on.
+assert_contains "$(head -1 "$LO_HAND/report.md")" 'DONE local exit 0, HEAD ' 'a local lane that exits 0 with no report still leaves a DONE line 1'
 assert_contains "$(cat "$TMP/curl-calls")" 'http://127.0.0.1:11434/api/tags' 'the server is asked what it holds before OpenCode starts'
-assert_contains "$(cat "$TMP/opencode-calls")" "ollama/qwen3-coder:30b $LO_HAND/opencode.json" 'opencode is called with the local model and the lane-folder config'
+assert_contains "$(cat "$TMP/opencode-calls")" "ollama/qwen3.5:9b $LO_HAND/opencode.json" 'opencode is called with the local model and the lane-folder config'
 LO_CONF="$(cat "$LO_HAND/opencode.json")"
 assert_contains "$LO_CONF" '"baseURL": "http://127.0.0.1:11434/v1"' 'the local config points at the local server'
 assert_contains "$LO_CONF" '"enabled_providers"' 'only the ollama provider is enabled'
@@ -467,7 +469,7 @@ assert_contains "$LO_DOWN" 'exit 69' 'a missing server exits 69'
 [ ! -s "$TMP/opencode-calls" ] || fail 'opencode must not start when the local server is down'
 LOCAL_STUB_TAGS='{"name":"gpt-oss:20b"}' run_lane --engine local lo-nomodel "$REPO" sonnet "$PROMPT"
 LO_NM="$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-lo-nomodel/out.log")"
-assert_contains "$LO_NM" 'local: model qwen3-coder:30b is not on the server' 'a model that is not pulled is named'
+assert_contains "$LO_NM" 'local: model qwen3.5:9b is not on the server' 'a model that is not pulled is named'
 assert_contains "$LO_NM" 'exit 69' 'a missing model exits 69'
 [ ! -s "$TMP/opencode-calls" ] || fail 'opencode must not start when the model is not pulled'
 # The wrapper talks only to this machine.
