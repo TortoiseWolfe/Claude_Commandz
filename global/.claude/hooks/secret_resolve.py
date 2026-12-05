@@ -794,6 +794,12 @@ _LONG = re.compile(r"--[A-Za-z][A-Za-z0-9-]*(=.*)?$", re.S)
 _DENY_LONG = {"output", "compress-program", "files0-from", "temporary-directory", "tmpdir", "exec-path", "upload-pack", "receive-pack", "ext-diff",
               "textconv", "open-files-in-pager", "git-dir", "work-tree", "config-env", "exec", "dereference-recursive", "directories", "in-place"}
 
+def _long_is(base, names):
+    """getopt_long takes any unambiguous start of a long option for the whole name (--rec for --recursive), so a long option counts as one of names when it is
+    the name or the start of one (security review of PR 518, 5 Dec 2026). Too wide a match only refuses more."""
+    return bool(base) and any(n.startswith(base) for n in names)
+
+
 DATA_CMDS = {"echo", "printf", "true", "false", ":", "sleep", "exit", "tr", "basename", "dirname", "seq", "uname", "whoami", "id", "hostname", "pwd", "wait"}
 LOOSE_CMDS = {"date", "which", "mktemp"}
 
@@ -921,9 +927,9 @@ def _cmd_reader(name, args, ctx, cmd):
                 recursive = True
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
-            if base in _DENY_LONG or allow is not None:
+            if _long_is(base, _DENY_LONG) or allow is not None:
                 raise Bail("a long option of %s the module does not read: %s" % (name, lit))
-            if base in rec_long:
+            if _long_is(base, rec_long):
                 recursive = True
             if val:
                 _loose_paths(_lit_word(val), ctx, why=name + " option value")
@@ -969,6 +975,14 @@ def _word_text(word, ctx):
     return s
 
 
+# grep long options read by their whole name: switches that take no value, and options whose value (always given with =) is data, never a path
+_GREP_LONG_FLAG = {"ignore-case", "no-ignore-case", "invert-match", "word-regexp", "line-regexp", "count", "files-with-matches", "files-without-match",
+                   "line-number", "no-filename", "with-filename", "only-matching", "quiet", "silent", "no-messages", "fixed-strings", "extended-regexp",
+                   "perl-regexp", "basic-regexp", "null", "text", "initial-tab", "byte-offset", "line-buffered", "null-data", "color", "colour", "no-group-separator"}
+_GREP_LONG_VALUE = {"include", "exclude", "exclude-dir", "context", "after-context", "before-context", "max-count", "label",
+                    "group-separator", "binary-files"}
+
+
 def _split_hazard(word, ctx):
     """An unquoted variable whose value holds a space or a glob character is split into several words by the shell, so the word is not one word here."""
     for kind, val, quoted in word.parts:
@@ -1008,7 +1022,7 @@ def _cmd_grep(name, args, ctx):
         if lit == "--":
             break
         text = _word_text(w, ctx)
-        if lit is not None and lit.startswith(("--regexp", "--file")):
+        if lit is not None and lit.startswith("--") and _long_is(lit[2:].partition("=")[0], ("regexp", "file")):
             has_pattern_option = True
         elif text.startswith("-") and not text.startswith("--"):
             for ch in re.match(r"-([A-Za-z0-9]*)", text).group(1):
@@ -1042,11 +1056,11 @@ def _cmd_grep(name, args, ctx):
                 pattern_seen = True
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
-            if base in _DENY_LONG:
-                raise Bail("a long option of grep the module does not read: %s" % lit)
+            # Only the long options named here are read, by their whole name: getopt_long also takes the start of a name (--rec, --regex), and a value
+            # option given without = takes the next word, whatever it looks like; neither is read (fresh blind review of PR 518, 5 Dec 2026)
             if base == "recursive":
                 recursive = True
-            if base in ("regexp",):
+            elif base == "regexp":
                 pattern_seen = True
                 if not val:
                     expect_pattern = True
@@ -1054,8 +1068,11 @@ def _cmd_grep(name, args, ctx):
                 pattern_seen = True
                 if val:
                     _loose_paths(_lit_word(val), ctx, why="grep --file")
-            elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
-                _loose_paths(_lit_word(val), ctx, why="grep option value")
+            elif base in _GREP_LONG_VALUE:
+                if not val:
+                    raise Bail("grep --%s without = takes the next word as its value: not read" % base)
+            elif base not in _GREP_LONG_FLAG:
+                raise Bail("a long option of grep the module does not read: %s" % lit)
         else:
             if not dd:
                 _split_hazard(w, ctx)
@@ -1167,7 +1184,7 @@ def _cmd_git(args, ctx, cmd):
                 skip = True  # -m MESSAGE (or -C COMMIT): data, never searched
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
-            if base in _DENY_LONG:
+            if _long_is(base, _DENY_LONG):
                 raise Bail("a long option of git the module does not read: %s" % lit)
             if base in GIT_DATA_LONG:
                 skip = not val
