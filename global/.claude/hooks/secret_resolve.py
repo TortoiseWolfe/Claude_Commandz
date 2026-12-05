@@ -743,9 +743,10 @@ _OPT_RUN = re.compile(r"-([A-Za-z0-9]*)")
 
 def _stuck_rests(text):
     """Every text a short option may take as its value when the value is stuck on: for -uf/path the texts uf/path, f/path and /path (the text after each
-    letter of the run of option letters, and after the run). A plain flag word (-n5, -la) and a long option have none. A getopt program reads any of
-    them as a file, so each is judged as a path as well as the whole word (blind re-review of PR 518, 5 Dec 2026: -uf$HOME/.., -qF$HOME/.., -nf$HOME/..)."""
-    if not text.startswith("-") or text.startswith("--") or re.fullmatch(r"-[A-Za-z0-9]*", text):
+    letter of the run of option letters, and after the run). A long option has none. A word of letters and digits only (-ftok, -n5) has them too: -ftok is
+    the option f with the value tok, and tok may be a link to the token. A getopt program reads any of them as a file, so each is judged as a path as well
+    as the whole word; a text that is no path into the folder costs nothing (blind re-review of PR 518, 5 Dec 2026: -uf$HOME/.., -qF$HOME/.., -nf$HOME/..)."""
+    if not text.startswith("-") or text.startswith("--"):
         return []
     run = _OPT_RUN.match(text).end()
     return [text[k:] for k in range(1, run + 1) if text[k:]]
@@ -921,6 +922,7 @@ def _cmd_reader(name, args, ctx, cmd):
             dd = True
         elif kind == "short":
             letters = lit[1:]
+            _loose_paths(w, ctx, why=name + " option letters")  # diff -Xtok: tok is a file the program reads
             if allow is not None and any(ch not in allow for ch in letters if not ch.isdigit()) or any(ch in deny for ch in letters):
                 raise Bail("an option of %s the module does not read: %s" % (name, lit))
             if any(ch in rec_letters for ch in letters):
@@ -1043,6 +1045,7 @@ def _cmd_grep(name, args, ctx):
             dd = True
         elif kind == "short":
             letters = lit[1:]
+            _loose_paths(w, ctx, why="grep option letters")  # -ftok: tok is the pattern file
             if "R" in letters or "d" in letters:
                 raise Bail("grep -R or -d is not read")
             if "r" in letters:
@@ -1180,6 +1183,7 @@ def _cmd_git(args, ctx, cmd):
         if kind == "dd":
             dd = True
         elif kind == "short":
+            _loose_paths(w, ctx, why="git option letters")  # -Ftok: the text after a letter may be a file (a link to the token is no letter run)
             if sub in GIT_MESSAGE_SUBS and (lit.endswith("m") or (lit.endswith("C") and sub == "commit")):
                 skip = True  # -m MESSAGE (or -C COMMIT): data, never searched
         elif kind == "long":
@@ -1217,6 +1221,7 @@ def _cmd_gh(args, ctx, cmd):
         if kind == "dd":
             dd = True
         elif kind == "short":
+            _loose_paths(w, ctx, why="gh option letters")
             if lit[-1] in GH_DATA_LETTERS:
                 skip = True
         elif kind == "long":
