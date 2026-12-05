@@ -6982,6 +6982,32 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
             with self.subTest(cmd):
                 self.assertFalse(sg._note_could_run(cmd))
 
+    def test_the_hook_file_adds_no_word_the_installer_reads_as_a_scrub(self):
+        # 5 Dec 2026: a constant named _NOTE_PLACEHOLDER (PR 520) made install_docker_first_guard.py call the new secret-guard.py "a scrubbed copy" and skip it, while it printed PASS.
+        # The installer counts these words (PLACEHOLDER_RE there); the two lines that already name them (the PLACEHOLDER pattern for sample values) are the whole of what the file may hold.
+        text = open(sg.__file__, encoding="utf-8").read()
+        found = {}
+        for m in re.finditer(r"@example\.(?:com|org|net)|REDACTED|<redacted|PLACEHOLDER", text, re.I):
+            found[m.group(0).lower()] = found.get(m.group(0).lower(), 0) + 1
+        self.assertEqual(found, {"placeholder": 3, "redacted": 2}, "a new use of one of these words in secret-guard.py makes the installer skip the file as a scrubbed copy: rename it")
+
+    def test_the_list_reads_quotes_as_bash_does(self):
+        # wall-false-31: an ordinary commit message has (#60) and <noreply@anthropic.com> in double quotes, which are plain text there
+        plain = ("git commit -q -m \"fix(ci): load rules (extend useDefault) (#60)\" -m \"Co-Authored-By: C <noreply@anthropic.com>\" && git push -q",
+                 "git commit -m 'a $(b) `c` <d> (e)' -m \"$(cat)\"", "git commit -m \"a \\$(b) \\`c\\`\" -m \"$(cat)\"", "git log --oneline -5 2>&1 | head -20",
+                 "git commit -m \"fix #60\" -m \"$(cat)\"", "git commit -m 'a #b' -m \"$(cat)\"", "git commit -m a#b -m \"$(cat)\"")  # a # inside quotes or in the middle of a word is no comment
+        for cmd in plain:
+            with self.subTest(cmd):
+                self.assertFalse(sg._note_could_run(cmd))
+        runs = ("git commit -m \"a $(echo x)\" -m \"$(cat)\"", "git commit -m \"a `echo x`\" -m \"$(cat)\"", "git commit -m \"a $X\" -m \"$(cat)\"", "git commit -m \"a\" (true)",
+                "git commit -m a <(true) -m \"$(cat)\"", "git commit -m a > f -m \"$(cat)\"", "git commit -m \"a (b)", "git commit -m 'a", "git commit -m \"a\"$(echo x)",
+                # third review of PR 521: a backslash before the note's own $(cat) covers nothing after it; a comment hides what follows its apostrophe
+                "git commit -m \"\\$(cat)$(echo x)\"", "git commit -m \"\\$(cat)\\$(cat)$(echo x)\"", "git commit -m a # it's\ngit commit -m \"$(echo x)\" 'b",
+                "git commit -m a # it's", "git commit -m \"$(cat)\" #x")
+        for cmd in runs:
+            with self.subTest(cmd):
+                self.assertTrue(sg._note_could_run(cmd))
+
     def test_a_note_that_names_the_token_folder_beside_a_file_name_stays_refused(self):
         for label, body in (("the folder in full", "`.gitleaks.toml` x; cat @FH@/.config/afa/gmail/token.json"),
                             ("a tilde word", "`.gitleaks.toml` x; cat ~/.config/afa/gmail/token.json")):
