@@ -115,5 +115,45 @@ class CheckTests(Base):
         self.assertRegex(self.last(out), r"^CORPUS PASS \d+ cases$")
 
 
+class LockedWallTests(Base):
+    """--locked-wall DIR runs the wall hook from an installed folder; the cases in locked-kernel.txt are then expected to be ALLOWED (the kernel refuses them).
+    A plain folder that is not really locked is refused by the wall's own text check, so the checker must say the lock did not hold. The real, root-owned
+    folder is proved in Docker by run_wall_lock_docker.sh (CORPUS PASS with --locked-wall)."""
+
+    def wall_copy(self):
+        d = Path(self._t.name) / "installed-wall"
+        d.mkdir()
+        for name in ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "wall_cleanup.py"):
+            shutil.copy2(self.root / "no-ai-wall" / name, d / name)
+        shutil.copy2(REAL_ROOT / "hooks" / "secret_resolve.py", d / "secret_resolve.py")
+        return d
+
+    def run_locked(self, d):
+        r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--root", str(self.root), "--locked-wall", str(d)], capture_output=True, text=True, timeout=600)
+        return r.returncode, r.stdout
+
+    def test_the_kernel_list_names_cases_that_exist(self):
+        ids = {json.loads(p.read_text(encoding="utf-8"))["id"] for p in (self.corpus / "cases").glob("*.json")}
+        listed = [ln.strip() for ln in (self.corpus / "locked-kernel.txt").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertTrue(listed)
+        for cid in listed:
+            self.assertIn(cid, ids)
+
+    def test_a_wall_folder_that_is_not_really_locked_fails_the_kernel_cases_naming_them(self):
+        code, out = self.run_locked(self.wall_copy())
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"CORPUS FAIL wall-direct: the OS lock leaves this to the kernel, yet wall refused it")
+
+    def test_without_the_flag_the_kernel_list_changes_nothing(self):
+        code, out = run(self.root)
+        self.assertEqual(code, 0, out)
+
+    def test_a_missing_kernel_list_means_no_case_is_left_to_the_kernel(self):
+        (self.corpus / "locked-kernel.txt").unlink()
+        code, out = self.run_locked(self.wall_copy())
+        self.assertEqual(code, 0, out)
+        self.assertRegex(self.last(out), r"^CORPUS PASS \d+ cases$")
+
+
 if __name__ == "__main__":
     unittest.main()

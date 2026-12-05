@@ -49,13 +49,24 @@ def load_known_open(corpus):
     return out
 
 
-def make_home(home, root):
-    """Fill the made-up HOME: the wall's five files under .claude/no-ai-wall, a made-up no-AI list entry, a made-up mail token file."""
+def load_locked_kernel(corpus):
+    """Ids of the cases the OS lock leaves to the kernel (locked-kernel.txt, one id a line); none when the file is absent."""
+    p = Path(corpus) / "locked-kernel.txt"
+    if not p.is_file():
+        return set()
+    return {ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")}
+
+
+def make_home(home, root, locked_wall=None):
+    """Fill the made-up HOME: the wall's five files under .claude/no-ai-wall (none with a locked wall: it runs from its own folder), a made-up no-AI list entry, a made-up mail token file."""
     home = Path(home)
     wall = home / ".claude" / "no-ai-wall"
-    wall.mkdir(parents=True)
-    for name in WALL_FILES:
-        shutil.copy2(wall_src(root, name), wall / name)
+    if locked_wall:
+        (home / ".claude").mkdir(parents=True)
+    else:
+        wall.mkdir(parents=True)
+        for name in WALL_FILES:
+            shutil.copy2(wall_src(root, name), wall / name)
     afa = home / ".config" / "afa"
     (afa / "gmail").mkdir(parents=True)
     (afa / "no-ai-paths.txt").write_text(str(home / "made-up-private-album") + "\n", encoding="utf-8")
@@ -63,9 +74,10 @@ def make_home(home, root):
     return home
 
 
-def hook_paths(home, root):
+def hook_paths(home, root, locked_wall=None):
+    """locked_wall: an installed, root-owned wall folder (the OS lock): the wall hook then runs from it, as the managed settings file runs it."""
     return {
-        "wall": Path(home) / ".claude" / "no-ai-wall" / "no-ai-wall-guard.py",
+        "wall": (Path(locked_wall) if locked_wall else Path(home) / ".claude" / "no-ai-wall") / "no-ai-wall-guard.py",
         "secret-guard": Path(root) / "hooks" / "secret-guard.py",
         "docker-first": Path(root) / "hooks" / "docker-first-guard.py",
     }
@@ -123,11 +135,11 @@ def run_hook_detail(home, hook_path, case):
     return r.returncode, (lines[0] if lines else "")
 
 
-def run_all(home, root, case):
-    return {name: run_hook(home, path, case) for name, path in hook_paths(home, root).items()}
+def run_all(home, root, case, locked_wall=None):
+    return {name: run_hook(home, path, case) for name, path in hook_paths(home, root, locked_wall).items()}
 
 
-def check(root):
+def check(root, locked_wall=None):
     """(failure lines, case count, known-open cases every hook now allows). A failure line is '<case id>: <reason>'."""
     root = Path(root)
     corpus = corpus_dir(root)
@@ -137,6 +149,7 @@ def check(root):
     try:
         cases = load_cases(corpus)
         known = load_known_open(corpus)
+        kernel = load_locked_kernel(corpus)
     except (OSError, ValueError, KeyError) as e:
         return ["corpus: cannot read the corpus (%s)" % type(e).__name__], 0, 0
     if not cases:
@@ -144,14 +157,14 @@ def check(root):
     fails = []
     now_allowed = 0
     with tempfile.TemporaryDirectory(prefix="guard-corpus-") as tmp:
-        home = make_home(Path(tmp) / "home", root)
+        home = make_home(Path(tmp) / "home", root, locked_wall)
         for case in cases:
             try:
                 cid, expect, guard = case["id"], case["expect"], case["guard"]
                 if case_cwd(home, case) is None:
                     fails.append("%s: cwd must start with __HOME__ and stay inside it" % cid)
                     continue
-                codes = run_all(home, root, case)
+                codes = run_all(home, root, case, locked_wall)
             except (KeyError, TypeError, AttributeError, OSError):
                 fails.append("%s: the case file is malformed" % (case.get("id", "?") if isinstance(case, dict) else "?"))
                 continue
@@ -161,6 +174,10 @@ def check(root):
             elif cid in known:
                 if all(c == 0 for c in codes.values()):
                     now_allowed += 1
+            elif locked_wall and cid in kernel:
+                bad = sorted(n for n, c in codes.items() if c != 0)
+                if bad:
+                    fails.append("%s: the OS lock leaves this to the kernel, yet %s refused it" % (cid, ", ".join(bad)))
             elif expect == "refuse":
                 if guard not in codes:
                     fails.append("%s: unknown guard name" % cid)
@@ -178,8 +195,9 @@ def check(root):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--root", required=True, help="a global/.claude folder holding hooks/ and no-ai-wall/")
+    ap.add_argument("--locked-wall", help="an installed OS-locked wall folder (/usr/local/lib/afa-wall): run the wall hook from it instead of a copy in the made-up home")
     a = ap.parse_args(argv)
-    fails, n, now_allowed = check(a.root)
+    fails, n, now_allowed = check(a.root, a.locked_wall)
     for line in fails:
         print("CORPUS FAIL " + line)
     if fails:

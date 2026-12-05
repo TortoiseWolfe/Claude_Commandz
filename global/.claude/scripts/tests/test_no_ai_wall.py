@@ -11,6 +11,7 @@ never called a sandbox. The same two sentences belong in the first lines of the 
 """
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,9 +25,27 @@ sys.path.insert(0, SCRIPTS)
 import no_ai_wall as w  # noqa: E402
 
 
+_W_AFTER_NON_LETTER = re.compile(r"(?<![A-Za-z_])[wW]")
+
+
+def wall_test_dir():
+    """A temp folder whose path the wall cannot misread as a sed `w FILE` command.
+
+    The wall reads a `w` that follows a digit, `-` or `.` as sed's write command, so `sed 'r /tmp/tmp3wkq9x/home/.claude/settings.json'` is refused when the
+    random name has a digit before a w. About 1 test run in 10 drew such a name and one test failed (5 Dec 2026, PR 510: test_finding3_a_sed_script_that_reads_or_writes_a_file_is_not_blanked;
+    reproduced for TMPDIR=/tmp/a1w, /tmp/a-w and /tmp/a.w, never for /tmp/aaw). The wall keeps refusing such a path (a false refusal is the safe side); the tests draw another name.
+    A temp folder root that itself holds such a w (for example /home/runner/work/_temp) can never pass, so after 50 draws the last one is used."""
+    for _ in range(50):
+        d = tempfile.TemporaryDirectory()
+        if not _W_AFTER_NON_LETTER.search(os.path.realpath(d.name)):
+            return d
+        d.cleanup()
+    return tempfile.TemporaryDirectory()
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = wall_test_dir()
         self.tmp = os.path.realpath(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
         self.home = os.path.join(self.tmp, "home")
@@ -1803,6 +1822,41 @@ class WideReadingTests(Fixture):
                                ("echo (a)", True), ("echo $(a)", True), ("echo `a`", False), ("(echo a)", True), ("echo 'a' (b)", True),
                                ("echo \"a\" ; (b)", True), ("echo # (a)", True), ("echo \"unclosed (", True)):
             self.assertEqual(w._has_unquoted_paren(text), expected, text)
+
+
+class WallTestFolderName(Fixture):
+    """The random temp folder name was a flake: a `w` after a digit, `-` or `.` in the path reads as sed's `w FILE` command (5 Dec 2026, PR 510)."""
+
+    def answer_for_a_home_under(self, name):
+        home = os.path.join(self.tmp, name, "home")
+        state = os.path.join(home, ".claude", "state")
+        coop = os.path.join(state, "lanes", "2026-11-30-coopwork")
+        rule = os.path.join(state, "lanes", "2026-11-27-rule-g")
+        for d in (coop, rule):
+            os.makedirs(d, exist_ok=True)
+        os.environ["HOME"] = home
+        self.paths(coop)
+        os.makedirs(w.wall_dir(), exist_ok=True)
+        for f in w._WALL_FILES:
+            with open(os.path.join(w.wall_dir(), f), "w") as fh:
+                fh.write("x")
+        cmd = "sed 'r %s/.claude/settings.json' x.txt" % home
+        return w.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": rule}, w.load_paths())
+
+    def test_a_w_after_a_digit_in_the_path_is_refused_and_after_a_letter_is_not(self):
+        # Fixture already draws a temp folder clear of such a w; "a1w" and "aaw" are the two names compared.
+        self.assertIsNotNone(self.answer_for_a_home_under("a1w"))
+        self.assertIsNone(self.answer_for_a_home_under("aaw"))
+
+    def test_the_fixture_folder_never_holds_a_w_after_a_non_letter(self):
+        if _W_AFTER_NON_LETTER.search(os.path.realpath(tempfile.gettempdir())):
+            patch = mock.patch.object(tempfile, "tempdir", "/tmp")  # a temp root with such a w of its own (a runner's work folder) can never pass
+            patch.start()
+            self.addCleanup(patch.stop)
+        for _ in range(200):
+            d = wall_test_dir()
+            self.addCleanup(d.cleanup)
+            self.assertIsNone(_W_AFTER_NON_LETTER.search(os.path.realpath(d.name)), d.name)
 
 
 if __name__ == "__main__":

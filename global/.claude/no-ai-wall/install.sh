@@ -61,6 +61,9 @@ fail_after() {  # a problem after the first change: run the undo, then say so
 }
 
 [ -n "${HOME:-}" ] || no_change "HOME is not set"
+# A machine with the OS lock keeps the wall in a root-owned folder; this script would put a second, session-writable copy back in ~/.claude/no-ai-wall.
+LOCKED="${WALL_LOCKED_DIR:-/usr/local/lib/afa-wall}"  # the variable is for tests; a person runs this script
+[ -e "$LOCKED/no_ai_wall.py" ] && no_change "the wall is under the OS lock ($LOCKED); update it with: sudo python3 -I install_wall_lock.py --commit <commit> --apply (README.md, Installing the no-AI wall)"
 WITH_TOOLING=0
 if [ "${1:-}" = "--with-tooling" ]; then WITH_TOOLING=1; shift; fi
 [ $# -eq 1 ] || no_change "usage: install.sh [--with-tooling] <commit>"
