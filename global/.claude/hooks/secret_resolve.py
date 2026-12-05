@@ -993,7 +993,9 @@ def _split_hazard(word, ctx):
     for kind, val, quoted in word.parts:
         if kind == "var" and not quoted:
             v = ctx.value(val)
-            if v is not UNKNOWN and (re.search(r"\s", v) or _glob.has_magic(v)):
+            if v is UNKNOWN:
+                raise Bail("an unquoted variable (%s) whose value is not known here may split into several words" % val)  # security review of PR 518: a value from outside the command
+            if re.search(r"\s", v) or _glob.has_magic(v):
                 raise Bail("a variable (%s) that would be split or globbed" % val)
 
 

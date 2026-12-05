@@ -214,6 +214,12 @@ class NotProved(FakeHome):
             ok, why = sr.allow_proof(cmd, cwd=self.repo)
             self.assertFalse(ok, cmd)
         self.proved('P="x y"; grep -e "$P" notes.md')  # quoted, it is one word
+        # automatic security review of PR 518: an unquoted variable set outside the command is just as free to hold a space
+        for cmd in ("grep -re $OUTSIDE_PATTERN notes.md", "grep $OUTSIDE_PATTERN notes.md", "gh issue comment 1 $OUTSIDE_ARGS"):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+            self.assertIn("not known here", why)
+        self.proved('grep -e "$OUTSIDE_PATTERN" notes.md')
 
     def test_a_very_long_run_of_option_letters_is_refused_before_any_globbing(self):
         ok, why = sr.allow_proof("date -" + "a" * 5000 + "f", cwd=self.repo)
@@ -228,7 +234,7 @@ class NotProved(FakeHome):
         self.not_proved("O=-f; A=gm; grep $O$HOME/.config/afa/${A}ail/token.json notes.md")  # the split spelling the blind review gave
         ok, why = sr.allow_proof("grep $O x notes.md", cwd=self.repo)  # an unknown first word may be an option: no proof
         self.assertFalse(ok)
-        self.assertIn("may be an option", why)
+        self.assertIn("not known here", why)  # the unknown-variable check speaks first, since the word could split as well as be an option
         self.proved("O=-n; grep $O x notes.md")  # a known plain flag is fine
         self.proved("O=-n; grep x $O notes.md")
         self.proved("grep -n5 x notes.md")
