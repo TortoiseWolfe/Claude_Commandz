@@ -298,8 +298,8 @@ def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied, s
             as_user, settings_mode & 0o7777, q(settings + ".restore"), q(settings), q(os.path.join(bk, "settings.before.json"))))
     if had_old_folder:
         old = os.path.join(args.home, ".claude", "no-ai-wall")
-        lines.append("tar -C %s -cf - no-ai-wall-before | %s sh -c 'rm -rf \"$1\" \"$1.restore\" && mkdir \"$1.restore\" && tar -xf - -C \"$1.restore\" --strip-components=1 && mv -T \"$1.restore\" \"$1\"' _ %s" % (
-            q(bk), as_user, q(old)))
+        lines.append("cat %s | %s sh -c 'rm -rf \"$1\" \"$1.restore\" && mkdir \"$1.restore\" && tar -xf - -C \"$1.restore\" --strip-components=1 && mv -T \"$1.restore\" \"$1\"' _ %s" % (
+            q(os.path.join(bk, "no-ai-wall-before.tar")), as_user, q(old)))
     lines.append("echo undone")
     path = os.path.join(bk, "undo.sh")
     # root's file in root's folder (bk is 0700 under the backup root): this script runs as root, so a session must not be able to change it
@@ -494,8 +494,12 @@ def apply(args, sources):
             if w.returncode != 0:
                 raise Stop("the user's settings file could not be written")
         if had_old:
-            # root only READS the old folder (links copied as links, never followed) into root's backup; the user removes it
-            shutil.copytree(old_folder, os.path.join(bk, "no-ai-wall-before"), symlinks=True)
+            # the user packs the old folder (root never walks a path in the user's home); root stores the bytes in root's backup folder; the user removes it
+            t = run_as_user(args, ["tar", "-C", os.path.dirname(old_folder), "-cf", "-", "--", "no-ai-wall"])
+            if t.returncode != 0:
+                raise Stop("the old wall folder could not be packed for the backup")
+            with open(os.path.join(bk, "no-ai-wall-before.tar"), "wb") as fh:
+                fh.write(t.stdout)
             d = run_as_user(args, ["rm", "-rf", "--", old_folder])
             if d.returncode != 0 or os.path.lexists(old_folder):
                 raise Stop("the old wall folder could not be removed")

@@ -494,7 +494,7 @@ class Helpers(unittest.TestCase):
             self.assertIn("< %s/settings.before.json" % tmp, text)
             self.assertIn("mv -fT", text)
             self.assertIn("/x/home/.claude/settings.json", text)
-            self.assertIn("tar -C %s -cf - no-ai-wall-before | $AS" % tmp, text)
+            self.assertIn("cat %s/no-ai-wall-before.tar | $AS" % tmp, text)
             self.assertIn("/x/home/.claude/no-ai-wall", text)
             for line in text.splitlines():
                 if "/x/home/" in line:
@@ -508,7 +508,7 @@ class Helpers(unittest.TestCase):
             text2 = open(path2).read()
             self.assertIn("rm -f /x/etc/managed.json", text2)
             self.assertNotIn("lib-before", text2)
-            self.assertNotIn("no-ai-wall-before", text2)
+            self.assertNotIn("no-ai-wall-before.tar", text2)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
