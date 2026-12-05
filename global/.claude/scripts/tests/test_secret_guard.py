@@ -8117,6 +8117,14 @@ class RuleGDotenvSource(_TempHome):
         self.assertTrue(sg._feeds_shell("X='$(' bash -s $'\\'' ')'"))
         self.assertTrue(sg._feeds_shell('echo "$(sh -c \'a" b\')"'))
 
+    def test_a_for_loop_variable_in_a_curl_url_word_is_held_to_the_same_rule_as_an_assigned_one(self):
+        """Second review of PR 509: a for loop's values were never looked at, so a loop word like file: could start a curl URL word."""
+        for bad in ('for U in file: x; do curl -s "$U/etc/hosts"; done', 'for U in {file,http}:; do curl -s "$U//h/x"; done', 'for U in fil[e-e]: ; do curl -s "$U/etc/x"; done',
+                    'for U in sftp:; do curl -s "$U/h/x"; done'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        for ok in ('for U in https://a/ https://b/; do curl -s "$U/x"; done', 'for i in 1 2 {1..3}; do curl -s "https://h/$i"; done', 'for U in localhost:9000; do curl -s "$U/x"; done'):
+            self.assertTrue(sg._curl_plain(ok), ok)
+
     def test_a_dotenv_that_builds_a_file_url_from_variables_is_still_refused(self):
         """PR 509 hub review: each value passes on its own (A=file), the URL is put together in the command."""
         self._env("A=file\nC=etc\nD=passwd\n")

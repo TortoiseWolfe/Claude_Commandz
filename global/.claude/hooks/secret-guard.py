@@ -5270,6 +5270,9 @@ _CURL_VALUE_FLAGS = frozenset({"-m", "--max-time", "--connect-timeout", "-X", "-
 _CURL_URL_START = re.compile(r"(?i)(?:https?://|\$(?:\w+|\{\w+\})/)")
 
 
+_FOR_LIST = re.compile(r"(?<![\w-])for\s+[A-Za-z_]\w*\s+in\s+([^;\n]*?)\s*(?:;|\n|\bdo\b)")  # the words a for loop's variable takes
+
+
 def _curl_plain(cmd):
     """True when every curl in cmd takes only flags from _CURL_FLAGS_OK (no -T, -K, -F, -b, --config, --cert and the like, which read a file) and no word of it holds @ (the
     curl @file form) or file:, and -o only to /dev/null. Review of the 4 Dec 2026 change: curl is on the safe-command list only in this shape."""
@@ -5292,7 +5295,9 @@ def _curl_plain(cmd):
             if w.startswith("-") or (k and args[k - 1] in _CURL_VALUE_FLAGS):
                 continue
             # PR 509 hub review: a URL word starts with a literal http:// or https:// (a scheme written in pieces, fil[e-e]:// or $A:///$C$D, never passes), or with one
-            # variable and a slash ($U/api: the variable's value comes from a checked dotenv or an assignment checked below, and the slash follows it, so it cannot end a scheme).
+            # variable and a slash ($U/api). What is checked about that variable's value: a sourced dotenv (_plain_dotenv), an assignment in this command and the word list of a
+            # for loop (all three below). What is NOT checked: a value from read, from a command substitution, or from the environment the hook cannot see. Rule G and the
+            # file: and @ test on the literal words still apply to those, and the slash that follows the variable cannot end a scheme, but the value itself is not looked at here.
             # Curl expands {a,b} and [1-3] in a URL itself unless -g, so no such character is allowed in a URL word without it.
             if not _CURL_URL_START.match(w) or (not seg_globoff and re.search(r"[\[\]{}]", re.sub(r"^\$\{\w+\}", "", w))):
                 return False
@@ -5311,6 +5316,11 @@ def _curl_plain(cmd):
         v = m.group(1).strip("\"'")
         if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v):
             return False
+    for m in _FOR_LIST.finditer(cmd):  # review of PR 509: a for loop's variable takes each word of its list, so each word is held to the same rule as an assigned value
+        for w in re.sub(r"\{\d+\.\.\d+\}", " ", m.group(1)).split():
+            v = w.strip("\"'")
+            if re.search(r"[\[\]{}]", v) or (re.match(r"[A-Za-z][A-Za-z0-9+.-]*:(?!\d)", v) and not re.match(r"(?i)https?:", v)):
+                return False
     return True
 
 
