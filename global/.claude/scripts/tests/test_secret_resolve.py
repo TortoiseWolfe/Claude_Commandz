@@ -233,6 +233,14 @@ class NotProved(FakeHome):
             self.assertFalse(ok, cmd)
         self.proved("D=notes.md; cat $D")
 
+    def test_grep_pattern_option_after_the_first_word_makes_that_word_a_file(self):
+        # fresh blind review of PR 518: GNU grep reads options wherever they stand, so with -e or -f later the first word is a file, not the pattern
+        for cmd in ("grep ~/.config -r -e.", "grep ~/.config -re/x", "grep ~/.config -r -f/tmp/p", "O=-re; grep ~/.config $O x",
+                    "O=-e; grep lnk/token.json $O x", "O=-f; grep lnk/token.json $O notes.md", "grep lnk/token.json -e x"):
+            self.refused_by_path(cmd)
+        self.proved("grep x -e y notes.md")
+        self.proved("grep -- -e notes.md")
+
     def test_grep_f_then_e_does_not_skip_the_next_file(self):
         # -fe: f takes the e as its file, so the next word is a file to search, not the pattern (getopt order)
         self.refused_by_path("grep -fe x lnk/token.json")
