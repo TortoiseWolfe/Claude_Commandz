@@ -2447,6 +2447,16 @@ def _own_heredoc_segment(text, op):
 HEREDOC_SUBST_HEAD = re.compile(r"\$\([ \t]*cat[ \t]+<<[ \t]*(?:'([\w.-]+)'|\"([\w.-]+)\")[ \t]*\n")
 
 
+_PROSE_STRING = re.compile(r'(?<![\w\\"])"[^"$`\\\n]*[ \t][^"$`\\\n]*"(?![\w"])')
+
+
+def _blank_prose_strings(text):
+    """text with every closed double-quoted string that holds a blank and no $, backtick, backslash or newline replaced by "" : such a string is plain words, so it is no
+    command name, and what could run it (eval, source, alias, bash -c, a PATH or BASH_ENV assignment) is still in the text and still read. Only whole words are blanked:
+    r"ead" and "read" PATH stay as they are. Used for the text before a note inside double quotes (--title "... read in the weekly review" --body "$(cat <<'EOF')."""
+    return _PROSE_STRING.sub('""', text)
+
+
 def _heredoc_subst(cmd, i):
     """cmd[i:] starts a command substitution that is exactly `$(cat <<'WORD'` + newline + body + newline + WORD + newline + `)`, the word quoted
     so bash expands nothing in the body: return (index after the closing paren, body text), else None. No <<-, no unquoted or escaped word,
@@ -3013,6 +3023,21 @@ def _split_data_heredocs(cmd, shadow_text, probe):
 
     while i < n:
         c = cmd[i]
+        if q == '"' and c == "$" and echo_ok and cmd.startswith("$(", i):
+            # Hub case, 4 Dec 2026 (guard-push, refused twice): gh pr create --body "$(cat <<'EOF' ... EOF\n)" . The note is inside double quotes, and the quotes in its
+            # text ("I can't ...", a ; in a sentence) were read as the command's own, so the note was cut into pieces and a piece with an odd ' was refused. Bash reads the
+            # note as the substitution's own text, with its own quote state; it is the same quoted $(cat <<'EOF' ... EOF) note as above and is stepped over the same way.
+            # (the text before the note is read with its closed multi-word "..." strings blanked: a title that says "read in the weekly review" is not a read command)
+            hs = _heredoc_subst(cmd, i) if _names_cannot_change(_blank_prose_strings("".join(code) + "".join(line)) + '"') else None
+            if hs:
+                end, body = hs
+                if probe is not None:
+                    probe.append((i, end))
+                bodies.append(body)
+                opaque.append(SubstBody(body))
+                line.append("$(cat)")
+                i = end
+                continue
         if q:
             line.append(c)
             if c == "\\" and q == '"' and i + 1 < n:
