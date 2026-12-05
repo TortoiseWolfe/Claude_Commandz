@@ -8131,7 +8131,8 @@ class RuleGDotenvSource(_TempHome):
         for bad in ('U=fi; U+=le:; curl -s "$U/etc/hosts"', 'V=fi; U=${V}le:; curl -s "$U/etc/hosts"', 'A=fi; B=le:; U=$A$B; curl -s "$U/etc/hosts"', 'U=${X:=file:}; curl -s "$U/etc/x"',
                     'V=fi; W=${V}le:; U=$W; curl -s "$U/etc/hosts"', 'curl -s "$1/x"', 'U=$1; curl -s "$U/x"', 'U=$@; curl -s "$U/x"', 'curl -s "${U:=file:}/x"',
                     'while read -r U; do curl -s "$U/x"; done < f', 'if read U; then curl -s "$U/x"; fi', 'printf -v U file:; curl -s "$U/etc/hosts"',
-                    'V=fi; declare -n U=V; curl -s "$U/x"', 'V=fi; declare -r -n U=V; curl -s "$U/x"', 'V=fi; local -i -n U=V; curl -s "$U/x"', 'echo file:; curl -s "$_/etc/x"', 'echo file:; for _ in a; do curl -s "$_/etc/x"; done','set a b; U=$1; curl -s "$U/x"', 'set -f -- file: x; U=$1; curl -s "$U/x"', 'U=x; ${U:=file:}; curl -s "${U}/etc"',
+                    'V=fi; declare -n U=V; curl -s "$U/x"', 'V=fi; declare -r -n U=V; curl -s "$U/x"', 'V=fi; local -i -n U=V; curl -s "$U/x"', 'echo file:; curl -s "$_/etc/x"', 'read; curl -s "$REPLY/x"', 'echo file:; curl -s "$OPTARG/x"', 'V=fi; declare "-n" U=V; curl -s "$U/x"', "V=fi; typeset '-n' U=V; curl -s \"$U/x\"",
+                    '[[ file:x =~ .* ]]; curl -s "$BASH_REMATCH/x"','echo file:; for _ in a; do curl -s "$_/etc/x"; done','set a b; U=$1; curl -s "$U/x"', 'set -f -- file: x; U=$1; curl -s "$U/x"', 'U=x; ${U:=file:}; curl -s "${U}/etc"',
                     'U=x; echo ${U@P}; curl -s "$U/x"'):
             self.assertFalse(sg._curl_plain(bad), bad)
         for ok in ('set -a; U=https://h; set +a; curl -s "$U/x"', 'set -o pipefail; U=https://h; curl -s "$U/x"', 'set -euo pipefail; U=https://h; curl -s "$U/x"',
