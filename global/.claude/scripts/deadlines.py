@@ -6,7 +6,7 @@
   deadlines.py [--file F] list [--all]
 
 muse_poll_record.sh deadline runs these (add also queues the "Job: DEADLINE <id> due ..." line). hub_digest.py imports read_deadlines, deadline_lines and
-wake_events from here. No model, no network; the clock is passed in, so tests use a fixed one. Every day count is in Eastern time (a UTC due time or a
+wake_events from here. No model. The only network call is a client row's `gh issue view` for each issue its next step names, at 2 days out or nearer (10 second timeout, once per issue per digest build); the clock is passed in, so tests use a fixed one. Every day count is in Eastern time (a UTC due time or a
 change of clock cannot shift the day). Spec: the lane folder 2026-11-30-contest-deadlines/spec.md.
 
 Use when: a grant, contest, hackathon or pitch has a date and nobody must be allowed to forget it (30 Nov 2026: Hack4Hack closed at 1:29 PM and the date lived only in Hatch's chat).

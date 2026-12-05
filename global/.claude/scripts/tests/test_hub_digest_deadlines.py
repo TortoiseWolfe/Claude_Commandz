@@ -262,6 +262,23 @@ class ClientParts(Files):
         self.assertEqual(len(calls), 1)
         self.assertIn("octo/widgets", calls[0][0])
 
+    SEVEN = "2026-12-07T13:00-05:00"
+
+    def test_a_client_row_at_seven_days_skips_the_github_check(self):
+        item = row("promise", self.SEVEN, kind="client", next_step="harmonic-egg#574")
+        lines, calls = self.check(item, "OPEN\n")
+        self.assertTrue(lines[0].startswith("- 7 DAYS "), lines)
+        self.assertEqual(calls, [])
+        self.assertNotIn("PARTS", lines[0])
+
+    def test_a_client_row_shows_in_the_rebuilt_digest_at_seven_days(self):
+        self.write("deadlines.tsv", tsv(row("promise", self.SEVEN, kind="client", name="Client release", next_step="harmonic-egg#574")))
+        run = lambda cmd, **kw: self.fail("gh must not run at 7 DAYS: %r" % (cmd,))
+        with mock.patch.object(dl.subprocess, "run", run):
+            got = hd.deadlines_section(self.dir / "deadlines.tsv", NOW, "", "")
+        self.assertEqual(len(got), 1, got)
+        self.assertRegex(got[0], r"^- 7 DAYS .* \(in 7 days\) promise: Client release")
+
 
 class PullFirst(Files):
     """30 Nov 2026: the tower said "create it from the seed" while origin/main already had the file. The check reads the local copy of
