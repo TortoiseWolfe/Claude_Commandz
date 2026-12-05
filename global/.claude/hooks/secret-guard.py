@@ -6544,13 +6544,12 @@ def gmail_path_hit(path, content_search=False):
     norm = gmail_norm(path)
     real = os.path.realpath(os.path.expanduser(norm))
     folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
-    if real == folder or real.startswith(folder + os.sep) or GMAIL_DIR.search(norm):
+    if real == folder or real.startswith(folder + os.sep):
         return True
     if content_search:
         for up in (os.path.dirname(folder), os.path.dirname(os.path.dirname(folder))):
             if real == up:
                 return True
-        return bool(re.search(r"\.config/afa/?$|\.config/?$", norm))
     return False
 
 
