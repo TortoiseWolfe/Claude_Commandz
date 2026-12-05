@@ -43,7 +43,9 @@ ok 'the future ID drop is logged' 1 "$(grep -c "client check: dropped implausibl
 ok 'the past ID drop is logged' 1 "$(grep -c "client check: dropped implausible id.*$id_past" "$ST/muse-poll.log")"
 
 FAKE_LOG=$TMP/mail-index-calls.log; : >"$FAKE_LOG"
-rec() { MUSE_STATE=$ST MUSE_MAIL_INDEX_PY="$HERE/tests/fake_mail_index.py" FAKE_MAIL_INDEX_LOG=$FAKE_LOG bash "$HERE/muse_poll_record.sh" "$@"; }
+DEADLINES=$TMP/deadlines.tsv
+printf 'id\tdue\tname\tkind\towner\tnext_step\tsource\tstate\tcheck_by\npromise-1\t2026-12-05T13:00-05:00\tClient\tclient\the-logs\tharmonic-egg#574\ttest\topen\t\n' >"$DEADLINES"
+rec() { MUSE_STATE=$ST MUSE_MAIL_INDEX_PY="$HERE/tests/fake_mail_index.py" FAKE_MAIL_INDEX_LOG=$FAKE_LOG DEADLINES_FILE=$DEADLINES bash "$HERE/muse_poll_record.sh" "$@"; }
 : >"$ST/hub-inbox.md"
 if rec client-seen "1792119952000" --fyi 2>/dev/null; then ok 'client-seen refuses a 13-digit timestamp' refused accepted; fi
 ok 'client-seen refuses a 13-digit timestamp' 0 "$(cat "$ST/client-mail-seen.txt" 2>/dev/null | grep -c 1792119952000 || true)"
@@ -56,10 +58,15 @@ ok 'a bare client-seen writes nothing' 0 "$(grep -c 1a14c8be4df08298 "$ST/client
 ok 'a bare client-seen does not reach the mail index' 0 "$(grep -c 1a14c8be4df08298 "$FAKE_LOG")"
 if rec client-seen "1a14c8be4df08298" --reply "no good" 2>/dev/null; then ok 'a malformed --reply is refused' refused accepted; fi
 if rec client-seen "1a14c8be4df08298" --card "javascript:alert(1)" 2>/dev/null; then ok 'a malformed --card is refused' refused accepted; fi
+if rec client-seen "1a14c8be4df08298" --reply "r1234567890abcdef" 2>"$TMP/reply.err"; then ok 'a reply without --promise is refused' refused accepted; fi
+ok 'a reply without --promise names the required flag' 1 "$(grep -c -- '--promise' "$TMP/reply.err")"
+if rec client-seen "1a14c8be4df08298" --reply "r1234567890abcdef" --promise absent 2>/dev/null; then ok 'an unknown promise id is refused' refused accepted; fi
 ok 'refused ticks write nothing' 0 "$(grep -c 1a14c8be4df08298 "$ST/client-mail-seen.txt")"
-rec client-seen "1a14c8be4df08298" --reply "r1234567890abcdef"
+rec client-seen "1a14c8be4df08298" --reply "r1234567890abcdef" --promise none
 ok '--reply stamps the mail index with the draft id' 1 "$(grep -c '^handled 1a14c8be4df08298 --reply r1234567890abcdef$' "$FAKE_LOG")"
 ok '--reply ticks the id as seen' 1 "$(grep -c 1a14c8be4df08298 "$ST/client-mail-seen.txt")"
+rec client-seen "1a14c8be4df08294" --reply "r1234567890abcdef" --promise promise-1
+ok '--reply accepts an existing deadline id' 1 "$(grep -c '^handled 1a14c8be4df08294 --reply r1234567890abcdef$' "$FAKE_LOG")"
 rec client-seen "1a14c8be4df08297" --card 23
 ok '--card stamps the mail index with the card' 1 "$(grep -c '^handled 1a14c8be4df08297 --card 23$' "$FAKE_LOG")"
 rec client-seen "talk:room_a:55" --fyi
