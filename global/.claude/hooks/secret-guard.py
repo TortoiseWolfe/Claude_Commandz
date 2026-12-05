@@ -3446,7 +3446,7 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
-# a heredoc, a case, a comment, or a ${..} that holds a paren: not read here. A here-string (<<<, exactly three) is read like any other redirection: it has no body lines
+# a heredoc, a comment, or a ${..} that holds a paren: not read here; a case is unplaced only inside a substitution span (_MASK_CASE). A here-string (<<<, exactly three) is read like any other redirection: it has no body lines
 # after it, so the words after it are placed the usual way. Its word is read as the masker reads every word, and a here-string that feeds a shell is judged by the
 # callers that look for one (2 Dec 2026, fix (c): `cat <<< x` in front of echo "$(a)" "$(b)" made the masker give up, so OPTION_SETTER read `) $(b)` as a command
 # word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
@@ -3497,8 +3497,8 @@ def _arithmetic_body(inside):
 
 def _mask_quoted_substitutions(text, inners=None):
     """text (as typed, quotes and backslashes still in it) with every real $(..) span and backtick span, found the way bash finds them, replaced by $S;
-    None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
-    span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
+    None for anything it cannot place with certainty: a heredoc, a span that holds the word case, $'..', $"..", a comment, an unclosed quote or span, a quote
+    inside a backtick span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
     real $( or backtick opens one. Each masked span's inside (outermost spans only) is appended to inners when a list is given."""
     if _MASK_UNPLACED.search(text) or _MASK_COMMENT.search(_without_single_quoted(text)):
         return None
