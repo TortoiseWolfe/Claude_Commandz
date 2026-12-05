@@ -481,9 +481,8 @@ _FORBIDDEN_ENV = re.compile(
 
 class GmailJudge:
     """What counts as a hit: the mail token's folder (secret-guard's rule G). The default judge; its behaviour is the module's behaviour before judges existed."""
-    def __init__(self, home, normalize=None):
+    def __init__(self, home):
         self.home_text = home
-        self.normalize = normalize
         self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
         self.marker = self.folder  # the path a glob that could reach the folder is read as landing on; hit() flags it
 
@@ -518,7 +517,7 @@ class GmailJudge:
 
     def names(self, text):
         """True when the text names the folder or spells it with a glob anywhere (see mentions())."""
-        return mentions(text, self.normalize)
+        return mentions(text)
 
 
 class WallJudge:
@@ -725,7 +724,10 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
     if write == "redirect" and (ctx.links or (ctx.fs_change and not os.path.isabs(pattern))):
         raise Bail("a redirected write after a link, a move or a folder change in the same command")
     reals = []
-    for p in ctx.globbed(pattern, recursive):
+    cands = list(ctx.globbed(pattern, recursive))
+    for rest in _stuck_rests(pattern):
+        cands += ctx.globbed(rest, recursive)  # -F/path, -uf/path: the program may read what follows the option letters as the file
+    for p in cands:
         real = ctx.check_real(p, recursive, why)
         reals.append(real)
         if write:
@@ -736,6 +738,20 @@ def _strict_paths(word, ctx, recursive=False, why="", write=False):
 
 
 _SPLIT = re.compile(r"[=@:,]")
+_OPT_RUN = re.compile(r"-([A-Za-z0-9]*)")
+
+
+def _stuck_rests(text):
+    """Every text a short option may take as its value when the value is stuck on: for -uf/path the texts uf/path, f/path and /path (the text after each
+    letter of the run of option letters, and after the run). A long option has none. A word of letters and digits only (-ftok, -n5) has them too: -ftok is
+    the option f with the value tok, and tok may be a link to the token. A getopt program reads any of them as a file, so each is judged as a path as well
+    as the whole word; a text that is no path into the folder costs nothing (blind re-review of PR 518, 5 Dec 2026: -uf$HOME/.., -qF$HOME/.., -nf$HOME/..)."""
+    if not text.startswith("-") or text.startswith("--"):
+        return []
+    run = _OPT_RUN.match(text).end()
+    if run > 64:
+        raise Bail("a run of more than 64 option letters")  # every rest is globbed; a very long run would make the proof slow (review of PR 518)
+    return [text[k:] for k in range(1, run + 1) if text[k:]]
 
 
 def _loose_paths(word, ctx, recursive=True, why="", write=False):
@@ -744,6 +760,7 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
     filled in even inside quotes, since the program may expand them itself."""
     if _brace_risky(word):
         raise Bail("brace expansion in a word handed to a command")
+    _split_hazard(word, ctx)  # an unquoted variable that holds a space is several words to the shell (review of PR 518, 5 Dec 2026)
     s = ""
     for kind, val, quoted in word.parts:
         if kind == "lit":
@@ -758,6 +775,9 @@ def _loose_paths(word, ctx, recursive=True, why="", write=False):
         raise Bail("a word handed to a command holds a value the module cannot read")
     pieces = {s}
     pieces.update(_SPLIT.split(s))
+    for rest in _stuck_rests(s):
+        pieces.add(rest)
+        pieces.update(_SPLIT.split(rest))
     for p in pieces:
         if not p:
             continue
@@ -777,6 +797,12 @@ _SHORT = re.compile(r"-[A-Za-z0-9]+$")
 _LONG = re.compile(r"--[A-Za-z][A-Za-z0-9-]*(=.*)?$", re.S)
 _DENY_LONG = {"output", "compress-program", "files0-from", "temporary-directory", "tmpdir", "exec-path", "upload-pack", "receive-pack", "ext-diff",
               "textconv", "open-files-in-pager", "git-dir", "work-tree", "config-env", "exec", "dereference-recursive", "directories", "in-place"}
+
+def _long_is(base, names):
+    """getopt_long takes any unambiguous start of a long option for the whole name (--rec for --recursive), so a long option counts as one of names when it is
+    the name or the start of one (security review of PR 518, 5 Dec 2026). Too wide a match only refuses more."""
+    return bool(base) and any(n.startswith(base) for n in names)
+
 
 DATA_CMDS = {"echo", "printf", "true", "false", ":", "sleep", "exit", "tr", "basename", "dirname", "seq", "uname", "whoami", "id", "hostname", "pwd", "wait"}
 LOOSE_CMDS = {"date", "which", "mktemp"}
@@ -899,19 +925,22 @@ def _cmd_reader(name, args, ctx, cmd):
             dd = True
         elif kind == "short":
             letters = lit[1:]
+            _loose_paths(w, ctx, why=name + " option letters")  # diff -Xtok: tok is a file the program reads
             if allow is not None and any(ch not in allow for ch in letters if not ch.isdigit()) or any(ch in deny for ch in letters):
                 raise Bail("an option of %s the module does not read: %s" % (name, lit))
             if any(ch in rec_letters for ch in letters):
                 recursive = True
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
-            if base in _DENY_LONG or allow is not None:
+            if _long_is(base, _DENY_LONG) or allow is not None:
                 raise Bail("a long option of %s the module does not read: %s" % (name, lit))
-            if base in rec_long:
+            if _long_is(base, rec_long):
                 recursive = True
             if val:
                 _loose_paths(_lit_word(val), ctx, why=name + " option value")
         else:
+            if not dd:
+                _computed_option_hazard(w, ctx, name)
             pos.append(w)
     if not pos and recursive:
         ctx.check_real(ctx.cwd, True, "the folder %s searches by default" % name)
@@ -937,27 +966,109 @@ def _cmd_test(args, ctx):
         _loose_paths(w, ctx, recursive=False, why="test")
 
 
+def _word_text(word, ctx):
+    """The text a word makes with every known variable filled in; a NUL stands for a value the module cannot read."""
+    s = ""
+    for kind, val, quoted in word.parts:
+        if kind == "lit":
+            s += val
+        elif kind == "var":
+            v = ctx.value(val)
+            s += "\0" if v is UNKNOWN else v
+        else:
+            s += "\0"
+    return s
+
+
+# grep long options read by their whole name: switches that take no value, and options whose value (always given with =) is data, never a path
+_GREP_LONG_FLAG = {"ignore-case", "no-ignore-case", "invert-match", "word-regexp", "line-regexp", "count", "files-with-matches", "files-without-match",
+                   "line-number", "no-filename", "with-filename", "only-matching", "quiet", "silent", "no-messages", "fixed-strings", "extended-regexp",
+                   "perl-regexp", "basic-regexp", "null", "text", "initial-tab", "byte-offset", "line-buffered", "null-data", "color", "colour", "no-group-separator"}
+_GREP_LONG_VALUE = {"include", "exclude", "exclude-dir", "context", "after-context", "before-context", "max-count", "label",
+                    "group-separator", "binary-files"}
+
+
+_GIT_NO_VALUE_LETTERS = set("aenqsvi")  # git commit and tag letters known to take no value
+_GH_NO_VALUE_LETTERS = set("df")  # gh letters known to take no value (draft, fill)
+
+
+def _value_letter_ends(letters, no_value_letters):
+    """The next word is the value of a short option run only when every letter before the last is known to take no value: in -Fb the F owns the b, so the next word is no data word.
+    Fails closed (the review of PR 518 and its automatic security review): a letter the module does not know is taken to own the rest, and the next word is then judged as a path."""
+    return all(ch in no_value_letters for ch in letters[:-1])
+
+
+def _split_hazard(word, ctx):
+    """An unquoted variable or command substitution whose result may hold a space or a glob character is split into several words by the shell, so the word is not one word here."""
+    for kind, val, quoted in word.parts:
+        if kind == "sub" and not quoted:
+            raise Bail("an unquoted command substitution may split into several words")
+        if kind == "var" and not quoted:
+            v = ctx.value(val)
+            if v is UNKNOWN:
+                raise Bail("an unquoted variable (%s) whose value is not known here may split into several words" % val)  # security review of PR 518: a value from outside the command
+            if re.search(r"\s", v) or _glob.has_magic(v):
+                raise Bail("a variable (%s) that would be split or globbed" % val)
+
+
+def _computed_option_hazard(word, ctx, name):
+    """A word spelled with a variable whose text starts with a dash is an option of the command, not a file: the module reads it only where it says so."""
+    if all(kind == "lit" for kind, _v, _q in word.parts):
+        return
+    _split_hazard(word, ctx)
+    text = _word_text(word, ctx)
+    if text.startswith("-") and text != "-":
+        raise Bail("a word of %s spelled with a variable makes an option" % name)
+
+
+def _grep_takes_next_word_as_pattern(letters):
+    """Short letters read the way getopt reads them: the first letter that takes a value ends the run; only a final e leaves the pattern to the next word."""
+    for i, ch in enumerate(letters):
+        if ch == "e":
+            return i == len(letters) - 1
+        if ch in "fABCmDd":
+            return False
+    return False
+
+
 def _cmd_grep(name, args, ctx):
     # GNU grep takes -e and -f after a word too; then no operand is the pattern and every one is a file (review of 4 Dec 2026, item 2)
-    lits = [w.literal() for w in args]
-    has_pattern_option = any(l is not None and (re.fullmatch(r"-[A-Za-z]*[ef][A-Za-z]*", l) or l.startswith(("--regexp", "--file"))) for l in lits)
+    # GNU grep reads its options wherever they stand, so -e or -f after the first word makes that word a file too (blind review of PR 518, 5 Dec 2026): every word
+    # up to -- is read as the text it makes, and a short run whose first value-taking letter is e or f (-re., -e/x, -nf) gives the pattern
+    has_pattern_option = False
+    for w in args:
+        lit = w.literal()
+        if lit == "--":
+            break
+        text = _word_text(w, ctx)
+        if lit is not None and lit.startswith("--") and _long_is(lit[2:].partition("=")[0], ("regexp", "file")):
+            has_pattern_option = True
+        elif text.startswith("-") and not text.startswith("--"):
+            for ch in re.match(r"-([A-Za-z0-9]*)", text).group(1):
+                if ch in "ef":
+                    has_pattern_option = True
+                    break
+                if ch in "ABCmDd":
+                    break
     recursive, pattern_seen, expect_pattern = False, has_pattern_option, False
     pos = []
     dd = False
     for w in args:
         if expect_pattern:
             expect_pattern = False
+            _split_hazard(w, ctx)  # a value that splits (-e $P) is more than one word: the later ones are files
             continue
         kind, lit = (None, None) if dd else _flag_kind(w)
         if kind == "dd":
             dd = True
         elif kind == "short":
             letters = lit[1:]
+            _loose_paths(w, ctx, why="grep option letters")  # -ftok: tok is the pattern file
             if "R" in letters or "d" in letters:
                 raise Bail("grep -R or -d is not read")
             if "r" in letters:
                 recursive = True
-            if "e" in letters and letters.endswith("e"):
+            if _grep_takes_next_word_as_pattern(letters):
                 expect_pattern = True
                 pattern_seen = True
             elif "e" in letters:
@@ -966,11 +1077,11 @@ def _cmd_grep(name, args, ctx):
                 pattern_seen = True
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
-            if base in _DENY_LONG:
-                raise Bail("a long option of grep the module does not read: %s" % lit)
+            # Only the long options named here are read, by their whole name: getopt_long also takes the start of a name (--rec, --regex), and a value
+            # option given without = takes the next word, whatever it looks like; neither is read (fresh blind review of PR 518, 5 Dec 2026)
             if base == "recursive":
                 recursive = True
-            if base in ("regexp",):
+            elif base == "regexp":
                 pattern_seen = True
                 if not val:
                     expect_pattern = True
@@ -978,9 +1089,33 @@ def _cmd_grep(name, args, ctx):
                 pattern_seen = True
                 if val:
                     _loose_paths(_lit_word(val), ctx, why="grep --file")
-            elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
-                _loose_paths(_lit_word(val), ctx, why="grep option value")
+            elif base in _GREP_LONG_VALUE:
+                if not val:
+                    raise Bail("grep --%s without = takes the next word as its value: not read" % base)
+            elif base not in _GREP_LONG_FLAG:
+                raise Bail("a long option of grep the module does not read: %s" % lit)
         else:
+            if not dd:
+                _split_hazard(w, ctx)
+            text = None if dd else _word_text(w, ctx)
+            if text is not None and text.startswith("\0") and not pattern_seen:
+                raise Bail("the first operand of grep starts with a value the module cannot read: it may be an option")
+            if text is not None and text.startswith("--") and not w.literal():
+                raise Bail("a long option of grep spelled with a variable is not read")
+            if text is not None and text.startswith("-") and text != "-":
+                # a dash word that is no plain flag, spelled with a value stuck on or with a variable (-fFILE, -ePATTERN, -nf$HOME/.., -f"$HOME/..", $O$HOME/..): read as
+                # the text it makes. Its option letters are read like a short flag's, the whole text and every text after the letters are judged as paths, and the
+                # pattern is then given (PR 518, blind re-review and security review, 5 Dec 2026)
+                letters = re.match(r"-([A-Za-z0-9]*)", text).group(1)
+                if "R" in letters or "d" in letters:
+                    raise Bail("grep -R or -d is not read")
+                if "r" in letters:
+                    recursive = True
+                if re.fullmatch(r"-[A-Za-z0-9]*", text) and _grep_takes_next_word_as_pattern(letters):
+                    expect_pattern = True
+                _loose_paths(w, ctx, why="grep option value")
+                pattern_seen = True
+                continue
             if not pattern_seen:
                 pattern_seen = True  # the first operand is the pattern: data, never searched
                 continue
@@ -1058,6 +1193,7 @@ def _cmd_git(args, ctx, cmd):
         _exempt_heredocs(cmd, ctx)  # the body of `git commit -F - <<'EOF'` is the message: git stores it and never runs it
     skip, dd = False, False
     for w in args[1:]:
+        _split_hazard(w, ctx)  # a skipped data word or an option value may still split into more words, one of them a file option (review of PR 518)
         if skip:
             skip = False
             ctx.exempt_span(w.span)  # a message word is data
@@ -1066,11 +1202,12 @@ def _cmd_git(args, ctx, cmd):
         if kind == "dd":
             dd = True
         elif kind == "short":
-            if sub in GIT_MESSAGE_SUBS and (lit.endswith("m") or (lit.endswith("C") and sub == "commit")):
+            _loose_paths(w, ctx, why="git option letters")  # -Ftok: the text after a letter may be a file (a link to the token is no letter run)
+            if sub in GIT_MESSAGE_SUBS and (lit.endswith("m") or (lit.endswith("C") and sub == "commit")) and _value_letter_ends(lit[1:], _GIT_NO_VALUE_LETTERS):
                 skip = True  # -m MESSAGE (or -C COMMIT): data, never searched
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
-            if base in _DENY_LONG:
+            if _long_is(base, _DENY_LONG):
                 raise Bail("a long option of git the module does not read: %s" % lit)
             if base in GIT_DATA_LONG:
                 skip = not val
@@ -1095,6 +1232,7 @@ def _cmd_gh(args, ctx, cmd):
         _exempt_heredocs(cmd, ctx)  # gh posts the body text and never runs it
     skip, dd = False, False
     for w in args[2:]:
+        _split_hazard(w, ctx)  # same as git: a skipped word may split into more words
         if skip:
             skip = False
             ctx.exempt_span(w.span)
@@ -1103,7 +1241,8 @@ def _cmd_gh(args, ctx, cmd):
         if kind == "dd":
             dd = True
         elif kind == "short":
-            if lit[-1] in GH_DATA_LETTERS:
+            _loose_paths(w, ctx, why="gh option letters")
+            if lit[-1] in GH_DATA_LETTERS and _value_letter_ends(lit[1:], _GH_NO_VALUE_LETTERS):
                 skip = True
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
@@ -1469,17 +1608,11 @@ def _glob_spelled(text):
     return False
 
 
-def mentions(text, normalize=None):
+def mentions(text):
     """True when the text names the mail token's folder or spells it with a glob, anywhere: a word, a comment, a here-document body. The old rules refuse such text
     even as data (it can be stored in a file, or fed to a shell, by a later call), so the proof is never given for it. Quote- and backslash-split spellings are
-    read as the word they make, and so is the text after the guard's own normalising (the optional callable)."""
+    read as the word they make."""
     variants = {text, re.sub(r"[\\'\"`]", "", text)}
-    if normalize is not None:
-        try:
-            n = normalize(text)
-            variants.update({n, re.sub(r"[\\'\"`]", "", n)})
-        except Exception:
-            return True
     return any(NAME_MENTION.search(v) or _glob_spelled(v) for v in variants)
 
 
@@ -1491,7 +1624,7 @@ def _blank(text, spans):
     return "".join(chars)
 
 
-def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=None):
+def allow_proof(cmd, cwd=None, home=None, shadowed=None, judge=None):
     """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why).
     judge: what counts as a hit (default GmailJudge: the mail token's folder). The no-AI wall passes its own."""
     try:
@@ -1501,7 +1634,7 @@ def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=N
             return False, "command too long to read"
         home = home or os.environ.get("HOME") or os.path.expanduser("~")
         if judge is None:
-            judge = GmailJudge(home, normalize)
+            judge = GmailJudge(home)
         ctx = Ctx(home, cwd, shadowed, judge)
         cmds = parse(cmd)
         if not cmds:
