@@ -2533,20 +2533,28 @@ _NOTE_GIT_RUNNING_OPTIONS = re.compile(r"^(?:-c|--config|--exec|--exec-path|--re
 # Third security review of PR 520: git accepts any unambiguous start of a long option (--rec= is --receive-pack=), so a list of bad names cannot be complete. A git word that
 # starts with - must be on this short list of options that run nothing (a bundle of one-letter options without c, a number such as -5, or a named flag); any other is able to run the note.
 _NOTE_GIT_SAFE_OPTION = re.compile(r"^(?:-[A-Za-bd-z0-9]+|--(?:amend|no-edit|oneline|stat|short|cached|staged|all|dry-run|no-verify|set-upstream|signoff|quiet|verbose|porcelain|name-only|name-status|graph|decorate)?)$")
-_NOTE_PLACEHOLDER = "$(cat)"  # what a stepped-over note leaves in the call's code
+_NOTE_STEPPED_OVER = "$(cat)"  # what a stepped-over note leaves in the call's code
 
 
 def _note_live_syntax(seg):
     """True when a segment, read as bash reads its quotes, holds a substitution, a variable, a backtick, a process substitution, a group, a subshell or a redirection that
     a list of command names does not see. Outside quotes any of $ ` ( ) < > counts; inside double quotes only $ and ` count (a title that says "(#60)" or a trailer
     "<noreply@anthropic.com>" is plain text, wall-false-31: a first version of the third PR 520 review fix read them quote-blind and refused every real commit message);
-    inside single quotes nothing does. A backslash makes the next character plain. A quote that never closes counts as live. The stepped-over note's own $(cat) is taken out first."""
-    s, q, i, n = seg.replace(_NOTE_PLACEHOLDER, ""), None, 0, len(seg.replace(_NOTE_PLACEHOLDER, ""))
+    inside single quotes nothing does. A backslash makes the next character plain. A quote that never closes counts as live. The stepped-over note's own $(cat) is passed over
+    where it stands and only where no backslash or single quote covers it (third review of PR 521: taking it out of the text first made a backslash before it cover the next
+    word, so "\\$(cat)$(echo x)" read as plain). A comment (an unquoted # that starts a word) counts as live: bash ends the line there, so an apostrophe in it opens no quote, and a
+    reading that took it as one would hide what follows."""
+    s, q, i, n = seg, None, 0, len(seg)
     while i < n:
         c = s[i]
         if c == "\\" and q != "'":
             i += 2
             continue
+        if q != "'" and s.startswith(_NOTE_STEPPED_OVER, i):
+            i += len(_NOTE_STEPPED_OVER)
+            continue
+        if c == "#" and q is None and (i == 0 or s[i - 1] in " \t"):
+            return True
         if q == "'":
             if c == "'":
                 q = None
