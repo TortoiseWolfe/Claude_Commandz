@@ -5275,7 +5275,7 @@ _FOR_LIST = re.compile(r"(?<![\w-])(?:for|select)\s+[A-Za-z_]\w*\s+in\s+([^;\n]*
 # reference (declare -n), and a for loop with no list (it takes the script's arguments). Second and third review of PR 511: a curl URL word that starts with a variable is
 # not plain when one of them is in the command. read, mapfile and getopts are looked at by the names they set, where they stand.
 _OTHER_BINDERS = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else)\b)\s*(?:(?:shift|eval)(?![\w-])|set(?![\w-])(?![ \t]*(?:(?:[-+][A-Za-z]*o[ \t]+\w+|[-+][A-Za-z]+)[ \t]*)*(?:[;&|)\n]|$))"
-                            r"|for[ \t]+[A-Za-z_]\w*[ \t]*(?:;|\n|do\b))|(?<![\w-])printf[ \t]+-v\b|(?<![\w-])(?:declare|local|typeset)[ \t]+-\w*n")
+                            r"|for[ \t]+[A-Za-z_]\w*[ \t]*(?:;|\n|do\b))|(?<![\w-])printf[ \t]+-v\b|(?<![\w-])(?:declare|local|typeset)(?![\w-])[^;&|\n]*[ \t]-[A-Za-z]*n")
 _CURL_ASSIGN = re.compile(r"(?<![\w-])([A-Za-z_]\w*)(\+?)=((?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])*)")  # name=value or name+=value, the value a whole shell word (quoted pieces joined: 'fi'le:)
 _READ_BINDERS = re.compile(r"(?<![\w-])(?:read|mapfile|readarray|getopts)(?![\w-])([^;&|\n]*)")
 
@@ -5347,7 +5347,7 @@ def _curl_plain(cmd):
         if n in seen:
             continue
         seen.add(n)
-        if n.isdigit() or re.search(r"(?<![\w-])" + re.escape(n) + r"\+=|\$\{" + re.escape(n) + r"(?::?=|[:#%/^,@*!\[])", cmd):
+        if n.isdigit() or n == "_" or re.search(r"(?<![\w-])" + re.escape(n) + r"\+=|\$\{" + re.escape(n) + r"(?::?=|[:#%/^,@*!\[])", cmd):
             return False  # a positional parameter, an append, or an expansion that assigns or edits the variable
         for v in values.get(n, ()):
             if v is None:
