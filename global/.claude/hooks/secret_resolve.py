@@ -928,6 +928,8 @@ def _cmd_reader(name, args, ctx, cmd):
             if val:
                 _loose_paths(_lit_word(val), ctx, why=name + " option value")
         else:
+            if not dd:
+                _computed_option_hazard(w, ctx, name)
             pos.append(w)
     if not pos and recursive:
         ctx.check_real(ctx.cwd, True, "the folder %s searches by default" % name)
@@ -967,6 +969,35 @@ def _word_text(word, ctx):
     return s
 
 
+def _split_hazard(word, ctx):
+    """An unquoted variable whose value holds a space or a glob character is split into several words by the shell, so the word is not one word here."""
+    for kind, val, quoted in word.parts:
+        if kind == "var" and not quoted:
+            v = ctx.value(val)
+            if v is not UNKNOWN and (re.search(r"\s", v) or _glob.has_magic(v)):
+                raise Bail("a variable (%s) that would be split or globbed" % val)
+
+
+def _computed_option_hazard(word, ctx, name):
+    """A word spelled with a variable whose text starts with a dash is an option of the command, not a file: the module reads it only where it says so."""
+    if all(kind == "lit" for kind, _v, _q in word.parts):
+        return
+    _split_hazard(word, ctx)
+    text = _word_text(word, ctx)
+    if text.startswith("-") and text != "-":
+        raise Bail("a word of %s spelled with a variable makes an option" % name)
+
+
+def _grep_takes_next_word_as_pattern(letters):
+    """Short letters read the way getopt reads them: the first letter that takes a value ends the run; only a final e leaves the pattern to the next word."""
+    for i, ch in enumerate(letters):
+        if ch == "e":
+            return i == len(letters) - 1
+        if ch in "fABCmDd":
+            return False
+    return False
+
+
 def _cmd_grep(name, args, ctx):
     # GNU grep takes -e and -f after a word too; then no operand is the pattern and every one is a file (review of 4 Dec 2026, item 2)
     lits = [w.literal() for w in args]
@@ -987,7 +1018,7 @@ def _cmd_grep(name, args, ctx):
                 raise Bail("grep -R or -d is not read")
             if "r" in letters:
                 recursive = True
-            if "e" in letters and letters.endswith("e"):
+            if _grep_takes_next_word_as_pattern(letters):
                 expect_pattern = True
                 pattern_seen = True
             elif "e" in letters:
@@ -1011,9 +1042,13 @@ def _cmd_grep(name, args, ctx):
             elif val and base not in ("include", "exclude", "exclude-dir", "color", "colour", "context", "max-count", "label"):
                 _loose_paths(_lit_word(val), ctx, why="grep option value")
         else:
+            if not dd:
+                _split_hazard(w, ctx)
             text = None if dd else _word_text(w, ctx)
             if text is not None and text.startswith("\0") and not pattern_seen:
                 raise Bail("the first operand of grep starts with a value the module cannot read: it may be an option")
+            if text is not None and text.startswith("--") and not w.literal():
+                raise Bail("a long option of grep spelled with a variable is not read")
             if text is not None and text.startswith("-") and text != "-":
                 # a dash word that is no plain flag, spelled with a value stuck on or with a variable (-fFILE, -ePATTERN, -nf$HOME/.., -f"$HOME/..", $O$HOME/..): read as
                 # the text it makes. Its option letters are read like a short flag's, the whole text and every text after the letters are judged as paths, and the
@@ -1023,7 +1058,7 @@ def _cmd_grep(name, args, ctx):
                     raise Bail("grep -R or -d is not read")
                 if "r" in letters:
                     recursive = True
-                if re.fullmatch(r"-[A-Za-z0-9]*e", text):
+                if re.fullmatch(r"-[A-Za-z0-9]*", text) and _grep_takes_next_word_as_pattern(letters):
                     expect_pattern = True
                 _loose_paths(w, ctx, why="grep option value")
                 pattern_seen = True

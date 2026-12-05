@@ -191,8 +191,11 @@ class NotProved(FakeHome):
         for cmd in ("date -uflnk/token.json", "gh issue comment 1 -Flnk/token.json", "git commit --allow-empty -qFlnk/token.json",
                     "grep -nflnk/token.json notes.md", "grep -flnk/token.json notes.md", "grep -rflnk/token.json notes.md",
                     "date -uf$HOME/repo/lnk/token.json", "git commit --allow-empty -qF$HOME/repo/lnk/token.json", "grep -nf$HOME/repo/lnk/token.json notes.md",
-                    'grep -f"$HOME/repo/lnk/token.json" notes.md', "sort -no$HOME/repo/lnk/token.json notes.md", "L=lnk; date -uf$L/token.json"):
+                    'grep -f"$HOME/repo/lnk/token.json" notes.md', "L=lnk; date -uf$L/token.json"):
             self.refused_by_path(cmd)
+        # sort reads a stuck-on option word spelled with a variable as an option it does not read: refused for that reason, which is as safe
+        ok, why = sr.allow_proof("sort -no$HOME/repo/lnk/token.json notes.md", cwd=self.repo)
+        self.assertFalse(ok)
 
     def test_a_grep_option_word_spelled_with_a_variable(self):
         # the word starts with a variable (known or not), so it is no literal dash word: it is read as the text it makes
@@ -214,6 +217,27 @@ class NotProved(FakeHome):
         ok, why = sr.allow_proof("O=-R; grep $O x notes.md", cwd=self.repo)
         self.assertFalse(ok)
         self.assertIn("-R or -d", why)
+
+    def test_a_grep_option_word_with_a_long_name_or_a_split_value_is_no_proof(self):
+        # third blind review of PR 518: ~/.config holds the token folder, so a recursive grep of it must not be proved however the option is spelled
+        for cmd in ("O=--recursive; grep $O x ~/.config", "O=--directories=recurse; grep $O x ~/.config", "O=--dereference-recursive; grep $O x ~/.config",
+                    'O="-n -r"; grep $O x ~/.config', 'O="x -r"; grep $O ~/.config', 'O="-n *"; grep $O x ~/.config'):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+        self.proved('O="-n -r"; grep "$O" x notes.md')  # quoted, it is one word that is a pattern
+
+    def test_a_reader_word_spelled_with_a_variable_that_makes_an_option_is_no_proof(self):
+        # the same family in cp, diff and the like: -r from a variable is the recursive option, not a file named -r
+        for cmd in ("O=-r; cp $O ~/.config/afa /tmp/x", "O=-r; diff $O ~/.config/afa d", "O=-r; cat $O notes.md"):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+        self.proved("D=notes.md; cat $D")
+
+    def test_grep_f_then_e_does_not_skip_the_next_file(self):
+        # -fe: f takes the e as its file, so the next word is a file to search, not the pattern (getopt order)
+        self.refused_by_path("grep -fe x lnk/token.json")
+        self.refused_by_path("O=-fe; grep $O x lnk/token.json")
+        self.proved("grep -ne x notes.md")  # a final e does take the next word as the pattern
 
     def test_a_plain_option_word_is_still_proved(self):
         self.proved("grep -n x notes.md")
