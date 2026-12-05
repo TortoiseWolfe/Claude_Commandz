@@ -83,8 +83,10 @@ def decide(payload):
 def main():
     if os.environ.get("HUB_HANDOFF_GUARD", "").lower() == "off":
         return 0
+    payload = None
     try:
-        reason = decide(json.loads(sys.stdin.read()))
+        payload = json.loads(sys.stdin.read())
+        reason = decide(payload)
     except Exception as e:  # a fault here must never stop the hub's work
         print(f"hub-handoff-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
         return 0

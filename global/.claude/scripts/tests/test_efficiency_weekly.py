@@ -385,7 +385,7 @@ class GuardReview(unittest.TestCase):
         root = Path(self.tmp.name)
         state = root / "state"
         state.mkdir()
-        (state / "no-ai-refusals.log").write_text("2026-12-04T10:00:00-05:00\tBash\t7\n")
+        (root / "old-no-ai.log").write_text("2026-12-04T10:00:00-05:00\tBash\t7\n")
         (root / "old-secret.log").write_text(json.dumps({
             "time": "2026-12-04T10:10:00", "rule": "G", "tool": "Bash",
             "command": "cat --token synthetic", "payload_cwd": "/work"
@@ -429,7 +429,7 @@ class GuardReview(unittest.TestCase):
         data = ew.guard_data(NOW, dry=False)
         digest = ew.build_digest("2026-12-09", NOW, [], {}, ew.spend_row("k", NOW, {}, None), None, [], data)
         self.assertIn("ready-made corpus case", digest)
-        self.assertIn("<redacted:8>", digest)
+        self.assertIn("<redacted:9>", digest)  # "synthetic" is nine characters
         self.assertNotIn("synthetic", digest)
         self.assertIn("metadata-only backfill; command omitted", digest)
         self.assertNotIn("PRIVATE-COMMAND", digest)

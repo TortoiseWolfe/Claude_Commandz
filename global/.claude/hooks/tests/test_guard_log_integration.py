@@ -74,13 +74,8 @@ class GuardLogIntegration(unittest.TestCase):
                 self.assertEqual(rows[0]["session_id"], "session-a")
                 Path(os.environ["GUARD_REFUSALS_LOG"]).unlink()
 
-        module = load(WALL)
-        module.record_guard_refusal("Bash", 7, payload)
-        row = self.rows()[0]
-        self.assertEqual(row["guard"], "no-ai-wall")
-        self.assertEqual(row["rule"], 7)
-        self.assertNotIn("command", row)
-        self.assertNotIn("cwd", row)
+        # The wall is not loaded in this process: on import without -I it re-runs itself through os.execv and would replace the test run.
+        # The real-refusal test below runs it as a subprocess and checks its row.
 
     def test_real_wall_and_docker_refusals_keep_their_decisions_and_log_once(self):
         root = Path(self.tmp.name)
@@ -93,7 +88,9 @@ class GuardLogIntegration(unittest.TestCase):
                                 capture_output=True, text=True, env=env, timeout=5)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.rows()[0]["guard"], "no-ai-wall")
         self.assertNotIn("command", self.rows()[0])
+        self.assertNotIn("cwd", self.rows()[0])
 
         Path(os.environ["GUARD_REFUSALS_LOG"]).unlink()
         docker = HOOKS / "docker-first-guard.py"

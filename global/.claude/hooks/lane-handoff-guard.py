@@ -93,8 +93,10 @@ def decide(payload):
 def main():
     if os.environ.get("LANE_HANDOFF_GUARD", "").lower() == "off":
         return 0
+    payload = None
     try:
-        reason = decide(json.loads(sys.stdin.read()))
+        payload = json.loads(sys.stdin.read())
+        reason = decide(payload)
     except Exception as e:  # a fault here must never stop a lane's work
         print(f"lane-handoff-guard: allowed after an error ({type(e).__name__})", file=sys.stderr)
         return 0

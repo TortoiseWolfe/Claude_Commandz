@@ -58,7 +58,11 @@ def redact(text):
 
 def _append(row):
     path = _log_path()
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if os.environ.get("GUARD_REFUSALS_LOG"):
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    elif not path.parent.is_dir():
+        # the default log lives in an existing ~/.claude/state; a guard never makes that folder (docker-first-guard's own test)
+        raise OSError("state folder missing")
     data = (json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
