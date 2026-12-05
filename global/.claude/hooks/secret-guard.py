@@ -5271,11 +5271,13 @@ _CURL_URL_START = re.compile(r"(?i)(?:https?://|\$(?:\w+|\{\w+\})/)")
 
 
 _FOR_LIST = re.compile(r"(?<![\w-])(?:for|select)\s+[A-Za-z_]\w*\s+in\s+([^;\n]*?)\s*(?:;|\n|\bdo\b)")  # the words a for or select variable takes
-# Other ways a variable gets a value the hook cannot see, as a command word: set --, shift, eval, and a for loop with no list (it takes the script's arguments). Second review of
-# PR 511: a curl URL word that starts with a variable is not plain when one of them is in the command. read, mapfile and getopts are looked at by the name they set.
-_OTHER_BINDERS = re.compile(r"(?:^|[;&|(\n])\s*(?:(?:shift|eval)\b|set\s+--|for\s+[A-Za-z_]\w*\s*(?:;|\n|do\b))")
-_CURL_ASSIGN = re.compile(r"(?<![\w-])([A-Za-z_]\w*)=((?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])*)")  # name=value, the value a whole shell word (quoted pieces joined: 'fi'le:)
-_READ_BINDERS = re.compile(r"(?:^|[;&|(\n])\s*(?:read|mapfile|readarray|getopts)\b([^;&|\n]*)")
+# Other ways a variable gets a value the hook cannot see: set with words (set -- a b, set a b; set -a, set +a and set -o name are not), shift, eval, printf -v, a name
+# reference (declare -n), and a for loop with no list (it takes the script's arguments). Second and third review of PR 511: a curl URL word that starts with a variable is
+# not plain when one of them is in the command. read, mapfile and getopts are looked at by the names they set, where they stand.
+_OTHER_BINDERS = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else)\b)\s*(?:(?:shift|eval)(?![\w-])|set(?![\w-])(?![ \t]*(?:(?:[-+][A-Za-z]*o[ \t]+\w+|[-+][A-Za-z]+)[ \t]*)*(?:[;&|)\n]|$))"
+                            r"|for[ \t]+[A-Za-z_]\w*[ \t]*(?:;|\n|do\b))|(?<![\w-])printf[ \t]+-v\b|(?<![\w-])(?:declare|local|typeset)[ \t]+-\w*n")
+_CURL_ASSIGN = re.compile(r"(?<![\w-])([A-Za-z_]\w*)(\+?)=((?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])*)")  # name=value or name+=value, the value a whole shell word (quoted pieces joined: 'fi'le:)
+_READ_BINDERS = re.compile(r"(?<![\w-])(?:read|mapfile|readarray|getopts)(?![\w-])([^;&|\n]*)")
 
 
 def _scheme_like_not_http(v):
@@ -5323,17 +5325,39 @@ def _curl_plain(cmd):
                 return False
     if not globoff:  # curl expands {a,b} and [1-3] in a URL itself: a value assigned in this command with such a character could spell file:// past the literal check
         for m in _CURL_ASSIGN.finditer(cmd):
-            if re.search(r"[\[\]{}]", m.group(2)):
+            if re.search(r"[\[\]{}]", m.group(3)):
                 return False
-    if any(n.isdigit() or n in ("@", "*") for n in url_vars):  # $1/x: a positional parameter, set by whoever runs the command
-        return False
+    values = {}  # the value of each name assigned in this command (the last one, as bash reads the quotes)
     for m in _CURL_ASSIGN.finditer(cmd):  # a value that starts like a scheme must be http or https
         try:
-            v = "".join(shlex.split(m.group(2), posix=True))  # the value as bash reads it: fi"le": is file:
+            v = "".join(shlex.split(m.group(3), posix=True))  # the value as bash reads it: fi"le": is file:
         except ValueError:
             return False
-        if _scheme_like_not_http(v) or (m.group(1) in url_vars and re.search(r"\$\(|`|\$[0-9@*]", v)):  # a value the URL variable takes from a command or an argument is unknown
+        if _scheme_like_not_http(v):
             return False
+        if m.group(2):  # name+=value joins pieces: a URL variable built that way is not read
+            values.setdefault(m.group(1), []).append(None)
+        else:
+            values.setdefault(m.group(1), []).append(v)
+    # Third review of PR 511: a URL variable's value must be a literal, or exactly one other variable ($V or ${V}, which is then held to the same rule), never a piece made
+    # of expansions ($V$W, ${V}le:, ${V:=x}, $1, $@, $(..)): those can spell file: out of parts that each pass alone. Every name the check reaches is a URL variable.
+    todo, seen = list(url_vars), set()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n.isdigit() or re.search(r"(?<![\w-])" + re.escape(n) + r"\+=|\$\{" + re.escape(n) + r"(?::?=|[:#%/^,@*!\[])", cmd):
+            return False  # a positional parameter, an append, or an expansion that assigns or edits the variable
+        for v in values.get(n, ()):
+            if v is None:
+                return False
+            if re.search(r"\$|`", v):
+                one = re.fullmatch(r"\$(\w+)|\$\{(\w+)\}", v)
+                if not one:
+                    return False
+                todo.append(one.group(1) or one.group(2))
+    url_vars = seen
     for m in _FOR_LIST.finditer(cmd):  # review of PR 509: a for loop's variable takes each word of its list, so each word is held to the same rule as an assigned value
         try:
             list_words = shlex.split(re.sub(r"\{\d+\.\.\d+\}", " ", m.group(1)), posix=True)

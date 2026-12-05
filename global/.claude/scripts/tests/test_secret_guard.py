@@ -8127,6 +8127,16 @@ class RuleGDotenvSource(_TempHome):
                     'select U in file: x; do curl -s "$U/etc/hosts"; done', 'read U; curl -s "$U/x"', 'set -- file: x; U=$1; curl -s "$U/x"', 'for U; do curl -s "$U/x"; done',
                     'mapfile -t U < f; curl -s "$U/x"', 'U=$(printf file:); curl -s "$U/etc/hosts"', 'U=`printf file:`; curl -s "$U/etc/hosts"', 'eval "U=file:"; curl -s "$U/x"'):
             self.assertFalse(sg._curl_plain(bad), bad)
+        # third review of PR 511: appends, parts made of expansions, other binding forms, a read that stands after a keyword
+        for bad in ('U=fi; U+=le:; curl -s "$U/etc/hosts"', 'V=fi; U=${V}le:; curl -s "$U/etc/hosts"', 'A=fi; B=le:; U=$A$B; curl -s "$U/etc/hosts"', 'U=${X:=file:}; curl -s "$U/etc/x"',
+                    'V=fi; W=${V}le:; U=$W; curl -s "$U/etc/hosts"', 'curl -s "$1/x"', 'U=$1; curl -s "$U/x"', 'U=$@; curl -s "$U/x"', 'curl -s "${U:=file:}/x"',
+                    'while read -r U; do curl -s "$U/x"; done < f', 'if read U; then curl -s "$U/x"; fi', 'printf -v U file:; curl -s "$U/etc/hosts"',
+                    'V=fi; declare -n U=V; curl -s "$U/x"', 'set a b; U=$1; curl -s "$U/x"', 'set -f -- file: x; U=$1; curl -s "$U/x"', 'U=x; ${U:=file:}; curl -s "${U}/etc"',
+                    'U=x; echo ${U@P}; curl -s "$U/x"'):
+            self.assertFalse(sg._curl_plain(bad), bad)
+        for ok in ('set -a; U=https://h; set +a; curl -s "$U/x"', 'set -o pipefail; U=https://h; curl -s "$U/x"', 'set -euo pipefail; U=https://h; curl -s "$U/x"',
+                   'A=https://h; U=$A; curl -s "$U/x"', 'A=https://h; U="$A"; curl -s "$U/x"','U=https://h; curl -s "$U/x"; read X; echo $X'):
+            self.assertTrue(sg._curl_plain(ok), ok)
         self.assertTrue(sg._curl_plain('read U; curl -s https://h/x'))  # no variable URL word: read binds nothing that reaches curl
         self.assertTrue(sg._curl_plain('curl -s "https://h/read" -d "x"'))
         for ok in ('for U in https://a/ https://b/; do curl -s "$U/x"; done', 'for i in 1 2 {1..3}; do curl -s "https://h/$i"; done', 'for U in localhost:9000; do curl -s "$U/x"; done'):
