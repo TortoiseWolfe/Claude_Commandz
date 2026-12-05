@@ -64,6 +64,7 @@ class FakeHome(unittest.TestCase):
         with open(os.path.join(scripts, "report_line.py"), "w") as f:
             f.write("print(1)\n")
         os.symlink(self.folder, os.path.join(self.repo, "lnk"))
+        os.symlink(os.path.join(self.folder, "token.json"), os.path.join(self.repo, "tok"))  # a link to the file itself, a name of letters only
         self.env = mock.patch.dict(os.environ, {"HOME": self.home, "PATH": SYSTEM_PATH})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -196,6 +197,15 @@ class NotProved(FakeHome):
         # sort reads a stuck-on option word spelled with a variable as an option it does not read: refused for that reason, which is as safe
         ok, why = sr.allow_proof("sort -no$HOME/repo/lnk/token.json notes.md", cwd=self.repo)
         self.assertFalse(ok)
+
+    def test_a_stuck_on_value_of_letters_only_is_judged_as_a_path(self):
+        # third fresh blind review of PR 518: tok links to the token file itself, so -ftok makes the program read it, and the word has no slash or dot
+        for cmd in ("date -ftok", "gh issue comment 1 -Ftok", "git commit --allow-empty -Ftok", "grep -ftok notes.md", "grep -nftok notes.md",
+                    "diff -Xtok notes.md notes.md"):
+            self.refused_by_path(cmd)
+        self.proved("grep -n5 x notes.md")
+        self.proved("git log -n5")
+        self.proved("date -u")
 
     def test_a_grep_option_word_spelled_with_a_variable(self):
         # the word starts with a variable (known or not), so it is no literal dash word: it is read as the text it makes
