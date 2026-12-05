@@ -1000,8 +1000,23 @@ def _grep_takes_next_word_as_pattern(letters):
 
 def _cmd_grep(name, args, ctx):
     # GNU grep takes -e and -f after a word too; then no operand is the pattern and every one is a file (review of 4 Dec 2026, item 2)
-    lits = [w.literal() for w in args]
-    has_pattern_option = any(l is not None and (re.fullmatch(r"-[A-Za-z]*[ef][A-Za-z]*", l) or l.startswith(("--regexp", "--file"))) for l in lits)
+    # GNU grep reads its options wherever they stand, so -e or -f after the first word makes that word a file too (blind review of PR 518, 5 Dec 2026): every word
+    # up to -- is read as the text it makes, and a short run whose first value-taking letter is e or f (-re., -e/x, -nf) gives the pattern
+    has_pattern_option = False
+    for w in args:
+        lit = w.literal()
+        if lit == "--":
+            break
+        text = _word_text(w, ctx)
+        if lit is not None and lit.startswith(("--regexp", "--file")):
+            has_pattern_option = True
+        elif text.startswith("-") and not text.startswith("--"):
+            for ch in re.match(r"-([A-Za-z0-9]*)", text).group(1):
+                if ch in "ef":
+                    has_pattern_option = True
+                    break
+                if ch in "ABCmDd":
+                    break
     recursive, pattern_seen, expect_pattern = False, has_pattern_option, False
     pos = []
     dd = False
