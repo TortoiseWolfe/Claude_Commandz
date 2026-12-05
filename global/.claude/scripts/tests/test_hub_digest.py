@@ -2100,6 +2100,28 @@ class PageNeverLosesAHeadingTests(unittest.TestCase):
         self.assertIn("n " * 80, page)
         self.assertNotIn("cut to fit", page)
 
+    def test_held_sections_too_big_even_narrowed_fold_into_a_named_more_line(self):
+        secs = self.secs()
+        secs[0] = (secs[0][0], ["- DAY BEFORE d%d: %s" % (i, "name " * 20) for i in range(70)])
+        secs[1] = (secs[1][0], [secs[1][1][0]] + ["moving   b2/%d %s" % (i, "word " * 20) for i in range(70)])
+        secs[2] = (secs[2][0], ["- lane-%d: working, %s" % (i, "detail " * 20) for i in range(70)])
+        page = hd.render(secs, NOW, "NX-01", hd.CAP_DEFAULT)
+        self.assertEqual([h for h in hd.PAGE_HEADINGS if h not in page], [])
+        self.assertLess(len(page.encode()), hd.PAGE_HARD_CAP)
+        self.assertRegex(page, r"- \(\d+ more: (hub/deadlines\.tsv|the Deck board|~/\.claude/state/lanes/)\)")
+
+    def test_other_sections_give_up_lines_before_a_held_line_is_narrowed(self):
+        secs = self.secs()
+        secs[0] = (secs[0][0], ["- DAY BEFORE d%d: %s" % (i, "name " * 12) for i in range(4)])
+        secs[1] = (secs[1][0], [secs[1][1][0]] + ["moving   b2/%d %s" % (i, "word " * 8) for i in range(4)])
+        secs[2] = (secs[2][0], ["- lane-%d: working, %s" % (i, "detail " * 8) for i in range(4)])
+        secs[4] = (secs[4][0], ["- [ ] item %d %s" % (i, "y" * 150) for i in range(40)])
+        page = hd.render(secs, NOW, "NX-01", hd.CAP_DEFAULT)
+        self.assertEqual([h for h in hd.PAGE_HEADINGS if h not in page], [])
+        self.assertIn("name " * 12, page)
+        self.assertIn("detail " * 8, page)
+        self.assertNotIn(" ...", page)
+
     def test_narrow_keeps_indent_and_marks_the_cut(self):
         self.assertEqual(hd._narrow("    abc def", 50), "    abc def")
         out = hd._narrow("    " + "word " * 40, 30)
