@@ -2513,6 +2513,17 @@ class RuleGNoteInsideDoubleQuotes(Base):
         self.blocked(self.pr(title="a $(cat " + self.TOK + ") b"), "G")
         self.blocked(self.pr(head="cat " + self.TOK + " && "), "G")
 
+    def test_the_strings_blanked_before_the_note_are_found_by_a_quote_walk(self):
+        """Security review of PR 512: a regex over the text paired quotes across a single-quoted piece and hid a real read. The walk follows bash's quotes."""
+        blank = sg._blank_prose_strings
+        self.assertEqual(blank('a --title "x read y" --body ""'), 'a --title "" --body ""')
+        self.assertEqual(blank('echo \'a "b\' ; read PATH ; echo "c d" '), 'echo \'a "b\' ; read PATH ; echo "" ')  # the single-quoted piece is not a string and the read stays
+        for same in ('r"ead x" PATH', '"read" PATH', 'x "a b$c" y', 'x "a b`c`" y', 'x "a \\" b" y', "x \"a b'", 'echo $\'a "b\' "c d"',
+                     'echo "c d" # it\'s', 'cat <<E "a b"', 'x"a b" y', 'x "a b"y', 'x "a\nb" y', 'x "a b" "c', 'a "b c" "d e"f'):
+            self.assertEqual(blank(same), same if same != 'a "b c" "d e"f' else 'a "" "d e"f', same)
+        self.blocked(self.pr(head="echo 'a \"b' ; read PATH ; echo \"c d\"; "))
+        self.blocked(self.pr(head="echo 'a \"b' ; eval \"c d\"; "))
+
     def test_a_name_that_could_be_rebound_keeps_the_old_reading(self):
         # an alias, eval or source before the note: the note is not stepped over, and an odd quote in it is refused as before
         for head in ("alias cat=true; ", "eval x; ", "source ~/.bashrc; "):

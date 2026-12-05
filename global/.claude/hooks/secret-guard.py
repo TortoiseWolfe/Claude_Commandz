@@ -2447,14 +2447,43 @@ def _own_heredoc_segment(text, op):
 HEREDOC_SUBST_HEAD = re.compile(r"\$\([ \t]*cat[ \t]+<<[ \t]*(?:'([\w.-]+)'|\"([\w.-]+)\")[ \t]*\n")
 
 
-_PROSE_STRING = re.compile(r'(?<![\w\\"])"[^"$`\\\n]*[ \t][^"$`\\\n]*"(?![\w"])')
-
-
 def _blank_prose_strings(text):
     """text with every closed double-quoted string that holds a blank and no $, backtick, backslash or newline replaced by "" : such a string is plain words, so it is no
     command name, and what could run it (eval, source, alias, bash -c, a PATH or BASH_ENV assignment) is still in the text and still read. Only whole words are blanked:
-    r"ead" and "read" PATH stay as they are. Used for the text before a note inside double quotes (--title "... read in the weekly review" --body "$(cat <<'EOF')."""
-    return _PROSE_STRING.sub('""', text)
+    r"ead" and "read" PATH stay as they are. Used for the text before a note inside double quotes (--title "... read in the weekly review" --body "$(cat <<'EOF')."
+    The text is walked as bash reads quotes (a single-quoted piece and a backslash pair are copied through), so a quote inside another quote never opens a string (security
+    review of PR 512: 'a "b' ; read PATH ; echo "c d" must keep its read). Anything the walk cannot follow (a quote that never closes, $'..', $"..", a heredoc, a comment, a
+    string over a newline) gives the text back unchanged, and then nothing is blanked."""
+    if "<<" in text or "$'" in text or '$"' in text or "#" in text:
+        return text
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                return text
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                if text[j] in "$`\\\n":
+                    return text  # an expansion, an escape or a newline inside the string: not plain words, and the closing quote is not certain
+                j += 1
+            if j >= n:
+                return text
+            inner = text[i + 1:j]
+            whole = not (out and re.search(r"[\w\\\"]$", out[-1])) and not re.match(r"[\w\"]", text[j + 1:j + 2])
+            out.append('""' if whole and re.search(r"[ \t]", inner) else text[i:j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def _heredoc_subst(cmd, i):
@@ -3028,7 +3057,7 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             # text ("I can't ...", a ; in a sentence) were read as the command's own, so the note was cut into pieces and a piece with an odd ' was refused. Bash reads the
             # note as the substitution's own text, with its own quote state; it is the same quoted $(cat <<'EOF' ... EOF) note as above and is stepped over the same way.
             # (the text before the note is read with its closed multi-word "..." strings blanked: a title that says "read in the weekly review" is not a read command)
-            hs = _heredoc_subst(cmd, i) if _names_cannot_change(_blank_prose_strings("".join(code) + "".join(line)) + '"') else None
+            hs = _heredoc_subst(cmd, i) if _names_cannot_change(_blank_prose_strings("".join(code) + "".join(line) + '"')) else None
             if hs:
                 end, body = hs
                 if probe is not None:
