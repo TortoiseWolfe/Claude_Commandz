@@ -241,6 +241,22 @@ class NotProved(FakeHome):
         self.proved("grep x -e y notes.md")
         self.proved("grep -- -e notes.md")
 
+    def test_a_long_option_given_by_its_first_letters_is_read_as_the_whole_name(self):
+        # getopt_long takes --rec for --recursive and --reg for --regexp (security review of PR 518): the module reads the start of a name as the name
+        # grep reads only the long options it names, by their whole name; a value option without = takes the next word, whatever it is
+        for cmd in ("grep --recu x ~/.config", "grep --rec . ~/.config", "grep ~/.config --recur --reg=.", "grep -r ~/.config --regex=.", "grep --dir=recurse x ~/.config",
+                    "grep --deref x ~/.config", "cp --dere x ~/.config/afa /tmp/x", "grep -r --label -e ~/.config -e .", "grep -r --label -- ~/.config -e .",
+                    "grep -r --include -e ~/.config -e ."):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+        # the readers take the start of a name for the whole name
+        ok, why = sr.allow_proof("diff --recur --new-file ~/.config/afa /tmp/empty", cwd=self.repo)
+        self.assertFalse(ok)
+        self.assertIn("resolves into or above", why)
+        self.refused_by_path("grep ~/.config --regexp=. --recursive")
+        self.proved("grep --color=always --include=*.py x notes.md")
+        self.proved("grep --max-count=1 --ignore-case x notes.md")
+
     def test_grep_f_then_e_does_not_skip_the_next_file(self):
         # -fe: f takes the e as its file, so the next word is a file to search, not the pattern (getopt order)
         self.refused_by_path("grep -fe x lnk/token.json")
