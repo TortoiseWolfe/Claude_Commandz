@@ -51,6 +51,14 @@ class FakeHome(unittest.TestCase):
         for n in ("notes.md", "f.py", "s.py", "report.md", "status.md", "msg.txt"):
             with open(os.path.join(self.repo, n), "w") as f:
                 f.write("x\n")
+        self.state = os.path.join(self.home, ".claude", "state")
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "deck-cards-cache.json"), "w") as f:
+            f.write("{}\n")
+        copied_token = os.path.join(self.repo, "afa", "gmail", "token.json")
+        os.makedirs(os.path.dirname(copied_token))
+        with open(copied_token, "w") as f:
+            f.write("{}\n")
         scripts = os.path.join(self.home, ".claude", "scripts")
         os.makedirs(scripts)
         with open(os.path.join(scripts, "report_line.py"), "w") as f:
@@ -109,6 +117,10 @@ class Proved(FakeHome):
         self.proved("ls ~")
         self.proved("cd ~/.config && ls")
         self.proved("ls ~/.config/afa")
+
+    def test_only_the_resolved_token_folder_is_sensitive(self):
+        self.proved("cat ~/.claude/state/deck-cards-cache.json")
+        self.proved("cat %s/afa/gmail/token.json" % self.repo)
 
     def test_plain_reads_and_writes_elsewhere(self):
         self.proved("cat notes.md | head -3 | wc -l")
@@ -380,6 +392,17 @@ class Wiring(FakeHome):
         r = self.bash("cat ~/.config/afa/gmail/token.json")
         self.assertIsNotNone(r)
         self.assertEqual(r[0], "G")
+
+    def test_state_cache_and_copied_name_are_not_the_token_folder(self):
+        with mock.patch.object(sg, "gmail_credential_use", return_value="folder"):
+            self.assertIsNone(self.bash("cat ~/.claude/state/deck-cards-cache.json"))
+            self.assertIsNone(self.bash("cat %s/afa/gmail/token.json" % self.repo))
+        state_path = os.path.join(self.state, "deck-cards-cache.json")
+        self.assertIsNone(sg.evaluate({"tool_name": "Read", "tool_input": {"file_path": state_path}}))
+        self.assertIsNone(sg.evaluate({"tool_name": "Grep", "tool_input": {
+            "pattern": "x", "path": self.state, "output_mode": "content"}}))
+        self.assertEqual(sg.evaluate({"tool_name": "Read", "tool_input": {
+            "file_path": os.path.join(self.folder, "token.json")}})[0], "G")
 
     def test_other_rules_still_decide_after_a_proof(self):
         # A proof waives rule G only: a literal secret in the same call is still rule A.

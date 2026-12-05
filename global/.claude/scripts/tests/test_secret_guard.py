@@ -795,7 +795,7 @@ class MailTokenRuleG(Base):
     def test_reading_the_token_folder_blocks(self):
         for cmd in ("cat %s/token.json" % self.D,
                     "jq .refresh_token %s/token.json" % self.D,
-                    "head -c 200 /home/u/.config/afa/gmail/token.json",
+                    "head -c 200 %s/token.json" % self.D,
                     "grep refresh %s/token.json" % self.D,
                     "python3 -c 'print(open(\"/home/u/.config/afa/gmail/token.json\").read())'",
                     "bash -c 'cat %s/client.json'" % self.D):
@@ -918,11 +918,13 @@ class MailTokenRuleG(Base):
                     os.environ["HOME"] = old
 
     def test_read_and_grep_tools_block(self):
-        r = sg.evaluate({"tool_name": "Read", "tool_input": {"file_path": "/home/u/.config/afa/gmail/token.json"}})
+        token = os.path.expanduser("~/.config/afa/gmail/token.json")
+        folder = os.path.dirname(token)
+        r = sg.evaluate({"tool_name": "Read", "tool_input": {"file_path": token}})
         self.assertEqual(r[0], "G")
-        r = sg.evaluate({"tool_name": "Grep", "tool_input": {"pattern": "x", "path": "/home/u/.config/afa/gmail", "output_mode": "content"}})
+        r = sg.evaluate({"tool_name": "Grep", "tool_input": {"pattern": "x", "path": folder, "output_mode": "content"}})
         self.assertEqual(r[0], "G")
-        self.assertIsNone(sg.evaluate({"tool_name": "Grep", "tool_input": {"pattern": "x", "path": "/home/u/.config/afa/gmail",
+        self.assertIsNone(sg.evaluate({"tool_name": "Grep", "tool_input": {"pattern": "x", "path": folder,
                                                                            "output_mode": "files_with_matches"}}))
 
     def test_send_addresses_block(self):

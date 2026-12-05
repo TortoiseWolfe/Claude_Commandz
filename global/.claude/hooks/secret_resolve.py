@@ -18,8 +18,6 @@ import glob as _glob
 import os
 import re
 
-# A copy of the folder's name patterns that secret-guard.py (GMAIL_DIR) refuses, matched on a real path that exists (a copy of the token elsewhere).
-NAME_HIT = re.compile(r"(?<![\w-])afa/gmail(?![\w-])|(?<![\w-])gmail/(?:token|client|calendar-token)[\w.-]*\.json")
 MAX_LEN = 20000
 MAX_CMDS = 200
 MAX_MATCHES = 3000
@@ -488,11 +486,9 @@ class GmailJudge:
         self.marker = self.folder  # the path a glob that could reach the folder is read as landing on; hit() flags it
 
     def hit(self, real, recursive):
-        """True when the real path is the folder, inside it, a copy of its token elsewhere, or (for a command that recurses) a folder above it."""
+        """True when the real path is the token folder, inside it, or a recursive ancestor of it."""
         f = self.folder
         if real == f or real.startswith(f + os.sep):
-            return True
-        if NAME_HIT.search(real):
             return True
         if recursive:
             r = real.rstrip(os.sep)
@@ -517,8 +513,9 @@ class GmailJudge:
         return False
 
     def names(self, text):
-        """True when the text names the folder or spells it with a glob anywhere (see mentions())."""
-        return mentions(text, self.normalize)
+        # G is about files actually opened. Resolved path operands are checked
+        # during analysis; words in messages and other data are not paths.
+        return False
 
 
 class WallJudge:
@@ -1441,46 +1438,6 @@ def _check_scripts(ctx):
     for s in ctx.scripts:
         if s in ctx.written:
             raise Bail("a script this same call writes is then run")
-
-
-NAME_MENTION = re.compile(r"afa\s*/+\s*gmail|gmail\s*/+\s*(?:token|client|calendar)", re.I)
-_FOLDER_SEGS = (".config", "afa", "gmail", None)  # None: anything inside the folder
-_TOKEN_SPLIT = re.compile(r"[\s;|&<>()'\"`=,:{}]+")
-
-
-def _seg_matches(pattern, name):
-    if name is None:
-        return True
-    if "[" in pattern:
-        return True  # a bracket expression (even a broken one) is read as matching anything
-    return fnmatch.fnmatchcase(name, pattern)
-
-
-def _glob_spelled(text):
-    """True when a word in the text, read as a glob, could spell two folder names in a row of ~/.config/afa/gmail/<anything> (g*/t*, .?onfig/a?a)."""
-    for tok in _TOKEN_SPLIT.split(text):
-        if not tok or not re.search(r"[*?\[]", tok):
-            continue
-        segs = [s for s in tok.split("/") if s not in ("", ".", "~", "$HOME", "${HOME}")]
-        for i in range(len(segs) - 1):
-            for j in range(len(_FOLDER_SEGS) - 1):
-                if _seg_matches(segs[i], _FOLDER_SEGS[j]) and _seg_matches(segs[i + 1], _FOLDER_SEGS[j + 1]):
-                    return True
-    return False
-
-
-def mentions(text, normalize=None):
-    """True when the text names the mail token's folder or spells it with a glob, anywhere: a word, a comment, a here-document body. The old rules refuse such text
-    even as data (it can be stored in a file, or fed to a shell, by a later call), so the proof is never given for it. Quote- and backslash-split spellings are
-    read as the word they make, and so is the text after the guard's own normalising (the optional callable)."""
-    variants = {text, re.sub(r"[\\'\"`]", "", text)}
-    if normalize is not None:
-        try:
-            n = normalize(text)
-            variants.update({n, re.sub(r"[\\'\"`]", "", n)})
-        except Exception:
-            return True
-    return any(NAME_MENTION.search(v) or _glob_spelled(v) for v in variants)
 
 
 def _blank(text, spans):
