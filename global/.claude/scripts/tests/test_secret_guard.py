@@ -6968,6 +6968,20 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
             with self.subTest(cmd):
                 self.assertTrue(sg._note_could_run(cmd))
 
+    def test_the_list_fails_closed_on_what_the_third_review_of_pr_520_named(self):
+        # a substitution or a process substitution in an argument, a variable, a redirection, and an abbreviated git option that runs a program (git takes --rec= for --receive-pack=)
+        runs = ("tail $(echo x) \"$(cat)\"", "head `echo x` \"$(cat)\"", "tail <(echo x) \"$(cat)\"", "tail >(echo x) \"$(cat)\"", "tail $X \"$(cat)\"", "tail ${X} \"$(cat)\"",
+                "git add $(echo x) && git commit -m \"$(cat)\"", "git commit -m \"$(cat)\" > out.txt", "git commit -m \"$(cat)\" >> out.txt", "git commit -m \"$(cat)\" &> out.txt",
+                "git push --rec=\"$(cat)\" origin main", "git push --rece \"$(cat)\" origin main", "git log --ext=\"$(cat)\"", "git commit --conf \"$(cat)\"",
+                "git push --up=x origin main", "git push --exec=x", "git push --exec-p=x")
+        for cmd in runs:
+            with self.subTest(cmd):
+                self.assertTrue(sg._note_could_run(cmd))
+        plain = ("git commit -m \"$(cat)\"", "git commit -q --amend --no-edit", "git commit -am \"$(cat)\"", "git push -u origin main", "git log --oneline -5", "git diff --stat", "git status --short")
+        for cmd in plain:
+            with self.subTest(cmd):
+                self.assertFalse(sg._note_could_run(cmd))
+
     def test_a_note_that_names_the_token_folder_beside_a_file_name_stays_refused(self):
         for label, body in (("the folder in full", "`.gitleaks.toml` x; cat @FH@/.config/afa/gmail/token.json"),
                             ("a tilde word", "`.gitleaks.toml` x; cat ~/.config/afa/gmail/token.json")):

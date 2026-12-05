@@ -2530,6 +2530,11 @@ _NOTE_PLAIN_COMMANDS = {"cd", "sleep", "tail", "head", "true"}
 _NOTE_GIT_SUBCOMMANDS = {"add", "commit", "push", "status", "diff", "log"}
 _NOTE_GH_AREAS = {"pr": {"create", "comment", "edit", "view", "checks", "list", "status"}, "issue": {"create", "comment", "edit", "view", "list", "status"}}
 _NOTE_GIT_RUNNING_OPTIONS = re.compile(r"^(?:-c|--config|--exec|--exec-path|--receive-pack|--upload-pack|--ext-cmd)(?:$|=)|^-c.")
+# Third security review of PR 520: git accepts any unambiguous start of a long option (--rec= is --receive-pack=), so a list of bad names cannot be complete. A git word that
+# starts with - must be on this short list of options that run nothing (a bundle of one-letter options without c, a number such as -5, or a named flag); any other is able to run the note.
+_NOTE_GIT_SAFE_OPTION = re.compile(r"^(?:-[A-Za-bd-z0-9]+|--(?:amend|no-edit|oneline|stat|short|cached|staged|all|dry-run|no-verify|set-upstream|signoff|quiet|verbose|porcelain|name-only|name-status|graph|decorate)?)$")
+_NOTE_SUBST_SYNTAX = re.compile(r"\$|`|<\(|>\(|\(|\)")  # a substitution, a process substitution, a variable, a group or a subshell: any of them can start a program the list does not see
+_NOTE_PLACEHOLDER = "$(cat)"  # what a stepped-over note leaves in the call's code
 
 
 def _note_could_run(code):
@@ -2550,10 +2555,13 @@ def _note_could_run(code):
             return True
         if not words:
             continue
+        if _NOTE_SUBST_SYNTAX.search(seg.replace(_NOTE_PLACEHOLDER, "")) or re.search(r"[<>]", seg):  # (a substitution anywhere in a word, or a redirection)
+            return True
         head, rest = words[0], words[1:]
         if head in _NOTE_PLAIN_COMMANDS:
             continue
-        if head == "git" and rest and rest[0] in _NOTE_GIT_SUBCOMMANDS and not any(_NOTE_GIT_RUNNING_OPTIONS.search(w) for w in rest):
+        if (head == "git" and rest and rest[0] in _NOTE_GIT_SUBCOMMANDS and not any(_NOTE_GIT_RUNNING_OPTIONS.search(w) for w in rest)
+                and all(_NOTE_GIT_SAFE_OPTION.match(w) for w in rest[1:] if w.startswith("-"))):
             continue
         if head == "gh":
             args = [w for w in rest if not w.startswith("-")]
