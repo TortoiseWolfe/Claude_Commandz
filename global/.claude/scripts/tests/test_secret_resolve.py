@@ -179,6 +179,42 @@ class NotProved(FakeHome):
         self.not_proved("date -uf~/.config/afa/gmail/token.json")
         self.not_proved("grep -nf%s/token.json notes.md" % self.folder)
 
+    def refused_by_path(self, cmd, cwd=None):
+        """Not proved, and by the path judgement itself (the reason says the word resolves into the folder), never by the mention scan: none of these spells the folder."""
+        ok, why = sr.allow_proof(cmd, cwd=cwd or self.repo)
+        self.assertFalse(ok, "should NOT be proved: " + cmd)
+        self.assertIn("resolves into or above", why, cmd)
+
+    def test_stuck_on_options_that_reach_the_token_by_path_alone(self):
+        # The token is reached through the symlink lnk in the repo, so no word spells the folder's name and the old name test cannot stop these: only the path
+        # judgement of the text stuck on after the option letters can. Each of them is proved by the module without the stuck-on reading (review of PR 518, 5 Dec 2026)
+        for cmd in ("date -uflnk/token.json", "gh issue comment 1 -Flnk/token.json", "git commit --allow-empty -qFlnk/token.json",
+                    "grep -nflnk/token.json notes.md", "grep -flnk/token.json notes.md", "grep -rflnk/token.json notes.md",
+                    "date -uf$HOME/repo/lnk/token.json", "git commit --allow-empty -qF$HOME/repo/lnk/token.json", "grep -nf$HOME/repo/lnk/token.json notes.md",
+                    'grep -f"$HOME/repo/lnk/token.json" notes.md', "sort -no$HOME/repo/lnk/token.json notes.md", "L=lnk; date -uf$L/token.json"):
+            self.refused_by_path(cmd)
+
+    def test_a_grep_option_word_spelled_with_a_variable(self):
+        # the word starts with a variable (known or not), so it is no literal dash word: it is read as the text it makes
+        self.refused_by_path("O=-f; grep $O$HOME/repo/lnk/token.json notes.md")
+        self.refused_by_path("O=-nf; L=lnk; grep $O$L/token.json notes.md")
+        self.refused_by_path('O=-nf; grep "$O"lnk/token.json notes.md')
+        self.not_proved("O=-f; A=gm; grep $O$HOME/.config/afa/${A}ail/token.json notes.md")  # the split spelling the blind review gave
+        ok, why = sr.allow_proof("grep $O x notes.md", cwd=self.repo)  # an unknown first word may be an option: no proof
+        self.assertFalse(ok)
+        self.assertIn("may be an option", why)
+        self.proved("O=-n; grep $O x notes.md")  # a known plain flag is fine
+        self.proved("O=-n; grep x $O notes.md")
+        self.proved("grep -n5 x notes.md")
+
+    def test_a_grep_option_word_with_a_variable_and_the_recursive_letter(self):
+        # -r spelled by a variable still recurses from the folder above the token's; -R and -d are not read at all (security review of PR 518)
+        self.refused_by_path("O=-r; grep $O x ~/.config")
+        self.refused_by_path("O=-nr; grep $O x ~/.config")
+        ok, why = sr.allow_proof("O=-R; grep $O x notes.md", cwd=self.repo)
+        self.assertFalse(ok)
+        self.assertIn("-R or -d", why)
+
     def test_a_plain_option_word_is_still_proved(self):
         self.proved("grep -n x notes.md")
         self.proved("head -n5 notes.md")
@@ -484,6 +520,16 @@ class Wiring(FakeHome):
         self.assertIsNone(self.bash(cmd))
         self.assertIsNotNone(sg._mask_quoted_substitutions("echo $(basename $f); case $f in *) ;; esac"))
         self.assertIsNone(sg._mask_quoted_substitutions("echo $(case $f in *) ;; esac)"))  # a case inside a span is still not placed
+
+    def test_the_refused_live_audit_command_of_5_dec_passes(self):
+        # the exact command a lane was refused (rule G, issue 517): five hook files compared with their history, a case arm choosing the live path
+        cmd = ('for f in global/.claude/hooks/ask-card-guard.py global/.claude/hooks/docker-first-guard.py global/.claude/hooks/identity-leak-guard.py '
+               'global/.claude/hooks/own-review-merge-guard.py global/.claude/no-ai-wall/no-ai-wall-guard.py; do b=$(basename $f); '
+               'case $f in *no-ai-wall*) live=~/.claude/no-ai-wall/$b;; *) live=~/.claude/hooks/$b;; esac; cur=$(sha256sum $live | cut -d\' \' -f1); hit=""; '
+               'for c in $(git log --format=%h origin/main -- $f); do [ "$(git show $c:$f | sha256sum | cut -d\' \' -f1)" = "$cur" ] && { hit=$c; break; }; done; '
+               'echo "$b: matches history commit: ${hit:-NONE} (newest touching: $(git log -1 --format=%h origin/main -- $f))"; done; '
+               'ls -la ~/.claude/no-ai-wall/ | head; head -30 global/.claude/no-ai-wall/install.sh | cut -c1-160')
+        self.assertIsNone(self.bash(cmd))
 
     def test_the_module_only_ever_removes_a_refusal(self):
         # For every must-refuse shape above, the guard still refuses: a proof is never given for them, and the old rules are unchanged.

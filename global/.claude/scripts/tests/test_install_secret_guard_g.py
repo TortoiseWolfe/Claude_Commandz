@@ -88,8 +88,15 @@ class InstallerTests(unittest.TestCase):
         # An old hook refused a loop with a case after a command substitution (issue 517); the probe set includes that loop, so a hook that refuses it fails the proof.
         hook = self.home / "hooks" / "secret-guard.py"
         hook.parent.mkdir(parents=True, exist_ok=True)
-        hook.write_text("import sys\nsys.stderr.write('secret-guard: rule G, this would read or copy the mail token')\nsys.exit(2)\n")
-        self.assertIsNotNone(installer.prove(str(self.home)))
+        # a fake hook that behaves like the old one: it refuses only a command with a case in it
+        hook.write_text("import json, sys\n"
+                        "cmd = json.load(sys.stdin)['tool_input']['command']\n"
+                        "if 'token.json' in cmd or ' case ' in cmd:\n"
+                        "    sys.stderr.write('secret-guard: rule G, this would read or copy the mail token')\n"
+                        "    sys.exit(2)\n")
+        failure = installer.prove(str(self.home))
+        self.assertIsNotNone(failure)
+        self.assertIn("expected exit 0, got 2", failure)  # it is the case-loop probe that fails, the state-cache read before it passed
 
     def test_a_failing_corpus_stops_before_any_copy(self):
         with mock.patch.object(installer, "corpus_gate", side_effect=installer.Stop("the guard corpus failed: CORPUS FAIL x")):
