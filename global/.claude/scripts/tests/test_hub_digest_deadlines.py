@@ -213,6 +213,55 @@ class States(Files):
         got = dl.deadline_lines(dl.read_deadlines(self.dir / "nope.tsv"), NOW, [], "")
         self.assertEqual(got, ["Deadlines: hub/deadlines.tsv missing, create it from the seed"])
 
+    def test_client_kind_can_be_added_and_read_back(self):
+        path = self.dir / "deadlines.tsv"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = dl.main(["--file", str(path), "add", "promise", "2026-12-05T13:00-05:00", "Client release",
+                          "client", "he-logs", "harmonic-egg#573", "sent mail-123"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(dl.read_deadlines(path)[0]["kind"], "client")
+
+
+class ClientParts(Files):
+    DUE = "2026-12-02T13:00-05:00"
+
+    def check(self, row_, state=None, code=0, exc=None):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if exc:
+                raise exc
+            return subprocess.CompletedProcess(cmd, code, state or "", "")
+
+        with mock.patch.object(dl.subprocess, "run", run):
+            lines = self.lines(row_)
+        return lines, calls
+
+    def test_open_part_is_shown_at_two_days(self):
+        item = row("promise", self.DUE, kind="client", next_step="harmonic-egg#574")
+        lines, calls = self.check(item, "OPEN\n")
+        self.assertTrue(lines[0].startswith("- 2 DAYS "), lines)
+        self.assertIn("PARTS OPEN: harmonic-egg#574", lines[0])
+        self.assertEqual(calls[0][0][:6], ["gh", "issue", "view", "574", "--repo", "TortoiseWolfe/harmonic-egg"])
+        self.assertEqual(calls[0][1]["timeout"], 10)
+
+    def test_closed_part_is_not_reported_open(self):
+        lines, _calls = self.check(row("promise", self.DUE, kind="client", next_step="harmonic-egg#574"), "CLOSED\n")
+        self.assertNotIn("PARTS OPEN", lines[0])
+        self.assertNotIn("PARTS UNCHECKED", lines[0])
+
+    def test_failure_is_reported_as_unchecked(self):
+        lines, _calls = self.check(row("promise", self.DUE, kind="client", next_step="harmonic-egg#574"), code=1)
+        self.assertIn("PARTS UNCHECKED", lines[0])
+
+    def test_explicit_owner_is_used_and_duplicate_refs_are_cached(self):
+        item = row("promise", self.DUE, kind="client", next_step="octo/widgets#7 octo/widgets#7")
+        lines, calls = self.check(item, "OPEN\n")
+        self.assertIn("PARTS OPEN: octo/widgets#7", lines[0])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("octo/widgets", calls[0][0])
+
 
 class PullFirst(Files):
     """30 Nov 2026: the tower said "create it from the seed" while origin/main already had the file. The check reads the local copy of

@@ -949,7 +949,7 @@ def mail_index_rows(path=None):
 UNANSWERED_OLDER_DAYS = 2
 UNANSWERED_NEWER_DAYS = 30
 UNANSWERED_PER_CLIENT = 3
-UNANSWERED_TITLE = "Client mail with no reply and no card (seen is not handled; older than 2 days; stamp with muse_poll_record.sh client-seen <ids> --reply|--card|--fyi)"
+UNANSWERED_TITLE = "Client mail with no reply and no card (seen is not handled; older than 2 days; stamp with muse_poll_record.sh client-seen <ids> --reply <draft> --promise <id>|none | --card | --fyi)"
 
 
 def unanswered_client_lines(path=None, now=None, older_days=UNANSWERED_OLDER_DAYS, newer_days=UNANSWERED_NEWER_DAYS, per_client=UNANSWERED_PER_CLIENT):

@@ -26,7 +26,7 @@ ET = ZoneInfo("America/New_York")
 DEFAULT_PATH = HOME / "repos/hub/deadlines.tsv"
 DEFAULT_WAKE_STATE = HOME / ".claude/state/deadline-wake.tsv"
 COLUMNS = ["id", "due", "name", "kind", "owner", "next_step", "source", "state", "check_by"]
-KINDS = ("grant", "contest", "hackathon", "pitch", "fellowship", "application", "campaign", "internal")
+KINDS = ("grant", "contest", "hackathon", "pitch", "fellowship", "application", "campaign", "internal", "client")
 STATES = ("open", "done", "dropped")
 SETTABLE = ("state", "owner", "due", "next_step", "check_by")
 ID_RX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -43,6 +43,7 @@ MISSING = "Deadlines: hub/deadlines.tsv missing, create it from the seed"
 PULL_FIRST = "Deadlines: hub/deadlines.tsv is on origin/main but not in this checkout; pull first (git pull in ~/repos), then it is there"
 WARN_TIERS = ("PASSED", "TODAY", "DAY BEFORE", "2 DAYS", "7 DAYS")   # these name who owns the step; AHEAD is only visible
 ALWAYS_WAKE = ("PASSED", "TODAY", "DAY BEFORE", "2 DAYS")             # a new tier of these wakes the hub owned or not; 7 DAYS only when unowned
+ISSUE_REF_RX = re.compile(r"(?<![\w./-])(?:(?P<owner>[A-Za-z0-9_.-]+)/)?(?P<repo>[A-Za-z0-9_.-]+)#(?P<number>[1-9][0-9]*)\b")
 
 
 # ----- reading ------------------------------------------------------------------------------------------------------------------------
@@ -223,7 +224,45 @@ def _clean(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
 
-def evaluate(rows, now, live_lanes, open_inbox_text):
+def _client_parts(row, cache):
+    refs = []
+    for match in ISSUE_REF_RX.finditer(row["next_step"]):
+        owner = match.group("owner") or "TortoiseWolfe"
+        repo = match.group("repo")
+        number = match.group("number")
+        shown = (owner + "/" if match.group("owner") else "") + repo + "#" + number
+        key = owner + "/" + repo + "#" + number
+        if not any(existing[0] == key for existing in refs):
+            refs.append((key, shown))
+
+    opened, unchecked = [], False
+    for key, shown in refs:
+        if key not in cache:
+            owner_repo, number = key.rsplit("#", 1)
+            try:
+                result = subprocess.run(
+                    ["gh", "issue", "view", number, "--repo", owner_repo, "--json", "state", "--jq", ".state"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                state = result.stdout.strip().upper() if result.returncode == 0 else ""
+                cache[key] = state if state in ("OPEN", "CLOSED") else None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                cache[key] = None
+        state = cache[key]
+        if state == "OPEN":
+            opened.append(shown)
+        elif state is None:
+            unchecked = True
+
+    parts = []
+    if opened:
+        parts.append("PARTS OPEN: " + " ".join(opened))
+    if unchecked:
+        parts.append("PARTS UNCHECKED")
+    return parts
+
+
+def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None):
     """-> (bad_lines, items). An item is a dict of one shown open row: id, kind ('dated' or 'check'), tier, owned, flag, when, next, line, sort."""
     bad, items = [], []
     now = _aware(now)
@@ -258,8 +297,10 @@ def evaluate(rows, now, live_lanes, open_inbox_text):
             elif tier in ("7 DAYS", "AHEAD"):
                 extra = " (in %d days)" % days
             head = "- %s %s%s %s: " % (tier, when, extra, row["id"])
+            parts = _client_parts(row, part_cache) if part_cache is not None and row["kind"] == "client" and tier in ("2 DAYS", "DAY BEFORE", "TODAY", "PASSED") else []
+            render_flag = " | ".join(value for value in (flag or "", *parts) if value)
             items.append({"id": row["id"], "kind": "dated", "tier": tier, "owned": owned, "flag": flag or "", "when": when, "next": nxt,
-                          "minutes": minutes, "line": _line(head, name, owner, nxt, flag or ""),
+                          "minutes": minutes, "parts": parts, "line": _line(head, name, owner, nxt, render_flag),
                           "sort": (0 if tier == "PASSED" else 1, due.timestamp())})
         elif row["_check"] is not None and row["_check"] <= today:
             flag = "" if owned else UNOWNED
@@ -286,11 +327,11 @@ def on_origin_main(path=None):
 
 
 def deadline_lines(rows, now, live_lanes, open_inbox_text, pull_first=False):
-    """The lines of the Deadlines section. Pure: rows come from read_deadlines (None = the file is missing), nothing is read here.
+    """The lines of the Deadlines section. Client issue states are checked once per ref in this digest build.
     pull_first: the caller found the file on origin/main (on_origin_main), so a missing file means "pull", not "create"."""
     if rows is None:
         return [PULL_FIRST if pull_first else MISSING]
-    bad, items = evaluate(rows, now, live_lanes, open_inbox_text)
+    bad, items = evaluate(rows, now, live_lanes, open_inbox_text, part_cache={})
     return bad + [i["line"] for i in items] or ["- none in the next 14 days"]
 
 

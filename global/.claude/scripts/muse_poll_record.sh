@@ -14,12 +14,12 @@
 #                                                inbox line (open or ticked), so no ID is queued twice
 #   muse_poll_record.sh client-talk "<client>" "<detail>" "<talk|deck ids>"
 #                                             -> queues one client-talk line for co-op chat, never a model pass
-#   muse_poll_record.sh client-seen "<id> [<id>...]" --reply <draft or message id> | --card <Deck number or issue URL> | --fyi
+#   muse_poll_record.sh client-seen "<id> [<id>...]" --reply <draft or message id> --promise <deadline id>|none | --card <Deck number or issue URL> | --fyi
 #                                             -> marks absorbed Gmail or Talk IDs (client-mail-seen.txt) and
 #                                                ticks open client lines whose IDs are all absorbed. Seen is not handled (23 Nov 2026: five
-#                                                of Greg's asks were ticked seen and never answered), so a tick with none of the three is
-#                                                refused: a reply or draft, a card that carries it, or --fyi (it asked for nothing; routine
-#                                                alerts). Gmail ids are stamped into the mail index (handled and reply columns).
+#                                                of Greg's asks were ticked seen and never answered), so a tick with none of the choices is
+#                                                refused: a reply or draft with a promise deadline id (or none), a card that carries it, or
+#                                                --fyi (it asked for nothing; routine alerts). Gmail ids are stamped into the mail index.
 #   muse_poll_record.sh open [<prefix>] [-v] [--full]  -> prints the open lines only (never the done history), optionally one
 #                                                kind ("Waiting on Hatch"); -v adds each open line's indented notes.
 #                                                This is how a model reads the board: never read the whole file. Items older than 10 days with no
@@ -181,10 +181,26 @@ case "${1:-}" in
     # Seen is not handled: say what covers the message, or nothing is ticked (the check runs before any write).
     proof=()
     case "${3:-}" in
-      --reply) [[ "${4:-}" =~ ^[A-Za-z0-9_-]{6,40}$ ]] || { echo "client-seen: --reply wants a draft or message id" >&2; exit 1; }; proof=(--reply "$4") ;;
+      --reply)
+        [[ "${4:-}" =~ ^[A-Za-z0-9_-]{6,40}$ ]] || { echo "client-seen: --reply wants a draft or message id" >&2; exit 1; }
+        [[ "${5:-}" == --promise && -n "${6:-}" && -z "${7:-}" ]] || { echo "client-seen: --reply requires --promise <deadline id>|none" >&2; exit 1; }
+        if [[ "$6" != none ]]; then
+          [[ "$6" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "client-seen: --promise wants a deadline id or none" >&2; exit 1; }
+          DL=${DEADLINES_FILE:-$HOME/repos/hub/deadlines.tsv}
+          [[ -r "$DL" ]] && awk -F '\t' -v id="$6" '
+            /^[[:space:]]*#/ || NF == 0 { next }
+            !header { for (i=1; i<=NF; i++) if ($i == "id") idcol=i; header=1; next }
+            idcol && $idcol == id { found=1 }
+            END { exit !found }
+          ' "$DL" || {
+            echo "client-seen: deadline $6 was not found in $DL" >&2; exit 1;
+          }
+        fi
+        proof=(--reply "$4")
+        ;;
       --card)  [[ "${4:-}" =~ ^([0-9]{1,6}|deck:[A-Za-z0-9_-]+:[0-9]{1,6}|https://[A-Za-z0-9./_#?=\&%~-]+)$ ]] || { echo "client-seen: --card wants a Deck card number or an https issue address" >&2; exit 1; }; proof=(--card "$4") ;;
       --fyi)   proof=(--fyi) ;;
-      *) echo "client-seen: seen is not handled. Say what covers it: --reply <draft or message id>, --card <Deck number or issue URL>, or --fyi (it asked for nothing)" >&2; exit 1 ;;
+      *) echo "client-seen: seen is not handled. Say what covers it: --reply <draft or message id> --promise <deadline id>|none, --card <Deck number or issue URL>, or --fyi (it asked for nothing)" >&2; exit 1 ;;
     esac
     gids=()
     for id in $ids; do
