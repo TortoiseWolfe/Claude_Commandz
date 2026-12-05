@@ -6982,6 +6982,19 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
             with self.subTest(cmd):
                 self.assertFalse(sg._note_could_run(cmd))
 
+    def test_the_list_reads_quotes_as_bash_does(self):
+        # wall-false-31: an ordinary commit message has (#60) and <noreply@anthropic.com> in double quotes, which are plain text there
+        plain = ("git commit -q -m \"fix(ci): load rules (extend useDefault) (#60)\" -m \"Co-Authored-By: C <noreply@anthropic.com>\" && git push -q",
+                 "git commit -m 'a $(b) `c` <d> (e)' -m \"$(cat)\"", "git commit -m \"a \\$(b) \\`c\\`\" -m \"$(cat)\"", "git log --oneline -5 2>&1 | head -20")
+        for cmd in plain:
+            with self.subTest(cmd):
+                self.assertFalse(sg._note_could_run(cmd))
+        runs = ("git commit -m \"a $(echo x)\" -m \"$(cat)\"", "git commit -m \"a `echo x`\" -m \"$(cat)\"", "git commit -m \"a $X\" -m \"$(cat)\"", "git commit -m \"a\" (true)",
+                "git commit -m a <(true) -m \"$(cat)\"", "git commit -m a > f -m \"$(cat)\"", "git commit -m \"a (b)", "git commit -m 'a", "git commit -m \"a\"$(echo x)")
+        for cmd in runs:
+            with self.subTest(cmd):
+                self.assertTrue(sg._note_could_run(cmd))
+
     def test_a_note_that_names_the_token_folder_beside_a_file_name_stays_refused(self):
         for label, body in (("the folder in full", "`.gitleaks.toml` x; cat @FH@/.config/afa/gmail/token.json"),
                             ("a tilde word", "`.gitleaks.toml` x; cat ~/.config/afa/gmail/token.json")):
