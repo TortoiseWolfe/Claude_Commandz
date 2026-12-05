@@ -135,13 +135,21 @@ WALL_HOME_FILES = ("no_ai_wall.py", "no_ai_wall.sh", "no-ai-wall-guard.py")
 WALL_USE = re.compile(rb"no-ai-wall/(no_ai_wall\.(sh|py)|no-ai-wall-guard\.py)")
 
 
-def wall_home_missing(home):
-    """The wall files that are not in <home>/no-ai-wall (empty list = the wall's home folder is complete)."""
-    out = []
-    for f in WALL_HOME_FILES:
-        p = os.path.join(home, "no-ai-wall", f)
-        if not os.path.isfile(p) or os.path.getsize(p) == 0:
-            out.append(f)
+LOCKED_WALL = "/usr/local/lib/afa-wall"  # the root-owned home the OS lock gives the wall (install_wall_lock.py); lane.sh reads it when ~/.claude/no-ai-wall is gone
+
+
+def _missing_in(folder):
+    return [f for f in WALL_HOME_FILES if not os.path.isfile(os.path.join(folder, f)) or os.path.getsize(os.path.join(folder, f)) == 0]
+
+
+def wall_home_missing(home, locked=None):
+    """The wall files that are not in <home>/no-ai-wall (empty list = the wall's home folder is complete). A complete locked folder counts as the home, but only
+    for the machine's own ~/.claude (a test or a copy of it passed with --home never reads the machine's /usr/local); pass `locked` to name the folder."""
+    out = _missing_in(os.path.join(home, "no-ai-wall"))
+    if locked is None and os.path.realpath(home) == os.path.realpath(os.path.expanduser("~/.claude")):
+        locked = LOCKED_WALL
+    if out and locked and not _missing_in(locked):
+        return []
     return out
 
 

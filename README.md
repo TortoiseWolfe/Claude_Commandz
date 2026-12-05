@@ -213,6 +213,22 @@ python3 -I ~/.claude/no-ai-wall/wall_cleanup.py --apply    # move the strays
 On exit 0 or 1 the last line it prints starts with `WALL` (`WALL CLEAN`, or `WALL STRAYS <n> ...`); on exit 2 or 3 it prints nothing on standard output, and the reason (after any notes it held back) goes to the error stream. Exit codes: 0 fine, 1 a warning or a move
 that failed, 2 wrong arguments, 3 refused with nothing moved. Tests: `python3 -m pytest global/.claude/scripts/tests/test_wall_cleanup.py`.
 
+#### Locking the wall with the operating system (a person runs this with sudo, never a session)
+
+Jonathan's pick of 4 Dec 2026, "Lock with the OS". Everything above guards the wall's folder by reading each command's text and guessing whether it could change the folder, which is why ordinary commands were refused by mistake. The lock replaces that guess with the kernel. `scripts/install_wall_lock.py` puts the wall's five files in `/usr/local/lib/afa-wall` (owned by root, writable by nobody else) and registers the wall's hook in Claude Code's managed settings file, `/etc/claude-code/managed-settings.json` (also root's), which a session cannot switch off. The wall (`no_ai_wall.os_locked()`) then finds itself locked and its text checks about its own folder step aside. The no-AI list and the `settings*.json` files keep their text guard: the list is the user's own private file, and the other guard hooks are still registered in `~/.claude/settings.json`.
+
+Two commands, in a terminal, with `<commit>` the merged commit the files come from, written as its full 40 characters (`git rev-parse <commit>` prints it). The installer itself is fetched from GitHub at that commit, not from the local checkout: the install runs as root, and a checkout is a folder a session can write to (a session cannot change a commit GitHub holds). The five wall files are then read from the local checkout, but every object on the way (the commit, each folder, each file) is hashed again and must match its name, and git runs as the user, so a checkout a session changed by hand is refused:
+
+```bash
+U=https://raw.githubusercontent.com/TortoiseWolfe/Claude_Commandz/<commit>/global/.claude/scripts/install_wall_lock.py
+curl -fsSL "$U" | python3 -I - --commit <commit>               # check only, no sudo, changes nothing
+sudo -v && curl -fsSL "$U" | sudo python3 -I - --commit <commit> --apply   # install
+```
+
+The check prints one line per fact and ends `LOCK CHECK ready <sha>` (go ahead), `LOCK CHECK installed <sha>` (nothing to do) or `LOCK CHECK problem: <what>`. The install ends `WALL LOCK OK <sha> locked n/n denied n/n`, or `WALL LOCK FAILED <reason> after undoing itself`. It proves the lock before it says OK: the managed hook refuses a listed path and allows ordinary work, the wall reports itself locked, and as the user the kernel refuses every write, rename and delete in the wall folder and the managed file. The backup and `undo.sh` are in `/var/lib/afa-wall-backups/lock-<date>-<commit>/`, root's folder and root's script (run it with `sudo bash`), because undo runs as root and a session must be able to write nothing it reads. The managed hook starts the interpreter by its absolute path, `/usr/bin/python3`, never a bare `python3` that the user's `PATH` could point at a program of a session's own; `os_locked()` requires that path to be a root-owned file in a root-owned chain. The installer refuses a symlink at `~/.claude`, its `settings.json` or its `no-ai-wall`. Once the lock is installed `no-ai-wall/install.sh` refuses to run (it would put a session-writable copy back), `wall_cleanup.py` has nothing to clean, `lane.sh` reads the locked copy first, and a later wall update is the same `--apply` with a newer commit.
+
+Limits the lock does not remove: it does not clear the read-guard false refusals (issues 499 and 503), which are about `secret-guard.py` and the wall's read checks and not about the wall's folder; a nested `claude --bare` run skips hooks; Claude Code rewrites a user's settings file through a temporary file and a rename, so making one file in a user-owned folder root's is no lock, which is why `settings*.json` stays text-guarded. Tests: `python3 global/.claude/scripts/tests/test_no_ai_wall_lock.py`, `test_install_wall_lock.py`, and the throwaway-container proof `bash global/.claude/scripts/tests/run_wall_lock_docker.sh` (a real root install for a made-up user, the kernel's refusals, the corpus replayed on the locked wall, the undo byte for byte).
+
 ### Scenario C — Single repo only
 
 ```bash

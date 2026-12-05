@@ -273,6 +273,16 @@ def test_refused_wrong_folder_name(tmp_path):
     assert snapshot(tmp_path) == before
 
 
+def test_refused_in_the_os_locked_folder_says_so_and_changes_nothing(tmp_path):
+    wall = make_wall(tmp_path, wall_name="afa-wall", parent="lib")
+    put_stray(wall)
+    before = snapshot(tmp_path)
+    r = run(wall, "--apply")
+    assert refused(r), r.stderr
+    assert "OS lock" in r.stderr
+    assert snapshot(tmp_path) == before
+
+
 def test_refused_wrong_parent_name(tmp_path):
     wall = make_wall(tmp_path, parent="dotclaude")
     put_stray(wall)

@@ -123,4 +123,38 @@ done
 LIST="$PF" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-tilde.md"; hasnt "$LAST_OUT" "warning: this prompt asks to search" "a list with nothing inside the hub folder gives no warning"
 LIST="$TMP/absent.txt" lane --dry-run w8 "$OPEN" sonnet "$TMP/hs-tilde.md"; hasnt "$LAST_OUT" "warning: this prompt asks to search" "no list gives no warning"
 
+# 10. The OS lock (install_wall_lock.py): a complete locked wall folder is read first, then the home copy, then the repo's mirror. lane.sh names the locked folder
+#     by a fixed path (no variable a session could set), so the test runs a copy of the tree whose one such line names a made-up folder. Each wall folder holds
+#     the real helper plus a marker line saying which copy was sourced.
+SRC_TREE="$(dirname "$SCRIPT")/.."
+TREE="$TMP/tree"; mkdir -p "$TREE/scripts"
+for f in "$SRC_TREE/scripts/"*; do case "$(basename "$f")" in tests|__pycache__) ;; *) cp -R "$f" "$TREE/scripts/" ;; esac; done  # cp -R: the room's user namespace cannot keep owners
+cp -R "$SRC_TREE/no-ai-wall" "$SRC_TREE/hooks" "$TREE/"; rm -rf "$TREE/no-ai-wall/tests" "$TREE/hooks/tests" "$TREE/no-ai-wall/__pycache__" "$TREE/hooks/__pycache__"
+LOCKED_T="$TMP/locked-wall"
+[ "$(grep -c '^NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"' "$TREE/scripts/lane.sh")" = 1 ] || fail "lane.sh names the locked wall folder on exactly one line"; ok
+sed -i "s|^NO_AI_WALL_SH=\"/usr/local/lib/afa-wall/no_ai_wall.sh\"|NO_AI_WALL_SH=\"$LOCKED_T/no_ai_wall.sh\"|" "$TREE/scripts/lane.sh"
+mk_wall_copy() {  # mk_wall_copy <folder> <marker>
+  mkdir -p "$1"
+  cp "$SRC_TREE/no-ai-wall/no_ai_wall.sh" "$SRC_TREE/no-ai-wall/no_ai_wall.py" "$SRC_TREE/hooks/secret_resolve.py" "$1/"
+  printf 'echo "WALL-COPY-SOURCED %s" >&2\n' "$2" >>"$1/no_ai_wall.sh"
+}
+OLD_SCRIPT="$SCRIPT"; SCRIPT="$TREE/scripts/lane.sh"
+mk_wall_copy "$LOCKED_T" locked
+mk_wall_copy "$HOME_T/.claude/no-ai-wall" home
+lane --dry-run w10 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 0 ] || fail "lane starts with a locked wall folder ($LAST_OUT)"; ok
+has "$LAST_OUT" "WALL-COPY-SOURCED locked" "the locked wall folder is read when both it and the home copy exist"
+hasnt "$LAST_OUT" "WALL-COPY-SOURCED home" "the home copy is not read when the locked folder exists"
+rm -rf "$LOCKED_T"
+lane --dry-run w10 "$OPEN" sonnet "$TMP/p.md"
+has "$LAST_OUT" "WALL-COPY-SOURCED home" "with no locked folder the home copy is read, as before"
+hasnt "$LAST_OUT" "WALL-COPY-SOURCED locked" "the locked marker appears only for the locked folder"
+rm -rf "$HOME_T/.claude/no-ai-wall"; mk_wall_copy "$LOCKED_T" locked
+lane --dry-run w10 "$OPEN" sonnet "$TMP/p.md"
+has "$LAST_OUT" "WALL-COPY-SOURCED locked" "the locked folder alone is enough once ~/.claude/no-ai-wall is gone"
+lane --dry-run w10 "$WALL" sonnet "$TMP/p.md"; refused "the locked copy still refuses a listed folder"
+rm -rf "$LOCKED_T"
+lane --dry-run w10 "$WALL" sonnet "$TMP/p.md"; refused "the repo mirror still refuses a listed folder with no locked or home copy"
+SCRIPT="$OLD_SCRIPT"
+
 echo "all $checks checks passed"

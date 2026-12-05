@@ -434,6 +434,42 @@ class WallHome(Base):
         self.assertEqual(self.live("lane.sh"), LANE_LIKE)
         self.assertNotIn("HELD", p.stdout)
 
+    def locked_folder(self, skip=(), empty=()):
+        d = self.home / "locked-wall"
+        d.mkdir(parents=True, exist_ok=True)
+        for f in ins.WALL_HOME_FILES:
+            if f not in skip:
+                (d / f).write_text("" if f in empty else "x\n")
+        return str(d)
+
+    def test_a_complete_locked_folder_counts_as_the_wall_home(self):
+        # the OS lock (install_wall_lock.py) moves the wall out of ~/.claude/no-ai-wall into a root-owned folder
+        self.assertEqual(ins.wall_home_missing(str(self.home), self.locked_folder()), [])
+
+    def test_a_locked_folder_with_a_file_missing_or_empty_does_not_count(self):
+        for kw in ({"skip": ("no_ai_wall.py",)}, {"empty": ("no-ai-wall-guard.py",)}):
+            shutil.rmtree(self.home / "locked-wall", ignore_errors=True)
+            self.assertEqual(ins.wall_home_missing(str(self.home), self.locked_folder(**kw)), sorted(ins.WALL_HOME_FILES, key=ins.WALL_HOME_FILES.index))
+
+    def test_no_locked_folder_and_no_home_folder_lists_all_three(self):
+        self.assertEqual(ins.wall_home_missing(str(self.home), str(self.home / "absent")), list(ins.WALL_HOME_FILES))
+
+    def test_an_incomplete_home_folder_is_not_hidden_by_a_missing_locked_one(self):
+        self.wall_home(skip=("no_ai_wall.sh",))
+        self.assertEqual(ins.wall_home_missing(str(self.home), str(self.home / "absent")), ["no_ai_wall.sh"])
+
+    def test_the_default_locked_folder_is_the_one_the_lock_installs_to(self):
+        self.assertEqual(ins.LOCKED_WALL, "/usr/local/lib/afa-wall")
+
+    def test_the_machines_locked_folder_is_read_only_for_the_machines_own_claude_folder(self):
+        from unittest import mock
+        locked = self.locked_folder()
+        fake_home = self.home.parent / "fakehome"
+        (fake_home / ".claude").mkdir(parents=True)
+        with mock.patch.object(ins, "LOCKED_WALL", locked), mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            self.assertEqual(ins.wall_home_missing(str(fake_home / ".claude")), [])          # ~/.claude on this machine: the locked folder counts
+            self.assertEqual(ins.wall_home_missing(str(self.home)), list(ins.WALL_HOME_FILES))  # any other --home (a test, a copy): never read
+
     def test_a_held_script_that_is_already_live_is_left_alone(self):
         self.publish({"lane.sh": "old\n"})
         self.live("lane.sh", "old\n")

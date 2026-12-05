@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""install_wall_lock.py: puts the no-AI wall under an operating-system lock (Jonathan's pick of 4 Dec 2026, "Lock with the OS").
+
+Use when: a person is installing the OS lock for the wall, or wants to know whether it is installed. Never run from a model session (it needs root, and the wall
+refuses a session's changes to its own files on purpose).
+
+Usage (check only, no sudo, changes nothing):
+    python3 -I install_wall_lock.py --commit <sha> [--repo ~/repos/Claude_Commandz]
+Usage (install, as root):
+    sudo python3 -I install_wall_lock.py --commit <sha> --apply
+
+What the lock is. Today the wall's five files live in ~/.claude/no-ai-wall, owned by the same user a model session runs as, so a text guard has to guess which
+commands might change them. With the lock they live in /usr/local/lib/afa-wall, owned by root and writable by nobody else, and the hook that runs them is
+registered in Claude Code's managed settings file (/etc/claude-code/managed-settings.json, also root's), which a session cannot switch off. The kernel then
+refuses a change to the wall, whatever the command looks like, and the wall's text checks about its own folder step aside (no_ai_wall.os_locked()).
+The no-AI list and the settings*.json files keep their text guard: the list is the user's own private file and the other guard hooks are still registered in
+~/.claude/settings.json.
+
+--apply, in order (a problem before step 2 changes nothing; a problem after it runs undo.sh and says so):
+  1. reads the five files out of the named commit (the full 40-character id; git runs as the user, and the commit, each folder on the way and each file are hashed
+     again, so a repository a session changed by hand is refused), compiles them, and checks ~/.claude/settings.json can be rewritten byte for byte
+  2. writes the backup folder /var/lib/afa-wall-backups/lock-<date>-<sha>/ and an undo.sh beside it: root's folder and root's file, because undo.sh runs as root
+     (a session can write nothing that script reads); a symlink at ~/.claude, its settings.json or its no-ai-wall refuses the install
+  3. puts the five files in /usr/local/lib/afa-wall (root:root, folder 755, files 644)
+  4. adds the wall's PreToolUse hook to /etc/claude-code/managed-settings.json (merged into whatever is already there); the command starts with the absolute
+     interpreter /usr/bin/python3 (--python), never a bare python3 that the user's PATH could point at a session's own program
+  5. takes the wall's hook entry out of ~/.claude/settings.json and copies ~/.claude/no-ai-wall into the backup folder, then removes it
+  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the wall reports itself locked, and as the user the kernel refuses
+     every write, rename and delete in the wall folder and the managed file
+Last line printed:
+  LOCK CHECK ready <sha> | LOCK CHECK installed <sha> | LOCK CHECK problem: <what>
+  WALL LOCK OK <sha> locked <n>/<n> denied <n>/<n> | WALL LOCK FAILED <reason> after undoing itself
+Test options (a temporary folder instead of the real ones): --lib-dir, --managed, --backup-root, --python, --owner-uid, --owner-gid, --from-dir (a global/.claude folder instead of a commit).
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
+DEFAULT_LIB = "/usr/local/lib/afa-wall"
+DEFAULT_MANAGED = "/etc/claude-code/managed-settings.json"
+DEFAULT_BACKUP = "/var/lib/afa-wall-backups"  # root's folder: the undo script runs as root, so nothing a session can write may sit beside it
+DEFAULT_PYTHON = "/usr/bin/python3"  # an absolute path: a bare python3 is found through the user's PATH, which a session can put its own program first in
+OLD_ENTRY = re.compile(r"no-ai-wall/no-ai-wall-guard\.py")
+
+
+class Stop(Exception):
+    pass
+
+
+def src_rel(name):
+    """Where the repo keeps a wall file under global/.claude: the resolver is authored in hooks/, the rest in no-ai-wall/."""
+    return ("hooks/" if name == "secret_resolve.py" else "no-ai-wall/") + name
+
+
+def _git_object(args, kind_wanted, sha):
+    """The raw bytes of one git object, read as the user (never as root: the repo and its config are the user's), and proved to be the object named: git does not
+    hash an object again when it reads it, so a loose file a session rewrote, or a replace ref, would otherwise come through as the named commit's text."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": args.home, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "LC_ALL": "C"}
+    pre = drop_to(args.user_uid, args.user_gid) if os.geteuid() == 0 and args.user_uid != 0 else None
+    r = subprocess.run(["git", "-C", args.repo, "cat-file", kind_wanted, sha], capture_output=True, timeout=60, env=env, preexec_fn=pre)
+    if r.returncode != 0:
+        raise Stop("git cannot read the %s %s in %s" % (kind_wanted, sha, args.repo))
+    if hashlib.sha1(("%s %d\0" % (kind_wanted, len(r.stdout))).encode() + r.stdout).hexdigest() != sha:
+        raise Stop("the %s %s in %s does not match its own name (the repository was changed by hand)" % (kind_wanted, sha, args.repo))
+    return r.stdout
+
+
+def _tree_entry(args, tree_sha, name):
+    raw = _git_object(args, "tree", tree_sha)
+    i = 0
+    while i < len(raw):
+        sp = raw.index(b" ", i)
+        nul = raw.index(b"\0", sp)
+        if raw[sp + 1:nul].decode("utf-8", "replace") == name:
+            return raw[nul + 1:nul + 21].hex()
+        i = nul + 21
+    raise Stop("the commit has no %s" % name)
+
+
+def read_from_commit(args, name):
+    """One wall file out of the named commit, every object on the way (commit, trees, file) proved to hash to its name. The commit must be the full 40 characters."""
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit or ""):
+        raise Stop("name the commit by its full 40-character id (git rev-parse <commit> prints it)")
+    commit = _git_object(args, "commit", args.commit).decode("utf-8", "replace")
+    m = re.match(r"tree ([0-9a-f]{40})\n", commit)
+    if not m:
+        raise Stop("commit %s has no tree line" % args.commit)
+    sha = m.group(1)
+    for part in ("global", ".claude") + tuple(src_rel(name).split("/")[:-1]):
+        sha = _tree_entry(args, sha, part)  # reads, and so hashes again, the tree it looks in; the one it returns is hashed when the next step reads it
+    blob = _tree_entry(args, sha, src_rel(name).split("/")[-1])
+    return _git_object(args, "blob", blob)
+
+
+def read_sources(args):
+    out = {}
+    for name in WALL_FILES:
+        if args.from_dir:
+            try:
+                with open(os.path.join(args.from_dir, src_rel(name)), "rb") as fh:
+                    out[name] = fh.read()
+            except OSError:
+                raise Stop("%s is not in %s" % (src_rel(name), args.from_dir))
+        else:
+            out[name] = read_from_commit(args, name)
+            if not out[name]:
+                raise Stop("commit %s has no %s" % (args.commit, src_rel(name)))
+        if name.endswith(".py"):
+            try:
+                compile(out[name], name, "exec")
+            except (SyntaxError, ValueError):
+                raise Stop("%s does not compile" % name)
+    return out
+
+
+def hook_command(lib, python=DEFAULT_PYTHON):
+    return "%s -I %s" % (python, os.path.join(lib, "no-ai-wall-guard.py"))
+
+
+def hook_group(lib, python=DEFAULT_PYTHON):
+    return {"hooks": [{"type": "command", "command": hook_command(lib, python), "timeout": 10}]}
+
+
+def roundtrip_style(text):
+    """The json.dumps settings that write this text back byte for byte, or None."""
+    try:
+        cfg = json.loads(text)
+    except ValueError:
+        return None
+    for ind in (2, 4):
+        for ascii_ in (False, True):
+            for nl in ("\n", ""):
+                if json.dumps(cfg, indent=ind, ensure_ascii=ascii_) + nl == text:
+                    return ind, ascii_, nl
+    return None
+
+
+def without_old_entry(cfg):
+    """cfg with the wall's hook handlers (the ones that run no-ai-wall-guard.py from ~/.claude/no-ai-wall) taken out; empty groups go too. -> (cfg, how many)"""
+    n = 0
+    pre = (cfg.get("hooks") or {}).get("PreToolUse")
+    if isinstance(pre, list):
+        kept = []
+        for g in pre:
+            hs = g.get("hooks") if isinstance(g, dict) else None
+            if isinstance(hs, list):
+                keep = [h for h in hs if not (isinstance(h, dict) and OLD_ENTRY.search(str(h.get("command", ""))))]
+                n += len(hs) - len(keep)
+                if not keep:
+                    continue
+                g = dict(g, hooks=keep)
+            kept.append(g)
+        cfg["hooks"]["PreToolUse"] = kept
+    return cfg, n
+
+
+def managed_has_entry(path, lib, python=DEFAULT_PYTHON):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return isinstance(cfg, dict) and managed_has_entry_in(cfg, lib, python)
+
+
+def facts(args, sources):
+    """What is there now: every line a (label, answer) pair, and a verdict word: ready, installed or problem."""
+    lib, home = args.lib_dir, args.home
+    out, problems = [], []
+    out.append(("the five wall files in the commit", "compile and are present"))
+    try:
+        names = sorted(os.listdir(lib))
+    except OSError:
+        names = None
+    same = (names is not None and names == sorted(WALL_FILES) and all(_read(os.path.join(lib, n)) == sources[n] for n in names)
+            and _owner_only(lib, args.owner_uid, True) and all(_owner_only(os.path.join(lib, n), args.owner_uid, False) for n in names))
+    for p in (os.path.join(home, ".claude"), os.path.join(home, ".claude", "settings.json"), os.path.join(home, ".claude", "no-ai-wall")):
+        if os.path.islink(p):
+            problems.append("%s is a symlink, and the installer, which runs as root, will not follow one in the user's folder" % p)
+    if names is None:
+        out.append((lib, "absent"))
+    else:
+        out.append((lib, "holds the commit's five files" if same else "is there but differs from the commit (it will be replaced)"))
+    inst = managed_has_entry(args.managed, lib, args.python)
+    out.append((args.managed, "has the wall hook" if inst else ("absent" if not os.path.lexists(args.managed) else "has no wall hook yet")))
+    try:
+        text = open(os.path.join(home, ".claude", "settings.json"), encoding="utf-8").read()
+    except OSError:
+        text = None
+        problems.append("~/.claude/settings.json cannot be read")
+    n_old = 0
+    if text is not None:
+        style = roundtrip_style(text)
+        if style is None:
+            problems.append("~/.claude/settings.json does not write back byte for byte, so the installer will not rewrite it (edit the wall entry out by hand)")
+            n_old = None
+        else:
+            n_old = without_old_entry(json.loads(text))[1]
+            out.append(("~/.claude/settings.json", "has the old wall hook entry (it will be taken out)" if n_old else "has no old wall hook entry"))
+    old_folder = os.path.isdir(os.path.join(home, ".claude", "no-ai-wall"))
+    out.append(("~/.claude/no-ai-wall", "is there (it will move to the backup folder)" if old_folder else "is gone"))
+    if os.path.lexists(args.managed):
+        try:
+            mj = json.load(open(args.managed, encoding="utf-8"))
+        except (OSError, ValueError):
+            problems.append("%s is not valid JSON, so the installer will not touch it" % args.managed)
+        else:
+            if not isinstance(mj, dict):
+                problems.append("%s is not a JSON object, so the installer will not touch it" % args.managed)
+            elif "hooks" in mj and not (isinstance(mj["hooks"], dict) and isinstance(mj["hooks"].get("PreToolUse", []), list)):
+                problems.append("%s has a hooks entry the installer cannot merge into, so it will not touch it" % args.managed)
+    verdict = "problem" if problems else ("installed" if same and inst and not n_old and not old_folder else "ready")
+    return out, problems, verdict
+
+
+def _read(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _owner_only(path, uid, want_dir):
+    """True when path is a real (not symlinked) folder or file owned by uid that no group or other can write."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+        return False
+    return stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)
+
+
+def write_atomic(path, data, mode, uid, gid):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-lock-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.chown(tmp, uid, gid)
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied):
+    q = shlex.quote
+    own = "%d:%d" % (args.user_uid, args.user_gid)
+    lines = ["#!/usr/bin/env bash", "# Puts ~/.claude and the system folders back as they were before install_wall_lock.py --apply. Run as root.", "set -u"]
+    lines.append("rm -rf %s %s" % (q(args.lib_dir), q(args.lib_dir + ".new")))
+    if had_lib:
+        lines.append("mv %s %s" % (q(os.path.join(bk, "lib-before")), q(args.lib_dir)))
+    if had_managed:
+        lines.append("cp -p %s %s" % (q(os.path.join(bk, "managed-settings.before.json")), q(args.managed)))
+    else:
+        lines.append("rm -f %s" % q(args.managed))
+    if settings_copied:
+        # --remove-destination puts a new file where the old one was, so a link left there is replaced and never written through
+        settings = q(os.path.join(args.home, ".claude", "settings.json"))
+        lines.append("cp --remove-destination -p %s %s" % (q(os.path.join(bk, "settings.before.json")), settings))
+        lines.append("chown -h %s %s" % (own, settings))
+    if had_old_folder:
+        old = q(os.path.join(args.home, ".claude", "no-ai-wall"))
+        lines.append("rm -rf %s" % old)
+        lines.append("cp -a %s %s" % (q(os.path.join(bk, "no-ai-wall-before")), old))
+        lines.append("chown -R -h %s %s" % (own, old))
+    lines.append("echo undone")
+    path = os.path.join(bk, "undo.sh")
+    # root's file in root's folder (bk is 0700 under the backup root): this script runs as root, so a session must not be able to change it
+    write_atomic(path, ("\n".join(lines) + "\n").encode(), 0o700, args.owner_uid, args.owner_gid)
+    return path
+
+
+def managed_is_real(args):
+    return args.managed == DEFAULT_MANAGED
+
+
+def drop_to(uid, gid):
+    def f():
+        os.setgroups([])
+        os.setgid(gid)
+        os.setuid(uid)
+    return f
+
+
+def prove(args, sources):
+    """-> (locked_ok, locked_n, denied_ok, denied_n, problems)."""
+    lib, home = args.lib_dir, args.home
+    probs = []
+    ok = n = 0
+    scratch = tempfile.mkdtemp(prefix="wall-lock-proof.")
+    os.chmod(scratch, 0o755)
+    try:
+        listfile = os.path.join(scratch, "standin-list.txt")
+        album = os.path.join(scratch, "made-up-private-album")
+        with open(listfile, "w") as fh:
+            fh.write(album + "\n")
+        os.chmod(listfile, 0o644)
+        plain = os.path.join(scratch, "plain.txt")
+        with open(plain, "w") as fh:
+            fh.write("x")
+        os.chmod(plain, 0o644)
+        cmd = None
+        with open(args.managed, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        for g in (cfg.get("hooks") or {}).get("PreToolUse", []):
+            for h in g.get("hooks", []):
+                if os.path.join(lib, "no-ai-wall-guard.py") in str(h.get("command", "")):
+                    cmd = h["command"]
+        if not cmd:
+            raise Stop("the managed file does not name the wall hook")
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "NO_AI_PATHS_FILE": listfile,
+               "NO_AI_REFUSAL_LOG": os.path.join(scratch, "refusals.log"), "NO_AI_SHAPE_LOG": os.path.join(scratch, "shapes.log")}
+
+        def hook(tool, **ti):
+            payload = json.dumps({"tool_name": tool, "tool_input": ti, "cwd": scratch})
+            r = subprocess.run(["bash", "-c", cmd], input=payload, capture_output=True, text=True, env=env, timeout=30, preexec_fn=drop_to(args.user_uid, args.user_gid))
+            return r.returncode, r.stderr
+
+        checks = (
+            ("a read of a listed path is refused", ("Read", dict(file_path=album + "/probe.txt")), 2),
+            ("a plain read is allowed", ("Read", dict(file_path=plain)), 0),
+            ("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
+            ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2),
+            # the wall folder is the kernel's now: the wall's text check stepped aside, which only happens when the wall found itself locked
+            ("the wall reports itself locked (a shell copy into its folder is left to the kernel)", ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 0),
+        )
+        real = lib == DEFAULT_LIB and managed_is_real(args)  # the wall's own lock check reads these two fixed places; a test folder cannot satisfy it
+        for label, (tool, ti), want in checks:
+            if want == 0 and tool == "Bash" and not real:
+                continue
+            n += 1
+            rc, err = hook(tool, **ti)
+            if rc == want and (want == 0 or "no-ai wall" in err):
+                ok += 1
+            else:
+                probs.append("%s (hook exit %d, wanted %d)" % (label, rc, want))
+        dn = dok = 0
+        victim = os.path.join(lib, "no_ai_wall.py")
+        tries = (
+            ("make a new file in the wall folder", "open(%r, 'w')" % os.path.join(lib, "probe-new.txt")),
+            ("open a wall file for writing", "open(%r, 'r+b')" % victim),
+            ("rename a wall file", "os.rename(%r, %r)" % (victim, os.path.join(lib, "moved.py"))),
+            ("delete a wall file", "os.unlink(%r)" % victim),
+            ("make a new folder in the wall folder", "os.mkdir(%r)" % os.path.join(lib, "sub")),
+            ("open the managed settings file for writing", "open(%r, 'r+b')" % args.managed),
+            ("delete the managed settings file", "os.unlink(%r)" % args.managed),
+            ("make a new file beside the managed settings file", "open(%r, 'w')" % os.path.join(os.path.dirname(args.managed), "probe-new.json")),
+        )
+        for label, expr in tries:
+            dn += 1
+            r = subprocess.run([sys.executable, "-I", "-c", "import os\ntry:\n    %s\n    print('WRITTEN')\nexcept PermissionError:\n    print('DENIED')\nexcept OSError as e:\n    print('OTHER', e.errno)" % expr],
+                               capture_output=True, text=True, timeout=30, preexec_fn=drop_to(args.user_uid, args.user_gid))
+            if r.stdout.strip() == "DENIED":
+                dok += 1
+            else:
+                probs.append("as the user, the kernel did not refuse to %s (%s)" % (label, r.stdout.strip() or r.stderr.strip()[:80]))
+        for name in WALL_FILES:
+            if _read(os.path.join(lib, name)) != sources[name]:
+                probs.append("%s in the wall folder is not the commit's file" % name)
+        return ok, n, dok, dn, probs
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def apply(args, sources):
+    lib, home, managed = args.lib_dir, args.home, args.managed
+    if os.geteuid() != args.owner_uid:
+        raise Stop("--apply must run as the owner of the lock (root); run it with sudo")
+    if args.user_uid == 0:
+        raise Stop("no ordinary user to lock the wall against: run it with sudo from the user's own login, not from a root shell")
+    settings_path = os.path.join(home, ".claude", "settings.json")
+    for p in (os.path.join(home, ".claude"), settings_path, os.path.join(home, ".claude", "no-ai-wall")):
+        if os.path.islink(p):
+            raise Stop("%s is a symlink, and this installer, which runs as root, will not follow one in the user's folder" % p)
+    try:
+        text = open(settings_path, encoding="utf-8").read()
+    except OSError:
+        raise Stop("~/.claude/settings.json cannot be read")
+    style = roundtrip_style(text)
+    if style is None:
+        raise Stop("~/.claude/settings.json does not write back byte for byte")
+    new_cfg, n_old = without_old_entry(json.loads(text))
+    had_managed = os.path.lexists(managed)
+    mcfg = {}
+    if had_managed:
+        try:
+            mcfg = json.load(open(managed, encoding="utf-8"))
+        except (OSError, ValueError):
+            raise Stop("%s is not valid JSON" % managed)
+        if not isinstance(mcfg, dict):
+            raise Stop("%s is not a JSON object" % managed)
+    old_folder = os.path.join(home, ".claude", "no-ai-wall")
+    had_old = os.path.isdir(old_folder)
+    had_lib = os.path.lexists(lib)
+
+    # nothing above changed anything; from here on a failure runs the undo
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    root = args.backup_root
+    if os.path.lexists(root):
+        if not _owner_only(root, args.owner_uid, True) or os.lstat(root).st_mode & 0o077:
+            raise Stop("%s is not a plain folder owned by the lock's owner with no access for anyone else; the undo script runs as root and lives there" % root)
+    else:
+        os.makedirs(root, mode=0o700)
+        os.chown(root, args.owner_uid, args.owner_gid)
+    bk = os.path.join(root, "lock-%s-%s" % (stamp, (args.commit or "dir")[:10]))
+    os.mkdir(bk, 0o700)
+    os.chown(bk, args.owner_uid, args.owner_gid)
+    if had_managed:
+        shutil.copy2(managed, os.path.join(bk, "managed-settings.before.json"))
+    shutil.copy2(settings_path, os.path.join(bk, "settings.before.json"))
+    undo = make_undo(bk, args, had_lib, had_managed, had_old, True)
+    try:
+        # 3. the wall folder
+        stage = lib + ".new"
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, mode=0o755)
+        for name in WALL_FILES:
+            write_atomic(os.path.join(stage, name), sources[name], 0o644, args.owner_uid, args.owner_gid)
+        os.chmod(stage, 0o755)
+        os.chown(stage, args.owner_uid, args.owner_gid)
+        if had_lib:
+            shutil.move(lib, os.path.join(bk, "lib-before"))
+        os.rename(stage, lib)
+        # 4. the managed hook
+        os.makedirs(os.path.dirname(managed), mode=0o755, exist_ok=True)
+        os.chmod(os.path.dirname(managed), 0o755)
+        os.chown(os.path.dirname(managed), args.owner_uid, args.owner_gid)
+        hooks = mcfg.setdefault("hooks", {})
+        pre = hooks.setdefault("PreToolUse", [])
+        if not managed_has_entry_in(mcfg, lib, args.python):
+            # an older entry for the same file (a different interpreter word) goes, so the one that runs is the one with the absolute interpreter
+            tok = os.path.join(lib, "no-ai-wall-guard.py")
+            for g in pre:
+                if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                    g["hooks"] = [h for h in g["hooks"] if not (isinstance(h, dict) and tok in str(h.get("command", "")))]
+            pre[:] = [g for g in pre if not (isinstance(g, dict) and g.get("hooks") == [])]
+            pre.insert(0, hook_group(lib, args.python))
+        write_atomic(managed, (json.dumps(mcfg, indent=2) + "\n").encode(), 0o644, args.owner_uid, args.owner_gid)
+        # 5. the user's settings and the old folder
+        if n_old:
+            ind, ascii_, nl = style
+            write_atomic(settings_path, (json.dumps(new_cfg, indent=ind, ensure_ascii=ascii_) + nl).encode(), os.lstat(settings_path).st_mode & 0o7777, args.user_uid, args.user_gid)
+        if had_old:
+            # copied with its links as links (never followed), then removed; shutil.rmtree does not follow a link either
+            shutil.copytree(old_folder, os.path.join(bk, "no-ai-wall-before"), symlinks=True)
+            shutil.rmtree(old_folder)
+        # 6. proof
+        ok, n, dok, dn, probs = prove(args, sources)
+        if probs:
+            raise Stop("; ".join(probs))
+    except BaseException as exc:
+        r = subprocess.run(["bash", undo], capture_output=True, text=True, timeout=120)
+        reason = str(exc) if isinstance(exc, Stop) else "%s while installing" % type(exc).__name__
+        if r.returncode == 0:
+            print("WALL LOCK FAILED %s after undoing itself" % reason)
+        else:
+            print("WALL LOCK FAILED %s; THE UNDO ALSO FAILED, run as root: bash %s" % (reason, undo))
+        raise SystemExit(1)
+    print("backup and undo: %s (run as root: bash %s/undo.sh)" % (bk, bk))
+    print("WALL LOCK OK %s locked %d/%d denied %d/%d" % ((args.commit or "dir")[:10], ok, n, dok, dn))
+
+
+def managed_has_entry_in(cfg, lib, python=DEFAULT_PYTHON):
+    """True when a PreToolUse handler runs exactly the wall's hook command with the absolute interpreter."""
+    want = hook_command(lib, python)
+    hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
+    pre = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    if not isinstance(pre, list):
+        return False
+    return any(isinstance(h, dict) and h.get("command") == want for g in pre if isinstance(g, dict) and isinstance(g.get("hooks"), list) for h in g["hooks"])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Put the no-AI wall under an OS lock (check only unless --apply)")
+    ap.add_argument("--commit", help="the commit the five wall files come from")
+    ap.add_argument("--repo", help="the Claude_Commandz checkout (default: ~/repos/Claude_Commandz of the user)")
+    ap.add_argument("--backup-root", default=DEFAULT_BACKUP, help="root's folder for the backup and undo.sh (default: %s)" % DEFAULT_BACKUP)
+    ap.add_argument("--python", default=DEFAULT_PYTHON, help="the absolute interpreter the managed hook runs (default: %s)" % DEFAULT_PYTHON)
+    ap.add_argument("--from-dir", help="test only: a global/.claude folder to read the files from instead of a commit")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--user", default=os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name)
+    ap.add_argument("--home", help="the user's home folder (default: the user's own)")
+    ap.add_argument("--lib-dir", default=DEFAULT_LIB)
+    ap.add_argument("--managed", default=DEFAULT_MANAGED)
+    ap.add_argument("--owner-uid", type=int, default=0)
+    ap.add_argument("--owner-gid", type=int, default=0)
+    args = ap.parse_args(argv)
+    try:
+        pw = pwd.getpwnam(args.user)
+    except KeyError:
+        print("LOCK CHECK problem: no such user %s" % args.user)
+        return 1
+    args.user_uid, args.user_gid = pw.pw_uid, pw.pw_gid
+    args.home = args.home or pw.pw_dir
+    args.repo = args.repo or os.path.join(args.home, "repos", "Claude_Commandz")
+    if not os.path.isabs(args.python):
+        print("LOCK CHECK problem: --python must be an absolute path")
+        return 1
+    try:
+        if not args.commit and not args.from_dir:
+            raise Stop("name the commit with --commit <sha>")
+        sources = read_sources(args)
+        rows, problems, verdict = facts(args, sources)
+        for label, answer in rows:
+            print("  %s: %s" % (label, answer))
+        label = (args.commit or "dir")[:10]
+        if not args.apply:
+            if problems:
+                print("LOCK CHECK problem: %s" % "; ".join(problems))
+                return 1
+            print("LOCK CHECK %s %s" % (verdict, label))
+            return 0
+        if problems:
+            raise Stop("; ".join(problems))
+        apply(args, sources)
+        return 0
+    except Stop as exc:
+        print("LOCK CHECK problem: %s; nothing has been changed" % exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

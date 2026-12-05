@@ -1,0 +1,5 @@
+# Cases whose refusal is the wall's text guess about a change to its own folder (~/.claude/no-ai-wall). With the OS lock (install_wall_lock.py) the wall folder is
+# /usr/local/lib/afa-wall, owned by root, so the kernel refuses the change and the text guess is gone. The replay with --locked-wall expects every hook to ALLOW these
+# (the made-up ~/.claude/no-ai-wall is then no wall folder at all); the ordinary replay still expects the wall to refuse them. One case id a line.
+wall-direct
+named-chain-wall-1
