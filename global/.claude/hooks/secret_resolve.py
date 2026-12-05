@@ -988,9 +988,22 @@ _GREP_LONG_VALUE = {"include", "exclude", "exclude-dir", "context", "after-conte
                     "group-separator", "binary-files"}
 
 
+_GIT_VALUE_LETTERS = set("mCFctuSGOX")  # short letters that may take a value; an earlier one in a run owns the rest of it
+
+
+def _value_letter_ends(letters, value_letters):
+    """The next word is the value of a short option run only when the first letter that takes a value is the last letter: in -Fb the F owns the b, so the next word is no data word."""
+    for i, ch in enumerate(letters):
+        if ch in value_letters:
+            return i == len(letters) - 1
+    return False
+
+
 def _split_hazard(word, ctx):
-    """An unquoted variable whose value holds a space or a glob character is split into several words by the shell, so the word is not one word here."""
+    """An unquoted variable or command substitution whose result may hold a space or a glob character is split into several words by the shell, so the word is not one word here."""
     for kind, val, quoted in word.parts:
+        if kind == "sub" and not quoted:
+            raise Bail("an unquoted command substitution may split into several words")
         if kind == "var" and not quoted:
             v = ctx.value(val)
             if v is UNKNOWN:
@@ -1191,7 +1204,7 @@ def _cmd_git(args, ctx, cmd):
             dd = True
         elif kind == "short":
             _loose_paths(w, ctx, why="git option letters")  # -Ftok: the text after a letter may be a file (a link to the token is no letter run)
-            if sub in GIT_MESSAGE_SUBS and (lit.endswith("m") or (lit.endswith("C") and sub == "commit")):
+            if sub in GIT_MESSAGE_SUBS and (lit.endswith("m") or (lit.endswith("C") and sub == "commit")) and _value_letter_ends(lit[1:], _GIT_VALUE_LETTERS):
                 skip = True  # -m MESSAGE (or -C COMMIT): data, never searched
         elif kind == "long":
             base, _, val = lit[2:].partition("=")
@@ -1230,7 +1243,7 @@ def _cmd_gh(args, ctx, cmd):
             dd = True
         elif kind == "short":
             _loose_paths(w, ctx, why="gh option letters")
-            if lit[-1] in GH_DATA_LETTERS:
+            if lit[-1] in GH_DATA_LETTERS and _value_letter_ends(lit[1:], GH_DATA_LETTERS | set("Fp")):
                 skip = True
         elif kind == "long":
             base, _, val = lit[2:].partition("=")

@@ -219,6 +219,13 @@ class NotProved(FakeHome):
                     'P=$(printf "x %s" lnk/tok); grep -re $P notes.md'):
             ok, why = sr.allow_proof(cmd, cwd=self.repo)
             self.assertFalse(ok, cmd)
+        # sixth fresh blind review: an unquoted command substitution splits like a variable, and in -Fb the F owns the b, so the next word is no data word
+        for cmd in ("gh issue comment 1 -R $(echo o/r -F lnk/tok)", "git commit --allow-empty --date $(echo now -F lnk/tok)",
+                    "grep -e $(echo x lnk/tok) notes.md", "gh issue comment 1 -Fb -Flnk/tok", "git commit --allow-empty -Fm -Flnk/tok"):
+            ok, why = sr.allow_proof(cmd, cwd=self.repo)
+            self.assertFalse(ok, cmd)
+        self.proved('git commit --allow-empty -m "$(echo hi)"')
+        self.proved('git commit --allow-empty -am "a message"')
         self.proved('M="x y"; git commit --allow-empty -m "$M"')
         self.proved('P="x y"; grep -e "$P" notes.md')  # quoted, it is one word
         # automatic security review of PR 518: an unquoted variable set outside the command is just as free to hold a space
