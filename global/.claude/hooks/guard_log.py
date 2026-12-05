@@ -49,9 +49,9 @@ def redact(text):
             needles = module.known_needles(repos, secrets_dir, ignore)
             text = module.mask_known(text, needles)
         except Exception:
-            pass
+            return "<redaction-unavailable>"
     except Exception:
-        pass
+        return "<redaction-unavailable>"
     text = re.sub(r"(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])", "<redacted:email>", text, flags=re.I)
     return text[:2000]
 

@@ -426,11 +426,18 @@ class GuardReview(unittest.TestCase):
         data = ew.guard_data(NOW, dry=False)
         refusal = next(row for row in data["rows"] if row.get("guard") == "secret-guard" and row["event"] == "refusal")
         ew.guard_log_module().mark_refusal(refusal["id"], cost="none")
+        other = ew.guard_log_module().record("docker-first-guard", "docker-first", "Bash", "npm test --reporter dots", "/work/project")
+        ew.guard_log_module().mark_refusal(other, cost="none")
         data = ew.guard_data(NOW, dry=False)
         digest = ew.build_digest("2026-12-09", NOW, [], {}, ew.spend_row("k", NOW, {}, None), None, [], data)
-        self.assertIn("ready-made corpus case", digest)
-        self.assertIn("<redacted:9>", digest)  # "synthetic" is nine characters
+        # a guard that refuses commands carrying private text never puts the command or folder in the digest
+        self.assertIn("secret-guard on 2026-12-08: command omitted", digest)
         self.assertNotIn("synthetic", digest)
+        self.assertNotIn("<redacted:9>", digest)
+        # an ordinary guard still gets a ready-made case, with the folder reduced to a placeholder
+        self.assertIn("ready-made corpus case", digest)
+        self.assertIn("npm test --reporter dots", digest)
+        self.assertNotIn("/work/project", digest)
         self.assertIn("metadata-only backfill; command omitted", digest)
         self.assertNotIn("PRIVATE-COMMAND", digest)
 

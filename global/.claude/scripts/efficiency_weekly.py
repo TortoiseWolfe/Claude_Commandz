@@ -45,6 +45,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.path.expanduser("~"))
+# guards whose refused commands can hold secrets, addresses or client names: the digest never carries their command text
+PRIVATE_GUARDS = {"secret-guard", "identity-leak-guard", "draft-recipient-guard", "list-file-guard", "own-review-merge-guard"}
 NAME = "efficiency-weekly"
 MODEL = "haiku"
 TASK = "\\AFA\\EfficiencyWeekly"
@@ -510,6 +512,10 @@ def guard_summary(data, now):
             if "coop" in lane or source_key.startswith("manual:"):
                 lines.append("- %s on %s: metadata-only backfill; command omitted." % (guard, date))
                 continue
+            if guard.lower() in PRIVATE_GUARDS:
+                # these guards refuse commands that carry secrets, addresses or client names; the issue goes to a public repo
+                lines.append("- %s on %s: command omitted (this guard's commands can carry private text); metadata only." % (guard, date))
+                continue
             if not isinstance(command, str) or not command:
                 lines.append("- %s on %s: metadata-only refusal; no command was recorded." % (guard, date))
                 continue
@@ -518,7 +524,7 @@ def guard_summary(data, now):
                 "source": "guard-refusal",
                 "tool": row.get("tool") or "Bash",
                 "tool_input": {"command": command},
-                "cwd": (str(row.get("cwd") or "").replace(str(HOME), "__HOME__") or "__HOME__"),
+                "cwd": "__HOME__",  # folder names can name clients; the real folder stays in the private log
                 "guard": guard,
                 "expect": "allow",
                 "why": "False alarm marked in the private refusal log; verify the case before adding it.",

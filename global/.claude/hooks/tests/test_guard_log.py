@@ -59,6 +59,21 @@ class GuardLog(unittest.TestCase):
             guard_log.record("no-ai-wall", 3, "Read", None, None, None, source_key="legacy-row-1", timestamp="2026-12-04T00:00:00Z")
         self.assertEqual(len(self.rows()), 1)
 
+    def test_a_failed_known_secret_pass_fails_closed(self):
+        class Broken:
+            @staticmethod
+            def scrub(text):
+                return text
+
+            @staticmethod
+            def known_needles(*_args):
+                raise RuntimeError("secrets folder unreadable")
+
+        original = guard_log._redact_view
+        guard_log._redact_view = lambda: Broken
+        self.addCleanup(setattr, guard_log, "_redact_view", original)
+        self.assertEqual(guard_log.redact("some command text"), "<redaction-unavailable>")
+
     def test_record_never_raises_on_unwritable_log(self):
         os.environ["GUARD_REFUSALS_LOG"] = self.tmp.name
         self.assertIsNone(guard_log.record("x", "x", "Bash", "x", "/tmp", "s"))
