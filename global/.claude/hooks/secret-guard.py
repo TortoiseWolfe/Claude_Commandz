@@ -2526,6 +2526,16 @@ def _heredoc_subst(cmd, i):
 _FILE_NAME_SPAN = re.compile(r"[\w-]*(?:\.[\w-]+)+")  # .gitleaks.toml, unity-ci.yml, README.md: no space, slash, quote, $ or glob character
 
 
+_NOTE_RUNNERS = re.compile(r"(?<![\w.-])(?:bash|sh|zsh|dash|ksh|xargs|exec|source|eval|\.)(?![\w.-])")
+
+
+def _note_could_run(code):
+    """True when the call's own code (the note taken out) could run the note's text as code: eval, source or a dot, a shell, xargs or exec anywhere in it, or a
+    command word built at run time ($msg as the command, a backtick or $( ) word). Security review of PR 520: a file name in backticks is read as a plain word
+    only when nothing could run the note, so a script of that name that prints a setter cannot be started by it."""
+    return bool(_NOTE_RUNNERS.search(code) or ALIAS_DEFINER.search(code) or _option_setter_hit(code))
+
+
 def _plain_file_name_spans(body):
     """The text of a note stepped over by $(cat <<'EOF' ... EOF) with each backtick span that holds only a dotted file name (`.gitleaks.toml`, `unity-ci.yml`) written as the
     plain word F. A markdown note names files that way, and a span at the start of a line was read as a command word built at run time, which switched the glob-option
@@ -3282,11 +3292,12 @@ def _body_rows(body):
     return rows + joined
 
 
-def _opaque_use(opaque):
+def _opaque_use(opaque, plain_names=False):
     """"folder", "send" or None for comments and heredoc bodies that are not data: each row on its own (no quote state carries over, so one
-    unsplittable row cannot hide the others), and a ShellBody also as one block."""
+    unsplittable row cannot hide the others), and a ShellBody also as one block. plain_names: a SubstBody note is read with its dotted file-name
+    backtick spans as plain words (_plain_file_name_spans); the caller says so only when nothing in the call could run the note."""
     for body in opaque:
-        if isinstance(body, SubstBody) and _glob_option_reaches_folder(_plain_file_name_spans(str(body)), None, wide=True):
+        if isinstance(body, SubstBody) and _glob_option_reaches_folder(_plain_file_name_spans(str(body)) if plain_names else str(body), None, wide=True):
             return "folder"
         for row in _body_rows(body):
             for seg in split_segments(row):
@@ -6508,7 +6519,8 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
         return "folder"  # the two scripts that may hold the token must not run with variables that load other code
     cmd, bodies, opaque, send_cmd = split
     # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
-    if _glob_option_reaches_folder(cmd + "".join("\n" + _plain_file_name_spans(str(o)) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
+    plain = not _note_could_run(cmd)
+    if _glob_option_reaches_folder(cmd + "".join("\n" + (_plain_file_name_spans(str(o)) if plain else str(o)) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):
@@ -6552,7 +6564,7 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
             if (GMAIL_DIR.search(norm) or GMAIL_AFA_GLOB.search(norm) or GMAIL_CD_CONFIG.search(norm)
                     or gmail_resolves_into_folder(seg, True, True, False)):
                 return "folder"
-    hit = _opaque_use(opaque)  # a comment or an interpreter's code: no allowlist and no quoted-mention exemption, any hit is refused
+    hit = _opaque_use(opaque, plain)  # a comment or an interpreter's code: no allowlist and no quoted-mention exemption, any hit is refused
     if hit:
         return hit
     for seg in split_segments(send_cmd):

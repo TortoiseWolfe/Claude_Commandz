@@ -6910,13 +6910,13 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
     def pr(self, body):  # the shape of corpus case wall-false-31: a cd into a worktree, then the note of a pull request in $(cat <<'EOF' .. EOF)
         return "cd ~/repos/.worktrees/o--x && gh pr create -R o/r --body \"$(cat <<'EOF'\n" + body + "\nEOF\n)\" 2>&1 | tail -1"
 
-    def run_pr(self, body):  # the payload's cwd is that worktree too, made here as the corpus runner makes it, and the process stands in the home folder
+    def run_pr(self, body, tail=""):  # the payload's cwd is that worktree too, made here as the corpus runner makes it, and the process stands in the home folder
         work = self.home + "/repos/.worktrees/o--x"
         os.makedirs(work, exist_ok=True)
         old = os.getcwd()
         os.chdir(self.home)
         try:
-            return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": self.pr(body).replace("@FH@", self.home)}, "cwd": work})
+            return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": self.pr(body).replace("@FH@", self.home) + tail}, "cwd": work})
         finally:
             os.chdir(old)
 
@@ -6939,6 +6939,15 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                             ("a span that is never closed", "`a.b x; `$s` -s dotglob; cat " + tok)):
             with self.subTest(label):
                 r = self.run_pr(body)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_a_file_name_is_not_a_plain_word_when_the_call_could_run_the_note(self):  # security review of PR 520
+        note = "`.gitleaks.toml` had no `[extend]` block"
+        self.assertIsNone(self.run_pr(note))  # the same call with nothing that runs the note is allowed
+        for label, tail in (("a variable as the command word", "; $x y"), ("a shell", "; bash -c true"), ("xargs", "; xargs true")):
+            with self.subTest(label):
+                r = self.run_pr(note, tail)
                 self.assertIsNotNone(r, "should refuse " + label)
                 self.assertEqual(r[0], "G", label)
 
