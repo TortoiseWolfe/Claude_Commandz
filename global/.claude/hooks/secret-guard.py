@@ -3562,7 +3562,11 @@ def _mask_substitutions(text):
 # word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
 # (a # inside a single-quoted word is text, not a comment: it is looked for in the text with those words taken out, _without_single_quoted, which gives the text back
 # whole whenever it cannot read the quotes with certainty; hub case, 4 Dec 2026, the sed script s|^## Done$|## Done\n- x| made the masker give up)
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|\$\{[^}]*[()]")
+_MASK_UNPLACED = re.compile(r"(?<!<)<<(?!<)|<<<<|\$\{[^}]*[()]")
+# A case is no longer a reason to give up on the whole command: only a span that holds the word case is not placed. Issue 517, 5 Dec 2026: for f in a.py; do
+# b=$(basename $f); case $f in ..) ..;; esac; done made the masker return None, so OPTION_SETTER read b=$(basename $f) as an assignment prefix and $f as a
+# command word built at run time, and the wide glob check refused a command that touches no secret
+_MASK_CASE = re.compile(r"(?<![\w.-])case(?![\w-])")
 _MASK_COMMENT = re.compile(r"(?:^|[\s;&|(])#")
 # An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
 # a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
@@ -3704,7 +3708,7 @@ def _mask_quoted_substitutions(text, inners=None):
                     i += 2
                 elif c == "`" or text.startswith("$(", i):
                     j = bt_end(i + 1) if c == "`" else span_end(i + 2)
-                    if j is None:
+                    if j is None or _MASK_CASE.search(text[i:j]):
                         return None
                     out.append("$S")
                     inners.append(_span_inside(text, i, j, c))
@@ -3714,7 +3718,7 @@ def _mask_quoted_substitutions(text, inners=None):
                     i += 1
         elif c == "`" or text.startswith("$(", i):
             j = bt_end(i + 1) if c == "`" else span_end(i + 2)
-            if j is None:
+            if j is None or _MASK_CASE.search(text[i:j]):
                 return None
             out.append("$S")
             inners.append(_span_inside(text, i, j, c))
@@ -6730,12 +6734,13 @@ def gmail_path_hit(path, content_search=False):
     norm = gmail_norm(path)
     real = os.path.realpath(os.path.expanduser(norm))
     folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
-    if real == folder or real.startswith(folder + os.sep):
+    if real == folder or real.startswith(folder + os.sep) or GMAIL_DIR.search(norm):
         return True
     if content_search:
         for up in (os.path.dirname(folder), os.path.dirname(os.path.dirname(folder))):
             if real == up:
                 return True
+        return bool(re.search(r"\.config/afa/?$|\.config/?$", norm))
     return False
 
 
