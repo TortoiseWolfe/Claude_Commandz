@@ -38,10 +38,26 @@ grep -q '20000 MB' "$SEND_LOG" && echo "ok   the note says how much memory is av
 ro_run 10 "$(cat "$RC_PANE")"
 if [ "$(wc -l < "$SEND_LOG")" = 1 ]; then echo "ok   the same idle stretch is sent one note only, across passes"; else echo "FAIL note sent twice: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 job_pane 15 > "$RC_PANE"; ro_run 10 "$(cat "$RC_PANE")"
-if [ "$(wc -l < "$SEND_LOG")" = 2 ]; then echo "ok   a new idle stretch (new done time) is sent a note again"; else echo "FAIL new stretch not sent: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+if [ "$(wc -l < "$SEND_LOG")" = 1 ]; then echo "ok   a new reply (new done time) under the same line 1 is not sent a second note"; else echo "FAIL same line 1 nudged again: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+printf '%s\n' "BLOCKED 9:40 AM | $(sed -E 's/^BLOCKED \(hub\)/BLOCKED (hub)/' <<<"$held")" > "$rl_hand/report.md"; ro_run 10 "$(cat "$RC_PANE")"
+if [ "$(wc -l < "$SEND_LOG")" = 2 ]; then echo "ok   a changed line 1 is a new hold and is sent a note"; else echo "FAIL changed line 1 not sent: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+printf '%s\n' "BLOCKED 9:55 AM | $(sed -E 's/^BLOCKED \(hub\)/BLOCKED (hub)/' <<<"$held")" > "$rl_hand/report.md"; job_pane 25 > "$RC_PANE"; ro_run 10 "$(cat "$RC_PANE")"
+if [ "$(wc -l < "$SEND_LOG")" = 2 ]; then echo "ok   a line 1 with only a new time stamp is the same hold"; else echo "FAIL new time stamp nudged again: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
+printf '%s\n' "WORKING 10:00 AM | back at it" > "$rl_hand/report.md"; ro_run 10 "$(cat "$RC_PANE")"
+printf '%s\n' "$held" > "$rl_hand/report.md"; job_pane 30 > "$RC_PANE"; ro_run 10 "$(cat "$RC_PANE")"
+if [ "$(wc -l < "$SEND_LOG")" = 3 ]; then echo "ok   a lane that moved on and is held again by the same words is sent a note again"; else echo "FAIL moved-on lane not nudged again: $(cat "$SEND_LOG")"; failures=$((failures + 1)); fi
 
 mh_case "a waiting line 1 that names memory counts too" yes "WAITING ON the heavy slot and memory (Ollama holds 7 GB)" 20
 mh_case "line 1 that names a quiet heavy slot, with no word memory, counts" yes "BLOCKED: waiting for a quiet heavy slot" 20
+wsl="BLOCKED 9:15 AM | waits for the WSL memory step (40 to about 48 GB) before the local engine can load"
+mh_case "a line 1 that waits for a WSL memory step is left alone even with 20000 MB free" no "$wsl" 20
+mh_case "a line 1 that names .wslconfig is left alone" no "BLOCKED: memory limit is set in .wslconfig, needs a restart" 20
+mh_case "a line 1 naming a GB range is left alone while MemAvailable is under the smallest figure (20000 MB < 40 GB)" no "BLOCKED: need memory, 40 to about 48 GB free and a quiet slot" 20
+mh_case "a line 1 naming one GB figure is left alone while MemAvailable is under it (20000 MB < 24 GB)" no "BLOCKED: waiting for 24 GB of memory" 20
+mh_case "a line 1 naming a GB figure that MemAvailable covers (20000 MB >= 16 GB) is sent a note" yes "BLOCKED: waiting for 16GB of memory" 20
+mem_mb 45000
+mh_case "a line 1 naming 40 to about 48 GB is sent a note once MemAvailable reaches 40 GB (45000 MB)" yes "BLOCKED: need memory, 40 to about 48 GB free and a quiet slot" 20
+mem_mb 20000
 printf 'heavy slot: held by tag album-x since 2026-12-02 16:23 pid 1 in /x: docker run\nlight slot: free\n' > "$HEAVY_LIST_FILE"
 mh_case "a held heavy slot sends nothing" no "$held" 20
 printf 'heavy slot: free\nlight slot: free\nwaiting: album-y (heavy slot) since 2026-12-02 16:20 pid 2\n' > "$HEAVY_LIST_FILE"

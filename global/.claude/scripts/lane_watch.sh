@@ -834,10 +834,12 @@ capture_end_check() {
 # recycle under way), its line 1 is a BLOCKED or WAITING ON line that names memory, RAM or the (quiet) heavy slot, the heavy slot is free
 # (LANE_WATCH_HEAVY_LIST, a command, default "docker-heavy.sh --list": a "heavy slot: free" line and no "waiting:" line for the heavy slot) and
 # MemAvailable (LANE_WATCH_MEMINFO, default /proc/meminfo) is at least LANE_WATCH_CAP_MEM_MB (default 12288). Anything unreadable sends nothing.
-# The mark .memhold-<lane> holds the lane's done epoch and is written only when the send succeeded, so a failed send is tried again on the next
-# pass and a new turn (new done time) is a new stretch. LANE_WATCH_MEMHOLD_IDLE_MIN=0 turns it off.
+# The mark .memhold-<lane> holds a checksum of line 1's text (its time stamp left out) and the done epoch, and is written only when the send
+# succeeded, so a failed send is tried again on the next pass; since 6 Dec 2026 one unchanged line 1 is nudged once, not once per reply, and a
+# lane that moves on (line 1 no longer BLOCKED or WAITING) loses its mark. Skipped, with no note: a line 1 that names a WSL memory step or
+# .wslconfig, and a line 1 that names GB figures while MemAvailable is under the smallest of them. LANE_WATCH_MEMHOLD_IDLE_MIN=0 turns it off.
 memhold_check() {
-  local l=$1 pane=$2 limit=${LANE_WATCH_MEMHOLD_IDLE_MIN:-10} cap=${LANE_WATCH_CAP_MEM_MB:-12288} dl t de now mins rep first cls list kb avail mark
+  local l=$1 pane=$2 limit=${LANE_WATCH_MEMHOLD_IDLE_MIN:-10} cap=${LANE_WATCH_CAP_MEM_MB:-12288} dl t de now mins rep first cls list kb avail mark need key
   [[ "$limit" =~ ^[0-9]+$ ]] || limit=10
   [[ "$cap" =~ ^[0-9]+$ ]] || cap=12288
   [ "$limit" -gt 0 ] || return 0
@@ -854,12 +856,17 @@ memhold_check() {
   mins=$(( (now - de) / 60 ))
   [ "$mins" -ge "$limit" ] || return 0
   mark="$recycle_dir/.memhold-$l"
-  [ "$(cat "$mark" 2>/dev/null)" != "$de" ] || return 0
   rep=$(report_of "$l"); [ -n "$rep" ] && [ -f "$rep" ] || return 0
   first=$(head -n 1 "$rep" 2>/dev/null)
   cls=$(line1_class "$first")
-  case "$cls" in blocked|waiting) ;; *) return 0 ;; esac
+  case "$cls" in blocked|waiting) ;; *) rm -f "$mark"; return 0 ;; esac  # a lane that moved on may be held again later by the same words: nudge it again then
   printf '%s\n' "$first" | command grep -qiE 'memory|RAM|quiet (heavy )?slot|heavy slot' || return 0
+  # 6 Dec 2026: a hold that waits for a WSL memory step (a .wslconfig change) is not cleared by free memory, and a hold that names GB needs at
+  # least that many (local-engine-done: "waits for the WSL memory step (40 to about 48 GB)" was told "the hold is over" at 22 GB, every pass).
+  printf '%s\n' "$first" | command grep -qiE '\.?wslconfig|WSL[^|]*(memory|step|setting)' && return 0
+  need=$(printf '%s\n' "$first" | command grep -oiE '[0-9]+(\.[0-9]+)?( *(to|-|or) *(about |around |~)?[0-9]+(\.[0-9]+)?)? *GB' | command grep -oE '[0-9]+(\.[0-9]+)?' | sort -n | head -1)
+  key=$(printf '%s' "$first" | sed -E 's/ [0-9]{1,2}:[0-9]{2}( [AP]M)? \|/ |/' | cksum | cut -d' ' -f1)  # line 1's text without its time stamp
+  [ "$(cut -d' ' -f1 "$mark" 2>/dev/null)" != "$key" ] || return 0  # one unchanged line 1 is nudged once, not once per reply
   list=$(timeout 20 bash -c "${LANE_WATCH_HEAVY_LIST:-$_lw_dir/docker-heavy.sh --list}" 2>/dev/null) || return 0
   printf '%s\n' "$list" | command grep -q '^heavy slot: free' || return 0
   printf '%s\n' "$list" | command grep '^waiting:' | command grep -q 'heavy slot' && return 0
@@ -867,8 +874,9 @@ memhold_check() {
   [[ "$kb" =~ ^[0-9]+$ ]] || return 0
   avail=$(( kb / 1024 ))
   [ "$avail" -ge "$cap" ] || return 0
+  if [ -n "$need" ]; then [ "$avail" -ge "$(awk -v g="$need" 'BEGIN { printf "%d", g * 1024 }')" ] || return 0; fi
   "$lane_sh" --send "$l" "Hub: the heavy slot is free (docker-heavy.sh --list) and $avail MB of memory is available, so the hold your line 1 names is over. Rerun your capture now through ~/.claude/scripts/docker-heavy.sh and set line 1 to WORKING." >/dev/null 2>&1 || return 0
-  printf '%s' "$de" > "$mark"
+  printf '%s %s' "$key" "$de" > "$mark"
 }
 
 # idle_remind_check <lane> <pane>: a lane idle LANE_WATCH_IDLE_REMIND_MIN (default 20) minutes whose report.md line 1 is not QUEUE EMPTY or
