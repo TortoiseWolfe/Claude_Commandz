@@ -24,6 +24,12 @@ counts only when this hook's own Claude Code process is among the watcher's pare
 names the detached watcher's pid. The parent chain is read from /proc/<pid>/stat and the process name from /proc/<pid>/comm, never a
 command line. When this hook cannot find its own Claude Code process (no parent named claude or node), the check is skipped and a
 live watcher counts as before. LANE_WATCH_GUARD_HUB_PID stands in for that process in tests; set but empty means "not found".
+
+6 Dec 2026: NCC-74656's note handler (peer_poll.sh) queued a line in peer-inbox.md and nobody on that machine woke, because the check above
+ran only while tmux lane windows were open, and an idle session with no lanes was never made to keep a watcher armed (lane_watch.sh's
+notes_check wakes on a new peer-inbox.md line, but only a watcher that runs can do that). On a machine whose ~/.config/afa/machine names
+something other than NX-01 (LANE_WATCH_GUARD_MACHINE_FILE stands in for that file in tests) a watcher is now required with no lane open too,
+so a queued note reaches the session. NX-01 is unchanged: no lanes, no requirement.
 """
 import glob
 import json
@@ -55,6 +61,16 @@ def open_lanes():
     if result.returncode != 0:
         return []
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def fed_by_notes():
+    """True on a machine other than NX-01 that has a name: its poller queues notes in peer-inbox.md for this session."""
+    path = os.environ.get("LANE_WATCH_GUARD_MACHINE_FILE") or "~/.config/afa/machine"
+    try:
+        name = Path(os.path.expanduser(path)).read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return bool(name) and name != "NX-01"
 
 
 def state_root():
@@ -196,7 +212,8 @@ def main():
         if os.path.realpath(cwd) != os.path.realpath(os.path.expanduser(hub)):
             return 0
         lanes = open_lanes()
-        if not lanes:
+        notes_only = not lanes and fed_by_notes()
+        if not lanes and not notes_only:
             return 0
         running, detached = watcher_state()
         if running:
@@ -216,7 +233,22 @@ def main():
             if any(now - os.path.getmtime(f) < 30 * 60 for f in handoff_files):
                 return 0
 
-        if detached:
+        if notes_only:
+            if detached:
+                pids = " ".join(str(pid) for pid in detached)
+                reason = (
+                    f"no lane is open, but the lane_watch.sh that is running (pid {pids}) was started detached from this session "
+                    "(nohup, setsid, a trailing & or another window), so a note this machine's poller queues in peer-inbox.md will not wake it. "
+                    f"Stop it with kill {pids}, then run ~/.claude/scripts/lane_watch.sh with the Bash tool's "
+                    "run_in_background and nothing else on the line, then finish the turn."
+                )
+            else:
+                reason = (
+                    "no lane is open and no lane_watch.sh is running, so a note this machine's poller queues in peer-inbox.md "
+                    "will not wake this session. Arm it now: run ~/.claude/scripts/lane_watch.sh with run_in_background "
+                    "and nothing else on the line, then finish the turn."
+                )
+        elif detached:
             pids = " ".join(str(pid) for pid in detached)
             reason = (
                 f"{len(lanes)} lane(s) open ({', '.join(lanes[:6])}) and the lane_watch.sh that is running "

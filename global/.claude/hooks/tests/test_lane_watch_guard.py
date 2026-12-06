@@ -25,8 +25,15 @@ class LaneWatchGuardTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def run_hook(self, stdin=None, *, cwd=None, lanes="a,b", running="0", lane_env=False, hub_pid="", **payload):
+    def run_hook(self, stdin=None, *, cwd=None, lanes="a,b", running="0", lane_env=False, hub_pid="", machine=None, **payload):
         env = {key: value for key, value in os.environ.items() if key != "AFA_LANE"}
+        # The machine file is always pointed into the temp folder, so the real ~/.config/afa/machine never decides a test.
+        # machine=None means no file at all; a string is the file's text.
+        machine_file = self.root / "machine"
+        machine_file.unlink(missing_ok=True)
+        if machine is not None:
+            machine_file.write_text(machine, encoding="utf-8")
+        env["LANE_WATCH_GUARD_MACHINE_FILE"] = str(machine_file)
         env["LANE_WATCH_GUARD_HUB"] = str(self.hub)
         env["LANE_WATCH_GUARD_LANES"] = lanes
         env["LANE_WATCH_GUARD_RUNNING"] = running
@@ -70,6 +77,41 @@ class LaneWatchGuardTests(unittest.TestCase):
 
     def test_malformed_stdin_is_quiet(self):
         self.assertEqual(self.run_hook("not json"), "")
+
+    def test_ncc_with_no_lane_and_no_watcher_blocks_and_names_peer_inbox(self):
+        data = json.loads(self.run_hook(lanes="", machine="NCC-74656\n"))
+        self.assertEqual(data["decision"], "block")
+        self.assertIn("no lane is open", data["reason"])
+        self.assertIn("peer-inbox.md", data["reason"])
+        self.assertIn("run_in_background", data["reason"])
+
+    def test_ncc_with_no_lane_and_a_watcher_is_quiet(self):
+        self.assertEqual(self.run_hook(lanes="", running="1", machine="NCC-74656"), "")
+
+    def test_nx01_with_no_lane_is_quiet(self):
+        self.assertEqual(self.run_hook(lanes="", machine="NX-01\n"), "")
+
+    def test_no_machine_file_with_no_lane_is_quiet(self):
+        self.assertEqual(self.run_hook(lanes="", machine=None), "")
+
+    def test_empty_machine_file_with_no_lane_is_quiet(self):
+        self.assertEqual(self.run_hook(lanes="", machine="\n"), "")
+
+    def test_ncc_with_a_fresh_handoff_and_marker_is_quiet(self):
+        self.marker()
+        self.handoff(5)
+        self.assertEqual(self.run_hook(lanes="", machine="NCC-74656", session_id="hub-1"), "")
+
+    def test_ncc_in_another_folder_is_quiet(self):
+        self.assertEqual(self.run_hook(lanes="", cwd=self.other, machine="NCC-74656"), "")
+
+    def test_ncc_lane_session_is_quiet(self):
+        self.assertEqual(self.run_hook(lanes="", lane_env=True, machine="NCC-74656"), "")
+
+    def test_ncc_with_lanes_open_keeps_the_lane_wording(self):
+        data = json.loads(self.run_hook(lanes="a", machine="NCC-74656"))
+        self.assertIn("1 lane(s) open (a)", data["reason"])
+        self.assertNotIn("no lane is open", data["reason"])
 
     def test_lane_names_are_capped_at_six(self):
         data = json.loads(self.run_hook(lanes="a,b,c,d,e,f,g,h"))
