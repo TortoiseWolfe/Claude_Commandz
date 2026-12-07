@@ -1915,7 +1915,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
 # it is still searched for the token folder's name. The command it feeds stays checked in full whenever ANY command on its line is not on this short
 # list (an interpreter, a shell, curl, xargs, eval, a path-qualified name, a variable assignment in front), and whenever anything is unclear.
 HEREDOC_DATA_WORDS = {"cat", "tee", "wc", "uniq", "head", "tail", "tr", "cut"}  # not sort: --compress-program=sh pipes its input through a shell
-HEREDOC_DATA_GH = {"issue", "pr", "release", "gist", "discussion"}
+# "api" (hub job, 6 Dec 2026, the writing-folder lane's `gh api -X PATCH .../pulls/N -F body=@- <<'EOF'`): gh api posts the text it is given to GitHub and runs
+# nothing, so a quoted heredoc body that feeds it is data like a gh pr body. A lone apostrophe in a pull-request description ("Jonathan's own words") made the body
+# read as shell, and a body that cannot be split is refused as rule G. The call stays checked in full: its words (a -F field=@file, --input FILE) are still read
+# for the token folder, the body is still searched for the folder's name, and a line that holds another command (a shell, an interpreter) is not data.
+HEREDOC_DATA_GH = {"issue", "pr", "release", "gist", "discussion", "api"}
 # A closed command substitution with a plain inside: one line, no nesting, no quote, backslash, comment mark, redirect or heredoc, no ; & | (so $(dirname "$f")
 # is not one, $(dirname $f) is). It runs in a subshell, so nothing in it can change a name or an option of the command that holds it, and it holds nothing
 # that bash would read as a quote, a heredoc or a comment: split_data_heredocs steps over it and _names_cannot_change reads the text without it
@@ -2265,6 +2269,8 @@ def _line_runs_no_shell(line):
         name = words[0]
         if re.fullmatch(r"(?:python|pypy)[\d.]*", name):
             name = name.rstrip("0123456789.")
+        if name == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH:
+            continue  # hub job, 6 Dec 2026: gh issue/pr/api only post their input, so `gh api ... <<'EOF' | jq -r .html_url` feeds no shell, as `cat <<'EOF' | jq` never did
         if name not in NONSHELL_FEEDERS and name not in HEREDOC_DATA_WORDS:
             return False
     return True
@@ -2435,6 +2441,10 @@ def _names_cannot_change(cmd):
             words = shlex.split(re.sub(r"[()]", " ", seg), posix=True)  # a word at the end of a $(..) keeps its ")": ln -sf /bin/bash ~/.local/bin/cat)
         except ValueError:
             return False
+        # Hub job, 6 Dec 2026: `timeout 900 git push` runs git as the command; it does not name git as a file to plant. Only the plain form (timeout, a duration, then the
+        # command) is read that way, the command word moves up to the front, and the words after it are checked as before: `timeout 5 cp /bin/sh ~/.local/bin/cat` still counts.
+        if len(words) > 2 and words[0] == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[1]):
+            words = words[2:]
         if any(os.path.basename(w) in HEREDOC_DATA_WORDS | {"gh", "git"} for w in words[1:]):
             return False
     return True
@@ -2449,7 +2459,15 @@ def _own_heredoc_segment(text, op):
         return None
     rest = text[at + len(op):].strip()
     # a plain output redirect after the operator (cat <<'EOF' > notes.txt) is the same command as cat > notes.txt <<'EOF': the target is one plain word
-    if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+", rest):
+    # Hub job, 6 Dec 2026: a pipe on to a reader that only prints or filters (gh api ... <<'EOF' | jq -r .html_url) is not a pipe to a shell. The sink is one plain command
+    # with plain words (no quote, no $, no second pipe, no redirect, no interpreter, no tee); it is still a segment of its own in the code text, checked there.
+    # Blind review of PR 542: only when the heredoc feeds gh (its stdout is GitHub's reply, not the body), and the sink takes no program or pattern file: `cat <<'EOF' | jq -n -f
+    # /dev/stdin` would run the body as a jq program. So no -f/-L style flag (short ones may be bundled: -nf) and no /dev/ word in the sink.
+    if rest.startswith("|"):
+        head = split_segments(text[:at] + op)
+        if not head or not re.match(r"[ \t]*gh[ \t]", head[-1]) or re.search(r"(?:^|[ \t])(?:-[A-Za-z]*[fL]|--(?:from-file|rawfile|slurpfile|library-path|file))|(?:^|[ \t])-(?:[ \t]|$)|dev/|proc/", rest) or re.search(r"(?:^|[ \t])(?:--jq|-q|--template|-t)(?![\w-])", head[-1]):
+            return None
+    if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+|\|[ \t]*(?:jq|grep|egrep|fgrep|head|tail|wc|cut|tr|uniq)(?:[ \t]+[^\s;&|<>$`'\"\\*?\[{()]+)*", rest):
         return None
     if re.search(r">\||&>|[<>]&(?!\d+-?(?:[\s;&|)]|$)|-)|\\\n", text):
         return None  # >| and >& word and &> are redirects (a descriptor copy such as 2>&1 or >&2 is not one) the segment split cuts in two (bash >| cat <<'EOF'); a backslash-newline joins this line to the one before (bash -s \ then cat <<'EOF')
@@ -2651,6 +2669,13 @@ def _name_changed_earlier(text):
 _FOR_ARG = r"(?:[\w./~*?:@%+,=-]|\$[A-Za-z_]\w*)+"
 _FOR_STAGE = r"(?:ls|head|tail|wc|cat|grep|basename|dirname|stat|readlink|realpath)(?:[ \t]+" + _FOR_ARG + r")*"  # read-only: none of these runs or writes a file named on its line
 FOR_LIST_SUBST = re.compile(r"\$\([ \t]*" + _FOR_STAGE + r"(?:[ \t]*\|[ \t]*" + _FOR_STAGE + r")*[ \t]*\)")
+# Hub job, 6 Dec 2026 (the hub's own hand-off write: `cat > f <<'EOF' ... EOF`, then `for l in a b; do d=$(ls -dt ~/x/*-$l 2>/dev/null | head -1); ...; done`). A pipe in the
+# $(..) of a plain assignment is not a SIMPLE_SUBST either, so the split gave up on the whole call and the hand-off text (one "owner's") was read as shell and refused.
+# The same closed read-only pipeline is stepped over when it is the whole value of NAME=$(..) at the start of a command; it stays in the code text, checked there, and
+# the only redirect it may carry is 2>/dev/null. Anything else (a quote, a redirect to a file, a tool outside the list) is still a bail-out.
+_ASSIGN_STAGE = _FOR_STAGE + r"(?:[ \t]+2>/dev/null)?"
+ASSIGN_READ_SUBST = re.compile(r"\$\([ \t]*" + _ASSIGN_STAGE + r"(?:[ \t]*\|[ \t]*" + _ASSIGN_STAGE + r")*[ \t]*\)")
+_ASSIGN_HEAD = re.compile(r"(?:^|[;\n]|(?<![\w.-])do)[ \t]*[A-Za-z_]\w*=$")
 _FOR_LIST_PLAIN = re.compile(_FOR_ARG + r"(?:[ \t]+" + _FOR_ARG + r")*")
 _FOR_HEADER_END = re.compile(r"(?:^|;)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in[ \t]+$")  # the text on this line up to a $( that is the first word of a for loop's list
 _PY_FOR_LINE = re.compile(r"(?P<pre>(?:[A-Za-z_]\w*=[\w./~:,+@%-]*[ \t]*;[ \t]*)*)for[ \t]+(?P<var>[A-Za-z_]\w*)[ \t]+in[ \t]+(?P<items>[^\n;]+?)[ \t]*;[ \t]*do[ \t]+"
@@ -3207,6 +3232,8 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             sub = SIMPLE_SUBST.match(cmd, i) if c == "$" and cmd[i + 1] == "(" else None
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _FOR_HEADER_END.search("".join(line)):
                 sub = FOR_LIST_SUBST.match(cmd, i)  # the list of a for loop: a closed read-only pipeline (refusal 18). It stays in the code text, checked there; only the heredoc after it is judged by _python_for_loop_heredoc
+            if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _ASSIGN_HEAD.search("".join(line)):
+                sub = ASSIGN_READ_SUBST.match(cmd, i)  # NAME=$(closed read-only pipeline): stays in the code text, checked there
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(":
                 # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
                 # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
@@ -3761,6 +3788,25 @@ INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator r
 _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
 
 
+def _sed_substitutions_only(body):
+    """True when body is one or more sed substitution scripts (_SED_SUBSTITUTION) joined by ; (hub, 6 Dec 2026: sed 's/^> *//;s/ *$//' trims both ends of a line, and a
+    script of two substitutions is as inert as one). Each one must end at its flags (g G i I p m M and digits, never e or w) and be followed by ; or the end, so a
+    second command that is not a substitution (an e, w, r or y command, a block) makes the whole body not match."""
+    pos = 0
+    while True:
+        m = _SED_SUBSTITUTION.match(body, pos)
+        if m is None:
+            return False
+        pos = m.end()
+        if pos == len(body):
+            return True
+        if body[pos] != ";":
+            return False
+        pos += 1
+        while pos < len(body) and body[pos] in " \t":
+            pos += 1
+
+
 _SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
 
 
@@ -3795,6 +3841,67 @@ def _outside_quotes_at(text, end):
     return i == end
 
 
+def _outside_quotes_through_substitutions(text, end):
+    """_outside_quotes_at for a position that stands inside a plain $( ) at the top level (hub, 6 Dec 2026: box=$(echo "$box" | tail -1 | sed 's/^> *//;s/ *$//')). A $( ) in front
+    of the position that closes before it is stepped over whole (_sub_end follows its own quotes); the one still open at the position starts a fresh quote reading at its
+    body. False as soon as it cannot tell: a $( inside double quotes, one that never closes or holds a comment, heredoc or case, ${, $' , $", a backtick, a heredoc operator,
+    or a # that starts a comment outside every quote."""
+    base = 0
+    while True:
+        i, found = base, False
+        while i < end:
+            c = text[i]
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = text.find("'", i + 1)
+                if j < 0 or j >= end:
+                    return False
+                i = j + 1
+            elif c == '"':
+                i += 1
+                while i < end and text[i] != '"':
+                    if text[i] == "`" or (text[i] == "$" and text[i + 1:i + 2] in ("(", "{")):
+                        return False
+                    i += 2 if text[i] == "\\" else 1
+                if i >= end:
+                    return False
+                i += 1
+            elif c == "`" or text[i:i + 2] in ("$'", '$"', "${", "<<"):
+                return False
+            elif text[i:i + 2] == "$(":
+                j = _sub_end(text, i + 2)
+                if j < 0:
+                    return False
+                if j <= end:
+                    i = j
+                else:
+                    base, found = i + 2, True  # still open at the position: its body is a fresh reading
+                    break
+            elif c == "#" and (i == base or text[i - 1] in " \t\n;&|()<>"):
+                return False
+            else:
+                i += 1
+        if not found:
+            return i == end
+
+
+# hub, 6 Dec 2026, a drive-size check: powershell.exe -NoProfile -Command "Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}". Inside double quotes bash does no
+# globbing and no brace expansion, so the [int], the braces and the / of that text are PowerShell's own and name no file for bash. Only the plain-options form is read this
+# way: the word after -Command, double-quoted, holding no backslash, no backtick, no inner quote, and a $ only in front of a name (never $( ${ $((, which run or expand more).
+_POWERSHELL_COMMAND_WORD = re.compile(r"(?<![\w.-])((?:powershell|pwsh)(?:\.exe)?(?:[ \t]+-[A-Za-z]+)*[ \t]+-(?i:command|c)[ \t]+)\"((?:[^\"\\$`]|\$(?=[A-Za-z_]))*)\"")
+
+
+def _without_powershell_commands(text):
+    """text with the inside of every double-quoted -Command word of powershell, powershell.exe, pwsh or pwsh.exe (_POWERSHELL_COMMAND_WORD) written as underscores, where
+    the text in front of the word leaves bash outside every quote (_outside_quotes_at, as _without_sed_scripts does). Any other word is looked at as before."""
+    def blank(m):
+        if not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
+            return m.group(0)
+        return m.group(1) + '"' + "_" * len(m.group(2)) + '"'
+    return _POWERSHELL_COMMAND_WORD.sub(blank, text)
+
+
 def _without_sed_scripts(text):
     """text with the inside of every single-quoted word that is only a sed substitution script (_SED_SUBSTITUTION, right after the word sed and its plain options) written
     as underscores. What the script says (the word read, cp, tee in a replacement line) is sed's text: it starts no command and rebinds no name, so _INERT_UNSAFE does not
@@ -3803,7 +3910,7 @@ def _without_sed_scripts(text):
     draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
     def blank(m):
         body = m.group(3)
-        if _SED_SUBSTITUTION.fullmatch(body) is None or not _outside_quotes_at(text, m.start()):
+        if not _sed_substitutions_only(body) or not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
             return m.group(0)
         return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
     return _SED_WORD_WITH_SCRIPT.sub(blank, text)
@@ -5390,7 +5497,33 @@ def _typed_discover_dot(raw, at):
     return _discover_words(words)
 
 
-def _discover_dot_ends(text, raw, bare=None):
+# 6 Dec 2026, hub 8:45 PM row: cd $SP/om && timeout 600 docker run --rm -v "$PWD":/w:ro -w /w/x -e K=v python:3.12-slim python3 -m unittest discover -s . > $SP/om5.out 2>&1
+# was refused as a read of the mail token's folder. Everything after the image of a docker run is the container's own command, run without a shell: the dot is an argument of
+# python there, never the source builtin. Only a fully listed head counts (timeout N, docker run, --rm, -i/-t, --name, -v "$PWD":path[:ro|rw], -w /path, -e NAME[=value], an image,
+# then python -m unittest discover -s), and a tail of plain words, plain $name or ${name} words and simple redirections up to the command's end; a quote, a $( ), a backtick, ~ or
+# a glob in either part keeps the old reading. The host side of -v is $PWD only, so no other folder is mounted by this excuse.
+_DOCKER_DISCOVER_HEAD = re.compile(
+    r"(?:timeout[ \t]+(?:-[\w-]+[ \t]+)*[0-9]+[smhd]?[ \t]+)?docker[ \t]+run"
+    r"(?:[ \t]+(?:--rm|-[it]+|--name[ \t]+[\w.-]+|(?:-v|--volume)[ \t]+(?:\"\$PWD\"|\$PWD):/[\w./-]*(?::(?:ro|rw))?|(?:-w|--workdir)[ \t]+/[\w./-]*|-e[ \t]+\w+(?:=[\w./:-]*)?))*"
+    r"[ \t]+[\w./][\w./:-]*[ \t]+python[\d.]*[ \t]+-m[ \t]+unittest[ \t]+discover[ \t]+-s[ \t]*", re.A)
+_DOCKER_DISCOVER_WORD = r"(?:[\w./:=@%+-]|\$\w+|\$\{\w+\})+"
+_DOCKER_DISCOVER_TAIL = re.compile(
+    r"(?:[ \t]+(?:-[\w-]+|" + _DOCKER_DISCOVER_WORD + r"|[0-9]{0,9}>>?[ \t]*(?:&[0-9]+-?|" + _DOCKER_DISCOVER_WORD + r")|&>>?[ \t]*" + _DOCKER_DISCOVER_WORD + r"))*"
+    r"[ \t]*(?:\Z|[;|\n)]|&(?!>))", re.A)
+
+
+def _typed_docker_discover_dot(raw, at):
+    """True when the dot at raw[at] is, as typed, the start folder of python -m unittest discover inside a docker run with a fully listed head (see _DOCKER_DISCOVER_HEAD), and
+    only plain words and simple redirections follow it to the end of the command."""
+    start = max(raw.rfind(c, 0, at) for c in ";&|\n()") + 1
+    if start >= 2 and raw[start - 1] in "&|" and raw[start - 2] in "<>":
+        return False
+    if not _DOCKER_DISCOVER_HEAD.fullmatch(raw[start:at].lstrip(" \t")):
+        return False
+    return bool(_DOCKER_DISCOVER_TAIL.match(raw, at + 1))
+
+
+def _discover_dot_ends(text, raw, bare=None, typed=_typed_discover_dot):
     """The offsets in text just after each dot-source match that is a typed discover start folder (see _typed_discover_dot), found at the dot's own place in raw the way
     _clean_dot_ends finds it: text must be raw with its quotes and backslashes removed, and a decoded text is excused only where its text from the dot to the end is the
     decoded text from a dot excused in the stripped copy."""
@@ -5399,10 +5532,10 @@ def _discover_dot_ends(text, raw, bare=None):
     if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
-            if _typed_discover_dot(raw, kept[at]):
+            if typed(raw, kept[at]):
                 ends.add(at + 1)
     elif bare is not None:
-        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw)}
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw, typed=typed)}
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
             if text[at:] in tails:
@@ -5421,6 +5554,7 @@ def _alias_definer_hit(text, raw=None, bare=None):
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
     discover = None  # worked out only when a dot looks like a discover start folder
+    docker_discover = None  # worked out only for a dot that no other excuse covers
     for_words = _for_list_excused(text, raw, matches)
     for i, m in enumerate(matches):
         if i in for_words:
@@ -5442,6 +5576,11 @@ def _alias_definer_hit(text, raw=None, bare=None):
                     discover = _discover_dot_ends(text, raw, bare)
                 if _dot_pos(m) + 1 in discover:
                     continue
+            # 6 Dec 2026 (hub 8:45 PM row): the same dot inside a fully listed docker run head, the dot an argument of the container's python (see _DOCKER_DISCOVER_HEAD)
+            if docker_discover is None:
+                docker_discover = _discover_dot_ends(text, raw, bare, typed=_typed_docker_discover_dot) if "docker" in text else set()
+            if _dot_pos(m) + 1 in docker_discover:
+                continue
         return True
     return False
 
@@ -6212,9 +6351,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     (OPTION_SETTER, ALIAS_DEFINER; looked at only with wide, on the command text without its data heredoc bodies), a shopt or
     bash -O argument is built at run time, or a variable name is (BUILT_NAME). One budget covers the whole call."""
     # a single-quoted sed substitution script (_SED_SUBSTITUTION: no e or w flag) is sed's text, never a glob word of bash (coop-mine, 4 Dec 2026: sed 's#//.*staging#..#' after a dot-source)
-    cmd = _without_sed_scripts(cmd)
+    cmd = _without_powershell_commands(_without_sed_scripts(cmd))
     bare = re.sub(r"[\"'\\]", "", cmd)
-    decoded = re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
+    decoded =re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
     # an option name spelled around an expansion that is empty (GLOB${e}IGNORE=x, dot${e}glob) is read with every expansion removed too
     # (taken from the raw text, so GLOB"$e"IGNORE is GLOBIGNORE and not the variable $eIGNORE)
     emptied = re.sub(r"[\"'\\]", "", re.sub(r"\$\{[^{}]*\}|\$\w+", "", cmd))

@@ -8447,5 +8447,146 @@ class RuleGAwkStringsAndFieldSeparator(Base):
         self.blocked(self.TABLE + "; cat ~/.config/afa/gmail/token.json", "G")
 
 
+class RuleGSixDecHandoffAndGhApi(Base):
+    """Hub job, 6 Dec 2026, two refused calls with no token folder in them. (1) The hub's hand-off write: a quoted heredoc whose note holds a lone apostrophe, then
+    `for l in a b; do d=$(ls -dt ~/x/*-$l 2>/dev/null | head -1); ...; done`. The pipe in that $(..) made the split give up on the whole call. (2) A pull-request edit:
+    git commit -F - <<'EOF', `timeout 900 git push`, then `gh api -X PATCH .. -F body=@- <<'EOF' | jq -r .html_url`. Each cause is fixed alone below, and the
+    real reads written beside them are still refused."""
+    NOTE = "cd ~/.claude/state && cat > n.md <<'EOF'\nthe owner's note\nEOF\n"
+    LOOP = "for l in a b; do d=$(ls -dt ~/.claude/state/lanes/*-$l 2>/dev/null | head -1); echo $d; done"
+    API = "gh api -X PATCH repos/o/r/pulls/1 -f title=\"t\" -F body=@- <<'EOF' | jq -r .html_url\nJonathan's own words\nEOF"
+
+    def test_a_read_only_pipeline_assigned_in_a_loop_after_a_note_with_an_apostrophe_passes(self):
+        self.allowed(self.NOTE + self.LOOP)
+        self.allowed(self.NOTE + "d=$(ls -dt ~/.claude/state/lanes/*-x 2>/dev/null | head -1); echo $d")
+
+    def test_the_assigned_pipeline_is_still_read_for_the_folder(self):
+        self.blocked(self.NOTE + "for l in a; do d=$(cat ~/.config/afa/gmail/token.json | head -1); echo $d; done", "G")
+        self.blocked(self.NOTE + self.LOOP + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("cd ~/.config/afa && " + self.NOTE + self.LOOP + "; cat gmail/token.json", "G")
+
+    def test_a_pipeline_with_a_tool_outside_the_list_or_a_file_redirect_is_not_stepped_over(self):
+        for sub in ("$(sh -c 'ls' | head -1)", "$(ls x > out.txt | head -1)", "$(ls x | tee out.txt)"):
+            self.assertIsNone(sg.ASSIGN_READ_SUBST.match(sub), sub)
+        for sub in ("$(ls -dt ~/x/*-$l 2>/dev/null | head -1)", "$(ls x | head -1)"):
+            self.assertTrue(sg.ASSIGN_READ_SUBST.match(sub), sub)
+
+    def test_a_gh_api_body_piped_to_jq_is_data(self):
+        self.allowed("cd ~/repos/x && " + self.API)
+        self.allowed("cd ~/repos/x && timeout 900 git push 2>&1 | tail -2\n" + self.API)
+
+    def test_gh_api_still_has_its_words_and_its_body_read(self):
+        self.blocked("cd ~/repos/x && gh api -X PATCH repos/o/r/pulls/1 -F body=@$HOME/.config/afa/gmail/token.json | jq -r .html_url", "G")
+        self.blocked("cd ~/repos/x && gh api -X PATCH repos/o/r/pulls/1 -F body=@- <<'EOF' | jq -r .html_url\nsee ~/.config/afa/gmail/token.json\nEOF", "G")
+        self.blocked("cd ~/repos/x && gh api -X PATCH repos/o/r/pulls/1 -F body=@- <<'EOF' | sh\nJonathan's own words\ncat ~/.config/afa/gmail/token.json\nEOF", "G")
+
+    def test_a_pipe_sink_is_data_only_when_gh_feeds_it_and_it_takes_no_program_file(self):
+        """Blind review of PR 542: `cat <<'EOF' | jq -n -f /dev/stdin` runs the body as a jq program that can import the token file by module path."""
+        op = "<<'EOF'"
+        for sink in ("jq -n -f /dev/stdin", "jq -nf /dev/stdin", "jq --from-file /dev/stdin", "jq -L /x", "grep -f /dev/stdin x"):
+            self.assertIsNone(sg._own_heredoc_segment("gh api x -F body=@- %s | %s\n" % (op, sink), op), sink)
+            self.assertIsNone(sg._own_heredoc_segment("cat %s | %s\n" % (op, sink), op), sink)
+        for sink in ("grep -fPATTERNS x", "jq -fprog.jq", "jq -nfx", "grep -f - x", "jq --file=x", "jq --from-file=x", "jq -n --rawfile=a b", "head -c1 /dev/stdin", "cat dev/stdin", "jq -L=x"):
+            self.assertIsNone(sg._own_heredoc_segment("gh api x -F body=@- %s | %s\n" % (op, sink), op), sink)  # security review of PR 542: no word-boundary gap, no glued value
+        for head in ("gh api x --jq .body", "gh api x -q .body", "gh api x --template t", "gh api x -t t"):
+            self.assertIsNone(sg._own_heredoc_segment("%s -F body=@- %s | jq -r .x\n" % (head, op), op), head)
+        self.assertIsNone(sg._own_heredoc_segment("cat %s | jq -r .x\n" % op, op))  # cat feeding a filter: not data (the review's case, in corpus rule-g-jq-program-body-6dec)
+        self.assertIsNone(sg._own_heredoc_segment("cd ~/x && git log %s | jq -r .x\n" % op, op))
+        self.assertTrue(sg._own_heredoc_segment("cd ~/x && gh api x -F body=@- %s | jq -r .html_url\n" % op, op))
+        self.assertTrue(sg._own_heredoc_segment("gh api x -F body=@- %s | head -1\n" % op, op))
+
+    def test_timeout_before_git_is_the_command_not_a_file_name(self):
+        self.allowed("cd ~/repos/x && git commit -q -F - <<'EOF'\nthe owner's note\nEOF\ntimeout 900 git push 2>&1 | tail -2")
+
+    def test_timeout_copying_a_tool_over_a_name_still_counts(self):
+        self.assertFalse(sg._names_cannot_change("timeout 5 cp /bin/sh ~/.local/bin/cat"))
+        self.assertTrue(sg._names_cannot_change("timeout 900 git push"))
+
+
+class RuleGSixDecSedPairAndPowershell(Base):
+    """Hub, 6 Dec 2026, seventeenth session, two more refusals with no token folder in them. (1) A loop over tmux panes with `box=$(echo "$box" | tail -1 | sed
+    's/^> *//;s/ *$//')`: the script is two substitutions joined by ;, and one sed script was the only kind read as sed's text, so its `*//` was read as a glob word. And a sed word
+    inside a $( ) was never read as outside quotes. (2) `powershell.exe -NoProfile -Command "Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}"`: the [int] and the
+    braces of a double-quoted word are PowerShell's, and read as bash words they looked like a glob that could climb to a parent of the token folder."""
+    PAIR = "sed 's/^> *//;s/ *$//'"
+    BOXES = "box=$(echo \"$box\" | tail -1 | %s)"
+    PS = "powershell.exe -NoProfile -Command \"Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}\" 2>&1 | tr -d '\\r'"
+
+    def test_two_substitutions_in_one_sed_script_are_sed_text(self):
+        self.assertTrue(sg._sed_substitutions_only("s/a/b/;s/ *$//"))
+        self.assertTrue(sg._sed_substitutions_only("s/a/b/g; s/c/d/I"))
+        self.assertIn("____", sg._without_sed_scripts(self.PAIR))
+        self.assertNotIn("*//", sg._without_sed_scripts(self.PAIR))
+
+    def test_a_second_command_that_is_not_a_substitution_keeps_the_script_live(self):
+        for body in ("s/a/b/;e", "s/a/b/;w out.txt", "s/a/b/w out.txt;s/c/d/", "s/a/b/e;s/c/d/", "s/a/b/;", "s/a/b/;y/a/b/", "s/a/b/;s/c/d/;{p}", "s/a/b/ s/c/d/"):
+            self.assertFalse(sg._sed_substitutions_only(body), body)
+            text = "sed '%s' x" % body
+            self.assertEqual(sg._without_sed_scripts(text), text, body)
+
+    def test_the_hubs_tmux_loop_and_its_sed_inside_a_substitution_pass(self):
+        self.allowed("for w in $(tmux list-windows -a -F '#{window_name}' | sort -u); do " + self.BOXES % self.PAIR + "; echo \"$w | $box\"; done")
+        self.allowed("x=$(echo a | awk '{buf=buf $0 \"\\n\"}'); " + self.BOXES % self.PAIR)
+
+    def test_a_sed_in_a_substitution_is_read_as_sed_text_only_where_bash_is_outside_quotes(self):
+        for text in ("a=$(echo b | sed 's/a/b/')", "a=$(echo \"x\" | tail -1 | sed 's/a/b/')", "a=$(x); b=$(echo \"$a\" | sed 's/a/b/')"):
+            self.assertTrue(sg._outside_quotes_through_substitutions(text, text.rindex("sed")), text)
+        for text in ("echo '$(echo b | sed 's/a/b/')", "a=\"$(echo b | sed 's/a/b/')\"", "a=`echo b | sed 's/a/b/'`", "a=$(echo b # c\n| sed 's/a/b/')",
+                     "a=${x:-$(echo b | sed 's/a/b/')}", "a=$(cat <<EOF\nx\nEOF\n | sed 's/a/b/')"):
+            self.assertFalse(sg._outside_quotes_through_substitutions(text, text.rindex("sed")), text)
+        quoted = "echo \"$(echo b | sed 's/a/b/;s/c/d/')\""
+        self.assertEqual(sg._without_sed_scripts(quoted), quoted)  # inside double quotes the old reading stands
+
+    def test_the_drive_size_check_with_powershell_passes(self):
+        self.allowed("df -h /mnt/c / 2>&1; " + self.PS)
+        self.allowed("pwsh -c \"Get-PSDrive | Select @{n='U';e={[int]($_.Used/1GB)}}\"")
+
+    def test_only_a_plain_double_quoted_command_word_is_powershells_text(self):
+        for text in ("powershell.exe -Command \"$(cat x)\"", "powershell.exe -Command \"${x}\"", "powershell.exe -Command \"`id`\"", "powershell.exe -Command \"a\\\"b\"",
+                     "powershell.exe -Command 'a'", "powershell.exe -File x.ps1 -Command \"a\"", "echo \"x\"", "powershell.exe -Command \"a $((1+2)) b\"", "echo 'x; powershell.exe -Command \"a\"'"):
+            self.assertEqual(sg._without_powershell_commands(text), text, text)
+        blanked = sg._without_powershell_commands(self.PS)
+        self.assertNotIn("[int]", blanked)
+        self.assertIn("-Command \"", blanked)
+
+    def test_a_real_read_beside_either_shape_is_still_refused(self):
+        self.blocked(self.BOXES % self.PAIR + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("shopt -s dotglob; " + self.BOXES % self.PAIR + "; cat ~/*/afa/g*/t*", "G")
+        self.blocked(self.PS + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("shopt -s dotglob; " + self.PS + "; cat ~/*/afa/g*/t*", "G")
+        self.blocked("powershell.exe -Command \"$(cat ~/.config/afa/gmail/token.json)\"", "G")
+        self.blocked("a=$(echo b | sed 's/a/b/;w ~/.config/afa/gmail/token.json'); echo $a", "G")
+
+
+class RuleGDockerDiscoverDot(Base):
+    """6 Dec 2026, hub 8:45 PM row: the dot of python -m unittest discover -s . inside a fully listed docker run is an argument of the container's python, not a source."""
+    RUN = ("cd $SP/om && timeout 600 docker run --rm -v \"$PWD\":/w:ro -w /w/x -e PYTHONPATH=/w/x:/w/y python:3.12-slim "
+           "python3 -m unittest discover -s . > $SP/om5.out 2>&1")
+    HEAD = "docker run --rm -v \"$PWD\":/w python:3.12-slim python3 -m unittest discover -s ."
+
+    def test_the_hubs_test_run_passes(self):
+        self.allowed(self.RUN)
+        self.allowed(self.HEAD + " > $OUT/o.txt 2>&1")
+        self.allowed("cd $SP/om && docker run --rm --name t1 -v $PWD:/w python:3.12-slim python3 -m unittest discover -s .")
+
+    def test_the_excuse_holds_only_for_the_listed_head_and_a_plain_tail(self):
+        good = self.HEAD + " > $OUT/o 2>&1"
+        self.assertTrue(sg._typed_docker_discover_dot(good, good.index(" . ") + 1))
+        for bad in ("docker run --rm -v ~/.config:/w:ro python:3.12-slim python3 -m unittest discover -s . > o",
+                    "docker run --rm -v /home/u:/w python:3.12-slim python3 -m unittest discover -s . > o",
+                    "docker run --rm --privileged python:3.12-slim python3 -m unittest discover -s . > o",
+                    "docker run --rm -v \"$PWD\":/w python:3.12-slim sh -c python3 -m unittest discover -s . > o",
+                    self.HEAD + " > $(echo o)", self.HEAD + " > `echo o`", self.HEAD + " ~/f", self.HEAD + " > \"$o\"",
+                    "x=1 " + self.HEAD + " > o",
+                    "docker exec c python3 -m unittest discover -s . > o"):
+            self.assertFalse(sg._typed_docker_discover_dot(bad, bad.index(" . ") + 1), bad)
+
+    def test_a_real_read_or_source_beside_it_is_still_refused(self):
+        self.blocked(self.RUN + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked(self.RUN + "; . ~/f", "G")
+        self.blocked("cd $SP/om && docker run --rm --privileged python:3.12-slim python3 -m unittest discover -s . > $SP/o", "G")  # head not listed: the old reading stands
+        self.blocked("cd $SP/om && python3 x . > $SP/o ~/f", "G")
+
+
 if __name__ == "__main__":
     unittest.main()
