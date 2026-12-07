@@ -8503,5 +8503,80 @@ class RuleGSixDecHandoffAndGhApi(Base):
         self.assertTrue(sg._names_cannot_change("timeout 900 git push"))
 
 
+class RuleGSixDecSedPairAndPowershell(Base):
+    """Hub, 6 Dec 2026, seventeenth session, two more refusals with no token folder in them. (1) A loop over tmux panes with `box=$(echo "$box" | tail -1 | sed
+    's/^> *//;s/ *$//')`: the script is two substitutions joined by ;, and one sed script was the only kind read as sed's text, so its `*//` was read as a glob word. And a sed word
+    inside a $( ) was never read as outside quotes. (2) `powershell.exe -NoProfile -Command "Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}"`: the [int] and the
+    braces of a double-quoted word are PowerShell's, and read as bash words they looked like a glob that could climb to a parent of the token folder."""
+    PAIR = "sed 's/^> *//;s/ *$//'"
+    BOXES = "box=$(echo \"$box\" | tail -1 | %s)"
+    PS = "powershell.exe -NoProfile -Command \"Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}\" 2>&1 | tr -d '\\r'"
+
+    def test_two_substitutions_in_one_sed_script_are_sed_text(self):
+        self.assertTrue(sg._sed_substitutions_only("s/a/b/;s/ *$//"))
+        self.assertTrue(sg._sed_substitutions_only("s/a/b/g; s/c/d/I"))
+        self.assertIn("____", sg._without_sed_scripts(self.PAIR))
+        self.assertNotIn("*//", sg._without_sed_scripts(self.PAIR))
+
+    def test_a_second_command_that_is_not_a_substitution_keeps_the_script_live(self):
+        for body in ("s/a/b/;e", "s/a/b/;w out.txt", "s/a/b/w out.txt;s/c/d/", "s/a/b/e;s/c/d/", "s/a/b/;", "s/a/b/;y/a/b/", "s/a/b/;s/c/d/;{p}", "s/a/b/ s/c/d/"):
+            self.assertFalse(sg._sed_substitutions_only(body), body)
+            text = "sed '%s' x" % body
+            self.assertEqual(sg._without_sed_scripts(text), text, body)
+
+    def test_the_hubs_tmux_loop_and_its_sed_inside_a_substitution_pass(self):
+        self.allowed("for w in $(tmux list-windows -a -F '#{window_name}' | sort -u); do " + self.BOXES % self.PAIR + "; echo \"$w | $box\"; done")
+        self.allowed("x=$(echo a | awk '{buf=buf $0 \"\\n\"}'); " + self.BOXES % self.PAIR)
+
+    def test_a_sed_in_a_substitution_is_read_as_sed_text_only_where_bash_is_outside_quotes(self):
+        for text in ("a=$(echo b | sed 's/a/b/')", "a=$(echo \"x\" | tail -1 | sed 's/a/b/')", "a=$(x); b=$(echo \"$a\" | sed 's/a/b/')"):
+            self.assertTrue(sg._outside_quotes_through_substitutions(text, text.rindex("sed")), text)
+        for text in ("echo '$(echo b | sed 's/a/b/')", "a=\"$(echo b | sed 's/a/b/')\"", "a=`echo b | sed 's/a/b/'`", "a=$(echo b # c\n| sed 's/a/b/')",
+                     "a=${x:-$(echo b | sed 's/a/b/')}", "a=$(cat <<EOF\nx\nEOF\n | sed 's/a/b/')"):
+            self.assertFalse(sg._outside_quotes_through_substitutions(text, text.rindex("sed")), text)
+        quoted = "echo \"$(echo b | sed 's/a/b/;s/c/d/')\""
+        self.assertEqual(sg._without_sed_scripts(quoted), quoted)  # inside double quotes the old reading stands
+
+    def test_the_drive_size_check_with_powershell_passes(self):
+        self.allowed("df -h /mnt/c / 2>&1; " + self.PS)
+        self.allowed("pwsh -c \"Get-PSDrive | Select @{n='U';e={[int]($_.Used/1GB)}}\"")
+
+    def test_only_a_plain_double_quoted_command_word_is_powershells_text(self):
+        for text in ("powershell.exe -Command \"$(cat x)\"", "powershell.exe -Command \"${x}\"", "powershell.exe -Command \"`id`\"", "powershell.exe -Command \"a\\\"b\"",
+                     "powershell.exe -Command 'a'", "powershell.exe -File x.ps1 -Command \"a\"", "echo \"x\"", "powershell.exe -Command \"a $((1+2)) b\"", "echo 'x; powershell.exe -Command \"a\"'"):
+            self.assertEqual(sg._without_powershell_commands(text), text, text)
+        blanked = sg._without_powershell_commands(self.PS)
+        self.assertNotIn("[int]", blanked)
+        self.assertIn("-Command \"", blanked)
+
+    def test_a_real_read_beside_either_shape_is_still_refused(self):
+        self.blocked(self.BOXES % self.PAIR + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("shopt -s dotglob; " + self.BOXES % self.PAIR + "; cat ~/*/afa/g*/t*", "G")
+        self.blocked(self.PS + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("shopt -s dotglob; " + self.PS + "; cat ~/*/afa/g*/t*", "G")
+        self.blocked("powershell.exe -Command \"$(cat ~/.config/afa/gmail/token.json)\"", "G")
+        self.blocked("a=$(echo b | sed 's/a/b/;w ~/.config/afa/gmail/token.json'); echo $a", "G")
+
+
+class RuleGDotWithVariableRedirect(Base):
+    """6 Dec 2026, hub 8:45 PM row: a dot that is an argument (discover -s .) followed by a redirect to a plain $variable path is no source of a file."""
+    RUN = "cd $SP/om && timeout 600 docker run --rm -v \"$PWD\":/w:ro -w /w/x python:3.12-slim python3 -m unittest discover -s . > $SP/om5.out 2>&1"
+
+    def test_the_hubs_test_run_with_a_redirect_to_a_variable_path_passes(self):
+        self.allowed(self.RUN)
+        self.allowed("cd $SP/om && python3 x . > ${SP}/o 2>&1")
+
+    def test_only_a_plain_variable_is_allowed_in_the_target(self):
+        self.assertTrue(sg._dot_names_no_file("x . > $SP/o", 3))
+        self.assertTrue(sg._dot_names_no_file("x . 2> ${SP}/o 2>&1", 3))
+        for tail in ("> $(echo a)", "> `echo a`", "> ~/f", "> *", "> $SP/o ~/f", "> \"$SP/o\"", "> $"):
+            self.assertFalse(sg._dot_names_no_file("x . " + tail, 3), tail)
+
+    def test_a_real_source_or_read_beside_it_is_still_refused(self):
+        self.blocked(self.RUN + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked("cd $SP/om && python3 x . > $SP/o ~/f", "G")
+        self.blocked("cd $SP/om && . $SP/o > o", "G")
+
+
 if __name__ == "__main__":
     unittest.main()

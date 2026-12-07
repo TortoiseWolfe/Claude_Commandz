@@ -4,3 +4,6 @@
 # Issue 0 means no issue is filed yet.
 guard-redesign-1 459
 guard-false-14 0
+wall-false-30 499
+wall-false-31 499
+rule-g-tmux-awk-box-6dec 0

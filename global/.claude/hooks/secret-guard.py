@@ -3788,6 +3788,25 @@ INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator r
 _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
 
 
+def _sed_substitutions_only(body):
+    """True when body is one or more sed substitution scripts (_SED_SUBSTITUTION) joined by ; (hub, 6 Dec 2026: sed 's/^> *//;s/ *$//' trims both ends of a line, and a
+    script of two substitutions is as inert as one). Each one must end at its flags (g G i I p m M and digits, never e or w) and be followed by ; or the end, so a
+    second command that is not a substitution (an e, w, r or y command, a block) makes the whole body not match."""
+    pos = 0
+    while True:
+        m = _SED_SUBSTITUTION.match(body, pos)
+        if m is None:
+            return False
+        pos = m.end()
+        if pos == len(body):
+            return True
+        if body[pos] != ";":
+            return False
+        pos += 1
+        while pos < len(body) and body[pos] in " \t":
+            pos += 1
+
+
 _SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
 
 
@@ -3822,6 +3841,67 @@ def _outside_quotes_at(text, end):
     return i == end
 
 
+def _outside_quotes_through_substitutions(text, end):
+    """_outside_quotes_at for a position that stands inside a plain $( ) at the top level (hub, 6 Dec 2026: box=$(echo "$box" | tail -1 | sed 's/^> *//;s/ *$//')). A $( ) in front
+    of the position that closes before it is stepped over whole (_sub_end follows its own quotes); the one still open at the position starts a fresh quote reading at its
+    body. False as soon as it cannot tell: a $( inside double quotes, one that never closes or holds a comment, heredoc or case, ${, $' , $", a backtick, a heredoc operator,
+    or a # that starts a comment outside every quote."""
+    base = 0
+    while True:
+        i, found = base, False
+        while i < end:
+            c = text[i]
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = text.find("'", i + 1)
+                if j < 0 or j >= end:
+                    return False
+                i = j + 1
+            elif c == '"':
+                i += 1
+                while i < end and text[i] != '"':
+                    if text[i] == "`" or (text[i] == "$" and text[i + 1:i + 2] in ("(", "{")):
+                        return False
+                    i += 2 if text[i] == "\\" else 1
+                if i >= end:
+                    return False
+                i += 1
+            elif c == "`" or text[i:i + 2] in ("$'", '$"', "${", "<<"):
+                return False
+            elif text[i:i + 2] == "$(":
+                j = _sub_end(text, i + 2)
+                if j < 0:
+                    return False
+                if j <= end:
+                    i = j
+                else:
+                    base, found = i + 2, True  # still open at the position: its body is a fresh reading
+                    break
+            elif c == "#" and (i == base or text[i - 1] in " \t\n;&|()<>"):
+                return False
+            else:
+                i += 1
+        if not found:
+            return i == end
+
+
+# hub, 6 Dec 2026, a drive-size check: powershell.exe -NoProfile -Command "Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}". Inside double quotes bash does no
+# globbing and no brace expansion, so the [int], the braces and the / of that text are PowerShell's own and name no file for bash. Only the plain-options form is read this
+# way: the word after -Command, double-quoted, holding no backslash, no backtick, no inner quote, and a $ only in front of a name (never $( ${ $((, which run or expand more).
+_POWERSHELL_COMMAND_WORD = re.compile(r"(?<![\w.-])((?:powershell|pwsh)(?:\.exe)?(?:[ \t]+-[A-Za-z]+)*[ \t]+-(?i:command|c)[ \t]+)\"((?:[^\"\\$`]|\$(?=[A-Za-z_]))*)\"")
+
+
+def _without_powershell_commands(text):
+    """text with the inside of every double-quoted -Command word of powershell, powershell.exe, pwsh or pwsh.exe (_POWERSHELL_COMMAND_WORD) written as underscores, where
+    the text in front of the word leaves bash outside every quote (_outside_quotes_at, as _without_sed_scripts does). Any other word is looked at as before."""
+    def blank(m):
+        if not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
+            return m.group(0)
+        return m.group(1) + '"' + "_" * len(m.group(2)) + '"'
+    return _POWERSHELL_COMMAND_WORD.sub(blank, text)
+
+
 def _without_sed_scripts(text):
     """text with the inside of every single-quoted word that is only a sed substitution script (_SED_SUBSTITUTION, right after the word sed and its plain options) written
     as underscores. What the script says (the word read, cp, tee in a replacement line) is sed's text: it starts no command and rebinds no name, so _INERT_UNSAFE does not
@@ -3830,7 +3910,7 @@ def _without_sed_scripts(text):
     draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
     def blank(m):
         body = m.group(3)
-        if _SED_SUBSTITUTION.fullmatch(body) is None or not _outside_quotes_at(text, m.start()):
+        if not _sed_substitutions_only(body) or not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
             return m.group(0)
         return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
     return _SED_WORD_WITH_SCRIPT.sub(blank, text)
@@ -5288,7 +5368,11 @@ DOT_ARG_COMMANDS = {"grep", "egrep", "fgrep", "rg", "ls", "du", "wc", "stat", "t
 # timeout option it could not read, a redirection before the dot, and a function named after a listed program.
 # Round 4: at most nine digits (bash reads a longer number, one that does not fit an int, as a file word, so ". 2147483648>&2" sources a file named so).
 # Round 3 of PR 328: ASCII digits only (a str pattern's \d also matches a fullwidth or Arabic-Indic digit, which bash reads as a file word, so ". ２>&1" sources ./２)
-_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]{0,9}>>?(?:&[0-9]+-?|[ \t]*[\w./+-]+)|&>>?[ \t]*[\w./+-]+)", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f; no quote, $, ~ or glob in the target
+# 6 Dec 2026, hub 8:45 PM row: "cd $SP/om && docker run .. python3 -m unittest discover -s . > $SP/om5.out 2>&1" was refused as a read of the mail token's folder. The dot there is an
+# argument, and a target that is a plain variable ($SP/om5.out, ${OUT}/x.log) cannot make it a source: a dot with only redirections after it names no file, and a redirect target
+# that holds more than one word is an error in bash. Only $name and ${name} are allowed in the target; $(..), a backtick, a quote, ~ or a glob still make the dot unclean.
+_DOT_TARGET = r"(?:[\w./+-]|\$\w+|\$\{\w+\})+"
+_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]{0,9}>>?(?:&[0-9]+-?|[ \t]*" + _DOT_TARGET + r")|&>>?[ \t]*" + _DOT_TARGET + r")", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f, > $OUT/f; no quote, ~, glob or $(..) in the target
 
 
 def _dot_names_no_file(text, dot_end):
@@ -6239,9 +6323,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     (OPTION_SETTER, ALIAS_DEFINER; looked at only with wide, on the command text without its data heredoc bodies), a shopt or
     bash -O argument is built at run time, or a variable name is (BUILT_NAME). One budget covers the whole call."""
     # a single-quoted sed substitution script (_SED_SUBSTITUTION: no e or w flag) is sed's text, never a glob word of bash (coop-mine, 4 Dec 2026: sed 's#//.*staging#..#' after a dot-source)
-    cmd = _without_sed_scripts(cmd)
+    cmd = _without_powershell_commands(_without_sed_scripts(cmd))
     bare = re.sub(r"[\"'\\]", "", cmd)
-    decoded = re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
+    decoded =re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
     # an option name spelled around an expansion that is empty (GLOB${e}IGNORE=x, dot${e}glob) is read with every expansion removed too
     # (taken from the raw text, so GLOB"$e"IGNORE is GLOBIGNORE and not the variable $eIGNORE)
     emptied = re.sub(r"[\"'\\]", "", re.sub(r"\$\{[^{}]*\}|\$\w+", "", cmd))
