@@ -8558,24 +8558,34 @@ class RuleGSixDecSedPairAndPowershell(Base):
         self.blocked("a=$(echo b | sed 's/a/b/;w ~/.config/afa/gmail/token.json'); echo $a", "G")
 
 
-class RuleGDotWithVariableRedirect(Base):
-    """6 Dec 2026, hub 8:45 PM row: a dot that is an argument (discover -s .) followed by a redirect to a plain $variable path is no source of a file."""
-    RUN = "cd $SP/om && timeout 600 docker run --rm -v \"$PWD\":/w:ro -w /w/x python:3.12-slim python3 -m unittest discover -s . > $SP/om5.out 2>&1"
+class RuleGDockerDiscoverDot(Base):
+    """6 Dec 2026, hub 8:45 PM row: the dot of python -m unittest discover -s . inside a fully listed docker run is an argument of the container's python, not a source."""
+    RUN = ("cd $SP/om && timeout 600 docker run --rm -v \"$PWD\":/w:ro -w /w/x -e PYTHONPATH=/w/x:/w/y python:3.12-slim "
+           "python3 -m unittest discover -s . > $SP/om5.out 2>&1")
+    HEAD = "docker run --rm -v \"$PWD\":/w python:3.12-slim python3 -m unittest discover -s ."
 
-    def test_the_hubs_test_run_with_a_redirect_to_a_variable_path_passes(self):
+    def test_the_hubs_test_run_passes(self):
         self.allowed(self.RUN)
-        self.allowed("cd $SP/om && python3 x . > ${SP}/o 2>&1")
+        self.allowed(self.HEAD + " > $OUT/o.txt 2>&1")
+        self.allowed("cd $SP/om && docker run --rm --name t1 -v $PWD:/w python:3.12-slim python3 -m unittest discover -s .")
 
-    def test_only_a_plain_variable_is_allowed_in_the_target(self):
-        self.assertTrue(sg._dot_names_no_file("x . > $SP/o", 3))
-        self.assertTrue(sg._dot_names_no_file("x . 2> ${SP}/o 2>&1", 3))
-        for tail in ("> $(echo a)", "> `echo a`", "> ~/f", "> *", "> $SP/o ~/f", "> \"$SP/o\"", "> $"):
-            self.assertFalse(sg._dot_names_no_file("x . " + tail, 3), tail)
+    def test_the_excuse_holds_only_for_the_listed_head_and_a_plain_tail(self):
+        good = self.HEAD + " > $OUT/o 2>&1"
+        self.assertTrue(sg._typed_docker_discover_dot(good, good.index(" . ") + 1))
+        for bad in ("docker run --rm -v ~/.config:/w:ro python:3.12-slim python3 -m unittest discover -s . > o",
+                    "docker run --rm -v /home/u:/w python:3.12-slim python3 -m unittest discover -s . > o",
+                    "docker run --rm --privileged python:3.12-slim python3 -m unittest discover -s . > o",
+                    "docker run --rm -v \"$PWD\":/w python:3.12-slim sh -c python3 -m unittest discover -s . > o",
+                    self.HEAD + " > $(echo o)", self.HEAD + " > `echo o`", self.HEAD + " ~/f", self.HEAD + " > \"$o\"",
+                    "x=1 " + self.HEAD + " > o",
+                    "docker exec c python3 -m unittest discover -s . > o"):
+            self.assertFalse(sg._typed_docker_discover_dot(bad, bad.index(" . ") + 1), bad)
 
-    def test_a_real_source_or_read_beside_it_is_still_refused(self):
+    def test_a_real_read_or_source_beside_it_is_still_refused(self):
         self.blocked(self.RUN + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.blocked(self.RUN + "; . ~/f", "G")
+        self.blocked("cd $SP/om && docker run --rm --privileged python:3.12-slim python3 -m unittest discover -s . > $SP/o", "G")  # head not listed: the old reading stands
         self.blocked("cd $SP/om && python3 x . > $SP/o ~/f", "G")
-        self.blocked("cd $SP/om && . $SP/o > o", "G")
 
 
 if __name__ == "__main__":

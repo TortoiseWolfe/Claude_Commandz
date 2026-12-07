@@ -5368,11 +5368,7 @@ DOT_ARG_COMMANDS = {"grep", "egrep", "fgrep", "rg", "ls", "du", "wc", "stat", "t
 # timeout option it could not read, a redirection before the dot, and a function named after a listed program.
 # Round 4: at most nine digits (bash reads a longer number, one that does not fit an int, as a file word, so ". 2147483648>&2" sources a file named so).
 # Round 3 of PR 328: ASCII digits only (a str pattern's \d also matches a fullwidth or Arabic-Indic digit, which bash reads as a file word, so ". ２>&1" sources ./２)
-# 6 Dec 2026, hub 8:45 PM row: "cd $SP/om && docker run .. python3 -m unittest discover -s . > $SP/om5.out 2>&1" was refused as a read of the mail token's folder. The dot there is an
-# argument, and a target that is a plain variable ($SP/om5.out, ${OUT}/x.log) cannot make it a source: a dot with only redirections after it names no file, and a redirect target
-# that holds more than one word is an error in bash. Only $name and ${name} are allowed in the target; $(..), a backtick, a quote, ~ or a glob still make the dot unclean.
-_DOT_TARGET = r"(?:[\w./+-]|\$\w+|\$\{\w+\})+"
-_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]{0,9}>>?(?:&[0-9]+-?|[ \t]*" + _DOT_TARGET + r")|&>>?[ \t]*" + _DOT_TARGET + r")", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f, > $OUT/f; no quote, ~, glob or $(..) in the target
+_DOT_REDIRECT = re.compile(r"[ \t]*(?:[0-9]{0,9}>>?(?:&[0-9]+-?|[ \t]*[\w./+-]+)|&>>?[ \t]*[\w./+-]+)", re.A)  # 2>&1, >&2, 2>/dev/null, >>f, &>f; no quote, $, ~ or glob in the target
 
 
 def _dot_names_no_file(text, dot_end):
@@ -5501,7 +5497,33 @@ def _typed_discover_dot(raw, at):
     return _discover_words(words)
 
 
-def _discover_dot_ends(text, raw, bare=None):
+# 6 Dec 2026, hub 8:45 PM row: cd $SP/om && timeout 600 docker run --rm -v "$PWD":/w:ro -w /w/x -e K=v python:3.12-slim python3 -m unittest discover -s . > $SP/om5.out 2>&1
+# was refused as a read of the mail token's folder. Everything after the image of a docker run is the container's own command, run without a shell: the dot is an argument of
+# python there, never the source builtin. Only a fully listed head counts (timeout N, docker run, --rm, -i/-t, --name, -v "$PWD":path[:ro|rw], -w /path, -e NAME[=value], an image,
+# then python -m unittest discover -s), and a tail of plain words, plain $name or ${name} words and simple redirections up to the command's end; a quote, a $( ), a backtick, ~ or
+# a glob in either part keeps the old reading. The host side of -v is $PWD only, so no other folder is mounted by this excuse.
+_DOCKER_DISCOVER_HEAD = re.compile(
+    r"(?:timeout[ \t]+(?:-[\w-]+[ \t]+)*[0-9]+[smhd]?[ \t]+)?docker[ \t]+run"
+    r"(?:[ \t]+(?:--rm|-[it]+|--name[ \t]+[\w.-]+|(?:-v|--volume)[ \t]+(?:\"\$PWD\"|\$PWD):/[\w./-]*(?::(?:ro|rw))?|(?:-w|--workdir)[ \t]+/[\w./-]*|-e[ \t]+\w+(?:=[\w./:-]*)?))*"
+    r"[ \t]+[\w./][\w./:-]*[ \t]+python[\d.]*[ \t]+-m[ \t]+unittest[ \t]+discover[ \t]+-s[ \t]*", re.A)
+_DOCKER_DISCOVER_WORD = r"(?:[\w./:=@%+-]|\$\w+|\$\{\w+\})+"
+_DOCKER_DISCOVER_TAIL = re.compile(
+    r"(?:[ \t]+(?:-[\w-]+|" + _DOCKER_DISCOVER_WORD + r"|[0-9]{0,9}>>?[ \t]*(?:&[0-9]+-?|" + _DOCKER_DISCOVER_WORD + r")|&>>?[ \t]*" + _DOCKER_DISCOVER_WORD + r"))*"
+    r"[ \t]*(?:\Z|[;|\n)]|&(?!>))", re.A)
+
+
+def _typed_docker_discover_dot(raw, at):
+    """True when the dot at raw[at] is, as typed, the start folder of python -m unittest discover inside a docker run with a fully listed head (see _DOCKER_DISCOVER_HEAD), and
+    only plain words and simple redirections follow it to the end of the command."""
+    start = max(raw.rfind(c, 0, at) for c in ";&|\n()") + 1
+    if start >= 2 and raw[start - 1] in "&|" and raw[start - 2] in "<>":
+        return False
+    if not _DOCKER_DISCOVER_HEAD.fullmatch(raw[start:at].lstrip(" \t")):
+        return False
+    return bool(_DOCKER_DISCOVER_TAIL.match(raw, at + 1))
+
+
+def _discover_dot_ends(text, raw, bare=None, typed=_typed_discover_dot):
     """The offsets in text just after each dot-source match that is a typed discover start folder (see _typed_discover_dot), found at the dot's own place in raw the way
     _clean_dot_ends finds it: text must be raw with its quotes and backslashes removed, and a decoded text is excused only where its text from the dot to the end is the
     decoded text from a dot excused in the stripped copy."""
@@ -5510,10 +5532,10 @@ def _discover_dot_ends(text, raw, bare=None):
     if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
-            if _typed_discover_dot(raw, kept[at]):
+            if typed(raw, kept[at]):
                 ends.add(at + 1)
     elif bare is not None:
-        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw)}
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw, typed=typed)}
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
             if text[at:] in tails:
@@ -5532,6 +5554,7 @@ def _alias_definer_hit(text, raw=None, bare=None):
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
     discover = None  # worked out only when a dot looks like a discover start folder
+    docker_discover = None  # worked out only for a dot that no other excuse covers
     for_words = _for_list_excused(text, raw, matches)
     for i, m in enumerate(matches):
         if i in for_words:
@@ -5553,6 +5576,11 @@ def _alias_definer_hit(text, raw=None, bare=None):
                     discover = _discover_dot_ends(text, raw, bare)
                 if _dot_pos(m) + 1 in discover:
                     continue
+            # 6 Dec 2026 (hub 8:45 PM row): the same dot inside a fully listed docker run head, the dot an argument of the container's python (see _DOCKER_DISCOVER_HEAD)
+            if docker_discover is None:
+                docker_discover = _discover_dot_ends(text, raw, bare, typed=_typed_docker_discover_dot) if "docker" in text else set()
+            if _dot_pos(m) + 1 in docker_discover:
+                continue
         return True
     return False
 
