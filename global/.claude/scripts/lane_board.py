@@ -312,10 +312,9 @@ def _number(value):
 
 
 def _reading(source, percent, as_of, age_limit, now_ts):
-    age = max(0.0, now_ts - as_of) if as_of is not None else None
     stale = bool(as_of is not None and (now_ts < as_of or now_ts - as_of > age_limit))
     return {"source": source, "percent": percent, "as_of": as_of, "age_limit_s": age_limit,
-            "age_s": age, "stale": stale}
+            "stale": stale}
 
 
 def _source_cached(cache, name, path, full):
@@ -420,7 +419,7 @@ def _console(path, now_ts):
         return None
     word = cells[3].rstrip(":").lower()
     return {"ok": word in ("ok", "pass", "passed", "200"), "status_word": word, "as_of": as_of,
-            "age_s": max(0.0, now_ts - as_of), "stale": now_ts < as_of or now_ts - as_of > 36 * 3600}
+            "stale": now_ts < as_of or now_ts - as_of > 36 * 3600}
 
 
 def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, problems=None):
@@ -548,7 +547,7 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
             names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
     for card in cards:
         card["lanes"] = sorted(set(names_by_card.get(card["id"], [])))
-    return cards, []
+    return cards, list(dict.fromkeys(card_problems))
 
 
 def _esc(value):
