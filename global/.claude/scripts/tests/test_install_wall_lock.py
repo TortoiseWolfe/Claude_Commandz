@@ -154,7 +154,7 @@ class CheckOnly(Fixture):
         _, lines = self.run_main()
         joined = "\n".join(lines)
         self.assertIn("has the old wall hook entry (it will be taken out)", joined)
-        self.assertIn("is there (it will move to the backup folder)", joined)
+        self.assertIn("is there (it will move to the backup folder; one small stub stays", joined)
 
     def test_installed_when_everything_is_in_place(self):
         self.make_lib_like_commit()
@@ -332,7 +332,7 @@ class ApplyRollbackAndLinks(Fixture):
         before = self.tree()
         real = iwl.prove
 
-        def failing(args, sources, patterns=()):
+        def failing(args, sources, patterns=(), **kw):
             # the new layout is really in place when the proof runs: the undo has something to undo
             self.assertTrue(os.path.isdir(self.lib))
             self.assertTrue(os.path.exists(self.managed))
@@ -354,6 +354,114 @@ class ApplyRollbackAndLinks(Fixture):
         self.assertEqual(os.stat(undo).st_mode & 0o777, 0o700)
         self.assertEqual(os.stat(os.path.dirname(undo)).st_mode & 0o777, 0o700)
         self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "state")))
+
+    def test_two_installs_in_the_same_second_get_two_backup_folders(self):
+        import datetime
+        import types
+
+        class Frozen(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 7, 1, 2, 3)
+        real_dt, real_prove = iwl.datetime, iwl.prove
+
+        def failing(args, sources, patterns=(), **kw):
+            raise iwl.Stop("made-up proof failure")
+        iwl.datetime, iwl.prove = types.SimpleNamespace(datetime=Frozen), failing
+        try:
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                    iwl.main(self.user_args())
+        finally:
+            iwl.datetime, iwl.prove = real_dt, real_prove
+        self.assertEqual(len(os.listdir(os.path.join(self.tmp, "backups"))), 2)
+
+    # --- the stub left in the old wall folder (a session started before the lock keeps its old hook entry in memory) ---
+
+    def old_hook(self, payload, env=None):
+        """Run the old hook entry exactly as an old session does: python3 -I <home>/.claude/no-ai-wall/no-ai-wall-guard.py, the payload on stdin."""
+        import subprocess
+        script = os.path.join(self.home, ".claude", "no-ai-wall", "no-ai-wall-guard.py")
+        return subprocess.run([sys.executable, "-I", script], input=json.dumps(payload), capture_output=True, text=True, timeout=30, env=env or {"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+
+    def test_apply_leaves_exactly_the_stub_in_the_old_folder_and_proves_it(self):
+        with open(os.path.join(self.home, ".claude", "no-ai-wall", "old.py"), "w") as fh:
+            fh.write("old wall file\n")
+        seen = {}
+        real = iwl.prove
+
+        def watch(args, sources, patterns=(), **kw):
+            folder = os.path.join(self.home, ".claude", "no-ai-wall")
+            seen["names"] = sorted(os.listdir(folder))
+            seen["stub_kw"] = kw.get("stub")
+            seen["kind"] = iwl.old_folder_kind(args)
+            raise iwl.Stop("stop here, the stub has been seen")
+        iwl.prove = watch
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                iwl.main(self.user_args())
+        finally:
+            iwl.prove = real
+        self.assertEqual(seen["names"], ["no-ai-wall-guard.py"])
+        self.assertIs(seen["stub_kw"], True)
+        self.assertEqual(seen["kind"], "stub")
+        # the undo took the stub out and put the old wall back
+        self.assertEqual(sorted(os.listdir(os.path.join(self.home, ".claude", "no-ai-wall"))), ["old.py"])
+
+    def test_the_stub_hands_the_old_hook_entry_to_the_locked_wall(self):
+        """A stand-in locked wall that refuses (exit 2, its words on stderr) or allows by what it is given: the stub must pass the call and the answer through."""
+        args = self.parse(self.user_args())
+        os.makedirs(args.lib_dir)
+        with open(os.path.join(args.lib_dir, "no-ai-wall-guard.py"), "w") as fh:
+            fh.write("import json, sys\n"
+                     "p = json.load(sys.stdin)\n"
+                     "if 'private' in p['tool_input'].get('file_path', ''):\n"
+                     "    sys.stderr.write('no-ai wall: refused\\n'); sys.exit(2)\n"
+                     "print('allowed')\n")
+        folder = os.path.join(self.home, ".claude", "no-ai-wall")
+        with open(os.path.join(folder, "no-ai-wall-guard.py"), "w") as fh:
+            fh.write(iwl.stub_text(args))
+        r = self.old_hook({"tool_name": "Read", "tool_input": {"file_path": "/x/private/a"}})
+        self.assertEqual((r.returncode, "no-ai wall" in r.stderr), (2, True))
+        r = self.old_hook({"tool_name": "Read", "tool_input": {"file_path": "/x/plain"}})
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "allowed"))
+
+    def test_the_old_folder_is_told_apart_as_absent_stub_or_old(self):
+        args = self.parse(self.user_args())
+        folder = os.path.join(self.home, ".claude", "no-ai-wall")
+        self.assertEqual(iwl.old_folder_kind(args), "old")          # the fixture's folder holds nothing of ours: still the old wall's place
+        guard = os.path.join(folder, "no-ai-wall-guard.py")
+        with open(guard, "w") as fh:
+            fh.write(iwl.stub_text(args))
+        self.assertEqual(iwl.old_folder_kind(args), "stub")
+        with open(guard, "a") as fh:
+            fh.write("# changed by someone\n")
+        self.assertEqual(iwl.old_folder_kind(args), "old")           # a changed stub is not ours to trust
+        with open(guard, "w") as fh:
+            fh.write(iwl.stub_text(args))
+        with open(os.path.join(folder, "other.py"), "w") as fh:
+            fh.write("x")
+        self.assertEqual(iwl.old_folder_kind(args), "old")           # the stub plus anything else is not just the stub
+        shutil.rmtree(folder)
+        self.assertEqual(iwl.old_folder_kind(args), "absent")
+
+    def test_a_rerun_over_a_folder_holding_only_the_stub_counts_it_as_in_place(self):
+        args = self.parse(self.user_args())
+        folder = os.path.join(self.home, ".claude", "no-ai-wall")
+        with open(os.path.join(folder, "no-ai-wall-guard.py"), "w") as fh:
+            fh.write(iwl.stub_text(args))
+        rc, lines = self.run_main()
+        joined = "\n".join(lines)
+        self.assertIn("holds only the stub that hands to the locked wall", joined)
+        self.assertNotIn("it will move to the backup folder", joined)
+
+    def test_the_old_entry_without_any_stub_is_a_refusal_of_everything(self):
+        """Why the stub exists: the old entry, with its script gone, exits 2 (Claude Code reads that as a refusal of the call)."""
+        folder = os.path.join(self.home, ".claude", "no-ai-wall")
+        shutil.rmtree(folder)
+        os.makedirs(folder)
+        r = self.old_hook({"tool_name": "Bash", "tool_input": {"command": "ls"}})
+        self.assertEqual(r.returncode, 2)
 
     def test_a_symlinked_settings_file_is_refused_before_anything_changes(self):
         real = os.path.join(self.tmp, "elsewhere.json")
@@ -690,6 +798,78 @@ class Layer1Policy(Fixture):
         self.assertEqual(iwl.probe_path(["/a/*/b", "/c/d"]), "/c/d/probe.txt")
         self.assertEqual(iwl.probe_path(["/a/*/b"]), "/a/x/b/probe.txt")
         self.assertIsNone(iwl.probe_path(["/a/[bc]"]))
+
+
+class DockerOutsideTheSandbox(Fixture):
+    """Issue 82: docker-heavy.sh and "timeout N docker ..." run outside the sandbox like plain docker, because the lane rules require both forms and the sandbox closes the Docker socket."""
+
+    @staticmethod
+    def covered(rows, command):
+        """The rule of Claude Code's excludedCommands as the installer relies on it (read from the 2.1.337 binary): a row ending in " *" matches the command that starts with
+        the row's text before the star, and a row without one matches that exact command; a leading ~/ in a row is the home folder."""
+        for row in rows:
+            row = row.replace("~/", HOME_MARK + "/", 1) if row.startswith("~/") else row
+            cmd = command.replace("~/", HOME_MARK + "/", 1) if command.startswith("~/") else command
+            if row.endswith(" *"):
+                if cmd.startswith(row[:-1]):
+                    return True
+            elif cmd == row:
+                return True
+        return False
+
+    def rows(self):
+        return iwl.policy(self.wall(), self.album + "\n", self.home)[0]["excludedCommands"]
+
+    def wall(self):
+        return Layer1Policy.wall(self)
+
+    def test_the_forms_a_lane_writes_are_all_covered(self):
+        rows = self.rows()
+        for command in ("docker ps",
+                        "timeout 600 docker run --rm python:3.12 true",
+                        "timeout 20 docker ps",
+                        "timeout 900 docker compose -p x up -d",
+                        "docker-heavy.sh --light --timeout 580 --tag T -- docker run --rm x",
+                        "~/.claude/scripts/docker-heavy.sh --light --tag T -- docker run --rm x",
+                        "%s/.claude/scripts/docker-heavy.sh --tag T -- docker build ." % self.home):
+            self.assertTrue(self.covered(rows, command), command)
+
+    def test_nothing_else_is_let_out(self):
+        rows = self.rows()
+        for command in ("cat /etc/passwd",
+                        "timeout 5 sh -c 'docker ps; cat x'",
+                        "timeout 7 docker ps",                      # a length no lane rule uses
+                        "sh docker-heavy.sh -- docker ps",
+                        "/tmp/docker-heavy.sh -- docker ps",
+                        "python3 -c 'import os'"):
+            self.assertFalse(self.covered(rows, command), command)
+
+    def test_no_row_has_a_wildcard_in_the_middle(self):
+        """A middle wildcard (timeout * docker *) would also match timeout 5 sh -c '...; docker ps', which opens the whole sandbox."""
+        for row in self.rows():
+            self.assertNotIn("*", row.rstrip("*"), row)
+
+    def test_every_timeout_length_a_lane_rule_names_has_a_row(self):
+        for n in (5, 10, 20, 30, 60, 100, 120, 150, 300, 580, 600, 900):
+            self.assertIn("timeout %d docker *" % n, self.rows())
+
+    def test_the_wrapper_refuses_anything_after_the_double_dash_that_is_not_docker(self):
+        """Why listing the wrapper opens no more than "docker *": it runs only a docker command (the refusal comes before the engine is looked at)."""
+        import subprocess
+        script = os.path.join(HERE, "..", "docker-heavy.sh")
+        for rest in (["sh", "-c", "true"], ["sudo", "docker", "ps"], ["cat", "/etc/passwd"]):
+            r = subprocess.run(["bash", script, "--light", "--"] + rest, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 2, rest)
+            self.assertIn("must start with docker", r.stderr)
+
+    def test_the_check_names_each_opening_with_a_reason(self):
+        rc, lines = self.run_main()
+        joined = "\n".join(lines)
+        self.assertIn("docker-heavy.sh *", joined)
+        self.assertIn("timeout 600 docker *", joined)
+
+
+HOME_MARK = "<home>"
 
 
 if __name__ == "__main__":

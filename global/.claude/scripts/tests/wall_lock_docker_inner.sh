@@ -85,7 +85,10 @@ err=$(runuser -u tester -- bash -c 'echo x > /etc/claude-code/managed-settings.j
 case "$err" in *"Permission denied"*) ok "the OS refuses a write to the managed file" ;; *) bad "managed write was not refused" ;; esac
 err=$(runuser -u tester -- bash -c 'rm -f /usr/local/lib/afa-wall/no_ai_wall.py' 2>&1); echo "  user delete of the module: $err"
 case "$err" in *"Permission denied"*|*"Operation not permitted"*) ok "the OS refuses a delete of the module" ;; *) bad "delete was not refused" ;; esac
-[ ! -d "$H/.claude/no-ai-wall" ] && ok "old wall folder moved out of the home" || bad "old wall folder still in the home"
+[ "$(ls -A "$H/.claude/no-ai-wall" 2>/dev/null)" = "no-ai-wall-guard.py" ] && ok "old wall folder holds only the stub" || bad "old wall folder is not just the stub"
+# a session started before the lock still runs the old hook entry: it must refuse a listed path and allow a plain one, not exit 2 on everything
+out=$(echo '{"tool_name":"Bash","tool_input":{"command":"ls"},"cwd":"/tmp"}' | runuser -u tester -- python3 -I "$H/.claude/no-ai-wall/no-ai-wall-guard.py" 2>&1; echo "rc=$?")
+case "$out" in *"rc=0"*) ok "the old hook entry (the stub) allows ordinary work" ;; *) bad "the old hook entry refused ordinary work: $out" ;; esac
 grep -q "no-ai-wall-guard" "$H/.claude/settings.json" && bad "settings.json still names the wall hook" || ok "settings.json no longer names the wall hook"
 grep -q "secret-guard" "$H/.claude/settings.json" && ok "settings.json keeps the other hook" || bad "settings.json lost the other hook"
 [ "$(stat -c '%U' "$H/.claude/settings.json")" = "tester" ] && ok "settings.json still the user's" || bad "settings.json owner changed"
