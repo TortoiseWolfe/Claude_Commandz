@@ -1915,7 +1915,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
 # it is still searched for the token folder's name. The command it feeds stays checked in full whenever ANY command on its line is not on this short
 # list (an interpreter, a shell, curl, xargs, eval, a path-qualified name, a variable assignment in front), and whenever anything is unclear.
 HEREDOC_DATA_WORDS = {"cat", "tee", "wc", "uniq", "head", "tail", "tr", "cut"}  # not sort: --compress-program=sh pipes its input through a shell
-HEREDOC_DATA_GH = {"issue", "pr", "release", "gist", "discussion"}
+# "api" (hub job, 6 Dec 2026, the writing-folder lane's `gh api -X PATCH .../pulls/N -F body=@- <<'EOF'`): gh api posts the text it is given to GitHub and runs
+# nothing, so a quoted heredoc body that feeds it is data like a gh pr body. A lone apostrophe in a pull-request description ("Jonathan's own words") made the body
+# read as shell, and a body that cannot be split is refused as rule G. The call stays checked in full: its words (a -F field=@file, --input FILE) are still read
+# for the token folder, the body is still searched for the folder's name, and a line that holds another command (a shell, an interpreter) is not data.
+HEREDOC_DATA_GH = {"issue", "pr", "release", "gist", "discussion", "api"}
 # A closed command substitution with a plain inside: one line, no nesting, no quote, backslash, comment mark, redirect or heredoc, no ; & | (so $(dirname "$f")
 # is not one, $(dirname $f) is). It runs in a subshell, so nothing in it can change a name or an option of the command that holds it, and it holds nothing
 # that bash would read as a quote, a heredoc or a comment: split_data_heredocs steps over it and _names_cannot_change reads the text without it
@@ -2265,6 +2269,8 @@ def _line_runs_no_shell(line):
         name = words[0]
         if re.fullmatch(r"(?:python|pypy)[\d.]*", name):
             name = name.rstrip("0123456789.")
+        if name == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH:
+            continue  # hub job, 6 Dec 2026: gh issue/pr/api only post their input, so `gh api ... <<'EOF' | jq -r .html_url` feeds no shell, as `cat <<'EOF' | jq` never did
         if name not in NONSHELL_FEEDERS and name not in HEREDOC_DATA_WORDS:
             return False
     return True
@@ -2435,6 +2441,10 @@ def _names_cannot_change(cmd):
             words = shlex.split(re.sub(r"[()]", " ", seg), posix=True)  # a word at the end of a $(..) keeps its ")": ln -sf /bin/bash ~/.local/bin/cat)
         except ValueError:
             return False
+        # Hub job, 6 Dec 2026: `timeout 900 git push` runs git as the command; it does not name git as a file to plant. Only the plain form (timeout, a duration, then the
+        # command) is read that way, the command word moves up to the front, and the words after it are checked as before: `timeout 5 cp /bin/sh ~/.local/bin/cat` still counts.
+        if len(words) > 2 and words[0] == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[1]):
+            words = words[2:]
         if any(os.path.basename(w) in HEREDOC_DATA_WORDS | {"gh", "git"} for w in words[1:]):
             return False
     return True
@@ -2449,7 +2459,9 @@ def _own_heredoc_segment(text, op):
         return None
     rest = text[at + len(op):].strip()
     # a plain output redirect after the operator (cat <<'EOF' > notes.txt) is the same command as cat > notes.txt <<'EOF': the target is one plain word
-    if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+", rest):
+    # Hub job, 6 Dec 2026: a pipe on to a reader that only prints or filters (gh api ... <<'EOF' | jq -r .html_url) is not a pipe to a shell. The sink is one plain command
+    # with plain words (no quote, no $, no second pipe, no redirect, no interpreter, no tee); it is still a segment of its own in the code text, checked there.
+    if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+|\|[ \t]*(?:jq|grep|egrep|fgrep|head|tail|wc|cut|tr|uniq)(?:[ \t]+[^\s;&|<>$`'\"\\*?\[{()]+)*", rest):
         return None
     if re.search(r">\||&>|[<>]&(?!\d+-?(?:[\s;&|)]|$)|-)|\\\n", text):
         return None  # >| and >& word and &> are redirects (a descriptor copy such as 2>&1 or >&2 is not one) the segment split cuts in two (bash >| cat <<'EOF'); a backslash-newline joins this line to the one before (bash -s \ then cat <<'EOF')
@@ -2651,6 +2663,13 @@ def _name_changed_earlier(text):
 _FOR_ARG = r"(?:[\w./~*?:@%+,=-]|\$[A-Za-z_]\w*)+"
 _FOR_STAGE = r"(?:ls|head|tail|wc|cat|grep|basename|dirname|stat|readlink|realpath)(?:[ \t]+" + _FOR_ARG + r")*"  # read-only: none of these runs or writes a file named on its line
 FOR_LIST_SUBST = re.compile(r"\$\([ \t]*" + _FOR_STAGE + r"(?:[ \t]*\|[ \t]*" + _FOR_STAGE + r")*[ \t]*\)")
+# Hub job, 6 Dec 2026 (the hub's own hand-off write: `cat > f <<'EOF' ... EOF`, then `for l in a b; do d=$(ls -dt ~/x/*-$l 2>/dev/null | head -1); ...; done`). A pipe in the
+# $(..) of a plain assignment is not a SIMPLE_SUBST either, so the split gave up on the whole call and the hand-off text (one "owner's") was read as shell and refused.
+# The same closed read-only pipeline is stepped over when it is the whole value of NAME=$(..) at the start of a command; it stays in the code text, checked there, and
+# the only redirect it may carry is 2>/dev/null. Anything else (a quote, a redirect to a file, a tool outside the list) is still a bail-out.
+_ASSIGN_STAGE = _FOR_STAGE + r"(?:[ \t]+2>/dev/null)?"
+ASSIGN_READ_SUBST = re.compile(r"\$\([ \t]*" + _ASSIGN_STAGE + r"(?:[ \t]*\|[ \t]*" + _ASSIGN_STAGE + r")*[ \t]*\)")
+_ASSIGN_HEAD = re.compile(r"(?:^|[;\n]|(?<![\w.-])do)[ \t]*[A-Za-z_]\w*=$")
 _FOR_LIST_PLAIN = re.compile(_FOR_ARG + r"(?:[ \t]+" + _FOR_ARG + r")*")
 _FOR_HEADER_END = re.compile(r"(?:^|;)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in[ \t]+$")  # the text on this line up to a $( that is the first word of a for loop's list
 _PY_FOR_LINE = re.compile(r"(?P<pre>(?:[A-Za-z_]\w*=[\w./~:,+@%-]*[ \t]*;[ \t]*)*)for[ \t]+(?P<var>[A-Za-z_]\w*)[ \t]+in[ \t]+(?P<items>[^\n;]+?)[ \t]*;[ \t]*do[ \t]+"
@@ -3207,6 +3226,8 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             sub = SIMPLE_SUBST.match(cmd, i) if c == "$" and cmd[i + 1] == "(" else None
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _FOR_HEADER_END.search("".join(line)):
                 sub = FOR_LIST_SUBST.match(cmd, i)  # the list of a for loop: a closed read-only pipeline (refusal 18). It stays in the code text, checked there; only the heredoc after it is judged by _python_for_loop_heredoc
+            if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _ASSIGN_HEAD.search("".join(line)):
+                sub = ASSIGN_READ_SUBST.match(cmd, i)  # NAME=$(closed read-only pipeline): stays in the code text, checked there
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(":
                 # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
                 # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
