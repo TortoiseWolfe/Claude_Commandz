@@ -129,9 +129,11 @@ class LaneBoardTests(unittest.TestCase):
             "hub": {"usd": 3.0}, "lanes": [], "total": 3, "ingested_at": self.fx["now"] - 20,
         })
         self.assertTrue(gauges["week"]["headline"]["stale"])
+        gauges["console"] = {"status_word": "FAIL", "as_of": self.fx["now"] - 37 * 3600, "stale": True}
         model = {"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"], "machine": "fixture",
                  "summary": "fixture", "lanes": [], "gauges": gauges, "cards": [], "problems": []}
         page = lane_board.render_html(model)
+        self.assertIn('class="stale">Console check: FAIL STALE', page)
         self.assertRegex(page, r'class="age"[^>]*data-t="\d+(?:\.\d+)?"')
         self.assertNotRegex(page, r'class="age"(?![^>]*data-t=)')
         script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)

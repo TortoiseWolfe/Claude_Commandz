@@ -678,8 +678,14 @@ def render_html(model):
     spend_summary_lines = spend.get("summary") or ([NO_SPEND] if spend.get("no_spend") else ["no spend reading"])
     spend_lines = "".join(f"<li>{_esc(line)}</li>" for line in spend_summary_lines)
     console = gauges.get("console")
-    console_line = (f'<p>Console check: {_esc(console.get("status_word"))} · '
-                    f'{_age(console.get("as_of"), "checked")}</p>') if console else "<p>Console check: no reading</p>"
+    if console:
+        console_stale = bool(console.get("stale"))
+        console_cls = ' class="stale"' if console_stale else ""
+        console_marker = " STALE" if console_stale else ""
+        console_line = (f'<p{console_cls}>Console check: {_esc(console.get("status_word"))}{console_marker} · '
+                        f'{_age(console.get("as_of"), "checked")}</p>')
+    else:
+        console_line = "<p>Console check: no reading</p>"
     gauges_body = (f'<p>Week reset: {_esc(reset)} · {days_left} day(s) left · burn/day {_esc(burn)} · '
                    f'projected {_esc(projected)}</p><ul>{"".join(gauge_lines)}</ul>{disagree}'
                    f'<h3>Spend today</h3><ul>{spend_lines}</ul>'
