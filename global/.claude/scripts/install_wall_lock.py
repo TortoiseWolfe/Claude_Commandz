@@ -32,9 +32,14 @@ session runs as, so a text guard has to guess which commands might read a listed
      interpreter /usr/bin/python3 (--python), never a bare python3 that the user's PATH could point at a session's own program), the sandbox block and the
      deny rules; and the list's root copy, 644 with --list-names readable (the default) or 600 with --list-names private (the wall then reads the names back
      from the managed Read deny rules, which every session can read anyway)
-  5. takes the wall's hook entry out of ~/.claude/settings.json and copies ~/.claude/no-ai-wall into the backup folder, then removes it
-  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the wall finds the kernel lock complete, and as the user the kernel
-     refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
+  5. takes the wall's hook entry out of ~/.claude/settings.json and copies ~/.claude/no-ai-wall into the backup folder, then removes it and leaves ONE stub,
+     ~/.claude/no-ai-wall/no-ai-wall-guard.py, that hands the call to the locked wall. A session that started before the lock still holds the old hook entry in
+     memory (python3 -I ~/.claude/no-ai-wall/no-ai-wall-guard.py), and a hook whose script is missing exits 2, which Claude Code reads as a refusal of every command;
+     with the stub such a session keeps working, with the wall's own refusals, until it restarts. The stub is safe to delete once every session has restarted
+  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the old hook entry (the stub) does the same, the wall finds the kernel
+     lock complete, and as the user the kernel refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
+Docker (issue 82): "docker *", "timeout N docker *" for the timeouts the lane rules use, and docker-heavy.sh (by name, as ~/.claude/scripts/docker-heavy.sh and by
+its full path) run outside the sandbox, because the sandbox closes the Docker socket; docker-heavy.sh refuses anything after -- that does not start with docker.
 Changing the list later: edit ~/.config/afa/no-ai-paths.txt in a plain terminal, then run --apply again; the rules of the old root copy are replaced.
 Last line printed:
   LOCK CHECK ready <sha> | LOCK CHECK installed <sha> | LOCK CHECK problem: <what>
@@ -87,9 +92,23 @@ NETWORK_DOMAINS = (
     ("oauth2.googleapis.com", "Google sign-in token refresh"),
     ("api.anthropic.com", "console_probe.py"),
 )
+# Commands that run outside the sandbox because they need the Docker socket, which the sandbox closes. Claude Code matches the whole command, or its start followed
+# by " *", once per simple command of a compound line (every part must match); a wildcard in the middle (timeout * docker *) would also match
+# "timeout 5 sh -c 'cat x; docker ps'", so each timeout length is its own entry. Issue 82: docker-heavy.sh and "timeout N docker" are the two forms lane work uses
+# (the lane rules require both), and with only "docker *" they ran sandboxed without the socket and failed.
+# docker-heavy.sh refuses any command after -- that does not start with docker, so listing it opens no more than "docker *" does; the hook's rule W5 still
+# checks every mount and build folder in the same line.
+TIMEOUT_SECONDS = (5, 10, 20, 30, 60, 100, 120, 150, 300, 580, 600, 900, 1200, 1800)
 EXCLUDED_COMMANDS = (
     ("docker *", "Docker first: docker needs its socket, which the sandbox closes; the hook's rule W5 still checks every mount and build folder"),
-)
+    ("docker-heavy.sh *", "the heavy-job wrapper, run by name (it refuses anything after -- that does not start with docker)"),
+    ("~/.claude/scripts/docker-heavy.sh *", "the heavy-job wrapper, run as the lane rules write it"),
+) + tuple(("timeout %d docker *" % n, "docker under a timeout of %d seconds (the lane rules put a timeout on every docker command)" % n) for n in TIMEOUT_SECONDS)
+
+
+def excluded_commands(home):
+    """The rows above plus the wrapper by its absolute path in this user's home (a lane may spell it either way)."""
+    return EXCLUDED_COMMANDS + (("%s/.claude/scripts/docker-heavy.sh *" % home, "the heavy-job wrapper by its full path"),)
 # Places outside the wall's own list (no_ai_wall.home_tamper_places) whose files run outside the sandbox, so a session must not change them either:
 # the hooks, the scripts they import and run (ask-card-guard.py loads music_card_check.py from ~/.claude/scripts), the status line, the plugins'
 # hooks, and ~/.claude.json, which names the MCP servers. A merged script is installed by a person with install_scripts.py (README.md).
@@ -189,6 +208,28 @@ def hook_command(lib, python=DEFAULT_PYTHON):
 
 def hook_group(lib, python=DEFAULT_PYTHON):
     return {"hooks": [{"type": "command", "command": hook_command(lib, python), "timeout": 10}]}
+
+
+def stub_text(args):
+    """The one file left in the old wall folder: a session that started before the lock still has the old hook entry in memory (python3 -I, then the old folder's
+    no-ai-wall-guard.py), and a hook whose script is missing exits 2, which Claude Code reads as a refusal of every command. The stub hands the call to the
+    locked wall, so such a session keeps working, with the same refusals, until it restarts."""
+    return ("#!/usr/bin/env python3\n"
+            '"""Left by install_wall_lock.py: hands the old hook entry to the locked wall (the root-owned copy). Safe to delete once every session has restarted; undo.sh puts the old wall back."""\n'
+            "import os\n"
+            "os.execv(%r, [%r, \"-I\", %r])\n" % (args.python, args.python, os.path.join(args.lib_dir, "no-ai-wall-guard.py")))
+
+
+def old_folder_kind(args):
+    """'absent', 'stub' (only the stub this installer leaves) or 'old' (anything else), read as the ordinary user."""
+    old = os.path.join(args.home, ".claude", "no-ai-wall")
+    if not os.path.isdir(old):
+        return "absent"
+    names = run_as_user(args, ["ls", "-A", "--", old]).stdout.decode("utf-8", "replace").split()
+    if names != ["no-ai-wall-guard.py"]:
+        return "old"
+    got = run_as_user(args, ["cat", "--", os.path.join(old, "no-ai-wall-guard.py")]).stdout
+    return "stub" if got == stub_text(args).encode() else "old"
 
 
 def roundtrip_style(text):
@@ -302,7 +343,7 @@ def policy(wall, list_text, home):
         _add(rules, "Edit(/%s)" % t)
         _add(rules, "Edit(/%s/**)" % t)
     sandbox = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
-               "excludedCommands": [c for c, _ in EXCLUDED_COMMANDS],
+               "excludedCommands": [c for c, _ in excluded_commands(home)],
                "filesystem": {"denyRead": deny_read, "denyWrite": deny_write, "allowWrite": [w for w, _ in WRITE_FOLDERS],
                               "allowManagedReadPathsOnly": True},
                "network": {"allowedDomains": [d for d, _ in NETWORK_DOMAINS]}}
@@ -391,8 +432,10 @@ def facts(args, sources):
         else:
             n_old = without_old_entry(json.loads(text))[1]
             out.append(("~/.claude/settings.json", "has the old wall hook entry (it will be taken out)" if n_old else "has no old wall hook entry"))
-    old_folder = os.path.isdir(os.path.join(home, ".claude", "no-ai-wall"))
-    out.append(("~/.claude/no-ai-wall", "is there (it will move to the backup folder)" if old_folder else "is gone"))
+    kind = old_folder_kind(args)
+    old_folder = kind == "old"
+    out.append(("~/.claude/no-ai-wall", {"old": "is there (it will move to the backup folder; one small stub stays, so a session started before the lock keeps working)",
+                                         "stub": "holds only the stub that hands to the locked wall", "absent": "is gone"}[kind]))
     gone = tools_missing()
     out.append(("bwrap and socat (the sandbox)", "installed" if not gone else "missing: %s" % ", ".join(gone)))
     if gone:
@@ -404,7 +447,7 @@ def facts(args, sources):
         problems.append(str(e))
     out.append((args.root_list, "is there (it will be replaced)" if os.path.lexists(args.root_list) else "absent"))
     out.append(("list names", "readable by sessions (644)" if args.list_names == "readable" else "root only (600)"))
-    for label, rows in (("sandbox write folder", WRITE_FOLDERS), ("sandbox network domain", NETWORK_DOMAINS), ("runs outside the sandbox", EXCLUDED_COMMANDS)):
+    for label, rows in (("sandbox write folder", WRITE_FOLDERS), ("sandbox network domain", NETWORK_DOMAINS), ("runs outside the sandbox", excluded_commands(home))):
         for what, why in rows:
             out.append(("%s %s" % (label, what), why))
     if os.path.lexists(args.managed):
@@ -537,7 +580,7 @@ def probe_path(patterns):
     return None
 
 
-def prove(args, sources, patterns=()):
+def prove(args, sources, patterns=(), stub=False):
     """-> (locked_ok, locked_n, denied_ok, denied_n, problems). patterns: the read-deny patterns just written (the real install's hook probe)."""
     lib, home = args.lib_dir, args.home
     probs = []
@@ -587,6 +630,19 @@ def prove(args, sources, patterns=()):
         else:
             checks += [("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
                        ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2)]
+        if stub:
+            # the old hook entry of a session started before the lock, run exactly as that entry was written
+            old_cmd = "python3 -I %s" % os.path.join(home, ".claude", "no-ai-wall", "no-ai-wall-guard.py")
+            for label, ti, want in (("the stub: a read of a listed path is refused", dict(file_path=probe), 2), ("the stub: a plain read is allowed", dict(file_path=plain), 0)):
+                if ti.get("file_path") is None:
+                    continue
+                n += 1
+                r = subprocess.run(["bash", "-c", old_cmd], input=json.dumps({"tool_name": "Read", "tool_input": ti, "cwd": scratch}), capture_output=True, text=True,
+                                   env=env, timeout=30, preexec_fn=drop_to(args.user_uid, args.user_gid))
+                if r.returncode == want and (want == 0 or "no-ai wall" in r.stderr):
+                    ok += 1
+                else:
+                    probs.append("%s (stub exit %d, wanted %d)" % (label, r.returncode, want))
         for label, (tool, ti), want in checks:
             if ti.get("file_path") is None:
                 continue
@@ -700,6 +756,10 @@ def apply(args, sources):
         os.makedirs(root, mode=0o700)
         os.chown(root, args.owner_uid, args.owner_gid)
     bk = os.path.join(root, "lock-%s-%s" % (stamp, (args.commit or "dir")[:10]))
+    n_bk = 1
+    while os.path.lexists(bk):  # two installs in the same second (a test, or a quick rerun) must not share or refuse a backup folder
+        n_bk += 1
+        bk = os.path.join(root, "lock-%s-%s-%d" % (stamp, (args.commit or "dir")[:10], n_bk))
     os.mkdir(bk, 0o700)
     os.chown(bk, args.owner_uid, args.owner_gid)
     if had_managed:
@@ -757,8 +817,12 @@ def apply(args, sources):
             d = run_as_user(args, ["rm", "-rf", "--", old_folder])
             if d.returncode != 0 or os.path.lexists(old_folder):
                 raise Stop("the old wall folder could not be removed")
+            # a session that started before the lock still runs the old hook entry; with no script there it would refuse every command until it restarts
+            w = run_as_user(args, ["sh", "-c", 'umask 022; mkdir "$1" && cat > "$1/no-ai-wall-guard.py"', "_", old_folder], stub_text(args).encode())
+            if w.returncode != 0:
+                raise Stop("the stub for sessions started before the lock could not be written")
         # 6. proof
-        ok, n, dok, dn, probs = prove(args, sources, patterns)
+        ok, n, dok, dn, probs = prove(args, sources, patterns, stub=had_old)
         if probs:
             raise Stop("; ".join(probs))
     except BaseException as exc:
