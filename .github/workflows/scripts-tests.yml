@@ -22,7 +22,7 @@ jobs:
   # (5 Dec 2026, PR 510: the job ran at 18 to 20 minutes against its 20-minute limit and was cancelled), so it now runs on its own runner beside this one.
   pytest-suite:
     name: pytest suite
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +85,7 @@ jobs:
 
   pytest-leak:
     name: pytest leak
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -115,7 +115,7 @@ jobs:
     needs: [pytest-suite, pytest-leak]
     # always(): without it a failed or cancelled job above would leave this one "skipped", and GitHub counts a skipped required check as passed.
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: the suite and the leak check both passed
@@ -132,7 +132,7 @@ jobs:
   # The slice count is written twice here (the matrix list and the "/3" in the step); tests/test_ci_test_coverage.py fails if they disagree.
   shell-part:
     name: shell part ${{ matrix.part }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -184,7 +184,7 @@ jobs:
     needs: shell-part
     # always(): without it a failed or cancelled slice would leave this job "skipped", and GitHub counts a skipped required check as passed.
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
