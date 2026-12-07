@@ -522,9 +522,11 @@ class Shell:
         return None
 
     def command(self, words):
-        i = 0
+        i, clause = 0, False
         while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword
-            if words[i] not in KEYWORDS:
+            if words[i] in KEYWORDS:
+                clause = True
+            elif not clause:  # a command inside a clause may never run: it is judged, but it sets no folder or variable (security review of this change)
                 name, val = words[i].split("=", 1)
                 self.vars[name] = self.word(val)
             i += 1
@@ -538,6 +540,22 @@ class Shell:
         prog = os.path.basename(self.word(words[0]) or words[0])
         args = words[1:]
         plain = [a for a in args if not _is_redirect(a)]
+        for n, w in enumerate(words[:-1]):  # a redirect opens, truncates or reads its file even when the command is a builtin that returns early below (blind review of this change)
+            if w == "<":
+                h = self.hit(words[n + 1])
+                if h:
+                    return ("W4", words[n + 1], h)
+            elif not self.locked and _is_redirect(w) and ">" in w:
+                p = self.path(words[n + 1])
+                g = p and guarded(p)
+                if g:
+                    return ("W8", words[n + 1], g)
+        if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
+            for w in args:  # as before this change: a folder or variable set inside a clause is not trusted to have run, but its words are still read for a listed path
+                h = not _is_redirect(w) and self.hit(w)
+                if h:
+                    return ("W4", w, h)
+            return None
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
             self.cwd = home() if not ops else (None if ops[0] == "-" else self.path(ops[0]))

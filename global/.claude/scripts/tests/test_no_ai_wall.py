@@ -119,6 +119,17 @@ CASES = [
     ("X9-loop-sed-i-list", "Bash", H + "/repos", dict(command=X9), "W8", None),
     ("X10-then-rm-wall", "Bash", H + "/repos", dict(command="if true; then rm -rf ~/.claude/no-ai-wall; fi"), "W8", None),
     ("X11-do-cp-wall", "Bash", H + "/repos", dict(command="while true; do cp a ~/.claude/no-ai-wall/b; done"), "W8", None),
+    # a cd inside a clause may never run, so it must not move the folder the next command is judged in (security review of this change)
+    ("X13-clause-cd-away", "Bash", H + "/.claude/no-ai-wall", dict(command="if false; then cd /tmp; fi; echo x > no_ai_wall.py"), "W8", None),
+    ("X14-clause-cd-listed", "Bash", H + "/repos", dict(command="if true; then cd ~/made-up-private-album; fi"), "W4", "W4"),
+    # a redirect on a builtin that returns early still opens its file (blind review of this change)
+    ("X15-then-cd-redirect-settings", "Bash", H + "/repos", dict(command="if true; then cd / > " + H + "/.claude/settings.json; fi"), "W8", None),
+    ("X16-do-read-redirect-wall", "Bash", H + "/repos", dict(command="for x in a; do read y > " + H + "/.claude/no-ai-wall/no_ai_wall.py; done"), "W8", None),
+    ("X17-export-redirect-list", "Bash", H + "/repos", dict(command="{ export X=1 > " + H + "/.config/afa/no-ai-paths.txt; }"), "W8", None),
+    ("X18-bang-cd-redirect", "Bash", H + "/repos", dict(command="! cd . > " + H + "/.claude/settings.json"), "W8", None),
+    ("X19-plain-read-redirect", "Bash", H + "/repos", dict(command="read y > " + H + "/.claude/no-ai-wall/no_ai_wall.py"), "W8", None),
+    ("L22-if-read-listed", "Bash", H + "/repos", dict(command="if read -r x < ~/made-up-private-album/2026-12-01.txt; then echo \"$x\"; fi"), "W4", "W4"),
+    ("L23-plain-read-listed", "Bash", H + "/repos", dict(command="read -r x < ~/made-up-private-album/2026-12-01.txt"), "W4", "W4"),
     ("X12-do-rg-listed", "Bash", H + "/repos", dict(command="for d in a; do grep -rn Smith ~/repos/hub; done"), "W7", None),
 ]
 
