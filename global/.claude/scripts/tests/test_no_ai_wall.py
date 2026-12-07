@@ -122,6 +122,10 @@ CASES = [
     # a cd inside a clause may never run, so it must not move the folder the next command is judged in (security review of this change)
     ("X13-clause-cd-away", "Bash", H + "/.claude/no-ai-wall", dict(command="if false; then cd /tmp; fi; echo x > no_ai_wall.py"), "W8", None),
     ("X14-clause-cd-listed", "Bash", H + "/repos", dict(command="if true; then cd ~/made-up-private-album; fi"), "W4", "W4"),
+    # a clause may or may not run: a harmless value is dropped, a protected one is kept as if it ran (second security review)
+    ("X20-clause-var-protected", "Bash", H + "/repos", dict(command="if true; then D=" + H + "/.claude/no-ai-wall; fi; echo x > $D/a"), "W8", None),
+    ("X21-clause-cd-protected", "Bash", H + "/repos", dict(command="if true; then cd " + H + "/.claude/no-ai-wall; fi; echo x > a"), "W8", None),
+    ("X22-clause-var-harmless", "Bash", H + "/repos", dict(command="D=/tmp; if false; then D=/var; fi; echo x > $D/a"), None, None),
     # a redirect on a builtin that returns early still opens its file (blind review of this change)
     ("X15-then-cd-redirect-settings", "Bash", H + "/repos", dict(command="if true; then cd / > " + H + "/.claude/settings.json; fi"), "W8", None),
     ("X16-do-read-redirect-wall", "Bash", H + "/repos", dict(command="for x in a; do read y > " + H + "/.claude/no-ai-wall/no_ai_wall.py; done"), "W8", None),

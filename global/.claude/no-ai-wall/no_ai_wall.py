@@ -477,6 +477,11 @@ class Shell:
         w = os.path.normpath(w)
         return "/" + w.lstrip("/") if w.startswith("//") else w
 
+    def risky(self, w):
+        """True when a word names a path the wall guards or lists (so a clause that may set it is treated as having run)."""
+        p = self.path(w)
+        return bool(p and (guarded(p) or self.hit(w)))
+
     def hit(self, w):
         """The listed entry a typed word names: the word itself, its =/: pieces, or what its wildcard expands to."""
         pieces = [w] if re.search(r"\s", w) else [w] + [p for p in re.split(r"[=:@]", w) if p and p != w]
@@ -526,9 +531,10 @@ class Shell:
         while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword
             if words[i] in KEYWORDS:
                 clause = True
-            elif not clause:  # a command inside a clause may never run: it is judged, but it sets no folder or variable (security review of this change)
+            else:
                 name, val = words[i].split("=", 1)
-                self.vars[name] = self.word(val)
+                if not clause or self.risky(val):  # inside a clause it may never run, so only a value that names a protected or listed path is kept, as if it ran (security review of this change)
+                    self.vars[name] = self.word(val)
             i += 1
         words = words[i:]
         while words and os.path.basename(words[0]) in WRAPPERS:
@@ -541,21 +547,15 @@ class Shell:
         args = words[1:]
         plain = [a for a in args if not _is_redirect(a)]
         for n, w in enumerate(words[:-1]):  # a redirect opens, truncates or reads its file even when the command is a builtin that returns early below (blind review of this change)
-            if w == "<":
-                h = self.hit(words[n + 1])
-                if h:
-                    return ("W4", words[n + 1], h)
-            elif not self.locked and _is_redirect(w) and ">" in w:
-                p = self.path(words[n + 1])
-                g = p and guarded(p)
-                if g:
-                    return ("W8", words[n + 1], g)
+            if w == "<" and (h := self.hit(words[n + 1])):
+                return ("W4", words[n + 1], h)
+            if not self.locked and _is_redirect(w) and ">" in w and (g := (p := self.path(words[n + 1])) and guarded(p)):
+                return ("W8", words[n + 1], g)
         if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
-            for w in args:  # as before this change: a folder or variable set inside a clause is not trusted to have run, but its words are still read for a listed path
-                h = not _is_redirect(w) and self.hit(w)
-                if h:
-                    return ("W4", w, h)
-            return None
+            ops = [a for a in plain if not a.startswith("-") or a == "-"]
+            if prog in ("cd", "pushd") and ops and self.risky(ops[0]):  # may have run: later commands are judged in that folder
+                self.cwd = self.path(ops[0])
+            return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
             self.cwd = home() if not ops else (None if ops[0] == "-" else self.path(ops[0]))
