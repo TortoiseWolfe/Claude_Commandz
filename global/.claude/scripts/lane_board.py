@@ -139,7 +139,7 @@ def _row_folder(row, name, lanes_dir):
     folder = lb.lane_folder(row, name) if row else None
     if folder:
         return Path(folder)
-    found = sorted(Path(lanes_dir).glob("*-" + name), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    found = sorted(Path(lanes_dir).glob("*-" + name), key=lambda p: (_stat(p) or [0])[0], reverse=True)
     return found[0] if found else None
 
 

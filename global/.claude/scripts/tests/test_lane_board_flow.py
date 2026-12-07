@@ -27,6 +27,9 @@ class LaneBoardFlowTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, board_env(self.fx))
         self.env.start()
         self.addCleanup(self.env.stop)
+        old_home, old_cache = hd.HOME, hd.DECK_CACHE
+        self.addCleanup(lambda: setattr(hd, "HOME", old_home))
+        self.addCleanup(lambda: setattr(hd, "DECK_CACHE", old_cache))
         hd.HOME = self.fx["home"]
         hd.DECK_CACHE = self.fx["state"] / "deck-cards-cache.json"
         self.out = self.fx["state"] / "lane-board"
