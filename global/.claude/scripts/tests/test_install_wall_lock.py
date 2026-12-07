@@ -36,9 +36,19 @@ class Fixture(unittest.TestCase):
         self.settings = os.path.join(self.home, ".claude", "settings.json")
         self.lib = os.path.join(self.tmp, "lib", "afa-wall")
         self.managed = os.path.join(self.tmp, "etc", "claude-code", "managed-settings.json")
+        self.root_list = os.path.join(self.tmp, "etc", "claude-code", "afa-no-ai-paths.txt")
         self.write_settings(settings_text())
+        # a made-up no-AI list; its one entry is a folder under the test home
+        self.album = os.path.join(self.home, "made-up-private-album")
+        os.makedirs(os.path.join(self.home, ".config", "afa"))
+        with open(os.path.join(self.home, ".config", "afa", "no-ai-paths.txt"), "w") as fh:
+            fh.write("# made-up list\n%s\n" % self.album)
+        # bwrap and socat are the host's business; the tests that want them missing say so
+        self._tools = iwl.tools_missing
+        iwl.tools_missing = lambda: []
 
     def tearDown(self):
+        iwl.tools_missing = self._tools
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def write_settings(self, text):
@@ -47,7 +57,7 @@ class Fixture(unittest.TestCase):
 
     def args(self, *extra):
         return ["--from-dir", GLOBAL, "--home", self.home, "--user", ME, "--lib-dir", self.lib, "--managed", self.managed, "--backup-root", os.path.join(self.tmp, "backups"),
-                "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())] + list(extra)
+                "--root-list", self.root_list, "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())] + list(extra)
 
     def run_main(self, *extra, argv=None):
         out = io.StringIO()
@@ -67,6 +77,7 @@ class Fixture(unittest.TestCase):
             from_dir = GLOBAL
             repo = None
             commit = None
+            lib_dir = managed = root_list = None  # test places, never the real ones
         return A()
 
     def write_managed(self, cfg):
@@ -150,6 +161,9 @@ class CheckOnly(Fixture):
         self.write_managed({"hooks": {"PreToolUse": [iwl.hook_group(self.lib)]}})
         self.write_settings(settings_text(with_old=False))
         shutil.rmtree(os.path.join(self.home, ".claude", "no-ai-wall"))
+        self.assertEqual(self.run_main()[1][-1], "LOCK CHECK ready dir", "no root copy of the list yet")
+        with open(self.root_list, "w") as fh:
+            fh.write(self.album + "\n")
         rc, lines = self.run_main()
         self.assertEqual((rc, lines[-1]), (0, "LOCK CHECK installed dir"))
 
@@ -221,6 +235,12 @@ class CheckOnly(Fixture):
         rc, lines = self.run_main(argv=["--from-dir", GLOBAL, "--user", "no-such-user-xyz"])
         self.assertEqual(rc, 1)
         self.assertIn("no such user", lines[-1])
+
+    def test_from_dir_on_the_real_places_needs_a_root_only_folder(self):
+        # the default lib, managed and root-list places are the real ones; this checkout is not root-owned, so its code is never read for them
+        rc, lines = self.run_main(argv=["--from-dir", GLOBAL, "--user", ME, "--home", self.home])
+        self.assertEqual(rc, 1)
+        self.assertIn("needs a folder only root can change", lines[-1])
 
     def test_a_file_missing_from_the_source_names_it(self):
         src = os.path.join(self.tmp, "src")
@@ -312,7 +332,7 @@ class ApplyRollbackAndLinks(Fixture):
         before = self.tree()
         real = iwl.prove
 
-        def failing(args, sources):
+        def failing(args, sources, patterns=()):
             # the new layout is really in place when the proof runs: the undo has something to undo
             self.assertTrue(os.path.isdir(self.lib))
             self.assertTrue(os.path.exists(self.managed))
@@ -478,7 +498,7 @@ class Helpers(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="test-undo.")
         try:
             class A:
-                lib_dir, managed, home = "/x/lib", "/x/etc/managed.json", "/x/home"
+                lib_dir, managed, home, root_list = "/x/lib", "/x/etc/managed.json", "/x/home", "/x/etc/list.txt"
                 user_uid, user_gid = os.getuid(), os.getgid()
                 owner_uid, owner_gid = os.getuid(), os.getgid()
             path = iwl.make_undo(tmp, A, True, True, True, True)
@@ -511,6 +531,165 @@ class Helpers(unittest.TestCase):
             self.assertNotIn("no-ai-wall-before.tar", text2)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_make_undo_puts_the_list_root_copy_back_or_removes_it(self):
+        tmp = tempfile.mkdtemp(prefix="test-undo.")
+        try:
+            class A:
+                lib_dir, managed, home, root_list = "/x/lib", "/x/etc/managed.json", "/x/home", "/x/etc/list.txt"
+                user_uid, user_gid = os.getuid(), os.getgid()
+                owner_uid, owner_gid = os.getuid(), os.getgid()
+            text = open(iwl.make_undo(tmp, A, False, True, False, True, had_root_list=True)).read()
+            self.assertIn("cp -p %s/root-list.before.txt /x/etc/list.txt" % tmp, text)
+            text = open(iwl.make_undo(tmp, A, False, True, False, True, had_root_list=False)).read()
+            self.assertIn("rm -f /x/etc/list.txt", text)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Layer1Policy(Fixture):
+    """Layer 1 (review of 6 Dec 2026, point 8): the managed sandbox and deny rules built from the list. Made-up lists only."""
+
+    def wall(self):
+        return iwl.wall_module(iwl.read_sources(self.ns()), self.home)
+
+    def test_the_sandbox_has_no_way_out(self):
+        sb, rules, text, n = iwl.policy(self.wall(), self.album + "\n", self.home)
+        self.assertEqual(n, 1)
+        self.assertIs(sb["enabled"], True)
+        self.assertIs(sb["failIfUnavailable"], True)
+        self.assertIs(sb["allowUnsandboxedCommands"], False)
+        self.assertIs(sb["filesystem"]["allowManagedReadPathsOnly"], True)
+        self.assertNotIn("disabled", sb["filesystem"])
+        self.assertIn(self.album, sb["filesystem"]["denyRead"])
+        for r in ("Read(/%s)" % self.album, "Read(/%s/**)" % self.album, "Edit(/%s)" % self.album, "Edit(/%s/**)" % self.album):
+            self.assertIn(r, rules)
+        self.assertTrue(text.rstrip("\n").endswith(self.album))
+        self.assertEqual([l for l in text.splitlines() if not l.startswith("#")], [self.album])
+
+    def test_every_tamper_place_is_write_denied_and_has_an_edit_rule(self):
+        w = self.wall()
+        sb, rules, _t, _n = iwl.policy(w, self.album + "\n", self.home)
+        # everything that runs outside the sandbox: hooks, the scripts they load, the status line, plugins and the MCP server list
+        places = list(w.home_tamper_places()) + [os.path.join(self.home, x) for x in (".claude/hooks", ".claude/scripts", ".claude/statusline-command.sh",
+                                                                                  ".claude/plugins", ".claude.json")]
+        for p in places:
+            self.assertIn(p, sb["filesystem"]["denyWrite"])
+            self.assertIn("Edit(/%s/**)" % p, rules)
+        for w_, _ in iwl.WRITE_FOLDERS:
+            self.assertFalse(any(os.path.expanduser(w_).replace(os.path.expanduser("~"), self.home) == p for p in places), w_)
+
+    def test_every_opening_has_a_reason(self):
+        for rows in (iwl.WRITE_FOLDERS, iwl.NETWORK_DOMAINS, iwl.EXCLUDED_COMMANDS):
+            for what, why in rows:
+                self.assertTrue(what and len(why) > 10, what)
+        sb = iwl.policy(self.wall(), self.album + "\n", self.home)[0]
+        self.assertEqual(sb["filesystem"]["allowWrite"], [w for w, _ in iwl.WRITE_FOLDERS])
+        self.assertEqual(sb["network"]["allowedDomains"], [d for d, _ in iwl.NETWORK_DOMAINS])
+        # no write opening reaches a tamper place or the list
+        for w, _ in iwl.WRITE_FOLDERS:
+            self.assertNotIn(w.rstrip("/"), ("~", "~/.claude", "~/.config", "~/.config/afa", "/"))
+
+    def test_an_empty_or_broken_list_stops_the_install(self):
+        with self.assertRaises(iwl.Stop):
+            iwl.policy(self.wall(), "# nothing listed\n", self.home)
+
+    def test_globs_stay_patterns(self):
+        pat = os.path.join(self.home, "made-up-*-album")
+        sb, rules, _t, _n = iwl.policy(self.wall(), pat + "\n", self.home)
+        self.assertIn(pat, sb["filesystem"]["denyRead"])
+        self.assertIn("Read(/%s/**)" % pat, rules)
+
+    def test_the_merge_keeps_other_settings_and_replaces_the_old_list(self):
+        w = self.wall()
+        old = os.path.join(self.home, "made-up-old-entry")
+        sb, rules, _t, _n = iwl.policy(w, self.album + "\n", self.home)
+        mcfg = {"model": "kept", "permissions": {"deny": ["Bash(made-up-other *)", "Read(/%s)" % old], "allow": ["Bash(ls)"]},
+                "sandbox": {"enabled": False, "allowUnsandboxedCommands": True, "excludedCommands": ["made-up-tool *"],
+                            "filesystem": {"disabled": True, "denyRead": [old, "/made-up/kept"], "allowWrite": ["/made-up/w"]},
+                            "network": {"allowedDomains": ["example.com"]}}}
+        out = iwl.merge_policy(mcfg, sb, rules, [old])
+        self.assertEqual(out["model"], "kept")
+        self.assertEqual(out["permissions"]["allow"], ["Bash(ls)"])
+        self.assertIn("Bash(made-up-other *)", out["permissions"]["deny"])
+        self.assertNotIn("Read(/%s)" % old, out["permissions"]["deny"])
+        self.assertIn("Read(/%s)" % self.album, out["permissions"]["deny"])
+        s = out["sandbox"]
+        self.assertEqual((s["enabled"], s["failIfUnavailable"], s["allowUnsandboxedCommands"]), (True, True, False))
+        self.assertNotIn("disabled", s["filesystem"])
+        self.assertEqual(s["filesystem"]["denyRead"], ["/made-up/kept", self.album])
+        self.assertIn("/made-up/w", s["filesystem"]["allowWrite"])
+        self.assertIn("example.com", s["network"]["allowedDomains"])
+        self.assertIn("made-up-tool *", s["excludedCommands"])
+        self.assertIn("docker *", s["excludedCommands"])
+
+    def test_the_wall_finds_the_lock_complete_in_what_the_installer_writes(self):
+        """kernel_locked() is the wall's test of layers 1 and 2; the installer's managed file and folder must pass it."""
+        self.make_lib_like_commit()
+        os.chmod(self.lib, 0o755)
+        for name in os.listdir(self.lib):
+            os.chmod(os.path.join(self.lib, name), 0o644)
+        sources = iwl.read_sources(self.ns())
+        sb, rules, _t, _n = iwl.policy(self.wall(), self.album + "\n", self.home)
+        self.write_managed(iwl.merge_policy({}, sb, rules, []))
+        os.chmod(self.managed, 0o644)
+        for d in (os.path.dirname(self.managed), os.path.dirname(os.path.dirname(self.managed)), os.path.dirname(self.lib)):
+            os.chmod(d, 0o755)
+        os.chmod(self.tmp, 0o755)
+        args = self.parse(self.args("--apply"))
+        self.assertTrue(iwl.wall_module(sources, self.home, args).kernel_locked())
+        # take one tamper place out of denyWrite and the wall no longer trusts the lock
+        cfg = json.load(open(self.managed))
+        cfg["sandbox"]["filesystem"]["denyWrite"].remove(os.path.join(self.home, ".claude", "settings.json"))
+        self.write_managed(cfg)
+        self.assertFalse(iwl.wall_module(sources, self.home, args).kernel_locked())
+
+    parse = ApplyRollbackAndLinks.parse
+
+    def test_check_only_counts_the_list_and_never_prints_it(self):
+        rc, lines = self.run_main()
+        joined = "\n".join(lines)
+        self.assertEqual(rc, 0, joined)
+        self.assertIn("the no-AI list: 1 entries (not shown)", joined)
+        self.assertNotIn("made-up-private-album", joined)
+        self.assertIn("list names: readable by sessions (644)", joined)
+        self.assertIn("sandbox write folder ~/repos:", joined)
+        self.assertIn("sandbox network domain github.com:", joined)
+        self.assertIn("runs outside the sandbox docker *:", joined)
+        self.assertIn("list names: root only (600)", "\n".join(self.run_main("--list-names", "private")[1]))
+
+    def test_missing_bwrap_or_socat_is_a_problem(self):
+        iwl.tools_missing = lambda: ["bwrap"]
+        rc, lines = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("bwrap not installed", lines[-1])
+        self.assertIn("sudo apt install bubblewrap socat", lines[-1])
+
+    def test_a_missing_list_is_a_problem(self):
+        os.unlink(os.path.join(self.home, ".config", "afa", "no-ai-paths.txt"))
+        rc, lines = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot be read", lines[-1])
+
+    def test_an_empty_list_is_a_problem(self):
+        with open(os.path.join(self.home, ".config", "afa", "no-ai-paths.txt"), "w") as fh:
+            fh.write("# nothing\n")
+        rc, lines = self.run_main()
+        self.assertEqual(rc, 1)
+        self.assertIn("no entries", lines[-1])
+
+    def test_old_root_patterns_read_the_last_install(self):
+        args = self.parse(self.args("--apply"))
+        self.assertEqual(iwl.old_root_patterns(args, self.wall()), [])
+        os.makedirs(os.path.dirname(self.root_list), exist_ok=True)
+        with open(self.root_list, "w") as fh:
+            fh.write("# root copy\n%s\n" % self.album)
+        self.assertIn(self.album, iwl.old_root_patterns(args, self.wall()))
+
+    def test_probe_path_picks_a_plain_entry_first(self):
+        self.assertEqual(iwl.probe_path(["/a/*/b", "/c/d"]), "/c/d/probe.txt")
+        self.assertEqual(iwl.probe_path(["/a/*/b"]), "/a/x/b/probe.txt")
+        self.assertIsNone(iwl.probe_path(["/a/[bc]"]))
 
 
 if __name__ == "__main__":

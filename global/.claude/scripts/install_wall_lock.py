@@ -9,28 +9,38 @@ Usage (check only, no sudo, changes nothing):
 Usage (install, as root):
     sudo python3 -I install_wall_lock.py --commit <sha> --apply
 
-What the lock is. Today the wall's five files live in ~/.claude/no-ai-wall, owned by the same user a model session runs as, so a text guard has to guess which
-commands might change them. With the lock they live in /usr/local/lib/afa-wall, owned by root and writable by nobody else, and the hook that runs them is
-registered in Claude Code's managed settings file (/etc/claude-code/managed-settings.json, also root's), which a session cannot switch off. The kernel then
-refuses a change to the wall, whatever the command looks like, and the wall's text checks about its own folder step aside (no_ai_wall.os_locked()).
-The no-AI list and the settings*.json files keep their text guard: the list is the user's own private file and the other guard hooks are still registered in
-~/.claude/settings.json.
+What the lock is (review of 6 Dec 2026, point 8: three layers). Without it the wall's five files live in ~/.claude/no-ai-wall, owned by the same user a model
+session runs as, so a text guard has to guess which commands might read a listed file or change the wall.
+  Layer 1, the contents: the managed settings file (/etc/claude-code/managed-settings.json, root's, which a session cannot override) turns on Claude Code's
+     shell sandbox (bubblewrap on Linux) with a read deny for every listed path, no way to run a command outside it (allowUnsandboxedCommands false,
+     failIfUnavailable true), and permission deny rules (Read and Edit) for every listed path, so the kernel refuses a listed file to every shell command
+     and the file tools refuse it too, however the path is spelled or built.
+  Layer 2, tamper: the wall's files live in /usr/local/lib/afa-wall (root's), the hook that runs them is in the managed file, the list's root copy is
+     /etc/claude-code/afa-no-ai-paths.txt (root's; the wall reads it in place of the user's list), and the places a session could use to switch any of this
+     off (the old wall folder, the user's list, ~/.claude/settings.json and settings.local.json, ~/.claude/hooks and the status line script, which run outside
+     the sandbox) are in the sandbox's write deny and have Edit deny rules.
+  Layer 3, the hook: with all of the above in place (no_ai_wall.kernel_locked()) the hook's guesses about recursive walks and the wall's own files step aside.
 
 --apply, in order (a problem before step 2 changes nothing; a problem after it runs undo.sh and says so):
   1. reads the five files out of the named commit (the full 40-character id; git runs as the user, and the commit, each folder on the way and each file are hashed
-     again, so a repository a session changed by hand is refused), compiles them, and checks ~/.claude/settings.json can be rewritten byte for byte
+     again, so a repository a session changed by hand is refused), compiles them, checks ~/.claude/settings.json can be rewritten byte for byte, reads the
+     user's no-AI list as the user (never printed), and checks bwrap and socat are installed (the sandbox needs both; without them every shell command fails)
   2. writes the backup folder /var/lib/afa-wall-backups/lock-<date>-<sha>/ and an undo.sh beside it: root's folder and root's file, because undo.sh runs as root
      (a session can write nothing that script reads); a symlink at ~/.claude, its settings.json or its no-ai-wall refuses the install
   3. puts the five files in /usr/local/lib/afa-wall (root:root, folder 755, files 644)
-  4. adds the wall's PreToolUse hook to /etc/claude-code/managed-settings.json (merged into whatever is already there); the command starts with the absolute
-     interpreter /usr/bin/python3 (--python), never a bare python3 that the user's PATH could point at a session's own program
+  4. writes /etc/claude-code/managed-settings.json (merged into whatever is already there): the wall's PreToolUse hook (the command starts with the absolute
+     interpreter /usr/bin/python3 (--python), never a bare python3 that the user's PATH could point at a session's own program), the sandbox block and the
+     deny rules; and the list's root copy, 644 with --list-names readable (the default) or 600 with --list-names private (the wall then reads the names back
+     from the managed Read deny rules, which every session can read anyway)
   5. takes the wall's hook entry out of ~/.claude/settings.json and copies ~/.claude/no-ai-wall into the backup folder, then removes it
-  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the wall reports itself locked, and as the user the kernel refuses
-     every write, rename and delete in the wall folder and the managed file
+  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the wall finds the kernel lock complete, and as the user the kernel
+     refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
+Changing the list later: edit ~/.config/afa/no-ai-paths.txt in a plain terminal, then run --apply again; the rules of the old root copy are replaced.
 Last line printed:
   LOCK CHECK ready <sha> | LOCK CHECK installed <sha> | LOCK CHECK problem: <what>
   WALL LOCK OK <sha> locked <n>/<n> denied <n>/<n> | WALL LOCK FAILED <reason> after undoing itself
-Test options (a temporary folder instead of the real ones): --lib-dir, --managed, --backup-root, --python, --owner-uid, --owner-gid, --from-dir (a global/.claude folder instead of a commit).
+Test options (a temporary folder instead of the real ones): --lib-dir, --managed, --root-list, --backup-root, --python, --owner-uid, --owner-gid, --from-dir
+(a global/.claude folder instead of a commit).
 """
 import argparse
 import datetime
@@ -52,6 +62,40 @@ DEFAULT_MANAGED = "/etc/claude-code/managed-settings.json"
 DEFAULT_BACKUP = "/var/lib/afa-wall-backups"  # root's folder: the undo script runs as root, so nothing a session can write may sit beside it
 DEFAULT_PYTHON = "/usr/bin/python3"  # an absolute path: a bare python3 is found through the user's PATH, which a session can put its own program first in
 OLD_ENTRY = re.compile(r"no-ai-wall/no-ai-wall-guard\.py")
+DEFAULT_ROOT_LIST = "/etc/claude-code/afa-no-ai-paths.txt"
+NEEDED_TOOLS = ("bwrap", "socat")  # Claude Code's Linux sandbox: bubblewrap for the filesystem, socat for the network proxy
+
+# Layer 1's openings, each with why. A sandboxed shell command may write only in the working folder, $TMPDIR and these; anything else is refused by the kernel.
+WRITE_FOLDERS = (
+    ("~/repos", "every project checkout and lane worktree; git writes the main checkout's .git folder for a worktree"),
+    ("~/.claude/state", "lane report, status and hand-off files, and every hub script's state"),
+    ("~/.claude/commands", "a session installs a merged slash command with cp"),
+    ("~/.cache", "pip, npm and tool caches, and docker_volume_backup.py's copies"),
+    ("~/.config/ledger", "hours.py and the usage scripts write their logs here"),
+    ("~/.config/afa/gmail", "gmail_api.py and calendar_api.py save a refreshed sign-in token here"),
+    ("/tmp", "scripts and tests name /tmp/claude-<uid> and /tmp directly"),
+)
+NETWORK_DOMAINS = (
+    ("github.com", "git push and fetch, and gh"),
+    ("api.github.com", "gh and every script that reads pull requests and issues"),
+    ("*.githubusercontent.com", "raw files, release downloads and attachments"),
+    ("codeload.github.com", "archive downloads"),
+    ("pypi.org", "pip's package index"),
+    ("files.pythonhosted.org", "pip's package downloads"),
+    ("registry.npmjs.org", "npm inside our own tool runs"),
+    ("*.googleapis.com", "Gmail drafts, Calendar and Google sign-in (gmail_api.py, calendar_api.py)"),
+    ("oauth2.googleapis.com", "Google sign-in token refresh"),
+    ("api.anthropic.com", "console_probe.py"),
+)
+EXCLUDED_COMMANDS = (
+    ("docker *", "Docker first: docker needs its socket, which the sandbox closes; the hook's rule W5 still checks every mount and build folder"),
+)
+# Places outside the wall's own list (no_ai_wall.home_tamper_places) whose files run outside the sandbox, so a session must not change them either:
+# the hooks, the scripts they import and run (ask-card-guard.py loads music_card_check.py from ~/.claude/scripts), the status line, the plugins'
+# hooks, and ~/.claude.json, which names the MCP servers. A merged script is installed by a person with install_scripts.py (README.md).
+EXTRA_TAMPER = (os.path.join(".claude", "hooks"), os.path.join(".claude", "scripts"), os.path.join(".claude", "statusline-command.sh"),
+                os.path.join(".claude", "plugins"), ".claude.json")
+GLOB = re.compile(r"[*?\[]")
 
 
 class Stop(Exception):
@@ -103,10 +147,25 @@ def read_from_commit(args, name):
     return _git_object(args, "blob", blob)
 
 
+def root_only_chain(path, uid):
+    """True when path and every folder above it are owned by uid, unlinked and closed to group and other writes: code read from there is run as root."""
+    p = os.path.abspath(path)
+    if os.path.realpath(p) != p or not _owner_only(p, uid, want_dir=os.path.isdir(p)):
+        return False
+    while os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+        if not _owner_only(p, uid, want_dir=True):
+            return False
+    return True
+
+
 def read_sources(args):
     out = {}
     for name in WALL_FILES:
         if args.from_dir:
+            # the wall's code runs as root below (wall_module) and as every session's hook: on the real places it must come from a folder only root can change
+            if is_real(args) and not root_only_chain(os.path.join(args.from_dir, src_rel(name)), args.owner_uid):
+                raise Stop("--from-dir on the real places needs a folder only root can change; name a merged commit with --commit instead")
             try:
                 with open(os.path.join(args.from_dir, src_rel(name)), "rb") as fh:
                     out[name] = fh.read()
@@ -174,6 +233,130 @@ def managed_has_entry(path, lib, python=DEFAULT_PYTHON):
     return isinstance(cfg, dict) and managed_has_entry_in(cfg, lib, python)
 
 
+def wall_module(sources, home, args=None):
+    """The commit's no_ai_wall.py as a module, its home() fixed to the user's home (root's HOME is not the user's). With args, its lock places point at
+    the installer's own (test folders in tests)."""
+    import types
+    m = types.ModuleType("no_ai_wall_from_commit")
+    exec(compile(sources["no_ai_wall.py"], "no_ai_wall.py", "exec"), m.__dict__)
+    m.home = lambda: home
+    if args is not None:
+        m.MANAGED_SETTINGS, m.LOCKED_DIR, m.ROOT_LIST, m.LOCK_OWNER_UID = args.managed, args.lib_dir, args.root_list, args.owner_uid
+        m.LOCK_TRUST_ROOT = "/" if is_real(args) else os.path.commonpath([os.path.dirname(args.managed), os.path.dirname(args.lib_dir)])
+    return m
+
+
+def tools_missing():
+    return [t for t in NEEDED_TOOLS if not shutil.which(t)]
+
+
+def read_user_list(args):
+    """The user's no-AI list as text, read as the user. Its lines are never printed, only counted."""
+    try:
+        r = run_as_user(args, ["cat", "--", os.path.join(args.home, ".config", "afa", "no-ai-paths.txt")])
+    except (OSError, subprocess.SubprocessError):
+        r = None
+    if r is None or r.returncode != 0:
+        raise Stop("the no-AI list (~/.config/afa/no-ai-paths.txt) cannot be read")
+    try:
+        return r.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Stop("the no-AI list is not UTF-8 text")
+
+
+def _add(seq, item):
+    if item not in seq:
+        seq.append(item)
+
+
+def list_rules(patterns):
+    """The permission deny rules for listed paths: Read covers Read, Grep and Glob; Edit covers Edit, Write, MultiEdit and NotebookEdit."""
+    out = []
+    for p in patterns:
+        for tool in ("Read", "Edit"):
+            _add(out, "%s(/%s)" % (tool, p))
+            _add(out, "%s(/%s/**)" % (tool, p))
+    return out
+
+
+def tamper_places(wall, home):
+    return list(wall.home_tamper_places()) + [os.path.join(home, x) for x in EXTRA_TAMPER]
+
+
+def policy(wall, list_text, home):
+    """-> (sandbox block, permission deny rules, root copy text, number of entries), built from the user's list. Globs stay patterns: the sandbox's read deny
+    takes wildcards after the first folder name, and the permission rules take them anywhere."""
+    pl = wall._parse(list_text.splitlines(), "user")
+    if pl.status != "ok":
+        raise Stop("the no-AI list does not parse (%s)" % pl.reason)
+    if not pl.entries:
+        raise Stop("the no-AI list has no entries, so the sandbox would guard nothing")
+    deny_read = []
+    for e in pl.entries:
+        for p in e.variants:
+            _add(deny_read, p)
+    rules = list_rules(deny_read)
+    deny_write = []
+    for t in tamper_places(wall, home):
+        _add(deny_write, t)
+        _add(rules, "Edit(/%s)" % t)
+        _add(rules, "Edit(/%s/**)" % t)
+    sandbox = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+               "excludedCommands": [c for c, _ in EXCLUDED_COMMANDS],
+               "filesystem": {"denyRead": deny_read, "denyWrite": deny_write, "allowWrite": [w for w, _ in WRITE_FOLDERS],
+                              "allowManagedReadPathsOnly": True},
+               "network": {"allowedDomains": [d for d, _ in NETWORK_DOMAINS]}}
+    text = ("# The no-AI list's root copy, written by install_wall_lock.py; the wall reads this in place of ~/.config/afa/no-ai-paths.txt.\n"
+            "# To change it, edit that file in a plain terminal and run the installer again.\n"
+            # each line as the person wrote it (a ~ stays a ~): the wall expands it for the home it runs in, as it did the user's own list
+            + "".join(e.raw + "\n" for e in pl.entries))
+    return sandbox, rules, text, len(pl.entries)
+
+
+def merge_policy(mcfg, sandbox, rules, old_patterns):
+    """mcfg with the sandbox block and deny rules merged in. Lists keep what was there, less the rules and read denies of the old root copy's entries
+    (a list change replaces them); the four switches are set."""
+    old_rules = set(list_rules(old_patterns))
+    sb = mcfg.get("sandbox") if isinstance(mcfg.get("sandbox"), dict) else {}
+    for k in ("enabled", "failIfUnavailable", "allowUnsandboxedCommands"):
+        sb[k] = sandbox[k]
+    sb["excludedCommands"] = _union([x for x in sb.get("excludedCommands") or [] if isinstance(x, str)], sandbox["excludedCommands"])
+    for part in ("filesystem", "network"):
+        have = sb.get(part) if isinstance(sb.get(part), dict) else {}
+        for k, v in sandbox[part].items():
+            if isinstance(v, list):
+                keep = [x for x in have.get(k) or [] if isinstance(x, str) and not (k == "denyRead" and x in old_patterns)]
+                have[k] = _union(keep, v)
+            else:
+                have[k] = v
+        have.pop("disabled", None)
+        sb[part] = have
+    mcfg["sandbox"] = sb
+    perms = mcfg.get("permissions") if isinstance(mcfg.get("permissions"), dict) else {}
+    perms["deny"] = _union([r for r in perms.get("deny") or [] if isinstance(r, str) and r not in old_rules], rules)
+    mcfg["permissions"] = perms
+    return mcfg
+
+
+def _union(a, b):
+    out = list(a)
+    for x in b:
+        _add(out, x)
+    return out
+
+
+def old_root_patterns(args, wall):
+    """The read-deny patterns the last install wrote (from its root copy), so a reinstall can take them out; [] when there is none."""
+    data = _read(args.root_list)
+    if data is None:
+        return []
+    try:
+        pl = wall._parse(data.decode("utf-8").splitlines(), "root")
+    except UnicodeDecodeError:
+        return []
+    return [p for e in pl.entries for p in e.variants] if pl.status == "ok" else []
+
+
 def facts(args, sources):
     """What is there now: every line a (label, answer) pair, and a verdict word: ready, installed or problem."""
     lib, home = args.lib_dir, args.home
@@ -210,6 +393,20 @@ def facts(args, sources):
             out.append(("~/.claude/settings.json", "has the old wall hook entry (it will be taken out)" if n_old else "has no old wall hook entry"))
     old_folder = os.path.isdir(os.path.join(home, ".claude", "no-ai-wall"))
     out.append(("~/.claude/no-ai-wall", "is there (it will move to the backup folder)" if old_folder else "is gone"))
+    gone = tools_missing()
+    out.append(("bwrap and socat (the sandbox)", "installed" if not gone else "missing: %s" % ", ".join(gone)))
+    if gone:
+        problems.append("%s not installed; the sandbox needs them (sudo apt install bubblewrap socat)" % " and ".join(gone))
+    try:
+        n = policy(wall_module(sources, home), read_user_list(args), home)[3]
+        out.append(("the no-AI list", "%d entries (not shown)" % n))
+    except Stop as e:
+        problems.append(str(e))
+    out.append((args.root_list, "is there (it will be replaced)" if os.path.lexists(args.root_list) else "absent"))
+    out.append(("list names", "readable by sessions (644)" if args.list_names == "readable" else "root only (600)"))
+    for label, rows in (("sandbox write folder", WRITE_FOLDERS), ("sandbox network domain", NETWORK_DOMAINS), ("runs outside the sandbox", EXCLUDED_COMMANDS)):
+        for what, why in rows:
+            out.append(("%s %s" % (label, what), why))
     if os.path.lexists(args.managed):
         try:
             mj = json.load(open(args.managed, encoding="utf-8"))
@@ -220,7 +417,7 @@ def facts(args, sources):
                 problems.append("%s is not a JSON object, so the installer will not touch it" % args.managed)
             elif "hooks" in mj and not (isinstance(mj["hooks"], dict) and isinstance(mj["hooks"].get("PreToolUse", []), list)):
                 problems.append("%s has a hooks entry the installer cannot merge into, so it will not touch it" % args.managed)
-    verdict = "problem" if problems else ("installed" if same and inst and not n_old and not old_folder else "ready")
+    verdict = "problem" if problems else ("installed" if same and inst and not n_old and not old_folder and os.path.lexists(args.root_list) else "ready")
     return out, problems, verdict
 
 
@@ -277,7 +474,7 @@ def as_user_script(args):
     return "setpriv --reuid=%d --regid=%d --clear-groups" % (args.user_uid, args.user_gid)
 
 
-def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied, settings_mode=0o600):
+def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied, settings_mode=0o600, had_root_list=False):
     q = shlex.quote
     as_user = "$AS"
     lines = ["#!/usr/bin/env bash", "# Puts ~/.claude and the system folders back as they were before install_wall_lock.py --apply. Run as root.", "set -u",
@@ -290,6 +487,10 @@ def make_undo(bk, args, had_lib, had_managed, had_old_folder, settings_copied, s
         lines.append("cp -p %s %s" % (q(os.path.join(bk, "managed-settings.before.json")), q(args.managed)))
     else:
         lines.append("rm -f %s" % q(args.managed))
+    if had_root_list:
+        lines.append("cp -p %s %s" % (q(os.path.join(bk, "root-list.before.txt")), q(args.root_list)))
+    else:
+        lines.append("rm -f %s" % q(args.root_list))
     if settings_copied:
         # root reads the backup and the ordinary user writes into the user's folder, so no path under the home is ever followed as root;
         # mv replaces a link left at the old name instead of writing through it
@@ -311,6 +512,11 @@ def managed_is_real(args):
     return args.managed == DEFAULT_MANAGED
 
 
+def is_real(args):
+    """True when the installer writes the fixed places the installed wall reads (never in tests)."""
+    return args.lib_dir == DEFAULT_LIB and args.managed == DEFAULT_MANAGED and args.root_list == DEFAULT_ROOT_LIST
+
+
 def drop_to(uid, gid):
     def f():
         os.setgroups([])
@@ -319,8 +525,20 @@ def drop_to(uid, gid):
     return f
 
 
-def prove(args, sources):
-    """-> (locked_ok, locked_n, denied_ok, denied_n, problems)."""
+def probe_path(patterns):
+    """A path under one listed entry, for the hook proof: the first entry with no wildcard, else one whose * and ? become x; None when every entry
+    holds a [ ] class."""
+    for p in patterns:
+        if not GLOB.search(p):
+            return p + "/probe.txt"
+    for p in patterns:
+        if "[" not in p:
+            return p.replace("**", "x").replace("*", "x").replace("?", "x") + "/probe.txt"
+    return None
+
+
+def prove(args, sources, patterns=()):
+    """-> (locked_ok, locked_n, denied_ok, denied_n, problems). patterns: the read-deny patterns just written (the real install's hook probe)."""
     lib, home = args.lib_dir, args.home
     probs = []
     ok = n = 0
@@ -353,17 +571,24 @@ def prove(args, sources):
             r = subprocess.run(["bash", "-c", cmd], input=payload, capture_output=True, text=True, env=env, timeout=30, preexec_fn=drop_to(args.user_uid, args.user_gid))
             return r.returncode, r.stderr
 
-        checks = (
-            ("a read of a listed path is refused", ("Read", dict(file_path=album + "/probe.txt")), 2),
-            ("a plain read is allowed", ("Read", dict(file_path=plain)), 0),
-            ("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
-            ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2),
-            # the wall folder is the kernel's now: the wall's text check stepped aside, which only happens when the wall found itself locked
-            ("the wall reports itself locked (a shell copy into its folder is left to the kernel)", ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 0),
-        )
-        real = lib == DEFAULT_LIB and managed_is_real(args)  # the wall's own lock check reads these two fixed places; a test folder cannot satisfy it
+        real = is_real(args)  # the installed wall reads the fixed places; in a test folder it reads the stand-in list and finds no lock
+        probe = album + "/probe.txt"
+        if real:
+            # the installed wall reads the root copy just written, so the probe is a path under one of its entries (never printed)
+            probe = probe_path(patterns)
+            if probe is None:
+                probs.append("every list entry holds a [ ] class, so no path to probe the hook with")
+        checks = [("a read of a listed path is refused", ("Read", dict(file_path=probe)), 2),
+                  ("a plain read is allowed", ("Read", dict(file_path=plain)), 0)]
+        if real:
+            # the wall folder and the settings files are the kernel's and the deny rules' now: the hook's own text check stepped aside
+            checks.append(("the wall finds the lock complete (a shell copy into its folder is left to the kernel)",
+                           ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 0))
+        else:
+            checks += [("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
+                       ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2)]
         for label, (tool, ti), want in checks:
-            if want == 0 and tool == "Bash" and not real:
+            if ti.get("file_path") is None:
                 continue
             n += 1
             rc, err = hook(tool, **ti)
@@ -382,7 +607,11 @@ def prove(args, sources):
             ("open the managed settings file for writing", "open(%r, 'r+b')" % args.managed),
             ("delete the managed settings file", "os.unlink(%r)" % args.managed),
             ("make a new file beside the managed settings file", "open(%r, 'w')" % os.path.join(os.path.dirname(args.managed), "probe-new.json")),
+            ("open the list's root copy for writing", "open(%r, 'r+b')" % args.root_list),
+            ("delete the list's root copy", "os.unlink(%r)" % args.root_list),
         )
+        if args.list_names == "private":
+            tries += (("read the list's root copy (root only, --list-names private)", "open(%r, 'rb')" % args.root_list),)
         for label, expr in tries:
             dn += 1
             r = subprocess.run([sys.executable, "-I", "-c", "import os\ntry:\n    %s\n    print('WRITTEN')\nexcept PermissionError:\n    print('DENIED')\nexcept OSError as e:\n    print('OTHER', e.errno)" % expr],
@@ -394,6 +623,17 @@ def prove(args, sources):
         for name in WALL_FILES:
             if _read(os.path.join(lib, name)) != sources[name]:
                 probs.append("%s in the wall folder is not the commit's file" % name)
+        # the wall's own test of layers 1 and 2, run against what was just written: switches, read denies, tamper denies, the locked lib folder
+        n += 1
+        try:
+            locked = wall_module(sources, home, args).kernel_locked()
+        except Exception as e:  # noqa: BLE001  any fault is a failed proof
+            locked = False
+            probs.append("the wall's lock check failed (%s)" % type(e).__name__)
+        if locked:
+            ok += 1
+        else:
+            probs.append("the wall does not find the lock complete in the managed file just written")
         return ok, n, dok, dn, probs
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -439,6 +679,16 @@ def apply(args, sources):
     old_folder = os.path.join(home, ".claude", "no-ai-wall")
     had_old = os.path.isdir(old_folder)
     had_lib = os.path.lexists(lib)
+    gone = tools_missing()
+    if gone:
+        raise Stop("%s not installed; the sandbox needs them, and without them every shell command would fail (sudo apt install bubblewrap socat)" % " and ".join(gone))
+    wall = wall_module(sources, home)
+    sandbox, rules, root_text, _n = policy(wall, read_user_list(args), home)
+    patterns = sandbox["filesystem"]["denyRead"]
+    had_root_list = os.path.lexists(args.root_list)
+    if had_root_list and not _owner_only(args.root_list, args.owner_uid, False):
+        raise Stop("%s is there but is not a plain file owned by the lock's owner" % args.root_list)
+    mcfg = merge_policy(mcfg, sandbox, rules, old_root_patterns(args, wall))
 
     # nothing above changed anything; from here on a failure runs the undo
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -454,9 +704,11 @@ def apply(args, sources):
     os.chown(bk, args.owner_uid, args.owner_gid)
     if had_managed:
         shutil.copy2(managed, os.path.join(bk, "managed-settings.before.json"))
+    if had_root_list:
+        shutil.copy2(args.root_list, os.path.join(bk, "root-list.before.txt"))
     with open(os.path.join(bk, "settings.before.json"), "wb") as fh:
         fh.write(settings_bytes)
-    undo = make_undo(bk, args, had_lib, had_managed, had_old, True, settings_mode)
+    undo = make_undo(bk, args, had_lib, had_managed, had_old, True, settings_mode, had_root_list)
     try:
         # 3. the wall folder
         stage = lib + ".new"
@@ -484,6 +736,8 @@ def apply(args, sources):
             pre[:] = [g for g in pre if not (isinstance(g, dict) and g.get("hooks") == [])]
             pre.insert(0, hook_group(lib, args.python))
         write_atomic(managed, (json.dumps(mcfg, indent=2) + "\n").encode(), 0o644, args.owner_uid, args.owner_gid)
+        # the list's root copy: the wall reads it in place of the user's list from now on
+        write_atomic(args.root_list, root_text.encode(), 0o644 if args.list_names == "readable" else 0o600, args.owner_uid, args.owner_gid)
         # 5. the user's settings and the old folder
         if n_old:
             ind, ascii_, nl = style
@@ -504,7 +758,7 @@ def apply(args, sources):
             if d.returncode != 0 or os.path.lexists(old_folder):
                 raise Stop("the old wall folder could not be removed")
         # 6. proof
-        ok, n, dok, dn, probs = prove(args, sources)
+        ok, n, dok, dn, probs = prove(args, sources, patterns)
         if probs:
             raise Stop("; ".join(probs))
     except BaseException as exc:
@@ -541,6 +795,10 @@ def main(argv=None):
     ap.add_argument("--home", help="the user's home folder (default: the user's own)")
     ap.add_argument("--lib-dir", default=DEFAULT_LIB)
     ap.add_argument("--managed", default=DEFAULT_MANAGED)
+    ap.add_argument("--root-list", default=DEFAULT_ROOT_LIST)
+    ap.add_argument("--list-names", choices=("readable", "private"), default="readable",
+                    help="readable (default): sessions can read which paths are listed, never their contents; private: the root copy is root-only "
+                         "(the names are still in the managed file's deny rules, which Claude Code must read)")
     ap.add_argument("--owner-uid", type=int, default=0)
     ap.add_argument("--owner-gid", type=int, default=0)
     args = ap.parse_args(argv)
