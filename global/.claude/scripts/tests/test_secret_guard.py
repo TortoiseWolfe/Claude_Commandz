@@ -8480,6 +8480,17 @@ class RuleGSixDecHandoffAndGhApi(Base):
         self.blocked("cd ~/repos/x && gh api -X PATCH repos/o/r/pulls/1 -F body=@- <<'EOF' | jq -r .html_url\nsee ~/.config/afa/gmail/token.json\nEOF", "G")
         self.blocked("cd ~/repos/x && gh api -X PATCH repos/o/r/pulls/1 -F body=@- <<'EOF' | sh\nJonathan's own words\ncat ~/.config/afa/gmail/token.json\nEOF", "G")
 
+    def test_a_pipe_sink_is_data_only_when_gh_feeds_it_and_it_takes_no_program_file(self):
+        """Blind review of PR 542: `cat <<'EOF' | jq -n -f /dev/stdin` runs the body as a jq program that can import the token file by module path."""
+        op = "<<'EOF'"
+        for sink in ("jq -n -f /dev/stdin", "jq -nf /dev/stdin", "jq --from-file /dev/stdin", "jq -L /x", "grep -f /dev/stdin x"):
+            self.assertIsNone(sg._own_heredoc_segment("gh api x -F body=@- %s | %s\n" % (op, sink), op), sink)
+            self.assertIsNone(sg._own_heredoc_segment("cat %s | %s\n" % (op, sink), op), sink)
+        self.assertIsNone(sg._own_heredoc_segment("cat %s | jq -r .x\n" % op, op))  # cat feeding a filter: not data (the review's case, in corpus rule-g-jq-program-body-6dec)
+        self.assertIsNone(sg._own_heredoc_segment("cd ~/x && git log %s | jq -r .x\n" % op, op))
+        self.assertTrue(sg._own_heredoc_segment("cd ~/x && gh api x -F body=@- %s | jq -r .html_url\n" % op, op))
+        self.assertTrue(sg._own_heredoc_segment("gh api x -F body=@- %s | head -1\n" % op, op))
+
     def test_timeout_before_git_is_the_command_not_a_file_name(self):
         self.allowed("cd ~/repos/x && git commit -q -F - <<'EOF'\nthe owner's note\nEOF\ntimeout 900 git push 2>&1 | tail -2")
 

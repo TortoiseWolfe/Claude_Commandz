@@ -2461,6 +2461,12 @@ def _own_heredoc_segment(text, op):
     # a plain output redirect after the operator (cat <<'EOF' > notes.txt) is the same command as cat > notes.txt <<'EOF': the target is one plain word
     # Hub job, 6 Dec 2026: a pipe on to a reader that only prints or filters (gh api ... <<'EOF' | jq -r .html_url) is not a pipe to a shell. The sink is one plain command
     # with plain words (no quote, no $, no second pipe, no redirect, no interpreter, no tee); it is still a segment of its own in the code text, checked there.
+    # Blind review of PR 542: only when the heredoc feeds gh (its stdout is GitHub's reply, not the body), and the sink takes no program or pattern file: `cat <<'EOF' | jq -n -f
+    # /dev/stdin` would run the body as a jq program. So no -f/-L style flag (short ones may be bundled: -nf) and no /dev/ word in the sink.
+    if rest.startswith("|"):
+        head = split_segments(text[:at] + op)
+        if not head or not re.match(r"[ \t]*gh[ \t]", head[-1]) or re.search(r"(?:^|[ \t])(?:-[A-Za-z]*[fL]|--(?:from-file|rawfile|slurpfile|library-path|file))\b|/dev/|/proc/", rest):
+            return None
     if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+|\|[ \t]*(?:jq|grep|egrep|fgrep|head|tail|wc|cut|tr|uniq)(?:[ \t]+[^\s;&|<>$`'\"\\*?\[{()]+)*", rest):
         return None
     if re.search(r">\||&>|[<>]&(?!\d+-?(?:[\s;&|)]|$)|-)|\\\n", text):
