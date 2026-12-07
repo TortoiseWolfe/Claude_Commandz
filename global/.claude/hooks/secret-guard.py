@@ -5766,6 +5766,23 @@ def _curl_plain(cmd):
     return True
 
 
+_LANE_MESSAGE = re.compile(r"(?P<w>[^\s\"'`$\\;&|()<>]+)(?P<mid>\s+--send\s+[\w.-]+\s+)\"(?P<msg>(?:[^\"\\$`]|\\[\s\S])*)\"")
+
+
+def _without_lane_messages(cmd):
+    """7 Dec 2026, hub refusal 9da78c21 (a review message sent with lane.sh --send, plain text with the words tmux and read and a \\$ in it): cmd with the double-quoted message of
+    each installed `lane.sh --send NAME "text"` turned into an empty string. That text is typed into another session's window and no shell here reads it as code, so a word like tmux
+    inside it is no runner. The message must hold no unescaped $ or backtick (a substitution would run); the command word must be the installed lane.sh by _is_installed_lane_word;
+    every other word of cmd, including a runner outside the message, stays."""
+    # the home-folder check reads the whole command, and the message's own words (tmux, env) would trip it: it reads the command with every such message already emptied
+    # (and the splitter cuts 2>&1 at its &, which that check reads as a command named 1, so a plain descriptor redirect is taken out of that copy too)
+    emptied = re.sub(r"[0-9]*>&[0-9-]+", " ", _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd))
+
+    def blank(m):
+        return m.group(0) if not _is_installed_lane_word(m.group("w"), emptied) else m.group("w") + m.group("mid") + '""'
+    return _LANE_MESSAGE.sub(blank, cmd)
+
+
 def _runs_string(cmd):
     """True when cmd holds a word that bash reads a quoted string with as code (_RUNS_STRING), not counting a dot or source of one plain existing dotenv file."""
     if not _RUNS_STRING.search(cmd):
@@ -7490,6 +7507,13 @@ def evaluate(payload):
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
         g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
+        if g and g != "send":
+            # 7 Dec 2026, hub refusal 9da78c21: the double-quoted message of the installed lane.sh --send NAME "text" is typed into another session and read by no shell here, so the
+            # words in it (tmux, read, a \$) are not commands. The refusal is judged again with each such message emptied; every other word of the command still counts, and a
+            # "send" verdict above never gets this second look.
+            blanked = _without_lane_messages(cmd)
+            if blanked != cmd and not gmail_credential_use(_blank_plain_date(blanked), payload.get("cwd")):
+                g = None
         if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
         if g == "send":

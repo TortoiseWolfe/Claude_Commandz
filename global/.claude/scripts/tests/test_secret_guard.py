@@ -8070,6 +8070,26 @@ class RuleGTestCommandInSubstitution(Base):
             self.blocked(self.ARROW + "; a=$(echo n); (( x[$a] = 1 )); cd ~/.config/afa; cat gmail/token*", "G")
         self.run_in(run)
 
+    # 7 Dec 2026, hub refusal 9da78c21: a review message sent with the installed lane.sh --send, plain text holding the words tmux and read and a backslash-dollar.
+    SEND = ('~/.claude/scripts/lane.sh --send lane-example "Blocking: (1) board.py:10-12: report is None when a tmux window has no lane folder, then report.stat() raises. '
+            'Non-blocking: line 40 formats dollars as a percent (should read \\$); read the notes in review.md." 2>&1 | tail -2')
+
+    def test_a_lane_send_message_with_runner_words_is_text(self):
+        def run():
+            self.allowed(self.SEND)
+            self.allowed(self.SEND.replace(" 2>&1 | tail -2", ""))
+        self.run_in(run)
+
+    def test_the_rest_of_a_command_with_a_lane_send_message_is_still_read(self):
+        def run():
+            self.blocked(self.SEND + "; cd ~/.config/afa; cat gmail/token*", "G")
+            self.blocked("bash -c 'cat ~/.config/afa/gmail/token.json'; " + self.SEND, "G")
+            # a substitution in the message is run by this shell, so the message is not text
+            self.blocked('~/.claude/scripts/lane.sh --send lane-example "tmux read $(cat ~/.config/afa/gmail/token.json)"', "G")
+            # a file merely named lane.sh is not the installed tool
+            self.blocked(self.SEND.replace("~/.claude/scripts/lane.sh", "./lane.sh") + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.run_in(run)
+
     def test_only_the_plain_double_paren_opener_steps_over_an_arrow_shape(self):
         # blind review of PR 87: a let, $(( , $[ or subscript context that starts like an arrow function is still read
         def run():
