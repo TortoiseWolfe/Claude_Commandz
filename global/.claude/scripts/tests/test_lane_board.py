@@ -239,7 +239,7 @@ class LaneBoardTests(unittest.TestCase):
         files.extend(sorted((HERE / "fixtures" / "lane_board").glob("*")))
         source = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
         self.assertNotRegex(source, r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b")
-        self.assertNotIn("/repos/", source)
+        self.assertNotIn("/" + "repos" + "/", source)
         self.assertNotRegex(source, r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|sk-[a-z0-9]{20,}|bearer\s+\S+)")
 
 
