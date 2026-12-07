@@ -5766,6 +5766,32 @@ def _curl_plain(cmd):
     return True
 
 
+_LANE_MESSAGE = re.compile(r"(?P<w>[^\s\"'`$\\;&|()<>]+)(?P<mid>\s+--send\s+[\w.-]+\s+)\"(?P<msg>(?:[^\"\\$`]|\\[\s\S])*)\"")
+
+
+def _without_lane_messages(cmd):
+    """7 Dec 2026, hub refusal 9da78c21 (a review message sent with lane.sh --send, plain text with the words tmux and read and a \\$ in it): cmd with the double-quoted message of
+    each installed `lane.sh --send NAME "text"` turned into an empty string, or cmd itself, unchanged, whenever that cannot be done with certainty. The message is typed into another
+    session's window and no shell here reads it as code, but only when nothing else could read it again or hide a quote around it (blind review, 7 Dec: eval, watch and bash -c read
+    a string twice, and a match that starts inside a single-quoted word is no message). So all of these must hold, else nothing is emptied: every match starts its own simple command
+    (the start of the text, or right after a newline, ; & or |); its command word is the installed lane.sh (_is_installed_lane_word); the message holds no unescaped $ or backtick
+    (the pattern); and the text left over, messages emptied, holds no quote, backslash, $, backtick, # or heredoc, and none of the words that run a string (_RUNS_STRING)."""
+    matches = list(_LANE_MESSAGE.finditer(cmd))
+    if not matches:
+        return cmd
+    for m in matches:
+        if not re.search(r"(?:^|[\n;&|])[ \t]*\Z", cmd[:m.start("w")]):
+            return cmd
+    # the splitter cuts 2>&1 at its &, which the home-folder check reads as a command named 1, so a plain descriptor redirect is left out of the text it reads
+    emptied = re.sub(r"[0-9]*>&[0-9-]+", " ", _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd))
+    rest = emptied.replace('""', " ")
+    if re.search(r"['\"`\\$#]|<<", rest) or _RUNS_STRING.search(rest):
+        return cmd
+    if not all(_is_installed_lane_word(m.group("w"), emptied) for m in matches):
+        return cmd
+    return _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd)
+
+
 def _runs_string(cmd):
     """True when cmd holds a word that bash reads a quoted string with as code (_RUNS_STRING), not counting a dot or source of one plain existing dotenv file."""
     if not _RUNS_STRING.search(cmd):
@@ -6301,6 +6327,13 @@ def _arith_builds_name(cmd):
     names = _non_number_names(t)
     mode = _span_mode(t)
     for ctx in _arith_contexts(t, mode):
+        # 7 Dec 2026, verizon-onboard (guard-refusals ecae307b): the JavaScript arrow function (()=>{ .. })() holds a (( that is no arithmetic. After the (( the text goes on with a
+        # parameter list that closes at once and then =>, ()=> or (a,b)=>: a ) with no ( before it cannot open an arithmetic expression, and => is no operator, so bash reads
+        # this as a syntax error and assigns nothing. Only a context that starts that way is stepped over; any other context of the same text is still read.
+        # Only the plain (( opener gets this step (blind review, 7 Dec): a $(( , $[ , let, subscript, ${v:off} or [[ ]] context that starts this way is still read.
+        if re.match(r"[\w\s,]*\)\s*=>", ctx) and any(
+                t[m.end():m.end() + len(ctx)] == ctx for m in re.finditer(r"(?<![$(])\(\((?!\()", t)):
+            continue
         # the command a substitution runs reads its own words ($d in $(( $(cat $d/x) / 2 ))), not this arithmetic; one of echo or printf prints this text's own pieces, so it stays
         ctx = re.sub(_SUBST_SPAN, lambda sp: " " if _numeric_substitution(sp.group(0), mode) else sp.group(0), ctx)
         if re.search(_SUBST_SPAN, ctx):  # what a command of any other kind prints is evaluated here as arithmetic: it may be a name of this text's pieces, so it counts
@@ -7483,6 +7516,13 @@ def evaluate(payload):
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
         g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
+        if g and g != "send":
+            # 7 Dec 2026, hub refusal 9da78c21: the double-quoted message of the installed lane.sh --send NAME "text" is typed into another session and read by no shell here, so the
+            # words in it (tmux, read, a \$) are not commands. The refusal is judged again with each such message emptied; every other word of the command still counts, and a
+            # "send" verdict above never gets this second look.
+            blanked = _without_lane_messages(cmd)
+            if blanked != cmd and not gmail_credential_use(_blank_plain_date(blanked), payload.get("cwd")):
+                g = None
         if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
         if g == "send":

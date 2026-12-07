@@ -8052,6 +8052,58 @@ class RuleGTestCommandInSubstitution(Base):
             self.blocked('a=$(x); cd ~/repos/y; echo "$([ -v x[$a] ] && echo SET)"; cat ~/.config/afa/gmail/token.json', "G")
         self.run_in(run)
 
+    # 7 Dec 2026, verizon-onboard (guard-refusals ecae307b): a heredoc writes cdp.js and node runs it with a JavaScript arrow function in a quoted argument.
+    ARROW = "cat > cdp.js <<'EOF'\nconsole.log(process.argv[2]);\nEOF\nnode cdp.js '(()=>{const v=1;return v?{n:[...[v].map(t=>t+1)]}:0})()'"
+
+    def test_an_arrow_function_is_no_arithmetic(self):
+        def run():
+            self.assertFalse(sg._arith_builds_name(self.ARROW))
+            self.assertFalse(sg._arith_builds_name("a=$(x); node c.js '((a,b)=>a)(1)'"))
+            self.assertFalse(sg._arith_builds_name("a=$(x); node c.js '(()=>{return [...a].map(t=>t)})()'"))
+            self.allowed(self.ARROW)
+        self.run_in(run)
+
+    def test_a_real_arithmetic_after_an_arrow_function_still_counts(self):
+        def run():
+            self.assertTrue(sg._arith_builds_name("a=$(x); node c.js '(()=>1)()'; (( x[$a] = 1 ))"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); (( x[$a] = 1 ))"))
+            self.blocked(self.ARROW + "; a=$(echo n); (( x[$a] = 1 )); cd ~/.config/afa; cat gmail/token*", "G")
+        self.run_in(run)
+
+    # 7 Dec 2026, hub refusal 9da78c21: a review message sent with the installed lane.sh --send, plain text holding the words tmux and read and a backslash-dollar.
+    SEND = ('~/.claude/scripts/lane.sh --send lane-example "Blocking: (1) board.py:10-12: report is None when a tmux window has no lane folder, then report.stat() raises. '
+            'Non-blocking: line 40 formats dollars as a percent (should read \\$); read the notes in review.md." 2>&1 | tail -2')
+
+    def test_a_lane_send_message_with_runner_words_is_text(self):
+        def run():
+            self.allowed(self.SEND)
+            self.allowed(self.SEND.replace(" 2>&1 | tail -2", ""))
+        self.run_in(run)
+
+    def test_the_rest_of_a_command_with_a_lane_send_message_is_still_read(self):
+        def run():
+            self.blocked(self.SEND + "; cd ~/.config/afa; cat gmail/token*", "G")
+            self.blocked("bash -c 'cat ~/.config/afa/gmail/token.json'; " + self.SEND, "G")
+            # a substitution in the message is run by this shell, so the message is not text
+            self.blocked('~/.claude/scripts/lane.sh --send lane-example "tmux read $(cat ~/.config/afa/gmail/token.json)"', "G")
+            # blind review of PR 87: a runner that reads the string twice, a match that starts inside a single-quoted word, or one inside a quoted or commented region is no message
+            self.blocked('eval ~/.claude/scripts/lane.sh --send lane-example "a tmux \\" ; cat ~/.config/afa/gmail/token.json ; \\""', "G")
+            self.blocked("echo 'a ~/.claude/scripts/lane.sh --send n \"' ; cat ~/.config/afa/gmail/token.json ; echo '\"'", "G")
+            self.blocked('watch ~/.claude/scripts/lane.sh --send lane-example "tmux read \\$"; cat ~/.config/afa/gmail/token.json', "G")
+            self.blocked('x="~/.claude/scripts/lane.sh --send n \\""; cat ~/.config/afa/gmail/token.json; y="\\""', "G")
+            # a file merely named lane.sh is not the installed tool
+            self.blocked(self.SEND.replace("~/.claude/scripts/lane.sh", "./lane.sh") + "; cat ~/.config/afa/gmail/token.json", "G")
+        self.run_in(run)
+
+    def test_only_the_plain_double_paren_opener_steps_over_an_arrow_shape(self):
+        # blind review of PR 87: a let, $(( , $[ or subscript context that starts like an arrow function is still read
+        def run():
+            self.assertTrue(sg._arith_builds_name("a=$(x); let q x)=>1 y[$a]=1"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); echo $(( q)=>1 , y[$a]=1 ))"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); echo $[ q)=>1 , y[$a]=1 ]"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); (((q)=>1 , y[$a]=1))"))
+        self.run_in(run)
+
 
 class RuleGCommentWithApostrophe(Base):
     """Hub refusal 24, 4 Dec 2026 (a scaffolding command: `cd ~/repos/x && ...`, then a comment line `# gitignore: grimglow's minus the sections`). A comment with a
