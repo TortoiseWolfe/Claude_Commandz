@@ -8086,6 +8086,11 @@ class RuleGTestCommandInSubstitution(Base):
             self.blocked("bash -c 'cat ~/.config/afa/gmail/token.json'; " + self.SEND, "G")
             # a substitution in the message is run by this shell, so the message is not text
             self.blocked('~/.claude/scripts/lane.sh --send lane-example "tmux read $(cat ~/.config/afa/gmail/token.json)"', "G")
+            # blind review of PR 87: a runner that reads the string twice, a match that starts inside a single-quoted word, or one inside a quoted or commented region is no message
+            self.blocked('eval ~/.claude/scripts/lane.sh --send lane-example "a tmux \\" ; cat ~/.config/afa/gmail/token.json ; \\""', "G")
+            self.blocked("echo 'a ~/.claude/scripts/lane.sh --send n \"' ; cat ~/.config/afa/gmail/token.json ; echo '\"'", "G")
+            self.blocked('watch ~/.claude/scripts/lane.sh --send lane-example "tmux read \\$"; cat ~/.config/afa/gmail/token.json', "G")
+            self.blocked('x="~/.claude/scripts/lane.sh --send n \\""; cat ~/.config/afa/gmail/token.json; y="\\""', "G")
             # a file merely named lane.sh is not the installed tool
             self.blocked(self.SEND.replace("~/.claude/scripts/lane.sh", "./lane.sh") + "; cat ~/.config/afa/gmail/token.json", "G")
         self.run_in(run)

@@ -5771,16 +5771,25 @@ _LANE_MESSAGE = re.compile(r"(?P<w>[^\s\"'`$\\;&|()<>]+)(?P<mid>\s+--send\s+[\w.
 
 def _without_lane_messages(cmd):
     """7 Dec 2026, hub refusal 9da78c21 (a review message sent with lane.sh --send, plain text with the words tmux and read and a \\$ in it): cmd with the double-quoted message of
-    each installed `lane.sh --send NAME "text"` turned into an empty string. That text is typed into another session's window and no shell here reads it as code, so a word like tmux
-    inside it is no runner. The message must hold no unescaped $ or backtick (a substitution would run); the command word must be the installed lane.sh by _is_installed_lane_word;
-    every other word of cmd, including a runner outside the message, stays."""
-    # the home-folder check reads the whole command, and the message's own words (tmux, env) would trip it: it reads the command with every such message already emptied
-    # (and the splitter cuts 2>&1 at its &, which that check reads as a command named 1, so a plain descriptor redirect is taken out of that copy too)
+    each installed `lane.sh --send NAME "text"` turned into an empty string, or cmd itself, unchanged, whenever that cannot be done with certainty. The message is typed into another
+    session's window and no shell here reads it as code, but only when nothing else could read it again or hide a quote around it (blind review, 7 Dec: eval, watch and bash -c read
+    a string twice, and a match that starts inside a single-quoted word is no message). So all of these must hold, else nothing is emptied: every match starts its own simple command
+    (the start of the text, or right after a newline, ; & or |); its command word is the installed lane.sh (_is_installed_lane_word); the message holds no unescaped $ or backtick
+    (the pattern); and the text left over, messages emptied, holds no quote, backslash, $, backtick, # or heredoc, and none of the words that run a string (_RUNS_STRING)."""
+    matches = list(_LANE_MESSAGE.finditer(cmd))
+    if not matches:
+        return cmd
+    for m in matches:
+        if not re.search(r"(?:^|[\n;&|])[ \t]*\Z", cmd[:m.start("w")]):
+            return cmd
+    # the splitter cuts 2>&1 at its &, which the home-folder check reads as a command named 1, so a plain descriptor redirect is left out of the text it reads
     emptied = re.sub(r"[0-9]*>&[0-9-]+", " ", _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd))
-
-    def blank(m):
-        return m.group(0) if not _is_installed_lane_word(m.group("w"), emptied) else m.group("w") + m.group("mid") + '""'
-    return _LANE_MESSAGE.sub(blank, cmd)
+    rest = emptied.replace('""', " ")
+    if re.search(r"['\"`\\$#]|<<", rest) or _RUNS_STRING.search(rest):
+        return cmd
+    if not all(_is_installed_lane_word(m.group("w"), emptied) for m in matches):
+        return cmd
+    return _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd)
 
 
 def _runs_string(cmd):
