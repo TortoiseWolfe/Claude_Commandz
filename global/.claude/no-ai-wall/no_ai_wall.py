@@ -374,6 +374,7 @@ NAMES_ONLY = {"ls", "du", "stat", "realpath", "readlink", "basename", "dirname",
               "true", "false", "which", "type", "pwd"}
 FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-delete"}
 WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "command", "builtin", "exec", "stdbuf", "ionice", "timeout", "xargs", "doas", "chrt", "taskset"}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "{", "!"}  # shell words that start a clause; the simple command follows them
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "su"}
 CODE_FLAGS = {"python": "-c", "node": "-e", "nodejs": "-e", "perl": "-e", "ruby": "-e", "php": "-r", "deno": "eval", "bun": "-e"}
 RECURSIVE_ALWAYS = {"rg", "ag", "ack", "ripgrep", "rsync"}
@@ -476,6 +477,11 @@ class Shell:
         w = os.path.normpath(w)
         return "/" + w.lstrip("/") if w.startswith("//") else w
 
+    def risky(self, w, above=True):
+        """True when a word names a path the wall guards or lists (or holds one, with above): a clause that may set it is treated as having run."""
+        p = self.path(w)
+        return bool(p and (guarded(p, above=above) or self.hit(w)))
+
     def hit(self, w):
         """The listed entry a typed word names: the word itself, its =/: pieces, or what its wildcard expands to."""
         pieces = [w] if re.search(r"\s", w) else [w] + [p for p in re.split(r"[=:@]", w) if p and p != w]
@@ -521,10 +527,14 @@ class Shell:
         return None
 
     def command(self, words):
-        i = 0
-        while i < len(words) and _ASSIGN.match(words[i]):
-            name, val = words[i].split("=", 1)
-            self.vars[name] = self.word(val)
+        i, clause = 0, False
+        while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword
+            if words[i] in KEYWORDS:
+                clause = True
+            else:
+                name, val = words[i].split("=", 1)
+                if not clause or self.risky(val):  # inside a clause it may never run, so only a value that names a protected or listed path is kept, as if it ran (security review of this change)
+                    self.vars[name] = self.word(val)
             i += 1
         words = words[i:]
         while words and os.path.basename(words[0]) in WRAPPERS:
@@ -536,6 +546,19 @@ class Shell:
         prog = os.path.basename(self.word(words[0]) or words[0])
         args = words[1:]
         plain = [a for a in args if not _is_redirect(a)]
+        for n, w in enumerate(words[:-1]):  # a redirect opens, truncates or reads its file even when the command is a builtin that returns early below (blind review of this change)
+            if w == "<" and (h := self.hit(words[n + 1])):
+                return ("W4", words[n + 1], h)
+            if not self.locked and _is_redirect(w) and ">" in w and (g := (p := self.path(words[n + 1])) and guarded(p)):
+                return ("W8", words[n + 1], g)
+        if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
+            ops = [a for a in plain if not a.startswith("-") or a == "-"]
+            if prog in ("cd", "pushd") and ops and self.risky(ops[0], False):  # may have run: later commands are judged in that folder (a cd to a folder that merely holds one stays unmoved: the kernel lock covers it)
+                self.cwd = self.path(ops[0])
+            for a in plain:  # export, declare and the like: the same rule as a prefix assignment
+                if _ASSIGN.match(a) and self.risky(a.split("=", 1)[1]):
+                    self.vars[a.split("=", 1)[0]] = self.word(a.split("=", 1)[1])
+            return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
             self.cwd = home() if not ops else (None if ops[0] == "-" else self.path(ops[0]))
