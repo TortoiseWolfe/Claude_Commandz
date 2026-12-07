@@ -8486,6 +8486,10 @@ class RuleGSixDecHandoffAndGhApi(Base):
         for sink in ("jq -n -f /dev/stdin", "jq -nf /dev/stdin", "jq --from-file /dev/stdin", "jq -L /x", "grep -f /dev/stdin x"):
             self.assertIsNone(sg._own_heredoc_segment("gh api x -F body=@- %s | %s\n" % (op, sink), op), sink)
             self.assertIsNone(sg._own_heredoc_segment("cat %s | %s\n" % (op, sink), op), sink)
+        for sink in ("grep -fPATTERNS x", "jq -fprog.jq", "jq -nfx", "grep -f - x", "jq --file=x", "jq --from-file=x", "jq -n --rawfile=a b", "head -c1 /dev/stdin", "cat dev/stdin", "jq -L=x"):
+            self.assertIsNone(sg._own_heredoc_segment("gh api x -F body=@- %s | %s\n" % (op, sink), op), sink)  # security review of PR 542: no word-boundary gap, no glued value
+        for head in ("gh api x --jq .body", "gh api x -q .body", "gh api x --template t", "gh api x -t t"):
+            self.assertIsNone(sg._own_heredoc_segment("%s -F body=@- %s | jq -r .x\n" % (head, op), op), head)
         self.assertIsNone(sg._own_heredoc_segment("cat %s | jq -r .x\n" % op, op))  # cat feeding a filter: not data (the review's case, in corpus rule-g-jq-program-body-6dec)
         self.assertIsNone(sg._own_heredoc_segment("cd ~/x && git log %s | jq -r .x\n" % op, op))
         self.assertTrue(sg._own_heredoc_segment("cd ~/x && gh api x -F body=@- %s | jq -r .html_url\n" % op, op))

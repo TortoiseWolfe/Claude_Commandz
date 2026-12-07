@@ -2465,7 +2465,7 @@ def _own_heredoc_segment(text, op):
     # /dev/stdin` would run the body as a jq program. So no -f/-L style flag (short ones may be bundled: -nf) and no /dev/ word in the sink.
     if rest.startswith("|"):
         head = split_segments(text[:at] + op)
-        if not head or not re.match(r"[ \t]*gh[ \t]", head[-1]) or re.search(r"(?:^|[ \t])(?:-[A-Za-z]*[fL]|--(?:from-file|rawfile|slurpfile|library-path|file))\b|/dev/|/proc/", rest):
+        if not head or not re.match(r"[ \t]*gh[ \t]", head[-1]) or re.search(r"(?:^|[ \t])(?:-[A-Za-z]*[fL]|--(?:from-file|rawfile|slurpfile|library-path|file))|(?:^|[ \t])-(?:[ \t]|$)|dev/|proc/", rest) or re.search(r"(?:^|[ \t])(?:--jq|-q|--template|-t)(?![\w-])", head[-1]):
             return None
     if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+|\|[ \t]*(?:jq|grep|egrep|fgrep|head|tail|wc|cut|tr|uniq)(?:[ \t]+[^\s;&|<>$`'\"\\*?\[{()]+)*", rest):
         return None
