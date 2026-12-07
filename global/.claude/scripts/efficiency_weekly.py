@@ -63,7 +63,9 @@ REPOS = ("TortoiseWolfe/Claude_Commandz", "TortoiseWolfe/workspace")
 # The findings of the three hand-run reviews (fleet-overhaul 11 and 18 Nov, efficiency-build 28 to 30 Nov, the rules diet): they get the label once,
 # and from then on the label alone says what the review tracks.
 SEED = {
-    "TortoiseWolfe/Claude_Commandz": list(range(25, 42)) + [169, 212, 213],
+    # 7 Dec 2026: the repo was rebuilt with new numbers. The old seed (25 to 41, 169, 212, 213) kept only its five still-open issues, now 19, 20, 21, 29 and 32;
+    # the closed ones were not recreated, and their old numbers now name unrelated issues, so they must not be seeded.
+    "TortoiseWolfe/Claude_Commandz": [19, 20, 21, 29, 32],
     "TortoiseWolfe/workspace": list(range(92, 100)),
 }
 SUBJECT = "Weekly efficiency review of the fleet and its open findings"
