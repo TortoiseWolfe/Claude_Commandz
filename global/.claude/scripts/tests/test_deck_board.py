@@ -50,6 +50,29 @@ class Marks(unittest.TestCase):
         self.assertEqual(db.when("2026-10-31T09:00:00"), "2026-10-31")   # no offset: the text's own day
         self.assertEqual(db.when(None), "")
 
+    def test_punch_mode_prints_only_steps_in_the_punch_list_section(self):
+        board = dict(BOARD)
+        stacks = [{"title": "Next", "order": 0, "cards": [
+            {"id": 8, "title": "Fixture card", "order": 0, "assignedUsers": [{"participant": {"uid": "TurtleWolfe"}}],
+             "description": "Notes before the section.\n## Punch list\n- [x] Ours: first step\n- [ ] Reviewer: open step\n## Notes\nDo not print this."},
+            {"id": 9, "title": "No punch list", "order": 1, "assignedUsers": [{"participant": {"uid": "TurtleWolfe"}}],
+             "description": "## Punch list archive\n- [ ] Ours: not a list"}]}]
+        def run(args):
+            answers = iter([(200, board), (200, stacks)])
+            out = io.StringIO()
+            with mock.patch.object(db, "read_env", return_value={"URL": "https://deck.example", "USER": "u", "PASS": "p"}), \
+                    mock.patch.object(db, "get", side_effect=lambda *a, **k: next(answers)), redirect_stdout(out):
+                rc = db.main(["--env", "x", "--board", "2", *args])
+            self.assertEqual(rc, 0)
+            return out.getvalue().splitlines()
+        ordinary = run([])
+        self.assertFalse(any(line.startswith("    punch:") for line in ordinary))
+        lines = run(["--punch"])
+        self.assertIn("    punch: [x] Ours: first step", lines)
+        self.assertIn("    punch: [ ] Reviewer: open step", lines)
+        self.assertIn("    punch: none", lines)
+        self.assertFalse(any("Do not print" in line or "not a list" in line for line in lines))
+
 
 if __name__ == "__main__":
     unittest.main()

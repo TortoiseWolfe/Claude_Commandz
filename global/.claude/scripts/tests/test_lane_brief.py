@@ -404,6 +404,20 @@ class LaneBrief(unittest.TestCase):
         for t in re.findall(r"\b\d{1,2}:\d{2}\b(?: [AP]M)?", out.split("screen, last")[0]):
             self.assertRegex(t, r"^\d{1,2}:\d{2} [AP]M$")
 
+    def test_light_brief_keeps_lane_facts_and_captures_the_screen_once(self):
+        self.lane("alpha", ctx_k=91, recycle="120")
+        self.pane("alpha", screen="  Working\n✻ Thinking… (12s)\n")
+        normal = lane_brief.brief("alpha", now=self.report_ts)
+        normal_calls = self.tmux_calls()
+        (self.tmx / "calls.log").write_text("")
+        light = lane_brief.brief("alpha", now=self.report_ts, light=True)
+        light_calls = self.tmux_calls()
+        for key in ("status", "dialog", "report", "context_k", "recycle_k"):
+            self.assertEqual(light[key], normal[key], key)
+        self.assertEqual(sum(call.startswith("capture-pane ") for call in light_calls), 1)
+        self.assertGreater(sum(call.startswith("capture-pane ") for call in normal_calls), 1)
+        self.assertEqual(light["tail"], None)
+
 
 if __name__ == "__main__":
     unittest.main()

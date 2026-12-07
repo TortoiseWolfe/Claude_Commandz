@@ -1,0 +1,244 @@
+"""The lane board is built only from made-up files and a fake tmux."""
+
+import json
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+from lane_board_common import FIXTURES, board_env, fixture_home, tmux_calls  # noqa: E402
+import hub_digest as hd  # noqa: E402
+import lane_board  # noqa: E402
+
+
+class LaneBoardTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = fixture_home(self)
+        self.env = mock.patch.dict(os.environ, board_env(self.fx))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        hd.HOME = self.fx["home"]
+
+    def lanes(self):
+        return lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True)
+
+    def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
+        # This is the stale dispatcher case: the report is the live source of state.
+        self.assertIn("idle-fixture", json.loads(
+            (self.fx["state"] / "openclaw-dispatch.json").read_text())["lanes"])
+        rows = self.lanes()
+        groups = [row["group"] for row in rows]
+        self.assertEqual(groups, sorted(groups, key={"waiting": 0, "failed": 1, "working": 2, "idle": 3}.get))
+        waiting = [row for row in rows if row["group"] == "waiting"]
+        self.assertEqual([row["name"] for row in waiting], ["dialog-fixture", "step-fixture"])
+        self.assertEqual(next(row for row in rows if row["name"] == "dialog-fixture")["state"], "dialog")
+        idle = next(row for row in rows if row["name"] == "idle-fixture")
+        self.assertEqual(idle["group"], "idle")
+        self.assertNotEqual(idle["group"], "failed")
+        exit_lane = next(row for row in rows if row["name"] == "exit-fixture")
+        self.assertEqual(exit_lane["group"], "failed")
+        self.assertEqual(next(row for row in rows if row["name"] == "missing-index-fixture")["state"], "unknown lane")
+
+    def test_newest_report_first_and_waiting_dialog_never_sends_a_key(self):
+        rows = self.lanes()
+        working = [row for row in rows if row["group"] == "waiting"]
+        self.assertGreaterEqual(working[0]["report_time"], working[1]["report_time"])
+        self.assertTrue(any("dialog-fixture" in call for call in tmux_calls(self.fx)))
+        self.assertFalse(any("send-keys" in call for call in tmux_calls(self.fx)))
+
+    def test_context_threshold_later_date_and_lane_card_links(self):
+        row = next(item for item in self.lanes() if item["name"] == "working-fixture")
+        self.assertEqual((row["context_k"], row["recycle_k"]), (91, 120))
+        self.assertFalse(row["context_warning"])
+        self.assertIn("91K of 120K", lane_board._lane_row(row))
+        transcript = (self.fx["home"] / ".claude" / "projects" /
+                      str(self.fx["repo"]).replace("/", "-") / "fixture-working-fixture.jsonl")
+        entry = json.loads(transcript.read_text())
+        entry["message"]["usage"]["cache_read_input_tokens"] = 95_000
+        transcript.write_text(json.dumps(entry) + "\n")
+        near_limit = next(item for item in self.lanes() if item["name"] == "working-fixture")
+        self.assertEqual(near_limit["context_k"], 96)
+        self.assertTrue(near_limit["context_warning"])
+        self.assertIn(2404, row["cards"])
+        report = self.fx["lanes"] / "2026-12-07-idle-fixture" / "report.md"
+        report.write_text("DONE by Wed 9 Dec | card 2405\n")
+        rows = lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True)
+        self.assertTrue(next(item for item in rows if item["name"] == "idle-fixture")["later_date_flag"])
+        missing = next(item for item in rows if item["name"] == "missing-index-fixture")
+        self.assertEqual(missing["state"], "unknown lane")
+
+    def test_lane_markup_is_inert_in_the_rendered_page(self):
+        model = {"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"], "machine": "fixture",
+                 "summary": "fixture", "lanes": [{"name": "safe", "group": "idle", "state": "idle",
+                 "repo": "fixture", "report_line1": '<script>alert("x")</script>', "report_time": self.fx["now"],
+                 "report_verdict": "written", "model": "sonnet", "engine": "claude", "context_k": None,
+                 "recycle_k": None, "context_warning": False, "cards": [], "later_date_flag": False,
+                 "waits_on": ""}], "gauges": {}, "cards": [], "problems": []}
+        page = lane_board.render_html(model)
+        self.assertNotIn('<script>alert("x")</script>', page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("\\u003cscript", page)
+        self.assertIn('http-equiv="Content-Security-Policy"', page)
+        self.assertIn('http-equiv="refresh" content="60"', page)
+
+    def test_gauge_ages_limits_disagreement_reset_and_missing_values(self):
+        gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data={
+            "hub": {"usd": 0}, "lanes": [], "total": 0, "ingested_at": self.fx["now"] - 30,
+        })
+        week = gauges["week"]
+        self.assertEqual(week["headline"]["age_limit_s"], 1800)
+        self.assertEqual(week["crosschecks"][0]["age_limit_s"], 26 * 3600)
+        self.assertEqual(week["crosschecks"][1]["age_limit_s"], 90 * 60)
+        self.assertTrue(week["disagree"])
+        self.assertEqual(week["burn_per_day"], 8.5)
+        self.assertEqual(week["projected"], 95.1)
+        self.assertEqual(week["reset_at"], datetime(2026, 12, 9, 11, 0,
+                         tzinfo=ZoneInfo("America/New_York")).timestamp())
+        self.assertGreaterEqual(week["days_left"], 1)
+        self.assertEqual(gauges["spend"]["lanes"], [])
+        self.assertEqual(gauges["spend"]["no_spend"], True)
+
+        statusline = self.fx["home"] / ".config/ledger/statusline-rate-limits.json"
+        statusline.write_text("{half")
+        calibration = self.fx["home"] / ".config/ledger/limit-calibration.json"
+        calibration.unlink()
+        estimate = self.fx["state"] / "hub-digest-budget.txt"
+        estimate.unlink()
+        missing = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data=None)
+        self.assertIsNone(missing["week"]["headline"]["percent"])
+        self.assertIsNone(missing["week"]["crosschecks"][0]["percent"])
+        self.assertIsNone(missing["week"]["crosschecks"][1]["percent"])
+        self.assertIsNone(missing["spend"]["hub_usd"])
+
+    def test_stale_readings_and_every_rendered_age_has_an_epoch(self):
+        statusline = self.fx["home"] / ".config/ledger/statusline-rate-limits.json"
+        statusline.write_text(json.dumps({"seven_day": {"used_percentage": 73.5},
+                                           "saved_at": "2026-12-07T10:00:00Z"}))
+        gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data={
+            "hub": {"usd": 3.0}, "lanes": [], "total": 3, "ingested_at": self.fx["now"] - 20,
+        })
+        self.assertTrue(gauges["week"]["headline"]["stale"])
+        model = {"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"], "machine": "fixture",
+                 "summary": "fixture", "lanes": [], "gauges": gauges, "cards": [], "problems": []}
+        page = lane_board.render_html(model)
+        self.assertRegex(page, r'class="age"[^>]*data-t="\d+(?:\.\d+)?"')
+        self.assertNotRegex(page, r'class="age"(?![^>]*data-t=)')
+        script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+        self.assertIn("textContent", script)
+        self.assertNotIn("innerHTML", script)
+        self.assertIn("<=600", script)
+        self.assertIn('id="stopped"', page)
+
+    def test_cards_keep_cache_punch_state_and_link_to_lanes(self):
+        lanes = self.lanes()
+        cards, problems = lane_board.collect_cards(now_ts=self.fx["now"], lanes=lanes, cache={})
+        self.assertEqual(problems, [])
+        first = next(card for card in cards if card["id"] == 2401)
+        self.assertEqual(first["punch"][0]["owner"], "Ours")
+        self.assertTrue(first["punch"][0]["done"])
+        self.assertIn("dialog-fixture", first["lanes"])
+        self.assertIn(2401, next(row for row in lanes if row["name"] == "dialog-fixture")["cards"])
+        self.assertEqual(next(card for card in cards if card["id"] == 2402)["punch"], [])
+
+    def test_cache_missing_punch_is_never_claimed_to_be_empty(self):
+        cache_path = self.fx["state"] / "deck-cards-cache.json"
+        data = json.loads(cache_path.read_text())
+        data["2"]["meta"]["2401"].pop("punch")
+        cache_path.write_text(json.dumps(data))
+        cards, _ = lane_board.collect_cards(now_ts=self.fx["now"], lanes=[], cache={})
+        self.assertIsNone(next(card for card in cards if card["id"] == 2401)["punch"])
+
+    def test_cards_link_both_ways_and_escape_member_text(self):
+        card = {"board": 2, "id": 2401, "title": '<svg onload="bad()">', "stack": "Doing",
+                "changed": "2026-12-06", "read_at": self.fx["now"], "lanes": ["dialog-fixture"],
+                "punch": [{"owner": "Ours", "text": '</script><b>unsafe</b>', "done": False},
+                          {"owner": '<img src=x>', "text": "unsafe owner fixture", "done": False}]}
+        lane = {"name": "dialog-fixture", "group": "waiting", "state": "dialog", "repo": "fixture",
+                "report_line1": "QUESTION fixture", "report_time": self.fx["now"], "report_verdict": "written",
+                "model": "fixture-model", "engine": "claude", "context_k": None, "recycle_k": None,
+                "context_warning": False, "cards": [2401], "later_date_flag": False, "waits_on": "jonathan"}
+        page = lane_board.render_html({"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"],
+                                       "machine": "fixture", "lanes": [lane], "gauges": {}, "cards": [card],
+                                       "problems": []})
+        self.assertIn('href="#card-2-2401"', page)
+        self.assertIn('href="#lane-dialog-fixture"', page)
+        self.assertIn('id="needs-card-2-2401"', page)
+        self.assertNotIn('<svg onload="bad()">', page)
+        self.assertNotIn("</script><b>unsafe</b>", page)
+        self.assertIn("&lt;svg", page)
+        self.assertIn("&lt;/script&gt;", page)
+
+    def test_stale_deck_cache_keeps_cards_and_reports_the_failure(self):
+        cache_path = self.fx["state"] / "deck-cards-cache.json"
+        data = json.loads(cache_path.read_text())
+        data["2"]["t"] = self.fx["now"] - 7200
+        cache_path.write_text(json.dumps(data))
+        board_cache = {}
+        cards, problems = lane_board.collect_cards(now_ts=self.fx["now"], lanes=[], cache=board_cache)
+        self.assertIn(2401, [card["id"] for card in cards])
+        self.assertLess(next(card for card in cards if card["id"] == 2401)["read_at"], self.fx["now"])
+        self.assertTrue(any("Deck read failed" in problem for problem in problems))
+        cached_cards, cached_problems = lane_board.collect_cards(
+            now_ts=self.fx["now"] + 30, lanes=[], cache=board_cache)
+        self.assertIn(2401, [card["id"] for card in cached_cards])
+        self.assertTrue(any("Deck read failed" in problem for problem in cached_problems))
+        page = lane_board.render_html({"schema": 1, "checked_at": self.fx["now"], "lanes": [],
+                                       "gauges": {}, "cards": cached_cards, "problems": cached_problems})
+        self.assertIn("Deck read failed", page)
+
+    def test_deck_refresh_resets_only_requested_board_and_ticks(self):
+        cache_path = self.fx["state"] / "deck-cards-cache.json"
+        original = json.loads(cache_path.read_text())
+        with (mock.patch.object(hd, "DECK_CACHE", cache_path),
+              mock.patch.object(hd, "deck_cards", return_value=({2: [2401]}, [])) as deck_cards,
+              mock.patch.object(lane_board, "tick", return_value=0) as tick):
+            self.assertEqual(lane_board.deck_refresh([2]), 0)
+        updated = json.loads(cache_path.read_text())
+        self.assertEqual(updated["2"]["t"], 0)
+        for board in ("8", "11", "12"):
+            self.assertEqual(updated[board]["t"], original[board]["t"])
+        refresh_calls = [call for call in deck_cards.call_args_list if not call.kwargs.get("cache_only")]
+        self.assertEqual(len(refresh_calls), 1)
+        self.assertEqual(refresh_calls[0].kwargs["board_ids"], [2])
+        tick.assert_called_once_with(force=True)
+
+    def test_no_reading_is_not_zero_and_stale_budget_is_parsed_without_refresh(self):
+        estimate = self.fx["state"] / "hub-digest-budget.txt"
+        estimate.write_text("STALE (written 10:00 AM): Week resets Wed 2026-12-09 11:00 AM EST: used 74.2%, "
+                            "burn 8.5% per day, projected 95.1% (24 h rate)\n")
+        os.utime(estimate, (self.fx["now"] - 91 * 60, self.fx["now"] - 91 * 60))
+        with mock.patch.object(lane_board, "run_spend", return_value=None):
+            gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=False, spend_data=None)
+        self.assertTrue(gauges["week"]["crosschecks"][1]["stale"])
+        self.assertEqual(gauges["week"]["projected"], 95.1)
+        self.assertIsNone(gauges["spend"]["hub_usd"])
+
+    def test_spend_reader_reuses_lane_spend_without_ingest_except_for_full_builds(self):
+        response = mock.Mock(returncode=0, stdout='{"hub":{"usd":1},"lanes":[],"total":1}')
+        with mock.patch.object(lane_board.subprocess, "run", return_value=response) as run:
+            self.assertEqual(lane_board.run_spend(full=False)["total"], 1)
+            self.assertIn("--no-ingest", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], 20)
+            lane_board.run_spend(full=True)
+            self.assertNotIn("--no-ingest", run.call_args.args[0])
+
+    def test_page_script_and_fixtures_contain_no_private_identifiers_or_tokens(self):
+        files = [SCRIPTS / "lane_board.py", HERE / "test_lane_board.py",
+                 HERE / "test_lane_board_flow.py", HERE / "lane_board_common.py"]
+        files.extend(sorted((HERE / "fixtures" / "lane_board").glob("*")))
+        source = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
+        self.assertNotRegex(source, r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b")
+        self.assertNotIn("/repos/", source)
+        self.assertNotRegex(source, r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|sk-[a-z0-9]{20,}|bearer\s+\S+)")
+
+
+if __name__ == "__main__":
+    unittest.main()

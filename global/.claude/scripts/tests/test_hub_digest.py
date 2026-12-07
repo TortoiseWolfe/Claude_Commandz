@@ -2129,5 +2129,49 @@ class PageNeverLosesAHeadingTests(unittest.TestCase):
         self.assertLessEqual(len(out), 30)
 
 
+class LaneBoardReaderHelpers(unittest.TestCase):
+    def test_lane_cards_reads_the_prompt_and_report_without_changing_card_numbers(self):
+        root = Path(fresh_dir(self))
+        (root / "prompt.md").write_text("Work on card 2401 and card 2402.\n")
+        (root / "report.md").write_text("WORKING | co-op Deck #2403\n")
+        self.assertEqual(hd.lane_cards(root), {2401, 2402, 2403})
+
+    def test_parse_budget_accepts_fresh_and_stale_budget_headlines_only(self):
+        line = "Week resets Wed 2026-10-21 12:00 PM EDT: used 21.6%, burn 8.5% per day, projected 60.8% (24 h rate)"
+        expected = {"used": 21.6, "burn_per_day": 8.5, "projected": 60.8,
+                    "resets": "Wed 2026-10-21 12:00 PM EDT"}
+        self.assertEqual(hd.parse_budget(line), expected)
+        self.assertEqual(hd.parse_budget("STALE (written 5:38 AM): " + line), expected)
+        self.assertIsNone(hd.parse_budget("budget report unavailable"))
+        self.assertIsNone(hd.parse_budget("Week resets Wed: used 21%, missing fields"))
+
+    def test_deck_punch_steps_are_kept_in_the_cache(self):
+        root = Path(fresh_dir(self))
+        listing = HERE / "fixtures" / "lane_board" / "deck-output.txt"
+        script = root / "fake-deck.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            f"print(Path({str(listing)!r}).read_text(), end='')\n",
+            encoding="utf-8",
+        )
+        cache = root / "deck-cache.json"
+        dues, meta = {}, {}
+        with mock.patch.object(hd, "DECK_USER", "FixtureUser"):
+            boards, failures = hd.deck_cards(
+                1_800_000_000, cache=cache,
+                reader=lambda board: hd.deck_read_dues(board, script=str(script)),
+                board_ids=[2], dues=dues, meta=meta,
+            )
+        self.assertEqual(failures, [])
+        self.assertEqual(boards, {2: [2401, 2402]})
+        self.assertEqual(meta[2401]["punch"], [
+            {"owner": "Ours", "text": "completed fixture step", "done": True},
+            {"owner": "Reviewer", "text": "open fixture step", "done": False},
+        ])
+        self.assertEqual(meta[2402]["punch"], [])
+        saved = json.loads(cache.read_text())
+        self.assertEqual(saved["2"]["meta"]["2401"]["punch"], meta[2401]["punch"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,11 +58,13 @@ fi
 # jobs, so it runs everything below. Any other machine (the tower, NCC-74656) is a keeper only: the steps above, plus its own hub digest, and
 # stops here. The name comes from ~/.config/afa/machine; a missing file counts as another machine, because doing less is the safe mistake.
 build_digest() { timeout 60 python3 "$here/hub_digest.py" "$@" --out "$state/hub-digest.md" || echo "openclaw_status_refresh: hub-digest build failed" >&2; }
+build_lane_board() { timeout 20 python3 "$here/lane_board.py" tick --full >/dev/null 2>&1 || echo "openclaw_status_refresh: lane-board build failed" >&2; }
 machine=$(cat "$HOME/.config/afa/machine" 2>/dev/null || echo unknown)
 if [ "$machine" != NX-01 ]; then
   # Merged fixes reach this machine unasked, the way NX-01 gets them from its own folder (tower_claude_refresh.sh runs at most hourly).
   timeout 600 "$here/tower_claude_refresh.sh" >/dev/null 2>&1 9>&- || echo "openclaw_status_refresh: tower refresh reports a problem (see ~/.claude/state/tower-refresh.log)" >&2
   build_digest
+  build_lane_board
   exit 0
 fi
 
@@ -100,6 +102,7 @@ timeout 150 python3 "$here/notes_check.py" --sweep --apply >/dev/null 2>&1 || ec
 # --publish-budget also sets the FLEET_BUDGET variable on the hub repo (one line, numbers and times; the tower reads it with
 # gh variable get FLEET_BUDGET -R TortoiseWolfe/workspace because it can't read this disk). A failed publish never fails the digest.
 build_digest --publish-budget
+build_lane_board
 
 # Every lane's new or changed report.md goes into his chat here, so a result reaches him with no hub session open (this task is
 # the safety net; lane_watch.sh does the same the moment a report lands). One post per report version; the first run only records.

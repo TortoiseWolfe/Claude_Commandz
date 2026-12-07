@@ -431,7 +431,7 @@ def blocked_until(engine):
 
 # ---- the brief --------------------------------------------------------------------------------------------------------------------
 
-def brief(name, n_lines=12, now=None):
+def brief(name, n_lines=12, now=None, light=False, recycle=True):
     rows = read_index()
     row = lane_row(rows, name)
     if row is None:
@@ -475,7 +475,7 @@ def brief(name, n_lines=12, now=None):
 
     ctx = context_k(transcript) if engine == "claude" else None
     b["context_k"] = ctx
-    b["recycle_k"] = recycle_point(name) if engine == "claude" else None
+    b["recycle_k"] = recycle_point(name) if engine == "claude" and recycle else None
 
     if headless:
         b["pane"] = None
@@ -498,8 +498,8 @@ def brief(name, n_lines=12, now=None):
     alive = pane_alive(cmd)
     b["pane"] = {"command": cmd, "alive": alive}
     screen = tmux("capture-pane", "-p", "-t", f"{SESSION}:{name}")
-    joined = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", f"{SESSION}:{name}")
-    pane_e = tmux("capture-pane", "-e", "-p", "-t", f"{SESSION}:{name}")
+    joined = screen if light else tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", f"{SESSION}:{name}")
+    pane_e = None if light else tmux("capture-pane", "-e", "-p", "-t", f"{SESSION}:{name}")
     held = alive is not False and dialog_held(screen)
     dlines = dialog_lines(joined) if held else []
     b["dialog"] = {"held": held, "lines": dlines, "read_path": outside_read_path(dlines) if held else None}
@@ -511,6 +511,9 @@ def brief(name, n_lines=12, now=None):
         b["status"] = "working"
     else:
         b["status"] = "idle"
+    if light:
+        b["tail"] = None
+        return b
     typed, dim = input_text(pane_e) if alive is not False else ("", "")
     lines, sug = label_suggestion(screen_tail(joined, n_lines), typed, dim)
     b["tail"] = {"lines": lines, "suggestion": sug or None}
