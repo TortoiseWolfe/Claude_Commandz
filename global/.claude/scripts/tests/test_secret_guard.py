@@ -8070,6 +8070,15 @@ class RuleGTestCommandInSubstitution(Base):
             self.blocked(self.ARROW + "; a=$(echo n); (( x[$a] = 1 )); cd ~/.config/afa; cat gmail/token*", "G")
         self.run_in(run)
 
+    def test_only_the_plain_double_paren_opener_steps_over_an_arrow_shape(self):
+        # blind review of PR 87: a let, $(( , $[ or subscript context that starts like an arrow function is still read
+        def run():
+            self.assertTrue(sg._arith_builds_name("a=$(x); let q x)=>1 y[$a]=1"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); echo $(( q)=>1 , y[$a]=1 ))"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); echo $[ q)=>1 , y[$a]=1 ]"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); (((q)=>1 , y[$a]=1))"))
+        self.run_in(run)
+
 
 class RuleGCommentWithApostrophe(Base):
     """Hub refusal 24, 4 Dec 2026 (a scaffolding command: `cd ~/repos/x && ...`, then a comment line `# gitignore: grimglow's minus the sections`). A comment with a

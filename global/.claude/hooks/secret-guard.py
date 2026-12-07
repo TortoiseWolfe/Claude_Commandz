@@ -6304,7 +6304,9 @@ def _arith_builds_name(cmd):
         # 7 Dec 2026, verizon-onboard (guard-refusals ecae307b): the JavaScript arrow function (()=>{ .. })() holds a (( that is no arithmetic. After the (( the text goes on with a
         # parameter list that closes at once and then =>, ()=> or (a,b)=>: a ) with no ( before it cannot open an arithmetic expression, and => is no operator, so bash reads
         # this as a syntax error and assigns nothing. Only a context that starts that way is stepped over; any other context of the same text is still read.
-        if re.match(r"[\w\s,]*\)\s*=>", ctx):
+        # Only the plain (( opener gets this step (blind review, 7 Dec): a $(( , $[ , let, subscript, ${v:off} or [[ ]] context that starts this way is still read.
+        if re.match(r"[\w\s,]*\)\s*=>", ctx) and any(
+                t[m.end():m.end() + len(ctx)] == ctx for m in re.finditer(r"(?<![$(])\(\((?!\()", t)):
             continue
         # the command a substitution runs reads its own words ($d in $(( $(cat $d/x) / 2 ))), not this arithmetic; one of echo or printf prints this text's own pieces, so it stays
         ctx = re.sub(_SUBST_SPAN, lambda sp: " " if _numeric_substitution(sp.group(0), mode) else sp.group(0), ctx)
