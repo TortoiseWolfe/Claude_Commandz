@@ -8052,6 +8052,24 @@ class RuleGTestCommandInSubstitution(Base):
             self.blocked('a=$(x); cd ~/repos/y; echo "$([ -v x[$a] ] && echo SET)"; cat ~/.config/afa/gmail/token.json', "G")
         self.run_in(run)
 
+    # 7 Dec 2026, verizon-onboard (guard-refusals ecae307b): a heredoc writes cdp.js and node runs it with a JavaScript arrow function in a quoted argument.
+    ARROW = "cat > cdp.js <<'EOF'\nconsole.log(process.argv[2]);\nEOF\nnode cdp.js '(()=>{const v=1;return v?{n:[...[v].map(t=>t+1)]}:0})()'"
+
+    def test_an_arrow_function_is_no_arithmetic(self):
+        def run():
+            self.assertFalse(sg._arith_builds_name(self.ARROW))
+            self.assertFalse(sg._arith_builds_name("a=$(x); node c.js '((a,b)=>a)(1)'"))
+            self.assertFalse(sg._arith_builds_name("a=$(x); node c.js '(()=>{return [...a].map(t=>t)})()'"))
+            self.allowed(self.ARROW)
+        self.run_in(run)
+
+    def test_a_real_arithmetic_after_an_arrow_function_still_counts(self):
+        def run():
+            self.assertTrue(sg._arith_builds_name("a=$(x); node c.js '(()=>1)()'; (( x[$a] = 1 ))"))
+            self.assertTrue(sg._arith_builds_name("a=$(x); (( x[$a] = 1 ))"))
+            self.blocked(self.ARROW + "; a=$(echo n); (( x[$a] = 1 )); cd ~/.config/afa; cat gmail/token*", "G")
+        self.run_in(run)
+
 
 class RuleGCommentWithApostrophe(Base):
     """Hub refusal 24, 4 Dec 2026 (a scaffolding command: `cd ~/repos/x && ...`, then a comment line `# gitignore: grimglow's minus the sections`). A comment with a
