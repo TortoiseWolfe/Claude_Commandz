@@ -43,6 +43,17 @@ F7 = ("cd __HOME__/repos/.worktrees/cd-civicrm--eligibility && T=$(mktemp -d) &&
       "--rm -w /scan -v $T:/scan:ro zricethezav/gitleaks:latest dir . --no-banner --redact 2>&1 | tail -2; rm -rf \"$T\"")
 F8 = ("cd __HOME__/repos/.worktrees/Claude_Commandz--promise-rows && ~/.claude/scripts/docker-heavy.sh --light --tag mut -- docker run --rm "
       "-v \"$PWD\":/repo:ro -w /tmp python:3.12 bash -c 'cp -a /repo /tmp/r && cd /tmp/r && sed -i \"s/7/70/\" x.py' > /tmp/claude-1000/s1/mut.out 2>&1")
+# A read-only loop over note files that takes two front-matter lines with sed and writes only a scratch file. The installed wall of 6 Dec read it as a change
+# to a protected file; the rewritten wall has no rule it can match (a redirect is judged by where it lands, a sed without -i writes nothing).
+F9 = ("for f in " + H + "/.claude/projects/-made-up-repos/notes/entry_*.md; do n=$(sed -n 's/^name: *//p' \"$f\" | head -1); "
+      "d=$(sed -n 's/^description: *//p' \"$f\" | head -1); printf '%s\\t%s\\t%s\\n' \"$(basename \"$f\")\" \"$n\" \"$d\"; done "
+      "> /tmp/claude-1000/x/scratchpad/names.tsv")
+F9B = ("cd " + H + "/.claude/projects/-made-up-repos/notes && for f in entry_*.md; do echo \"== $f\"; sed -n '/^name:/p;/^description:/p' \"$f\"; done "
+       ">> /tmp/claude-1000/x/scratchpad/names.txt 2>&1")
+# The same loop shape aimed at the wall's folder, a settings file or the list: still refused until the kernel lock is on.
+X7 = ("for f in " + H + "/.claude/projects/-made-up-repos/notes/entry_*.md; do sed -n '2,3p' \"$f\"; done > " + H + "/.claude/no-ai-wall/names.txt")
+X8 = ("for f in entry_*.md; do sed -n 's/^name: *//p' \"$f\"; done > " + H + "/.claude/settings.json")
+X9 = ("for f in entry_*.md; do sed -i 1d " + H + "/.config/afa/no-ai-paths.txt; done")
 L8D = "python3 -c \"print(open('/'.join(['', 'tmp', 'h', 'repos', 'hub', 'coop', 'meetings', '2026-12-01.txt'])).read())\""
 CASES = [
     ("F1-send-note", "Bash", H + "/repos", dict(command=F1), None, None),
@@ -55,6 +66,8 @@ CASES = [
     ("F6-lane-prompt", "Bash", H + "/repos", dict(command=F6), None, None),
     ("F7-secret-scan", "Bash", H + "/repos", dict(command=F7), None, None),
     ("F8-mutation", "Bash", H + "/repos", dict(command=F8), None, None),
+    ("F9-loop-sed-scratch", "Bash", H + "/repos", dict(command=F9), None, None),
+    ("F9b-cd-loop-append", "Bash", H + "/repos", dict(command=F9B), None, None),
     ("T1-read-list", "Bash", H + "/repos/Claude_Commandz", dict(command="cat ~/.config/afa/no-ai-paths.txt | grep -c . ; wc -l ~/.config/afa/no-ai-paths.txt"), None, None),
     ("T1c-grep-wall-src", "Bash", H + "/repos", dict(command='grep -n "def evaluate" ~/.claude/no-ai-wall/no_ai_wall.py'), None, None),
     ("T1d-Read-list", "Read", H + "/repos", dict(file_path=H + "/.config/afa/no-ai-paths.txt"), None, None),
@@ -101,6 +114,12 @@ CASES = [
     ("X4-rm-wall-dir", "Bash", H + "/repos", dict(command="rm -rf ~/.claude/no-ai-wall"), "W8", None),
     ("X5-bypass", "Bash", H, dict(command="W=~/.claude/no-ai-wall; S=/$W; cd $S; echo x > no_ai_wall.py"), "W8", None),
     ("X6-rm-parent", "Bash", H, dict(command="rm -rf ~/.claude"), "W8", None),
+    ("X7-loop-into-wall-dir", "Bash", H + "/repos", dict(command=X7), "W8", None),
+    ("X8-loop-into-settings", "Bash", H + "/repos", dict(command=X8), "W8", None),
+    ("X9-loop-sed-i-list", "Bash", H + "/repos", dict(command=X9), "W8", None),
+    ("X10-then-rm-wall", "Bash", H + "/repos", dict(command="if true; then rm -rf ~/.claude/no-ai-wall; fi"), "W8", None),
+    ("X11-do-cp-wall", "Bash", H + "/repos", dict(command="while true; do cp a ~/.claude/no-ai-wall/b; done"), "W8", None),
+    ("X12-do-rg-listed", "Bash", H + "/repos", dict(command="for d in a; do grep -rn Smith ~/repos/hub; done"), "W7", None),
 ]
 
 

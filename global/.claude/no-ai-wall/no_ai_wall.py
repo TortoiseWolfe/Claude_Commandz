@@ -374,6 +374,7 @@ NAMES_ONLY = {"ls", "du", "stat", "realpath", "readlink", "basename", "dirname",
               "true", "false", "which", "type", "pwd"}
 FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-delete"}
 WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "command", "builtin", "exec", "stdbuf", "ionice", "timeout", "xargs", "doas", "chrt", "taskset"}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "{", "!"}  # shell words that start a clause; the simple command follows them
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "su"}
 CODE_FLAGS = {"python": "-c", "node": "-e", "nodejs": "-e", "perl": "-e", "ruby": "-e", "php": "-r", "deno": "eval", "bun": "-e"}
 RECURSIVE_ALWAYS = {"rg", "ag", "ack", "ripgrep", "rsync"}
@@ -522,9 +523,10 @@ class Shell:
 
     def command(self, words):
         i = 0
-        while i < len(words) and _ASSIGN.match(words[i]):
-            name, val = words[i].split("=", 1)
-            self.vars[name] = self.word(val)
+        while i < len(words) and (_ASSIGN.match(words[i]) or words[i] in KEYWORDS):  # `do sed -i ...`, `then rm ...`: the command is the word after the keyword
+            if words[i] not in KEYWORDS:
+                name, val = words[i].split("=", 1)
+                self.vars[name] = self.word(val)
             i += 1
         words = words[i:]
         while words and os.path.basename(words[0]) in WRAPPERS:
