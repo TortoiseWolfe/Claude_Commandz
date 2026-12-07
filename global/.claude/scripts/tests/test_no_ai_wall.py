@@ -125,6 +125,8 @@ CASES = [
     # a clause may or may not run: a harmless value is dropped, a protected one is kept as if it ran (second security review)
     ("X20-clause-var-protected", "Bash", H + "/repos", dict(command="if true; then D=" + H + "/.claude/no-ai-wall; fi; echo x > $D/a"), "W8", None),
     ("X21-clause-cd-protected", "Bash", H + "/repos", dict(command="if true; then cd " + H + "/.claude/no-ai-wall; fi; echo x > a"), "W8", None),
+    ("X23-clause-var-parent", "Bash", H + "/repos", dict(command="if true; then D=" + H + "/.claude; fi; echo x > $D/no-ai-wall/a"), "W8", None),
+    ("X24-clause-export-protected", "Bash", H + "/repos", dict(command="if true; then export D=" + H + "/.claude/no-ai-wall; fi; echo x > $D/a"), "W8", None),
     ("X22-clause-var-harmless", "Bash", H + "/repos", dict(command="D=/tmp; if false; then D=/var; fi; echo x > $D/a"), None, None),
     # a redirect on a builtin that returns early still opens its file (blind review of this change)
     ("X15-then-cd-redirect-settings", "Bash", H + "/repos", dict(command="if true; then cd / > " + H + "/.claude/settings.json; fi"), "W8", None),

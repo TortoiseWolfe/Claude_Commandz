@@ -477,10 +477,10 @@ class Shell:
         w = os.path.normpath(w)
         return "/" + w.lstrip("/") if w.startswith("//") else w
 
-    def risky(self, w):
-        """True when a word names a path the wall guards or lists (so a clause that may set it is treated as having run)."""
+    def risky(self, w, above=True):
+        """True when a word names a path the wall guards or lists (or holds one, with above): a clause that may set it is treated as having run."""
         p = self.path(w)
-        return bool(p and (guarded(p) or self.hit(w)))
+        return bool(p and (guarded(p, above=above) or self.hit(w)))
 
     def hit(self, w):
         """The listed entry a typed word names: the word itself, its =/: pieces, or what its wildcard expands to."""
@@ -553,8 +553,11 @@ class Shell:
                 return ("W8", words[n + 1], g)
         if clause and prog in ("cd", "pushd", "popd", "export", "declare", "local", "readonly", "typeset", "for", "read", "select"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
-            if prog in ("cd", "pushd") and ops and self.risky(ops[0]):  # may have run: later commands are judged in that folder
+            if prog in ("cd", "pushd") and ops and self.risky(ops[0], False):  # may have run: later commands are judged in that folder (a cd to a folder that merely holds one stays unmoved: the kernel lock covers it)
                 self.cwd = self.path(ops[0])
+            for a in plain:  # export, declare and the like: the same rule as a prefix assignment
+                if _ASSIGN.match(a) and self.risky(a.split("=", 1)[1]):
+                    self.vars[a.split("=", 1)[0]] = self.word(a.split("=", 1)[1])
             return next((("W4", w, h) for w in args if not _is_redirect(w) and (h := self.hit(w))), None)  # a folder set in a clause is not trusted to have run unless protected; its words are still read for a listed path
         if prog in ("cd", "pushd"):
             ops = [a for a in plain if not a.startswith("-") or a == "-"]
