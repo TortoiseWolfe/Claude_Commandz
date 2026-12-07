@@ -1,0 +1,202 @@
+"""local_lane.sh read-only mode (LOCAL_LANE_READ_DIRS, 6 Dec 2026).
+
+Jonathan: Claude was locked out of files on the private never-to-an-AI list and "it needs to find a solution. We added the local AI, can't it
+handle that part?" The local model runs on this machine and the wall binds Claude only, so a local lane may read those folders, and write
+only in its own hand-off folder. The limit is the OpenCode permission config the script writes, not the prompt.
+
+A stub opencode and a stub curl stand in for the real ones (no model runs, nothing is installed). Each test reads the written opencode.json and
+checks the rules with a small evaluator that follows OpenCode's rule: the LAST rule whose pattern matches wins, and a call no rule matches is
+not allowed. Folders are made-up temporary folders."""
+
+import json
+import os
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from tmpdirs import fresh_dir  # noqa: E402
+
+LOCAL_LANE = HERE.parent / "local_lane.sh"
+
+OPENCODE_STUB = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >"$STUB_DIR/opencode-args"
+printf '%s\\n' "$OPENCODE_CONFIG" >"$STUB_DIR/opencode-config-path"
+exit 0
+"""
+CURL_STUB = """#!/usr/bin/env bash
+printf '{"models":[{"name":"qwen3:8b-ctx16k"}]}'
+"""
+
+
+def pattern_matches(pattern, text):
+    """OpenCode's wildcard: * matches anything (slashes too); a trailing ' *' also matches the bare command.
+    OpenCode 1.19.5 turns every backslash in the pattern and the text into "/" first (seen in its log: the rule "*\\*" matched
+    "find /mnt/c/x -ls", which has no backslash), so a pattern with a backslash is a pattern with a slash."""
+    pattern = pattern.replace("\\", "/")
+    text = text.replace("\\", "/")
+    rx = re.escape(pattern).replace(r"\*", ".*")
+    if pattern.endswith(" *"):
+        rx = re.escape(pattern[:-2]).replace(r"\*", ".*") + "( .*)?"
+    return re.fullmatch(rx, text, re.S) is not None
+
+
+def decide(rules, text):
+    """rules is the config value for one tool: an action string or a dict of pattern -> action; last match wins; no match = deny."""
+    if isinstance(rules, str):
+        return rules
+    result = "deny"
+    for pat, action in rules.items():
+        if pattern_matches(pat, text):
+            result = action
+    return result
+
+
+class ReadDirs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(fresh_dir(self)).resolve()
+        self.home = self.tmp / "home"
+        self.bin = self.tmp / "bin"
+        self.hand = self.tmp / "lane"
+        self.work = self.tmp / "work"
+        self.rd = self.tmp / "outside-readme-folder"
+        for d in (self.home, self.bin, self.hand, self.work, self.rd):
+            d.mkdir()
+        for name, body in (("opencode", OPENCODE_STUB), ("curl", CURL_STUB)):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        (self.tmp / "prompt.md").write_text("question\n")
+
+    def run_lane(self, read_dirs=None):
+        env = {"PATH": f"{self.bin}:{Path(sys.executable).parent}:/usr/bin:/bin","HOME": str(self.home), "STUB_DIR": str(self.tmp)}
+        if read_dirs is not None:
+            env["LOCAL_LANE_READ_DIRS"] = read_dirs
+        return subprocess.run(
+            ["bash", str(LOCAL_LANE), str(self.work), str(self.hand), "ollama/qwen3:8b-ctx16k", str(self.tmp / "prompt.md")],
+            env=env, capture_output=True, text=True, timeout=60)
+
+    def config(self):
+        return json.loads((self.hand / "opencode.json").read_text())
+
+    # --- default mode is unchanged -------------------------------------------------------------------------------------------------
+    def test_no_read_dirs_keeps_the_old_config(self):
+        r = self.run_lane()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        perm = self.config()["permission"]
+        self.assertEqual(perm["*"], "allow")
+        self.assertNotIn("bash", perm)
+        self.assertNotIn("read-only mode", r.stdout)
+
+    # --- read-only mode ------------------------------------------------------------------------------------------------------------
+    def test_read_only_mode_is_announced_and_runs(self):
+        r = self.run_lane(str(self.rd))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("read-only mode", r.stdout)
+        self.assertIn(str(self.rd), r.stdout)
+
+    def test_may_read_the_read_dir_and_nothing_else_outside(self):
+        self.run_lane(str(self.rd))
+        ext = self.config()["permission"]["external_directory"]
+        self.assertEqual(decide(ext, str(self.rd)), "allow")
+        self.assertEqual(decide(ext, f"{self.rd}/sub/clip.mp4"), "allow")
+        self.assertEqual(decide(ext, f"{self.work}/x.py"), "allow")
+        self.assertEqual(decide(ext, f"{self.hand}/report.md"), "allow")
+        self.assertEqual(decide(ext, f"{self.tmp}/another-folder/file.txt"), "deny")
+        self.assertEqual(decide(ext, f"{self.home}/.config/afa/secret"), "deny")
+        # a look-alike name next to the read folder is not the read folder
+        self.assertEqual(decide(ext, f"{self.rd}-copy/file.txt"), "deny")
+
+    def test_may_write_only_in_the_hand_off_folder(self):
+        self.run_lane(str(self.rd))
+        perm = self.config()["permission"]
+        edit = perm["edit"]
+        self.assertEqual(decide(edit, f"{self.hand}/report.md"), "allow")
+        self.assertEqual(decide(edit, os.path.relpath(f"{self.hand}/report.md", self.work)), "allow")
+        self.assertEqual(decide(edit, f"{self.rd}/clip.mp4"), "deny")
+        self.assertEqual(decide(edit, os.path.relpath(f"{self.rd}/clip.mp4", self.work)), "deny")
+        self.assertEqual(decide(edit, f"{self.work}/lane.sh"), "deny")
+        self.assertEqual(decide(edit, "lane.sh"), "deny")
+        self.assertEqual(decide(edit, f"{self.hand}-other/x"), "deny")
+        # a working folder that is not a git repo: OpenCode's project root is "/" and the path comes without its leading slash
+        self.assertEqual(decide(edit, f"{self.hand}/report.md".lstrip("/")), "allow")
+        self.assertEqual(decide(edit, f"{self.rd}/clip.mp4".lstrip("/")), "deny")
+        self.assertEqual(decide(edit, f"{self.hand}-other/x".lstrip("/")), "deny")
+
+    def test_root_relative_write_rule_only_outside_a_git_checkout(self):
+        (self.work / ".git").mkdir()
+        self.run_lane(str(self.rd))
+        edit = self.config()["permission"]["edit"]
+        self.assertEqual(decide(edit, f"{self.hand}/report.md".lstrip("/")), "deny")
+        self.assertEqual(decide(edit, f"{self.hand}/report.md"), "allow")
+        self.assertEqual(decide(edit, os.path.relpath(f"{self.hand}/report.md", self.work)), "allow")
+
+    def test_bash_allows_only_read_commands(self):
+        self.run_lane(str(self.rd))
+        bash = self.config()["permission"]["bash"]
+        # a command that names a path must pass (the first live run refused every one, because a backslash rule became "*/*")
+        for ok in ("ls", f"ls -la {self.rd}", f"ls -lt --time-style=long-iso {self.rd}", f"stat {self.rd}/a", f"stat {self.rd}", "pwd", "date"):
+            self.assertEqual(decide(bash, ok), "allow", ok)
+        # find is not on the list at all: its action options can be spelled around a text rule
+        for bad in (f"find {self.rd} -iname *brass*", f"find {self.rd} -maxdepth 3 -iregex .*brass.* -ls", "find . -e\\xec rm x", "find . -\\exec rm x"):
+            self.assertEqual(decide(bash, bad), "deny", bad)
+        for pat in bash:
+            self.assertNotIn("\\", pat, "a backslash in a pattern is read as a slash")
+        for bad in ("rm -rf x", f"mv {self.rd}/a {self.rd}/b", f"cp {self.rd}/a {self.hand}/a", f"touch {self.rd}/a", "chmod 777 x",
+                    "curl http://example.invalid/", "python3 -c 'print(1)'", "sed -i s/a/b/ x", "tee x", "dd if=a of=b",
+                    # content-reading commands are not on the list: the read and grep tools do that inside the granted folders
+                    f"head -c 100 {self.rd}/a", "tail x", "wc -l x", "file x", "du -sh x", "grep -ril timber x", "cat /etc/passwd",
+                    # find's action options, with and without a path before them
+                    f"find {self.rd} -delete", "find -delete", "find -exec rm {} ;", "find . -exec rm {} ;", f"find {self.rd} -name a -exec rm {{}} ;",
+                    "find -execdir rm {} ;", "find -ok rm {} ;", f"find {self.rd} -fprint x", "find -fprintf x %p", "find -fls x",
+                    f"ls {self.rd} > {self.rd}/out", f"ls >> x", "ls $(rm x)", "ls `rm x`", "cat <(rm x)", "sudo ls",
+                    "ls; rm x", "ls && rm x", "ls | tee x", "ls &", "ls\nrm x", "ls\r\nrm x", "ls -la\ncat /etc/passwd",
+                    "find . -e'xec' rm x ;", "find . -\\exec rm x", 'find . -"exec" rm x', "find . -name '*.mp4'", "ls $HOME", "ls ${HOME}",
+                    "date -f /etc/passwd", "date --file=/etc/passwd", "find -files0-from /etc/passwd"):
+            self.assertEqual(decide(bash, bad), "deny", bad)
+
+    def test_everything_else_is_denied_by_default(self):
+        self.run_lane(str(self.rd))
+        perm = self.config()["permission"]
+        self.assertEqual(perm["*"], "deny")
+        for tool in ("webfetch", "websearch", "task", "skill", "question"):
+            self.assertEqual(perm[tool], "deny", tool)
+        for tool in ("read", "glob", "grep", "list"):
+            self.assertEqual(perm[tool], "allow", tool)
+
+    def test_several_folders(self):
+        second = self.tmp / "second"
+        second.mkdir()
+        self.run_lane(f"{self.rd}:{second}")
+        ext = self.config()["permission"]["external_directory"]
+        self.assertEqual(decide(ext, f"{second}/a"), "allow")
+        self.assertEqual(decide(ext, f"{self.rd}/a"), "allow")
+
+    def test_a_link_in_the_name_is_read_as_its_real_folder(self):
+        link = self.tmp / "link"
+        link.symlink_to(self.rd)
+        self.run_lane(str(link))
+        ext = self.config()["permission"]["external_directory"]
+        self.assertEqual(decide(ext, f"{self.rd}/a"), "allow")
+
+    # --- refusals ------------------------------------------------------------------------------------------------------------------
+    def assert_refused(self, read_dirs):
+        r = self.run_lane(read_dirs)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing read folder", r.stderr)
+        self.assertFalse((self.tmp / "opencode-args").exists(), "opencode must not start")
+
+    def test_refuses_relative_missing_wide_and_wildcard_folders(self):
+        self.assert_refused("relative/path")
+        self.assert_refused(str(self.tmp / "missing"))
+        self.assert_refused("/")
+        self.assert_refused(str(self.home))
+        self.assert_refused(f"{self.rd}/*")
+        self.assert_refused(f"{self.rd}/{{a,b}}")
+
+
+if __name__ == "__main__":
+    unittest.main()

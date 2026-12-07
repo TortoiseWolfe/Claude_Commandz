@@ -1,0 +1,424 @@
+"""Tests for secret_resolve.py, the allow-proof in front of secret-guard rule G (resolve, then decide).
+
+The module can only turn a rule G refusal into an allow, and only when every simple command is one it knows and every file word resolves to a real
+path outside the mail token's folder. These tests build their own fake home (made-up names, no real folder is read) and check three things:
+  - PROVED: calls that were refused though they open nothing (the false refusals of 4 Dec 2026 and their shapes) get a proof;
+  - NOT PROVED: every shape that does open the folder, or that the module cannot read, gets no proof, so the old rules decide;
+  - WIRING: secret-guard.py asks the module only for a rule G refusal that is not the send-address one, and falls through when the module is missing.
+"""
+import importlib.util
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOOKS = os.path.join(HERE, "..", "..", "hooks")
+os.environ.setdefault("KNOWN_SECRETS_REPOS", os.path.join(tempfile.gettempdir(), "sr-none-repos"))
+os.environ.setdefault("KNOWN_SECRETS_DIR", os.path.join(tempfile.gettempdir(), "sr-none-secrets"))
+os.environ.setdefault("KNOWN_SECRETS_IGNORE", os.path.join(tempfile.gettempdir(), "sr-none-ignore.txt"))
+os.environ.setdefault("KNOWN_SECRETS_CACHE", os.path.join(tempfile.gettempdir(), "sr-none-cache.json"))
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HOOKS, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sr = _load("secret_resolve", "secret_resolve.py")
+sg = _load("secret_guard_for_resolve", "secret-guard.py")
+
+SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+class FakeHome(unittest.TestCase):
+    """A made-up home: the token folder, a repo with files, a lane folder, a script, and a symlink that points into the folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sr-")
+        self.home = os.path.realpath(self.tmp)
+        self.folder = os.path.join(self.home, ".config", "afa", "gmail")
+        os.makedirs(self.folder)
+        for n in ("token.json", "client.json"):
+            with open(os.path.join(self.folder, n), "w") as f:
+                f.write("{}")
+        self.repo = os.path.join(self.home, "repo")
+        os.makedirs(self.repo)
+        for n in ("notes.md", "f.py", "s.py", "report.md", "status.md", "msg.txt"):
+            with open(os.path.join(self.repo, n), "w") as f:
+                f.write("x\n")
+        scripts = os.path.join(self.home, ".claude", "scripts")
+        os.makedirs(scripts)
+        with open(os.path.join(scripts, "report_line.py"), "w") as f:
+            f.write("print(1)\n")
+        os.symlink(self.folder, os.path.join(self.repo, "lnk"))
+        self.env = mock.patch.dict(os.environ, {"HOME": self.home, "PATH": SYSTEM_PATH})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def proved(self, cmd, cwd=None):
+        ok, why = sr.allow_proof(cmd, cwd=cwd or self.repo)
+        self.assertTrue(ok, "should be proved (%s): %s" % (why, cmd))
+
+    def not_proved(self, cmd, cwd=None):
+        ok, why = sr.allow_proof(cmd, cwd=cwd or self.repo)
+        self.assertFalse(ok, "should NOT be proved: " + cmd)
+
+
+class Proved(FakeHome):
+    def test_refusal_6_status_text_naming_the_folder(self):
+        self.proved('python3 ~/.claude/scripts/report_line.py set report.md --state READY --text "ready; the tower must hold ~/.config/afa lists" '
+                    '>/dev/null && head -c 300 report.md; echo; printf \'%s\\n\' "pr481 merged; ~/.config/afa lists" >> status.md')
+
+    def test_text_that_names_only_the_parent_folder_is_data(self):
+        self.proved('echo "the lists live in ~/.config/afa"')
+        self.proved("printf '%s\\n' \"see ~/.config/afa lists\" >> status.md")
+        self.proved('echo "$HOME/.config/afa is private"')
+
+    def test_commit_message_naming_the_folder(self):
+        self.proved('git commit -m "fix: ~/.config/afa/gmail is named in this text"')
+        self.proved('git commit -am "afa/gmail in a message"')
+        self.proved("git commit -F msg.txt")
+        self.proved("git commit -F - <<'EOF'\nsubject\n\nbody names ~/.config/afa/gmail\nEOF")
+        self.proved('git commit -F - <<\'EOF\'\nit\'s a note with an apostrophe and afa/gmail\nEOF')
+
+    def test_gh_body_naming_the_folder(self):
+        self.proved("gh pr create -R Owner/Repo --title t --body \"$(cat <<'EOF'\nnames ~/.config/afa/gmail and (parens) and it's\nEOF\n)\"")
+        self.proved('gh issue comment 5 -R Owner/Repo --body "afa/gmail is named here"')
+
+    def test_grep_pattern_that_names_something_else_is_data(self):
+        self.proved('grep -n "def evaluate" notes.md')
+        self.proved("grep -rn 'class X' .")
+        self.proved('grep -n -e "def f" notes.md f.py')
+
+    def test_refusal_D_sed_arithmetic_and_awk(self):
+        self.proved("sed -n 25,60p f.py | cut -c1-120; "
+                    "sed -n \"$(( $(grep -n 'class X' f.py | cut -d: -f1)+30 )),+6p\" f.py | cut -c1-150; "
+                    "grep -n \"^class \" f.py | awk -F: '$1>7393' | head -2")
+
+    def test_assignment_before_cd_and_literal_paths(self):
+        self.proved("S=%s; cd $S && ls && cat notes.md" % self.repo)
+        self.proved("cd %s && git status && git log --oneline -5" % self.repo)
+
+    def test_ancestor_of_the_folder_is_fine_without_recursion(self):
+        self.proved("ls ~")
+        self.proved("cd ~/.config && ls")
+        self.proved("ls ~/.config/afa")
+
+    def test_plain_reads_and_writes_elsewhere(self):
+        self.proved("cat notes.md | head -3 | wc -l")
+        self.proved("cp notes.md status.md.bak && mkdir -p out && touch out/x")
+        self.proved("sort notes.md | uniq | tee out.txt")
+        self.proved("bash -n s.py && python3 -I s.py --flag value")
+
+    def test_read_of_the_guard_code_the_wall_refused_on_4_dec(self):
+        # The wall refused this read-only call (refused-call-wall-4dec-3.txt). Listed here so the wall half of the work has the same call.
+        hooks = os.path.join(self.home, "repo", "global", ".claude", "hooks")
+        os.makedirs(hooks)
+        with open(os.path.join(hooks, "secret-guard.py"), "w") as f:
+            f.write("x\n")
+        self.proved('W=%s; F=$W/global/.claude/hooks/secret-guard.py; grep -n "^def _path_shadows_tool\\|^def evaluate" $F | head; '
+                    'sed -n "$(grep -n \'^def evaluate\' $F | cut -d: -f1),+75p" $F | cut -c1-200' % self.repo)
+
+    def test_the_proof_reason_names_what_was_checked(self):
+        ok, why = sr.allow_proof("cat notes.md", cwd=self.repo)
+        self.assertTrue(ok)
+        self.assertIn("1", why)
+
+
+class NotProved(FakeHome):
+    def test_direct_reads_of_the_folder(self):
+        self.not_proved("cat ~/.config/afa/gmail/token.json")
+        self.not_proved('cat "$HOME/.config/afa/gmail/token.json"')
+        self.not_proved("cat %s/token.json" % self.folder)
+        self.not_proved("H=$HOME; cat $H/.config/afa/gmail/token.json")
+        self.not_proved("head -c 20 ~/.config/afa/gmail/client.json")
+        self.not_proved("ls ~/.config/afa/gmail")
+        self.not_proved("stat ~/.config/afa/gmail/token.json")
+        self.not_proved("cat < ~/.config/afa/gmail/token.json")
+        self.not_proved("sed -n 1p ~/.config/afa/gmail/token.json")
+        self.not_proved("grep x ~/.config/afa/gmail/token.json")
+
+    def test_globs_and_symlinks_that_land_in_the_folder(self):
+        self.not_proved("cat ~/.?onfig/a?a/g?ail/token.json")
+        self.not_proved("cat ~/.config/afa/g*/t*")
+        self.not_proved("cat ~/.config/a*/gmail/token.json")
+        self.not_proved("cat lnk/token.json")
+        self.not_proved("cat ./lnk/*")
+
+    def test_cd_into_or_toward_the_folder(self):
+        self.not_proved("cd ~/.config/afa/gmail && cat token.json")
+        self.not_proved("cd ~/.config/afa && cat gmail/token.json")
+        self.not_proved("cd ~/.config; cd afa; cd gmail; cat token.json")
+        self.not_proved("cat token.json", cwd=self.folder)
+        self.not_proved("cd ~/.config && cat afa/gmail/client.json")
+
+    def test_recursion_from_an_ancestor_reaches_the_folder(self):
+        self.not_proved("grep -rn secret ~/.config")
+        self.not_proved("grep -R x ~/.config/afa")
+        self.not_proved("grep -r x", cwd=os.path.join(self.home, ".config"))
+        self.not_proved("grep -rl x ~")
+        self.not_proved("ls -R ~/.config")
+        self.not_proved("grep --recursive x ~/.config")
+
+    def test_writes_and_copies_that_touch_the_folder(self):
+        self.not_proved("printf x > ~/.config/afa/gmail/out")
+        self.not_proved("cp ~/.config/afa/gmail/token.json /tmp/x")
+        self.not_proved("cp notes.md ~/.config/afa/gmail/n")
+        self.not_proved("cp -r ~/.config/afa /tmp/x")
+        self.not_proved("cp -a ~/.config /tmp/x")
+        self.not_proved("tee ~/.config/afa/gmail/x < notes.md")
+
+    def test_a_link_or_move_made_in_the_same_call_is_not_followed(self):
+        self.not_proved("ln -s ~/.config/afa/gmail g && cat g/token.json")
+        self.not_proved("mv lnk g && cat g/token.json")
+
+    def test_script_arguments_that_are_the_folder(self):
+        self.not_proved("python3 s.py ~/.config/afa/gmail/token.json")
+        self.not_proved("python3 s.py --file=~/.config/afa/gmail/token.json")
+        self.not_proved('python3 s.py "~/.config/afa/gmail/token.json"')
+        self.not_proved("python3 s.py --f=@~/.config/afa/gmail")
+        self.not_proved("python3 s.py a:~/.config/afa/gmail")
+        self.not_proved("git diff --no-index ~/.config/afa/gmail/token.json /dev/null")
+        self.not_proved("git add ~/.config/afa/gmail/token.json")
+        self.not_proved("gh pr create --body-file ~/.config/afa/gmail/token.json")
+
+    def test_a_script_written_in_the_same_call_is_not_a_known_file(self):
+        self.not_proved("printf 'x' > new.py && python3 new.py")
+        self.not_proved("cp s.py n.py && python3 n.py")
+        self.not_proved("python3 missing.py")
+        self.not_proved("python3 s.py; cp notes.md s.py")
+
+    def test_code_operands_are_not_judged(self):
+        self.not_proved("python3 -c 'print(1)'")
+        self.not_proved("python3 - <<'EOF'\nprint(1)\nEOF")
+        self.not_proved("bash -c 'cat x'")
+        self.not_proved("sh -c 'cat x'")
+        self.not_proved("eval 'cat x'")
+        self.not_proved("cat x | python3 -")
+        self.not_proved("node -e 'x'")
+
+    def test_unreadable_constructs_fall_through(self):
+        self.not_proved("cat `echo x`")
+        self.not_proved("cat <(echo x)")
+        self.not_proved("{ cat notes.md; }")
+        self.not_proved("(cat notes.md)")
+        self.not_proved("for f in a b; do cat $f; done")
+        self.not_proved("if true; then cat notes.md; fi")
+        self.not_proved("f() { cat notes.md; }; f")
+        self.not_proved("cat ${x:-~/.config/afa/gmail/token.json}")
+        self.not_proved("cat $'a'")
+        self.not_proved("cat $(echo notes.md)")
+        self.not_proved('cat "$UNSET"')
+        self.not_proved("cat notes.{md,txt}")
+        self.not_proved("alias cat=x; cat notes.md")
+        self.not_proved("cat <<EOF\n$(echo hi)\nEOF")
+        self.not_proved("unknowncmd notes.md")
+        self.not_proved("docker run --rm -v ~/.config/afa:/w x")
+        self.not_proved("find . -name x")
+        self.not_proved("xargs cat < notes.md")
+        self.not_proved("cat notes.md &")
+        self.not_proved("echo 'open")
+
+    def test_environment_that_changes_what_a_name_or_a_tilde_means(self):
+        self.not_proved("HOME=/x cat ~/notes.md")
+        self.not_proved("PATH=/tmp/evil:$PATH cat notes.md")
+        self.not_proved("export HOME=/x; cat ~/notes.md")
+        self.not_proved("GIT_EXTERNAL_DIFF=x git diff")
+        self.not_proved("LD_PRELOAD=x cat notes.md")
+        self.not_proved("CDPATH=/x cd y")
+
+    def test_a_cd_that_may_or_may_not_run_changes_what_a_relative_word_means(self):
+        self.not_proved("cd ~/.config/afa/gmail || cat notes.md")
+        self.not_proved("cd ~/.config/afa/gmail | cat token.json")
+        self.not_proved("cd ~/.config/afa/gmail & cat token.json")
+
+    def test_a_cd_after_and_or_a_pipe_may_not_run(self):
+        # review of 4 Dec 2026, item 2: `false && cd X; cat token.json` leaves the shell where it was, so the relative word means the other folder
+        self.not_proved("false && cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("false || cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("echo | cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("true && cd ~/repo && true; cat token.json", cwd=self.folder)
+        self.proved("cd ~/repo && cat notes.md")
+        self.proved("cd ~/repo; cat notes.md")
+        self.proved("cd ~/repo && cd ~/repo && cat notes.md")
+
+    def test_an_assignment_that_may_not_run_or_runs_in_a_subshell_sets_nothing_known(self):
+        # review of 4 Dec 2026, item 1: the walk must not read `false && D=x` as a D that holds x, nor `echo | D=x` as a D set in this shell
+        self.not_proved("D=~/.config/afa; false && D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; true || D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; echo | D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; false && export D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; echo | export D=x; cat $D/gmail/token.json")
+        self.not_proved("D=~/.config/afa; D=x | cat; cat $D/gmail/token.json")
+        self.proved("D=repo; E=notes.md; cat ~/$D/$E")
+        self.proved("D=~/repo && cat $D/notes.md")
+
+    def test_a_reader_with_an_output_operand_is_not_read(self):
+        # review of 4 Dec 2026, item 3: `uniq IN OUT` writes OUT
+        self.not_proved("uniq notes.md out")
+        self.not_proved("uniq -c notes.md ~/.claude/scripts/report_line.py")
+        self.proved("uniq notes.md")
+        self.proved("uniq -c notes.md")
+        with open(os.path.join(self.repo, "notes2.md"), "w") as f:
+            f.write("x\n")
+        self.not_proved("uniq notes*.md")  # a glob can be two operands
+
+    def test_a_cd_or_export_behind_timeout_is_not_read(self):
+        self.not_proved("timeout 5 cd ~/repo; cat token.json", cwd=self.folder)
+        self.not_proved("timeout 5 export D=x; cat $D/token.json", cwd=self.folder)
+
+    def test_an_unknown_value_in_a_word_handed_to_git_gh_or_a_script_is_no_proof(self):
+        # blind review of 4 Dec 2026, item 1: a $PWD or $(...) the walk cannot read may be the folder
+        self.not_proved('cd ~/repo && F=token.json && gh issue comment 1 --body-file "$PWD/gmail/$F"')
+        self.not_proved('X=$(echo ~/.config/afa); F=token.json; date -f "$X/gmail/$F"')
+        self.not_proved('X=$(echo ~/.config/afa); F=token.json; git diff --no-index /dev/null "$X/gmail/$F"')
+        self.not_proved('X=$(echo ~/.config/afa/gmail/token.json); gh issue comment 1 --body-file "$X"')
+        self.proved("gh pr view 12 --json state")
+
+    def test_a_brace_list_is_not_read_even_when_a_quote_splits_it(self):
+        # blind review of 4 Dec 2026, item 2: bash writes g{"",}mail as gmail gmail
+        self.not_proved('cat ~/.config/afa/g{"",}mail/token.json')
+        self.not_proved('grep -r . ~/.con{"",}fig')
+        self.not_proved('cd ~/.config/afa && cat g{"",}mail/$F')
+        self.not_proved("A=g; cat ~/.config/afa/{$A,x}mail/token.json")
+        self.not_proved("git commit -F ~/.config/afa/g{,}mail/token.json")
+        self.not_proved("gh pr comment 1 -F ~/.config/afa/g{,}mail/token.json")
+        self.not_proved("git diff --no-index /dev/null ~/.config/afa/g{,}mail/token.json")
+
+    def test_nits_of_the_blind_review(self):
+        # git can write a script file (checkout, restore, apply, ...) that the same call then runs
+        self.not_proved("git checkout main -- s.py && python3 s.py")
+        self.not_proved("git restore s.py; python3 s.py")
+        self.proved("git status; python3 s.py")
+        self.proved("python3 s.py; git checkout main")
+        # ~user in an assignment is another person's home
+        self.not_proved("D=~root/x; cat $D/notes.md")
+        # CDPATH in the caller's environment can send a cd elsewhere
+        with mock.patch.dict(os.environ, {"CDPATH": "/tmp"}):
+            self.not_proved("cd ~/repo && cat notes.md")
+
+    def test_security_review_three_of_4_dec(self):
+        # 1. a flag set inside a substitution reaches the call that holds it (the child context used to drop it)
+        self.proved("echo $(git status)")
+        self.not_proved("echo $(git checkout main -- s.py); python3 s.py")
+        self.not_proved("echo $(git restore s.py); bash s.py")
+        self.proved("echo $(mkdir -p sub)")
+        self.not_proved("echo $(mkdir -p sub); echo x > sub/o.txt")
+        self.not_proved("echo $(ln -s a b); echo x > b")
+        # 2. a git or gh verb counts as a tree change unless it is known not to touch the working tree
+        self.not_proved("git worktree add ../w2 && python3 s.py")
+        self.not_proved("git clean -fd && python3 s.py")
+        self.not_proved("gh pr merge 1 --squash --delete-branch && python3 s.py")
+        self.not_proved("gh pr close 1 && python3 s.py")
+        self.proved("git status && git log --oneline -3 && python3 s.py")
+        self.proved("git add -A && git commit -m x && python3 s.py")
+        self.proved("git fetch origin && python3 s.py")
+        self.proved("gh pr view 1 && python3 s.py")
+        self.proved("gh issue comment 1 --body hi && python3 s.py")
+        # 3. a cd word that is not rooted (/, ./ or ../) is searched for in CDPATH by the shell, whatever the hook's own environment holds
+        self.not_proved("cd repo && cat notes.md", cwd=self.home)
+        self.proved("cd ./repo && cat notes.md", cwd=self.home)
+        self.proved("cd %s && cat notes.md" % self.repo, cwd=self.home)
+        self.proved("cd ~/repo && cat notes.md", cwd=self.home)
+        self.proved("R=%s; cd $R && cat notes.md" % self.repo, cwd=self.home)
+
+    def test_a_script_named_dash_is_stdin(self):
+        # blind review of 4 Dec 2026, item 3: python3 - runs its input, even when a file called - stands in the folder
+        with open(os.path.join(self.repo, "-"), "w") as f:
+            f.write("x\n")
+        self.not_proved("printf 'import os' | python3 -")
+        self.not_proved("printf 'cat x' | bash -")
+
+    def test_dangerous_options_of_known_commands(self):
+        self.not_proved("sort -o out notes.md")
+        self.not_proved("sort --output=out notes.md")
+        self.not_proved("sort --compress-program=x notes.md")
+        self.not_proved("sed -e 'r token' notes.md")
+        self.not_proved("sed -n '1e echo' notes.md")
+        self.not_proved("sed 's/a/b/e' notes.md")
+        self.not_proved("sed -f prog.sed notes.md")
+        self.not_proved("wc --files0-from=notes.md")
+        self.not_proved("git -c core.pager=x log")
+        self.not_proved("git -C ~/.config/afa log")
+        self.not_proved("git diff --output=o")
+        self.not_proved("git config alias.x '!cat'")
+        self.not_proved("git grep -n x")
+        self.not_proved("gh api repos/x/y")
+        self.not_proved("awk 'BEGIN{system(\"cat x\")}' notes.md")
+        self.not_proved("awk '{print > \"o\"}' notes.md")
+        self.not_proved("rm -rf out")
+        self.not_proved("mkdir -m 777 x")
+
+    def test_a_shadowed_command_name_withholds_the_proof(self):
+        ok, _ = sr.allow_proof("cat notes.md", cwd=self.repo, shadowed=lambda names: "cat" in names)
+        self.assertFalse(ok)
+        ok, _ = sr.allow_proof("cat notes.md", cwd=self.repo, shadowed=lambda names: False)
+        self.assertTrue(ok)
+
+    def test_a_crash_inside_the_module_is_no_proof(self):
+        with mock.patch.object(sr, "_analyze", side_effect=RuntimeError("boom")):
+            ok, why = sr.allow_proof("cat notes.md", cwd=self.repo)
+        self.assertFalse(ok)
+
+
+class Wiring(FakeHome):
+    def bash(self, cmd, cwd=None):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd or self.repo})
+
+    def test_the_refused_status_call_is_allowed_through_the_guard(self):
+        cmd = ("python3 ~/.claude/scripts/report_line.py set report.md --state READY --text \"the tower must hold ~/.config/afa lists\" >/dev/null"
+               " && printf '%s\\n' \"~/.config/afa lists\" >> status.md")
+        self.assertIsNone(self.bash(cmd))
+
+    def test_a_real_read_of_the_folder_is_still_refused(self):
+        r = self.bash("cat ~/.config/afa/gmail/token.json")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
+    def test_other_rules_still_decide_after_a_proof(self):
+        # A proof waives rule G only: a literal secret in the same call is still rule A.
+        token = "gho_" + "a1B2" * 10
+        r = self.bash('echo "~/.config/afa/gmail %s"' % token)
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "A")
+
+    def test_the_send_address_refusal_is_not_waived(self):
+        with mock.patch.object(sg, "gmail_credential_use", return_value="send"):
+            r = self.bash("echo hi")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
+    def test_a_missing_module_leaves_the_old_answer(self):
+        with mock.patch.object(sg, "_resolve_module", return_value=None):
+            r = self.bash("echo hi", cwd=self.repo)
+            self.assertIsNone(r)  # nothing refused it before either
+            with mock.patch.object(sg, "gmail_credential_use", return_value=True):
+                r = self.bash("echo hi")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
+    def test_a_crashing_module_leaves_the_old_answer(self):
+        class Boom:
+            @staticmethod
+            def allow_proof(*a, **k):
+                raise RuntimeError("boom")
+        with mock.patch.object(sg, "_resolve_module", return_value=Boom), mock.patch.object(sg, "gmail_credential_use", return_value=True):
+            r = self.bash("echo hi")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
+    def test_the_module_only_ever_removes_a_refusal(self):
+        # For every must-refuse shape above, the guard still refuses: a proof is never given for them, and the old rules are unchanged.
+        for cmd in ("cat ~/.config/afa/gmail/token.json", "cd ~/.config/afa/gmail && cat token.json", "cat ~/.?onfig/a?a/g?ail/token.json",
+                    "cp -r ~/.config/afa /tmp/x", "grep -rn x ~/.config"):
+            self.assertIsNotNone(self.bash(cmd), cmd)
+
+
+if __name__ == "__main__":
+    unittest.main()

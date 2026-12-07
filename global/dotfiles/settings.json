@@ -1,0 +1,513 @@
+{
+  "cleanupPeriodDays": 90,
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet",
+    "ENABLE_STOP_REVIEW": "0",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
+    "CLAUDE_CODE_DISABLE_MOUSE_CLICKS": "1",
+    "VERCEL_PLUGIN_TELEMETRY": "off",
+    "CLAUDE_CODE_SHELL_PREFIX": "__HOME__/.claude/scripts/shell_scrub_prefix.sh"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(ls:*)",
+      "Bash(find:*)",
+      "Bash(grep:*)",
+      "Bash(echo:*)",
+      "Bash(cat:*)",
+      "Bash(head:*)",
+      "Bash(wc:*)",
+      "Bash(sort:*)",
+      "Bash(du:*)",
+      "Bash(env:*)",
+      "Bash(source:*)",
+      "Bash(chmod:*)",
+      "Bash(command:*)",
+      "Bash(command -v:*)",
+      "Bash(xargs:*)",
+      "Bash(comm:*)",
+      "Bash(test:*)",
+      "Bash(ln:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git log:*)",
+      "Bash(git config:*)",
+      "Bash(git clone:*)",
+      "Bash(git branch:*)",
+      "Bash(git remote:*)",
+      "Bash(git check-ignore:*)",
+      "Bash(git mv:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(node:*)",
+      "Bash(npm install:*)",
+      "Bash(npm --version:*)",
+      "Bash(npm root:*)",
+      "Bash(pnpm install:*)",
+      "Bash(nvm install:*)",
+      "Bash(npx playwright test:*)",
+      "Bash(python3:*)",
+      "Bash(pip3 install:*)",
+      "Bash(curl:*)",
+      "Bash(gh:*)",
+      "Bash(gh auth status:*)",
+      "Bash(gh repo view:*)",
+      "Bash(gh api:*)",
+      "Bash(docker compose:*)",
+      "Bash(docker ps:*)",
+      "Bash(docker exec:*)",
+      "Bash(docker stats:*)",
+      "Bash(docker cp:*)",
+      "Bash(docker info:*)",
+      "Bash(claude --version:*)",
+      "Bash(claude:*)",
+      "Bash(snap list:*)",
+      "Bash(dpkg:*)",
+      "Bash(sudo apt update:*)",
+      "Bash(sudo apt install:*)",
+      "Bash(gitleaks detect:*)",
+      "Bash(for:*)",
+      "Edit(~/.local/state/muse-jev/request.json)",
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:api.github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:scripthammer.com)",
+      "Bash(python3 -I /usr/local/lib/afa-merge/lane_merge.py *)"
+    ],
+    "deny": [
+      "Read(**/*.p8)",
+      "Read(**/*.pem)",
+      "mcp__claude_ai_Gmail__send_message",
+      "mcp__claude_ai_Gmail__reply",
+      "mcp__claude_ai_Gmail__forward",
+      "Read(//mnt/c/Users/JonPo/AppData/Roaming/OpenClawTray/gateways.json)",
+      "Bash(cat /mnt/c/Users/JonPo/AppData/Roaming/OpenClawTray/gateways.json:*)",
+      "Read(~/.ssh/**)",
+      "Edit(~/.ssh/**)",
+      "Read(~/.config/gh/**)",
+      "Edit(~/.config/gh/**)",
+      "Read(~/.codex/auth.json)",
+      "Edit(~/.codex/auth.json)",
+      "Read(~/.config/*/api-key)",
+      "Edit(~/.config/*/api-key)",
+      "Read(~/.config/*/api-token)",
+      "Edit(~/.config/*/api-token)",
+      "Read(~/.config/typesafe/**)",
+      "Edit(~/.config/typesafe/**)",
+      "Read(~/.config/gcloud/**)",
+      "Edit(~/.config/gcloud/**)",
+      "Read(~/.gemini/antigravity-cli/**)",
+      "Edit(~/.gemini/antigravity-cli/**)",
+      "Read(~/.docker/config.json)",
+      "Edit(~/.docker/config.json)",
+      "Read(~/.aws/**)",
+      "Edit(~/.aws/**)",
+      "Read(//mnt/c/Users/JonPo/.aws/**)",
+      "Edit(//mnt/c/Users/JonPo/.aws/**)",
+      "Read(//mnt/c/Users/JonPo/.ssh/**)",
+      "Edit(//mnt/c/Users/JonPo/.ssh/**)",
+      "Read(//mnt/c/Users/JonPo/AppData/Roaming/OpenClawTray/**)",
+      "Edit(//mnt/c/Users/JonPo/AppData/Roaming/OpenClawTray/**)",
+      "Bash(gh auth token:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git push --force-with-lease:*)",
+      "Bash(gh repo delete:*)",
+      "mcp__claude_ai_Resend__send-email",
+      "mcp__claude_ai_Resend__send-batch-emails",
+      "mcp__claude_ai_Resend__send-broadcast",
+      "mcp__claude_ai_Resend__forward-inbox-thread-email",
+      "mcp__claude_ai_Resend__reply-to-inbox-thread-email",
+      "mcp__claude_ai_Resend__send-inbox-draft",
+      "mcp__claude_ai_PayPal__send_invoice",
+      "mcp__claude_ai_PayPal__send_bulk_invoices"
+    ],
+    "defaultMode": "auto"
+  },
+  "model": "opus",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/roadmap-drift.sh session-start",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/greg-inbox.sh session-start",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/explore-override-drift.sh session-start",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c '(python3 ~/.claude/scripts/usage_ledger.py ingest --quiet >/dev/null 2>&1 &)'",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/muse-drafts.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/roadmap-drift.sh stop",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/greg-inbox.sh stop",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/naked-instruction.sh stop",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/unverified-pending.sh",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/lane-watch-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/bare-reference.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/moment-lines.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/no-ai-wall/no-ai-wall-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Read|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/secret-guard.py"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/nextcloud-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|WebFetch|WebSearch|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/identity-leak-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/own-review-merge-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/sound-gate-guard.py",
+            "timeout": 25
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__claude_ai_Gmail__.*|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test -f ~/.claude/hooks/block-outbound.sh || { echo 'BLOCKED: guard file missing: ~/.claude/hooks/block-outbound.sh. Restore it from a plain terminal before any mail or shell call.' >&2; exit 2; }; bash ~/.claude/hooks/block-outbound.sh",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/list-file-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/report-time-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/ask-card-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "^(Bash|Write|Edit|AskUserQuestion)$|mcp__.*(Gmail__(get_draft|list_drafts|create_draft)|[Cc]alendar.*create_event)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/moment-lines.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/docker-first-guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/muse-drafts.sh prompt",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/context-warn.py"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/moment-lines.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/context-warn.py"
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/output-scrubber.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/scrub-session-log.sh",
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/precompact-keep.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/output-scrubber.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "bash ~/.claude/statusline-command.sh"
+  },
+  "enabledPlugins": {
+    "claude-md-management@claude-plugins-official": true,
+    "hookify@claude-plugins-official": true,
+    "frontend-design@claude-plugins-official": true,
+    "code-review@claude-plugins-official": true,
+    "security-guidance@claude-plugins-official": true,
+    "feature-dev@claude-plugins-official": true,
+    "superpowers@claude-plugins-official": true,
+    "claude-code-setup@claude-plugins-official": true,
+    "supabase@claude-plugins-official": true,
+    "coderabbit@claude-plugins-official": true,
+    "deep-plan@piercelamb-plugins": true,
+    "deep-project@piercelamb-plugins": true,
+    "deep-implement@piercelamb-plugins": true,
+    "creative-writing-skills@creative-writing-skills": true,
+    "creative-writing@grey-haven-plugins": true,
+    "typescript-lsp@claude-plugins-official": true,
+    "pyright-lsp@claude-plugins-official": true,
+    "afa-mods@afa-mods": true,
+    "vercel-plugin@vercel": true
+  },
+  "extraKnownMarketplaces": {
+    "afa-mods": {
+      "source": {
+        "source": "directory",
+        "path": "/home/TurtleWolfe/repos/Claude_Commandz"
+      }
+    },
+    "vercel": {
+      "source": {
+        "source": "github",
+        "repo": "vercel/vercel-plugin"
+      }
+    }
+  },
+  "alwaysThinkingEnabled": true,
+  "effortLevel": "xhigh",
+  "autoCompactWindow": 400000,
+  "modelSettings": {
+    "claude-opus-5": {
+      "effortLevel": "xhigh"
+    },
+    "claude-fable-5-1": {
+      "effortLevel": "xhigh"
+    },
+    "claude-opus-5-5": {
+      "effortLevel": "xhigh"
+    }
+  },
+  "tui": "fullscreen",
+  "skipDangerousModePermissionPrompt": true,
+  "skipWorkflowUsageWarning": true,
+  "theme": "dark-daltonized",
+  "remoteControlAtStartup": false,
+  "skipAutoPermissionPrompt": true,
+  "idleCompaction": false,
+  "switchModelsOnFlag": true,
+  "agentPushNotifEnabled": true
+}

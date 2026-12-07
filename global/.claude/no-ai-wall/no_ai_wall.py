@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""The no-AI wall's hook check: layer 3 of three (review of 6 Dec 2026, point 8; Jonathan's "yes" the same day).
+
+The co-op's rule (4 Nov 2026): members' personal data goes only to a model we run. One private list of paths says which data:
+
+  ~/.config/afa/no-ai-paths.txt     one path or glob per line. `*` stays inside one path segment, `**` crosses segments,
+                                    `?` is one character, `~/` is the home folder. A match covers everything under it.
+                                    Blank lines and lines starting with # are ignored.
+
+Three layers keep it, each with one job:
+  1. contents, by the kernel: install_wall_lock.py writes root-owned managed settings with the Bash sandbox on and every listed path in
+     sandbox.filesystem.denyRead, plus Read and Edit deny rules for the file tools. No command shape gets a listed file's bytes out of Bash.
+  2. tamper, by the kernel: the wall's files, the managed settings and the root copy of the list are root-owned.
+  3. this module: early, plain refusals for the cases a person would name, and the tools the sandbox does not cover. It refuses only:
+       W1  a working folder on the list                     W5  a docker mount or build folder that holds a listed path
+       W2  a file tool on a listed path                     W6  an MCP or other tool argument naming a listed path
+       W3  a Grep whose walk reaches a listed folder        W0  the list exists but cannot be read
+       W4  a Bash word that resolves to a listed path       W9  the check itself crashed (no-ai-wall-guard.py)
+     It never refuses a mention of the wall, the list or settings, a command it cannot parse, a cd it cannot follow, a variable it does
+     not know, a names-only listing (ls, du, stat, find without -exec), or a read of the wall's source. Those go to the kernel.
+     Until the kernel lock is installed (kernel_locked() is False) two more rules stand in for it, and step aside by themselves after:
+       W7  a recursive search or pack (grep -r, rg, tar, zip -r, rsync, cp -r) whose root holds a listed folder
+       W8  a write, move or delete of the wall's folder, the list or a home settings file
+Each refusal names its rule id and the word that matched, and the list position ("entry N"), never the listed path.
+One log line per refusal: time, tool, "<rule> entry N", command shape (program names from a fixed set, flags, operand classes).
+
+Where the list is read from: the root copy /etc/claude-code/afa-no-ai-paths.txt when it exists (the installer writes it; a session can't
+move it). When that copy is root-only (the "private names" install), the hook reads the Read deny rules of the managed settings instead.
+With no root copy, the user's list (NO_AI_PATHS_FILE for tests). A missing list means the wall is off (one warning line per run). A list
+that exists but cannot be read fails closed.
+
+Command line (used by no_ai_wall.sh and lane.sh):
+  no_ai_wall.py status                       counts only, and whether the kernel lock is on
+  no_ai_wall.py check-path [--cwd D] P...    exit 0 = none listed, 3 = one is listed (or the list is unreadable)
+  no_ai_wall.py check-text FILE              exit 3 when the text names a listed path
+  no_ai_wall.py shapes                       counts of refusals by rule, tool and shape (no text, no paths)
+Environment overrides (tests): NO_AI_PATHS_FILE (only when no root copy exists), NO_AI_REFUSAL_LOG.
+"""
+import datetime
+import glob as _glob
+import json
+import os
+import re
+import shlex
+import stat
+import sys
+
+UNREADABLE = "(unreadable no-AI list)"
+GLOB_CHARS = set("*?[")
+WALL_FOLDER = "no-ai-wall"
+_WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_resolve.py", "wall_cleanup.py")
+# Fixed places a session cannot move (nothing here reads the environment). Tests set the module attributes.
+LOCKED_DIR = "/usr/local/lib/afa-wall"
+MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
+ROOT_LIST = "/etc/claude-code/afa-no-ai-paths.txt"
+LOCK_OWNER_UID = 0
+LOCK_TRUST_ROOT = "/"
+_warned = set()
+_lock_cache = {}
+
+
+def home():
+    return os.environ.get("HOME") or os.path.expanduser("~")
+
+
+def user_list():
+    return os.environ.get("NO_AI_PATHS_FILE") or os.path.join(home(), ".config", "afa", "no-ai-paths.txt")
+
+
+def paths_file():
+    return ROOT_LIST if os.path.lexists(ROOT_LIST) else user_list()
+
+
+def refusal_log():
+    return os.environ.get("NO_AI_REFUSAL_LOG") or os.path.join(home(), ".claude", "state", "no-ai-refusals.log")
+
+
+def wall_dir():
+    return LOCKED_DIR if os.path.isdir(LOCKED_DIR) else os.path.join(home(), ".claude", WALL_FOLDER)
+
+
+def warn_missing(which, path, stream=None):
+    """One warning line per run for a missing list. The file's name is not private, only its contents."""
+    if which in _warned or os.environ.get("NO_AI_QUIET"):
+        return
+    _warned.add(which)
+    (stream or sys.stderr).write("no-ai wall: %s is missing, so the wall is off for it\n" % path)
+
+
+# ---- the kernel lock: is layer 1 in force? ----------------------------------------------------------------------------
+
+def _owner_only(path, want_dir=False, want_file=False):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != LOCK_OWNER_UID or st.st_mode & 0o022:
+        return False
+    return not (want_dir and not stat.S_ISDIR(st.st_mode)) and not (want_file and not stat.S_ISREG(st.st_mode))
+
+
+def _chain_locked(path):
+    """path and every folder above it, up to LOCK_TRUST_ROOT, owned by LOCK_OWNER_UID with no group or other write, no symlink."""
+    p, top = os.path.abspath(path), os.path.abspath(LOCK_TRUST_ROOT)
+    if os.path.realpath(p) != p:
+        return False
+    while True:
+        if not _owner_only(p, want_dir=True):
+            return False
+        if p == top or os.path.dirname(p) == p:
+            return True
+        p = os.path.dirname(p)
+
+
+def managed():
+    """The managed settings as a dict when the file is owner-only in an owner-only chain, else None."""
+    try:
+        if not (_chain_locked(os.path.dirname(MANAGED_SETTINGS)) and _owner_only(MANAGED_SETTINGS, want_file=True)):
+            return None
+        with open(MANAGED_SETTINGS, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        return cfg if isinstance(cfg, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def home_tamper_places():
+    """The session-owned files W8 stands guard over until the kernel does: the wall's home folder, the list and the two home settings files."""
+    h = home()
+    return [os.path.join(h, ".claude", WALL_FOLDER), os.path.join(h, ".config", "afa", "no-ai-paths.txt"),
+            os.path.join(h, ".claude", "settings.json"), os.path.join(h, ".claude", "settings.local.json")]
+
+
+def kernel_locked():
+    """True only with proof that layers 1 and 2 hold: the managed settings (owner-only, in an owner-only chain) turn the Bash sandbox on with no
+    way out (enabled, failIfUnavailable, no unsandboxed retry, filesystem on, a denyRead list), the wall's lib folder is owner-only, and every
+    place W8 guards is in sandbox.filesystem.denyWrite and has an Edit deny rule. Any doubt gives False and W7 and W8 stay on."""
+    key = (MANAGED_SETTINGS, home())
+    if key not in _lock_cache:
+        cfg = managed() or {}
+        sb = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), dict) else {}
+        fs = sb.get("filesystem") if isinstance(sb.get("filesystem"), dict) else {}
+        perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+        deny = [r for r in perms.get("deny") or [] if isinstance(r, str)]
+        dw = [p for p in fs.get("denyWrite") or [] if isinstance(p, str)] if isinstance(fs.get("denyWrite"), list) else []
+        covered = all(p in dw and ("Edit(/%s)" % p in deny or "Edit(/%s/**)" % p in deny) for p in home_tamper_places())
+        # every entry of the list the wall reads now must be in denyRead: a line added after the install leaves W7 and W8 on until it is re-run
+        dr = [p for p in fs.get("denyRead") or [] if isinstance(p, str)] if isinstance(fs.get("denyRead"), list) else []
+        pl = load_paths()
+        covered = covered and pl.status == "ok" and all(v in dr for e in pl.entries for v in e.variants)
+        try:
+            lib = os.path.isdir(LOCKED_DIR) and _chain_locked(LOCKED_DIR)
+        except OSError:
+            lib = False
+        _lock_cache[key] = bool(sb.get("enabled") is True and sb.get("failIfUnavailable") is True and sb.get("allowUnsandboxedCommands") is False
+                                and fs.get("disabled") is not True and isinstance(fs.get("denyRead"), list) and fs.get("denyRead") and covered and lib)
+    return _lock_cache[key]
+
+
+# ---- the list ---------------------------------------------------------------------------------------------------------
+
+_HOME_VAR = re.compile(r"\$\{HOME\}|\$HOME(?![A-Za-z0-9_])")
+
+
+def expand(path, base=None):
+    """~ and $HOME expanded, made absolute against base (default: the current folder), dots collapsed. No symlink resolution."""
+    p = _HOME_VAR.sub(lambda m: home(), path.strip())
+    if p == "~" or p.startswith("~/"):
+        p = home() + p[1:]
+    if "$" in p:
+        p = os.path.expandvars(p)
+    if not os.path.isabs(p):
+        p = os.path.join(base or os.getcwd(), p)
+    p = os.path.normpath(p)
+    return "/" + p.lstrip("/") if p.startswith("//") else p
+
+
+def _segment_regex(seg):
+    out, i = [], 0
+    while i < len(seg):
+        if seg[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+            continue
+        out.append({"*": "[^/]*", "?": "[^/]"}.get(seg[i], re.escape(seg[i])))
+        i += 1
+    return "".join(out)
+
+
+def _is_mnt(path):
+    return path[:5].lower() == "/mnt/"
+
+
+def _flags(pattern):
+    """Windows drives under /mnt/ ignore case (drvfs)."""
+    return re.DOTALL | (re.IGNORECASE if _is_mnt(pattern) else 0)
+
+
+def _resolved_pattern(pattern):
+    """The pattern with its leading literal segments run through realpath, so a listed folder reached by a symlinked parent still matches."""
+    segs = pattern.split("/")
+    lit = []
+    for s in segs[1:]:
+        if any(ch in GLOB_CHARS for ch in s):
+            break
+        lit.append(s)
+    if not lit:
+        return pattern
+    rest = segs[1 + len(lit):]
+    return os.path.normpath(os.path.realpath("/" + "/".join(lit)) + ("/" + "/".join(rest) if rest else ""))
+
+
+class Entry:
+    def __init__(self, raw):
+        self.raw = raw
+        self.pattern = expand(raw, "/")
+        self.variants = [self.pattern]
+        res = _resolved_pattern(self.pattern)
+        if res != self.pattern:
+            self.variants.append(res)
+        self.regexes = [re.compile(r"/" + "/".join(_segment_regex(s) for s in v.split("/") if s) + r"(?:/.*)?\Z", _flags(v))
+                        for v in self.variants]
+        self.segre = [[re.compile(_segment_regex(s), _flags(v)) for s in v.split("/") if s] for v in self.variants]
+
+    def covers(self, path):
+        return any(rx.match(path) for rx in self.regexes)
+
+    def inside(self, root):
+        """True when this entry lies at or below root."""
+        rs = [s for s in root.split("/") if s]
+        return any(len(rs) <= len(sv) and all(sv[i].fullmatch(rs[i]) for i in range(len(rs))) for sv in self.segre)
+
+
+class PathList:
+    def __init__(self, entries=(), status="ok", reason="", source="user"):
+        self.entries, self.status, self.reason, self.source = list(entries), status, reason, source
+
+    @property
+    def on(self):
+        return self.status != "missing"
+
+    def _candidates(self, path, cwd=None):
+        p = expand(path, cwd)
+        try:
+            r = os.path.realpath(p)
+        except (OSError, ValueError):
+            r = p
+        return [p] if r == p else [p, r]
+
+    def match(self, path, cwd=None):
+        """The listed entry (as written) that covers path, UNREADABLE when the list is unreadable, else None."""
+        if self.status == "bad":
+            return UNREADABLE
+        if not self.entries or not path:
+            return None
+        for c in self._candidates(path, cwd):
+            for e in self.entries:
+                if e.covers(c):
+                    return e.raw
+        return None
+
+    def contains(self, root, cwd=None):
+        """The listed entry at or under root (a walk from root would reach it), else None."""
+        if self.status == "bad":
+            return UNREADABLE
+        if not self.entries or not root:
+            return None
+        for c in self._candidates(root, cwd):
+            for e in self.entries:
+                if e.inside(c):
+                    return e.raw
+        return None
+
+    def index_of(self, raw):
+        return next((i for i, e in enumerate(self.entries, 1) if e.raw == raw), 0)
+
+
+def _read(path):
+    """-> (text, status): ok, missing, or bad (exists but is not a readable regular UTF-8 file)."""
+    try:
+        if not os.path.lexists(path):
+            return "", "missing"
+        if not os.path.isfile(path):
+            return "", "bad"
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        return ("", "bad") if b"\0" in raw else (raw.decode("utf-8"), "ok")
+    except (OSError, UnicodeDecodeError):
+        return "", "bad"
+
+
+def _parse(lines, source):
+    entries = []
+    for n, line in enumerate(lines, 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if any(ord(ch) < 32 for ch in s) or not (s.startswith("/") or s == "~" or s.startswith("~/") or s.startswith("$HOME/")):
+            return PathList(status="bad", reason="line %d is not an absolute or ~/ path" % n, source=source)
+        try:
+            entries.append(Entry(s))
+        except re.error:
+            return PathList(status="bad", reason="line %d does not parse" % n, source=source)
+    return PathList(entries, source=source)
+
+
+def _managed_entries():
+    """The paths of the managed Read deny rules ("Read(//abs/path/**)"): the list as the installer wrote it, for a root-only copy."""
+    cfg = managed()
+    if cfg is None:
+        return None
+    perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+    out = []
+    for rule in perms.get("deny") or []:
+        m = re.fullmatch(r"Read\(/(/.+?)(?:/\*\*)?\)", rule) if isinstance(rule, str) else None
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def load_paths(path=None):
+    if path is None and os.path.lexists(ROOT_LIST):
+        try:
+            mine = _owner_only(ROOT_LIST, want_file=True)
+        except OSError:
+            mine = False
+        if not mine:
+            return PathList(status="bad", reason="the root copy of the list is not owned by root", source="root")
+        if os.access(ROOT_LIST, os.R_OK):
+            text, st = _read(ROOT_LIST)
+            return _parse(text.splitlines(), "root") if st == "ok" else PathList(status="bad", reason="root copy is %s" % st, source="root")
+        ents = _managed_entries()
+        if ents is None:
+            return PathList(status="bad", reason="the root copy is private and the managed settings cannot be read", source="managed")
+        return _parse(ents, "managed")
+    path = path or user_list()
+    text, st = _read(path)
+    return _parse(text.splitlines(), "user") if st == "ok" else PathList(status=st, reason="file is %s" % st)
+
+
+def wall_on():
+    return load_paths().on
+
+
+# ---- paths named in free text (lane prompts, MCP arguments, inline code) ----------------------------------------------
+
+_PATH_IN_TEXT = re.compile(r"""(?<![\w.:-])(?:~|\$HOME|\$\{HOME\})?/[^\s'"`;|&<>()\[\]{},]+""")
+_QUOTED = re.compile(r"""(['"])([^'"\n]*?/[^'"\n]*?)\1""")
+
+
+def text_paths(text):
+    return [m.group(0) for m in _PATH_IN_TEXT.finditer(text or "")]
+
+
+def text_names_listed_path(text, paths):
+    """The listed entry that free text names, by a path-looking token or by a literal entry; else None."""
+    if paths.status == "bad":
+        return UNREADABLE
+    for tok in text_paths(text):
+        hit = paths.match(tok.rstrip(".:"), "/")
+        if hit:
+            return hit
+    for e in paths.entries:
+        for form in {e.raw, e.pattern}:
+            if form and not any(ch in GLOB_CHARS for ch in form) and form.rstrip("/") in (text or ""):
+                return e.raw
+    return None
+
+
+# ---- reading a shell command ------------------------------------------------------------------------------------------
+
+_OPS = "();<>|&\n"
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+_VAR = re.compile(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)")
+NAMES_ONLY = {"ls", "du", "stat", "realpath", "readlink", "basename", "dirname", "test", "[", "[[", "echo", "printf", "cd", "pushd", "mkdir",
+              "true", "false", "which", "type", "pwd"}
+FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-delete"}
+WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "command", "builtin", "exec", "stdbuf", "ionice", "timeout", "xargs", "doas", "chrt", "taskset"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "su"}
+CODE_FLAGS = {"python": "-c", "node": "-e", "nodejs": "-e", "perl": "-e", "ruby": "-e", "php": "-r", "deno": "eval", "bun": "-e"}
+RECURSIVE_ALWAYS = {"rg", "ag", "ack", "ripgrep", "rsync"}
+WRITERS = {"rm", "rmdir", "unlink", "shred", "truncate", "touch", "chmod", "chown", "chgrp", "chattr", "ln", "mv", "tee"}
+
+
+class Unknown(Exception):
+    pass
+
+
+def strip_heredocs(text):
+    """Heredoc bodies are data: their lines are dropped before the command is read, never scanned."""
+    out, waiting = [], []
+    for line in text.split("\n"):
+        if waiting:
+            word, dash = waiting[0]
+            if (line.lstrip("\t") if dash else line) == word:
+                waiting.pop(0)
+            continue
+        out.append(line)
+        waiting.extend((m.group(3), bool(m.group(1))) for m in _HEREDOC.finditer(line))
+    return "\n".join(out)
+
+
+def tokens(text):
+    """Shell words and operator runs. Raises ValueError when the quotes do not close (the caller then allows: the kernel decides)."""
+    lx = shlex.shlex(strip_heredocs(str(text)).replace("\\\n", ""), posix=True, punctuation_chars=_OPS)
+    lx.whitespace, lx.whitespace_split, lx.commenters = " \t\r", True, ""
+    return list(lx)
+
+
+def _is_op(tok):
+    return bool(tok) and all(c in _OPS for c in tok)
+
+
+def _is_redirect(tok):
+    return _is_op(tok) and ("<" in tok or ">" in tok) and not set(tok) - set("<>&")
+
+
+def simple_commands(toks):
+    """-> [(words, opens, closes)]: each simple command's words (redirection operators kept), with the subshell parens around it."""
+    out, cmd, skip = [], [], False
+    for tok in toks:
+        if _is_op(tok) and not _is_redirect(tok):
+            if cmd:
+                out.append(cmd)
+            out.append(tok)
+            cmd, skip = [], skip and "\n" not in tok
+            continue
+        if skip:
+            continue
+        if tok.startswith("#") and (not cmd or not _is_redirect(cmd[-1])):
+            skip = True
+            continue
+        cmd.append(tok)
+    if cmd:
+        out.append(cmd)
+    return out
+
+
+class Shell:
+    """Reads one Bash command the way the wall needs: which words name a path, after cd, ~, $HOME, $PWD and plain NAME=value."""
+
+    def __init__(self, paths, cwd, locked, depth=0):
+        self.paths, self.cwd, self.locked, self.depth = paths, cwd, locked, depth
+        self.vars = {}
+
+    # -- words to paths --
+    def word(self, w):
+        if "`" in w:
+            return None
+        if w == "~" or w.startswith("~/"):
+            w = home() + w[1:]
+        elif w.startswith("~"):
+            return None
+
+        def sub(m):
+            name = m.group(1) or m.group(2)
+            if name == "HOME":
+                return home()
+            if name == "PWD" and self.cwd:
+                return self.cwd
+            if self.vars.get(name) is not None:
+                return self.vars[name]
+            raise Unknown(name)
+        try:
+            w = _VAR.sub(sub, w)
+        except Unknown:
+            return None
+        return None if "$" in w else w
+
+    def path(self, w):
+        w = self.word(w)
+        if not w:
+            return None
+        if not w.startswith("/"):
+            if not self.cwd:
+                return None
+            w = os.path.join(self.cwd, w)
+        w = os.path.normpath(w)
+        return "/" + w.lstrip("/") if w.startswith("//") else w
+
+    def hit(self, w):
+        """The listed entry a typed word names: the word itself, its =/: pieces, or what its wildcard expands to."""
+        pieces = [w] if re.search(r"\s", w) else [w] + [p for p in re.split(r"[=:@]", w) if p and p != w]
+        for piece in pieces:
+            p = self.path(piece)
+            if not p or (re.search(r"\s", piece) and not os.path.lexists(p)):
+                continue
+            if any(ch in GLOB_CHARS for ch in p):
+                for n, g in enumerate(_glob.iglob(p)):
+                    h = self.paths.match(g)
+                    if h:
+                        return h
+                    if n > 256:  # too many to look at: judge the wildcard's fixed leading folder instead
+                        lead = p[:min(p.index(ch) for ch in GLOB_CHARS if ch in p)].rsplit("/", 1)[0] or "/"
+                        h = self.paths.match(lead) or self.paths.contains(lead)
+                        if h:
+                            return h
+                        break
+                continue
+            h = self.paths.match(p)
+            if h:
+                return h
+        return None
+
+    # -- the walk --
+    def scan(self, text):
+        try:
+            parts = simple_commands(tokens(text))
+        except ValueError:
+            return None
+        stack = []
+        for part in parts:
+            if isinstance(part, str):
+                for ch in part:
+                    if ch == "(":
+                        stack.append((self.cwd, dict(self.vars)))
+                    elif ch == ")" and stack:
+                        self.cwd, self.vars = stack.pop()
+                continue
+            v = self.command(part)
+            if v:
+                return v
+        return None
+
+    def command(self, words):
+        i = 0
+        while i < len(words) and _ASSIGN.match(words[i]):
+            name, val = words[i].split("=", 1)
+            self.vars[name] = self.word(val)
+            i += 1
+        words = words[i:]
+        while words and os.path.basename(words[0]) in WRAPPERS:
+            words = words[1:]
+            while words and (words[0].startswith("-") or _ASSIGN.match(words[0]) or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
+                words = words[1:]
+        if not words:
+            return None
+        prog = os.path.basename(self.word(words[0]) or words[0])
+        args = words[1:]
+        plain = [a for a in args if not _is_redirect(a)]
+        if prog in ("cd", "pushd"):
+            ops = [a for a in plain if not a.startswith("-") or a == "-"]
+            self.cwd = home() if not ops else (None if ops[0] == "-" else self.path(ops[0]))
+            return None
+        if prog == "popd":
+            self.cwd = None
+            return None
+        if prog in ("export", "declare", "local", "readonly", "typeset"):
+            for a in plain:
+                if _ASSIGN.match(a):
+                    name, val = a.split("=", 1)
+                    self.vars[name] = self.word(val)
+            return None
+        if prog in ("for", "read", "select"):
+            for a in plain:
+                if re.fullmatch(r"[A-Za-z_]\w*", a):
+                    self.vars[a] = None
+            return None
+        v = self.code_strings(prog, plain)
+        if v:
+            return v
+        for n, w in enumerate(plain if prog in ("docker", "podman") else words):
+            if prog in ("docker", "podman") or os.path.basename(w) in ("docker", "podman"):  # also behind a wrapper script's "--"
+                v = self.docker(plain if prog in ("docker", "podman") else words[n + 1:])
+                if v:
+                    return v
+                break
+        if not self.locked:
+            v = self.bridge(prog, words, plain)
+            if v:
+                return v
+        if prog in NAMES_ONLY or (prog in ("find", "tree") and not FIND_RUNS & set(plain)):
+            return None
+        for w in ([words[0]] if "/" in words[0] else []) + [a for a in args if not _is_redirect(a)]:
+            h = self.hit(w)
+            if h:
+                return ("W4", w, h)
+        return None
+
+    def code_strings(self, prog, args):
+        """A shell's -c text is read as a command; another language's -c/-e text is searched for quoted or absolute paths."""
+        if self.depth > 3:
+            return None
+        code = None
+        base = re.sub(r"[\d.]+$", "", prog)
+        if prog in SHELLS:
+            for n, a in enumerate(args[:-1]):
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a):
+                    code = args[n + 1]
+                    break
+        elif prog == "eval":
+            code = " ".join(args)
+        elif prog == "tmux" and any(a in ("send-keys", "send") for a in args):
+            rest = args[args.index("send-keys" if "send-keys" in args else "send") + 1:]
+            while rest and rest[0].startswith("-"):
+                rest = rest[2:] if rest[0] in ("-t", "-N") else rest[1:]
+            sub = Shell(self.paths, None, self.locked, self.depth + 1)
+            return sub.scan(" ".join(a for a in rest if a not in ("Enter", "C-m")))
+        if code is not None:
+            sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
+            sub.vars = dict(self.vars)
+            return sub.scan(code)
+        flag = CODE_FLAGS.get(base)
+        if flag and flag in args[:-1]:
+            text = args[args.index(flag) + 1]
+            for found in text_paths(text) + [m.group(2) for m in _QUOTED.finditer(text)]:
+                p = self.path(found.rstrip(".:,"))
+                h = p and self.paths.match(p)
+                if h:
+                    return ("W4", found, h)
+        return None
+
+    def docker(self, args):
+        """W5: a bind mount source, or a build folder, that is listed or holds a listed folder. Docker runs outside the sandbox."""
+        srcs = []
+        for n, a in enumerate(args):
+            nxt = args[n + 1] if n + 1 < len(args) else ""
+            short = re.fullmatch(r"-([A-Za-z]*)v(.*)", a)  # -v, -itv (flags run together) and -v/x:/y all carry a volume
+            if a in ("--volume", "--mount"):
+                val = nxt
+            elif re.match(r"--(volume|mount)=", a):
+                val = a.split("=", 1)[1]
+            elif short:
+                val = short.group(2).lstrip("=") or nxt
+            else:
+                val = None
+            if val is None:
+                continue
+            if a.startswith("--mount"):
+                kv = {k.strip().lower(): v.strip().strip("\"'") for k, v in (p.split("=", 1) for p in val.split(",") if "=" in p)}
+                val = kv.get("source") or kv.get("src") or ""
+            else:
+                val = val.split(":")[0]
+            srcs.append(val)
+        sub = list(args)
+        while sub and sub[0].startswith("-"):  # docker's own options come before the subcommand: -D, --context X, -H X, --host=X ...
+            sub = sub[2:] if sub[0] in ("-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey") else sub[1:]
+        host_side = []
+        if sub[:1] == ["cp"] or sub[:2] == ["container", "cp"]:  # docker cp: the host side of a copy in or out, relative paths included
+            ops = sub[2:] if sub[0] == "container" else sub[1:]
+            host_side = [a for a in ops if not a.startswith("-") and not re.match(r"[\w.-]+:", a)]
+        if sub[:1] == ["build"] or sub[:2] == ["buildx", "build"] or sub[:2] == ["image", "build"]:
+            ops = [a for n, a in enumerate(sub) if not a.startswith("-") and not (n and sub[n - 1] in ("-t", "-f", "--tag", "--file", "--build-arg", "--target", "--platform"))]
+            if ops and "://" not in ops[-1] and ops[-1] != "-":
+                host_side.append(ops[-1])
+        for s in srcs + host_side:
+            if not s or (s not in host_side and not s.startswith(("/", "~", "$", "."))):
+                continue
+            p = self.path(s)
+            h = p and (self.paths.match(p) or self.paths.contains(p))
+            if h:
+                return ("W5", s, h)
+        return None
+
+    def bridge(self, prog, words, plain):
+        """W7 and W8: what the kernel does once it is locked, done by reading the command until then."""
+        flags = [a for a in plain if a.startswith("-") and a != "-"]
+        ops = [a for a in plain if not a.startswith("-") or a == "-"]
+        rec = (prog in RECURSIVE_ALWAYS
+               or (prog in ("grep", "egrep", "fgrep", "zgrep") and any(re.match(r"-[A-Za-z]*[rR]", f) or f.startswith(("--recursive", "--dereference-recursive", "--directories=recurse")) for f in flags))
+               or (prog == "tar" and (any(re.match(r"-[A-Za-z]*c|--create", f) for f in flags) or (ops and re.fullmatch(r"[A-Za-z]*c[A-Za-z]*", ops[0]))))
+               or (prog in ("cp", "scp", "zip") and any(re.match(r"-[A-Za-z]*[rRa]", f) or f == "--recursive" for f in flags))
+               or (prog == "find" and FIND_RUNS & set(plain)) or (prog in ("7z", "7za") and ops[:1] == ["a"]))
+        if rec:
+            roots = [a for a in ops if a != "-"]
+            if prog in ("grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "ripgrep"):
+                roots = roots[1:] or (["."] if self.cwd else [])  # the first word is the pattern; no folder means the working folder
+            for r in roots:
+                p = self.path(r)
+                h = p and self.paths.contains(p)
+                if h:
+                    return ("W7", r, h)
+        targets = []
+        for n, w in enumerate(words[:-1]):
+            if _is_redirect(w) and ">" in w:
+                targets.append((words[n + 1], False))
+        if prog in WRITERS:
+            targets += [(a, prog in ("rm", "mv", "chmod", "chown", "chgrp", "chattr")) for a in ops]
+        elif prog in ("cp", "install", "rsync") and ops:
+            targets.append((ops[-1], False))
+        elif prog in ("sed", "perl") and any(f.startswith(("-i", "--in-place")) or re.fullmatch(r"-[a-z]*i[a-z]*", f) for f in flags):
+            targets += [(a, False) for a in ops]
+        elif prog == "dd":
+            targets += [(a[3:], False) for a in plain if a.startswith("of=")]
+        for t, above in targets:
+            p = self.path(t)
+            g = p and guarded(p, above)
+            if g:
+                return ("W8", t, g)
+        return None
+
+
+def guarded(p, above=False):
+    """The wall's folder, the list or a home settings file that p is (or, with above, holds); else None."""
+    places = home_tamper_places() + [user_list(), LOCKED_DIR, os.path.dirname(MANAGED_SETTINGS)]
+    for c in {p, os.path.realpath(p)}:
+        for g in places:
+            if c == g or c.startswith(g + "/") or (above and g.startswith(c.rstrip("/") + "/")):
+                return g
+    return None
+
+
+# ---- the hook's decision ----------------------------------------------------------------------------------------------
+
+FILE_TOOLS = {"Read": "file_path", "Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
+              "NotebookRead": "notebook_path"}
+WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+TALK_TOOLS = {"Agent", "Task", "SendMessage", "ExitPlanMode", "EnterPlanMode", "TodoWrite", "AskUserQuestion", "Skill", "ToolSearch", "WebSearch",
+              "WebFetch", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskStop", "TaskOutput", "BashOutput", "KillShell", "ListAgents",
+              "ReportFindings", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "PushNotification", "Workflow", "EnterWorktree",
+              "ExitWorktree", "LSP", "DesignSync", "Glob", "LS"}
+TAIL = " If this refusal is wrong, write BLOCKED with these words; never route around it."
+
+
+def _q(word):
+    w = str(word).replace("\n", " ")
+    return '"%s"' % (w if len(w) <= 120 else w[:117] + "...")
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
+
+
+def decide(payload, paths=None):
+    """-> None to allow, else (rule, word, entry) where entry is the list line as written (never shown)."""
+    paths = paths or load_paths()
+    if not paths.on:
+        return None
+    tool = payload.get("tool_name") or ""
+    ti = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    cwd = payload.get("cwd") or os.getcwd()
+    if tool in TALK_TOOLS:
+        return None
+    if paths.status == "bad":
+        return ("W0", paths.reason, UNREADABLE)
+    h = paths.match(cwd)
+    if h:
+        return ("W1", cwd, h)
+    if tool in FILE_TOOLS:
+        p = ti.get(FILE_TOOLS[tool]) or ti.get("file_path") or ""
+        if isinstance(p, str) and p:
+            h = paths.match(p, cwd)
+            if h:
+                return ("W2", p, h)
+            g = tool in WRITE_TOOLS and not kernel_locked() and guarded(expand(p, cwd))
+            if g:
+                return ("W8", p, g)
+        return None
+    if tool == "Grep":
+        root = ti.get("path") if isinstance(ti.get("path"), str) and ti.get("path") else cwd
+        h = paths.match(root, cwd) or paths.contains(root, cwd)
+        return ("W3", root, h) if h else None
+    command = ti.get("command")
+    if isinstance(command, str) and (tool in ("Bash", "Monitor") or not tool.startswith("mcp__")):
+        return Shell(paths, cwd, kernel_locked()).scan(command)
+    for s in _strings(ti):
+        whole = [s] if "/" in s and not re.search(r"\s", s) and "://" not in s else []  # a bare argument, relative ones joined to the working folder
+        for found in text_paths(s) + whole:
+            h = paths.match(found.rstrip(".:,"), cwd)
+            if h:
+                return ("W6", found, h)
+    return None
+
+
+MESSAGES = {
+    "W0": "no-ai wall W0: the no-AI path list exists but cannot be read (%(word)s), so file and shell tools are refused until a person fixes it.",
+    "W1": "no-ai wall W1: the working folder %(word)s is on the no-AI list (%(entry)s). Start the session in another folder.",
+    "W2": "no-ai wall W2: %(word)s is on the no-AI list (%(entry)s), so %(tool)s cannot open it. Members' data goes only to a model we run.",
+    "W3": "no-ai wall W3: a Grep under %(word)s would walk into a folder on the no-AI list (%(entry)s). Point it at a folder that leaves that one out.",
+    "W4": "no-ai wall W4: the word %(word)s is a path on the no-AI list (%(entry)s). Members' data goes only to a model we run.",
+    "W5": "no-ai wall W5: the docker mount or build folder %(word)s is, or holds, a folder on the no-AI list (%(entry)s). Docker runs outside the sandbox, so mount a folder that leaves it out.",
+    "W6": "no-ai wall W6: the %(tool)s call names %(word)s, a path on the no-AI list (%(entry)s). That tool runs outside the sandbox.",
+    "W7": "no-ai wall W7: this would search or pack %(word)s, which holds a folder on the no-AI list (%(entry)s). Narrow the root so it leaves that folder out (the kernel lock does this once it is installed).",
+    "W8": "no-ai wall W8: this would change %(word)s, which is the wall, its list or a settings file. A person makes that change outside the model.",
+}
+
+
+def evaluate(payload, paths=None):
+    """The hook's decision. -> None to allow, else (tool, label, message). label is "<rule> entry N": never the listed path."""
+    paths = paths or load_paths()
+    v = decide(payload, paths)
+    if not v:
+        return None
+    rule, word, entry = v
+    tool = payload.get("tool_name") or "?"
+    if rule == "W8":
+        where = "the wall's files" if WALL_FOLDER in entry or entry == LOCKED_DIR else "a settings file" if "settings" in entry else "the list"
+        label = "W8 %s" % where
+    else:
+        n = paths.index_of(entry)
+        label = "%s entry %d" % (rule, n) if n else rule
+    msg = MESSAGES[rule] % {"word": word if rule == "W0" else _q(word), "entry": label.split(" ", 1)[1] if " " in label else "list unreadable", "tool": tool}
+    return (tool, label, msg + TAIL)
+
+
+# ---- the refusal log --------------------------------------------------------------------------------------------------
+
+_SHAPE_NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,31}$")
+_SHAPE_PROGRAMS = frozenset("""awk basename bash cat cd chmod cmp cp curl cut date df diff dirname docker du echo env export file find gh git go grep gzip head jq kill ln ls make
+mkdir mv node npm npx pip pip3 printf ps pwd python python3 rg rm rmdir rsync scp sed sh sleep sort ssh stat tail tar tee test timeout touch tr true unzip uniq wc wget xargs
+zip""".split())
+
+
+def command_shape(command):
+    """Program names from a fixed set, flag letters and the class of each operand: never text, never a path. Unreadable text or a heredoc: ?."""
+    command = str(command)
+    try:
+        parts = None if "<<" in command else simple_commands(tokens(command))
+    except ValueError:
+        parts = None
+    if not parts:
+        return "?"
+    out = []
+    for words in [p for p in parts if isinstance(p, list)][:12]:
+        words = [w for w in words if not _ASSIGN.match(w) and not _is_redirect(w)]
+        if not words:
+            continue
+        name = os.path.basename(words[0])
+        flags, classes = set(), []
+        for x in words[1:9]:
+            if re.match(r"-[A-Za-z]+$", x):
+                flags.update(x[1:])
+            elif re.match(r"--[a-z][a-z-]{0,19}(=|$)", x):
+                flags.add(x.split("=")[0])
+            else:
+                classes.append("url" if "://" in x else "home" if x.startswith(("~", "$HOME", "${HOME")) else "var" if x.startswith("$")
+                               else "glob" if any(ch in x for ch in "*?[{") else "abs" if x.startswith("/") else "rel")
+        name = name if name in _SHAPE_PROGRAMS and _SHAPE_NAME.match(name) else "?"
+        out.append("%s[%s]%s" % (name, "".join(sorted(f for f in flags if len(f) == 1)), ":" + ",".join(classes) if classes else ""))
+    return " ".join(out) or "-"
+
+
+def log_refusal(tool, label, shape="-"):
+    """One line per refusal: time, tool, "<rule> entry N", command shape. Never file content or a path. A logging failure never stops the refusal."""
+    try:
+        path = refusal_log()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("%s\t%s\t%s\t%s\n" % (datetime.datetime.now().astimezone().isoformat(timespec="seconds"), tool, label, shape))
+    except OSError:
+        pass
+
+
+# ---- command line -----------------------------------------------------------------------------------------------------
+
+def main(argv):
+    if not argv:
+        sys.stderr.write(__doc__)
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    pl = load_paths()
+    if cmd == "status":
+        print("paths: %s%s" % (pl.status, ", %d entries" % len(pl.entries) if pl.status == "ok" else (" (%s)" % pl.reason if pl.reason else "")))
+        print("source: %s; kernel lock: %s" % (pl.source, "on" if kernel_locked() else "off"))
+        return 0
+    if cmd == "shapes":
+        try:
+            with open(refusal_log(), encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            lines = []
+        counts = {}
+        for line in lines:
+            f = line.split("\t")
+            if len(f) >= 3:
+                key = (f[2].split(" ")[0], f[1], f[3] if len(f) > 3 else "-")
+                counts[key] = counts.get(key, 0) + 1
+        for (rule, tool, shape), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            print("%5d  %s  %s  %s" % (n, rule, tool, shape))
+        return 0
+    if cmd == "check-path":
+        cwd = None
+        if rest[:1] == ["--cwd"]:
+            cwd, rest = rest[1], rest[2:]
+        if not pl.on:
+            warn_missing("paths", paths_file())
+            return 0
+        for p in rest:
+            hit = pl.match(p, cwd)
+            if hit:
+                sys.stderr.write("no-ai wall: the path list is unreadable (%s); everything is refused until it is fixed\n" % pl.reason if hit == UNREADABLE
+                                 else "no-ai wall: %s is on the no-AI list (entry %d)\n" % (p, pl.index_of(hit)))
+                return 3
+        return 0
+    if cmd == "check-text":
+        if not pl.on:
+            warn_missing("paths", paths_file())
+            return 0
+        try:
+            with open(rest[0], encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except (OSError, IndexError):
+            sys.stderr.write("no-ai wall: cannot read the text file\n")
+            return 3
+        hit = text_names_listed_path(text, pl)
+        if hit:
+            sys.stderr.write("no-ai wall: the path list is unreadable\n" if hit == UNREADABLE
+                             else "no-ai wall: the prompt names a path on the no-AI list (entry %d)\n" % pl.index_of(hit))
+            return 3
+        return 0
+    sys.stderr.write("unknown command: %s\n" % cmd)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

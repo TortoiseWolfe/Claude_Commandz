@@ -1,0 +1,14 @@
+2026-12-04T23:28:55.2403752Z STALE-HTML CHECK PASSED — a returning visitor is styled across a deploy, and across two.
+2026-12-04T23:28:55.2590661Z ##[group]Run pnpm run test:a11y:ci
+2026-12-04T23:28:55.4758660Z > scripthammer@0.0.1 test:a11y:ci /home/runner/work/ScriptHammer/ScriptHammer
+2026-12-04T23:28:55.4759765Z > start-server-and-test 'serve out -p 3000' http://localhost:3000 test:a11y
+2026-12-04T23:28:55.6674023Z running tests using command "npm run test:a11y"
+2026-12-04T23:28:57.7952829Z > scripthammer@0.0.1 test:a11y
+2026-12-04T23:28:57.7953383Z > pa11y-ci --config config/pa11yci.json
+2026-12-04T23:29:17.1501227Z Running Pa11y on 5 URLs:
+2026-12-04T23:29:25.9606886Z  > http://localhost:3000/ - 0 errors
+2026-12-04T23:29:31.1570946Z  > http://localhost:3000/themes - 0 errors
+2026-12-04T23:29:35.7680565Z  > http://localhost:3000/accessibility - 0 errors
+2026-12-04T23:29:40.4376045Z  > http://localhost:3000/status - 0 errors
+2026-12-04T23:29:45.5730831Z  > http://localhost:3000/blog - 0 errors
+2026-12-04T23:29:45.7187085Z ✔ 5/5 URLs passed

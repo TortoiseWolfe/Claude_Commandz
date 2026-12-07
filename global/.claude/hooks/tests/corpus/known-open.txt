@@ -1,0 +1,6 @@
+# False refusals the current guards still make: <case id> <issue number>
+# A case here must have expect "allow" and must still be refused by at least one hook.
+# When a fix lands the case starts passing, the test fails, and the line is removed.
+# Issue 0 means no issue is filed yet.
+guard-redesign-1 459
+guard-false-14 0

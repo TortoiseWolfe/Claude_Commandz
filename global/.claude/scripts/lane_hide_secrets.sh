@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Run one command with every settings file hidden from it and from everything it starts (issue 332).
+#
+# usage: lane_hide_secrets.sh <checkout> <hand-off folder> <prompt file> -- <command> [args...]
+#
+# lane.sh puts this in front of every engine that is not Claude (codex, copilot, agy, opencode, local), so the rule lives in one place and does not
+# depend on an engine's own deny list. What it does, in order:
+#   1. Scans the prompt file and the hand-off folder against the real secret values on this machine (known_secrets_scan.py, strict). A match refuses
+#      the start (exit 98); only names are printed, never values.
+#   2. Lists the settings files (lane_secret_paths.py: env files, key files, sealed-key folders, ~/.config/afa/secrets, ~/.config/afa/rotated-test-users)
+#      under the checkout, the extra folders in LANE_HIDE_EXTRA_ROOTS (colon-separated) and ~/repos (LANE_HIDE_REPOS overrides it).
+#   3. Reads the values the lane was granted by name (LANE_SECRET_ENV=NAME[,NAME], from ~/.config/afa/secrets/NAME) into its environment, before step 4.
+#   4. Enters a new user and mount namespace (unshare -Urm), binds /dev/null over each settings file and an empty tmpfs over each settings folder,
+#      checks each one now reads empty, then drops every capability (setpriv) so nothing the engine runs can unmount them or mount over them, and runs
+#      the command. Any failure before the command starts exits 97 and the command never runs.
+#   5. After the command ends, rewrites the lane's out.log with scrub_known_secrets.py (best effort), and does the same to every file in OpenCode's
+#      tool-output folder (~/.local/share/opencode/tool-output, LANE_TOOL_OUTPUT_DIR overrides it) that was written since step 4 began: OpenCode saves
+#      the full output of each tool call there, so a password a command printed stays readable to the next lane until it is scrubbed. Older files
+#      there are not touched, and a lane can still read a file from its own run while it runs.
+#   6. Scrubs OpenCode's database (~/.local/share/opencode/opencode.db, LANE_OPENCODE_DB overrides it) with SQL: scrub_sqlite_secrets.py takes a
+#      backup, replaces the values in a transaction, checks integrity, vacuums, and rescans the file for 0 values. It refuses (exit 3) while any
+#      other process holds the database, and never ends one; a later lane's end scrubs it.
+#
+# Limits, stated plainly: a settings file created after the lane starts is not hidden until the next start; a secret the lane is granted by name sits in
+# the environment of that lane, so it can print it; the engine's own provider key files (~/.config/gemini, ~/.config/openrouter) stay readable because
+# the engine needs them to run. Needs unprivileged user namespaces (Linux; on Ubuntu 24.04 runners: sysctl kernel.apparmor_restrict_unprivileged_userns=0).
+set -uo pipefail
+
+die() { echo "lane_hide_secrets: $*" >&2; exit "${2:-97}"; }
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SELF")"
+
+# The write-scope lists may come in files (one path a line) instead of variables, so a long list never makes the start command too long. A listed file that
+# cannot be read ends the start: a scope that silently came out empty would mean no scope.
+if [ -n "${LANE_WRITE_ROOTS_FILE:-}" ] && [ -z "${LANE_WRITE_ROOTS:-}" ]; then
+  # Each list must be a plain file, not a link or a folder: lists the engine could have swapped for something else must never read as "no scope".
+  [ -f "$LANE_WRITE_ROOTS_FILE" ] && [ ! -L "$LANE_WRITE_ROOTS_FILE" ] && [ -s "$LANE_WRITE_ROOTS_FILE" ] || die "the write-scope list $LANE_WRITE_ROOTS_FILE is missing, empty or not a plain file; the lane is not started"
+  LANE_WRITE_ROOTS="$(paste -sd: -- "$LANE_WRITE_ROOTS_FILE" 2>/dev/null)" || die "cannot read the write-scope list $LANE_WRITE_ROOTS_FILE; the lane is not started"
+  [ -n "$LANE_WRITE_ROOTS" ] || die "the write-scope list $LANE_WRITE_ROOTS_FILE came out empty; the lane is not started"
+  export LANE_WRITE_ROOTS
+  if [ -n "${LANE_WRITE_RO_FILE:-}" ] && [ -z "${LANE_WRITE_RO:-}" ]; then
+    [ -f "$LANE_WRITE_RO_FILE" ] && [ ! -L "$LANE_WRITE_RO_FILE" ] || die "the write-scope list $LANE_WRITE_RO_FILE is missing or not a plain file; the lane is not started"
+    LANE_WRITE_RO="$(paste -sd: -- "$LANE_WRITE_RO_FILE" 2>/dev/null)" || die "cannot read the write-scope list $LANE_WRITE_RO_FILE; the lane is not started"
+    export LANE_WRITE_RO
+  fi
+fi
+
+if [ "${1:-}" = --inner ]; then
+  # Inside the namespace, as the mapped root, before the command starts.
+  shift
+  listfile="$1"; shift
+  [ "${1:-}" = -- ] && shift
+  [ $# -ge 1 ] || die "no command"
+  paths=()
+  while IFS= read -r -d '' entry; do paths+=("$entry"); done <"$listfile"
+  for entry in ${paths[@]+"${paths[@]}"}; do
+    kind="${entry:0:1}"; path="${entry:1}"
+    if [ "$kind" = D ]; then
+      mount -t tmpfs -o mode=0555,size=4k tmpfs "$path" 2>/dev/null || die "cannot hide folder $path"
+      [ -z "$(ls -A -- "$path" 2>/dev/null)" ] || die "folder still shows files after hiding: $path"
+    else
+      mount --bind /dev/null "$path" 2>/dev/null || die "cannot hide file $path"
+      [ ! -s "$path" ] || die "file still has content after hiding: $path"
+    fi
+  done
+  # Write scope (issue 540): LANE_WRITE_ROOTS=a:b:c makes every real mount read-only and the listed folders read-write again, so an engine that
+  # cannot nest its own sandbox under the capability drop (Codex) is still confined to those folders. LANE_WRITE_RO=a:b re-protects paths inside
+  # a writable folder (the engine's own config and credentials) read-only; LANE_BIND_RO=src=dst:src=dst shows a read-only view of src at dst (a file
+  # that must exist for the engine but must not change). Runs after the hiding above, which the remount below keeps in place (a bind of /dev/null stays
+  # a mount of its own and is made read-only like the rest).
+  if [ -n "${LANE_WRITE_ROOTS:-}" ]; then
+    mount --make-rprivate / 2>/dev/null || die "cannot make the mounts private for the write scope"
+    while IFS= read -r mp; do
+      mp="$(printf '%b' "$mp")"
+      # /dev itself, /dev/pts (terminals) and /dev/shm (replaced by a private one below) are left alone; every other mount under /dev (/dev/mqueue,
+      # /dev/hugepages) is shared with the host's other processes and is made read-only like the rest.
+      case "$mp" in /proc|/proc/*|/dev|/dev/pts|/dev/pts/*|/dev/shm|/dev/shm/*) continue;; esac
+      # Fail closed: a mount that cannot be made read-only would leave a path writable outside the scope, so the lane does not start.
+      [ -e "$mp" ] || continue  # listed in the mount table but not reachable by path in this namespace (a closed room's leftover): nothing can be written through it
+      ro_err="$(mount -o remount,bind,ro "$mp" 2>&1)" || die "cannot make $mp read-only for the write scope ($ro_err); the lane is not started"
+    done < <(awk '{print $5}' /proc/self/mountinfo | sort -u)
+    # /dev/shm is shared memory the host's other processes use too: the command gets a fresh private one, so it can neither read nor write theirs.
+    if [ -d /dev/shm ]; then
+      mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || die "cannot give the command a private /dev/shm; the lane is not started"
+    fi
+    IFS=: read -r -a wroots <<<"$LANE_WRITE_ROOTS"
+    for wr in ${wroots[@]+"${wroots[@]}"}; do
+      [ -n "$wr" ] && [ -d "$wr" ] || continue
+      mount --rbind "$wr" "$wr" 2>/dev/null && mount -o remount,bind,rw "$wr" 2>/dev/null || die "cannot make $wr writable inside the write scope"
+    done
+    # The scope must hold: a new file in the home folder has to be refused (when the home folder is not itself a write root), or the lane does not start.
+    home_in_root=0
+    for wr in ${wroots[@]+"${wroots[@]}"}; do
+      case "$HOME/" in "$wr"/*) [ -n "$wr" ] && home_in_root=1 ;; esac
+    done
+    if [ "$home_in_root" = 0 ] && ( : >"$HOME/.lane-scope-probe-$$" ) 2>/dev/null; then
+      rm -f "$HOME/.lane-scope-probe-$$"; die "the write scope did not take hold (home folder still writable)"
+    fi
+  fi
+  # Inside the namespace the user is root and system files look foreign, which makes ssh refuse /etc/ssh/ssh_config.d; point it at the user's own config.
+  : "${GIT_SSH_COMMAND:=ssh -F $HOME/.ssh/config}"; export GIT_SSH_COMMAND
+  if [ -n "${LANE_WRITE_ROOTS:-}" ] && [ -n "${LANE_WRITE_RO:-}" ]; then
+    IFS=: read -r -a wro <<<"$LANE_WRITE_RO"
+    for ro in ${wro[@]+"${wro[@]}"}; do
+      [ -e "$ro" ] || continue
+      # --rbind: the hide-mounts under a protected folder (a checkout's .codex/.env) must come along, or the folder would show the real file again.
+      mount --rbind "$ro" "$ro" 2>/dev/null && mount -o remount,bind,ro "$ro" 2>/dev/null || die "cannot protect $ro inside the write scope"
+    done
+  fi
+  if [ -n "${LANE_WRITE_ROOTS:-}" ] && [ -n "${LANE_BIND_RO:-}" ]; then
+    IFS=: read -r -a wbind <<<"$LANE_BIND_RO"
+    for pair in ${wbind[@]+"${wbind[@]}"}; do
+      src="${pair%%=*}"; dst="${pair#*=}"
+      [ -e "$src" ] && [ -e "$dst" ] || die "cannot show $src read-only at $dst: one of them is missing"
+      mount --bind "$src" "$dst" 2>/dev/null && mount -o remount,bind,ro "$dst" 2>/dev/null || die "cannot show $src read-only at $dst"
+    done
+  fi
+  # Read the mount table back: every mount that is not inside a write root (and not /proc or /dev) must now be read-only, or the lane does not start.
+  if [ -n "${LANE_WRITE_ROOTS:-}" ]; then
+    # Two mounts can sit on one path (the later one hides the earlier): only the visible, last one counts.
+    declare -A topopts=()
+    while read -r _ _ _ _ mp opts _; do topopts["$(printf '%b' "$mp")"]="$opts"; done </proc/self/mountinfo
+    for mp in "${!topopts[@]}"; do
+      opts="${topopts[$mp]}"
+      case "$mp" in /proc|/proc/*|/dev|/dev/pts|/dev/pts/*|/dev/shm|/dev/shm/*) continue;; esac
+      [ -e "$mp" ] || continue  # same skip as above: not reachable by path in this namespace
+      inside=0
+      for wr in ${wroots[@]+"${wroots[@]}"}; do
+        [ -n "$wr" ] && case "$mp/" in "$wr"/*) inside=1 ;; esac
+      done
+      [ "$inside" = 1 ] && continue
+      case ",$opts," in *,ro,*) ;; *) die "the write scope left $mp writable; the lane is not started" ;; esac
+    done
+  fi
+  # No capabilities and no new ones: the command cannot umount what was hidden above or mount over it.
+  exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs "$@"
+fi
+
+[ $# -ge 4 ] || die "usage: lane_hide_secrets.sh <checkout> <hand-off folder> <prompt file> -- <command> [args...]"
+checkout="$1"; hand="$2"; prompt="$3"; shift 3
+[ "${1:-}" = -- ] || die "usage: lane_hide_secrets.sh <checkout> <hand-off folder> <prompt file> -- <command> [args...]"
+shift
+[ -d "$checkout" ] || die "not a folder: $checkout"
+for tool in unshare setpriv mount python3; do command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed; the lane is not started"; done
+
+# 1. Scan what is about to reach the provider.
+scan_err="$(mktemp)"; scan_out="$(mktemp)"; listfile="$(mktemp)"
+trap 'rm -f "$scan_err" "$scan_out" "$listfile"' EXIT
+scan_targets=()
+[ -e "$prompt" ] && scan_targets+=("$prompt")
+[ -d "$hand" ] && scan_targets+=("$hand")
+if [ ${#scan_targets[@]} -gt 0 ]; then
+  python3 -I "$SCRIPT_DIR/known_secrets_scan.py" --strict --repos "${LANE_SCAN_REPOS:-$HOME/repos}" "${scan_targets[@]}" >"$scan_out" 2>"$scan_err"
+  rc=$?
+  if [ "$rc" = 1 ]; then
+    cat "$scan_out" >&2
+    die "a real secret value is in the prompt or the hand-off folder (names above); the lane is not started" 98
+  elif [ "$rc" != 0 ]; then
+    # Exit 2 with this message means this machine has no env file values at all, so there is nothing that could leak.
+    if [ "$rc" = 2 ] && grep -q 'nothing to check against' "$scan_err"; then :; else
+      cat "$scan_err" >&2
+      die "the secret scan could not run (exit $rc); the lane is not started" 98
+    fi
+  fi
+fi
+
+# 2. What to hide.
+roots=("$checkout")
+IFS=: read -r -a extra <<<"${LANE_HIDE_EXTRA_ROOTS:-}"
+for r in ${extra[@]+"${extra[@]}"}; do [ -n "$r" ] && roots+=("$r"); done
+[ -d "${LANE_HIDE_REPOS:-$HOME/repos}" ] && roots+=("${LANE_HIDE_REPOS:-$HOME/repos}")
+python3 -I "$SCRIPT_DIR/lane_secret_paths.py" hide "${roots[@]}" >"$listfile" || die "could not list the settings files; the lane is not started"
+
+# 3. Secrets the lane is granted by name, read before anything is hidden.
+if [ -n "${LANE_SECRET_ENV:-}" ]; then
+  IFS=, read -r -a names <<<"$LANE_SECRET_ENV"
+  for n in "${names[@]}"; do
+    [[ "$n" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "LANE_SECRET_ENV name is not a plain variable name: $n"
+    f="${KNOWN_SECRETS_DIR:-$HOME/.config/afa/secrets}/$n"
+    [ -f "$f" ] || die "no secret file for $n; the lane is not started"
+    export "$n=$(<"$f")"
+  done
+fi
+
+# 4. Run the command with the settings files hidden.
+started="$(mktemp)"; touch -d '1 second ago' "$started"
+trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"' EXIT
+# With a write scope (issue 540) the command also gets its own process-id space and a fresh /proc: otherwise /proc/<pid of any process the same user runs
+# outside>/root/... would reach the hidden files and the folders the scope made read-only. Exit codes still pass through unshare --fork.
+if [ -n "${LANE_WRITE_ROOTS:-}" ]; then
+  unshare -Urm --pid --fork --kill-child --mount-proc "$SELF" --inner "$listfile" -- "$@"
+else
+  unshare -Urm "$SELF" --inner "$listfile" -- "$@"
+fi
+rc=$?
+# A failure to set up shows as exit 97 or 98 from the inner step; the command's own exit code passes through.
+
+# 5. Scrub the run's log.
+if [ -f "$hand/out.log" ]; then
+  python3 -I "$SCRIPT_DIR/scrub_known_secrets.py" --min-age 0 --repos "${LANE_SCAN_REPOS:-$HOME/repos}" "$hand/out.log" >/dev/null 2>&1 || true
+fi
+# Tool-output files the run wrote (OpenCode keeps each tool call's full output there).
+tool_out="${LANE_TOOL_OUTPUT_DIR:-$HOME/.local/share/opencode/tool-output}"
+if [ -d "$tool_out" ]; then
+  find "$tool_out" -type f -newer "$started" -print0 2>/dev/null |
+    xargs -0 -r python3 -I "$SCRIPT_DIR/scrub_known_secrets.py" --min-age 0 --repos "${LANE_SCAN_REPOS:-$HOME/repos}" >&2 ||
+    echo "lane_hide_secrets: WARNING the tool-output scrub failed; check $tool_out for secret values" >&2
+fi
+
+# 6. OpenCode's database (~/.local/share/opencode/opencode.db, LANE_OPENCODE_DB overrides it) keeps every message and tool result of every session.
+# scrub_sqlite_secrets.py replaces the values with SQL, inside a transaction, after a backup, and only when no other process holds the database
+# (exit 3: the last lane to end scrubs it). It never ends a process.
+oc_db="${LANE_OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"
+if [ -f "$oc_db" ]; then
+  python3 -I "$SCRIPT_DIR/scrub_sqlite_secrets.py" --repos "${LANE_SCAN_REPOS:-$HOME/repos}" "$oc_db" >&2
+  db_rc=$?
+  case "$db_rc" in
+    0) ;;
+    3) echo "lane_hide_secrets: an OpenCode process is alive or holds $oc_db; the last lane to end scrubs it" >&2 ;;
+    *) echo "lane_hide_secrets: WARNING the database scrub failed (exit $db_rc); check $oc_db for secret values" >&2 ;;
+  esac
+fi
+exit "$rc"
