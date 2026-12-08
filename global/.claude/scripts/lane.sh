@@ -434,7 +434,10 @@ while [ $# -gt 0 ]; do
     --headless) headless=1; shift ;;
     --status) mode=status; shift ;;
     --full) full_out=1; shift ;;
-    --send) mode=send; shift ;;
+    # --send ends the options: everything after it is the lane's name and the text. install_wall_lock.py lets "lane.sh --send *" run outside the sandbox, and a later
+    # --resume or --engine in that text must not be read as a flag (a blind review of the lock found that a start could ride along).
+    --send) mode=send; shift; break ;;
+    --tmux-check) mode=tmuxcheck; shift ;;
     --model) mode=model; shift ;;
     --recycle) mode=recycle; shift ;;
     --update) mode=update; shift ;;
@@ -1692,6 +1695,14 @@ pane_input_empty() {
 # True when a spinner line like "✻ Thinking… (12s · ..." is on screen.
 pane_spinner() { command grep -aqP '…\s*\(\d+(m \d+)?s' <<<"$1"; }
 
+if [ "$mode" = tmuxcheck ]; then
+  # TMUX OK only when tmux's socket answers (a running server, or "no server running", which is tmux speaking); the sandbox's refusal is neither. The wall-lock
+  # installer runs this under the lock, because --status prints the same index rows whether tmux answers or not.
+  command -v tmux >/dev/null || { echo "tmux not installed" >&2; exit 1; }
+  tc_out="$(tmux list-sessions 2>&1)" && { echo "TMUX OK $(printf '%s\n' "$tc_out" | grep -c .) sessions"; exit 0; }
+  case "$tc_out" in *"no server running"*) echo "TMUX OK no server running"; exit 0 ;; esac
+  printf 'TMUX FAILED %s\n' "$tc_out" | head -2 >&2; exit 1
+fi
 if [ "$mode" = status ]; then
   command -v tmux >/dev/null || { echo "tmux not installed" >&2; exit 1; }
   # A lane or the hub session (AFA_BIG_OUT=1) sees a short count and the path of the full list (one file, out-lane-status-latest.txt, replaced on each call) when it is over 8,000 characters; --full and

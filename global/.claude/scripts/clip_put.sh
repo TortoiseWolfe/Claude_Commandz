@@ -13,7 +13,8 @@
 # override variable (a security review of the first version found one); the tests run a copy of this file with the PS= line below swapped for a stand-in.
 set -u
 PATH=/usr/bin:/bin
-export PATH
+LC_ALL=C.UTF-8
+export PATH LC_ALL
 PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
 if [ "$#" -gt 1 ]; then
     echo "clip_put.sh: give the text as ONE argument (quote it)" >&2
@@ -50,5 +51,6 @@ if [ "$got" != "$want" ]; then
     echo "clip_put.sh: the clipboard does not hold the text after setting it" >&2
     exit 2
 fi
-head40="$(printf '%s' "$text" | tr '\r\n\t' '   ' | cut -c1-40)"
+head40="$(printf '%s' "$text" | tr '\r\n\t' '   ')"
+head40="${head40:0:40}"
 echo "CLIPBOARD OK $head40"
