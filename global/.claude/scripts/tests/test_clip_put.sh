@@ -32,7 +32,13 @@ exit 1
 STUB
 chmod +x "$TMP"/ps-*
 
-run() { set +e; LAST_OUT="$(CLIP_FILE="$TMP/clip" CLIP_POWERSHELL="$1" bash "$SCRIPT" "${@:2}" 2>"$TMP/err")"; LAST_RC=$?; set -e; }
+# the script has no override variable (it runs outside the sandbox): each run uses a copy whose PS= line names the stand-in
+run() {
+    set +e
+    sed "s|^PS=.*|PS='$1'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
+    LAST_OUT="$(CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" "${@:2}" 2>"$TMP/err")"; LAST_RC=$?
+    set -e
+}
 
 # plain text: OK line with the first 40 characters, and the stand-in clipboard holds the exact text
 run "$TMP/ps-good" "open https://example.com/made-up and press Enter, then wait for the green tick to appear"
@@ -49,7 +55,8 @@ run "$TMP/ps-good" "$tricky"
 case "$LAST_OUT" in *$'\n'*) fail "the OK line is one line" ;; *) ok ;; esac
 
 # text on standard input
-set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" CLIP_POWERSHELL="$TMP/ps-good" bash "$SCRIPT" 2>&1)"; LAST_RC=$?; set -e
+sed "s|^PS=.*|PS='$TMP/ps-good'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
+set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>&1)"; LAST_RC=$?; set -e
 [ "$LAST_RC" = 0 ] && [ "$LAST_OUT" = "CLIPBOARD OK from the pipe" ] || fail "standard input text: rc $LAST_RC, $LAST_OUT"; ok
 
 # a clipboard that does not match: exit 2, no OK line
@@ -69,5 +76,14 @@ run "$TMP/ps-good" ""
 [ "$LAST_RC" = 1 ] || fail "empty text exits 1, got $LAST_RC"; ok
 run "$TMP/ps-good" one two
 [ "$LAST_RC" = 1 ] || fail "two arguments exit 1, got $LAST_RC"; ok
+
+# no environment variable can swap the program: with a stand-in named in the old override variable and a fake powershell.exe first on PATH, the real script
+# never runs either (it calls its fixed path, which does not exist in the test sandbox, so it exits 3 or, on a machine with Windows, runs the real one: only the
+# absence of the stand-in's marker is checked)
+mkdir "$TMP/fakebin"
+printf '#!/bin/sh\ntouch "%s/hijacked"\ncat >/dev/null\n' "$TMP" >"$TMP/fakebin/powershell.exe"; chmod +x "$TMP/fakebin/powershell.exe"
+set +e; CLIP_POWERSHELL="$TMP/fakebin/powershell.exe" PATH="$TMP/fakebin:$PATH" bash "$SCRIPT" "some text" >/dev/null 2>&1; set -e
+[ ! -e "$TMP/hijacked" ] || fail "the caller's environment swapped the PowerShell program"; ok
+grep -q 'CLIP_POWERSHELL' "$SCRIPT" && case "$(grep -v '^#' "$SCRIPT")" in *CLIP_POWERSHELL*) fail "an override variable is still read" ;; esac; ok
 
 printf 'ok: %d checks\n' "$checks"

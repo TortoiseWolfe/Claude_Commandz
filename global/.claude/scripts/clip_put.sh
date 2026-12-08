@@ -9,9 +9,12 @@
 # step to the owner's clipboard has to run outside it. install_wall_lock.py lists this script in its excluded commands, by name and by full path;
 # ~/.claude/scripts is tamper-guarded, so a session cannot swap it. The text is never put in a command line or evaluated: it goes to PowerShell as
 # base64 on standard input, so quotes, newlines and non-English letters arrive unchanged, and the read-back is compared byte for byte.
-# CLIP_POWERSHELL names the PowerShell program (tests point it at a stand-in).
+# This script runs outside the sandbox, so it trusts nothing from the caller's environment: PowerShell is called by its absolute path and PATH is fixed. There is no
+# override variable (a security review of the first version found one); the tests run a copy of this file with the PS= line below swapped for a stand-in.
 set -u
-PS="${CLIP_POWERSHELL:-powershell.exe}"
+PATH=/usr/bin:/bin
+export PATH
+PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
 if [ "$#" -gt 1 ]; then
     echo "clip_put.sh: give the text as ONE argument (quote it)" >&2
     exit 1
