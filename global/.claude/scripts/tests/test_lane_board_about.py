@@ -11,6 +11,7 @@ from types import SimpleNamespace
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
 import lane_board_about as a  # noqa: E402
+import tmpdirs  # noqa: E402
 
 
 def flat(segs):
@@ -88,7 +89,7 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(a.hands("# t\nbody"), "")
 
     def test_owner_repo_from_origin(self):
-        d = tempfile.mkdtemp()
+        d = tmpdirs.fresh_dir(self)
         run = lambda argv: SimpleNamespace(stdout="git@github.com:Own/Repo.git\n")  # noqa: E731
         self.assertEqual(a.owner_repo(d, run), "Own/Repo")
         run = lambda argv: SimpleNamespace(stdout="https://example.com/x/y\n")  # noqa: E731
@@ -151,7 +152,7 @@ class BuildTest(unittest.TestCase):
         self.assertIn("data/files/demo/shot.png", links(d["line1"]).values())
 
     def test_a_path_outside_the_allowed_folders_is_not_copied(self):
-        outside = Path(tempfile.mkdtemp()) / "secret.png"
+        outside = Path(tmpdirs.fresh_dir(self)) / "secret.png"
         outside.write_bytes(b"x")
         (self.folder / "report.md").write_text("WORKING | see %s\n" % outside)
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]

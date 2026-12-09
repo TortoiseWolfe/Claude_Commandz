@@ -31,3 +31,11 @@ python3 -I ~/.claude/scripts/lane_board_next.py list --days 7   # blocked lanes,
 ```
 
 After changing anything under `site/` or `server.py`, run `build`, then `docker rm -f lane-board` and `run`.
+
+## Page test (jsdom)
+
+`tests/reconcile.test.js` checks that a refresh redraws in place (scroll and open sections kept, ended lanes never Blocked). CI cannot run it because it needs the jsdom package; run it in a container from the repo root:
+
+```
+docker run --rm --cpus 1 --memory 512m -v "$PWD/lane-board:/w:ro" -w /tmp node:22-slim sh -c 'npm init -y >/dev/null && npm i --silent jsdom >/dev/null 2>&1 && NODE_PATH=/tmp/node_modules node /w/tests/reconcile.test.js'
+```
