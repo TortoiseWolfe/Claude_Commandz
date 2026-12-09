@@ -33,6 +33,12 @@ class LaneBoardTests(unittest.TestCase):
     def lanes(self):
         return lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True)
 
+    def test_a_stopped_lane_and_a_failed_report_line_are_failed_never_working(self):
+        self.assertEqual(lane_board._group("stopped", "", "", "not yet"), "failed")
+        self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "failed")
+        self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
+        self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
+
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.
         self.assertIn("idle-fixture", json.loads(

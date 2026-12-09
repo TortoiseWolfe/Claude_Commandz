@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -324,6 +325,22 @@ class LaneBrief(unittest.TestCase):
         out = self.run_brief("gamma").stdout
         self.assertIn("quota: codex not blocked (last block ended", out)  # a block that has passed
         self.assertIn("state: working", out)
+
+    def test_a_headless_lane_with_a_quiet_log_and_no_process_is_stopped_not_working(self):
+        old = time.time() - 3 * 3600
+        folder = self.lane("quiet", billing="copilot", sid="-", out_log="starting\nthinking\n")
+        os.utime(folder / "out.log", (old, old))
+        out = self.run_brief("quiet").stdout
+        self.assertIn("lane quiet: headless copilot lane, stopped", out)
+        # a process that still holds the log open is alive however quiet it is
+        with open(folder / "out.log", "a"):
+            self.assertIn("headless copilot lane, working", self.run_brief("quiet").stdout)
+        # a fresh log is working with no process check needed; an exit line is done whatever the age
+        fresh = self.lane("fresh", billing="copilot", sid="-", out_log="thinking\n")
+        self.assertIn("headless copilot lane, working", self.run_brief("fresh").stdout)
+        gone = self.lane("gone", billing="copilot", sid="-", out_log="all done\nexit 0\n")
+        os.utime(gone / "out.log", (old, old))
+        self.assertIn("headless copilot lane, done", self.run_brief("gone").stdout)
 
     def test_unknown_lane_exits_2(self):
         self.lane("alpha")

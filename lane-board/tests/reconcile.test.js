@@ -88,6 +88,44 @@ const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs somethi
   assert.deepStrictEqual(inBlocked, ["alpha"], "Blocked holds only alpha: " + inBlocked);
   const chips = [...doc.querySelectorAll("#b-idle .chip-lane")].map(c => c.dataset.key);
   assert(chips.includes("shut") && chips.includes("dead"), "the closed and the ended lane are in Idle: " + chips);
+  // 6. a lane that was working finishes between two refreshes: it leaves Working, the count card and the "Working now" gauge follow, no reload
+  const loadedAt = w.performance.timeOrigin;
+  const countOf = key => Number(doc.querySelector('#counts [data-key="c:' + key + '"] b').textContent);
+  const gaugeBig = () => doc.querySelector('#gauges [data-key="Working now"] .big').textContent;
+  const working = (n, line) => lane(n, "working", line || "WORKING | busy", 60);
+  setData([blocked("alpha", 3600), working("eff-weekly", "WORKING | 5:21 PM started"), working("real-1")]);
+  await timer();
+  assert.strictEqual(countOf("working"), 2, "two lanes working to start");
+  assert(tileOf("#b-working", "eff-weekly"), "eff-weekly is under Working");
+  const real1 = tileOf("#b-working", "real-1");
+  assert(/^2 of /.test(gaugeBig()), "gauge says 2: " + gaugeBig());
+  const done = lane("eff-weekly", "idle", "DONE 5:30 PM | finished", 30);
+  done.state = "done";
+  setData([blocked("alpha", 3600), done, working("real-1")]);
+  await timer();
+  assert.strictEqual(tileOf("#b-working", "eff-weekly"), undefined, "eff-weekly left Working");
+  assert.strictEqual(countOf("working"), 1, "the Working count dropped to 1");
+  assert(/^1 of /.test(gaugeBig()), "the gauge dropped to 1: " + gaugeBig());
+  assert.strictEqual(tileOf("#b-working", "real-1"), real1, "the other working lane is the same node");
+  assert.strictEqual(w.performance.timeOrigin, loadedAt, "the page was not reloaded");
+
+  // 7. a headless lane with no process (state stopped, group failed) sits in Blocked with its last log date; after BLOCKED_DAYS it is Idle
+  const stopped = (n, ageDays) => Object.assign(lane(n, "failed", "FAILED exit 1 | engine died", ageDays * 86400),
+    {state: "stopped", stopped_since: now - ageDays * 86400});
+  setData([blocked("alpha", 3600), stopped("dead-recent", 2), stopped("dead-old", 20), working("real-1")]);
+  await timer();
+  const dr = tileOf("#b-blocked", "dead-recent");
+  assert(dr, "the recently stopped lane is in Blocked");
+  assert(/stopped, no process since/.test(dr.textContent), "it says stopped, no process since: " + dr.textContent);
+  assert.strictEqual(tileOf("#b-blocked", "dead-old"), undefined, "the old stopped lane is not in Blocked");
+  assert(![...doc.querySelectorAll("#b-working .tile")].some(t => /dead/.test(t.dataset.key)), "no stopped lane is under Working");
+  assert([...doc.querySelectorAll("#b-idle .chip-lane")].some(c => c.dataset.key === "dead-old"), "the old stopped lane is in Idle");
+
+  // 8. ended wins over working: a lane the index still calls working but that is marked ended is in Idle, not Working
+  setData([blocked("alpha", 3600), working("zombie"), working("real-1")], {zombie: {next: "unknown", who: "unknown", link: "", cause: "Other", blocker: "Waiting on a person", ended: "relaunched as zombie-2"}});
+  await timer();
+  assert.strictEqual(tileOf("#b-working", "zombie"), undefined, "an ended lane is not under Working");
+  assert.strictEqual(countOf("working"), 1, "only real-1 counts as working");
   console.log("reconcile: all checks passed (fetches: " + fetches + ")");
   process.exit(0);
 })().catch(e => { console.error("FAIL", e.message); process.exit(1); });

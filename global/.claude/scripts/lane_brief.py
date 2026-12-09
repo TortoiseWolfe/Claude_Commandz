@@ -276,6 +276,32 @@ def tail_lines(path, n, chunk=65536):
     return data.decode("utf-8", errors="replace").splitlines()[-n:]
 
 
+STOPPED_AFTER_SECS = 30 * 60  # a headless lane whose out.log is this quiet and which no process holds open is stopped, not working
+
+
+def held_open(path, proc="/proc"):
+    """True when any process of this user has the file open (what a running headless engine does with its out.log).
+    Reads only the file descriptor links under /proc, never a command line; a process it cannot read is skipped."""
+    try:
+        target = os.path.realpath(path)
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        fd_dir = os.path.join(proc, pid, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.path.realpath(os.readlink(os.path.join(fd_dir, fd))) == target:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def slug(path):
     return re.sub(r"[^A-Za-z0-9]", "-", path)
 
@@ -488,6 +514,16 @@ def brief(name, n_lines=12, now=None, light=False, recycle=True):
             code = m.group(1) if m else ""
         done = bool(tail) and code != ""
         b["status"] = ("done" if code == "0" else f"exit{code}") if done else "working"
+        b["stopped_since"] = None
+        if not done and out_log:
+            # no exit line is not proof of life: a log that has been quiet for 30 minutes with no process holding it open is a dead lane
+            try:
+                log_mtime = out_log.stat().st_mtime
+            except OSError:
+                log_mtime = None
+            if log_mtime is not None and now - log_mtime > STOPPED_AFTER_SECS and not held_open(out_log):
+                b["status"] = "stopped"
+                b["stopped_since"] = log_mtime
         b["out_log"] = {"path": str(out_log) if out_log else None, "lines": tail[-n_lines:] if n_lines > 0 else []}
         b["tail"] = None
         bu = blocked_until(engine) if engine in HEADLESS_ENGINES else None

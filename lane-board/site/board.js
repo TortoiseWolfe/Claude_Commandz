@@ -86,8 +86,10 @@ function ageText(t) {
   return Math.floor(s / DAY) + " d ago";
 }
 
+// A stopped headless lane is as old as its last log line, not its report.
 function ageDays(row) {
-  return row.report_time ? (Date.now() / 1000 - row.report_time) / DAY : Infinity;
+  const t = row.state === "stopped" && row.stopped_since ? row.stopped_since : row.report_time;
+  return t ? (Date.now() / 1000 - t) / DAY : Infinity;
 }
 
 function firstWord(line) {
@@ -100,12 +102,13 @@ function firstWord(line) {
 function classify(row) {
   const word = firstWord(row.report_line1);
   const age = ageDays(row);
-  if (row.group === "working") return ["working", ""];
-  if (!row.report_line1) return ["idle", "no report line: it never wrote one"];
-  // Jonathan closed it (report line 1 starts CLOSED), or a dead try was relaunched under another name: ended, never blocked
+  // Jonathan closed it (report line 1 starts CLOSED), or a dead try was relaunched under another name: ended wins over everything,
+  // including working and blocked
   if (word === "CLOSED") return ["idle", "closed: its report line 1 starts CLOSED"];
   const ended = nextData[row.name] && nextData[row.name].ended;
   if (ended) return ["idle", "ended: " + ended];
+  if (row.group === "working") return ["working", ""];
+  if (!row.report_line1 && row.state !== "stopped") return ["idle", "no report line: it never wrote one"];
   if (row.group === "failed" || word === "BLOCKED") {
     return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
   }
@@ -224,7 +227,8 @@ function tile(row, state) {
     ctx.append(fill);
     t.append(ctx);
   }
-  if (row.report_time) t.append(el("div", "age", (state === "blocked" ? "blocked, reported " : "report ") + ageText(row.report_time)));
+  if (row.state === "stopped" && row.stopped_since) t.append(el("div", "age", "stopped, no process since " + new Date(row.stopped_since * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric"})));
+  else if (row.report_time) t.append(el("div", "age", (state === "blocked" ? "blocked, reported " : "report ") + ageText(row.report_time)));
   const files = fileLinks(about);
   if (files) t.append(files);
   info.set(t, {row, state, why: ""});
