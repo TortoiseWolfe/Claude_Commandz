@@ -830,7 +830,7 @@ class PublishReadError(Exception):
     """A safe-to-display error from validating or publishing a tower read record."""
 
 
-HEARTBEAT_LINE_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d [A-Za-z0-9_.-]+ up_hours=\d+ lanes=\d+ mem_free_mb=\d+")
+HEARTBEAT_LINE_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d [A-Za-z0-9_.-]+ up_hours=\d+ lanes=\d+ mem_free_mb=\d+(?: idle_min=\d+)?")
 
 
 def publish_file(heartbeat_file, repo_path):

@@ -7,16 +7,20 @@ Fleet review C8: nobody could say whether the tower or the Mac mini was idle. Ea
 (numbers and times only, no names but the machine's own); the hub digest shows one line per machine.
 
   machine_heartbeat.py line [--machine NAME] [--now EPOCH]
-      prints ONE line: 2026-11-25T11:18:02-05:00 NX-01 up_hours=42 lanes=8 mem_free_mb=5120
+      prints ONE line: 2026-11-25T11:18:02-05:00 NX-01 up_hours=42 lanes=8 mem_free_mb=5120 idle_min=7
+      idle_min (optional, last field) = minutes since the newest Claude session file under ~/.claude/projects changed: the "busy now" signal.
+      It is left out when no session file is found. A line without it is still valid.
       Machine name: HEARTBEAT_MACHINE, else the host name. lanes = windows of the tmux session "lanes" (0 when missing).
-  machine_heartbeat.py write FILE [--machine NAME] [--now EPOCH]
+  machine_heartbeat.py write FILE [--machine NAME] [--now EPOCH] [--refresh-minutes N]
       writes that line to FILE (temp file, then rename); prints nothing; leaves a line under 20 hours old alone,
-      so a 15-minute caller writes about once a day.
+      so a 15-minute caller writes about once a day. --refresh-minutes N rewrites a line older than N minutes instead,
+      which is what keeps the busy-now field current (a caller on a 15-minute timer passes 15).
   machine_heartbeat.py report FILE [FILE ...] [--now EPOCH]
       one hub-page line per file: fresh (under 26 hours), LAST SEEN (older), or no heartbeat (missing or unreadable).
 
 Sources can be swapped for test files: HEARTBEAT_UPTIME_FILE, HEARTBEAT_MEMINFO_FILE,
-HEARTBEAT_TMUX_OUT (the text "tmux list-windows" would print). Standard library only; safe under python3 -I.
+HEARTBEAT_TMUX_OUT (the text "tmux list-windows" would print),
+HEARTBEAT_SESSIONS_DIR (the folder whose */*.jsonl files are the session files). Standard library only; safe under python3 -I.
 Tests: tests/test_machine_heartbeat.py (invented data only).
 """
 import argparse
@@ -31,7 +35,8 @@ from datetime import datetime
 
 WRITE_SKIP_HOURS = 20   # a line younger than this is not rewritten
 FRESH_HOURS = 26        # a line older than this is reported as LAST SEEN
-LINE_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d) ([A-Za-z0-9_.-]+) up_hours=(\d+) lanes=(\d+) mem_free_mb=(\d+)")
+LINE_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d) ([A-Za-z0-9_.-]+) up_hours=(\d+) lanes=(\d+) mem_free_mb=(\d+)(?: idle_min=(\d+))?")
+BUSY_MINUTES = 15       # a session file changed this recently means the machine is busy now
 
 
 def _read(env_name, default):
@@ -58,6 +63,29 @@ def mem_free_mb():
     return 0
 
 
+def idle_min(now=None):
+    """Minutes since the newest session file (projects/<folder>/<id>.jsonl) changed, or None when there is none."""
+    now = time.time() if now is None else now
+    root = os.environ.get("HEARTBEAT_SESSIONS_DIR") or os.path.expanduser("~/.claude/projects")
+    newest = None
+    try:
+        with os.scandir(root) as folders:
+            for folder in folders:
+                if not folder.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    with os.scandir(folder.path) as files:
+                        for f in files:
+                            if f.name.endswith(".jsonl") and f.is_file(follow_symlinks=False):
+                                t = f.stat().st_mtime
+                                newest = t if newest is None or t > newest else newest
+                except OSError:
+                    continue
+    except OSError:
+        return None
+    return None if newest is None else max(0, int((now - newest) // 60))
+
+
 def lanes():
     if os.environ.get("HEARTBEAT_TMUX_OUT"):
         out = _read("HEARTBEAT_TMUX_OUT", "")
@@ -76,7 +104,9 @@ def make_line(machine=None, now=None):
     machine = machine or os.environ.get("HEARTBEAT_MACHINE") or socket.gethostname()
     machine = re.sub(r"[^A-Za-z0-9_.-]", "-", machine) or "unknown"
     stamp = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
-    return f"{stamp} {machine} up_hours={up_hours()} lanes={lanes()} mem_free_mb={mem_free_mb()}"
+    line = f"{stamp} {machine} up_hours={up_hours()} lanes={lanes()} mem_free_mb={mem_free_mb()}"
+    idle = idle_min(now)
+    return line if idle is None else f"{line} idle_min={idle}"
 
 
 def parse(text):
@@ -94,12 +124,20 @@ def parse(text):
     return when, m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
 
 
-def write_file(path, machine=None, now=None):
+def idle_of(text):
+    """The idle_min field of a heartbeat line as an int, or None when the line has none (or is not a heartbeat line)."""
+    rows = text.splitlines()
+    m = LINE_RE.fullmatch(rows[0]) if len(rows) == 1 else None
+    return int(m.group(6)) if m and m.group(6) is not None else None
+
+
+def write_file(path, machine=None, now=None, refresh_minutes=None):
     now = time.time() if now is None else now
+    skip = WRITE_SKIP_HOURS * 3600 if refresh_minutes is None else refresh_minutes * 60
     try:
         with open(path, encoding="utf-8") as f:
             old = parse(f.read())
-        if old and 0 <= now - old[0].timestamp() < WRITE_SKIP_HOURS * 3600:
+        if old and 0 <= now - old[0].timestamp() < skip:
             return False
     except OSError:
         pass
@@ -136,7 +174,14 @@ def report_line(path, now=None):
     when, name, up, nlanes, mem = rec
     age = now - when.timestamp()
     if age < FRESH_HOURS * 3600:
-        return f"- {name}: up {up} h, {nlanes} lanes, {mem} MB free (seen {_clock(when)})"
+        with open(path, encoding="utf-8") as f:
+            idle = idle_of(f.read())
+        if idle is None:
+            busy = ""
+        else:
+            idle += int(age // 60)  # the file was written age seconds ago, so the session has been quiet that much longer
+            busy = ", busy now" if idle <= BUSY_MINUTES else f", idle {idle // 60} h {idle % 60} min" if idle >= 60 else f", idle {idle} min"
+        return f"- {name}: up {up} h, {nlanes} lanes, {mem} MB free{busy} (seen {_clock(when)})"
     days = int(age // 86400)
     if days >= 1:
         ago = f"{days} day{'s' if days != 1 else ''} ago"
@@ -156,6 +201,7 @@ def main(argv=None):
     p.add_argument("file")
     p.add_argument("--machine")
     p.add_argument("--now", type=float)
+    p.add_argument("--refresh-minutes", type=int)
     p = sub.add_parser("report")
     p.add_argument("files", nargs="+")
     p.add_argument("--now", type=float)
@@ -164,7 +210,7 @@ def main(argv=None):
         print(make_line(a.machine, a.now))
     elif a.cmd == "write":
         try:
-            write_file(a.file, a.machine, a.now)
+            write_file(a.file, a.machine, a.now, a.refresh_minutes)
         except OSError as e:
             print(f"machine_heartbeat: cannot write: {e.__class__.__name__}", file=sys.stderr)
             return 1
