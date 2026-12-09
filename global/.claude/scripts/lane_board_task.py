@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Serve the lane board at http://localhost:8421 from a container, and keep it fresh with one Windows task, \\AFA\\LaneBoard.
+
+    lane_board_task.py build [FOLDER]   build the image lane-board:latest from the repo's lane-board folder (default ~/repos/Claude_Commandz/lane-board)
+    lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only
+    lane_board_task.py refresh          run lane_board.py tick --full, then copy model.json into ~/.claude/state/lane-board/web/
+    lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
+    lane_board_task.py install          register \\AFA\\LaneBoard (idempotent, schtasks /F); xml prints the task, registers nothing
+    lane_board_task.py url              print the address
+
+Use when: installing, re-registering or checking the lane board page that opens from Edge or the terminal (Jonathan, 9 Dec 2026: "it's useless to me ... what's visual about a wall of text").
+
+The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json every minute. The container is bound to 127.0.0.1 only and sees one
+folder, ~/.claude/state/lane-board/web, which holds a copy of model.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TASK = "\\AFA\\LaneBoard"
+CONTAINER = "lane-board"
+IMAGE = "lane-board:latest"
+PORT = 8421
+URL = "http://localhost:%d/" % PORT
+VBS_NAME = "lane_board.vbs"
+VBS_DEFAULT = "%LOCALAPPDATA%\\afa\\" + VBS_NAME
+TICK_TIMEOUT = 120
+DOCKER_TIMEOUT = 120
+
+
+def home():
+    return Path(os.environ.get("LANE_BOARD_HOME") or Path.home())
+
+
+def web_dir():
+    return home() / ".claude" / "state" / "lane-board" / "web"
+
+
+def default_folder():
+    return home() / "repos" / "Claude_Commandz" / "lane-board"
+
+
+def docker(*args, timeout=DOCKER_TIMEOUT):
+    return subprocess.run(["timeout", str(timeout), os.environ.get("LANE_BOARD_DOCKER", "docker"), *args], capture_output=True, text=True, errors="replace")
+
+
+def build(folder=None):
+    folder = Path(folder) if folder else default_folder()
+    if not (folder / "Dockerfile").is_file():
+        print("lane_board_task: no Dockerfile in %s" % folder, file=sys.stderr)
+        return 2
+    r = docker("build", "-t", IMAGE, str(folder), timeout=300)
+    print((r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else "")
+    return r.returncode
+
+
+def up():
+    web = web_dir()
+    web.mkdir(parents=True, exist_ok=True)
+    os.chmod(web, 0o755)
+    state = docker("inspect", "-f", "{{.State.Running}}", CONTAINER)
+    if state.returncode == 0:
+        if state.stdout.strip() == "true":
+            return 0
+        return docker("start", CONTAINER).returncode
+    if docker("image", "inspect", IMAGE).returncode != 0:
+        print("lane_board_task: image %s is missing; run: lane_board_task.py build" % IMAGE, file=sys.stderr)
+        return 2
+    r = docker("run", "-d", "--name", CONTAINER, "--restart", "unless-stopped", "--read-only",
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "64m",
+               "-p", "127.0.0.1:%d:8080" % PORT, "-v", "%s:/srv/data:ro" % web, IMAGE)
+    if r.returncode != 0:
+        print("lane_board_task: docker run failed: " + (r.stderr.strip().splitlines() or ["?"])[-1], file=sys.stderr)
+    return r.returncode
+
+
+def refresh():
+    env = dict(os.environ)
+    r = subprocess.run([sys.executable, str(HERE / "lane_board.py"), "tick", "--full"], capture_output=True, text=True,
+                       errors="replace", timeout=TICK_TIMEOUT, env=env)
+    if r.returncode != 0:
+        print("lane_board_task: tick failed: " + (r.stderr.strip().splitlines() or ["?"])[-1], file=sys.stderr)
+        return r.returncode
+    source = home() / ".claude" / "state" / "lane-board" / "model.json"
+    if not source.is_file():
+        print("lane_board_task: no model.json after the tick", file=sys.stderr)
+        return 1
+    web = web_dir()
+    web.mkdir(parents=True, exist_ok=True)
+    os.chmod(web, 0o755)
+    fd, tmp = tempfile.mkstemp(prefix=".model-", dir=str(web))
+    os.close(fd)
+    shutil.copyfile(source, tmp)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, web / "model.json")
+    return 0
+
+
+def run():
+    first = up()
+    second = refresh()
+    return first or second
+
+
+XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>NX-01\\JonPo</Author>
+    <URI>%(task)s</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
+  </Settings>
+  <Triggers>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-12-09T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\\Windows\\System32\\wscript.exe</Command>
+      <Arguments>//B //Nologo "%(vbs)s"</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def vbs_text():
+    """The launcher: run wsl hidden (0), wait for it (True), quit with its exit code."""
+    return (
+        'Dim sh, rc\r\n'
+        'Set sh = CreateObject("WScript.Shell")\r\n'
+        'rc = sh.Run("C:\\Windows\\System32\\wsl.exe -d Debian -- bash -lc ' + "'python3 -I " + str(HERE / "lane_board_task.py") + " run'" + '", 0, True)\r\n'
+        'WScript.Quit(rc)\r\n'
+    )
+
+
+def xml_text(vbs=VBS_DEFAULT):
+    return XML % {"task": TASK, "vbs": vbs}
+
+
+def _out(cmd, timeout=30):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+
+def install():
+    if HERE != (Path.home() / ".claude" / "scripts").resolve():
+        print("refusing: the task must run the installed script (~/.claude/scripts/lane_board_task.py), not %s;" % HERE)
+        print("install the script first, then run python3 ~/.claude/scripts/lane_board_task.py install")
+        return 2
+    local_win = _out(["cmd.exe", "/c", "echo %LOCALAPPDATA%"])
+    local = Path(_out(["wslpath", local_win], 15))
+    (local / "afa").mkdir(parents=True, exist_ok=True)
+    (local / "afa" / VBS_NAME).write_bytes(vbs_text().encode("ascii"))
+    vbs_win = local_win + "\\afa\\" + VBS_NAME
+    tmpd = Path(_out(["wslpath", _out(["cmd.exe", "/c", "echo %TEMP%"])], 15))
+    xml = tmpd / "afa-laneboard.xml"
+    xml.write_bytes(b"\xff\xfe" + xml_text(vbs_win).encode("utf-16-le"))
+    wpath = _out(["wslpath", "-w", str(xml)], 15)
+    r = subprocess.run(["schtasks.exe", "/Create", "/TN", TASK, "/XML", wpath, "/F"], timeout=60)
+    xml.unlink(missing_ok=True)
+    if r.returncode == 0:
+        subprocess.run(["schtasks.exe", "/Query", "/TN", TASK, "/FO", "LIST"], timeout=30)
+    return r.returncode
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd == "build":
+        return build(argv[1] if len(argv) > 1 else None)
+    if cmd == "up":
+        return up()
+    if cmd == "refresh":
+        return refresh()
+    if cmd == "run":
+        return run()
+    if cmd == "install":
+        return install()
+    if cmd == "xml":
+        print(xml_text())
+        return 0
+    if cmd == "url":
+        print(URL)
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

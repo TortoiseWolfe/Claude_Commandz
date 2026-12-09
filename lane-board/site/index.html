@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lane board</title>
+<link rel="stylesheet" href="board.css">
+</head>
+<body>
+<header>
+  <h1>Lane board <span id="machine"></span></h1>
+  <div id="chips" aria-label="Lane counts by state"></div>
+  <div id="updated">loading…</div>
+</header>
+<div id="stopped" hidden>The board has stopped refreshing. The tick on the tower may be down.</div>
+<section id="gauges" aria-label="Budget and Deck"></section>
+<main>
+  <h2 id="needs-title" hidden>Needs you</h2>
+  <div class="grid" id="needs"></div>
+  <h2 id="rest-title" hidden>Everything else</h2>
+  <div class="grid" id="rest"></div>
+</main>
+<footer>Reads data/model.json every minute. Colors: red blocked · amber ready for Jonathan · blue working · green done · grey idle.</footer>
+<script src="board.js"></script>
+</body>
+</html>
