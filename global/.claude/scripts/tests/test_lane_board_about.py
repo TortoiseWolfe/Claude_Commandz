@@ -107,7 +107,7 @@ class BuildTest(unittest.TestCase):
         self.folder = lanes / "2026-12-09-demo"
         self.folder.mkdir(parents=True)
         shot = self.folder / "shot.png"
-        shot.write_bytes(b"\x89PNG fake")
+        shot.write_bytes(b"\x89PNG\r\n\x1a\n fake")
         (self.folder / "prompt.md").write_text("# Lane demo: tidy the demo repo\n\n## Proof\nA merged PR link. More.\n")
         (self.folder / "status.md").write_text("- Doing: running the tests\n")
         (self.folder / "report.md").write_text("WORKING | PR 85 open, see %s\n" % shot)
@@ -157,6 +157,33 @@ class BuildTest(unittest.TestCase):
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
         self.assertEqual(d["files"], [])
         self.assertFalse((self.web / "files" / "demo" / "secret.png").exists())
+
+    def test_a_symlink_named_like_an_image_is_never_followed(self):
+        target = self.root / ".claude" / "state" / "private-notes.html"
+        target.write_text("<script>steal()</script>")
+        link = self.folder / "innocent.png"
+        link.symlink_to(target)
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % link)
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
+        self.assertEqual(list((self.web / "files" / "demo").glob("*.html")), [])
+        self.assertFalse((self.web / "files" / "demo" / "innocent.png").exists())
+
+    def test_a_file_named_like_an_image_but_not_one_is_not_copied(self):
+        fake = self.folder / "page.png"
+        fake.write_text("<html><script>x()</script></html>")
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % fake)
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
+
+    def test_a_folder_on_the_path_that_is_a_symlink_is_refused(self):
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (real / "x.png").write_bytes(b"\x89PNG\r\n\x1a\n z")
+        (self.folder / "pics").symlink_to(real)
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % (self.folder / "pics" / "x.png"))
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
 
     def test_copies_of_lanes_no_longer_described_are_removed(self):
         stale = self.web / "files" / "gone"

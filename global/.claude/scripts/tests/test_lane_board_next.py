@@ -125,6 +125,12 @@ class HomeTest(unittest.TestCase):
         self.assertTrue(got["next"].startswith("unknown"))
         self.assertNotIn("by_hand", got)
 
+    def test_ended_marks_a_relaunched_dead_try_for_the_report_it_was_set_on(self):
+        n.set_override(self.model, self.home, "lane-c", {"ended": "relaunched as lane-c-2, which finished"})
+        self.assertEqual(n.gather(self.model, self.home)["lane-c"]["ended"], "relaunched as lane-c-2, which finished")
+        self.model["lanes"][2]["report_time"] = 5000.0  # a newer report: the mark is gone
+        self.assertNotIn("ended", n.gather(self.model, self.home)["lane-c"])
+
     def test_an_unknown_lane_cannot_be_set(self):
         self.assertIsNone(n.set_override(self.model, self.home, "nope", {"next": "x"}))
 

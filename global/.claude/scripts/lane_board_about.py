@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -233,23 +234,45 @@ def scrubber():
             sys.path.pop(0)
 
 
+IMAGE_MAGIC = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".webp": (b"RIFF",),
+}
+
+
 def allowed_roots(folder):
-    roots = [state(), Path("/tmp/claude-%d" % os.getuid())]
+    # the lane's own folder and the per-user scratch folder only; not the whole state folder
+    roots = [Path("/tmp/claude-%d" % os.getuid())]
     if folder:
         roots.append(Path(folder))
     return [r.resolve() for r in roots if r]
 
 
 def copy_image(src, dest_dir, roots):
+    """Copy one image a report names. Never follows a symlink (the path, and every folder on it, must be what it says),
+    only takes a file whose own extension and first bytes say it is an image, and names the copy from that extension."""
     try:
-        real = Path(src).resolve()
-        if not real.is_file() or real.stat().st_size > IMAGE_MAX:
+        path = Path(os.path.abspath(src))
+        ext = path.suffix.lower()
+        if ext not in IMAGE_MAGIC or os.path.realpath(path) != str(path):
             return ""
-        if not any(real == r or r in real.parents for r in roots):
+        if not any(path == r or r in path.parents for r in roots):
+            return ""
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > IMAGE_MAX:
+                return ""
+            data = fh.read(IMAGE_MAX + 1)
+        if len(data) > IMAGE_MAX or not any(data.startswith(m) for m in IMAGE_MAGIC[ext]):
+            return ""
+        if ext == ".webp" and data[8:12] != b"WEBP":
             return ""
         dest_dir.mkdir(parents=True, exist_ok=True)
-        target = dest_dir / re.sub(r"[^\w.-]", "_", real.name)
-        shutil.copyfile(real, target)
+        target = dest_dir / (re.sub(r"[^\w-]", "_", path.stem) + ext)
+        target.write_bytes(data)
         os.chmod(target, 0o644)
         return target.name
     except OSError:

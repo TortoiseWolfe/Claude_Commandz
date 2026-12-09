@@ -28,6 +28,56 @@ function el(tag, cls, text) {
   return e;
 }
 
+// ---- drawing in place ----
+// A refresh never clears a list. Each fresh element carries data-key (a lane name, a group name, a gauge label); reconcile()
+// keeps the element already on the page when its markup is identical, replaces it when it changed, adds the new ones and removes
+// the gone ones, so focus, a text selection, the hover and every open section stay as they are and nothing flashes.
+const TIP_ITEMS = ".tile, .chip-lane";
+function carryInfo(oldEl, freshEl) {
+  const olds = [oldEl, ...oldEl.querySelectorAll(TIP_ITEMS)].filter(e => e.matches(TIP_ITEMS));
+  const news = [freshEl, ...freshEl.querySelectorAll(TIP_ITEMS)].filter(e => e.matches(TIP_ITEMS));
+  olds.forEach((e, i) => { if (news[i] && info.has(news[i])) info.set(e, info.get(news[i])); });
+}
+
+// Returns the element that should stand in the old one's place.
+function settle(oldEl, freshEl) {
+  if (oldEl.outerHTML === freshEl.outerHTML) { carryInfo(oldEl, freshEl); return oldEl; }
+  if (oldEl.className === freshEl.className && (oldEl.classList.contains("grid") || oldEl.classList.contains("chips"))) {
+    reconcile(oldEl, [...freshEl.children]);
+    return oldEl;
+  }
+  if (oldEl.className === freshEl.className && oldEl.classList.contains("group") && oldEl.children.length === freshEl.children.length) {
+    [...freshEl.children].forEach((fc, i) => {
+      const oc = oldEl.children[i];
+      const same = settle(oc, fc);
+      if (same !== oc) oc.replaceWith(same);
+    });
+    return oldEl;
+  }
+  return freshEl;
+}
+
+function reconcile(parent, fresh) {
+  const old = new Map();
+  for (const c of parent.children) if (c.dataset.key) old.set(c.dataset.key, c);
+  const gone = new Set(old.values());
+  let prev = null;
+  for (const f of fresh) {
+    const o = old.get(f.dataset.key);
+    let use = f;
+    if (o) {
+      use = settle(o, f);
+      if (use === o) gone.delete(o);
+    }
+    const want = prev ? prev.nextSibling : parent.firstChild;
+    if (use !== want) parent.insertBefore(use, want);
+    prev = use;
+  }
+  for (const o of gone) if (o.parentNode === parent) o.remove();
+}
+
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+
 function ageText(t) {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - t));
   if (s < 60) return "just now";
@@ -52,6 +102,10 @@ function classify(row) {
   const age = ageDays(row);
   if (row.group === "working") return ["working", ""];
   if (!row.report_line1) return ["idle", "no report line: it never wrote one"];
+  // Jonathan closed it (report line 1 starts CLOSED), or a dead try was relaunched under another name: ended, never blocked
+  if (word === "CLOSED") return ["idle", "closed: its report line 1 starts CLOSED"];
+  const ended = nextData[row.name] && nextData[row.name].ended;
+  if (ended) return ["idle", "ended: " + ended];
   if (row.group === "failed" || word === "BLOCKED") {
     return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
   }
@@ -123,6 +177,7 @@ function fileLinks(about) {
 
 function tile(row, state) {
   const t = el("article", "tile s-" + state);
+  t.dataset.key = row.name;
   t.tabIndex = 0;
   const old = state === "blocked" && ageDays(row) > RED_DAYS;
   if (old) t.classList.add("old");
@@ -178,6 +233,7 @@ function tile(row, state) {
 
 function chipLane(row, why) {
   const c = el("span", "chip-lane", row.name);
+  c.dataset.key = row.name;
   c.tabIndex = 0;
   info.set(c, {row, state: "idle", why});
   return c;
@@ -258,6 +314,7 @@ function segments(parts, total) {
 
 function gauge(label, visual, big, sub) {
   const g = el("div", "gauge");
+  g.dataset.key = label;
   const txt = el("div", "txt");
   txt.append(el("div", "label", label));
   if (big) txt.append(el("div", "big", big));
@@ -269,8 +326,7 @@ function gauge(label, visual, big, sub) {
 }
 
 function gauges(model) {
-  const box = document.getElementById("gauges");
-  box.replaceChildren();
+  const box = el("div");   // detached: the gauges are built here, then reconciled into the page
   const week = (model.gauges && model.gauges.week) || {};
   const head = week.headline || {};
   const used = typeof head.percent === "number" ? head.percent : null;
@@ -305,11 +361,12 @@ function gauges(model) {
                   cons && cons.as_of ? "checked " + ageText(cons.as_of) : "");
   g.querySelector(".big").style.color = ok ? COLORS.done : cons ? COLORS.blocked : COLORS.idle;
   box.append(g);
+  return [...box.children];
 }
 
 // Working now against a target of WORKING_TARGET (under it is room to start more), needs-you against NEEDS_TARGET (over it is too much on Jonathan).
 function loadGauges(working, needs) {
-  const box = document.getElementById("gauges");
+  const box = el("div");
   const target = (label, n, goal, color, big, sub) => {
     const bar = el("div", "bar target");
     const fill = el("i");
@@ -326,11 +383,13 @@ function loadGauges(working, needs) {
   const nColor = needs > NEEDS_TARGET ? COLORS.blocked : needs === NEEDS_TARGET ? COLORS.ready : COLORS.done;
   box.append(target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
     needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him"));
+  return [...box.children];
 }
 
 // ---- the overview strip and the detail sections ----
 function countCard(key, n, sub, alarm) {
   const b = el("button", "count s-" + key);
+  b.dataset.key = "c:" + key;
   b.type = "button";
   if (alarm) b.classList.add("alarm");
   b.append(el("b", null, String(n)), el("span", null, sub));
@@ -344,15 +403,28 @@ function countCard(key, n, sub, alarm) {
 }
 
 function section(key, n, hint) {
-  document.getElementById("n-" + key).textContent = String(n);
-  document.getElementById("h-" + key).textContent = hint;
-  const body = document.getElementById("b-" + key);
-  body.replaceChildren();
-  return body;
+  setText(document.getElementById("n-" + key), String(n));
+  setText(document.getElementById("h-" + key), hint);
+  return document.getElementById("b-" + key);   // not cleared: the caller reconciles its keyed children into it
+}
+
+function keyed(node, key) { node.dataset.key = key; return node; }
+
+// The three data files, as last read. A refresh whose three files are byte-identical draws nothing.
+let lastRaw = null;
+let lastModel = null;
+
+function tickUpdated() {
+  if (!lastModel) return;
+  const checked = lastModel.checked_at || lastModel.built_at || 0;
+  setText(document.getElementById("updated"), "updated " + ageText(checked));
+  document.getElementById("stopped").hidden = Date.now() / 1000 - checked <= STALE_SECONDS;
 }
 
 function render(model) {
-  document.getElementById("machine").textContent = model.machine || "";
+  lastModel = model;
+  const scrollY = window.scrollY;
+  setText(document.getElementById("machine"), model.machine || "");
   const by = {blocked: [], ready: [], working: [], done: [], idle: []};
   for (const row of model.lanes || []) { const [s, why] = classify(row); by[s].push([row, why]); }
   const newest = (a, b) => (b[0].report_time || 0) - (a[0].report_time || 0);
@@ -361,28 +433,27 @@ function render(model) {
 
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
-  const counts = document.getElementById("counts");
-  counts.replaceChildren();
-  counts.append(countCard("blocked", by.blocked.length,
-    redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0));
-  counts.append(countCard("ready", by.ready.length, "ready for Jonathan"));
-  counts.append(countCard("working", by.working.length, "working"));
-  counts.append(countCard("done", by.done.length, "done"));
-  counts.append(countCard("idle", by.idle.length, "idle"));
-  gauges(model);
+  reconcile(document.getElementById("counts"), [
+    countCard("blocked", by.blocked.length,
+      redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0),
+    countCard("ready", by.ready.length, "ready for Jonathan"),
+    countCard("working", by.working.length, "working"),
+    countCard("done", by.done.length, "done"),
+    countCard("idle", by.idle.length, "idle"),
+  ]);
+  const gaugeList = gauges(model);
 
   // only what needs him now: ready, and blocked for no more than the red limit
   const needs = document.getElementById("needs");
-  needs.replaceChildren();
   // needs him: a lane ready for him, or a blocked lane whose next action is his (the rest are in the Blocked list, where the hub starts)
   const hisBlocked = by.blocked.filter(([r]) => nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
-  loadGauges(by.working.length, wanted.length);
-  for (const [row, state] of wanted.slice(0, NEEDS_MAX)) needs.append(tile(row, state));
+  reconcile(document.getElementById("gauges"), gaugeList.concat(loadGauges(by.working.length, wanted.length)));
+  reconcile(needs, wanted.slice(0, NEEDS_MAX).map(([row, state]) => tile(row, state)));
   const wrap = document.getElementById("needs-wrap");
   let more = document.getElementById("needs-more");
   if (!more) { more = el("p", "note"); more.id = "needs-more"; wrap.append(more); }
-  more.textContent = wanted.length > NEEDS_MAX ? (wanted.length - NEEDS_MAX) + " more need you: open the Blocked section above." : "";
+  setText(more, wanted.length > NEEDS_MAX ? (wanted.length - NEEDS_MAX) + " more need you: open the Blocked section above." : "");
   more.hidden = wanted.length <= NEEDS_MAX;
   wrap.hidden = wanted.length === 0;
 
@@ -397,21 +468,22 @@ function render(model) {
   }
   const oldestOf = rows => Math.max(...rows.map(ageDays));
   const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || oldestOf(b[1]) - oldestOf(a[1]));
+  const blockedGroups = [];
   ordered.forEach(([why, rows], i) => {
     rows.sort((a, b) => ageDays(b) - ageDays(a));
-    const g = el("div", "group");
+    const g = keyed(el("div", "group"), "g:" + why);
     const h = el("h3");
     if (i === 0) h.append(el("span", "start", "Start here"));
     h.append(el("b", null, why), document.createTextNode(" · fixing it frees " + rows.length + (rows.length === 1 ? " lane" : " lanes") + " · oldest " + Math.floor(oldestOf(rows)) + " d"));
     const grid = el("div", "grid");
     for (const row of rows) grid.append(tile(row, "blocked"));
     g.append(h, grid);
-    bb.append(g);
+    blockedGroups.push(g);
   });
   // blocked or failed longer than the limit with no next action anywhere in the report: only Jonathan's word closes a lane
   const closeOut = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && /^unknown/.test(nextFor(r).next));
   if (closeOut.length) {
-    const g = el("div", "group");
+    const g = keyed(el("div", "group"), "g:close-out candidates");
     const h = el("h3");
     h.append(el("b", null, "Close-out candidates"), document.createTextNode(" · " + closeOut.length + " blocked over " + BLOCKED_DAYS + " days, no next action in the report · each stays open until Jonathan says close it"));
     const chips = el("div", "chips");
@@ -425,43 +497,52 @@ function render(model) {
       chips.append(c);
     }
     g.append(h, chips);
-    bb.append(g);
+    blockedGroups.push(g);
   }
+  reconcile(bb, blockedGroups);
 
   const wb = section("working", by.working.length, "lanes with a live window or process");
-  const wg = el("div", "grid");
+  const wg = keyed(el("div", "grid"), "grid");
   for (const [row] of by.working) wg.append(tile(row, "working"));
-  wb.append(wg);
+  reconcile(wb, [wg]);
 
   const recent = by.done.filter(([r]) => ageDays(r) <= DONE_SHOW_DAYS);
   const folded = by.done.length - recent.length;
   const db = section("done", by.done.length, "finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
-  const dg = el("div", "grid");
+  const dg = keyed(el("div", "grid"), "grid");
   for (const [row] of recent) dg.append(tile(row, "done"));
-  db.append(dg);
-  db.append(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index."));
+  const note = keyed(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index."), "note");
+  reconcile(db, [dg, note]);
 
   const ib = section("idle", by.idle.length, "ended lanes and lanes that never wrote a report · no open window");
-  const chips = el("div", "chips");
+  const chips = keyed(el("div", "chips"), "chips");
   for (const [row, why] of by.idle) chips.append(chipLane(row, why));
-  ib.append(chips);
+  reconcile(ib, [chips]);
 
-  const checked = model.checked_at || model.built_at || 0;
-  document.getElementById("updated").textContent = "updated " + ageText(checked);
-  document.getElementById("stopped").hidden = Date.now() / 1000 - checked <= STALE_SECONDS;
+  tickUpdated();
+  if (window.scrollY !== scrollY) window.scrollTo(window.scrollX, scrollY);
 }
 
-async function getJson(path) {
+async function getText(path) {
   const res = await fetch(path + "?" + Date.now(), {cache: "no-store"});
   if (!res.ok) throw new Error(path + " HTTP " + res.status);
-  return res.json();
+  return res.text();
 }
 
 async function refresh() {
   try {
-    try { nextData = (await getJson("data/next.json")).lanes || {}; } catch (e) { nextData = {}; }
-    try { aboutData = (await getJson("data/about.json")).lanes || {}; } catch (e) { aboutData = {}; }
-    render(await getJson("data/model.json"));
+    let nextRaw = "", aboutRaw = "";
+    try { nextRaw = await getText("data/next.json"); } catch (e) { nextRaw = ""; }
+    try { aboutRaw = await getText("data/about.json"); } catch (e) { aboutRaw = ""; }
+    const modelRaw = await getText("data/model.json");
+    const raw = [modelRaw, nextRaw, aboutRaw].join("\u0000");
+    // byte-identical to the last read: draw nothing, only let the "updated N min ago" line tick
+    if (raw === lastRaw && lastModel) { tickUpdated(); return; }
+    const parse = (text) => { try { return (JSON.parse(text).lanes) || {}; } catch (e) { return {}; } };
+    nextData = parse(nextRaw);
+    aboutData = parse(aboutRaw);
+    render(JSON.parse(modelRaw));
+    lastRaw = raw;
   } catch (err) {
     document.getElementById("updated").textContent = "cannot read the board data (" + err.message + ")";
     document.getElementById("stopped").hidden = false;

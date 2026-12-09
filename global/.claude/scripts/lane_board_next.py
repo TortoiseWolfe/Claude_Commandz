@@ -4,8 +4,9 @@
     lane_board_next.py write [MODEL.json] [OUT.json]   write next.json for the board page (default: the board's model.json to its web/ folder)
     lane_board_next.py list [--days N]                 blocked lanes oldest first, one block each: age, next action, who, link (for a report.md)
     lane_board_next.py show NAME                       the same for one lane
-    lane_board_next.py set NAME --next TEXT --who WHO [--link URL] [--blocker GROUP]
-                                                       write down what the report really says (kept while that report is the newest)
+    lane_board_next.py set NAME --next TEXT --who WHO [--link URL] [--blocker GROUP] [--ended WHY]
+                                                       write down what the report really says (kept while that report is the newest);
+                                                       --ended WHY marks a dead try that was relaunched under another name: the board shows it as ended, not blocked
 
 Use when: the lane board page or a hub report has to say, for every blocked or failed lane, the one next action, who takes it and a link to
 act. Jonathan, 9 Dec 2026: "we have things reported blocked 6 days ago, we need to know what moves them forward".
@@ -180,7 +181,7 @@ def gather(model, root=None):
         info = parse(read_report(paths.get(name, "")) or (lane.get("report_line1") or ""))
         o = over.get(name)
         if isinstance(o, dict) and lane.get("report_time") and abs(float(o.get("as_of") or 0) - float(lane["report_time"])) < 2:
-            for key in ("next", "who", "link"):
+            for key in ("next", "who", "link", "ended"):
                 if isinstance(o.get(key), str):
                     info[key] = o[key]
             info["blocker"] = o.get("blocker") if o.get("blocker") in BLOCKERS else blocker_of(info)
@@ -250,12 +251,12 @@ def main(argv):
         print("lane_board_next: %d lanes" % n)
         return 0
     if cmd == "set":
-        # set NAME --next TEXT --who WHO [--link URL] [--blocker GROUP]
+        # set NAME --next TEXT --who WHO [--link URL] [--blocker GROUP] [--ended WHY]
         if len(argv) < 2:
             print(__doc__)
             return 1
         opts = {}
-        for flag in ("next", "who", "link", "blocker"):
+        for flag in ("next", "who", "link", "blocker", "ended"):
             if "--" + flag in argv:
                 opts[flag] = argv[argv.index("--" + flag) + 1]
         if opts.get("blocker") and opts["blocker"] not in BLOCKERS:
