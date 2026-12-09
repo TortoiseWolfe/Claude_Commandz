@@ -312,11 +312,13 @@ def check_logs(repo, pr):
     jobs = 0
     unreadable = []
     quiet = []
-    quiet_logs = {}
+    quiet_logs = []  # (name, log) per quiet job, so two jobs with one name never share a log
     summarized = set()
+    name_count = {}  # how many checks carry each lower-case name; a roll-up may name only a job that is the one job of its name
     ran = False
     for item in pr.get("statusCheckRollup") or []:
         name = merge_gate.name_of(item)
+        name_count[name.strip().lower()] = name_count.get(name.strip().lower(), 0) + 1
         m = JOB_URL.search(item.get("detailsUrl") or "") if item.get("__typename") != "StatusContext" else None
         if not m:
             unreadable.append(name)
@@ -335,15 +337,17 @@ def check_logs(repo, pr):
             summarized.add(name.strip().lower())
         else:
             quiet.append(name)
-            quiet_logs[name] = out
+            quiet_logs.append((name, out))
     if not ran:
         refuse("could not find a test summary in the CI logs, so zero skips is not proven; the hub checks this one")
 
-    def rolls_up(name):
-        parts = rollup_names(quiet_logs.get(name, ""))
-        return bool(parts) and name.strip().lower() not in parts and all(part in summarized for part in parts)
+    def rolls_up(log, own_name):
+        parts = rollup_names(log)
+        return (bool(parts) and own_name.strip().lower() not in parts
+                and all(part in summarized and name_count.get(part) == 1 for part in parts))
 
-    unknown = [name for name in quiet if name.strip().lower() not in QUIET_JOBS and not rolls_up(name)]
+    unknown = [name for name, log in quiet_logs
+               if name.strip().lower() not in QUIET_JOBS and not rolls_up(log, name)]
     if unknown:
         refuse("job %r is green but its log shows no test summary, and it is not a known non-test job (%s); it may be a test "
                "job that ran nothing, so zero skips is not proven; the hub checks this one"

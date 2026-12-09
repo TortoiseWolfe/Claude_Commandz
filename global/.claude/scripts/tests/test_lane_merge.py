@@ -420,6 +420,17 @@ class LogSkips(Base):
             r = self.go(scenario(pr=pr_json(jobs), logs={"101": log, "102": PYTEST_OK}))
             self.refused(r, "job 'gate' is green but its log shows no test summary")
 
+    def test_two_jobs_with_one_name_never_stand_in_for_each_other(self):
+        # a gate that names "unit" is refused when a second job called "unit" ran nothing
+        jobs = [job("gate", 101), job("unit", 102), job("unit", 103)]
+        r = self.go(scenario(pr=pr_json(jobs), logs={"101": "unit: success\\n", "102": PYTEST_OK, "103": "all done\\n"}))
+        self.refused(r, "is green but its log shows no test summary")
+        self.calls.unlink()
+        # and a second job called "gate" does not inherit the first one's roll-up log
+        jobs = [job("gate", 101), job("unit", 102), job("gate", 103)]
+        r = self.go(scenario(pr=pr_json(jobs), logs={"101": "unit: success\\n", "102": PYTEST_OK, "103": "all done\\n"}))
+        self.refused(r, "job 'gate' is green but its log shows no test summary")
+
     def test_a_lone_pytest_job_that_ran_nothing_is_still_refused(self):
         sc = scenario(pr=pr_json([job("pytest", 101), job("lint", 102)]), logs={"101": "nothing here\n", "102": PYTEST_OK})
         self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary", "not a known non-test job")
