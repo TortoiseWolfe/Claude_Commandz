@@ -102,6 +102,41 @@ class HomeTest(unittest.TestCase):
         out = n.gather(self.model, self.home / "nowhere")
         self.assertTrue(out["lane-a"]["next"].startswith("unknown"))
 
+    def test_every_lane_gets_one_blocker_group(self):
+        out = n.gather(self.model, self.home)
+        self.assertEqual(out["lane-a"]["blocker"], "Waiting on a person")
+        self.assertEqual(out["lane-c"]["blocker"], "The report does not say")
+
+    def test_cause_decides_before_who(self):
+        self.assertEqual(n.blocker_of({"cause": "A guard or permission refused it", "who": "the hub", "next": ""}), n.BLOCKERS[0])
+        self.assertEqual(n.blocker_of({"cause": "An engine is out of usage or a model is missing", "who": "unknown", "next": ""}), n.BLOCKERS[1])
+        self.assertEqual(n.blocker_of({"cause": "Other", "who": "unknown", "next": "wait for pull request 85 to merge"}), n.BLOCKERS[3])
+
+    def test_a_hand_reading_wins_only_for_the_report_it_was_read_from(self):
+        mp = self.home / "model.json"
+        mp.write_text(json.dumps(self.model))
+        entry = n.set_override(self.model, self.home, "lane-c", {"next": "Have the hub review the commit.", "who": "the hub",
+                                                                  "blocker": "Waiting on a person"})
+        self.assertEqual(entry["as_of"], 1000.0)
+        got = n.gather(self.model, self.home)["lane-c"]
+        self.assertEqual((got["next"], got["who"], got["blocker"], got["by_hand"]), ("Have the hub review the commit.", "the hub", "Waiting on a person", True))
+        self.model["lanes"][2]["report_time"] = 5000.0  # a newer report: the patterns read it again
+        got = n.gather(self.model, self.home)["lane-c"]
+        self.assertTrue(got["next"].startswith("unknown"))
+        self.assertNotIn("by_hand", got)
+
+    def test_an_unknown_lane_cannot_be_set(self):
+        self.assertIsNone(n.set_override(self.model, self.home, "nope", {"next": "x"}))
+
+    def test_set_command_refuses_a_made_up_group(self):
+        (self.home / ".claude/state/lane-board").mkdir(parents=True)
+        (self.home / ".claude/state/lane-board/model.json").write_text(json.dumps(self.model))
+        import os
+        os.environ["LANE_BOARD_HOME"] = str(self.home)
+        self.addCleanup(os.environ.pop, "LANE_BOARD_HOME", None)
+        self.assertEqual(n.main(["set", "lane-c", "--next", "x", "--blocker", "Bogus"]), 2)
+        self.assertEqual(n.main(["set", "lane-c", "--next", "x", "--who", "Greg", "--blocker", "Waiting on a person"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

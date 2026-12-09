@@ -4,6 +4,8 @@
     lane_board_next.py write [MODEL.json] [OUT.json]   write next.json for the board page (default: the board's model.json to its web/ folder)
     lane_board_next.py list [--days N]                 blocked lanes oldest first, one block each: age, next action, who, link (for a report.md)
     lane_board_next.py show NAME                       the same for one lane
+    lane_board_next.py set NAME --next TEXT --who WHO [--link URL] [--blocker GROUP]
+                                                       write down what the report really says (kept while that report is the newest)
 
 Use when: the lane board page or a hub report has to say, for every blocked or failed lane, the one next action, who takes it and a link to
 act. Jonathan, 9 Dec 2026: "we have things reported blocked 6 days ago, we need to know what moves them forward".
@@ -72,6 +74,24 @@ def cause_of(line1):
     return "Other"
 
 
+BLOCKERS = ("A guard refusing work it should allow", "An engine is out of usage or a model is missing", "Waiting on a person", "Waiting on another lane or pull request",
+            "The report does not say")
+
+
+def blocker_of(info, text=""):
+    """The one group a blocked lane belongs in, from what was read: the cause first, then who must act, then a pull request or lane."""
+    cause, who, nxt = info.get("cause", ""), info.get("who", "unknown"), info.get("next", "")
+    if cause.startswith("An engine is out of usage"):
+        return BLOCKERS[1]
+    if cause.startswith("A guard"):
+        return BLOCKERS[0]
+    if who in ("Jonathan", "Hatch", "William", "Greg", "the hub"):
+        return BLOCKERS[2]
+    if re.search(r"\b(?:pull request|PR|lane|merge[sd]?)\b", nxt, re.I):
+        return BLOCKERS[3]
+    return BLOCKERS[4]
+
+
 def parse(text):
     lines = text.splitlines()
     line1 = lines[0] if lines else ""
@@ -133,18 +153,58 @@ def read_report(path):
         return ""
 
 
+def overrides_path(root):
+    return Path(root) / ".claude" / "state" / "lane-board" / "next-overrides.json"
+
+
+def load_overrides(root):
+    try:
+        data = json.loads(overrides_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def gather(model, root=None):
-    """{lane name: {next, who, link, cause}} for every lane whose report starts BLOCKED or FAILED, or that the board marked failed."""
+    """{lane name: {next, who, link, cause, blocker}} for every lane whose report starts BLOCKED or FAILED, or that the board marked failed.
+    A reading written by hand with `set` wins while the lane's report is the one it was read from; a newer report brings the patterns back."""
     root = root or home()
     paths = reports(root)
+    over = load_overrides(root)
     out = {}
     for lane in model.get("lanes", []):
         name = lane.get("name")
         word = first_word(lane.get("report_line1"))
         if not name or not (word in ("BLOCKED", "FAILED") or lane.get("group") == "failed"):
             continue
-        out[name] = parse(read_report(paths.get(name, "")) or (lane.get("report_line1") or ""))
+        info = parse(read_report(paths.get(name, "")) or (lane.get("report_line1") or ""))
+        o = over.get(name)
+        if isinstance(o, dict) and lane.get("report_time") and abs(float(o.get("as_of") or 0) - float(lane["report_time"])) < 2:
+            for key in ("next", "who", "link"):
+                if isinstance(o.get(key), str):
+                    info[key] = o[key]
+            info["blocker"] = o.get("blocker") if o.get("blocker") in BLOCKERS else blocker_of(info)
+            info["by_hand"] = True
+        else:
+            info["blocker"] = blocker_of(info)
+        out[name] = info
     return out
+
+
+def set_override(model, root, name, fields):
+    """Record what the lane's report really says, for the report as it is now. Returns the stored entry, or None for an unknown lane."""
+    lane = next((l for l in model.get("lanes", []) if l.get("name") == name), None)
+    if not lane or not lane.get("report_time"):
+        return None
+    over = load_overrides(root)
+    entry = {"as_of": lane["report_time"], **{k: v for k, v in fields.items() if v is not None}}
+    over[name] = entry
+    path = overrides_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(json.dumps(over, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+    return entry
 
 
 def write(model_path=None, out_path=None, root=None):
@@ -177,7 +237,8 @@ def listing(model, root=None, days=None, now=None):
 
 def format_row(age, name, _lane, info):
     age_text = "%.1f d" % age if age >= 1 else "%.0f h" % (age * 24)
-    return "- %s | %s | next: %s | who: %s | link: %s" % (name, age_text, info["next"], info["who"], info["link"] or "none in the report")
+    return "- %s | %s | next: %s | who: %s | link: %s | blocked by: %s" % (
+        name, age_text, info["next"], info["who"], info["link"] or "none in the report", info.get("blocker", ""))
 
 
 def main(argv):
@@ -188,6 +249,22 @@ def main(argv):
         n = write(argv[1] if len(argv) > 1 else None, argv[2] if len(argv) > 2 else None)
         print("lane_board_next: %d lanes" % n)
         return 0
+    if cmd == "set":
+        # set NAME --next TEXT --who WHO [--link URL] [--blocker GROUP]
+        if len(argv) < 2:
+            print(__doc__)
+            return 1
+        opts = {}
+        for flag in ("next", "who", "link", "blocker"):
+            if "--" + flag in argv:
+                opts[flag] = argv[argv.index("--" + flag) + 1]
+        if opts.get("blocker") and opts["blocker"] not in BLOCKERS:
+            print("blocker must be one of: " + " | ".join(BLOCKERS), file=sys.stderr)
+            return 2
+        model = json.loads(model_path.read_text(encoding="utf-8"))
+        entry = set_override(model, root, argv[1], opts)
+        print("set %s" % argv[1] if entry else "no such lane with a report time: %s" % argv[1])
+        return 0 if entry else 1
     if cmd in ("list", "show"):
         model = json.loads(model_path.read_text(encoding="utf-8"))
         days = None

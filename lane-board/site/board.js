@@ -13,8 +13,13 @@ const NEEDS_MAX = 3;      // one row of tiles; the rest are in the sections belo
 const RED_DAYS = 3;       // blocked longer than this goes red at the top
 const DONE_SHOW_DAYS = 2; // done lanes older than this fold into a count
 
+const WORKING_TARGET = 5; // lanes working at once
+const NEEDS_TARGET = 3;   // lanes waiting on Jonathan at once
+const BLOCKER_UNKNOWN = "The report does not say";
+
 const info = new WeakMap();   // tile element -> what its tooltip says
 let nextData = {};
+let aboutData = {};
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -62,14 +67,58 @@ function cut(line, max) {
 
 function safeLink(url) {
   try {
-    const u = new URL(url);
-    return u.protocol === "https:" ? u : null;
+    const u = new URL(url, location.href);
+    if (u.protocol === "https:") return u;
+    // a read-only copy served by this same page, nothing else on this address
+    if (u.origin === location.origin && u.pathname.startsWith("/data/files/")) return u;
+    return null;
   } catch (e) { return null; }
+}
+
+// Segments are [words] or [words, address]; an address is used only if safeLink accepts it, and words always go in as text.
+function addSegs(parent, segments, fallback) {
+  const list = Array.isArray(segments) && segments.length ? segments : [[fallback || ""]];
+  for (const seg of list) {
+    const link = seg[1] ? safeLink(seg[1]) : null;
+    if (link) {
+      const a = el("a", null, seg[0]);
+      a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
+      parent.append(a);
+    } else {
+      parent.append(document.createTextNode(seg[0]));
+    }
+  }
+  return parent;
 }
 
 function nextFor(row) {
   const n = nextData[row.name];
-  return n || {next: "unknown (no next-action data)", who: "unknown", link: "", cause: "Other"};
+  return n || {next: "unknown (no next-action data)", who: "unknown", link: "", cause: "Other", blocker: BLOCKER_UNKNOWN};
+}
+
+function aboutFor(row) { return aboutData[row.name] || null; }
+
+function workedText(started) {
+  if (!started) return "does not say";
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - started));
+  if (s < 3600) return Math.max(1, Math.floor(s / 60)) + " min";
+  if (s < DAY) return Math.floor(s / 3600) + " h";
+  return Math.floor(s / DAY) + " d " + Math.floor((s % DAY) / 3600) + " h";
+}
+
+function fileLinks(about) {
+  if (!about || !about.report) return null;
+  const p = el("div", "files");
+  const add = (text, url) => {
+    const link = safeLink(url);
+    if (!link) return;
+    const a = el("a", null, text);
+    a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
+    p.append(a);
+  };
+  add("report.md", about.report);
+  for (const f of about.files || []) add(f.name, f.url);
+  return p.childNodes.length ? p : null;
 }
 
 function tile(row, state) {
@@ -79,12 +128,27 @@ function tile(row, state) {
   if (old) t.classList.add("old");
   const top = el("div", "top");
   top.append(el("span", "name", row.name), el("span", "badge", LABELS[state]));
-  t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")), el("div", "line", cut(row.report_line1, LINE_MAX)));
+  const about = aboutFor(row);
+  t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
+  if (state !== "working") t.append(addSegs(el("div", "line"), about && about.line1, cut(row.report_line1, LINE_MAX)));
+  if (state === "working") {
+    // plain words: what the lane is for, what it is doing, how long it has worked, what it hands over
+    const act = el("dl", "act about");
+    const dd = text => el("dd", /^does not say/.test(text) ? "unk" : "", text);
+    act.append(el("dt", null, "For"), dd(about ? about.for : "does not say"));
+    act.append(el("dt", null, "Doing now"), dd(about ? about.now : "does not say"));
+    act.append(el("dt", null, "Worked"), dd(about ? workedText(about.started) : "does not say"));
+    act.append(el("dt", null, "Hands over"), dd(about ? about.hands : "does not say"));
+    t.append(act);
+    if (row.report_line1) t.append(addSegs(el("div", "line"), about && about.line1, cut(row.report_line1, LINE_MAX)));
+  }
   if (state === "blocked") {
     const n = nextFor(row);
     const act = el("dl", "act");
     const dd = (text, unknown) => el("dd", unknown ? "unk" : "", text);
-    act.append(el("dt", null, "Moves it"), dd(n.next, /^unknown/.test(n.next)));
+    const moves = el("dd", /^unknown/.test(n.next) ? "unk" : "");
+    addSegs(moves, about && about.next, n.next);
+    act.append(el("dt", null, "Moves it"), moves);
     act.append(el("dt", null, "Takes it"), dd(n.who, n.who === "unknown"));
     const link = safeLink(n.link);
     const last = el("dd", link ? "" : "unk");
@@ -106,6 +170,8 @@ function tile(row, state) {
     t.append(ctx);
   }
   if (row.report_time) t.append(el("div", "age", (state === "blocked" ? "blocked, reported " : "report ") + ageText(row.report_time)));
+  const files = fileLinks(about);
+  if (files) t.append(files);
   info.set(t, {row, state, why: ""});
   return t;
 }
@@ -132,7 +198,7 @@ function showTip(target, x, y) {
   add("Reported", row.report_time ? ageText(row.report_time) : "never");
   if (d.state === "blocked") {
     const n = nextFor(row);
-    add("What blocks it", n.cause || "Other");
+    add("What blocks it", (n.blocker || BLOCKER_UNKNOWN) + (n.cause ? " (" + n.cause + ")" : ""));
     add("Moves it forward", n.next);
     add("Takes it", n.who);
     add("Link", n.link || "none in the report");
@@ -241,6 +307,27 @@ function gauges(model) {
   box.append(g);
 }
 
+// Working now against a target of WORKING_TARGET (under it is room to start more), needs-you against NEEDS_TARGET (over it is too much on Jonathan).
+function loadGauges(working, needs) {
+  const box = document.getElementById("gauges");
+  const target = (label, n, goal, color, big, sub) => {
+    const bar = el("div", "bar target");
+    const fill = el("i");
+    fill.style.width = Math.min(100, 100 * n / Math.max(goal, n, 1)) + "%";
+    fill.style.background = color;
+    const mark = el("b", "mark");
+    mark.style.left = Math.min(100, 100 * goal / Math.max(goal, n, 1)) + "%";
+    bar.append(fill, mark);
+    return gauge(label, bar, big, sub);
+  };
+  const wColor = working >= WORKING_TARGET ? COLORS.done : COLORS.working;
+  box.append(target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
+    working >= WORKING_TARGET ? "at the target" : (WORKING_TARGET - working) + " more could run"));
+  const nColor = needs > NEEDS_TARGET ? COLORS.blocked : needs === NEEDS_TARGET ? COLORS.ready : COLORS.done;
+  box.append(target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
+    needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him"));
+}
+
 // ---- the overview strip and the detail sections ----
 function countCard(key, n, sub, alarm) {
   const b = el("button", "count s-" + key);
@@ -287,8 +374,10 @@ function render(model) {
   // only what needs him now: ready, and blocked for no more than the red limit
   const needs = document.getElementById("needs");
   needs.replaceChildren();
-  const fresh = by.blocked.filter(([r]) => ageDays(r) <= RED_DAYS).sort(newest);
-  const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...fresh.map(([row]) => [row, "blocked"])];
+  // needs him: a lane ready for him, or a blocked lane whose next action is his (the rest are in the Blocked list, where the hub starts)
+  const hisBlocked = by.blocked.filter(([r]) => nextFor(r).who === "Jonathan").sort(newest);
+  const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
+  loadGauges(by.working.length, wanted.length);
   for (const [row, state] of wanted.slice(0, NEEDS_MAX)) needs.append(tile(row, state));
   const wrap = document.getElementById("needs-wrap");
   let more = document.getElementById("needs-more");
@@ -297,21 +386,45 @@ function render(model) {
   more.hidden = wanted.length <= NEEDS_MAX;
   wrap.hidden = wanted.length === 0;
 
-  // Blocked: grouped by what blocks them, oldest first inside a group, the group with the oldest lane first
-  const bb = section("blocked", by.blocked.length, "grouped by what blocks them · oldest first · older than " + BLOCKED_DAYS + " days moves to Idle");
+  // Blocked: a dependency list. Lanes are grouped by what blocks them; the group that would free the most lanes is first
+  // (then the one with the oldest lane), so the first row is where to start. Oldest lane first inside a group.
+  const bb = section("blocked", by.blocked.length, "start with the first group · each group says how many lanes it frees · older than " + BLOCKED_DAYS + " days moves to Idle");
   const groups = new Map();
   for (const [row] of by.blocked) {
-    const cause = nextFor(row).cause || "Other";
-    if (!groups.has(cause)) groups.set(cause, []);
-    groups.get(cause).push(row);
+    const why = nextFor(row).blocker || BLOCKER_UNKNOWN;
+    if (!groups.has(why)) groups.set(why, []);
+    groups.get(why).push(row);
   }
-  for (const [cause, rows] of groups) {
+  const oldestOf = rows => Math.max(...rows.map(ageDays));
+  const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || oldestOf(b[1]) - oldestOf(a[1]));
+  ordered.forEach(([why, rows], i) => {
+    rows.sort((a, b) => ageDays(b) - ageDays(a));
     const g = el("div", "group");
     const h = el("h3");
-    h.append(el("b", null, cause), document.createTextNode(" · " + rows.length));
+    if (i === 0) h.append(el("span", "start", "Start here"));
+    h.append(el("b", null, why), document.createTextNode(" · fixing it frees " + rows.length + (rows.length === 1 ? " lane" : " lanes") + " · oldest " + Math.floor(oldestOf(rows)) + " d"));
     const grid = el("div", "grid");
     for (const row of rows) grid.append(tile(row, "blocked"));
     g.append(h, grid);
+    bb.append(g);
+  });
+  // blocked or failed longer than the limit with no next action anywhere in the report: only Jonathan's word closes a lane
+  const closeOut = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && /^unknown/.test(nextFor(r).next));
+  if (closeOut.length) {
+    const g = el("div", "group");
+    const h = el("h3");
+    h.append(el("b", null, "Close-out candidates"), document.createTextNode(" · " + closeOut.length + " blocked over " + BLOCKED_DAYS + " days, no next action in the report · each stays open until Jonathan says close it"));
+    const chips = el("div", "chips");
+    for (const [row, why] of closeOut) {
+      const c = chipLane(row, why);
+      const about = aboutFor(row);
+      if (about && about.report) {
+        const link = safeLink(about.report);
+        if (link) { const a = el("a", null, " report"); a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer"; c.append(a); }
+      }
+      chips.append(c);
+    }
+    g.append(h, chips);
     bb.append(g);
   }
 
@@ -347,6 +460,7 @@ async function getJson(path) {
 async function refresh() {
   try {
     try { nextData = (await getJson("data/next.json")).lanes || {}; } catch (e) { nextData = {}; }
+    try { aboutData = (await getJson("data/about.json")).lanes || {}; } catch (e) { aboutData = {}; }
     render(await getJson("data/model.json"));
   } catch (err) {
     document.getElementById("updated").textContent = "cannot read the board data (" + err.message + ")";
@@ -360,5 +474,9 @@ for (const d of document.querySelectorAll("#details details")) {
     if (d.open) for (const o of document.querySelectorAll("#details details")) if (o !== d) o.open = false;
   });
 }
-refresh();
+// an address ending in #blocked, #working, #done or #idle opens that section once the first read is drawn
+refresh().then(() => {
+  const d = document.getElementById("d-" + location.hash.slice(1));
+  if (d && d.tagName === "DETAILS") d.open = true;
+});
 setInterval(refresh, 60000);

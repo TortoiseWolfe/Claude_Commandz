@@ -103,17 +103,25 @@ def refresh():
 
 def add_next(web):
     """Write next.json (what moves each blocked lane forward) beside model.json. The page works without it, so a failure here is only reported."""
-    path = HERE / "lane_board_next.py"
-    if not path.is_file():
-        return
-    try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("lane_board_next", path)
+    import importlib.util
+
+    def load(name):
+        path = HERE / (name + ".py")
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(name, path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.write(web / "model.json", web / "next.json", home())
-    except Exception as err:  # noqa: BLE001 - reported, never fatal
-        print("lane_board_task: next.json not written: %s" % err, file=sys.stderr)
+        return mod
+
+    for name, args in (("lane_board_next", lambda m: m.write(web / "model.json", web / "next.json", home())),
+                       ("lane_board_about", lambda m: m.write(web / "model.json", web, home()))):
+        try:
+            mod = load(name)
+            if mod:
+                args(mod)
+        except Exception as err:  # noqa: BLE001 - reported, never fatal
+            print("lane_board_task: %s.json not written: %s" % (name.rsplit("_", 1)[1], err), file=sys.stderr)
 
 
 def run():

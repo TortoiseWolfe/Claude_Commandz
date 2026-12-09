@@ -22,6 +22,8 @@ class ServerTest(unittest.TestCase):
         (root / "data").mkdir()
         (root / "index.html").write_text("<p>board</p>")
         (root / "data" / "next.json").write_text("{}")
+        (root / "data" / "files" / "lane").mkdir(parents=True)
+        (root / "data" / "files" / "lane" / "report.md").write_text("BLOCKED | x\n")
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(srv.Handler, directory=str(root)))
         cls.port = cls.httpd.server_address[1]
         srv.ALLOWED.add("localhost:%d" % cls.port)
@@ -55,6 +57,13 @@ class ServerTest(unittest.TestCase):
 
     def test_folder_listing_is_not_shown(self):
         self.assertEqual(self.get("/data/").status, 404)
+
+    def test_a_lane_report_is_shown_as_text_and_only_read(self):
+        r = self.get("/data/files/lane/report.md")
+        self.assertEqual(r.status, 200)
+        self.assertTrue(r.getheader("Content-Type").startswith("text/plain"))
+        self.assertEqual(self.get("/data/files/lane/report.md", method="PUT").status, 405)
+        self.assertEqual(self.get("/data/files/", host="evil.example").status, 421)
 
     def test_data_is_never_cached_and_policy_headers_are_set(self):
         r = self.get("/data/next.json")

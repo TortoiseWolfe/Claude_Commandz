@@ -16,6 +16,10 @@ ALLOWED = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "localhost
 
 
 class Handler(SimpleHTTPRequestHandler):
+    # a lane's report.md and log are shown as text in the browser, never downloaded or run
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".md": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8",
+                      ".txt": "text/plain; charset=utf-8"}
+
     def host_ok(self):
         return (self.headers.get("Host") or "").strip().lower() in ALLOWED
 

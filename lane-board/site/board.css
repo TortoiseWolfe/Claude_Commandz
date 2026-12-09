@@ -18,7 +18,14 @@ h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--mut
 .count.alarm b,.count.alarm span{color:#fff}
 @keyframes pulse{50%{box-shadow:0 0 0 5px #e5484d55}}
 @media (prefers-reduced-motion:reduce){.count.alarm{animation:none}}
-#gauges{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.5rem}
+#gauges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem}
+.bar.target{position:relative;overflow:visible}.bar.target i{border-radius:5px}
+.bar .mark{position:absolute;top:-3px;bottom:-3px;width:3px;margin-left:-1px;background:#fff;border-radius:2px}
+.group h3 .start{background:#fff;color:#0f1115;font-size:.72rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:.1rem .45rem;border-radius:.3rem;margin-right:.5rem}
+.tile .act.about dd{-webkit-line-clamp:3}
+.tile .line a,.tile .act a,.tile .files a,.chip-lane a{color:#9cc7ff;text-decoration:underline}
+.tile .files{position:relative;display:flex;flex-wrap:wrap;gap:.2rem .8rem;margin-top:.3rem;font-size:.85rem}
+.chip-lane a{margin-left:.3rem}
 .gauge{background:var(--panel);border-radius:.7rem;padding:.4rem .6rem;display:flex;gap:.5rem;align-items:center;min-height:72px}
 .gauge .label{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.05em}
 .gauge .big{font-size:1.2rem;font-weight:700;line-height:1.15}.gauge .sub{color:var(--muted);font-size:.85rem;text-wrap:balance}
