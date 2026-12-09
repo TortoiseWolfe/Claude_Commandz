@@ -426,9 +426,12 @@ class GuardReview(unittest.TestCase):
         os.environ["EFFICIENCY_WEEKLY_COOP_CASES"] = str(coop)
         data = ew.guard_data(NOW, dry=False)
         refusal = next(row for row in data["rows"] if row.get("guard") == "secret-guard" and row["event"] == "refusal")
-        ew.guard_log_module().mark_refusal(refusal["id"], cost="none")
-        other = ew.guard_log_module().record("docker-first-guard", "docker-first", "Bash", "npm test --reporter dots", "/work/project")
-        ew.guard_log_module().mark_refusal(other, cost="none")
+        # stamp these rows before the fixed NOW; the real clock puts them after it from NOW's day on
+        earlier = iso(NOW - 3600)
+        ew.guard_log_module().mark_refusal(refusal["id"], cost="none", timestamp=earlier)
+        other = ew.guard_log_module().record("docker-first-guard", "docker-first", "Bash", "npm test --reporter dots",
+                                             "/work/project", timestamp=earlier)
+        ew.guard_log_module().mark_refusal(other, cost="none", timestamp=earlier)
         data = ew.guard_data(NOW, dry=False)
         digest = ew.build_digest("2026-12-09", NOW, [], {}, ew.spend_row("k", NOW, {}, None), None, [], data)
         # a guard that refuses commands carrying private text never puts the command or folder in the digest
