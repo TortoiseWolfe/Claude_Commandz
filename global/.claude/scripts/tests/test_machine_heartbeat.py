@@ -30,8 +30,10 @@ class Base(unittest.TestCase):
         (self.d / "uptime").write_text("152000.55 300000.10\n")  # 42 h
         (self.d / "meminfo").write_text("MemTotal: 16000000 kB\nMemAvailable:    5242880 kB\n")  # 5120 MB
         (self.d / "tmux").write_text("@1\n@2\n@3\n@4\n@5\n@6\n@7\n@8\n")
+        (self.d / "sessions").mkdir()  # empty: no session file, so no idle_min field unless a test adds one
         env = {"HEARTBEAT_UPTIME_FILE": str(self.d / "uptime"), "HEARTBEAT_MEMINFO_FILE": str(self.d / "meminfo"),
-               "HEARTBEAT_TMUX_OUT": str(self.d / "tmux"), "TZ": "America/New_York"}
+               "HEARTBEAT_TMUX_OUT": str(self.d / "tmux"), "HEARTBEAT_SESSIONS_DIR": str(self.d / "sessions"),
+               "TZ": "America/New_York"}
         p = mock.patch.dict(os.environ, env)
         p.start()
         time.tzset()  # a changed TZ is read only after this; a runner that is on UTC would otherwise print UTC
@@ -108,6 +110,66 @@ class Report(Base):
         r = subprocess.run([sys.executable, "-I", str(HERE.parent / "machine_heartbeat.py"), "report", a, str(self.d / "gone.txt"), "--now", str(NOW)],
                            capture_output=True, text=True, env=dict(os.environ))
         self.assertEqual(len(r.stdout.splitlines()), 2, r.stdout)
+
+
+class Busy(Base):
+    """The busy-now field: minutes since the newest session file changed. Invented session files in a temp folder."""
+
+    def session(self, folder, name, minutes_ago):
+        d = self.d / "sessions" / folder
+        d.mkdir(exist_ok=True)
+        f = d / name
+        f.write_text("{}\n")
+        os.utime(f, (NOW - minutes_ago * 60, NOW - minutes_ago * 60))
+
+    def test_no_session_file_leaves_the_field_out(self):
+        self.assertNotIn("idle_min", mh.make_line("NX-01", NOW))
+
+    def test_the_newest_session_file_sets_the_field(self):
+        self.session("proj-a", "old.jsonl", 300)
+        self.session("proj-b", "new.jsonl", 7)
+        self.session("proj-b", "notes.txt", 1)  # not a session file
+        self.assertRegex(mh.make_line("NX-01", NOW), r" mem_free_mb=5120 idle_min=7$")
+
+    def test_a_missing_sessions_folder_is_not_an_error(self):
+        with mock.patch.dict(os.environ, {"HEARTBEAT_SESSIONS_DIR": str(self.d / "nope")}):
+            self.assertNotIn("idle_min", mh.make_line("NX-01", NOW))
+
+    def test_the_line_with_the_field_still_parses_and_passes_the_publish_check(self):
+        self.session("proj-a", "x.jsonl", 3)
+        text = mh.make_line("tower", NOW)
+        self.assertIsNotNone(mh.parse(text))
+        self.assertEqual(mh.idle_of(text), 3)
+        self.assertTrue(nc.HEARTBEAT_LINE_RE.fullmatch(text))
+        self.assertIsNone(mh.idle_of(line_at(datetime.fromtimestamp(NOW, TZ))))  # an old-form line has none
+
+    def test_the_report_says_busy_now_or_how_long_idle(self):
+        def rep(idle, age_min):
+            when = datetime.fromtimestamp(NOW - age_min * 60, TZ)
+            p = self.d / "x.txt"
+            p.write_text(line_at(when).rstrip("\n") + " idle_min=%d\n" % idle)
+            return mh.report_line(str(p), NOW)
+        self.assertIn(", busy now (", rep(4, 5))      # 4 + 5 = 9 min quiet: busy
+        self.assertIn(", idle 40 min (", rep(4, 36))  # 40 min quiet
+        self.assertIn(", idle 3 h 5 min (", rep(5, 180))  # 185 min quiet
+        mh_old = self.d / "o.txt"
+        mh_old.write_text(line_at(datetime.fromtimestamp(NOW - 3600, TZ)))
+        self.assertNotIn("idle", mh.report_line(str(mh_old), NOW))  # an old-form line says nothing about busy
+
+    def test_the_busy_limit_is_15_minutes(self):
+        # Mutation check: at 16 minutes quiet the line says idle, at 15 it says busy.
+        self.assertEqual(mh.BUSY_MINUTES, 15)
+        p = self.d / "edge.txt"
+        for idle, word in ((15, "busy now"), (16, "idle 16 min")):
+            p.write_text(line_at(datetime.fromtimestamp(NOW, TZ)).rstrip("\n") + " idle_min=%d\n" % idle)
+            self.assertIn(word, mh.report_line(str(p), NOW))
+
+    def test_refresh_minutes_rewrites_a_line_older_than_that(self):
+        f = self.d / "hb.txt"
+        self.assertTrue(mh.write_file(str(f), "NX-01", NOW))
+        self.assertFalse(mh.write_file(str(f), "NX-01", NOW + 10 * 60, refresh_minutes=15))
+        self.assertTrue(mh.write_file(str(f), "NX-01", NOW + 16 * 60, refresh_minutes=15))
+        self.assertFalse(mh.write_file(str(f), "NX-01", NOW + 17 * 60))  # without the flag: still once a day
 
 
 class PublishCheck(Base):
