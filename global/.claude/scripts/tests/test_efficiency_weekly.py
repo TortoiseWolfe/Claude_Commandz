@@ -202,7 +202,7 @@ class FakeRp:
         windows = list(self._windows or [])
         started = Path(self.state) / "lane-args"
         if started.exists() and self._windows != []:  # a lane that started has its window up (windows=[] plays a lane that never gets one)
-            windows.append(started.read_text().split()[1])
+            windows.append(started.read_text().split()[4])
         return windows
 
     def shorten(self, why, room):
