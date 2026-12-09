@@ -283,8 +283,9 @@ class Run(unittest.TestCase):
         labelled = [c for c in self.gh_calls if c[:2] == ["issue", "edit"]]
         self.assertTrue(any(c[2] == "93" for c in labelled))  # a seed issue without the label gets it
         args = (Path(self.state) / "lane-args").read_text().split()
-        self.assertEqual(args[1], "efficiency-weekly")
-        self.assertEqual(args[3], "haiku")
+        self.assertEqual(args[1:4], ["--claude-because", "needs", "gh"])  # lane.sh refuses a Claude lane in his own repo without a reason
+        self.assertEqual(args[4], "efficiency-weekly")
+        self.assertEqual(args[6], "haiku")
         lane_dir = Path(self.state) / "lanes/2026-12-09-efficiency-weekly"
         self.assertTrue((lane_dir / "digest.md").exists())
         prompt = (lane_dir / "prompt.md").read_text()
@@ -324,7 +325,7 @@ class Run(unittest.TestCase):
     def test_last_weeks_window_still_open_gives_a_dated_name(self):
         code, fake = self.go(windows=["efficiency-weekly"])
         args = (Path(self.state) / "lane-args").read_text().split()
-        self.assertEqual(args[1], "efficiency-weekly-1209")
+        self.assertEqual(args[4], "efficiency-weekly-1209")
 
     def test_a_dry_run_writes_nothing_and_changes_nothing(self):
         code, fake = self.go(dry=True)
