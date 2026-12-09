@@ -88,6 +88,23 @@ class TaskTest(unittest.TestCase):
         self.assertEqual((web / "model.json").read_text(), '{"lanes": []}')
         self.assertEqual(stat.S_IMODE((web / "model.json").stat().st_mode), 0o644)
 
+    def test_refresh_also_writes_next_json_when_the_reader_is_installed(self):
+        board = self.home / ".claude/state/lane-board"
+        board.mkdir(parents=True)
+        (board / "model.json").write_text('{"lanes": [{"name": "x", "report_line1": "BLOCKED | y"}]}')
+        stub_dir = self.home / "scripts"
+        stub_dir.mkdir()
+        (stub_dir / "lane_board.py").write_text("import sys; sys.exit(0)\n")
+        (stub_dir / "lane_board_next.py").write_text((SCRIPTS / "lane_board_next.py").read_text())
+        old = t.HERE
+        t.HERE = stub_dir
+        try:
+            self.assertEqual(t.refresh(), 0)
+        finally:
+            t.HERE = old
+        web = board / "web"
+        self.assertEqual(sorted(p.name for p in web.iterdir()), ["model.json", "next.json"])
+
     def test_refresh_reports_a_failed_tick_and_copies_nothing(self):
         stub_dir = self.home / "scripts"
         stub_dir.mkdir()

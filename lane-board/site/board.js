@@ -1,14 +1,20 @@
 "use strict";
-// Draws the lane board from data/model.json (written by lane_board.py tick, copied in by lane_board_task.py).
-// Every string from the model goes in with textContent, never as markup.
-const STATES = [
-  ["blocked", "Blocked"], ["ready", "Ready for Jonathan"], ["working", "Working"], ["done", "Done"], ["idle", "Idle"],
-];
+// Draws the lane board from data/model.json (written by lane_board.py tick, copied in by lane_board_task.py) and
+// data/next.json (what moves each blocked lane forward, read from the lane's report by lane_board_next.py).
+// Every string from the data goes in with textContent, never as markup; a link is used only if it is an https address.
+const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", idle: "Idle"};
 const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", idle: "#6b7280"};
 const STALE_SECONDS = 15 * 60;
-const LINE_MAX = 96;
-const BLOCKED_DAYS = 7;  // a blocked report older than this is history, not a request
-const READY_DAYS = 3;    // so is a "ready for him" older than this
+const LINE_MAX = 110;
+const DAY = 86400;
+const BLOCKED_DAYS = 7;   // a blocked report older than this is history, not a request
+const READY_DAYS = 3;     // so is a "ready for him" older than this
+const NEEDS_MAX = 3;      // one row of tiles; the rest are in the sections below
+const RED_DAYS = 3;       // blocked longer than this goes red at the top
+const DONE_SHOW_DAYS = 2; // done lanes older than this fold into a count
+
+const info = new WeakMap();   // tile element -> what its tooltip says
+let nextData = {};
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -21,8 +27,12 @@ function ageText(t) {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - t));
   if (s < 60) return "just now";
   if (s < 3600) return Math.floor(s / 60) + " min ago";
-  if (s < 86400) return Math.floor(s / 3600) + " h ago";
-  return Math.floor(s / 86400) + " d ago";
+  if (s < DAY) return Math.floor(s / 3600) + " h ago";
+  return Math.floor(s / DAY) + " d ago";
+}
+
+function ageDays(row) {
+  return row.report_time ? (Date.now() / 1000 - row.report_time) / DAY : Infinity;
 }
 
 function firstWord(line) {
@@ -30,49 +40,130 @@ function firstWord(line) {
   return m ? m[1] : "";
 }
 
-// blocked and ready-for-him sort first; the group the board already computed decides, the report word settles idle lanes
+// The group the board already computed decides; the report word and its age settle the rest.
+// Returns [state, why] where why says (for idle) what put it there.
 function classify(row) {
   const word = firstWord(row.report_line1);
-  if (row.group === "working") return "working";
-  // A lane with no report line, or an old one, is not asking for him: the top of the page is for what needs him now.
-  const age = row.report_time ? Date.now() / 1000 - row.report_time : Infinity;
-  if (!row.report_line1) return "idle";
-  if (row.group === "failed" || word === "BLOCKED") return age <= BLOCKED_DAYS * 86400 ? "blocked" : "idle";
-  if (row.group === "waiting") return age <= READY_DAYS * 86400 ? "ready" : "idle";
-  if (word === "DONE" || word === "QUEUE EMPTY" || row.state === "done") return "done";
-  return "idle";
+  const age = ageDays(row);
+  if (row.group === "working") return ["working", ""];
+  if (!row.report_line1) return ["idle", "no report line: it never wrote one"];
+  if (row.group === "failed" || word === "BLOCKED") {
+    return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
+  }
+  if (row.group === "waiting") return age <= READY_DAYS ? ["ready", ""] : ["idle", "ready for him more than " + READY_DAYS + " days ago"];
+  if (word === "DONE" || word === "QUEUE EMPTY" || row.state === "done") return ["done", ""];
+  return ["idle", "no live window and no finished report"];
 }
 
-function cut(line) {
+function cut(line, max) {
   const text = (line || "no report line").replace(/\s+/g, " ").trim();
-  return text.length > LINE_MAX ? text.slice(0, LINE_MAX - 1) + "…" : text;
+  return text.length > max ? text.slice(0, max - 1) + "…" : text;
+}
+
+function safeLink(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" ? u : null;
+  } catch (e) { return null; }
+}
+
+function nextFor(row) {
+  const n = nextData[row.name];
+  return n || {next: "unknown (no next-action data)", who: "unknown", link: "", cause: "Other"};
 }
 
 function tile(row, state) {
   const t = el("article", "tile s-" + state);
-  t.title = row.report_line1 || "";
+  t.tabIndex = 0;
+  const old = state === "blocked" && ageDays(row) > RED_DAYS;
+  if (old) t.classList.add("old");
   const top = el("div", "top");
-  top.append(el("span", "name", row.name), el("span", "badge", STATES.find(s => s[0] === state)[1]));
-  const meta = el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · "));
-  t.append(top, meta, el("div", "line", cut(row.report_line1)));
-  if (typeof row.context_k === "number" && typeof row.recycle_k === "number" && row.recycle_k > 0) {
+  top.append(el("span", "name", row.name), el("span", "badge", LABELS[state]));
+  t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")), el("div", "line", cut(row.report_line1, LINE_MAX)));
+  if (state === "blocked") {
+    const n = nextFor(row);
+    const act = el("dl", "act");
+    const dd = (text, unknown) => el("dd", unknown ? "unk" : "", text);
+    act.append(el("dt", null, "Moves it"), dd(n.next, /^unknown/.test(n.next)));
+    act.append(el("dt", null, "Takes it"), dd(n.who, n.who === "unknown"));
+    const link = safeLink(n.link);
+    const last = el("dd", link ? "" : "unk");
+    if (link) {
+      const a = el("a", null, link.host + link.pathname);
+      a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
+      last.append(a);
+    } else {
+      last.textContent = "none in the report";
+    }
+    act.append(el("dt", null, "Link"), last);
+    t.append(act);
+  }
+  if (state === "working" && typeof row.context_k === "number" && typeof row.recycle_k === "number" && row.recycle_k > 0) {
     const ctx = el("div", "ctx");
-    ctx.title = "context " + row.context_k + "K of " + row.recycle_k + "K";
     const fill = el("i");
     fill.style.width = Math.min(100, Math.round(100 * row.context_k / row.recycle_k)) + "%";
     ctx.append(fill);
     t.append(ctx);
   }
-  if (row.report_time) t.append(el("div", "age", "report " + ageText(row.report_time)));
+  if (row.report_time) t.append(el("div", "age", (state === "blocked" ? "blocked, reported " : "report ") + ageText(row.report_time)));
+  info.set(t, {row, state, why: ""});
   return t;
 }
 
+function chipLane(row, why) {
+  const c = el("span", "chip-lane", row.name);
+  c.tabIndex = 0;
+  info.set(c, {row, state: "idle", why});
+  return c;
+}
+
+// ---- the tooltip: one floating box, filled with text only ----
+const tip = document.getElementById("tip");
+function showTip(target, x, y) {
+  const d = info.get(target);
+  if (!d) return;
+  const row = d.row;
+  tip.replaceChildren();
+  tip.append(el("b", null, row.name + " · " + LABELS[d.state]));
+  const add = (k, v) => { const p = el("p"); p.append(el("span", "k", k + ": "), document.createTextNode(v)); tip.append(p); };
+  add("Report", cut(row.report_line1, 600));
+  add("Repo", row.repo || "unknown");
+  add("Model", [row.model, row.engine].filter(v => v && v !== "unknown").join(" · ") || "unknown");
+  add("Reported", row.report_time ? ageText(row.report_time) : "never");
+  if (d.state === "blocked") {
+    const n = nextFor(row);
+    add("What blocks it", n.cause || "Other");
+    add("Moves it forward", n.next);
+    add("Takes it", n.who);
+    add("Link", n.link || "none in the report");
+  } else if (d.why) {
+    add("Why idle", d.why);
+  }
+  tip.hidden = false;
+  const r = target.getBoundingClientRect();
+  const px = typeof x === "number" ? x + 14 : r.left;
+  const py = typeof y === "number" ? y + 18 : r.bottom + 6;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.max(8, Math.min(px, window.innerWidth - w - 8)) + "px";
+  tip.style.top = Math.max(8, py + h > window.innerHeight - 8 ? (typeof y === "number" ? y - h - 14 : r.top - h - 6) : py) + "px";
+}
+function hideTip() { tip.hidden = true; }
+function tipTarget(e) { return e.target.closest ? e.target.closest(".tile, .chip-lane") : null; }
+document.addEventListener("mouseover", e => { const t = tipTarget(e); if (t) showTip(t, e.clientX, e.clientY); else hideTip(); });
+document.addEventListener("mousemove", e => { const t = tipTarget(e); if (t && !tip.hidden) showTip(t, e.clientX, e.clientY); });
+document.addEventListener("mouseout", e => { if (!e.relatedTarget) hideTip(); });
+document.addEventListener("focusin", e => { const t = tipTarget(e); if (t) showTip(t); });
+document.addEventListener("focusout", hideTip);
+document.addEventListener("keydown", e => { if (e.key === "Escape") hideTip(); });
+window.addEventListener("scroll", hideTip, {passive: true});
+
+// ---- gauges ----
 function ring(percent, projected, color) {
   const ns = "http://www.w3.org/2000/svg";
   const r = 34, c = 2 * Math.PI * r;
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("width", "86"); svg.setAttribute("height", "86"); svg.setAttribute("viewBox", "0 0 86 86");
-  const make = (cls, pct, col) => {
+  const make = (pct, col) => {
     const k = document.createElementNS(ns, "circle");
     k.setAttribute("cx", "43"); k.setAttribute("cy", "43"); k.setAttribute("r", String(r));
     k.setAttribute("fill", "none"); k.setAttribute("stroke-width", "10"); k.setAttribute("stroke", col);
@@ -80,9 +171,9 @@ function ring(percent, projected, color) {
     k.setAttribute("stroke-dasharray", (c * Math.max(0, Math.min(100, pct)) / 100) + " " + c);
     return k;
   };
-  svg.append(make("track", 100, "#2a2e36"));
-  if (typeof projected === "number") { const p = make("proj", projected, "#ffffff22"); svg.append(p); }
-  if (typeof percent === "number") svg.append(make("val", percent, color));
+  svg.append(make(100, "#2a2e36"));
+  if (typeof projected === "number") svg.append(make(projected, "#ffffff22"));
+  if (typeof percent === "number") svg.append(make(percent, color));
   return svg;
 }
 
@@ -131,61 +222,143 @@ function gauges(model) {
   if (rest > 0) top.push(["other lanes", rest, palette[5]]);
   const total = lanes.reduce((s, l) => s + l.usd, 0);
   const hub = typeof spend.hub_usd === "number" ? spend.hub_usd : 0;
-  const bar = segments([["hub", hub, "#e5e7eb"]].concat(top), hub + total);
-  box.append(gauge("Spent today", bar, spend.no_spend ? "none yet" : "$" + (hub + total).toFixed(0),
-                   "hub $" + hub.toFixed(0) + " · lanes $" + total.toFixed(0)));
+  box.append(gauge("Spent today", segments([["hub", hub, "#e5e7eb"]].concat(top), hub + total),
+                   spend.no_spend ? "none yet" : "$" + (hub + total).toFixed(0), "hub $" + hub.toFixed(0) + " · lanes $" + total.toFixed(0)));
 
   const cards = model.cards || [];
   const bucket = s => /progress|active|process/i.test(s) ? 0 : /next|pending/i.test(s) ? 1 : /complet/i.test(s) ? 3 : 2;
   const counts = [0, 0, 0, 0];
   for (const c of cards) counts[bucket(c.stack || "")]++;
-  const deckBar = segments([["in progress", counts[0], COLORS.working], ["next", counts[1], COLORS.ready],
-                            ["backlog", counts[2], COLORS.idle], ["completed", counts[3], COLORS.done]], cards.length);
-  box.append(gauge("Deck cards", deckBar, String(cards.length),
-                   counts[0] + " in progress · " + counts[1] + " next · " + counts[3] + " completed"));
+  box.append(gauge("Deck cards", segments([["in progress", counts[0], COLORS.working], ["next", counts[1], COLORS.ready],
+                                           ["backlog", counts[2], COLORS.idle], ["completed", counts[3], COLORS.done]], cards.length),
+                   String(cards.length), counts[0] + " in progress · " + counts[1] + " next"));
 
-  const console_ = (model.gauges && model.gauges.console) || null;
-  const ok = console_ && console_.ok && !console_.stale;
-  const g = gauge("Console key", null, console_ ? (ok ? "● ok" : "● " + (console_.status_word || "check")) : "● no reading",
-                  console_ && console_.as_of ? "checked " + ageText(console_.as_of) : "");
-  g.querySelector(".big").style.color = ok ? COLORS.done : console_ ? COLORS.blocked : COLORS.idle;
+  const cons = (model.gauges && model.gauges.console) || null;
+  const ok = cons && cons.ok && !cons.stale;
+  const g = gauge("Console key", null, cons ? (ok ? "● ok" : "● " + (cons.status_word || "check")) : "● no reading",
+                  cons && cons.as_of ? "checked " + ageText(cons.as_of) : "");
+  g.querySelector(".big").style.color = ok ? COLORS.done : cons ? COLORS.blocked : COLORS.idle;
   box.append(g);
+}
+
+// ---- the overview strip and the detail sections ----
+function countCard(key, n, sub, alarm) {
+  const b = el("button", "count s-" + key);
+  b.type = "button";
+  if (alarm) b.classList.add("alarm");
+  b.append(el("b", null, String(n)), el("span", null, sub));
+  b.addEventListener("click", () => {
+    const d = document.getElementById("d-" + (key === "ready" ? "blocked" : key));
+    if (key === "ready") { document.getElementById("needs-wrap").scrollIntoView({behavior: "smooth", block: "nearest"}); return; }
+    d.open = true;
+    d.scrollIntoView({behavior: "smooth", block: "nearest"});
+  });
+  return b;
+}
+
+function section(key, n, hint) {
+  document.getElementById("n-" + key).textContent = String(n);
+  document.getElementById("h-" + key).textContent = hint;
+  const body = document.getElementById("b-" + key);
+  body.replaceChildren();
+  return body;
 }
 
 function render(model) {
   document.getElementById("machine").textContent = model.machine || "";
-  const rows = (model.lanes || []).map(r => [r, classify(r)]);
-  const rank = Object.fromEntries(STATES.map((s, i) => [s[0], i]));
-  rows.sort((a, b) => rank[a[1]] - rank[b[1]] || (b[0].report_time || 0) - (a[0].report_time || 0));
-  const chips = document.getElementById("chips");
-  chips.replaceChildren();
-  for (const [key, label] of STATES) {
-    const n = rows.filter(r => r[1] === key).length;
-    const chip = el("span", "chip");
-    chip.style.setProperty("--c", COLORS[key]);
-    chip.append(el("b", null, String(n)), document.createTextNode(label));
-    chips.append(chip);
-  }
-  const needs = document.getElementById("needs"), rest = document.getElementById("rest");
-  needs.replaceChildren(); rest.replaceChildren();
-  for (const [row, state] of rows) (state === "blocked" || state === "ready" ? needs : rest).append(tile(row, state));
-  document.getElementById("needs-title").hidden = needs.children.length === 0;
-  document.getElementById("rest-title").hidden = rest.children.length === 0;
+  const by = {blocked: [], ready: [], working: [], done: [], idle: []};
+  for (const row of model.lanes || []) { const [s, why] = classify(row); by[s].push([row, why]); }
+  const newest = (a, b) => (b[0].report_time || 0) - (a[0].report_time || 0);
+  for (const k of ["ready", "working", "done", "idle"]) by[k].sort(newest);
+  by.blocked.sort((a, b) => newest(b, a));   // blocked: oldest first, the longest-waiting at the top
+
+  const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
+  const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
+  const counts = document.getElementById("counts");
+  counts.replaceChildren();
+  counts.append(countCard("blocked", by.blocked.length,
+    redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0));
+  counts.append(countCard("ready", by.ready.length, "ready for Jonathan"));
+  counts.append(countCard("working", by.working.length, "working"));
+  counts.append(countCard("done", by.done.length, "done"));
+  counts.append(countCard("idle", by.idle.length, "idle"));
   gauges(model);
+
+  // only what needs him now: ready, and blocked for no more than the red limit
+  const needs = document.getElementById("needs");
+  needs.replaceChildren();
+  const fresh = by.blocked.filter(([r]) => ageDays(r) <= RED_DAYS).sort(newest);
+  const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...fresh.map(([row]) => [row, "blocked"])];
+  for (const [row, state] of wanted.slice(0, NEEDS_MAX)) needs.append(tile(row, state));
+  const wrap = document.getElementById("needs-wrap");
+  let more = document.getElementById("needs-more");
+  if (!more) { more = el("p", "note"); more.id = "needs-more"; wrap.append(more); }
+  more.textContent = wanted.length > NEEDS_MAX ? (wanted.length - NEEDS_MAX) + " more need you: open the Blocked section above." : "";
+  more.hidden = wanted.length <= NEEDS_MAX;
+  wrap.hidden = wanted.length === 0;
+
+  // Blocked: grouped by what blocks them, oldest first inside a group, the group with the oldest lane first
+  const bb = section("blocked", by.blocked.length, "grouped by what blocks them · oldest first · older than " + BLOCKED_DAYS + " days moves to Idle");
+  const groups = new Map();
+  for (const [row] of by.blocked) {
+    const cause = nextFor(row).cause || "Other";
+    if (!groups.has(cause)) groups.set(cause, []);
+    groups.get(cause).push(row);
+  }
+  for (const [cause, rows] of groups) {
+    const g = el("div", "group");
+    const h = el("h3");
+    h.append(el("b", null, cause), document.createTextNode(" · " + rows.length));
+    const grid = el("div", "grid");
+    for (const row of rows) grid.append(tile(row, "blocked"));
+    g.append(h, grid);
+    bb.append(g);
+  }
+
+  const wb = section("working", by.working.length, "lanes with a live window or process");
+  const wg = el("div", "grid");
+  for (const [row] of by.working) wg.append(tile(row, "working"));
+  wb.append(wg);
+
+  const recent = by.done.filter(([r]) => ageDays(r) <= DONE_SHOW_DAYS);
+  const folded = by.done.length - recent.length;
+  const db = section("done", by.done.length, "finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
+  const dg = el("div", "grid");
+  for (const [row] of recent) dg.append(tile(row, "done"));
+  db.append(dg);
+  db.append(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index."));
+
+  const ib = section("idle", by.idle.length, "ended lanes and lanes that never wrote a report · no open window");
+  const chips = el("div", "chips");
+  for (const [row, why] of by.idle) chips.append(chipLane(row, why));
+  ib.append(chips);
+
   const checked = model.checked_at || model.built_at || 0;
   document.getElementById("updated").textContent = "updated " + ageText(checked);
   document.getElementById("stopped").hidden = Date.now() / 1000 - checked <= STALE_SECONDS;
 }
 
+async function getJson(path) {
+  const res = await fetch(path + "?" + Date.now(), {cache: "no-store"});
+  if (!res.ok) throw new Error(path + " HTTP " + res.status);
+  return res.json();
+}
+
 async function refresh() {
   try {
-    const res = await fetch("data/model.json?" + Date.now(), {cache: "no-store"});
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    render(await res.json());
+    try { nextData = (await getJson("data/next.json")).lanes || {}; } catch (e) { nextData = {}; }
+    render(await getJson("data/model.json"));
   } catch (err) {
     document.getElementById("updated").textContent = "cannot read the board data (" + err.message + ")";
     document.getElementById("stopped").hidden = false;
   }
+}
+
+// one section open at a time, also where the browser does not do it for details[name]
+for (const d of document.querySelectorAll("#details details")) {
+  d.addEventListener("toggle", () => {
+    if (d.open) for (const o of document.querySelectorAll("#details details")) if (o !== d) o.open = false;
+  });
 }
 refresh();
 setInterval(refresh, 60000);

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""lane_board_next.py: what moves a blocked lane forward, read from the lane's own report.md; no model, only patterns.
+
+    lane_board_next.py write [MODEL.json] [OUT.json]   write next.json for the board page (default: the board's model.json to its web/ folder)
+    lane_board_next.py list [--days N]                 blocked lanes oldest first, one block each: age, next action, who, link (for a report.md)
+    lane_board_next.py show NAME                       the same for one lane
+
+Use when: the lane board page or a hub report has to say, for every blocked or failed lane, the one next action, who takes it and a link to
+act. Jonathan, 9 Dec 2026: "we have things reported blocked 6 days ago, we need to know what moves them forward".
+
+Rules, in order, over the lane's report.md (first 16 KB):
+  next    a labelled line ("Next:", "Unblock:", "Needs Jonathan:", "What moves it:") or a sentence that names who must act ("have the hub
+          review ...", "Jonathan must provide ...", "William should ..."); else "try again at <time>" for a usage limit; else "unknown".
+  who     the one the sentence names: Jonathan, Hatch (also Muse), William, Greg, the hub; else "unknown". Never guessed from the cause.
+  link    the first github.com address in the report (a pull request or issue); else none.
+  cause   a plain-words group from line 1 only (a guard or permission refusal, an engine out of usage, a model too small, input missing).
+Nothing from the report is printed except those short fields. Set LANE_BOARD_HOME to run against a made-up home.
+"""
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+READ_BYTES = 16384
+NEXT_MAX = 150
+LABEL = re.compile(r"^[\s>*_`#-]*(?:Next(?: step| action)?|Unblock(?:ing)?|To unblock|What moves it(?: forward)?|Needs? (?:Jonathan|from [A-Za-z]+)|Ask)\b\s*[:—-]\s*(.+)", re.I)
+ACTOR = re.compile(r"\b(?:have|ask|tell|needs?|wait for) (?:the )?(hub|Jonathan|Hatch|Muse|William|Greg)\b|\b(?:the )?(hub|Jonathan|Hatch|Muse|William|Greg) (?:must|should|needs? to|will need to|has to)\b", re.I)
+WHO_NAMES = (("hub", "the hub"), ("jonathan", "Jonathan"), ("hatch", "Hatch"), ("muse", "Hatch"), ("william", "William"), ("greg", "Greg"))
+RETRY = re.compile(r"try again at ([0-9:]+ ?[AP]M)", re.I)
+URL = re.compile(r"https://[^\s<>\"')\]]+")
+SPLIT = re.compile(r"(?<=[.;])\s+|\s\|\s")
+
+
+def who_in(text):
+    low = text.lower()
+    best = None
+    for key, label in WHO_NAMES:
+        m = re.search(r"\b" + key + r"\b", low)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), label)
+    return best[1] if best else "unknown"
+
+
+def clean(text):
+    text = re.sub(r"\s+", " ", text).strip(" -*_`>")
+    text = re.sub(r"^(?:stop here and|and) ", "", text, flags=re.I)
+    return (text[:NEXT_MAX - 1] + "…") if len(text) > NEXT_MAX else text
+
+
+def find_link(lines):
+    """The first GitHub address in the report: a pull request or issue is something to act on; a vendor's upgrade page is not."""
+    for line in lines:
+        for m in URL.finditer(line):
+            url = m.group(0).rstrip(".,;:")
+            if re.match(r"https://github\.com/[^/]+/[^/]+", url):
+                return url
+    return ""
+
+
+def cause_of(line1):
+    low = (line1 or "").lower()
+    if re.search(r"usage limit|not available|quota|rate limit|out of usage", low):
+        return "An engine is out of usage or a model is missing"
+    if re.search(r"denied|refused|permission|guard|no interactive|approval|inaccessible|could not be read", low):
+        return "A guard or permission refused it"
+    if re.search(r"window|too (?:big|large|small)|lost the task|capabilit", low):
+        return "The model was too small for the job"
+    if re.search(r"unavailable|missing|not found|no such", low):
+        return "An input it needs is missing"
+    return "Other"
+
+
+def parse(text):
+    lines = text.splitlines()
+    line1 = lines[0] if lines else ""
+    out = {"next": "unknown (the report does not say)", "who": "unknown", "link": find_link(lines), "cause": cause_of(line1)}
+    found = None
+    for line in lines[1:]:
+        m = LABEL.match(line)
+        if m:
+            found = m.group(1)
+            break
+    if found is None:
+        for line in lines:
+            if line.lstrip().startswith("#"):
+                continue  # a heading names a section, not an action
+            for sentence in SPLIT.split(line):
+                m = ACTOR.search(sentence)
+                if m and not re.search(r"[\u201c\"]", sentence[:m.start()]):  # a name inside a quoted refusal is not an instruction
+                    found = sentence
+                    break
+            if found:
+                break
+    if found:
+        out["next"], out["who"] = clean(found), who_in(found)
+        return out
+    m = RETRY.search(text)
+    if m:
+        out["next"] = "Try again at " + m.group(1).upper() + " (the usage limit)"
+    return out
+
+
+def first_word(line):
+    m = re.match(r"\s*([A-Z][A-Z-]*)", line or "")
+    return m.group(1) if m else ""
+
+
+def home():
+    return Path(os.environ.get("LANE_BOARD_HOME") or Path.home())
+
+
+def reports(root):
+    """Newest report path per lane name, from the lane index (the same rule the board uses)."""
+    paths = {}
+    try:
+        text = (Path(root) / ".claude" / "state" / "lanes" / "index.tsv").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return paths
+    for line in text.splitlines():
+        p = line.split("\t")
+        if len(p) > 6 and p[1] and p[6] not in ("", "-"):
+            paths[p[1]] = p[6]
+    return paths
+
+
+def read_report(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(READ_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def gather(model, root=None):
+    """{lane name: {next, who, link, cause}} for every lane whose report starts BLOCKED or FAILED, or that the board marked failed."""
+    root = root or home()
+    paths = reports(root)
+    out = {}
+    for lane in model.get("lanes", []):
+        name = lane.get("name")
+        word = first_word(lane.get("report_line1"))
+        if not name or not (word in ("BLOCKED", "FAILED") or lane.get("group") == "failed"):
+            continue
+        out[name] = parse(read_report(paths.get(name, "")) or (lane.get("report_line1") or ""))
+    return out
+
+
+def write(model_path=None, out_path=None, root=None):
+    root = Path(root) if root else home()
+    model_path = Path(model_path) if model_path else root / ".claude" / "state" / "lane-board" / "model.json"
+    out_path = Path(out_path) if out_path else root / ".claude" / "state" / "lane-board" / "web" / "next.json"
+    model = json.loads(model_path.read_text(encoding="utf-8"))
+    data = gather(model, root)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name("." + out_path.name + ".tmp")
+    tmp.write_text(json.dumps({"built_at": time.time(), "lanes": data}, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, out_path)
+    return len(data)
+
+
+def listing(model, root=None, days=None, now=None):
+    now = now or time.time()
+    info = gather(model, root)
+    rows = []
+    for lane in model.get("lanes", []):
+        name = lane.get("name")
+        if name in info and lane.get("report_time"):
+            age = (now - lane["report_time"]) / 86400
+            if days is None or age <= days:
+                rows.append((age, name, lane, info[name]))
+    rows.sort(key=lambda r: -r[0])
+    return rows
+
+
+def format_row(age, name, _lane, info):
+    age_text = "%.1f d" % age if age >= 1 else "%.0f h" % (age * 24)
+    return "- %s | %s | next: %s | who: %s | link: %s" % (name, age_text, info["next"], info["who"], info["link"] or "none in the report")
+
+
+def main(argv):
+    cmd = argv[0] if argv else ""
+    root = home()
+    model_path = root / ".claude" / "state" / "lane-board" / "model.json"
+    if cmd == "write":
+        n = write(argv[1] if len(argv) > 1 else None, argv[2] if len(argv) > 2 else None)
+        print("lane_board_next: %d lanes" % n)
+        return 0
+    if cmd in ("list", "show"):
+        model = json.loads(model_path.read_text(encoding="utf-8"))
+        days = None
+        if "--days" in argv:
+            days = float(argv[argv.index("--days") + 1])
+        rows = listing(model, days=days)
+        if cmd == "show":
+            rows = [r for r in rows if r[1] == (argv[1] if len(argv) > 1 else "")]
+        for r in rows:
+            print(format_row(*r))
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

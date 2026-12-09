@@ -1,21 +1,24 @@
 # Lane board
 
-A picture of the fleet at **http://localhost:8421/**: one tile per lane, colored by state, with a "Needs you" section on top and small gauges for the week, today's spend, the Deck and the Console key.
+A picture of the fleet at **http://localhost:8421/**. One screen: a count for each state (the red Blocked box pulses when a lane has been blocked over 3 days), small gauges for the week, today's spend, the Deck and the Console key, four closed sections (Blocked, Working, Done, Idle; one open at a time) and the few tiles that need Jonathan now. Hover or focus a tile for its full report line, repo, model, age, what blocks it and what moves it forward.
 
 | Color | State | Meaning |
 |---|---|---|
-| red | Blocked | the lane's report says BLOCKED or it failed, within 7 days |
+| red | Blocked | the lane's report says BLOCKED or it failed, within 7 days; older ones are Idle |
 | amber | Ready for Jonathan | the lane is waiting on him, within 3 days |
 | blue | Working | the lane is working now |
-| green | Done | the lane said DONE or QUEUE EMPTY |
-| grey | Idle | everything else, including lanes with no report line |
+| green | Done | the lane said DONE or QUEUE EMPTY; only the last 48 hours are listed, the rest are folded into the count |
+| grey | Idle | everything else: ended lanes, lanes that never wrote a report line, old blocked ones |
+
+A blocked tile says **Moves it** (the next action the lane's own report names), **Takes it** (who: Jonathan, Hatch, William, Greg or the hub) and **Link** (the first GitHub address in the report). When the report names none of these the tile says "unknown (the report does not say)"; nothing is guessed from the cause. The Blocked section groups lanes by what blocks them (a guard refusal, an engine out of usage, a model too small, an input missing).
 
 ## How it runs
 
-- `site/` is the page (plain HTML, CSS and JavaScript, no build step). It reads `data/model.json` every minute and draws it; text from the data is only ever inserted as text.
-- `Dockerfile` serves `site/` with Python's built-in web server. The container is called `lane-board`, binds `127.0.0.1:8421` only, and sees one folder, `~/.claude/state/lane-board/web/`, read-only, which holds a copy of `model.json` and nothing else.
-- The data is made by `global/.claude/scripts/lane_board.py` (not in git as output). Generated state stays out of git: `web/` and `data/` are ignored here.
-- A Windows task, `\AFA\LaneBoard`, runs `lane_board_task.py run` every 5 minutes (it carries on after a reboot, and catches up on a missed run). That starts the container if it is down, runs a full `lane_board.py tick`, and copies `model.json` into the web folder. It does not depend on the 15-minute status refresh.
+- `site/` is the page (plain HTML, CSS and JavaScript, no build step). It reads `data/model.json` and `data/next.json` every minute and draws them; text from the data is only ever inserted as text.
+- `server.py` and the `Dockerfile` serve `site/` with Python's web server plus three differences: a request whose Host header is not `localhost:8421` or `127.0.0.1:8421` gets 421 (this closes DNS rebinding, where another site's page points its own name at 127.0.0.1), only GET and HEAD are answered with no folder listings, and a Content-Security-Policy allows the page's own files only.
+- The container is called `lane-board`, binds `127.0.0.1:8421` only, and sees one folder, `~/.claude/state/lane-board/web/`, read-only, which holds `model.json` and `next.json` and nothing else.
+- `model.json` is made by `global/.claude/scripts/lane_board.py`; `next.json` by `global/.claude/scripts/lane_board_next.py`, which reads each blocked lane's report.md with patterns only (no model). Generated state stays out of git: `web/` and `data/` are ignored here.
+- A Windows task, `\AFA\LaneBoard`, runs `lane_board_task.py run` every 5 minutes (it carries on after a reboot, and catches up on a missed run). That starts the container if it is down, runs a full `lane_board.py tick`, and writes both data files into the web folder. It does not depend on the 15-minute status refresh.
 
 ## Commands
 
@@ -24,6 +27,7 @@ python3 ~/.claude/scripts/lane_board_task.py build    # build the image from thi
 python3 ~/.claude/scripts/lane_board_task.py run      # start the container and refresh the data once
 python3 ~/.claude/scripts/lane_board_task.py install  # register the Windows task (a person runs this)
 python3 ~/.claude/scripts/lane_board_task.py url
+python3 -I ~/.claude/scripts/lane_board_next.py list --days 7   # blocked lanes, oldest first, with next action, who and link
 ```
 
-After changing anything under `site/`, run `build`, then `docker rm -f lane-board` and `run`.
+After changing anything under `site/` or `server.py`, run `build`, then `docker rm -f lane-board` and `run`.

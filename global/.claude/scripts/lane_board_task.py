@@ -11,7 +11,7 @@
 Use when: installing, re-registering or checking the lane board page that opens from Edge or the terminal (Jonathan, 9 Dec 2026: "it's useless to me ... what's visual about a wall of text").
 
 The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json every minute. The container is bound to 127.0.0.1 only and sees one
-folder, ~/.claude/state/lane-board/web, which holds a copy of model.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
+folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
 """
 import os
 import shutil
@@ -97,7 +97,23 @@ def refresh():
     shutil.copyfile(source, tmp)
     os.chmod(tmp, 0o644)
     os.replace(tmp, web / "model.json")
+    add_next(web)
     return 0
+
+
+def add_next(web):
+    """Write next.json (what moves each blocked lane forward) beside model.json. The page works without it, so a failure here is only reported."""
+    path = HERE / "lane_board_next.py"
+    if not path.is_file():
+        return
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lane_board_next", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.write(web / "model.json", web / "next.json", home())
+    except Exception as err:  # noqa: BLE001 - reported, never fatal
+        print("lane_board_task: next.json not written: %s" % err, file=sys.stderr)
 
 
 def run():
