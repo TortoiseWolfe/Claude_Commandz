@@ -776,7 +776,8 @@ def run(dry, force, date_arg):
         name = "%s-%s" % (NAME, today[5:7] + today[8:10])
     lane_dir = r.LANES / ("%s-%s" % (today, name))
     prompt = lane_dir / "prompt.md"
-    cmd = [r.LANE_SH, name, str(HOME / "repos/Claude_Commandz"), MODEL, str(prompt)]
+    # lane.sh refuses a Claude lane in his own repo unless it says why; this one files issues with gh, which agy cannot run
+    cmd = [r.LANE_SH, "--claude-because", "needs gh", name, str(HOME / "repos/Claude_Commandz"), MODEL, str(prompt)]
     if dry:
         print("[dry-run] would write the prompt into %s and copy the digest beside it" % lane_dir)
         print("[dry-run] would run: " + " ".join(cmd))
