@@ -5,6 +5,8 @@
 const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", idle: "Idle"};
 const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", idle: "#6b7280"};
 const STALE_SECONDS = 15 * 60;
+const REFRESH_MS = 60 * 1000;       // the page re-reads its data every minute (the data itself is rebuilt every 5 minutes)
+const FETCH_TIMEOUT_MS = 15 * 1000; // one read that gets no answer is given up after this
 const LINE_MAX = 110;
 const DAY = 86400;
 const BLOCKED_DAYS = 7;   // a blocked report older than this is history, not a request
@@ -527,14 +529,47 @@ function render(model) {
   if (window.scrollY !== scrollY) window.scrollTo(window.scrollX, scrollY);
 }
 
+// A read that gets no answer in FETCH_TIMEOUT_MS is given up, so one stuck connection can never freeze the page on old data.
 async function getText(path) {
-  const res = await fetch(path + "?" + Date.now(), {cache: "no-store"});
-  if (!res.ok) throw new Error(path + " HTTP " + res.status);
-  return res.text();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(path + "?" + Date.now(), {cache: "no-store", signal: ctl.signal});
+    if (!res.ok) throw new Error(path + " HTTP " + res.status);
+    return await res.text();
+  } catch (e) {
+    throw ctl.signal.aborted ? new Error(path + " no answer in " + FETCH_TIMEOUT_MS / 1000 + " s") : e;
+  } finally { clearTimeout(timer); }
 }
 
-async function refresh() {
+// The page's own code: when board.js on the server is not the one this tab loaded (a new install), the tab reloads itself,
+// so a tab left open for days never keeps drawing with old code.
+window.boardReload = () => location.reload();   // a window property so the test can stand in for it
+function reloadPage() { window.boardReload(); }
+let codeStamp = null;
+async function codeChanged() {
   try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+    const res = await fetch("board.js?v=" + Date.now(), {method: "HEAD", cache: "no-store", signal: ctl.signal});
+    clearTimeout(timer);
+    const stamp = res.ok ? (res.headers.get("etag") || "") + "|" + (res.headers.get("last-modified") || "") + "|" + (res.headers.get("content-length") || "") : null;
+    if (!stamp || stamp === "||") return false;
+    if (codeStamp === null) { codeStamp = stamp; return false; }
+    return stamp !== codeStamp;
+  } catch (e) { return false; }
+}
+
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;   // a slow read is never stacked under the next one
+  refreshing = true;
+  try { await refreshOnce(); } finally { refreshing = false; }
+}
+
+async function refreshOnce() {
+  try {
+    if (await codeChanged()) { reloadPage(); return; }
     let nextRaw = "", aboutRaw = "";
     try { nextRaw = await getText("data/next.json"); } catch (e) { nextRaw = ""; }
     try { aboutRaw = await getText("data/about.json"); } catch (e) { aboutRaw = ""; }
@@ -564,4 +599,9 @@ refresh().then(() => {
   const d = document.getElementById("d-" + location.hash.slice(1));
   if (d && d.tagName === "DETAILS") d.open = true;
 });
-setInterval(refresh, 60000);
+setInterval(refresh, REFRESH_MS);
+// A tab that was hidden, asleep or on a laptop that slept has throttled or frozen timers: read again the moment it is looked at.
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refresh(); });
+window.addEventListener("focus", refresh);
+window.addEventListener("pageshow", refresh);
+window.addEventListener("online", refresh);

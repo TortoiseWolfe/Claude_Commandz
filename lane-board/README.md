@@ -14,7 +14,7 @@ A blocked tile says **Moves it** (the next action the lane's own report names), 
 
 ## How it runs
 
-- `site/` is the page (plain HTML, CSS and JavaScript, no build step). It reads `data/model.json` and `data/next.json` every minute and draws them; text from the data is only ever inserted as text.
+- `site/` is the page (plain HTML, CSS and JavaScript, no build step). It reads `data/model.json` and `data/next.json` every minute (the data itself is rebuilt every 5 minutes by the Windows task) and draws them. It also reads again the moment a hidden or sleeping tab is shown, gives up a read that gets no answer in 15 seconds, and reloads itself when `board.js` on the server changes (the server tells the browser to re-check the page files on every load); text from the data is only ever inserted as text.
 - `server.py` and the `Dockerfile` serve `site/` with Python's web server plus three differences: a request whose Host header is not `localhost:8421` or `127.0.0.1:8421` gets 421 (this closes DNS rebinding, where another site's page points its own name at 127.0.0.1), only GET and HEAD are answered with no folder listings, and a Content-Security-Policy allows the page's own files only.
 - The container is called `lane-board`, binds `127.0.0.1:8421` only, and sees one folder, `~/.claude/state/lane-board/web/`, read-only, which holds `model.json` and `next.json` and nothing else.
 - `model.json` is made by `global/.claude/scripts/lane_board.py`; `next.json` by `global/.claude/scripts/lane_board_next.py`, which reads each blocked lane's report.md with patterns only (no model). Generated state stays out of git: `web/` and `data/` are ignored here.

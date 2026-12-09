@@ -3,7 +3,7 @@
 1. A request whose Host header is not one of the allowed addresses is refused (421). This closes DNS rebinding: a web page on
    another site can point its own name at 127.0.0.1, and without this check the browser would let that page read the board data.
 2. Only GET and HEAD, no folder listings, and a Content-Security-Policy that allows this page's own files only.
-3. Data files are never cached.
+3. Data files are never cached; the page's own files are re-checked on every load (Cache-Control: no-cache).
 
 ALLOWED_HOSTS (comma separated, default localhost:8421,127.0.0.1:8421) names the addresses people type in the browser.
 """
@@ -49,6 +49,9 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if self.path.split("?")[0].startswith("/data/"):
             self.send_header("Cache-Control", "no-store")
+        else:
+            # the page's own files are checked against the server on every load, so a tab never keeps drawing with old code
+            self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
 

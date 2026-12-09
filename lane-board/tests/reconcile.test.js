@@ -126,6 +126,52 @@ const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs somethi
   await timer();
   assert.strictEqual(tileOf("#b-working", "zombie"), undefined, "an ended lane is not under Working");
   assert.strictEqual(countOf("working"), 1, "only real-1 counts as working");
+  // 9. a tab that was hidden or asleep reads again the moment it is shown, without waiting for the next minute
+  setData([blocked("alpha", 3600), working("woke-up"), working("real-1")]);
+  assert.strictEqual(tileOf("#b-working", "woke-up"), undefined, "not drawn yet");
+  doc.dispatchEvent(new w.Event("visibilitychange"));
+  await new Promise(r => setTimeout(r, 30));
+  assert(tileOf("#b-working", "woke-up"), "visibilitychange read the data at once");
+  setData([blocked("alpha", 3600), working("focused"), working("real-1")]);
+  w.dispatchEvent(new w.Event("focus"));
+  await new Promise(r => setTimeout(r, 30));
+  assert(tileOf("#b-working", "focused"), "focus read the data at once");
+
+  // 10. a read that never answers is given up (timeout), says so, does not stack a second read, and the next good read recovers
+  const realSetTimeout = w.setTimeout.bind(w);
+  w.setTimeout = (fn, ms, ...a) => realSetTimeout(fn, ms === 15000 ? 10 : ms, ...a);   // the 15 s timeout becomes 10 ms here
+  const goodFetch = w.fetch;
+  let hung = 0;
+  w.fetch = (url, opts) => new Promise((resolve, reject) => {
+    hung++;
+    opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), {name: "AbortError"})));
+  });
+  const slow = timer();
+  const before = hung;
+  await timer();   // dropped: one read is already in flight
+  assert.strictEqual(hung, before, "a second refresh did not start while one was in flight");
+  await slow;
+  assert(/no answer in 15 s/.test(doc.getElementById("updated").textContent), "the page says the read got no answer: " + doc.getElementById("updated").textContent);
+  assert(!doc.getElementById("stopped").hidden, "the stopped banner shows when reads fail");
+  w.fetch = goodFetch;
+  await timer();
+  assert(!/no answer|cannot read/.test(doc.getElementById("updated").textContent), "the next good read recovered: " + doc.getElementById("updated").textContent);
+  assert(doc.getElementById("stopped").hidden, "the banner went away");
+
+  // 11. a new board.js on the server (a new install) makes the open tab reload itself; an unchanged one does not
+  let reloads = 0;
+  w.boardReload = () => { reloads++; };
+  let stamp = "v1";
+  w.fetch = async (url, opts) => {
+    if (String(url).startsWith("board.js")) return {ok: true, status: 200, headers: {get: h => (h === "etag" ? stamp : null)}};
+    return goodFetch(url, opts);
+  };
+  await timer();   // first sight of the stamp: remembered, no reload
+  await timer();
+  assert.strictEqual(reloads, 0, "an unchanged board.js does not reload the tab");
+  stamp = "v2";
+  await timer();
+  assert.strictEqual(reloads, 1, "a changed board.js reloads the tab once");
   console.log("reconcile: all checks passed (fetches: " + fetches + ")");
   process.exit(0);
 })().catch(e => { console.error("FAIL", e.message); process.exit(1); });

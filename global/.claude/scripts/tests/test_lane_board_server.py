@@ -71,6 +71,11 @@ class ServerTest(unittest.TestCase):
         self.assertIn("default-src 'self'", r.getheader("Content-Security-Policy"))
         self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
 
+    def test_the_page_files_are_rechecked_on_every_load(self):
+        r = self.get("/index.html")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.getheader("Cache-Control"), "no-cache")
+
 
 if __name__ == "__main__":
     unittest.main()
