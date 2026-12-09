@@ -1,0 +1,7 @@
+__DECK=ok__ board 2
+## Doing (1)
+- #2401 Invented card alpha | by helper | to FixtureUser | - | due - | changed 2026-12-06
+    punch: [x] Ours: completed fixture step
+    punch: [ ] Reviewer: open fixture step
+- #2402 Invented card beta | by helper | to FixtureUser | - | due - | changed 2026-12-05
+    punch: none

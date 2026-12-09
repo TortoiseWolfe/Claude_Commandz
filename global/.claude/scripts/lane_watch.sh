@@ -117,6 +117,12 @@ export AFA_BIG_OUT=0
 set -u
 # Where this script lives, found before any cd (a relative $0 stops resolving once the folder changes).
 _lw_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+lane_board_script="${LANE_BOARD_SCRIPT:-$_lw_dir/lane_board.py}"
+board_tick() {
+  [ -f "$lane_board_script" ] || return 0
+  timeout 20 python3 "$lane_board_script" tick "$@" </dev/null >/dev/null 2>&1 9>&- &
+  return 0
+}
 # Leave the folder the watcher was started from. 6 Nov 2026: the hub started it inside a lane worktree, the lane removed the worktree after
 # its merge, and the watcher died with "getcwd: cannot access parent directories". Nothing here needs the starting folder.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then cd "${HOME:-/}" 2>/dev/null || cd / || true; fi
@@ -1067,7 +1073,8 @@ dead_check() {
       cmd=${st#dead }
       printf '%s' "$cmd" > "$mark"
       echo "dead: $l (pane shows ${cmd:-nothing}); restart it fresh from its handoff.md"
-      hit=1; other=1 ;;
+      hit=1; other=1
+      board_tick --lane "$l" ;;
     claude) rm -f "$mark" ;;
   esac
 }
@@ -1670,6 +1677,7 @@ while :; do
   check_open_questions
   hub_handoff_check
   refresh_watched
+  board_tick
   hit=0; other=0
   unanswered_check
   for l in "${lanes[@]}"; do
@@ -1684,6 +1692,7 @@ while :; do
         seen[$l]=$s   # WORKING rewritten with new words: progress, not news (lw-quiet, 4 Dec 2026). The checks below still run and wake on their own.
       else
         echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
+        board_tick --lane "$l"
       fi
       step_url_check "$l"
       step_secret_check "$l"
@@ -1711,6 +1720,7 @@ while :; do
           if rp=$(printf '%s\n' "$pane" | dialog_read_path); then echo "waiting on a dialog: $l (waiting on a read of $rp)"
           else echo "waiting on a dialog: $l"; fi
           hit=1; other=1
+          board_tick --lane "$l"
         fi
       else
         rm -f "$recycle_dir/.dialog-$l"

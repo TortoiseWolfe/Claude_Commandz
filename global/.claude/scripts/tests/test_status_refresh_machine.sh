@@ -21,6 +21,10 @@ setup() {  # <machine> -> $H (home), $S (scripts dir), $CALLS
   for f in wsl_bridge_watchdog.py hub_inbox_archive.py hub_digest.py notes_check.py hours.py openclaw_dispatch.py openclaw_reconcile.py openclaw_status_digest.py; do
     printf 'import sys\nopen(%s, "a").write("%s\\n")\nsys.exit(0)\n' "'$CALLS'" "$f" >"$S/$f"
   done
+  cat >"$S/lane_board.py" <<PY
+import sys
+open("$CALLS", "a").write("lane_board.py " + " ".join(sys.argv[1:]) + "\\n")
+PY
   for f in lane_watch.sh he_runner_watch.sh fleet-up.sh; do
     printf '#!/usr/bin/env bash\necho %s >>"%s"\n' "$f" "$CALLS" >"$S/$f"; chmod +x "$S/$f"
   done
@@ -32,14 +36,15 @@ run_refresh() { HOME="$H" PATH="$H/bin:$PATH" bash "$S/openclaw_status_refresh.s
 setup NCC-TEST
 run_refresh
 got="$(sort "$CALLS" | tr '\n' ' ')"
-[ "$got" = "fleet-up.sh hub_digest.py hub_inbox_archive.py lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps (ran: $got)"; ok
+[ "$got" = "fleet-up.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps (ran: $got)"; ok
 
 # 2. NX-01 runs the rest too.
 setup NX-01
 run_refresh
 for want in fleet-up.sh he_runner_watch.sh notes_check.py openclaw_dispatch.py openclaw_reconcile.py hub_digest.py lane_watch.sh; do
   grep -qx "$want" "$CALLS" || fail "NX-01 runs $want (ran: $(tr '\n' ' ' <"$CALLS"))"
-done; ok
+done
+grep -qx 'lane_board.py tick --full' "$CALLS" || fail "NX-01 runs the full lane-board tick"; ok
 
 # 3. A missing machine file counts as another machine (doing less is the safe mistake).
 setup NCC-TEST
