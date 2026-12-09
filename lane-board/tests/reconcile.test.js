@@ -172,6 +172,24 @@ const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs somethi
   stamp = "v2";
   await timer();
   assert.strictEqual(reloads, 1, "a changed board.js reloads the tab once");
+  // 12. the banner says what is old and which task builds it (never the tower), for old data and for an unreadable server
+  w.fetch = goodFetch;
+  setData([blocked("alpha", 3600), working("real-1")]);
+  files["data/model.json"] = JSON.stringify({machine: "TEST", built_at: now - 3600, checked_at: now - 3600, lanes: [blocked("alpha", 3600)], cards: [], gauges: {}});
+  await timer();
+  const banner = doc.getElementById("stopped");
+  assert(!banner.hidden, "the banner shows for hour-old data");
+  assert(/more than 15 minutes old/.test(banner.textContent) && /AFA.LaneBoard/.test(banner.textContent) && /on TEST/.test(banner.textContent), "banner names the age and the task: " + banner.textContent);
+  assert(!/tower/i.test(banner.textContent + doc.body.textContent), "nothing blames the tower");
+  assert(/updated 1 h ago/.test(doc.getElementById("updated").textContent), "the header says how old: " + doc.getElementById("updated").textContent);
+  w.fetch = async () => ({ok: false, status: 404, text: async () => ""});
+  files = {};
+  await timer();
+  assert(!banner.hidden && /could not read the board data/.test(banner.textContent) && /may have moved/.test(banner.textContent), "unreadable banner: " + banner.textContent);
+  w.fetch = goodFetch;
+  setData([blocked("alpha", 3600), working("real-1")]);
+  await timer();
+  assert(banner.hidden, "fresh data hides the banner again");
   console.log("reconcile: all checks passed (fetches: " + fetches + ")");
   process.exit(0);
 })().catch(e => { console.error("FAIL", e.message); process.exit(1); });

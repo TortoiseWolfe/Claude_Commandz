@@ -424,7 +424,10 @@ function tickUpdated() {
   if (!lastModel) return;
   const checked = lastModel.checked_at || lastModel.built_at || 0;
   setText(document.getElementById("updated"), "updated " + ageText(checked));
-  document.getElementById("stopped").hidden = Date.now() / 1000 - checked <= STALE_SECONDS;
+  const stale = Date.now() / 1000 - checked > STALE_SECONDS;
+  const banner = document.getElementById("stopped");
+  if (stale) setText(banner, "The board data is more than " + STALE_SECONDS / 60 + " minutes old. The task that rebuilds it (\\AFA\\LaneBoard, every 5 minutes on " + (lastModel.machine || "the board's machine") + ") may have stopped.");
+  banner.hidden = !stale;
 }
 
 function render(model) {
@@ -584,7 +587,9 @@ async function refreshOnce() {
     lastRaw = raw;
   } catch (err) {
     document.getElementById("updated").textContent = "cannot read the board data (" + err.message + ")";
-    document.getElementById("stopped").hidden = false;
+    const banner = document.getElementById("stopped");
+    setText(banner, "This page could not read the board data (" + err.message + "). The board's web server may be down or the address may have moved; the page tries again every minute.");
+    banner.hidden = false;
   }
 }
 
