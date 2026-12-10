@@ -46,7 +46,7 @@ function carryInfo(oldEl, freshEl) {
 // Returns the element that should stand in the old one's place.
 function settle(oldEl, freshEl) {
   if (oldEl.outerHTML === freshEl.outerHTML) { carryInfo(oldEl, freshEl); return oldEl; }
-  if (oldEl.className === freshEl.className && (oldEl.classList.contains("grid") || oldEl.classList.contains("chips"))) {
+  if (oldEl.className === freshEl.className && (oldEl.classList.contains("grid") || oldEl.classList.contains("chips") || oldEl.classList.contains("ggroup"))) {
     reconcile(oldEl, [...freshEl.children]);
     return oldEl;
   }
@@ -299,23 +299,39 @@ document.addEventListener("focusout", hideTip);
 document.addEventListener("keydown", e => { if (e.key === "Escape") hideTip(); });
 window.addEventListener("scroll", hideTip, {passive: true});
 
+const SPEND_PALETTE = ["#3b82f6", "#a78bfa", "#22d3ee", "#f472b6", "#fbbf24", "#9ca3af"];
 // ---- gauges ----
 // Every dial here is the brass gauge of https://tortoisewolfe.github.io/AI_Workflow/gauges.html (its dialSvg, needleMarkup and
-// masterMarkup, copied across): the same bezel, face, red zone, ticks, scale numbers, readout window, needle, hub, vignette and
-// glass, with the same colours. They are drawn with DOM calls instead of an HTML string, and the gradients they use sit in
-// index.html, so the page fetches no image, font or script from anywhere. A dial is lit when its reading is fresh and dark
-// (face unlit, needle parked at rest) when it has none or it is stale: the reference's own "dark" style.
+// masterMarkup, copied across): the same bezel, face, red zone, ticks, needle, hub, vignette and glass, with the same colours.
+// They are drawn with DOM calls instead of an HTML string, and the gradients they use sit in index.html, so the page fetches no
+// image, font or script from anywhere. A dial is lit when its reading is fresh and dark (face unlit, needle parked at rest) when
+// it has none or it is stale: the reference's own "dark" style.
+//
+// Layout (Jonathan, 10 Dec: "one big percentage in the middle", "no visual difference from above the needle to below", "sorted by
+// the ones I want to keep low and the ones I want to push high"): each dial shows its value ONCE, large, in the middle of the face.
+// The arc from 0 to the needle is filled and the arc beyond it is muted, and the good side is always green: for a "keep low"
+// gauge the good side is the room left above the needle (a pale green track, with the used part amber, red past 85), for a
+// "push high" gauge it is the filled part below the needle (green). The gauges stand in two labelled groups, keep low first.
 const SVG_NS = "http://www.w3.org/2000/svg";
-const ARC_SCALE = "M 66.56 233.44 A 118 118 0 1 1 233.44 233.44";
-const ARC_RIM = "M 61.88 238.12 A 124.6 124.6 0 1 1 238.12 238.12";
-const SCALE_NUMBERS = [[84.9, 221, 0], [59.1, 141, 20], [108.2, 74, 40], [191.8, 74, 60], [240.9, 141, 80], [215.1, 221, 100]];
+const ARC_ZONE = arcAt(118);
+const ARC_TICKS = arcAt(118);
+const ARC_BAND = arcAt(106);   // the fill and its track, just inside the ticks
 const NEEDLE_REST = -138;     // the reference's parked needle
 const NEEDLE_LENGTH = 112;
-const SPEND_FULL = 100;       // the Spent today dial reads dollars, 0 to 100
-const COUNT_FULL = 100;       // the Deck cards and Harmonic Egg dials read counts, 0 to 100
-const SPEND_PALETTE = ["#3b82f6", "#a78bfa", "#22d3ee", "#f472b6", "#fbbf24", "#9ca3af"];
+const SCALE_STEPS = [50, 100, 200, 500, 1000, 2000, 5000];   // a count or a dollar total reads on the smallest of these that holds it
+const GOOD = "#2a7d4f", WARN = "#c26a00", BAD = "#b3261e";   // the fill colours, each 3:1 or better on the lit face
+// Which way each gauge is good. One table: change a line to move a gauge between the groups.
+const KEEP_LOW = {"week-used": 1, "spent-today": 1, "deck-cards": 1, "harmonic-egg": 1, "console-key": 1, "Needs you": 1};
+const GROUPS = [
+  {key: "low", title: "Keep low", note: "less is better · green is room left"},
+  {key: "high", title: "Push high", note: "more is better · green is work done"},
+];
 let gaugesSwept = false;      // the first drawing sweeps the needles out from rest, as the reference does; later ones just stand
 
+function arcAt(r) {   // the 270-degree scale arc at radius r, from bottom left round the top to bottom right
+  const d = r * Math.SQRT1_2;
+  return "M " + (150 - d).toFixed(2) + " " + (150 + d).toFixed(2) + " A " + r + " " + r + " 0 1 1 " + (150 + d).toFixed(2) + " " + (150 + d).toFixed(2);
+}
 function svgNode(tag, attrs, ...kids) {
   const n = document.createElementNS(SVG_NS, tag);
   for (const k of Object.keys(attrs || {})) n.setAttribute(k, String(attrs[k]));
@@ -330,6 +346,11 @@ function svgText(attrs, text) {
 function angleFor(percent) { return Math.round((-135 + Math.max(0, Math.min(percent, 100)) * 2.7) * 10) / 10; }
 function whole(n) { return String(Math.round(n)); }
 function dollars(n) { return "$" + Math.round(n); }
+function niceMax(v) { for (const s of SCALE_STEPS) if (v <= s) return s; return Math.ceil(v / 1000) * 1000; }
+function fillColor(polarity, zoned, pct) {
+  if (polarity === "high") return GOOD;
+  return zoned && pct >= 85 ? BAD : WARN;   // keep low: the part used is amber, red from 85, and the room left is the green side
+}
 
 // One needle: a tapered blade from the hub, tagged with a letter chip when it shares a dial with others.
 function needle(angle, color, letter, state) {
@@ -349,41 +370,51 @@ function needle(angle, color, letter, state) {
   return g;
 }
 
-// The dial. spec: label (the words a screen reader says), title, sub, readout, lit, needles [{angle, color, letter, state}],
-// rim [{start, len, color}] (stacked shares round the edge), mark (a percent: a second marker on the scale, e.g. the projection).
+// The dial. spec: label (the words a screen reader says), value (the one big reading, in the middle), small (set the value in
+// smaller type, for words), lit, polarity ("low" or "high": which side of the needle is good), zoned (a red zone from 85 on a
+// percent scale), percent (where the needle stands, 0 to 100 of the scale; null parks it), color (overrides the fill colour),
+// scale [low, middle, high] labels or null, mark (a percent: a second marker on the scale, e.g. the projection).
 function dial(spec) {
   const lit = !!spec.lit;
-  const title = spec.title;
+  const low = spec.polarity !== "high";
+  const has = lit && typeof spec.percent === "number";
+  const pct = has ? Math.max(0, Math.min(spec.percent, 100)) : 0;
   const root = svgNode("svg", {class: "g" + (lit ? " lit" : ""), viewBox: "0 0 300 300", role: "img", "aria-label": spec.label},
     svgNode("circle", {cx: 150, cy: 152, r: 149, fill: "#000", opacity: ".55"}),
     svgNode("circle", {cx: 150, cy: 150, r: 147, fill: "url(#brass)"}),
     svgNode("circle", {cx: 150, cy: 150, r: 144.5, fill: "none", stroke: "#2a1a0c", "stroke-opacity": ".45", "stroke-width": 4, "stroke-dasharray": "1.4 2.2"}),
     svgNode("circle", {cx: 150, cy: 150, r: 138, fill: "#0e0904"}),
     svgNode("circle", {class: "leak", cx: 150, cy: 150, r: 135.5, fill: "none", "stroke-width": 4}),
-    svgNode("circle", {class: "face", cx: 150, cy: 150, r: 133}));
-  for (const seg of spec.rim || []) {
-    root.append(svgNode("path", {d: ARC_RIM, fill: "none", stroke: seg.color, "stroke-width": 5, pathLength: 100,
-                                 "stroke-dasharray": "0 " + seg.start.toFixed(2) + " " + seg.len.toFixed(2) + " 100"}));
+    svgNode("circle", {cx: 150, cy: 150, r: 133, class: "face"}));
+  if (spec.zoned && low) {
+    root.append(svgNode("path", {d: ARC_ZONE, fill: "none", stroke: "#a3261b", "stroke-width": 3, pathLength: 100, "stroke-dasharray": "0 85 15 100", opacity: lit ? 1 : 0.45}));
+  }
+  // the band: the whole scale muted (pale green when green is room left), then the part up to the needle filled
+  root.append(svgNode("path", {class: "track" + (lit && low ? " room" : ""), d: ARC_BAND, fill: "none", "stroke-width": 9, pathLength: 100}));
+  if (has && pct > 0) {
+    root.append(svgNode("path", {class: "fill", d: ARC_BAND, fill: "none", stroke: spec.color || fillColor(spec.polarity, spec.zoned, pct), "stroke-width": 9,
+                                 pathLength: 100, "stroke-dasharray": pct.toFixed(2) + " 100"}));
   }
   root.append(
-    svgNode("path", {d: ARC_SCALE, fill: "none", stroke: "#a3261b", "stroke-width": 3, pathLength: 100, "stroke-dasharray": "0 85 15 100", opacity: lit ? 1 : 0.45}),
-    svgNode("path", {class: "tick", d: ARC_SCALE, fill: "none", "stroke-width": 12, pathLength: 101, "stroke-dasharray": "0.45 9.55"}),
-    svgNode("path", {class: "tick", d: ARC_SCALE, fill: "none", "stroke-width": 6, pathLength: 101, "stroke-dasharray": "0.25 1.75"}),
-    svgNode("g", {class: "ink", "font-family": "Georgia, serif", "font-size": 18, "font-weight": 800, "text-anchor": "middle"},
-            ...SCALE_NUMBERS.map(([x, y, n]) => svgText({x, y}, String(n)))),
-    svgText({class: "ink", x: 150, y: 104, "text-anchor": "middle", "font-family": "Georgia, serif", "font-weight": 800,
-             "font-size": title.length > 9 ? 13 : 16, "letter-spacing": 3}, title),
-    svgText({class: "ink", x: 150, y: 120, "text-anchor": "middle", "font-family": "Georgia, serif", "font-style": "italic", "font-size": 11}, spec.sub),
-    svgNode("rect", {x: 110, y: 194, width: 80, height: 26, rx: 3, fill: "#0c0805", stroke: "url(#brass)", "stroke-width": 2}),
-    svgText({class: "readout", x: 150, y: 213, "text-anchor": "middle", "font-family": "'Courier New', monospace", "font-weight": 700, "font-size": 17}, spec.readout));
+    svgNode("path", {class: "tick", d: ARC_TICKS, fill: "none", "stroke-width": 12, pathLength: 101, "stroke-dasharray": "0.45 9.55"}),
+    svgNode("path", {class: "tick", d: ARC_TICKS, fill: "none", "stroke-width": 6, pathLength: 101, "stroke-dasharray": "0.25 1.75"}));
+  if (spec.scale) {
+    const at = 86, d = at * Math.SQRT1_2;
+    root.append(svgNode("g", {class: "ink", "font-family": "system-ui, 'Segoe UI', sans-serif", "font-size": 20, "font-weight": 800, "text-anchor": "middle"},
+      svgText({x: (150 - d).toFixed(1), y: (150 + d).toFixed(1)}, spec.scale[0]),
+      svgText({x: 150, y: 150 - at + 8}, spec.scale[1]),
+      svgText({x: (150 + d).toFixed(1), y: (150 + d).toFixed(1)}, spec.scale[2])));
+  }
   if (typeof spec.mark === "number") {
-    root.append(svgNode("line", {class: "mark", x1: 150, y1: 24, x2: 150, y2: 50, stroke: "#1f5fa8", "stroke-width": 5, "stroke-linecap": "round",
+    root.append(svgNode("line", {class: "mark", x1: 150, y1: 24, x2: 150, y2: 50, stroke: "#1f5fa8", "stroke-width": 6, "stroke-linecap": "round",
                                  transform: "rotate(" + angleFor(spec.mark) + " 150 150)"}));
   }
-  for (const n of spec.needles || []) root.append(needle(n.angle, n.color, n.letter, n.state));
+  root.append(needle(has ? angleFor(pct) : NEEDLE_REST, "#5c160f", null, has ? "on" : spec.stale ? "stale" : "rest"));
   root.append(
     svgNode("circle", {cx: 150, cy: 150, r: 14, fill: "url(#brass)", stroke: "#2a1a0c", "stroke-width": 1.5}),
     svgNode("circle", {cx: 150, cy: 150, r: 4, fill: "#2a1a0c"}),
+    svgText({class: "readout", x: 150, y: 254, "text-anchor": "middle", "font-family": "system-ui, 'Segoe UI', sans-serif", "font-weight": 800,
+             "font-size": spec.small ? 38 : spec.value.length > 5 ? 36 : spec.value.length > 3 ? 46 : 58}, spec.value),
     svgNode("circle", {cx: 150, cy: 150, r: 133, fill: "url(#vignette)"}),
     svgNode("path", {d: "M 40 128 A 110 110 0 0 1 225 52 A 134 134 0 0 0 40 128 Z", fill: "url(#glass)"}));
   return root;
@@ -401,18 +432,19 @@ function sweepNeedles() {
   }));
 }
 
-// A gauge card: the dial, then the plate (label), the number, a line under it and, when asked, the key of what makes the dial up.
-function gauge(label, visual, big, sub, key, keyList) {
-  const g = el("div", "gauge");
-  g.dataset.key = key || label;
+// A gauge card: the dial (or a bar), the plate (label), a line under it and, when asked, the key of what makes the dial up.
+// o: label, key, dial | bar, big (bar cards only: a dial's value is on the dial), sub, warn, items [[color, text, value]], wide.
+function gauge(o) {
+  const g = el("div", "gauge" + (o.wide ? " wide" : ""));
+  g.dataset.key = o.key || o.label;
   const txt = el("div", "txt");
-  txt.append(el("div", "label", label));
-  if (big) txt.append(el("div", "big", big));
-  if (visual && visual.tagName.toLowerCase() !== "svg") txt.append(visual);
-  if (sub) txt.append(el("div", "sub", sub));
-  if (keyList && keyList.length) {
+  txt.append(el("div", "label", o.label));
+  if (o.big) txt.append(el("div", "big", o.big));
+  if (o.bar) txt.append(o.bar);
+  if (o.sub) txt.append(el("div", "sub" + (o.warn ? " warn" : ""), o.sub));
+  if (o.items && o.items.length) {
     const ul = el("ul", "key");
-    for (const [color, text, value] of keyList) {
+    for (const [color, text, value] of o.items) {
       const li = el("li");
       const chip = el("span", "chip");
       chip.style.background = color;
@@ -422,29 +454,33 @@ function gauge(label, visual, big, sub, key, keyList) {
     }
     txt.append(ul);
   }
-  if (visual && visual.tagName.toLowerCase() === "svg") { g.classList.add("dial"); g.append(visual); }
+  if (o.dial) { g.classList.add("dial"); g.append(o.dial); }
   g.append(txt);
   return g;
 }
 
-// stacked shares round the rim: [[value, color], ...] against their own total
-function rimShares(parts) {
-  const total = parts.reduce((s, p) => s + (p[0] > 0 ? p[0] : 0), 0);
-  const out = [];
-  let start = 0;
-  if (!(total > 0)) return out;
-  for (const [value, color] of parts) {
-    if (!(value > 0)) continue;
-    const len = Math.min(100 * value / total, 100 - start);
-    out.push({start, len, color});
-    start += len;
-  }
-  return out;
+// Every gauge is an entry {low, act, card}: which group it stands in, whether it needs a look now (those go first in
+// their group), and the card. entries() puts the two labelled groups together.
+function entry(card, act) {
+  return {low: !!KEEP_LOW[card.dataset.key] || card.dataset.low === "1", act: !!act, card};
+}
+function arranged(list) {
+  // one section per group, so a wide window puts Keep low and Push high side by side and a narrow one stacks them
+  return GROUPS.map(group => {
+    const mine = list.filter(e => e.low === (group.key === "low"));
+    const sec = el("section", "ggroup");
+    sec.dataset.key = "group-" + group.key;
+    const head = el("h2", "ghead");
+    head.dataset.key = "head-" + group.key;
+    head.append(el("b", null, group.title), el("span", null, group.note));
+    sec.append(head, ...mine.filter(e => e.act).concat(mine.filter(e => !e.act)).map(e => e.card));
+    return sec;
+  });
 }
 
-function gauges(model) {
-  const box = el("div");   // detached: the gauges are built here, then reconciled into the page
+function gauges(model, working, needs) {
   const G = model.gauges || {};
+  const list = [];
 
   // Week used: needle at the used percent, a blue mark at the projected percent, the red zone from 85. A reading that is older than
   // its source's normal refresh (head.age_limit_s) is stale: the dial goes dark and says how old it is instead of showing an old percent.
@@ -459,91 +495,90 @@ function gauges(model) {
   const readAge = typeof head.as_of === "number" ? "read " + ageText(head.as_of) : "read time unknown";
   const newer = (week.crosschecks || []).filter(r => r && typeof r.percent === "number" && typeof r.as_of === "number" && !r.stale)
     .sort((a, b) => b.as_of - a.as_of)[0];
-  const weekSub = [week.days_left != null ? week.days_left + " days left" : null,
-                   projected !== null ? "heading for " + whole(projected) + "%" : null,
+  const pace = projected !== null && projected >= 100;
+  const weekSub = [projected !== null && !stale ? "heading for " + whole(projected) + "%" : null,
+                   week.days_left != null ? week.days_left + " days left" : null,
                    stale ? "STALE: " + whole(used) + "% " + readAge : readAge].filter(Boolean).join(" · ");
   const weekLabel = used === null ? "Week used: no reading"
     : "Week used: " + whole(used) + " percent" + (stale ? ", stale, the reading is old" : "") + ", " + readAge
       + (projected !== null && !stale ? ", heading for " + whole(projected) + " percent" : "")
       + (week.days_left != null ? ", " + week.days_left + " days left" : "");
-  const weekDial = dial({label: weekLabel, title: "WEEK", sub: used === null ? "no reading" : readAge, readout: lit ? whole(used) + "%" : "—", lit,
-                         mark: lit && projected !== null ? projected : null,
-                         needles: [{angle: lit ? angleFor(used) : NEEDLE_REST, color: "#5c160f", state: lit ? "on" : stale ? "stale" : "rest"}]});
   const weekKey = [];
   if (stale && newer) weekKey.push(["#f5a524", "newer " + newer.source, whole(newer.percent) + "% · " + ageText(newer.as_of)]);
-  box.append(gauge("Week used", weekDial, used === null ? "no reading" : whole(used) + "%", weekSub, "week-used", weekKey));
+  list.push(entry(gauge({label: "Week used", key: "week-used", wide: true, sub: used === null ? "no reading" : weekSub, warn: pace && !stale, items: weekKey,
+    dial: dial({label: weekLabel, value: lit ? whole(used) + "%" : "—", lit, stale, polarity: "low", zoned: true, percent: lit ? used : null,
+                scale: ["0", "50", "100"], mark: lit && projected !== null ? projected : null})}),
+    !lit || used >= 85 || pace));
 
-  // Spent today: dollars on the scale (0 to 100), the needle at the day's total, the rim stacked by who spent it.
+  // Spent today: dollars, the needle at the day's total on the smallest scale that holds it. The total is the model's own when it is
+  // larger than hub plus the five lanes shown: the rest is "other lanes".
   const spend = G.spend || {};
   const lanes = (spend.lanes || []).filter(l => l.usd > 0).sort((a, b) => b.usd - a.usd);
   const top = lanes.slice(0, 5).map((l, i) => [l.name, l.usd, SPEND_PALETTE[i]]);
-  const rest = lanes.slice(5).reduce((s, l) => s + l.usd, 0);
-  if (rest > 0) top.push(["other lanes", rest, SPEND_PALETTE[5]]);
-  const laneTotal = lanes.reduce((s, l) => s + l.usd, 0);
   const hub = typeof spend.hub_usd === "number" ? spend.hub_usd : 0;
-  const all = hub + laneTotal;
+  const shown = hub + lanes.reduce((s, l) => s + l.usd, 0);
+  const all = typeof spend.total_usd === "number" && spend.total_usd > shown ? spend.total_usd : shown;
+  const rest = all - hub - lanes.slice(0, 5).reduce((s, l) => s + l.usd, 0);
+  if (rest > 0.5) top.push(["other lanes", rest, SPEND_PALETTE[5]]);
   const none = !!spend.no_spend || !(all > 0);
-  const spendParts = [["hub", hub, "#e5e7eb"]].concat(top);
+  const spendMax = niceMax(all);
   const spendLabel = none ? "Spent today: none yet"
-    : "Spent today: " + dollars(all) + " in all, hub " + dollars(hub) + ", lanes " + dollars(laneTotal)
+    : "Spent today: " + dollars(all) + " in all, hub " + dollars(hub) + ", lanes " + dollars(all - hub)
       + (top.length ? ", top: " + top.slice(0, 3).map(t => t[0] + " " + dollars(t[1])).join(", ") : "");
-  const spendDial = dial({label: spendLabel, title: "SPENT", sub: "today · dollars", readout: none ? "—" : dollars(all), lit: !none,
-                          rim: none ? [] : rimShares(spendParts.map(p => [p[1], p[2]])),
-                          needles: [{angle: none ? NEEDLE_REST : angleFor(100 * all / SPEND_FULL), color: "#5c160f", state: none ? "rest" : "on"}]});
-  box.append(gauge("Spent today", spendDial, none ? "none yet" : dollars(all), "hub " + dollars(hub) + " · lanes " + dollars(laneTotal), "spent-today",
-                   spendParts.filter(p => p[1] > 0).map(p => [p[2], p[0], dollars(p[1])])));
+  list.push(entry(gauge({label: "Spent today", key: "spent-today", wide: true, sub: none ? "none yet today" : "of " + dollars(spendMax) + " on this dial",
+    dial: dial({label: spendLabel, value: none ? "—" : dollars(all), lit: !none, polarity: "low", percent: none ? null : 100 * all / spendMax,
+                scale: ["$0", dollars(spendMax / 2), dollars(spendMax)]}),
+    items: [["#e5e7eb", "hub", dollars(hub)]].concat(top.map(t => [t[2], t[0], dollars(t[1])])).filter(r => r[2] !== "$0")}), false));
 
-  // Deck cards: the count on the scale (0 to 100, the same scale as Harmonic Egg beside it), the rim stacked by state.
+  // Deck cards: the count on the smallest scale that holds it, the key says how many are in each state.
   const cards = model.cards || [];
   const bucket = s => /progress|active|process/i.test(s) ? 0 : /next|pending/i.test(s) ? 1 : /complet/i.test(s) ? 3 : 2;
   const counts = [0, 0, 0, 0];
   for (const c of cards) counts[bucket(c.stack || "")]++;
   const states = [["in progress", counts[0], COLORS.working], ["next", counts[1], COLORS.ready], ["backlog", counts[2], COLORS.idle], ["completed", counts[3], COLORS.done]];
   const deckLabel = "Deck cards: " + cards.length + " in all, " + counts[0] + " in progress, " + counts[1] + " next, " + counts[2] + " backlog, " + counts[3] + " completed";
-  box.append(gauge("Deck cards",
-    dial({label: deckLabel, title: "DECK", sub: "cards · count", readout: String(cards.length), lit: cards.length > 0,
-          rim: rimShares(states.map(s => [s[1], s[2]])),
-          needles: [{angle: cards.length ? angleFor(100 * cards.length / COUNT_FULL) : NEEDLE_REST, color: "#5c160f", state: cards.length ? "on" : "rest"}]}),
-    String(cards.length), counts[0] + " in progress · " + counts[1] + " next", "deck-cards",
-    states.filter(s => s[1] > 0).map(s => [s[2], s[0], String(s[1])])));
+  const deckMax = niceMax(cards.length);
+  list.push(entry(gauge({label: "Deck cards", key: "deck-cards", wide: true,
+    dial: dial({label: deckLabel, value: String(cards.length), lit: cards.length > 0, polarity: "low", percent: cards.length ? 100 * cards.length / deckMax : null,
+                scale: ["0", whole(deckMax / 2), whole(deckMax)]}),
+    items: states.filter(s => s[1] > 0).map(s => [s[2], s[0], String(s[1])])}), false));
 
-  // Harmonic Egg: the open issue count of the repo (pull requests left out), on the same 0 to 100 scale, beside Deck cards.
+  // Harmonic Egg: the open issue count of the repo (pull requests left out), beside Deck cards.
   const egg = G.harmonic_egg || null;
   if (egg && typeof egg.count === "number") {
     const eggAge = typeof egg.as_of === "number" ? "read " + ageText(egg.as_of) : "read time unknown";
     const eggStale = typeof egg.as_of === "number" && (nowS < egg.as_of || nowS - egg.as_of > (egg.age_limit_s || 3 * 3600));
+    const eggMax = niceMax(egg.count);
     const eggLabel = "Harmonic Egg: " + egg.count + " open issues" + (eggStale ? ", stale" : "") + ", " + eggAge;
-    box.append(gauge("Harmonic Egg",
-      dial({label: eggLabel, title: "EGG", sub: "open issues · " + eggAge, readout: eggStale ? "—" : String(egg.count), lit: !eggStale,
-            needles: [{angle: eggStale ? NEEDLE_REST : angleFor(100 * egg.count / COUNT_FULL), color: "#5c160f", state: eggStale ? "stale" : "on"}]}),
-      String(egg.count), "open issues · " + eggAge + (eggStale ? " · STALE" : ""), "harmonic-egg"));
+    list.push(entry(gauge({label: "Harmonic Egg", key: "harmonic-egg", sub: "open issues · " + eggAge + (eggStale ? " · STALE" : ""), warn: eggStale,
+      dial: dial({label: eggLabel, value: eggStale ? "—" : String(egg.count), lit: !eggStale, stale: eggStale, polarity: "low", percent: eggStale ? null : 100 * egg.count / eggMax,
+                  scale: ["0", whole(eggMax / 2), whole(eggMax)]})}), eggStale));
   } else {
-    box.append(gauge("Harmonic Egg",
-      dial({label: "Harmonic Egg: no open-issue reading", title: "EGG", sub: "no reading", readout: "—", lit: false,
-            needles: [{angle: NEEDLE_REST, color: "#5c160f", state: "rest"}]}),
-      "no reading", "open issues · GitHub not read", "harmonic-egg"));
+    list.push(entry(gauge({label: "Harmonic Egg", key: "harmonic-egg", sub: "no reading · GitHub not read",
+      dial: dial({label: "Harmonic Egg: no open-issue reading", value: "—", lit: false, polarity: "low", percent: null, scale: ["0", "50", "100"]})}), true));
   }
 
-  // Console key: lit and at zero when the last check passed, pegged in the red zone when it failed, dark when old or missing.
+  // Console key: lit and at zero when the last check passed, filled red to the end when it failed, dark when old or missing.
   const cons = G.console || null;
   const ok = !!(cons && cons.ok && !cons.stale);
   const word = cons ? (cons.status_word || "check") : "";
   const consAge = cons && cons.as_of ? "checked " + ageText(cons.as_of) : "";
   const consState = !cons ? "no reading" : cons.stale ? "stale, " + word : ok ? "ok" : "failed, " + word;
   const consLit = !!(cons && !cons.stale);
-  const consDial = dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""), title: "CONSOLE", sub: consAge || "no reading",
-                         readout: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), lit: consLit,
-                         needles: [{angle: !consLit ? NEEDLE_REST : ok ? angleFor(0) : angleFor(100), color: "#5c160f", state: !consLit ? (cons ? "stale" : "rest") : "on"}]});
-  const g = gauge("Console key", consDial, cons ? (ok ? "● ok" : "● " + word) : "● no reading", consAge + (cons && cons.stale ? " · STALE" : ""), "console-key");
-  g.querySelector(".big").style.color = ok ? COLORS.done : cons ? COLORS.blocked : COLORS.idle;
-  box.append(g);
-  for (const card of engineGauges(G.engines)) box.append(card);
-  return [...box.children];
+  list.push(entry(gauge({label: "Console key", key: "console-key", sub: cons ? consAge + (cons.stale ? " · STALE" : "") : "no reading", warn: !ok,
+    dial: dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""),
+                value: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), small: consLit && !ok, lit: consLit, stale: !!cons, polarity: "low",
+                percent: !consLit ? null : ok ? 0 : 100, color: BAD})}), !ok));
+
+  for (const e of engineGauges(G.engines)) list.push(e);
+  for (const e of loadGauges(working, needs)) list.push(e);
+  return arranged(list);
 }
 
 // Who gets the work: one brass dial per engine or Claude model, the needle at its share of the lanes delegated in the last
 // 7 days. A free engine with no lane in the window is "ignored" (its allowance untouched); one the engine-blocks file says is out
 // reads "out until"; neither is shown as a percent of an invented limit. Counts come from lane rows, so the dial says "lanes".
+// The free engines are "push high" (use the free allowance), the Claude models "keep low" (they draw on the weekly budget).
 function clockText(t) {
   return new Date(t * 1000).toLocaleString("en-US", {weekday: "short", hour: "numeric", minute: "2-digit", timeZone: "America/New_York"});
 }
@@ -560,24 +595,21 @@ function engineGauges(engines) {
       : ignored ? "free allowance untouched" + (resets ? " · " + resets : "")
       : row.lanes + (row.lanes === 1 ? " lane" : " lanes") + " in " + days + " days" + (row.working ? " · " + row.working + " working now" : "")
         + (row.free && resets ? " · " + resets : "");
-    const big = out_ ? "out" : ignored ? "ignored" : whole(pct) + "%";
     const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
       : ignored ? "ignored, no lanes in " + days + " days, free allowance untouched"
       : whole(pct) + " percent of delegated lanes, " + row.lanes + " in " + days + " days");
-    const title = (row.engine === "claude" ? row.label.replace("Claude ", "") : row.label.split(" ")[0]).toUpperCase().slice(0, 9);
-    const g = gauge(row.label,
-      dial({label: words, title, sub: days + " days · share", readout: out_ ? "OUT" : ignored ? "0%" : whole(pct) + "%", lit,
-            needles: [{angle: lit ? angleFor(pct) : NEEDLE_REST, color: "#5c160f", state: lit ? "on" : "rest"}]}),
-      big, sub, "engine-" + row.key);
-    g.querySelector(".big").style.color = out_ ? COLORS.blocked : ignored ? COLORS.ready : "";
-    out.push(g);
+    const card = gauge({label: row.label, key: "engine-" + row.key, sub, warn: out_ || ignored,
+      dial: dial({label: words, value: out_ ? "OUT" : ignored ? "IGNORED" : whole(pct) + "%", small: out_ || ignored, lit, polarity: row.free ? "high" : "low",
+                  percent: lit ? pct : null, scale: ["0", "50", "100"]})});
+    card.dataset.low = row.free ? "0" : "1";
+    out.push(entry(card, row.free && (out_ || ignored)));
   }
   return out;
 }
 
-// Working now against a target of WORKING_TARGET (under it is room to start more), needs-you against NEEDS_TARGET (over it is too much on Jonathan).
+// Working now against a target of WORKING_TARGET (under it is room to start more: push high), needs-you against NEEDS_TARGET
+// (over it is too much on Jonathan: keep low).
 function loadGauges(working, needs) {
-  const box = el("div");
   const target = (label, n, goal, color, big, sub) => {
     const bar = el("div", "bar target");
     const fill = el("i");
@@ -586,15 +618,16 @@ function loadGauges(working, needs) {
     const mark = el("b", "mark");
     mark.style.left = Math.min(100, 100 * goal / Math.max(goal, n, 1)) + "%";
     bar.append(fill, mark);
-    return gauge(label, bar, big, sub);
+    return gauge({label, bar, big, sub});
   };
   const wColor = working >= WORKING_TARGET ? COLORS.done : COLORS.working;
-  box.append(target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
-    working >= WORKING_TARGET ? "at the target" : (WORKING_TARGET - working) + " more could run"));
   const nColor = needs > NEEDS_TARGET ? COLORS.blocked : needs === NEEDS_TARGET ? COLORS.ready : COLORS.done;
-  box.append(target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
-    needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him"));
-  return [...box.children];
+  const w = target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
+    working >= WORKING_TARGET ? "at the target" : (WORKING_TARGET - working) + " more could run");
+  w.dataset.low = "0";
+  const n = target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
+    needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him");
+  return [entry(w, working < WORKING_TARGET), entry(n, needs >= NEEDS_TARGET)];
 }
 
 // ---- the overview strip and the detail sections ----
@@ -672,8 +705,6 @@ function render(model) {
     countCard("idle", by.idle.length, "idle, reusable"),
     countCard("past", past.length, "past runs, finished and gone"),
   ]);
-  const gaugeList = gauges(model);
-
   // only what needs him now: ready, and blocked for no more than the red limit
   const needs = document.getElementById("needs");
   // needs him: a lane ready for him (it asked for him by name), or a blocked lane that is still alive and whose next action is his.
@@ -681,7 +712,7 @@ function render(model) {
   // it stays in the Blocked list, where the hub starts, and never sits here.
   const hisBlocked = by.blocked.filter(([r]) => reusable(r) && nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
-  reconcile(document.getElementById("gauges"), gaugeList.concat(loadGauges(by.working.length, wanted.length)));
+  reconcile(document.getElementById("gauges"), gauges(model, by.working.length, wanted.length));
   sweepNeedles();
   reconcile(needs, wanted.slice(0, NEEDS_MAX).map(([row, state]) => tile(row, state)));
   const wrap = document.getElementById("needs-wrap");
