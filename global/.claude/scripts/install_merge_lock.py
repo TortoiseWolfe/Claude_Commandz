@@ -17,6 +17,10 @@ What it does, in this order:
   3. writes each file to a temporary name beside it, then renames it over the final name: root-owned, mode 0644, so a half-written file
      is never the one a merge reads;
   4. reads every file back and compares its sha256 with the source.
+Before step 2 it also compares the three scripts with the committed copies (git HEAD of the checkout) and stops if any differs, so an
+edit nobody committed cannot ride in as root; it prints the commit id. Run it from a checkout at a commit you have reviewed or merged:
+the installer file itself comes from that checkout too. --no-git-check skips the comparison (tests, or files you read yourself).
+The two lists are 0644 on purpose: lane_merge.py and the two guards read them as an ordinary user. They hold repo names, not secrets.
 It prints, per file, the path, the size, the first 12 characters of the sha256 and the owner and mode it read back. The two lists are
 private: their contents are never printed, only their size and hash. The last line is "PASS ..." or "FAIL <exact reason>".
 Exit 0 = PASS, 1 = FAIL (a half-done install is left as it is; run again), 2 = could not start (nothing changed).
@@ -29,6 +33,7 @@ import hashlib
 import os
 import pwd
 import stat
+import subprocess
 import sys
 
 LOCK_DIR = "/usr/local/lib/afa-merge"
@@ -62,6 +67,25 @@ def read_plain(path):
             return f.read()
     except OSError as e:
         raise Stop("cannot read source %s: %s" % (path, e.strerror))
+
+
+def committed_check(scripts_dir, files):
+    """Refuse unless each script's bytes equal the committed ones (git HEAD of the checkout it sits in). Returns the commit id.
+
+    Root is about to copy these files, so a stray edit in a user-writable checkout must not ride along. git is read with
+    safe.directory open on the command line only, because root reading another user's checkout would otherwise be refused."""
+    def git(*args):
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", scripts_dir] + list(args), capture_output=True, timeout=30)
+        if r.returncode != 0:
+            raise Stop("cannot compare %s with git HEAD (not a git checkout? pass --no-git-check only if you reviewed the files yourself)" % scripts_dir)
+        return r.stdout
+    commit = git("rev-parse", "HEAD").decode().strip()
+    for name, data, private in files:
+        if private:
+            continue
+        if git("show", "HEAD:./" + name) != data:
+            raise Stop("%s differs from the committed copy at %s: commit or revert it, or pass --no-git-check if you reviewed it" % (name, commit[:12]))
+    return commit
 
 
 def lists_dir_default():
@@ -149,6 +173,7 @@ def main(argv=None):
     ap.add_argument("--root", default="/", help="prefix for the folder (tests only; the real run uses /)")
     ap.add_argument("--lists-from", default=None, help="folder holding merge-repos.txt and own-review-repos.txt (default: ~/.config/afa of SUDO_USER)")
     ap.add_argument("--scripts-from", default=HERE, help="folder holding the three scripts (default: the folder this file is in)")
+    ap.add_argument("--no-git-check", action="store_true", help="skip the check that the three scripts equal git HEAD (tests, or files you reviewed yourself)")
     ap.add_argument("--owner-uid", type=int, default=0, help="owner of the files (tests only; the real run is root, 0)")
     ap.add_argument("--owner-gid", type=int, default=0)
     a = ap.parse_args(argv)
@@ -158,9 +183,12 @@ def main(argv=None):
             raise Stop("this needs root: run it with sudo")
         lists_dir = a.lists_from or lists_dir_default()
         files = collect(a.scripts_from, lists_dir)
+        commit = None if a.no_git_check else committed_check(a.scripts_from, files)
     except Stop as e:
         print("FAIL %s" % e)
         return 2
+    if commit:
+        print("scripts equal git HEAD %s" % commit)
     if a.dry_run:
         for name, data, private in files:
             print("would install %s/%s  %d bytes  sha256 %s%s" % (lock, name, len(data), hashlib.sha256(data).hexdigest()[:12], "  (private list, contents not shown)" if private else ""))

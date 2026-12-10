@@ -5,6 +5,7 @@ import io
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,7 +36,7 @@ class Install(unittest.TestCase):
             with open(os.path.join(self.lists, name), "w") as f:
                 f.write(SECRET_LIST_TEXT + name + "\n")
         self.lock = os.path.join(self.root, "usr", "local", "lib", "afa-merge")
-        self.base = ["--root", self.root, "--lists-from", self.lists, "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())]
+        self.base = ["--root", self.root, "--lists-from", self.lists, "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid()), "--no-git-check"]
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -135,6 +136,43 @@ class Install(unittest.TestCase):
         code, out = run("--lists-from", self.lists)
         self.assertEqual(code, 2)
         self.assertIn("needs root", out)
+
+    def _repo(self):
+        scripts = os.path.join(self.tmp, "repo", "scripts")
+        os.makedirs(scripts)
+        for name in inst.SCRIPT_FILES:
+            shutil.copy(os.path.join(SCRIPTS, name), scripts)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
+            subprocess.run(["git", "-C", scripts] + cmd, check=True, env=env, capture_output=True)
+        return scripts
+
+    def test_committed_scripts_pass_the_git_check_and_print_the_commit(self):
+        scripts = self._repo()
+        args = [a for a in self.base if a != "--no-git-check"] + ["--scripts-from", scripts]
+        code, out = run(*args)
+        self.assertEqual(code, 0, out)
+        self.assertIn("scripts equal git HEAD", out)
+
+    def test_an_uncommitted_edit_is_refused_before_anything_is_written(self):
+        scripts = self._repo()
+        with open(os.path.join(scripts, "lane_merge.py"), "a") as f:
+            f.write("\n# edited after the commit\n")
+        args = [a for a in self.base if a != "--no-git-check"] + ["--scripts-from", scripts]
+        code, out = run(*args)
+        self.assertEqual(code, 2)
+        self.assertIn("lane_merge.py differs from the committed copy", out)
+        self.assertFalse(os.path.exists(self.lock))
+
+    def test_a_folder_that_is_not_a_checkout_is_refused_by_the_git_check(self):
+        scripts = os.path.join(self.tmp, "plain")
+        os.makedirs(scripts)
+        for name in inst.SCRIPT_FILES:
+            shutil.copy(os.path.join(SCRIPTS, name), scripts)
+        args = [a for a in self.base if a != "--no-git-check"] + ["--scripts-from", scripts]
+        code, out = run(*args)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot compare", out)
 
     def test_the_three_scripts_are_what_lane_merge_loads_beside_itself(self):
         # lane_merge.py loads merge_gate.py from its own folder and merge_gate.py loads sound_yes.py the same way.
