@@ -50,6 +50,46 @@ class ParseTest(unittest.TestCase):
         r = n.parse("BLOCKED | x\nNext: " + "word " * 100 + "\n")
         self.assertLessEqual(len(r["next"]), n.NEXT_MAX)
 
+    def test_a_bracketed_owner_on_line_1_beats_a_later_sentence_that_names_jonathan(self):
+        body = "\nThe lane ended. Jonathan must provide the script it could not find.\n"
+        r = n.parse("BLOCKED 7:00 PM (hub, not Jonathan) | both sources found" + body)
+        self.assertEqual(r["who"], "the hub")
+
+    def test_a_line_1_that_says_not_jonathan_never_routes_to_him(self):
+        for line1 in ("WAITING (hub, not Jonathan) | lane ended", "BLOCKED | not for Jonathan, the hub has it",
+                      "BLOCKED | the hub has both sources, not Jonathan"):
+            r = n.parse(line1 + "\nNext: Jonathan must provide the script.\n")
+            self.assertNotEqual(r["who"], "Jonathan", line1)
+
+    def test_not_jonathan_with_no_other_name_leaves_the_owner_unknown(self):
+        r = n.parse("BLOCKED | not Jonathan's to fix\nJonathan must provide the script.\n")
+        self.assertEqual(r["who"], "unknown")
+
+    def test_line_1_alone_can_name_the_owner(self):
+        self.assertEqual(n.parse("BLOCKED (Hatch) | click the dashboard button\n")["who"], "Hatch")
+        self.assertEqual(n.parse("BLOCKED (Muse) | click the dashboard button\n")["who"], "Hatch")
+
+    def test_a_line_1_without_an_owner_or_a_negation_reads_the_body_as_before(self):
+        body = "\nJonathan must provide the staging address.\n"
+        self.assertEqual(n.parse("BLOCKED 7:00 PM | needs an address" + body)["who"], "Jonathan")
+        self.assertEqual(n.parse("BLOCKED (exit 1) | needs an address" + body)["who"], "Jonathan")
+
+    def test_the_real_shape_of_the_ended_council_lane(self):
+        text = ("WAITING (hub, not Jonathan) | lane ended; the hub has both missing sources\n\n"
+                "BLOCKED | Required validation sources unavailable.\n\n## Checks\n- Jonathan must provide the script.\n")
+        self.assertEqual(n.parse(text)["who"], "the hub")
+
+    def test_a_ready_line_that_hands_merge_commands_to_the_hub_is_the_hubs(self):
+        for line1 in ("READY 7:45 PM | PR 94 is green; merge commands under Hub merges; starting the next fix",
+                      "READY | green with nothing skipped; the merge command is below for the hub to merge",
+                      "READY (hub, not Jonathan) | lane ended with a pull request to merge"):
+            self.assertEqual(n.ready_owner(line1), "the hub", line1)
+
+    def test_a_ready_line_that_is_for_a_person_or_has_no_merge_stays_unrouted(self):
+        for line1 in ("READY | open the preview and say yes", "READY | Jonathan reviews the merge commands",
+                      "READY (Hatch) | click the dashboard button", "DONE | merge commands under Hub merges", ""):
+            self.assertEqual(n.ready_owner(line1), "", line1)
+
     def test_headings_are_not_actions(self):
         r = n.parse("BLOCKED | x\n## Needs Jonathan: nothing\n")
         self.assertEqual(r["who"], "unknown")
@@ -78,6 +118,16 @@ class HomeTest(unittest.TestCase):
         self.assertEqual(sorted(out), ["lane-a", "lane-c"])
         self.assertEqual(out["lane-a"]["who"], "Jonathan")
         self.assertEqual(out["lane-a"]["link"], "https://github.com/O/R/pull/5")
+
+    def test_gather_routes_a_ready_lane_with_hub_merges_to_the_hub_and_leaves_other_ready_lanes_out(self):
+        self.model["lanes"] += [
+            {"name": "lane-r", "report_line1": "READY 7:45 PM | PR 9 is green; merge commands under Hub merges", "group": "waiting", "report_time": 1000.0},
+            {"name": "lane-s", "report_line1": "READY | open the preview and say yes", "group": "waiting", "report_time": 1000.0},
+        ]
+        out = n.gather(self.model, self.home)
+        self.assertEqual(out["lane-r"]["who"], "the hub")
+        self.assertEqual(out["lane-r"]["blocker"], n.BLOCKERS[3])
+        self.assertNotIn("lane-s", out)
 
     def test_write_makes_next_json(self):
         mp = self.home / "model.json"
