@@ -76,12 +76,24 @@ def cause_of(line1):
 
 
 BLOCKERS = ("A guard refusing work it should allow", "An engine is out of usage or a model is missing", "Waiting on a person", "Waiting on another lane or pull request",
-            "The report does not say")
+            "The report does not say", "The check can't run in a lane (hub work)", "Waiting on a window")
+
+# A pre-push refusal that says the secret check had nothing to check against (or could not run) is the lane's setup, not a real secret and not Jonathan's job.
+CHECK_CANT_RUN = re.compile(r"pre-push|known-secrets", re.I)
+CHECK_CANT_RUN_WHY = re.compile(r"no secret values found|nothing to check against|check could not run|could not run", re.I)
+# Line 1 that names a production window or a dated window ("window Mon 14 Dec", "waits on the window"): the lane is waiting for a day, not for a person.
+WINDOW_WAIT = re.compile(r"\bwindow\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\b|\b(?:wait(?:s|ing)?\s+(?:on|for)\s+the|co-?op|production)\s+window\b", re.I)
 
 
 def blocker_of(info, text=""):
-    """The one group a blocked lane belongs in, from what was read: the cause first, then who must act, then a pull request or lane."""
+    """The one group a blocked lane belongs in, from what was read: a dated window or a pre-push check that cannot run first, then the cause,
+    then who must act, then a pull request or lane. `text` is the lane's report (line 1 first)."""
     cause, who, nxt = info.get("cause", ""), info.get("who", "unknown"), info.get("next", "")
+    line1 = (text or "").splitlines()[0] if text else ""
+    if first_word(line1) == "BLOCKED" and WINDOW_WAIT.search(line1):
+        return BLOCKERS[6]
+    if text and CHECK_CANT_RUN.search(text) and CHECK_CANT_RUN_WHY.search(text):
+        return BLOCKERS[5]
     if cause.startswith("An engine is out of usage"):
         return BLOCKERS[1]
     if cause.startswith("A guard"):
@@ -238,16 +250,19 @@ def gather(model, root=None):
             continue
         if not name or not (word in ("BLOCKED", "FAILED") or lane.get("group") == "failed"):
             continue
-        info = parse(read_report(paths.get(name, "")) or (lane.get("report_line1") or ""))
+        body = read_report(paths.get(name, "")) or (lane.get("report_line1") or "")
+        info = parse(body)
         o = over.get(name)
         if isinstance(o, dict) and lane.get("report_time") and abs(float(o.get("as_of") or 0) - float(lane["report_time"])) < 2:
             for key in ("next", "who", "link", "ended"):
                 if isinstance(o.get(key), str):
                     info[key] = o[key]
-            info["blocker"] = o.get("blocker") if o.get("blocker") in BLOCKERS else blocker_of(info)
+            info["blocker"] = o.get("blocker") if o.get("blocker") in BLOCKERS else blocker_of(info, body)
             info["by_hand"] = True
         else:
-            info["blocker"] = blocker_of(info)
+            info["blocker"] = blocker_of(info, body)
+            if info["blocker"] == BLOCKERS[5]:
+                info["who"] = "the hub"  # a lane cannot run the secret check; it is hub work, never Jonathan's
         out[name] = info
     return out
 
