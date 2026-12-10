@@ -172,18 +172,25 @@ function workedText(started) {
   return Math.floor(s / DAY) + " d " + Math.floor((s % DAY) / 3600) + " h";
 }
 
-function fileLinks(about) {
-  if (!about || !about.report) return null;
-  const p = el("div", "files");
-  const add = (text, url) => {
+// Every link the lane's work needs, as labelled chips: drafts, pull requests, issues, cards, pages and files, each opening in a new tab.
+// The address list comes from the lane's whole report (de-duplicated by the builder); the page only checks each address and draws it.
+const LINK_KINDS = ["draft", "mail", "pr", "issue", "card", "file", "page"];
+function linkRow(about) {
+  if (!about) return null;
+  const p = el("div", "links");
+  const seen = new Set();
+  const add = (kind, text, url) => {
     const link = safeLink(url);
-    if (!link) return;
-    const a = el("a", null, text);
+    if (!link || seen.has(link.href)) return;
+    seen.add(link.href);
+    const a = el("a", "lk lk-" + (LINK_KINDS.includes(kind) ? kind : "page"), text);
     a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.title = (LINK_KINDS.includes(kind) ? kind : "page") + ": " + text;
     p.append(a);
   };
-  add("report.md", about.report);
-  for (const f of about.files || []) add(f.name, f.url);
+  for (const l of about.links || []) add(l.kind, l.label, l.url);
+  for (const f of about.files || []) add("file", f.name, f.url);
+  if (about.report) add("file", "report.md", about.report);
   return p.childNodes.length ? p : null;
 }
 
@@ -197,6 +204,11 @@ function tile(row, state) {
   top.append(el("span", "name", row.name), el("span", "badge", LABELS[state]));
   const about = aboutFor(row);
   t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
+  // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
+  const links = linkRow(about);
+  const step = state === "ready" || /^STEP-FOR-JONATHAN/.test(row.report_line1 || "");
+  if (step) t.classList.add("step");
+  if (links && step) t.append(links);
   if (state !== "working") t.append(addSegs(el("div", "line"), about && about.line1, cut(row.report_line1, LINE_MAX)));
   if (state === "working") {
     // plain words: what the lane is for, what it is doing, how long it has worked, what it hands over
@@ -238,8 +250,7 @@ function tile(row, state) {
   }
   if (row.state === "stopped" && row.stopped_since) t.append(el("div", "age", "stopped, no process since " + new Date(row.stopped_since * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric"})));
   else if (row.report_time) t.append(el("div", "age", (state === "blocked" ? "blocked, reported " : "report ") + ageText(row.report_time)));
-  const files = fileLinks(about);
-  if (files) t.append(files);
+  if (links && !step) t.append(links);
   info.set(t, {row, state, why: ""});
   return t;
 }

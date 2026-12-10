@@ -32,8 +32,13 @@ svg.defs{position:absolute}
 .bar .mark{position:absolute;top:-3px;bottom:-3px;width:3px;margin-left:-1px;background:#fff;border-radius:2px}
 .group h3 .start{background:#fff;color:#0f1115;font-size:.72rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:.1rem .45rem;border-radius:.3rem;margin-right:.5rem}
 .tile .act.about dd{-webkit-line-clamp:3}
-.tile .line a,.tile .act a,.tile .files a,.chip-lane a{color:#9cc7ff;text-decoration:underline}
-.tile .files{position:relative;display:flex;flex-wrap:wrap;gap:.2rem .8rem;margin-top:.3rem;font-size:.85rem}
+.tile .line a,.tile .act a,.tile .links a,.chip-lane a{color:#9cc7ff;text-decoration:underline}
+.tile .links{position:relative;display:flex;flex-wrap:wrap;gap:.25rem .4rem;margin:.3rem 0;font-size:.85rem}
+.tile .links a.lk{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none;padding:.1rem .5rem;border-radius:.8rem;border:1px solid #3a5a8a;background:#14233a;color:#cfe3ff}
+.tile .links a.lk:hover,.tile .links a.lk:focus{background:#1e3558;text-decoration:underline}
+.tile .links a.lk-draft,.tile .links a.lk-mail{border-color:#8a6a2a;background:#2a2112;color:#ffe2a8}
+.tile .links a.lk-pr,.tile .links a.lk-issue{border-color:#3d7a4d;background:#12261a;color:#bfeccb}
+.tile .links a.lk-card{border-color:#7a4d8a;background:#231227;color:#e9c8f4}
 .chip-lane a{margin-left:.3rem}
 .gauge{background:var(--panel);border-radius:.7rem;padding:.4rem .6rem;display:flex;gap:.5rem;align-items:center;min-height:72px}
 .gauge .label{color:var(--muted);font-size:.85rem;text-transform:uppercase;letter-spacing:.05em}
@@ -84,6 +89,8 @@ svg.defs{position:absolute}
 .tile .badge{font-size:.72rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#0f1115;background:var(--c);padding:.1rem .45rem;border-radius:.3rem;white-space:nowrap}
 .tile .meta{color:var(--muted);font-size:.85rem;margin:0 0 .2rem;position:relative}
 .tile .line{font-size:.92rem;position:relative;text-wrap:pretty;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+/* a step for Jonathan shows its whole line: he acts from the card */
+.tile.step .line{display:block;-webkit-line-clamp:unset;overflow:visible}
 .tile .act{position:relative;margin:.35rem 0 0;padding-top:.3rem;border-top:1px solid #ffffff22;font-size:.85rem;line-height:1.3;display:grid;grid-template-columns:auto 1fr;gap:.1rem .5rem}
 .tile .act dt{color:var(--muted)}.tile .act dd{margin:0;overflow-wrap:anywhere;text-wrap:pretty;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
 .tile .act .unk{color:#ffb4b6}

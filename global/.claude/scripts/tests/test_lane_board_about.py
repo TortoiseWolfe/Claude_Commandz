@@ -69,7 +69,7 @@ class LinkifyTest(unittest.TestCase):
 
     def test_a_served_screenshot_path_becomes_its_copy(self):
         p = "/tmp/claude-1000/x/shot.png"
-        self.assertEqual(links(a.linkify("see " + p, "", files={p: "data/files/l/shot.png"}))[p], "data/files/l/shot.png")
+        self.assertEqual(links(a.linkify("see " + p, "", files={p: "data/files/l/shot.png"}))["shot.png"], "data/files/l/shot.png")
         self.assertEqual(links(a.linkify("see " + p, "")), {})
 
 
@@ -155,6 +155,7 @@ class BuildTest(unittest.TestCase):
         outside = Path(tmpdirs.fresh_dir(self)) / "secret.png"
         outside.write_bytes(b"x")
         (self.folder / "report.md").write_text("WORKING | see %s\n" % outside)
+        self.model["lanes"][0]["report_line1"] = (self.folder / "report.md").read_text().splitlines()[0]
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
         self.assertEqual(d["files"], [])
         self.assertFalse((self.web / "files" / "demo" / "secret.png").exists())
@@ -165,6 +166,7 @@ class BuildTest(unittest.TestCase):
         link = self.folder / "innocent.png"
         link.symlink_to(target)
         (self.folder / "report.md").write_text("WORKING | see %s\n" % link)
+        self.model["lanes"][0]["report_line1"] = (self.folder / "report.md").read_text().splitlines()[0]
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
         self.assertEqual(d["files"], [])
         self.assertEqual(list((self.web / "files" / "demo").glob("*.html")), [])
@@ -174,6 +176,7 @@ class BuildTest(unittest.TestCase):
         fake = self.folder / "page.png"
         fake.write_text("<html><script>x()</script></html>")
         (self.folder / "report.md").write_text("WORKING | see %s\n" % fake)
+        self.model["lanes"][0]["report_line1"] = (self.folder / "report.md").read_text().splitlines()[0]
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
         self.assertEqual(d["files"], [])
 
@@ -183,6 +186,7 @@ class BuildTest(unittest.TestCase):
         (real / "x.png").write_bytes(b"\x89PNG\r\n\x1a\n z")
         (self.folder / "pics").symlink_to(real)
         (self.folder / "report.md").write_text("WORKING | see %s\n" % (self.folder / "pics" / "x.png"))
+        self.model["lanes"][0]["report_line1"] = (self.folder / "report.md").read_text().splitlines()[0]
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
         self.assertEqual(d["files"], [])
 
@@ -207,6 +211,82 @@ class BuildTest(unittest.TestCase):
         cache = (self.root / ".claude" / "state" / "lane-board" / "gmail-drafts.json").read_text()
         self.assertNotIn("example.com", cache)
         self.assertNotIn("subject", cache)
+
+    def build_demo(self, line1, report=None, mail=None, nextinfo=None):
+        (self.folder / "report.md").write_text(report if report is not None else line1 + "\n")
+        self.model["lanes"][0]["report_line1"] = line1
+        return a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=mail or self.mail, nextinfo=nextinfo)["demo"]
+
+    def test_a_pdf_in_a_subfolder_is_served_and_the_link_reads_as_its_file_name(self):
+        (self.folder / "deck").mkdir()
+        pdf = self.folder / "deck" / "Deck-v2.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n made up deck")
+        d = self.build_demo("STEP-FOR-JONATHAN | new PDF %s ready" % pdf)
+        self.assertEqual(d["files"], [{"name": "Deck-v2.pdf", "url": "data/files/demo/Deck-v2.pdf"}])
+        self.assertEqual((self.web / "files" / "demo" / "Deck-v2.pdf").read_bytes(), pdf.read_bytes())
+        self.assertEqual(links(d["line1"]), {"Deck-v2.pdf": "data/files/demo/Deck-v2.pdf"})
+        self.assertIn({"kind": "file", "label": "Deck-v2.pdf", "url": "data/files/demo/Deck-v2.pdf"}, d["links"])
+
+    def test_a_file_that_is_not_a_pdf_but_says_so_is_not_copied(self):
+        fake = self.folder / "deck.pdf"
+        fake.write_text("<html><script>x()</script></html>")
+        d = self.build_demo("READY | see %s" % fake)
+        self.assertEqual(d["files"], [])
+        self.assertEqual(links(d["line1"]), {})
+        self.assertIn(str(fake), flat(d["line1"]))  # a path we do not serve stays as written
+
+    def test_links_come_from_the_whole_report_labelled_and_without_repeats(self):
+        report = ("WORKING | PR 85 open\n\nDraft r1880295012243619665 is staged. Form: https://example.com/form?id=1.\n"
+                  "Again https://example.com/form?id=1 and PR 85 and issue #7 and https://github.com/Own/Repo/pull/9 and %s.\n"
+                  % (self.folder / "shot.png"))
+        mail = lambda argv: SimpleNamespace(returncode=0, stdout="r1880295012243619665\t1a25cd3063213b27\tx\tz\n")  # noqa: E731
+        d = self.build_demo("WORKING | PR 85 open", report, mail)
+        got = [(l["kind"], l["label"], l["url"]) for l in d["links"]]
+        self.assertEqual(got, [
+            ("pr", "PR 85", "https://github.com/Own/Repo/pull/85"),
+            ("draft", "draft r1880295\u2026", "https://mail.google.com/mail/u/0/#all/1a25cd3063213b27"),
+            ("page", "example.com/form", "https://example.com/form?id=1"),
+            ("issue", "issue 7", "https://github.com/Own/Repo/issues/7"),
+            ("pr", "PR 9", "https://github.com/Own/Repo/pull/9"),
+            ("file", "shot.png", "data/files/demo/shot.png"),
+        ])
+
+    def test_a_file_in_the_lanes_repo_or_its_worktree_is_served_but_not_another_repo_or_the_home_folder(self):
+        wt = self.root / "repos" / ".worktrees" / "demo--topic"
+        (wt / "docs").mkdir(parents=True)
+        mine = wt / "docs" / "plan.md"
+        mine.write_text("# plan\n")
+        other = self.root / "repos" / "other" / "plan.md"
+        other.parent.mkdir(parents=True)
+        other.write_text("# not mine\n")
+        loose = self.root / "notes.md"
+        loose.write_text("# loose\n")
+        d = self.build_demo("READY | %s %s %s" % (mine, other, loose))
+        self.assertEqual([f["name"] for f in d["files"]], ["plan.md"])
+        self.assertEqual((self.web / "files" / "demo" / "plan.md").read_text(), "# plan\n")
+
+    def test_dotenv_and_git_files_are_never_served_even_inside_the_lane_folder(self):
+        (self.folder / ".git").mkdir()
+        (self.folder / ".git" / "config.txt").write_text("x")
+        (self.folder / ".env.json").write_text("{}")
+        d = self.build_demo("READY | %s %s" % (self.folder / ".git" / "config.txt", self.folder / ".env.json"))
+        self.assertEqual(d["files"], [])
+
+    def test_text_files_go_through_the_secret_scrubber(self):
+        note = self.folder / "notes.txt"
+        note.write_text("token ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8" + " end\n")
+        d = self.build_demo("READY | %s" % note)
+        self.assertEqual([f["name"] for f in d["files"]], ["notes.txt"])
+        self.assertNotIn("ghp_a1B2", (self.web / "files" / "demo" / "notes.txt").read_text())
+
+    def test_two_files_with_the_same_name_get_two_copies_and_a_dropped_file_loses_its_copy(self):
+        for sub in ("a", "b"):
+            (self.folder / sub).mkdir()
+            (self.folder / sub / "deck.pdf").write_bytes(b"%PDF-1.4 " + sub.encode())
+        d = self.build_demo("READY | %s and %s" % (self.folder / "a" / "deck.pdf", self.folder / "b" / "deck.pdf"))
+        self.assertEqual(sorted(f["name"] for f in d["files"]), ["deck-2.pdf", "deck.pdf"])
+        d = self.build_demo("READY | %s only" % (self.folder / "a" / "deck.pdf"))
+        self.assertEqual(sorted(p.name for p in (self.web / "files" / "demo").iterdir()), ["deck.pdf", "report.md"])
 
     def test_write_makes_about_json(self):
         (self.root / ".claude" / "state" / "lane-board").mkdir(parents=True)

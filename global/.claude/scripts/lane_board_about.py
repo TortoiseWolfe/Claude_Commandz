@@ -14,10 +14,16 @@ For each lane that is working, blocked, ready or finished in the last 7 days, ab
   hands    the first sentence under a Proof, Deliver, Hand over or Output heading of the prompt, else "does not say"
   line1    report line 1 as segments: [text] or [text, address]
   next     the blocked lane's next action as segments (from next.json, when given)
-  report   the address of a read-only copy of report.md; files: the screenshots the report names, copied the same way
+  report   the address of a read-only copy of report.md; files: the files the report names (pictures, PDFs, HTML pages, text), copied the same way
+  links    every address and file the report names, anywhere in it, de-duplicated and labelled: [{kind, label, url}], kind one of
+           draft, mail, pr, issue, card, file, page; a file's label is its name, a page's is its host and path (the page draws them as chips,
+           a step for Jonathan first). Jonathan, 10 Dec 2026: "any clickable links should be on the cards in the UI, that's the whole point".
 Links: a https address; "PR 85", "pull request 85", "issue 134" or "#134" in the lane's own GitHub repo (read from its git origin); a Gmail draft,
 message or thread id opens Gmail (a draft id is looked up once an hour with gmail_api.py drafts-list, which prints ids only here); "card N"
 opens the Deck card only when ~/.claude/state/lane-board/deck-card-url.txt holds an address with {id} in it ({board} too for "b2/208"), else it stays plain text.
+Files are copied, never served from where they live: only from the lanes' folders, the lane's repo and its worktrees and the per-user scratch
+folder, never through a symlink, never a dotfile folder such as .git or a .env file, by extension (png, jpg, gif, webp, pdf, html, md, txt, log,
+json, csv) with the first bytes checked (a text file goes through secret_scrubber, and is not copied at all if the scrubber is missing).
 The copied report.md goes through secret_scrubber first and is not copied at all if the scrubber is missing. Set LANE_BOARD_HOME to run
 against a made-up home.
 """
@@ -36,13 +42,16 @@ DAY = 86400
 ACTIVE_DAYS = 7
 TEXT_MAX = 150
 IMAGE_MAX = 3 * 1024 * 1024
+PDF_MAX = 40 * 1024 * 1024
+TEXT_FILE_MAX = 1024 * 1024
+SERVED_MAX = 12
 REPORT_MAX = 200 * 1024
 GMAIL = "https://mail.google.com/mail/u/0/"
 DRAFT_TTL = 3600
 DRAFT_RETRY = 600
 TOKEN = re.compile(
-    r"(?P<url>https://[^\s<>\"')\]]+)"
-    r"|(?P<path>/(?:home/[A-Za-z0-9._-]+|tmp)/[^\s<>\"')\]`|]+?\.(?:png|jpe?g|gif|webp))"
+    r"(?P<url>https://[^\s<>\"')\]`]+)"
+    r"|(?P<path>(?:~|/(?:home/[A-Za-z0-9._-]+|tmp))/[^\s<>\"')\]`|]+?\.(?:png|jpe?g|gif|webp|pdf|html?|md|txt|log|json|csv)(?![\w-]|\.\w))"
     r"|(?P<draft>\br\d{15,}\b)"
     r"|(?P<gmail>\b1[0-9a-f]{15}\b)"
     r"|(?P<ref>(?<![\w/])(?:(?:PR|pull request|issue)s?\s*#?|#)(?P<num>\d{1,6})\b)"
@@ -156,11 +165,13 @@ def linkify(text, repo="", drafts=None, deck="", files=None):
         word = m.group(0)
         pos = m.end()
         if m.group("url"):
-            url = word.rstrip(".,;:")
+            url = word.rstrip(".,;:*")
             pos -= len(word) - len(url)
             add(url, url)
         elif m.group("path"):
-            add(word, files.get(word))
+            # a file we serve reads as its own name (the link text is "deck.pdf", not the whole path); any other path stays as written
+            href = files.get(word)
+            add(os.path.basename(word) if href else word, href)
         elif m.group("draft"):
             thread = drafts.get(word)
             add(word, GMAIL + ("#all/" + thread if thread else "#drafts"))
@@ -239,44 +250,140 @@ IMAGE_MAGIC = {
     ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",),
     ".gif": (b"GIF87a", b"GIF89a"),
     ".webp": (b"RIFF",),
+    ".pdf": (b"%PDF-",),
 }
+TEXT_EXTS = (".md", ".txt", ".log", ".json", ".csv", ".html", ".htm")
+NEVER_PARTS = {".git", ".ssh", ".gnupg", ".aws", ".config", ".kube", "node_modules"}
 
 
-def allowed_roots(folder):
-    # the lane's own folder and the per-user scratch folder only; not the whole state folder
-    roots = [Path("/tmp/claude-%d" % os.getuid())]
+def allowed_roots(folder, root=None, repo=""):
+    """Where a served file may come from: the lanes' own folders, the lane's repo and its worktrees, the per-user scratch folder.
+    Never the home folder, the rest of the state folder, or any other repo."""
+    base = Path(root) if root else home()
+    roots = [Path("/tmp/claude-%d" % os.getuid()), base / ".claude" / "state" / "lanes"]
     if folder:
         roots.append(Path(folder))
+    if repo and repo not in ("", "-"):
+        repo_path = Path(repo)
+        roots.append(repo_path)
+        name = repo_path.name.split("--")[0]
+        if name:
+            roots.append(base / "repos" / name)
+            wt = base / "repos" / ".worktrees"
+            if wt.is_dir():
+                roots.extend(c for c in wt.iterdir() if c.is_dir() and (c.name == name or c.name.startswith(name + "--")))
     return [r.resolve() for r in roots if r]
 
 
-def copy_image(src, dest_dir, roots):
-    """Copy one image a report names. Never follows a symlink (the path, and every folder on it, must be what it says),
-    only takes a file whose own extension and first bytes say it is an image, and names the copy from that extension."""
+def copy_file(src, dest_dir, roots, scrub=None, taken=None):
+    """Copy one file a report names so the board can serve it. Never follows a symlink (the path, and every folder on it, must be
+    what it says), only takes a regular file whose extension is on the list and whose first bytes agree (pictures and PDFs by their
+    signature, text by having no NUL byte and going through the secret scrubber), and names the copy from its own name.
+    Returns the name of the copy, or ''."""
     try:
+        if src.startswith("~/"):
+            src = str(home() / src[2:])
         path = Path(os.path.abspath(src))
         ext = path.suffix.lower()
-        if ext not in IMAGE_MAGIC or os.path.realpath(path) != str(path):
+        if (ext not in IMAGE_MAGIC and ext not in TEXT_EXTS) or os.path.realpath(path) != str(path):
+            return ""
+        if any(part in NEVER_PARTS or part.startswith(".env") for part in path.parts):
             return ""
         if not any(path == r or r in path.parents for r in roots):
             return ""
+        limit = PDF_MAX if ext == ".pdf" else IMAGE_MAX if ext in IMAGE_MAGIC else TEXT_FILE_MAX
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as fh:
             st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > IMAGE_MAX:
+            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
                 return ""
-            data = fh.read(IMAGE_MAX + 1)
-        if len(data) > IMAGE_MAX or not any(data.startswith(m) for m in IMAGE_MAGIC[ext]):
+            data = fh.read(limit + 1)
+        if len(data) > limit:
             return ""
-        if ext == ".webp" and data[8:12] != b"WEBP":
-            return ""
+        if ext in IMAGE_MAGIC:
+            if not any(data.startswith(m) for m in IMAGE_MAGIC[ext]):
+                return ""
+            if ext == ".webp" and data[8:12] != b"WEBP":
+                return ""
+        else:
+            if b"\0" in data or scrub is None:
+                return ""
+            data = scrub(data.decode("utf-8", errors="replace"), 2)[0].encode("utf-8")
+        stem = re.sub(r"[^\w-]", "_", path.stem)
+        name = stem + ext
+        n = 2
+        while taken is not None and taken.get(name, str(path)) != str(path):
+            name = "%s-%d%s" % (stem, n, ext)
+            n += 1
+        if taken is not None:
+            taken[name] = str(path)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        target = dest_dir / (re.sub(r"[^\w-]", "_", path.stem) + ext)
-        target.write_bytes(data)
-        os.chmod(target, 0o644)
-        return target.name
+        target = dest_dir / name
+        try:
+            if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
+                return name
+        except OSError:
+            pass
+        tmp = dest_dir / ("." + name + ".tmp")
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+        return name
     except OSError:
         return ""
+
+
+LINK_MAX = 24
+
+
+def link_label(kind, word, href):
+    if kind == "url":
+        m = re.match(r"https://github\.com/[^/]+/[^/]+/(pull|issues)/(\d+)", href)
+        if m:
+            return ("pr" if m.group(1) == "pull" else "issue"), ("PR " if m.group(1) == "pull" else "issue ") + m.group(2)
+        if href.startswith(GMAIL):
+            return "mail", "Gmail"
+        rest = re.sub(r"^https://(www\.)?", "", href).split("?")[0].split("#")[0].rstrip("/")
+        return "page", (rest if len(rest) <= 44 else rest[:43] + "…")
+    return kind, word
+
+
+def collect_links(texts, repo="", drafts=None, deck="", files=None):
+    """Every link the lane's work needs, from all the texts given in order: [{kind, label, url}], de-duplicated by address.
+    kinds: draft, mail, pr, issue, card, file, page. Plain words with no address are not links."""
+    out, seen = [], set()
+    drafts = drafts or {}
+    files = files or {}
+    for text in texts:
+        for m in TOKEN.finditer(text or ""):
+            word = m.group(0)
+            href, kind = None, None
+            if m.group("url"):
+                word = word.rstrip(".,;:*")
+                href, kind = word, "url"
+            elif m.group("path"):
+                href, kind, word = files.get(word), "file", os.path.basename(word)
+            elif m.group("draft"):
+                thread = drafts.get(word)
+                href, kind, word = GMAIL + ("#all/" + thread if thread else "#drafts"), "draft", "draft " + word[:8] + "…"
+            elif m.group("gmail"):
+                href, kind, word = GMAIL + "#all/" + word, "mail", "Gmail message"
+            elif m.group("ref") and repo:
+                href = "https://github.com/%s/%s/%s" % (repo, "pull" if re.match(r"(?:PR|pull)", word, re.I) else "issues", m.group("num"))
+                kind = "url"
+            elif m.group("card"):
+                card, board = m.group("cnum") or m.group("bnum"), m.group("board")
+                if deck and (board or "{board}" not in deck):
+                    href, kind, word = deck.replace("{board}", board or "").replace("{id}", card), "card", "Deck card " + card
+            if not href or href in seen:
+                continue
+            seen.add(href)
+            if kind == "url":
+                kind, word = link_label("url", word, href)
+            out.append({"kind": kind, "label": word, "url": href})
+            if len(out) >= LINK_MAX:
+                return out
+    return out
 
 
 def index_rows(root):
@@ -309,9 +416,16 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
     nextinfo = nextinfo or {}
     rows = index_rows(root)
     lanes = [l for l in model.get("lanes", []) if l.get("name") and wanted_lane(l, now)]
-    drafts = load_drafts(draft_ids([l.get("report_line1") for l in lanes] + [nextinfo.get(l["name"], {}).get("next") for l in lanes]), now, mail)
-    deck = deck_template()
     scrub = scrubber()
+    # a report's text, read once: its drafts are looked up with the rest, its files and links come from all of it
+    reports = {}
+    for lane in lanes:
+        folder = lane_folder(rows.get(lane["name"], []))
+        text = read(Path(folder) / "report.md", REPORT_MAX) if folder else ""
+        reports[lane["name"]] = scrub(text, 2)[0] if (text and scrub) else ""
+    drafts = load_drafts(draft_ids([l.get("report_line1") for l in lanes] + [nextinfo.get(l["name"], {}).get("next") for l in lanes]
+                                   + list(reports.values())), now, mail)
+    deck = deck_template()
     files_root = web / "files"
     out, keep = {}, set()
     for lane in lanes:
@@ -321,27 +435,38 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
         prompt_text = read(Path(folder) / "prompt.md") if folder else ""
         title = purpose(prompt_text)
         repo = owner_repo(row[2] if len(row) > 2 else "", git)
-        served, pics = {}, []
+        served, pics, taken = {}, [], {}
         report_url = ""
-        report_text = read(Path(folder) / "report.md", REPORT_MAX) if folder else ""
-        if report_text and scrub:
+        masked = reports.get(name, "")
+        info = nextinfo.get(name) or {}
+        texts = [lane.get("report_line1") or "", info.get("next") or "", masked]
+        if masked:
             dest = files_root / name
             dest.mkdir(parents=True, exist_ok=True)
-            masked, _count = scrub(report_text, 2)
             tmp = dest / ".report.md.tmp"
             tmp.write_text(masked, encoding="utf-8")
             os.chmod(tmp, 0o644)
             os.replace(tmp, dest / "report.md")
             report_url = "data/files/%s/report.md" % name
             keep.add(name)
-            for m in TOKEN.finditer(masked):
-                src = m.group("path")
-                if src and src not in served and len(served) < 8:
-                    got = copy_image(src, dest, allowed_roots(folder))
-                    if got:
-                        served[src] = "data/files/%s/%s" % (name, got)
-                        pics.append({"name": got, "url": served[src]})
-        info = nextinfo.get(name) or {}
+            taken["report.md"] = str(folder) + "/report.md"
+            roots = allowed_roots(folder, root, row[2] if len(row) > 2 else "")
+            for text in texts:
+                for m in TOKEN.finditer(text):
+                    src = m.group("path")
+                    if src and src not in served and len(served) < SERVED_MAX:
+                        got = copy_file(src, dest, roots, scrub, taken)
+                        if got:
+                            served[src] = "data/files/%s/%s" % (name, got)
+                            pics.append({"name": got, "url": served[src]})
+            # a copy of a file the report no longer names is removed
+            wanted_names = {"report.md"} | {p["name"] for p in pics}
+            for child in dest.iterdir():
+                if child.is_file() and child.name not in wanted_names:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
         entry = {
             "for": title or "does not say",
             "now": doing(read(Path(folder) / "status.md")) if folder else "",
@@ -351,6 +476,7 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
             "line1": linkify(lane.get("report_line1") or "", repo, drafts, deck, served),
             "report": report_url,
             "files": pics,
+            "links": collect_links(texts, repo, drafts, deck, served),
         }
         entry["now"] = entry["now"] or title or "does not say"
         if info.get("next"):
