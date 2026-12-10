@@ -1,0 +1,249 @@
+"""install_pinned.py: the one command a person types to put the guard, the wall, lane_merge.py and the lane board scripts live at ONE pinned
+commit. Every repo, remote and "home" here is a throwaway folder and every private word is made up; nothing touches the live ~/.claude.
+The wall's installer and the corpus check are tiny stand-ins committed in the fake repo; install_scripts.py is the real one."""
+
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE.parent / "install_pinned.py"
+REAL_INSTALL_SCRIPTS = (HERE.parent / "install_scripts.py").read_bytes()
+sys.path.insert(0, str(HERE.parent))
+import install_pinned as ip  # noqa: E402
+
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+TREE = "global/.claude"
+WALL_OK = '#!/usr/bin/env bash\necho "wall ran $1" > "$HOME/wall-ran"\necho "WALL OK"\n'
+WALL_BAD = '#!/usr/bin/env bash\necho "WALL FAILED made-up reason after undoing itself"\nexit 1\n'
+CORPUS_OK = 'print("CORPUS PASS 1 cases")\n'
+CORPUS_BAD = 'import sys\nprint("CORPUS FAIL case-1: made-up")\nsys.exit(1)\n'
+SCRIPTS_FAIL = b"import sys\nsys.exit(2)\n"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.addCleanup(self._t.cleanup)
+        root = Path(self._t.name)
+        self.root = root
+        self.origin, self.dev, self.work = root / "origin.git", root / "dev", root / "work"
+        self.user = root / "u"
+        self.home = self.user / ".claude"
+        self.home.mkdir(parents=True)
+        self.terms = root / "terms.json"
+        self.terms.write_text('{"name1": "zorbulon", "name2": "quixotic-co"}')
+        self.sh("git", "-c", "init.defaultBranch=main", "init", "-q", "--bare", str(self.origin), cwd=root)
+        self.sh("git", "clone", "-q", str(self.origin), str(self.dev), cwd=root)
+        self.git(self.dev, "checkout", "-q", "-b", "main")
+        self.sh("git", "clone", "-q", str(self.origin), str(self.work), cwd=root)
+
+    def sh(self, *cmd, cwd=None):
+        return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True, env=GIT_ENV).stdout.strip()
+
+    def git(self, repo, *args):
+        return self.sh("git", "-C", str(repo), *args)
+
+    def publish(self, hooks=None, scripts=None, wall=WALL_OK, corpus=CORPUS_OK, installer=REAL_INSTALL_SCRIPTS, modes=None, push=True):
+        """Commit to dev (and push to origin main); the files are {name: text}. Returns the commit."""
+        files = {TREE + "/hooks/" + k: v for k, v in (hooks or {}).items()}
+        files.update({TREE + "/scripts/" + k: v for k, v in (scripts or {}).items()})
+        files[TREE + "/no-ai-wall/install.sh"] = wall
+        files[TREE + "/scripts/guard_corpus_check.py"] = corpus
+        files[TREE + "/scripts/install_scripts.py"] = installer
+        for rel, data in files.items():
+            p = self.dev / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data if isinstance(data, bytes) else data.encode())
+            os.chmod(p, (modes or {}).get(rel, 0o644))
+        self.git(self.dev, "add", "-A")
+        self.git(self.dev, "commit", "-qm", "c")
+        if push:
+            self.git(self.dev, "push", "-q", "origin", "main")
+            self.git(self.work, "fetch", "-q", "origin")
+        else:
+            self.git(self.work, "fetch", "-q", str(self.dev), "main")
+        return self.git(self.dev, "rev-parse", "HEAD")
+
+    def live(self, kind, name, text=None, mode=0o644):
+        p = self.home / kind / name
+        if text is None:
+            return p.read_text() if p.exists() else None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        os.chmod(p, mode)
+
+    def run_ip(self, commit, *args, stdin="", hooks=("h.py",), scripts=("s.py",)):
+        cmd = [sys.executable, "-I", str(SCRIPT), commit, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+               "--hooks", *hooks, "--scripts", *scripts, *args]
+        return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=GIT_ENV)
+
+    def backups(self):
+        d = self.home / "state" / "pinned-install-backups"
+        return sorted(d.iterdir()) if d.exists() else []
+
+
+class DryRun(Base):
+    def test_dry_run_changes_nothing_and_backs_up_nothing(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        self.live("hooks", "h.py", "h-local")
+        p = self.run_ip(c, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("DRY RUN: nothing changed", p.stdout)
+        self.assertIn("terms test ok", p.stdout)
+        self.assertIn("CORPUS PASS", p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h-local")
+        self.assertIsNone(self.live("scripts", "s.py"))
+        self.assertEqual(self.backups(), [])
+        self.assertFalse((self.user / "wall-ran").exists())
+
+    def test_not_confirmed_changes_nothing(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        p = self.run_ip(c, stdin="n\n")
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("nothing was changed", p.stdout)
+        self.assertIsNone(self.live("hooks", "h.py"))
+        self.assertEqual(self.backups(), [])
+
+
+class Refusals(Base):
+    def test_commit_not_on_origin_main_is_refused(self):
+        self.publish(hooks={"h.py": "h1"}, scripts={"s.py": "s1"})
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, push=False)
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not on origin/main", p.stderr)
+        self.assertIsNone(self.live("hooks", "h.py"))
+
+    def test_unknown_commit_is_refused(self):
+        self.publish(hooks={"h.py": "h1"}, scripts={"s.py": "s1"})
+        p = self.run_ip("0123456789abcdef0123456789abcdef01234567", "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("unknown commit", p.stderr)
+
+    def test_a_missing_file_is_refused_before_any_change(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        p = self.run_ip(c, "--yes", hooks=("h.py", "absent.py"))
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("absent.py", p.stderr)
+        self.assertIsNone(self.live("hooks", "h.py"))
+
+    def test_a_private_value_in_a_new_copy_stops_before_any_change(self):
+        c = self.publish(hooks={"h.py": "h2 ZORBULON"}, scripts={"s.py": "s2"})
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("terms test FAIL  hooks/h.py: name1", p.stdout)
+        self.assertNotIn("zorbulon", (p.stdout + p.stderr).lower().replace("name1", ""))
+        self.assertEqual(self.live("hooks", "h.py"), "h1")
+        self.assertEqual(self.backups(), [])
+        self.assertFalse((self.user / "wall-ran").exists())
+
+    def test_a_failing_corpus_stops_before_any_change(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, corpus=CORPUS_BAD)
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("corpus did not pass", p.stderr)
+        self.assertEqual(self.backups(), [])
+
+
+class Install(Base):
+    def test_a_good_install_puts_the_commit_live_and_proves_it(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, modes={TREE + "/scripts/s.py": 0o755})
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(p.stdout.strip().splitlines()[-1].startswith("PINNED INSTALL OK %s files 2 unmatched 0" % c[:7]), p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertEqual(self.live("scripts", "s.py"), "s2")
+        self.assertTrue(os.stat(self.home / "scripts" / "s.py").st_mode & stat.S_IXUSR)
+        self.assertIn("wall ran " + c, (self.user / "wall-ran").read_text())
+
+    def test_an_older_committed_version_is_changed_not_unmatched(self):
+        self.publish(hooks={"h.py": "h1"}, scripts={"s.py": "s1"})
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        self.live("hooks", "h.py", "h1")
+        self.live("scripts", "s.py", "s1")
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("hook     changed   h.py", p.stdout)
+        self.assertNotIn("UNMATCHED", p.stdout)
+        self.assertIn("unmatched 0", p.stdout)
+
+    def test_an_unmatched_hook_and_script_are_backed_up_and_installed(self):
+        self.publish(hooks={"h.py": "h1"}, scripts={"s.py": "s1"})
+        c = self.publish(hooks={"h.py": "h2\nkept\n"}, scripts={"s.py": "s2"}, modes={TREE + "/scripts/s.py": 0o755})
+        self.live("hooks", "h.py", "old-form\nkept\n", mode=0o700)
+        self.live("scripts", "s.py", "local-s", mode=0o750)
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("hook     UNMATCHED h.py  (1 running line(s) not in the new copy)", p.stdout)
+        self.assertIn("script   UNMATCHED s.py  (1 running line(s) not in the new copy)", p.stdout)
+        self.assertTrue(p.stdout.strip().splitlines()[-1].endswith("files 2 unmatched 2"), p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h2\nkept\n")
+        self.assertEqual(self.live("scripts", "s.py"), "s2")
+        self.assertEqual(stat.S_IMODE(os.stat(self.home / "hooks" / "h.py").st_mode), 0o700)  # a live file keeps its mode
+        self.assertEqual(stat.S_IMODE(os.stat(self.home / "scripts" / "s.py").st_mode), 0o750)
+        (bk,) = self.backups()
+        self.assertEqual((bk / "files" / "hooks" / "h.py").read_text(), "old-form\nkept\n")
+        self.assertEqual((bk / "files" / "scripts" / "s.py").read_text(), "local-s")
+
+    def test_undo_sh_puts_everything_back_and_removes_what_was_new(self):
+        self.publish(hooks={"h.py": "h1"}, scripts={"s.py": "s1"})
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2", "t.py": "t2"})
+        self.live("hooks", "h.py", "h-local")
+        p = self.run_ip(c, "--yes", scripts=("s.py", "t.py"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.live("scripts", "t.py"), "t2")
+        (bk,) = self.backups()
+        subprocess.run(["bash", str(bk / "undo.sh")], check=True, capture_output=True)
+        self.assertEqual(self.live("hooks", "h.py"), "h-local")
+        self.assertIsNone(self.live("scripts", "s.py"))
+        self.assertIsNone(self.live("scripts", "t.py"))
+
+    def test_a_failing_wall_leaves_the_hooks_and_scripts_alone(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall=WALL_BAD)
+        self.live("hooks", "h.py", "h-local")
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("PINNED INSTALL FAILED the wall installer did not finish with WALL OK", p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h-local")
+        self.assertIsNone(self.live("scripts", "s.py"))
+
+    def test_a_failing_scripts_step_puts_the_hooks_and_scripts_back(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, installer=SCRIPTS_FAIL)
+        self.live("hooks", "h.py", "h-local")
+        self.live("scripts", "s.py", "s-local")
+        p = self.run_ip(c, "--yes")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("PINNED INSTALL FAILED the scripts step failed", p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h-local")
+        self.assertEqual(self.live("scripts", "s.py"), "s-local")
+
+
+class TermsTest(unittest.TestCase):
+    TERMS = {"k1": b"zorbulon"}
+
+    def test_more_of_a_value_than_the_running_copy_fails(self):
+        self.assertEqual(ip.terms_test([("a", b"Zorbulon zorbulon", b"zorbulon")], self.TERMS), ["a: k1"])
+
+    def test_the_same_count_passes(self):
+        self.assertEqual(ip.terms_test([("a", b"zorbulon x", b"y zorbulon")], self.TERMS), [])
+
+    def test_a_value_in_a_file_with_no_running_copy_fails(self):
+        self.assertEqual(ip.terms_test([("a", b"zorbulon", None)], self.TERMS), ["a: k1"])
+
+    def test_more_placeholder_addresses_fail_without_a_term(self):
+        out = ip.terms_test([("a", b"me@example.com you@example.org", b"me@example.com")], self.TERMS)
+        self.assertEqual(out, ["a: more placeholder addresses than the running copy"])
+
+    def test_values_are_never_in_the_output(self):
+        out = ip.terms_test([("a", b"zorbulon", None)], self.TERMS)
+        self.assertNotIn("zorbulon", " ".join(out))
+
+
+if __name__ == "__main__":
+    unittest.main()
