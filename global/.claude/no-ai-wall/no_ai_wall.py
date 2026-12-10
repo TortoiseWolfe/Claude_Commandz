@@ -435,6 +435,15 @@ def simple_commands(toks):
     return out
 
 
+
+HOST_ACCESS = re.compile(r"--(?:privileged(?:=(?!false$).*)?|device(?:-cgroup-rule)?=.*|(?:pid|userns)=host)", re.I)
+
+
+def host_access_flag(args):
+    """The first docker run or create option that hands the container the host (--privileged, a host pid or user namespace, --device): it can mount a host disk past the mount check. --cap-add and --security-opt alone show it no host disk, so they pass."""
+    return next((w for a, n in zip(args, args[1:] + [""]) for w in ((a,) if "=" in a else (a, a + "=" + n)) if HOST_ACCESS.fullmatch(w)), None)
+
+
 class Shell:
     """Reads one Bash command the way the wall needs: which words name a path, after cd, ~, $HOME, $PWD and plain NAME=value."""
 
@@ -656,6 +665,9 @@ class Shell:
         sub = list(args)
         while sub and sub[0].startswith("-"):  # docker's own options come before the subcommand: -D, --context X, -H X, --host=X ...
             sub = sub[2:] if sub[0] in ("-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey") else sub[1:]
+        word = host_access_flag(sub[1:]) if sub[:1] in (["run"], ["create"]) or sub[:2] in (["container", "run"], ["container", "create"]) else None
+        if word:
+            return ("W5", word.partition("=")[0], None)
         host_side = []
         if sub[:1] == ["cp"] or sub[:2] == ["container", "cp"]:  # docker cp: the host side of a copy in or out, relative paths included
             ops = sub[2:] if sub[0] == "container" else sub[1:]
@@ -796,6 +808,7 @@ MESSAGES = {
     "W2": "no-ai wall W2: %(word)s is on the no-AI list (%(entry)s), so %(tool)s cannot open it. Members' data goes only to a model we run.",
     "W3": "no-ai wall W3: a Grep under %(word)s would walk into a folder on the no-AI list (%(entry)s). Point it at a folder that leaves that one out.",
     "W4": "no-ai wall W4: the word %(word)s is a path on the no-AI list (%(entry)s). Members' data goes only to a model we run.",
+    "W5F": "no-ai wall W5: the docker option %(word)s gives the container the host's own folders, past the mount check. Docker runs outside the sandbox, so run it without that option.",
     "W5": "no-ai wall W5: the docker mount or build folder %(word)s is, or holds, a folder on the no-AI list (%(entry)s). Docker runs outside the sandbox, so mount a folder that leaves it out.",
     "W6": "no-ai wall W6: the %(tool)s call names %(word)s, a path on the no-AI list (%(entry)s). That tool runs outside the sandbox.",
     "W7": "no-ai wall W7: this would search or pack %(word)s, which holds a folder on the no-AI list (%(entry)s). Narrow the root so it leaves that folder out (the kernel lock does this once it is installed).",
@@ -815,9 +828,9 @@ def evaluate(payload, paths=None):
         where = "the wall's files" if WALL_FOLDER in entry or entry == LOCKED_DIR else "a settings file" if "settings" in entry else "the list"
         label = "W8 %s" % where
     else:
-        n = paths.index_of(entry)
+        n = entry and paths.index_of(entry)  # entry is None for a docker option that hands the container the host: no list entry is involved
         label = "%s entry %d" % (rule, n) if n else rule
-    msg = MESSAGES[rule] % {"word": word if rule == "W0" else _q(word), "entry": label.split(" ", 1)[1] if " " in label else "list unreadable", "tool": tool}
+    msg = MESSAGES[rule + "F" * (entry is None)] % {"word": word if rule == "W0" else _q(word), "entry": label.split(" ", 1)[1] if " " in label else "list unreadable", "tool": tool}
     return (tool, label, msg + TAIL)
 
 
