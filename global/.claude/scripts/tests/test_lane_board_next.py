@@ -129,6 +129,42 @@ class HomeTest(unittest.TestCase):
         self.assertEqual(out["lane-r"]["blocker"], n.BLOCKERS[3])
         self.assertNotIn("lane-s", out)
 
+    def _gather_one(self, name, report_text):
+        lanes = self.home / ".claude/state/lanes"
+        path = lanes / (name + "-report.md")
+        path.write_text(report_text)
+        with (lanes / "index.tsv").open("a") as fh:
+            fh.write("t\t%s\tc\td\te\tf\t%s\n" % (name, path))
+        model = {"lanes": [{"name": name, "report_line1": report_text.splitlines()[0], "report_time": 1000.0}]}
+        return n.gather(model, self.home)[name]
+
+    def test_a_pre_push_check_that_found_no_secret_values_files_as_hub_work(self):
+        # wall-fix's real line 1, promise-rows' real line 1 (the reason is in the body for guard-review-2)
+        wall_fix = ("BLOCKED 10:52 AM | Push guard refused command: git push -u origin wall-fix; exact refusal: known-secrets: no secret values found "
+                    "under /x; nothing to check against; pre-push: a real secret value is in what's being pushed (names above), or the check could not run.\n")
+        promise = ("BLOCKED: pre-push refused: a real secret value is in what's being pushed to refs/heads/promise-rows (names above), "
+                   "or the check could not run.\n\nLocal commit: a413acc. The branch was not pushed.\n")
+        guard = ("BLOCKED: Pre-push guard refused the branch; stop here and have the hub review the local commit.\n\n"
+                 "Refusal: `pre-push: a real secret value is in what's being pushed (names above), or the check could not run. Push refused.`\n")
+        for name, text in (("wall-fix", wall_fix), ("promise-rows", promise), ("guard-review-2", guard)):
+            info = self._gather_one(name, text)
+            self.assertEqual(info["blocker"], n.BLOCKERS[5], name)
+            self.assertEqual(info["who"], "the hub", name)
+
+    def test_a_real_secret_refusal_with_no_check_failure_is_not_filed_as_hub_work(self):
+        info = self._gather_one("other", "BLOCKED | pre-push found a live token in the diff; rotate it\nNext: Jonathan rotates the token.\n")
+        self.assertNotEqual(info["blocker"], n.BLOCKERS[5])
+
+    def test_a_lane_waiting_for_the_dated_window_files_as_waiting_on_a_window(self):
+        coop = ("BLOCKED 7:31 PM | window Mon 14 Dec | 248 and 192 Deck comments posted; 135, 173, 186, 228 wait on the window or card 171; "
+                "118 William draft unsent\n\n## Stalled cards\nNext: Jonathan says yes for production.\n")
+        info = self._gather_one("coop-mine", coop)
+        self.assertEqual(info["blocker"], n.BLOCKERS[6])
+
+    def test_the_word_window_for_a_model_is_not_a_dated_window(self):
+        info = self._gather_one("small", "BLOCKED | the prompt is too large for the model's context window\n")
+        self.assertNotEqual(info["blocker"], n.BLOCKERS[6])
+
     def test_write_makes_next_json(self):
         mp = self.home / "model.json"
         mp.write_text(json.dumps(self.model))
