@@ -202,6 +202,20 @@ class LaneBrief(unittest.TestCase):
         self.pane("alpha", screen="  API Error: 529 overloaded\n")
         self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
 
+    def test_a_live_turn_beats_older_error_text_on_the_pane(self):
+        self.lane("alpha")
+        old_error = "  API Error: an image in the conversation could not be processed\n"
+        live = "✢ Puzzling… (2m 46s · ↓ 16.0k tokens · thinking with high effort)\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n"
+        # the error is older, higher on the screen: the turn running now is working
+        self.pane("alpha", screen=old_error + live)
+        self.assertIn("lane alpha: working", self.run_brief("alpha").stdout)
+        # the error is the last word and nothing is running: still error
+        self.pane("alpha", screen=live.replace("esc to interrupt", "shift+tab") + old_error)
+        self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
+        # a spinner line left on screen with no running-turn footer, then an error: still error
+        self.pane("alpha", screen="✢ Puzzling… (2m 46s)\n" + old_error + "❯ \n")
+        self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
+
     def test_a_report_after_which_the_lane_got_input_is_stale(self):
         later = {"type": "user", "timestamp": iso(self.report_ts + 600), "message": {"role": "user", "content": "one more thing"}}
         self.lane("alpha", transcript=[later])

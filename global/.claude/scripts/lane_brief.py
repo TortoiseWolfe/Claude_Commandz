@@ -11,7 +11,7 @@ follows a lane to a new session). The rules are copied from the scripts that alr
                    follow_session would pick (the lane's SessionStart hook record), looked up here without writing it back
   recycle line     lane.sh --recycle-point <lane>
   held dialog      lane_watch.sh dialog_waiting: the last 15 lines of the visible screen match DIALOG_WAITING below
-  working / idle   lane.sh --status: a spinner line on screen is working, "Credit balance too low" / "API Error" is error, else idle
+  working / idle   lane.sh --status: a spinner line plus "esc to interrupt" on screen is working (even above older error text), "Credit balance too low" / "API Error" is error, a spinner alone is working, else idle
   idle suggestion  lane.sh pane_input_text: grey (SGR 2) text on the input line is a suggestion that Enter would not send
   headless lanes   lane.sh --status: out.log ends with "exit <code>" when the process is done; the engine's blocked-until comes from
                    the dispatcher's openclaw-dispatch.json (<engine>_blocked_until)
@@ -47,6 +47,7 @@ RULE_LINE = re.compile(r"^\s*[─━═]+\s*$")  # lane.sh --status skips the sa
 CHROME_LINE = re.compile(r"⏵|🐢")  # the footer mode line and the mods band, skipped by lane.sh --status for the same reason
 LAUNCH_LINE = re.compile(r"AFA_LANE(_NAME)?=|console_worker\.sh --inner|^\s*\$ (cd |claude )")  # the command lane.sh typed to start the lane
 SPINNER = re.compile(r"…\s*\(\d+(m \d+)?s")
+ESC_TO_INTERRUPT = re.compile(r"esc to interrupt")   # the footer of a pane whose turn is running; with SPINNER it means working, whatever error text is higher up
 ERROR_LINE = re.compile(r"Credit balance too low|API Error")
 ALIVE_COMMANDS = ("claude", "node")
 VERSION_LIKE = re.compile(r"^v?\d+(\.\d+)+")  # a Claude Code build shows up as the pane command, e.g. 2.1.119
@@ -541,6 +542,8 @@ def brief(name, n_lines=12, now=None, light=False, recycle=True):
     b["dialog"] = {"held": held, "lines": dlines, "read_path": outside_read_path(dlines) if held else None}
     if joined is None and screen is None:
         b["status"] = "no window"
+    elif screen and SPINNER.search(screen) and ESC_TO_INTERRUPT.search(screen):
+        b["status"] = "working"   # a turn is running now: older error text higher up the pane does not make it an error
     elif screen and ERROR_LINE.search(screen):
         b["status"] = "error"
     elif screen and SPINNER.search(screen):

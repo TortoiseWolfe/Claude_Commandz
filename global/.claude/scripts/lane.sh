@@ -1727,6 +1727,7 @@ if [ "$mode" = status ]; then
         elif [ "$code" = 0 ]; then state=done
         else state="exit$code"; fi
         pane="$(tail -n 5 "$outlog")"; pane_e=""
+      elif pane_spinner "$pane" && command grep -aqF 'esc to interrupt' <<<"$pane"; then state=working   # a turn is running now: older error text above it does not make it an error
       elif command grep -aqE 'Credit balance too low|API Error' <<<"$pane"; then state=error
       elif pane_spinner "$pane"; then state=working
       else state=idle; fi
