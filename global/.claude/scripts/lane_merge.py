@@ -205,13 +205,23 @@ ROLLUP_PAIR = r"[A-Za-z0-9][A-Za-z0-9 ._()/-]*: [a-z]+"
 ROLLUP_LINE = re.compile(r"^%s(?:; %s)*$" % (ROLLUP_PAIR, ROLLUP_PAIR))
 
 
+ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
 def rollup_names(text):
-    """The job names a roll-up log line lists, or None when the log has no such line or a result on it is not success."""
+    """The job names a roll-up log line lists, or None when the log has no such line or a result on it is not success.
+    Only the gate's own printed line counts: not an indented line, and not a line whose names are environment variables. A gate log
+    starts with its `env:` block ("  SUITE_RESULT: success"), which has the same shape and is not a job name (issue 103)."""
     for raw in text.splitlines():
-        line = clean_line(raw).strip()
+        cleaned = clean_line(raw)
+        if cleaned[:1].isspace():
+            continue
+        line = cleaned.strip()
         if not ROLLUP_LINE.match(line):
             continue
         pairs = [part.rsplit(": ", 1) for part in line.split("; ")]
+        if any(ENV_KEY.match(name.strip()) for name, _ in pairs):
+            continue
         if all(result == "success" for _, result in pairs):
             return [name.strip().lower() for name, _ in pairs]
     return None
