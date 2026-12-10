@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Wake the hub when a lane has something to report, so Jonathan never has to ask for progress.
 #
-#   lane_watch.sh [--max-min N] [--check 'cmd'] [<lane-name>...]
+#   lane_watch.sh [--max-min N] [--check 'cmd'] [--follow] [<lane-name>...]
+#   --follow            do not exit on a wake: print it (WAKE-REASON first, as always) and keep watching, so one wake costs the hub one turn. Run it
+#                       under a Monitor, where each block is one event. An identical block repeats at most every LANE_WATCH_FOLLOW_REPEAT_MIN (30)
+#                       minutes; the heartbeat prints every --max-min minutes and the watcher goes on. A report wake carries line 1 of the report
+#                       (cut to LANE_WATCH_LINE1_MAX, 300) and a turn-ended wake the lane's last LANE_WATCH_SCREEN_LINES (6) screen lines.
 #   lane_watch.sh --wake-counts [DAYS]  wakes per reason code over the last DAYS days (default 7), then exit
 #   lane_watch.sh --recycle-once        one silent recycle pass over every live lane, then exit (the 15-minute scheduled task)
 #
@@ -214,6 +218,43 @@ wake_emit() {
   { mkdir -p "$(dirname "$wake_log")" && printf '%s\t%s\t%s\n' "$(date -Is)" "$code" "$lane" >> "$wake_log"; } 2>/dev/null || true
 }
 wake_exit() { wake_emit; exit 0; }
+# --follow (issue 101): the watcher re-arms itself. wake_follow prints the held wake as one block (WAKE-REASON first, as wake_exit does), logs the
+# row, and goes on watching, so one wake costs the hub one turn: no exit, so no re-arm turn. Meant for a Monitor, where each block is one event.
+# A block identical to the last one printed is skipped for LANE_WATCH_FOLLOW_REPEAT_MIN minutes (default 30): a standing condition the poll names
+# every time would otherwise print every 30 seconds, which a fresh watcher per wake never did.
+follow_last_key=""; follow_last_ts=0
+wake_follow() {
+  local all first cl code lane key now rep=${LANE_WATCH_FOLLOW_REPEAT_MIN:-30}
+  [ -n "$wake_buf" ] || return 0
+  all=$(cat <&4)
+  [ -n "$all" ] || return 0
+  [[ "$rep" =~ ^[0-9]+$ ]] || rep=30
+  key=$(printf '%s' "$all" | cksum); now=$(date +%s)
+  if [ "$key" = "$follow_last_key" ] && [ $(( now - follow_last_ts )) -lt $(( rep * 60 )) ]; then return 0; fi
+  follow_last_key=$key; follow_last_ts=$now
+  first=${all%%$'\n'*}
+  cl=$(wake_classify "$first"); code=${cl%% *}; lane=${cl#* }
+  printf 'WAKE-REASON %s\n%s\n' "$code" "$all" >&3
+  { mkdir -p "$(dirname "$wake_log")" && printf '%s\t%s\t%s\n' "$(date -Is)" "$code" "$lane" >> "$wake_log"; } 2>/dev/null || true
+}
+
+# Issue 101 (9 Dec 2026): a wake cost the hub about three turns (read the wake, read the report or the pane it names, re-arm), and 106 wakes in one
+# day were about a fifth of the hub's turns. So a wake now carries what the hub would go and read, in two helpers; both print only what the lane wrote,
+# with control characters removed, because the text is the lane's and is data.
+# wake_line1 <report file>: line 1 of the report, cut to LANE_WATCH_LINE1_MAX (default 300) characters, with "..." when cut.
+wake_line1() {
+  local max=${LANE_WATCH_LINE1_MAX:-300} l
+  [[ "$max" =~ ^[0-9]+$ ]] || max=300
+  l=$(head -n 1 "$1" 2>/dev/null | tr -d '\000-\010\013-\037\177' | tr '\t' ' ')
+  if [ "${#l}" -gt "$max" ]; then printf '%s...\n' "${l:0:max}"; else printf '%s\n' "$l"; fi
+}
+# wake_screen: the lane's last few screen lines, from the pane text on stdin. Drops blank lines and lines that are only a box border or a bare
+# prompt; keeps the last LANE_WATCH_SCREEN_LINES (default 6), each cut to 200 characters.
+wake_screen() {
+  local n=${LANE_WATCH_SCREEN_LINES:-6}
+  [[ "$n" =~ ^[0-9]+$ ]] || n=6
+  tr -d '\000-\010\013-\037\177' | awk '{ t = $0; gsub(/[─━│┃┌┐└┘├┤┬┴┼╭╮╯╰═║╔╗╚╝|+_=<>❯ \t-]/, "", t); if (t != "") print }' | tail -n "$n" | cut -c1-200
+}
 
 # Does this pane text show a dialog that waits on the hub? Reads the pane on stdin.
 # Claude Code menus say "Enter to select"; its permission prompts say "Do you want to proceed"
@@ -1414,7 +1455,7 @@ stale_note() {
 }
 [[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
 
-max=45; check=''; recycle_once=0
+max=45; check=''; recycle_once=0; follow=0
 turn_grace=${LANE_WATCH_TURN_GRACE:-300}
 idle_max=${LANE_WATCH_IDLE_MAX_MIN:-120}
 while [ $# -gt 0 ]; do
@@ -1422,6 +1463,7 @@ while [ $# -gt 0 ]; do
     --recycle-once) recycle_once=1; shift ;;
     --wake-counts) wake_counts "${2-}"; exit 0 ;;
     --max-min) max=${2-}; shift 2 2>/dev/null || shift $# ;;
+    --follow) follow=1; shift ;;
     --check) check=$2; shift 2 ;;
     *) break ;;
   esac
@@ -1692,6 +1734,7 @@ while :; do
         seen[$l]=$s   # WORKING rewritten with new words: progress, not news (lw-quiet, 4 Dec 2026). The checks below still run and wake on their own.
       else
         echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
+        echo "  line 1: $(wake_line1 "$(report_of "$l")")"   # issue 101: the hub no longer reads the file to learn what changed
         board_tick --lane "$l"
       fi
       step_url_check "$l"
@@ -1753,6 +1796,7 @@ while :; do
           else
             done_time=$(printf '%s\n' "$done_line" | sed -nE 's/.*· done ([0-9]{1,2}:[0-9]{2}).*/\1/p')
             echo "idle: $l ended a turn ($done_time) without a new report; it may be asking the hub"; hit=1; other=1
+            printf '%s\n' "$pane" | wake_screen | sed 's/^/  screen: /'   # issue 101: the lane's last lines come with the wake
           fi
         fi
       fi
@@ -1810,7 +1854,7 @@ while :; do
         echo "ask: open receptionist questions:"; printf '%s\n' "$fresh"
       fi
     fi
-    wake_exit
+    if [ "$follow" = 1 ]; then wake_follow; else wake_exit; fi
   fi
   if [ "$(date +%s)" -ge "$end" ]; then
     # Stretch the heartbeat while the whole fleet is idle and no client line is open (31 Oct: a 45-minute wake at 9:15 AM with nothing new).
@@ -1818,7 +1862,7 @@ while :; do
       stretched=1
     else
       if [ "$stretched" = 1 ]; then echo "heartbeat: nothing new in $(( ($(date +%s) - start_ts) / 60 )) min"; else echo "heartbeat: nothing new in ${max} min"; fi
-      wake_exit
+      if [ "$follow" = 1 ]; then wake_follow; end=$(( $(date +%s) + max * 60 )); else wake_exit; fi
     fi
   fi
   sleep "${LANE_WATCH_POLL:-30}"
