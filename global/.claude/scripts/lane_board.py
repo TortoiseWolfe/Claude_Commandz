@@ -473,28 +473,17 @@ SHARE_ENGINES = ("claude", "agy", "codex", "copilot", "opencode", "local")
 ENGINE_NAMES = {"claude": "Claude", "agy": "Gemini (agy)", "codex": "Codex", "copilot": "Copilot",
                 "opencode": "OpenCode", "local": "Local model"}
 CLAUDE_FAMILIES = ("opus", "sonnet", "haiku", "fable")
-# Engines with a daily reset (hour, minute Eastern); the same table engine_blocks.py keeps, copied so the board needs no import.
-ENGINE_RESETS = {"agy": (3, 0), "opencode": (20, 0)}
-
-
-def _next_reset(engine, now_ts):
-    spec = ENGINE_RESETS.get(engine)
-    if not spec:
-        return None
-    at = datetime.fromtimestamp(now_ts, EASTERN).replace(hour=spec[0], minute=spec[1], second=0, microsecond=0)
-    if at.timestamp() <= now_ts:
-        at = datetime.fromtimestamp(at.timestamp() + 86400, EASTERN).replace(hour=spec[0], minute=spec[1])
-    return at.timestamp()
-
-
 def _engine_blocks(path):
-    """{engine: until_epoch} from the engine-blocks file; an unreadable or odd file means no blocks."""
+    """{engine: (until_epoch, resets_at_epoch)} from the engine-blocks file; an unreadable or odd file means no blocks."""
     data = _load_json(path, {})
     blocks = {}
     for engine, rec in (data.items() if isinstance(data, dict) else ()):
-        until = _number(rec.get("until")) if isinstance(rec, dict) else None
-        if until is not None:
-            blocks[str(engine)] = until
+        if not isinstance(rec, dict):
+            continue
+        until = _number(rec.get("until"))
+        resets_at = _number(rec.get("resets_at"))
+        if until is not None or resets_at is not None:
+            blocks[str(engine)] = (until, resets_at)
     return blocks
 
 
@@ -513,7 +502,7 @@ def engine_share(lanes, now_ts, blocks_path=None):
 
     Counts come from the lane rows themselves (engine, model, and the report's last write as the lane's date); an engine
     that is out comes from engine-blocks.json. No allowance number is invented: a free engine with no published count
-    shows its state (used, ignored, or out until a time), never a percent of a made-up limit."""
+    shows its state (used, up, or out until a time), never a percent of a made-up limit."""
     blocks = _engine_blocks(blocks_path or state_dir() / "engine-blocks.json")
     window = now_ts - SHARE_DAYS * 86400
     tally = {}
@@ -535,16 +524,22 @@ def engine_share(lanes, now_ts, blocks_path=None):
     for key, entry in tally.items():
         engine = entry["engine"]
         free = engine != "claude"
-        until = blocks.get(engine)
+        until, rec_reset = blocks.get(engine, (None, None))
         out = free and until is not None and until > now_ts
-        state = "out" if out else ("ignored" if free and entry["lanes"] == 0 else "used")
+        state = "out" if out else ("up" if free and entry["lanes"] == 0 else "used")
+        resets_at = None
+        if free:
+            if rec_reset is not None and rec_reset > now_ts:
+                resets_at = rec_reset
+            elif out:
+                resets_at = until
         family = key.split("-", 1)[1] if key.startswith("claude-") else ""
         label = ENGINE_NAMES.get(engine, engine) + (" " + family.capitalize() if family else "")
         rows.append({"key": key, "engine": engine, "label": label, "lanes": entry["lanes"],
                      "working": entry["working"],
                      "share": round(entry["lanes"] * 100 / total, 1) if total else 0.0,
                      "free": free, "state": state, "out_until": until if out else None,
-                     "resets_at": _next_reset(engine, now_ts) if free else None})
+                     "resets_at": resets_at})
     rows.sort(key=lambda r: (-r["lanes"], r["key"]))
     return {"window_days": SHARE_DAYS, "total": total, "rows": rows}   # no as_of: a time that moves every tick would rebuild the page every tick
 

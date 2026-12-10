@@ -542,7 +542,7 @@ function gauges(model) {
 }
 
 // Who gets the work: one brass dial per engine or Claude model, the needle at its share of the lanes delegated in the last
-// 7 days. A free engine with no lane in the window is "ignored" (its allowance untouched); one the engine-blocks file says is out
+// 7 days. A free engine with no lane in the window reads "engine up, no lanes in N days"; one the engine-blocks file says is out
 // reads "out until"; neither is shown as a percent of an invented limit. Counts come from lane rows, so the dial says "lanes".
 function clockText(t) {
   return new Date(t * 1000).toLocaleString("en-US", {weekday: "short", hour: "numeric", minute: "2-digit", timeZone: "America/New_York"});
@@ -552,24 +552,24 @@ function engineGauges(engines) {
   const days = engines.window_days || 7;
   const out = [];
   for (const row of engines.rows) {
-    const out_ = row.state === "out", ignored = row.state === "ignored";
+    const out_ = row.state === "out", up = row.state === "up" || row.state === "ignored";
     const lit = row.state === "used";
     const pct = typeof row.share === "number" ? row.share : 0;
     const resets = typeof row.resets_at === "number" ? "resets " + clockText(row.resets_at) : "";
     const sub = out_ ? "out until " + clockText(row.out_until)
-      : ignored ? "free allowance untouched" + (resets ? " · " + resets : "")
+      : up ? "engine up, no lanes in " + days + " days" + (resets ? " · " + resets : "")
       : row.lanes + (row.lanes === 1 ? " lane" : " lanes") + " in " + days + " days" + (row.working ? " · " + row.working + " working now" : "")
         + (row.free && resets ? " · " + resets : "");
-    const big = out_ ? "out" : ignored ? "ignored" : whole(pct) + "%";
+    const big = out_ ? "out" : up ? "up" : whole(pct) + "%";
     const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
-      : ignored ? "ignored, no lanes in " + days + " days, free allowance untouched"
+      : up ? "engine up, no lanes in " + days + " days"
       : whole(pct) + " percent of delegated lanes, " + row.lanes + " in " + days + " days");
     const title = (row.engine === "claude" ? row.label.replace("Claude ", "") : row.label.split(" ")[0]).toUpperCase().slice(0, 9);
     const g = gauge(row.label,
-      dial({label: words, title, sub: days + " days · share", readout: out_ ? "OUT" : ignored ? "0%" : whole(pct) + "%", lit,
+      dial({label: words, title, sub: days + " days · share", readout: out_ ? "OUT" : up ? "0%" : whole(pct) + "%", lit,
             needles: [{angle: lit ? angleFor(pct) : NEEDLE_REST, color: "#5c160f", state: lit ? "on" : "rest"}]}),
       big, sub, "engine-" + row.key);
-    g.querySelector(".big").style.color = out_ ? COLORS.blocked : ignored ? COLORS.ready : "";
+    g.querySelector(".big").style.color = out_ ? COLORS.blocked : up ? COLORS.done : "";
     out.push(g);
   }
   return out;

@@ -585,12 +585,12 @@ test("20. a refresh with the same readings leaves the dials alone", async () => 
 // Who gets the work: made-up engines only.
 const engineRows = () => ({window_days: 7, total: 10, as_of: NOW, rows: [
   {key: "claude-sonnet", engine: "claude", label: "Claude Sonnet", lanes: 6, working: 2, share: 60, free: false, state: "used", out_until: null, resets_at: null},
-  {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 4, working: 0, share: 40, free: true, state: "used", out_until: null, resets_at: NOW + 7200},
+  {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 4, working: 0, share: 40, free: true, state: "used", out_until: null, resets_at: null},
   {key: "codex", engine: "codex", label: "Codex", lanes: 0, working: 0, share: 0, free: true, state: "out", out_until: NOW + 3 * 3600, resets_at: null},
-  {key: "opencode", engine: "opencode", label: "OpenCode", lanes: 0, working: 0, share: 0, free: true, state: "ignored", out_until: null, resets_at: NOW + 5 * 3600},
+  {key: "opencode", engine: "opencode", label: "OpenCode", lanes: 0, working: 0, share: 0, free: true, state: "up", out_until: null, resets_at: null},
 ]});
 
-test("21. each engine or model shows its share of delegated lanes, and a free engine that is ignored or out says so", async () => {
+test("21. each engine or model shows its share of delegated lanes, and a free engine that is up or out says so", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
   const keys = [...p.doc.querySelectorAll("#gauges .gauge")].map(g => g.dataset.key);
   for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) assert(keys.includes(k), k + " is missing from " + keys);
@@ -604,11 +604,17 @@ test("21. each engine or model shows its share of delegated lanes, and a free en
   assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 working now/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
   assert(/60 percent of delegated lanes, 6 in 7 days/.test(dialOf(p, "engine-claude-sonnet").getAttribute("aria-label")));
   assert(dialOf(p, "engine-agy").getAttribute("class").split(" ").includes("lit"), "a used engine is lit");
+  assert(!/resets /.test(textOf(p, "engine-agy")), "no reset time is shown when none is loaded: " + textOf(p, "engine-agy"));
   assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-codex"] .big').textContent, "out");
   assert(/out until/.test(textOf(p, "engine-codex")) && /out of allowance until/.test(dialOf(p, "engine-codex").getAttribute("aria-label")));
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] .big').textContent, "ignored");
-  assert(/free allowance untouched/.test(textOf(p, "engine-opencode")) && /ignored, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
-  assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an ignored engine is dark");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] .big').textContent, "up");
+  assert(/engine up, no lanes in 7 days/.test(textOf(p, "engine-opencode")) && /engine up, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
+  assert(!/free allowance untouched|ignored|resets /.test(textOf(p, "engine-opencode")), "must not say free allowance untouched or ignored: " + textOf(p, "engine-opencode"));
+  assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an up engine with no lanes is dark");
+  const withReset = await openPage([working("real-1")], {}, gaugeModel({engines: {window_days: 7, total: 1, rows: [
+    {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 1, working: 0, share: 100, free: true, state: "used", out_until: null, resets_at: NOW + 7200},
+  ]}}));
+  assert(/resets /.test(textOf(withReset, "engine-agy")), "reset time is shown when loaded: " + textOf(withReset, "engine-agy"));
   const none = await openPage([working("real-1")], {}, gaugeModel());
   const noneKeys = none.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key).filter(k => String(k).startsWith("engine-"));
   assert.strictEqual(noneKeys.length, 0, "no engines block, no engine dials, found " + noneKeys);
