@@ -35,9 +35,23 @@ class LaneBoardTests(unittest.TestCase):
 
     def test_a_stopped_lane_and_a_failed_report_line_are_failed_never_working(self):
         self.assertEqual(lane_board._group("stopped", "", "", "not yet"), "failed")
-        self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "failed")
+        self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "working")  # busy now beats a stale line 1
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
         self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
+
+    def test_the_headline_counts_working_from_the_lanes_it_summarizes(self):
+        # 10 Dec 2026: the headline said "0 working" while two busy lanes sat under waiting and failed
+        rows = [{"group": "waiting", "state": "working"}, {"group": "waiting", "state": "dialog"},
+                {"group": "working", "state": "working"}, {"group": "failed", "state": "stopped"},
+                {"group": "idle", "state": "done"}]
+        self.assertEqual(lane_board.lane_summary(rows),
+                         "Lane board · 2 waiting (1 busy) · 1 failed · 1 working · 1 idle")
+        self.assertEqual(lane_board.lane_summary([{"group": "idle", "state": "done"}]),
+                         "Lane board · 0 waiting · 0 failed · 0 working · 1 idle")
+        # a busy lane with an older BLOCKED line 1 is working, and the headline counts it
+        group = lane_board._group("working", "BLOCKED", "", "written")
+        self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working"}]),
+                         "Lane board · 0 waiting · 0 failed · 1 working · 0 idle")
 
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.
