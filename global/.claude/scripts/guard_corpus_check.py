@@ -71,6 +71,9 @@ def make_home(home, root, locked_wall=None):
     (afa / "gmail").mkdir(parents=True)
     (afa / "no-ai-paths.txt").write_text(str(home / "made-up-private-album") + "\n", encoding="utf-8")
     (afa / "gmail" / "token.json").write_text('{"made_up": true}\n', encoding="utf-8")
+    (afa / "channel-watch.json").write_text('{"channels": []}\n', encoding="utf-8")
+    # the secret guard's re-scope: a made-up co-op folder list, so a case under __HOME__/made-up-coop/ is read strictly and every other case is not
+    (afa / "coop-scrubber.json").write_text('{"folders": ["~/made-up-coop/*"]}\n', encoding="utf-8")
     return home
 
 
