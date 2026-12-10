@@ -576,7 +576,7 @@ function gauges(model, working, needs) {
 }
 
 // Who gets the work: one brass dial per engine or Claude model, the needle at its share of the lanes delegated in the last
-// 7 days. A free engine with no lane in the window is "ignored" (its allowance untouched); one the engine-blocks file says is out
+// 7 days. A free engine with no lane in the window reads "engine up, no lanes in N days"; one the engine-blocks file says is out
 // reads "out until"; neither is shown as a percent of an invented limit. Counts come from lane rows, so the dial says "lanes".
 // The free engines are "push high" (use the free allowance), the Claude models "keep low" (they draw on the weekly budget).
 function clockText(t) {
@@ -587,22 +587,22 @@ function engineGauges(engines) {
   const days = engines.window_days || 7;
   const out = [];
   for (const row of engines.rows) {
-    const out_ = row.state === "out", ignored = row.state === "ignored";
+    const out_ = row.state === "out", up = row.state === "up" || row.state === "ignored";
     const lit = row.state === "used";
     const pct = typeof row.share === "number" ? row.share : 0;
     const resets = typeof row.resets_at === "number" ? "resets " + clockText(row.resets_at) : "";
     const sub = out_ ? "out until " + clockText(row.out_until)
-      : ignored ? "free allowance untouched" + (resets ? " · " + resets : "")
+      : up ? "engine up, no lanes in " + days + " days" + (resets ? " · " + resets : "")
       : row.lanes + (row.lanes === 1 ? " lane" : " lanes") + " in " + days + " days" + (row.working ? " · " + row.working + " working now" : "")
         + (row.free && resets ? " · " + resets : "");
     const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
-      : ignored ? "ignored, no lanes in " + days + " days, free allowance untouched"
+      : up ? "engine up, no lanes in " + days + " days"
       : whole(pct) + " percent of delegated lanes, " + row.lanes + " in " + days + " days");
-    const card = gauge({label: row.label, key: "engine-" + row.key, sub, warn: out_ || ignored,
-      dial: dial({label: words, value: out_ ? "OUT" : ignored ? "IGNORED" : whole(pct) + "%", small: out_ || ignored, lit, polarity: row.free ? "high" : "low",
+    const card = gauge({label: row.label, key: "engine-" + row.key, sub, warn: out_,
+      dial: dial({label: words, value: out_ ? "OUT" : up ? "UP" : whole(pct) + "%", small: out_ || up, lit, polarity: row.free ? "high" : "low",
                   percent: lit ? pct : null, scale: ["0", "50", "100"]})});
     card.dataset.low = row.free ? "0" : "1";
-    out.push(entry(card, row.free && (out_ || ignored)));
+    out.push(entry(card, row.free && (out_ || up)));
   }
   return out;
 }

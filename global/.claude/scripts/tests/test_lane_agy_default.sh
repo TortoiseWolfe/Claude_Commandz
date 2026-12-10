@@ -48,7 +48,7 @@ P_MAIL="$TMP/mail.md"; printf 'Draft a reply to the email the client sent about 
 codex_block '6 Dec 2999 12:43 PM'; lane --dry-run fix-header "$OWN" sonnet "$P_CODE"
 assert_exit 1 "$LAST_RC" 'an own-repo code lane on Claude with no reason is refused'
 assert_contains "$LAST_OUT" 'lane.sh --engine agy fix-header' 'the refusal prints the agy command with the lane name'
-assert_contains "$LAST_OUT" "$OWN gemini-3.8-flash-high $P_CODE" 'the refusal prints the caller own dir and prompt file'
+assert_contains "$LAST_OUT" "$OWN gemini-4-hydrogen-high $P_CODE" 'the refusal prints the caller own dir and prompt file'
 assert_contains "$LAST_OUT" '--claude-because' 'the refusal names the override'
 assert_contains "$LAST_OUT" 'until Codex returns on 6 Dec 2999 12:43 PM' 'the refusal names the day Codex is back, from the one variable'
 assert_not_contains "$LAST_OUT" '31 Oct' 'and not the old date'
@@ -125,7 +125,7 @@ lane --dry-run draft-it "$OWN" sonnet "$P_MAIL"
 assert_exit 0 "$LAST_RC" 'a lane drafting an email reply on an own repo needs no reason'
 lane --dry-run fit-photos "$OWN" opus "$P_SITE"
 assert_exit 0 "$LAST_RC" 'a site-model prompt on an own repo needs no reason'
-lane --dry-run --engine agy fix-header "$OWN" gemini-3.8-flash-high "$P_CODE"
+lane --dry-run --engine agy fix-header "$OWN" gemini-4-hydrogen-high "$P_CODE"
 assert_exit 0 "$LAST_RC" '--engine agy needs no reason'
 lane --dry-run --engine codex fix-header "$OWN" gpt-5 "$P_CODE"
 assert_exit 0 "$LAST_RC" '--engine codex needs no reason'
@@ -142,7 +142,7 @@ unset LANE_HOME
 # ---- other modes are untouched -----------------------------------------------------------------------------------------------------------
 codex_block '6 Dec 2999 12:43 PM'; lane --help
 assert_contains "$LAST_OUT" '--claude-because' 'help documents the option'
-assert_contains "$LAST_OUT" 'gemini-3.8-flash-high' 'help names the agy command'
+assert_contains "$LAST_OUT" 'gemini-4-hydrogen-high' 'help names the agy command'
 assert_contains "$LAST_OUT" 'until Codex returns on 6 Dec 2999 12:43 PM' 'help names the day Codex is back'
 assert_not_contains "$LAST_OUT" '31 Oct' 'help carries no old date'
 codex_block '1 Jan 2999'; lane --help
@@ -154,7 +154,7 @@ assert_not_contains "$LAST_OUT" '@CODEX_BACK@' 'the placeholder is always replac
 codex_clear; lane --help
 assert_not_contains "$LAST_OUT" 'Codex returns' 'with no file, help names no return date'
 assert_not_contains "$LAST_OUT" 'CODEX_BACK' 'and no typed-date variable'
-assert_contains "$LAST_OUT" 'gemini-3.8-flash-high' 'and still names the agy command'
+assert_contains "$LAST_OUT" 'gemini-4-hydrogen-high' 'and still names the agy command'
 head -6 "$SCRIPT" | grep -q -- '--claude-because' || fail 'the header usage names the option'; ok
 
 printf 'ok - %s checks passed\n' "$checks"
