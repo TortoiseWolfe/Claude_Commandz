@@ -374,6 +374,36 @@ GMAIL_QUOTE_WORDS = {"grep", "rg", "git"}  # a quoted mention (a search pattern,
 GMAIL_GIT_QUOTING = {"commit", "tag", "status"}  # git subcommands that take a message and run no pager, diff driver or alias
 GMAIL_ENV_INJECT = re.compile(r"(?<![\w-])(?:PYTHON\w*|LD_\w+|BASH_ENV|GIT_\w+)=")  # variables that make an allowed script load other code
 GMAIL_GLOB = re.compile(r"[*?\[{]")
+GLOB_BUDGET = 3.0  # seconds of the hook's life that the optional glob walks (a relative word tried from / and every parent) may use, in all
+_GLOB_END = []
+
+
+GLOB_DIR_LIMIT = 20000
+
+
+def _glob_dir_too_big(pattern):
+    """True when the folder a glob word first lists (the part before its first wildcard) holds more than GLOB_DIR_LIMIT entries: one such listing (a scratch folder
+    of a million files) outlives the hook's time limit, so the optional walk leaves it alone. The count stops at the limit."""
+    try:
+        m = GMAIL_GLOB.search(pattern)
+        head = pattern[:m.start()] if m else pattern
+        folder = os.path.dirname(head) if not head.endswith(os.sep) else head
+        n = 0
+        with os.scandir(folder or ".") as it:
+            for _ in it:
+                n += 1
+                if n > GLOB_DIR_LIMIT:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _glob_deadline():
+    """The moment the optional glob walks stop: GLOB_BUDGET seconds after the first one asked."""
+    if not _GLOB_END:
+        _GLOB_END.append(time.monotonic() + GLOB_BUDGET)
+    return _GLOB_END[0]
 GMAIL_AFA_GLOB = re.compile(r"\.con(?:(?:f(?:ig?)?)?[*?\[{]|[^\s/]*[$`\\][^\s/]*[*?\[{])[^\s/]*/|\.config/[^\s/]*[*?\[{][^\s/]*/|\.config/afa/[^\s]*[*?\[{]|\.config/af[^\s/]*[*?\[{]")  # a glob that can land on ~/.config/afa/gmail
 # Issue 307 (29 Nov 2026): the text between .con and the first glob character has to be the start of "fig" (.con*/, .conf?/, .con[f]ig/) or hold an expansion (.con$x*/):
 # any other letters there can never be .config, and a jq filter such as (.check_runs|group_by(.conclusion)|map(.[0].conclusion//..)) was refused for its .con...[0]...conclusion/
@@ -1669,6 +1699,10 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
 
     def glob_inside(cand, cap_hit=True, below=False, limit=500):  # every file a glob word can match, expanded as bash would, is checked; a form not understood is refused,
         n = 0                                          # and so are too many matches unless cap_hit is False (then the first 500 are checked, the rest left alone)
+        if not cap_hit and time.monotonic() > _glob_deadline():  # the walk from / and its ancestors for a word like s/^a: */p stats every top-level folder: a hook that outlives its time limit is worse than a guess the exact-parts check has already made
+            return False
+        if not cap_hit and _glob_dir_too_big(cand):
+            return False
         for m in bash_glob(os.path.expanduser(gmail_norm(cand))):
             n += 1
             if m is None or inside(m, below):
@@ -1915,7 +1949,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
 # it is still searched for the token folder's name. The command it feeds stays checked in full whenever ANY command on its line is not on this short
 # list (an interpreter, a shell, curl, xargs, eval, a path-qualified name, a variable assignment in front), and whenever anything is unclear.
 HEREDOC_DATA_WORDS = {"cat", "tee", "wc", "uniq", "head", "tail", "tr", "cut"}  # not sort: --compress-program=sh pipes its input through a shell
-HEREDOC_DATA_GH = {"issue", "pr", "release", "gist", "discussion"}
+# "api" (hub job, 6 Dec 2026, the writing-folder lane's `gh api -X PATCH .../pulls/N -F body=@- <<'EOF'`): gh api posts the text it is given to GitHub and runs
+# nothing, so a quoted heredoc body that feeds it is data like a gh pr body. A lone apostrophe in a pull-request description ("Jonathan's own words") made the body
+# read as shell, and a body that cannot be split is refused as rule G. The call stays checked in full: its words (a -F field=@file, --input FILE) are still read
+# for the token folder, the body is still searched for the folder's name, and a line that holds another command (a shell, an interpreter) is not data.
+HEREDOC_DATA_GH = {"issue", "pr", "release", "gist", "discussion", "api"}
 # A closed command substitution with a plain inside: one line, no nesting, no quote, backslash, comment mark, redirect or heredoc, no ; & | (so $(dirname "$f")
 # is not one, $(dirname $f) is). It runs in a subshell, so nothing in it can change a name or an option of the command that holds it, and it holds nothing
 # that bash would read as a quote, a heredoc or a comment: split_data_heredocs steps over it and _names_cannot_change reads the text without it
@@ -2265,6 +2303,8 @@ def _line_runs_no_shell(line):
         name = words[0]
         if re.fullmatch(r"(?:python|pypy)[\d.]*", name):
             name = name.rstrip("0123456789.")
+        if name == "gh" and len(words) > 1 and words[1] in HEREDOC_DATA_GH:
+            continue  # hub job, 6 Dec 2026: gh issue/pr/api only post their input, so `gh api ... <<'EOF' | jq -r .html_url` feeds no shell, as `cat <<'EOF' | jq` never did
         if name not in NONSHELL_FEEDERS and name not in HEREDOC_DATA_WORDS:
             return False
     return True
@@ -2435,6 +2475,10 @@ def _names_cannot_change(cmd):
             words = shlex.split(re.sub(r"[()]", " ", seg), posix=True)  # a word at the end of a $(..) keeps its ")": ln -sf /bin/bash ~/.local/bin/cat)
         except ValueError:
             return False
+        # Hub job, 6 Dec 2026: `timeout 900 git push` runs git as the command; it does not name git as a file to plant. Only the plain form (timeout, a duration, then the
+        # command) is read that way, the command word moves up to the front, and the words after it are checked as before: `timeout 5 cp /bin/sh ~/.local/bin/cat` still counts.
+        if len(words) > 2 and words[0] == "timeout" and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[1]):
+            words = words[2:]
         if any(os.path.basename(w) in HEREDOC_DATA_WORDS | {"gh", "git"} for w in words[1:]):
             return False
     return True
@@ -2449,7 +2493,15 @@ def _own_heredoc_segment(text, op):
         return None
     rest = text[at + len(op):].strip()
     # a plain output redirect after the operator (cat <<'EOF' > notes.txt) is the same command as cat > notes.txt <<'EOF': the target is one plain word
-    if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+", rest):
+    # Hub job, 6 Dec 2026: a pipe on to a reader that only prints or filters (gh api ... <<'EOF' | jq -r .html_url) is not a pipe to a shell. The sink is one plain command
+    # with plain words (no quote, no $, no second pipe, no redirect, no interpreter, no tee); it is still a segment of its own in the code text, checked there.
+    # Blind review of PR 542: only when the heredoc feeds gh (its stdout is GitHub's reply, not the body), and the sink takes no program or pattern file: `cat <<'EOF' | jq -n -f
+    # /dev/stdin` would run the body as a jq program. So no -f/-L style flag (short ones may be bundled: -nf) and no /dev/ word in the sink.
+    if rest.startswith("|"):
+        head = split_segments(text[:at] + op)
+        if not head or not re.match(r"[ \t]*gh[ \t]", head[-1]) or re.search(r"(?:^|[ \t])(?:-[A-Za-z]*[fL]|--(?:from-file|rawfile|slurpfile|library-path|file))|(?:^|[ \t])-(?:[ \t]|$)|dev/|proc/", rest) or re.search(r"(?:^|[ \t])(?:--jq|-q|--template|-t)(?![\w-])", head[-1]):
+            return None
+    if rest and not re.fullmatch(r">>?[ \t]*[^\s;&|<>$`'\"\\*?\[{()]+|\|[ \t]*(?:jq|grep|egrep|fgrep|head|tail|wc|cut|tr|uniq)(?:[ \t]+[^\s;&|<>$`'\"\\*?\[{()]+)*", rest):
         return None
     if re.search(r">\||&>|[<>]&(?!\d+-?(?:[\s;&|)]|$)|-)|\\\n", text):
         return None  # >| and >& word and &> are redirects (a descriptor copy such as 2>&1 or >&2 is not one) the segment split cuts in two (bash >| cat <<'EOF'); a backslash-newline joins this line to the one before (bash -s \ then cat <<'EOF')
@@ -2651,6 +2703,13 @@ def _name_changed_earlier(text):
 _FOR_ARG = r"(?:[\w./~*?:@%+,=-]|\$[A-Za-z_]\w*)+"
 _FOR_STAGE = r"(?:ls|head|tail|wc|cat|grep|basename|dirname|stat|readlink|realpath)(?:[ \t]+" + _FOR_ARG + r")*"  # read-only: none of these runs or writes a file named on its line
 FOR_LIST_SUBST = re.compile(r"\$\([ \t]*" + _FOR_STAGE + r"(?:[ \t]*\|[ \t]*" + _FOR_STAGE + r")*[ \t]*\)")
+# Hub job, 6 Dec 2026 (the hub's own hand-off write: `cat > f <<'EOF' ... EOF`, then `for l in a b; do d=$(ls -dt ~/x/*-$l 2>/dev/null | head -1); ...; done`). A pipe in the
+# $(..) of a plain assignment is not a SIMPLE_SUBST either, so the split gave up on the whole call and the hand-off text (one "owner's") was read as shell and refused.
+# The same closed read-only pipeline is stepped over when it is the whole value of NAME=$(..) at the start of a command; it stays in the code text, checked there, and
+# the only redirect it may carry is 2>/dev/null. Anything else (a quote, a redirect to a file, a tool outside the list) is still a bail-out.
+_ASSIGN_STAGE = _FOR_STAGE + r"(?:[ \t]+2>/dev/null)?"
+ASSIGN_READ_SUBST = re.compile(r"\$\([ \t]*" + _ASSIGN_STAGE + r"(?:[ \t]*\|[ \t]*" + _ASSIGN_STAGE + r")*[ \t]*\)")
+_ASSIGN_HEAD = re.compile(r"(?:^|[;\n]|(?<![\w.-])do)[ \t]*[A-Za-z_]\w*=$")
 _FOR_LIST_PLAIN = re.compile(_FOR_ARG + r"(?:[ \t]+" + _FOR_ARG + r")*")
 _FOR_HEADER_END = re.compile(r"(?:^|;)[ \t]*for[ \t]+[A-Za-z_]\w*[ \t]+in[ \t]+$")  # the text on this line up to a $( that is the first word of a for loop's list
 _PY_FOR_LINE = re.compile(r"(?P<pre>(?:[A-Za-z_]\w*=[\w./~:,+@%-]*[ \t]*;[ \t]*)*)for[ \t]+(?P<var>[A-Za-z_]\w*)[ \t]+in[ \t]+(?P<items>[^\n;]+?)[ \t]*;[ \t]*do[ \t]+"
@@ -3207,6 +3266,8 @@ def _split_data_heredocs(cmd, shadow_text, probe):
             sub = SIMPLE_SUBST.match(cmd, i) if c == "$" and cmd[i + 1] == "(" else None
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _FOR_HEADER_END.search("".join(line)):
                 sub = FOR_LIST_SUBST.match(cmd, i)  # the list of a for loop: a closed read-only pipeline (refusal 18). It stays in the code text, checked there; only the heredoc after it is judged by _python_for_loop_heredoc
+            if not sub and echo_ok and c == "$" and cmd[i + 1] == "(" and _ASSIGN_HEAD.search("".join(line)):
+                sub = ASSIGN_READ_SUBST.match(cmd, i)  # NAME=$(closed read-only pipeline): stays in the code text, checked there
             if not sub and echo_ok and c == "$" and cmd[i + 1] == "(":
                 # Hub case 6: msg=$(cat <<'EOF' ... EOF\n) holds a note. A lone ' or " in the note made the old reading give up and word-split it
                 # as shell. The body is data: it goes to the folder-name check and to the row-by-row check an interpreter's body gets, so a
@@ -3765,6 +3826,25 @@ INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator r
 _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
 
 
+def _sed_substitutions_only(body):
+    """True when body is one or more sed substitution scripts (_SED_SUBSTITUTION) joined by ; (hub, 6 Dec 2026: sed 's/^> *//;s/ *$//' trims both ends of a line, and a
+    script of two substitutions is as inert as one). Each one must end at its flags (g G i I p m M and digits, never e or w) and be followed by ; or the end, so a
+    second command that is not a substitution (an e, w, r or y command, a block) makes the whole body not match."""
+    pos = 0
+    while True:
+        m = _SED_SUBSTITUTION.match(body, pos)
+        if m is None:
+            return False
+        pos = m.end()
+        if pos == len(body):
+            return True
+        if body[pos] != ";":
+            return False
+        pos += 1
+        while pos < len(body) and body[pos] in " \t":
+            pos += 1
+
+
 _SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
 
 
@@ -3799,6 +3879,67 @@ def _outside_quotes_at(text, end):
     return i == end
 
 
+def _outside_quotes_through_substitutions(text, end):
+    """_outside_quotes_at for a position that stands inside a plain $( ) at the top level (hub, 6 Dec 2026: box=$(echo "$box" | tail -1 | sed 's/^> *//;s/ *$//')). A $( ) in front
+    of the position that closes before it is stepped over whole (_sub_end follows its own quotes); the one still open at the position starts a fresh quote reading at its
+    body. False as soon as it cannot tell: a $( inside double quotes, one that never closes or holds a comment, heredoc or case, ${, $' , $", a backtick, a heredoc operator,
+    or a # that starts a comment outside every quote."""
+    base = 0
+    while True:
+        i, found = base, False
+        while i < end:
+            c = text[i]
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = text.find("'", i + 1)
+                if j < 0 or j >= end:
+                    return False
+                i = j + 1
+            elif c == '"':
+                i += 1
+                while i < end and text[i] != '"':
+                    if text[i] == "`" or (text[i] == "$" and text[i + 1:i + 2] in ("(", "{")):
+                        return False
+                    i += 2 if text[i] == "\\" else 1
+                if i >= end:
+                    return False
+                i += 1
+            elif c == "`" or text[i:i + 2] in ("$'", '$"', "${", "<<"):
+                return False
+            elif text[i:i + 2] == "$(":
+                j = _sub_end(text, i + 2)
+                if j < 0:
+                    return False
+                if j <= end:
+                    i = j
+                else:
+                    base, found = i + 2, True  # still open at the position: its body is a fresh reading
+                    break
+            elif c == "#" and (i == base or text[i - 1] in " \t\n;&|()<>"):
+                return False
+            else:
+                i += 1
+        if not found:
+            return i == end
+
+
+# hub, 6 Dec 2026, a drive-size check: powershell.exe -NoProfile -Command "Get-PSDrive | Select Name,@{n='UsedGB';e={[int]($_.Used/1GB)}}". Inside double quotes bash does no
+# globbing and no brace expansion, so the [int], the braces and the / of that text are PowerShell's own and name no file for bash. Only the plain-options form is read this
+# way: the word after -Command, double-quoted, holding no backslash, no backtick, no inner quote, and a $ only in front of a name (never $( ${ $((, which run or expand more).
+_POWERSHELL_COMMAND_WORD = re.compile(r"(?<![\w.-])((?:powershell|pwsh)(?:\.exe)?(?:[ \t]+-[A-Za-z]+)*[ \t]+-(?i:command|c)[ \t]+)\"((?:[^\"\\$`]|\$(?=[A-Za-z_]))*)\"")
+
+
+def _without_powershell_commands(text):
+    """text with the inside of every double-quoted -Command word of powershell, powershell.exe, pwsh or pwsh.exe (_POWERSHELL_COMMAND_WORD) written as underscores, where
+    the text in front of the word leaves bash outside every quote (_outside_quotes_at, as _without_sed_scripts does). Any other word is looked at as before."""
+    def blank(m):
+        if not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
+            return m.group(0)
+        return m.group(1) + '"' + "_" * len(m.group(2)) + '"'
+    return _POWERSHELL_COMMAND_WORD.sub(blank, text)
+
+
 def _without_sed_scripts(text):
     """text with the inside of every single-quoted word that is only a sed substitution script (_SED_SUBSTITUTION, right after the word sed and its plain options) written
     as underscores. What the script says (the word read, cp, tee in a replacement line) is sed's text: it starts no command and rebinds no name, so _INERT_UNSAFE does not
@@ -3807,7 +3948,7 @@ def _without_sed_scripts(text):
     draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
     def blank(m):
         body = m.group(3)
-        if _SED_SUBSTITUTION.fullmatch(body) is None or not _outside_quotes_at(text, m.start()):
+        if not _sed_substitutions_only(body) or not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
             return m.group(0)
         return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
     return _SED_WORD_WITH_SCRIPT.sub(blank, text)
@@ -5394,7 +5535,33 @@ def _typed_discover_dot(raw, at):
     return _discover_words(words)
 
 
-def _discover_dot_ends(text, raw, bare=None):
+# 6 Dec 2026, hub 8:45 PM row: cd $SP/om && timeout 600 docker run --rm -v "$PWD":/w:ro -w /w/x -e K=v python:3.12-slim python3 -m unittest discover -s . > $SP/om5.out 2>&1
+# was refused as a read of the mail token's folder. Everything after the image of a docker run is the container's own command, run without a shell: the dot is an argument of
+# python there, never the source builtin. Only a fully listed head counts (timeout N, docker run, --rm, -i/-t, --name, -v "$PWD":path[:ro|rw], -w /path, -e NAME[=value], an image,
+# then python -m unittest discover -s), and a tail of plain words, plain $name or ${name} words and simple redirections up to the command's end; a quote, a $( ), a backtick, ~ or
+# a glob in either part keeps the old reading. The host side of -v is $PWD only, so no other folder is mounted by this excuse.
+_DOCKER_DISCOVER_HEAD = re.compile(
+    r"(?:timeout[ \t]+(?:-[\w-]+[ \t]+)*[0-9]+[smhd]?[ \t]+)?docker[ \t]+run"
+    r"(?:[ \t]+(?:--rm|-[it]+|--name[ \t]+[\w.-]+|(?:-v|--volume)[ \t]+(?:\"\$PWD\"|\$PWD):/[\w./-]*(?::(?:ro|rw))?|(?:-w|--workdir)[ \t]+/[\w./-]*|-e[ \t]+\w+(?:=[\w./:-]*)?))*"
+    r"[ \t]+[\w./][\w./:-]*[ \t]+python[\d.]*[ \t]+-m[ \t]+unittest[ \t]+discover[ \t]+-s[ \t]*", re.A)
+_DOCKER_DISCOVER_WORD = r"(?:[\w./:=@%+-]|\$\w+|\$\{\w+\})+"
+_DOCKER_DISCOVER_TAIL = re.compile(
+    r"(?:[ \t]+(?:-[\w-]+|" + _DOCKER_DISCOVER_WORD + r"|[0-9]{0,9}>>?[ \t]*(?:&[0-9]+-?|" + _DOCKER_DISCOVER_WORD + r")|&>>?[ \t]*" + _DOCKER_DISCOVER_WORD + r"))*"
+    r"[ \t]*(?:\Z|[;|\n)]|&(?!>))", re.A)
+
+
+def _typed_docker_discover_dot(raw, at):
+    """True when the dot at raw[at] is, as typed, the start folder of python -m unittest discover inside a docker run with a fully listed head (see _DOCKER_DISCOVER_HEAD), and
+    only plain words and simple redirections follow it to the end of the command."""
+    start = max(raw.rfind(c, 0, at) for c in ";&|\n()") + 1
+    if start >= 2 and raw[start - 1] in "&|" and raw[start - 2] in "<>":
+        return False
+    if not _DOCKER_DISCOVER_HEAD.fullmatch(raw[start:at].lstrip(" \t")):
+        return False
+    return bool(_DOCKER_DISCOVER_TAIL.match(raw, at + 1))
+
+
+def _discover_dot_ends(text, raw, bare=None, typed=_typed_discover_dot):
     """The offsets in text just after each dot-source match that is a typed discover start folder (see _typed_discover_dot), found at the dot's own place in raw the way
     _clean_dot_ends finds it: text must be raw with its quotes and backslashes removed, and a decoded text is excused only where its text from the dot to the end is the
     decoded text from a dot excused in the stripped copy."""
@@ -5403,10 +5570,10 @@ def _discover_dot_ends(text, raw, bare=None):
     if len(kept) == len(text) and all(raw[k] == c for k, c in zip(kept, text)):
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
-            if _typed_discover_dot(raw, kept[at]):
+            if typed(raw, kept[at]):
                 ends.add(at + 1)
     elif bare is not None:
-        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw)}
+        tails = {re.sub(r"[\"'\\]", "", gmail_norm(raw[kept[e - 1]:])) for e in _discover_dot_ends(bare, raw, typed=typed)}
         for m in _dot_source_matches(text):
             at = _dot_pos(m)
             if text[at:] in tails:
@@ -5425,6 +5592,7 @@ def _alias_definer_hit(text, raw=None, bare=None):
         return True  # round 7: checking every dot's tail grows as dots x length (8.7 s at 30 KB of ". ;"); a command with this many dots excuses none
     clean = _clean_dot_ends(text, raw, bare)
     discover = None  # worked out only when a dot looks like a discover start folder
+    docker_discover = None  # worked out only for a dot that no other excuse covers
     for_words = _for_list_excused(text, raw, matches)
     for i, m in enumerate(matches):
         if i in for_words:
@@ -5446,6 +5614,11 @@ def _alias_definer_hit(text, raw=None, bare=None):
                     discover = _discover_dot_ends(text, raw, bare)
                 if _dot_pos(m) + 1 in discover:
                     continue
+            # 6 Dec 2026 (hub 8:45 PM row): the same dot inside a fully listed docker run head, the dot an argument of the container's python (see _DOCKER_DISCOVER_HEAD)
+            if docker_discover is None:
+                docker_discover = _discover_dot_ends(text, raw, bare, typed=_typed_docker_discover_dot) if "docker" in text else set()
+            if _dot_pos(m) + 1 in docker_discover:
+                continue
         return True
     return False
 
@@ -5629,6 +5802,32 @@ def _curl_plain(cmd):
     if url_vars and (_OTHER_BINDERS.search(cmd) or any(n in re.findall(r"\w+", b.group(1)) for b in _READ_BINDERS.finditer(cmd) for n in url_vars)):
         return False
     return True
+
+
+_LANE_MESSAGE = re.compile(r"(?P<w>[^\s\"'`$\\;&|()<>]+)(?P<mid>\s+--send\s+[\w.-]+\s+)\"(?P<msg>(?:[^\"\\$`]|\\[\s\S])*)\"")
+
+
+def _without_lane_messages(cmd):
+    """7 Dec 2026, hub refusal 9da78c21 (a review message sent with lane.sh --send, plain text with the words tmux and read and a \\$ in it): cmd with the double-quoted message of
+    each installed `lane.sh --send NAME "text"` turned into an empty string, or cmd itself, unchanged, whenever that cannot be done with certainty. The message is typed into another
+    session's window and no shell here reads it as code, but only when nothing else could read it again or hide a quote around it (blind review, 7 Dec: eval, watch and bash -c read
+    a string twice, and a match that starts inside a single-quoted word is no message). So all of these must hold, else nothing is emptied: every match starts its own simple command
+    (the start of the text, or right after a newline, ; & or |); its command word is the installed lane.sh (_is_installed_lane_word); the message holds no unescaped $ or backtick
+    (the pattern); and the text left over, messages emptied, holds no quote, backslash, $, backtick, # or heredoc, and none of the words that run a string (_RUNS_STRING)."""
+    matches = list(_LANE_MESSAGE.finditer(cmd))
+    if not matches:
+        return cmd
+    for m in matches:
+        if not re.search(r"(?:^|[\n;&|])[ \t]*\Z", cmd[:m.start("w")]):
+            return cmd
+    # the splitter cuts 2>&1 at its &, which the home-folder check reads as a command named 1, so a plain descriptor redirect is left out of the text it reads
+    emptied = re.sub(r"[0-9]*>&[0-9-]+", " ", _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd))
+    rest = emptied.replace('""', " ")
+    if re.search(r"['\"`\\$#]|<<", rest) or _RUNS_STRING.search(rest):
+        return cmd
+    if not all(_is_installed_lane_word(m.group("w"), emptied) for m in matches):
+        return cmd
+    return _LANE_MESSAGE.sub(lambda m: m.group("w") + m.group("mid") + '""', cmd)
 
 
 def _runs_string(cmd):
@@ -6166,6 +6365,13 @@ def _arith_builds_name(cmd):
     names = _non_number_names(t)
     mode = _span_mode(t)
     for ctx in _arith_contexts(t, mode):
+        # 7 Dec 2026, verizon-onboard (guard-refusals ecae307b): the JavaScript arrow function (()=>{ .. })() holds a (( that is no arithmetic. After the (( the text goes on with a
+        # parameter list that closes at once and then =>, ()=> or (a,b)=>: a ) with no ( before it cannot open an arithmetic expression, and => is no operator, so bash reads
+        # this as a syntax error and assigns nothing. Only a context that starts that way is stepped over; any other context of the same text is still read.
+        # Only the plain (( opener gets this step (blind review, 7 Dec): a $(( , $[ , let, subscript, ${v:off} or [[ ]] context that starts this way is still read.
+        if re.match(r"[\w\s,]*\)\s*=>", ctx) and any(
+                t[m.end():m.end() + len(ctx)] == ctx for m in re.finditer(r"(?<![$(])\(\((?!\()", t)):
+            continue
         # the command a substitution runs reads its own words ($d in $(( $(cat $d/x) / 2 ))), not this arithmetic; one of echo or printf prints this text's own pieces, so it stays
         ctx = re.sub(_SUBST_SPAN, lambda sp: " " if _numeric_substitution(sp.group(0), mode) else sp.group(0), ctx)
         if re.search(_SUBST_SPAN, ctx):  # what a command of any other kind prints is evaluated here as arithmetic: it may be a name of this text's pieces, so it counts
@@ -6216,9 +6422,9 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     (OPTION_SETTER, ALIAS_DEFINER; looked at only with wide, on the command text without its data heredoc bodies), a shopt or
     bash -O argument is built at run time, or a variable name is (BUILT_NAME). One budget covers the whole call."""
     # a single-quoted sed substitution script (_SED_SUBSTITUTION: no e or w flag) is sed's text, never a glob word of bash (coop-mine, 4 Dec 2026: sed 's#//.*staging#..#' after a dot-source)
-    cmd = _without_sed_scripts(cmd)
+    cmd = _without_powershell_commands(_without_sed_scripts(cmd))
     bare = re.sub(r"[\"'\\]", "", cmd)
-    decoded = re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
+    decoded =re.sub(r"[\"'\\]", "", gmail_norm(cmd))  # gmail_norm also decodes $'\x64otglob' words
     # an option name spelled around an expansion that is empty (GLOB${e}IGNORE=x, dot${e}glob) is read with every expansion removed too
     # (taken from the raw text, so GLOB"$e"IGNORE is GLOBIGNORE and not the variable $eIGNORE)
     emptied = re.sub(r"[\"'\\]", "", re.sub(r"\$\{[^{}]*\}|\$\w+", "", cmd))
@@ -7332,6 +7538,221 @@ def _resolver_allows(cmd, cwd):
         return False
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------
+# The guard re-scope (Jonathan, 9 Dec 2026: "the guard is always getting in my way of legitimate work I need to do, and we just end up bypassing it ... it's mainly for
+# Coop Work ... fix [it] so that it's not trying to micromanage everything outside of the coop"). In 30 days 343 rule G and 45 rule B refusals were mostly words
+# that merely sat in a command. Outside the co-op's folders rules G and B now refuse only what a command really opens:
+#   G  a file operand that resolves into the mail token's folder (secret_resolve.classify), or a command it cannot read whose raw text names that folder;
+#   B  a reader's file argument (shlex words, not words anywhere in the text) that is a credential file.
+# A command the checks cannot read is allowed and noted in secret-guard.log (a warning, no command text). Inside the co-op folders (the folders list of the private
+# ~/.config/afa/coop-scrubber.json, by the working folder or by a folder the command names), and whenever that list cannot be read, every rule keeps its old strict
+# reading. Rules A, C, D, E, F, P and the Gmail send address are unchanged everywhere.
+
+def _coop_patterns():
+    """The co-op folder patterns of the private scrubber config, or None when they cannot be read (the old strict reading then applies everywhere)."""
+    try:
+        path = os.path.expanduser("~/.config/afa/coop-scrubber.json")
+        with open(path, encoding="utf-8") as fh:
+            folders = json.load(fh).get("folders")
+        if not isinstance(folders, list) or not folders:
+            return None
+        return [f for f in folders if isinstance(f, str) and f.strip()]
+    except Exception:
+        return None
+
+
+def _in_coop_scope(cmd, cwd):
+    """True when the call is co-op work (or when that cannot be told): the working folder is in a co-op folder, or the command names one."""
+    pats = _coop_patterns()
+    if pats is None:
+        return True
+    home = os.path.expanduser("~")
+    expanded = [os.path.expanduser(p) for p in pats]
+    forms = set()
+    for c in (cwd or os.getcwd(),):
+        forms.add(os.path.normpath(c))
+        try:
+            forms.add(os.path.realpath(c))
+        except OSError:
+            pass
+    for form in forms:
+        parts = form.split("/")
+        for i in range(2, len(parts) + 1):
+            anc = "/".join(parts[:i]) or "/"
+            if any(fnmatch.fnmatchcase(anc, p) for p in expanded):
+                return True
+    text = cmd if isinstance(cmd, str) else ""
+    for p in pats:
+        rel = p[2:] if p.startswith("~/") else None
+        if rel is None:
+            rel = os.path.relpath(p, home) if p.startswith(home + "/") else None
+        if rel is None:
+            continue
+        body = re.escape(rel).replace(r"\*", r"[\w.-]*")
+        tail = "" if rel.endswith("*") else r"(?![\w-])"
+        if re.search(r"(?:~|\$HOME|\$\{HOME\}|" + re.escape(home) + r")/" + body + tail, text):
+            return True
+    return False
+
+
+def _scope_warning(what):
+    log_error("secret-guard scope: %s was allowed outside the co-op folders (the call could not be read; no command text kept)" % what)
+
+
+def _names_mail_folder_raw(cmd):
+    """The raw text of an unreadable command names the mail token's folder, spelled out, with a glob, or split into variable parts."""
+    try:
+        mod = _resolve_module()
+        if mod is not None and mod.mentions(cmd, gmail_norm, strict_glob=True):
+            return True
+    except Exception:
+        return True
+    if GMAIL_DIR.search(gmail_norm(cmd)):
+        return True
+    # the config folder named bare, or with a glob or variable after it, beside the words gmail or token (cd ~/.config/afa; cat gmail/token*); a named file of
+    # another kind inside it (~/.config/afa/channel-watch.json) is not the mail folder
+    for m in re.finditer(r"\.config/afa(?![\w.-])(/?)([^\s;&|<>()'\"`]*)", cmd):
+        nxt = m.group(2)
+        if not m.group(1) or nxt == "" or re.search(r"[*?\[{$]", nxt) or nxt.split("/")[0] == "gmail":
+            if re.search(r"gmail|token", cmd, re.I):
+                return True
+    return False
+
+
+def _scoped_gmail_verdict(cmd, cwd, old):
+    """Outside the co-op folders: the old verdict `old` (a non-send rule G refusal) stands only for a proven read or a command that cannot be read and names the folder."""
+    try:
+        mod = _resolve_module()
+        if mod is None or not hasattr(mod, "classify"):
+            return old
+        verdict, _why = mod.classify(cmd, cwd=cwd, home=os.path.expanduser("~"), shadowed=_path_shadows_tool)
+    except Exception:
+        return old
+    if verdict == "clear":
+        return None
+    if verdict == "hit":
+        return old
+    # a web address is text to the shell and opens no local file (file:// is not one of these schemes, so a file URL still counts)
+    if _names_mail_folder_raw(re.sub(r"\b(?:https?|wss?)://[^\s'\"`;|&<>()]+", " ", cmd)):
+        return old
+    _scope_warning("rule G")
+    return None
+
+
+_READ_VERBS = frozenset(("cat", "tac", "head", "tail", "less", "more", "nl", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk", "cut", "sort", "uniq", "wc",
+                         "strings", "xxd", "od", "hexdump", "base64", "jq", "yq", "bat", "diff", "cmp", "paste", "column", "fold", "tee"))
+_PATTERN_FIRST = frozenset(("grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk"))
+_PREFIX_WORDS = frozenset(("sudo", "env", "command", "nohup", "time", "exec", "builtin"))
+_HEREDOC = re.compile(r"<<-?[ \t]*(?:'([A-Za-z_][\w]*)'|\"([A-Za-z_][\w]*)\"|\\?([A-Za-z_][\w]*))")
+
+
+def _drop_heredoc_bodies(text):
+    out, lines, i = [], text.split("\n"), 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        m = _HEREDOC.search(line)
+        i += 1
+        if m:
+            tag = m.group(1) or m.group(2) or m.group(3)
+            while i < len(lines) and lines[i].strip() != tag:
+                i += 1
+            i += 1
+    return "\n".join(out)
+
+
+def _shell_words(text):
+    """The command's words as a shell would split them, one list per simple command (a newline, ; & | ( ) end one). Raises ValueError when a quote does not close."""
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()\n")
+    lex.whitespace_split = True
+    lex.whitespace = " \t\r"
+    segs, cur = [], []
+    for tok in lex:
+        if tok and all(ch in ";&|()\n" for ch in tok):
+            if cur:
+                segs.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def _credential_file_args(words, depth=0):
+    """The label of the first credential file a reader's file argument names in one simple command, else None."""
+    i = 0
+    while i < len(words) and (re.fullmatch(r"[A-Za-z_]\w*=.*", words[i]) or words[i] in _PREFIX_WORDS or words[i].startswith("-") and i > 0 and words[i - 1] in _PREFIX_WORDS):
+        i += 1
+    if i < len(words) and words[i] == "timeout":
+        i += 2
+    if i >= len(words):
+        return None
+    verb = os.path.basename(words[i])
+    args = words[i + 1:]
+    if verb in ("bash", "sh", "zsh", "dash") and depth < 2 and "-c" in args:
+        k = args.index("-c")
+        if k + 1 < len(args):
+            try:
+                for seg in _shell_words(args[k + 1]):
+                    hit = _credential_file_args(seg, depth + 1)
+                    if hit:
+                        return hit
+            except ValueError:
+                return None
+        return None
+    # an input redirect names a file the command reads, whatever the command is (the redirect operator itself was split off as its own word by the caller)
+    if verb == "git" and args and args[0] in ("show", "diff", "cat-file", "blame"):
+        for a in args[1:]:
+            if not a.startswith("-") and sensitive_in(a):
+                return sensitive_in(a)
+        return None
+    if verb not in _READ_VERBS:
+        return None
+    skip_pattern = verb in _PATTERN_FIRST and not any(a in ("-e", "-f", "--regexp", "--file") or a.startswith("--regexp=") or a.startswith("--file=") for a in args)
+    for a in args:
+        if a.startswith("-") and a != "-":
+            continue
+        if skip_pattern:
+            skip_pattern = False
+            continue
+        label = sensitive_in(a)
+        if label:
+            return label
+    return None
+
+
+_INTERPRETER = re.compile(r"(?<![\w./-])(?:python[\d.]*|node|ruby|perl)(?![\w-])")
+_FILE_READ_CALL = re.compile(r"\b(?:open|readFile|readFileSync|read_text|read_bytes|File\.read|IO\.read)\s*\(")
+_STRING_LITERAL = re.compile(r"""(['"])((?:(?!\1)[^\n])+?)\1""")
+
+
+def _scoped_credential_read(cmd):
+    """Outside the co-op folders, rule B's refusal stands only when a reader's file argument is a credential file. A command with a quote that does not close cannot be
+    read: allowed with a warning."""
+    try:
+        text = _drop_heredoc_bodies(cmd)
+        # an input redirect (cat < .env, wc -l <.env) is a read of that file by any command
+        for m in re.finditer(r"(?<![<\w])<[ \t]*([^\s;&|<>()'\"]+)", text):
+            label = sensitive_in(m.group(1))
+            if label:
+                return label
+        for seg in _shell_words(text):
+            label = _credential_file_args(seg)
+            if label:
+                return label
+        # a program run by an interpreter (a heredoc or -c text) that opens a credential file named as a string in its own text is a read of that file too
+        if _INTERPRETER.search(cmd) and _FILE_READ_CALL.search(cmd):
+            for m in _STRING_LITERAL.finditer(cmd):
+                label = sensitive_in(m.group(2))
+                if label:
+                    return label
+    except ValueError:
+        _scope_warning("rule B")
+        return None
+    return None
+
+
 def evaluate(payload):
     """Return (rule, reason) to block, or None to allow."""
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_input", {}), dict):
@@ -7348,8 +7769,18 @@ def evaluate(payload):
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
         g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
+        if g and g != "send":
+            # 7 Dec 2026, hub refusal 9da78c21: the double-quoted message of the installed lane.sh --send NAME "text" is typed into another session and read by no shell here, so the
+            # words in it (tmux, read, a \$) are not commands. The refusal is judged again with each such message emptied; every other word of the command still counts, and a
+            # "send" verdict above never gets this second look.
+            blanked = _without_lane_messages(cmd)
+            if blanked != cmd and not gmail_credential_use(_blank_plain_date(blanked), payload.get("cwd")):
+                g = None
         if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
+        coop = _in_coop_scope(cmd, payload.get("cwd"))
+        if g and g != "send" and not coop:
+            g = _scoped_gmail_verdict(cmd, payload.get("cwd"), g)  # the guard re-scope: outside the co-op, only a proven read (or an unreadable call that names the folder)
         if g == "send":
             return "G", ("secret-guard: rule G, this command names a Gmail send address. The mail tool makes drafts and never "
                          "sends; the owner sends from Gmail's own page.")
@@ -7357,8 +7788,10 @@ def evaluate(payload):
             return "G", ("secret-guard: rule G, this would read or copy the mail token's folder. That token can send mail. "
                          "Use python3 ~/.claude/scripts/gmail_api.py, or inspect a file with redact_view.py.")
         p = prints_sensitive(cmd)
+        if p and not coop:
+            p = _scoped_credential_read(cmd)  # the guard re-scope: outside the co-op, only a reader's real credential-file argument
         if p:
-            return "B", ("secret-guard: this would print a credential-bearing file (%s). %s" % (p, HINT))
+            return "B",("secret-guard: this would print a credential-bearing file (%s). %s" % (p, HINT))
         for f in reader_targets(cmd, payload.get("cwd")):
             where = secret_in_file(f)
             if where:

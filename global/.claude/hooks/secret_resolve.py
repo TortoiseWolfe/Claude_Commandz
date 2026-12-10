@@ -30,6 +30,10 @@ class Bail(Exception):
     """Something the module cannot read with certainty: no proof, the old rules decide."""
 
 
+class Hit(Bail):
+    """A file operand really resolves into the mail token's folder: a proven read, not a doubt (classify() tells the two apart)."""
+
+
 class _Unknown:
     def __repr__(self):
         return "UNKNOWN"
@@ -481,8 +485,9 @@ _FORBIDDEN_ENV = re.compile(
 
 class GmailJudge:
     """What counts as a hit: the mail token's folder (secret-guard's rule G). The default judge; its behaviour is the module's behaviour before judges existed."""
-    def __init__(self, home):
+    def __init__(self, home, normalize=None):
         self.home_text = home
+        self.normalize = normalize
         self.folder = os.path.realpath(os.path.join(home, ".config", "afa", "gmail"))
         self.marker = self.folder  # the path a glob that could reach the folder is read as landing on; hit() flags it
 
@@ -517,7 +522,7 @@ class GmailJudge:
 
     def names(self, text):
         """True when the text names the folder or spells it with a glob anywhere (see mentions())."""
-        return mentions(text)
+        return mentions(text, self.normalize)
 
 
 class WallJudge:
@@ -641,7 +646,7 @@ class Ctx:
         except (OSError, ValueError):
             real = os.path.normpath(path)  # a name the system cannot resolve (too long) is not the folder
         if self.hit(real, recursive):
-            raise Bail("%s resolves into or above the mail token's folder: %s" % (why or "a word", _short(real)))
+            raise Hit("%s resolves into or above the mail token's folder: %s" % (why or "a word", _short(real)))
         return real
 
     def abs(self, p):
@@ -1587,15 +1592,15 @@ _FOLDER_SEGS = (".config", "afa", "gmail", None)  # None: anything inside the fo
 _TOKEN_SPLIT = re.compile(r"[\s;|&<>()'\"`=,:{}]+")
 
 
-def _seg_matches(pattern, name):
+def _seg_matches(pattern, name, strict=False):
     if name is None:
         return True
-    if "[" in pattern:
+    if "[" in pattern and not strict:
         return True  # a bracket expression (even a broken one) is read as matching anything
-    return fnmatch.fnmatchcase(name, pattern)
+    return fnmatch.fnmatchcase(name, pattern)  # strict: a bracket expression matches only what the shell's glob would (python code like d[x][y/z] is not a glob)
 
 
-def _glob_spelled(text):
+def _glob_spelled(text, strict=False):
     """True when a word in the text, read as a glob, could spell two folder names in a row of ~/.config/afa/gmail/<anything> (g*/t*, .?onfig/a?a)."""
     for tok in _TOKEN_SPLIT.split(text):
         if not tok or not re.search(r"[*?\[]", tok):
@@ -1603,17 +1608,23 @@ def _glob_spelled(text):
         segs = [s for s in tok.split("/") if s not in ("", ".", "~", "$HOME", "${HOME}")]
         for i in range(len(segs) - 1):
             for j in range(len(_FOLDER_SEGS) - 1):
-                if _seg_matches(segs[i], _FOLDER_SEGS[j]) and _seg_matches(segs[i + 1], _FOLDER_SEGS[j + 1]):
+                if _seg_matches(segs[i], _FOLDER_SEGS[j], strict) and _seg_matches(segs[i + 1], _FOLDER_SEGS[j + 1], strict):
                     return True
     return False
 
 
-def mentions(text):
+def mentions(text, normalize=None, strict_glob=False):
     """True when the text names the mail token's folder or spells it with a glob, anywhere: a word, a comment, a here-document body. The old rules refuse such text
     even as data (it can be stored in a file, or fed to a shell, by a later call), so the proof is never given for it. Quote- and backslash-split spellings are
-    read as the word they make."""
+    read as the word they make, and so is the text after the guard's own normalising (the optional callable)."""
     variants = {text, re.sub(r"[\\'\"`]", "", text)}
-    return any(NAME_MENTION.search(v) or _glob_spelled(v) for v in variants)
+    if normalize is not None:
+        try:
+            n = normalize(text)
+            variants.update({n, re.sub(r"[\\'\"`]", "", n)})
+        except Exception:
+            return True
+    return any(NAME_MENTION.search(v) or _glob_spelled(v, strict_glob) for v in variants)
 
 
 def _blank(text, spans):
@@ -1624,7 +1635,39 @@ def _blank(text, spans):
     return "".join(chars)
 
 
-def allow_proof(cmd, cwd=None, home=None, shadowed=None, judge=None):
+def classify(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=None):
+    """The guard re-scope's three-way reading (Jonathan, 9 Dec 2026): ("clear", why) when every file operand was resolved and none is the folder (text that only
+    names the folder is data); ("hit", why) when a file operand really lands in the folder; ("unreadable", why) when the module cannot read the command with
+    certainty. allow_proof() stays the strict yes/no."""
+    try:
+        if not isinstance(cmd, str) or not cmd.strip():
+            return "unreadable", "no command"
+        if len(cmd) > MAX_LEN:
+            return "unreadable", "command too long to read"
+        home = home or os.environ.get("HOME") or os.path.expanduser("~")
+        if judge is None:
+            judge = GmailJudge(home, normalize)
+        ctx = Ctx(home, cwd, shadowed, judge)
+        cmds = parse(cmd)
+        if not cmds:
+            return "unreadable", "nothing to read"
+        _analyze(cmds, ctx)
+        _check_scripts(ctx)
+        if shadowed is not None:
+            if ctx.names and shadowed(set(ctx.names)):
+                return "unreadable", "a command name stands behind another one on PATH"
+            if ctx.heredoc and shadowed(None):
+                return "unreadable", "a storing tool's name stands behind another one on PATH, so a here-document body may be run"
+        return "clear", "checked %d commands and %d paths; none opens the mail token's folder" % (ctx.count, ctx.paths)
+    except Hit as e:
+        return "hit", str(e)
+    except Bail as e:
+        return "unreadable", str(e)
+    except Exception as e:
+        return "unreadable", "internal error: %s" % type(e).__name__
+
+
+def allow_proof(cmd, cwd=None, home=None, shadowed=None, normalize=None, judge=None):
     """(True, reason) when every simple command is known and every file word resolves outside the mail token's folder; else (False, why).
     judge: what counts as a hit (default GmailJudge: the mail token's folder). The no-AI wall passes its own."""
     try:
@@ -1634,7 +1677,7 @@ def allow_proof(cmd, cwd=None, home=None, shadowed=None, judge=None):
             return False, "command too long to read"
         home = home or os.environ.get("HOME") or os.path.expanduser("~")
         if judge is None:
-            judge = GmailJudge(home)
+            judge = GmailJudge(home, normalize)
         ctx = Ctx(home, cwd, shadowed, judge)
         cmds = parse(cmd)
         if not cmds:

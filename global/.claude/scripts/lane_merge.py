@@ -14,7 +14,7 @@ It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   3. merge_gate.py does not say GREEN, 4. the CI (continuous integration, the automatic checks) logs show any skipped,
   deselected, expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
   test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a log cannot be fetched, or a job whose
-  log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, or the "pytest" roll-up when "pytest suite" and "pytest leak" both show a test summary),
+  log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, or a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary),
   5. the diff touches a database migration or a deploy step, or anything under .github/ (a change to the CI itself can make
   its own checks pass); old names count too, so a renamed or deleted file is seen, 6. the branch moved while it was checked,
   7. gh itself will not merge (branch protection that needs a review ends here).
@@ -196,10 +196,35 @@ PA11Y_URL = re.compile(r"^\s*> \S+ - (\d+) errors?\s*$")
 # no summary refuses, because a test job that ran nothing looks the same as a lint job. Compared in lower case, whole name.
 QUIET_JOBS = frozenset({"gitleaks", "email-guard", "shell"})
 
-# A roll-up job runs no tests: it only checks that the jobs it needs ended in success (scripts-tests.yml's "pytest" checks
-# "pytest suite" and "pytest leak"). It may be quiet only when every job it rolls up showed a test summary in this same
-# pull request, so a lone job named "pytest" that ran nothing is still refused. Lower-case names, whole name.
-ROLLUP_JOBS = {"pytest": ("pytest suite", "pytest leak")}
+# A roll-up (gate) job runs no tests: it only checks that the jobs it needs ended in success, and prints one line such as
+# "pytest suite: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
+# line, every result on it is success, and every job it names showed a test summary in this same pull request. A lone job
+# that ran nothing, or one that names a job with no summary, is still refused. Any job name may roll up; the names come from the
+# log line, in lower case, never from a list here.
+ROLLUP_PAIR = r"[A-Za-z0-9][A-Za-z0-9 ._()/-]*: [a-z]+"
+ROLLUP_LINE = re.compile(r"^%s(?:; %s)*$" % (ROLLUP_PAIR, ROLLUP_PAIR))
+
+
+ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def rollup_names(text):
+    """The job names a roll-up log line lists, or None when the log has no such line or a result on it is not success.
+    Only the gate's own printed line counts: not an indented line, and not a line whose names are environment variables. A gate log
+    starts with its `env:` block ("  SUITE_RESULT: success"), which has the same shape and is not a job name (issue 103)."""
+    for raw in text.splitlines():
+        cleaned = clean_line(raw)
+        if cleaned[:1].isspace():
+            continue
+        line = cleaned.strip()
+        if not ROLLUP_LINE.match(line):
+            continue
+        pairs = [part.rsplit(": ", 1) for part in line.split("; ")]
+        if any(ENV_KEY.match(name.strip()) for name, _ in pairs):
+            continue
+        if all(result == "success" for _, result in pairs):
+            return [name.strip().lower() for name, _ in pairs]
+    return None
 
 
 def clean_line(raw):
@@ -297,10 +322,13 @@ def check_logs(repo, pr):
     jobs = 0
     unreadable = []
     quiet = []
+    quiet_logs = []  # (name, log) per quiet job, so two jobs with one name never share a log
     summarized = set()
+    name_count = {}  # how many checks carry each lower-case name; a roll-up may name only a job that is the one job of its name
     ran = False
     for item in pr.get("statusCheckRollup") or []:
         name = merge_gate.name_of(item)
+        name_count[name.strip().lower()] = name_count.get(name.strip().lower(), 0) + 1
         m = JOB_URL.search(item.get("detailsUrl") or "") if item.get("__typename") != "StatusContext" else None
         if not m:
             unreadable.append(name)
@@ -319,13 +347,17 @@ def check_logs(repo, pr):
             summarized.add(name.strip().lower())
         else:
             quiet.append(name)
+            quiet_logs.append((name, out))
     if not ran:
         refuse("could not find a test summary in the CI logs, so zero skips is not proven; the hub checks this one")
-    def rolls_up(name):
-        parts = ROLLUP_JOBS.get(name.strip().lower())
-        return bool(parts) and all(part in summarized for part in parts)
 
-    unknown = [name for name in quiet if name.strip().lower() not in QUIET_JOBS and not rolls_up(name)]
+    def rolls_up(log, own_name):
+        parts = rollup_names(log)
+        return (bool(parts) and own_name.strip().lower() not in parts
+                and all(part in summarized and name_count.get(part) == 1 for part in parts))
+
+    unknown = [name for name, log in quiet_logs
+               if name.strip().lower() not in QUIET_JOBS and not rolls_up(log, name)]
     if unknown:
         refuse("job %r is green but its log shows no test summary, and it is not a known non-test job (%s); it may be a test "
                "job that ran nothing, so zero skips is not proven; the hub checks this one"

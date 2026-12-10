@@ -1,0 +1,220 @@
+"""Tests for lane_board_about.py: made-up lanes, a made-up home, a fake git and a fake Gmail lister only."""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS))
+import lane_board_about as a  # noqa: E402
+import tmpdirs  # noqa: E402
+
+
+def flat(segs):
+    return "".join(s[0] for s in segs)
+
+
+def links(segs):
+    return {s[0]: s[1] for s in segs if len(s) > 1}
+
+
+class LinkifyTest(unittest.TestCase):
+    def test_text_survives_whole(self):
+        text = "Opened PR 85 and issue #134, see https://example.com/x. Draft r1880295012243619665 and 1a25c87d0a70281f."
+        self.assertEqual(flat(a.linkify(text, "Own/Repo")), text)
+
+    def test_pull_request_and_issue_numbers_use_the_lane_repo(self):
+        got = links(a.linkify("PR 85, pull request 7, issue 134 and #9", "Own/Repo"))
+        self.assertEqual(got["PR 85"], "https://github.com/Own/Repo/pull/85")
+        self.assertEqual(got["pull request 7"], "https://github.com/Own/Repo/pull/7")
+        self.assertEqual(got["issue 134"], "https://github.com/Own/Repo/issues/134")
+        self.assertEqual(got["#9"], "https://github.com/Own/Repo/issues/9")
+
+    def test_no_repo_means_no_guessed_link(self):
+        self.assertEqual(links(a.linkify("PR 85", "")), {})
+
+    def test_address_loses_its_trailing_full_stop(self):
+        segs = a.linkify("see https://github.com/Own/Repo/pull/85.", "")
+        self.assertEqual(links(segs), {"https://github.com/Own/Repo/pull/85": "https://github.com/Own/Repo/pull/85"})
+        self.assertEqual(flat(segs), "see https://github.com/Own/Repo/pull/85.")
+
+    def test_number_inside_an_address_is_not_linked_twice(self):
+        segs = a.linkify("https://github.com/Own/Repo/pull/85", "Own/Repo")
+        self.assertEqual(len([s for s in segs if len(s) > 1]), 1)
+
+    def test_gmail_ids(self):
+        got = links(a.linkify("message 1a25c87d0a70281f and draft r1880295012243619665", "", {"r1880295012243619665": "1a25cd3063213b27"}))
+        self.assertEqual(got["1a25c87d0a70281f"], "https://mail.google.com/mail/u/0/#all/1a25c87d0a70281f")
+        self.assertEqual(got["r1880295012243619665"], "https://mail.google.com/mail/u/0/#all/1a25cd3063213b27")
+
+    def test_unknown_draft_opens_the_drafts_folder(self):
+        got = links(a.linkify("r1880295012243619665", ""))
+        self.assertEqual(got["r1880295012243619665"], "https://mail.google.com/mail/u/0/#drafts")
+
+    def test_deck_card_is_plain_text_until_an_address_is_given(self):
+        self.assertEqual(links(a.linkify("card 113", "")), {})
+        self.assertEqual(links(a.linkify("card 113", "", deck="https://deck.example/card/{id}"))["card 113"], "https://deck.example/card/113")
+
+    def test_deck_board_and_card_form_uses_both_numbers(self):
+        deck = "https://deck.example/board/{board}/card/{id}"
+        self.assertEqual(links(a.linkify("see b2/208 now", "", deck=deck))["b2/208"], "https://deck.example/board/2/card/208")
+        # a bare card number names no board, so it is not guessed
+        self.assertEqual(links(a.linkify("card 208", "", deck=deck)), {})
+        # a path segment is not a card
+        self.assertEqual(links(a.linkify("/x/b2/208", "", deck=deck)), {})
+
+    def test_a_served_screenshot_path_becomes_its_copy(self):
+        p = "/tmp/claude-1000/x/shot.png"
+        self.assertEqual(links(a.linkify("see " + p, "", files={p: "data/files/l/shot.png"}))[p], "data/files/l/shot.png")
+        self.assertEqual(links(a.linkify("see " + p, "")), {})
+
+
+class ReadingTest(unittest.TestCase):
+    def test_title_drops_the_lane_prefix(self):
+        self.assertEqual(a.purpose("# Lane fleet-finish: finish the review\n\nbody"), "finish the review")
+        self.assertEqual(a.purpose("\nPlain first line\n"), "Plain first line")
+        self.assertEqual(a.purpose(""), "")
+
+    def test_doing_is_the_last_doing_line(self):
+        self.assertEqual(a.doing("- Doing: first\nnoise\n- **Doing:** second one\n"), "second one")
+        self.assertEqual(a.doing("nothing here"), "")
+
+    def test_hands_is_the_first_sentence_under_the_proof_heading(self):
+        text = "# t\n## Limits\n- x\n## Proof for DONE\nPer item: the PR link. Then more.\n\n## Other\nno"
+        self.assertEqual(a.hands(text), "Per item: the PR link.")
+        self.assertEqual(a.hands("# t\nbody"), "")
+
+    def test_owner_repo_from_origin(self):
+        d = tmpdirs.fresh_dir(self)
+        run = lambda argv: SimpleNamespace(stdout="git@github.com:Own/Repo.git\n")  # noqa: E731
+        self.assertEqual(a.owner_repo(d, run), "Own/Repo")
+        run = lambda argv: SimpleNamespace(stdout="https://example.com/x/y\n")  # noqa: E731
+        self.assertEqual(a.owner_repo(d, run), "")
+        self.assertEqual(a.owner_repo("/no/such/folder", run), "")
+
+
+class BuildTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        os.environ["LANE_BOARD_HOME"] = str(self.root)
+        self.addCleanup(lambda: os.environ.pop("LANE_BOARD_HOME", None))
+        self.addCleanup(self.tmp.cleanup)
+        lanes = self.root / ".claude" / "state" / "lanes"
+        self.folder = lanes / "2026-12-09-demo"
+        self.folder.mkdir(parents=True)
+        shot = self.folder / "shot.png"
+        shot.write_bytes(b"\x89PNG\r\n\x1a\n fake")
+        (self.folder / "prompt.md").write_text("# Lane demo: tidy the demo repo\n\n## Proof\nA merged PR link. More.\n")
+        (self.folder / "status.md").write_text("- Doing: running the tests\n")
+        (self.folder / "report.md").write_text("WORKING | PR 85 open, see %s\n" % shot)
+        repo = self.root / "repos" / "demo"
+        repo.mkdir(parents=True)
+        (lanes / "index.tsv").write_text("\t".join(["2026-12-09", "demo", str(repo), "sonnet", "-", str(self.folder / "prompt.md"),
+                                                     str(self.folder / "report.md")]) + "\n")
+        self.web = self.root / "web"
+        self.now = time.time()
+        self.model = {"lanes": [
+            {"name": "demo", "group": "working", "report_line1": "WORKING | PR 85 open, see %s" % shot, "report_time": self.now - 60},
+            {"name": "old", "group": "done", "report_line1": "DONE | x", "report_time": self.now - 30 * 86400},
+        ]}
+        self.git = lambda argv: SimpleNamespace(stdout="https://github.com/Own/Repo.git\n")
+        self.mail = lambda argv: SimpleNamespace(returncode=1, stdout="")
+
+    def test_working_lane_says_what_it_is_for_and_is_doing(self):
+        out = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)
+        self.assertEqual(sorted(out), ["demo"])  # the 30-day-old done lane is not described
+        d = out["demo"]
+        self.assertEqual(d["for"], "tidy the demo repo")
+        self.assertEqual(d["now"], "running the tests")
+        self.assertEqual(d["hands"], "A merged PR link.")
+        self.assertEqual(d["repo_full"], "Own/Repo")
+        self.assertEqual(links(d["line1"])["PR 85"], "https://github.com/Own/Repo/pull/85")
+
+    def test_without_a_doing_line_the_title_stands_in_and_without_both_it_says_so(self):
+        (self.folder / "status.md").unlink()
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["now"], "tidy the demo repo")
+        (self.folder / "prompt.md").unlink()
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual((d["for"], d["now"], d["hands"]), ("does not say", "does not say", "does not say"))
+
+    def test_report_and_screenshot_are_copied_for_the_page_to_serve(self):
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["report"], "data/files/demo/report.md")
+        self.assertTrue((self.web / "files" / "demo" / "report.md").is_file())
+        self.assertEqual(d["files"], [{"name": "shot.png", "url": "data/files/demo/shot.png"}])
+        self.assertTrue((self.web / "files" / "demo" / "shot.png").is_file())
+        self.assertIn("data/files/demo/shot.png", links(d["line1"]).values())
+
+    def test_a_path_outside_the_allowed_folders_is_not_copied(self):
+        outside = Path(tmpdirs.fresh_dir(self)) / "secret.png"
+        outside.write_bytes(b"x")
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % outside)
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
+        self.assertFalse((self.web / "files" / "demo" / "secret.png").exists())
+
+    def test_a_symlink_named_like_an_image_is_never_followed(self):
+        target = self.root / ".claude" / "state" / "private-notes.html"
+        target.write_text("<script>steal()</script>")
+        link = self.folder / "innocent.png"
+        link.symlink_to(target)
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % link)
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
+        self.assertEqual(list((self.web / "files" / "demo").glob("*.html")), [])
+        self.assertFalse((self.web / "files" / "demo" / "innocent.png").exists())
+
+    def test_a_file_named_like_an_image_but_not_one_is_not_copied(self):
+        fake = self.folder / "page.png"
+        fake.write_text("<html><script>x()</script></html>")
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % fake)
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
+
+    def test_a_folder_on_the_path_that_is_a_symlink_is_refused(self):
+        real = self.root / "elsewhere"
+        real.mkdir()
+        (real / "x.png").write_bytes(b"\x89PNG\r\n\x1a\n z")
+        (self.folder / "pics").symlink_to(real)
+        (self.folder / "report.md").write_text("WORKING | see %s\n" % (self.folder / "pics" / "x.png"))
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertEqual(d["files"], [])
+
+    def test_copies_of_lanes_no_longer_described_are_removed(self):
+        stale = self.web / "files" / "gone"
+        stale.mkdir(parents=True)
+        (stale / "report.md").write_text("x")
+        a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)
+        self.assertFalse(stale.exists())
+
+    def test_draft_ids_are_looked_up_once_and_only_ids_are_kept(self):
+        calls = []
+
+        def mail(argv):
+            calls.append(argv)
+            return SimpleNamespace(returncode=0, stdout="r1880295012243619665\t1a25cd3063213b27\tsomeone@example.com\tA subject\n")
+        self.model["lanes"][0]["report_line1"] = "READY | draft r1880295012243619665"
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=mail)["demo"]
+        self.assertEqual(links(d["line1"])["r1880295012243619665"], "https://mail.google.com/mail/u/0/#all/1a25cd3063213b27")
+        a.build(self.model, self.web, self.root, now=self.now + 5, git=self.git, mail=mail)
+        self.assertEqual(len(calls), 1)
+        cache = (self.root / ".claude" / "state" / "lane-board" / "gmail-drafts.json").read_text()
+        self.assertNotIn("example.com", cache)
+        self.assertNotIn("subject", cache)
+
+    def test_write_makes_about_json(self):
+        (self.root / ".claude" / "state" / "lane-board").mkdir(parents=True)
+        (self.root / ".claude" / "state" / "lane-board" / "model.json").write_text(json.dumps(self.model))
+        self.assertEqual(a.write(root=self.root, nextinfo={}), 1)
+        data = json.loads((self.root / ".claude" / "state" / "lane-board" / "web" / "about.json").read_text())
+        self.assertIn("demo", data["lanes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

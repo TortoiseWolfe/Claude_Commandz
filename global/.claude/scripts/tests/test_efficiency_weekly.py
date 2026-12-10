@@ -202,7 +202,7 @@ class FakeRp:
         windows = list(self._windows or [])
         started = Path(self.state) / "lane-args"
         if started.exists() and self._windows != []:  # a lane that started has its window up (windows=[] plays a lane that never gets one)
-            windows.append(started.read_text().split()[1])
+            windows.append(started.read_text().split()[4])
         return windows
 
     def shorten(self, why, room):
@@ -283,8 +283,9 @@ class Run(unittest.TestCase):
         labelled = [c for c in self.gh_calls if c[:2] == ["issue", "edit"]]
         self.assertTrue(any(c[2] == "93" for c in labelled))  # a seed issue without the label gets it
         args = (Path(self.state) / "lane-args").read_text().split()
-        self.assertEqual(args[1], "efficiency-weekly")
-        self.assertEqual(args[3], "haiku")
+        self.assertEqual(args[1:4], ["--claude-because", "needs", "gh"])  # lane.sh refuses a Claude lane in his own repo without a reason
+        self.assertEqual(args[4], "efficiency-weekly")
+        self.assertEqual(args[6], "haiku")
         lane_dir = Path(self.state) / "lanes/2026-12-09-efficiency-weekly"
         self.assertTrue((lane_dir / "digest.md").exists())
         prompt = (lane_dir / "prompt.md").read_text()
@@ -324,7 +325,7 @@ class Run(unittest.TestCase):
     def test_last_weeks_window_still_open_gives_a_dated_name(self):
         code, fake = self.go(windows=["efficiency-weekly"])
         args = (Path(self.state) / "lane-args").read_text().split()
-        self.assertEqual(args[1], "efficiency-weekly-1209")
+        self.assertEqual(args[4], "efficiency-weekly-1209")
 
     def test_a_dry_run_writes_nothing_and_changes_nothing(self):
         code, fake = self.go(dry=True)
@@ -425,9 +426,12 @@ class GuardReview(unittest.TestCase):
         os.environ["EFFICIENCY_WEEKLY_COOP_CASES"] = str(coop)
         data = ew.guard_data(NOW, dry=False)
         refusal = next(row for row in data["rows"] if row.get("guard") == "secret-guard" and row["event"] == "refusal")
-        ew.guard_log_module().mark_refusal(refusal["id"], cost="none")
-        other = ew.guard_log_module().record("docker-first-guard", "docker-first", "Bash", "npm test --reporter dots", "/work/project")
-        ew.guard_log_module().mark_refusal(other, cost="none")
+        # stamp these rows before the fixed NOW; the real clock puts them after it from NOW's day on
+        earlier = iso(NOW - 3600)
+        ew.guard_log_module().mark_refusal(refusal["id"], cost="none", timestamp=earlier)
+        other = ew.guard_log_module().record("docker-first-guard", "docker-first", "Bash", "npm test --reporter dots",
+                                             "/work/project", timestamp=earlier)
+        ew.guard_log_module().mark_refusal(other, cost="none", timestamp=earlier)
         data = ew.guard_data(NOW, dry=False)
         digest = ew.build_digest("2026-12-09", NOW, [], {}, ew.spend_row("k", NOW, {}, None), None, [], data)
         # a guard that refuses commands carrying private text never puts the command or folder in the digest

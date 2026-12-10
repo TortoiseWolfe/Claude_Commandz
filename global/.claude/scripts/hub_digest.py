@@ -523,6 +523,31 @@ def budget_headline(report_text):
     return f"{wk}: used {used}, burn {burn or '?'}, projected {proj or '?'} (24 h rate)"
 
 
+def parse_budget(line):
+    """Parse only the compact shapes emitted by budget_headline, optionally wrapped as stale by budget_line."""
+    text = (line or "").strip()
+    text = re.sub(r"^STALE \(written [^)]*\):\s*", "", text)
+    m = re.fullmatch(
+        r"(?:(?P<week>Week resets .+?): )?used (?P<used>\d+(?:\.\d+)?)%, "
+        r"burn (?P<burn>\d+(?:\.\d+)?% per day|\?), "
+        r"projected (?P<projected>\d+(?:\.\d+)?%|\?) \(24 h rate\)",
+        text,
+    )
+    if not m:
+        return None
+
+    def percent(value):
+        return float(value[:-1]) if value and value != "?" else None
+
+    week = m.group("week")
+    return {
+        "used": float(m.group("used")),
+        "burn_per_day": percent(m.group("burn").removesuffix(" per day")),
+        "projected": percent(m.group("projected")),
+        "resets": week.removeprefix("Week resets ") if week else None,
+    }
+
+
 STALE_BUDGET = "STALE"
 
 
@@ -896,10 +921,10 @@ def hub_spend_line(hub):
     return "- Hub (started in ~/repos, not a lane): " + "; ".join(parts)
 
 
-def spend_section(spend):
+def spend_section(spend, top=SPEND_TOP):
     """The hub's own spend, then the top lanes by API-equivalent spend today (lane_spend.py --json). 21 Oct: $303 went in one day, $85
     of it on one mail lane, unseen. spend: the parsed JSON, a string (why it is unavailable), or None (not measured)."""
-    title = f"Spend today (API-equivalent; the hub, then top {SPEND_TOP} lanes; a lane past $25 wakes the hub)"
+    title = f"Spend today (API-equivalent; the hub, then top {top} lanes; a lane past $25 wakes the hub)"
     if isinstance(spend, str):
         return (title, [f"- unavailable: {one_line(spend, 200)}"])
     if not isinstance(spend, dict):
@@ -908,7 +933,7 @@ def spend_section(spend):
     hub_line = hub_spend_line(spend.get("hub"))
     lines = [hub_line] if hub_line else []
     lines += [f"- {l['name']}: ${l['usd']:.0f} ({'+'.join(sorted(l.get('families') or {}, key=lambda k: -l['families'][k]))})"
-              for l in lanes[:SPEND_TOP]]
+              for l in lanes[:top]]
     lines.append(f"- all lanes and the hub together: ${spend.get('total', 0):.0f}")
     return (title, lines)
 
@@ -1087,7 +1112,8 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
     DECK_TITLE_KEPT characters here, and the page shows it as data in quotes, never as an instruction."""
     script = script or str(HOME / ".claude/scripts/deck_board.py")
     try:
-        r = subprocess.run([sys.executable, script, "--env", os.path.expanduser(env), "--prefix", "NEXTCLOUD_PROD", "--board", str(board)],
+        r = subprocess.run([sys.executable, script, "--env", os.path.expanduser(env), "--prefix", "NEXTCLOUD_PROD",
+                            "--board", str(board), "--punch"],
                            capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, type(exc).__name__, {}, {}
@@ -1100,15 +1126,32 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
             tail = (r.stderr or "").strip().splitlines()
             why = tail[-1] if tail else "no answer"
         return None, one_line(re.sub(r"[^\x20-\x7e]", " ", scrub(why)).strip(), DECK_REASON_LIMIT), {}, {}
-    ids, dues, meta, closed_stack, stack = [], {}, {}, False, ""
+    ids, dues, meta, closed_stack, stack, current_id = [], {}, {}, False, "", None
     for line in lines[1:]:
+        if line.startswith("    punch: ") and current_id in meta:
+            value = line[len("    punch: "):]
+            if value == "none":
+                meta[current_id]["punch"] = []
+            else:
+                punch = re.fullmatch(r"\[([ xX])\]\s*([^:]{1,40}):\s*(.*)", value)
+                if punch:
+                    meta[current_id].setdefault("punch", []).append({
+                        "owner": plain_title(punch.group(2).strip(), 40),
+                        "text": plain_title(punch.group(3).strip(), 160),
+                        "done": punch.group(1).lower() == "x",
+                    })
+            continue
         h = DECK_STACK_LINE.match(line)
         if h:
             closed_stack = bool(h.group(2) or DECK_DONE_STACK.match(h.group(1)))
             stack = h.group(1)
+            current_id = None
             continue
         m = DECK_CARD_LINE.match(line)
-        if not m or closed_stack:
+        if not m:
+            continue
+        current_id = None
+        if closed_stack:
             continue
         # "- #id title | by owner | to users | labels | due D | changed D[ | done]": read the fields from the right, so a title holding " | " cannot pose as one
         tail = line.split(" | ")
@@ -1122,6 +1165,7 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
             continue
         if DECK_USER.lower() in [u.strip().lower() for u in users[3:].split(",")]:
             ids.append(int(m.group(1)))
+            current_id = int(m.group(1))
             day = tail[-2][4:] if tail[-2].startswith("due ") else ""   # "due 2026-10-31" or "due -"
             if DECK_DUE_DAY.match(day):
                 dues[int(m.group(1))] = day
@@ -1133,7 +1177,8 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
     return sorted(set(ids)), None, dues, meta
 
 
-def deck_cards(now_ts, cache=None, reader=deck_read_dues, ttl=DECK_TTL, dues=None, meta=None):
+def deck_cards(now_ts, cache=None, reader=deck_read_dues, ttl=DECK_TTL, dues=None, meta=None,
+               cache_only=False, include_stale=False, board_ids=None):
     """-> ({board: [card ids]}, [failure lines]); when a dict is passed as dues it is filled with {card id: 'YYYY-MM-DD' due day}, and a dict passed as meta with {card id: {title, stack, changed}} (empty for an entry cached before meta was kept).
     A reader may return (ids, why) or (ids, why, dues). Each board is read at most once an hour (the cache keeps the last good read per board);
     a board whose read fails gets a failure line and is left out of the counts, never a silent gap."""
@@ -1145,16 +1190,22 @@ def deck_cards(now_ts, cache=None, reader=deck_read_dues, ttl=DECK_TTL, dues=Non
     if not isinstance(saved, dict):
         saved = {}
     boards, fails, dirty = {}, [], False
-    for b in DECK_BOARDS:
+    for b in (tuple(board_ids) if board_ids is not None else DECK_BOARDS):
         ent = saved.get(str(b))
-        if isinstance(ent, dict) and isinstance(ent.get("t"), (int, float)) and isinstance(ent.get("ids"), list) \
+        structurally_valid = isinstance(ent, dict) and isinstance(ent.get("t"), (int, float)) and isinstance(ent.get("ids"), list) \
                 and isinstance(ent.get("due"), dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in ent["due"].items()) \
-                and 0 <= now_ts - ent["t"] < ttl and all(isinstance(i, int) for i in ent["ids"]):   # an entry saved before due days were kept is read again
+                and all(isinstance(i, int) for i in ent["ids"])
+        if structurally_valid and (0 <= now_ts - ent["t"] < ttl or (cache_only and include_stale)):
             boards[b] = ent["ids"]
             if dues is not None:
                 dues.update({int(k): v for k, v in ent["due"].items() if k.isdigit()})
             if meta is not None and isinstance(ent.get("meta"), dict):
                 meta.update({int(k): v for k, v in ent["meta"].items() if k.isdigit() and isinstance(v, dict)})
+            if cache_only and now_ts - ent["t"] >= ttl:
+                fails.append(f"Deck read failed: board {b}: cached listing is stale")
+            continue
+        if cache_only:
+            fails.append(f"Deck read failed: board {b}: no usable cached listing")
             continue
         res = reader(b)
         ids, why, due, info = res[0], res[1], (res[2] if len(res) > 2 else {}), (res[3] if len(res) > 3 else {})
@@ -1197,6 +1248,23 @@ def card_numbers(text):
     return out
 
 
+LINE1_BARE = re.compile(r"(?:^|[;|]|\bthen\b)\s*(\d{2,4}(?:\s*(?:,|and|&)\s*\d{2,4})*)(?=\s+(?!(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b)[A-Za-z])", re.I)
+
+
+def line1_cards(line1, lane_name=""):
+    """Card numbers written bare on a lane's line 1: '198, 215 production run; 173 production updates; 113 William's yes, then 211 TURN logs'.
+    A number counts when it starts a field (after the start, '|', ';' or 'then') and a word follows it, not a month ('14 Dec'); parentheses are
+    ignored. It counts only for a lane that is about cards: its line 1 says co-op, Deck or card, or its name says co-op. Another lane's
+    'BLOCKED | 12 tests failing' names no card."""
+    if not (CARD_WORDS.search(line1 or "") or re.search(r"(?i)co-?op", lane_name or "")):
+        return set()
+    plain = re.sub(r"\([^)]*\)", " ", line1 or "")
+    out = set()
+    for m in LINE1_BARE.finditer(plain):
+        out.update(int(n) for n in re.findall(r"\d+", m.group(1)))
+    return out
+
+
 INBOX_STAMP = re.compile(r"^- \[ \] (\d{4}-\d\d-\d\d) \d\d:\d\d \| (.*)$")
 WAITS_ON = re.compile(r"(?i)\bwaiting on (?:the )?([A-Za-z][\w.-]*)")
 GMAIL_ID = re.compile(r"\b(?:r-?\d{15,}|[0-9a-f]{16})\b")   # a Muse note id (r-...) or a Gmail message or thread id
@@ -1226,6 +1294,22 @@ def inbox_card_lines(inbox_text):
     return out
 
 
+def lane_cards(lane_dir):
+    """Card numbers named by one lane's prompt or report, using the same read limit as lane_card_times."""
+    root = Path(lane_dir)
+    text, line1 = [], ""
+    for name in ("prompt.md", "report.md"):
+        try:
+            body = (root / name).read_text(errors="replace")[:LANE_TEXT_LIMIT]
+        except OSError:
+            continue
+        text.append(body)
+        if name == "report.md":
+            line1 = body.split("\n", 1)[0]
+    # numbers listed bare on the report's line 1 count too ('173 production updates')
+    return card_numbers("".join(text)) | line1_cards(line1, re.sub(r"^\d{4}-\d{2}-\d{2}-", "", root.name))
+
+
 def lane_card_times(lane_status, lanes_dir, now_ts):
     """-> ({card: newest report time of any lane that names it}, {card: (lane name, report time) for the lanes open now with a report < 48 h old
     whose line 1 is WORKING}, {card: (lane name, report time, kind, detail) for the lanes open now with a report < 48 h old whose line 1 is BLOCKED or
@@ -1243,7 +1327,6 @@ def lane_card_times(lane_status, lanes_dir, now_ts):
             times = [f.stat().st_mtime for f in (rep, hand) if f.is_file()]
             if not d.is_dir() or not times or now_ts - max(times) > LANE_LOOKBACK_DAYS * 86400:
                 continue
-            text = "".join(f.read_text(errors="replace")[:LANE_TEXT_LIMIT] for f in (prompt, rep) if f.is_file())
             state, kind, detail = line1_reading(rep.read_text(errors="replace")[:2000]) if rep.is_file() else ("", "", "")
         except OSError:
             continue
@@ -1252,7 +1335,7 @@ def lane_card_times(lane_status, lanes_dir, now_ts):
             continue
         rep_t = rep.stat().st_mtime if rep.is_file() else 0
         fresh = name in live and rep_t and now_ts - rep_t < MOVING_HOURS * 3600
-        for n in card_numbers(text):
+        for n in lane_cards(d):
             newest[n] = max(newest.get(n, 0), max(times))
             if fresh and state == "WORKING" and rep_t >= moving.get(n, ("", 0))[1]:
                 moving[n] = (name, rep_t)

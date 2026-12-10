@@ -1,0 +1,4 @@
+# Generated board data never goes in git; it lives in ~/.claude/state/lane-board/web on the machine
+web/
+data/
+*.log

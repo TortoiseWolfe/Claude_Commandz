@@ -1678,6 +1678,34 @@ class CoopCards(unittest.TestCase):
         self.assertIn("waits on a blocker named on the lane's line 1", lines[1])
         self.assertNotIn("moving 1", lines[0])
 
+    COOP_MINE_LINE1 = ("BLOCKED 7:00 PM | window Mon 14 Dec | 198, 215 production run (Jonathan yes; both moved to Completed by a lane, "
+                       "move back to In-Process queued 7f92a46f, 639f28a7); 135 template; 173 production updates; "
+                       "186, 228 Kuma production (card 171 exception or William's sign-in route); 113 William's yes, then 211 TURN logs; "
+                       "118 William, unsent draft via Jonathan; 246 done")
+
+    def test_numbers_listed_bare_on_a_lanes_line_1_are_named_cards(self):
+        """The co-op lane's real line 1 lists '173 production updates; 186, 228 Kuma production' with no word 'card' before them."""
+        cards = (173, 186, 228, 198, 215, 135, 113, 211, 118, 246, 171)
+        status = "coop-mine report:yes working\n    dir:/x\n"
+        lanes = [("2026-11-29-coop-mine", self.COOP_MINE_LINE1 + "\n\nA second read.\n", 5)]
+        lines = self.states("", cards=cards, lanes=lanes, lane_status=status)
+        by_card = {l.split()[1]: l for l in lines[1:]}
+        for n in cards:
+            self.assertTrue(by_card["b2/%d" % n].startswith("waits "), by_card["b2/%d" % n])
+        self.assertIn("waits 11", lines[0])
+
+    def test_line1_cards_reads_only_field_starts_and_skips_dates_and_hashes(self):
+        self.assertEqual(hd.line1_cards(self.COOP_MINE_LINE1, "coop-mine"),
+                         {198, 215, 135, 173, 186, 228, 113, 211, 118, 246})
+        self.assertEqual(hd.line1_cards("BLOCKED | co-op window | 14 Dec production", "x"), set())
+
+    def test_a_line_1_number_on_a_lane_that_is_not_about_cards_is_not_a_card(self):
+        self.assertEqual(hd.line1_cards("BLOCKED 6:25 PM | 12 tests failing", "tests-fix-1"), set())
+        status = "tests-fix-1 report:yes working\n    dir:/x\n"
+        lanes = [("2026-11-09-tests-fix-1", "BLOCKED 6:25 PM | 155 tests failing\n\nnothing else\n", 5)]
+        lines = self.states("", cards=(155,), lanes=lanes, lane_status=status)
+        self.assertIn("stalled  b2/155", lines[1])
+
     def test_a_lane_that_is_done_or_empty_or_has_no_state_word_does_not_move_the_card(self):
         for line1 in ("DONE 5:10 PM | items 3", "QUEUE EMPTY 5:10 PM | items 4", "# Report", "Did the work, all checks green"):
             lines = self.lane_cards(line1)
@@ -2127,6 +2155,50 @@ class PageNeverLosesAHeadingTests(unittest.TestCase):
         out = hd._narrow("    " + "word " * 40, 30)
         self.assertTrue(out.startswith("    word") and out.endswith(" ..."))
         self.assertLessEqual(len(out), 30)
+
+
+class LaneBoardReaderHelpers(unittest.TestCase):
+    def test_lane_cards_reads_the_prompt_and_report_without_changing_card_numbers(self):
+        root = Path(fresh_dir(self))
+        (root / "prompt.md").write_text("Work on card 2401 and card 2402.\n")
+        (root / "report.md").write_text("WORKING | co-op Deck #2403\n")
+        self.assertEqual(hd.lane_cards(root), {2401, 2402, 2403})
+
+    def test_parse_budget_accepts_fresh_and_stale_budget_headlines_only(self):
+        line = "Week resets Wed 2026-10-21 12:00 PM EDT: used 21.6%, burn 8.5% per day, projected 60.8% (24 h rate)"
+        expected = {"used": 21.6, "burn_per_day": 8.5, "projected": 60.8,
+                    "resets": "Wed 2026-10-21 12:00 PM EDT"}
+        self.assertEqual(hd.parse_budget(line), expected)
+        self.assertEqual(hd.parse_budget("STALE (written 5:38 AM): " + line), expected)
+        self.assertIsNone(hd.parse_budget("budget report unavailable"))
+        self.assertIsNone(hd.parse_budget("Week resets Wed: used 21%, missing fields"))
+
+    def test_deck_punch_steps_are_kept_in_the_cache(self):
+        root = Path(fresh_dir(self))
+        listing = HERE / "fixtures" / "lane_board" / "deck-output.txt"
+        script = root / "fake-deck.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            f"print(Path({str(listing)!r}).read_text(), end='')\n",
+            encoding="utf-8",
+        )
+        cache = root / "deck-cache.json"
+        dues, meta = {}, {}
+        with mock.patch.object(hd, "DECK_USER", "FixtureUser"):
+            boards, failures = hd.deck_cards(
+                1_800_000_000, cache=cache,
+                reader=lambda board: hd.deck_read_dues(board, script=str(script)),
+                board_ids=[2], dues=dues, meta=meta,
+            )
+        self.assertEqual(failures, [])
+        self.assertEqual(boards, {2: [2401, 2402]})
+        self.assertEqual(meta[2401]["punch"], [
+            {"owner": "Ours", "text": "completed fixture step", "done": True},
+            {"owner": "Reviewer", "text": "open fixture step", "done": False},
+        ])
+        self.assertEqual(meta[2402]["punch"], [])
+        saved = json.loads(cache.read_text())
+        self.assertEqual(saved["2"]["meta"]["2401"]["punch"], meta[2401]["punch"])
 
 
 if __name__ == "__main__":

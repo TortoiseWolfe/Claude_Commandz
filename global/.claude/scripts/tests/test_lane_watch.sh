@@ -96,6 +96,27 @@ else
   echo "FAIL no lane names: rc=$rc out=$out"; failures=$((failures + 1))
 fi
 
+# The regular poll launches the board with no lane name; wake paths preserve the lane argument.
+board_calls="$TMP/board-args"
+fake_board="$TMP/lane_board.py"
+cat > "$fake_board" <<'PY'
+import os
+import sys
+with open(os.environ["BOARD_CALLS"], "a") as out:
+    out.write(" ".join(sys.argv[1:]) + "\n")
+PY
+HOME="$home" BOARD_CALLS="$board_calls" LANE_BOARD_SCRIPT="$fake_board" bash "$SCRIPT" --max-min 0 >/dev/null 2>&1 || true
+lane_board_script="$fake_board"
+export BOARD_CALLS="$board_calls"
+board_tick --lane fixture-lane
+for _ in $(seq 1 30); do [ -s "$board_calls" ] && grep -q '^tick$' "$board_calls" && grep -q '^tick --lane fixture-lane$' "$board_calls" && break; sleep 0.1; done
+if grep -qx 'tick' "$board_calls" && grep -qx 'tick --lane fixture-lane' "$board_calls"; then
+  echo "ok   ordinary watcher ticks and lane wakes reach the board"
+else
+  echo "FAIL lane-board watcher arguments: $(cat "$board_calls" 2>/dev/null || echo none)"; failures=$((failures + 1))
+fi
+unset BOARD_CALLS
+
 # A post for his chat that has failed to land for 15 minutes wakes the hub; a quiet outbox does not.
 fake_box="$TMP/outbox.py"
 cat > "$fake_box" <<'PY'
