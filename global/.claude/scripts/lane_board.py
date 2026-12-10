@@ -150,12 +150,13 @@ def _line1_word(line):
 def _group(state, line1_word, waits_on, report_verdict):
     if state == "dialog" or line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
         return "waiting"
+    # a lane whose window is busy right now is working: an older BLOCKED or FAILED on line 1 is stale until the lane writes a new one
+    if state == "working":
+        return "working"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or state == "stopped" or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):
         return "failed"
-    if state == "working":
-        return "working"
     return "idle"
 
 
@@ -199,6 +200,15 @@ def _unknown_lane(name, folder, now):
         "report_verdict": "written" if line else "not yet", "waits_on": "", "later_date_flag": False,
         "context_k": None, "recycle_k": None, "context_warning": False, "cards": sorted(cards),
     }
+
+
+def lane_summary(lanes):
+    """The headline, counted from the same rows the page draws. A lane that needs Jonathan stays under waiting even while its window
+    is busy; the headline says how many of those are busy, so working is never read as 0 while a lane is working."""
+    counts = {g: sum(r.get("group") == g for r in lanes) for g in GROUP_ORDER}
+    busy = sum(r.get("group") == "waiting" and r.get("state") == "working" for r in lanes)
+    waiting = f"{counts['waiting']} waiting" + (f" ({busy} busy)" if busy else "")
+    return f"Lane board · {waiting} · {counts['failed']} failed · {counts['working']} working · {counts['idle']} idle"
 
 
 def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None):
@@ -887,9 +897,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
-        counts = {g: sum(r.get("group") == g for r in lanes) for g in GROUP_ORDER}
-        summary = (f"Lane board · {len([r for r in lanes if r.get('group') == 'waiting'])} waiting · "
-                   f"{counts['failed']} failed · {counts['working']} working · {counts['idle']} idle")
+        summary = lane_summary(lanes)
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": hd.this_machine(), "summary": summary, "lanes": lanes,

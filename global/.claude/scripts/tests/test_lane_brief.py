@@ -429,6 +429,17 @@ class LaneBrief(unittest.TestCase):
         self.assertIn("lane alpha: headless claude lane, done", out)
         self.assertEqual(self.tmux_calls(), [])
 
+    def test_a_leftover_out_log_does_not_make_a_subscription_lane_headless(self):
+        # 10 Dec 2026: a lane restarted after an opencode run kept that run's out.log and the board read it as "stopped"
+        old = self.report_ts - 7200
+        folder = self.lane("alpha", billing="subscription", out_log="partial\nexit 75\n")
+        os.utime(folder / "out.log", (old, old))
+        self.pane("alpha", screen="  working\n✻ Cooking… (12s · esc to interrupt)\n")
+        out = self.run_brief("alpha").stdout
+        self.assertNotIn("headless", out)
+        self.assertNotIn("stopped", out)
+        self.assertTrue(self.tmux_calls())
+
     def test_text_output_uses_the_12_hour_clock(self):
         self.lane("alpha", handoff="Done: a\nNext: b\n")
         self.pane("alpha", screen="  ok\n")

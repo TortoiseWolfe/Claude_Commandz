@@ -468,7 +468,9 @@ def brief(name, n_lines=12, now=None, light=False, recycle=True):
     billing = row["billing"]
     engine = billing if billing in HEADLESS_ENGINES else "claude"
     out_log = folder / "out.log" if folder else None
-    headless = engine != "claude" or bool(out_log and out_log.exists())
+    # lane.sh reads_outlog (#301): an engine lane or a console lane is judged by its out.log; a subscription lane is a window, and an
+    # out.log left in its folder by an earlier headless run (a first start on opencode that ran out of quota) says nothing about it
+    headless = engine != "claude" or bool(billing == "console" and out_log and out_log.exists())
     b = {"lane": name, "folder": str(folder) if folder else None, "engine": engine, "billing": billing, "model": row["model"],
          "effort": row["effort"], "connectors": row["connectors"], "dir": row["dir"], "headless": headless}
 
