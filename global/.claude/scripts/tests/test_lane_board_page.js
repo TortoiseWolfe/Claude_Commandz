@@ -581,3 +581,35 @@ test("20. a refresh with the same readings leaves the dials alone", async () => 
   assert.strictEqual(mutations.length, 0, "identical readings changed " + mutations.length + " nodes");
   assert.strictEqual(p.doc.querySelectorAll("#gauges .gauge")[2], kept[2], "the Deck dial is the same element");
 });
+
+// Who gets the work: made-up engines only.
+const engineRows = () => ({window_days: 7, total: 10, as_of: NOW, rows: [
+  {key: "claude-sonnet", engine: "claude", label: "Claude Sonnet", lanes: 6, working: 2, share: 60, free: false, state: "used", out_until: null, resets_at: null},
+  {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 4, working: 0, share: 40, free: true, state: "used", out_until: null, resets_at: NOW + 7200},
+  {key: "codex", engine: "codex", label: "Codex", lanes: 0, working: 0, share: 0, free: true, state: "out", out_until: NOW + 3 * 3600, resets_at: null},
+  {key: "opencode", engine: "opencode", label: "OpenCode", lanes: 0, working: 0, share: 0, free: true, state: "ignored", out_until: null, resets_at: NOW + 5 * 3600},
+]});
+
+test("21. each engine or model shows its share of delegated lanes, and a free engine that is ignored or out says so", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const keys = [...p.doc.querySelectorAll("#gauges .gauge")].map(g => g.dataset.key);
+  for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) assert(keys.includes(k), k + " is missing from " + keys);
+  assert.strictEqual(p.doc.querySelectorAll("#gauges svg").length, 9, "five dials plus one per engine");
+  for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) {
+    const d = dialOf(p, k);
+    assert.strictEqual(d.getAttribute("role"), "img");
+    assert(d.getAttribute("aria-label").length > 12, k + " has no aria-label");
+  }
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] .big').textContent, "60%");
+  assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 working now/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
+  assert(/60 percent of delegated lanes, 6 in 7 days/.test(dialOf(p, "engine-claude-sonnet").getAttribute("aria-label")));
+  assert(dialOf(p, "engine-agy").getAttribute("class").split(" ").includes("lit"), "a used engine is lit");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-codex"] .big').textContent, "out");
+  assert(/out until/.test(textOf(p, "engine-codex")) && /out of allowance until/.test(dialOf(p, "engine-codex").getAttribute("aria-label")));
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] .big').textContent, "ignored");
+  assert(/free allowance untouched/.test(textOf(p, "engine-opencode")) && /ignored, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
+  assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an ignored engine is dark");
+  const none = await openPage([working("real-1")], {}, gaugeModel());
+  const noneKeys = none.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key).filter(k => String(k).startsWith("engine-"));
+  assert.strictEqual(noneKeys.length, 0, "no engines block, no engine dials, found " + noneKeys);
+});

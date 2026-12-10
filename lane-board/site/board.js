@@ -537,7 +537,42 @@ function gauges(model) {
   const g = gauge("Console key", consDial, cons ? (ok ? "● ok" : "● " + word) : "● no reading", consAge + (cons && cons.stale ? " · STALE" : ""), "console-key");
   g.querySelector(".big").style.color = ok ? COLORS.done : cons ? COLORS.blocked : COLORS.idle;
   box.append(g);
+  for (const card of engineGauges(G.engines)) box.append(card);
   return [...box.children];
+}
+
+// Who gets the work: one brass dial per engine or Claude model, the needle at its share of the lanes delegated in the last
+// 7 days. A free engine with no lane in the window is "ignored" (its allowance untouched); one the engine-blocks file says is out
+// reads "out until"; neither is shown as a percent of an invented limit. Counts come from lane rows, so the dial says "lanes".
+function clockText(t) {
+  return new Date(t * 1000).toLocaleString("en-US", {weekday: "short", hour: "numeric", minute: "2-digit", timeZone: "America/New_York"});
+}
+function engineGauges(engines) {
+  if (!engines || !Array.isArray(engines.rows)) return [];
+  const days = engines.window_days || 7;
+  const out = [];
+  for (const row of engines.rows) {
+    const out_ = row.state === "out", ignored = row.state === "ignored";
+    const lit = row.state === "used";
+    const pct = typeof row.share === "number" ? row.share : 0;
+    const resets = typeof row.resets_at === "number" ? "resets " + clockText(row.resets_at) : "";
+    const sub = out_ ? "out until " + clockText(row.out_until)
+      : ignored ? "free allowance untouched" + (resets ? " · " + resets : "")
+      : row.lanes + (row.lanes === 1 ? " lane" : " lanes") + " in " + days + " days" + (row.working ? " · " + row.working + " working now" : "")
+        + (row.free && resets ? " · " + resets : "");
+    const big = out_ ? "out" : ignored ? "ignored" : whole(pct) + "%";
+    const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
+      : ignored ? "ignored, no lanes in " + days + " days, free allowance untouched"
+      : whole(pct) + " percent of delegated lanes, " + row.lanes + " in " + days + " days");
+    const title = (row.engine === "claude" ? row.label.replace("Claude ", "") : row.label.split(" ")[0]).toUpperCase().slice(0, 9);
+    const g = gauge(row.label,
+      dial({label: words, title, sub: days + " days · share", readout: out_ ? "OUT" : ignored ? "0%" : whole(pct) + "%", lit,
+            needles: [{angle: lit ? angleFor(pct) : NEEDLE_REST, color: "#5c160f", state: lit ? "on" : "rest"}]}),
+      big, sub, "engine-" + row.key);
+    g.querySelector(".big").style.color = out_ ? COLORS.blocked : ignored ? COLORS.ready : "";
+    out.push(g);
+  }
+  return out;
 }
 
 // Working now against a target of WORKING_TARGET (under it is room to start more), needs-you against NEEDS_TARGET (over it is too much on Jonathan).

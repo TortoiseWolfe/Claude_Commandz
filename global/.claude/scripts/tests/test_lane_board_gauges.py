@@ -41,6 +41,14 @@ class EggGaugeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FAKE_GH_FAIL": "1"}):
             return self.gauges(cache)
 
+    def test_collect_gauges_carries_the_engine_share_from_the_lanes_it_is_given(self):
+        lanes = [{"engine": "agy", "model": "unknown", "group": "idle", "report_time": self.now - 3600}]
+        gauges = lane_board.collect_gauges(now_ts=self.now, cache={}, full=True, spend_data=dict(SPEND, ingested_at=self.now - 5),
+                                           lanes=lanes)
+        self.assertEqual(gauges["engines"]["window_days"], 7)
+        self.assertEqual(gauges["engines"]["total"], 1)
+        self.assertEqual({r["key"]: r["share"] for r in gauges["engines"]["rows"]}["agy"], 100.0)
+
     def test_the_count_comes_from_gh_with_pull_requests_left_out(self):
         with mock.patch.dict(os.environ, {"FAKE_GH_COUNT": "23"}):
             egg = self.gauges()["harmonic_egg"]
