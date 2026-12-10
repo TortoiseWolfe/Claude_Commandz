@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
-from lane_board_common import FIXTURES, board_env, fixture_home, tmux_calls  # noqa: E402
+from lane_board_common import FIXTURES, board_env, fixture_home, project_slug, tmux_calls  # noqa: E402
 import hub_digest as hd  # noqa: E402
 import lane_board  # noqa: E402
 
@@ -69,7 +69,7 @@ class LaneBoardTests(unittest.TestCase):
         self.assertFalse(row["context_warning"])
         self.assertIn("91K of 120K", lane_board._lane_row(row))
         transcript = (self.fx["home"] / ".claude" / "projects" /
-                      str(self.fx["repo"]).replace("/", "-") / "fixture-working-fixture.jsonl")
+                      project_slug(self.fx["repo"]) / "fixture-working-fixture.jsonl")
         entry = json.loads(transcript.read_text())
         entry["message"]["usage"]["cache_read_input_tokens"] = 95_000
         transcript.write_text(json.dumps(entry) + "\n")

@@ -2,10 +2,16 @@
 
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
 from tmpdirs import fresh_dir
+
+
+def project_slug(path):
+    """Claude Code's project folder name: every character that is not a letter or digit becomes a dash (lane_brief.slug)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures" / "lane_board"
@@ -85,7 +91,7 @@ def fixture_home(testcase, now=None):
         if name != "missing-index-fixture":
             rows.append("\t".join(row))
         if entry["engine"] == "claude":
-            project = home / ".claude" / "projects" / str(repo).replace("/", "-")
+            project = home / ".claude" / "projects" / project_slug(repo)
             project.mkdir(parents=True, exist_ok=True)
             usage = 91_000 if name == "working-fixture" else 19_000
             transcript = {"type": "assistant", "timestamp": "2026-12-07T10:00:00Z",
