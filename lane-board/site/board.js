@@ -116,7 +116,12 @@ function classify(row) {
   if (row.group === "failed" || word === "BLOCKED") {
     return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
   }
-  if (row.group === "waiting") return age <= READY_DAYS ? ["ready", ""] : ["idle", "ready for him more than " + READY_DAYS + " days ago"];
+  if (row.group === "waiting") {
+    if (age > READY_DAYS) return ["idle", "ready for him more than " + READY_DAYS + " days ago"];
+    // a READY line whose next step is a merge the hub runs (next.json says who) is the hub's, not Jonathan's: it sits in Blocked, where the hub starts
+    if (nextData[row.name] && nextData[row.name].who === "the hub") return ["blocked", ""];
+    return ["ready", ""];
+  }
   if (word === "DONE" || word === "QUEUE EMPTY" || row.state === "done") return ["done", ""];
   return ["idle", "no live window and no finished report"];
 }
@@ -480,8 +485,10 @@ function render(model) {
 
   // only what needs him now: ready, and blocked for no more than the red limit
   const needs = document.getElementById("needs");
-  // needs him: a lane ready for him, or a blocked lane whose next action is his (the rest are in the Blocked list, where the hub starts)
-  const hisBlocked = by.blocked.filter(([r]) => nextFor(r).who === "Jonathan").sort(newest);
+  // needs him: a lane ready for him (it asked for him by name), or a blocked lane that is still alive and whose next action is his.
+  // A blocked lane that has ended (a finished headless run, no window) cannot be picked up again, so it is a record for the hub:
+  // it stays in the Blocked list, where the hub starts, and never sits here.
+  const hisBlocked = by.blocked.filter(([r]) => reusable(r) && nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
   reconcile(document.getElementById("gauges"), gaugeList.concat(loadGauges(by.working.length, wanted.length)));
   reconcile(needs, wanted.slice(0, NEEDS_MAX).map(([row, state]) => tile(row, state)));

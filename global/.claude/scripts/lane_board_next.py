@@ -76,12 +76,24 @@ def cause_of(line1):
 
 
 BLOCKERS = ("A guard refusing work it should allow", "An engine is out of usage or a model is missing", "Waiting on a person", "Waiting on another lane or pull request",
-            "The report does not say")
+            "The report does not say", "The check can't run in a lane (hub work)", "Waiting on a window")
+
+# A pre-push refusal that says the secret check had nothing to check against (or could not run) is the lane's setup, not a real secret and not Jonathan's job.
+CHECK_CANT_RUN = re.compile(r"pre-push|known-secrets", re.I)
+CHECK_CANT_RUN_WHY = re.compile(r"no secret values found|nothing to check against|check could not run|could not run", re.I)
+# Line 1 that names a production window or a dated window ("window Mon 14 Dec", "waits on the window"): the lane is waiting for a day, not for a person.
+WINDOW_WAIT = re.compile(r"\bwindow\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\b|\b(?:wait(?:s|ing)?\s+(?:on|for)\s+the|co-?op|production)\s+window\b", re.I)
 
 
 def blocker_of(info, text=""):
-    """The one group a blocked lane belongs in, from what was read: the cause first, then who must act, then a pull request or lane."""
+    """The one group a blocked lane belongs in, from what was read: a dated window or a pre-push check that cannot run first, then the cause,
+    then who must act, then a pull request or lane. `text` is the lane's report (line 1 first)."""
     cause, who, nxt = info.get("cause", ""), info.get("who", "unknown"), info.get("next", "")
+    line1 = (text or "").splitlines()[0] if text else ""
+    if first_word(line1) == "BLOCKED" and WINDOW_WAIT.search(line1):
+        return BLOCKERS[6]
+    if text and CHECK_CANT_RUN.search(text) and CHECK_CANT_RUN_WHY.search(text):
+        return BLOCKERS[5]
     if cause.startswith("An engine is out of usage"):
         return BLOCKERS[1]
     if cause.startswith("A guard"):
@@ -93,7 +105,60 @@ def blocker_of(info, text=""):
     return BLOCKERS[4]
 
 
+NOT_NAME = re.compile(r"\bnot\s+(?:for\s+)?(hub|Jonathan|Hatch|Muse|William|Greg)\b", re.I)
+PAREN = re.compile(r"\(([^)]{1,80})\)")
+
+
+def _label(key):
+    key = key.lower()
+    return next((label for k, label in WHO_NAMES if k == key), "unknown")
+
+
+def line1_owner(line1):
+    """(owner, excluded) from line 1: the person named in its first bracket ("BLOCKED (hub, not Jonathan) | ..." -> the hub) and the people
+    line 1 says it is not for ("not Jonathan"). owner is '' when no bracket names one. Line 1 is the lane's own word, so it beats a body sentence."""
+    excluded = {_label(m.group(1)) for m in NOT_NAME.finditer(line1 or "")}
+    owner = ""
+    m = PAREN.search(line1 or "")
+    if m:
+        named = NOT_NAME.sub("", m.group(1))
+        who = who_in(named)
+        if who != "unknown" and who not in excluded:
+            owner = who
+    return owner, excluded
+
+
+HUB_MERGE = re.compile(r"\bhub merges?\b|\bmerge (?:commands?|lines?)\b|\bfor the hub to merge\b", re.I)
+OTHER_PERSON = re.compile(r"\b(Jonathan|Hatch|Muse|William|Greg)\b", re.I)
+
+
+def ready_owner(line1):
+    """'the hub' when a READY line 1 hands over merge commands for the hub to run and names no one else to act, else ''.
+    (Hub ask, 9 Dec 2026: a READY line whose next step is a hub merge belongs to the hub, not to Jonathan.)"""
+    if first_word(line1) != "READY":
+        return ""
+    owner = line1_owner(line1)[0]
+    if owner:
+        return owner if owner == "the hub" else ""
+    if not HUB_MERGE.search(line1 or ""):
+        return ""
+    named = {_label(m.group(1)) for m in OTHER_PERSON.finditer(NOT_NAME.sub("", line1 or ""))}
+    return "" if named else "the hub"
+
+
 def parse(text):
+    """The body reading (_parse_body), then line 1 settles who: a bracketed owner wins, and a line 1 that says "not Jonathan" never routes to him."""
+    out = _parse_body(text)
+    line1 = text.splitlines()[0] if text else ""
+    owner, excluded = line1_owner(line1)
+    if owner:
+        out["who"] = owner
+    elif out["who"] in excluded:
+        out["who"] = "unknown"
+    return out
+
+
+def _parse_body(text):
     lines = text.splitlines()
     line1 = lines[0] if lines else ""
     out = {"next": "unknown (the report does not say)", "who": "unknown", "link": find_link(lines), "cause": cause_of(line1)}
@@ -167,7 +232,8 @@ def load_overrides(root):
 
 
 def gather(model, root=None):
-    """{lane name: {next, who, link, cause, blocker}} for every lane whose report starts BLOCKED or FAILED, or that the board marked failed.
+    """{lane name: {next, who, link, cause, blocker}} for every lane whose report starts BLOCKED or FAILED, or that the board marked failed,
+    and for a READY lane whose line 1 hands merge commands to the hub (who is "the hub").
     A reading written by hand with `set` wins while the lane's report is the one it was read from; a newer report brings the patterns back."""
     root = root or home()
     paths = reports(root)
@@ -176,18 +242,27 @@ def gather(model, root=None):
     for lane in model.get("lanes", []):
         name = lane.get("name")
         word = first_word(lane.get("report_line1"))
+        if name and ready_owner(lane.get("report_line1")) == "the hub":
+            # READY with merge commands for the hub: the page keeps it off Jonathan's list and shows it where the hub starts
+            body = read_report(paths.get(name, ""))
+            out[name] = {"next": "Run the merge commands listed under Hub merges in its report", "who": "the hub", "link": find_link(body.splitlines()),
+                         "cause": "Other", "blocker": BLOCKERS[3]}
+            continue
         if not name or not (word in ("BLOCKED", "FAILED") or lane.get("group") == "failed"):
             continue
-        info = parse(read_report(paths.get(name, "")) or (lane.get("report_line1") or ""))
+        body = read_report(paths.get(name, "")) or (lane.get("report_line1") or "")
+        info = parse(body)
         o = over.get(name)
         if isinstance(o, dict) and lane.get("report_time") and abs(float(o.get("as_of") or 0) - float(lane["report_time"])) < 2:
             for key in ("next", "who", "link", "ended"):
                 if isinstance(o.get(key), str):
                     info[key] = o[key]
-            info["blocker"] = o.get("blocker") if o.get("blocker") in BLOCKERS else blocker_of(info)
+            info["blocker"] = o.get("blocker") if o.get("blocker") in BLOCKERS else blocker_of(info, body)
             info["by_hand"] = True
         else:
-            info["blocker"] = blocker_of(info)
+            info["blocker"] = blocker_of(info, body)
+            if info["blocker"] == BLOCKERS[5]:
+                info["who"] = "the hub"  # a lane cannot run the secret check; it is hub work, never Jonathan's
         out[name] = info
     return out
 
