@@ -1368,16 +1368,48 @@ def load_parked(path=None):
     return out
 
 
-def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts):
+# Routine cards: a card a weekly lane runs (board 8 card 173, the weekly C.D and Eduity update). No lane is open on it between runs, so the lane
+# test below calls it stalled every session (9 Dec 2026). Its schedule log is the proof it moves: a "start" line within ROUTINE_DAYS days.
+ROUTINE_CARDS = {"b8/173": HOME / ".claude/state/coop-deck-weekly-schedule.log"}
+ROUTINE_DAYS = 7
+ROUTINE_START = re.compile(r"^(\d{4}-\d{2}-\d{2})\b[^|]*\|\s*start\s*\|")
+
+
+def routine_last_start(log, today):
+    """-> the newest 'YYYY-MM-DD' of a start line in a schedule log that is 0 to ROUTINE_DAYS days before today, else ''. A skip line, a future
+    date, a missing or unreadable log gives ''."""
+    try:
+        text = Path(log).read_text(errors="replace")
+    except OSError:
+        return ""
+    now = datetime.strptime(today, "%Y-%m-%d")
+    best = ""
+    for line in text.splitlines():
+        m = ROUTINE_START.match(line)
+        if not m:
+            continue
+        try:
+            age = (now - datetime.strptime(m.group(1), "%Y-%m-%d")).days
+        except ValueError:
+            continue
+        if 0 <= age <= ROUTINE_DAYS and m.group(1) > best:
+            best = m.group(1)
+    return best
+
+
+def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts, routines=None):
     """-> [(state, sort day, line)] one per open card. moving: a lane open now names the card, wrote its report < 48 h ago and its line 1 is WORKING.
     waits: no lane is WORKING on it, and a lane open now (report < 48 h) names it with line 1 BLOCKED or STEP-FOR-JONATHAN: it waits on Jonathan, on a
     production window (with the date the line gives) or on a blocker the line names. A DONE or empty lane moves nothing.
     blocked: an open inbox line < 7 days old names the card, waits on a named person other than Jonathan or the hub, and carries a Gmail id.
     stalled: everything else (a line that waits on Jonathan is a question to ask, not cover). A past-due card gets a flag on any state.
-    A card in a Waiting stack (assigned to us) is always stalled, never blocked, even if an inbox line names a blocker."""
+    A card in a Waiting stack (assigned to us) is always stalled, never blocked, even if an inbox line names a blocker.
+    A routine card (ROUTINE_CARDS: board 8 card 173, run by the Tuesday coop-deck-weekly lane) is moving when its schedule log shows a
+    start line in the last ROUTINE_DAYS days, whatever the lanes say; with no such line it falls through to the rules above."""
     lines_by_card = inbox_card_lines(inbox_text)
     newest_lane, moving, waits = lane_card_times(lane_status, lanes_dir, now_ts)
     today = _eastern_day(now_ts)
+    routine_start = {k: routine_last_start(log, today) for k, log in (ROUTINE_CARDS if routines is None else routines).items()}
     out = []
     for b, ids in sorted(boards.items()):
         for i in ids:
@@ -1392,6 +1424,9 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts):
             if i in moving:
                 name, t = moving[i]
                 out.append(("moving", _eastern_day(t), f"moving   b{b}/{i} lane {name}, report {_short_day(_eastern_day(t))}{flag}"))   # no title: it is moving
+            elif routine_start.get(f"b{b}/{i}"):
+                day = routine_start[f"b{b}/{i}"]
+                out.append(("moving", day, f"moving   b{b}/{i} routine, last start {_short_day(day)}{flag}"))
             elif i in waits:
                 name, t, kind, detail = waits[i]
                 what = {"jonathan": "Jonathan", "window": f"window ({detail or 'date not given'})"}.get(kind, "a blocker named on the lane's line 1")

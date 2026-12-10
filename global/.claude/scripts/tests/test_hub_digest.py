@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import hub_digest as hd  # noqa: E402
 hd.PARKED_FILE = Path("/nonexistent/parked-cards.txt")   # no test reads the real private list
+hd.ROUTINE_CARDS = {}   # no test reads the real routine schedule logs
 from tmpdirs import fresh_dir  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 21, 0)
@@ -2199,6 +2200,78 @@ class LaneBoardReaderHelpers(unittest.TestCase):
         self.assertEqual(meta[2402]["punch"], [])
         saved = json.loads(cache.read_text())
         self.assertEqual(saved["2"]["meta"]["2401"]["punch"], meta[2401]["punch"])
+
+
+class RoutineCardTests(unittest.TestCase):
+    """A routine card (one a weekly lane runs, such as board 8 card 173) is moving when its schedule log shows a start in the last 7 days."""
+
+    def setUp(self):
+        self.d = fresh_dir(self)
+        self.lanes_dir = Path(self.d) / "lanes"
+        self.lanes_dir.mkdir()
+        self.log = Path(self.d) / "schedule.log"
+        self.now_ts = datetime(2026, 12, 9, 10, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
+        self.boards = {8: [173, 174]}
+        self.meta = {i: {"title": f"Card {i}", "stack": "Backlog", "waiting_stack": False, "changed": "2026-11-01"} for i in (173, 174)}
+
+    def states(self, log_text, routines="default"):
+        if log_text is not None:
+            self.log.write_text(log_text)
+        r = {"b8/173": self.log} if routines == "default" else routines
+        return hd.card_states(self.boards, self.meta, {}, "", "", str(self.lanes_dir), self.now_ts, routines=r)
+
+    def kinds(self, states):
+        return {s[2].split()[1]: s[0] for s in states}
+
+    START = "2026-12-08 9:00 AM | start | lane coop-deck-weekly-1208 started in CD on sonnet; routine card 173 open; 26 changes\n"
+
+    def test_a_start_yesterday_makes_the_routine_card_moving_and_only_that_card(self):
+        k = self.kinds(self.states("2026-12-01 9:00 AM | start | lane x started\n" + self.START))
+        self.assertEqual(k, {"b8/173": "moving", "b8/174": "stalled"})
+
+    def test_the_moving_line_names_the_routine_and_the_start_day(self):
+        line = [s[2] for s in self.states(self.START) if "b8/173" in s[2]][0]
+        self.assertIn("routine", line)
+        self.assertIn("8 Dec", line)
+
+    def test_a_start_8_days_ago_is_stalled(self):
+        k = self.kinds(self.states("2026-12-01 9:00 AM | start | lane x started\n"))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_a_start_exactly_7_days_ago_still_counts(self):
+        k = self.kinds(self.states("2026-12-02 9:00 AM | start | lane x started\n"))
+        self.assertEqual(k["b8/173"], "moving")
+
+    def test_a_skip_line_is_not_a_start(self):
+        k = self.kinds(self.states("2026-12-08 9:00 AM | skip | 2026-12-08 is not a Tuesday\n"))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_a_missing_or_unreadable_log_is_stalled_not_an_error(self):
+        k = self.kinds(self.states(None, routines={"b8/173": Path(self.d) / "no-such.log"}))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_a_future_dated_start_does_not_count(self):
+        k = self.kinds(self.states("2026-12-20 9:00 AM | start | lane x started\n"))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_no_routines_means_the_old_behaviour(self):
+        k = self.kinds(self.states(self.START, routines={}))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_the_built_in_routine_is_board_8_card_173_and_its_schedule_log(self):
+        real = Path(__file__).resolve().parent.parent  # keep the module default checked without reading it
+        src = (real / "hub_digest.py").read_text()
+        self.assertIn('"b8/173"', src)
+        self.assertIn("coop-deck-weekly-schedule.log", src)
+
+    def test_the_page_counts_it_as_moving_through_coop_cards_lines(self):
+        self.log.write_text(self.START)
+        reader = lambda b: ([173], None, {}, {173: {"title": "Weekly update", "stack": "Backlog", "waiting_stack": False, "changed": "2026-11-01"}})
+        with mock.patch.object(hd, "ROUTINE_CARDS", {"b8/173": self.log}):
+            lines = hd.coop_cards_lines("", self.now_ts, cache=Path(self.d) / "c.json", reader=lambda b: reader(b) if b == 8 else (None, "skip", {}, {}))
+        head = [l for l in lines if l.startswith("Co-op cards:")][0]
+        self.assertIn("moving 1", head)
+        self.assertIn("stalled 0", head)
 
 
 if __name__ == "__main__":
