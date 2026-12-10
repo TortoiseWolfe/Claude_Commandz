@@ -2,7 +2,9 @@
 
 1. A request whose Host header is not one of the allowed addresses is refused (421). This closes DNS rebinding: a web page on
    another site can point its own name at 127.0.0.1, and without this check the browser would let that page read the board data.
-2. Only GET and HEAD, no folder listings, and a Content-Security-Policy that allows this page's own files only.
+2. Only GET and HEAD, no folder listings, and a Content-Security-Policy that allows this page's own files only. A lane's own files
+   (/data/files/, read-only copies the board builds) open as they are: a PDF in the browser's viewer, a picture, text, and an HTML page
+   in a sandbox with no scripts, so a page a lane wrote can show itself but never run code or reach the board's data.
 3. Data files are never cached; the page's own files are re-checked on every load (Cache-Control: no-cache).
 
 ALLOWED_HOSTS (comma separated, default localhost:8421,127.0.0.1:8421) names the addresses people type in the browser.
@@ -18,7 +20,7 @@ ALLOWED = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "localhost
 class Handler(SimpleHTTPRequestHandler):
     # a lane's report.md and log are shown as text in the browser, never downloaded or run
     extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".md": "text/plain; charset=utf-8", ".log": "text/plain; charset=utf-8",
-                      ".txt": "text/plain; charset=utf-8"}
+                      ".txt": "text/plain; charset=utf-8", ".csv": "text/plain; charset=utf-8", ".json": "text/plain; charset=utf-8"}
 
     def host_ok(self):
         return (self.headers.get("Host") or "").strip().lower() in ALLOWED
@@ -42,8 +44,17 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404, "Not Found")
         return None
 
+    def csp(self):
+        path = self.path.split("?")[0].lower()
+        if path.startswith("/data/files/"):
+            if path.endswith(".pdf"):
+                return "frame-ancestors 'none'"  # the browser's own PDF viewer needs no other rule, and a PDF runs nothing of ours
+            if path.endswith((".html", ".htm")):
+                return "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'"
+        return "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+
     def end_headers(self):
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", self.csp())
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Referrer-Policy", "no-referrer")

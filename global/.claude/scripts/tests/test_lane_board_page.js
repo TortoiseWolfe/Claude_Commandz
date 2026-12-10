@@ -693,3 +693,33 @@ test("27. each group is its own section, Keep low then Push high, so a wide wind
   await p.timer();
   assert.strictEqual(mutations.length, 0, "an unchanged refresh rebuilt " + mutations.length + " nodes");
 });
+// ---------------------------------------------------------------- the links a card carries
+test("28. a card carries every link its work needs as labelled chips; a step for Jonathan puts them first; only safe addresses draw", async () => {
+  const waiting = (n, line) => Object.assign(lane(n, "waiting", line, 600), {state: "idle"});
+  const p = await openPage([waiting("accel", "STEP-FOR-JONATHAN | new PDF /x/deck.pdf and the form"), working("real-1"), blocked("beta", 600)]);
+  p.files["data/about.json"] = JSON.stringify({lanes: {
+    accel: {line1: [["STEP-FOR-JONATHAN | new PDF "], ["deck.pdf", "data/files/accel/deck.pdf"], [" and the form"]], report: "data/files/accel/report.md",
+      files: [{name: "deck.pdf", url: "data/files/accel/deck.pdf"}],
+      links: [{kind: "file", label: "deck.pdf", url: "data/files/accel/deck.pdf"},
+              {kind: "page", label: "base44.com/form", url: "https://base44.com/form"},
+              {kind: "draft", label: "draft r1880295…", url: "https://mail.google.com/mail/u/0/#all/1a25"},
+              {kind: "pr", label: "PR 85", url: "https://github.com/Own/Repo/pull/85"},
+              {kind: "page", label: "evil", url: "javascript:alert(1)"},
+              {kind: "page", label: "elsewhere", url: "http://localhost:8421/data/model.json"},
+              {kind: "page", label: "<b>dup</b>", url: "https://base44.com/form"}]},
+    beta: {line1: [["BLOCKED | beta needs something"]], report: "data/files/beta/report.md", files: [], links: [{kind: "pr", label: "PR 9", url: "https://github.com/Own/Repo/pull/9"}]},
+  }});
+  await p.timer();
+  const step = p.tile("#needs", "accel");
+  assert(step, "the step card is under Needs you");
+  const chips = step.querySelectorAll(".links a");
+  assert.deepStrictEqual(chips.map(a => a.textContent), ["deck.pdf", "base44.com/form", "draft r1880295…", "PR 85", "report.md"], "every safe link once, then the report");
+  assert(chips.every(a => a.target === "_blank" && /noopener/.test(a.rel)), "each opens in a new tab");
+  assert(chips[0].className.includes("lk-file") && chips[2].className.includes("lk-draft") && chips[3].className.includes("lk-pr"), "each is labelled by kind");
+  const kids = step.childNodes.map(c => c.className || c.tagName);
+  assert(kids.indexOf(kids.find(k => /links/.test(k))) < kids.indexOf(kids.find(k => /^line/.test(k))), "a step card shows its links before its line: " + kids.join(","));
+  const beta = p.tile("#b-blocked", "beta");
+  const bk = beta.childNodes.map(c => c.className || c.tagName);
+  assert(bk.indexOf(bk.find(k => /^line/.test(k))) < bk.indexOf(bk.find(k => /links/.test(k))), "another card shows its links after its line: " + bk.join(","));
+  assert.strictEqual(beta.querySelectorAll(".links a")[0].textContent, "PR 9");
+});
