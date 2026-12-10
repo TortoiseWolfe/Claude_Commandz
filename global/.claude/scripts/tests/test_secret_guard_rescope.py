@@ -96,6 +96,22 @@ class OutsideTheCoop(Home):
         self.refused("cat < .env", "B")
         self.refused("cat ~/.claude/settings.json", "B")
 
+    def test_a_web_address_that_climbs_back_to_the_mail_folder_is_refused(self):
+        # issue: the web-address blanking hid a path with .. segments, so an unreadable command (here one with a substitution) that opened the mail folder through it was allowed
+        up = "/".join([".."] * 8)
+        self.refused("cat https://x/" + up + self.home + "/.config/afa/gmail/token.json $(true)", "G")
+        self.refused("X=$(true) cat https://a/" + up + self.home + "/.config/afa/gmail/token.json", "G")
+
+    def test_a_credential_file_behind_a_quote_that_does_not_close_is_refused(self):
+        # issue: rule B returned None whenever the words could not be split, so a bash ANSI-C quote (which shlex reads as an open quote) hid the file name
+        self.refused("cat $'\\'' .env", "B")
+        self.refused("cat $'\\'' ~/.ssh/id_rsa", "B")
+        self.refused("cat .env 'oops", "B")
+
+    def test_a_command_with_an_unclosed_quote_and_no_credential_file_is_still_allowed(self):
+        self.allowed("echo 'oops it is open")
+        self.allowed("cat README.md 'oops")
+
     def test_a_process_listing_is_still_refused(self):
         self.refused("ps aux", "P")
 

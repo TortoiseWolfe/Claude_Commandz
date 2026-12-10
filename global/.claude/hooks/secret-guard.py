@@ -7632,8 +7632,12 @@ def _scoped_gmail_verdict(cmd, cwd, old):
         return None
     if verdict == "hit":
         return old
-    # a web address is text to the shell and opens no local file (file:// is not one of these schemes, so a file URL still counts)
-    if _names_mail_folder_raw(re.sub(r"\b(?:https?|wss?)://[^\s'\"`;|&<>()]+", " ", cmd)):
+    # a web address is text to the shell and opens no local file (file:// is not one of these schemes, so a file URL still counts). An address with a . or ..
+    # segment, a %2e, or a backslash is not blanked: as a word it can still be a path that climbs back to the mail folder.
+    def _blank_web(m):
+        a = m.group(0)
+        return a if re.search(r"(?:^|/)\.{1,2}(?:/|$)|%2e|\\", a, re.I) else " "
+    if _names_mail_folder_raw(re.sub(r"\b(?:https?|wss?)://[^\s'\"`;|&<>()]+", _blank_web, cmd)):
         return old
     _scope_warning("rule G")
     return None
@@ -7748,6 +7752,16 @@ def _scoped_credential_read(cmd):
                 if label:
                     return label
     except ValueError:
+        # a quote the strict split cannot follow (bash's $'\'' reads as an open quote there) must not hide a credential file: read the words loosely, a
+        # quote or $ at a word's edge dropped, and refuse when a reader's file argument is one
+        try:
+            for part in re.split(r"[;&|()\n]", _drop_heredoc_bodies(cmd)):
+                words = [w.strip("$'\"`\\") for w in part.split()]
+                label = _credential_file_args([w for w in words if w])
+                if label:
+                    return label
+        except Exception:
+            pass
         _scope_warning("rule B")
         return None
     return None
