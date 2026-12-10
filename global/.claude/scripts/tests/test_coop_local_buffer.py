@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "coop_local_buffer.py"
 sys.path.insert(0, str(HERE))
 import coop_fixtures as fx  # noqa: E402
+from tmpdirs import fresh_dir  # noqa: E402
 
 RAW = "\n".join([
     "%s: please move the shared calendar card to Done, ring me on %s" % (fx.ZELDA, fx.ZELDA_PHONE),
@@ -62,7 +63,8 @@ def server():
 
 
 @pytest.fixture
-def home(tmp_path):
+def home():
+    tmp_path = Path(fresh_dir(prefix="coop-buffer-"))
     fx.write_json(str(tmp_path / "roster.json"), fx.ROSTER)
     fx.write_json(str(tmp_path / "scrub.json"), {"folders": ["~/repos/x*"], "allow": [], "ner": False})
     return tmp_path
