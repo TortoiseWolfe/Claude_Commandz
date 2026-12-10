@@ -46,7 +46,7 @@ function carryInfo(oldEl, freshEl) {
 // Returns the element that should stand in the old one's place.
 function settle(oldEl, freshEl) {
   if (oldEl.outerHTML === freshEl.outerHTML) { carryInfo(oldEl, freshEl); return oldEl; }
-  if (oldEl.className === freshEl.className && (oldEl.classList.contains("grid") || oldEl.classList.contains("chips"))) {
+  if (oldEl.className === freshEl.className && (oldEl.classList.contains("grid") || oldEl.classList.contains("chips") || oldEl.classList.contains("ggroup"))) {
     reconcile(oldEl, [...freshEl.children]);
     return oldEl;
   }
@@ -465,15 +465,17 @@ function entry(card, act) {
   return {low: !!KEEP_LOW[card.dataset.key] || card.dataset.low === "1", act: !!act, card};
 }
 function arranged(list) {
-  const out = [];
-  for (const group of GROUPS) {
+  // one section per group, so a wide window puts Keep low and Push high side by side and a narrow one stacks them
+  return GROUPS.map(group => {
     const mine = list.filter(e => e.low === (group.key === "low"));
+    const sec = el("section", "ggroup");
+    sec.dataset.key = "group-" + group.key;
     const head = el("h2", "ghead");
-    head.dataset.key = "group-" + group.key;
+    head.dataset.key = "head-" + group.key;
     head.append(el("b", null, group.title), el("span", null, group.note));
-    out.push(head, ...mine.filter(e => e.act).concat(mine.filter(e => !e.act)).map(e => e.card));
-  }
-  return out;
+    sec.append(head, ...mine.filter(e => e.act).concat(mine.filter(e => !e.act)).map(e => e.card));
+    return sec;
+  });
 }
 
 function gauges(model, working, needs) {

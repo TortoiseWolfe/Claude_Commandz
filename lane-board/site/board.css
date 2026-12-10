@@ -18,11 +18,13 @@ h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--mut
 .count.alarm b,.count.alarm span{color:#fff}
 @keyframes pulse{50%{box-shadow:0 0 0 5px #e5484d55}}
 @media (prefers-reduced-motion:reduce){.count.alarm{animation:none}}
-#gauges{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.5rem;align-items:start}
-#gauges .gauge.wide{grid-column:span 2}
-@media (max-width:420px){#gauges{grid-template-columns:repeat(2,minmax(0,1fr))}}
-#gauges .ghead{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .8rem;margin:.5rem 0 .1rem;padding:0 0 .25rem;border-bottom:1px solid #ffffff22;text-transform:none;letter-spacing:0;font-size:1rem}
-#gauges .ghead:first-child{margin-top:0}
+#gauges{display:flex;flex-wrap:wrap;gap:.9rem 1.2rem;align-items:flex-start}
+.ggroup{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.5rem;align-items:start;min-width:0}
+.ggroup[data-key=group-low]{flex:1.7 1 640px}
+.ggroup[data-key=group-high]{flex:1 1 380px}
+.ggroup .gauge.wide{grid-column:span 2}
+@media (max-width:420px){.ggroup{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#gauges .ghead{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .8rem;margin:0 0 .1rem;padding:0 0 .25rem;border-bottom:1px solid #ffffff22;text-transform:none;letter-spacing:0;font-size:1rem}
 #gauges .ghead b{font-size:1.15rem;color:var(--text);letter-spacing:.02em}
 #gauges .ghead span{color:var(--muted);font-size:.9rem}
 svg.defs{position:absolute}

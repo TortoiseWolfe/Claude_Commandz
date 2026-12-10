@@ -622,15 +622,15 @@ const cardKeys = p => p.doc.querySelectorAll("#gauges .gauge, #gauges .ghead").m
 test("22. the gauges stand in two labelled groups, Keep low first and Push high second, each with its own members", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
   const hs = heads(p);
-  assert.deepStrictEqual(hs.map(h => h.dataset.key), ["group-low", "group-high"]);
+  assert.deepStrictEqual(hs.map(h => h.dataset.key), ["head-low", "head-high"]);
   assert(/^Keep low/.test(hs[0].textContent) && /^Push high/.test(hs[1].textContent), hs.map(h => h.textContent));
   const keys = cardKeys(p);
   const at = k => keys.indexOf(k);
   for (const k of ["week-used", "spent-today", "deck-cards", "harmonic-egg", "console-key", "engine-claude-sonnet", "Needs you"]) {
-    assert(at(k) > at("group-low") && at(k) < at("group-high"), k + " belongs under Keep low: " + keys);
+    assert(at(k) > at("head-low") && at(k) < at("head-high"), k + " belongs under Keep low: " + keys);
   }
   for (const k of ["engine-agy", "engine-codex", "engine-opencode", "Working now"]) {
-    assert(at(k) > at("group-high"), k + " belongs under Push high: " + keys);
+    assert(at(k) > at("head-high"), k + " belongs under Push high: " + keys);
   }
 });
 
@@ -677,6 +677,19 @@ test("26. the page cannot scroll sideways on a phone: a zero minimum on the grid
   const css = fs.readFileSync(path.join(SITE, "board.css"), "utf8");
   assert(/#overview\{[^}]*grid-template-columns:minmax\(0,1fr\)/.test(css), "#overview must not use a bare 1fr");
   assert(/@media \(max-width:600px\)\{#counts\{grid-template-columns:repeat\(3,minmax\(0,1fr\)\)\}/.test(css), "the counts take three columns on a phone");
-  assert(/#gauges\{[^}]*align-items:start/.test(css), "short cards do not stretch to the tall ones");
+  assert(/\.ggroup\{[^}]*align-items:start/.test(css), "short cards do not stretch to the tall ones");
+  assert(/#gauges\{display:flex;flex-wrap:wrap/.test(css), "the two groups sit side by side on a wide window and stack on a narrow one");
   assert(!/\.gauge\.dial \.big/.test(css), "a dial's value is on the dial");
+});
+
+test("27. each group is its own section, Keep low then Push high, so a wide window can set them side by side", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const secs = p.doc.querySelectorAll("#gauges .ggroup");
+  assert.deepStrictEqual(secs.map(x => x.dataset.key), ["group-low", "group-high"]);
+  assert(secs[0].querySelectorAll(".gauge").some(g => g.dataset.key === "week-used"));
+  assert(secs[1].querySelectorAll(".gauge").some(g => g.dataset.key === "engine-agy"));
+  assert(!secs[0].querySelectorAll(".gauge").some(g => g.dataset.key === "engine-agy"));
+  const mutations = p.world.watch(p.doc.getElementById("gauges"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "an unchanged refresh rebuilt " + mutations.length + " nodes");
 });
