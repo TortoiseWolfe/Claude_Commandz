@@ -27,6 +27,10 @@ class LaneBoardFlowTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, board_env(self.fx))
         self.env.start()
         self.addCleanup(self.env.stop)
+        for gh_reader in (mock.patch.object(lane_board, "run_egg_issues", return_value=None),
+                          mock.patch.object(lane_board.intake, "run_issue_list", return_value=None)):
+            gh_reader.start()   # no test asks GitHub
+            self.addCleanup(gh_reader.stop)
         old_home, old_cache = hd.HOME, hd.DECK_CACHE
         self.addCleanup(lambda: setattr(hd, "HOME", old_home))
         self.addCleanup(lambda: setattr(hd, "DECK_CACHE", old_cache))
@@ -93,6 +97,23 @@ class LaneBoardFlowTests(unittest.TestCase):
             lane_board.tick(self.out, full=True, now=now + 360)
             self.assertGreater(brief.call_count, 0)
             spend.assert_called_once()
+
+    def test_model_carries_the_intake_with_tickets_flags_and_openings(self):
+        now = self.fx["now"]
+        made_up = [{"number": 7, "title": "made-up outage", "labels": ["outage"], "created_at": "2026-12-01T00:00:00Z", "url": "https://example.test/7"},
+                   {"number": 8, "title": "made-up chore", "labels": [], "created_at": "2026-11-20T00:00:00Z", "url": "https://example.test/8"}]
+        with (mock.patch.object(lane_board.intake, "run_issue_list", return_value=made_up),
+              mock.patch.object(lane_board, "run_spend", return_value=SPEND)):
+            lane_board.tick(self.out, full=True, now=now)
+        model = json.loads((self.out / "model.json").read_text())
+        block = model["intake"]
+        self.assertEqual({s["key"] for s in block["sources"]} >= {"harmonic-egg", "deck"}, True)
+        flags = {t["id"]: t["flag"] for t in block["tickets"]}
+        self.assertEqual(flags["harmonic-egg-7"], "P0")
+        self.assertEqual(flags["harmonic-egg-8"], "P2")
+        self.assertEqual(flags["claude-commandz-8"], "P4")
+        self.assertGreaterEqual(block["opening"], 0)
+        self.assertEqual(block["slots"], 5)
 
     def test_throttle_lane_override_lock_off_and_private_modes(self):
         now = self.fx["now"]

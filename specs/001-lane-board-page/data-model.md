@@ -13,6 +13,7 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 | `summary` | string | the plain top line of the page |
 | `lanes` | Lane[] | in group order, newest report first inside a group |
 | `gauges` | Gauges | see below |
+| `intake` | Intake | the waiting work as job tickets, see "Intake" |
 | `cards` | Card[] | open cards assigned to the Deck user, boards 2, 8, 11 and 12 |
 | `problems` | string[] | one short line per failed source; never carries card or lane text |
 
@@ -65,8 +66,26 @@ A reading with no file is `{source, percent: null, as_of: null}` and renders "no
 | `read_at` | number, the board's `t` in the cache |
 | `punch` | `null` (never read), `[]` (no section), or `[{owner, text, done}]` |
 | `lanes` | string[], the names of the lanes whose files name this card |
+| `due` | `YYYY-MM-DD` or empty, the card's due day from the Deck cache |
+| `waiting_stack` | bool, the card sits in a stack whose name starts with Waiting |
 
 `owner` is the word before the colon in a step ("Ours", "Greg", "William"), lower-cased for sorting; ours sort first.
+
+## Intake (`intake`)
+
+The factory's input, kept apart from the dials. Built by `lane_board_intake.py` from the one rule file `lane_board_priorities.json`.
+
+| Field | Type |
+|---|---|
+| `slots`, `working`, `ready_client`, `opening` | ints; `opening` = max(0, slots − working − ready tickets of the flags in `fills`) |
+| `fills` | flag names that fill a slot (rule file `fills_slots`, default P0, P1, P2) |
+| `flags` | `{P0..P4: meaning}` from the rule file |
+| `counts` | `{P0..P4: {all, ready}}`, always the full totals |
+| `sources` | `[{key, name, count, as_of, age_limit_s, client, what}]`; `count` is null when the read failed |
+| `tickets` | up to 40 per flag, sorted by flag, soonest date, oldest: `{id, source, ref, title, url, flag, ready, waiting_on, age_days, due, due_in, why}` |
+| `tickets_total` | all tickets before the per-flag cap |
+
+Flags: P0 outage, data loss or security label; P1 client work dated inside `soon_days`; P2 other client work; P3 client work waiting on a person (`waiting_on` says who); P4 non-client work. The outside read is `gh api repos/<repo>/issues`, hourly, in the cache under `intake`; a failed read keeps the last good list with its old `as_of` and adds a problem line.
 
 ## Cache (`cache.json`, private)
 

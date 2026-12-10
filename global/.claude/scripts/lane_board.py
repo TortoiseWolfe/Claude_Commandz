@@ -26,6 +26,7 @@ if os.environ.get("LANE_BOARD_HOME"):
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import hub_digest as hd  # noqa: E402
+import lane_board_intake as intake  # noqa: E402
 import lane_brief as lb  # noqa: E402
 
 EASTERN = ZoneInfo("America/New_York")
@@ -629,6 +630,9 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     }
 
 
+CARDS_CACHE_V = 2   # 2: each card also carries its due day and whether it sits in a Waiting stack (the intake reads both)
+
+
 def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None):
     now_ts = now_epoch(now_ts)
     cache = cache if isinstance(cache, dict) else {}
@@ -637,7 +641,7 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
     fp = _stat(path)
     cached = cache.get("cards") if isinstance(cache.get("cards"), dict) else {}
     card_problems = []
-    if not full and fp is not None and fp == cached.get("fp") and isinstance(cached.get("list"), list):
+    if not full and fp is not None and fp == cached.get("fp") and cached.get("v") == CARDS_CACHE_V and isinstance(cached.get("list"), list):
         cards = [dict(card) for card in cached["list"] if isinstance(card, dict)]
         saved_problems = cached.get("problems")
         if isinstance(saved_problems, list):
@@ -649,8 +653,8 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
         })
         card_problems.extend(f"Deck read failed: board {board}: cached listing is stale" for board in stale_boards)
     else:
-        meta = {}
-        boards, failures = hd.deck_cards(now_ts, cache=path, meta=meta, cache_only=True, include_stale=True)
+        meta, dues = {}, {}
+        boards, failures = hd.deck_cards(now_ts, cache=path, meta=meta, dues=dues, cache_only=True, include_stale=True)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -674,11 +678,12 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
                     "stack": hd.plain_title(info.get("stack", ""), 30),
                     "changed": info.get("changed", ""), "read_at": read_at,
                     "punch": punch, "lanes": [],
+                    "due": dues.get(card_id, ""), "waiting_stack": bool(info.get("waiting_stack")),
                 })
         card_problems.extend(failures)
         if not cards and cached.get("list"):
             cards = [dict(card) for card in cached["list"]]
-        cache["cards"] = {"fp": fp, "list": cards, "problems": card_problems}
+        cache["cards"] = {"fp": fp, "v": CARDS_CACHE_V, "list": cards, "problems": card_problems}
     problems.extend(dict.fromkeys(card_problems))
     lane_rows = lanes or []
     names_by_card = {}
@@ -903,10 +908,12 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
+        intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
+                                           deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv")
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": hd.this_machine(), "summary": summary, "lanes": lanes,
-                 "gauges": gauges, "cards": cards, "problems": problems}
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
             model["built_at"] = old_model.get("built_at", now_ts)

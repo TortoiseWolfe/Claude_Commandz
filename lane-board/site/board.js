@@ -321,7 +321,7 @@ const NEEDLE_LENGTH = 112;
 const SCALE_STEPS = [50, 100, 200, 500, 1000, 2000, 5000];   // a count or a dollar total reads on the smallest of these that holds it
 const GOOD = "#2a7d4f", WARN = "#c26a00", BAD = "#b3261e";   // the fill colours, each 3:1 or better on the lit face
 // Which way each gauge is good. One table: change a line to move a gauge between the groups.
-const KEEP_LOW = {"week-used": 1, "spent-today": 1, "deck-cards": 1, "harmonic-egg": 1, "console-key": 1, "Needs you": 1};
+const KEEP_LOW = {"week-used": 1, "spent-today": 1, "console-key": 1, "Needs you": 1};
 const GROUPS = [
   {key: "low", title: "Keep low", note: "less is better · green is room left"},
   {key: "high", title: "Push high", note: "more is better · green is work done"},
@@ -530,34 +530,6 @@ function gauges(model, working, needs) {
                 scale: ["$0", dollars(spendMax / 2), dollars(spendMax)]}),
     items: [["#e5e7eb", "hub", dollars(hub)]].concat(top.map(t => [t[2], t[0], dollars(t[1])])).filter(r => r[2] !== "$0")}), false));
 
-  // Deck cards: the count on the smallest scale that holds it, the key says how many are in each state.
-  const cards = model.cards || [];
-  const bucket = s => /progress|active|process/i.test(s) ? 0 : /next|pending/i.test(s) ? 1 : /complet/i.test(s) ? 3 : 2;
-  const counts = [0, 0, 0, 0];
-  for (const c of cards) counts[bucket(c.stack || "")]++;
-  const states = [["in progress", counts[0], COLORS.working], ["next", counts[1], COLORS.ready], ["backlog", counts[2], COLORS.idle], ["completed", counts[3], COLORS.done]];
-  const deckLabel = "Deck cards: " + cards.length + " in all, " + counts[0] + " in progress, " + counts[1] + " next, " + counts[2] + " backlog, " + counts[3] + " completed";
-  const deckMax = niceMax(cards.length);
-  list.push(entry(gauge({label: "Deck cards", key: "deck-cards", wide: true,
-    dial: dial({label: deckLabel, value: String(cards.length), lit: cards.length > 0, polarity: "low", percent: cards.length ? 100 * cards.length / deckMax : null,
-                scale: ["0", whole(deckMax / 2), whole(deckMax)]}),
-    items: states.filter(s => s[1] > 0).map(s => [s[2], s[0], String(s[1])])}), false));
-
-  // Harmonic Egg: the open issue count of the repo (pull requests left out), beside Deck cards.
-  const egg = G.harmonic_egg || null;
-  if (egg && typeof egg.count === "number") {
-    const eggAge = typeof egg.as_of === "number" ? "read " + ageText(egg.as_of) : "read time unknown";
-    const eggStale = typeof egg.as_of === "number" && (nowS < egg.as_of || nowS - egg.as_of > (egg.age_limit_s || 3 * 3600));
-    const eggMax = niceMax(egg.count);
-    const eggLabel = "Harmonic Egg: " + egg.count + " open issues" + (eggStale ? ", stale" : "") + ", " + eggAge;
-    list.push(entry(gauge({label: "Harmonic Egg", key: "harmonic-egg", sub: "open issues · " + eggAge + (eggStale ? " · STALE" : ""), warn: eggStale,
-      dial: dial({label: eggLabel, value: eggStale ? "—" : String(egg.count), lit: !eggStale, stale: eggStale, polarity: "low", percent: eggStale ? null : 100 * egg.count / eggMax,
-                  scale: ["0", whole(eggMax / 2), whole(eggMax)]})}), eggStale));
-  } else {
-    list.push(entry(gauge({label: "Harmonic Egg", key: "harmonic-egg", sub: "no reading · GitHub not read",
-      dial: dial({label: "Harmonic Egg: no open-issue reading", value: "—", lit: false, polarity: "low", percent: null, scale: ["0", "50", "100"]})}), true));
-  }
-
   // Console key: lit and at zero when the last check passed, filled red to the end when it failed, dark when old or missing.
   const cons = G.console || null;
   const ok = !!(cons && cons.ok && !cons.stale);
@@ -628,6 +600,110 @@ function loadGauges(working, needs) {
   const n = target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
     needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him");
   return [entry(w, working < WORKING_TARGET), entry(n, needs >= NEEDS_TARGET)];
+}
+
+// ---- intake: the factory's input (waiting work as job tickets, apart from the dials) ----
+// lane_board_intake.py sorts the tickets (flag, then date, then age) and counts the openings; this only draws them.
+const FLAG_ORDER = ["P0", "P1", "P2", "P3", "P4"];
+const FLAG_SHOWN = 5;             // tickets drawn per flag column until its "show all" is pressed
+const expandedFlags = new Set();
+
+function fillsText(f) {
+  const fl = (Array.isArray(f) && f.length ? f : ["P0", "P1", "P2"]).filter(x => FLAG_ORDER.includes(x));
+  return fl.length > 1 ? fl[0] + " to " + fl[fl.length - 1] : fl[0] || "P0 to P2";
+}
+function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+
+function ticketNode(t) {
+  const a = el("article", "ticket f-" + t.flag + (t.ready ? "" : " waits"));
+  a.dataset.key = "t:" + t.id;
+  const top = el("div", "t-top");
+  top.append(el("b", "flag", t.flag), el("span", "t-ref", t.ref || ""));
+  const link = t.url ? safeLink(t.url) : null;
+  const title = link ? el("a", "t-title") : el("span", "t-title");
+  title.textContent = cut(t.title, 90);
+  if (link) { title.href = link.href; title.target = "_blank"; title.rel = "noopener noreferrer"; }
+  const bits = [t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"),
+                typeof t.due_in === "number" ? (t.due_in < 0 ? (-t.due_in) + " d late" : t.due_in === 0 ? "due today" : "due in " + t.due_in + " d") : null,
+                typeof t.age_days === "number" ? "waiting " + t.age_days + " d" : null].filter(Boolean);
+  const meta = el("div", "t-meta", bits.join(" · "));
+  a.append(top, title, meta);
+  return a;
+}
+
+function sourceNode(s, model) {
+  const nowS = Date.now() / 1000;
+  const aged = typeof s.as_of === "number" && (nowS < s.as_of || nowS - s.as_of > (s.age_limit_s || 3 * 3600));
+  const read = typeof s.as_of === "number" ? "read " + ageText(s.as_of) : "no reading";
+  const box = el("div", "source" + (aged || typeof s.count !== "number" ? " stale" : ""));
+  box.dataset.key = "s:" + s.key;
+  box.setAttribute("role", "img");
+  let words = s.name + ": " + (typeof s.count === "number" ? s.count + " " + s.what : "no reading") + (aged ? ", stale" : "") + ", " + read;
+  let detail = s.what + " · " + read + (aged ? " · STALE" : "");
+  if (s.key === "deck") {
+    // the Deck's own states, as the old Deck dial's key said them
+    const bucket = c => /progress|active|process/i.test(c.stack || "") ? 0 : /next|pending/i.test(c.stack || "") ? 1 : /complet/i.test(c.stack || "") ? 3 : 2;
+    const counts = [0, 0, 0, 0];
+    for (const c of model.cards || []) counts[bucket(c)]++;
+    const names = ["in progress", "next", "backlog", "completed"];
+    const states = names.map((n, i) => counts[i] ? counts[i] + " " + n : null).filter(Boolean).join(", ");
+    if (states) { words += ", " + states; detail += " · " + states; }
+  }
+  box.setAttribute("aria-label", words);
+  box.append(el("b", "n", typeof s.count === "number" ? String(s.count) : "—"), el("span", "nm", s.name), el("span", "dt", detail));
+  return box;
+}
+
+function intakeNodes(intake, model) {
+  const counts = intake.counts || {};
+  const readyNon = (counts.P4 || {}).ready || 0;
+  const slots = intake.slots, working = intake.working, readyClient = intake.ready_client;
+  const open = intake.opening || 0;
+  const lead = open > 0
+    ? plural(open, "opening", "openings") + " for non-client work" + (readyNon ? ": " + plural(readyNon, "non-client job is", "non-client jobs are") + " ready to start" : "")
+    : "No opening: the lanes and the ready client jobs fill the " + slots + " slots";
+  const sub = slots + " lane slots − " + working + " working − " + plural(readyClient, "ready client job", "ready client jobs") + " (" + fillsText(intake.fills) + ") = " + open;
+  const sources = (intake.sources || []).map(s => sourceNode(s, model));
+  const columns = FLAG_ORDER.map(flag => {
+    const mine = (intake.tickets || []).filter(t => t.flag === flag);
+    const c = counts[flag] || {all: 0, ready: 0};
+    const col = el("section", "fcol f-" + flag);
+    col.dataset.key = "f:" + flag;
+    col.setAttribute("aria-label", flag + ": " + plural(c.all, "ticket", "tickets") + ", " + c.ready + " ready");
+    const head = el("h3");
+    head.append(el("b", "flag", flag), el("span", "n", String(c.all)), el("span", "w", (intake.flags || {})[flag] || ""));
+    const sums = el("p", "fsum", c.all ? c.ready + " ready · " + (c.all - c.ready) + " waiting on a person" : "none waiting");
+    const open_ = expandedFlags.has(flag);
+    const shown = open_ ? mine : mine.slice(0, FLAG_SHOWN);
+    col.append(head, sums, ...shown.map(ticketNode));
+    const hidden = Math.max(0, c.all - shown.length);
+    if (hidden > 0 || (open_ && mine.length > FLAG_SHOWN)) {
+      const more = el("button", "more", open_ ? "show fewer" : "show " + (mine.length > shown.length ? "all " + mine.length : "the rest") + (c.all > mine.length ? " (" + (c.all - mine.length) + " more not listed)" : ""));
+      more.type = "button";
+      more.dataset.key = "m:" + flag;
+      more.addEventListener("click", () => { if (expandedFlags.has(flag)) expandedFlags.delete(flag); else expandedFlags.add(flag); if (lastModel) renderIntake(lastModel); });
+      col.append(more);
+    }
+    return col;
+  });
+  return {lead, sub, open, sources, columns};
+}
+
+function renderIntake(model) {
+  const intake = model.intake;
+  const wrap = document.getElementById("intake");
+  if (!intake || typeof intake !== "object") { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  const n = intakeNodes(intake, model);
+  const box = document.getElementById("opening");
+  box.className = "opening" + (n.open > 0 ? " free" : "");
+  box.dataset.open = String(n.open);
+  const lead = box.querySelector(".lead") || box.appendChild(el("b", "lead"));
+  const sub = box.querySelector(".sub") || box.appendChild(el("span", "sub"));
+  setText(lead, n.lead);
+  setText(sub, n.sub);
+  reconcile(document.getElementById("sources"), n.sources);
+  reconcile(document.getElementById("flags"), n.columns);
 }
 
 // ---- the overview strip and the detail sections ----
@@ -712,6 +788,7 @@ function render(model) {
   // it stays in the Blocked list, where the hub starts, and never sits here.
   const hisBlocked = by.blocked.filter(([r]) => reusable(r) && nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
+  renderIntake(model);
   reconcile(document.getElementById("gauges"), gauges(model, by.working.length, wanted.length));
   sweepNeedles();
   reconcile(needs, wanted.slice(0, NEEDS_MAX).map(([row, state]) => tile(row, state)));

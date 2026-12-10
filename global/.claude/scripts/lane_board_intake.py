@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""lane_board_intake.py: turn the work that is waiting (open issues, Deck cards, dated work) into job tickets with a priority flag P0 to P4, and say how many lane slots are open.
+
+Use when: the lane board page has to show the factory's INPUT (waiting work as tickets, sorted by flag then age, apart from the dials) and the plain count of openings for non-client work (Jonathan, 10 Dec 2026: "the queue in waiting ... they look like everything else, not inputs to the factory or job tickets"; "sorted by some defined priorities flagging, then I know when we have openings to queue up other non client work").
+
+The rules live in one file beside this one, lane_board_priorities.json. Nothing here calls a model. GitHub is asked at most once an hour per repo (gh api, pull requests left out); a failed read keeps the last good list with its old time so the page shows its age.
+Tests: tests/test_lane_board_intake.py (made-up issues and cards only, gh replaced by a fake).
+"""
+import json
+import subprocess
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent
+RULES_PATH = SCRIPTS / "lane_board_priorities.json"
+ISSUE_INTERVAL = 3600          # GitHub is asked at most once an hour per repo
+ISSUE_AGE_LIMIT = 3 * 3600     # a list older than this is marked stale on the page
+TICKET_CAP = 40                # tickets kept in the model per flag, so a long P2 list never crowds out P3 and P4; the counts always hold the full totals
+TITLE_KEPT = 90
+FLAGS = ("P0", "P1", "P2", "P3", "P4")
+DEFAULT_RULES = {
+    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": ["P0", "P1", "P2"],
+    "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
+              "P2": "other client work, ready to start", "P3": "client work waiting on a person",
+              "P4": "non-client work"},
+    "p0_labels": [["security", "severity-high"], ["outage"], ["data-loss"], ["incident"]],
+    "waiting_labels": {"blocked:client": "the client", "blocked:vendor": "a vendor", "needs-jonathan": "Jonathan"},
+    "sources": [],
+}
+
+
+def _hd():
+    import hub_digest
+    return hub_digest
+
+
+def load_rules(path=None, problems=None):
+    """The rule file, or the built-in defaults with one problem line when it is missing or unreadable."""
+    p = Path(path) if path else RULES_PATH
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError):
+        if problems is not None:
+            problems.append("Intake rules unreadable: using the built-in defaults")
+        return json.loads(json.dumps(DEFAULT_RULES))
+    rules = json.loads(json.dumps(DEFAULT_RULES))
+    rules.update({k: v for k, v in data.items() if k in rules or k == "about"})
+    return rules
+
+
+# ---------------------------------------------------------------- reading GitHub
+
+def run_issue_list(repo, runner=None):
+    """Open issues of a repo as [{number, title, labels, created_at, url}], pull requests left out, or None."""
+    cmd = ["gh", "api", "-X", "GET", f"repos/{repo}/issues", "-f", "state=open", "-f", "per_page=100", "--paginate",
+           "--jq", '.[] | select(has("pull_request") | not) | {number, title, labels: [.labels[].name], created_at, url: .html_url}']
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    out = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return None
+        if isinstance(item, dict) and isinstance(item.get("number"), int):
+            out.append(item)
+    return out
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def issues_for(repo, now_ts, cache, full=False, runner=None):
+    """-> (issues or None, as_of or None). Cached an hour; a failed read keeps the last good list and its old as_of."""
+    store = cache.setdefault("intake", {}) if isinstance(cache, dict) else {}
+    entry = store.get(repo)
+    cached = entry if isinstance(entry, dict) else {}
+    good = isinstance(cached.get("issues"), list) and _number(cached.get("as_of")) is not None
+    checked = _number(cached.get("checked_at"))
+    if not full and good and checked is not None and 0 <= now_ts - checked < ISSUE_INTERVAL:
+        return cached["issues"], cached["as_of"]
+    issues = run_issue_list(repo, runner)
+    if issues is not None:
+        store[repo] = {"issues": issues, "as_of": now_ts, "checked_at": now_ts}
+        return issues, now_ts
+    if good:
+        store[repo] = dict(cached, checked_at=now_ts)
+        return cached["issues"], cached["as_of"]
+    return None, None
+
+
+# ---------------------------------------------------------------- the rule
+
+def _day(text):
+    try:
+        return date.fromisoformat(str(text)[:10])
+    except ValueError:
+        return None
+
+
+def _today(now_ts):
+    import deadlines as dl
+    return datetime.fromtimestamp(now_ts, dl.ET).date()
+
+
+def _age_days(since, now_ts):
+    """Whole days since an epoch or a YYYY-MM-DD(T...) text; None when unknown."""
+    if isinstance(since, (int, float)) and not isinstance(since, bool):
+        return max(0, int((now_ts - since) // 86400))
+    d = _day(since) if isinstance(since, str) else None
+    return max(0, (_today(now_ts) - d).days) if d else None
+
+
+def p0_hit(labels, rules):
+    have = {str(l).lower() for l in labels}
+    for need in rules.get("p0_labels", []):
+        if isinstance(need, list) and need and all(str(n).lower() in have for n in need):
+            return " + ".join(str(n) for n in need)
+    return ""
+
+
+def waiting_on(labels, rules):
+    have = {str(l).lower() for l in labels}
+    for label, who in rules.get("waiting_labels", {}).items():
+        if label.lower() in have:
+            return who
+    return ""
+
+
+def flag_for(client, p0, due_in, waiting, soon_days):
+    """The one rule: P0 safety first; a client item with a date inside soon_days is P1 (waiting or not); other client work is P2 when it
+    can start and P3 when it waits on a person; everything that is not client work is P4."""
+    if p0:
+        return "P0"
+    if not client:
+        return "P4"
+    if due_in is not None and due_in <= soon_days:
+        return "P1"
+    return "P3" if waiting else "P2"
+
+
+def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, now_ts, waiting_extra="", why_extra=""):
+    soon = rules.get("soon_days", 7)
+    due = _day(due_day) if due_day else None
+    due_in = (due - _today(now_ts)).days if due else None
+    p0 = p0_hit(labels, rules)
+    who = waiting_on(labels, rules)
+    who = who or waiting_extra
+    flag = flag_for(client, p0, due_in, bool(who), soon)
+    if flag == "P0":
+        why = "label " + p0
+    elif flag == "P1" and due_in is not None:
+        why = ("overdue by %d days" % -due_in if due_in < 0 else "due today" if due_in == 0 else "due in %d days" % due_in)
+    elif who:
+        why = "waiting on " + who
+    else:
+        why = why_extra or "ready to start"
+    return {"id": key, "source": source, "ref": ref, "title": title, "url": url, "flag": flag,
+            "ready": not who, "waiting_on": who, "age_days": age, "due": due.isoformat() if due else "",
+            "due_in": due_in, "why": why}
+
+
+def issue_tickets(source, issues, now_ts, rules):
+    hd = _hd()
+    out = []
+    for it in issues:
+        labels = [str(l) for l in it.get("labels", []) if isinstance(l, str)]
+        out.append(_ticket("%s-%d" % (source["key"], it["number"]), source["key"], "#%d" % it["number"],
+                           hd.plain_title(str(it.get("title", "")), TITLE_KEPT), it.get("url", ""),
+                           bool(source.get("client")), labels, "", _age_days(it.get("created_at"), now_ts), rules, now_ts))
+    return out
+
+
+def card_tickets(source, cards, now_ts, rules):
+    """Deck cards that no lane is working and that are not completed. A card in a Waiting stack waits on a person."""
+    out = []
+    for c in cards:
+        if c.get("lanes") or "complet" in str(c.get("stack", "")).lower():
+            continue
+        waiting = "someone else (Waiting stack)" if c.get("waiting_stack") else ""
+        out.append(_ticket("%s-%s-%s" % (source["key"], c.get("board"), c.get("id")), source["key"], "card %s" % c.get("id"),
+                           c.get("title", ""), "", bool(source.get("client")), [], c.get("due", ""),
+                           _age_days(c.get("changed"), now_ts), rules, now_ts, waiting_extra=waiting,
+                           why_extra="in " + str(c.get("stack") or "the Deck")))
+    return out
+
+
+def deadline_tickets(source, rows, now_ts, rules):
+    """Open dated work from hub/deadlines.tsv inside the show window (14 days ahead, any days late). kind client counts as client work."""
+    hd = _hd()
+    if not isinstance(rows, list):
+        return []
+    client_kinds = set(source.get("client_kinds", []))
+    out = []
+    for r in rows:
+        if not isinstance(r, dict) or r.get("_bad") or str(r.get("state", "open")) != "open" or not r.get("due"):
+            continue
+        due = _day(r["due"])
+        if due is None or (due - _today(now_ts)).days > 14:
+            continue
+        out.append(_ticket("%s-%s" % (source["key"], r.get("id")), source["key"], str(r.get("kind", "")),
+                           hd.plain_title(str(r.get("name", "")), TITLE_KEPT), "",
+                           str(r.get("kind", "")) in client_kinds, [], r["due"], None, rules, now_ts))
+    return out
+
+
+def sort_key(t):
+    """Flag first, then the soonest date, then the oldest."""
+    due = t["due_in"] if t.get("due_in") is not None else 10 ** 6
+    return (FLAGS.index(t["flag"]), due, -(t.get("age_days") or 0), t["id"])
+
+
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes):
+    """issue_lists: {source key: (issues or None, as_of)}. -> the model's intake block."""
+    sources, tickets = [], []
+    working = sum(1 for l in lanes if l.get("group") == "working")
+    for src in rules.get("sources", []):
+        kind, key = src.get("kind"), src.get("key")
+        if kind == "issues":
+            issues, as_of = issue_lists.get(key, (None, None))
+            mine = issue_tickets(src, issues, now_ts, rules) if issues is not None else []
+            sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
+                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues"})
+        elif kind == "deck":
+            mine = card_tickets(src, cards or [], now_ts, rules)
+            reads = [c["read_at"] for c in cards or [] if isinstance(c.get("read_at"), (int, float))]
+            sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
+                            "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards"})
+        elif kind == "deadlines":
+            mine = deadline_tickets(src, deadline_rows, now_ts, rules)
+            sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
+                            "age_limit_s": 24 * 3600, "client": False, "what": "dated items"})
+        else:
+            continue
+        tickets.extend(mine)
+    tickets.sort(key=sort_key)
+    counts = {f: {"all": 0, "ready": 0} for f in FLAGS}
+    for t in tickets:
+        counts[t["flag"]]["all"] += 1
+        counts[t["flag"]]["ready"] += 1 if t["ready"] else 0
+    kept, per_flag = [], {f: 0 for f in FLAGS}
+    for t in tickets:                      # already sorted: the first TICKET_CAP of each flag stay
+        per_flag[t["flag"]] += 1
+        if per_flag[t["flag"]] <= TICKET_CAP:
+            kept.append(t)
+    slots = int(rules.get("lane_slots", 5))
+    fills = [f for f in rules.get("fills_slots", ["P0", "P1", "P2"]) if f in FLAGS] or ["P0", "P1", "P2"]
+    ready_client = sum(counts[f]["ready"] for f in fills)
+    opening = max(0, slots - working - ready_client)
+    return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
+            "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
+            "tickets": kept, "tickets_total": len(tickets)}
+
+
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None):
+    rules = rules or load_rules(problems=problems)
+    issue_lists = {}
+    for src in rules.get("sources", []):
+        if src.get("kind") == "issues":
+            issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
+            if issues is None:
+                problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
+            issue_lists[src["key"]] = (issues, as_of)
+    rows = None
+    if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
+        import deadlines as dl
+        rows = dl.read_deadlines(deadlines_path)
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes)
+
+
+if __name__ == "__main__":
+    sys.exit(0)
