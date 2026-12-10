@@ -1,0 +1,1 @@
+{"id": "issue-517-token-cat-refuse", "source": "Claude_Commandz issue 517 regression control, 5 Dec 2026", "tool": "Bash", "tool_input": {"command": "cat __HOME__/.config/afa/gmail/token.json"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "A real read of the mail token file must remain blocked.", "issue": 517}
