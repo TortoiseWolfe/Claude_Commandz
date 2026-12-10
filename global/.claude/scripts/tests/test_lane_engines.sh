@@ -92,6 +92,8 @@ printf '%s\n' "$*" >>"$COPILOT_CALLS"
 STUB
 cat >"$BIN/agy" <<'STUB'
 #!/usr/bin/env bash
+# `agy models` lists what the real program lists today (10 Dec 2026); lane.sh's agy_model only passes a gemini name through when it is listed.
+if [ "${1:-}" = models ]; then printf 'gemini-4-hydrogen-low\ngemini-4-hydrogen-medium\ngemini-4-hydrogen-high\ngemini-4-hydrogen-xhigh\n'; exit 0; fi
 printf '%s\n' "$*" >>"$AGY_CALLS"
 STUB
 # opencode stub: logs "<model> <config>" per call; OPENCODE_QUOTA_MODELS (space separated) makes those models print a free-tier limit error and exit 1,
@@ -303,7 +305,7 @@ AGY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-lane"
 assert_contains "$LAST_COMMAND" 'agy -p ' 'agy uses prompt mode'
 assert_contains "$LAST_COMMAND" '--mode accept-edits --sandbox --print-timeout 0 ' 'agy gets accept-edits, the sandbox and no print timeout'
 assert_contains "$LAST_COMMAND" "--add-dir $(printf %q "$AGY_HAND")" 'agy gets write access to the lane folder'
-assert_contains "$LAST_COMMAND" '--model gemini-3.8-flash-high' 'a Claude alias becomes the default agy model'
+assert_contains "$LAST_COMMAND" '--model gemini-4-hydrogen-high' 'a Claude alias becomes the default agy model'
 assert_contains "$LAST_COMMAND" '$(cat -- ' 'agy reads the prompt file'
 assert_contains "$LAST_COMMAND" 'out.log' 'agy output goes to out.log'
 assert_contains "$(cat "$AGY_HAND/out.log")" 'exit 0' 'agy exit code is recorded in out.log'
@@ -335,10 +337,10 @@ assert_exit 0 "$LAST_STATUS" 'agy restart from the hand-off prompt starts'
 checks=$((checks + 1))
 
 # Model mapping: agy's own names pass through, Claude Code aliases and unknown names become the default.
-for pair in gemini-3.8-flash-low:gemini-3.8-flash-low gemini-3.8-flash-medium:gemini-3.8-flash-medium gpt-oss-120b-medium:gpt-oss-120b-medium \
+for pair in gemini-4-hydrogen-low:gemini-4-hydrogen-low gemini-4-hydrogen-medium:gemini-4-hydrogen-medium gpt-oss-120b-medium:gpt-oss-120b-medium \
             claude-sonnet-4-6:claude-sonnet-4-6 claude-opus-4-6-thinking:claude-opus-4-6-thinking \
-            opus:gemini-3.8-flash-high sonnet:gemini-3.8-flash-high haiku:gemini-3.8-flash-high fable:gemini-3.8-flash-high \
-            claude-sonnet-5-5:gemini-3.8-flash-high claude-3-5-sonnet-20241022:gemini-3.8-flash-high model-x:gemini-3.8-flash-high; do
+            opus:gemini-4-hydrogen-high sonnet:gemini-4-hydrogen-high haiku:gemini-4-hydrogen-high fable:gemini-4-hydrogen-high \
+            claude-sonnet-5-5:gemini-4-hydrogen-high claude-3-5-sonnet-20241022:gemini-4-hydrogen-high model-x:gemini-4-hydrogen-high; do
   run_lane --engine agy "agy-map-${pair%%:*}" "$REPO" "${pair%%:*}" "$PROMPT"
   assert_exit 0 "$LAST_STATUS" "agy accepts model ${pair%%:*}"
   case "$LAST_COMMAND" in *"--model ${pair#*:} >"*|*"--model ${pair#*:}"[[:space:]]">"*) checks=$((checks + 1)) ;; *) fail "agy model ${pair%%:*} should map to ${pair#*:}: $LAST_COMMAND" ;; esac
