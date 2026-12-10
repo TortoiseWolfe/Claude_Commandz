@@ -151,7 +151,8 @@ def _group(state, line1_word, waits_on, report_verdict):
     if state == "dialog" or line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
         return "waiting"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
-            or (state == "no window" and report_verdict == "not yet") or line1_word == "BLOCKED"):
+            or state == "stopped" or (state == "no window" and report_verdict == "not yet")
+            or line1_word in ("BLOCKED", "FAILED")):
         return "failed"
     if state == "working":
         return "working"
@@ -235,6 +236,11 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         state_fp, card_fp, row_hash, report_path, prompt_path, out_log = _lane_fingerprints(name, row, folder, window, rows)
         prior = previous.get(name, {})
         state_changed = full or lane == name or prior.get("fp") != state_fp
+        old_state = (prior.get("record") or {}).get("state") if isinstance(prior.get("record"), dict) else None
+        # a log nobody writes to changes no fingerprint, so a headless lane last seen working is looked at again every time:
+        # the clock and the process, not a file, are what turn it into stopped
+        if _headless(row) and old_state == "working":
+            state_changed = True
         card_changed = full or prior.get("card_fp") != card_fp
         old_record = prior.get("record") if isinstance(prior.get("record"), dict) else {}
         if state_changed:
@@ -277,6 +283,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
                 "report_line1": line1, "report_time": report_time, "report_verdict": verdict,
                 "waits_on": waits_on,
                 "later_date_flag": hd.later_date(raw_line1, datetime.fromtimestamp(now_ts, EASTERN)),
+                "stopped_since": brief.get("stopped_since") if status == "stopped" else None,
                 "context_k": ctx_n, "recycle_k": recycle_n,
                 "context_warning": bool(ctx_n is not None and recycle_n and ctx_n >= recycle_n * 0.8),
                 "cards": list(old_record.get("cards", [])),

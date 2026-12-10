@@ -11,7 +11,7 @@ follows a lane to a new session). The rules are copied from the scripts that alr
                    follow_session would pick (the lane's SessionStart hook record), looked up here without writing it back
   recycle line     lane.sh --recycle-point <lane>
   held dialog      lane_watch.sh dialog_waiting: the last 15 lines of the visible screen match DIALOG_WAITING below
-  working / idle   lane.sh --status: a spinner line on screen is working, "Credit balance too low" / "API Error" is error, else idle
+  working / idle   lane.sh --status: a spinner line plus "esc to interrupt" on screen is working (even above older error text), "Credit balance too low" / "API Error" is error, a spinner alone is working, else idle
   idle suggestion  lane.sh pane_input_text: grey (SGR 2) text on the input line is a suggestion that Enter would not send
   headless lanes   lane.sh --status: out.log ends with "exit <code>" when the process is done; the engine's blocked-until comes from
                    the dispatcher's openclaw-dispatch.json (<engine>_blocked_until)
@@ -47,6 +47,7 @@ RULE_LINE = re.compile(r"^\s*[─━═]+\s*$")  # lane.sh --status skips the sa
 CHROME_LINE = re.compile(r"⏵|🐢")  # the footer mode line and the mods band, skipped by lane.sh --status for the same reason
 LAUNCH_LINE = re.compile(r"AFA_LANE(_NAME)?=|console_worker\.sh --inner|^\s*\$ (cd |claude )")  # the command lane.sh typed to start the lane
 SPINNER = re.compile(r"…\s*\(\d+(m \d+)?s")
+ESC_TO_INTERRUPT = re.compile(r"esc to interrupt")   # the footer of a pane whose turn is running; with SPINNER it means working, whatever error text is higher up
 ERROR_LINE = re.compile(r"Credit balance too low|API Error")
 ALIVE_COMMANDS = ("claude", "node")
 VERSION_LIKE = re.compile(r"^v?\d+(\.\d+)+")  # a Claude Code build shows up as the pane command, e.g. 2.1.119
@@ -276,6 +277,32 @@ def tail_lines(path, n, chunk=65536):
     return data.decode("utf-8", errors="replace").splitlines()[-n:]
 
 
+STOPPED_AFTER_SECS = 30 * 60  # a headless lane whose out.log is this quiet and which no process holds open is stopped, not working
+
+
+def held_open(path, proc="/proc"):
+    """True when any process of this user has the file open (what a running headless engine does with its out.log).
+    Reads only the file descriptor links under /proc, never a command line; a process it cannot read is skipped."""
+    try:
+        target = os.path.realpath(path)
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        fd_dir = os.path.join(proc, pid, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.path.realpath(os.readlink(os.path.join(fd_dir, fd))) == target:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def slug(path):
     return re.sub(r"[^A-Za-z0-9]", "-", path)
 
@@ -488,6 +515,16 @@ def brief(name, n_lines=12, now=None, light=False, recycle=True):
             code = m.group(1) if m else ""
         done = bool(tail) and code != ""
         b["status"] = ("done" if code == "0" else f"exit{code}") if done else "working"
+        b["stopped_since"] = None
+        if not done and out_log:
+            # no exit line is not proof of life: a log that has been quiet for 30 minutes with no process holding it open is a dead lane
+            try:
+                log_mtime = out_log.stat().st_mtime
+            except OSError:
+                log_mtime = None
+            if log_mtime is not None and now - log_mtime > STOPPED_AFTER_SECS and not held_open(out_log):
+                b["status"] = "stopped"
+                b["stopped_since"] = log_mtime
         b["out_log"] = {"path": str(out_log) if out_log else None, "lines": tail[-n_lines:] if n_lines > 0 else []}
         b["tail"] = None
         bu = blocked_until(engine) if engine in HEADLESS_ENGINES else None
@@ -505,6 +542,8 @@ def brief(name, n_lines=12, now=None, light=False, recycle=True):
     b["dialog"] = {"held": held, "lines": dlines, "read_path": outside_read_path(dlines) if held else None}
     if joined is None and screen is None:
         b["status"] = "no window"
+    elif screen and SPINNER.search(screen) and ESC_TO_INTERRUPT.search(screen):
+        b["status"] = "working"   # a turn is running now: older error text higher up the pane does not make it an error
     elif screen and ERROR_LINE.search(screen):
         b["status"] = "error"
     elif screen and SPINNER.search(screen):

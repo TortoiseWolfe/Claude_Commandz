@@ -119,6 +119,15 @@ assert_contains "$LAST_OUT" 'working' '--status shows the busy subscription lane
 printf '%s\n' '⏺ Merged.' '✻ Worked for 4m 2s · done 1:05 PM' '❯ ' >"$ST/pane"
 lane --status
 assert_contains "$LAST_OUT" 'idle' '--status shows the quiet subscription lane as idle'
+# 9 Dec 2026: coop-mail was mid-turn but --status said "error" because an older "API Error: an image ... could not be processed" sat higher on
+# the screen. A spinner plus "esc to interrupt" is a turn running now and wins; an error with nothing running is still an error.
+printf '%s\n' 'API Error: an image in the conversation could not be processed' '✢ Puzzling… (2m 46s · thinking)' '❯ ' '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt' >"$ST/pane"
+lane --status
+assert_contains "$LAST_OUT" 'working' '--status shows a lane with a live turn as working, whatever older error text is above it'
+assert_not_contains "$LAST_OUT" ' error ' '--status does not call a live turn an error'
+printf '%s\n' '✢ Puzzling… (2m 46s · thinking)' 'API Error: an image in the conversation could not be processed' '❯ ' >"$ST/pane"
+lane --status
+assert_contains "$LAST_OUT" ' error ' '--status still shows an error when no turn is running'
 FAKE_PANE_CMD=claude lane --pane lv-lane; assert_eq "$LAST_OUT" claude '--pane on a live subscription lane with an old out.log prints claude'
 FAKE_PANE_CMD=bash lane --pane lv-lane; assert_eq "$LAST_OUT" 'dead bash' '--pane still sees a dead window when an old out.log is in the folder'
 # A console (headless) or engine lane still reads its own out.log.

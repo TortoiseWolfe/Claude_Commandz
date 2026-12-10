@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -201,6 +202,20 @@ class LaneBrief(unittest.TestCase):
         self.pane("alpha", screen="  API Error: 529 overloaded\n")
         self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
 
+    def test_a_live_turn_beats_older_error_text_on_the_pane(self):
+        self.lane("alpha")
+        old_error = "  API Error: an image in the conversation could not be processed\n"
+        live = "✢ Puzzling… (2m 46s · ↓ 16.0k tokens · thinking with high effort)\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n"
+        # the error is older, higher on the screen: the turn running now is working
+        self.pane("alpha", screen=old_error + live)
+        self.assertIn("lane alpha: working", self.run_brief("alpha").stdout)
+        # the error is the last word and nothing is running: still error
+        self.pane("alpha", screen=live.replace("esc to interrupt", "shift+tab") + old_error)
+        self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
+        # a spinner line left on screen with no running-turn footer, then an error: still error
+        self.pane("alpha", screen="✢ Puzzling… (2m 46s)\n" + old_error + "❯ \n")
+        self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
+
     def test_a_report_after_which_the_lane_got_input_is_stale(self):
         later = {"type": "user", "timestamp": iso(self.report_ts + 600), "message": {"role": "user", "content": "one more thing"}}
         self.lane("alpha", transcript=[later])
@@ -324,6 +339,22 @@ class LaneBrief(unittest.TestCase):
         out = self.run_brief("gamma").stdout
         self.assertIn("quota: codex not blocked (last block ended", out)  # a block that has passed
         self.assertIn("state: working", out)
+
+    def test_a_headless_lane_with_a_quiet_log_and_no_process_is_stopped_not_working(self):
+        old = time.time() - 3 * 3600
+        folder = self.lane("quiet", billing="copilot", sid="-", out_log="starting\nthinking\n")
+        os.utime(folder / "out.log", (old, old))
+        out = self.run_brief("quiet").stdout
+        self.assertIn("lane quiet: headless copilot lane, stopped", out)
+        # a process that still holds the log open is alive however quiet it is
+        with open(folder / "out.log", "a"):
+            self.assertIn("headless copilot lane, working", self.run_brief("quiet").stdout)
+        # a fresh log is working with no process check needed; an exit line is done whatever the age
+        fresh = self.lane("fresh", billing="copilot", sid="-", out_log="thinking\n")
+        self.assertIn("headless copilot lane, working", self.run_brief("fresh").stdout)
+        gone = self.lane("gone", billing="copilot", sid="-", out_log="all done\nexit 0\n")
+        os.utime(gone / "out.log", (old, old))
+        self.assertIn("headless copilot lane, done", self.run_brief("gone").stdout)
 
     def test_unknown_lane_exits_2(self):
         self.lane("alpha")

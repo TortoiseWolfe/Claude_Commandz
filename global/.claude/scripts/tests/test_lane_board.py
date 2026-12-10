@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
-from lane_board_common import FIXTURES, board_env, fixture_home, tmux_calls  # noqa: E402
+from lane_board_common import FIXTURES, board_env, fixture_home, project_slug, tmux_calls  # noqa: E402
 import hub_digest as hd  # noqa: E402
 import lane_board  # noqa: E402
 
@@ -32,6 +32,12 @@ class LaneBoardTests(unittest.TestCase):
 
     def lanes(self):
         return lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True)
+
+    def test_a_stopped_lane_and_a_failed_report_line_are_failed_never_working(self):
+        self.assertEqual(lane_board._group("stopped", "", "", "not yet"), "failed")
+        self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "failed")
+        self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
+        self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
 
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.
@@ -63,7 +69,7 @@ class LaneBoardTests(unittest.TestCase):
         self.assertFalse(row["context_warning"])
         self.assertIn("91K of 120K", lane_board._lane_row(row))
         transcript = (self.fx["home"] / ".claude" / "projects" /
-                      str(self.fx["repo"]).replace("/", "-") / "fixture-working-fixture.jsonl")
+                      project_slug(self.fx["repo"]) / "fixture-working-fixture.jsonl")
         entry = json.loads(transcript.read_text())
         entry["message"]["usage"]["cache_read_input_tokens"] = 95_000
         transcript.write_text(json.dumps(entry) + "\n")
