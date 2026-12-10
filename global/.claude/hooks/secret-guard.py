@@ -3617,13 +3617,17 @@ def _mask_substitutions(text):
     return "".join(out)
 
 
-# a heredoc, a case, a comment, or a ${..} that holds a paren: not read here. A here-string (<<<, exactly three) is read like any other redirection: it has no body lines
+# a heredoc, a comment, or a ${..} that holds a paren: not read here; a case is unplaced only inside a substitution span (_MASK_CASE). A here-string (<<<, exactly three) is read like any other redirection: it has no body lines
 # after it, so the words after it are placed the usual way. Its word is read as the masker reads every word, and a here-string that feeds a shell is judged by the
 # callers that look for one (2 Dec 2026, fix (c): `cat <<< x` in front of echo "$(a)" "$(b)" made the masker give up, so OPTION_SETTER read `) $(b)` as a command
 # word built at run time and the wide glob check refused the later word $L/${p}/w, album-sideways' third refusal)
 # (a # inside a single-quoted word is text, not a comment: it is looked for in the text with those words taken out, _without_single_quoted, which gives the text back
 # whole whenever it cannot read the quotes with certainty; hub case, 4 Dec 2026, the sed script s|^## Done$|## Done\n- x| made the masker give up)
-_MASK_UNPLACED = re.compile(r"(?<![\w.-])case(?![\w-])|(?<!<)<<(?!<)|<<<<|\$\{[^}]*[()]")
+_MASK_UNPLACED = re.compile(r"(?<!<)<<(?!<)|<<<<|\$\{[^}]*[()]")
+# A case is no longer a reason to give up on the whole command: only a span that holds the word case is not placed. Issue 517, 5 Dec 2026: for f in a.py; do
+# b=$(basename $f); case $f in ..) ..;; esac; done made the masker return None, so OPTION_SETTER read b=$(basename $f) as an assignment prefix and $f as a
+# command word built at run time, and the wide glob check refused a command that touches no secret
+_MASK_CASE = re.compile(r"(?<![\w.-])case(?![\w-])")
 _MASK_COMMENT = re.compile(r"(?:^|[\s;&|(])#")
 # An ANSI-C or locale quoted word ($'..', $"..") is not read here either, but it is found by the reading itself, where a $ stands outside any quote and
 # a ' or " follows it. Hub case 11, 29 Nov 2026: this was a pattern over the raw text, so the $ that ends a quoted word ('(glb)$', a grep pattern) was
@@ -3664,8 +3668,8 @@ def _arithmetic_body(inside):
 
 def _mask_quoted_substitutions(text, inners=None):
     """text (as typed, quotes and backslashes still in it) with every real $(..) span and backtick span, found the way bash finds them, replaced by $S;
-    None for anything it cannot place with certainty: a heredoc, case, $'..', $"..", a comment, an unclosed quote or span, a quote inside a backtick
-    span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
+    None for anything it cannot place with certainty: a heredoc, a span that holds the word case, $'..', $"..", a comment, an unclosed quote or span, a quote
+    inside a backtick span. Single-quoted text and an escaped character are never a span or a closer (sed 's/$(/x/', echo '(', \\( ), and in double quotes only a
     real $( or backtick opens one. Each masked span's inside (outermost spans only) is appended to inners when a list is given."""
     if _MASK_UNPLACED.search(text) or _MASK_COMMENT.search(_without_single_quoted(text)):
         return None
@@ -3765,7 +3769,7 @@ def _mask_quoted_substitutions(text, inners=None):
                     i += 2
                 elif c == "`" or text.startswith("$(", i):
                     j = bt_end(i + 1) if c == "`" else span_end(i + 2)
-                    if j is None:
+                    if j is None or _MASK_CASE.search(text[i:j]):
                         return None
                     out.append("$S")
                     inners.append(_span_inside(text, i, j, c))
@@ -3775,7 +3779,7 @@ def _mask_quoted_substitutions(text, inners=None):
                     i += 1
         elif c == "`" or text.startswith("$(", i):
             j = bt_end(i + 1) if c == "`" else span_end(i + 2)
-            if j is None:
+            if j is None or _MASK_CASE.search(text[i:j]):
                 return None
             out.append("$S")
             inners.append(_span_inside(text, i, j, c))
