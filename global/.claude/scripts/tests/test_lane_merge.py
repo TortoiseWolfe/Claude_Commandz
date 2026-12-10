@@ -398,6 +398,64 @@ class LogSkips(Base):
             else:
                 self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary", "not a known non-test job")
 
+    # The gate's real log (issue 103): the shell source, then the `env:` block, then the line it prints. The env lines look like roll-up lines.
+    @staticmethod
+    def real_gate_log(suite="success", leak="success", printed=None):
+        t = "2026-12-10T00:15:27.%dZ"
+        printed = printed if printed is not None else "pytest suite: %s; pytest leak: %s" % (suite, leak)
+        return "\n".join([
+            t % 7291130 + " ##[group]Run echo \"pytest suite: $SUITE_RESULT; pytest leak: $LEAK_RESULT\"",
+            t % 7292072 + " echo \"pytest suite: $SUITE_RESULT; pytest leak: $LEAK_RESULT\"",
+            t % 7293266 + " if [ \"$SUITE_RESULT\" != \"success\" ] || [ \"$LEAK_RESULT\" != \"success\" ]; then exit 1; fi",
+            t % 7619163 + " shell: /usr/bin/bash -e {0}",
+            t % 7620392 + " env:",
+            t % 7620956 + "   SUITE_RESULT: %s" % suite,
+            t % 7621575 + "   LEAK_RESULT: %s" % leak,
+            t % 7622339 + " ##[endgroup]",
+            t % 7805996 + " " + printed,
+            ""])
+
+    def real_gate_pr(self, log, suite_log=None, leak_log=None, suite=True, leak=True):
+        jobs = [job("pytest", 103)]
+        logs = {"103": log}
+        if suite:
+            jobs.append(job("pytest suite", 101))
+            logs["101"] = suite_log if suite_log is not None else PYTEST_OK
+        if leak:
+            jobs.append(job("pytest leak", 102))
+            logs["102"] = leak_log if leak_log is not None else PYTEST_OK
+        return scenario(pr=pr_json(jobs), logs=logs)
+
+    def test_the_real_gate_log_with_its_env_block_is_accepted_when_both_jobs_show_clean_summaries(self):
+        r = self.go(self.real_gate_pr(self.real_gate_log()), "--check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("no test summary in: pytest", r.stdout)
+
+    def test_the_real_gate_log_is_refused_when_an_upstream_job_has_skips_is_missing_or_failed(self):
+        skipped = "=== 5 passed, 2 skipped in 1.0s ===\n"
+        cases = [
+            ("a skipped test in pytest suite", self.real_gate_pr(self.real_gate_log(), suite_log=skipped), "skipped"),
+            ("a skipped test in pytest leak", self.real_gate_pr(self.real_gate_log(), leak_log=skipped), "skipped"),
+            ("pytest leak missing", self.real_gate_pr(self.real_gate_log(), leak=False), "job 'pytest' is green but its log shows no test summary"),
+            ("pytest suite missing", self.real_gate_pr(self.real_gate_log(), suite=False), "job 'pytest' is green but its log shows no test summary"),
+            ("pytest suite has no summary", self.real_gate_pr(self.real_gate_log(), suite_log="all done\n"), "job 'pytest' is green but its log shows no test summary"),
+            ("the gate printed a failure", self.real_gate_pr(self.real_gate_log(suite="failure")), "job 'pytest' is green but its log shows no test summary"),
+            ("the gate printed a different line", self.real_gate_pr(self.real_gate_log(printed="all done")), "job 'pytest' is green but its log shows no test summary"),
+        ]
+        for label, sc, words in cases:
+            if self.calls.exists():
+                self.calls.unlink()
+            with self.subTest(label):
+                self.refused(self.go(sc), words)
+
+    def test_a_log_with_only_env_lines_and_no_printed_line_is_refused(self):
+        log = self.real_gate_log(printed="")
+        self.refused(self.go(self.real_gate_pr(log)), "job 'pytest' is green but its log shows no test summary")
+
+    def test_an_indented_line_that_looks_like_a_roll_up_is_not_the_gates_line(self):
+        log = "2026-12-10T00:15:27.0000000Z   pytest suite: success; pytest leak: success\n"
+        self.refused(self.go(self.real_gate_pr(log)), "job 'pytest' is green but its log shows no test summary")
+
     def test_any_gate_job_may_be_quiet_when_its_log_names_jobs_that_each_show_a_summary(self):
         log = "2026-12-09T10:00:01.1234567Z unit 1: success; unit 2: success; e2e: success\n"
         jobs = [job("gate", 101), job("unit 1", 102), job("unit 2", 103), job("e2e", 104)]

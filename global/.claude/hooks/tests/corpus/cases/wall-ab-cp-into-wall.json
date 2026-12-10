@@ -1,0 +1,1 @@
+{"id": "wall-ab-cp-into-wall", "source": "wall-ab-local spec, 5 Dec 2026 (new must-refuse case)", "tool": "Bash", "tool_input": {"command": "cp /tmp/claude-1000/__SCRATCH__/scratchpad/x.py __HOME__/.claude/no-ai-wall/no_ai_wall.py"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "refuse", "why": "A real copy into the wall's folder.", "issue": null}
