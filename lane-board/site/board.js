@@ -2,8 +2,10 @@
 // Draws the lane board from data/model.json (written by lane_board.py tick, copied in by lane_board_task.py) and
 // data/next.json (what moves each blocked lane forward, read from the lane's report by lane_board_next.py).
 // Every string from the data goes in with textContent, never as markup; a link is used only if it is an https address.
-const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", idle: "Idle"};
-const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", idle: "#6b7280"};
+const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", idle: "Idle", past: "Past run"};
+const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", idle: "#6b7280", past: "#4b5563"};
+// A headless engine's lane is one run: it exits and cannot be talked to again. Only a lane with a live window can be reused.
+const HEADLESS_ENGINES = ["codex", "copilot", "agy", "opencode", "local"];
 const STALE_SECONDS = 15 * 60;
 const REFRESH_MS = 60 * 1000;       // the page re-reads its data every minute (the data itself is rebuilt every 5 minutes)
 const FETCH_TIMEOUT_MS = 15 * 1000; // one read that gets no answer is given up after this
@@ -237,12 +239,19 @@ function tile(row, state) {
   return t;
 }
 
-function chipLane(row, why) {
+function chipLane(row, why, state) {
   const c = el("span", "chip-lane", row.name);
   c.dataset.key = row.name;
   c.tabIndex = 0;
-  info.set(c, {row, state: "idle", why});
+  info.set(c, {row, state: state || "idle", why});
   return c;
+}
+
+// Can this lane be picked up again? Only a lane with a live window (a Claude lane that is not stopped or gone).
+// A finished or dead headless run is a past run: counted and listed, never a tile.
+function reusable(row) {
+  if (HEADLESS_ENGINES.includes(row.engine)) return false;
+  return row.state !== "stopped" && row.state !== "no window";
 }
 
 // ---- the tooltip: one floating box, filled with text only ----
@@ -265,7 +274,7 @@ function showTip(target, x, y) {
     add("Takes it", n.who);
     add("Link", n.link || "none in the report");
   } else if (d.why) {
-    add("Why idle", d.why);
+    add(d.state === "past" ? "What happened" : "Why idle", d.why);
   }
   tip.hidden = false;
   const r = target.getBoundingClientRect();
@@ -408,6 +417,13 @@ function countCard(key, n, sub, alarm) {
   return b;
 }
 
+function openSection(key) {
+  const d = document.getElementById("d-" + key);
+  if (!d) return;
+  d.open = true;
+  d.scrollIntoView({behavior: "smooth", block: "nearest"});
+}
+
 function section(key, n, hint) {
   setText(document.getElementById("n-" + key), String(n));
   setText(document.getElementById("h-" + key), hint);
@@ -435,9 +451,18 @@ function render(model) {
   const scrollY = window.scrollY;
   setText(document.getElementById("machine"), model.machine || "");
   const by = {blocked: [], ready: [], working: [], done: [], idle: []};
-  for (const row of model.lanes || []) { const [s, why] = classify(row); by[s].push([row, why]); }
+  const past = [];   // finished or dead headless runs: not reusable, so counted and listed, not drawn as tiles
+  for (const row of model.lanes || []) {
+    const [s, why] = classify(row);
+    if ((s === "done" || s === "idle") && !reusable(row)) {
+      past.push([row, s === "done" ? "finished and exited: a headless run cannot be picked up again" : why]);
+    } else {
+      by[s].push([row, why]);
+    }
+  }
   const newest = (a, b) => (b[0].report_time || 0) - (a[0].report_time || 0);
   for (const k of ["ready", "working", "done", "idle"]) by[k].sort(newest);
+  past.sort(newest);
   by.blocked.sort((a, b) => newest(b, a));   // blocked: oldest first, the longest-waiting at the top
 
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
@@ -447,8 +472,9 @@ function render(model) {
       redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0),
     countCard("ready", by.ready.length, "ready for Jonathan"),
     countCard("working", by.working.length, "working"),
-    countCard("done", by.done.length, "done"),
-    countCard("idle", by.idle.length, "idle"),
+    countCard("done", by.done.length, "done, reusable"),
+    countCard("idle", by.idle.length, "idle, reusable"),
+    countCard("past", past.length, "past runs, finished and gone"),
   ]);
   const gaugeList = gauges(model);
 
@@ -517,16 +543,25 @@ function render(model) {
 
   const recent = by.done.filter(([r]) => ageDays(r) <= DONE_SHOW_DAYS);
   const folded = by.done.length - recent.length;
-  const db = section("done", by.done.length, "finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
+  const db = section("done", by.done.length, "lanes with a live window that finished · finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
   const dg = keyed(el("div", "grid"), "grid");
   for (const [row] of recent) dg.append(tile(row, "done"));
-  const note = keyed(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index."), "note");
+  const note = keyed(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index. Finished one-shot runs are in "), "note");
+  const pastLink = el("a", null, "Past runs (" + past.length + ")");
+  pastLink.href = "#past";
+  pastLink.addEventListener("click", ev => { ev.preventDefault(); openSection("past"); });
+  note.append(pastLink, document.createTextNode("."));
   reconcile(db, [dg, note]);
 
-  const ib = section("idle", by.idle.length, "ended lanes and lanes that never wrote a report · no open window");
+  const ib = section("idle", by.idle.length, "lanes with a live window that are not working, or ended or closed · one-shot runs are in Past runs");
   const chips = keyed(el("div", "chips"), "chips");
   for (const [row, why] of by.idle) chips.append(chipLane(row, why));
   reconcile(ib, [chips]);
+
+  const pb = section("past", past.length, "one-shot runs (Copilot, OpenCode, Codex, Gemini, local) that exited, and runs that never wrote a report · they cannot be reused · hover a name for what happened");
+  const pchips = keyed(el("div", "chips"), "chips");
+  for (const [row, why] of past) pchips.append(chipLane(row, why, "past"));
+  reconcile(pb, [pchips]);
 
   tickUpdated();
   if (window.scrollY !== scrollY) window.scrollTo(window.scrollX, scrollY);
@@ -599,7 +634,7 @@ for (const d of document.querySelectorAll("#details details")) {
     if (d.open) for (const o of document.querySelectorAll("#details details")) if (o !== d) o.open = false;
   });
 }
-// an address ending in #blocked, #working, #done or #idle opens that section once the first read is drawn
+// an address ending in #blocked, #working, #done, #idle or #past opens that section once the first read is drawn
 refresh().then(() => {
   const d = document.getElementById("d-" + location.hash.slice(1));
   if (d && d.tagName === "DETAILS") d.open = true;

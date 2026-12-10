@@ -111,7 +111,7 @@ const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs somethi
 
   // 7. a headless lane with no process (state stopped, group failed) sits in Blocked with its last log date; after BLOCKED_DAYS it is Idle
   const stopped = (n, ageDays) => Object.assign(lane(n, "failed", "FAILED exit 1 | engine died", ageDays * 86400),
-    {state: "stopped", stopped_since: now - ageDays * 86400});
+    {state: "stopped", engine: "copilot", stopped_since: now - ageDays * 86400});
   setData([blocked("alpha", 3600), stopped("dead-recent", 2), stopped("dead-old", 20), working("real-1")]);
   await timer();
   const dr = tileOf("#b-blocked", "dead-recent");
@@ -119,7 +119,7 @@ const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs somethi
   assert(/stopped, no process since/.test(dr.textContent), "it says stopped, no process since: " + dr.textContent);
   assert.strictEqual(tileOf("#b-blocked", "dead-old"), undefined, "the old stopped lane is not in Blocked");
   assert(![...doc.querySelectorAll("#b-working .tile")].some(t => /dead/.test(t.dataset.key)), "no stopped lane is under Working");
-  assert([...doc.querySelectorAll("#b-idle .chip-lane")].some(c => c.dataset.key === "dead-old"), "the old stopped lane is in Idle");
+  assert([...doc.querySelectorAll("#b-past .chip-lane")].some(c => c.dataset.key === "dead-old"), "the old stopped headless run is in Past runs");
 
   // 8. ended wins over working: a lane the index still calls working but that is marked ended is in Idle, not Working
   setData([blocked("alpha", 3600), working("zombie"), working("real-1")], {zombie: {next: "unknown", who: "unknown", link: "", cause: "Other", blocker: "Waiting on a person", ended: "relaunched as zombie-2"}});
@@ -190,6 +190,31 @@ const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs somethi
   setData([blocked("alpha", 3600), working("real-1")]);
   await timer();
   assert(banner.hidden, "fresh data hides the banner again");
+  // 13. Done and Idle hold only lanes with a live window; finished and dead headless runs are one "Past runs" count and a list, not tiles
+  const headless = (n, engine, st, line, age) => Object.assign(lane(n, "idle", line, age), {engine, state: st});
+  const claudeDone = Object.assign(lane("live-done", "idle", "DONE | finished", 600), {state: "idle"});
+  const claudeIdle = Object.assign(lane("live-idle", "idle", "", 600), {state: "idle"});
+  setData([blocked("alpha", 3600), working("real-1"), claudeDone, claudeIdle,
+    headless("cp-1", "copilot", "done", "DONE | one-shot", 600), headless("oc-1", "opencode", "done", "DONE | one-shot", 600),
+    headless("oc-2", "opencode", "exit75", "", 3 * 86400), headless("cx-1", "codex", "done", "", 600),
+    headless("old-fail", "agy", "exit3", "FAILED exit 3 | model", 30 * 86400)]);
+  await timer();
+  const keysIn = box => [...doc.querySelectorAll(box + " .tile, " + box + " .chip-lane")].map(t => t.dataset.key).sort();
+  assert.deepStrictEqual(keysIn("#b-done"), ["live-done"], "Done holds only the lane with a live window: " + keysIn("#b-done"));
+  assert.deepStrictEqual(keysIn("#b-idle"), ["live-idle"], "Idle holds only the lane with a live window: " + keysIn("#b-idle"));
+  assert.deepStrictEqual(keysIn("#b-past"), ["cp-1", "cx-1", "oc-1", "oc-2", "old-fail"], "Past runs lists every finished or dead headless run: " + keysIn("#b-past"));
+  assert.strictEqual(countOf("done"), 1, "the Done count is the reusable ones only");
+  assert.strictEqual(countOf("idle"), 1, "the Idle count is the reusable ones only");
+  assert.strictEqual(countOf("past"), 5, "the past-runs count");
+  assert.strictEqual(tileOf("#b-blocked", "alpha") !== undefined, true, "a blocked lane is still a tile in Blocked");
+  const pastChip = [...doc.querySelectorAll("#b-past .chip-lane")].find(c => c.dataset.key === "cp-1");
+  pastChip.dispatchEvent(new w.MouseEvent("mouseover", {bubbles: true, clientX: 10, clientY: 10}));
+  assert(/Past run/.test(doc.getElementById("tip").textContent) && /cannot be picked up again/.test(doc.getElementById("tip").textContent), "past run tooltip: " + doc.getElementById("tip").textContent);
+  const link = [...doc.querySelectorAll("#b-done a")].find(a => /Past runs \(5\)/.test(a.textContent));
+  assert(link, "the Done section links to the past-runs list");
+  w.HTMLElement.prototype.scrollIntoView = function () {};
+  link.dispatchEvent(new w.MouseEvent("click", {bubbles: true, cancelable: true}));
+  assert(doc.getElementById("d-past").open, "the link opens the Past runs section");
   console.log("reconcile: all checks passed (fetches: " + fetches + ")");
   process.exit(0);
 })().catch(e => { console.error("FAIL", e.message); process.exit(1); });

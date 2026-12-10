@@ -1,14 +1,17 @@
 # Lane board
 
-A picture of the fleet at **http://localhost:8421/**. One screen: a count for each state (the red Blocked box pulses when a lane has been blocked over 3 days), small gauges for the week, today's spend, the Deck and the Console key, four closed sections (Blocked, Working, Done, Idle; one open at a time) and the few tiles that need Jonathan now. Hover or focus a tile for its full report line, repo, model, age, what blocks it and what moves it forward.
+A picture of the fleet at **http://localhost:8421/**. One screen: a count for each state (the red Blocked box pulses when a lane has been blocked over 3 days), small gauges for the week, today's spend, the Deck and the Console key, five closed sections (Blocked, Working, Done, Idle, Past runs; one open at a time) and the few tiles that need Jonathan now. Hover or focus a tile for its full report line, repo, model, age, what blocks it and what moves it forward.
 
 | Color | State | Meaning |
 |---|---|---|
 | red | Blocked | the lane's report says BLOCKED or it failed, within 7 days; older ones are Idle |
 | amber | Ready for Jonathan | the lane is waiting on him, within 3 days |
 | blue | Working | the lane is working now |
-| green | Done | the lane said DONE or QUEUE EMPTY; only the last 48 hours are listed, the rest are folded into the count |
-| grey | Idle | everything else: ended lanes, lanes that never wrote a report line, old blocked ones |
+| green | Done | a lane with a live window said DONE or QUEUE EMPTY; only the last 48 hours are listed, the rest are folded into the count |
+| grey | Idle | a lane with a live window that is neither working, blocked nor done: ended or closed lanes, old blocked ones |
+| dark grey | Past runs | a finished or dead one-shot run (Copilot, OpenCode, Codex, Gemini, local): it exited and cannot be reused, so it is one count and a list of names, never a tile. Hover a name for what happened |
+
+Only a lane with a live window can be reused, so Done and Idle show only those. A headless run that finished, never wrote a report, or died moves to Past runs.
 
 A blocked tile says **Moves it** (the next action the lane's own report names), **Takes it** (who: Jonathan, Hatch, William, Greg or the hub) and **Link** (the first GitHub address in the report). When the report names none of these the tile says "unknown (the report does not say)"; nothing is guessed from the cause. The Blocked section groups lanes by what blocks them (a guard refusal, an engine out of usage, a model too small, an input missing).
 
