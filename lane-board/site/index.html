@@ -7,6 +7,17 @@
 <link rel="stylesheet" href="board.css">
 </head>
 <body>
+<!-- The brass dial's gradients and glow, copied from https://tortoisewolfe.github.io/AI_Workflow/gauges.html; the dials in board.js refer to them by id. -->
+<svg class="defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <radialGradient id="brass" cx="32%" cy="28%" r="85%"><stop offset="0" stop-color="#fff0c0"/><stop offset=".35" stop-color="#d6a24c"/><stop offset=".75" stop-color="#8a5a1e"/><stop offset="1" stop-color="#4a2e0c"/></radialGradient>
+    <radialGradient id="face-lit" cx="50%" cy="50%" r="55%"><stop offset="0" stop-color="#fffaea"/><stop offset=".55" stop-color="#fbe7b4"/><stop offset=".9" stop-color="#e8bd6a"/><stop offset="1" stop-color="#c98f35"/></radialGradient>
+    <radialGradient id="face-dark" cx="50%" cy="40%" r="60%"><stop offset="0" stop-color="#4a4337"/><stop offset=".8" stop-color="#2e2921"/><stop offset="1" stop-color="#1b1813"/></radialGradient>
+    <radialGradient id="vignette" cx="50%" cy="50%" r="50%"><stop offset=".82" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".5"/></radialGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".32"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <filter id="bloom" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2.5"/></filter>
+  </defs>
+</svg>
 <header>
   <h1>Lane board <span id="machine"></span></h1>
   <div id="updated">loading…</div>

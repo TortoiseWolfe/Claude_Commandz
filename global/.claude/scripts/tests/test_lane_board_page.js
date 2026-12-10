@@ -259,6 +259,7 @@ async function openPage(lanes, next, extra) {
     location: {href: "http://localhost:8421/", origin: "http://localhost:8421", hash: "", reload() { p.reloads++; }},
     scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
     setInterval(fn) { p.timer = fn; return 1; }, clearInterval() {},
+    requestAnimationFrame: cb => setTimeout(cb, 0),
     addEventListener: (t, fn) => world.windowTarget.listeners[t] = (world.windowTarget.listeners[t] || []).concat(fn),
     removeEventListener() {},
     dispatchEvent(ev) { ev.target = sb; for (const fn of world.windowTarget.listeners[ev.type] || []) fn.call(sb, ev); return true; },
@@ -485,4 +486,98 @@ test("15. a READY lane whose merge commands are for the hub is not Ready for Jon
   assert.strictEqual(p.count("ready"), 1, "the Ready for Jonathan count is the lane for him only");
   const tile = p.tile("#b-blocked", "hub-merge");
   assert(tile && /the hub/.test(tile.textContent), "the hub's lane is in the Blocked list, and says the hub takes it");
+});
+
+// ---------------------------------------------------------------- the brass dials (ported from AI_Workflow gauges.html)
+const reading = (source, percent, ageS, limit) => ({source, percent, as_of: NOW - ageS, age_limit_s: limit, stale: ageS > limit});
+const gaugeModel = (over) => ({
+  gauges: Object.assign({
+    week: {headline: reading("statusline", 12, 60, 1800), crosschecks: [reading("estimate", 11, 120, 5400)], disagree: false, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},
+    spend: {hub_usd: 3, lanes: [{name: "lane-a", usd: 3}, {name: "lane-b", usd: 1}], total_usd: 7, ingested_at: NOW - 30, no_spend: false},
+    harmonic_egg: {count: 23, as_of: NOW - 600, age_limit_s: 10800},
+    console: {ok: true, status_word: "ok", as_of: NOW - 3600, stale: false},
+  }, over || {}),
+  cards: [{id: 1, stack: "In progress"}, {id: 2, stack: "In progress"}, {id: 3, stack: "Next"}, {id: 4, stack: "Backlog"}],
+});
+const dialOf = (p, key) => p.doc.querySelector('#gauges [data-key="' + key + '"] svg');
+const textOf = (p, key) => p.doc.querySelector('#gauges [data-key="' + key + '"]').textContent;
+
+test("16. every gauge is a brass dial with role img and an aria-label that says its value", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const dials = p.doc.querySelectorAll("#gauges svg");
+  assert.strictEqual(dials.length, 5, "week, spent, deck, harmonic egg and console are dials");
+  for (const d of dials) {
+    assert.strictEqual(d.getAttribute("role"), "img");
+    assert(d.getAttribute("aria-label") && d.getAttribute("aria-label").length > 8, "a dial has no aria-label: " + d.outerHTML.slice(0, 80));
+    assert(d.querySelector(".needle") && d.querySelector(".face") && d.querySelector(".readout"), "the dial lost its needle, face or readout");
+  }
+  const week = dialOf(p, "week-used");
+  assert(/12 percent/.test(week.getAttribute("aria-label")) && /heading for 40 percent/.test(week.getAttribute("aria-label")) && /3 days left/.test(week.getAttribute("aria-label")), week.getAttribute("aria-label"));
+  assert(week.getAttribute("class").split(" ").includes("lit"), "a fresh reading is lit");
+  assert(week.querySelector(".mark"), "the projected mark is drawn");
+  assert(week.querySelector('path[stroke-dasharray="0 85 15 100"]'), "the reference's red zone is there");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="week-used"] .big').textContent, "12%");
+  assert(/heading for 40%/.test(textOf(p, "week-used")) && /3 days left/.test(textOf(p, "week-used")));
+});
+
+test("17. every number the old gauges showed is still shown", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  assert(/hub \$3/.test(textOf(p, "spent-today")) && /lanes \$4/.test(textOf(p, "spent-today")) && /lane-a/.test(textOf(p, "spent-today")) && /lane-b/.test(textOf(p, "spent-today")), textOf(p, "spent-today"));
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="spent-today"] .big').textContent, "$7");
+  assert(/\$7 in all/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
+  const deck = textOf(p, "deck-cards");
+  assert(/2 in progress/.test(deck) && /1 next/.test(deck) && /backlog/.test(deck), deck);
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="deck-cards"] .big').textContent, "4");
+  assert(/4 in all, 2 in progress, 1 next, 1 backlog, 0 completed/.test(dialOf(p, "deck-cards").getAttribute("aria-label")));
+  assert(/ok/.test(textOf(p, "console-key")) && /checked 1 h ago/.test(textOf(p, "console-key")), textOf(p, "console-key"));
+  assert(/Console key: ok/.test(dialOf(p, "console-key").getAttribute("aria-label")));
+  assert.strictEqual(p.gaugeBig().length > 0, true, "the Working now bar is still there");
+});
+
+test("18. the Harmonic Egg gauge shows the open issue count, beside Deck cards, and no reading when there is none", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const keys = p.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key);
+  assert.strictEqual(keys.indexOf("harmonic-egg"), keys.indexOf("deck-cards") + 1, "it sits right after Deck cards: " + keys);
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="harmonic-egg"] .big').textContent, "23");
+  assert(/Harmonic Egg: 23 open issues, read 10 min ago/.test(dialOf(p, "harmonic-egg").getAttribute("aria-label")), dialOf(p, "harmonic-egg").getAttribute("aria-label"));
+  const none = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: null}));
+  assert(/no reading/.test(textOf(none, "harmonic-egg")) && /no open-issue reading/.test(dialOf(none, "harmonic-egg").getAttribute("aria-label")));
+  const old = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: {count: 23, as_of: NOW - 5 * 3600, age_limit_s: 10800}}));
+  assert(/STALE/.test(textOf(old, "harmonic-egg")) && /stale/.test(dialOf(old, "harmonic-egg").getAttribute("aria-label")));
+  assert(!dialOf(old, "harmonic-egg").getAttribute("class").split(" ").includes("lit"), "a stale count is dark");
+});
+
+test("19. a week reading older than its source's refresh is marked stale and dark, with its age, not shown as current", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({
+    week: {headline: reading("statusline", 12, 3 * 3600, 1800), crosschecks: [reading("estimate", 5, 300, 5400)], disagree: true, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},
+  }));
+  const week = dialOf(p, "week-used");
+  const label = week.getAttribute("aria-label");
+  assert(/12 percent/.test(label) && /stale/.test(label) && /read 3 h ago/.test(label), label);
+  assert(!week.getAttribute("class").split(" ").includes("lit"), "the dial is dark");
+  assert(!week.querySelector(".mark"), "no projection is drawn from an old reading");
+  assert(week.querySelector(".needle").getAttribute("class").split(" ").includes("stale"), "the needle is parked in the stale style");
+  assert.strictEqual(week.querySelector(".readout").textContent, "—");
+  const txt = textOf(p, "week-used");
+  assert(/STALE/.test(txt) && /read 3 h ago/.test(txt) && /12%/.test(txt), txt);
+  assert(/newer estimate/.test(txt) && /5%/.test(txt), "the fresher cross-check is offered: " + txt);
+  // the build said fresh, but the page is read later: the page works the age out itself
+  const aged = await openPage([working("real-1")], {}, gaugeModel({
+    week: {headline: Object.assign(reading("statusline", 12, 60, 1800), {stale: false, as_of: NOW - 2 * 3600}), crosschecks: [], days_left: 3, projected: null},
+  }));
+  assert(/stale/.test(dialOf(aged, "week-used").getAttribute("aria-label")));
+  const none = await openPage([working("real-1")], {}, gaugeModel({week: {headline: {percent: null}, crosschecks: []}}));
+  assert(/no reading/.test(dialOf(none, "week-used").getAttribute("aria-label")));
+});
+
+test("20. a refresh with the same readings leaves the dials alone", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  await sleep(30);                       // the needles swing out once, after the first drawing
+  await p.timer();
+  await sleep(30);
+  const kept = p.doc.querySelectorAll("#gauges .gauge");
+  const mutations = p.world.watch(p.doc.getElementById("gauges"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "identical readings changed " + mutations.length + " nodes");
+  assert.strictEqual(p.doc.querySelectorAll("#gauges .gauge")[2], kept[2], "the Deck dial is the same element");
 });

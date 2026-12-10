@@ -56,6 +56,19 @@ if len(sys.argv) > 1 and sys.argv[1] == "--recycle-point":
     print("120")
 """
 
+# A stand-in for gh: no test ever reaches GitHub. It logs its arguments and answers the open-issue count of the Harmonic Egg gauge.
+FAKE_GH = """#!/usr/bin/env python3
+import os
+import sys
+log = os.environ.get("FAKE_GH_CALLS")
+if log:
+    with open(log, "a") as calls:
+        calls.write(" ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_GH_FAIL"):
+    sys.exit(1)
+print(os.environ.get("FAKE_GH_COUNT", "7"))
+"""
+
 
 def fixture_home(testcase, now=None):
     """Materialize the eight fictional lanes beneath an empty temporary HOME."""
@@ -71,7 +84,7 @@ def fixture_home(testcase, now=None):
     tmux_dir.mkdir()
     bin_dir = root / "bin"
     bin_dir.mkdir()
-    for name, body in (("tmux", FAKE_TMUX), ("lane.sh", FAKE_LANE_SH)):
+    for name, body in (("tmux", FAKE_TMUX), ("lane.sh", FAKE_LANE_SH), ("gh", FAKE_GH)):
         script = bin_dir / name
         script.write_text(body)
         script.chmod(0o755)
@@ -149,6 +162,7 @@ def board_env(fixture):
         "FAKE_TMUX": str(fixture["tmux"]),
         "LANE_SH": str(fixture["bin"] / "lane.sh"),
         "FAKE_LANE_SH_CALLS": str(fixture["root"] / "lane-sh-calls.log"),
+        "FAKE_GH_CALLS": str(fixture["root"] / "gh-calls.log"),
         "LANE_SPEND_HOME": str(fixture["home"]),
         "AFA_ENGINES_AVAILABLE": "*",
     }
