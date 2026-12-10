@@ -128,7 +128,7 @@ class NextEngine(unittest.TestCase):
         # the order never leads back to agy, so check the model table directly
         sys.path.insert(0, str(SCRIPTS))
         import lane_next_engine
-        self.assertEqual(lane_next_engine.MODELS["agy"], "gemini-3.8-flash-high")
+        self.assertEqual(lane_next_engine.MODELS["agy"], "gemini-4-hydrogen-high")
 
 
 class Resets(unittest.TestCase):

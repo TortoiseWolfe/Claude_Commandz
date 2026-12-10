@@ -44,11 +44,11 @@ class EngineShareTests(unittest.TestCase):
         keys = {r["key"] for r in result["rows"]}
         self.assertTrue({"claude-opus", "claude", "codex"} <= keys)
 
-    def test_a_free_engine_with_no_lane_is_ignored_and_every_free_engine_is_listed(self):
+    def test_a_free_engine_with_no_lane_is_up_and_every_free_engine_is_listed(self):
         result = self.share([lane("claude", "claude-opus-5")])
         for engine in ("agy", "codex", "copilot", "opencode", "local"):
             r = self.row(result, engine)
-            self.assertEqual((r["lanes"], r["state"], r["free"]), (0, "ignored", True), engine)
+            self.assertEqual((r["lanes"], r["state"], r["free"]), (0, "up", True), engine)
         self.assertEqual(self.row(result, "claude-opus")["state"], "used")
         self.assertFalse(self.row(result, "claude-opus")["free"])
 
@@ -58,8 +58,10 @@ class EngineShareTests(unittest.TestCase):
         result = self.share([lane("agy")])
         self.assertEqual(self.row(result, "codex")["state"], "out")
         self.assertEqual(self.row(result, "codex")["out_until"], NOW + 3600)
+        self.assertEqual(self.row(result, "codex")["resets_at"], NOW + 3600)
         self.assertEqual(self.row(result, "agy")["state"], "used")      # its block has passed
         self.assertIsNone(self.row(result, "agy")["out_until"])
+        self.assertIsNone(self.row(result, "agy")["resets_at"])
 
     def test_no_percent_of_an_invented_limit_is_ever_produced(self):
         result = self.share([lane("agy")])
@@ -67,11 +69,16 @@ class EngineShareTests(unittest.TestCase):
             self.assertEqual(set(r), {"key", "engine", "label", "lanes", "working", "share", "free", "state",
                                       "out_until", "resets_at"})
 
-    def test_daily_reset_times_come_only_from_the_engines_that_have_one(self):
+    def test_reset_times_come_only_from_blocks_and_are_never_hardcoded(self):
         result = self.share([])
-        self.assertGreater(self.row(result, "agy")["resets_at"], NOW)
-        self.assertGreater(self.row(result, "opencode")["resets_at"], NOW)
-        self.assertIsNone(self.row(result, "codex")["resets_at"])
+        for r in result["rows"]:
+            self.assertIsNone(r["resets_at"], r["key"])
+        self.blocks.write_text(json.dumps({"agy": {"until": NOW + 7200}}))
+        blocked = self.share([])
+        self.assertEqual(self.row(blocked, "agy")["state"], "out")
+        self.assertEqual(self.row(blocked, "agy")["resets_at"], NOW + 7200)
+        self.assertEqual(self.row(blocked, "opencode")["state"], "up")
+        self.assertIsNone(self.row(blocked, "opencode")["resets_at"])
 
     def test_a_missing_or_broken_blocks_file_and_odd_lane_rows_do_not_break_the_board(self):
         self.blocks.write_text("not json")

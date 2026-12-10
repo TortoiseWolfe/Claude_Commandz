@@ -490,7 +490,20 @@ test("15. a READY lane whose merge commands are for the hub is not Ready for Jon
 
 // ---------------------------------------------------------------- the brass dials (ported from AI_Workflow gauges.html)
 const reading = (source, percent, ageS, limit) => ({source, percent, as_of: NOW - ageS, age_limit_s: limit, stale: ageS > limit});
-const gaugeModel = (over) => ({
+const intakeBlock = (over) => Object.assign({
+  rules_version: 1, flags: {P0: "outage, data loss or security", P1: "client work with a date inside 7 days", P2: "other client work, ready to start", P3: "client work waiting on a person", P4: "non-client work"},
+  slots: 5, working: 1, ready_client: 3, fills: ["P0", "P1", "P2"], opening: 1,
+  counts: {P0: {all: 1, ready: 1}, P1: {all: 1, ready: 0}, P2: {all: 8, ready: 2}, P3: {all: 2, ready: 0}, P4: {all: 3, ready: 3}},
+  sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: 23, as_of: NOW - 600, age_limit_s: 10800, what: "open issues"},
+            {key: "deck", name: "Co-op Deck", count: 4, as_of: NOW - 600, age_limit_s: 10800, what: "cards"}],
+  tickets: [
+    {id: "he-1", source: "harmonic-egg", ref: "#1", title: "made-up outage", url: "https://example.test/1", flag: "P0", ready: true, waiting_on: "", age_days: 2, due: "", due_in: null, why: "label outage"},
+    {id: "deck-2-7", source: "deck", ref: "card 7", title: "made-up dated card", url: "", flag: "P1", ready: false, waiting_on: "someone else (Waiting stack)", age_days: 5, due: "2026-12-12", due_in: 2, why: "due in 2 days"},
+  ].concat([...Array(8).keys()].map(i => ({id: "he-" + (10 + i), source: "harmonic-egg", ref: "#" + (10 + i), title: "made-up ready job " + i, url: "https://example.test/" + (10 + i), flag: "P2", ready: i < 2, waiting_on: "", age_days: 30 - i, due: "", due_in: null, why: "ready to start"}))),
+  tickets_total: 12,
+}, over || {});
+const gaugeModel = (over, intakeOver) => ({
+  intake: intakeBlock(intakeOver),
   gauges: Object.assign({
     week: {headline: reading("statusline", 12, 60, 1800), crosschecks: [reading("estimate", 11, 120, 5400)], disagree: false, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},
     spend: {hub_usd: 3, lanes: [{name: "lane-a", usd: 3}, {name: "lane-b", usd: 1}], total_usd: 7, ingested_at: NOW - 30, no_spend: false},
@@ -505,7 +518,7 @@ const textOf = (p, key) => p.doc.querySelector('#gauges [data-key="' + key + '"]
 test("16. every gauge is a brass dial with role img and an aria-label that says its value", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const dials = p.doc.querySelectorAll("#gauges svg");
-  assert.strictEqual(dials.length, 5, "week, spent, deck, harmonic egg and console are dials");
+  assert.strictEqual(dials.length, 3, "week, spent and console are dials; Deck and Harmonic Egg left for the intake");
   for (const d of dials) {
     assert.strictEqual(d.getAttribute("role"), "img");
     assert(d.getAttribute("aria-label") && d.getAttribute("aria-label").length > 8, "a dial has no aria-label: " + d.outerHTML.slice(0, 80));
@@ -526,26 +539,26 @@ test("17. every number the old gauges showed is still shown", async () => {
   assert(/hub \$3, lanes \$4/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
   assert.strictEqual(p.doc.querySelector('#gauges [data-key="spent-today"] svg .readout').textContent, "$7");
   assert(/\$7 in all/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
-  const deck = textOf(p, "deck-cards");
-  assert(/in progress2/.test(deck) && /next1/.test(deck) && /backlog1/.test(deck), deck);
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="deck-cards"] svg .readout').textContent, "4");
-  assert(/4 in all, 2 in progress, 1 next, 1 backlog, 0 completed/.test(dialOf(p, "deck-cards").getAttribute("aria-label")));
+  const deck = p.doc.querySelector('#sources [data-key="s:deck"]');
+  assert(/^4Co-op Deckcards/.test(deck.textContent) && /2 in progress, 1 next, 1 backlog/.test(deck.textContent), deck.textContent);
+  assert(/Co-op Deck: 4 cards, read 10 min ago, 2 in progress, 1 next, 1 backlog/.test(deck.getAttribute("aria-label")), deck.getAttribute("aria-label"));
   assert(/OK/.test(textOf(p, "console-key")) && /checked 1 h ago/.test(textOf(p, "console-key")), textOf(p, "console-key"));
   assert(/Console key: ok/.test(dialOf(p, "console-key").getAttribute("aria-label")));
   assert.strictEqual(p.gaugeBig().length > 0, true, "the Working now bar is still there");
 });
 
-test("18. the Harmonic Egg gauge shows the open issue count, beside Deck cards, and no reading when there is none", async () => {
+test("18. the Harmonic Egg count sits in the intake beside the Deck count, and says no reading or STALE when it should", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
-  const keys = p.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key);
-  assert.strictEqual(keys.indexOf("harmonic-egg"), keys.indexOf("deck-cards") + 1, "it sits right after Deck cards: " + keys);
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="harmonic-egg"] svg .readout').textContent, "23");
-  assert(/Harmonic Egg: 23 open issues, read 10 min ago/.test(dialOf(p, "harmonic-egg").getAttribute("aria-label")), dialOf(p, "harmonic-egg").getAttribute("aria-label"));
-  const none = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: null}));
-  assert(/no reading/.test(textOf(none, "harmonic-egg")) && /no open-issue reading/.test(dialOf(none, "harmonic-egg").getAttribute("aria-label")));
-  const old = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: {count: 23, as_of: NOW - 5 * 3600, age_limit_s: 10800}}));
-  assert(/STALE/.test(textOf(old, "harmonic-egg")) && /stale/.test(dialOf(old, "harmonic-egg").getAttribute("aria-label")));
-  assert(!dialOf(old, "harmonic-egg").getAttribute("class").split(" ").includes("lit"), "a stale count is dark");
+  const keys = p.doc.querySelectorAll("#sources .source").map(g => g.dataset.key);
+  assert.deepStrictEqual(keys, ["s:harmonic-egg", "s:deck"]);
+  assert.strictEqual(p.doc.querySelector('#sources [data-key="s:harmonic-egg"] .n').textContent, "23");
+  assert(/Harmonic Egg: 23 open issues, read 10 min ago/.test(p.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
+  assert.strictEqual(p.doc.querySelectorAll('#gauges [data-key="harmonic-egg"], #gauges [data-key="deck-cards"]').length, 0, "neither is a dial any more");
+  const none = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: null, as_of: null, age_limit_s: 10800, what: "open issues"}]}));
+  assert(/no reading/.test(none.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
+  assert.strictEqual(none.doc.querySelector('#sources [data-key="s:harmonic-egg"] .n').textContent, "—");
+  const old = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: 23, as_of: NOW - 5 * 3600, age_limit_s: 10800, what: "open issues"}]}));
+  assert(/STALE/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').textContent) && /stale/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
 });
 
 test("19. a week reading older than its source's refresh is marked stale and dark, with its age, not shown as current", async () => {
@@ -580,22 +593,22 @@ test("20. a refresh with the same readings leaves the dials alone", async () => 
   const mutations = p.world.watch(p.doc.getElementById("gauges"));
   await p.timer();
   assert.strictEqual(mutations.length, 0, "identical readings changed " + mutations.length + " nodes");
-  assert.strictEqual(p.doc.querySelectorAll("#gauges .gauge")[2], kept[2], "the Deck dial is the same element");
+  assert.strictEqual(p.doc.querySelectorAll("#gauges .gauge")[2], kept[2], "a dial is the same element");
 });
 
 // Who gets the work: made-up engines only.
 const engineRows = () => ({window_days: 7, total: 10, as_of: NOW, rows: [
   {key: "claude-sonnet", engine: "claude", label: "Claude Sonnet", lanes: 6, working: 2, share: 60, free: false, state: "used", out_until: null, resets_at: null},
-  {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 4, working: 0, share: 40, free: true, state: "used", out_until: null, resets_at: NOW + 7200},
+  {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 4, working: 0, share: 40, free: true, state: "used", out_until: null, resets_at: null},
   {key: "codex", engine: "codex", label: "Codex", lanes: 0, working: 0, share: 0, free: true, state: "out", out_until: NOW + 3 * 3600, resets_at: null},
-  {key: "opencode", engine: "opencode", label: "OpenCode", lanes: 0, working: 0, share: 0, free: true, state: "ignored", out_until: null, resets_at: NOW + 5 * 3600},
+  {key: "opencode", engine: "opencode", label: "OpenCode", lanes: 0, working: 0, share: 0, free: true, state: "up", out_until: null, resets_at: null},
 ]});
 
-test("21. each engine or model shows its share of delegated lanes, and a free engine that is ignored or out says so", async () => {
+test("21. each engine or model shows its share of delegated lanes, and a free engine that is up or out says so", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
   const keys = [...p.doc.querySelectorAll("#gauges .gauge")].map(g => g.dataset.key);
   for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) assert(keys.includes(k), k + " is missing from " + keys);
-  assert.strictEqual(p.doc.querySelectorAll("#gauges svg").length, 9, "five dials plus one per engine");
+  assert.strictEqual(p.doc.querySelectorAll("#gauges svg").length, 7, "three dials plus one per engine");
   for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) {
     const d = dialOf(p, k);
     assert.strictEqual(d.getAttribute("role"), "img");
@@ -605,11 +618,17 @@ test("21. each engine or model shows its share of delegated lanes, and a free en
   assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 working now/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
   assert(/60 percent of delegated lanes, 6 in 7 days/.test(dialOf(p, "engine-claude-sonnet").getAttribute("aria-label")));
   assert(dialOf(p, "engine-agy").getAttribute("class").split(" ").includes("lit"), "a used engine is lit");
+  assert(!/resets /.test(textOf(p, "engine-agy")), "no reset time is shown when none is loaded: " + textOf(p, "engine-agy"));
   assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-codex"] svg .readout').textContent, "OUT");
   assert(/out until/.test(textOf(p, "engine-codex")) && /out of allowance until/.test(dialOf(p, "engine-codex").getAttribute("aria-label")));
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] svg .readout').textContent, "IGNORED");
-  assert(/free allowance untouched/.test(textOf(p, "engine-opencode")) && /ignored, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
-  assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an ignored engine is dark");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] svg .readout').textContent, "UP");
+  assert(/engine up, no lanes in 7 days/.test(textOf(p, "engine-opencode")) && /engine up, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
+  assert(!/free allowance untouched|ignored|resets /.test(textOf(p, "engine-opencode")), "must not say free allowance untouched or ignored: " + textOf(p, "engine-opencode"));
+  assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an up engine with no lanes is dark");
+  const withReset = await openPage([working("real-1")], {}, gaugeModel({engines: {window_days: 7, total: 1, rows: [
+    {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 1, working: 0, share: 100, free: true, state: "used", out_until: null, resets_at: NOW + 7200},
+  ]}}));
+  assert(/resets /.test(textOf(withReset, "engine-agy")), "reset time is shown when loaded: " + textOf(withReset, "engine-agy"));
   const none = await openPage([working("real-1")], {}, gaugeModel());
   const noneKeys = none.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key).filter(k => String(k).startsWith("engine-"));
   assert.strictEqual(noneKeys.length, 0, "no engines block, no engine dials, found " + noneKeys);
@@ -626,7 +645,7 @@ test("22. the gauges stand in two labelled groups, Keep low first and Push high 
   assert(/^Keep low/.test(hs[0].textContent) && /^Push high/.test(hs[1].textContent), hs.map(h => h.textContent));
   const keys = cardKeys(p);
   const at = k => keys.indexOf(k);
-  for (const k of ["week-used", "spent-today", "deck-cards", "harmonic-egg", "console-key", "engine-claude-sonnet", "Needs you"]) {
+  for (const k of ["week-used", "spent-today", "console-key", "engine-claude-sonnet", "Needs you"]) {
     assert(at(k) > at("head-low") && at(k) < at("head-high"), k + " belongs under Keep low: " + keys);
   }
   for (const k of ["engine-agy", "engine-codex", "engine-opencode", "Working now"]) {
@@ -643,7 +662,7 @@ test("23. each dial shows its value once, in the middle, and nothing beside it r
     const value = reads[0].textContent;
     assert.strictEqual(reads[0].getAttribute("x"), "150", "the readout sits in the middle of the face");
     const outside = [...g.querySelectorAll(".txt")].map(t => t.textContent).join(" ");
-    assert(!new RegExp("(^|[^0-9$])" + value.replace(/[$%]/g, "\\$&") + "(?![0-9])").test(outside) || /—|OUT|IGNORED/.test(value),
+    assert(!new RegExp("(^|[^0-9$])" + value.replace(/[$%]/g, "\\$&") + "(?![0-9])").test(outside) || /—|OUT|UP/.test(value),
       g.dataset.key + " says " + value + " again beside the dial: " + outside);
   }
 });
@@ -665,12 +684,12 @@ test("24. the arc is filled up to the needle and muted beyond it, and which side
   assert.strictEqual(dialOf(p, "week-used").querySelector(".needle").getAttribute("data-angle"), String(-135 + 12 * 2.7), "the needle stands at the value");
 });
 
-test("25. a count or a dollar total is read on a scale that holds it, never pinned at the end of 0 to 100", async () => {
-  const p = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: {count: 145, as_of: NOW - 600, age_limit_s: 10800}}));
-  const egg = dialOf(p, "harmonic-egg");
-  assert.deepStrictEqual([...egg.querySelectorAll(".ink text")].map(t => t.textContent), ["0", "100", "200"]);
-  assert.strictEqual(egg.querySelector("path.fill").getAttribute("stroke-dasharray"), "72.50 100");
-  assert.strictEqual(egg.querySelector(".readout").textContent, "145");
+test("25. a dollar total is read on a scale that holds it, never pinned at the end of 0 to 100", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({spend: {hub_usd: 26, lanes: [{name: "lane-a", usd: 12}], total_usd: 72, ingested_at: NOW - 30, no_spend: false}}));
+  const spent = dialOf(p, "spent-today");
+  assert.deepStrictEqual([...spent.querySelectorAll(".ink text")].map(t => t.textContent), ["$0", "$50", "$100"]);
+  assert.strictEqual(spent.querySelector("path.fill").getAttribute("stroke-dasharray"), "72.00 100");
+  assert.strictEqual(spent.querySelector(".readout").textContent, "$72");
 });
 
 test("26. the page cannot scroll sideways on a phone: a zero minimum on the grid and three count columns", () => {
@@ -693,8 +712,62 @@ test("27. each group is its own section, Keep low then Push high, so a wide wind
   await p.timer();
   assert.strictEqual(mutations.length, 0, "an unchanged refresh rebuilt " + mutations.length + " nodes");
 });
+
+// ---------------------------------------------------------------- the intake: the factory's input, apart from the dials
+test("28. the intake says how many openings there are, and how it got the number", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const box = p.doc.getElementById("opening");
+  assert(/1 opening for non-client work: 3 non-client jobs are ready to start/.test(box.textContent), box.textContent);
+  assert(/5 lane slots − 1 working − 3 ready client jobs \(P0 to P2\) = 1/.test(box.textContent), box.textContent);
+  const full = await openPage([working("real-1")], {}, gaugeModel({}, {opening: 0, ready_client: 4}));
+  assert(/^No opening/.test(full.doc.getElementById("opening").textContent), full.doc.getElementById("opening").textContent);
+  assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
+  const narrow = await openPage([working("real-1")], {}, gaugeModel({}, {fills: ["P0", "P1"]}));
+  assert(/ready client jobs? \(P0 to P1\)/.test(narrow.doc.getElementById("opening").textContent), narrow.doc.getElementById("opening").textContent);
+});
+
+test("29. every flag has its own column with its count, its ready count and its meaning; tickets sit in the column of their flag", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const cols = p.doc.querySelectorAll("#flags .fcol");
+  assert.deepStrictEqual(cols.map(c => c.dataset.key), ["f:P0", "f:P1", "f:P2", "f:P3", "f:P4"]);
+  assert(/P0.*1.*outage, data loss or security/.test(cols[0].textContent), cols[0].textContent);
+  assert(/2 ready · 6 waiting on a person/.test(cols[2].textContent), cols[2].textContent);
+  assert(/none waiting/.test(cols[3].textContent) === false, "P3 has 2 tickets by count");
+  assert.strictEqual(cols[0].querySelectorAll(".ticket").length, 1);
+  assert.strictEqual(cols[1].querySelectorAll(".ticket").length, 1);
+  assert(/P1.*card 7.*made-up dated card.*waiting on someone else.*due in 2 d.*waiting 5 d/.test(cols[1].textContent.replace(/\s+/g, " ")) || /due in 2 d/.test(cols[1].textContent), cols[1].textContent);
+  assert.match(cols[0].getAttribute("aria-label"), /P0: 1 ticket, 1 ready/);
+});
+
+test("30. a column shows five tickets and a button for the rest; the button shows them all, and a ticket link is https only", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const col = () => p.doc.querySelector('#flags [data-key="f:P2"]');
+  assert.strictEqual(col().querySelectorAll(".ticket").length, 5);
+  const more = col().querySelector("button.more");
+  assert(more && /show all 8/.test(more.textContent), more && more.textContent);
+  more.dispatchEvent(new p.MouseEvent("click", {bubbles: true, cancelable: true}));
+  assert.strictEqual(col().querySelectorAll(".ticket").length, 8);
+  assert(/show fewer/.test(col().querySelector("button.more").textContent));
+  const bad = await openPage([working("real-1")], {}, gaugeModel({}, {tickets: [{id: "x", source: "s", ref: "#9", title: "made-up", url: "javascript:alert(1)", flag: "P2", ready: true, waiting_on: "", age_days: 1, due: "", due_in: null, why: ""}]}));
+  assert.strictEqual(bad.doc.querySelector("#flags .ticket .t-title").tagName, "SPAN", "a non-https address is not a link");
+  assert.strictEqual(p.doc.querySelector('#flags [data-key="f:P0"] a.t-title').href, "https://example.test/1");
+});
+
+test("31. a refresh with the same intake redraws nothing, and the intake band is hidden when the model has none", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  await sleep(30);
+  await p.timer();
+  const mutations = p.world.watch(p.doc.getElementById("intake"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "identical intake changed " + mutations.length + " nodes");
+  const model = gaugeModel();
+  delete model.intake;
+  const none = await openPage([working("real-1")], {}, model);
+  assert.strictEqual(none.doc.getElementById("intake").hidden, true);
+});
+
 // ---------------------------------------------------------------- the links a card carries
-test("28. a card carries every link its work needs as labelled chips; a step for Jonathan puts them first; only safe addresses draw", async () => {
+test("32. a card carries every link its work needs as labelled chips; a step for Jonathan puts them first; only safe addresses draw", async () => {
   const waiting = (n, line) => Object.assign(lane(n, "waiting", line, 600), {state: "idle"});
   const p = await openPage([waiting("accel", "STEP-FOR-JONATHAN | new PDF /x/deck.pdf and the form"), working("real-1"), blocked("beta", 600)]);
   p.files["data/about.json"] = JSON.stringify({lanes: {

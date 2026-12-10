@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "about": "The one rule file for the lane board's intake: how waiting work becomes a job ticket with a priority flag. Change a rule here, not in code. Labels are compared in lower case.",
+  "lane_slots": 5,
+  "soon_days": 7,
+  "fills_slots": ["P0", "P1", "P2"],
+  "flags": {
+    "P0": "outage, data loss or security",
+    "P1": "client work with a date inside 7 days",
+    "P2": "other client work, ready to start",
+    "P3": "client work waiting on a person",
+    "P4": "non-client work: tooling, band, internship, job search"
+  },
+  "p0_labels": [["security", "severity-high"], ["outage"], ["data-loss"], ["incident"]],
+  "waiting_labels": {
+    "blocked:client": "the client",
+    "blocked:vendor": "a vendor",
+    "needs-jonathan": "Jonathan",
+    "latent": "a later trigger",
+    "banked": "a later date"
+  },
+  "sources": [
+    {"key": "harmonic-egg", "kind": "issues", "repo": "TortoiseWolfe/harmonic-egg", "name": "Harmonic Egg", "client": true},
+    {"key": "claude-commandz", "kind": "issues", "repo": "TortoiseWolfe/Claude_Commandz", "name": "Claude_Commandz", "client": false},
+    {"key": "deck", "kind": "deck", "name": "Co-op Deck", "client": true},
+    {"key": "deadlines", "kind": "deadlines", "name": "Dated work", "client": false, "client_kinds": ["client"]}
+  ]
+}

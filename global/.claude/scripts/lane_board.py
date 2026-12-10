@@ -26,6 +26,7 @@ if os.environ.get("LANE_BOARD_HOME"):
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import hub_digest as hd  # noqa: E402
+import lane_board_intake as intake  # noqa: E402
 import lane_brief as lb  # noqa: E402
 
 EASTERN = ZoneInfo("America/New_York")
@@ -483,28 +484,17 @@ SHARE_ENGINES = ("claude", "agy", "codex", "copilot", "opencode", "local")
 ENGINE_NAMES = {"claude": "Claude", "agy": "Gemini (agy)", "codex": "Codex", "copilot": "Copilot",
                 "opencode": "OpenCode", "local": "Local model"}
 CLAUDE_FAMILIES = ("opus", "sonnet", "haiku", "fable")
-# Engines with a daily reset (hour, minute Eastern); the same table engine_blocks.py keeps, copied so the board needs no import.
-ENGINE_RESETS = {"agy": (3, 0), "opencode": (20, 0)}
-
-
-def _next_reset(engine, now_ts):
-    spec = ENGINE_RESETS.get(engine)
-    if not spec:
-        return None
-    at = datetime.fromtimestamp(now_ts, EASTERN).replace(hour=spec[0], minute=spec[1], second=0, microsecond=0)
-    if at.timestamp() <= now_ts:
-        at = datetime.fromtimestamp(at.timestamp() + 86400, EASTERN).replace(hour=spec[0], minute=spec[1])
-    return at.timestamp()
-
-
 def _engine_blocks(path):
-    """{engine: until_epoch} from the engine-blocks file; an unreadable or odd file means no blocks."""
+    """{engine: (until_epoch, resets_at_epoch)} from the engine-blocks file; an unreadable or odd file means no blocks."""
     data = _load_json(path, {})
     blocks = {}
     for engine, rec in (data.items() if isinstance(data, dict) else ()):
-        until = _number(rec.get("until")) if isinstance(rec, dict) else None
-        if until is not None:
-            blocks[str(engine)] = until
+        if not isinstance(rec, dict):
+            continue
+        until = _number(rec.get("until"))
+        resets_at = _number(rec.get("resets_at"))
+        if until is not None or resets_at is not None:
+            blocks[str(engine)] = (until, resets_at)
     return blocks
 
 
@@ -523,7 +513,7 @@ def engine_share(lanes, now_ts, blocks_path=None):
 
     Counts come from the lane rows themselves (engine, model, and the report's last write as the lane's date); an engine
     that is out comes from engine-blocks.json. No allowance number is invented: a free engine with no published count
-    shows its state (used, ignored, or out until a time), never a percent of a made-up limit."""
+    shows its state (used, up, or out until a time), never a percent of a made-up limit."""
     blocks = _engine_blocks(blocks_path or state_dir() / "engine-blocks.json")
     window = now_ts - SHARE_DAYS * 86400
     tally = {}
@@ -545,16 +535,22 @@ def engine_share(lanes, now_ts, blocks_path=None):
     for key, entry in tally.items():
         engine = entry["engine"]
         free = engine != "claude"
-        until = blocks.get(engine)
+        until, rec_reset = blocks.get(engine, (None, None))
         out = free and until is not None and until > now_ts
-        state = "out" if out else ("ignored" if free and entry["lanes"] == 0 else "used")
+        state = "out" if out else ("up" if free and entry["lanes"] == 0 else "used")
+        resets_at = None
+        if free:
+            if rec_reset is not None and rec_reset > now_ts:
+                resets_at = rec_reset
+            elif out:
+                resets_at = until
         family = key.split("-", 1)[1] if key.startswith("claude-") else ""
         label = ENGINE_NAMES.get(engine, engine) + (" " + family.capitalize() if family else "")
         rows.append({"key": key, "engine": engine, "label": label, "lanes": entry["lanes"],
                      "working": entry["working"],
                      "share": round(entry["lanes"] * 100 / total, 1) if total else 0.0,
                      "free": free, "state": state, "out_until": until if out else None,
-                     "resets_at": _next_reset(engine, now_ts) if free else None})
+                     "resets_at": resets_at})
     rows.sort(key=lambda r: (-r["lanes"], r["key"]))
     return {"window_days": SHARE_DAYS, "total": total, "rows": rows}   # no as_of: a time that moves every tick would rebuild the page every tick
 
@@ -629,6 +625,9 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     }
 
 
+CARDS_CACHE_V = 2   # 2: each card also carries its due day and whether it sits in a Waiting stack (the intake reads both)
+
+
 def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None):
     now_ts = now_epoch(now_ts)
     cache = cache if isinstance(cache, dict) else {}
@@ -637,7 +636,7 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
     fp = _stat(path)
     cached = cache.get("cards") if isinstance(cache.get("cards"), dict) else {}
     card_problems = []
-    if not full and fp is not None and fp == cached.get("fp") and isinstance(cached.get("list"), list):
+    if not full and fp is not None and fp == cached.get("fp") and cached.get("v") == CARDS_CACHE_V and isinstance(cached.get("list"), list):
         cards = [dict(card) for card in cached["list"] if isinstance(card, dict)]
         saved_problems = cached.get("problems")
         if isinstance(saved_problems, list):
@@ -649,8 +648,8 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
         })
         card_problems.extend(f"Deck read failed: board {board}: cached listing is stale" for board in stale_boards)
     else:
-        meta = {}
-        boards, failures = hd.deck_cards(now_ts, cache=path, meta=meta, cache_only=True, include_stale=True)
+        meta, dues = {}, {}
+        boards, failures = hd.deck_cards(now_ts, cache=path, meta=meta, dues=dues, cache_only=True, include_stale=True)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -674,11 +673,12 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
                     "stack": hd.plain_title(info.get("stack", ""), 30),
                     "changed": info.get("changed", ""), "read_at": read_at,
                     "punch": punch, "lanes": [],
+                    "due": dues.get(card_id, ""), "waiting_stack": bool(info.get("waiting_stack")),
                 })
         card_problems.extend(failures)
         if not cards and cached.get("list"):
             cards = [dict(card) for card in cached["list"]]
-        cache["cards"] = {"fp": fp, "list": cards, "problems": card_problems}
+        cache["cards"] = {"fp": fp, "v": CARDS_CACHE_V, "list": cards, "problems": card_problems}
     problems.extend(dict.fromkeys(card_problems))
     lane_rows = lanes or []
     names_by_card = {}
@@ -903,10 +903,12 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
+        intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
+                                           deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv")
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": hd.this_machine(), "summary": summary, "lanes": lanes,
-                 "gauges": gauges, "cards": cards, "problems": problems}
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
             model["built_at"] = old_model.get("built_at", now_ts)

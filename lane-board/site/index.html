@@ -23,7 +23,14 @@
   <div id="updated">loading…</div>
 </header>
 <div id="stopped" hidden>The board data may be out of date.</div>
+<section id="intake" aria-label="Waiting work, the factory's input">
+  <h2 class="stage"><b>In</b><span>waiting work as job tickets, sorted by flag, then date, then age</span></h2>
+  <div id="opening" class="opening" role="status"></div>
+  <div id="sources" aria-label="Where the waiting work comes from"></div>
+  <div id="flags" aria-label="Job tickets by priority flag"></div>
+</section>
 <section id="overview" aria-label="Overview">
+  <h2 class="stage"><b>Making</b><span>lanes at work, and the dials</span></h2>
   <div id="counts" aria-label="Lane counts by state"></div>
   <div id="gauges" role="group" aria-label="Gauges"></div>
 </section>

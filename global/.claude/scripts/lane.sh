@@ -39,8 +39,8 @@
 # Deny rules (6 Nov 2026): every start writes <hand-off folder>/agy-settings.json with agy_deny.py (secret files unreadable, no push to main, no git
 # config) and passes it as --settings. Before this the only guard was the prompt header, so a secrets file in the checkout was readable.
 # agy_deny.py's header comment has the limits.
-# The model is passed through when it is one of agy's own (gemini-*, gpt-oss-*, claude-*-4-6*); any other
-# name (a Claude Code alias) becomes gemini-3.8-flash-high (see agy_model).
+# The model is passed through when it is gpt-oss-* or claude-*-4-6*, or when `agy models` lists it; any other
+# name (an unlisted gemini-* or a Claude Code alias) becomes the first listed -high model, or gemini-4-hydrogen-high (see agy_model).
 # --engine opencode runs opencode_lane.sh (beside this script): OpenCode, headless, edit files AND run commands, on a free API key read from
 # ~/.config/gemini and ~/.config/openrouter at run time (never in the command line). Models, in order: google/gemini-3-flash-preview,
 # openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, then opencode/big-pickle (OpenCode's own keyless free tier). lane.sh only picks the model the
@@ -350,7 +350,7 @@ sonnet and haiku are refused there. --allow-low-tier overrides that.
 A Claude lane doing mail (name ending -mail, an absorb-template prompt, or a prompt about drafting or answering email) runs on sonnet;
 fable and opus are refused unless --allow-high-tier "<reason>" is given (logged to ~/.claude/state/lanes/tier-overrides.log).
 A Claude lane in one of his own repos (not a client repo, not ~/repos itself) is refused unless --claude-because "<reason>" is given (logged to the same file):
-his own-repo code runs on agy (--engine agy <name> <dir> gemini-3.8-flash-high <prompt-file>) @CODEX_BACK@; with agy out of usage, --engine opencode <name> <dir> sonnet <prompt-file>. Accepted reasons: needs wsl.exe,
+his own-repo code runs on agy (--engine agy <name> <dir> gemini-4-hydrogen-high <prompt-file>) @CODEX_BACK@; with agy out of usage, --engine opencode <name> <dir> sonnet <prompt-file>. Accepted reasons: needs wsl.exe,
 needs a live service (a live site), needs gh, agy out of usage, review or planning (strongest tier), not code. ("needs Docker" is refused when opencode or codex is available: they run Docker.) Mail lanes, site-model prompts and client repos never need one.
 agy runs no commands, so live-site, Docker or gh (GitHub CLI) work cannot be done on it: start that work on --engine opencode or codex, or on Claude with --claude-because "needs a live site", --claude-because "needs gh" or, only while opencode and codex are both out, --claude-because "needs Docker", before agy is tried.
 opus and fable need --allow-high-tier "<reason>" (written to the lane's index row, shown by --tier); --recycle returns a lane without a reason to sonnet; --tier-reset --recycle <name> closes the reason too, so a lane switched on for one call is back on sonnet after the recycle.
@@ -1122,12 +1122,44 @@ guard_external_engine() {
   return 0
 }
 
-# agy's own model names pass through; a Claude Code alias or anything unknown becomes the free default.
+# gpt-oss-* and claude-*-4-6* pass through; anything else (including gemini-*) is checked against `agy models`:
+# pass through only when listed there, else the first listed name ending in -high, else gemini-4-hydrogen-high.
 agy_model() {
   case "$1" in
-    gemini-*|gpt-oss-*|claude-*-4-6*) printf '%s' "$1" ;;
-    *) printf 'gemini-3.8-flash-high' ;;
+    gpt-oss-*|claude-*-4-6*) printf '%s' "$1"; return 0 ;;
   esac
+  local agy_bin models_out="" line tok first_high="" listed=""
+  agy_bin="$(command -v agy 2>/dev/null || true)"
+  if [ -z "$agy_bin" ] && [ -n "${launch_path_dir:-}" ] && [ -x "$launch_path_dir/agy" ]; then
+    agy_bin="$launch_path_dir/agy"
+  fi
+  if [ -n "$agy_bin" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+      models_out="$(timeout 5 "$agy_bin" models 2>/dev/null </dev/null)" || models_out=""
+    else
+      models_out="$("$agy_bin" models 2>/dev/null </dev/null)" || models_out=""
+    fi
+  fi
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ""|*:|\#*) continue ;; esac
+    case "$line" in "- "*|"* "*) line="${line#??}"; line="${line#"${line%%[![:space:]]*}"}" ;; esac
+    tok="${line%%[[:space:]]*}"
+    tok="${tok%,}"
+    [ -n "$tok" ] || continue
+    listed=1
+    if [ "$tok" = "$1" ]; then
+      printf '%s' "$1"
+      return 0
+    fi
+    case "$tok" in *-high) [ -n "$first_high" ] || first_high="$tok" ;; esac
+  done <<<"$models_out"
+  if [ -n "$listed" ] && [ -n "$first_high" ]; then
+    printf '%s' "$first_high"
+  else
+    printf 'gemini-4-hydrogen-high'
+  fi
 }
 
 # OpenCode's own provider/model names pass through when they are on a provider whose free key opencode_lane.sh loads, or opencode/ (its keyless free tier); anything else (a Claude alias) is the free default.
@@ -3129,15 +3161,23 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     return 0
   fi
   # An engine whose program this machine does not have, or a codex that is not signed in (30 Nov 2026), is not offered (28 Nov 2026, peer-inbox 285: the offer named codex on the tower and the lane died on "command not found").
-  local fb="" sep="" e agy_ok=0 why="agy out of usage"
-  engine_present agy && agy_ok=1 || why="agy is not installed on this machine"
+  # Reason and agy offer come from engine_up (never claim "agy out of usage" when agy is up).
+  local fb="" sep="" e agy_up=0 why="agy out of usage"
+  if engine_up agy; then
+    agy_up=1
+    why="agy is up"
+    fb="--engine agy (edit-only)"
+    sep=", then "
+  elif ! engine_present agy; then
+    why="agy is not installed on this machine"
+  fi
   for e in codex copilot opencode; do if engine_present "$e" && engine_signed_in "$e"; then fb+="${sep}--engine $e"; sep=", then "; fi; done
   {
-    if [ "$agy_ok" = 1 ]; then
+    if [ "$agy_up" = 1 ]; then
       echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM). Use:"
-      echo "  lane.sh --engine agy $name $d gemini-3.8-flash-high $pf"
+      echo "  lane.sh --engine agy $name $d gemini-4-hydrogen-high $pf"
     else
-      echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM), but agy is not installed on this machine."
+      echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM), but $why."
     fi
     if [ -n "$fb" ]; then
       echo "($why: $fb $name $d sonnet $pf, each when it has quota; Claude Sonnet is the last resort.)"

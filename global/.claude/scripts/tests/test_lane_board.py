@@ -25,6 +25,10 @@ class LaneBoardTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, board_env(self.fx))
         self.env.start()
         self.addCleanup(self.env.stop)
+        for gh_reader in (mock.patch.object(lane_board, "run_egg_issues", return_value=None),
+                          mock.patch.object(lane_board.intake, "run_issue_list", return_value=None)):
+            gh_reader.start()   # no test asks GitHub
+            self.addCleanup(gh_reader.stop)
         old_home, old_cache = hd.HOME, hd.DECK_CACHE
         self.addCleanup(lambda: setattr(hd, "HOME", old_home))
         self.addCleanup(lambda: setattr(hd, "DECK_CACHE", old_cache))
