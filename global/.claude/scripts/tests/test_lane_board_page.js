@@ -516,20 +516,21 @@ test("16. every gauge is a brass dial with role img and an aria-label that says 
   assert(week.getAttribute("class").split(" ").includes("lit"), "a fresh reading is lit");
   assert(week.querySelector(".mark"), "the projected mark is drawn");
   assert(week.querySelector('path[stroke-dasharray="0 85 15 100"]'), "the reference's red zone is there");
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="week-used"] .big').textContent, "12%");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="week-used"] svg .readout').textContent, "12%");
   assert(/heading for 40%/.test(textOf(p, "week-used")) && /3 days left/.test(textOf(p, "week-used")));
 });
 
 test("17. every number the old gauges showed is still shown", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
-  assert(/hub \$3/.test(textOf(p, "spent-today")) && /lanes \$4/.test(textOf(p, "spent-today")) && /lane-a/.test(textOf(p, "spent-today")) && /lane-b/.test(textOf(p, "spent-today")), textOf(p, "spent-today"));
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="spent-today"] .big').textContent, "$7");
+  assert(/hub\$3/.test(textOf(p, "spent-today")) && /lane-a\$3/.test(textOf(p, "spent-today")) && /lane-b\$1/.test(textOf(p, "spent-today")), textOf(p, "spent-today"));
+  assert(/hub \$3, lanes \$4/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="spent-today"] svg .readout').textContent, "$7");
   assert(/\$7 in all/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
   const deck = textOf(p, "deck-cards");
-  assert(/2 in progress/.test(deck) && /1 next/.test(deck) && /backlog/.test(deck), deck);
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="deck-cards"] .big').textContent, "4");
+  assert(/in progress2/.test(deck) && /next1/.test(deck) && /backlog1/.test(deck), deck);
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="deck-cards"] svg .readout').textContent, "4");
   assert(/4 in all, 2 in progress, 1 next, 1 backlog, 0 completed/.test(dialOf(p, "deck-cards").getAttribute("aria-label")));
-  assert(/ok/.test(textOf(p, "console-key")) && /checked 1 h ago/.test(textOf(p, "console-key")), textOf(p, "console-key"));
+  assert(/OK/.test(textOf(p, "console-key")) && /checked 1 h ago/.test(textOf(p, "console-key")), textOf(p, "console-key"));
   assert(/Console key: ok/.test(dialOf(p, "console-key").getAttribute("aria-label")));
   assert.strictEqual(p.gaugeBig().length > 0, true, "the Working now bar is still there");
 });
@@ -538,7 +539,7 @@ test("18. the Harmonic Egg gauge shows the open issue count, beside Deck cards, 
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const keys = p.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key);
   assert.strictEqual(keys.indexOf("harmonic-egg"), keys.indexOf("deck-cards") + 1, "it sits right after Deck cards: " + keys);
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="harmonic-egg"] .big').textContent, "23");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="harmonic-egg"] svg .readout').textContent, "23");
   assert(/Harmonic Egg: 23 open issues, read 10 min ago/.test(dialOf(p, "harmonic-egg").getAttribute("aria-label")), dialOf(p, "harmonic-egg").getAttribute("aria-label"));
   const none = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: null}));
   assert(/no reading/.test(textOf(none, "harmonic-egg")) && /no open-issue reading/.test(dialOf(none, "harmonic-egg").getAttribute("aria-label")));
@@ -600,16 +601,82 @@ test("21. each engine or model shows its share of delegated lanes, and a free en
     assert.strictEqual(d.getAttribute("role"), "img");
     assert(d.getAttribute("aria-label").length > 12, k + " has no aria-label");
   }
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] .big').textContent, "60%");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] svg .readout').textContent, "60%");
   assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 working now/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
   assert(/60 percent of delegated lanes, 6 in 7 days/.test(dialOf(p, "engine-claude-sonnet").getAttribute("aria-label")));
   assert(dialOf(p, "engine-agy").getAttribute("class").split(" ").includes("lit"), "a used engine is lit");
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-codex"] .big').textContent, "out");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-codex"] svg .readout').textContent, "OUT");
   assert(/out until/.test(textOf(p, "engine-codex")) && /out of allowance until/.test(dialOf(p, "engine-codex").getAttribute("aria-label")));
-  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] .big').textContent, "ignored");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] svg .readout').textContent, "IGNORED");
   assert(/free allowance untouched/.test(textOf(p, "engine-opencode")) && /ignored, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
   assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an ignored engine is dark");
   const none = await openPage([working("real-1")], {}, gaugeModel());
   const noneKeys = none.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key).filter(k => String(k).startsWith("engine-"));
   assert.strictEqual(noneKeys.length, 0, "no engines block, no engine dials, found " + noneKeys);
+});
+
+// ---------------------------------------------------------------- the 10 Dec layout review
+const heads = p => p.doc.querySelectorAll("#gauges .ghead");
+const cardKeys = p => p.doc.querySelectorAll("#gauges .gauge, #gauges .ghead").map(n => n.dataset.key);
+
+test("22. the gauges stand in two labelled groups, Keep low first and Push high second, each with its own members", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const hs = heads(p);
+  assert.deepStrictEqual(hs.map(h => h.dataset.key), ["group-low", "group-high"]);
+  assert(/^Keep low/.test(hs[0].textContent) && /^Push high/.test(hs[1].textContent), hs.map(h => h.textContent));
+  const keys = cardKeys(p);
+  const at = k => keys.indexOf(k);
+  for (const k of ["week-used", "spent-today", "deck-cards", "harmonic-egg", "console-key", "engine-claude-sonnet", "Needs you"]) {
+    assert(at(k) > at("group-low") && at(k) < at("group-high"), k + " belongs under Keep low: " + keys);
+  }
+  for (const k of ["engine-agy", "engine-codex", "engine-opencode", "Working now"]) {
+    assert(at(k) > at("group-high"), k + " belongs under Push high: " + keys);
+  }
+});
+
+test("23. each dial shows its value once, in the middle, and nothing beside it repeats it", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  for (const g of p.doc.querySelectorAll("#gauges .gauge.dial")) {
+    assert.strictEqual(g.querySelectorAll(".big").length, 0, g.dataset.key + " repeats its value outside the dial");
+    const reads = g.querySelectorAll("svg .readout");
+    assert.strictEqual(reads.length, 1, g.dataset.key + " must have one readout");
+    const value = reads[0].textContent;
+    assert.strictEqual(reads[0].getAttribute("x"), "150", "the readout sits in the middle of the face");
+    const outside = [...g.querySelectorAll(".txt")].map(t => t.textContent).join(" ");
+    assert(!new RegExp("(^|[^0-9$])" + value.replace(/[$%]/g, "\\$&") + "(?![0-9])").test(outside) || /—|OUT|IGNORED/.test(value),
+      g.dataset.key + " says " + value + " again beside the dial: " + outside);
+  }
+});
+
+test("24. the arc is filled up to the needle and muted beyond it, and which side is good follows the group", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const week = dialOf(p, "week-used");
+  assert.strictEqual(week.querySelectorAll("path.track").length, 1);
+  assert(week.querySelector("path.track").getAttribute("class").split(" ").includes("room"), "keep low: the room left is the green track");
+  assert.strictEqual(week.querySelector("path.fill").getAttribute("stroke-dasharray"), "12.00 100", "filled from 0 to the needle at 12");
+  const agy = dialOf(p, "engine-agy");
+  assert(!agy.querySelector("path.track").getAttribute("class").split(" ").includes("room"), "push high: the unused part is plain muted");
+  assert.strictEqual(agy.querySelector("path.fill").getAttribute("stroke-dasharray"), "40.00 100");
+  assert.notStrictEqual(week.querySelector("path.fill").getAttribute("stroke"), agy.querySelector("path.fill").getAttribute("stroke"), "the two groups colour their fill differently");
+  const hot = await openPage([working("real-1")], {}, gaugeModel({week: {headline: reading("statusline", 90, 60, 1800), crosschecks: [], days_left: 3, projected: 120}}));
+  assert.strictEqual(dialOf(hot, "week-used").querySelector("path.fill").getAttribute("stroke"), "#b3261e", "past 85 the used part is red");
+  assert(/heading for 120%/.test(textOf(hot, "week-used")));
+  assert(!dialOf(p, "console-key").querySelector('path[stroke-dasharray="0 85 15 100"]'), "only a percent dial has the red zone");
+  assert.strictEqual(dialOf(p, "week-used").querySelector(".needle").getAttribute("data-angle"), String(-135 + 12 * 2.7), "the needle stands at the value");
+});
+
+test("25. a count or a dollar total is read on a scale that holds it, never pinned at the end of 0 to 100", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({harmonic_egg: {count: 145, as_of: NOW - 600, age_limit_s: 10800}}));
+  const egg = dialOf(p, "harmonic-egg");
+  assert.deepStrictEqual([...egg.querySelectorAll(".ink text")].map(t => t.textContent), ["0", "100", "200"]);
+  assert.strictEqual(egg.querySelector("path.fill").getAttribute("stroke-dasharray"), "72.50 100");
+  assert.strictEqual(egg.querySelector(".readout").textContent, "145");
+});
+
+test("26. the page cannot scroll sideways on a phone: a zero minimum on the grid and three count columns", () => {
+  const css = fs.readFileSync(path.join(SITE, "board.css"), "utf8");
+  assert(/#overview\{[^}]*grid-template-columns:minmax\(0,1fr\)/.test(css), "#overview must not use a bare 1fr");
+  assert(/@media \(max-width:600px\)\{#counts\{grid-template-columns:repeat\(3,minmax\(0,1fr\)\)\}/.test(css), "the counts take three columns on a phone");
+  assert(/#gauges\{[^}]*align-items:start/.test(css), "short cards do not stretch to the tall ones");
+  assert(!/\.gauge\.dial \.big/.test(css), "a dial's value is on the dial");
 });
