@@ -462,3 +462,27 @@ test("13. Done and Idle hold only lanes with a live window; finished headless ru
   link.dispatchEvent(new p.MouseEvent("click", {bubbles: true, cancelable: true}));
   assert(p.doc.getElementById("d-past").open, "the link opens the Past runs section");
 });
+
+// ---------------------------------------------------------------- who needs Jonathan now (issue 102)
+const toJonathan = {next: "Jonathan approves it", who: "Jonathan", link: "", cause: "Other", blocker: "Waiting on a person"};
+
+test("14. an ended blocked lane never sits under Needs you now; a live blocked lane that is his does", async () => {
+  const ended = Object.assign(blocked("ended-run", 3600), {engine: "copilot", state: "done"});
+  const stoppedRun = Object.assign(blocked("stopped-run", 7200), {engine: "opencode", state: "stopped", stopped_since: NOW - 7200});
+  const live = Object.assign(blocked("live-one", 5400), {state: "idle"});
+  const p = await openPage([ended, stoppedRun, live, working("real-1")],
+    {"ended-run": toJonathan, "stopped-run": toJonathan, "live-one": toJonathan});
+  assert.deepStrictEqual(p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key), ["live-one"], "only the live lane is under Needs you now");
+  assert(p.tile("#b-blocked", "ended-run") && p.tile("#b-blocked", "stopped-run"), "the ended lanes stay in the Blocked list, where the hub starts");
+  assert(/^1 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts one");
+});
+
+test("15. a READY lane whose merge commands are for the hub is not Ready for Jonathan", async () => {
+  const ready = (n, line) => Object.assign(lane(n, "waiting", line, 600), {state: "idle"});
+  const p = await openPage([ready("hub-merge", "READY 7:45 PM | PR 94 is green; merge commands under Hub merges"), ready("his-turn", "READY | open the preview and say yes"), working("real-1")],
+    {"hub-merge": {next: "Run the merge commands listed under Hub merges in its report", who: "the hub", link: "", cause: "Other", blocker: "Waiting on another lane or pull request"}});
+  assert.deepStrictEqual(p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key), ["his-turn"], "only the lane for him is under Needs you now");
+  assert.strictEqual(p.count("ready"), 1, "the Ready for Jonathan count is the lane for him only");
+  const tile = p.tile("#b-blocked", "hub-merge");
+  assert(tile && /the hub/.test(tile.textContent), "the hub's lane is in the Blocked list, and says the hub takes it");
+});
