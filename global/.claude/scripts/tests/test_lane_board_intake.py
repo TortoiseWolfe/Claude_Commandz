@@ -1,0 +1,207 @@
+"""Tests for lane_board_intake.py: made-up issues, cards and dates only; gh is a fake and nothing here touches GitHub or a real board."""
+import json
+import subprocess
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import lane_board_intake as li  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+NOW = datetime(2026, 12, 10, 12, 0, tzinfo=ET).timestamp()
+DAY = 86400
+
+
+def rules():
+    return li.load_rules()
+
+
+def issue(n, labels=(), age=3, title="made-up title"):
+    created = datetime.fromtimestamp(NOW - age * DAY, ET).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"number": n, "title": title, "labels": list(labels), "created_at": created, "url": f"https://example.test/{n}"}
+
+
+def card(cid, stack="Next", due="", changed="2026-12-01", lanes=(), waiting=False):
+    return {"board": 2, "id": cid, "title": "made-up card %d" % cid, "stack": stack, "changed": changed, "due": due,
+            "waiting_stack": waiting, "lanes": list(lanes), "read_at": NOW - 60}
+
+
+def build(issues=None, cards=None, rows=None, lanes=None, rule=None):
+    r = rule or rules()
+    lists = {"harmonic-egg": (issues if issues is not None else [], NOW - 60), "claude-commandz": ([], NOW - 60)}
+    return li.build_intake(NOW, r, lists, cards or [], rows if rows is not None else [], lanes or [])
+
+
+class RuleFile(unittest.TestCase):
+    def test_the_shipped_rule_file_has_every_flag_and_every_source(self):
+        r = rules()
+        self.assertEqual(set(r["flags"]), set(li.FLAGS))
+        self.assertEqual([s["key"] for s in r["sources"]], ["harmonic-egg", "claude-commandz", "deck", "deadlines"])
+        self.assertEqual(r["lane_slots"], 5)
+
+    def test_a_missing_rule_file_falls_back_and_says_so(self):
+        problems = []
+        r = li.load_rules(HERE / "no-such-file.json", problems)
+        self.assertEqual(r["soon_days"], 7)
+        self.assertTrue(problems and "unreadable" in problems[0])
+
+
+class Flags(unittest.TestCase):
+    def one(self, **kw):
+        out = build(**kw)
+        return out["tickets"]
+
+    def test_p0_is_security_with_severity_high_and_other_security_is_not(self):
+        t = {x["ref"]: x for x in self.one(issues=[issue(1, ["security", "severity-high"]), issue(2, ["security", "severity-medium"]),
+                                                    issue(3, ["outage"])])}
+        self.assertEqual(t["#1"]["flag"], "P0")
+        self.assertIn("security + severity-high", t["#1"]["why"])
+        self.assertEqual(t["#2"]["flag"], "P2")
+        self.assertEqual(t["#3"]["flag"], "P0")
+
+    def test_client_ready_is_p2_and_waiting_is_p3_with_who(self):
+        t = {x["ref"]: x for x in self.one(issues=[issue(10), issue(11, ["blocked:client"]), issue(12, ["blocked:vendor"])])}
+        self.assertEqual((t["#10"]["flag"], t["#10"]["ready"]), ("P2", True))
+        self.assertEqual((t["#11"]["flag"], t["#11"]["ready"], t["#11"]["waiting_on"]), ("P3", False, "the client"))
+        self.assertEqual(t["#12"]["waiting_on"], "a vendor")
+
+    def test_a_client_card_due_inside_seven_days_is_p1_even_when_waiting_and_a_later_one_is_not(self):
+        t = {x["ref"]: x for x in self.one(cards=[card(1, due="2026-12-12"), card(2, due="2026-12-17", waiting=True),
+                                                  card(3, due="2026-12-18"), card(4, due="2026-12-01")])}
+        self.assertEqual(t["card 1"]["flag"], "P1")
+        self.assertEqual(t["card 1"]["why"], "due in 2 days")
+        self.assertEqual((t["card 2"]["flag"], t["card 2"]["ready"]), ("P1", False))
+        self.assertEqual(t["card 3"]["flag"], "P2")
+        self.assertEqual(t["card 4"]["flag"], "P1")
+        self.assertEqual(t["card 4"]["why"], "overdue by 9 days")
+
+    def test_a_waiting_stack_card_is_p3_and_a_card_a_lane_works_or_a_completed_one_is_no_ticket(self):
+        out = self.one(cards=[card(1, waiting=True), card(2, lanes=["some-lane"]), card(3, stack="Completed"), card(4)])
+        self.assertEqual({t["ref"] for t in out}, {"card 1", "card 4"})
+        self.assertEqual({t["ref"]: t["flag"] for t in out}["card 1"], "P3")
+
+    def test_non_client_issues_are_p4_and_needs_jonathan_marks_them_not_ready(self):
+        r = rules()
+        lists = {"harmonic-egg": ([], NOW), "claude-commandz": ([issue(5, ["efficiency"]), issue(6, ["needs-jonathan"])], NOW)}
+        out = li.build_intake(NOW, r, lists, [], [], [])
+        t = {x["ref"]: x for x in out["tickets"]}
+        self.assertEqual((t["#5"]["flag"], t["#5"]["ready"]), ("P4", True))
+        self.assertEqual((t["#6"]["flag"], t["#6"]["ready"], t["#6"]["waiting_on"]), ("P4", False, "Jonathan"))
+
+    def test_dated_work_inside_14_days_comes_in_and_client_kind_is_p1_other_kinds_p4(self):
+        rows = [{"id": "a", "due": "2026-12-14T09:00-05:00", "name": "client thing", "kind": "client", "state": "open", "_bad": ""},
+                {"id": "b", "due": "2026-12-14T09:00-05:00", "name": "contest thing", "kind": "contest", "state": "open", "_bad": ""},
+                {"id": "c", "due": "2026-12-30T09:00-05:00", "name": "far off", "kind": "client", "state": "open", "_bad": ""},
+                {"id": "d", "due": "2026-12-12T09:00-05:00", "name": "finished", "kind": "client", "state": "done", "_bad": ""},
+                {"id": "e", "due": "", "name": "no date", "kind": "client", "state": "open", "_bad": ""}]
+        t = {x["id"]: x for x in self.one(rows=rows)}
+        self.assertEqual(set(t), {"deadlines-a", "deadlines-b"})
+        self.assertEqual(t["deadlines-a"]["flag"], "P1")
+        self.assertEqual(t["deadlines-b"]["flag"], "P4")
+
+
+class Sorting(unittest.TestCase):
+    def test_sorted_by_flag_then_soonest_date_then_oldest(self):
+        out = build(issues=[issue(1, age=1), issue(2, age=30), issue(3, ["security", "severity-high"], age=2), issue(4, ["blocked:client"], age=90)],
+                    cards=[card(9, due="2026-12-11")])
+        self.assertEqual([t["ref"] for t in out["tickets"]], ["#3", "card 9", "#2", "#1", "#4"])
+        self.assertEqual([t["flag"] for t in out["tickets"]], ["P0", "P1", "P2", "P2", "P3"])
+
+
+class Openings(unittest.TestCase):
+    def lanes(self, n):
+        return [{"group": "working"} for _ in range(n)] + [{"group": "idle"}]
+
+    def test_opening_is_slots_minus_working_minus_ready_p0_to_p2(self):
+        out = build(issues=[issue(1), issue(2), issue(3, ["blocked:client"])], lanes=self.lanes(2))
+        self.assertEqual((out["slots"], out["working"], out["ready_client"], out["opening"]), (5, 2, 2, 1))
+
+    def test_waiting_tickets_and_non_client_tickets_do_not_use_a_slot(self):
+        out = build(issues=[issue(3, ["blocked:client"])], lanes=self.lanes(1))
+        self.assertEqual((out["ready_client"], out["opening"]), (0, 4))
+
+    def test_the_opening_never_goes_below_zero(self):
+        out = build(issues=[issue(i) for i in range(1, 9)], lanes=self.lanes(3))
+        self.assertEqual((out["ready_client"], out["opening"]), (8, 0))
+
+    def test_the_rule_file_says_which_flags_fill_a_slot(self):
+        r = rules()
+        r["fills_slots"] = ["P0", "P1"]
+        out = build(issues=[issue(i) for i in range(1, 9)], lanes=self.lanes(1), rule=r)   # all P2: they no longer fill a slot
+        self.assertEqual((out["fills"], out["ready_client"], out["opening"]), (["P0", "P1"], 0, 4))
+        self.assertEqual(build(issues=[issue(1)])["fills"], ["P0", "P1", "P2"])
+        r["fills_slots"] = ["nonsense"]
+        self.assertEqual(build(rule=r)["fills"], ["P0", "P1", "P2"])
+
+    def test_counts_hold_the_full_totals_per_flag_and_the_model_is_capped(self):
+        out = build(issues=[issue(i) for i in range(1, 201)])
+        self.assertEqual(out["counts"]["P2"], {"all": 200, "ready": 200})
+        self.assertEqual(out["tickets_total"], 200)
+        self.assertEqual(len(out["tickets"]), li.TICKET_CAP)
+
+    def test_a_long_p2_list_never_crowds_out_the_p4_tickets(self):
+        out = build(issues=[issue(i) for i in range(1, 201)], cards=[])
+        out_p4 = li.build_intake(NOW, rules(), {"harmonic-egg": ([issue(i) for i in range(1, 201)], NOW), "claude-commandz": ([issue(i) for i in range(500, 503)], NOW)}, [], [], [])
+        self.assertEqual(sum(1 for t in out_p4["tickets"] if t["flag"] == "P4"), 3)
+        self.assertEqual(sum(1 for t in out_p4["tickets"] if t["flag"] == "P2"), li.TICKET_CAP)
+        self.assertEqual(out["tickets_total"], 200)
+
+    def test_each_source_carries_its_own_count_and_age(self):
+        out = build(issues=[issue(1), issue(2)], cards=[card(1), card(2), card(3)])
+        by = {s["key"]: s for s in out["sources"]}
+        self.assertEqual((by["harmonic-egg"]["count"], by["harmonic-egg"]["what"]), (2, "open issues"))
+        self.assertEqual((by["deck"]["count"], by["deck"]["what"]), (3, "cards"))
+        self.assertEqual(by["harmonic-egg"]["as_of"], NOW - 60)
+
+
+class Reading(unittest.TestCase):
+    def fake(self, lines, code=0):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=code, stdout="\n".join(lines))
+        run.calls = calls
+        return run
+
+    def test_the_gh_call_lists_issues_and_leaves_pull_requests_out(self):
+        run = self.fake([json.dumps(issue(1)), json.dumps(issue(2))])
+        got = li.run_issue_list("owner/repo", runner=run)
+        self.assertEqual([i["number"] for i in got], [1, 2])
+        cmd = " ".join(run.calls[0])
+        self.assertIn("repos/owner/repo/issues", cmd)
+        self.assertIn("pull_request", cmd)
+        self.assertIn("--paginate", cmd)
+
+    def test_a_failed_or_garbled_read_is_none(self):
+        self.assertIsNone(li.run_issue_list("o/r", runner=self.fake([], code=1)))
+        self.assertIsNone(li.run_issue_list("o/r", runner=self.fake(["not json"])))
+
+    def test_github_is_asked_once_an_hour_and_a_failure_keeps_the_old_list_with_its_old_time(self):
+        cache = {}
+        run = self.fake([json.dumps(issue(1))])
+        first, at = li.issues_for("o/r", NOW, cache, runner=run)
+        self.assertEqual((len(first), at, len(run.calls)), (1, NOW, 1))
+        li.issues_for("o/r", NOW + 600, cache, runner=run)
+        self.assertEqual(len(run.calls), 1, "inside the hour it does not ask again")
+        broken = self.fake([], code=1)
+        again, at2 = li.issues_for("o/r", NOW + 7200, cache, runner=broken)
+        self.assertEqual((len(again), at2), (1, NOW), "the last good list, with its own old time")
+
+    def test_collect_intake_notes_a_failed_repo_and_reads_the_deadline_file(self):
+        problems = []
+        out = li.collect_intake(NOW, {}, False, [], [], problems, deadlines_path=HERE / "no-deadlines.tsv", runner=self.fake([], code=1))
+        self.assertEqual(out["tickets"], [])
+        self.assertTrue(any("Harmonic Egg issues unavailable" in p for p in problems), problems)
+        by = {s["key"]: s for s in out["sources"]}
+        self.assertIsNone(by["harmonic-egg"]["count"])
+        self.assertIsNone(by["deadlines"]["as_of"], "a missing deadline file is no reading, not zero")
+
+
+if __name__ == "__main__":
+    unittest.main()
