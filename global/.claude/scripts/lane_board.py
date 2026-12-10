@@ -404,6 +404,45 @@ def run_spend(full=False):
     return value if isinstance(value, dict) else None
 
 
+EGG_REPO = "TortoiseWolfe/harmonic-egg"
+EGG_INTERVAL = 3600       # GitHub is asked at most once an hour; the page marks the count stale after three
+
+
+def run_egg_issues():
+    """Open issues of the Harmonic Egg repo, pull requests left out (the search's is:issue), or None."""
+    cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", f"q=repo:{EGG_REPO} is:issue is:open",
+           "-f", "per_page=1", "--jq", ".total_count"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        count = int(result.stdout.strip())
+    except ValueError:
+        return None
+    return count if count >= 0 else None
+
+
+def _harmonic_egg(now_ts, gauge_cache, full):
+    """{count, as_of, age_limit_s}; a failed read keeps the last good count with its old as_of so the page shows its age."""
+    cached = gauge_cache.get("harmonic_egg")
+    good = (isinstance(cached, dict) and _number(cached.get("count")) is not None
+            and _number(cached.get("as_of")) is not None)
+    checked = _number(cached.get("checked_at")) if isinstance(cached, dict) else None
+    if not full and good and checked is not None and 0 <= now_ts - checked < EGG_INTERVAL:
+        return {"count": int(cached["count"]), "as_of": cached["as_of"], "age_limit_s": 3 * EGG_INTERVAL}
+    count = run_egg_issues()
+    if count is not None:
+        gauge_cache["harmonic_egg"] = {"count": count, "as_of": now_ts, "checked_at": now_ts}
+        return {"count": count, "as_of": now_ts, "age_limit_s": 3 * EGG_INTERVAL}
+    if good:
+        gauge_cache["harmonic_egg"] = dict(cached, checked_at=now_ts)
+        return {"count": int(cached["count"]), "as_of": cached["as_of"], "age_limit_s": 3 * EGG_INTERVAL}
+    return None
+
+
 def _ledger_mtime():
     path = home_dir() / ".local" / "share" / "ledger" / "ledger.db"
     try:
@@ -493,6 +532,7 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
                  "reset_at": reset_at, "days_left": days_left,
                  "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected")},
         "spend": spend, "console": console,
+        "harmonic_egg": _harmonic_egg(now_ts, gauge_cache, full),
     }
 
 

@@ -18,7 +18,8 @@ h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--mut
 .count.alarm b,.count.alarm span{color:#fff}
 @keyframes pulse{50%{box-shadow:0 0 0 5px #e5484d55}}
 @media (prefers-reduced-motion:reduce){.count.alarm{animation:none}}
-#gauges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem}
+#gauges{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:.5rem}
+svg.defs{position:absolute}
 .bar.target{position:relative;overflow:visible}.bar.target i{border-radius:5px}
 .bar .mark{position:absolute;top:-3px;bottom:-3px;width:3px;margin-left:-1px;background:#fff;border-radius:2px}
 .group h3 .start{background:#fff;color:#0f1115;font-size:.72rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:.1rem .45rem;border-radius:.3rem;margin-right:.5rem}
@@ -29,7 +30,33 @@ h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--mut
 .gauge{background:var(--panel);border-radius:.7rem;padding:.4rem .6rem;display:flex;gap:.5rem;align-items:center;min-height:72px}
 .gauge .label{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.05em}
 .gauge .big{font-size:1.2rem;font-weight:700;line-height:1.15}.gauge .sub{color:var(--muted);font-size:.85rem;text-wrap:balance}
-.gauge svg{flex:none;width:44px;height:44px}.gauge .txt{min-width:0;flex:1}
+.gauge .txt{min-width:0;flex:1}
+/* the brass dial: the face, ink, needle and lit/dark rules are those of https://tortoisewolfe.github.io/AI_Workflow/gauges.html */
+.gauge.dial{flex-direction:column;justify-content:flex-start;text-align:center;gap:.3rem;padding:.5rem .5rem .6rem}
+.gauge.dial .txt{width:100%;flex:none}
+.gauge.dial svg{display:block;width:100%;max-width:190px;height:auto}
+.gauge.dial .label{display:inline-block;max-width:100%;padding:2px 10px 3px;border-radius:3px;background:linear-gradient(180deg,#e0b462,#8e6125);color:#24140a;font-weight:800;font-size:.72rem;letter-spacing:.05em;box-shadow:inset 0 1px 0 #ffe8b0,0 2px 4px #000a}
+.gauge.dial .big{font-size:1.15rem;margin-top:.15rem}
+.gauge.dial .sub{font-size:.76rem;line-height:1.3}
+.g .face{fill:url(#face-dark)}
+.g .ink{fill:#6e6454}
+.g .tick{stroke:#5e5546}
+.g .leak{stroke:#0e0904}
+.g .readout{fill:#5a5040}
+.g .needle path{fill:#4d443a}
+.g.lit .face{fill:url(#face-lit)}
+.g.lit .ink{fill:#24140a}
+.g.lit .tick{stroke:#24140a}
+.g.lit .leak{stroke:#ffcf7a;filter:url(#bloom)}
+.g.lit .readout{fill:#ffcf7a}
+.g.lit .needle path{fill:#5c160f}
+.needle{transform-box:view-box;transform-origin:150px 150px;transition:transform 1.1s cubic-bezier(.3,1.4,.5,1)}
+.needle.stale path,.needle.rest path{fill:#4d443a!important}
+.gauge .key{display:grid;grid-template-columns:1fr;gap:2px 8px;margin:.3rem 0 0;padding:0;list-style:none;font-size:.78rem;text-align:left}
+.gauge .key li{display:flex;align-items:center;gap:6px;min-width:0}
+.gauge .key b{margin-left:auto;font-weight:400;color:var(--text)}
+.chip{width:12px;height:12px;flex:none;border-radius:50%;box-shadow:0 0 0 1.5px #000}
+@media (prefers-reduced-motion:reduce){.needle{transition-duration:.01ms}}
 .bar{display:flex;height:10px;border-radius:5px;overflow:hidden;background:#2a2e36;margin:.25rem 0}
 .bar i{display:block;height:100%}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:.6rem}

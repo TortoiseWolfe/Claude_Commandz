@@ -300,85 +300,241 @@ document.addEventListener("keydown", e => { if (e.key === "Escape") hideTip(); }
 window.addEventListener("scroll", hideTip, {passive: true});
 
 // ---- gauges ----
-function ring(percent, projected, color) {
-  const ns = "http://www.w3.org/2000/svg";
-  const r = 34, c = 2 * Math.PI * r;
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("width", "86"); svg.setAttribute("height", "86"); svg.setAttribute("viewBox", "0 0 86 86");
-  const make = (pct, col) => {
-    const k = document.createElementNS(ns, "circle");
-    k.setAttribute("cx", "43"); k.setAttribute("cy", "43"); k.setAttribute("r", String(r));
-    k.setAttribute("fill", "none"); k.setAttribute("stroke-width", "10"); k.setAttribute("stroke", col);
-    k.setAttribute("transform", "rotate(-90 43 43)");
-    k.setAttribute("stroke-dasharray", (c * Math.max(0, Math.min(100, pct)) / 100) + " " + c);
-    return k;
-  };
-  svg.append(make(100, "#2a2e36"));
-  if (typeof projected === "number") svg.append(make(projected, "#ffffff22"));
-  if (typeof percent === "number") svg.append(make(percent, color));
-  return svg;
-}
+// Every dial here is the brass gauge of https://tortoisewolfe.github.io/AI_Workflow/gauges.html (its dialSvg, needleMarkup and
+// masterMarkup, copied across): the same bezel, face, red zone, ticks, scale numbers, readout window, needle, hub, vignette and
+// glass, with the same colours. They are drawn with DOM calls instead of an HTML string, and the gradients they use sit in
+// index.html, so the page fetches no image, font or script from anywhere. A dial is lit when its reading is fresh and dark
+// (face unlit, needle parked at rest) when it has none or it is stale: the reference's own "dark" style.
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ARC_SCALE = "M 66.56 233.44 A 118 118 0 1 1 233.44 233.44";
+const ARC_RIM = "M 61.88 238.12 A 124.6 124.6 0 1 1 238.12 238.12";
+const SCALE_NUMBERS = [[84.9, 221, 0], [59.1, 141, 20], [108.2, 74, 40], [191.8, 74, 60], [240.9, 141, 80], [215.1, 221, 100]];
+const NEEDLE_REST = -138;     // the reference's parked needle
+const NEEDLE_LENGTH = 112;
+const SPEND_FULL = 100;       // the Spent today dial reads dollars, 0 to 100
+const COUNT_FULL = 100;       // the Deck cards and Harmonic Egg dials read counts, 0 to 100
+const SPEND_PALETTE = ["#3b82f6", "#a78bfa", "#22d3ee", "#f472b6", "#fbbf24", "#9ca3af"];
+let gaugesSwept = false;      // the first drawing sweeps the needles out from rest, as the reference does; later ones just stand
 
-function segments(parts, total) {
-  const bar = el("div", "bar");
-  for (const [label, value, color] of parts) {
-    if (!(value > 0) || !(total > 0)) continue;
-    const seg = el("i");
-    seg.style.width = (100 * value / total) + "%";
-    seg.style.background = color;
-    seg.title = label + " " + value;
-    bar.append(seg);
+function svgNode(tag, attrs, ...kids) {
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const k of Object.keys(attrs || {})) n.setAttribute(k, String(attrs[k]));
+  for (const k of kids) if (k !== null && k !== undefined) n.append(k);
+  return n;
+}
+function svgText(attrs, text) {
+  const n = svgNode("text", attrs);
+  n.textContent = text;
+  return n;
+}
+function angleFor(percent) { return Math.round((-135 + Math.max(0, Math.min(percent, 100)) * 2.7) * 10) / 10; }
+function whole(n) { return String(Math.round(n)); }
+function dollars(n) { return "$" + Math.round(n); }
+
+// One needle: a tapered blade from the hub, tagged with a letter chip when it shares a dial with others.
+function needle(angle, color, letter, state) {
+  const tip = 150 - NEEDLE_LENGTH;
+  const resting = state === "rest" || state === "stale";
+  const g = svgNode("g", {class: "needle" + (letter ? " tagged" : "") + (state === "stale" ? " stale" : resting ? " rest" : ""),
+                          "data-angle": resting ? NEEDLE_REST : angle},
+                   svgNode("path", {d: "M 147 170 L 149 " + tip + " L 151 " + tip + " L 153 170 Z"}));
+  // the page's security policy bars style attributes, so the colour and the angle go through the style object
+  g.style.color = color || "#5c160f";
+  g.style.transform = "rotate(" + (gaugesSwept && !resting ? angle : NEEDLE_REST) + "deg)";
+  if (letter) {
+    g.append(svgNode("circle", {cx: 150, cy: tip - 5, r: 8.5, fill: resting ? "#4d443a" : color, stroke: "#000", "stroke-opacity": ".6", "stroke-width": 1.5}),
+             svgText({x: 150, y: tip - 1, "text-anchor": "middle", "font-family": "Georgia, serif", "font-weight": 800, "font-size": 11, fill: "#f6ead0",
+                      transform: "rotate(" + (-angle) + " 150 " + (tip - 5) + ")"}, letter));
   }
-  return bar;
+  return g;
 }
 
-function gauge(label, visual, big, sub) {
+// The dial. spec: label (the words a screen reader says), title, sub, readout, lit, needles [{angle, color, letter, state}],
+// rim [{start, len, color}] (stacked shares round the edge), mark (a percent: a second marker on the scale, e.g. the projection).
+function dial(spec) {
+  const lit = !!spec.lit;
+  const title = spec.title;
+  const root = svgNode("svg", {class: "g" + (lit ? " lit" : ""), viewBox: "0 0 300 300", role: "img", "aria-label": spec.label},
+    svgNode("circle", {cx: 150, cy: 152, r: 149, fill: "#000", opacity: ".55"}),
+    svgNode("circle", {cx: 150, cy: 150, r: 147, fill: "url(#brass)"}),
+    svgNode("circle", {cx: 150, cy: 150, r: 144.5, fill: "none", stroke: "#2a1a0c", "stroke-opacity": ".45", "stroke-width": 4, "stroke-dasharray": "1.4 2.2"}),
+    svgNode("circle", {cx: 150, cy: 150, r: 138, fill: "#0e0904"}),
+    svgNode("circle", {class: "leak", cx: 150, cy: 150, r: 135.5, fill: "none", "stroke-width": 4}),
+    svgNode("circle", {class: "face", cx: 150, cy: 150, r: 133}));
+  for (const seg of spec.rim || []) {
+    root.append(svgNode("path", {d: ARC_RIM, fill: "none", stroke: seg.color, "stroke-width": 5, pathLength: 100,
+                                 "stroke-dasharray": "0 " + seg.start.toFixed(2) + " " + seg.len.toFixed(2) + " 100"}));
+  }
+  root.append(
+    svgNode("path", {d: ARC_SCALE, fill: "none", stroke: "#a3261b", "stroke-width": 3, pathLength: 100, "stroke-dasharray": "0 85 15 100", opacity: lit ? 1 : 0.45}),
+    svgNode("path", {class: "tick", d: ARC_SCALE, fill: "none", "stroke-width": 12, pathLength: 101, "stroke-dasharray": "0.45 9.55"}),
+    svgNode("path", {class: "tick", d: ARC_SCALE, fill: "none", "stroke-width": 6, pathLength: 101, "stroke-dasharray": "0.25 1.75"}),
+    svgNode("g", {class: "ink", "font-family": "Georgia, serif", "font-size": 18, "font-weight": 800, "text-anchor": "middle"},
+            ...SCALE_NUMBERS.map(([x, y, n]) => svgText({x, y}, String(n)))),
+    svgText({class: "ink", x: 150, y: 104, "text-anchor": "middle", "font-family": "Georgia, serif", "font-weight": 800,
+             "font-size": title.length > 9 ? 13 : 16, "letter-spacing": 3}, title),
+    svgText({class: "ink", x: 150, y: 120, "text-anchor": "middle", "font-family": "Georgia, serif", "font-style": "italic", "font-size": 11}, spec.sub),
+    svgNode("rect", {x: 110, y: 194, width: 80, height: 26, rx: 3, fill: "#0c0805", stroke: "url(#brass)", "stroke-width": 2}),
+    svgText({class: "readout", x: 150, y: 213, "text-anchor": "middle", "font-family": "'Courier New', monospace", "font-weight": 700, "font-size": 17}, spec.readout));
+  if (typeof spec.mark === "number") {
+    root.append(svgNode("line", {class: "mark", x1: 150, y1: 24, x2: 150, y2: 50, stroke: "#1f5fa8", "stroke-width": 5, "stroke-linecap": "round",
+                                 transform: "rotate(" + angleFor(spec.mark) + " 150 150)"}));
+  }
+  for (const n of spec.needles || []) root.append(needle(n.angle, n.color, n.letter, n.state));
+  root.append(
+    svgNode("circle", {cx: 150, cy: 150, r: 14, fill: "url(#brass)", stroke: "#2a1a0c", "stroke-width": 1.5}),
+    svgNode("circle", {cx: 150, cy: 150, r: 4, fill: "#2a1a0c"}),
+    svgNode("circle", {cx: 150, cy: 150, r: 133, fill: "url(#vignette)"}),
+    svgNode("path", {d: "M 40 128 A 110 110 0 0 1 225 52 A 134 134 0 0 0 40 128 Z", fill: "url(#glass)"}));
+  return root;
+}
+
+// After the first drawing, swing every needle from rest to its reading (the reference does the same once, after two frames).
+function sweepNeedles() {
+  if (gaugesSwept) return;
+  gaugesSwept = true;
+  if (typeof requestAnimationFrame !== "function") return;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    for (const n of document.querySelectorAll("#gauges .needle")) {
+      n.style.transform = "rotate(" + n.getAttribute("data-angle") + "deg)";
+    }
+  }));
+}
+
+// A gauge card: the dial, then the plate (label), the number, a line under it and, when asked, the key of what makes the dial up.
+function gauge(label, visual, big, sub, key, keyList) {
   const g = el("div", "gauge");
-  g.dataset.key = label;
+  g.dataset.key = key || label;
   const txt = el("div", "txt");
   txt.append(el("div", "label", label));
   if (big) txt.append(el("div", "big", big));
-  if (visual && visual.tagName !== "svg") txt.append(visual);
+  if (visual && visual.tagName.toLowerCase() !== "svg") txt.append(visual);
   if (sub) txt.append(el("div", "sub", sub));
-  if (visual && visual.tagName === "svg") g.append(visual);
+  if (keyList && keyList.length) {
+    const ul = el("ul", "key");
+    for (const [color, text, value] of keyList) {
+      const li = el("li");
+      const chip = el("span", "chip");
+      chip.style.background = color;
+      li.append(chip, text);
+      li.append(el("b", null, value));
+      ul.append(li);
+    }
+    txt.append(ul);
+  }
+  if (visual && visual.tagName.toLowerCase() === "svg") { g.classList.add("dial"); g.append(visual); }
   g.append(txt);
   return g;
 }
 
+// stacked shares round the rim: [[value, color], ...] against their own total
+function rimShares(parts) {
+  const total = parts.reduce((s, p) => s + (p[0] > 0 ? p[0] : 0), 0);
+  const out = [];
+  let start = 0;
+  if (!(total > 0)) return out;
+  for (const [value, color] of parts) {
+    if (!(value > 0)) continue;
+    const len = Math.min(100 * value / total, 100 - start);
+    out.push({start, len, color});
+    start += len;
+  }
+  return out;
+}
+
 function gauges(model) {
   const box = el("div");   // detached: the gauges are built here, then reconciled into the page
-  const week = (model.gauges && model.gauges.week) || {};
+  const G = model.gauges || {};
+
+  // Week used: needle at the used percent, a blue mark at the projected percent, the red zone from 85. A reading that is older than
+  // its source's normal refresh (head.age_limit_s) is stale: the dial goes dark and says how old it is instead of showing an old percent.
+  const week = G.week || {};
   const head = week.headline || {};
   const used = typeof head.percent === "number" ? head.percent : null;
-  const color = used === null ? "#6b7280" : used >= 80 ? COLORS.blocked : used >= 60 ? COLORS.ready : COLORS.done;
-  const sub = [week.days_left != null ? week.days_left + " days left" : null,
-               typeof week.projected === "number" ? "heading for " + Math.round(week.projected) + "%" : null]
-    .filter(Boolean).join(" · ");
-  box.append(gauge("Week used", ring(used, week.projected, color), used === null ? "no reading" : Math.round(used) + "%", sub));
+  const projected = typeof week.projected === "number" ? week.projected : null;
+  const nowS = Date.now() / 1000;
+  const aged = typeof head.as_of === "number" && (nowS < head.as_of || (typeof head.age_limit_s === "number" && nowS - head.as_of > head.age_limit_s));
+  const stale = used !== null && (head.stale === true || aged);
+  const lit = used !== null && !stale;
+  const readAge = typeof head.as_of === "number" ? "read " + ageText(head.as_of) : "read time unknown";
+  const newer = (week.crosschecks || []).filter(r => r && typeof r.percent === "number" && typeof r.as_of === "number" && !r.stale)
+    .sort((a, b) => b.as_of - a.as_of)[0];
+  const weekSub = [week.days_left != null ? week.days_left + " days left" : null,
+                   projected !== null ? "heading for " + whole(projected) + "%" : null,
+                   stale ? "STALE: " + whole(used) + "% " + readAge : readAge].filter(Boolean).join(" · ");
+  const weekLabel = used === null ? "Week used: no reading"
+    : "Week used: " + whole(used) + " percent" + (stale ? ", stale, the reading is old" : "") + ", " + readAge
+      + (projected !== null && !stale ? ", heading for " + whole(projected) + " percent" : "")
+      + (week.days_left != null ? ", " + week.days_left + " days left" : "");
+  const weekDial = dial({label: weekLabel, title: "WEEK", sub: used === null ? "no reading" : readAge, readout: lit ? whole(used) + "%" : "—", lit,
+                         mark: lit && projected !== null ? projected : null,
+                         needles: [{angle: lit ? angleFor(used) : NEEDLE_REST, color: "#5c160f", state: lit ? "on" : stale ? "stale" : "rest"}]});
+  const weekKey = [];
+  if (stale && newer) weekKey.push(["#f5a524", "newer " + newer.source, whole(newer.percent) + "% · " + ageText(newer.as_of)]);
+  box.append(gauge("Week used", weekDial, used === null ? "no reading" : whole(used) + "%", weekSub, "week-used", weekKey));
 
-  const spend = (model.gauges && model.gauges.spend) || {};
+  // Spent today: dollars on the scale (0 to 100), the needle at the day's total, the rim stacked by who spent it.
+  const spend = G.spend || {};
   const lanes = (spend.lanes || []).filter(l => l.usd > 0).sort((a, b) => b.usd - a.usd);
-  const palette = ["#3b82f6", "#a78bfa", "#22d3ee", "#f472b6", "#fbbf24", "#9ca3af"];
-  const top = lanes.slice(0, 5).map((l, i) => [l.name, l.usd, palette[i]]);
+  const top = lanes.slice(0, 5).map((l, i) => [l.name, l.usd, SPEND_PALETTE[i]]);
   const rest = lanes.slice(5).reduce((s, l) => s + l.usd, 0);
-  if (rest > 0) top.push(["other lanes", rest, palette[5]]);
-  const total = lanes.reduce((s, l) => s + l.usd, 0);
+  if (rest > 0) top.push(["other lanes", rest, SPEND_PALETTE[5]]);
+  const laneTotal = lanes.reduce((s, l) => s + l.usd, 0);
   const hub = typeof spend.hub_usd === "number" ? spend.hub_usd : 0;
-  box.append(gauge("Spent today", segments([["hub", hub, "#e5e7eb"]].concat(top), hub + total),
-                   spend.no_spend ? "none yet" : "$" + (hub + total).toFixed(0), "hub $" + hub.toFixed(0) + " · lanes $" + total.toFixed(0)));
+  const all = hub + laneTotal;
+  const none = !!spend.no_spend || !(all > 0);
+  const spendParts = [["hub", hub, "#e5e7eb"]].concat(top);
+  const spendLabel = none ? "Spent today: none yet"
+    : "Spent today: " + dollars(all) + " in all, hub " + dollars(hub) + ", lanes " + dollars(laneTotal)
+      + (top.length ? ", top: " + top.slice(0, 3).map(t => t[0] + " " + dollars(t[1])).join(", ") : "");
+  const spendDial = dial({label: spendLabel, title: "SPENT", sub: "today · dollars", readout: none ? "—" : dollars(all), lit: !none,
+                          rim: none ? [] : rimShares(spendParts.map(p => [p[1], p[2]])),
+                          needles: [{angle: none ? NEEDLE_REST : angleFor(100 * all / SPEND_FULL), color: "#5c160f", state: none ? "rest" : "on"}]});
+  box.append(gauge("Spent today", spendDial, none ? "none yet" : dollars(all), "hub " + dollars(hub) + " · lanes " + dollars(laneTotal), "spent-today",
+                   spendParts.filter(p => p[1] > 0).map(p => [p[2], p[0], dollars(p[1])])));
 
+  // Deck cards: the count on the scale (0 to 100, the same scale as Harmonic Egg beside it), the rim stacked by state.
   const cards = model.cards || [];
   const bucket = s => /progress|active|process/i.test(s) ? 0 : /next|pending/i.test(s) ? 1 : /complet/i.test(s) ? 3 : 2;
   const counts = [0, 0, 0, 0];
   for (const c of cards) counts[bucket(c.stack || "")]++;
-  box.append(gauge("Deck cards", segments([["in progress", counts[0], COLORS.working], ["next", counts[1], COLORS.ready],
-                                           ["backlog", counts[2], COLORS.idle], ["completed", counts[3], COLORS.done]], cards.length),
-                   String(cards.length), counts[0] + " in progress · " + counts[1] + " next"));
+  const states = [["in progress", counts[0], COLORS.working], ["next", counts[1], COLORS.ready], ["backlog", counts[2], COLORS.idle], ["completed", counts[3], COLORS.done]];
+  const deckLabel = "Deck cards: " + cards.length + " in all, " + counts[0] + " in progress, " + counts[1] + " next, " + counts[2] + " backlog, " + counts[3] + " completed";
+  box.append(gauge("Deck cards",
+    dial({label: deckLabel, title: "DECK", sub: "cards · count", readout: String(cards.length), lit: cards.length > 0,
+          rim: rimShares(states.map(s => [s[1], s[2]])),
+          needles: [{angle: cards.length ? angleFor(100 * cards.length / COUNT_FULL) : NEEDLE_REST, color: "#5c160f", state: cards.length ? "on" : "rest"}]}),
+    String(cards.length), counts[0] + " in progress · " + counts[1] + " next", "deck-cards",
+    states.filter(s => s[1] > 0).map(s => [s[2], s[0], String(s[1])])));
 
-  const cons = (model.gauges && model.gauges.console) || null;
-  const ok = cons && cons.ok && !cons.stale;
-  const g = gauge("Console key", null, cons ? (ok ? "● ok" : "● " + (cons.status_word || "check")) : "● no reading",
-                  cons && cons.as_of ? "checked " + ageText(cons.as_of) : "");
+  // Harmonic Egg: the open issue count of the repo (pull requests left out), on the same 0 to 100 scale, beside Deck cards.
+  const egg = G.harmonic_egg || null;
+  if (egg && typeof egg.count === "number") {
+    const eggAge = typeof egg.as_of === "number" ? "read " + ageText(egg.as_of) : "read time unknown";
+    const eggStale = typeof egg.as_of === "number" && (nowS < egg.as_of || nowS - egg.as_of > (egg.age_limit_s || 3 * 3600));
+    const eggLabel = "Harmonic Egg: " + egg.count + " open issues" + (eggStale ? ", stale" : "") + ", " + eggAge;
+    box.append(gauge("Harmonic Egg",
+      dial({label: eggLabel, title: "EGG", sub: "open issues · " + eggAge, readout: eggStale ? "—" : String(egg.count), lit: !eggStale,
+            needles: [{angle: eggStale ? NEEDLE_REST : angleFor(100 * egg.count / COUNT_FULL), color: "#5c160f", state: eggStale ? "stale" : "on"}]}),
+      String(egg.count), "open issues · " + eggAge + (eggStale ? " · STALE" : ""), "harmonic-egg"));
+  } else {
+    box.append(gauge("Harmonic Egg",
+      dial({label: "Harmonic Egg: no open-issue reading", title: "EGG", sub: "no reading", readout: "—", lit: false,
+            needles: [{angle: NEEDLE_REST, color: "#5c160f", state: "rest"}]}),
+      "no reading", "open issues · GitHub not read", "harmonic-egg"));
+  }
+
+  // Console key: lit and at zero when the last check passed, pegged in the red zone when it failed, dark when old or missing.
+  const cons = G.console || null;
+  const ok = !!(cons && cons.ok && !cons.stale);
+  const word = cons ? (cons.status_word || "check") : "";
+  const consAge = cons && cons.as_of ? "checked " + ageText(cons.as_of) : "";
+  const consState = !cons ? "no reading" : cons.stale ? "stale, " + word : ok ? "ok" : "failed, " + word;
+  const consLit = !!(cons && !cons.stale);
+  const consDial = dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""), title: "CONSOLE", sub: consAge || "no reading",
+                         readout: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), lit: consLit,
+                         needles: [{angle: !consLit ? NEEDLE_REST : ok ? angleFor(0) : angleFor(100), color: "#5c160f", state: !consLit ? (cons ? "stale" : "rest") : "on"}]});
+  const g = gauge("Console key", consDial, cons ? (ok ? "● ok" : "● " + word) : "● no reading", consAge + (cons && cons.stale ? " · STALE" : ""), "console-key");
   g.querySelector(".big").style.color = ok ? COLORS.done : cons ? COLORS.blocked : COLORS.idle;
   box.append(g);
   return [...box.children];
@@ -491,6 +647,7 @@ function render(model) {
   const hisBlocked = by.blocked.filter(([r]) => reusable(r) && nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
   reconcile(document.getElementById("gauges"), gaugeList.concat(loadGauges(by.working.length, wanted.length)));
+  sweepNeedles();
   reconcile(needs, wanted.slice(0, NEEDS_MAX).map(([row, state]) => tile(row, state)));
   const wrap = document.getElementById("needs-wrap");
   let more = document.getElementById("needs-more");
