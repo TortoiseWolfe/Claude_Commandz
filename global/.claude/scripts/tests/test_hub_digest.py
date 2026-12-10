@@ -1678,6 +1678,34 @@ class CoopCards(unittest.TestCase):
         self.assertIn("waits on a blocker named on the lane's line 1", lines[1])
         self.assertNotIn("moving 1", lines[0])
 
+    COOP_MINE_LINE1 = ("BLOCKED 7:00 PM | window Mon 14 Dec | 198, 215 production run (Jonathan yes; both moved to Completed by a lane, "
+                       "move back to In-Process queued 7f92a46f, 639f28a7); 135 template; 173 production updates; "
+                       "186, 228 Kuma production (card 171 exception or William's sign-in route); 113 William's yes, then 211 TURN logs; "
+                       "118 William, unsent draft via Jonathan; 246 done")
+
+    def test_numbers_listed_bare_on_a_lanes_line_1_are_named_cards(self):
+        """The co-op lane's real line 1 lists '173 production updates; 186, 228 Kuma production' with no word 'card' before them."""
+        cards = (173, 186, 228, 198, 215, 135, 113, 211, 118, 246, 171)
+        status = "coop-mine report:yes working\n    dir:/x\n"
+        lanes = [("2026-11-29-coop-mine", self.COOP_MINE_LINE1 + "\n\nA second read.\n", 5)]
+        lines = self.states("", cards=cards, lanes=lanes, lane_status=status)
+        by_card = {l.split()[1]: l for l in lines[1:]}
+        for n in cards:
+            self.assertTrue(by_card["b2/%d" % n].startswith("waits "), by_card["b2/%d" % n])
+        self.assertIn("waits 11", lines[0])
+
+    def test_line1_cards_reads_only_field_starts_and_skips_dates_and_hashes(self):
+        self.assertEqual(hd.line1_cards(self.COOP_MINE_LINE1, "coop-mine"),
+                         {198, 215, 135, 173, 186, 228, 113, 211, 118, 246})
+        self.assertEqual(hd.line1_cards("BLOCKED | co-op window | 14 Dec production", "x"), set())
+
+    def test_a_line_1_number_on_a_lane_that_is_not_about_cards_is_not_a_card(self):
+        self.assertEqual(hd.line1_cards("BLOCKED 6:25 PM | 12 tests failing", "tests-fix-1"), set())
+        status = "tests-fix-1 report:yes working\n    dir:/x\n"
+        lanes = [("2026-11-09-tests-fix-1", "BLOCKED 6:25 PM | 155 tests failing\n\nnothing else\n", 5)]
+        lines = self.states("", cards=(155,), lanes=lanes, lane_status=status)
+        self.assertIn("stalled  b2/155", lines[1])
+
     def test_a_lane_that_is_done_or_empty_or_has_no_state_word_does_not_move_the_card(self):
         for line1 in ("DONE 5:10 PM | items 3", "QUEUE EMPTY 5:10 PM | items 4", "# Report", "Did the work, all checks green"):
             lines = self.lane_cards(line1)

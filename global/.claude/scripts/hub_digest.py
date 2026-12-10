@@ -1248,6 +1248,23 @@ def card_numbers(text):
     return out
 
 
+LINE1_BARE = re.compile(r"(?:^|[;|]|\bthen\b)\s*(\d{2,4}(?:\s*(?:,|and|&)\s*\d{2,4})*)(?=\s+(?!(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b)[A-Za-z])", re.I)
+
+
+def line1_cards(line1, lane_name=""):
+    """Card numbers written bare on a lane's line 1: '198, 215 production run; 173 production updates; 113 William's yes, then 211 TURN logs'.
+    A number counts when it starts a field (after the start, '|', ';' or 'then') and a word follows it, not a month ('14 Dec'); parentheses are
+    ignored. It counts only for a lane that is about cards: its line 1 says co-op, Deck or card, or its name says co-op. Another lane's
+    'BLOCKED | 12 tests failing' names no card."""
+    if not (CARD_WORDS.search(line1 or "") or re.search(r"(?i)co-?op", lane_name or "")):
+        return set()
+    plain = re.sub(r"\([^)]*\)", " ", line1 or "")
+    out = set()
+    for m in LINE1_BARE.finditer(plain):
+        out.update(int(n) for n in re.findall(r"\d+", m.group(1)))
+    return out
+
+
 INBOX_STAMP = re.compile(r"^- \[ \] (\d{4}-\d\d-\d\d) \d\d:\d\d \| (.*)$")
 WAITS_ON = re.compile(r"(?i)\bwaiting on (?:the )?([A-Za-z][\w.-]*)")
 GMAIL_ID = re.compile(r"\b(?:r-?\d{15,}|[0-9a-f]{16})\b")   # a Muse note id (r-...) or a Gmail message or thread id
@@ -1280,13 +1297,17 @@ def inbox_card_lines(inbox_text):
 def lane_cards(lane_dir):
     """Card numbers named by one lane's prompt or report, using the same read limit as lane_card_times."""
     root = Path(lane_dir)
-    text = []
+    text, line1 = [], ""
     for name in ("prompt.md", "report.md"):
         try:
-            text.append((root / name).read_text(errors="replace")[:LANE_TEXT_LIMIT])
+            body = (root / name).read_text(errors="replace")[:LANE_TEXT_LIMIT]
         except OSError:
             continue
-    return card_numbers("".join(text))
+        text.append(body)
+        if name == "report.md":
+            line1 = body.split("\n", 1)[0]
+    # numbers listed bare on the report's line 1 count too ('173 production updates')
+    return card_numbers("".join(text)) | line1_cards(line1, re.sub(r"^\d{4}-\d{2}-\d{2}-", "", root.name))
 
 
 def lane_card_times(lane_status, lanes_dir, now_ts):

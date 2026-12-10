@@ -1,0 +1,1 @@
+{"id": "guard-rescope-allow-cd-chain", "source": "guard re-scope, 9 Dec 2026 (made-up names only)", "tool": "Bash", "tool_input": {"command": "cd ~/repos && ls && grep -n 'token' notes.md"}, "cwd": "__HOME__/repos/made-up-app", "guard": "secret-guard", "expect": "allow", "why": "A folder change, a listing and a search for a word are ordinary work.", "issue": null}
