@@ -1,11 +1,14 @@
 """Tests for lane_board_intake.py: made-up issues, cards and dates only; gh is a fake and nothing here touches GitHub or a real board."""
 import json
+import io
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
@@ -143,6 +146,30 @@ class Openings(unittest.TestCase):
         self.assertEqual(out["counts"]["P2"], {"all": 200, "ready": 200})
         self.assertEqual(out["tickets_total"], 200)
         self.assertEqual(len(out["tickets"]), li.TICKET_CAP)
+
+
+class StartList(unittest.TestCase):
+    def test_start_list_prints_slots_minus_working_ready_jobs_in_sort_order(self):
+        out = build(issues=[issue(1, ["outage"], age=2, title="fixture outage"),
+                            issue(2, age=20, title="older fixture job"),
+                            issue(3, age=1, title="newer fixture job"),
+                            issue(4, ["blocked:client"], title="waiting fixture job")],
+                   lanes=[{"group": "working"}, {"group": "working"}])
+        expected = [
+            "P0 harmonic-egg #1 fixture outage",
+            "P2 harmonic-egg #2 older fixture job",
+            "P2 harmonic-egg #3 newer fixture job",
+        ]
+        self.assertEqual(out["opening"], 0)  # ready client jobs still reduce the non-client opening count
+        self.assertEqual(out["next_jobs"], expected)  # but three lanes can run, so list slots minus working
+        with TemporaryDirectory() as folder:
+            model = Path(folder) / "model.json"
+            model.write_text(json.dumps({"intake": out}))
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                status = li.main(["start-list", "--model", str(model)])
+        self.assertEqual(status, 0)
+        self.assertEqual(stdout.getvalue().splitlines(), expected)
 
     def test_a_long_p2_list_never_crowds_out_the_p4_tickets(self):
         out = build(issues=[issue(i) for i in range(1, 201)], cards=[])

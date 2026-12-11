@@ -5,7 +5,9 @@ Use when: the lane board page has to show the factory's INPUT (waiting work as t
 
 The rules live in one file beside this one, lane_board_priorities.json. Nothing here calls a model. GitHub is asked at most once an hour per repo (gh api, pull requests left out); a failed read keeps the last good list with its old time so the page shows its age.
 Tests: tests/test_lane_board_intake.py (made-up issues and cards only, gh replaced by a fake).
+CLI: lane_board_intake.py start-list [--model FILE] prints the model's ready jobs for open lane slots.
 """
+import argparse
 import json
 import subprocess
 import sys
@@ -221,6 +223,35 @@ def sort_key(t):
     return (FLAGS.index(t["flag"]), due, -(t.get("age_days") or 0), t["id"])
 
 
+def _job_line(ticket):
+    """The short, plain name the hub can hand to a lane."""
+    fields = (ticket.get("flag"), ticket.get("source"), ticket.get("ref"), ticket.get("title"))
+    return " ".join(" ".join(str(value or "").split()) for value in fields if value)
+
+
+def next_job_lines(tickets, slots, working):
+    """Return up to the free lane slots' ready tickets, in the intake's priority order.
+
+    This includes ready client tickets: ``opening`` subtracts those because it counts
+    only extra capacity for non-client work, while each free lane can take a ready job.
+    """
+    limit = max(0, int(slots) - int(working))
+    ready = [ticket for ticket in tickets if isinstance(ticket, dict) and ticket.get("ready")]
+    ready.sort(key=sort_key)
+    return [_job_line(ticket) for ticket in ready[:limit]]
+
+
+def start_list(intake_block):
+    """Read next job names from a model intake block, including older blocks without next_jobs."""
+    if not isinstance(intake_block, dict):
+        return []
+    saved = intake_block.get("next_jobs")
+    if isinstance(saved, list):
+        return [line for line in saved if isinstance(line, str) and line.strip()]
+    return next_job_lines(intake_block.get("tickets", []), intake_block.get("slots", 0),
+                          intake_block.get("working", 0))
+
+
 def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes):
     """issue_lists: {source key: (issues or None, as_of)}. -> the model's intake block."""
     sources, tickets = [], []
@@ -260,7 +291,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes):
     opening = max(0, slots - working - ready_client)
     return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
             "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
-            "tickets": kept, "tickets_total": len(tickets)}
+            "tickets": kept, "tickets_total": len(tickets), "next_jobs": next_job_lines(tickets, slots, working)}
 
 
 def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None):
@@ -279,5 +310,25 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     return build_intake(now_ts, rules, issue_lists, cards, rows, lanes)
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    start_parser = sub.add_parser("start-list", help="print the ready jobs for the currently free lane slots")
+    start_parser.add_argument("--model", default=str(Path.home() / ".claude" / "state" / "lane-board" / "model.json"))
+    args = parser.parse_args(argv)
+    try:
+        model = json.loads(Path(args.model).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("lane_board_intake: board model unavailable", file=sys.stderr)
+        return 1
+    intake_block = model.get("intake") if isinstance(model, dict) else None
+    if not isinstance(intake_block, dict):
+        print("lane_board_intake: model has no intake", file=sys.stderr)
+        return 1
+    for line in start_list(intake_block):
+        print(line)
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(0)
+    sys.exit(main())

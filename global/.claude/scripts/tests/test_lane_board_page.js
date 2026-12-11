@@ -488,6 +488,16 @@ test("15. a READY lane whose merge commands are for the hub is not Ready for Jon
   assert(tile && /the hub/.test(tile.textContent), "the hub's lane is in the Blocked list, and says the hub takes it");
 });
 
+test("15a. Needs you now shows every hub hand-off item and links its address", async () => {
+  const needs = [...Array(9).keys()].map(i => ({n: i + 1, text: "fixture hand-off item " + (i + 1),
+    ...(i === 0 ? {url: "https://example.test/need/1"} : {})}));
+  const p = await openPage([working("real-1")], {}, {needs});
+  const items = p.doc.querySelectorAll("#needs .need-handoff");
+  assert.strictEqual(items.length, 9, "all nine hub hand-off items are shown");
+  assert(items[8].textContent.includes("fixture hand-off item 9"));
+  assert.strictEqual(items[0].querySelector("a").href, "https://example.test/need/1");
+});
+
 // ---------------------------------------------------------------- the brass dials (ported from AI_Workflow gauges.html)
 const reading = (source, percent, ageS, limit) => ({source, percent, as_of: NOW - ageS, age_limit_s: limit, stale: ageS > limit});
 const intakeBlock = (over) => Object.assign({
@@ -724,6 +734,13 @@ test("28. the intake says how many openings there are, and how it got the number
   assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
   const narrow = await openPage([working("real-1")], {}, gaugeModel({}, {fills: ["P0", "P1"]}));
   assert(/ready client jobs? \(P0 to P1\)/.test(narrow.doc.getElementById("opening").textContent), narrow.doc.getElementById("opening").textContent);
+});
+
+test("28a. the Working gauge names the next jobs that can fill its open slots", async () => {
+  const jobs = ["P2 harmonic-egg #12 made-up client job", "P4 claude-commandz #20 made-up tooling job"];
+  const p = await openPage([working("real-1")], {}, gaugeModel({}, {next_jobs: jobs}));
+  const sub = p.doc.querySelector('#gauges [data-key="Working now"] .sub').textContent;
+  assert.match(sub, /4 more could run: P2 harmonic-egg #12 made-up client job; P4 claude-commandz #20 made-up tooling job/);
 });
 
 test("29. every flag has its own column with its count, its ready count and its meaning; tickets sit in the column of their flag", async () => {

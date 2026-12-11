@@ -16,6 +16,15 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(r["who"], "the hub")
         self.assertIn("review the local commit", r["next"])
 
+    def test_merge_action_and_hub_owner_parse_from_the_requested_next_line(self):
+        r = n.parse("BLOCKED | waiting for CI\n\nNext: merge PR 5 on green CI — the hub\n")
+        self.assertEqual(r["next"], "merge PR 5 on green CI — the hub")
+        self.assertEqual(r["who"], "the hub")
+
+    def test_lane_standing_rule_requests_a_next_action_and_owner_line(self):
+        rule = (SCRIPTS / "lane.sh").read_text(encoding="utf-8")
+        self.assertIn("Next: <action> — <who>", rule)
+
     def test_actor_sentence_without_a_label(self):
         r = n.parse("BLOCKED | x\nThe work stopped. Jonathan must provide the staging address.\n")
         self.assertEqual(r["who"], "Jonathan")

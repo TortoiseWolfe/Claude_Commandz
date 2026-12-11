@@ -47,10 +47,12 @@ makes `tick` exit 0 doing nothing (the off switch). Every path under the home fo
 
 ## Page contract
 
+- `model.needs` is an ordered list of `{n, text, url?}` from the newest `hub-handoff-*.md` file's "Waiting on Jonathan, in order" section; it is empty when no hand-off exists.
+- `model.intake.next_jobs` names up to `slots - working` ready tickets in priority order, with each line formatted `P2 harmonic-egg #NNN title`.
 - One file, under 150 KB, UTF-8, no external resource, `<meta http-equiv="refresh" content="60">`, a Content-Security-Policy
   of `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`.
 - The model is in `<script id="board-model" type="application/json">`, with `<` written as `<`.
-- Sections in order: Needs you (lanes in the waiting group, then cards whose first open punch step is ours), Gauges,
+- Sections in order: Needs you (lane requests, ordered hub hand-off items, then cards whose first open punch step is ours), Gauges,
   Lanes (failed, working, idle), Cards and punch lists. Each is a `<details>`; the summary is the plain line, the body
   is the detail. Exactly one section is open: the first with anything in it.
 - Every `age` is an element with `data-t` (epoch) that the inline script rewrites each 15 seconds.

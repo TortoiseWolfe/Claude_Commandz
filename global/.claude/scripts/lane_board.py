@@ -154,11 +154,90 @@ def _group(state, line1_word, waits_on, report_verdict):
     # a lane whose window is busy right now is working: an older BLOCKED or FAILED on line 1 is stale until the lane writes a new one
     if state == "working":
         return "working"
+    if state == "stopped":
+        return "idle" if line1_word in ("DONE", "QUEUE EMPTY") else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
-            or state == "stopped" or (state == "no window" and report_verdict == "not yet")
+            or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):
         return "failed"
     return "idle"
+
+
+NEEDS_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
+NEEDS_NUMBER = re.compile(r"(?<!\S)(\d+)[.)]\s+")
+NEEDS_MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((https://[^)\s]+)\)")
+NEEDS_URL = re.compile(r"https://[^\s<>\"')\]]+")
+
+
+def _needs_heading(line):
+    text = NEEDS_HEADING.sub("", line, count=1).strip()
+    text = re.sub(r"[*_`]", "", text).strip().rstrip(":").strip()
+    return text.casefold() == "waiting on jonathan, in order"
+
+
+def _need_entry(number, raw_text):
+    text = re.sub(r"\s+", " ", raw_text).strip(" \t-*_ ")
+    links = []
+
+    def markdown_link(match):
+        links.append(match.group(2))
+        return match.group(1)
+
+    text = NEEDS_MARKDOWN_LINK.sub(markdown_link, text)
+    if links:
+        url = links[0]
+    else:
+        match = NEEDS_URL.search(text)
+        url = match.group(0).rstrip(".,;:") if match else ""
+    item = {"n": number, "text": text}
+    if url:
+        item["url"] = url
+    return item
+
+
+def _parse_needs(text):
+    lines = (text or "").splitlines()
+    start = next((i + 1 for i, line in enumerate(lines) if _needs_heading(line)), None)
+    if start is None:
+        return []
+    items = []
+    current_number, current_parts = None, []
+
+    def flush():
+        nonlocal current_number, current_parts
+        if current_number is not None:
+            raw = " ".join(part for part in current_parts if part)
+            item = _need_entry(current_number, raw)
+            if item["text"]:
+                items.append(item)
+        current_number, current_parts = None, []
+
+    for line in lines[start:]:
+        if NEEDS_HEADING.match(line):
+            break
+        matches = list(NEEDS_NUMBER.finditer(line))
+        if matches:
+            for i, match in enumerate(matches):
+                flush()
+                end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
+                current_number = int(match.group(1))
+                current_parts = [line[match.end():end].strip()]
+        elif current_number is not None and line.strip():
+            current_parts.append(line.strip())
+    flush()
+    return items
+
+
+def collect_needs():
+    """Read the ordered Jonathan list from the newest local hub hand-off, or return an empty list."""
+    try:
+        paths = list(state_dir().glob("hub-handoff-*.md"))
+        newest = max(paths, key=lambda path: path.stat().st_mtime_ns, default=None)
+        if newest is None:
+            return []
+        return _parse_needs(newest.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return []
 
 
 def _lane_paths(row, folder):
@@ -907,7 +986,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv")
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes,
+                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(),
                  "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
