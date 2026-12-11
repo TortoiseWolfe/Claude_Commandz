@@ -100,6 +100,8 @@ class LaneBoardFlowTests(unittest.TestCase):
 
     def test_model_carries_the_intake_with_tickets_flags_and_openings(self):
         now = self.fx["now"]
+        handoff = self.fx["home"] / ".claude" / "state" / "hub-handoff-fixture.md"
+        handoff.write_text("## Waiting on Jonathan, in order\n1. Fixture action for the hub\n")
         made_up = [{"number": 7, "title": "made-up outage", "labels": ["outage"], "created_at": "2026-12-01T00:00:00Z", "url": "https://example.test/7"},
                    {"number": 8, "title": "made-up chore", "labels": [], "created_at": "2026-11-20T00:00:00Z", "url": "https://example.test/8"}]
         with (mock.patch.object(lane_board.intake, "run_issue_list", return_value=made_up),
@@ -114,6 +116,7 @@ class LaneBoardFlowTests(unittest.TestCase):
         self.assertEqual(flags["claude-commandz-8"], "P4")
         self.assertGreaterEqual(block["opening"], 0)
         self.assertEqual(block["slots"], 5)
+        self.assertEqual(model["needs"], [{"n": 1, "text": "Fixture action for the hub"}])
 
     def test_throttle_lane_override_lock_off_and_private_modes(self):
         now = self.fx["now"]

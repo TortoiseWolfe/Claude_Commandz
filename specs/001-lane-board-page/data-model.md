@@ -12,10 +12,15 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 | `machine` | string | from `hub_digest.this_machine()` |
 | `summary` | string | the plain top line of the page |
 | `lanes` | Lane[] | in group order, newest report first inside a group |
+| `needs` | Need[] | the ordered list from the newest `~/.claude/state/hub-handoff-*.md`; `[]` when no hand-off exists |
 | `gauges` | Gauges | see below |
 | `intake` | Intake | the waiting work as job tickets, see "Intake" |
 | `cards` | Card[] | open cards assigned to the Deck user, boards 2, 8, 11 and 12 |
 | `problems` | string[] | one short line per failed source; never carries card or lane text |
+
+## Need
+
+`{n, text, url?}` from the section headed `Waiting on Jonathan, in order`. One numbered line may contain several numbered items. `url` is present when the item contains an HTTPS address.
 
 ## Lane
 
@@ -26,7 +31,7 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 | `engine` | `claude` or a headless engine name | `brief` (2) |
 | `model` | string | index row (5) |
 | `group` | `waiting`, `failed`, `working`, `idle` | derived from `state`, `line1_word`, `waits_on` |
-| `state` | `working`, `idle`, `error`, `dialog`, `no window`, `done`, `exitN` | `brief` (2) |
+| `state` | `working`, `idle`, `error`, `dialog`, `no window`, `done`, `stopped`, `exitN` | `brief` (2) |
 | `report_line1` | string | cut to the `hub_digest.one_line` limit (3) |
 | `report_time` | number or null | report mtime (3) |
 | `report_verdict` | `written`, `stale`, `not yet` | `brief` (2) |
@@ -37,8 +42,7 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 | `fingerprint` | string | the cache key; not rendered |
 
 **Group rule** (first match wins): `dialog` state, or `line1_word` of STEP-FOR-JONATHAN or QUESTION, or `waits_on` equal to
-`jonathan` → `waiting`; `error`, `exitN` with N not 0, `no window` with no report, or a `BLOCKED` word → `failed`;
-`working` → `working`; everything else → `idle`. A report written after any failure still wins because `brief` reads it live.
+`jonathan` → `waiting`; a `working` state → `working`; a stopped state with line 1 starting DONE or QUEUE EMPTY → `idle`; `error`, a stopped state without either finished line, `exitN` with N not 0, `no window` with no report, or a `BLOCKED` word → `failed`; everything else → `idle`. A report written after any failure still wins because `brief` reads it live.
 
 ## Gauges
 
@@ -84,6 +88,7 @@ The factory's input, kept apart from the dials. Built by `lane_board_intake.py` 
 | `sources` | `[{key, name, count, as_of, age_limit_s, client, what}]`; `count` is null when the read failed |
 | `tickets` | up to 40 per flag, sorted by flag, soonest date, oldest: `{id, source, ref, title, url, flag, ready, waiting_on, age_days, due, due_in, why}` |
 | `tickets_total` | all tickets before the per-flag cap |
+| `next_jobs` | string[] | up to `slots - working` ready tickets in `sort_key` order, each formatted `P2 harmonic-egg #NNN title`; also printed by `lane_board_intake.py start-list` |
 
 Flags: P0 outage, data loss or security label; P1 client work dated inside `soon_days`; P2 other client work; P3 client work waiting on a person (`waiting_on` says who); P4 non-client work. The outside read is `gh api repos/<repo>/issues`, hourly, in the cache under `intake`; a failed read keeps the last good list with its old `as_of` and adds a problem line.
 

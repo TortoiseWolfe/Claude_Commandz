@@ -53,7 +53,7 @@
 # --engine local runs local_lane.sh (beside this script): the same OpenCode, on an Ollama server on this machine (LOCAL_LANE_URL, default
 # http://127.0.0.1:11434), so no prompt, file or key leaves the machine and there is no quota. Model: ollama/<name> (default ollama/qwen3.5:9b);
 # any other model name (a Claude alias) becomes that default. It never falls back to a hosted API: with no server, or the model not pulled, it stops
-# with "local: ..." in out.log. Same client guard as the others for now; the ~/repos rule does not apply (nothing is sent out). Not in the dispatcher's
+# with "local: ..." in out.log. Client-repo refusal and the ~/repos rule do not apply to local (nothing leaves this machine; the no-AI wall in ~/.config/afa/no-ai-paths.txt still applies). Not in the dispatcher's
 # engine order (it is chosen by hand). Pilot numbers: the PR that added it.
 #
 # Settings files (issue 332): every engine that is not Claude (codex, copilot, agy, opencode, local) starts behind lane_hide_secrets.sh. It scans the
@@ -238,7 +238,7 @@ LANE_RULES="${LANE_RULES:-$HOME/repos/hub/lane-rules.md}"
 # The standing rule every lane is told at start and at every re-prime (6 Nov 2026, Jonathan: "we have to big of a backlog to idle on smoke
 # breaks"). lane_watch.sh's idle_remind_check names a lane that sits idle without QUEUE EMPTY or BLOCKED on report.md line 1,
 # and its done_proof_check names a lane whose finished line 1 has no "items N" and no proof lines under "## Proof".
-LANE_STANDING_RULE="Standing rule: when a step finishes, start the next item in your queue at once. End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1. Waiting on CI or a background job is not a reason to stop: start the next item while it runs. A line 1 that says the work is finished (DONE or QUEUE EMPTY) also says items N, and report.md then has a section headed ## Proof with one line per item, each holding an https:// link or the full path of a file that exists, read back from the live thing. If a guard, hook or wall refuses a command, stop that action: write BLOCKED with its exact words on report.md line 1, and never retry the same action another way (another program, a wrapper, a different shell such as PowerShell or cmd), unless the refusal itself names a fix and says to run it again; then apply exactly that fix once."
+LANE_STANDING_RULE="Standing rule: when a step finishes, start the next item in your queue at once. End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1. Waiting on CI or a background job is not a reason to stop: start the next item while it runs. A line 1 that says the work is finished (DONE or QUEUE EMPTY) also says items N, and report.md then has a section headed ## Proof with one line per item, each holding an https:// link or the full path of a file that exists, read back from the live thing. Every report also has one line exactly in this form: Next: ACTION, by WHO. If a guard, hook or wall refuses a command, stop that action: write BLOCKED with its exact words on report.md line 1, and never retry the same action another way (another program, a wrapper, a different shell such as PowerShell or cmd), unless the refusal itself names a fix and says to run it again; then apply exactly that fix once."
 
 INDEX="$HOME/.claude/state/lanes/index.tsv"
 
@@ -334,8 +334,8 @@ Usage:
 
 Claude is the default engine. Codex, Copilot, agy, opencode and local run headless and write to out.log.
 Their model flag is used only when <model> is not a Claude name.
-Codex, Copilot, agy, opencode and local refuse repositories listed in client-senders.tsv or client-repos.txt,
-and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input), except that opencode on a listed client
+Codex, Copilot, agy and opencode refuse repositories listed in client-senders.tsv or client-repos.txt,
+and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input; local runs on this machine, so the client-repo refusal does not apply to it), except that opencode on a listed client
 repository run inside lane_container.sh (a container with only the worktree and the lane folder; build its image once with lane_container.sh --build). client-repos.txt has one path per line. Blank lines
 and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
 --headless is only for Claude with --console.
@@ -1069,7 +1069,7 @@ guard_external_engine() {
   local repos_file="$HOME/repos/hub/client-repos.txt"
   local sender_rows sender_paths repo_paths in_worktree common_dir checkout_path checkout_root
   container_run=0
-  [ "$engine" = claude ] && return 0
+  [ "$engine" = claude ] || [ "$engine" = local ] && return 0
   [ "$allow_client" = 1 ] && return 0
   if [ "$engine" = opencode ]; then  # ~/repos itself, or any folder above it ($HOME, /), would put the client repos inside the lane's checkout
     local oc_dir oc_repos
