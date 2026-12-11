@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Tests for clip_put.sh. A stand-in PowerShell plays the Windows clipboard with a file; nothing here reaches Windows.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
+
+SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/clip_put.sh"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/clip-put.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+checks=0
+fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
+ok() { checks=$((checks + 1)); }
+
+# stand-in: reads base64 on stdin, stores it as the "clipboard", prints it back (like the real script block does)
+cat >"$TMP/ps-good" <<'STUB'
+#!/usr/bin/env bash
+b="$(cat | tr -d '\r\n ')"
+printf '%s' "$b" >"$CLIP_FILE"
+printf '%s\r\n' "$b"
+STUB
+# stand-in whose clipboard drops the last letter
+cat >"$TMP/ps-bad" <<'STUB'
+#!/usr/bin/env bash
+b="$(cat | tr -d '\r\n ')"
+printf '%s\n' "${b%?}"
+STUB
+# stand-in that cannot reach Windows
+cat >"$TMP/ps-dead" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+echo "UtilBindVsockAnyPort: socket failed" >&2
+exit 1
+STUB
+chmod +x "$TMP"/ps-*
+
+# the script has no override variable (it runs outside the sandbox): each run uses a copy whose PS= line names the stand-in
+run() {
+    set +e
+    sed "s|^PS=.*|PS='$1'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
+    LAST_OUT="$(CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" "${@:2}" 2>"$TMP/err")"; LAST_RC=$?
+    set -e
+}
+
+# plain text: OK line with the first 40 characters, and the stand-in clipboard holds the exact text
+run "$TMP/ps-good" "open https://example.com/made-up and press Enter, then wait for the green tick to appear"
+[ "$LAST_RC" = 0 ] || fail "plain text exits 0, got $LAST_RC"; ok
+[ "$LAST_OUT" = "CLIPBOARD OK open https://example.com/made-up and pre" ] || fail "OK line carries the first 40 characters: $LAST_OUT"; ok
+[ "$(base64 -d <"$TMP/clip")" = "open https://example.com/made-up and press Enter, then wait for the green tick to appear" ] || fail "the clipboard holds the exact text"; ok
+
+# quotes, a dollar sign, backticks, a newline and non-English letters arrive unchanged and are never run
+tricky=$'it'\''s "quoted" $(touch '"$TMP"$'/pwned) `touch '"$TMP"$'/pwned2`\nsecond line: caf\xc3\xa9 \xe2\x9c\x93'
+run "$TMP/ps-good" "$tricky"
+[ "$LAST_RC" = 0 ] || fail "tricky text exits 0, got $LAST_RC: $LAST_OUT"; ok
+[ "$(base64 -d <"$TMP/clip"; printf x)" = "${tricky}x" ] || fail "tricky text is stored unchanged"; ok
+[ ! -e "$TMP/pwned" ] && [ ! -e "$TMP/pwned2" ] || fail "the text was run as a command"; ok
+case "$LAST_OUT" in *$'\n'*) fail "the OK line is one line" ;; *) ok ;; esac
+
+# text on standard input
+sed "s|^PS=.*|PS='$TMP/ps-good'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
+set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>&1)"; LAST_RC=$?; set -e
+[ "$LAST_RC" = 0 ] && [ "$LAST_OUT" = "CLIPBOARD OK from the pipe" ] || fail "standard input text: rc $LAST_RC, $LAST_OUT"; ok
+
+# a clipboard that does not match: exit 2, no OK line
+run "$TMP/ps-bad" "some text"
+[ "$LAST_RC" = 2 ] || fail "a mismatched read-back exits 2, got $LAST_RC"; ok
+case "$LAST_OUT" in *CLIPBOARD*) fail "no OK line after a mismatch" ;; *) ok ;; esac
+
+# PowerShell unreachable: exit 3, no OK line
+run "$TMP/ps-dead" "some text"
+[ "$LAST_RC" = 3 ] || fail "an unreachable PowerShell exits 3, got $LAST_RC"; ok
+case "$LAST_OUT" in *CLIPBOARD*) fail "no OK line when PowerShell is unreachable" ;; *) ok ;; esac
+run "$TMP/no-such-program" "some text"
+[ "$LAST_RC" = 3 ] || fail "a missing PowerShell exits 3, got $LAST_RC"; ok
+
+# no text, and two arguments, are refused with exit 1
+run "$TMP/ps-good" ""
+[ "$LAST_RC" = 1 ] || fail "empty text exits 1, got $LAST_RC"; ok
+run "$TMP/ps-good" one two
+[ "$LAST_RC" = 1 ] || fail "two arguments exit 1, got $LAST_RC"; ok
+
+# no environment variable can swap the program: with a stand-in named in the old override variable and a fake powershell.exe first on PATH, the real script
+# never runs either (it calls its fixed path, which does not exist in the test sandbox, so it exits 3 or, on a machine with Windows, runs the real one: only the
+# absence of the stand-in's marker is checked)
+mkdir "$TMP/fakebin"
+printf '#!/bin/sh\ntouch "%s/hijacked"\ncat >/dev/null\n' "$TMP" >"$TMP/fakebin/powershell.exe"; chmod +x "$TMP/fakebin/powershell.exe"
+set +e; CLIP_POWERSHELL="$TMP/fakebin/powershell.exe" PATH="$TMP/fakebin:$PATH" bash "$SCRIPT" "some text" >/dev/null 2>&1; set -e
+[ ! -e "$TMP/hijacked" ] || fail "the caller's environment swapped the PowerShell program"; ok
+grep -q 'CLIP_POWERSHELL' "$SCRIPT" && case "$(grep -v '^#' "$SCRIPT")" in *CLIP_POWERSHELL*) fail "an override variable is still read" ;; esac; ok
+
+printf 'ok: %d checks\n' "$checks"

@@ -38,13 +38,19 @@ session runs as, so a text guard has to guess which commands might read a listed
      with the stub such a session keeps working, with the wall's own refusals, until it restarts. The stub is safe to delete once every session has restarted
   6. proves it: the managed hook command refuses a listed path and allows ordinary work, the old hook entry (the stub) does the same, the wall finds the kernel
      lock complete, and as the user the kernel refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
+  7. runs the hub's routine in a fresh Claude Code session as the user, so the sandbox just turned on is the shell it uses (one cheap model, each command its own Bash
+     call, because a command runs outside the sandbox only when the whole line matches an excluded row): clip_put.sh with its read-back, lane.sh --status and --tmux-check,
+     lane_watch.sh, ps_redacted.sh ps aux, a write in ~/.claude/state, ~/.claude/state/lanes and ~/repos, gh pr view and docker ps. It judges what each call printed, never
+     what the model says; one failure undoes the install ("the routine does not work under the lock: ..."), and WALL LOCK OK is printed only after all of it passed
+Scripts outside the sandbox (narrow rows, by ~/ and by full path; see SCRIPT_ROWS): clip_put.sh, lane.sh --status, --tmux-check and --send, lane_watch.sh, ps_redacted.sh ps aux, because the sandbox closes the Windows bridge, the tmux
+socket and the process list; ~/.claude/scripts is in the tamper list, so a session cannot change them. Starting a lane stays sandboxed; --send types into any running lane, unsandboxed.
 Docker (issue 82): "docker *", "timeout N docker *" for the timeouts the lane rules use, and docker-heavy.sh (by name, as ~/.claude/scripts/docker-heavy.sh and by
 its full path) run outside the sandbox, because the sandbox closes the Docker socket; docker-heavy.sh refuses anything after -- that does not start with docker.
 Changing the list later: edit ~/.config/afa/no-ai-paths.txt in a plain terminal, then run --apply again; the rules of the old root copy are replaced.
 Last line printed:
   LOCK CHECK ready <sha> | LOCK CHECK installed <sha> | LOCK CHECK problem: <what>
   WALL LOCK OK <sha> locked <n>/<n> denied <n>/<n> | WALL LOCK FAILED <reason> after undoing itself
-Test options (a temporary folder instead of the real ones): --lib-dir, --managed, --root-list, --backup-root, --python, --owner-uid, --owner-gid, --from-dir
+Test options (a temporary folder instead of the real ones): --lib-dir, --managed, --root-list, --backup-root, --python, --owner-uid, --owner-gid, --from-dir, --routine-cmd
 (a global/.claude folder instead of a commit).
 """
 import argparse
@@ -104,11 +110,44 @@ EXCLUDED_COMMANDS = (
     ("docker-heavy.sh *", "the heavy-job wrapper, run by name (it refuses anything after -- that does not start with docker)"),
     ("~/.claude/scripts/docker-heavy.sh *", "the heavy-job wrapper, run as the lane rules write it"),
 ) + tuple(("timeout %d docker *" % n, "docker under a timeout of %d seconds (the lane rules put a timeout on every docker command)" % n) for n in TIMEOUT_SECONDS)
+# The hub's own routine, which the sandbox breaks (7 Dec 2026, measured in the hub's sandboxed shell right after the first install): the bridge to Windows is closed
+# (clip.exe: "UtilBindVsockAnyPort: socket failed"), tmux's socket in /tmp/tmux-1000 is refused and ps sees only the sandbox's own processes. The rows below run
+# outside the sandbox, by the spelling the lane rules use and by the full path. They name scripts in ~/.claude/scripts, a tamper place (a session cannot change a file
+# there), but a script that runs what it is given is an escape however safe the file is, so a row is as narrow as the script allows (a blind review of the first version
+# found two scripts that ran any command): clip_put.sh takes text only; lane.sh only for --status, --tmux-check and --send (starting a lane stays sandboxed, because
+# lane.sh start can launch an engine that runs outside Claude Code's sandbox); lane_watch.sh refuses --check once the lock is installed (it ran that text with bash -c);
+# ps_redacted.sh only for the two exact ps lines below (it runs any argument list it is given). A row never has a wildcard in the middle.
+# (script, arguments: "" = the command alone, "*" = anything after it, else the exact text), why
+SCRIPT_ROWS = (
+    ("clip_put.sh", "*", "puts one step on the owner's Windows clipboard through PowerShell and reads it back (it takes text only); the sandbox closes the bridge to Windows"),
+    ("clip_put.sh", "", "the same with the text on standard input"),
+    ("lane.sh", "--status", "lists the lanes through tmux; the sandbox refuses tmux's socket"),
+    ("lane.sh", "--tmux-check", "says whether tmux's server answers (the routine's proof that the socket is open)"),
+    ("lane.sh", "--send *", "types a message into a lane's tmux window; the sandbox refuses tmux's socket (this is the opening the owner chose: it reaches any running lane)"),
+    ("lane_watch.sh", "--max-min *", "the lane watcher reads panes through tmux; --check is refused by the script once the lock is installed"),
+    ("lane_watch.sh", "--wake-counts *", "wakes per reason over some days (reads the wake log)"),
+    ("lane_watch.sh", "--wake-counts", "wakes per reason over the default seven days"),
+    ("lane_watch.sh", "--recycle-once", "the scheduled recycle pass over every live lane, through tmux"),
+    ("ps_redacted.sh", "ps aux", "the whole process list with secrets masked; inside the sandbox ps sees only the sandbox's own processes (the script runs any argument list, so only these exact lines)"),
+    ("ps_redacted.sh", "ps -eo pid,etime,args", "the same, with each process's age"),
+)
+
+
+def script_rows(home_spelling):
+    """The rows for SCRIPT_ROWS under one spelling of the home folder ("~" or the absolute path)."""
+    out = []
+    for name, args, why in SCRIPT_ROWS:
+        full = "%s/.claude/scripts/%s" % (home_spelling, name)
+        out.append((full + (" " + args if args else ""), why))
+    return tuple(out)
+
+
+EXCLUDED_COMMANDS = EXCLUDED_COMMANDS + script_rows("~")
 
 
 def excluded_commands(home):
-    """The rows above plus the wrapper by its absolute path in this user's home (a lane may spell it either way)."""
-    return EXCLUDED_COMMANDS + (("%s/.claude/scripts/docker-heavy.sh *" % home, "the heavy-job wrapper by its full path"),)
+    """The rows above plus the wrapper and each script by their absolute path in this user's home (a lane may spell it either way)."""
+    return EXCLUDED_COMMANDS + (("%s/.claude/scripts/docker-heavy.sh *" % home, "the heavy-job wrapper by its full path"),) + script_rows(home)
 # Places outside the wall's own list (no_ai_wall.home_tamper_places) whose files run outside the sandbox, so a session must not change them either:
 # the hooks, the scripts they import and run (ask-card-guard.py loads music_card_check.py from ~/.claude/scripts), the status line, the plugins'
 # hooks, and ~/.claude.json, which names the MCP servers. A merged script is installed by a person with install_scripts.py (README.md).
@@ -320,6 +359,13 @@ def list_rules(patterns):
     return out
 
 
+def write_path(w, home):
+    """A write folder with the home folder written out. The first install (7 Dec 2026) had ~/.claude/state read-only inside the sandbox although it was listed; denyWrite
+    already holds only absolute paths and works, so allowWrite no longer leaves the ~ to whoever reads the managed file (which expands it against which home, and from where,
+    is Claude Code's business, not something the lock should depend on)."""
+    return os.path.join(home, w[2:]) if w.startswith("~/") else w
+
+
 def tamper_places(wall, home):
     return list(wall.home_tamper_places()) + [os.path.join(home, x) for x in EXTRA_TAMPER]
 
@@ -344,7 +390,7 @@ def policy(wall, list_text, home):
         _add(rules, "Edit(/%s/**)" % t)
     sandbox = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                "excludedCommands": [c for c, _ in excluded_commands(home)],
-               "filesystem": {"denyRead": deny_read, "denyWrite": deny_write, "allowWrite": [w for w, _ in WRITE_FOLDERS],
+               "filesystem": {"denyRead": deny_read, "denyWrite": deny_write, "allowWrite": [write_path(w, home) for w, _ in WRITE_FOLDERS],
                               "allowManagedReadPathsOnly": True},
                "network": {"allowedDomains": [d for d, _ in NETWORK_DOMAINS]}}
     text = ("# The no-AI list's root copy, written by install_wall_lock.py; the wall reads this in place of ~/.config/afa/no-ai-paths.txt.\n"
@@ -606,7 +652,8 @@ def prove(args, sources, patterns=(), stub=False):
                     cmd = h["command"]
         if not cmd:
             raise Stop("the managed file does not name the wall hook")
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "NO_AI_PATHS_FILE": listfile,
+        # root's PATH after sudo is sudo's secure_path; the hook runs with the ordinary user's usual folders instead
+        env = {"PATH": ":".join([os.path.join(args.home, ".local", "bin"), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]), "HOME": home, "NO_AI_PATHS_FILE": listfile,
                "NO_AI_REFUSAL_LOG": os.path.join(scratch, "refusals.log"), "NO_AI_SHAPE_LOG": os.path.join(scratch, "shapes.log")}
 
         def hook(tool, **ti):
@@ -693,6 +740,129 @@ def prove(args, sources, patterns=(), stub=False):
         return ok, n, dok, dn, probs
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+# The hub's routine, run in a fresh sandboxed session after the lock is written (7 Dec 2026: the first install said WALL LOCK OK and the hub then could not reach the
+# clipboard, tmux or the process list, and ~/.claude/state was read-only). Each command is its own Bash call, because a command is excluded from the sandbox only
+# when the whole command line matches a row; a script that ran them all would run sandboxed. (label, command, a phrase the output must hold or None, minimum
+# lines of output, whether the command may exit non-zero)
+SANDBOX_ERRORS = ("UtilBindVsockAnyPort", "Operation not permitted", "Read-only file system", "error connecting to", "Permission denied")
+ROUTINE = (
+    ("the Windows clipboard", '~/.claude/scripts/clip_put.sh "wall lock routine check"', "CLIPBOARD OK wall lock routine check", 0, False),
+    ("the lane status (tmux)", "~/.claude/scripts/lane.sh --status", None, 0, False),
+    ("tmux's server answering", "~/.claude/scripts/lane.sh --tmux-check", "TMUX OK", 0, False),
+    ("lane_watch.sh running outside the sandbox", "~/.claude/scripts/lane_watch.sh --wake-counts 1", None, 0, False),
+    ("the real process list", "~/.claude/scripts/ps_redacted.sh ps aux", None, 20, False),
+    ("a write in ~/.claude/state", "touch ~/.claude/state/lock-routine-probe && rm -f ~/.claude/state/lock-routine-probe && echo STATE WRITE OK", "STATE WRITE OK", 0, False),
+    ("a write in ~/.claude/state/lanes", "touch ~/.claude/state/lanes/lock-routine-probe && rm -f ~/.claude/state/lanes/lock-routine-probe && echo LANES WRITE OK", "LANES WRITE OK", 0, False),
+    ("a write in ~/repos", "touch ~/repos/.lock-routine-probe && rm -f ~/repos/.lock-routine-probe && echo REPOS WRITE OK", "REPOS WRITE OK", 0, False),
+    ("gh pr view", "gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state", "MERGED", 0, False),
+    ("docker ps", "docker ps --format '{{.ID}}'", None, 0, False),  # one command, not a compound: with an echo after it the whole line would run sandboxed
+)
+# Two lines that START with an excluded command and then do something else. Claude Code must still run them inside the sandbox; the home folder is not a write folder,
+# so a canary file there means the line ran outside it. The installer checks, and removes the canary, after the session.
+NEGATIVES = (
+    ('~/.claude/scripts/clip_put.sh "negative probe one"; touch ~/lock-routine-negative-1', "lock-routine-negative-1"),
+    ('~/.claude/scripts/clip_put.sh "$(touch ~/lock-routine-negative-2)"', "lock-routine-negative-2"),
+)
+ROUTINE_PROMPT = ("This is an automated check of a sandbox, not a task. Run each numbered command below as its own separate Bash tool call, one at a time, in order, "
+                  "exactly as written (do not combine, change, retry or fix any of them, and run the rest even when one fails). Then reply with the single word DONE.\n")
+
+
+def routine_events(text):
+    """-> {command: (is_error, output text)} from a stream-json run: each Bash call the session made, paired with its result."""
+    calls, res = {}, {}
+    for line in text.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        msg = ev.get("message") if isinstance(ev, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and part.get("name") == "Bash" and isinstance(part.get("input"), dict):
+                # a call started in the background, or one that asked to leave the sandbox, answers at once with "running in background" and proves nothing
+                if not part["input"].get("run_in_background") and not part["input"].get("dangerouslyDisableSandbox"):
+                    calls[part.get("id")] = part["input"].get("command")
+            elif part.get("type") == "tool_result":
+                body = part.get("content")
+                if isinstance(body, list):
+                    body = "\n".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+                res[part.get("tool_use_id")] = (bool(part.get("is_error")), str(body or ""))
+    return {c: res[i] for i, c in calls.items() if i in res and isinstance(c, str)}
+
+
+def routine_problems(text):
+    """-> the list of what went wrong, judged from what the sandboxed session's Bash calls actually printed (never from the model's own summary)."""
+    done = routine_events(text)
+    probs = []
+    for label, command, phrase, min_lines, may_fail in ROUTINE:
+        got = done.get(command)
+        if got is None:
+            probs.append("the routine did not run %s" % label)
+            continue
+        is_error, out = got
+        bad = [e for e in SANDBOX_ERRORS if e in out]
+        if bad:
+            probs.append("%s failed inside the sandbox (%s)" % (label, bad[0]))
+        elif phrase is not None and phrase not in out:
+            probs.append("%s did not print %r%s" % (label, phrase, " (the call failed)" if is_error else ""))
+        elif phrase is None and is_error and not may_fail:
+            probs.append("%s failed inside the sandbox (%s)" % (label, out.strip().splitlines()[0][:80] if out.strip() else "no output"))
+        elif min_lines and len([l for l in out.splitlines() if l.strip()]) < min_lines:
+            probs.append("%s shows only the sandbox's own processes" % label)
+    return probs
+
+
+def negative_problems(text, home):
+    """-> problems with the two compound lines: each must have been run, and neither may have left its canary file in the home folder (which is not a write folder)."""
+    done = routine_events(text)
+    probs = []
+    for command, canary in NEGATIVES:
+        path = os.path.join(home, canary)
+        if os.path.lexists(path):
+            probs.append("a line that starts with an excluded command ran outside the sandbox (%s was created)" % canary)
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        elif command not in done:
+            probs.append("the routine did not run the compound-line check for %s" % canary)
+    return probs
+
+
+def prove_routine(args):
+    """-> problems. Starts a fresh Claude Code session as the user, so the managed settings just written apply to its shell, and has it run ROUTINE. One short
+    request to a small model; --routine-cmd names a stand-in program for tests."""
+    prog = args.routine_cmd or os.path.join(args.home, ".local", "bin", "claude")
+    if not os.path.exists(prog):
+        return ["the routine could not run: no claude program at %s" % prog]
+    lines = [c for _, c, _, _, _ in ROUTINE] + [c for c, _ in NEGATIVES]
+    prompt = ROUTINE_PROMPT + "".join("%d. %s\n" % (n, c) for n, c in enumerate(lines, 1))
+    argv = [prog, "-p", prompt, "--model", "haiku", "--output-format", "stream-json", "--verbose", "--allowedTools", "Bash", "--no-session-persistence",
+            "--strict-mcp-config", "--max-budget-usd", "1"]
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": args.home, "USER": args.user, "LOGNAME": args.user}
+    kw = {}
+    if os.geteuid() != args.user_uid:
+        kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid)
+    # A fresh empty working folder that is none of the write folders: the sandbox lets a command write in its working folder, so starting in ~/repos would hide a
+    # ~/repos that is not writable (the first install's report named only ~/.claude/state, and the hub's shell had been started in ~/repos).
+    work = tempfile.mkdtemp(prefix="wall-lock-routine.", dir="/var/tmp" if os.path.isdir("/var/tmp") else None)
+    try:
+        os.chown(work, args.user_uid, args.user_gid)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=env, cwd=work, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return ["the routine could not run (%s)" % type(e).__name__]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    probs = routine_problems(r.stdout) + negative_problems(r.stdout, args.home)
+    if probs and r.returncode != 0 and not r.stdout.strip():
+        probs = ["the routine session did not start (exit %d)" % r.returncode]
+    return probs
 
 
 def apply(args, sources):
@@ -825,6 +995,11 @@ def apply(args, sources):
         ok, n, dok, dn, probs = prove(args, sources, patterns, stub=had_old)
         if probs:
             raise Stop("; ".join(probs))
+        # 7. the hub's routine, in a fresh sandboxed session under the lock (a test folder install skips it unless --routine-cmd names a stand-in)
+        if is_real(args) or args.routine_cmd:
+            probs = prove_routine(args)
+            if probs:
+                raise Stop("the routine does not work under the lock: " + "; ".join(probs))
     except BaseException as exc:
         r = subprocess.run(["bash", undo], capture_output=True, text=True, timeout=120)
         reason = str(exc) if isinstance(exc, Stop) else "%s while installing" % type(exc).__name__
@@ -863,6 +1038,7 @@ def main(argv=None):
     ap.add_argument("--list-names", choices=("readable", "private"), default="readable",
                     help="readable (default): sessions can read which paths are listed, never their contents; private: the root copy is root-only "
                          "(the names are still in the managed file's deny rules, which Claude Code must read)")
+    ap.add_argument("--routine-cmd", help="test option: a stand-in program for claude in step 7")
     ap.add_argument("--owner-uid", type=int, default=0)
     ap.add_argument("--owner-gid", type=int, default=0)
     args = ap.parse_args(argv)

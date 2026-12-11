@@ -1497,7 +1497,11 @@ while [ $# -gt 0 ]; do
     --wake-counts) wake_counts "${2-}"; exit 0 ;;
     --max-min) max=${2-}; shift 2 2>/dev/null || shift $# ;;
     --follow) follow=1; shift ;;
-    --check) check=$2; shift 2 ;;
+    --check)
+      # --check runs its text with bash -c. Once the wall lock is installed this script runs outside the sandbox (install_wall_lock.py), so --check would be a way to run
+      # anything there: it is refused while the lock's folder exists. Run the check itself in a sandboxed command instead.
+      if [ -d /usr/local/lib/afa-wall ]; then echo "lane_watch.sh: --check is refused under the wall lock (it runs its text outside the sandbox); run the check as its own command" >&2; exit 1; fi
+      check=$2; shift 2 ;;
     *) break ;;
   esac
 done

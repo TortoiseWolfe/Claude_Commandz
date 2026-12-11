@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# clip_put.sh "<text>": put the text on the Windows clipboard, read it back, and say so.
+#
+#   clip_put.sh "step text"        prints  CLIPBOARD OK <first 40 characters>  and exits 0
+#   printf %s "text" | clip_put.sh  the same, with the text on standard input (no argument)
+#
+# Exits 1 for no text, 2 when the clipboard does not hold exactly the text afterwards, 3 when PowerShell cannot be reached.
+# Why a script: under the wall lock the sandbox closes the bridge to Windows (clip.exe fails with "UtilBindVsockAnyPort: socket failed"), so a hub
+# step to the owner's clipboard has to run outside it. install_wall_lock.py lists this script in its excluded commands, by name and by full path;
+# ~/.claude/scripts is tamper-guarded, so a session cannot swap it. The text is never put in a command line or evaluated: it goes to PowerShell as
+# base64 on standard input, so quotes, newlines and non-English letters arrive unchanged, and the read-back is compared byte for byte.
+# This script runs outside the sandbox, so it trusts nothing from the caller's environment: PowerShell is called by its absolute path and PATH is fixed. There is no
+# override variable (a security review of the first version found one); the tests run a copy of this file with the PS= line below swapped for a stand-in.
+set -u
+PATH=/usr/bin:/bin
+LC_ALL=C.UTF-8
+export PATH LC_ALL
+PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+if [ "$#" -gt 1 ]; then
+    echo "clip_put.sh: give the text as ONE argument (quote it)" >&2
+    exit 1
+fi
+if [ "$#" -eq 1 ]; then
+    text="$1"
+else
+    text="$(cat; printf x)"
+    text="${text%x}"
+fi
+if [ -z "$text" ]; then
+    echo "clip_put.sh: no text" >&2
+    exit 1
+fi
+want="$(printf '%s' "$text" | base64 -w0)"
+# Set, then read back; the script prints the clipboard's UTF-8 text as base64 on its one line of output.
+got="$(printf '%s' "$want" | "$PS" -NoProfile -NonInteractive -Command '
+$b = [Console]::In.ReadToEnd().Trim()
+$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))
+Set-Clipboard -Value $t
+$r = Get-Clipboard -Raw
+if ($null -eq $r) { $r = "" }
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r))
+' 2>/dev/null | tr -d '\r\n ')" || {
+    echo "clip_put.sh: PowerShell could not be reached" >&2
+    exit 3
+}
+if [ -z "$got" ] && [ -n "$want" ]; then
+    echo "clip_put.sh: PowerShell gave no answer" >&2
+    exit 3
+fi
+if [ "$got" != "$want" ]; then
+    echo "clip_put.sh: the clipboard does not hold the text after setting it" >&2
+    exit 2
+fi
+head40="$(printf '%s' "$text" | tr '\r\n\t' '   ')"
+head40="${head40:0:40}"
+echo "CLIPBOARD OK $head40"

@@ -9,6 +9,7 @@ import pwd
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -692,7 +693,10 @@ class Layer1Policy(Fixture):
             for what, why in rows:
                 self.assertTrue(what and len(why) > 10, what)
         sb = iwl.policy(self.wall(), self.album + "\n", self.home)[0]
-        self.assertEqual(sb["filesystem"]["allowWrite"], [w for w, _ in iwl.WRITE_FOLDERS])
+        self.assertEqual(sb["filesystem"]["allowWrite"], [iwl.write_path(w, self.home) for w, _ in iwl.WRITE_FOLDERS])
+        # absolute, the home written out: no ~ is left for Claude Code to expand (7 Dec 2026: ~/.claude/state mounted read-only under the first install)
+        self.assertTrue(all(os.path.isabs(w) and "~" not in w for w in sb["filesystem"]["allowWrite"]))
+        self.assertIn(os.path.join(self.home, ".claude", "state"), sb["filesystem"]["allowWrite"])
         self.assertEqual(sb["network"]["allowedDomains"], [d for d, _ in iwl.NETWORK_DOMAINS])
         # no write opening reaches a tamper place or the list
         for w, _ in iwl.WRITE_FOLDERS:
@@ -867,6 +871,217 @@ class DockerOutsideTheSandbox(Fixture):
         joined = "\n".join(lines)
         self.assertIn("docker-heavy.sh *", joined)
         self.assertIn("timeout 600 docker *", joined)
+
+
+class HubScriptsOutsideTheSandbox(Fixture):
+    """The hub's routine under the lock: a few exact forms of four scripts in ~/.claude/scripts run outside the sandbox (the bridge to Windows, tmux's socket and the real
+    process list are closed inside it), by the spelling a lane writes and by the full path. A blind review found that a row for a script that runs what it is given is an
+    escape, so each row is as narrow as its script."""
+
+    covered = staticmethod(DockerOutsideTheSandbox.covered)
+
+    def wall(self):
+        return Layer1Policy.wall(self)
+
+    def rows(self):
+        return iwl.policy(self.wall(), self.album + "\n", self.home)[0]["excludedCommands"]
+
+    def test_each_form_the_routine_uses_is_covered_by_tilde_and_by_full_path(self):
+        rows = self.rows()
+        for spelling in ("~", self.home):
+            d = "%s/.claude/scripts/" % spelling
+            for command in (d + "clip_put.sh", d + "clip_put.sh 'a step'", d + "lane.sh --status", d + "lane.sh --tmux-check", d + "lane.sh --send lane-x 'a b'",
+                            d + "lane_watch.sh --max-min 30 lane-x", d + "lane_watch.sh --wake-counts", d + "lane_watch.sh --wake-counts 7", d + "lane_watch.sh --recycle-once",
+                            d + "ps_redacted.sh ps aux", d + "ps_redacted.sh ps -eo pid,etime,args"):
+                self.assertTrue(self.covered(rows, command), command)
+
+    def test_no_row_opens_a_script_that_runs_what_it_is_given(self):
+        rows = self.rows()
+        for command in ("~/.claude/scripts/ps_redacted.sh",                          # exits 2 with no program: no row
+                        "~/.claude/scripts/ps_redacted.sh cat ~/some/file",           # ps_redacted.sh runs any argument list
+                        "~/.claude/scripts/ps_redacted.sh bash -c id",
+                        "~/.claude/scripts/ps_redacted.sh ps aux; id",
+                        "~/.claude/scripts/lane.sh",                                  # a start can launch an engine that runs outside Claude Code's sandbox
+                        "~/.claude/scripts/lane.sh --engine codex x prompt.md",
+                        "~/.claude/scripts/lane.sh --resume x",
+                        "~/.claude/scripts/lane.sh --recycle x",
+                        "~/.claude/scripts/lane.sh --status --resume x",
+                        "~/.claude/scripts/lane.sh --tmux-check x",
+                        "~/.claude/scripts/lane_watch.sh",
+                        "~/.claude/scripts/lane_watch.sh --check id",                 # --check is also refused by the script itself
+                        "~/.claude/scripts/lane_watch.sh --recycle-once x",
+                        "~/.claude/scripts/lane_watch.sh --wake-counts7"):
+            self.assertFalse(self.covered(rows, command), command)
+
+    def test_only_the_scripts_folder_and_only_exact_names(self):
+        rows = self.rows()
+        for command in ("lane.sh --status",                                        # a bare name resolves through PATH, which a session can change
+                        "/tmp/lane.sh --status",
+                        "~/.claude/scripts/lane.sh.bak --status",
+                        "~/.claude/scripts/lane.shx --status",
+                        "~/.claude/scripts/lane_watcher.sh --recycle-once",
+                        "~/.claude/scripts/gmail_api.py send",
+                        "bash ~/.claude/scripts/lane.sh --status",
+                        "tmux send-keys -t x ls Enter",
+                        "ps aux",
+                        "clip.exe",
+                        "powershell.exe -c Get-Clipboard"):
+            self.assertFalse(self.covered(rows, command), command)
+
+    def test_every_script_row_has_a_reason_and_names_a_script_that_exists_in_the_repo(self):
+        for name, args, why in iwl.SCRIPT_ROWS:
+            self.assertGreater(len(why), 20, name)
+            self.assertTrue(os.path.exists(os.path.join(HERE, "..", name)), name)
+            self.assertNotIn("*", args[:-1], "a wildcard only at the end: " + args)
+
+    def test_the_scripts_folder_stays_a_tamper_place(self):
+        """The rows are safe only because a session cannot change a file there."""
+        self.assertIn(os.path.join(".claude", "scripts"), iwl.EXTRA_TAMPER)
+
+    def test_the_scripts_refuse_what_the_rows_could_let_through(self):
+        """The rows' safety rests on the scripts: lane_watch.sh refuses --check, lane.sh --send ends option reading, clip_put.sh has no override variable."""
+        def text(n):
+            return open(os.path.join(HERE, "..", n), encoding="utf-8").read()
+        self.assertIn("--check is refused under the wall lock", text("lane_watch.sh"))
+        self.assertIn("--send) mode=send; shift; break ;;", text("lane.sh"))
+        code = "\n".join(l for l in text("clip_put.sh").splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("CLIP_POWERSHELL", code)
+        self.assertIn("PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", code)
+
+
+def stream(results, extra_input=None):
+    """A stream-json run: one Bash call and its result for each (command, text, is_error); extra_input is added to each call's input."""
+    lines = []
+    for i, (command, text, is_error) in enumerate(results):
+        lines.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t%d" % i, "name": "Bash",
+                                                                               "input": dict({"command": command}, **(extra_input or {}))}]}}))
+        lines.append(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t%d" % i, "is_error": is_error,
+                                                                          "content": [{"type": "text", "text": text}]}]}}))
+    lines.append(json.dumps({"type": "result", "result": "DONE"}))
+    return "\n".join(lines) + "\n"
+
+
+def good_results():
+    said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/.claude/state": "STATE WRITE OK",
+            "a write in ~/.claude/state/lanes": "LANES WRITE OK", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED",
+            "the real process list": "\n".join("proc %d" % n for n in range(30))}
+    out = [(command, said.get(label, "fine"), False) for label, command, _p, _m, _f in iwl.ROUTINE]
+    # the two compound lines are refused inside the sandbox: a canary write fails with "Read-only file system"
+    return out + [(command, "touch: cannot touch: Read-only file system", True) for command, _c in iwl.NEGATIVES]
+
+
+class RoutineUnderTheLock(Fixture):
+    """Step 7 (7 Dec 2026): WALL LOCK OK only after the hub's routine ran in a fresh sandboxed session; judged from what each Bash call printed."""
+
+    def test_a_routine_that_worked_has_no_problems(self):
+        self.assertEqual(iwl.routine_problems(stream(good_results())), [])
+
+    def test_every_routine_command_is_one_simple_command_outside_the_sandbox_or_needs_only_allowed_places(self):
+        rows = iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
+        for label, command, _p, _m, _f in iwl.ROUTINE:
+            if command.startswith("~/.claude/scripts/") or command.startswith("docker "):
+                self.assertTrue(DockerOutsideTheSandbox.covered(rows, command), "%s would run inside the sandbox: %s" % (label, command))
+            else:
+                # a plain command in a folder the wall lists as writable
+                self.assertTrue(any(w in command for w in ("~/.claude/state", "~/repos", "gh pr view")), command)
+
+    def test_each_kind_of_failure_is_named(self):
+        for label, command, _p, _m, _f in iwl.ROUTINE:
+            ok = good_results()
+            # the call is missing
+            probs = iwl.routine_problems(stream([r for r in ok if r[0] != command]))
+            self.assertEqual(len(probs), 1, label)
+            self.assertIn("did not run " + label, probs[0])
+        for text in ("UtilBindVsockAnyPort: socket failed", "error connecting to /tmp/tmux-1000/default (Operation not permitted)", "touch: Read-only file system"):
+            res = good_results()
+            res[0] = (res[0][0], text, True)
+            self.assertIn("failed inside the sandbox", iwl.routine_problems(stream(res))[0])
+            res = good_results()
+            res[1] = (res[1][0], text, True)
+            self.assertIn("lane status", iwl.routine_problems(stream(res))[0])
+
+    def test_a_call_run_in_the_background_or_outside_the_sandbox_proves_nothing(self):
+        for extra in ({"run_in_background": True}, {"dangerouslyDisableSandbox": True}):
+            probs = iwl.routine_problems(stream(good_results(), extra))
+            self.assertEqual(len(probs), len(iwl.ROUTINE), extra)
+            self.assertTrue(all(p.startswith("the routine did not run") for p in probs))
+
+    def test_a_compound_line_that_ran_outside_the_sandbox_fails_and_its_file_is_removed(self):
+        canary = os.path.join(self.home, iwl.NEGATIVES[0][1])
+        open(canary, "w").close()
+        probs = iwl.negative_problems(stream(good_results()), self.home)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("ran outside the sandbox", probs[0])
+        self.assertFalse(os.path.exists(canary))
+
+    def test_the_compound_lines_must_have_been_run_at_all(self):
+        res = [r for r in good_results() if r[0] not in [c for c, _ in iwl.NEGATIVES]]
+        self.assertEqual(len(iwl.negative_problems(stream(res), self.home)), len(iwl.NEGATIVES))
+        self.assertEqual(iwl.negative_problems(stream(good_results()), self.home), [])
+
+    def test_tmux_counts_only_when_the_server_answers(self):
+        res = [(c, "TMUX FAILED error connecting to /tmp/tmux-1000/default (Operation not permitted)", True) if "--tmux-check" in c else (c, t, e) for c, t, e in good_results()]
+        self.assertIn("failed inside the sandbox", [p for p in iwl.routine_problems(stream(res)) if "tmux" in p][0])
+        res = [(c, "(no tmux session)", False) if "--tmux-check" in c else (c, t, e) for c, t, e in good_results()]
+        self.assertIn("did not print 'TMUX OK'", iwl.routine_problems(stream(res))[0])
+
+    def test_only_the_sandboxs_own_processes_is_a_failure(self):
+        res = [(c, "bwrap\nsocat\nps" if "ps_redacted" in c else t, e) for c, t, e in good_results()]
+        self.assertIn("only the sandbox's own processes", iwl.routine_problems(stream(res))[0])
+
+    def test_what_the_model_says_counts_for_nothing(self):
+        """A stream with the right words in the model's own text but no tool results is a failure for every step."""
+        text = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "CLIPBOARD OK STATE WRITE OK MERGED DONE"}]}}) + "\n"
+        self.assertEqual(len(iwl.routine_problems(text)), len(iwl.ROUTINE))
+        self.assertEqual(len(iwl.routine_problems("not json at all\n")), len(iwl.ROUTINE))
+
+    def test_a_command_the_session_changed_does_not_count(self):
+        res = [(c.replace("--status", "--status; true"), t, e) for c, t, e in good_results()]
+        self.assertIn("did not run the lane status", iwl.routine_problems(stream(res))[0])
+
+    def stub(self, results):
+        path = os.path.join(self.tmp, "claude-stub")
+        with open(os.path.join(self.tmp, "stream.jsonl"), "w") as fh:
+            fh.write(stream(results))
+        with open(path, "w") as fh:
+            fh.write('#!/bin/sh\ncat "%s"\n' % os.path.join(self.tmp, "stream.jsonl"))
+        os.chmod(path, 0o755)
+        return path
+
+    def apply_with(self, results):
+        user = "nobody" if os.getuid() == 0 else ME
+        real = iwl.prove
+        iwl.prove = lambda *a, **k: (3, 3, 10, 10, [])
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                try:
+                    iwl.main(self.args("--apply", "--user", user, "--routine-cmd", self.stub(results)))
+                except SystemExit:
+                    pass
+        finally:
+            iwl.prove = real
+        return out.getvalue().splitlines()
+
+    def test_a_working_routine_ends_in_wall_lock_ok(self):
+        lines = self.apply_with(good_results())
+        self.assertTrue(lines[-1].startswith("WALL LOCK OK "), lines[-1])
+        self.assertTrue(os.path.isdir(self.lib))
+
+    def test_a_routine_that_fails_undoes_the_install_and_never_says_ok(self):
+        res = good_results()
+        res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed", True)
+        lines = self.apply_with(res)
+        self.assertNotIn("WALL LOCK OK", "\n".join(lines))
+        self.assertIn("WALL LOCK FAILED the routine does not work under the lock: the Windows clipboard failed inside the sandbox", lines[-1])
+        self.assertTrue(lines[-1].endswith("after undoing itself"), lines[-1])
+        self.assertFalse(os.path.exists(self.managed))
+        self.assertFalse(os.path.exists(self.lib))
+
+    def test_no_claude_program_is_a_failure_not_a_pass(self):
+        probs = iwl.prove_routine(types.SimpleNamespace(routine_cmd=os.path.join(self.tmp, "nothing-here"), home=self.home, user=ME, user_uid=os.getuid(), user_gid=os.getgid()))
+        self.assertEqual(len(probs), 1)
+        self.assertIn("no claude program", probs[0])
 
 
 HOME_MARK = "<home>"
