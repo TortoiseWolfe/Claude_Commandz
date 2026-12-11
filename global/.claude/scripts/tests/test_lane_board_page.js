@@ -944,3 +944,63 @@ test("32. a card carries every link its work needs as labelled chips; a step for
   assert(bk.indexOf(bk.find(k => /^line/.test(k))) < bk.indexOf(bk.find(k => /links/.test(k))), "another card shows its links after its line: " + bk.join(","));
   assert.strictEqual(beta.querySelectorAll(".links a")[0].textContent, "PR 9");
 });
+
+// ---------------------------------------------------------------- the check-engine light (Jonathan, 11 Dec 2026)
+test("33. a BLOCKED lane with a window flashes a lamp on its card and in the header; the lamp goes out with the BLOCKED word", async () => {
+  const p = await openPage([blocked("beta", 600), working("real-1")]);
+  const tile = p.tile("#b-blocked", "beta");
+  const lamp = tile.querySelector(".lamp");
+  assert(lamp && lamp.className.includes("lamp-lit"), "a lit lamp on the card: " + tile.outerHTML.slice(0, 300));
+  assert(/BLOCKED/.test(lamp.textContent), "the lamp says so in words, not colour alone");
+  assert(!p.tile("#b-working", "real-1") || !p.tile("#b-working", "real-1").querySelector(".lamp"), "no lamp on a lane that is not blocked");
+  const head = p.doc.getElementById("engine");
+  assert(head.className.includes("lit"), "the header light is lit: " + head.className);
+  assert.strictEqual(p.text("engine-n"), "1");
+  assert(/1 blocked/.test(p.doc.title) || /\(1 blocked\)/.test(p.doc.title || p.w.document.title || ""), "the tab title carries the count");
+  // line 1 stops being BLOCKED: the lamp and the header light go out
+  p.setData([Object.assign(blocked("beta", 600), {report_line1: "QUEUE EMPTY | done", group: "idle"}), working("real-1")]);
+  await p.timer();
+  const after = p.doc.querySelectorAll(".tile").find(t => t.dataset.key === "beta");
+  assert(!after || !after.querySelector(".lamp"), "the card's lamp is gone");
+  assert(p.doc.getElementById("engine").className.includes("off"), "the header light is dark");
+  assert.strictEqual(p.text("engine-n"), "0");
+});
+
+test("34. a BLOCKED lane with no window shows a dim lamp, not a flashing one; a busy lane with an old BLOCKED line 1 still flashes", async () => {
+  const noWin = Object.assign(blocked("coop-deck-weekly-1208", 600), {state: "no window"});
+  const p = await openPage([noWin]);
+  const lamp = p.tile("#b-blocked", "coop-deck-weekly-1208").querySelector(".lamp");
+  assert(lamp.className.includes("lamp-dim") && !lamp.className.includes("lamp-lit"), lamp.className);
+  assert(/blocked, no window/.test(lamp.textContent), lamp.textContent);
+  assert(p.doc.getElementById("engine").className.includes("dim"), "the header light is dim, not flashing");
+  const stale = Object.assign(lane("busy-1", "working", "BLOCKED | an old line", 600), {state: "working"});
+  const q = await openPage([stale]);
+  const t = q.doc.querySelectorAll(".tile").find(x => x.dataset.key === "busy-1");
+  assert(t.querySelector(".lamp-lit"), "the lamp follows line 1: a working lane with BLOCKED on line 1 flashes");
+  // older than a week is history, not a request
+  const old = await openPage([blocked("ancient", 9 * 86400)]);
+  assert(!old.doc.querySelectorAll(".tile").some(x => x.querySelector(".lamp")), "no lamp on a BLOCKED line over 7 days old");
+});
+
+test("35. client and co-op lanes sort first among the blocked ones, and the header counts them", async () => {
+  const rows = [blocked("zzz-internal", 5000), Object.assign(blocked("coop-mine", 100), {repo: "CD"}), blocked("aaa-internal", 9000)];
+  const p = await openPage(rows);
+  const order = p.doc.querySelectorAll("#b-blocked .tile").map(t => t.dataset.key);
+  assert.strictEqual(order[0], "coop-mine", order.join(","));
+  assert(/1 client/.test(p.text("engine-t")), p.text("engine-t"));
+});
+
+test("36. the flash is under 3 a second and a steady red under prefers-reduced-motion", () => {
+  const css = fs.readFileSync(path.join(SITE, "board.css"), "utf8");
+  const kf = /@keyframes check-engine\{([^}]*\{[^}]*\})*[^}]*\}/.exec(css);
+  assert(kf, "the check-engine keyframes exist");
+  const anim = /\.lamp-lit i\{animation:check-engine ([\d.]+)s/.exec(css);
+  assert(anim, "the lamp uses the keyframes");
+  const flashesPerSecond = 1 / Number(anim[1]);
+  assert(flashesPerSecond < 3, "flashes per second " + flashesPerSecond);
+  const header = /\.engine\.lit \.bulb\{animation:check-engine ([\d.]+)s/.exec(css);
+  assert(header && 1 / Number(header[1]) < 3, "the header light flashes under 3 a second");
+  const reduced = /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.lamp-lit i[^}]*animation:none/.exec(css);
+  assert(reduced, "reduced motion turns the flash off and the lamp stays a lit, steady red");
+  assert(/\.lamp i,\.engine \.bulb\{[^}]*background:#ff2a2f/.test(css), "the lit bulb is red");
+});

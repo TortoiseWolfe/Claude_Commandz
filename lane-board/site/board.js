@@ -127,6 +127,54 @@ function classify(row) {
   return ["idle", "no live window and no finished report"];
 }
 
+// ---- the check-engine light ----
+// Jonathan, 11 Dec 2026: "if something is blocked on the board it should be flashing like a check engine light". A lane whose report.md
+// line 1 starts BLOCKED (and is not closed, ended or older than BLOCKED_DAYS) shows a lamp on its card and is counted in the header.
+// The lamp flashes (about 0.8 a second, under the WCAG 2.3.1 limit of 3) while the lane has a live window; with no window nobody can
+// act on it from there, so it is a dim lamp that says so. Under prefers-reduced-motion the lit lamp is steady red.
+const CLIENT_LANE = /^(coop|cd|he|harmonic|eduity)(-|$)/i;
+const CLIENT_REPO = /^(CD|harmonic-egg|Chattanooga-Digital|Eduity|cd-.+)$/i;
+function isClient(row) { return CLIENT_LANE.test(row.name || "") || CLIENT_REPO.test(row.repo || ""); }
+// a Claude lane has a window unless its index state says stopped or no window; a headless run has one only while its process works
+function hasWindow(row) {
+  if (HEADLESS_ENGINES.includes(row.engine)) return row.state === "working";
+  return row.state !== "stopped" && row.state !== "no window";
+}
+// "lit", "dim" or "" for a lane the page has placed in state (blocked, working or ready; a closed, ended or old one is idle: no lamp)
+function lampFor(row, state) {
+  if (firstWord(row.report_line1) !== "BLOCKED") return "";
+  if (state !== "blocked" && state !== "working" && state !== "ready") return "";
+  return hasWindow(row) ? "lit" : "dim";
+}
+function lampNode(kind) {
+  const d = el("div", "lamp lamp-" + kind);
+  const bulb = el("i");
+  bulb.setAttribute("aria-hidden", "true");
+  d.append(bulb, el("span", null, kind === "lit" ? "BLOCKED" : "blocked, no window"));
+  return d;
+}
+function renderEngine(entries) {
+  const lit = [], dim = [];
+  for (const [row, state] of entries) {
+    const kind = lampFor(row, state);
+    if (kind === "lit") lit.push(row); else if (kind === "dim") dim.push(row);
+  }
+  const client = lit.filter(isClient).length;
+  const node = document.getElementById("engine");
+  const kind = lit.length ? "lit" : dim.length ? "dim" : "off";
+  node.className = "engine " + kind;
+  setText(document.getElementById("engine-n"), String(lit.length || dim.length));
+  let words = "nothing blocked";
+  if (lit.length) {
+    words = (lit.length === 1 ? "lane blocked" : "lanes blocked") + (client ? " · " + client + " client or co-op" : "") + (dim.length ? " · " + dim.length + " more with no window" : "");
+  } else if (dim.length) {
+    words = (dim.length === 1 ? "lane blocked, no window" : "lanes blocked, no window");
+  }
+  setText(document.getElementById("engine-t"), words);
+  node.setAttribute("aria-label", "Check engine light: " + (lit.length || dim.length) + " " + words + ". Opens the Blocked list.");
+  document.title = (lit.length ? "(" + lit.length + " blocked) " : "") + "Lane board";
+}
+
 function cut(line, max) {
   const text = (line || "no report line").replace(/\s+/g, " ").trim();
   return text.length > max ? text.slice(0, max - 1) + "…" : text;
@@ -208,7 +256,10 @@ function tile(row, state, asked) {
   if (reportLink) { const a = el("a", null, row.name); a.href = reportLink.href; a.target = "_blank"; a.rel = "noopener noreferrer"; nameEl.append(a); }
   else nameEl.textContent = row.name;
   top.append(nameEl, el("span", "badge", LABELS[state]));
-  t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
+  t.append(top);
+  const lamp = lampFor(row, state);
+  if (lamp) { t.classList.add("lamp-" + lamp); t.append(lampNode(lamp)); }
+  t.append(el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
   for (const item of asked || []) t.append(askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
@@ -807,6 +858,8 @@ function countCard(key, n, sub, alarm) {
   return b;
 }
 
+document.getElementById("engine").addEventListener("click", () => openSection("blocked"));
+
 function openSection(key) {
   const d = document.getElementById("d-" + key);
   if (!d) return;
@@ -855,6 +908,7 @@ function render(model) {
   past.sort(newest);
   by.blocked.sort((a, b) => newest(b, a));   // blocked: oldest first, the longest-waiting at the top
 
+  renderEngine([...by.blocked.map(([r]) => [r, "blocked"]), ...by.working.map(([r]) => [r, "working"]), ...by.ready.map(([r]) => [r, "ready"])]);
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
   reconcile(document.getElementById("counts"), [
@@ -907,10 +961,12 @@ function render(model) {
     groups.get(why).push(row);
   }
   const oldestOf = rows => Math.max(...rows.map(ageDays));
-  const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || oldestOf(b[1]) - oldestOf(a[1]));
+  // client and co-op lanes first (Jonathan, 11 Dec 2026): a group that holds one goes to the top, and inside a group they lead
+  const hasClient = rows => rows.some(isClient) ? 1 : 0;
+  const ordered = [...groups.entries()].sort((a, b) => hasClient(b[1]) - hasClient(a[1]) || b[1].length - a[1].length || oldestOf(b[1]) - oldestOf(a[1]));
   const blockedGroups = [];
   ordered.forEach(([why, rows], i) => {
-    rows.sort((a, b) => ageDays(b) - ageDays(a));
+    rows.sort((a, b) => (isClient(b) ? 1 : 0) - (isClient(a) ? 1 : 0) || ageDays(b) - ageDays(a));
     const g = keyed(el("div", "group"), "g:" + why);
     const h = el("h3");
     if (i === 0) h.append(el("span", "start", "Start here"));
