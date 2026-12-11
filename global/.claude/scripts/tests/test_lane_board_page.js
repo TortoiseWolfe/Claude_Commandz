@@ -235,15 +235,18 @@ async function until(cond, what) {
   assert.fail("never happened: " + what);
 }
 
-async function openPage(lanes, next, extra) {
+async function openPage(lanes, next, extra, searchItems) {
   const world = makeWorld();
   const doc = world.parse(HTML);
   const p = {files: {}, fetches: 0, reloads: 0, timer: null, doc, world, Event: world.Event, MouseEvent: world.MouseEvent};
-  p.setData = (l, n, more) => {
+  p.searchItems = [];
+  p.setData = (l, n, more, searchItems) => {
+    if (searchItems !== undefined) p.searchItems = searchItems;
     p.files = {
       "data/model.json": JSON.stringify(Object.assign({machine: "TEST", built_at: NOW, checked_at: NOW, lanes: l, cards: [], gauges: {}}, more || {})),
       "data/next.json": JSON.stringify({lanes: n || {}}),
       "data/about.json": JSON.stringify({lanes: {}}),
+      "data/search.json": JSON.stringify(p.searchItems),
     };
   };
   p.goodFetch = async url => {
@@ -252,7 +255,7 @@ async function openPage(lanes, next, extra) {
     if (!(key in p.files)) return {ok: false, status: 404, text: async () => ""};
     return {ok: true, status: 200, text: async () => p.files[key]};
   };
-  p.setData(lanes, next, extra);
+  p.setData(lanes, next, extra, searchItems);
   const sb = {
     console, URL, AbortController, setTimeout, clearTimeout,
     document: doc, fetch: p.goodFetch,
@@ -768,6 +771,97 @@ test("30. a column shows five tickets and a button for the rest; the button show
   const bad = await openPage([working("real-1")], {}, gaugeModel({}, {tickets: [{id: "x", source: "s", ref: "#9", title: "made-up", url: "javascript:alert(1)", flag: "P2", ready: true, waiting_on: "", age_days: 1, due: "", due_in: null, why: ""}]}));
   assert.strictEqual(bad.doc.querySelector("#flags .ticket .t-title").tagName, "SPAN", "a non-https address is not a link");
   assert.strictEqual(p.doc.querySelector('#flags [data-key="f:P0"] a.t-title').href, "https://example.test/1");
+});
+
+const searchFixtures = [
+  {source: "GitHub issues", title: "RescueDogs issue fixture", detail: "RaisedPaws", url: "https://example.test/rescuedogs/issue", tip: "RescueDogs issue tooltip"},
+  {source: "Lanes", title: "rp-weekly", detail: "RescueDogs · Raised Paws weekly issue review", url: "https://example.test/lanes/rp-weekly", tip: "rp-weekly lane tooltip"},
+  {source: "Co-op Deck", title: "Raised Paws card fixture", detail: "Waiting on a person", url: "https://example.test/deck/card/7", tip: "Deck card tooltip"},
+  {source: "Hub list", title: "Unrelated fixture", detail: "No matching words", url: "", tip: "Unrelated tooltip"},
+];
+
+function searchBox(p) { return p.doc.querySelector('input[type="search"]') || p.doc.getElementById("search"); }
+function searchFor(p, text) {
+  const input = searchBox(p);
+  assert(input, "the page has a search input");
+  input.value = text;
+  input.dispatchEvent(new p.Event("input", {bubbles: true}));
+  return p.doc.getElementById("search-results");
+}
+
+test("30a. search normalizes case, spaces and dashes, groups results by source and links every safe URL", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel(), searchFixtures);
+  let results = searchFor(p, "rescuedogs");
+  assert(results, "search results are under #search-results");
+  const issue = results.querySelector('a[href="https://example.test/rescuedogs/issue"]');
+  const lane = results.querySelector('a[href="https://example.test/lanes/rp-weekly"]');
+  assert(issue && /RescueDogs issue fixture/.test(issue.textContent), "the matching RescueDogs issue is a link");
+  assert(lane && /rp-weekly/.test(lane.textContent), "the matching rp-weekly lane is a link");
+  const groups = results.querySelectorAll(".search-group");
+  assert(groups.length >= 2, "results are split into source groups");
+  const groupFor = link => groups.find(group => group.querySelectorAll("a").includes(link));
+  const issueGroup = groupFor(issue), laneGroup = groupFor(lane);
+  assert(issueGroup && /GitHub issues/.test(issueGroup.textContent), "the issue is in its GitHub issues group");
+  assert(laneGroup && /Lanes/.test(laneGroup.textContent), "the lane is in its Lanes group");
+  assert.notStrictEqual(issueGroup, laneGroup, "different sources have separate groups");
+  const normalize = value => String(value).toLowerCase().replace(/[\s-]+/g, "");
+  const matching = (query, item) => normalize([item.source, item.title, item.detail].join(" ")).includes(normalize(query));
+  for (const item of searchFixtures.filter(x => x.url && x.url.startsWith("https://") && matching("rescuedogs", x))) {
+    assert(results.querySelector('a[href="' + item.url + '"]'), "safe URL is linked: " + item.title);
+  }
+
+  results = searchFor(p, "raised paws");
+  assert(results.querySelector('a[href="https://example.test/rescuedogs/issue"]'), "space-normalized Raised Paws finds the RaisedPaws issue");
+  assert(results.querySelector('a[href="https://example.test/lanes/rp-weekly"]'), "space-normalized Raised Paws finds the rp-weekly lane");
+  for (const item of searchFixtures.filter(x => x.url && x.url.startsWith("https://") && matching("raised paws", x))) {
+    assert(results.querySelector('a[href="' + item.url + '"]'), "safe URL is linked: " + item.title);
+  }
+  results = searchFor(p, "RAISED-PAWS");
+  assert(results.querySelector('a[href="https://example.test/rescuedogs/issue"]'), "dash- and case-normalized search finds the RaisedPaws issue");
+  assert(results.querySelector('a[href="https://example.test/lanes/rp-weekly"]'), "dash- and case-normalized search finds the rp-weekly lane");
+
+  results = searchFor(p, "no-such-queue-item");
+  assert.strictEqual(results.querySelectorAll("a").length, 0, "a nonmatching query has no result links");
+});
+
+test("30b. tickets, source cards, gauges, Needs you rows and search results show their tip text on focus", async () => {
+  const model = gaugeModel({console: {ok: true, status_word: "ok", as_of: NOW - 60, stale: false, tip: "Console gauge tooltip"}}, {
+    sources: [
+      {key: "deck", name: "Co-op Deck", count: 1, as_of: NOW - 60, age_limit_s: 10800, what: "cards", url: "https://example.test/deck", tip: "Deck source tooltip"},
+    ],
+    tickets: [
+      {id: "deck-2-7", source: "deck", ref: "card 7", title: "Raised Paws ticket fixture", url: "https://example.test/deck/card/7", flag: "P1", ready: false, waiting_on: "Jonathan", age_days: 1, due: "", due_in: null, why: "waiting", tip: "Ticket tooltip"},
+    ],
+    counts: {P0: {all: 0, ready: 0}, P1: {all: 1, ready: 0}, P2: {all: 0, ready: 0}, P3: {all: 0, ready: 0}, P4: {all: 0, ready: 0}},
+    tickets_total: 1,
+  });
+  const needs = [{n: 1, text: "Choose the sample finding", url: "https://example.test/rescuedogs/issue", tip: "Needs you tooltip"}];
+  const p = await openPage([working("real-1")], {}, Object.assign({}, model, {needs}), searchFixtures);
+  const targetTip = (node, expected) => {
+    assert(node, "tooltip target exists: " + expected);
+    node.dispatchEvent(new p.Event("focusin", {bubbles: true}));
+    assert(!p.doc.getElementById("tip").hidden, "focus shows the tooltip for " + expected);
+    assert(p.text("tip").includes(expected), "tooltip contains " + expected + ": " + p.text("tip"));
+  };
+  const ticket = p.doc.querySelector("#flags .ticket");
+  assert(ticket.querySelector('a[href="https://example.test/deck/card/7"]'), "the ticket's safe source URL is linked");
+  targetTip(ticket, "Ticket tooltip");
+
+  const source = p.doc.querySelector("#sources .source");
+  const sourceLink = source.tagName === "A" ? source : source.querySelector("a");
+  assert(sourceLink && sourceLink.href === "https://example.test/deck", "the safe source-card URL is linked");
+  targetTip(source, "Deck source tooltip");
+
+  const consoleGauge = p.doc.querySelector('#gauges [data-key="console-key"]');
+  targetTip(consoleGauge, "Console gauge tooltip");
+
+  const need = p.doc.querySelector("#needs .need-handoff");
+  assert(need.querySelector('a[href="https://example.test/rescuedogs/issue"]'), "the Needs you source URL is linked");
+  targetTip(need, "Needs you tooltip");
+
+  searchFor(p, "rescuedogs");
+  const result = p.doc.querySelector('#search-results a[href="https://example.test/rescuedogs/issue"]');
+  targetTip(result, "RescueDogs issue tooltip");
 });
 
 test("31. a refresh with the same intake redraws nothing, and the intake band is hidden when the model has none", async () => {

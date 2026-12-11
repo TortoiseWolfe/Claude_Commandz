@@ -23,6 +23,10 @@
   <div id="updated">loading…</div>
 </header>
 <div id="stopped" hidden>The board data may be out of date.</div>
+<section id="search-wrap" aria-label="Search all incoming work">
+  <input type="search" id="search" placeholder="Search every open card, issue, deadline, hub note and lane (rescue dogs, raised paws, base44…)" aria-label="Search all incoming work" autocomplete="off">
+  <div id="search-results" aria-live="polite"></div>
+</section>
 <section id="intake" aria-label="Waiting work, the factory's input">
   <h2 class="stage"><b>In</b><span>waiting work as job tickets, sorted by flag, then date, then age</span></h2>
   <div id="opening" class="opening" role="status"></div>

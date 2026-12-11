@@ -102,6 +102,66 @@ def issues_for(repo, now_ts, cache, full=False, runner=None):
     return None, None
 
 
+# ---------------------------------------------------------------- tooltips and links
+# Every item the page draws carries a `tip`: its first line says what it is, the lines under it are the detail. The page holds no logic of its own.
+TIP_KEPT = 700
+
+
+def make_tip(first, lines=()):
+    parts = [" ".join(str(first or "").split())] + [" ".join(str(x).split()) for x in lines if x and str(x).strip()]
+    return "\n".join(parts)[:TIP_KEPT]
+
+
+def due_text(due):
+    """An aware datetime -> 'Fri 11 Dec, 5:00 PM ET' (Eastern, 12-hour)."""
+    import deadlines as dl
+    d = due.astimezone(dl.ET)
+    return "%s %d %s, %d:%02d %s ET" % (d.strftime("%a"), d.day, d.strftime("%b"), d.hour % 12 or 12, d.minute, "AM" if d.hour < 12 else "PM")
+
+
+def due_rel(due, now_ts):
+    """'in 10 h', 'in 3 d', '2 h late', '1 d late'."""
+    secs = due.timestamp() - now_ts
+    mag = abs(secs)
+    num = "%d h" % max(1, round(mag / 3600)) if mag < 2 * 86400 and mag >= 3600 else ("%d min" % max(1, round(mag / 60)) if mag < 3600 else "%d d" % round(mag / 86400))
+    return "in " + num if secs >= 0 else num + " late"
+
+
+def deck_template():
+    """The Deck card address with {board} and {id}, from the same file the lane cards use; empty when there is none."""
+    import lane_board_about as about
+    try:
+        return about.deck_template()
+    except Exception:  # noqa: BLE001 - a missing template only means no links
+        return ""
+
+
+def deck_url(template, board, card):
+    if not template or board in (None, "") or card in (None, ""):
+        return ""
+    return template.replace("{board}", str(board)).replace("{id}", str(card))
+
+
+def deck_board_url(template, board):
+    """The board page: the card address up to /card/."""
+    if not template or board in (None, ""):
+        return ""
+    return template.split("/card/")[0].replace("{board}", str(board))
+
+
+def source_link(text, repo=""):
+    """The first https address in free text: an https URL, a Gmail message or draft id turned into a mail link, or owner/repo#N turned into its GitHub issue."""
+    import deadlines as dl
+    import lane_board_about as about
+    for seg in about.linkify(text or "", repo=repo):
+        if len(seg) == 2 and str(seg[1]).startswith("https://"):
+            return seg[1]
+    m = dl.ISSUE_REF_RX.search(text or "")
+    if m:
+        return "https://github.com/%s/%s/issues/%s" % (m.group("owner") or "TortoiseWolfe", m.group("repo"), m.group("number"))
+    return ""
+
+
 # ---------------------------------------------------------------- the rule
 
 def _day(text):
@@ -152,7 +212,7 @@ def flag_for(client, p0, due_in, waiting, soon_days):
     return "P3" if waiting else "P2"
 
 
-def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, now_ts, waiting_extra="", why_extra=""):
+def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, now_ts, waiting_extra="", why_extra="", extra=None, tip_lines=()):
     soon = rules.get("soon_days", 7)
     due = _day(due_day) if due_day else None
     due_in = (due - _today(now_ts)).days if due else None
@@ -168,9 +228,14 @@ def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, n
         why = "waiting on " + who
     else:
         why = why_extra or "ready to start"
-    return {"id": key, "source": source, "ref": ref, "title": title, "url": url, "flag": flag,
-            "ready": not who, "waiting_on": who, "age_days": age, "due": due.isoformat() if due else "",
-            "due_in": due_in, "why": why}
+    t = {"id": key, "source": source, "ref": ref, "title": title, "url": url, "flag": flag,
+         "ready": not who, "waiting_on": who, "age_days": age, "due": due.isoformat() if due else "",
+         "due_in": due_in, "why": why}
+    if extra:
+        t.update(extra)
+    t["tip"] = make_tip(title, ["%s: %s" % (flag, rules.get("flags", {}).get(flag, "")) if rules.get("flags", {}).get(flag) else flag,
+                                why + (" · waiting %d d" % age if isinstance(age, int) else "")] + [x for x in tip_lines if x])
+    return t
 
 
 def issue_tickets(source, issues, now_ts, rules):
@@ -180,26 +245,35 @@ def issue_tickets(source, issues, now_ts, rules):
         labels = [str(l) for l in it.get("labels", []) if isinstance(l, str)]
         out.append(_ticket("%s-%d" % (source["key"], it["number"]), source["key"], "#%d" % it["number"],
                            hd.plain_title(str(it.get("title", "")), TITLE_KEPT), it.get("url", ""),
-                           bool(source.get("client")), labels, "", _age_days(it.get("created_at"), now_ts), rules, now_ts))
+                           bool(source.get("client")), labels, "", _age_days(it.get("created_at"), now_ts), rules, now_ts,
+                           tip_lines=["%s issue #%d" % (source.get("name", ""), it["number"]),
+                                      ("Labels: " + ", ".join(labels[:8])) if labels else "", "Opens the issue on GitHub"]))
     return out
 
 
-def card_tickets(source, cards, now_ts, rules):
-    """Deck cards that no lane is working and that are not completed. A card in a Waiting stack waits on a person."""
+def card_tickets(source, cards, now_ts, rules, deck=None):
+    """Deck cards that no lane is working and that are not completed. A card in a Waiting stack waits on a person. Number, title, board and link only: never a description."""
+    deck = deck_template() if deck is None else deck
     out = []
     for c in cards:
         if c.get("lanes") or "complet" in str(c.get("stack", "")).lower():
             continue
         waiting = "someone else (Waiting stack)" if c.get("waiting_stack") else ""
+        url = deck_url(deck, c.get("board"), c.get("id"))
         out.append(_ticket("%s-%s-%s" % (source["key"], c.get("board"), c.get("id")), source["key"], "card %s" % c.get("id"),
-                           c.get("title", ""), "", bool(source.get("client")), [], c.get("due", ""),
+                           c.get("title", ""), url, bool(source.get("client")), [], c.get("due", ""),
                            _age_days(c.get("changed"), now_ts), rules, now_ts, waiting_extra=waiting,
-                           why_extra="in " + str(c.get("stack") or "the Deck")))
+                           why_extra="in " + str(c.get("stack") or "the Deck"),
+                           tip_lines=["Co-op Deck board %s, card %s" % (c.get("board"), c.get("id")),
+                                      ("Stack: " + str(c.get("stack"))) if c.get("stack") else "",
+                                      ("Due " + str(c.get("due"))) if c.get("due") else "",
+                                      "Click to open the card in the Deck" if url else ""]))
     return out
 
 
 def deadline_tickets(source, rows, now_ts, rules):
-    """Open dated work from hub/deadlines.tsv inside the show window (14 days ahead, any days late). kind client counts as client work."""
+    """Open dated work from hub/deadlines.tsv inside the show window (14 days ahead, any days late). kind client counts as client work.
+    Each ticket keeps the full due time (due_at, due_text, due_rel), the owner, the next step and the source, and links to the source when it is a link."""
     hd = _hd()
     if not isinstance(rows, list):
         return []
@@ -211,9 +285,21 @@ def deadline_tickets(source, rows, now_ts, rules):
         due = _day(r["due"])
         if due is None or (due - _today(now_ts)).days > 14:
             continue
+        aware = r.get("_due")
+        owner = hd.plain_title(str(r.get("owner", "")), 40)
+        step = hd.plain_title(str(r.get("next_step", "")), 220)
+        src = hd.plain_title(str(r.get("source", "")), 160)
+        when = due_text(aware) if aware else str(r["due"])
+        rel = due_rel(aware, now_ts) if aware else ""
+        extra = {"due_at": aware.isoformat() if aware else "", "due_text": when, "due_rel": rel, "owner": owner,
+                 "next_step": step, "source_text": src, "item_id": str(r.get("id", ""))}
+        url = source_link(src + " " + step)
         out.append(_ticket("%s-%s" % (source["key"], r.get("id")), source["key"], str(r.get("kind", "")),
-                           hd.plain_title(str(r.get("name", "")), TITLE_KEPT), "",
-                           str(r.get("kind", "")) in client_kinds, [], r["due"], None, rules, now_ts))
+                           hd.plain_title(str(r.get("name", "")), TITLE_KEPT), url,
+                           str(r.get("kind", "")) in client_kinds, [], r["due"], None, rules, now_ts, extra=extra,
+                           tip_lines=["Due " + when + (" (" + rel + ")" if rel else ""), ("Owner: " + owner) if owner else "",
+                                      ("Next: " + step) if step else "", ("Source: " + src) if src else "",
+                                      "Id: " + str(r.get("id", "")), "Click to open the source" if url else ""]))
     return out
 
 
@@ -252,26 +338,38 @@ def start_list(intake_block):
                           intake_block.get("working", 0))
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes):
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None):
     """issue_lists: {source key: (issues or None, as_of)}. -> the model's intake block."""
     sources, tickets = [], []
     working = sum(1 for l in lanes if l.get("group") == "working")
+    deck = deck_template() if deck is None else deck
     for src in rules.get("sources", []):
         kind, key = src.get("kind"), src.get("key")
         if kind == "issues":
             issues, as_of = issue_lists.get(key, (None, None))
             mine = issue_tickets(src, issues, now_ts, rules) if issues is not None else []
+            repo = src.get("repo", "")
             sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
-                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues"})
+                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues",
+                            "url": "https://github.com/%s/issues" % repo if repo else "",
+                            "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, "Click to open the issue list on GitHub"])})
         elif kind == "deck":
-            mine = card_tickets(src, cards or [], now_ts, rules)
+            mine = card_tickets(src, cards or [], now_ts, rules, deck)
             reads = [c["read_at"] for c in cards or [] if isinstance(c.get("read_at"), (int, float))]
+            boards = {}
+            for c in cards or []:
+                boards[c.get("board")] = boards.get(c.get("board"), 0) + 1
+            top_board = max(boards, key=lambda b: (boards[b], -(b or 0))) if boards else None
             sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
-                            "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards"})
+                            "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
+                            "url": deck_board_url(deck, top_board),
+                            "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
+                                                                         "Click to open the busiest board in the Deck"])})
         elif kind == "deadlines":
             mine = deadline_tickets(src, deadline_rows, now_ts, rules)
             sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
-                            "age_limit_s": 24 * 3600, "client": False, "what": "dated items"})
+                            "age_limit_s": 24 * 3600, "client": False, "what": "dated items", "url": "",
+                            "tip": make_tip(src["name"] + ": dated items in the next 14 days", ["From hub/deadlines.tsv", "Click to list every dated item in the search"])})
         else:
             continue
         tickets.extend(mine)
@@ -294,7 +392,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes):
             "tickets": kept, "tickets_total": len(tickets), "next_jobs": next_job_lines(tickets, slots, working)}
 
 
-def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None):
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None):
     rules = rules or load_rules(problems=problems)
     issue_lists = {}
     for src in rules.get("sources", []):
@@ -307,7 +405,7 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
         import deadlines as dl
         rows = dl.read_deadlines(deadlines_path)
-    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes)
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck)
 
 
 def main(argv=None):

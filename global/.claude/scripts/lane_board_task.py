@@ -102,7 +102,7 @@ def refresh():
 
 
 def add_next(web):
-    """Write next.json (what moves each blocked lane forward) beside model.json. The page works without it, so a failure here is only reported."""
+    """Write next.json (what moves each blocked lane forward), about.json and search.json (every open item, for the search box) beside model.json. The page works without it, so a failure here is only reported."""
     import importlib.util
 
     def load(name):
@@ -115,7 +115,8 @@ def add_next(web):
         return mod
 
     for name, args in (("lane_board_next", lambda m: m.write(web / "model.json", web / "next.json", home())),
-                       ("lane_board_about", lambda m: m.write(web / "model.json", web, home()))):
+                       ("lane_board_about", lambda m: m.write(web / "model.json", web, home())),
+                       ("lane_board_search", lambda m: m.write(web / "model.json", web))):   # after about: it links the lane reports about copied
         try:
             mod = load(name)
             if mod:
