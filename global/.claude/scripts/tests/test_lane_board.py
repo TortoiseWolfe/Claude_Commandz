@@ -385,6 +385,48 @@ class LaneBoardTests(unittest.TestCase):
             lane_board.run_spend(full=True)
             self.assertNotIn("--no-ingest", run.call_args.args[0])
 
+    def _add_windowless_lane(self, name, report_line, age_days=0):
+        """An index row for a Claude lane that has no tmux window at all."""
+        folder = self.fx["lanes"] / f"2026-12-07-{name}"
+        folder.mkdir()
+        (folder / "prompt.md").write_text("Work on a made-up card\n")
+        report = folder / "report.md"
+        report.write_text(report_line + "\n")
+        stamp = self.fx["now"] - age_days * 86400
+        os.utime(report, (stamp, stamp))
+        row = ["2026-12-07", name, str(self.fx["repo"]), "sonnet", "subscription", str(folder / "prompt.md"),
+               str(report), "-", str(self.fx["now"] - 3600), "high", "off", "120", "-", "-", "-"]
+        index = self.fx["lanes"] / "index.tsv"
+        index.write_text(index.read_text() + "\t".join(row) + "\n")
+
+    def test_a_blocked_lane_with_no_window_is_on_the_board_as_failed_and_other_windowless_lanes_stay_off(self):
+        # 11 Dec 2026: coop-deck-weekly-1208 and coop-stalled were BLOCKED, had no tmux window and were missing from the board
+        self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | made-up thing it waits for")
+        self._add_windowless_lane("nowin-done", "DONE 9:00 AM | made-up")
+        self._add_windowless_lane("nowin-old", "BLOCKED 9:00 AM | made-up", age_days=9)
+        rows = {r["name"]: r for r in self.lanes()}
+        self.assertIn("nowin-blocked", rows)
+        self.assertEqual((rows["nowin-blocked"]["state"], rows["nowin-blocked"]["group"]), ("no window", "failed"))
+        self.assertTrue(rows["nowin-blocked"]["report_line1"].startswith("BLOCKED"))
+        self.assertNotIn("nowin-done", rows, "a finished lane with no window is history, not on the board")
+        self.assertNotIn("nowin-old", rows, "a BLOCKED line over 7 days old is history")
+
+    def test_a_tick_puts_the_new_model_where_the_page_reads_it(self):
+        # 11 Dec 2026: the page showed a 2:16 PM BLOCKED for a lane whose report said QUEUE EMPTY from 2:36 PM, because only the
+        # 5-minute task copied the model into web/ and a report-change tick wrote it nowhere the page looks
+        out = self.fx["state"] / "lane-board"
+        web = out / "web"
+        web.mkdir(parents=True)
+        (web / "model.json").write_text("{}")
+        lane_board.tick(out, full=True, now=self.fx["now"])
+        self.assertEqual((web / "model.json").read_text(), (out / "model.json").read_text())
+        self.assertEqual(oct((web / "model.json").stat().st_mode & 0o777), "0o644")
+        self.assertEqual([p.name for p in web.iterdir()], ["model.json"], "no temp file is left behind")
+        # no web/ folder: nothing is created for the page
+        other = self.fx["root"] / "elsewhere"
+        lane_board.tick(other, full=True, now=self.fx["now"])
+        self.assertFalse((other / "web").exists())
+
     def test_page_script_and_fixtures_contain_no_private_identifiers_or_tokens(self):
         files = [SCRIPTS / "lane_board.py", HERE / "test_lane_board.py",
                  HERE / "test_lane_board_flow.py", HERE / "lane_board_common.py"]

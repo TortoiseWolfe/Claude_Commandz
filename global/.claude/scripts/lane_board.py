@@ -149,6 +149,29 @@ def _line1_word(line):
     return lb.line1_reading(line or "")[0]
 
 
+BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
+
+
+def _blocked_without_window(by_name, windows, now_ts):
+    """Names of lanes with no tmux window and no headless log whose report.md line 1 starts BLOCKED and was written in the
+    last BLOCKED_DAYS days. Jonathan, 11 Dec 2026: a blocked lane with no window still shows, as a dim light. Only a lane that
+    is not already listed is looked at, and the file's age is read before its text, so the many old lanes cost one stat each."""
+    found = set()
+    for name, row in by_name.items():
+        if name in windows or _headless(row):
+            continue
+        report = row.get("report") or ""
+        if report in ("", "-"):
+            continue
+        try:
+            age = now_ts - Path(report).stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if age <= BLOCKED_DAYS * 86400 and _line1_word(lb.first_line(report)) == "BLOCKED":
+            found.add(name)
+    return found
+
+
 def _group(state, line1_word, waits_on, report_verdict, asks=None):
     """asks is what the lane's own files ask of Jonathan ('' for nothing, 'step', 'question', 'blocked'); None means not read.
     A READY lane counts as waiting on him only when asks says so: READY alone says the work is finished, not that he must act."""
@@ -443,6 +466,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         problems.append(window_problem)
     names = set(windows)
     names.update(name for name, row in by_name.items() if _headless(row))
+    names.update(_blocked_without_window(by_name, windows, now_ts))
     previous = {} if full else (cache.get("lanes") if isinstance(cache.get("lanes"), dict) else {})
     current = {}
     results = []
@@ -1101,6 +1125,23 @@ def render_html(model):
             '</body></html>')
 
 
+def _publish_model(web, text):
+    """Put the new model where the page reads it, the moment it is built. The page is served from web/ (a read-only mount of the
+    container) and used to see a new model only when the 5-minute task copied it there, so a report that changed at 2:36 PM was
+    still shown as its old BLOCKED at 2:40 PM (Jonathan, 11 Dec 2026). Only when web/ exists: a build into another folder, or
+    before the task has made it, publishes nothing. A failed copy is never fatal: the next tick or the task tries again."""
+    if not Path(web).is_dir():
+        return
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".model-", dir=str(web))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, Path(web) / "model.json")
+    except OSError:
+        pass
+
+
 def _read_cache(path):
     value = _load_json(path, {})
     return value if isinstance(value, dict) else {}
@@ -1141,7 +1182,9 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         should_write = (cache.get("model_hash") != content_hash or not isinstance(old_model, dict)
                         or not page_path.is_file()
                         or now_ts - float(cache.get("last_write", 0)) >= HTML_INTERVAL)
-        _atomic_write(model_path, json.dumps(model, ensure_ascii=False, separators=(",", ":")))
+        model_text = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        _atomic_write(model_path, model_text)
+        _publish_model(target / "web", model_text)
         if should_write:
             _atomic_write(page_path, render_html(model))
             cache["last_write"] = now_ts
