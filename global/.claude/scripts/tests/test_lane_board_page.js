@@ -357,15 +357,18 @@ test("6. a lane that finishes leaves Working: the count and the gauge follow, no
   assert.strictEqual(p.reloads, 0, "the page was not reloaded");
 });
 
-test("7. a stopped headless lane sits in Blocked, then in Past runs", async () => {
-  const stopped = (n, ageDays) => Object.assign(lane(n, "failed", "FAILED exit 1 | engine died", ageDays * 86400), {state: "stopped", engine: "copilot", stopped_since: NOW - ageDays * 86400});
-  const p = await openPage([blocked("alpha", 3600), stopped("dead-recent", 2), stopped("dead-old", 20), working("real-1")]);
-  const dr = p.tile("#b-blocked", "dead-recent");
-  assert(dr, "the recently stopped lane is in Blocked");
-  assert(/stopped, no process since/.test(dr.textContent), "it says stopped, no process since: " + dr.textContent);
+test("7. a stopped headless lane: BLOCKED stays in Blocked, a FAILED one-shot run is a Past run", async () => {
+  const stopped = (n, line, ageDays) => Object.assign(lane(n, "failed", line, ageDays * 86400), {state: "stopped", engine: "copilot", stopped_since: NOW - ageDays * 86400});
+  const p = await openPage([blocked("alpha", 3600), stopped("dead-blocked", "BLOCKED | needs a key", 2), stopped("dead-failed", "FAILED exit 1 | engine died", 2),
+    stopped("dead-old", "FAILED exit 1 | engine died", 20), working("real-1")]);
+  const db = p.tile("#b-blocked", "dead-blocked");
+  assert(db, "the stopped lane whose line 1 says BLOCKED is in Blocked");
+  assert(/stopped, no process since/.test(db.textContent), "it says stopped, no process since: " + db.textContent);
+  assert.strictEqual(p.tile("#b-blocked", "dead-failed"), undefined, "a FAILED one-shot run is not in Blocked");
   assert.strictEqual(p.tile("#b-blocked", "dead-old"), undefined, "the old stopped lane is not in Blocked");
   assert(!p.doc.querySelectorAll("#b-working .tile").some(t => /dead/.test(t.dataset.key)), "no stopped lane is under Working");
-  assert(p.doc.querySelectorAll("#b-past .chip-lane").some(c => c.dataset.key === "dead-old"), "the old stopped headless run is in Past runs");
+  const past = p.doc.querySelectorAll("#b-past .chip-lane").map(c => c.dataset.key);
+  assert(past.includes("dead-failed") && past.includes("dead-old"), "both FAILED one-shot runs are in Past runs: " + past);
 });
 
 test("8. ended wins over working", async () => {
@@ -443,7 +446,7 @@ test("12. the banner says what is old and which task builds it, never the tower"
   assert(banner.hidden, "fresh data hides the banner again");
 });
 
-test("13. Done and Idle hold only lanes with a live window; finished headless runs are Past runs", async () => {
+test("13. Done holds DONE lines whatever the engine; Idle holds live windows only; a headless run with no DONE line is a Past run", async () => {
   const headless = (n, engine, st, line, age) => Object.assign(lane(n, "idle", line, age), {engine, state: st});
   const claudeDone = Object.assign(lane("live-done", "idle", "DONE | finished", 600), {state: "idle"});
   const claudeIdle = Object.assign(lane("live-idle", "idle", "", 600), {state: "idle"});
@@ -451,17 +454,17 @@ test("13. Done and Idle hold only lanes with a live window; finished headless ru
     headless("cp-1", "copilot", "done", "DONE | one-shot", 600), headless("oc-1", "opencode", "done", "DONE | one-shot", 600),
     headless("oc-2", "opencode", "exit75", "", 3 * 86400), headless("cx-1", "codex", "done", "", 600),
     headless("old-fail", "agy", "exit3", "FAILED exit 3 | model", 30 * 86400)]);
-  assert.deepStrictEqual(p.keysIn("#b-done"), ["live-done"], "Done holds only the lane with a live window: " + p.keysIn("#b-done"));
+  assert.deepStrictEqual(p.keysIn("#b-done"), ["cp-1", "live-done", "oc-1"], "Done holds every lane whose line 1 says DONE: " + p.keysIn("#b-done"));
   assert.deepStrictEqual(p.keysIn("#b-idle"), ["live-idle"], "Idle holds only the lane with a live window: " + p.keysIn("#b-idle"));
-  assert.deepStrictEqual(p.keysIn("#b-past"), ["cp-1", "cx-1", "oc-1", "oc-2", "old-fail"], "Past runs lists every finished or dead headless run: " + p.keysIn("#b-past"));
-  assert.strictEqual(p.count("done"), 1, "the Done count is the reusable ones only");
+  assert.deepStrictEqual(p.keysIn("#b-past"), ["cx-1", "oc-2", "old-fail"], "Past runs lists every headless run with no DONE line: " + p.keysIn("#b-past"));
+  assert.strictEqual(p.count("done"), 3, "the Done count is every DONE line");
   assert.strictEqual(p.count("idle"), 1, "the Idle count is the reusable ones only");
-  assert.strictEqual(p.count("past"), 5, "the past-runs count");
+  assert.strictEqual(p.count("past"), 3, "the past-runs count");
   assert(p.tile("#b-blocked", "alpha"), "a blocked lane is still a tile in Blocked");
-  const pastChip = p.doc.querySelectorAll("#b-past .chip-lane").find(c => c.dataset.key === "cp-1");
+  const pastChip = p.doc.querySelectorAll("#b-past .chip-lane").find(c => c.dataset.key === "cx-1");
   pastChip.dispatchEvent(new p.MouseEvent("mouseover", {bubbles: true, clientX: 10, clientY: 10}));
-  assert(/Past run/.test(p.text("tip")) && /cannot be picked up again/.test(p.text("tip")), "past run tooltip: " + p.text("tip"));
-  const link = p.doc.querySelectorAll("#b-done a").find(a => /Past runs \(5\)/.test(a.textContent));
+  assert(/Past run/.test(p.text("tip")) && /never wrote one/.test(p.text("tip")), "past run tooltip: " + p.text("tip"));
+  const link = p.doc.querySelectorAll("#b-done a").find(a => /Past runs \(3\)/.test(a.textContent));
   assert(link, "the Done section links to the past-runs list");
   link.dispatchEvent(new p.MouseEvent("click", {bubbles: true, cancelable: true}));
   assert(p.doc.getElementById("d-past").open, "the link opens the Past runs section");
@@ -1003,4 +1006,44 @@ test("36. the flash is under 3 a second and a steady red under prefers-reduced-m
   const reduced = /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.lamp-lit i[^}]*animation:none/.exec(css);
   assert(reduced, "reduced motion turns the flash off and the lamp stays a lit, steady red");
   assert(/\.lamp i,\.engine \.bulb\{[^}]*background:#ff2a2f/.test(css), "the lit bulb is red");
+});
+
+test("37. a card sits by the first word of its report line 1: DONE and SUPERSEDED to Done, FAILED run to Past runs, only BLOCKED in Blocked", async () => {
+  const run = (n, line, state) => Object.assign(lane(n, "failed", line, 3600), {state, engine: "opencode"});
+  const p = await openPage([
+    blocked("really-blocked", 3600),
+    run("done-but-exit1", "DONE 1:00 PM | shipped, exit code was odd", "exit1"),
+    run("superseded-run", "SUPERSEDED 2:00 PM | relaunched as another lane", "exit75"),
+    run("failed-run", "FAILED 3:00 PM | model refused", "exit3"),
+    run("no-line-run", "", "exit1"),
+    working("real-1")]);
+  assert.deepStrictEqual(p.keysIn("#b-blocked"), ["really-blocked"], "Blocked holds only the BLOCKED line: " + p.keysIn("#b-blocked"));
+  assert.deepStrictEqual(p.keysIn("#b-done"), ["done-but-exit1", "superseded-run"], "DONE and SUPERSEDED are in Done: " + p.keysIn("#b-done"));
+  assert.deepStrictEqual(p.keysIn("#b-past"), ["failed-run", "no-line-run"], "failed one-shot runs are Past runs: " + p.keysIn("#b-past"));
+  assert.strictEqual(p.count("blocked"), 1);
+  assert.strictEqual(p.count("done"), 2);
+  assert.strictEqual(p.count("past"), 2);
+});
+
+test("38. PARKED has its own group with its wake date, and does not flash", async () => {
+  const parked = (n, line) => Object.assign(lane(n, "failed", line, 3600), {state: "exit1", engine: "local"});
+  const p = await openPage([blocked("alpha", 3600), parked("sleeper", "PARKED 9:00 AM | until Wed 9 Dec 11 AM reset | waiting on a card"), parked("no-date", "PARKED 9:00 AM | waiting on workspace 144"), working("real-1")]);
+  assert.deepStrictEqual(p.keysIn("#b-parked"), ["no-date", "sleeper"], "Parked lists both: " + p.keysIn("#b-parked"));
+  assert.strictEqual(p.count("parked"), 2, "the Parked count");
+  const t = p.tile("#b-parked", "sleeper");
+  assert(/Wakes/.test(t.textContent) && /Wed 9 Dec 11 AM reset/.test(t.textContent), "the card shows the wake date: " + t.textContent);
+  assert(/date has passed/.test(t.textContent), "a wake date in the past is flagged");
+  assert(/the line gives no date/.test(p.tile("#b-parked", "no-date").textContent), "a PARKED line with no date says so");
+  assert.strictEqual(p.tile("#b-blocked", "sleeper"), undefined, "a parked lane is not in Blocked");
+  assert(!t.querySelector(".lamp"), "a parked card has no lamp");
+  assert(/\(1 blocked\)/.test(p.doc.title) || /1 blocked/.test(p.doc.title), "only the BLOCKED lane is counted in the title: " + p.doc.title);
+});
+
+test("39. a lane whose line 1 says WORKING goes to Working only when a process of it is alive (the builder's live flag)", async () => {
+  const stoppedWorking = live => Object.assign(lane("gauges", "failed", "WORKING 3:00 PM | building", 600), {state: "stopped", stopped_since: NOW - 86400, live});
+  const yes = await openPage([blocked("alpha", 3600), stoppedWorking(true)]);
+  assert(yes.tile("#b-working", "gauges"), "a live process puts it under Working");
+  assert.strictEqual(yes.tile("#b-blocked", "gauges"), undefined, "and not under Blocked");
+  const no = await openPage([blocked("alpha", 3600), stoppedWorking(false)]);
+  assert.strictEqual(no.tile("#b-working", "gauges"), undefined, "no live process: not Working");
 });

@@ -116,7 +116,7 @@ svg.defs{position:absolute}
 .tile .ctx i{display:block;height:100%;border-radius:3px;background:var(--c)}
 .tile .age{color:var(--muted);font-size:.82rem;margin-top:.3rem;position:relative}
 .tile.old .age{color:#ffb4b6;font-weight:700}
-.s-blocked{--c:var(--blocked)}.s-ready{--c:var(--ready)}.s-working{--c:var(--working)}.s-done{--c:var(--done)}.s-idle{--c:var(--idle)}.s-past{--c:#4b5563}.s-need{--c:var(--ready)}
+.s-blocked{--c:var(--blocked)}.s-ready{--c:var(--ready)}.s-working{--c:var(--working)}.s-done{--c:var(--done)}.s-parked{--c:#8b5cf6}.s-idle{--c:var(--idle)}.s-past{--c:#4b5563}.s-need{--c:var(--ready)}
 #details{margin-top:.6rem;margin-bottom:.2rem;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.4rem;align-items:start}
 #details details[open]{grid-column:1/-1}
 details{background:var(--panel);border-radius:.7rem;border-left:8px solid var(--c)}

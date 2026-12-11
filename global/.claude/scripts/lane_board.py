@@ -152,6 +152,36 @@ def _line1_word(line):
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
 
 
+def _live_dirs(proc="/proc"):
+    """Working folders of the running claude processes. Only each process's short name and its working folder are read (never its
+    command line or environment, which can hold secrets). A folder that cannot be read is skipped."""
+    found = set()
+    try:
+        entries = [e for e in os.listdir(proc) if e.isdigit()]
+    except OSError:
+        return found
+    for pid in entries:
+        try:
+            with open(os.path.join(proc, pid, "comm"), encoding="utf-8", errors="replace") as f:
+                if f.read().strip() != "claude":
+                    continue
+            found.add(os.readlink(os.path.join(proc, pid, "cwd")))
+        except OSError:
+            continue
+    return found
+
+
+def _is_live(row, word, live_dirs):
+    """A lane whose line 1 says WORKING and whose own folder (the one it was started in, which may be a worktree) holds a running
+    claude process is alive, even when no tmux window or log says so. Jonathan, 11 Dec 2026: a working lane showed 'stopped'."""
+    if word != "WORKING" or not row:
+        return False
+    folder = (row.get("dir") or "").rstrip("/")
+    if not folder:
+        return False
+    return any(d == folder or d.startswith(folder + "/") for d in live_dirs)
+
+
 def _blocked_without_window(by_name, windows, now_ts):
     """Names of lanes with no tmux window and no headless log whose report.md line 1 starts BLOCKED and was written in the
     last BLOCKED_DAYS days. Jonathan, 11 Dec 2026: a blocked lane with no window still shows, as a dim light. Only a lane that
@@ -467,6 +497,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
     names = set(windows)
     names.update(name for name, row in by_name.items() if _headless(row))
     names.update(_blocked_without_window(by_name, windows, now_ts))
+    live_dirs = _live_dirs()
     previous = {} if full else (cache.get("lanes") if isinstance(cache.get("lanes"), dict) else {})
     current = {}
     results = []
@@ -554,6 +585,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
 
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
+        record["live"] = _is_live(row, _line1_word(record.get("report_line1")), live_dirs)
         record["fingerprint"] = state_fp
         current[name] = {"fp": state_fp, "card_fp": card_fp, "row_hash": row_hash,
                          "recycle": {"row": row_hash, "k": record.get("recycle_k")}, "record": record}

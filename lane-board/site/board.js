@@ -2,8 +2,8 @@
 // Draws the lane board from data/model.json (written by lane_board.py tick, copied in by lane_board_task.py) and
 // data/next.json (what moves each blocked lane forward, read from the lane's report by lane_board_next.py).
 // Every string from the data goes in with textContent, never as markup; a link is used only if it is an https address.
-const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", idle: "Idle", past: "Past run"};
-const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", idle: "#6b7280", past: "#4b5563"};
+const LABELS = {blocked: "Blocked", ready: "Ready for Jonathan", working: "Working", done: "Done", parked: "Parked", idle: "Idle", past: "Past run"};
+const COLORS = {blocked: "#e5484d", ready: "#f5a524", working: "#3b82f6", done: "#30a46c", parked: "#8b5cf6", idle: "#6b7280", past: "#4b5563"};
 // A headless engine's lane is one run: it exits and cannot be talked to again. Only a lane with a live window can be reused.
 const HEADLESS_ENGINES = ["codex", "copilot", "agy", "opencode", "local"];
 const STALE_SECONDS = 15 * 60;
@@ -100,6 +100,27 @@ function firstWord(line) {
   return m ? m[1] : "";
 }
 
+function isDoneWord(word) { return word === "DONE" || word === "SUPERSEDED"; }
+
+// A PARKED line says when the lane wakes ("PARKED until Wed 9 Dec 11 AM reset | ..."). Returns {text, passed}: the words after "until"
+// as written, and whether a day and month in them (with a time when given) is already behind us.
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+function wakeOf(row) {
+  const m = /\buntil\s+(.+?)(?=\s*(?:[|;(]|$))/i.exec(row.report_line1 || "");
+  if (!m) return {text: "", passed: false};
+  const text = m[1].trim();
+  const d = /(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+(\d{1,2})(?::(\d\d))?\s*(am|pm))?/i.exec(text);
+  let passed = false;
+  if (d) {
+    const now = new Date();
+    let hour = 23, minute = 59;
+    if (d[3]) { hour = Number(d[3]) % 12 + (/pm/i.test(d[5]) ? 12 : 0); minute = Number(d[4] || 0); }
+    const wake = new Date(now.getFullYear(), MONTHS.indexOf(d[2].toLowerCase()), Number(d[1]), hour, minute);
+    passed = wake.getTime() < now.getTime();
+  }
+  return {text, passed};
+}
+
 // The group the board already computed decides; the report word and its age settle the rest.
 // Returns [state, why] where why says (for idle) what put it there.
 function classify(row) {
@@ -111,8 +132,18 @@ function classify(row) {
   const ended = nextData[row.name] && nextData[row.name].ended;
   if (ended) return ["idle", "ended: " + ended];
   if (row.group === "working") return ["working", ""];
+  // Jonathan, 11 Dec 2026, "piling up 23 as blocked isn't progressed": a card sits where the first word of its report line 1 puts it,
+  // and only BLOCKED is Blocked (and flashes). WORKING counts when a process of the lane is alive in any worktree (the builder sets live).
+  if (word === "WORKING" && row.live) return ["working", ""];
+  if (word === "PARKED") return ["parked", ""];
+  if (isDoneWord(word)) return ["done", ""];
+  if (word === "BLOCKED") {
+    return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
+  }
   if (!row.report_line1 && row.state !== "stopped") return ["idle", "no report line: it never wrote one"];
-  if (row.group === "failed" || word === "BLOCKED") {
+  if (row.group === "failed") {
+    // a one-shot run (or a lane with no process left) that failed is a past run; a failed lane with a live window still needs a look
+    if (!reusable(row)) return ["past", (word === "FAILED" ? "failed: " : "stopped without a finishing line: ") + (row.state || "no window")];
     return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
   }
   if (row.group === "waiting") {
@@ -123,7 +154,8 @@ function classify(row) {
   }
   // a READY lane whose report and cards ask nothing of him (the board builder says so) is idle, with that as the reason
   if (row.idle_why) return ["idle", row.idle_why];
-  if (word === "DONE" || word === "QUEUE EMPTY" || row.state === "done") return ["done", ""];
+  if (word === "QUEUE EMPTY") return ["done", ""];
+  if (row.state === "done") return reusable(row) ? ["done", ""] : ["past", "finished and exited: a headless run cannot be picked up again"];
   return ["idle", "no live window and no finished report"];
 }
 
@@ -278,6 +310,12 @@ function tile(row, state, asked) {
     act.append(el("dt", null, "Hands over"), dd(about ? about.hands : "does not say"));
     t.append(act);
     if (row.report_line1) t.append(addSegs(el("div", "line"), about && about.line1, cut(row.report_line1, LINE_MAX)));
+  }
+  if (state === "parked") {
+    const w = wakeOf(row);
+    const act = el("dl", "act");
+    act.append(el("dt", null, "Wakes"), el("dd", w.text ? "" : "unk", w.text ? w.text + (w.passed ? " (date has passed: look at it)" : "") : "the line gives no date"));
+    t.append(act);
   }
   if (state === "blocked") {
     const n = nextFor(row);
@@ -893,18 +931,20 @@ function render(model) {
   lastModel = model;
   const scrollY = window.scrollY;
   setText(document.getElementById("machine"), model.machine || "");
-  const by = {blocked: [], ready: [], working: [], done: [], idle: []};
+  const by = {blocked: [], ready: [], working: [], done: [], parked: [], idle: []};
   const past = [];   // finished or dead headless runs: not reusable, so counted and listed, not drawn as tiles
   for (const row of model.lanes || []) {
     const [s, why] = classify(row);
-    if ((s === "done" || s === "idle") && !reusable(row)) {
-      past.push([row, s === "done" ? "finished and exited: a headless run cannot be picked up again" : why]);
+    if (s === "past") {
+      past.push([row, why]);
+    } else if (s === "idle" && !reusable(row)) {
+      past.push([row, why]);
     } else {
       by[s].push([row, why]);
     }
   }
   const newest = (a, b) => (b[0].report_time || 0) - (a[0].report_time || 0);
-  for (const k of ["ready", "working", "done", "idle"]) by[k].sort(newest);
+  for (const k of ["ready", "working", "done", "parked", "idle"]) by[k].sort(newest);
   past.sort(newest);
   by.blocked.sort((a, b) => newest(b, a));   // blocked: oldest first, the longest-waiting at the top
 
@@ -916,7 +956,8 @@ function render(model) {
       redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0),
     countCard("ready", by.ready.length, "ready for Jonathan"),
     countCard("working", by.working.length, "working"),
-    countCard("done", by.done.length, "done, reusable"),
+    countCard("done", by.done.length, "done"),
+    countCard("parked", by.parked.length, "parked, waiting for a date"),
     countCard("idle", by.idle.length, "idle, reusable"),
     countCard("past", past.length, "past runs, finished and gone"),
   ]);
@@ -1002,12 +1043,17 @@ function render(model) {
   for (const [row] of by.working) wg.append(tile(row, "working"));
   reconcile(wb, [wg]);
 
+  const parkB = section("parked", by.parked.length, "lanes whose report line 1 says PARKED · each shows the date it wakes");
+  const pg = keyed(el("div", "grid"), "grid");
+  for (const [row] of by.parked) pg.append(tile(row, "parked"));
+  reconcile(parkB, [pg]);
+
   const recent = by.done.filter(([r]) => ageDays(r) <= DONE_SHOW_DAYS);
   const folded = by.done.length - recent.length;
-  const db = section("done", by.done.length, "lanes with a live window that finished · finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
+  const db = section("done", by.done.length, "lanes whose report line 1 says DONE or SUPERSEDED · finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
   const dg = keyed(el("div", "grid"), "grid");
   for (const [row] of recent) dg.append(tile(row, "done"));
-  const note = keyed(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index. Finished one-shot runs are in "), "note");
+  const note = keyed(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index. Failed one-shot runs are in "), "note");
   const pastLink = el("a", null, "Past runs (" + past.length + ")");
   pastLink.href = "#past";
   pastLink.addEventListener("click", ev => { ev.preventDefault(); openSection("past"); });
