@@ -110,6 +110,13 @@ def test_linked_worktree_mounts_only_the_git_folder_with_hooks_and_config_read_o
     assert f"type=bind,src={main}/.git/config,dst={main}/.git/config,readonly" in m
     assert not any(x.startswith(f"type=bind,src={main},") for x in m)  # never the main checkout's files
     assert f"type=bind,src={wt}/.git,dst={wt}/.git,readonly" in m  # the worktree's .git file cannot be retargeted
+    gd = f"{main}/.git/worktrees/app--t"
+    assert f"type=bind,src={main}/.git/worktrees,dst={main}/.git/worktrees,readonly" in m  # other worktrees' folders are read-only
+    assert f"type=bind,src={gd},dst={gd}" in m  # this worktree's own folder is writable again on top
+    assert f"type=bind,src={gd}/commondir,dst={gd}/commondir,readonly" in m
+    assert f"type=bind,src=/dev/null,dst={gd}/gitdir,readonly" in m  # a missing pointer file is covered, not left creatable
+    assert f"type=bind,src=/dev/null,dst={gd}/config.worktree,readonly" in m
+    assert f"type=bind,src=/dev/null,dst={main}/.git/config.worktree,readonly" in m
 
 
 def test_missing_hooks_folder_is_covered_and_odd_git_folders_are_refused(tmp_path):

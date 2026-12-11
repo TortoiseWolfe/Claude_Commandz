@@ -103,6 +103,21 @@ hides "main file" "a linked worktree does not see the main checkout's files"
 hides main-env-9 "a linked worktree does not see the main checkout's env file"
 [ "$RC" != 0 ] && ok || bad "a linked worktree can write the main checkout's git config"
 
+# 6b. Inside a linked worktree the git pointers are fixed: a commit works, nothing that steers host git later can be written or created.
+LWT2="$HOME/repos/.worktrees/client-main--other"; git -C "$MAIN" worktree add -q -b other "$LWT2" >/dev/null 2>&1
+GD="$(git -C "$LWT" rev-parse --absolute-git-dir)"; GD2="$(git -C "$LWT2" rev-parse --absolute-git-dir)"; COMMON="$MAIN/.git"
+lrun() { local label="$1" want="$2" script="$3"; OUT="$("$LC" --image "$IMG" "$LWT" "$HAND" -- sh -c "$script" 2>&1)"; RC=$?
+  if [ "$want" = 0 ]; then [ "$RC" = 0 ] && ok || bad "$label (exit $RC: $OUT)"; else [ "$RC" != 0 ] && ok || bad "$label (expected a failure, got exit 0: $OUT)"; fi; }
+lrun "a linked worktree can write what a commit changes (index lock, HEAD, branch ref)" 0 "touch '$GD/index.lock' && rm '$GD/index.lock' && cat '$GD/HEAD' >'$GD/HEAD.new' && mv '$GD/HEAD.new' '$GD/HEAD' && echo 0000000000000000000000000000000000000000 >'$COMMON/refs/heads/proof-branch'"
+lrun "the worktree's .git file cannot be rewritten" nonzero "echo 'gitdir: /tmp/x' >'$LWT/.git'"
+lrun "the worktree's commondir cannot be rewritten" nonzero "echo ../../x >'$GD/commondir'"
+lrun "the worktree's gitdir file cannot be rewritten" nonzero "echo /tmp/x >'$GD/gitdir'"
+lrun "a config.worktree cannot be created in the worktree's git folder" nonzero "echo '[core]' >'$GD/config.worktree'"
+lrun "a config.worktree cannot be created in the shared git folder" nonzero "echo '[core]' >'$COMMON/config.worktree'"
+lrun "a hooks file cannot be created in the shared git folder" nonzero "echo x >'$COMMON/hooks/post-commit'"
+lrun "another worktree's commondir cannot be rewritten" nonzero "echo ../../x >'$GD2/commondir'"
+lrun "another worktree's config.worktree cannot be created" nonzero "echo '[core]' >'$GD2/config.worktree'"
+
 # 7. Refusals that need no Docker (exit 97 from the script's own rules).
 refuse() {  # <label> <checkout> <lane folder>
   local o rc; o="$("$LC" --image "$IMG" --dry-run "$2" "$3" -- true 2>&1)"; rc=$?

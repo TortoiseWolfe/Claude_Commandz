@@ -156,9 +156,20 @@ if [ -f "$checkout/.git" ]; then
   if ! under "$common" "$checkout"; then
     args+=(--mount "type=bind,src=$common,dst=$common"); gitdirs+=("$common")
   fi
-  # The worktree's own .git file stays read-only so the engine cannot point it at a git folder it wrote.
+  # The worktree's own .git file stays read-only so the engine cannot point it at a git folder it wrote. Inside the shared git folder the other
+  # worktrees' folders go read-only (a rewritten commondir, gitdir or config.worktree there would steer host git later); this worktree's own folder
+  # goes back read-write on top (HEAD, index and logs change when it commits) with its three pointer/config files read-only again. A file that
+  # does not exist yet gets /dev/null laid over its spot, so the engine cannot create one.
   args+=(--mount "type=bind,src=$checkout/.git,dst=$checkout/.git,readonly")
-  [ -f "$gd/config.worktree" ] && args+=(--mount "type=bind,src=$gd/config.worktree,dst=$gd/config.worktree,readonly")
+  if ! under "$common" "$checkout" && [ "$gd" != "$common" ]; then
+    [ -d "$common/worktrees" ] && args+=(--mount "type=bind,src=$common/worktrees,dst=$common/worktrees,readonly")
+    args+=(--mount "type=bind,src=$gd,dst=$gd")
+    for f in commondir gitdir config.worktree; do
+      plain "$gd/$f" || die "the git folder path cannot be mounted: $gd/$f"
+      args+=(--mount "type=bind,src=$([ -f "$gd/$f" ] && printf '%s' "$gd/$f" || printf /dev/null),dst=$gd/$f,readonly")
+    done
+    args+=(--mount "type=bind,src=$([ -f "$common/config.worktree" ] && printf '%s' "$common/config.worktree" || printf /dev/null),dst=$common/config.worktree,readonly")
+  fi
 elif [ -d "$checkout/.git" ]; then
   gitdirs+=("$checkout/.git")
 fi
