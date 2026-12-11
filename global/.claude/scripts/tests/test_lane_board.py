@@ -426,6 +426,18 @@ class LaneBoardTests(unittest.TestCase):
         self.assertIn("kept-run", names)
         self.assertNotIn("gone-run", names, "no folder, only a hidden marker: archived, so history")
 
+    def test_a_left_open_window_of_an_archived_headless_run_is_off_the_board(self):
+        self._add_windowless_lane("gone-run", "DONE 9:00 AM | made-up")
+        self._add_windowless_lane("live-claude", "WORKING 9:00 AM | made-up")
+        index = self.fx["lanes"] / "index.tsv"
+        index.write_text("\n".join(l.replace("\tsubscription\t", "\topencode\t") if "gone-run" in l else l for l in index.read_text().splitlines()) + "\n")
+        import shutil
+        shutil.rmtree(self.fx["lanes"] / "2026-12-07-gone-run")
+        with mock.patch.object(lane_board, "_windows", return_value=({"gone-run": {}, "live-claude": {}}, None)):
+            names = {r["name"] for r in self.lanes()}
+        self.assertNotIn("gone-run", names, "a headless run with no folder is history even with its window left open")
+        self.assertIn("live-claude", names, "a Claude lane with a window stays")
+
     def _fake_proc(self, procs):
         """A made-up /proc: {pid: (comm, cwd)}; a cwd of None leaves the link unreadable."""
         root = self.fx["state"] / "fake-proc"

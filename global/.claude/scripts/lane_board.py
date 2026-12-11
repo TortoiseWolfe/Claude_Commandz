@@ -497,7 +497,8 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
     windows, window_problem = _windows()
     if window_problem:
         problems.append(window_problem)
-    names = set(windows)
+    # a headless run whose lane folder is archived reads "working" for ever, even when its tmux window was left open
+    names = {n for n in windows if not (_headless(by_name.get(n) or {}) and not _row_folder(by_name.get(n), n, root))}
     # a headless run whose lane folder the hub has archived has no log left to read, so it would read "working" for ever: it is history
     names.update(name for name, row in by_name.items() if _headless(row) and _row_folder(row, name, root))
     names.update(_blocked_without_window(by_name, windows, now_ts))
