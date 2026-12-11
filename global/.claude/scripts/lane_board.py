@@ -334,9 +334,11 @@ def match_needs(items, lanes):
         text = item.get("text") or ""
         item = dict(item)
         hit = None
-        for lane in lanes:
-            if any(draft and draft in text for draft in lane.get("draft_ids") or []):
-                hit = lane
+        # the draft ids in the order the item names them: "r7 (replaces r1)" is about the lane that holds r7, not the one still naming r1
+        for draft in dict.fromkeys(DRAFT_ID.findall(text)):
+            holders = [lane for lane in lanes if draft in (lane.get("draft_ids") or [])]
+            if len(holders) == 1:
+                hit = holders[0]
                 break
         if hit is None:
             for lane in sorted(lanes, key=lambda l: -len(l.get("folder") or "")):

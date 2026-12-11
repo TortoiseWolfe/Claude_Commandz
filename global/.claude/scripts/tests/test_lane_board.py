@@ -100,6 +100,8 @@ class LaneBoardTests(unittest.TestCase):
              "refs": ["https://example.test/accelerator/apply", "made-up-script-60s.md"]},
             {"name": "echo", "folder": "2026-12-06-echo", "draft_ids": [], "refs": ["https://example.test/shared"]},
             {"name": "fox", "folder": "2026-12-06-fox", "draft_ids": [], "refs": ["https://example.test/shared"]},
+            {"name": "older", "folder": "2026-12-06-older", "draft_ids": ["r1111111111111111"]},
+            {"name": "newer", "folder": "2026-12-06-newer", "draft_ids": ["r7766554433221100", "r1111111111111111"]},
         ]
         items = [
             {"n": 1, "text": "Record the video (alpha-prep has the script)"},
@@ -110,10 +112,11 @@ class LaneBoardTests(unittest.TestCase):
             {"n": 6, "text": "Look at beta-mail-old, which is another thing"},
             {"n": 7, "text": "Record from hub/made-up-script-60s.md and attach at https://example.test/accelerator/apply"},
             {"n": 8, "text": "Two lanes name https://example.test/shared, so neither is picked"},
+            {"n": 9, "text": "Draft r7766554433221100 (replaces r1111111111111111): his send word"},
         ]
         matched = lane_board.match_needs(items, lanes)
-        self.assertEqual([i.get("lane") for i in matched], ["alpha-prep", "beta-mail", "gamma", "beta", None, None, "delta", None])
-        self.assertEqual([i["n"] for i in matched], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual([i.get("lane") for i in matched], ["alpha-prep", "beta-mail", "gamma", "beta", None, None, "delta", None, "newer"])
+        self.assertEqual([i["n"] for i in matched], [1, 2, 3, 4, 5, 6, 7, 8, 9])
         refs = lane_board.lane_refs("see hub/notes/made-up-script-60s.md and report.md, lanes/x/cards.md, https://Example.test/a/b.\n",
                                     "also https://example.test/a/b and notes.md")
         self.assertEqual(refs, ["https://example.test/a/b", "made-up-script-60s.md"])
