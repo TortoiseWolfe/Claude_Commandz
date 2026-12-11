@@ -138,10 +138,13 @@ def _headless(row):
 
 
 def _row_folder(row, name, lanes_dir):
+    """The lane's hand-off folder, or None when it has none. A hidden marker such as .reportseen-<name> is not a folder, and a
+    folder the hub has archived (moved out of the lanes folder) is not one either."""
     folder = lb.lane_folder(row, name) if row else None
-    if folder:
+    if folder and Path(folder).is_dir() and not Path(folder).name.startswith("."):
         return Path(folder)
-    found = sorted(Path(lanes_dir).glob("*-" + name), key=lambda p: (_stat(p) or [0])[0], reverse=True)
+    found = sorted((p for p in Path(lanes_dir).glob("*-" + name) if p.is_dir() and not p.name.startswith(".")),
+                   key=lambda p: (_stat(p) or [0])[0], reverse=True)
     return found[0] if found else None
 
 
@@ -495,7 +498,8 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
     if window_problem:
         problems.append(window_problem)
     names = set(windows)
-    names.update(name for name, row in by_name.items() if _headless(row))
+    # a headless run whose lane folder the hub has archived has no log left to read, so it would read "working" for ever: it is history
+    names.update(name for name, row in by_name.items() if _headless(row) and _row_folder(row, name, root))
     names.update(_blocked_without_window(by_name, windows, now_ts))
     live_dirs = _live_dirs()
     previous = {} if full else (cache.get("lanes") if isinstance(cache.get("lanes"), dict) else {})

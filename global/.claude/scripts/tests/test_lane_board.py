@@ -411,6 +411,21 @@ class LaneBoardTests(unittest.TestCase):
         self.assertNotIn("nowin-done", rows, "a finished lane with no window is history, not on the board")
         self.assertNotIn("nowin-old", rows, "a BLOCKED line over 7 days old is history")
 
+    def test_a_headless_run_whose_folder_the_hub_archived_is_off_the_board(self):
+        # 11 Dec 2026: six archived runs (no folder, no log) read "working" for ever and sat under Working
+        self._add_windowless_lane("kept-run", "DONE 9:00 AM | made-up")
+        self._add_windowless_lane("gone-run", "DONE 9:00 AM | made-up")
+        index = self.fx["lanes"] / "index.tsv"
+        lines = index.read_text().splitlines()
+        index.write_text("\n".join(l.replace("\tsubscription\t", "\topencode\t") if ("kept-run" in l or "gone-run" in l) else l for l in lines) + "\n")
+        (self.fx["lanes"] / "2026-12-07-kept-run" / "out.log").write_text("exit 0\n")
+        import shutil
+        shutil.rmtree(self.fx["lanes"] / "2026-12-07-gone-run")
+        (self.fx["lanes"] / ".reportseen-gone-run").write_text("")
+        names = {r["name"] for r in self.lanes()}
+        self.assertIn("kept-run", names)
+        self.assertNotIn("gone-run", names, "no folder, only a hidden marker: archived, so history")
+
     def _fake_proc(self, procs):
         """A made-up /proc: {pid: (comm, cwd)}; a cwd of None leaves the link unreadable."""
         root = self.fx["state"] / "fake-proc"
