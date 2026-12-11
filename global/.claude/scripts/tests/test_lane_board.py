@@ -69,6 +69,91 @@ class LaneBoardTests(unittest.TestCase):
             {"n": 3, "text": "Ship the third fixture item"},
         ])
 
+    def test_only_the_numbered_waiting_items_count_not_the_later_line_or_the_moved_section(self):
+        # 11 Dec 2026: the heading carries a note after its title, a Later: line lists more numbers, and a Moved section follows
+        text = (
+            "# Hub hand-off\n"
+            "## Waiting on Jonathan, in order (cut from 14 to 2 today + 2 later; the rest moved below)\n"
+            "1. First fixture item\n"
+            "   it carries on here\n"
+            "2. Second fixture item\n"
+            "Later: a rules pass (accept picks); 3. a later one, 4. another later one\n"
+            "Monday window: the fixture-lane list\n"
+            "## Moved off his list (owner holds it)\n"
+            "5. A moved item\n"
+            "## Done\n"
+            "6. A done item\n")
+        self.assertEqual(lane_board._parse_needs(text), [
+            {"n": 1, "text": "First fixture item it carries on here"},
+            {"n": 2, "text": "Second fixture item"},
+        ])
+        bold = "**Waiting on Jonathan, in order**\n1. One\n**Moved off his list**\n2. Two\n"
+        self.assertEqual(lane_board._parse_needs(bold), [{"n": 1, "text": "One"}])
+
+    def test_a_hand_off_item_is_matched_to_the_lane_it_names(self):
+        lanes = [
+            {"name": "alpha-prep", "folder": "2026-12-05-alpha-prep", "draft_ids": []},
+            {"name": "beta-mail", "folder": "2026-12-06-beta-mail", "draft_ids": ["r1969659591086847741"]},
+            {"name": "gamma", "folder": "2026-12-06-gamma", "draft_ids": []},
+            {"name": "beta", "folder": "2026-12-06-beta", "draft_ids": []},
+        ]
+        items = [
+            {"n": 1, "text": "Record the video (alpha-prep has the script)"},
+            {"n": 2, "text": "Draft r1969659591086847741: his send word"},
+            {"n": 3, "text": "Decision U (gamma cards.md): production has no form"},
+            {"n": 4, "text": "Read lanes/2026-12-06-beta/report.md first"},
+            {"n": 5, "text": "Pay the made-up bill"},
+            {"n": 6, "text": "Look at beta-mail-old, which is another thing"},
+        ]
+        matched = lane_board.match_needs(items, lanes)
+        self.assertEqual([i.get("lane") for i in matched], ["alpha-prep", "beta-mail", "gamma", "beta", None, None])
+        self.assertEqual([i["n"] for i in matched], [1, 2, 3, 4, 5, 6])
+
+    def test_a_ready_lane_that_asks_nothing_is_idle_and_one_that_asks_is_waiting(self):
+        # 11 Dec 2026: a READY lane whose report asked nothing was counted as needing Jonathan
+        folder = self.fx["lanes"] / "2026-12-07-idle-fixture"
+        report, cards = folder / "report.md", folder / "cards.md"
+
+        def row():
+            return next(r for r in lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True) if r["name"] == "idle-fixture")
+
+        report.write_text("READY 9:00 AM | PR 5 merged on green, nothing for anyone\n\n## Proof\n- a link\n## Questions for Jonathan\n- none\n")
+        quiet = row()
+        self.assertEqual((quiet["group"], quiet["asks"]), ("idle", ""))
+        self.assertIn("nothing asked", quiet["idle_why"])
+
+        report.write_text("READY 9:00 AM | PR 5 merged\n\n## Questions for Jonathan\n- Which of the two made-up names?\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "question"))
+
+        report.write_text("READY 9:00 AM | PR 5 merged\n")
+        cards.write_text("# Cards\n## Decision A: ship the made-up form?\nQuestion: yes or no\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "question"))
+        cards.write_text("")
+        self.assertEqual(row()["group"], "idle")
+
+        report.write_text("STEP-FOR-JONATHAN 9:00 AM | open https://example.test/form\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "step"))
+        report.write_text("QUESTION 9:00 AM | which name?\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "question"))
+        # a BLOCKED lane that names Jonathan keeps asking him, as before
+        report.write_text("BLOCKED 9:00 AM | (Jonathan to pay the made-up bill)\n")
+        self.assertEqual(row()["group"], "waiting")
+
+    def test_the_lane_rows_carry_the_draft_ids_and_folder_a_hand_off_item_can_name(self):
+        folder = self.fx["lanes"] / "2026-12-07-idle-fixture"
+        (folder / "report.md").write_text("READY 9:00 AM | made-up draft\n- draft r1969659591086847741 is staged\n")
+        row = next(r for r in self.lanes() if r["name"] == "idle-fixture")
+        self.assertEqual(row["draft_ids"], ["r1969659591086847741"])
+        self.assertEqual(row["folder"], "2026-12-07-idle-fixture")
+
+    def test_the_needs_in_the_model_name_their_lane(self):
+        state = self.fx["home"] / ".claude" / "state"
+        (state / "hub-handoff-new.md").write_text(
+            "## Waiting on Jonathan, in order\n1. Open the form from step-fixture\n2. Pay the made-up bill\n")
+        lanes = self.lanes()
+        needs = lane_board.collect_needs(lanes)
+        self.assertEqual([n.get("lane") for n in needs], ["step-fixture", None])
+
     def test_needs_are_empty_when_there_is_no_hub_handoff(self):
         self.assertEqual(lane_board.collect_needs(), [])
 

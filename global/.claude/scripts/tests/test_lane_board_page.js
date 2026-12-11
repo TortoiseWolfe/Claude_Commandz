@@ -501,6 +501,43 @@ test("15a. Needs you now shows every hub hand-off item and links its address", a
   assert.strictEqual(items[0].querySelector("a").href, "https://example.test/need/1");
 });
 
+test("15b. an ask named by a hand-off item and by a lane is one card, and an idle READY lane that asks nothing is not counted", async () => {
+  // 11 Dec 2026: "it shows zero lanes working and 15 need me?" Three lanes asked, each twice, and one asked nothing.
+  const asking = (n) => Object.assign(lane(n, "waiting", "STEP-FOR-JONATHAN | open the made-up form", 600), {state: "idle", asks: "step"});
+  const quiet = Object.assign(lane("quiet-lane", "idle", "READY | PR merged, nothing for him", 600), {state: "idle", asks: "", idle_why: "nothing asked of Jonathan"});
+  const needs = [
+    {n: 1, text: "Record the made-up video (alpha)", lane: "alpha"},
+    {n: 2, text: "Pay the made-up bill"},
+    {n: 3, text: "Answer in beta cards", lane: "beta"},
+    {n: 4, text: "A second ask on beta", lane: "beta"},
+    {n: 5, text: "Look at the quiet lane's list", lane: "quiet-lane", url: "https://example.test/list"},
+  ];
+  const p = await openPage([asking("alpha"), asking("beta"), asking("gamma"), quiet, working("real-1")], {}, {needs});
+  p.files["data/about.json"] = JSON.stringify({lanes: {
+    alpha: {line1: [["STEP-FOR-JONATHAN | open the made-up form"]], report: "data/files/alpha/report.md", files: [],
+      links: [{kind: "page", label: "example.test/form", url: "https://example.test/form"}]},
+    "quiet-lane": {line1: [["READY"]], report: "data/files/quiet-lane/report.md", files: [],
+      links: [{kind: "pr", label: "PR 7", url: "https://github.com/Own/Repo/pull/7"}]},
+  }});
+  await p.timer();
+  const keys = p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key).sort();
+  // alpha, beta, gamma are lane cards (one each, hand-off items 1, 3 and 4 ride on alpha and beta); items 2 and 5 stand alone
+  assert.deepStrictEqual(keys, ["alpha", "beta", "gamma", "handoff:2", "handoff:5"], "five cards for five asks: " + keys.join(","));
+  assert(/^5 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts the five");
+  const alpha = p.tile("#needs", "alpha");
+  assert(alpha.textContent.includes("Hub hand-off #1") && alpha.textContent.includes("Record the made-up video"), "the item is on the lane card");
+  assert(alpha.querySelector('.links a[href="https://example.test/form"]'), "the lane's links are on that card");
+  const beta = p.tile("#needs", "beta");
+  assert(beta.textContent.includes("#3") && beta.textContent.includes("#4"), "two items on one lane share its card");
+  const five = p.doc.querySelector('#needs [data-key="handoff:5"]');
+  assert(five.querySelector('a[href="https://example.test/list"]') && five.querySelector('.links a[href="https://github.com/Own/Repo/pull/7"]'),
+    "an item that names an idle lane keeps its own card and carries that lane's links");
+  assert(!p.doc.querySelector('#needs [data-key="quiet-lane"]'), "the READY lane that asks nothing has no card under Needs you");
+  assert(p.doc.querySelector('[data-key="quiet-lane"]'), "it is listed elsewhere");
+  const idleWhy = p.doc.querySelectorAll(".chip-lane").find(c => c.dataset.key === "quiet-lane");
+  assert(idleWhy, "the quiet lane is an idle chip");
+});
+
 // ---------------------------------------------------------------- the brass dials (ported from AI_Workflow gauges.html)
 const reading = (source, percent, ageS, limit) => ({source, percent, as_of: NOW - ageS, age_limit_s: limit, stale: ageS > limit});
 const intakeBlock = (over) => Object.assign({
