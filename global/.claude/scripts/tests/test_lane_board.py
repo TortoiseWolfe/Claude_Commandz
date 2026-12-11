@@ -96,6 +96,10 @@ class LaneBoardTests(unittest.TestCase):
             {"name": "beta-mail", "folder": "2026-12-06-beta-mail", "draft_ids": ["r1969659591086847741"]},
             {"name": "gamma", "folder": "2026-12-06-gamma", "draft_ids": []},
             {"name": "beta", "folder": "2026-12-06-beta", "draft_ids": []},
+            {"name": "delta", "folder": "2026-12-06-delta", "draft_ids": [],
+             "refs": ["https://example.test/accelerator/apply", "made-up-script-60s.md"]},
+            {"name": "echo", "folder": "2026-12-06-echo", "draft_ids": [], "refs": ["https://example.test/shared"]},
+            {"name": "fox", "folder": "2026-12-06-fox", "draft_ids": [], "refs": ["https://example.test/shared"]},
         ]
         items = [
             {"n": 1, "text": "Record the video (alpha-prep has the script)"},
@@ -104,10 +108,15 @@ class LaneBoardTests(unittest.TestCase):
             {"n": 4, "text": "Read lanes/2026-12-06-beta/report.md first"},
             {"n": 5, "text": "Pay the made-up bill"},
             {"n": 6, "text": "Look at beta-mail-old, which is another thing"},
+            {"n": 7, "text": "Record from hub/made-up-script-60s.md and attach at https://example.test/accelerator/apply"},
+            {"n": 8, "text": "Two lanes name https://example.test/shared, so neither is picked"},
         ]
         matched = lane_board.match_needs(items, lanes)
-        self.assertEqual([i.get("lane") for i in matched], ["alpha-prep", "beta-mail", "gamma", "beta", None, None])
-        self.assertEqual([i["n"] for i in matched], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([i.get("lane") for i in matched], ["alpha-prep", "beta-mail", "gamma", "beta", None, None, "delta", None])
+        self.assertEqual([i["n"] for i in matched], [1, 2, 3, 4, 5, 6, 7, 8])
+        refs = lane_board.lane_refs("see hub/notes/made-up-script-60s.md and report.md, lanes/x/cards.md, https://Example.test/a/b.\n",
+                                    "also https://example.test/a/b and notes.md")
+        self.assertEqual(refs, ["https://example.test/a/b", "made-up-script-60s.md"])
 
     def test_a_ready_lane_that_asks_nothing_is_idle_and_one_that_asks_is_waiting(self):
         # 11 Dec 2026: a READY lane whose report asked nothing was counted as needing Jonathan
