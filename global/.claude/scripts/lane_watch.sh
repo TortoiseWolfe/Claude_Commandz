@@ -54,6 +54,7 @@
 #   - a grant or contest date needs the hub (check_deadlines: hub_digest.py --deadlines-check reads ~/repos/hub/deadlines.tsv; a row wakes the hub once per tier
 #     (7 days while nobody owns it, then 2 days, the day before, today, passed), once more when it is inside 48 hours and unowned, and every 30 minutes
 #     while a step of Jonathan's is under 3 hours away; "deadline: <id> <tier> due <when>: <owned|UNOWNED|NEEDS JONATHAN NOW>: <next step>")
+#   - available memory dropped under 3 GB (check_memory, issue 37; one "memory: ..." line per low spell naming the biggest containers; LANE_WATCH_LOW_MEM_MB changes the line)
 #   - the Docker engine has been down for 30 minutes (check_docker: docker_down_watch.py --check probes the engine at most every 2 minutes and prints one
 #     "docker: ..." line per outage; Claude_Commandz issue 213)
 #   - the weekly budget reading failed (check_calibrate: usage_calibrate.js wrote ok:false to usage-calibrate-status.json; named once per distinct failure)
@@ -113,7 +114,7 @@
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
-# client-talk, note, check-passed, heartbeat, deadline, docker (other for a line the table does not know). A false wake is counted with
+# client-talk, note, check-passed, heartbeat, deadline, docker, memory (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
 # A watcher parses what it reads: no child of it may send long output to a file (big_output.py reads this).
@@ -147,6 +148,7 @@ wake_code() {
     ask-open) echo ask-open ;;       ask-openclaw) echo ask-openclaw ;; budget) echo budget-reading ;;
     talk) echo client-talk ;;        note) echo note ;;               check) echo check-passed ;;
     heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       docker) echo docker ;;
+    memory) echo memory ;;
     *) echo other ;;
   esac
 }
@@ -190,6 +192,7 @@ wake_classify() {
     "heartbeat: "*) kind=heartbeat ;;
     "deadline: "*) kind=deadline; re='^deadline: ([^ ]+) ' ;;
     "docker: "*) kind=docker ;;
+    "memory: "*) kind=memory ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1687,10 +1690,35 @@ check_docker() {
   printf '%s\n' "$d"
   wake_exit
 }
+# Issue 37 (7 Nov 2026: the tower ran out of memory twice, an uncapped container at 7.7 GB and then two test stacks beside an Ollama container, and the system
+# killed the lane watcher both times). check_memory reads MemAvailable (LANE_WATCH_MEMINFO, default /proc/meminfo) on every poll; under LANE_WATCH_LOW_MEM_MB
+# (default 3072) it prints ONE "memory: ..." line per low spell, naming the three biggest containers (LANE_WATCH_DOCKER_STATS, a command, default
+# docker stats --no-stream --format '{{.Name}} {{.MemUsage}}', 10 second limit; no docker or no answer just leaves the list out), and wakes the hub. The mark
+# .lowmem in $recycle_dir keeps it quiet while memory stays low and clears once memory is back over the line by a fifth. Nothing readable sends nothing.
+check_memory() {
+  local kb mb limit mark top stats_cmd
+  kb=$(sed -nE 's/^MemAvailable:[[:space:]]*([0-9]+) kB.*/\1/p' "${LANE_WATCH_MEMINFO:-/proc/meminfo}" 2>/dev/null | head -1)
+  [[ $kb =~ ^[0-9]+$ ]] || return 0
+  mb=$((kb / 1024)); limit=${LANE_WATCH_LOW_MEM_MB:-3072}; mark="$recycle_dir/.lowmem"
+  if [ "$mb" -ge $((limit + limit / 5)) ]; then rm -f "$mark" 2>/dev/null; return 0; fi
+  [ "$mb" -lt "$limit" ] || return 0
+  [ ! -e "$mark" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null; : > "$mark"
+  stats_cmd=${LANE_WATCH_DOCKER_STATS:-}   # (the default holds braces, so it is set apart: a } inside ${..:-..} would end the expansion)
+  [ -n "$stats_cmd" ] || stats_cmd="docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'"
+  top=$(timeout 10 bash -c "$stats_cmd" 2>/dev/null | awk '
+    { v = $2; u = v; gsub(/[0-9.]+/, "", u); sub(/[A-Za-z]+$/, "", v); m = v + 0
+      if (u ~ /^GiB|^GB/) m *= 1024; else if (u ~ /^KiB|^kB|^KB/) m /= 1024; else if (u !~ /^MiB|^MB/) m = 0
+      printf "%d %s\n", m, $1 }' | sort -rn | head -3 | awk '{ printf "%s%s %d MB", (NR > 1 ? ", " : ""), $2, $1 }') || top=""
+  printf 'memory: only %d MB available (under %d MB)%s. Stop what is not needed (one local stack per lane, every container capped and removed when its work ends) before the system kills a lane or this watcher.\n' \
+    "$mb" "$limit" "${top:+; biggest containers: $top}"
+  wake_exit
+}
 check_bridge
 check_calibrate
 check_deadlines
 check_docker
+check_memory
 check_outbox
 check_undelivered
 check_open_questions
@@ -1714,6 +1742,7 @@ while :; do
   check_calibrate
   check_deadlines
   check_docker
+  check_memory
   check_outbox
   check_undelivered
   check_open_questions
