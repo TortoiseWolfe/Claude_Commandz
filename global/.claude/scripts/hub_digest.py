@@ -459,7 +459,7 @@ def hub_job_lines(inbox_text, now, hours=HUB_JOB_HOURS, warn_min=HUB_JOB_WARN_MI
         if when >= cutoff:
             found.append((when, m.group(3).strip()))
     found.sort(key=lambda x: x[0], reverse=True)
-    out = [f"- {_job_age(max(0, int((now - w).total_seconds() // 60)))} old, {w.strftime('%d %b %H:%M')}: {one_line(t, 150)}" for w, t in found]
+    out = [f"- {_job_age(max(0, int((now - w).total_seconds() // 60)))} old, {w.strftime('%d %b %-I:%M %p')}: {one_line(t, 150)}" for w, t in found]
     stale = [w for w, _ in found if (now - w).total_seconds() > warn_min * 60]
     if stale:
         out.insert(0, f"WARNING: {len(stale)} job line{'' if len(stale) == 1 else 's'} for the hub open more than {warn_min} minutes: act on them before anything else")
