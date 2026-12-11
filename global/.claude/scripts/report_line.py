@@ -11,7 +11,9 @@ word the watchers do not know.
 
 States: WORKING, DONE, BLOCKED, EMPTY, QUEUE EMPTY, RECYCLE, DRAFTED, MORNING FILE READY, STEP-FOR-JONATHAN, TOWER-STEP, FAILED,
 ENDED WHILE WORKING, HOURLY, STATUS, READY.
-STEP-FOR-JONATHAN needs a full https:// link in the text (lane_watch.sh step_url_check wakes the hub when it is missing).
+STEP-FOR-JONATHAN needs a full https:// link in the text (lane_watch.sh step_url_check wakes the hub when it is missing), or, for a step he runs
+in a terminal and that has no page (issue 202, PR 332), a command to run starting with ! and, after it, the verdict he reads (RESULT: PASS, or a bare
+PASS, FAIL or OK): the same form lane_watch.sh step_url_check lets through.
 The top section (line 1 up to the first heading) is meant to stay under 150 words; set warns on stderr, check fails.
 A missing FILE is created holding just line 1.
 
@@ -38,6 +40,19 @@ TIME_RE = re.compile(r"(1[0-2]|0?[1-9]):[0-5][0-9] ?[AaPp][Mm]")
 # Same reading as lane_watch.sh stamp_ahead_check: a time after by/until/till/deadline/due/before is a target, not the stamp.
 TARGET_RE = re.compile(r"\b(?:by|until|till|deadline|due|before)[: ]+$", re.I)
 STAMP_SLACK_MIN = 2
+# Same reading as lane_watch.sh step_url_check (issue 202): a terminal step passes with no link when it names a command, a word starting with !
+# (also in backticks, quotes or after a space), and, after that command, a verdict: capitals, a colon, a capital word, or a bare PASS, FAIL or OK.
+# A command alone, a verdict alone, a verdict before the command and a trailing ! ("run it now!") do not pass.
+_CMD_RE = re.compile(r"(^|[\s`\"'])![A-Za-z./~]")
+_VERDICT_RE = re.compile(r"[A-Z]{3,}:\s+[A-Z]{2,}|(^|[^A-Za-z0-9_])(PASS|FAIL|OK)([^A-Za-z0-9_]|$)")
+
+
+def step_has_target(text):
+    """True when a STEP-FOR-JONATHAN text carries a full https:// link or is a terminal step (a ! command, then its verdict)."""
+    if re.search(r"https://\S+", text):
+        return True
+    m = _CMD_RE.search(text)
+    return bool(m and _VERDICT_RE.search(text[m.end():]))
 
 
 def clock():
@@ -105,8 +120,8 @@ def cmd_set(args):
     if "\n" in text or "\r" in text:
         print("--text must be one line", file=sys.stderr)
         return 2
-    if state == "STEP-FOR-JONATHAN" and not re.search(r"https://\S+", text):
-        print("STEP-FOR-JONATHAN needs the full https:// link of the page in --text", file=sys.stderr)
+    if state == "STEP-FOR-JONATHAN" and not step_has_target(text):
+        print("STEP-FOR-JONATHAN needs the full https:// link of the page in --text, or a terminal step: a !command, then the verdict he reads (RESULT: PASS)", file=sys.stderr)
         return 2
     line = "%s %s" % (state, clock())
     if text:
@@ -154,8 +169,8 @@ def cmd_check(args):
             mtime = datetime.datetime.fromtimestamp(Path(args.file).stat().st_mtime)
             if st - (mtime.hour * 60 + mtime.minute) > STAMP_SLACK_MIN:
                 out.append("line 1 time is more than %d minutes ahead of the file's last change" % STAMP_SLACK_MIN)
-    if state == "STEP-FOR-JONATHAN" and not re.search(r"https://\S+", first):
-        out.append("STEP-FOR-JONATHAN line 1 has no https:// link")
+    if state == "STEP-FOR-JONATHAN" and not step_has_target(first):
+        out.append("STEP-FOR-JONATHAN line 1 has no https:// link and is not a terminal step (a !command, then its verdict)")
     n = words(top_section(text))
     if n > MAX_WORDS:
         out.append("top section is %d words, over %d" % (n, MAX_WORDS))
