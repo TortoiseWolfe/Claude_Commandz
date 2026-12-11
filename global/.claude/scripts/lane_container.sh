@@ -18,7 +18,9 @@
 #                   an empty file or an empty read-only tmpfs.
 #   <lane folder>   read-write: out.log, report.md, the prompt. Must sit under ~/.claude/state/lanes/.
 #   the git folder  when <checkout> is a linked worktree, the main checkout's .git folder (read-write, so the engine can commit), with its hooks folder
-#                   and config file laid read-only over it: a hook or a config planted there would run later, outside the container.
+#                   and config file laid read-only over it (an empty read-only tmpfs where hooks does not exist yet), plus the worktree's own .git file
+#                   read-only: a hook or a config planted there would run later, outside the container. Committed history and branches of that repository
+#                   stay readable (a stash too): the container hides files outside the worktree, not what the repository itself holds.
 #   one sign-in     each --auth SRC:DEST is one regular file, mounted read-only. Codex: ~/.codex/auth.json.
 #   a few variables --env NAME forwards a variable from this script's own environment (the value never appears in a command line; a provider key for
 #                   opencode); --key NAME=FILE reads the file into this script's own environment first and forwards it the same way; --set NAME=VALUE
@@ -146,15 +148,23 @@ if [ -f "$checkout/.git" ]; then
   common="$gd"
   if [ -f "$gd/commondir" ]; then common="$(canon "$gd/$(head -n1 "$gd/commondir")")" || die "cannot resolve the common git folder"; fi
   plain "$common" || die "the git folder path cannot be mounted: $common"
+  # Only a real linked-worktree layout is accepted: <X>/.git/worktrees/<name> whose common folder is <X>/.git. A .git file pointing at any other
+  # folder (one the engine could have written) is refused, because host git would run its hooks and config.
+  [ "$(basename "$common")" = .git ] || die "the worktree's common git folder is not a .git folder: $common"
+  case "$gd" in "$common"/worktrees/*) ;; *) [ "$gd" = "$common" ] || die "the worktree's git folder is not under $common/worktrees" ;; esac
   under "$home_real" "$common" && die "refusing the git folder $common"
   if ! under "$common" "$checkout"; then
     args+=(--mount "type=bind,src=$common,dst=$common"); gitdirs+=("$common")
   fi
+  # The worktree's own .git file stays read-only so the engine cannot point it at a git folder it wrote.
+  args+=(--mount "type=bind,src=$checkout/.git,dst=$checkout/.git,readonly")
+  [ -f "$gd/config.worktree" ] && args+=(--mount "type=bind,src=$gd/config.worktree,dst=$gd/config.worktree,readonly")
 elif [ -d "$checkout/.git" ]; then
   gitdirs+=("$checkout/.git")
 fi
 for g in ${gitdirs[@]+"${gitdirs[@]}"}; do
-  [ -d "$g/hooks" ] && args+=(--mount "type=bind,src=$g/hooks,dst=$g/hooks,readonly")
+  # Hooks and config are never writable, even when the folder does not exist yet (an empty read-only tmpfs goes over it).
+  if [ -d "$g/hooks" ]; then args+=(--mount "type=bind,src=$g/hooks,dst=$g/hooks,readonly"); else args+=(--tmpfs "$g/hooks:ro,size=4k"); fi
   [ -f "$g/config" ] && args+=(--mount "type=bind,src=$g/config,dst=$g/config,readonly")
 done
 

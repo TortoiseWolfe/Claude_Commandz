@@ -109,6 +109,27 @@ def test_linked_worktree_mounts_only_the_git_folder_with_hooks_and_config_read_o
     assert f"type=bind,src={main}/.git/hooks,dst={main}/.git/hooks,readonly" in m
     assert f"type=bind,src={main}/.git/config,dst={main}/.git/config,readonly" in m
     assert not any(x.startswith(f"type=bind,src={main},") for x in m)  # never the main checkout's files
+    assert f"type=bind,src={wt}/.git,dst={wt}/.git,readonly" in m  # the worktree's .git file cannot be retargeted
+
+
+def test_missing_hooks_folder_is_covered_and_odd_git_folders_are_refused(tmp_path):
+    home, bindir = make_home(tmp_path)
+    wt, hand = paths(home)
+    main = home / "repos/main-app"
+    (main / ".git").mkdir(parents=True)
+    (main / ".git/config").write_text("[core]\n")
+    (main / ".git/worktrees/app--t").mkdir(parents=True)
+    (main / ".git/worktrees/app--t/commondir").write_text("../..\n")
+    Path(wt, ".git").write_text(f"gitdir: {main}/.git/worktrees/app--t\n")
+    r, _ = run(tmp_path, "--dry-run", wt, hand, "--", "true", home=home, bindir=bindir)
+    assert r.returncode == 0, r.stderr
+    assert f"{main}/.git/hooks:ro" in r.stdout  # no hooks folder yet: an empty read-only tmpfs goes over the spot
+    other = home / "repos/not-a-dot-git/worktrees/x"
+    other.mkdir(parents=True)
+    (other / "commondir").write_text("../..\n")
+    Path(wt, ".git").write_text(f"gitdir: {other}\n")
+    r, _ = run(tmp_path, "--dry-run", wt, hand, "--", "true", home=home, bindir=bindir)
+    assert r.returncode == 97, r.stderr  # a gitdir whose common folder is not a .git folder
 
 
 def test_refusals(tmp_path):
