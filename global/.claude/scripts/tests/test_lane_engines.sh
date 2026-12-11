@@ -493,6 +493,8 @@ assert_exit 0 "$LAST_STATUS" 'opencode: --allow-client bypasses the repository g
 # local: OpenCode on an Ollama server on this machine. Headless, same wrapper shape as opencode, never a hosted model, never a key.
 HELP_LOCAL="$(HOME="$HOME_TEST" bash "$SCRIPT" --help)"
 assert_contains "$HELP_LOCAL" '--engine claude|codex|copilot|agy|opencode|local' 'help lists the local engine'
+assert_not_contains "$HELP_LOCAL" 'opencode and local refuse repositories' 'help no longer says local refuses client repositories'
+assert_contains "$HELP_LOCAL" 'local runs on this machine' 'help explains why local skips the client-repo refusal'
 : >"$TMP/opencode-calls"; : >"$TMP/curl-calls"
 run_lane --engine local lo-lane "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'local lane starts'
@@ -571,14 +573,18 @@ done
 [ ! -s "$TMP/curl-calls" ] || fail 'a refused server URL must not be fetched'
 LOCAL_LANE_URL=http://localhost:11435/ run_lane --engine local lo-localhost "$REPO" sonnet "$PROMPT"
 assert_contains "$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-lo-localhost/out.log")" 'on http://localhost:11435' 'localhost with a port (and a trailing slash) is accepted'
-# Same client guard as the other engines.
-run_lane --engine local blocked-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'local: protected repository is refused'
-assert_contains "$LAST_OUTPUT" 'refusing engine local' 'local refusal names the engine'
-run_lane --engine local blocked-cd-lo "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'local: the protected CD tree is refused'
-run_lane --engine local --allow-client allowed-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local with --allow-client starts'
+# local keeps every edit on this machine, so the client-repo refusal does not apply to it (the no-AI wall in test_lane_no_ai_wall.sh still does).
+: >"$TMP/opencode-calls"; : >"$TMP/curl-calls"
+run_lane --engine local allowed-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: client-senders.tsv repository starts without --allow-client'
+run_lane --engine local allowed-listed-lo "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: client-repos.txt repository starts without --allow-client'
+run_lane --engine local allowed-cd-lo "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: the CD tree starts without --allow-client'
+run_lane --engine local allowed-wt-lo "$PROTECTED_WORKTREE" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: worktree of a client repository starts without --allow-client'
+run_lane --engine local allowed-home-repos-lo "$HOME_TEST/repos" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: ~/repos itself starts without --allow-client'
 
 mv "$HOME_TEST/repos/hub/client-repos.txt" "$TMP/client-repos.txt"
 run_lane --engine opencode missing-repos-list-oc "$REPO" sonnet "$PROMPT"
