@@ -26,6 +26,7 @@ if os.environ.get("LANE_BOARD_HOME"):
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import hub_digest as hd  # noqa: E402
+import lane_board_console as console_load  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
 import lane_brief as lb  # noqa: E402
 
@@ -369,7 +370,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
             record = {
                 "name": name, "repo": Path(row.get("dir") or "").name or "unknown",
                 "engine": brief.get("engine") or ("claude" if not _headless(row) else row.get("billing", "unknown")),
-                "model": row.get("model") or "unknown", "state": status, "group": group,
+                "model": row.get("model") or "unknown", "billing": row.get("billing", ""), "state": status, "group": group,
                 "report_line1": line1, "report_time": report_time, "report_verdict": verdict,
                 "waits_on": waits_on,
                 "later_date_flag": hd.later_date(raw_line1, datetime.fromtimestamp(now_ts, EASTERN)),
@@ -693,7 +694,7 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
             spend = {"hub_usd": hub_usd, "lanes": lanes, "total_usd": total_usd,
                      "ingested_at": ledger_age, "no_spend": no_spend,
                      "summary": [NO_SPEND] if no_spend else hd.spend_section(spend_data, top=5)[1]}
-    console = _console(state_dir() / "console-probe.log", now_ts)
+    console = console_load.load(now_ts, gauge_cache, lane_rows, _console(state_dir() / "console-probe.log", now_ts), full=full)
     return {
         "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
                  "reset_at": reset_at, "days_left": days_left,

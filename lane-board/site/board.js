@@ -200,8 +200,12 @@ function tile(row, state) {
   const old = state === "blocked" && ageDays(row) > RED_DAYS;
   if (old) t.classList.add("old");
   const top = el("div", "top");
-  top.append(el("span", "name", row.name), el("span", "badge", LABELS[state]));
   const about = aboutFor(row);
+  const nameEl = el("span", "name");
+  const reportLink = about && about.report ? safeLink(about.report) : null;
+  if (reportLink) { const a = el("a", null, row.name); a.href = reportLink.href; a.target = "_blank"; a.rel = "noopener noreferrer"; nameEl.append(a); }
+  else nameEl.textContent = row.name;
+  top.append(nameEl, el("span", "badge", LABELS[state]));
   t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
   const links = linkRow(about);
@@ -270,6 +274,7 @@ function handoffNeedNode(item) {
     line.textContent = item.text || "";
   }
   t.append(top, line);
+  setTip(t, item.tip || item.text);
   return t;
 }
 
@@ -290,9 +295,22 @@ function reusable(row) {
 
 // ---- the tooltip: one floating box, filled with text only ----
 const tip = document.getElementById("tip");
+// An item that carries its own words (data-tip, written by the board builder: a plain first line, the detail under it) shows those.
+function fillTipText(target) {
+  const text = target.getAttribute ? target.getAttribute("data-tip") : null;
+  if (!text) return false;
+  const lines = text.split("\n").filter(Boolean);
+  tip.replaceChildren();
+  tip.append(el("b", null, lines[0]));
+  for (const line of lines.slice(1)) tip.append(el("p", null, line));
+  return true;
+}
 function showTip(target, x, y) {
   const d = info.get(target);
-  if (!d) return;
+  if (d) fillLaneTip(target, d); else if (!fillTipText(target)) return;
+  placeTip(target, x, y);
+}
+function fillLaneTip(target, d) {
   const row = d.row;
   tip.replaceChildren();
   tip.append(el("b", null, row.name + " · " + LABELS[d.state]));
@@ -310,6 +328,8 @@ function showTip(target, x, y) {
   } else if (d.why) {
     add(d.state === "past" ? "What happened" : "Why idle", d.why);
   }
+}
+function placeTip(target, x, y) {
   tip.hidden = false;
   const r = target.getBoundingClientRect();
   const px = typeof x === "number" ? x + 14 : r.left;
@@ -319,7 +339,8 @@ function showTip(target, x, y) {
   tip.style.top = Math.max(8, py + h > window.innerHeight - 8 ? (typeof y === "number" ? y - h - 14 : r.top - h - 6) : py) + "px";
 }
 function hideTip() { tip.hidden = true; }
-function tipTarget(e) { return e.target.closest ? e.target.closest(".tile, .chip-lane") : null; }
+function tipTarget(e) { return e.target.closest ? e.target.closest(".tile, .chip-lane, [data-tip]") : null; }
+function setTip(node, text) { if (text) { node.setAttribute("data-tip", text); if (node.tabIndex < 0) node.tabIndex = 0; } }
 document.addEventListener("mouseover", e => { const t = tipTarget(e); if (t) showTip(t, e.clientX, e.clientY); else hideTip(); });
 document.addEventListener("mousemove", e => { const t = tipTarget(e); if (t && !tip.hidden) showTip(t, e.clientX, e.clientY); });
 document.addEventListener("mouseout", e => { if (!e.relatedTarget) hideTip(); });
@@ -485,6 +506,8 @@ function gauge(o) {
   }
   if (o.dial) { g.classList.add("dial"); g.append(o.dial); }
   g.append(txt);
+  // the words a hover shows: the builder's own when it wrote some, else what the card already says
+  setTip(g, o.tip || [o.label, o.big, o.sub].concat((o.items || []).map(i => i[1] + ": " + i[2])).filter(Boolean).join("\n"));
   return g;
 }
 
@@ -566,7 +589,8 @@ function gauges(model, working, needs) {
   const consAge = cons && cons.as_of ? "checked " + ageText(cons.as_of) : "";
   const consState = !cons ? "no reading" : cons.stale ? "stale, " + word : ok ? "ok" : "failed, " + word;
   const consLit = !!(cons && !cons.stale);
-  list.push(entry(gauge({label: "Console key", key: "console-key", sub: cons ? consAge + (cons.stale ? " · STALE" : "") : "no reading", warn: !ok,
+  const consSub = !cons ? "no reading" : (cons.text ? cons.text + " · " : "") + consAge + (cons.stale ? " · STALE" : "");
+  list.push(entry(gauge({label: "Console key", key: "console-key", sub: consSub, warn: !ok, tip: cons && cons.tip,
     dial: dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""),
                 value: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), small: consLit && !ok, lit: consLit, stale: !!cons, polarity: "low",
                 percent: !consLit ? null : ok ? 0 : 100, color: BAD})}), !ok));
@@ -656,11 +680,15 @@ function ticketNode(t) {
   const title = link ? el("a", "t-title") : el("span", "t-title");
   title.textContent = cut(t.title, 90);
   if (link) { title.href = link.href; title.target = "_blank"; title.rel = "noopener noreferrer"; }
-  const bits = [t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"),
-                typeof t.due_in === "number" ? (t.due_in < 0 ? (-t.due_in) + " d late" : t.due_in === 0 ? "due today" : "due in " + t.due_in + " d") : null,
+  // dated work says its full due time and who has it; anything else keeps the day count
+  const dueBit = t.due_text ? t.due_text + (t.due_rel ? " · " + t.due_rel : "")
+    : typeof t.due_in === "number" ? (t.due_in < 0 ? (-t.due_in) + " d late" : t.due_in === 0 ? "due today" : "due in " + t.due_in + " d") : null;
+  const bits = [t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"), dueBit,
+                t.owner ? "owner " + t.owner : null,
                 typeof t.age_days === "number" ? "waiting " + t.age_days + " d" : null].filter(Boolean);
   const meta = el("div", "t-meta", bits.join(" · "));
   a.append(top, title, meta);
+  setTip(a, t.tip || [t.title, bits.join(" · ")].join("\n"));
   return a;
 }
 
@@ -668,9 +696,10 @@ function sourceNode(s, model) {
   const nowS = Date.now() / 1000;
   const aged = typeof s.as_of === "number" && (nowS < s.as_of || nowS - s.as_of > (s.age_limit_s || 3 * 3600));
   const read = typeof s.as_of === "number" ? "read " + ageText(s.as_of) : "no reading";
-  const box = el("div", "source" + (aged || typeof s.count !== "number" ? " stale" : ""));
+  const link = s.url ? safeLink(s.url) : null;
+  const box = el(link ? "a" : "div", "source" + (aged || typeof s.count !== "number" ? " stale" : ""));
   box.dataset.key = "s:" + s.key;
-  box.setAttribute("role", "img");
+  if (link) { box.href = link.href; box.target = "_blank"; box.rel = "noopener noreferrer"; } else box.setAttribute("role", "img");
   let words = s.name + ": " + (typeof s.count === "number" ? s.count + " " + s.what : "no reading") + (aged ? ", stale" : "") + ", " + read;
   let detail = s.what + " · " + read + (aged ? " · STALE" : "");
   if (s.key === "deck") {
@@ -684,6 +713,7 @@ function sourceNode(s, model) {
   }
   box.setAttribute("aria-label", words);
   box.append(el("b", "n", typeof s.count === "number" ? String(s.count) : "—"), el("span", "nm", s.name), el("span", "dt", detail));
+  setTip(box, s.tip || [s.name, words].join("\n"));
   return box;
 }
 
@@ -943,19 +973,73 @@ async function refresh() {
   try { await refreshOnce(); } finally { refreshing = false; }
 }
 
+// Search: data/search.json holds every open item (a plain array, or {items: [...]}). Matching ignores case, spaces and dashes,
+// so "raised paws", "RaisedPaws" and "raised-paws" find the same things. Results are links grouped by where the work comes from.
+let searchItems = [];
+const SEARCH_GROUP_MAX = 40;
+const squash = (s) => String(s || "").toLowerCase().replace(/[\s-]+/g, "");
+function parseSearch(text) {
+  try {
+    const data = JSON.parse(text);
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
+    return list.filter(i => i && typeof i === "object").map(i => ({
+      source: String(i.source || "Other"), title: String(i.title || ""), detail: String(i.detail || ""), url: String(i.url || ""), tip: String(i.tip || ""),
+      hay: squash([i.source, i.title, i.detail].join(" ")),
+    }));
+  } catch (e) { return []; }
+}
+function renderSearch() {
+  const box = document.getElementById("search");
+  const out = document.getElementById("search-results");
+  if (!box || !out) return;
+  const q = squash(box.value);
+  if (!q) { out.replaceChildren(); return; }
+  const groups = new Map();
+  for (const item of searchItems) {
+    if (!item.hay.includes(q)) continue;
+    if (!groups.has(item.source)) groups.set(item.source, []);
+    groups.get(item.source).push(item);
+  }
+  if (!groups.size) { out.replaceChildren(el("p", "search-none", "Nothing waiting matches “" + box.value.trim() + "”. " + searchItems.length + " open items searched.")); return; }
+  const nodes = [];
+  for (const [source, list] of groups) {
+    const g = el("div", "search-group");
+    g.append(el("h3", null, source + " · " + list.length));
+    for (const item of list.slice(0, SEARCH_GROUP_MAX)) {
+      const link = item.url ? safeLink(item.url) : null;
+      const row = el(link ? "a" : "div", "search-hit");
+      if (link) { row.href = link.href; row.target = "_blank"; row.rel = "noopener noreferrer"; }
+      row.append(el("span", "st", item.title));
+      if (item.detail) row.append(el("span", "sd", item.detail));
+      setTip(row, item.tip || [item.title, item.detail].filter(Boolean).join("\n"));
+      g.append(row);
+    }
+    if (list.length > SEARCH_GROUP_MAX) g.append(el("p", "search-more", (list.length - SEARCH_GROUP_MAX) + " more here; type more of the name to narrow it."));
+    nodes.push(g);
+  }
+  out.replaceChildren(...nodes);
+}
+{
+  const box = document.getElementById("search");
+  if (box) box.addEventListener("input", renderSearch);
+}
+
 async function refreshOnce() {
   try {
     if (await codeChanged()) { reloadPage(); return; }
-    let nextRaw = "", aboutRaw = "";
+    let nextRaw = "", aboutRaw = "", searchRaw = "";
     try { nextRaw = await getText("data/next.json"); } catch (e) { nextRaw = ""; }
     try { aboutRaw = await getText("data/about.json"); } catch (e) { aboutRaw = ""; }
+    try { searchRaw = await getText("data/search.json"); } catch (e) { searchRaw = ""; }
     const modelRaw = await getText("data/model.json");
-    const raw = [modelRaw, nextRaw, aboutRaw].join("\u0000");
+    const raw = [modelRaw, nextRaw, aboutRaw, searchRaw].join("\u0000");
     // byte-identical to the last read: draw nothing, only let the "updated N min ago" line tick
     if (raw === lastRaw && lastModel) { tickUpdated(); return; }
     const parse = (text) => { try { return (JSON.parse(text).lanes) || {}; } catch (e) { return {}; } };
     nextData = parse(nextRaw);
     aboutData = parse(aboutRaw);
+    searchItems = parseSearch(searchRaw);
+    renderSearch();
     render(JSON.parse(modelRaw));
     lastRaw = raw;
   } catch (err) {

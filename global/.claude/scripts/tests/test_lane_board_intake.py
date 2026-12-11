@@ -108,6 +108,42 @@ class Flags(unittest.TestCase):
         self.assertEqual(t["deadlines-b"]["flag"], "P4")
 
 
+    def test_dated_work_keeps_its_full_due_time_owner_next_step_and_a_source_link(self):
+        due = datetime(2026, 12, 11, 17, 0, tzinfo=ET)
+        rows = [{"id": "base44", "due": "2026-12-11T17:00-05:00", "_due": due, "name": "Base44 handover", "kind": "client", "state": "open",
+                 "_bad": "", "owner": "accel-prep", "next_step": "send the export", "source": "TortoiseWolfe/Claude_Commandz#12"},
+                {"id": "mail", "due": "2026-12-12T09:00-05:00", "_due": datetime(2026, 12, 12, 9, 0, tzinfo=ET), "name": "Reply", "kind": "client",
+                 "state": "open", "_bad": "", "owner": "hub", "next_step": "see https://example.test/page", "source": "none"},
+                {"id": "bare", "due": "2026-12-13T09:00-05:00", "_due": datetime(2026, 12, 13, 9, 0, tzinfo=ET), "name": "No link", "kind": "client",
+                 "state": "open", "_bad": "", "owner": "hub", "next_step": "think", "source": "in my head"}]
+        t = {x["id"]: x for x in self.one(rows=rows)}
+        a = t["deadlines-base44"]
+        self.assertEqual(a["due_text"], "Fri 11 Dec, 5:00 PM ET")
+        self.assertEqual(a["due_rel"], "in 29 h")
+        self.assertEqual((a["owner"], a["next_step"], a["item_id"]), ("accel-prep", "send the export", "base44"))
+        self.assertEqual(a["url"], "https://github.com/TortoiseWolfe/Claude_Commandz/issues/12", "an issue reference becomes its GitHub address")
+        first, *rest = a["tip"].split("\n")
+        self.assertIn("Base44 handover", first)
+        for need in ("Fri 11 Dec, 5:00 PM ET", "Owner: accel-prep", "Next: send the export", "Id: base44"):
+            self.assertIn(need, "\n".join(rest))
+        self.assertEqual(t["deadlines-mail"]["url"], "https://example.test/page")
+        self.assertEqual(t["deadlines-bare"]["url"], "", "no address anywhere means no link, never a guess")
+
+    def test_deck_cards_link_to_the_deck_and_carry_a_tip_without_a_description(self):
+        c = card(7, due="")
+        c["description"] = "SECRET member text"
+        out = li.card_tickets({"key": "deck", "name": "Co-op Deck"}, [c], NOW, rules(), deck="https://deck.test/board/{board}/card/{id}")
+        self.assertEqual(out[0]["url"], "https://deck.test/board/2/card/7")
+        self.assertNotIn("SECRET", json.dumps(out))
+        self.assertTrue(out[0]["tip"].startswith("made-up card 7"))
+
+    def test_sources_carry_a_link_and_a_tip(self):
+        by = {s["key"]: s for s in build().get("sources", [])}
+        self.assertTrue(by["harmonic-egg"]["url"].startswith("https://github.com/"))
+        self.assertTrue(by["harmonic-egg"]["tip"])
+        self.assertTrue(by["deadlines"]["tip"])
+
+
 class Sorting(unittest.TestCase):
     def test_sorted_by_flag_then_soonest_date_then_oldest(self):
         out = build(issues=[issue(1, age=1), issue(2, age=30), issue(3, ["security", "severity-high"], age=2), issue(4, ["blocked:client"], age=90)],

@@ -1105,15 +1105,18 @@ def deck_read(board, script=None, env=DECK_ENV, timeout=60):
     return (res[0], res[1])
 
 
-def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
+def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60, *, assigned_only=True, include_punch=True):
     """-> (ids, None, {id: 'YYYY-MM-DD' due day} for the ids that have one, {id: meta}) or (None, why it failed, {}, {}).
     ids are the OPEN cards assigned to DECK_USER on one board. Open = not in a Done or Finished stack
     and not marked done. The fourth value is {id: {"title", "stack", "changed"}}; a title is member-written text, so it is scrubbed and cut to
     DECK_TITLE_KEPT characters here, and the page shows it as data in quotes, never as an instruction."""
     script = script or str(HOME / ".claude/scripts/deck_board.py")
+    argv = [sys.executable, script, "--env", os.path.expanduser(env), "--prefix", "NEXTCLOUD_PROD",
+            "--board", str(board)]
+    if include_punch:
+        argv.append("--punch")
     try:
-        r = subprocess.run([sys.executable, script, "--env", os.path.expanduser(env), "--prefix", "NEXTCLOUD_PROD",
-                            "--board", str(board), "--punch"],
+        r = subprocess.run(argv,
                            capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, type(exc).__name__, {}, {}
@@ -1163,7 +1166,8 @@ def deck_read_dues(board, script=None, env=DECK_ENV, timeout=60):
         users = tail[-4]
         if not users.startswith("to "):
             continue
-        if DECK_USER.lower() in [u.strip().lower() for u in users[3:].split(",")]:
+        assigned = DECK_USER.lower() in [u.strip().lower() for u in users[3:].split(",")]
+        if assigned or not assigned_only:
             ids.append(int(m.group(1)))
             current_id = int(m.group(1))
             day = tail[-2][4:] if tail[-2].startswith("due ") else ""   # "due 2026-10-31" or "due -"
