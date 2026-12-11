@@ -76,6 +76,26 @@ class ReportLine(unittest.TestCase):
         os.utime(self.f, (at, at))
         self.assertEqual(self.run_tool("check", str(self.f)).stdout, "ok\n")
 
+    def test_a_terminal_step_passes_set_and_check_like_lane_watch(self):
+        """Issue 39: the form lane_watch.sh step_url_check accepts (issue 202): a !command, then the verdict he reads."""
+        for ok in ("run !bash ~/.claude/scripts/launch.sh in a terminal, then read its last printed line: RESULT: PASS",
+                   "type `!python3 ~/x/install.py` then read PASS",
+                   'run "!bash ./go.sh" and wait for OK'):
+            self.assertTrue(report_line.step_has_target(ok), ok)
+        for bad in ("run !bash ~/.claude/scripts/launch.sh in a terminal",     # a command alone
+                    "read RESULT: PASS after you run the command",              # a verdict alone
+                    "RESULT: PASS comes after !bash ~/x.sh",                    # the verdict before the command
+                    "run it now!",                                              # a trailing !
+                    "open http://example.test/p"):
+            self.assertFalse(report_line.step_has_target(bad), bad)
+        r = self.run_tool("set", str(self.f), "--state", "STEP-FOR-JONATHAN", "--text", "run !bash ~/x/launch.sh, then read RESULT: PASS")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        at = report_line.datetime.datetime.now().replace(hour=9, minute=5, second=0, microsecond=0).timestamp()
+        os.utime(self.f, (at, at))
+        self.assertEqual(self.run_tool("check", str(self.f)).stdout, "ok\n")
+        r = self.run_tool("set", str(self.f), "--state", "STEP-FOR-JONATHAN", "--text", "run !bash ~/x/launch.sh")
+        self.assertEqual(r.returncode, 2)
+
     def test_multi_line_text_is_refused(self):
         r = self.run_tool("set", str(self.f), "--state", "DONE", "--text", "a\nb")
         self.assertEqual(r.returncode, 2)
