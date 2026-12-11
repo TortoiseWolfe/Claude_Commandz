@@ -151,7 +151,7 @@ if [ -f "$checkout/.git" ]; then
   # Only a real linked-worktree layout is accepted: <X>/.git/worktrees/<name> whose common folder is <X>/.git. A .git file pointing at any other
   # folder (one the engine could have written) is refused, because host git would run its hooks and config.
   [ "$(basename "$common")" = .git ] || die "the worktree's common git folder is not a .git folder: $common"
-  case "$gd" in "$common"/worktrees/*) ;; *) [ "$gd" = "$common" ] || die "the worktree's git folder is not under $common/worktrees" ;; esac
+  case "$gd" in "$common"/worktrees/*) ;; *) die "the worktree's git folder is not under $common/worktrees" ;; esac
   under "$home_real" "$common" && die "refusing the git folder $common"
   if ! under "$common" "$checkout"; then
     args+=(--mount "type=bind,src=$common,dst=$common"); gitdirs+=("$common")
@@ -161,17 +161,27 @@ if [ -f "$checkout/.git" ]; then
   # goes back read-write on top (HEAD, index and logs change when it commits) with its three pointer/config files read-only again. A file that
   # does not exist yet gets /dev/null laid over its spot, so the engine cannot create one.
   args+=(--mount "type=bind,src=$checkout/.git,dst=$checkout/.git,readonly")
-  if ! under "$common" "$checkout" && [ "$gd" != "$common" ]; then
+  if ! under "$common" "$checkout"; then
     [ -d "$common/worktrees" ] && args+=(--mount "type=bind,src=$common/worktrees,dst=$common/worktrees,readonly")
     args+=(--mount "type=bind,src=$gd,dst=$gd")
     for f in commondir gitdir config.worktree; do
       plain "$gd/$f" || die "the git folder path cannot be mounted: $gd/$f"
       args+=(--mount "type=bind,src=$([ -f "$gd/$f" ] && printf '%s' "$gd/$f" || printf /dev/null),dst=$gd/$f,readonly")
     done
-    args+=(--mount "type=bind,src=$([ -f "$common/config.worktree" ] && printf '%s' "$common/config.worktree" || printf /dev/null),dst=$common/config.worktree,readonly")
+    # A commondir file in the common folder itself would make git treat it as a linked worktree and follow the file: cover its spot too.
+    for f in commondir config.worktree; do
+      args+=(--mount "type=bind,src=$([ -f "$common/$f" ] && printf '%s' "$common/$f" || printf /dev/null),dst=$common/$f,readonly")
+    done
   fi
 elif [ -d "$checkout/.git" ]; then
-  gitdirs+=("$checkout/.git")
+  # The main checkout itself: its other worktrees' folders, commondir and config.worktree are read-only as well.
+  g="$checkout/.git"
+  if [ -d "$g/worktrees" ]; then args+=(--mount "type=bind,src=$g/worktrees,dst=$g/worktrees,readonly"); else args+=(--tmpfs "$g/worktrees:ro,size=4k"); fi
+  for f in commondir config.worktree; do
+    plain "$g/$f" || die "the git folder path cannot be mounted: $g/$f"
+    args+=(--mount "type=bind,src=$([ -f "$g/$f" ] && printf '%s' "$g/$f" || printf /dev/null),dst=$g/$f,readonly")
+  done
+  gitdirs+=("$g")
 fi
 for g in ${gitdirs[@]+"${gitdirs[@]}"}; do
   # Hooks and config are never writable, even when the folder does not exist yet (an empty read-only tmpfs goes over it).

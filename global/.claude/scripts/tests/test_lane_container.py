@@ -117,6 +117,7 @@ def test_linked_worktree_mounts_only_the_git_folder_with_hooks_and_config_read_o
     assert f"type=bind,src=/dev/null,dst={gd}/gitdir,readonly" in m  # a missing pointer file is covered, not left creatable
     assert f"type=bind,src=/dev/null,dst={gd}/config.worktree,readonly" in m
     assert f"type=bind,src=/dev/null,dst={main}/.git/config.worktree,readonly" in m
+    assert f"type=bind,src=/dev/null,dst={main}/.git/commondir,readonly" in m  # a commondir in the common folder would redirect git
 
 
 def test_missing_hooks_folder_is_covered_and_odd_git_folders_are_refused(tmp_path):
@@ -137,6 +138,22 @@ def test_missing_hooks_folder_is_covered_and_odd_git_folders_are_refused(tmp_pat
     Path(wt, ".git").write_text(f"gitdir: {other}\n")
     r, _ = run(tmp_path, "--dry-run", wt, hand, "--", "true", home=home, bindir=bindir)
     assert r.returncode == 97, r.stderr  # a gitdir whose common folder is not a .git folder
+    Path(wt, ".git").write_text(f"gitdir: {main}/.git\n")
+    r, _ = run(tmp_path, "--dry-run", wt, hand, "--", "true", home=home, bindir=bindir)
+    assert r.returncode == 97, r.stderr  # a .git file that names the common folder itself leaves nothing to lock down
+
+
+def test_main_checkout_git_folder_locks_other_worktrees_and_pointers(tmp_path):
+    home, bindir = make_home(tmp_path)
+    wt, hand = paths(home)
+    Path(wt, ".git").unlink(missing_ok=True)
+    (Path(wt) / ".git/worktrees/other").mkdir(parents=True)
+    r, _ = run(tmp_path, "--dry-run", wt, hand, "--", "true", home=home, bindir=bindir)
+    assert r.returncode == 0, r.stderr
+    m = mounts(r.stdout)
+    assert f"type=bind,src={wt}/.git/worktrees,dst={wt}/.git/worktrees,readonly" in m
+    assert f"type=bind,src=/dev/null,dst={wt}/.git/commondir,readonly" in m
+    assert f"type=bind,src=/dev/null,dst={wt}/.git/config.worktree,readonly" in m
 
 
 def test_refusals(tmp_path):

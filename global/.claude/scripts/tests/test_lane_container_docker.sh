@@ -114,6 +114,7 @@ lrun "the worktree's commondir cannot be rewritten" nonzero "echo ../../x >'$GD/
 lrun "the worktree's gitdir file cannot be rewritten" nonzero "echo /tmp/x >'$GD/gitdir'"
 lrun "a config.worktree cannot be created in the worktree's git folder" nonzero "echo '[core]' >'$GD/config.worktree'"
 lrun "a config.worktree cannot be created in the shared git folder" nonzero "echo '[core]' >'$COMMON/config.worktree'"
+lrun "a commondir cannot be created in the shared git folder" nonzero "echo ../x >'$COMMON/commondir'"
 lrun "a hooks file cannot be created in the shared git folder" nonzero "echo x >'$COMMON/hooks/post-commit'"
 lrun "another worktree's commondir cannot be rewritten" nonzero "echo ../../x >'$GD2/commondir'"
 lrun "another worktree's config.worktree cannot be created" nonzero "echo '[core]' >'$GD2/config.worktree'"
