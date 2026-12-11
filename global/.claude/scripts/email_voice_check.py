@@ -1823,6 +1823,57 @@ def link_matches(html):
     return found
 
 
+GREG_FLOOR_WORDS = 40   # issue 17: a letter to Greg of this many words or more needs a real heading and a real list, whatever its length otherwise
+
+
+class _NestedList(HTMLParser):
+    """Counts <ul>/<ol> lists that open inside a list item of an <ol> (the quoted part never counts)."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []     # one entry per open list: [tag, inside_li]
+        self.nested = 0
+        self.quote = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'blockquote':
+            self.quote += 1
+        elif tag in ('ul', 'ol') and not self.quote:
+            if self.stack and self.stack[-1][0] == 'ol' and self.stack[-1][1]:
+                self.nested += 1
+            self.stack.append([tag, False])
+        elif tag == 'li' and self.stack:
+            self.stack[-1][1] = True
+
+    def handle_endtag(self, tag):
+        if tag == 'blockquote':
+            self.quote = max(0, self.quote - 1)
+        elif tag in ('ul', 'ol') and self.stack:
+            self.stack.pop()
+        elif tag == 'li' and self.stack:
+            self.stack[-1][1] = False
+
+
+def formatting_floor_matches(html, words):
+    """Greg's mail always gets headings, bold times and flat bullet lists (issue 17, 9 Nov 2026: a 146-word reply with none of them,
+    its time slots in a list nested inside a numbered question, passed). Returns [(category, message)]: a letter of GREG_FLOOR_WORDS
+    words or more with no heading or no list, and any list nested inside an <ol> item."""
+    found = []
+    lines, headings = letter_lines(html)
+    has_list = any(l['in_li'] for l in lines)
+    if words >= GREG_FLOOR_WORDS and (not headings or not has_list):
+        missing = ' or '.join(n for n, ok in (('<h2> heading', headings), ('<ul><li> list', has_list)) if not ok)
+        found.append(('format_floor', f'{words} words and no {missing} -> a letter to Greg gets a real <h2> heading for each '
+                      'topic and a flat <ul><li> list for choices (meeting times as bullets with the time in bold)'))
+    nest = _NestedList()
+    nest.feed(html)
+    nest.close()
+    if nest.nested:
+        found.append(('format_nested_list', f'{nest.nested} list(s) nested inside a numbered question -> make each choice a flat '
+                      '<ul><li> bullet under its own heading, never a list inside an <ol> item'))
+    return found
+
+
 def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explicit=True,
                        html=None, chat=False):
     """
@@ -1851,6 +1902,8 @@ def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explici
     if rcpt == 'team' and is_mostly_quoted(text):
         found.append(('mostly_quoted', "mostly quoted: write the opening in our own words"))
     words = count_body_words(text)
+    if not chat and rcpt == 'greg' and html is not None:
+        found.extend(formatting_floor_matches(html, words))
     if not chat and rcpt == 'greg' and words > GREG_WORD_LIMIT:
         found.append(('length', f"{words} words, limit {GREG_WORD_LIMIT}"))
     # Team text keeps its commands in code; a literal command is not prose to gloss.

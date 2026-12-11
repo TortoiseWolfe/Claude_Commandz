@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the sender-"we" check. Run: python3 test_email_voice_check.py"""
-import sys, unittest
+import re, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import email_voice_check as v
@@ -1399,6 +1399,40 @@ class ClockTimeAndPlaceholders(unittest.TestCase):
     def test_ordinary_brackets_pass(self):
         cats, _ = self.house("See [1] and [note] and [TODO] for the rest.")
         self.assertNotIn('placeholder', cats)
+
+
+class GregFormattingFloor(unittest.TestCase):
+    """Issue 17: a letter to Greg of 40+ words needs a real heading and a real list, and no list inside an <ol> item."""
+    PLAIN = ("<p>" + " ".join(["Thanks"] * 20) + "</p><p>" + " ".join(["Which"] * 30) + "</p>")
+
+    def cats(self, html, text=None):
+        return [c for c, _ in v.house_rule_matches(text if text is not None else re.sub(r'<[^>]+>', ' ', html), recipient='greg', html=html)]
+
+    def test_a_short_plain_letter_with_no_formatting_fails_at_forty_words(self):
+        self.assertIn('format_floor', self.cats(self.PLAIN))
+
+    def test_a_very_short_letter_is_left_alone(self):
+        self.assertNotIn('format_floor', self.cats("<p>Thanks, done.</p>"))
+
+    def test_a_heading_and_a_flat_list_pass(self):
+        html = ("<h2>New time</h2><p>" + " ".join(["Pick"] * 45) + "</p><ul><li><b>Tue 3 PM</b></li><li><b>Wed 4 PM</b></li></ul>")
+        cats = self.cats(html)
+        self.assertNotIn('format_floor', cats)
+        self.assertNotIn('format_nested_list', cats)
+
+    def test_a_list_with_no_heading_still_fails(self):
+        html = "<p>" + " ".join(["Pick"] * 45) + "</p><ul><li>Tue</li></ul>"
+        self.assertIn('format_floor', self.cats(html))
+
+    def test_a_list_nested_inside_a_numbered_question_fails(self):
+        html = ("<h2>Time</h2><ol><li>When can you meet?<ul><li>Tue 3 PM</li><li>Wed 4 PM</li></ul></li></ol>")
+        self.assertIn('format_nested_list', self.cats(html))
+        flat = "<h2>Time</h2><ol><li>When can you meet?</li></ol><ul><li>Tue 3 PM</li></ul>"
+        self.assertNotIn('format_nested_list', self.cats(flat))
+
+    def test_other_recipients_have_no_floor(self):
+        res = v.house_rule_matches(re.sub(r'<[^>]+>', ' ', self.PLAIN), recipient='team', html=self.PLAIN)
+        self.assertNotIn('format_floor', [c for c, _ in res])
 
 
 if __name__ == '__main__':
