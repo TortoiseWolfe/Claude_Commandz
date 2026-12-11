@@ -411,6 +411,39 @@ class LaneBoardTests(unittest.TestCase):
         self.assertNotIn("nowin-done", rows, "a finished lane with no window is history, not on the board")
         self.assertNotIn("nowin-old", rows, "a BLOCKED line over 7 days old is history")
 
+    def _fake_proc(self, procs):
+        """A made-up /proc: {pid: (comm, cwd)}; a cwd of None leaves the link unreadable."""
+        root = self.fx["state"] / "fake-proc"
+        root.mkdir()
+        for pid, (comm, cwd) in procs.items():
+            d = root / str(pid)
+            d.mkdir()
+            (d / "comm").write_text(comm + "\n")
+            if cwd:
+                os.symlink(cwd, d / "cwd")
+        (root / "self").mkdir()
+        return str(root)
+
+    def test_live_dirs_reads_only_claude_processes_and_their_folders(self):
+        proc = self._fake_proc({101: ("claude", "/w/Repo--topic"), 102: ("node", "/w/other"), 103: ("claude", None), 104: ("bash", "/w/x")})
+        self.assertEqual(lane_board._live_dirs(proc), {"/w/Repo--topic"})
+        self.assertEqual(lane_board._live_dirs(str(self.fx["state"] / "no-such-proc")), set())
+
+    def test_a_working_line_is_live_only_with_a_claude_process_in_the_lanes_own_folder(self):
+        row = {"dir": "/w/Repo--port"}
+        self.assertTrue(lane_board._is_live(row, "WORKING", {"/w/Repo--port"}))
+        self.assertTrue(lane_board._is_live(row, "WORKING", {"/w/Repo--port/sub"}), "a process started below the folder counts")
+        self.assertFalse(lane_board._is_live(row, "WORKING", {"/w/Repo--other", "/w/Repo--port-2"}), "another worktree is another lane")
+        self.assertFalse(lane_board._is_live(row, "DONE", {"/w/Repo--port"}), "only a WORKING line is looked at")
+        self.assertFalse(lane_board._is_live(None, "WORKING", {"/w/Repo--port"}))
+        self.assertFalse(lane_board._is_live({"dir": ""}, "WORKING", {"/w/Repo--port"}))
+
+    def test_every_row_carries_the_live_flag_even_from_the_cache(self):
+        self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | made-up thing it waits for")
+        with mock.patch.object(lane_board, "_live_dirs", return_value={str(self.fx["repo"])}):
+            rows = {r["name"]: r for r in self.lanes()}
+        self.assertIs(rows["nowin-blocked"]["live"], False, "a BLOCKED line is never live")
+
     def test_a_tick_puts_the_new_model_where_the_page_reads_it(self):
         # 11 Dec 2026: the page showed a 2:16 PM BLOCKED for a lane whose report said QUEUE EMPTY from 2:36 PM, because only the
         # 5-minute task copied the model into web/ and a report-change tick wrote it nowhere the page looks
