@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Client-repo refusal exemption for --engine local (10 Dec 2026):
 # - --engine local is allowed on repos in client-senders.tsv, client-repos.txt, under ~/repos/CD, and their linked worktrees.
-# - codex, copilot, agy and opencode keep the client-repo refusal (--allow-client still lifts it for them).
+# - codex, copilot and agy keep the client-repo refusal (--allow-client still lifts it for them); opencode runs client repos in lane_container.sh, ~/repos/CD stays refused.
 # - The no-AI wall (~/.config/afa/no-ai-paths.txt) still refuses every engine, including local (even with --allow-client).
 # Uses --dry-run and temporary list files inside a closed room; never touches real client repos.
 set -euo pipefail
@@ -84,9 +84,16 @@ lane "$NO_AI_EMPTY" --dry-run --engine codex cx-nolist "$SENDER_REPO" sonnet "$P
 assert_exit 1 "$LAST_RC" 'codex still fails closed when client-repos.txt is missing'
 mv "$TMP/client-repos.txt.aside" "$HOME_T/repos/hub/client-repos.txt"
 
-# 3. codex, copilot, agy and opencode keep the client-repo refusal on the same folders, lifted only by --allow-client.
+# 3. codex, copilot and agy keep the client-repo refusal on the same folders, lifted only by --allow-client.
+#    opencode runs client repos inside lane_container.sh (10 Dec 2026); only ~/repos/CD stays refused for it.
 for eng in codex copilot agy opencode; do
   for target in "$SENDER_REPO" "$LISTED_REPO" "$CD_REPO" "$PROTECTED_WT"; do
+    if [ "$eng" = opencode ] && [ "$target" != "$CD_REPO" ]; then
+      lane "$NO_AI_EMPTY" --dry-run --engine opencode "blk-opencode" "$target" sonnet "$PROMPT"
+      assert_exit 0 "$LAST_RC" "opencode runs in the container on $target"
+      assert_contains "$LAST_OUT" 'lane_container.sh' "opencode on $target goes through lane_container.sh"
+      continue
+    fi
     lane "$NO_AI_EMPTY" --dry-run --engine "$eng" "blk-$eng" "$target" sonnet "$PROMPT"
     assert_exit 1 "$LAST_RC" "$eng is still refused on $target"
     assert_contains "$LAST_OUT" "refusing engine $eng" "$eng refusal names the engine on $target"
