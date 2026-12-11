@@ -305,6 +305,27 @@ def lane_draft_ids(*texts):
     return found
 
 
+REF_URL = re.compile(r"https://[^\s<>\"')\]]+")
+REF_FILE = re.compile(r"(?:[\w.-]+/)+([\w.-]+\.(?:md|pdf|html|csv|json|txt|png))")
+REF_GENERIC = {"report.md", "cards.md", "prompt.md", "handoff.md", "status.md", "readme.md", "claude.md", "model.json"}
+
+
+def lane_refs(*texts):
+    """The addresses and file names (a folder in front, so a name alone is not one) a lane's files name: a hand-off item that names one
+    of them is about this lane. Only the tokens are kept, never the text around them; at most 20."""
+    found = []
+    for text in texts:
+        for url in REF_URL.findall(text or ""):
+            url = url.rstrip(".,;:").casefold()
+            if url not in found:
+                found.append(url)
+        for name in REF_FILE.findall(text or ""):
+            name = name.casefold()
+            if name not in REF_GENERIC and len(name) >= 10 and name not in found:
+                found.append(name)
+    return found[:20]
+
+
 def match_needs(items, lanes):
     """Give each hand-off item the lane it names, as item['lane'], when it does: by the lane's draft id, its folder name, or its name
     as a whole word (a longer name wins; beta-mail-old is not beta). An item that names no lane is left as it was."""
@@ -329,6 +350,12 @@ def match_needs(items, lanes):
                 if name and re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text, re.I):
                     hit = lane
                     break
+        if hit is None:
+            # last, a file or address the lane's own files name and the item names too; only one lane may fit, or it is left alone
+            lowered = text.casefold()
+            fits = [lane for lane in lanes if any(ref in lowered for ref in lane.get("refs") or [])]
+            if len(fits) == 1:
+                hit = fits[0]
         if hit is not None:
             item["lane"] = hit["name"]
         matched.append(item)
@@ -389,7 +416,7 @@ def _unknown_lane(name, folder, now):
         "state": "unknown lane", "group": "idle", "report_line1": line, "report_time": report_time,
         "report_verdict": "written" if line else "not yet", "waits_on": "", "later_date_flag": False,
         "context_k": None, "recycle_k": None, "context_warning": False, "cards": sorted(cards),
-        "folder": folder.name if folder else "", "draft_ids": [], "asks": "",
+        "folder": folder.name if folder else "", "draft_ids": [], "asks": "", "refs": [],
     }
 
 
@@ -492,6 +519,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
                 "context_warning": bool(ctx_n is not None and recycle_n and ctx_n >= recycle_n * 0.8),
                 "cards": list(old_record.get("cards", [])),
                 "folder": folder.name if folder else "", "draft_ids": lane_draft_ids(report_text, cards_text), "asks": asks,
+                "refs": lane_refs(report_text, cards_text) if group == "waiting" else [],
             }
             if word == "READY" and not asks and status != "dialog":
                 record["idle_why"] = "nothing asked of Jonathan"
