@@ -1839,7 +1839,13 @@ while :; do
           echo "note: a ${BASH_REMATCH[1],,} line is new; read it in hub-digest.md"
         else
           nl=$(printf '%s' "${nl:0:100}" | tr -d '\000-\037\177')
-          echo "note: $nl"
+          # Issue 15 (8 Nov 2026): a Job line that names the hub or the director is work for this hub, not its own edit; the wake says so.
+          hub_job_rx='[|][[:space:]]Job:[^|]*[[:space:]](director|hub)([[:space:]]|[,.:;)]|$)'
+          if [[ "$nl" =~ $hub_job_rx ]]; then
+            echo "note: JOB FOR THE HUB: $nl"
+          else
+            echo "note: $nl"
+          fi
         fi
       fi
     done <<<"$notes_out"

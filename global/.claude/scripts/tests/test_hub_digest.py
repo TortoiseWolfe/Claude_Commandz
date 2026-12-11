@@ -2274,5 +2274,47 @@ class RoutineCardTests(unittest.TestCase):
         self.assertIn("stalled 0", head)
 
 
+class JobsForTheHubTests(unittest.TestCase):
+    """Issue 15: a Job line that names the hub or the director is itemized on the page, newest first, with its age; one open more
+    than 15 minutes puts a WARNING line first."""
+    now = datetime(2026, 11, 8, 15, 30)
+
+    def inbox(self, *rows):
+        return "".join(f"- [ ] {stamp} | {title} | detail | 1a2b3c4d5e6f7a8b\n" for stamp, title in rows)
+
+    def test_a_fresh_job_for_the_director_is_listed_without_a_warning(self):
+        lines = hd.hub_job_lines(self.inbox(("2026-11-08 15:25", "Job: attach the game sound set zip for the ~/repos director")), self.now)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("- 5 min old"))
+        self.assertIn("game sound set", lines[0])
+
+    def test_a_sixteen_minute_old_job_adds_the_warning_first(self):
+        lines = hd.hub_job_lines(self.inbox(("2026-11-08 15:14", "Job: for the hub: chase Hatch")), self.now)
+        self.assertTrue(lines[0].startswith("WARNING:"))
+        self.assertEqual(len(lines), 2)
+
+    def test_other_jobs_old_jobs_and_closed_jobs_are_left_out(self):
+        text = self.inbox(("2026-11-08 15:25", "Job: Taphouse model"),
+                          ("2026-11-08 15:25", "Job: write hub/briefing/x.html for Jonathan"),
+                          ("2026-11-05 15:25", "Job: for the director, three days ago"),
+                          ("2026-11-08 15:25", "Waiting on Hatch: the hub knows"))
+        text += "- [x] 2026-11-08 15:25 | Job: the hub did this | done | 1a2b3c4d5e6f7a8b\n"
+        self.assertEqual(hd.hub_job_lines(text, self.now), [])
+
+    def test_newest_first_and_the_section_is_on_the_page(self):
+        text = self.inbox(("2026-11-08 10:00", "Job: older one for the hub"), ("2026-11-08 15:20", "Job: newer one for the director"))
+        lines = hd.hub_job_lines(text, self.now)
+        self.assertIn("newer one", lines[1])
+        self.assertIn("older one", lines[2])
+        secs = hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=fresh_dir(self), inbox_text=text,
+                                 git_log="", tidy_text=TIDY, budget="b", now=self.now)
+        self.assertEqual([t for t, _ in secs].index("Jobs for the hub (2)"), 1)  # right after the receptionist questions
+        page = hd.render(secs, self.now, "NX-01", 100000)
+        self.assertIn("## Jobs for the hub (2)", page)
+        none = hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=fresh_dir(self), inbox_text="",
+                                 git_log="", tidy_text=TIDY, budget="b", now=self.now)
+        self.assertFalse(any(t.startswith("Jobs for the hub") for t, _ in none))
+
+
 if __name__ == "__main__":
     unittest.main()
