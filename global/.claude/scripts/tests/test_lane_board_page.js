@@ -1,0 +1,1006 @@
+"use strict";
+// Proves the lane board page redraws in place, with no browser and no npm package: the real lane-board/site/index.html and
+// lane-board/site/board.js run in a node vm against a small fake DOM written below, with a fake fetch.
+// (This replaces lane-board/tests/reconcile.test.js, which needed jsdom and so could not run in CI.)
+// Run (Docker only, nothing on the host), from the repo root:
+//   docker run --rm --network none --cpus 1 --memory 512m -v "$PWD:$PWD:ro" -w "$PWD/global/.claude/scripts" node:22-slim node --test tests/test_lane_board_page.js
+const test = require("node:test");
+const assert = require("node:assert");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const SITE = path.join(__dirname, "..", "..", "..", "..", "lane-board", "site");
+const HTML = fs.readFileSync(path.join(SITE, "index.html"), "utf8").replace(/<script[^>]*src=[^>]*><\/script>/g, "");
+const CODE = fs.readFileSync(path.join(SITE, "board.js"), "utf8");
+
+// ---------------------------------------------------------------- the fake DOM
+const VOID = new Set(["meta", "link", "br", "img", "input", "hr"]);
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escAttr = s => esc(s).replace(/"/g, "&quot;");
+const kebab = p => p.replace(/[A-Z]/g, m => "-" + m.toLowerCase());
+
+class Event {
+  constructor(type, init) { this.type = type; this.bubbles = false; this.cancelable = false; Object.assign(this, init || {}); this.defaultPrevented = false; }
+  preventDefault() { this.defaultPrevented = true; }
+}
+class MouseEvent extends Event {}
+
+function splitTop(str, isSep) {
+  const out = [];
+  let cur = "", depth = 0, quote = "";
+  for (const ch of str) {
+    if (quote) { cur += ch; if (ch === quote) quote = ""; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === "[") depth++;
+    if (ch === "]") depth--;
+    if (depth === 0 && isSep(ch)) { out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map(s => s.trim()).filter(Boolean);
+}
+// tag, #id, .class and [attr] / [attr="value"], joined by spaces (descendant) and commas: all the page uses
+function parseSelector(sel) {
+  return splitTop(sel, ch => ch === ",").map(one => splitTop(one, ch => /\s/.test(ch)).map(part => {
+    const c = {tag: null, id: null, classes: [], attrs: []};
+    let rest = part;
+    while (rest) {
+      const m = /^(?:([a-zA-Z][\w-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\])/.exec(rest);
+      if (!m) throw new Error("fake DOM: unsupported selector " + sel);
+      if (m[1]) c.tag = m[1].toLowerCase();
+      else if (m[2]) c.id = m[2];
+      else if (m[3]) c.classes.push(m[3]);
+      else c.attrs.push([m[4], m[5] ?? m[6] ?? m[7] ?? null]);
+      rest = rest.slice(m[0].length);
+    }
+    return c;
+  }));
+}
+function matchCompound(el, c) {
+  if (el.nodeType !== 1) return false;
+  if (c.tag && c.tag !== "*" && el.tagName.toLowerCase() !== c.tag) return false;
+  if (c.id && el.getAttribute("id") !== c.id) return false;
+  const tokens = (el.getAttribute("class") || "").split(/\s+/);
+  if (!c.classes.every(k => tokens.includes(k))) return false;
+  return c.attrs.every(([n, v]) => { const got = el.getAttribute(n); return got !== null && (v === null || got === v); });
+}
+function matchChain(el, chain) {
+  if (!matchCompound(el, chain[chain.length - 1])) return false;
+  let i = chain.length - 2;
+  for (let a = el.parentNode; i >= 0 && a; a = a.parentNode) if (matchCompound(a, chain[i])) i--;
+  return i < 0;
+}
+
+function makeWorld() {
+  const watchers = [];
+  const note = parent => {
+    for (const w of watchers) for (let n = parent; n; n = n.parentNode) if (n === w.root) { w.records.push(parent); break; }
+  };
+
+  class Node {
+    constructor(type) { this.nodeType = type; this.parentNode = null; this.childNodes = []; this.listeners = {}; }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() { const p = this.parentNode; return p ? p.childNodes[p.childNodes.indexOf(this) + 1] || null : null; }
+    get children() { return this.childNodes.filter(n => n.nodeType === 1); }
+    get textContent() { return this.nodeType === 3 ? this.data : this.childNodes.map(n => n.textContent).join(""); }
+    set textContent(v) {
+      if (this.nodeType === 3) { this.data = String(v); note(this.parentNode); return; }
+      this._clear();
+      if (String(v) !== "") this._insert(new Text(String(v)), null);
+      note(this);
+    }
+    _clear() { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; }
+    _insert(node, ref) {
+      if (node === ref) return;
+      const old = node.parentNode;
+      if (old) { old.childNodes.splice(old.childNodes.indexOf(node), 1); node.parentNode = null; note(old); }
+      let at = this.childNodes.length;
+      if (ref) { at = this.childNodes.indexOf(ref); if (at < 0) throw new Error("fake DOM: insertBefore reference is not a child"); }
+      this.childNodes.splice(at, 0, node);
+      node.parentNode = this;
+      note(this);
+    }
+    _wrap(items) { return items.map(i => (typeof i === "string" ? new Text(i) : i)); }
+    append(...items) { for (const n of this._wrap(items)) this._insert(n, null); }
+    appendChild(n) { this._insert(n, null); return n; }
+    insertBefore(n, ref) { this._insert(n, ref || null); return n; }
+    replaceChildren(...items) { const had = this.childNodes.length; this._clear(); if (had) note(this); this.append(...items); }
+    remove() { const p = this.parentNode; if (p) { p.childNodes.splice(p.childNodes.indexOf(this), 1); this.parentNode = null; note(p); } }
+    replaceWith(n) { const p = this.parentNode; if (!p || n === this) return; p._insert(n, this); this.remove(); }
+    querySelectorAll(sel) {
+      const chains = parseSelector(sel), out = [];
+      const walk = n => { for (const c of n.childNodes) { if (c.nodeType === 1) { if (chains.some(ch => matchChain(c, ch))) out.push(c); walk(c); } } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(f => f !== fn); }
+    dispatchEvent(ev) {
+      ev.target = this;
+      const path = [this];
+      if (ev.bubbles) { for (let n = this.parentNode; n; n = n.parentNode) path.push(n); if (path[path.length - 1].nodeType === 9) path.push(windowTarget); }
+      for (const t of path) for (const fn of [...(t.listeners[ev.type] || [])]) fn.call(t, ev);
+      return !ev.defaultPrevented;
+    }
+  }
+  const windowTarget = {listeners: {}};
+  class Text extends Node {
+    constructor(data) { super(3); this.data = data; }
+  }
+
+  const STRING_ATTRS = {id: "id", href: "href", target: "target", rel: "rel", title: "title", type: "type"};
+  const BOOL_ATTRS = {hidden: "hidden", open: "open"};
+  class Element extends Node {
+    constructor(tagName) { super(1); this.tagName = tagName; this.attrs = new Map(); this.styleMap = new Map(); }
+    setAttribute(n, v) { this.attrs.set(n, String(v)); }
+    getAttribute(n) { return this.attrs.has(n) ? this.attrs.get(n) : null; }
+    hasAttribute(n) { return this.attrs.has(n); }
+    removeAttribute(n) { this.attrs.delete(n); }
+    get className() { return this.getAttribute("class") || ""; }
+    set className(v) { this.setAttribute("class", v); }
+    get tabIndex() { return Number(this.getAttribute("tabindex") || -1); }
+    set tabIndex(v) { this.setAttribute("tabindex", v); }
+    get classList() {
+      const el = this, tokens = () => el.className.split(/\s+/).filter(Boolean);
+      return {
+        add: (...t) => el.setAttribute("class", [...new Set([...tokens(), ...t])].join(" ")),
+        remove: (...t) => el.setAttribute("class", tokens().filter(k => !t.includes(k)).join(" ")),
+        contains: t => tokens().includes(t),
+        toggle(t, force) { const on = force === undefined ? !tokens().includes(t) : force; (on ? this.add : this.remove)(t); return on; },
+      };
+    }
+    get dataset() {
+      const el = this;
+      return new Proxy({}, {
+        get: (t, p) => (typeof p === "symbol" ? undefined : (el.getAttribute("data-" + kebab(p)) ?? undefined)),
+        set: (t, p, v) => { el.setAttribute("data-" + kebab(p), v); return true; },
+      });
+    }
+    get style() {
+      const el = this;
+      return new Proxy({}, {
+        get: (t, p) => (typeof p === "symbol" ? undefined : (el.styleMap.get(p) ?? "")),
+        set: (t, p, v) => { el.styleMap.set(p, String(v)); return true; },
+      });
+    }
+    matches(sel) { const chains = parseSelector(sel); return chains.some(ch => matchChain(this, ch)); }
+    closest(sel) { for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(sel)) return n; return null; }
+    getBoundingClientRect() { return {left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0}; }
+    scrollIntoView() {}
+    get offsetWidth() { return 0; }
+    get offsetHeight() { return 0; }
+    get outerHTML() {
+      const tag = this.tagName.toLowerCase();
+      let a = "";
+      for (const [k, v] of this.attrs) a += " " + k + '="' + escAttr(v) + '"';
+      if (this.styleMap.size) a += ' style="' + [...this.styleMap].map(([k, v]) => k + ":" + v).join(";") + '"';
+      if (VOID.has(tag)) return "<" + tag + a + ">";
+      return "<" + tag + a + ">" + this.childNodes.map(n => (n.nodeType === 3 ? esc(n.data) : n.outerHTML)).join("") + "</" + tag + ">";
+    }
+  }
+  for (const [prop, attr] of Object.entries(STRING_ATTRS)) {
+    Object.defineProperty(Element.prototype, prop, {get() { return this.getAttribute(attr) || ""; }, set(v) { this.setAttribute(attr, v); }});
+  }
+  for (const [prop, attr] of Object.entries(BOOL_ATTRS)) {
+    Object.defineProperty(Element.prototype, prop, {get() { return this.hasAttribute(attr); }, set(v) { if (v) this.setAttribute(attr, ""); else this.removeAttribute(attr); }});
+  }
+
+  class Document extends Node {
+    constructor() { super(9); this.visibilityState = "visible"; }
+    createElement(tag) { return new Element(tag.toUpperCase()); }
+    createElementNS(ns, tag) { return new Element(tag); }
+    createTextNode(t) { return new Text(String(t)); }
+    getElementById(id) {
+      const walk = n => { for (const c of n.childNodes) if (c.nodeType === 1) { if (c.getAttribute("id") === id) return c; const f = walk(c); if (f) return f; } return null; };
+      return walk(this);
+    }
+    get body() { return this.querySelector("body"); }
+  }
+
+  function parse(html) {
+    const doc = new Document();
+    const stack = [doc];
+    const re = /<!--[\s\S]*?-->|<!doctype[^>]*>|<\/([a-zA-Z][\w-]*)\s*>|<([a-zA-Z][\w-]*)((?:\s+[^\s=>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*\/?>|([^<]+)/gi;
+    const decode = s => s.replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+    let m;
+    while ((m = re.exec(html))) {
+      const top = stack[stack.length - 1];
+      if (m[1]) { if (stack.length > 1) stack.pop(); }
+      else if (m[2]) {
+        const el = new Element(m[2].toUpperCase());
+        const attrRe = /([^\s=>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+        let a;
+        while ((a = attrRe.exec(m[3] || ""))) el.setAttribute(a[1], decode(a[2] ?? a[3] ?? a[4] ?? ""));
+        top._insert(el, null);
+        if (!VOID.has(m[2].toLowerCase())) stack.push(el);
+      } else if (m[4] !== undefined) top._insert(new Text(decode(m[4])), null);
+    }
+    return doc;
+  }
+
+  return {parse, Event, MouseEvent, windowTarget, watch(root) { const w = {root, records: []}; watchers.push(w); return w.records; }};
+}
+
+// ---------------------------------------------------------------- one page, as a browser would hold it
+const NOW = Math.floor(Date.now() / 1000);
+const lane = (name, group, line, age) => ({name, repo: "demo", model: "sonnet", engine: "claude", group, report_line1: line, report_time: NOW - age});
+const blocked = (n, age) => lane(n, "failed", "BLOCKED | " + n + " needs something", age);
+const working = (n, line) => lane(n, "working", line || "WORKING | busy", 60);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function until(cond, what) {
+  for (let i = 0; i < 400; i++) { if (cond()) return; await new Promise(r => setImmediate(r)); }
+  assert.fail("never happened: " + what);
+}
+
+async function openPage(lanes, next, extra, searchItems) {
+  const world = makeWorld();
+  const doc = world.parse(HTML);
+  const p = {files: {}, fetches: 0, reloads: 0, timer: null, doc, world, Event: world.Event, MouseEvent: world.MouseEvent};
+  p.searchItems = [];
+  p.setData = (l, n, more, searchItems) => {
+    if (searchItems !== undefined) p.searchItems = searchItems;
+    p.files = {
+      "data/model.json": JSON.stringify(Object.assign({machine: "TEST", built_at: NOW, checked_at: NOW, lanes: l, cards: [], gauges: {}}, more || {})),
+      "data/next.json": JSON.stringify({lanes: n || {}}),
+      "data/about.json": JSON.stringify({lanes: {}}),
+      "data/search.json": JSON.stringify(p.searchItems),
+    };
+  };
+  p.goodFetch = async url => {
+    p.fetches++;
+    const key = String(url).split("?")[0];
+    if (!(key in p.files)) return {ok: false, status: 404, text: async () => ""};
+    return {ok: true, status: 200, text: async () => p.files[key]};
+  };
+  p.setData(lanes, next, extra, searchItems);
+  const sb = {
+    console, URL, AbortController, setTimeout, clearTimeout,
+    document: doc, fetch: p.goodFetch,
+    location: {href: "http://localhost:8421/", origin: "http://localhost:8421", hash: "", reload() { p.reloads++; }},
+    scrollX: 0, scrollY: 0, innerWidth: 1280, innerHeight: 800,
+    setInterval(fn) { p.timer = fn; return 1; }, clearInterval() {},
+    requestAnimationFrame: cb => setTimeout(cb, 0),
+    addEventListener: (t, fn) => world.windowTarget.listeners[t] = (world.windowTarget.listeners[t] || []).concat(fn),
+    removeEventListener() {},
+    dispatchEvent(ev) { ev.target = sb; for (const fn of world.windowTarget.listeners[ev.type] || []) fn.call(sb, ev); return true; },
+    scrollTo(x, y) { sb.scrollX = x; sb.scrollY = y; },
+  };
+  sb.window = sb;
+  p.w = sb;
+  vm.createContext(sb);
+  vm.runInContext(CODE, sb, {filename: "board.js"});
+  await until(() => doc.getElementById("updated").textContent !== "loading…", "the first draw");
+  p.tile = (box, name) => doc.querySelectorAll(box + " .tile").find(t => t.dataset.key === name);
+  p.keysIn = box => doc.querySelectorAll(box + " .tile, " + box + " .chip-lane").map(t => t.dataset.key).sort();
+  p.count = key => Number(doc.querySelector('#counts [data-key="c:' + key + '"] b').textContent);
+  p.gaugeBig = () => doc.querySelector('#gauges [data-key="Working now"] .big').textContent;
+  p.text = id => doc.getElementById(id).textContent;
+  return p;
+}
+
+// ---------------------------------------------------------------- the 13 cases
+test("1. identical data draws nothing and keeps the open section", async () => {
+  const p = await openPage([blocked("alpha", 3600), blocked("beta", 7200), working("gamma")]);
+  const doc = p.doc;
+  doc.getElementById("d-blocked").open = true;
+  assert(p.tile("#b-blocked", "alpha") && p.tile("#b-blocked", "beta") && p.tile("#b-working", "gamma") && doc.querySelector("#b-blocked .group"), "first draw has the tiles");
+  const mutations = p.world.watch(doc.getElementById("details"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "identical data changed " + mutations.length + " nodes");
+  assert(doc.getElementById("d-blocked").open, "section stayed open");
+});
+
+test("2. one lane changes: only its tile is replaced", async () => {
+  const p = await openPage([blocked("alpha", 3600), blocked("beta", 7200), working("gamma")]);
+  const doc = p.doc;
+  doc.getElementById("d-blocked").open = true;
+  const alpha = p.tile("#b-blocked", "alpha"), beta = p.tile("#b-blocked", "beta"), gamma = p.tile("#b-working", "gamma");
+  const group = doc.querySelector("#b-blocked .group");
+  p.setData([blocked("alpha", 3600), blocked("beta", 7200), working("gamma", "WORKING | still busy, new line")]);
+  await p.timer();
+  assert.strictEqual(p.tile("#b-blocked", "alpha"), alpha, "alpha is the same node");
+  assert.strictEqual(p.tile("#b-blocked", "beta"), beta, "beta is the same node");
+  assert.strictEqual(doc.querySelector("#b-blocked .group"), group, "the group is the same node");
+  assert.notStrictEqual(p.tile("#b-working", "gamma"), gamma, "gamma changed, so it is a new node");
+  assert(/new line/.test(p.tile("#b-working", "gamma").textContent), "gamma shows the new line");
+  assert(doc.getElementById("d-blocked").open, "section stayed open after the change");
+});
+
+test("3. a lane is added and one removed: the rest stay", async () => {
+  const p = await openPage([blocked("alpha", 3600), blocked("beta", 7200), working("gamma")]);
+  const alpha = p.tile("#b-blocked", "alpha"), gamma = p.tile("#b-working", "gamma");
+  p.setData([blocked("alpha", 3600), blocked("delta", 9000), working("gamma")]);
+  await p.timer();
+  assert.strictEqual(p.tile("#b-blocked", "alpha"), alpha, "alpha still the same node");
+  assert.strictEqual(p.tile("#b-blocked", "beta"), undefined, "beta removed");
+  assert(p.tile("#b-blocked", "delta"), "delta added");
+  assert.strictEqual(p.tile("#b-working", "gamma"), gamma, "gamma untouched this time");
+  const names = p.doc.querySelectorAll("#b-blocked .tile").map(t => t.dataset.key);
+  assert.deepStrictEqual(names, ["delta", "alpha"], "oldest first: " + names);
+});
+
+test("4. a tooltip works on a kept tile", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("gamma")]);
+  const alpha = p.tile("#b-blocked", "alpha");
+  p.setData([blocked("alpha", 3600), working("gamma", "WORKING | changed")]);
+  await p.timer();
+  alpha.dispatchEvent(new p.MouseEvent("mouseover", {bubbles: true, clientX: 10, clientY: 10}));
+  assert(/alpha/.test(p.text("tip")), "tooltip names alpha");
+  assert(!p.doc.getElementById("tip").hidden, "the tooltip is shown");
+});
+
+test("5. CLOSED and ended lanes are never in Blocked, even when the index calls them failed", async () => {
+  const p = await openPage([blocked("alpha", 3600), lane("shut", "failed", "CLOSED 5:25 PM | Jonathan closed it", 7200), lane("dead", "failed", "FAILED exit 1 | model is not available", 7200)],
+    {dead: {next: "unknown", who: "unknown", link: "", cause: "Other", blocker: "Waiting on a person", ended: "relaunched as dead-2, which finished"}});
+  assert.deepStrictEqual(p.doc.querySelectorAll("#b-blocked .tile").map(t => t.dataset.key), ["alpha"], "Blocked holds only alpha");
+  const chips = p.doc.querySelectorAll("#b-idle .chip-lane").map(c => c.dataset.key);
+  assert(chips.includes("shut") && chips.includes("dead"), "the closed and the ended lane are in Idle: " + chips);
+});
+
+test("6. a lane that finishes leaves Working: the count and the gauge follow, no reload", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("eff-weekly", "WORKING | 5:21 PM started"), working("real-1")]);
+  assert.strictEqual(p.count("working"), 2, "two lanes working to start");
+  assert(p.tile("#b-working", "eff-weekly"), "eff-weekly is under Working");
+  const real1 = p.tile("#b-working", "real-1");
+  assert(/^2 of /.test(p.gaugeBig()), "gauge says 2: " + p.gaugeBig());
+  const done = lane("eff-weekly", "idle", "DONE 5:30 PM | finished", 30);
+  done.state = "done";
+  p.setData([blocked("alpha", 3600), done, working("real-1")]);
+  await p.timer();
+  assert.strictEqual(p.tile("#b-working", "eff-weekly"), undefined, "eff-weekly left Working");
+  assert.strictEqual(p.count("working"), 1, "the Working count dropped to 1");
+  assert(/^1 of /.test(p.gaugeBig()), "the gauge dropped to 1: " + p.gaugeBig());
+  assert.strictEqual(p.tile("#b-working", "real-1"), real1, "the other working lane is the same node");
+  assert.strictEqual(p.reloads, 0, "the page was not reloaded");
+});
+
+test("7. a stopped headless lane sits in Blocked, then in Past runs", async () => {
+  const stopped = (n, ageDays) => Object.assign(lane(n, "failed", "FAILED exit 1 | engine died", ageDays * 86400), {state: "stopped", engine: "copilot", stopped_since: NOW - ageDays * 86400});
+  const p = await openPage([blocked("alpha", 3600), stopped("dead-recent", 2), stopped("dead-old", 20), working("real-1")]);
+  const dr = p.tile("#b-blocked", "dead-recent");
+  assert(dr, "the recently stopped lane is in Blocked");
+  assert(/stopped, no process since/.test(dr.textContent), "it says stopped, no process since: " + dr.textContent);
+  assert.strictEqual(p.tile("#b-blocked", "dead-old"), undefined, "the old stopped lane is not in Blocked");
+  assert(!p.doc.querySelectorAll("#b-working .tile").some(t => /dead/.test(t.dataset.key)), "no stopped lane is under Working");
+  assert(p.doc.querySelectorAll("#b-past .chip-lane").some(c => c.dataset.key === "dead-old"), "the old stopped headless run is in Past runs");
+});
+
+test("8. ended wins over working", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("zombie"), working("real-1")],
+    {zombie: {next: "unknown", who: "unknown", link: "", cause: "Other", blocker: "Waiting on a person", ended: "relaunched as zombie-2"}});
+  assert.strictEqual(p.tile("#b-working", "zombie"), undefined, "an ended lane is not under Working");
+  assert.strictEqual(p.count("working"), 1, "only real-1 counts as working");
+});
+
+test("9. a tab that was hidden or asleep reads again the moment it is shown", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("real-1")]);
+  p.setData([blocked("alpha", 3600), working("woke-up"), working("real-1")]);
+  assert.strictEqual(p.tile("#b-working", "woke-up"), undefined, "not drawn yet");
+  p.doc.dispatchEvent(new p.Event("visibilitychange"));
+  await until(() => p.tile("#b-working", "woke-up"), "visibilitychange read the data at once");
+  p.setData([blocked("alpha", 3600), working("focused"), working("real-1")]);
+  p.w.dispatchEvent(new p.Event("focus"));
+  await until(() => p.tile("#b-working", "focused"), "focus read the data at once");
+});
+
+test("10. a read that never answers is given up, does not stack, and the next good read recovers", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("real-1")]);
+  const realSetTimeout = p.w.setTimeout;
+  p.w.setTimeout = (fn, ms, ...a) => realSetTimeout(fn, ms === 15000 ? 10 : ms, ...a);   // the 15 s timeout becomes 10 ms here
+  let hung = 0;
+  p.w.fetch = (url, opts) => new Promise((resolve, reject) => {
+    hung++;
+    opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), {name: "AbortError"})));
+  });
+  const slow = p.timer();
+  const before = hung;
+  await p.timer();   // dropped: one read is already in flight
+  assert.strictEqual(hung, before, "a second refresh did not start while one was in flight");
+  await slow;
+  assert(/no answer in 15 s/.test(p.text("updated")), "the page says the read got no answer: " + p.text("updated"));
+  assert(!p.doc.getElementById("stopped").hidden, "the stopped banner shows when reads fail");
+  p.w.fetch = p.goodFetch;
+  await p.timer();
+  assert(!/no answer|cannot read/.test(p.text("updated")), "the next good read recovered: " + p.text("updated"));
+  assert(p.doc.getElementById("stopped").hidden, "the banner went away");
+});
+
+test("11. a new board.js on the server reloads the open tab once; an unchanged one does not", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("real-1")]);
+  let reloads = 0;
+  p.w.boardReload = () => { reloads++; };
+  let stamp = "v1";
+  p.w.fetch = async (url, opts) => {
+    if (String(url).startsWith("board.js")) return {ok: true, status: 200, headers: {get: h => (h === "etag" ? stamp : null)}};
+    return p.goodFetch(url, opts);
+  };
+  await p.timer();   // first sight of the stamp: remembered, no reload
+  await p.timer();
+  assert.strictEqual(reloads, 0, "an unchanged board.js does not reload the tab");
+  stamp = "v2";
+  await p.timer();
+  assert.strictEqual(reloads, 1, "a changed board.js reloads the tab once");
+});
+
+test("12. the banner says what is old and which task builds it, never the tower", async () => {
+  const p = await openPage([blocked("alpha", 3600), working("real-1")]);
+  p.files["data/model.json"] = JSON.stringify({machine: "TEST", built_at: NOW - 3600, checked_at: NOW - 3600, lanes: [blocked("alpha", 3600)], cards: [], gauges: {}});
+  await p.timer();
+  const banner = p.doc.getElementById("stopped");
+  assert(!banner.hidden, "the banner shows for hour-old data");
+  assert(/more than 15 minutes old/.test(banner.textContent) && /AFA.LaneBoard/.test(banner.textContent) && /on TEST/.test(banner.textContent), "banner names the age and the task: " + banner.textContent);
+  assert(!/tower/i.test(banner.textContent + p.doc.body.textContent), "nothing blames the tower");
+  assert(/updated 1 h ago/.test(p.text("updated")), "the header says how old: " + p.text("updated"));
+  p.w.fetch = async () => ({ok: false, status: 404, text: async () => ""});
+  await p.timer();
+  assert(!banner.hidden && /could not read the board data/.test(banner.textContent) && /may have moved/.test(banner.textContent), "unreadable banner: " + banner.textContent);
+  p.w.fetch = p.goodFetch;
+  p.setData([blocked("alpha", 3600), working("real-1")]);
+  await p.timer();
+  assert(banner.hidden, "fresh data hides the banner again");
+});
+
+test("13. Done and Idle hold only lanes with a live window; finished headless runs are Past runs", async () => {
+  const headless = (n, engine, st, line, age) => Object.assign(lane(n, "idle", line, age), {engine, state: st});
+  const claudeDone = Object.assign(lane("live-done", "idle", "DONE | finished", 600), {state: "idle"});
+  const claudeIdle = Object.assign(lane("live-idle", "idle", "", 600), {state: "idle"});
+  const p = await openPage([blocked("alpha", 3600), working("real-1"), claudeDone, claudeIdle,
+    headless("cp-1", "copilot", "done", "DONE | one-shot", 600), headless("oc-1", "opencode", "done", "DONE | one-shot", 600),
+    headless("oc-2", "opencode", "exit75", "", 3 * 86400), headless("cx-1", "codex", "done", "", 600),
+    headless("old-fail", "agy", "exit3", "FAILED exit 3 | model", 30 * 86400)]);
+  assert.deepStrictEqual(p.keysIn("#b-done"), ["live-done"], "Done holds only the lane with a live window: " + p.keysIn("#b-done"));
+  assert.deepStrictEqual(p.keysIn("#b-idle"), ["live-idle"], "Idle holds only the lane with a live window: " + p.keysIn("#b-idle"));
+  assert.deepStrictEqual(p.keysIn("#b-past"), ["cp-1", "cx-1", "oc-1", "oc-2", "old-fail"], "Past runs lists every finished or dead headless run: " + p.keysIn("#b-past"));
+  assert.strictEqual(p.count("done"), 1, "the Done count is the reusable ones only");
+  assert.strictEqual(p.count("idle"), 1, "the Idle count is the reusable ones only");
+  assert.strictEqual(p.count("past"), 5, "the past-runs count");
+  assert(p.tile("#b-blocked", "alpha"), "a blocked lane is still a tile in Blocked");
+  const pastChip = p.doc.querySelectorAll("#b-past .chip-lane").find(c => c.dataset.key === "cp-1");
+  pastChip.dispatchEvent(new p.MouseEvent("mouseover", {bubbles: true, clientX: 10, clientY: 10}));
+  assert(/Past run/.test(p.text("tip")) && /cannot be picked up again/.test(p.text("tip")), "past run tooltip: " + p.text("tip"));
+  const link = p.doc.querySelectorAll("#b-done a").find(a => /Past runs \(5\)/.test(a.textContent));
+  assert(link, "the Done section links to the past-runs list");
+  link.dispatchEvent(new p.MouseEvent("click", {bubbles: true, cancelable: true}));
+  assert(p.doc.getElementById("d-past").open, "the link opens the Past runs section");
+});
+
+// ---------------------------------------------------------------- who needs Jonathan now (issue 102)
+const toJonathan = {next: "Jonathan approves it", who: "Jonathan", link: "", cause: "Other", blocker: "Waiting on a person"};
+
+test("14. an ended blocked lane never sits under Needs you now; a live blocked lane that is his does", async () => {
+  const ended = Object.assign(blocked("ended-run", 3600), {engine: "copilot", state: "done"});
+  const stoppedRun = Object.assign(blocked("stopped-run", 7200), {engine: "opencode", state: "stopped", stopped_since: NOW - 7200});
+  const live = Object.assign(blocked("live-one", 5400), {state: "idle"});
+  const p = await openPage([ended, stoppedRun, live, working("real-1")],
+    {"ended-run": toJonathan, "stopped-run": toJonathan, "live-one": toJonathan});
+  assert.deepStrictEqual(p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key), ["live-one"], "only the live lane is under Needs you now");
+  assert(p.tile("#b-blocked", "ended-run") && p.tile("#b-blocked", "stopped-run"), "the ended lanes stay in the Blocked list, where the hub starts");
+  assert(/^1 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts one");
+});
+
+test("15. a READY lane whose merge commands are for the hub is not Ready for Jonathan", async () => {
+  const ready = (n, line) => Object.assign(lane(n, "waiting", line, 600), {state: "idle"});
+  const p = await openPage([ready("hub-merge", "READY 7:45 PM | PR 94 is green; merge commands under Hub merges"), ready("his-turn", "READY | open the preview and say yes"), working("real-1")],
+    {"hub-merge": {next: "Run the merge commands listed under Hub merges in its report", who: "the hub", link: "", cause: "Other", blocker: "Waiting on another lane or pull request"}});
+  assert.deepStrictEqual(p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key), ["his-turn"], "only the lane for him is under Needs you now");
+  assert.strictEqual(p.count("ready"), 1, "the Ready for Jonathan count is the lane for him only");
+  const tile = p.tile("#b-blocked", "hub-merge");
+  assert(tile && /the hub/.test(tile.textContent), "the hub's lane is in the Blocked list, and says the hub takes it");
+});
+
+test("15a. Needs you now shows every hub hand-off item and links its address", async () => {
+  const needs = [...Array(9).keys()].map(i => ({n: i + 1, text: "fixture hand-off item " + (i + 1),
+    ...(i === 0 ? {url: "https://example.test/need/1"} : {})}));
+  const p = await openPage([working("real-1")], {}, {needs});
+  const items = p.doc.querySelectorAll("#needs .need-handoff");
+  assert.strictEqual(items.length, 9, "all nine hub hand-off items are shown");
+  assert(items[8].textContent.includes("fixture hand-off item 9"));
+  assert.strictEqual(items[0].querySelector("a").href, "https://example.test/need/1");
+});
+
+test("15b. an ask named by a hand-off item and by a lane is one card, and an idle READY lane that asks nothing is not counted", async () => {
+  // 11 Dec 2026: "it shows zero lanes working and 15 need me?" Three lanes asked, each twice, and one asked nothing.
+  const asking = (n) => Object.assign(lane(n, "waiting", "STEP-FOR-JONATHAN | open the made-up form", 600), {state: "idle", asks: "step"});
+  const quiet = Object.assign(lane("quiet-lane", "idle", "READY | PR merged, nothing for him", 600), {state: "idle", asks: "", idle_why: "nothing asked of Jonathan"});
+  const needs = [
+    {n: 1, text: "Record the made-up video (alpha)", lane: "alpha"},
+    {n: 2, text: "Pay the made-up bill"},
+    {n: 3, text: "Answer in beta cards", lane: "beta"},
+    {n: 4, text: "A second ask on beta", lane: "beta"},
+    {n: 5, text: "Look at the quiet lane's list", lane: "quiet-lane", url: "https://example.test/list"},
+  ];
+  const p = await openPage([asking("alpha"), asking("beta"), asking("gamma"), quiet, working("real-1")], {}, {needs});
+  p.files["data/about.json"] = JSON.stringify({lanes: {
+    alpha: {line1: [["STEP-FOR-JONATHAN | open the made-up form"]], report: "data/files/alpha/report.md", files: [],
+      links: [{kind: "page", label: "example.test/form", url: "https://example.test/form"}]},
+    "quiet-lane": {line1: [["READY"]], report: "data/files/quiet-lane/report.md", files: [],
+      links: [{kind: "pr", label: "PR 7", url: "https://github.com/Own/Repo/pull/7"}]},
+  }});
+  await p.timer();
+  const keys = p.doc.querySelectorAll("#needs .tile").map(t => t.dataset.key).sort();
+  // alpha, beta, gamma are lane cards (one each, hand-off items 1, 3 and 4 ride on alpha and beta); items 2 and 5 stand alone
+  assert.deepStrictEqual(keys, ["alpha", "beta", "gamma", "handoff:2", "handoff:5"], "five cards for five asks: " + keys.join(","));
+  assert(/^5 of /.test(p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent), "the Needs you gauge counts the five");
+  const alpha = p.tile("#needs", "alpha");
+  assert(alpha.textContent.includes("Hub hand-off #1") && alpha.textContent.includes("Record the made-up video"), "the item is on the lane card");
+  assert(alpha.querySelector('.links a[href="https://example.test/form"]'), "the lane's links are on that card");
+  const beta = p.tile("#needs", "beta");
+  assert(beta.textContent.includes("#3") && beta.textContent.includes("#4"), "two items on one lane share its card");
+  const five = p.doc.querySelector('#needs [data-key="handoff:5"]');
+  assert(five.querySelector('a[href="https://example.test/list"]') && five.querySelector('.links a[href="https://github.com/Own/Repo/pull/7"]'),
+    "an item that names an idle lane keeps its own card and carries that lane's links");
+  assert(!p.doc.querySelector('#needs [data-key="quiet-lane"]'), "the READY lane that asks nothing has no card under Needs you");
+  assert(p.doc.querySelector('[data-key="quiet-lane"]'), "it is listed elsewhere");
+  const idleWhy = p.doc.querySelectorAll(".chip-lane").find(c => c.dataset.key === "quiet-lane");
+  assert(idleWhy, "the quiet lane is an idle chip");
+});
+
+// ---------------------------------------------------------------- the brass dials (ported from AI_Workflow gauges.html)
+const reading = (source, percent, ageS, limit) => ({source, percent, as_of: NOW - ageS, age_limit_s: limit, stale: ageS > limit});
+const intakeBlock = (over) => Object.assign({
+  rules_version: 1, flags: {P0: "outage, data loss or security", P1: "client work with a date inside 7 days", P2: "other client work, ready to start", P3: "client work waiting on a person", P4: "non-client work"},
+  slots: 5, working: 1, ready_client: 3, fills: ["P0", "P1", "P2"], opening: 1,
+  counts: {P0: {all: 1, ready: 1}, P1: {all: 1, ready: 0}, P2: {all: 8, ready: 2}, P3: {all: 2, ready: 0}, P4: {all: 3, ready: 3}},
+  sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: 23, as_of: NOW - 600, age_limit_s: 10800, what: "open issues"},
+            {key: "deck", name: "Co-op Deck", count: 4, as_of: NOW - 600, age_limit_s: 10800, what: "cards"}],
+  tickets: [
+    {id: "he-1", source: "harmonic-egg", ref: "#1", title: "made-up outage", url: "https://example.test/1", flag: "P0", ready: true, waiting_on: "", age_days: 2, due: "", due_in: null, why: "label outage"},
+    {id: "deck-2-7", source: "deck", ref: "card 7", title: "made-up dated card", url: "", flag: "P1", ready: false, waiting_on: "someone else (Waiting stack)", age_days: 5, due: "2026-12-12", due_in: 2, why: "due in 2 days"},
+  ].concat([...Array(8).keys()].map(i => ({id: "he-" + (10 + i), source: "harmonic-egg", ref: "#" + (10 + i), title: "made-up ready job " + i, url: "https://example.test/" + (10 + i), flag: "P2", ready: i < 2, waiting_on: "", age_days: 30 - i, due: "", due_in: null, why: "ready to start"}))),
+  tickets_total: 12,
+}, over || {});
+const gaugeModel = (over, intakeOver) => ({
+  intake: intakeBlock(intakeOver),
+  gauges: Object.assign({
+    week: {headline: reading("statusline", 12, 60, 1800), crosschecks: [reading("estimate", 11, 120, 5400)], disagree: false, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},
+    spend: {hub_usd: 3, lanes: [{name: "lane-a", usd: 3}, {name: "lane-b", usd: 1}], total_usd: 7, ingested_at: NOW - 30, no_spend: false},
+    harmonic_egg: {count: 23, as_of: NOW - 600, age_limit_s: 10800},
+    console: {ok: true, status_word: "ok", as_of: NOW - 3600, stale: false},
+  }, over || {}),
+  cards: [{id: 1, stack: "In progress"}, {id: 2, stack: "In progress"}, {id: 3, stack: "Next"}, {id: 4, stack: "Backlog"}],
+});
+const dialOf = (p, key) => p.doc.querySelector('#gauges [data-key="' + key + '"] svg');
+const textOf = (p, key) => p.doc.querySelector('#gauges [data-key="' + key + '"]').textContent;
+
+test("16. every gauge is a brass dial with role img and an aria-label that says its value", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const dials = p.doc.querySelectorAll("#gauges svg");
+  assert.strictEqual(dials.length, 3, "week, spent and console are dials; Deck and Harmonic Egg left for the intake");
+  for (const d of dials) {
+    assert.strictEqual(d.getAttribute("role"), "img");
+    assert(d.getAttribute("aria-label") && d.getAttribute("aria-label").length > 8, "a dial has no aria-label: " + d.outerHTML.slice(0, 80));
+    assert(d.querySelector(".needle") && d.querySelector(".face") && d.querySelector(".readout"), "the dial lost its needle, face or readout");
+  }
+  const week = dialOf(p, "week-used");
+  assert(/12 percent/.test(week.getAttribute("aria-label")) && /heading for 40 percent/.test(week.getAttribute("aria-label")) && /3 days left/.test(week.getAttribute("aria-label")), week.getAttribute("aria-label"));
+  assert(week.getAttribute("class").split(" ").includes("lit"), "a fresh reading is lit");
+  assert(week.querySelector(".mark"), "the projected mark is drawn");
+  assert(week.querySelector('path[stroke-dasharray="0 85 15 100"]'), "the reference's red zone is there");
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="week-used"] svg .readout').textContent, "12%");
+  assert(/heading for 40%/.test(textOf(p, "week-used")) && /3 days left/.test(textOf(p, "week-used")));
+});
+
+test("17. every number the old gauges showed is still shown", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  assert(/hub\$3/.test(textOf(p, "spent-today")) && /lane-a\$3/.test(textOf(p, "spent-today")) && /lane-b\$1/.test(textOf(p, "spent-today")), textOf(p, "spent-today"));
+  assert(/hub \$3, lanes \$4/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="spent-today"] svg .readout').textContent, "$7");
+  assert(/\$7 in all/.test(dialOf(p, "spent-today").getAttribute("aria-label")), dialOf(p, "spent-today").getAttribute("aria-label"));
+  const deck = p.doc.querySelector('#sources [data-key="s:deck"]');
+  assert(/^4Co-op Deckcards/.test(deck.textContent) && /2 in progress, 1 next, 1 backlog/.test(deck.textContent), deck.textContent);
+  assert(/Co-op Deck: 4 cards, read 10 min ago, 2 in progress, 1 next, 1 backlog/.test(deck.getAttribute("aria-label")), deck.getAttribute("aria-label"));
+  assert(/OK/.test(textOf(p, "console-key")) && /checked 1 h ago/.test(textOf(p, "console-key")), textOf(p, "console-key"));
+  assert(/Console key: ok/.test(dialOf(p, "console-key").getAttribute("aria-label")));
+  assert.strictEqual(p.gaugeBig().length > 0, true, "the Working now bar is still there");
+});
+
+test("18. the Harmonic Egg count sits in the intake beside the Deck count, and says no reading or STALE when it should", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const keys = p.doc.querySelectorAll("#sources .source").map(g => g.dataset.key);
+  assert.deepStrictEqual(keys, ["s:harmonic-egg", "s:deck"]);
+  assert.strictEqual(p.doc.querySelector('#sources [data-key="s:harmonic-egg"] .n').textContent, "23");
+  assert(/Harmonic Egg: 23 open issues, read 10 min ago/.test(p.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
+  assert.strictEqual(p.doc.querySelectorAll('#gauges [data-key="harmonic-egg"], #gauges [data-key="deck-cards"]').length, 0, "neither is a dial any more");
+  const none = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: null, as_of: null, age_limit_s: 10800, what: "open issues"}]}));
+  assert(/no reading/.test(none.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
+  assert.strictEqual(none.doc.querySelector('#sources [data-key="s:harmonic-egg"] .n').textContent, "—");
+  const old = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: 23, as_of: NOW - 5 * 3600, age_limit_s: 10800, what: "open issues"}]}));
+  assert(/STALE/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').textContent) && /stale/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
+});
+
+test("19. a week reading older than its source's refresh is marked stale and dark, with its age, not shown as current", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({
+    week: {headline: reading("statusline", 12, 3 * 3600, 1800), crosschecks: [reading("estimate", 5, 300, 5400)], disagree: true, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},
+  }));
+  const week = dialOf(p, "week-used");
+  const label = week.getAttribute("aria-label");
+  assert(/12 percent/.test(label) && /stale/.test(label) && /read 3 h ago/.test(label), label);
+  assert(!week.getAttribute("class").split(" ").includes("lit"), "the dial is dark");
+  assert(!week.querySelector(".mark"), "no projection is drawn from an old reading");
+  assert(week.querySelector(".needle").getAttribute("class").split(" ").includes("stale"), "the needle is parked in the stale style");
+  assert.strictEqual(week.querySelector(".readout").textContent, "—");
+  const txt = textOf(p, "week-used");
+  assert(/STALE/.test(txt) && /read 3 h ago/.test(txt) && /12%/.test(txt), txt);
+  assert(/newer estimate/.test(txt) && /5%/.test(txt), "the fresher cross-check is offered: " + txt);
+  // the build said fresh, but the page is read later: the page works the age out itself
+  const aged = await openPage([working("real-1")], {}, gaugeModel({
+    week: {headline: Object.assign(reading("statusline", 12, 60, 1800), {stale: false, as_of: NOW - 2 * 3600}), crosschecks: [], days_left: 3, projected: null},
+  }));
+  assert(/stale/.test(dialOf(aged, "week-used").getAttribute("aria-label")));
+  const none = await openPage([working("real-1")], {}, gaugeModel({week: {headline: {percent: null}, crosschecks: []}}));
+  assert(/no reading/.test(dialOf(none, "week-used").getAttribute("aria-label")));
+});
+
+test("20. a refresh with the same readings leaves the dials alone", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  await sleep(30);                       // the needles swing out once, after the first drawing
+  await p.timer();
+  await sleep(30);
+  const kept = p.doc.querySelectorAll("#gauges .gauge");
+  const mutations = p.world.watch(p.doc.getElementById("gauges"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "identical readings changed " + mutations.length + " nodes");
+  assert.strictEqual(p.doc.querySelectorAll("#gauges .gauge")[2], kept[2], "a dial is the same element");
+});
+
+// Who gets the work: made-up engines only.
+const engineRows = () => ({window_days: 7, total: 10, as_of: NOW, rows: [
+  {key: "claude-sonnet", engine: "claude", label: "Claude Sonnet", lanes: 6, working: 2, share: 60, free: false, state: "used", out_until: null, resets_at: null},
+  {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 4, working: 0, share: 40, free: true, state: "used", out_until: null, resets_at: null},
+  {key: "codex", engine: "codex", label: "Codex", lanes: 0, working: 0, share: 0, free: true, state: "out", out_until: NOW + 3 * 3600, resets_at: null},
+  {key: "opencode", engine: "opencode", label: "OpenCode", lanes: 0, working: 0, share: 0, free: true, state: "up", out_until: null, resets_at: null},
+]});
+
+test("21. each engine or model shows its share of delegated lanes, and a free engine that is up or out says so", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const keys = [...p.doc.querySelectorAll("#gauges .gauge")].map(g => g.dataset.key);
+  for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) assert(keys.includes(k), k + " is missing from " + keys);
+  assert.strictEqual(p.doc.querySelectorAll("#gauges svg").length, 7, "three dials plus one per engine");
+  for (const k of ["engine-claude-sonnet", "engine-agy", "engine-codex", "engine-opencode"]) {
+    const d = dialOf(p, k);
+    assert.strictEqual(d.getAttribute("role"), "img");
+    assert(d.getAttribute("aria-label").length > 12, k + " has no aria-label");
+  }
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] svg .readout').textContent, "60%");
+  assert(/6 lanes in 7 days/.test(textOf(p, "engine-claude-sonnet")) && /2 working now/.test(textOf(p, "engine-claude-sonnet")), textOf(p, "engine-claude-sonnet"));
+  assert(/60 percent of delegated lanes, 6 in 7 days/.test(dialOf(p, "engine-claude-sonnet").getAttribute("aria-label")));
+  assert(dialOf(p, "engine-agy").getAttribute("class").split(" ").includes("lit"), "a used engine is lit");
+  assert(!/resets /.test(textOf(p, "engine-agy")), "no reset time is shown when none is loaded: " + textOf(p, "engine-agy"));
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-codex"] svg .readout').textContent, "OUT");
+  assert(/out until/.test(textOf(p, "engine-codex")) && /out of allowance until/.test(dialOf(p, "engine-codex").getAttribute("aria-label")));
+  assert.strictEqual(p.doc.querySelector('#gauges [data-key="engine-opencode"] svg .readout').textContent, "UP");
+  assert(/engine up, no lanes in 7 days/.test(textOf(p, "engine-opencode")) && /engine up, no lanes in 7 days/.test(dialOf(p, "engine-opencode").getAttribute("aria-label")));
+  assert(!/free allowance untouched|ignored|resets /.test(textOf(p, "engine-opencode")), "must not say free allowance untouched or ignored: " + textOf(p, "engine-opencode"));
+  assert(!dialOf(p, "engine-opencode").getAttribute("class").split(" ").includes("lit"), "an up engine with no lanes is dark");
+  const withReset = await openPage([working("real-1")], {}, gaugeModel({engines: {window_days: 7, total: 1, rows: [
+    {key: "agy", engine: "agy", label: "Gemini (agy)", lanes: 1, working: 0, share: 100, free: true, state: "used", out_until: null, resets_at: NOW + 7200},
+  ]}}));
+  assert(/resets /.test(textOf(withReset, "engine-agy")), "reset time is shown when loaded: " + textOf(withReset, "engine-agy"));
+  const none = await openPage([working("real-1")], {}, gaugeModel());
+  const noneKeys = none.doc.querySelectorAll("#gauges .gauge").map(g => g.dataset.key).filter(k => String(k).startsWith("engine-"));
+  assert.strictEqual(noneKeys.length, 0, "no engines block, no engine dials, found " + noneKeys);
+});
+
+// ---------------------------------------------------------------- the 10 Dec layout review
+const heads = p => p.doc.querySelectorAll("#gauges .ghead");
+const cardKeys = p => p.doc.querySelectorAll("#gauges .gauge, #gauges .ghead").map(n => n.dataset.key);
+
+test("22. the gauges stand in two labelled groups, Keep low first and Push high second, each with its own members", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const hs = heads(p);
+  assert.deepStrictEqual(hs.map(h => h.dataset.key), ["head-low", "head-high"]);
+  assert(/^Keep low/.test(hs[0].textContent) && /^Push high/.test(hs[1].textContent), hs.map(h => h.textContent));
+  const keys = cardKeys(p);
+  const at = k => keys.indexOf(k);
+  for (const k of ["week-used", "spent-today", "console-key", "engine-claude-sonnet", "Needs you"]) {
+    assert(at(k) > at("head-low") && at(k) < at("head-high"), k + " belongs under Keep low: " + keys);
+  }
+  for (const k of ["engine-agy", "engine-codex", "engine-opencode", "Working now"]) {
+    assert(at(k) > at("head-high"), k + " belongs under Push high: " + keys);
+  }
+});
+
+test("23. each dial shows its value once, in the middle, and nothing beside it repeats it", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  for (const g of p.doc.querySelectorAll("#gauges .gauge.dial")) {
+    assert.strictEqual(g.querySelectorAll(".big").length, 0, g.dataset.key + " repeats its value outside the dial");
+    const reads = g.querySelectorAll("svg .readout");
+    assert.strictEqual(reads.length, 1, g.dataset.key + " must have one readout");
+    const value = reads[0].textContent;
+    assert.strictEqual(reads[0].getAttribute("x"), "150", "the readout sits in the middle of the face");
+    const outside = [...g.querySelectorAll(".txt")].map(t => t.textContent).join(" ");
+    assert(!new RegExp("(^|[^0-9$])" + value.replace(/[$%]/g, "\\$&") + "(?![0-9])").test(outside) || /—|OUT|UP/.test(value),
+      g.dataset.key + " says " + value + " again beside the dial: " + outside);
+  }
+});
+
+test("24. the arc is filled up to the needle and muted beyond it, and which side is good follows the group", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const week = dialOf(p, "week-used");
+  assert.strictEqual(week.querySelectorAll("path.track").length, 1);
+  assert(week.querySelector("path.track").getAttribute("class").split(" ").includes("room"), "keep low: the room left is the green track");
+  assert.strictEqual(week.querySelector("path.fill").getAttribute("stroke-dasharray"), "12.00 100", "filled from 0 to the needle at 12");
+  const agy = dialOf(p, "engine-agy");
+  assert(!agy.querySelector("path.track").getAttribute("class").split(" ").includes("room"), "push high: the unused part is plain muted");
+  assert.strictEqual(agy.querySelector("path.fill").getAttribute("stroke-dasharray"), "40.00 100");
+  assert.notStrictEqual(week.querySelector("path.fill").getAttribute("stroke"), agy.querySelector("path.fill").getAttribute("stroke"), "the two groups colour their fill differently");
+  const hot = await openPage([working("real-1")], {}, gaugeModel({week: {headline: reading("statusline", 90, 60, 1800), crosschecks: [], days_left: 3, projected: 120}}));
+  assert.strictEqual(dialOf(hot, "week-used").querySelector("path.fill").getAttribute("stroke"), "#b3261e", "past 85 the used part is red");
+  assert(/heading for 120%/.test(textOf(hot, "week-used")));
+  assert(!dialOf(p, "console-key").querySelector('path[stroke-dasharray="0 85 15 100"]'), "only a percent dial has the red zone");
+  assert.strictEqual(dialOf(p, "week-used").querySelector(".needle").getAttribute("data-angle"), String(-135 + 12 * 2.7), "the needle stands at the value");
+});
+
+test("25. a dollar total is read on a scale that holds it, never pinned at the end of 0 to 100", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({spend: {hub_usd: 26, lanes: [{name: "lane-a", usd: 12}], total_usd: 72, ingested_at: NOW - 30, no_spend: false}}));
+  const spent = dialOf(p, "spent-today");
+  assert.deepStrictEqual([...spent.querySelectorAll(".ink text")].map(t => t.textContent), ["$0", "$50", "$100"]);
+  assert.strictEqual(spent.querySelector("path.fill").getAttribute("stroke-dasharray"), "72.00 100");
+  assert.strictEqual(spent.querySelector(".readout").textContent, "$72");
+});
+
+test("26. the page cannot scroll sideways on a phone: a zero minimum on the grid and three count columns", () => {
+  const css = fs.readFileSync(path.join(SITE, "board.css"), "utf8");
+  assert(/#overview\{[^}]*grid-template-columns:minmax\(0,1fr\)/.test(css), "#overview must not use a bare 1fr");
+  assert(/@media \(max-width:600px\)\{#counts\{grid-template-columns:repeat\(3,minmax\(0,1fr\)\)\}/.test(css), "the counts take three columns on a phone");
+  assert(/\.ggroup\{[^}]*align-items:start/.test(css), "short cards do not stretch to the tall ones");
+  assert(/#gauges\{display:flex;flex-wrap:wrap/.test(css), "the two groups sit side by side on a wide window and stack on a narrow one");
+  assert(!/\.gauge\.dial \.big/.test(css), "a dial's value is on the dial");
+});
+
+test("27. each group is its own section, Keep low then Push high, so a wide window can set them side by side", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows()}));
+  const secs = p.doc.querySelectorAll("#gauges .ggroup");
+  assert.deepStrictEqual(secs.map(x => x.dataset.key), ["group-low", "group-high"]);
+  assert(secs[0].querySelectorAll(".gauge").some(g => g.dataset.key === "week-used"));
+  assert(secs[1].querySelectorAll(".gauge").some(g => g.dataset.key === "engine-agy"));
+  assert(!secs[0].querySelectorAll(".gauge").some(g => g.dataset.key === "engine-agy"));
+  const mutations = p.world.watch(p.doc.getElementById("gauges"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "an unchanged refresh rebuilt " + mutations.length + " nodes");
+});
+
+// ---------------------------------------------------------------- the intake: the factory's input, apart from the dials
+test("28. the intake says how many openings there are, and how it got the number", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const box = p.doc.getElementById("opening");
+  assert(/1 opening for non-client work: 3 non-client jobs are ready to start/.test(box.textContent), box.textContent);
+  assert(/5 lane slots − 1 working − 3 ready client jobs \(P0 to P2\) = 1/.test(box.textContent), box.textContent);
+  const full = await openPage([working("real-1")], {}, gaugeModel({}, {opening: 0, ready_client: 4}));
+  assert(/^No opening/.test(full.doc.getElementById("opening").textContent), full.doc.getElementById("opening").textContent);
+  assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
+  const narrow = await openPage([working("real-1")], {}, gaugeModel({}, {fills: ["P0", "P1"]}));
+  assert(/ready client jobs? \(P0 to P1\)/.test(narrow.doc.getElementById("opening").textContent), narrow.doc.getElementById("opening").textContent);
+});
+
+test("28a. the Working gauge names the next jobs that can fill its open slots", async () => {
+  const jobs = ["P2 harmonic-egg #12 made-up client job", "P4 claude-commandz #20 made-up tooling job"];
+  const p = await openPage([working("real-1")], {}, gaugeModel({}, {next_jobs: jobs}));
+  const sub = p.doc.querySelector('#gauges [data-key="Working now"] .sub').textContent;
+  assert.match(sub, /4 more could run: P2 harmonic-egg #12 made-up client job; P4 claude-commandz #20 made-up tooling job/);
+});
+
+test("29. every flag has its own column with its count, its ready count and its meaning; tickets sit in the column of their flag", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const cols = p.doc.querySelectorAll("#flags .fcol");
+  assert.deepStrictEqual(cols.map(c => c.dataset.key), ["f:P0", "f:P1", "f:P2", "f:P3", "f:P4"]);
+  assert(/P0.*1.*outage, data loss or security/.test(cols[0].textContent), cols[0].textContent);
+  assert(/2 ready · 6 waiting on a person/.test(cols[2].textContent), cols[2].textContent);
+  assert(/none waiting/.test(cols[3].textContent) === false, "P3 has 2 tickets by count");
+  assert.strictEqual(cols[0].querySelectorAll(".ticket").length, 1);
+  assert.strictEqual(cols[1].querySelectorAll(".ticket").length, 1);
+  assert(/P1.*card 7.*made-up dated card.*waiting on someone else.*due in 2 d.*waiting 5 d/.test(cols[1].textContent.replace(/\s+/g, " ")) || /due in 2 d/.test(cols[1].textContent), cols[1].textContent);
+  assert.match(cols[0].getAttribute("aria-label"), /P0: 1 ticket, 1 ready/);
+});
+
+test("30. a column shows five tickets and a button for the rest; the button shows them all, and a ticket link is https only", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const col = () => p.doc.querySelector('#flags [data-key="f:P2"]');
+  assert.strictEqual(col().querySelectorAll(".ticket").length, 5);
+  const more = col().querySelector("button.more");
+  assert(more && /show all 8/.test(more.textContent), more && more.textContent);
+  more.dispatchEvent(new p.MouseEvent("click", {bubbles: true, cancelable: true}));
+  assert.strictEqual(col().querySelectorAll(".ticket").length, 8);
+  assert(/show fewer/.test(col().querySelector("button.more").textContent));
+  const bad = await openPage([working("real-1")], {}, gaugeModel({}, {tickets: [{id: "x", source: "s", ref: "#9", title: "made-up", url: "javascript:alert(1)", flag: "P2", ready: true, waiting_on: "", age_days: 1, due: "", due_in: null, why: ""}]}));
+  assert.strictEqual(bad.doc.querySelector("#flags .ticket .t-title").tagName, "SPAN", "a non-https address is not a link");
+  assert.strictEqual(p.doc.querySelector('#flags [data-key="f:P0"] a.t-title').href, "https://example.test/1");
+});
+
+const searchFixtures = [
+  {source: "GitHub issues", title: "RescueDogs issue fixture", detail: "RaisedPaws", url: "https://example.test/rescuedogs/issue", tip: "RescueDogs issue tooltip"},
+  {source: "Lanes", title: "rp-weekly", detail: "RescueDogs · Raised Paws weekly issue review", url: "https://example.test/lanes/rp-weekly", tip: "rp-weekly lane tooltip"},
+  {source: "Co-op Deck", title: "Raised Paws card fixture", detail: "Waiting on a person", url: "https://example.test/deck/card/7", tip: "Deck card tooltip"},
+  {source: "Hub list", title: "Unrelated fixture", detail: "No matching words", url: "", tip: "Unrelated tooltip"},
+];
+
+function searchBox(p) { return p.doc.querySelector('input[type="search"]') || p.doc.getElementById("search"); }
+function searchFor(p, text) {
+  const input = searchBox(p);
+  assert(input, "the page has a search input");
+  input.value = text;
+  input.dispatchEvent(new p.Event("input", {bubbles: true}));
+  return p.doc.getElementById("search-results");
+}
+
+test("30a. search normalizes case, spaces and dashes, groups results by source and links every safe URL", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel(), searchFixtures);
+  let results = searchFor(p, "rescuedogs");
+  assert(results, "search results are under #search-results");
+  const issue = results.querySelector('a[href="https://example.test/rescuedogs/issue"]');
+  const lane = results.querySelector('a[href="https://example.test/lanes/rp-weekly"]');
+  assert(issue && /RescueDogs issue fixture/.test(issue.textContent), "the matching RescueDogs issue is a link");
+  assert(lane && /rp-weekly/.test(lane.textContent), "the matching rp-weekly lane is a link");
+  const groups = results.querySelectorAll(".search-group");
+  assert(groups.length >= 2, "results are split into source groups");
+  const groupFor = link => groups.find(group => group.querySelectorAll("a").includes(link));
+  const issueGroup = groupFor(issue), laneGroup = groupFor(lane);
+  assert(issueGroup && /GitHub issues/.test(issueGroup.textContent), "the issue is in its GitHub issues group");
+  assert(laneGroup && /Lanes/.test(laneGroup.textContent), "the lane is in its Lanes group");
+  assert.notStrictEqual(issueGroup, laneGroup, "different sources have separate groups");
+  const normalize = value => String(value).toLowerCase().replace(/[\s-]+/g, "");
+  const matching = (query, item) => normalize([item.source, item.title, item.detail].join(" ")).includes(normalize(query));
+  for (const item of searchFixtures.filter(x => x.url && x.url.startsWith("https://") && matching("rescuedogs", x))) {
+    assert(results.querySelector('a[href="' + item.url + '"]'), "safe URL is linked: " + item.title);
+  }
+
+  results = searchFor(p, "raised paws");
+  assert(results.querySelector('a[href="https://example.test/rescuedogs/issue"]'), "space-normalized Raised Paws finds the RaisedPaws issue");
+  assert(results.querySelector('a[href="https://example.test/lanes/rp-weekly"]'), "space-normalized Raised Paws finds the rp-weekly lane");
+  for (const item of searchFixtures.filter(x => x.url && x.url.startsWith("https://") && matching("raised paws", x))) {
+    assert(results.querySelector('a[href="' + item.url + '"]'), "safe URL is linked: " + item.title);
+  }
+  results = searchFor(p, "RAISED-PAWS");
+  assert(results.querySelector('a[href="https://example.test/rescuedogs/issue"]'), "dash- and case-normalized search finds the RaisedPaws issue");
+  assert(results.querySelector('a[href="https://example.test/lanes/rp-weekly"]'), "dash- and case-normalized search finds the rp-weekly lane");
+
+  results = searchFor(p, "no-such-queue-item");
+  assert.strictEqual(results.querySelectorAll("a").length, 0, "a nonmatching query has no result links");
+});
+
+test("30b. tickets, source cards, gauges, Needs you rows and search results show their tip text on focus", async () => {
+  const model = gaugeModel({console: {ok: true, status_word: "ok", as_of: NOW - 60, stale: false, tip: "Console gauge tooltip"}}, {
+    sources: [
+      {key: "deck", name: "Co-op Deck", count: 1, as_of: NOW - 60, age_limit_s: 10800, what: "cards", url: "https://example.test/deck", tip: "Deck source tooltip"},
+    ],
+    tickets: [
+      {id: "deck-2-7", source: "deck", ref: "card 7", title: "Raised Paws ticket fixture", url: "https://example.test/deck/card/7", flag: "P1", ready: false, waiting_on: "Jonathan", age_days: 1, due: "", due_in: null, why: "waiting", tip: "Ticket tooltip"},
+    ],
+    counts: {P0: {all: 0, ready: 0}, P1: {all: 1, ready: 0}, P2: {all: 0, ready: 0}, P3: {all: 0, ready: 0}, P4: {all: 0, ready: 0}},
+    tickets_total: 1,
+  });
+  const needs = [{n: 1, text: "Choose the sample finding", url: "https://example.test/rescuedogs/issue", tip: "Needs you tooltip"}];
+  const p = await openPage([working("real-1")], {}, Object.assign({}, model, {needs}), searchFixtures);
+  const targetTip = (node, expected) => {
+    assert(node, "tooltip target exists: " + expected);
+    node.dispatchEvent(new p.Event("focusin", {bubbles: true}));
+    assert(!p.doc.getElementById("tip").hidden, "focus shows the tooltip for " + expected);
+    assert(p.text("tip").includes(expected), "tooltip contains " + expected + ": " + p.text("tip"));
+  };
+  const ticket = p.doc.querySelector("#flags .ticket");
+  assert(ticket.querySelector('a[href="https://example.test/deck/card/7"]'), "the ticket's safe source URL is linked");
+  targetTip(ticket, "Ticket tooltip");
+
+  const source = p.doc.querySelector("#sources .source");
+  const sourceLink = source.tagName === "A" ? source : source.querySelector("a");
+  assert(sourceLink && sourceLink.href === "https://example.test/deck", "the safe source-card URL is linked");
+  targetTip(source, "Deck source tooltip");
+
+  const consoleGauge = p.doc.querySelector('#gauges [data-key="console-key"]');
+  targetTip(consoleGauge, "Console gauge tooltip");
+
+  const need = p.doc.querySelector("#needs .need-handoff");
+  assert(need.querySelector('a[href="https://example.test/rescuedogs/issue"]'), "the Needs you source URL is linked");
+  targetTip(need, "Needs you tooltip");
+
+  searchFor(p, "rescuedogs");
+  const result = p.doc.querySelector('#search-results a[href="https://example.test/rescuedogs/issue"]');
+  targetTip(result, "RescueDogs issue tooltip");
+});
+
+test("31. a refresh with the same intake redraws nothing, and the intake band is hidden when the model has none", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  await sleep(30);
+  await p.timer();
+  const mutations = p.world.watch(p.doc.getElementById("intake"));
+  await p.timer();
+  assert.strictEqual(mutations.length, 0, "identical intake changed " + mutations.length + " nodes");
+  const model = gaugeModel();
+  delete model.intake;
+  const none = await openPage([working("real-1")], {}, model);
+  assert.strictEqual(none.doc.getElementById("intake").hidden, true);
+});
+
+// ---------------------------------------------------------------- the links a card carries
+test("32. a card carries every link its work needs as labelled chips; a step for Jonathan puts them first; only safe addresses draw", async () => {
+  const waiting = (n, line) => Object.assign(lane(n, "waiting", line, 600), {state: "idle"});
+  const p = await openPage([waiting("accel", "STEP-FOR-JONATHAN | new PDF /x/deck.pdf and the form"), working("real-1"), blocked("beta", 600)]);
+  p.files["data/about.json"] = JSON.stringify({lanes: {
+    accel: {line1: [["STEP-FOR-JONATHAN | new PDF "], ["deck.pdf", "data/files/accel/deck.pdf"], [" and the form"]], report: "data/files/accel/report.md",
+      files: [{name: "deck.pdf", url: "data/files/accel/deck.pdf"}],
+      links: [{kind: "file", label: "deck.pdf", url: "data/files/accel/deck.pdf"},
+              {kind: "page", label: "base44.com/form", url: "https://base44.com/form"},
+              {kind: "draft", label: "draft r1880295…", url: "https://mail.google.com/mail/u/0/#all/1a25"},
+              {kind: "pr", label: "PR 85", url: "https://github.com/Own/Repo/pull/85"},
+              {kind: "page", label: "evil", url: "javascript:alert(1)"},
+              {kind: "page", label: "elsewhere", url: "http://localhost:8421/data/model.json"},
+              {kind: "page", label: "<b>dup</b>", url: "https://base44.com/form"}]},
+    beta: {line1: [["BLOCKED | beta needs something"]], report: "data/files/beta/report.md", files: [], links: [{kind: "pr", label: "PR 9", url: "https://github.com/Own/Repo/pull/9"}]},
+  }});
+  await p.timer();
+  const step = p.tile("#needs", "accel");
+  assert(step, "the step card is under Needs you");
+  const chips = step.querySelectorAll(".links a");
+  assert.deepStrictEqual(chips.map(a => a.textContent), ["deck.pdf", "base44.com/form", "draft r1880295…", "PR 85", "report.md"], "every safe link once, then the report");
+  assert(chips.every(a => a.target === "_blank" && /noopener/.test(a.rel)), "each opens in a new tab");
+  assert(chips[0].className.includes("lk-file") && chips[2].className.includes("lk-draft") && chips[3].className.includes("lk-pr"), "each is labelled by kind");
+  const kids = step.childNodes.map(c => c.className || c.tagName);
+  assert(kids.indexOf(kids.find(k => /links/.test(k))) < kids.indexOf(kids.find(k => /^line/.test(k))), "a step card shows its links before its line: " + kids.join(","));
+  const beta = p.tile("#b-blocked", "beta");
+  const bk = beta.childNodes.map(c => c.className || c.tagName);
+  assert(bk.indexOf(bk.find(k => /^line/.test(k))) < bk.indexOf(bk.find(k => /links/.test(k))), "another card shows its links after its line: " + bk.join(","));
+  assert.strictEqual(beta.querySelectorAll(".links a")[0].textContent, "PR 9");
+});
+
+// ---------------------------------------------------------------- the check-engine light (Jonathan, 11 Dec 2026)
+test("33. a BLOCKED lane with a window flashes a lamp on its card and in the header; the lamp goes out with the BLOCKED word", async () => {
+  const p = await openPage([blocked("beta", 600), working("real-1")]);
+  const tile = p.tile("#b-blocked", "beta");
+  const lamp = tile.querySelector(".lamp");
+  assert(lamp && lamp.className.includes("lamp-lit"), "a lit lamp on the card: " + tile.outerHTML.slice(0, 300));
+  assert(/BLOCKED/.test(lamp.textContent), "the lamp says so in words, not colour alone");
+  assert(!p.tile("#b-working", "real-1") || !p.tile("#b-working", "real-1").querySelector(".lamp"), "no lamp on a lane that is not blocked");
+  const head = p.doc.getElementById("engine");
+  assert(head.className.includes("lit"), "the header light is lit: " + head.className);
+  assert.strictEqual(p.text("engine-n"), "1");
+  assert(/1 blocked/.test(p.doc.title) || /\(1 blocked\)/.test(p.doc.title || p.w.document.title || ""), "the tab title carries the count");
+  // line 1 stops being BLOCKED: the lamp and the header light go out
+  p.setData([Object.assign(blocked("beta", 600), {report_line1: "QUEUE EMPTY | done", group: "idle"}), working("real-1")]);
+  await p.timer();
+  const after = p.doc.querySelectorAll(".tile").find(t => t.dataset.key === "beta");
+  assert(!after || !after.querySelector(".lamp"), "the card's lamp is gone");
+  assert(p.doc.getElementById("engine").className.includes("off"), "the header light is dark");
+  assert.strictEqual(p.text("engine-n"), "0");
+});
+
+test("34. a BLOCKED lane with no window shows a dim lamp, not a flashing one; a busy lane with an old BLOCKED line 1 still flashes", async () => {
+  const noWin = Object.assign(blocked("coop-deck-weekly-1208", 600), {state: "no window"});
+  const p = await openPage([noWin]);
+  const lamp = p.tile("#b-blocked", "coop-deck-weekly-1208").querySelector(".lamp");
+  assert(lamp.className.includes("lamp-dim") && !lamp.className.includes("lamp-lit"), lamp.className);
+  assert(/blocked, no window/.test(lamp.textContent), lamp.textContent);
+  assert(p.doc.getElementById("engine").className.includes("dim"), "the header light is dim, not flashing");
+  const stale = Object.assign(lane("busy-1", "working", "BLOCKED | an old line", 600), {state: "working"});
+  const q = await openPage([stale]);
+  const t = q.doc.querySelectorAll(".tile").find(x => x.dataset.key === "busy-1");
+  assert(t.querySelector(".lamp-lit"), "the lamp follows line 1: a working lane with BLOCKED on line 1 flashes");
+  // older than a week is history, not a request
+  const old = await openPage([blocked("ancient", 9 * 86400)]);
+  assert(!old.doc.querySelectorAll(".tile").some(x => x.querySelector(".lamp")), "no lamp on a BLOCKED line over 7 days old");
+});
+
+test("35. client and co-op lanes sort first among the blocked ones, and the header counts them", async () => {
+  const rows = [blocked("zzz-internal", 5000), Object.assign(blocked("coop-mine", 100), {repo: "CD"}), blocked("aaa-internal", 9000)];
+  const p = await openPage(rows);
+  const order = p.doc.querySelectorAll("#b-blocked .tile").map(t => t.dataset.key);
+  assert.strictEqual(order[0], "coop-mine", order.join(","));
+  assert(/1 client/.test(p.text("engine-t")), p.text("engine-t"));
+});
+
+test("36. the flash is under 3 a second and a steady red under prefers-reduced-motion", () => {
+  const css = fs.readFileSync(path.join(SITE, "board.css"), "utf8");
+  const kf = /@keyframes check-engine\{([^}]*\{[^}]*\})*[^}]*\}/.exec(css);
+  assert(kf, "the check-engine keyframes exist");
+  const anim = /\.lamp-lit i\{animation:check-engine ([\d.]+)s/.exec(css);
+  assert(anim, "the lamp uses the keyframes");
+  const flashesPerSecond = 1 / Number(anim[1]);
+  assert(flashesPerSecond < 3, "flashes per second " + flashesPerSecond);
+  const header = /\.engine\.lit \.bulb\{animation:check-engine ([\d.]+)s/.exec(css);
+  assert(header && 1 / Number(header[1]) < 3, "the header light flashes under 3 a second");
+  const reduced = /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.lamp-lit i[^}]*animation:none/.exec(css);
+  assert(reduced, "reduced motion turns the flash off and the lamp stays a lit, steady red");
+  assert(/\.lamp i,\.engine \.bulb\{[^}]*background:#ff2a2f/.test(css), "the lit bulb is red");
+});

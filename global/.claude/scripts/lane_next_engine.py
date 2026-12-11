@@ -27,7 +27,7 @@ import engine_blocks as eb  # noqa: E402
 from lane_brief import lane_folder, lane_row, read_index  # noqa: E402
 
 CHAIN = ("agy", "codex", "copilot", "opencode", "claude")
-MODELS = {"agy": "gemini-3.8-flash-high"}  # any other engine takes a Claude model name and maps it to its own default
+MODELS = {"agy": "gemini-4-hydrogen-high"}  # any other engine takes a Claude model name and maps it to its own default
 DONE_CHARS = 1200
 MARK = "Continuing on "
 

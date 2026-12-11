@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import hub_digest as hd  # noqa: E402
 hd.PARKED_FILE = Path("/nonexistent/parked-cards.txt")   # no test reads the real private list
+hd.ROUTINE_CARDS = {}   # no test reads the real routine schedule logs
 from tmpdirs import fresh_dir  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 21, 0)
@@ -1678,6 +1679,34 @@ class CoopCards(unittest.TestCase):
         self.assertIn("waits on a blocker named on the lane's line 1", lines[1])
         self.assertNotIn("moving 1", lines[0])
 
+    COOP_MINE_LINE1 = ("BLOCKED 7:00 PM | window Mon 14 Dec | 198, 215 production run (Jonathan yes; both moved to Completed by a lane, "
+                       "move back to In-Process queued 7f92a46f, 639f28a7); 135 template; 173 production updates; "
+                       "186, 228 Kuma production (card 171 exception or William's sign-in route); 113 William's yes, then 211 TURN logs; "
+                       "118 William, unsent draft via Jonathan; 246 done")
+
+    def test_numbers_listed_bare_on_a_lanes_line_1_are_named_cards(self):
+        """The co-op lane's real line 1 lists '173 production updates; 186, 228 Kuma production' with no word 'card' before them."""
+        cards = (173, 186, 228, 198, 215, 135, 113, 211, 118, 246, 171)
+        status = "coop-mine report:yes working\n    dir:/x\n"
+        lanes = [("2026-11-29-coop-mine", self.COOP_MINE_LINE1 + "\n\nA second read.\n", 5)]
+        lines = self.states("", cards=cards, lanes=lanes, lane_status=status)
+        by_card = {l.split()[1]: l for l in lines[1:]}
+        for n in cards:
+            self.assertTrue(by_card["b2/%d" % n].startswith("waits "), by_card["b2/%d" % n])
+        self.assertIn("waits 11", lines[0])
+
+    def test_line1_cards_reads_only_field_starts_and_skips_dates_and_hashes(self):
+        self.assertEqual(hd.line1_cards(self.COOP_MINE_LINE1, "coop-mine"),
+                         {198, 215, 135, 173, 186, 228, 113, 211, 118, 246})
+        self.assertEqual(hd.line1_cards("BLOCKED | co-op window | 14 Dec production", "x"), set())
+
+    def test_a_line_1_number_on_a_lane_that_is_not_about_cards_is_not_a_card(self):
+        self.assertEqual(hd.line1_cards("BLOCKED 6:25 PM | 12 tests failing", "tests-fix-1"), set())
+        status = "tests-fix-1 report:yes working\n    dir:/x\n"
+        lanes = [("2026-11-09-tests-fix-1", "BLOCKED 6:25 PM | 155 tests failing\n\nnothing else\n", 5)]
+        lines = self.states("", cards=(155,), lanes=lanes, lane_status=status)
+        self.assertIn("stalled  b2/155", lines[1])
+
     def test_a_lane_that_is_done_or_empty_or_has_no_state_word_does_not_move_the_card(self):
         for line1 in ("DONE 5:10 PM | items 3", "QUEUE EMPTY 5:10 PM | items 4", "# Report", "Did the work, all checks green"):
             lines = self.lane_cards(line1)
@@ -2127,6 +2156,164 @@ class PageNeverLosesAHeadingTests(unittest.TestCase):
         out = hd._narrow("    " + "word " * 40, 30)
         self.assertTrue(out.startswith("    word") and out.endswith(" ..."))
         self.assertLessEqual(len(out), 30)
+
+
+class LaneBoardReaderHelpers(unittest.TestCase):
+    def test_lane_cards_reads_the_prompt_and_report_without_changing_card_numbers(self):
+        root = Path(fresh_dir(self))
+        (root / "prompt.md").write_text("Work on card 2401 and card 2402.\n")
+        (root / "report.md").write_text("WORKING | co-op Deck #2403\n")
+        self.assertEqual(hd.lane_cards(root), {2401, 2402, 2403})
+
+    def test_parse_budget_accepts_fresh_and_stale_budget_headlines_only(self):
+        line = "Week resets Wed 2026-10-21 12:00 PM EDT: used 21.6%, burn 8.5% per day, projected 60.8% (24 h rate)"
+        expected = {"used": 21.6, "burn_per_day": 8.5, "projected": 60.8,
+                    "resets": "Wed 2026-10-21 12:00 PM EDT"}
+        self.assertEqual(hd.parse_budget(line), expected)
+        self.assertEqual(hd.parse_budget("STALE (written 5:38 AM): " + line), expected)
+        self.assertIsNone(hd.parse_budget("budget report unavailable"))
+        self.assertIsNone(hd.parse_budget("Week resets Wed: used 21%, missing fields"))
+
+    def test_deck_punch_steps_are_kept_in_the_cache(self):
+        root = Path(fresh_dir(self))
+        listing = HERE / "fixtures" / "lane_board" / "deck-output.txt"
+        script = root / "fake-deck.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            f"print(Path({str(listing)!r}).read_text(), end='')\n",
+            encoding="utf-8",
+        )
+        cache = root / "deck-cache.json"
+        dues, meta = {}, {}
+        with mock.patch.object(hd, "DECK_USER", "FixtureUser"):
+            boards, failures = hd.deck_cards(
+                1_800_000_000, cache=cache,
+                reader=lambda board: hd.deck_read_dues(board, script=str(script)),
+                board_ids=[2], dues=dues, meta=meta,
+            )
+        self.assertEqual(failures, [])
+        self.assertEqual(boards, {2: [2401, 2402]})
+        self.assertEqual(meta[2401]["punch"], [
+            {"owner": "Ours", "text": "completed fixture step", "done": True},
+            {"owner": "Reviewer", "text": "open fixture step", "done": False},
+        ])
+        self.assertEqual(meta[2402]["punch"], [])
+        saved = json.loads(cache.read_text())
+        self.assertEqual(saved["2"]["meta"]["2401"]["punch"], meta[2401]["punch"])
+
+
+class RoutineCardTests(unittest.TestCase):
+    """A routine card (one a weekly lane runs, such as board 8 card 173) is moving when its schedule log shows a start in the last 7 days."""
+
+    def setUp(self):
+        self.d = fresh_dir(self)
+        self.lanes_dir = Path(self.d) / "lanes"
+        self.lanes_dir.mkdir()
+        self.log = Path(self.d) / "schedule.log"
+        self.now_ts = datetime(2026, 12, 9, 10, 0, tzinfo=ZoneInfo("America/New_York")).timestamp()
+        self.boards = {8: [173, 174]}
+        self.meta = {i: {"title": f"Card {i}", "stack": "Backlog", "waiting_stack": False, "changed": "2026-11-01"} for i in (173, 174)}
+
+    def states(self, log_text, routines="default"):
+        if log_text is not None:
+            self.log.write_text(log_text)
+        r = {"b8/173": self.log} if routines == "default" else routines
+        return hd.card_states(self.boards, self.meta, {}, "", "", str(self.lanes_dir), self.now_ts, routines=r)
+
+    def kinds(self, states):
+        return {s[2].split()[1]: s[0] for s in states}
+
+    START = "2026-12-08 9:00 AM | start | lane coop-deck-weekly-1208 started in CD on sonnet; routine card 173 open; 26 changes\n"
+
+    def test_a_start_yesterday_makes_the_routine_card_moving_and_only_that_card(self):
+        k = self.kinds(self.states("2026-12-01 9:00 AM | start | lane x started\n" + self.START))
+        self.assertEqual(k, {"b8/173": "moving", "b8/174": "stalled"})
+
+    def test_the_moving_line_names_the_routine_and_the_start_day(self):
+        line = [s[2] for s in self.states(self.START) if "b8/173" in s[2]][0]
+        self.assertIn("routine", line)
+        self.assertIn("8 Dec", line)
+
+    def test_a_start_8_days_ago_is_stalled(self):
+        k = self.kinds(self.states("2026-12-01 9:00 AM | start | lane x started\n"))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_a_start_exactly_7_days_ago_still_counts(self):
+        k = self.kinds(self.states("2026-12-02 9:00 AM | start | lane x started\n"))
+        self.assertEqual(k["b8/173"], "moving")
+
+    def test_a_skip_line_is_not_a_start(self):
+        k = self.kinds(self.states("2026-12-08 9:00 AM | skip | 2026-12-08 is not a Tuesday\n"))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_a_missing_or_unreadable_log_is_stalled_not_an_error(self):
+        k = self.kinds(self.states(None, routines={"b8/173": Path(self.d) / "no-such.log"}))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_a_future_dated_start_does_not_count(self):
+        k = self.kinds(self.states("2026-12-20 9:00 AM | start | lane x started\n"))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_no_routines_means_the_old_behaviour(self):
+        k = self.kinds(self.states(self.START, routines={}))
+        self.assertEqual(k["b8/173"], "stalled")
+
+    def test_the_built_in_routine_is_board_8_card_173_and_its_schedule_log(self):
+        real = Path(__file__).resolve().parent.parent  # keep the module default checked without reading it
+        src = (real / "hub_digest.py").read_text()
+        self.assertIn('"b8/173"', src)
+        self.assertIn("coop-deck-weekly-schedule.log", src)
+
+    def test_the_page_counts_it_as_moving_through_coop_cards_lines(self):
+        self.log.write_text(self.START)
+        reader = lambda b: ([173], None, {}, {173: {"title": "Weekly update", "stack": "Backlog", "waiting_stack": False, "changed": "2026-11-01"}})
+        with mock.patch.object(hd, "ROUTINE_CARDS", {"b8/173": self.log}):
+            lines = hd.coop_cards_lines("", self.now_ts, cache=Path(self.d) / "c.json", reader=lambda b: reader(b) if b == 8 else (None, "skip", {}, {}))
+        head = [l for l in lines if l.startswith("Co-op cards:")][0]
+        self.assertIn("moving 1", head)
+        self.assertIn("stalled 0", head)
+
+
+class JobsForTheHubTests(unittest.TestCase):
+    """Issue 15: a Job line that names the hub or the director is itemized on the page, newest first, with its age; one open more
+    than 15 minutes puts a WARNING line first."""
+    now = datetime(2026, 11, 8, 15, 30)
+
+    def inbox(self, *rows):
+        return "".join(f"- [ ] {stamp} | {title} | detail | 1a2b3c4d5e6f7a8b\n" for stamp, title in rows)
+
+    def test_a_fresh_job_for_the_director_is_listed_without_a_warning(self):
+        lines = hd.hub_job_lines(self.inbox(("2026-11-08 15:25", "Job: attach the game sound set zip for the ~/repos director")), self.now)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("- 5 min old"))
+        self.assertIn("game sound set", lines[0])
+
+    def test_a_sixteen_minute_old_job_adds_the_warning_first(self):
+        lines = hd.hub_job_lines(self.inbox(("2026-11-08 15:14", "Job: for the hub: chase Hatch")), self.now)
+        self.assertTrue(lines[0].startswith("WARNING:"))
+        self.assertEqual(len(lines), 2)
+
+    def test_other_jobs_old_jobs_and_closed_jobs_are_left_out(self):
+        text = self.inbox(("2026-11-08 15:25", "Job: Taphouse model"),
+                          ("2026-11-08 15:25", "Job: write hub/briefing/x.html for Jonathan"),
+                          ("2026-11-05 15:25", "Job: for the director, three days ago"),
+                          ("2026-11-08 15:25", "Waiting on Hatch: the hub knows"))
+        text += "- [x] 2026-11-08 15:25 | Job: the hub did this | done | 1a2b3c4d5e6f7a8b\n"
+        self.assertEqual(hd.hub_job_lines(text, self.now), [])
+
+    def test_newest_first_and_the_section_is_on_the_page(self):
+        text = self.inbox(("2026-11-08 10:00", "Job: older one for the hub"), ("2026-11-08 15:20", "Job: newer one for the director"))
+        lines = hd.hub_job_lines(text, self.now)
+        self.assertIn("newer one", lines[1])
+        self.assertIn("older one", lines[2])
+        secs = hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=fresh_dir(self), inbox_text=text,
+                                 git_log="", tidy_text=TIDY, budget="b", now=self.now)
+        self.assertEqual([t for t, _ in secs].index("Jobs for the hub (2)"), 1)  # right after the receptionist questions
+        page = hd.render(secs, self.now, "NX-01", 100000)
+        self.assertIn("## Jobs for the hub (2)", page)
+        none = hd.build_sections(roadmap_body=ROADMAP, lane_status=LANE_STATUS, lanes_dir=fresh_dir(self), inbox_text="",
+                                 git_log="", tidy_text=TIDY, budget="b", now=self.now)
+        self.assertFalse(any(t.startswith("Jobs for the hub") for t, _ in none))
 
 
 if __name__ == "__main__":

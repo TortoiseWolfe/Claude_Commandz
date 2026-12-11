@@ -1,0 +1,5 @@
+{
+  "statusline": {"seven_day": {"used_percentage": 73.5, "resets_at": "2026-12-09T16:00:00Z"}, "saved_at": "2026-12-07T15:05:00Z"},
+  "calibration": {"pct": 87.0, "at": "2026-12-07T14:00:00Z"},
+  "estimate": "Week resets Wed 2026-12-09 11:00 AM EST: used 74.2%, burn 8.5% per day, projected 95.1% (24 h rate)"
+}

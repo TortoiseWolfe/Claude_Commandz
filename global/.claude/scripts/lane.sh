@@ -26,9 +26,11 @@
 # --status shows such a lane as working while out.log has no exit line, then done / exit <code>.
 # --resume refuses headless lanes (there is no interactive session to resume).
 # --engine codex runs codex exec with workspace-write access to <dir> and the lane folder,
-# plus network access (curl, docker ps and git over ssh all proven in the sandbox). Codex lanes are refused for client repositories unless --allow-client
-# is passed; the guard prevents the broader sandbox access from being used there.
-# --engine copilot runs copilot -p with all tools allowed. Both engines are client-guarded:
+# plus network access (curl, docker ps and git over ssh all proven in the sandbox). On a client repository OpenCode runs inside
+# lane_container.sh instead (10 Dec 2026, Jonathan's "yes"): a Docker container that sees only the worktree and this lane's folder, one read-only sign-in
+# file (Codex would get ~/.codex/auth.json) or provider keys read from their files at run time, no --add-dir roots, no namespace wrapper (the container is the
+# allowlist), the prompt scanned for real secret values first and out.log scrubbed after. Codex, Copilot and ~/repos/CD stay refused unless --allow-client is passed.
+# --engine copilot runs copilot -p with all tools allowed. Copilot is client-guarded:
 # lane.sh checks repo roots in ~/repos/hub/client-senders.tsv and paths in
 # ~/repos/hub/client-repos.txt, as well as ~/repos/CD. If either list is missing,
 # unreadable, or not a regular file, either external engine is refused. --allow-client bypasses the guard.
@@ -39,8 +41,8 @@
 # Deny rules (6 Nov 2026): every start writes <hand-off folder>/agy-settings.json with agy_deny.py (secret files unreadable, no push to main, no git
 # config) and passes it as --settings. Before this the only guard was the prompt header, so a secrets file in the checkout was readable.
 # agy_deny.py's header comment has the limits.
-# The model is passed through when it is one of agy's own (gemini-*, gpt-oss-*, claude-*-4-6*); any other
-# name (a Claude Code alias) becomes gemini-3.8-flash-high (see agy_model).
+# The model is passed through when it is gpt-oss-* or claude-*-4-6*, or when `agy models` lists it; any other
+# name (an unlisted gemini-* or a Claude Code alias) becomes the first listed -high model, or gemini-4-hydrogen-high (see agy_model).
 # --engine opencode runs opencode_lane.sh (beside this script): OpenCode, headless, edit files AND run commands, on a free API key read from
 # ~/.config/gemini and ~/.config/openrouter at run time (never in the command line). Models, in order: google/gemini-3-flash-preview,
 # openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, then opencode/big-pickle (OpenCode's own keyless free tier). lane.sh only picks the model the
@@ -51,7 +53,7 @@
 # --engine local runs local_lane.sh (beside this script): the same OpenCode, on an Ollama server on this machine (LOCAL_LANE_URL, default
 # http://127.0.0.1:11434), so no prompt, file or key leaves the machine and there is no quota. Model: ollama/<name> (default ollama/qwen3.5:9b);
 # any other model name (a Claude alias) becomes that default. It never falls back to a hosted API: with no server, or the model not pulled, it stops
-# with "local: ..." in out.log. Same client guard as the others for now; the ~/repos rule does not apply (nothing is sent out). Not in the dispatcher's
+# with "local: ..." in out.log. Client-repo refusal and the ~/repos rule do not apply to local (nothing leaves this machine; the no-AI wall in ~/.config/afa/no-ai-paths.txt still applies). Not in the dispatcher's
 # engine order (it is chosen by hand). Pilot numbers: the PR that added it.
 #
 # Settings files (issue 332): every engine that is not Claude (codex, copilot, agy, opencode, local) starts behind lane_hide_secrets.sh. It scans the
@@ -236,7 +238,7 @@ LANE_RULES="${LANE_RULES:-$HOME/repos/hub/lane-rules.md}"
 # The standing rule every lane is told at start and at every re-prime (6 Nov 2026, Jonathan: "we have to big of a backlog to idle on smoke
 # breaks"). lane_watch.sh's idle_remind_check names a lane that sits idle without QUEUE EMPTY or BLOCKED on report.md line 1,
 # and its done_proof_check names a lane whose finished line 1 has no "items N" and no proof lines under "## Proof".
-LANE_STANDING_RULE="Standing rule: when a step finishes, start the next item in your queue at once. End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1. Waiting on CI or a background job is not a reason to stop: start the next item while it runs. A line 1 that says the work is finished (DONE or QUEUE EMPTY) also says items N, and report.md then has a section headed ## Proof with one line per item, each holding an https:// link or the full path of a file that exists, read back from the live thing. If a guard, hook or wall refuses a command, stop that action: write BLOCKED with its exact words on report.md line 1, and never retry the same action another way (another program, a wrapper, a different shell such as PowerShell or cmd), unless the refusal itself names a fix and says to run it again; then apply exactly that fix once."
+LANE_STANDING_RULE="Standing rule: when a step finishes, start the next item in your queue at once. End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1. Waiting on CI or a background job is not a reason to stop: start the next item while it runs. A line 1 that says the work is finished (DONE or QUEUE EMPTY) also says items N, and report.md then has a section headed ## Proof with one line per item, each holding an https:// link or the full path of a file that exists, read back from the live thing. Every report also has one line exactly in this form: Next: ACTION, by WHO. If a guard, hook or wall refuses a command, stop that action: write BLOCKED with its exact words on report.md line 1, and never retry the same action another way (another program, a wrapper, a different shell such as PowerShell or cmd), unless the refusal itself names a fix and says to run it again; then apply exactly that fix once."
 
 INDEX="$HOME/.claude/state/lanes/index.tsv"
 
@@ -332,8 +334,9 @@ Usage:
 
 Claude is the default engine. Codex, Copilot, agy, opencode and local run headless and write to out.log.
 Their model flag is used only when <model> is not a Claude name.
-Codex, Copilot, agy, opencode and local refuse repositories listed in client-senders.tsv or client-repos.txt,
-and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input). client-repos.txt has one path per line. Blank lines
+Codex, Copilot, agy and opencode refuse repositories listed in client-senders.tsv or client-repos.txt,
+and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input; local runs on this machine, so the client-repo refusal does not apply to it), except that opencode on a listed client
+repository run inside lane_container.sh (a container with only the worktree and the lane folder; build its image once with lane_container.sh --build). client-repos.txt has one path per line. Blank lines
 and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
 --headless is only for Claude with --console.
 No-AI wall (issue 228): every engine, claude and --console included, is refused when the folder, any --add-dir or the prompt file sits under a path in
@@ -350,7 +353,7 @@ sonnet and haiku are refused there. --allow-low-tier overrides that.
 A Claude lane doing mail (name ending -mail, an absorb-template prompt, or a prompt about drafting or answering email) runs on sonnet;
 fable and opus are refused unless --allow-high-tier "<reason>" is given (logged to ~/.claude/state/lanes/tier-overrides.log).
 A Claude lane in one of his own repos (not a client repo, not ~/repos itself) is refused unless --claude-because "<reason>" is given (logged to the same file):
-his own-repo code runs on agy (--engine agy <name> <dir> gemini-3.8-flash-high <prompt-file>) @CODEX_BACK@; with agy out of usage, --engine opencode <name> <dir> sonnet <prompt-file>. Accepted reasons: needs wsl.exe,
+his own-repo code runs on agy (--engine agy <name> <dir> gemini-4-hydrogen-high <prompt-file>) @CODEX_BACK@; with agy out of usage, --engine opencode <name> <dir> sonnet <prompt-file>. Accepted reasons: needs wsl.exe,
 needs a live service (a live site), needs gh, agy out of usage, review or planning (strongest tier), not code. ("needs Docker" is refused when opencode or codex is available: they run Docker.) Mail lanes, site-model prompts and client repos never need one.
 agy runs no commands, so live-site, Docker or gh (GitHub CLI) work cannot be done on it: start that work on --engine opencode or codex, or on Claude with --claude-because "needs a live site", --claude-because "needs gh" or, only while opencode and codex are both out, --claude-because "needs Docker", before agy is tried.
 opus and fable need --allow-high-tier "<reason>" (written to the lane's index row, shown by --tier); --recycle returns a lane without a reason to sonnet; --tier-reset --recycle <name> closes the reason too, so a lane switched on for one call is back on sonnet after the recycle.
@@ -371,7 +374,7 @@ NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose
 [ -r "$NO_AI_WALL_SH" ] || { echo "refusing: ~/.claude/no-ai-wall/no_ai_wall.sh is missing, so the no-AI wall cannot be checked" >&2; exit 1; }
 # shellcheck source=../no-ai-wall/no_ai_wall.sh
 . "$NO_AI_WALL_SH"
-add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=()
+add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
@@ -922,6 +925,13 @@ path_within() {
   case "$1" in "$2"|"$2/"*) return 0 ;; *) return 1 ;; esac
 }
 
+# OpenCode on a client repository runs inside lane_container.sh (10 Dec 2026, Jonathan's "yes"): a container that sees only the worktree and
+# the lane folder, so the client's env files and keys elsewhere on the disk are out of reach. Copilot stays refused (the only GitHub token on this machine
+# is a broad one, and a container cannot hold a narrower one), and ~/repos/CD stays refused for every vendor engine (co-op data goes only to the local model).
+# Codex stays refused for now: its container run signed in and started, but OpenAI answered with a usage limit before it could finish a task, so it has no
+# real run to show. Add codex back here once one succeeds (the command build below already knows how to start it: ~/.codex/auth.json read-only).
+container_engine_ok() { [ "$engine" = opencode ]; }
+
 check_external_target_path() {
   local candidate="$1" sender_paths="$2" repo_paths="$3" protected root
 
@@ -936,6 +946,7 @@ check_external_target_path() {
     protected="$(expand_home_path "$protected")"
     root="$(canonical_dir "$protected" 2>/dev/null || true)"
     if [ -n "$root" ] && path_within "$candidate" "$root"; then
+      container_engine_ok && { container_run=1; return 0; }
       echo "refusing engine $engine: target is a protected client repository; pass --allow-client to continue" >&2
       return 1
     fi
@@ -948,6 +959,7 @@ check_external_target_path() {
     protected="$(expand_home_path "$protected")"
     root="$(canonical_dir "$protected" 2>/dev/null || true)"
     if [ -n "$root" ] && path_within "$candidate" "$root"; then
+      container_engine_ok && { container_run=1; return 0; }
       echo "refusing engine $engine: target is a protected client repository; pass --allow-client to continue" >&2
       return 1
     fi
@@ -1059,7 +1071,8 @@ guard_external_engine() {
   local client_file="$HOME/repos/hub/client-senders.tsv"
   local repos_file="$HOME/repos/hub/client-repos.txt"
   local sender_rows sender_paths repo_paths in_worktree common_dir checkout_path checkout_root
-  [ "$engine" = claude ] && return 0
+  container_run=0
+  [ "$engine" = claude ] || [ "$engine" = local ] && return 0
   [ "$allow_client" = 1 ] && return 0
   if [ "$engine" = opencode ]; then  # ~/repos itself, or any folder above it ($HOME, /), would put the client repos inside the lane's checkout
     local oc_dir oc_repos
@@ -1125,12 +1138,44 @@ guard_external_engine() {
   return 0
 }
 
-# agy's own model names pass through; a Claude Code alias or anything unknown becomes the free default.
+# gpt-oss-* and claude-*-4-6* pass through; anything else (including gemini-*) is checked against `agy models`:
+# pass through only when listed there, else the first listed name ending in -high, else gemini-4-hydrogen-high.
 agy_model() {
   case "$1" in
-    gemini-*|gpt-oss-*|claude-*-4-6*) printf '%s' "$1" ;;
-    *) printf 'gemini-3.8-flash-high' ;;
+    gpt-oss-*|claude-*-4-6*) printf '%s' "$1"; return 0 ;;
   esac
+  local agy_bin models_out="" line tok first_high="" listed=""
+  agy_bin="$(command -v agy 2>/dev/null || true)"
+  if [ -z "$agy_bin" ] && [ -n "${launch_path_dir:-}" ] && [ -x "$launch_path_dir/agy" ]; then
+    agy_bin="$launch_path_dir/agy"
+  fi
+  if [ -n "$agy_bin" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+      models_out="$(timeout 5 "$agy_bin" models 2>/dev/null </dev/null)" || models_out=""
+    else
+      models_out="$("$agy_bin" models 2>/dev/null </dev/null)" || models_out=""
+    fi
+  fi
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ""|*:|\#*) continue ;; esac
+    case "$line" in "- "*|"* "*) line="${line#??}"; line="${line#"${line%%[![:space:]]*}"}" ;; esac
+    tok="${line%%[[:space:]]*}"
+    tok="${tok%,}"
+    [ -n "$tok" ] || continue
+    listed=1
+    if [ "$tok" = "$1" ]; then
+      printf '%s' "$1"
+      return 0
+    fi
+    case "$tok" in *-high) [ -n "$first_high" ] || first_high="$tok" ;; esac
+  done <<<"$models_out"
+  if [ -n "$listed" ] && [ -n "$first_high" ]; then
+    printf '%s' "$first_high"
+  else
+    printf 'gemini-4-hydrogen-high'
+  fi
 }
 
 # OpenCode's own provider/model names pass through when they are on a provider whose free key opencode_lane.sh loads, or opencode/ (its keyless free tier); anything else (a Claude alias) is the free default.
@@ -1738,6 +1783,7 @@ if [ "$mode" = status ]; then
         elif [ "$code" = 0 ]; then state=done
         else state="exit$code"; fi
         pane="$(tail -n 5 "$outlog")"; pane_e=""
+      elif pane_spinner "$pane" && command grep -aqF 'esc to interrupt' <<<"$pane"; then state=working   # a turn is running now: older error text above it does not make it an error
       elif command grep -aqE 'Credit balance too low|API Error' <<<"$pane"; then state=error
       elif pane_spinner "$pane"; then state=working
       else state=idle; fi
@@ -3106,7 +3152,7 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
   [ "$d" != "$home_repos" ] || return 0
   mail_lane "$name" "$pf" && return 0
   grep -qE "$SITE_PROMPT_RE" -- "$pf" 2>/dev/null && return 0
-  ( engine=codex; allow_client=0; dir="$d"; guard_external_engine ) >/dev/null 2>&1 || return 0  # a client repo, or one that cannot be checked
+  ( engine=codex; allow_client=0; dir="$d"; guard_external_engine && [ "$container_run" != 1 ] ) >/dev/null 2>&1 || return 0  # a client repo, or one that cannot be checked
   if [ -n "$claude_because" ]; then
     # Refuse "needs Docker" when opencode or codex is up (they run commands and Docker; only agy cannot).
     local cb_lower="$(printf '%s' "$claude_because" | tr 'A-Z' 'a-z')"
@@ -3139,15 +3185,23 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
     return 0
   fi
   # An engine whose program this machine does not have, or a codex that is not signed in (30 Nov 2026), is not offered (28 Nov 2026, peer-inbox 285: the offer named codex on the tower and the lane died on "command not found").
-  local fb="" sep="" e agy_ok=0 why="agy out of usage"
-  engine_present agy && agy_ok=1 || why="agy is not installed on this machine"
+  # Reason and agy offer come from engine_up (never claim "agy out of usage" when agy is up).
+  local fb="" sep="" e agy_up=0 why="agy out of usage"
+  if engine_up agy; then
+    agy_up=1
+    why="agy is up"
+    fb="--engine agy (edit-only)"
+    sep=", then "
+  elif ! engine_present agy; then
+    why="agy is not installed on this machine"
+  fi
   for e in codex copilot opencode; do if engine_present "$e" && engine_signed_in "$e"; then fb+="${sep}--engine $e"; sep=", then "; fi; done
   {
-    if [ "$agy_ok" = 1 ]; then
+    if [ "$agy_up" = 1 ]; then
       echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM). Use:"
-      echo "  lane.sh --engine agy $name $d gemini-3.8-flash-high $pf"
+      echo "  lane.sh --engine agy $name $d gemini-4-hydrogen-high $pf"
     else
-      echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM), but agy is not installed on this machine."
+      echo "refusing a Claude lane for $name in $d: his own-repo code lanes start on agy$(cb="$(codex_back_phrase)"; [ -z "$cb" ] || printf " %s" "$cb") (his rule, 22 Oct 3:30 PM), but $why."
     fi
     if [ -n "$fb" ]; then
       echo "($why: $fb $name $d sonnet $pf, each when it has quota; Claude Sonnet is the last resort.)"
@@ -3350,7 +3404,20 @@ if [ "$engine" != claude ]; then
   [ "$dry" = 1 ] || { [ ! -L "$out" ] || rm -f -- "$out"; : >"$out"; }
   prompt_cmd="\$(cat -- $(printf %q "$lprompt"))"
   out_cmd="$(printf %q "$out")"
-  if [ "$engine" = codex ]; then
+  if [ "$container_run" = 1 ]; then
+    # A client repository (guard_external_engine): the engine runs in lane_container.sh, which shows it only the worktree and this lane's folder. The
+    # lane's own sandbox is off inside it (the container is the sandbox); only the prompt's own --add-dir roots are not mounted. The prompt and the lane
+    # folder are scanned for real secret values first, and out.log is scrubbed after, as lane_hide_secrets.sh does for the other runs.
+    lc="$(printf %q "$SCRIPT_DIR/lane_container.sh") --scan $(printf %q "$lprompt") --scan $(printf %q "$hand") --scrub $out_cmd"
+    if [ "$engine" = codex ]; then
+      lc+=" --auth $(printf %q "$HOME/.codex/auth.json"):/home/lane/.codex/auth.json $(printf %q "$dir") $(printf %q "$hand") -- codex exec -C $(printf %q "$dir") -s danger-full-access --add-dir $(printf %q "$hand")"
+      if ! is_claude_model "$model"; then lc+=" -m $(printf %q "$model")"; fi
+    else
+      lc+=" --auth $(printf %q "$SCRIPT_DIR/opencode_lane.sh"):/home/lane/opencode_lane.sh --key GOOGLE_GENERATIVE_AI_API_KEY=$(printf %q "$HOME/.config/gemini/api-key") --key OPENROUTER_API_KEY=$(printf %q "$HOME/.config/openrouter/api-key") --set OPENCODE_QUOTA_DIR=$(printf %q "$hand/opencode-quota") $(printf %q "$dir") $(printf %q "$hand") -- bash /home/lane/opencode_lane.sh $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(opencode_model "$model")") $(printf %q "$lprompt")"
+    fi
+    if [ "$engine" = codex ]; then lc+=" \"$prompt_cmd\""; fi
+    cmd="$lc >$out_cmd 2>&1"
+  elif [ "$engine" = codex ]; then
     # GIT_SSH_COMMAND: inside the sandbox's user namespace root-owned system files look
     # wrongly owned, so ssh rejects /etc/ssh/ssh_config.d/*; -F points it at the user config only.
     # --add-dir ~/.cache/docker-heavy: the shared docker-heavy.sh lock lives there, so Codex lanes
@@ -3402,7 +3469,7 @@ if [ "$engine" != claude ]; then
   # a refresh is refused before the lane starts, see the check before engine_up; one that falls due in the middle of a long lane makes that lane fail). Inside every write root the folders Codex's own sandbox keeps read-only (.git,
   # .codex, .agents, and the git folder a worktree's .git file points to) stay read-only, so a command cannot plant a hook or a config that a later git or Codex
   # run outside the lane would load. Network stays as the lane asks.
-  if [ "$engine" = codex ]; then
+  if [ "$engine" = codex ] && [ "$container_run" != 1 ]; then
     cx_home="$hand/codex-home"
     cx_roots="$dir:$hand:$HOME/.cache/docker-heavy:${hide_roots}:/tmp:${TMPDIR:-}"
     cx_ro=""
@@ -3465,7 +3532,11 @@ if [ "$engine" != claude ]; then
     fi
     hide_prefix+="CODEX_HOME=$(printf %q "$cx_home") LANE_WRITE_ROOTS_FILE=$(printf %q "$cx_rootsf") LANE_WRITE_RO_FILE=$(printf %q "$cx_rof") "
   fi
-  cmd="${hide_prefix}$(printf %q "$SCRIPT_DIR/lane_hide_secrets.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$lprompt") -- bash -c '${cmd//\'/$sq}'"
+  if [ "$container_run" = 1 ]; then
+    cmd="bash -c '${cmd//\'/$sq}'"   # no lane_hide_secrets.sh: the container is the allowlist (its mounts hide every settings file outside the worktree)
+  else
+    cmd="${hide_prefix}$(printf %q "$SCRIPT_DIR/lane_hide_secrets.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$lprompt") -- bash -c '${cmd//\'/$sq}'"
+  fi
   denv="$(lane_docker_env)"; [ -n "$denv" ] && cmd="export $denv; $cmd"
 elif [ "$headless" = 1 ]; then
   out="$hand/out.log"

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lane board</title>
+<link rel="stylesheet" href="board.css">
+</head>
+<body>
+<!-- The brass dial's gradients and glow, copied from https://tortoisewolfe.github.io/AI_Workflow/gauges.html; the dials in board.js refer to them by id. -->
+<svg class="defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <radialGradient id="brass" cx="32%" cy="28%" r="85%"><stop offset="0" stop-color="#fff0c0"/><stop offset=".35" stop-color="#d6a24c"/><stop offset=".75" stop-color="#8a5a1e"/><stop offset="1" stop-color="#4a2e0c"/></radialGradient>
+    <radialGradient id="face-lit" cx="50%" cy="50%" r="55%"><stop offset="0" stop-color="#fffaea"/><stop offset=".55" stop-color="#fbe7b4"/><stop offset=".9" stop-color="#e8bd6a"/><stop offset="1" stop-color="#c98f35"/></radialGradient>
+    <radialGradient id="face-dark" cx="50%" cy="40%" r="60%"><stop offset="0" stop-color="#4a4337"/><stop offset=".8" stop-color="#2e2921"/><stop offset="1" stop-color="#1b1813"/></radialGradient>
+    <radialGradient id="vignette" cx="50%" cy="50%" r="50%"><stop offset=".82" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".5"/></radialGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".32"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <filter id="bloom" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="2.5"/></filter>
+  </defs>
+</svg>
+<header>
+  <h1>Lane board <span id="machine"></span></h1>
+  <button id="engine" type="button" class="engine off" aria-label="Check engine light: nothing blocked"><i class="bulb" aria-hidden="true"></i><b id="engine-n">0</b><span id="engine-t">nothing blocked</span></button>
+  <div id="updated">loading…</div>
+</header>
+<div id="stopped" hidden>The board data may be out of date.</div>
+<section id="search-wrap" aria-label="Search all incoming work">
+  <input type="search" id="search" placeholder="Search every open card, issue, deadline, hub note and lane (rescue dogs, raised paws, base44…)" aria-label="Search all incoming work" autocomplete="off">
+  <div id="search-results" aria-live="polite"></div>
+</section>
+<section id="intake" aria-label="Waiting work, the factory's input">
+  <h2 class="stage"><b>In</b><span>waiting work as job tickets, sorted by flag, then date, then age</span></h2>
+  <div id="opening" class="opening" role="status"></div>
+  <div id="sources" aria-label="Where the waiting work comes from"></div>
+  <div id="flags" aria-label="Job tickets by priority flag"></div>
+</section>
+<section id="overview" aria-label="Overview">
+  <h2 class="stage"><b>Making</b><span>lanes at work, and the dials</span></h2>
+  <div id="counts" aria-label="Lane counts by state"></div>
+  <div id="gauges" role="group" aria-label="Gauges"></div>
+</section>
+<section id="details" aria-label="Details by state">
+  <details name="lanes" id="d-blocked" class="s-blocked"><summary><i class="dot"></i><b>Blocked</b><span class="n" id="n-blocked"></span><span class="hint" id="h-blocked"></span></summary><div class="body" id="b-blocked"></div></details>
+  <details name="lanes" id="d-working" class="s-working"><summary><i class="dot"></i><b>Working</b><span class="n" id="n-working"></span><span class="hint" id="h-working"></span></summary><div class="body" id="b-working"></div></details>
+  <details name="lanes" id="d-done" class="s-done"><summary><i class="dot"></i><b>Done</b><span class="n" id="n-done"></span><span class="hint" id="h-done"></span></summary><div class="body" id="b-done"></div></details>
+  <details name="lanes" id="d-idle" class="s-idle"><summary><i class="dot"></i><b>Idle</b><span class="n" id="n-idle"></span><span class="hint" id="h-idle"></span></summary><div class="body" id="b-idle"></div></details>
+  <details name="lanes" id="d-past" class="s-past"><summary><i class="dot"></i><b>Past runs</b><span class="n" id="n-past"></span><span class="hint" id="h-past"></span></summary><div class="body" id="b-past"></div></details>
+</section>
+<section id="needs-wrap" hidden>
+  <h2>Needs you now</h2>
+  <div class="grid" id="needs"></div>
+</section>
+<div id="tip" role="tooltip" hidden></div>
+<footer>Reads data/model.json and data/next.json every minute. Hover or focus a tile for its report line, repo, model, age and what blocks it.</footer>
+<script src="board.js"></script>
+</body>
+</html>

@@ -329,6 +329,22 @@ check "the answer is queued as one Hub: line, even when the note is handled twic
 check "peer_poll_record.sh tick with no match changes nothing and says so" \
   '! PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" tick "no such wait" "x" >/dev/null 2>&1; [ "$(grep -c "^- \[x\]" "$R/state/peer-inbox.md")" = 1 ]'
 
+# Issue 35 (31 Oct 2026: a note carrying the owner's directive was filed as processed with nothing acted on): both handle prompts queue a Hub: DIRECTIVE line.
+need peer_poll.handle.prompt 'Hub: DIRECTIVE <topic>' 'handle prompt (peer): a note carrying a directive queues a Hub: DIRECTIVE line (35)'
+need peer_poll.handle.prompt 'a directive is handled only once that line is queued' 'handle prompt (peer): processed is not enough for a directive (35)'
+need muse_poll.handle.prompt 'Hub: DIRECTIVE <topic>' 'handle prompt (muse): a note carrying a directive queues a Hub: DIRECTIVE line (35)'
+need muse_poll.handle.prompt 'a directive is handled only once that line is queued' 'handle prompt (muse): processed is not enough for a directive (35)'
+check "directive line: a Hub: DIRECTIVE line is queued through the record script and stays open for the hub" \
+  'R=$T/dir35; mkdir -p "$R/state"; PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" inbox "Hub: DIRECTIVE tonight order | stop the install after 7 PM | r350000000000000001" >/dev/null && grep -q "^- \[ \].*Hub: DIRECTIVE tonight order" "$R/state/peer-inbox.md"'
+# Issue 38: a note that asks for work, with no lane or Job line behind it, is not ticked.
+need peer_poll.handle.prompt 'TICKING A WORK REQUEST' 'handle prompt (peer): a work request is ticked only with a lane or Job line (38)'
+R=$T/work38; mkdir -p "$R/state"
+printf -- "- [ ] $(date +%F) 10:00 | [NX-01>NCC-74656] please redo the capture | needs real work, one line | NO OWNER YET, owner due $(date +%F) | r380000000000000001\n" >"$R/state/peer-inbox.md"
+check "tick of a no-owner work request with a note that names no lane is refused and the line stays open" \
+  '! PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" tick "please redo the capture" "handled, nothing more to do" >/dev/null 2>&1 && grep -q "^- \[ \].*please redo the capture" "$R/state/peer-inbox.md"'
+check "tick of a no-owner work request with a note that names a lane goes through" \
+  'PEER_STATE="$R/state" bash "$D/peer_poll_record.sh" tick "please redo the capture" "lane recapture-2 holds it" >/dev/null && grep -q "^- \[x\].*please redo the capture" "$R/state/peer-inbox.md"'
+
 # 1 Dec 2026 (hub job, board line of 1 Dec 10:08): a question from NX-01 sat a day with no lane until its ledger asked. A queued line for a
 # [NX-01>NCC-74656] note now carries an owner: either the lane the handler named ("lane <name>" or a dated lane folder) or the marker "NO OWNER
 # YET" with the day it must get one. The id stays the last field (the duplicate check reads it), and the 400-character cap cuts the subject first.

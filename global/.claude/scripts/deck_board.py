@@ -14,6 +14,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -73,12 +74,34 @@ def when(v):
         return ""
 
 
+def punch_steps(description):
+    """Return checked/unchecked owner steps from the Markdown Punch list section only."""
+    in_section = False
+    found = False
+    steps = []
+    heading = re.compile(r"^\s{0,3}#{1,6}\s+Punch list(?:\s*[:\-—]\s*.*)?\s*$", re.I)
+    step = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*([^:]{1,40}):\s*(.+?)\s*$")
+    for line in (description or "").splitlines():
+        if heading.match(line):
+            in_section, found = True, True
+            continue
+        if in_section and line.lstrip().startswith("#"):
+            break
+        if not in_section:
+            continue
+        match = step.match(line)
+        if match:
+            steps.append((match.group(1).lower() == "x", match.group(2).strip(), match.group(3).strip()))
+    return steps if found else []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", required=True)
     ap.add_argument("--prefix", default="NEXTCLOUD_PROD")
     ap.add_argument("--board", type=int, required=True)
     ap.add_argument("--url", help="override the base URL (e.g. a staging host)")
+    ap.add_argument("--punch", action="store_true", help="print only the parsed Punch list steps under each card")
     a = ap.parse_args(argv)
     c = read_env(a.env, a.prefix)
     base = a.url or c["URL"]
@@ -98,12 +121,20 @@ def main(argv=None):
         for cd in sorted(cards, key=lambda x: x.get("order", 0)):
             who = ",".join((u.get("participant") or {}).get("uid", "?") for u in cd.get("assignedUsers") or [])
             labels = ",".join(l.get("title", "") for l in cd.get("labels") or [])
-            desc = " ".join((cd.get("description") or "").split())[:200]
+            description = cd.get("description") or ""
+            desc = " ".join(description.split())[:200]
             owner = (cd.get("owner") or {}).get("uid", "") if isinstance(cd.get("owner"), dict) else cd.get("owner", "")
             print(f"- #{cd.get('id')} {cd.get('title')} | by {owner} | to {who or '-'} | {labels or '-'}"
                   f" | due {when(cd.get('duedate')) or '-'} | changed {when(cd.get('lastModified'))}"
                   + (" | done" if cd.get("done") or cd.get("archived") else ""))
-            if desc:
+            if a.punch:
+                steps = punch_steps(description)
+                if steps:
+                    for done, step_owner, text in steps:
+                        print(f"    punch: [{'x' if done else ' '}] {step_owner}: {text}")
+                else:
+                    print("    punch: none")
+            elif desc:
                 print(f"    {desc}")
     return 0
 

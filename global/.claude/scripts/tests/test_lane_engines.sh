@@ -92,6 +92,8 @@ printf '%s\n' "$*" >>"$COPILOT_CALLS"
 STUB
 cat >"$BIN/agy" <<'STUB'
 #!/usr/bin/env bash
+# `agy models` lists what the real program lists today (10 Dec 2026); lane.sh's agy_model only passes a gemini name through when it is listed.
+if [ "${1:-}" = models ]; then printf 'gemini-4-hydrogen-low\ngemini-4-hydrogen-medium\ngemini-4-hydrogen-high\ngemini-4-hydrogen-xhigh\n'; exit 0; fi
 printf '%s\n' "$*" >>"$AGY_CALLS"
 STUB
 # opencode stub: logs "<model> <config>" per call; OPENCODE_QUOTA_MODELS (space separated) makes those models print a free-tier limit error and exit 1,
@@ -303,7 +305,7 @@ AGY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-lane"
 assert_contains "$LAST_COMMAND" 'agy -p ' 'agy uses prompt mode'
 assert_contains "$LAST_COMMAND" '--mode accept-edits --sandbox --print-timeout 0 ' 'agy gets accept-edits, the sandbox and no print timeout'
 assert_contains "$LAST_COMMAND" "--add-dir $(printf %q "$AGY_HAND")" 'agy gets write access to the lane folder'
-assert_contains "$LAST_COMMAND" '--model gemini-3.8-flash-high' 'a Claude alias becomes the default agy model'
+assert_contains "$LAST_COMMAND" '--model gemini-4-hydrogen-high' 'a Claude alias becomes the default agy model'
 assert_contains "$LAST_COMMAND" '$(cat -- ' 'agy reads the prompt file'
 assert_contains "$LAST_COMMAND" 'out.log' 'agy output goes to out.log'
 assert_contains "$(cat "$AGY_HAND/out.log")" 'exit 0' 'agy exit code is recorded in out.log'
@@ -335,10 +337,10 @@ assert_exit 0 "$LAST_STATUS" 'agy restart from the hand-off prompt starts'
 checks=$((checks + 1))
 
 # Model mapping: agy's own names pass through, Claude Code aliases and unknown names become the default.
-for pair in gemini-3.8-flash-low:gemini-3.8-flash-low gemini-3.8-flash-medium:gemini-3.8-flash-medium gpt-oss-120b-medium:gpt-oss-120b-medium \
+for pair in gemini-4-hydrogen-low:gemini-4-hydrogen-low gemini-4-hydrogen-medium:gemini-4-hydrogen-medium gpt-oss-120b-medium:gpt-oss-120b-medium \
             claude-sonnet-4-6:claude-sonnet-4-6 claude-opus-4-6-thinking:claude-opus-4-6-thinking \
-            opus:gemini-3.8-flash-high sonnet:gemini-3.8-flash-high haiku:gemini-3.8-flash-high fable:gemini-3.8-flash-high \
-            claude-sonnet-5-5:gemini-3.8-flash-high claude-3-5-sonnet-20241022:gemini-3.8-flash-high model-x:gemini-3.8-flash-high; do
+            opus:gemini-4-hydrogen-high sonnet:gemini-4-hydrogen-high haiku:gemini-4-hydrogen-high fable:gemini-4-hydrogen-high \
+            claude-sonnet-5-5:gemini-4-hydrogen-high claude-3-5-sonnet-20241022:gemini-4-hydrogen-high model-x:gemini-4-hydrogen-high; do
   run_lane --engine agy "agy-map-${pair%%:*}" "$REPO" "${pair%%:*}" "$PROMPT"
   assert_exit 0 "$LAST_STATUS" "agy accepts model ${pair%%:*}"
   case "$LAST_COMMAND" in *"--model ${pair#*:} >"*|*"--model ${pair#*:}"[[:space:]]">"*) checks=$((checks + 1)) ;; *) fail "agy model ${pair%%:*} should map to ${pair#*:}: $LAST_COMMAND" ;; esac
@@ -471,12 +473,24 @@ assert_contains "$OC_LP" 'google/gemini-3-flash-preview is out of free quota or 
 assert_contains "$OC_LP" 'opencode: model openrouter/' 'a looping provider falls through to the next'
 
 # The client guard covers opencode like the other engines, and ~/repos itself is refused too (the free APIs train on input).
-run_lane --engine opencode blocked-client-oc "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'opencode: protected repository is refused'
-assert_contains "$LAST_OUTPUT" 'refusing engine opencode' 'opencode refusal names the engine'
-assert_contains "$LAST_OUTPUT" 'protected client repository' 'opencode refusal explains the client-repository guard'
-run_lane --engine opencode blocked-listed-oc "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'opencode: client-repos-only repository is refused'
+# A client repository no longer refuses opencode (codex stays refused: no real container run finished); (10 Dec 2026, Jonathan's "yes"): opencode runs inside lane_container.sh, which shows it only
+# the worktree and the lane folder. --dry-run prints the command the lane would send (the container itself is proven in run_lane_container_docker.sh).
+run_lane --dry-run --engine opencode client-oc "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'opencode: a client repository runs in the container'
+assert_contains "$LAST_OUTPUT" 'lane_container.sh' 'opencode on a client repository goes through lane_container.sh'
+assert_contains "$LAST_OUTPUT" 'GOOGLE_GENERATIVE_AI_API_KEY=' 'opencode in the container gets its provider key by file, never on the command line'
+assert_not_contains "$LAST_OUTPUT" 'lane_hide_secrets.sh' 'a container run has no namespace wrapper'
+run_lane --dry-run --engine opencode plain-oc "$REPO" sonnet "$PROMPT"
+assert_not_contains "$LAST_OUTPUT" 'lane_container.sh' 'opencode outside a client repository runs as before'
+assert_contains "$LAST_OUTPUT" 'lane_hide_secrets.sh' 'opencode outside a client repository keeps the namespace wrapper'
+run_lane --dry-run --engine opencode client-oc-cd "$HOME_TEST/repos/CD" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'opencode: ~/repos/CD stays refused for a vendor engine'
+assert_contains "$LAST_OUTPUT" '~/repos/CD' 'the CD refusal names the tree'
+run_lane --dry-run --engine opencode listed-oc "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'opencode: a repository only in client-repos.txt runs in the container'
+assert_contains "$LAST_OUTPUT" 'lane_container.sh' 'a client-repos.txt repository goes through lane_container.sh'
+run_lane --engine copilot blocked-listed-copilot "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'copilot: client-repos-only repository is refused'
 run_lane --engine opencode blocked-cd-oc "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'opencode: the protected CD tree is refused'
 run_lane --engine opencode blocked-home-repos "$HOME_TEST/repos" sonnet "$PROMPT"
@@ -491,6 +505,8 @@ assert_exit 0 "$LAST_STATUS" 'opencode: --allow-client bypasses the repository g
 # local: OpenCode on an Ollama server on this machine. Headless, same wrapper shape as opencode, never a hosted model, never a key.
 HELP_LOCAL="$(HOME="$HOME_TEST" bash "$SCRIPT" --help)"
 assert_contains "$HELP_LOCAL" '--engine claude|codex|copilot|agy|opencode|local' 'help lists the local engine'
+assert_not_contains "$HELP_LOCAL" 'opencode and local refuse repositories' 'help no longer says local refuses client repositories'
+assert_contains "$HELP_LOCAL" 'local runs on this machine' 'help explains why local skips the client-repo refusal'
 : >"$TMP/opencode-calls"; : >"$TMP/curl-calls"
 run_lane --engine local lo-lane "$REPO" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'local lane starts'
@@ -569,14 +585,18 @@ done
 [ ! -s "$TMP/curl-calls" ] || fail 'a refused server URL must not be fetched'
 LOCAL_LANE_URL=http://localhost:11435/ run_lane --engine local lo-localhost "$REPO" sonnet "$PROMPT"
 assert_contains "$(cat "$HOME_TEST/.claude/state/lanes/$(date +%F)-lo-localhost/out.log")" 'on http://localhost:11435' 'localhost with a port (and a trailing slash) is accepted'
-# Same client guard as the other engines.
-run_lane --engine local blocked-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'local: protected repository is refused'
-assert_contains "$LAST_OUTPUT" 'refusing engine local' 'local refusal names the engine'
-run_lane --engine local blocked-cd-lo "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'local: the protected CD tree is refused'
-run_lane --engine local --allow-client allowed-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 0 "$LAST_STATUS" 'local with --allow-client starts'
+# local keeps every edit on this machine, so the client-repo refusal does not apply to it (the no-AI wall in test_lane_no_ai_wall.sh still does).
+: >"$TMP/opencode-calls"; : >"$TMP/curl-calls"
+run_lane --engine local allowed-client-lo "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: client-senders.tsv repository starts without --allow-client'
+run_lane --engine local allowed-listed-lo "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: client-repos.txt repository starts without --allow-client'
+run_lane --engine local allowed-cd-lo "$HOME_TEST/repos/CD/nested" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: the CD tree starts without --allow-client'
+run_lane --engine local allowed-wt-lo "$PROTECTED_WORKTREE" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: worktree of a client repository starts without --allow-client'
+run_lane --engine local allowed-home-repos-lo "$HOME_TEST/repos" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'local: ~/repos itself starts without --allow-client'
 
 mv "$HOME_TEST/repos/hub/client-repos.txt" "$TMP/client-repos.txt"
 run_lane --engine opencode missing-repos-list-oc "$REPO" sonnet "$PROMPT"
@@ -592,8 +612,14 @@ assert_exit 1 "$LAST_STATUS" 'opencode lane refuses --send'
 
 # The second TSV field expands ~/ and protects client repositories; comments, blanks,
 # and the header row are not repository paths.
-run_lane --engine codex blocked-client "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'protected repository is refused'
+run_lane --dry-run --engine codex client-codex "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'codex: a client repository is still refused (its container run has no proven task yet)'
+assert_contains "$LAST_OUTPUT" 'protected client repository' 'codex refusal explains the client-repository guard'
+assert_not_contains "$LAST_OUTPUT" 'lane_container.sh' 'a refused codex lane never builds a container command'
+run_lane --dry-run --engine opencode client-oc-scan "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
+assert_contains "$LAST_OUTPUT" '--scan' 'the prompt and lane folder are scanned for secret values before the container starts'
+run_lane --engine copilot blocked-client "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'copilot: protected repository is refused'
 assert_contains "$LAST_OUTPUT" 'protected client repository' 'refusal explains the client-repository guard'
 
 # The client guard covers agy exactly like Codex and Copilot.
@@ -607,10 +633,10 @@ run_lane --engine agy --allow-client allowed-client-agy "$HOME_TEST/repos/sample
 assert_exit 0 "$LAST_STATUS" 'agy: --allow-client bypasses the repository guard'
 
 # client-repos.txt protects repositories absent from the sender list, including children.
-run_lane --engine codex blocked-listed-only "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'client-repos-only repository is refused'
-run_lane --engine codex blocked-listed-child "$HOME_TEST/repos/listed-only-repo/nested" sonnet "$PROMPT"
-assert_exit 1 "$LAST_STATUS" 'subfolder of a client-repos entry is refused'
+run_lane --dry-run --engine codex listed-only "$HOME_TEST/repos/listed-only-repo" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'codex: client-repos-only repository is refused'
+run_lane --dry-run --engine codex listed-child "$HOME_TEST/repos/listed-only-repo/nested" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'codex: subfolder of a client-repos entry is refused'
 
 # Commented paths do not protect repositories.
 run_lane --engine codex allowed-commented "$HOME_TEST/repos/commented-client-repo" sonnet "$PROMPT"
@@ -623,11 +649,14 @@ assert_exit 0 "$LAST_STATUS" '--allow-client bypasses the repository guard'
 assert_contains "$LAST_COMMAND" 'copilot -p ' '--allow-client starts the selected engine'
 
 # A protected main checkout also protects linked worktrees outside its path.
-run_lane --engine codex blocked-protected-worktree "$PROTECTED_WORKTREE" sonnet "$PROMPT"
+run_lane --dry-run --engine codex container-protected-worktree "$PROTECTED_WORKTREE" sonnet "$PROMPT"
+assert_exit 1 "$LAST_STATUS" 'codex: a worktree of a protected repository is refused'
+assert_not_contains "$LAST_OUTPUT" 'lane_container.sh' 'a refused worktree never builds a container command'
+run_lane --engine copilot blocked-protected-worktree "$PROTECTED_WORKTREE" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'worktree of a protected repository is refused'
 assert_contains "$LAST_OUTPUT" 'protected client repository' 'worktree refusal explains the repository guard'
 mkdir "$PROTECTED_WORKTREE/nested"
-run_lane --engine codex blocked-protected-worktree-child "$PROTECTED_WORKTREE/nested" sonnet "$PROMPT"
+run_lane --engine copilot blocked-protected-worktree-child "$PROTECTED_WORKTREE/nested" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'subfolder of a protected worktree is refused'
 run_lane --engine codex allowed-unprotected-worktree "$UNPROTECTED_WORKTREE" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'worktree of an unprotected repository is allowed'

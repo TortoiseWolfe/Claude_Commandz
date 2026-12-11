@@ -115,6 +115,15 @@ case "${1:-}" in
     # Issue 137: a note that answers a question this machine asked closes the wait it was kept open for. Both go through muse_poll_record.sh
     # on this machine's own board ($STATE/peer-inbox.md): "open [prefix]" prints the open lines only, "tick <unique substring> <note>" ticks
     # exactly one of them (a dated backup is kept; no match or two matches ticks nothing and exits 1).
+    # Issue 38: a line that asks for work and has no owner yet ("NO OWNER YET", added by inbox above) is ticked only when the tick note names a lane
+    # or a Job line, so a request is never closed with nothing behind it (a ticked note's text was later swept from Gmail and lost).
+    if [ "$1" = tick ] && [ -n "${2:-}" ]; then
+      hit=$(HUB_INBOX="$STATE/peer-inbox.md" bash "$(dirname "$(readlink -f "$0")")/muse_poll_record.sh" open --all --full 2>/dev/null | grep -F -- "$2" | grep -F "NO OWNER YET" || true)
+      if [ -n "$hit" ] && ! printf '%s' "${3:-}" | grep -qE 'lane [A-Za-z0-9][A-Za-z0-9_-]*|lane=[A-Za-z0-9]|Job:'; then
+        echo "refused: that line asks for work and has no owner; tick it only with a note that names the lane or the Job line holding the work" >&2
+        exit 1
+      fi
+    fi
     HUB_INBOX="$STATE/peer-inbox.md" exec bash "$(dirname "$(readlink -f "$0")")/muse_poll_record.sh" "$@"
     ;;
   *) echo "usage: $0 processed <id> | files <id> | has-files <id> [ids with attachments] | ccseen <id> | own <id> | inbox \"<line>\" | open [prefix] | tick \"<unique substring>\" \"<note>\" | active" >&2; exit 2 ;;

@@ -1,0 +1,96 @@
+"""Tests for lane_board_console.py: a fake cost script and a fake runner; no key, no network, no real spend."""
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import lane_board_console as lc  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+NOW = datetime(2026, 12, 11, 12, 0, tzinfo=ET).timestamp()      # a Friday; that week began Monday 7 Dec
+REPORT = "\n".join([
+    "2026-12-06  abcd1234  $99.00",     # last week
+    "2026-12-07  abcd1234  $10.50",
+    "2026-12-08  abcd1234  $4.00",
+    "2026-12-11  abcd1234  $3.25",
+    "2026-12-11  efgh5678  $1.00",
+    "not a cost line",
+]) + "\n"
+CONSOLE = {"ok": True, "status_word": "ok", "as_of": NOW - 60, "stale": False}
+LANES = [{"name": "a", "billing": "console", "group": "working"}, {"name": "b", "billing": "console", "group": "done"},
+         {"name": "c", "billing": "subscription", "group": "working"}, {"name": "d", "billing": "console", "group": "working"}]
+
+
+class Runner:
+    def __init__(self, out="", err="", code=0):
+        self.calls, self.out, self.err, self.code = [], out, err, code
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        return SimpleNamespace(stdout=self.out, stderr=self.err, returncode=self.code)
+
+
+class Console(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.script = Path(self.tmp.name) / "console_cost_all.py"
+        self.script.write_text("# stand-in; the runner is fake\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_week_starts_on_monday_eastern(self):
+        self.assertEqual(lc.week_start(NOW), "2026-12-07")
+
+    def test_parse_costs_adds_today_and_this_week_and_skips_noise(self):
+        self.assertEqual(lc.parse_costs(REPORT, "2026-12-11", "2026-12-07"), (4.25, 18.75))
+        self.assertEqual(lc.parse_costs("nothing", "2026-12-11", "2026-12-07"), (0.0, 0.0))
+
+    def test_lanes_on_key_counts_only_working_console_lanes(self):
+        self.assertEqual(lc.lanes_on_key(LANES), ["a", "d"])
+
+    def test_load_says_the_money_and_the_lane_count_and_the_tip_says_the_probe(self):
+        run = Runner(REPORT)
+        out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=self.script, runner=run)
+        self.assertEqual(out["text"], "OK · today $4.25 · this week $18.75 · 2 lanes on it now")
+        self.assertEqual((out["today"], out["week"], out["lanes_now"]), (4.25, 18.75, 2))
+        self.assertIn("Last probe: Fri 11 Dec, 11:59 AM ET", out["tip"])
+        self.assertIn("Lanes billing it now: a, d", out["tip"])
+        self.assertEqual(run.calls[0][-1], "2026-12-07", "the script gets a date, never a flag")
+        self.assertIn("-I", run.calls[0])
+
+    def test_a_refused_key_says_so_and_still_shows_the_lane_count(self):
+        out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=self.script, runner=Runner("", "HTTP Error 401 invalid x-api-key", 1))
+        self.assertEqual(out["text"], "OK · spend unavailable · 2 lanes on it now")
+        self.assertIn("refused the key (HTTP 401)", out["tip"])
+        self.assertNotIn("x-api-key", out["tip"], "nothing the script printed is kept")
+
+    def test_the_answer_is_cached_for_an_hour_and_a_failure_keeps_the_last_good_numbers(self):
+        cache, run = {}, Runner(REPORT)
+        lc.load(NOW, cache, LANES, dict(CONSOLE), script=self.script, runner=run)
+        lc.load(NOW + 600, cache, LANES, dict(CONSOLE), script=self.script, runner=run)
+        self.assertEqual(len(run.calls), 1)
+        bad = Runner("", "HTTP Error 503", 1)
+        out = lc.load(NOW + 7200, cache, LANES, dict(CONSOLE), script=self.script, runner=bad)
+        self.assertEqual(len(bad.calls), 1)
+        self.assertEqual((out["today"], out["week"]), (4.25, 18.75))
+        self.assertIn("HTTP 503", out["spend_error"])
+
+    def test_a_missing_script_is_spend_unavailable_not_a_crash(self):
+        out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=Path(self.tmp.name) / "none.py", runner=Runner(REPORT))
+        self.assertIn("spend unavailable", out["text"])
+
+    def test_a_failed_probe_leads_with_its_word_and_none_stays_none(self):
+        out = lc.load(NOW, {}, [], {"ok": False, "status_word": "rejected", "as_of": NOW}, script=self.script, runner=Runner(REPORT))
+        self.assertTrue(out["text"].startswith("REJECTED · "))
+        self.assertIn("0 lanes on it now", out["text"])
+        self.assertIsNone(lc.load(NOW, {}, [], None))
+
+
+if __name__ == "__main__":
+    unittest.main()

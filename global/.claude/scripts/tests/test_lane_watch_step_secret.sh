@@ -11,6 +11,8 @@ set -euo pipefail
 
 mkdir -p "$su_dir"
 printf 'import sys\nsys.exit(0)\n' > "$TMP/fake_music_card_check.py"; export MUSIC_CARD_CHECK="$TMP/fake_music_card_check.py"
+# lane_watch.sh starts the board's tick in the background, and the tick now asks gh for Harmonic Egg's open issues; this test counts every gh call, so the tick is a no-op here.
+printf 'import sys\nsys.exit(0)\n' > "$TMP/fake_lane_board.py"; export LANE_BOARD_SCRIPT="$TMP/fake_lane_board.py"
 SS_LOG="$TMP/ss-gh-log"; SS_MODE="$TMP/ss-gh-mode"; export SS_LOG SS_MODE
 cat > "$TMP/fakebin-rc/gh" <<'SH'
 #!/usr/bin/env bash

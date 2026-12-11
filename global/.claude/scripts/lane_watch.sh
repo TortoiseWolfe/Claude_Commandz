@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Wake the hub when a lane has something to report, so Jonathan never has to ask for progress.
 #
-#   lane_watch.sh [--max-min N] [--check 'cmd'] [<lane-name>...]
+#   lane_watch.sh [--max-min N] [--check 'cmd'] [--follow] [<lane-name>...]
+#   --follow            do not exit on a wake: print it (WAKE-REASON first, as always) and keep watching, so one wake costs the hub one turn. Run it
+#                       under a Monitor, where each block is one event. An identical block repeats at most every LANE_WATCH_FOLLOW_REPEAT_MIN (30)
+#                       minutes; the heartbeat prints every --max-min minutes and the watcher goes on. A report wake carries line 1 of the report
+#                       (cut to LANE_WATCH_LINE1_MAX, 300) and a turn-ended wake the lane's last LANE_WATCH_SCREEN_LINES (6) screen lines.
 #   lane_watch.sh --wake-counts [DAYS]  wakes per reason code over the last DAYS days (default 7), then exit
 #   lane_watch.sh --recycle-once        one silent recycle pass over every live lane, then exit (the 15-minute scheduled task)
 #
@@ -19,6 +23,8 @@
 #     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
 #     asked; peer-inbox line 298, 30 Nov): the same word, monitor.
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose ! command is over 40 characters or chains commands with &&, ; or | (step_command_check, issue 41; the lane is sent back
+#     once per distinct line 1 to put the work in a short named command in ~/.local/bin and give him only ! <name>)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a credential (a word ending _KEY, _TOKEN, _SECRET or _PASSWORD) the repo's
 #     GitHub secrets already hold (step_secret_check; `gh secret list` names only; the lane is sent back once per distinct line)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a file or folder on this machine that does not exist (step_path_check; the lane is sent back once
@@ -117,6 +123,12 @@ export AFA_BIG_OUT=0
 set -u
 # Where this script lives, found before any cd (a relative $0 stops resolving once the folder changes).
 _lw_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+lane_board_script="${LANE_BOARD_SCRIPT:-$_lw_dir/lane_board.py}"
+board_tick() {
+  [ -f "$lane_board_script" ] || return 0
+  timeout 20 python3 "$lane_board_script" tick "$@" </dev/null >/dev/null 2>&1 9>&- &
+  return 0
+}
 # Leave the folder the watcher was started from. 6 Nov 2026: the hub started it inside a lane worktree, the lane removed the worktree after
 # its merge, and the watcher died with "getcwd: cannot access parent directories". Nothing here needs the starting folder.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then cd "${HOME:-/}" 2>/dev/null || cd / || true; fi
@@ -208,6 +220,43 @@ wake_emit() {
   { mkdir -p "$(dirname "$wake_log")" && printf '%s\t%s\t%s\n' "$(date -Is)" "$code" "$lane" >> "$wake_log"; } 2>/dev/null || true
 }
 wake_exit() { wake_emit; exit 0; }
+# --follow (issue 101): the watcher re-arms itself. wake_follow prints the held wake as one block (WAKE-REASON first, as wake_exit does), logs the
+# row, and goes on watching, so one wake costs the hub one turn: no exit, so no re-arm turn. Meant for a Monitor, where each block is one event.
+# A block identical to the last one printed is skipped for LANE_WATCH_FOLLOW_REPEAT_MIN minutes (default 30): a standing condition the poll names
+# every time would otherwise print every 30 seconds, which a fresh watcher per wake never did.
+follow_last_key=""; follow_last_ts=0
+wake_follow() {
+  local all first cl code lane key now rep=${LANE_WATCH_FOLLOW_REPEAT_MIN:-30}
+  [ -n "$wake_buf" ] || return 0
+  all=$(cat <&4)
+  [ -n "$all" ] || return 0
+  [[ "$rep" =~ ^[0-9]+$ ]] || rep=30
+  key=$(printf '%s' "$all" | cksum); now=$(date +%s)
+  if [ "$key" = "$follow_last_key" ] && [ $(( now - follow_last_ts )) -lt $(( rep * 60 )) ]; then return 0; fi
+  follow_last_key=$key; follow_last_ts=$now
+  first=${all%%$'\n'*}
+  cl=$(wake_classify "$first"); code=${cl%% *}; lane=${cl#* }
+  printf 'WAKE-REASON %s\n%s\n' "$code" "$all" >&3
+  { mkdir -p "$(dirname "$wake_log")" && printf '%s\t%s\t%s\n' "$(date -Is)" "$code" "$lane" >> "$wake_log"; } 2>/dev/null || true
+}
+
+# Issue 101 (9 Dec 2026): a wake cost the hub about three turns (read the wake, read the report or the pane it names, re-arm), and 106 wakes in one
+# day were about a fifth of the hub's turns. So a wake now carries what the hub would go and read, in two helpers; both print only what the lane wrote,
+# with control characters removed, because the text is the lane's and is data.
+# wake_line1 <report file>: line 1 of the report, cut to LANE_WATCH_LINE1_MAX (default 300) characters, with "..." when cut.
+wake_line1() {
+  local max=${LANE_WATCH_LINE1_MAX:-300} l
+  [[ "$max" =~ ^[0-9]+$ ]] || max=300
+  l=$(head -n 1 "$1" 2>/dev/null | tr -d '\000-\010\013-\037\177' | tr '\t' ' ')
+  if [ "${#l}" -gt "$max" ]; then printf '%s...\n' "${l:0:max}"; else printf '%s\n' "$l"; fi
+}
+# wake_screen: the lane's last few screen lines, from the pane text on stdin. Drops blank lines and lines that are only a box border or a bare
+# prompt; keeps the last LANE_WATCH_SCREEN_LINES (default 6), each cut to 200 characters.
+wake_screen() {
+  local n=${LANE_WATCH_SCREEN_LINES:-6}
+  [[ "$n" =~ ^[0-9]+$ ]] || n=6
+  tr -d '\000-\010\013-\037\177' | awk '{ t = $0; gsub(/[─━│┃┌┐└┘├┤┬┴┼╭╮╯╰═║╔╗╚╝|+_=<>❯ \t-]/, "", t); if (t != "") print }' | tail -n "$n" | cut -c1-200
+}
 
 # Does this pane text show a dialog that waits on the hub? Reads the pane on stdin.
 # Claude Code menus say "Enter to select"; its permission prompts say "Do you want to proceed"
@@ -457,6 +506,37 @@ step_url_check() {
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL. A step he runs in a terminal has no page: for that one, line 1 names the command to run starting with ! and the verdict line he reads afterward (for example: run !bash ~/.claude/scripts/launch.sh, then read its last line, RESULT: PASS). Never invent a link for a step that has no page." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# Issue 41 (30 Nov 2026: a lane's STEP-FOR-JONATHAN gave him a 120-character "! git -C ... && python3 ..." line and the hub relayed it; Jonathan: "you should
+# already know that's too long", first said 21 Nov: "way too long"). step_command_check <lane> (no subshell: it sets hit and other) runs when a report
+# changes: when line 1 is a STEP-FOR-JONATHAN with a ! command (the same word step_url_check reads: a ! after the start, a space, a backtick or a quote, then a
+# path or letter), the command is read from that ! to the first closing backtick, quote, ) or ], or, when none opened it, to the first ", ", " then ",
+# " and " or " in a " (a stamp's | is before the command and is never read). Over 40 characters, or holding &&, ; or |, and the lane is named to the hub
+# ("step command too long: <lane>") and typed a note through lane.sh --send: put the work in a short named command in ~/.local/bin (the pattern of
+# wall-install and guard-install) and give him only ! <name>. Once per distinct line 1 (mark .stepcmd-<lane>). A line with no ! command is left alone.
+step_command_check() {
+  local l=$1 rep first rest cmd sum mark len why
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ "$(line1_class "$first")" = step ] || return 0
+  local cmd_re=$'(^|[[:space:](`"\'])![[:space:]]?[A-Za-z./~]'
+  [[ $first =~ $cmd_re ]] || return 0
+  rest=${first#*"${BASH_REMATCH[0]}"}
+  cmd="${BASH_REMATCH[0]: -1}$rest"   # the first command character was part of the match; put it back
+  case "${BASH_REMATCH[0]}" in *'`'*|*'"'*|*"'"*|*'('*) cmd=${cmd%%[\`\"\'\)\]]*} ;; *) cmd=${cmd%%, *}; cmd=${cmd%% then *}; cmd=${cmd%% and *}; cmd=${cmd%% in a *} ;; esac
+  len=${#cmd}; why=""
+  [ "$len" -le 40 ] || why="$len characters"
+  case "$cmd" in *'&&'*|*';'*|*'|'*) why="${why:+$why, }chains commands" ;; esac
+  [ -n "$why" ] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.stepcmd-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  printf '%s' "$sum" > "$mark"
+  echo "step command too long: $l (line 1 of $rep gives him a ! command that is $why); asked the lane to rewrite it"
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md gives Jonathan a ! command that is too long to type ($why). Put the work in a short named command in ~/.local/bin (the pattern of wall-install and guard-install), keep the command's own checks and its PASS or FAIL last line, and rewrite line 1 so he only has to type ! <name>. His words: 'you should already know that's too long.'" || true
   hit=1; other=1
 }
 
@@ -1067,7 +1147,8 @@ dead_check() {
       cmd=${st#dead }
       printf '%s' "$cmd" > "$mark"
       echo "dead: $l (pane shows ${cmd:-nothing}); restart it fresh from its handoff.md"
-      hit=1; other=1 ;;
+      hit=1; other=1
+      board_tick --lane "$l" ;;
     claude) rm -f "$mark" ;;
   esac
 }
@@ -1407,7 +1488,7 @@ stale_note() {
 }
 [[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
 
-max=45; check=''; recycle_once=0
+max=45; check=''; recycle_once=0; follow=0
 turn_grace=${LANE_WATCH_TURN_GRACE:-300}
 idle_max=${LANE_WATCH_IDLE_MAX_MIN:-120}
 while [ $# -gt 0 ]; do
@@ -1415,6 +1496,7 @@ while [ $# -gt 0 ]; do
     --recycle-once) recycle_once=1; shift ;;
     --wake-counts) wake_counts "${2-}"; exit 0 ;;
     --max-min) max=${2-}; shift 2 2>/dev/null || shift $# ;;
+    --follow) follow=1; shift ;;
     --check)
       # --check runs its text with bash -c. Once the wall lock is installed this script runs outside the sandbox (install_wall_lock.py), so --check would be a way to run
       # anything there: it is refused while the lock's folder exists. Run the check itself in a sandboxed command instead.
@@ -1674,6 +1756,7 @@ while :; do
   check_open_questions
   hub_handoff_check
   refresh_watched
+  board_tick
   hit=0; other=0
   unanswered_check
   for l in "${lanes[@]}"; do
@@ -1688,8 +1771,11 @@ while :; do
         seen[$l]=$s   # WORKING rewritten with new words: progress, not news (lw-quiet, 4 Dec 2026). The checks below still run and wake on their own.
       else
         echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
+        echo "  line 1: $(wake_line1 "$(report_of "$l")")"   # issue 101: the hub no longer reads the file to learn what changed
+        board_tick --lane "$l"
       fi
       step_url_check "$l"
+      step_command_check "$l"
       step_secret_check "$l"
       step_path_check "$l"
       ready_install_check "$l"
@@ -1715,6 +1801,7 @@ while :; do
           if rp=$(printf '%s\n' "$pane" | dialog_read_path); then echo "waiting on a dialog: $l (waiting on a read of $rp)"
           else echo "waiting on a dialog: $l"; fi
           hit=1; other=1
+          board_tick --lane "$l"
         fi
       else
         rm -f "$recycle_dir/.dialog-$l"
@@ -1747,6 +1834,7 @@ while :; do
           else
             done_time=$(printf '%s\n' "$done_line" | sed -nE 's/.*· done ([0-9]{1,2}:[0-9]{2}).*/\1/p')
             echo "idle: $l ended a turn ($done_time) without a new report; it may be asking the hub"; hit=1; other=1
+            printf '%s\n' "$pane" | wake_screen | sed 's/^/  screen: /'   # issue 101: the lane's last lines come with the wake
           fi
         fi
       fi
@@ -1789,7 +1877,13 @@ while :; do
           echo "note: a ${BASH_REMATCH[1],,} line is new; read it in hub-digest.md"
         else
           nl=$(printf '%s' "${nl:0:100}" | tr -d '\000-\037\177')
-          echo "note: $nl"
+          # Issue 15 (8 Nov 2026): a Job line that names the hub or the director is work for this hub, not its own edit; the wake says so.
+          hub_job_rx='[|][[:space:]]Job:[^|]*[[:space:]](director|hub)([[:space:]]|[,.:;)]|$)'
+          if [[ "$nl" =~ $hub_job_rx ]]; then
+            echo "note: JOB FOR THE HUB: $nl"
+          else
+            echo "note: $nl"
+          fi
         fi
       fi
     done <<<"$notes_out"
@@ -1804,7 +1898,7 @@ while :; do
         echo "ask: open receptionist questions:"; printf '%s\n' "$fresh"
       fi
     fi
-    wake_exit
+    if [ "$follow" = 1 ]; then wake_follow; else wake_exit; fi
   fi
   if [ "$(date +%s)" -ge "$end" ]; then
     # Stretch the heartbeat while the whole fleet is idle and no client line is open (31 Oct: a 45-minute wake at 9:15 AM with nothing new).
@@ -1812,7 +1906,7 @@ while :; do
       stretched=1
     else
       if [ "$stretched" = 1 ]; then echo "heartbeat: nothing new in $(( ($(date +%s) - start_ts) / 60 )) min"; else echo "heartbeat: nothing new in ${max} min"; fi
-      wake_exit
+      if [ "$follow" = 1 ]; then wake_follow; end=$(( $(date +%s) + max * 60 )); else wake_exit; fi
     fi
   fi
   sleep "${LANE_WATCH_POLL:-30}"

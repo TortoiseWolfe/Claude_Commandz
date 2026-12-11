@@ -1,0 +1,1255 @@
+#!/usr/bin/env python3
+"""Build a private, static page of lane state, budget gauges and Deck cards.
+
+Use when: a local view of the current lanes, usage gauges, and assigned Deck cards is needed.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+if os.environ.get("LANE_BOARD_HOME"):
+    os.environ["HOME"] = os.environ["LANE_BOARD_HOME"]
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+import hub_digest as hd  # noqa: E402
+import lane_board_console as console_load  # noqa: E402
+import lane_board_intake as intake  # noqa: E402
+import lane_brief as lb  # noqa: E402
+
+EASTERN = ZoneInfo("America/New_York")
+SCHEMA = 1
+SPEND_INTERVAL = 5 * 60
+TICK_INTERVAL = 55
+HTML_INTERVAL = 5 * 60
+AGE_LIMITS = {"statusline": 30 * 60, "calibration": 26 * 3600, "estimate": 90 * 60}
+GROUP_ORDER = {"waiting": 0, "failed": 1, "working": 2, "idle": 3}
+NO_SPEND = "no spend recorded today"
+UNSET = object()
+
+
+def home_dir():
+    return Path(os.environ.get("LANE_BOARD_HOME") or Path.home()).expanduser()
+
+
+def state_dir():
+    return home_dir() / ".claude" / "state"
+
+
+def board_dir(out_dir=None):
+    return Path(out_dir).expanduser() if out_dir else state_dir() / "lane-board"
+
+
+def now_epoch(value=None):
+    if value is not None:
+        return float(value)
+    if os.environ.get("LANE_BOARD_NOW"):
+        try:
+            return float(os.environ["LANE_BOARD_NOW"])
+        except ValueError:
+            pass
+    return time.time()
+
+
+def _stat(path):
+    try:
+        s = Path(path).stat()
+        return [s.st_mtime_ns, s.st_size]
+    except OSError:
+        return None
+
+
+def _fingerprint(value):
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _load_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def _atomic_write(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target)
+        os.chmod(target, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _windows():
+    fmt = "#{window_name}\t#{window_activity}\t#{pane_current_command}"
+    try:
+        result = subprocess.run(["tmux", "list-windows", "-t", "lanes", "-F", fmt],
+                                capture_output=True, text=True, timeout=3, errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, f"tmux list failed: {type(exc).__name__}"
+    if result.returncode:
+        return {}, ""
+    windows = {}
+    for line in result.stdout.splitlines():
+        cells = line.split("\t")
+        if len(cells) < 2:
+            cells = line.split(None, 2)
+        if cells and cells[0]:
+            windows[cells[0]] = {"activity": cells[1] if len(cells) > 1 else "",
+                                 "command": cells[2] if len(cells) > 2 else ""}
+    return windows, ""
+
+
+def _index_rows(lanes_dir):
+    rows = lb.read_index(Path(lanes_dir) / "index.tsv")
+    newest = {}
+    for row in rows:
+        if row.get("name"):
+            newest[row["name"]] = row
+    return rows, newest
+
+
+def _headless(row):
+    return row.get("billing", "") in lb.HEADLESS_ENGINES
+
+
+def _row_folder(row, name, lanes_dir):
+    folder = lb.lane_folder(row, name) if row else None
+    if folder:
+        return Path(folder)
+    found = sorted(Path(lanes_dir).glob("*-" + name), key=lambda p: (_stat(p) or [0])[0], reverse=True)
+    return found[0] if found else None
+
+
+def _line1_word(line):
+    return lb.line1_reading(line or "")[0]
+
+
+BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
+
+
+def _blocked_without_window(by_name, windows, now_ts):
+    """Names of lanes with no tmux window and no headless log whose report.md line 1 starts BLOCKED and was written in the
+    last BLOCKED_DAYS days. Jonathan, 11 Dec 2026: a blocked lane with no window still shows, as a dim light. Only a lane that
+    is not already listed is looked at, and the file's age is read before its text, so the many old lanes cost one stat each."""
+    found = set()
+    for name, row in by_name.items():
+        if name in windows or _headless(row):
+            continue
+        report = row.get("report") or ""
+        if report in ("", "-"):
+            continue
+        try:
+            age = now_ts - Path(report).stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if age <= BLOCKED_DAYS * 86400 and _line1_word(lb.first_line(report)) == "BLOCKED":
+            found.add(name)
+    return found
+
+
+def _group(state, line1_word, waits_on, report_verdict, asks=None):
+    """asks is what the lane's own files ask of Jonathan ('' for nothing, 'step', 'question', 'blocked'); None means not read.
+    A READY lane counts as waiting on him only when asks says so: READY alone says the work is finished, not that he must act."""
+    if state == "dialog":
+        return "waiting"
+    if line1_word == "READY" and asks is not None and not asks:
+        return "working" if state == "working" else "idle"
+    if line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
+        return "waiting"
+    # a lane whose window is busy right now is working: an older BLOCKED or FAILED on line 1 is stale until the lane writes a new one
+    if state == "working":
+        return "working"
+    if state == "stopped":
+        return "idle" if line1_word in ("DONE", "QUEUE EMPTY") else "failed"
+    if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
+            or (state == "no window" and report_verdict == "not yet")
+            or line1_word in ("BLOCKED", "FAILED")):
+        return "failed"
+    return "idle"
+
+
+NEEDS_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
+NEEDS_NUMBER = re.compile(r"(?<!\S)(\d+)[.)]\s+")
+NEEDS_MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((https://[^)\s]+)\)")
+NEEDS_URL = re.compile(r"https://[^\s<>\"')\]]+")
+
+
+def _needs_heading(line):
+    text = NEEDS_HEADING.sub("", line, count=1).strip()
+    text = re.sub(r"[*_`]", "", text).strip().rstrip(":").strip()
+    return text.casefold().startswith("waiting on jonathan, in order")
+
+
+def _ends_needs(line):
+    """True at the next heading, or at a bold or plain line that opens the Moved-off-his-list part, so nothing under it is counted."""
+    if NEEDS_HEADING.match(line):
+        return True
+    return bool(re.match(r"\s*[*_`]*moved off his list\b", line, re.I))
+
+
+def _need_entry(number, raw_text):
+    text = re.sub(r"\s+", " ", raw_text).strip(" \t-*_ ")
+    links = []
+
+    def markdown_link(match):
+        links.append(match.group(2))
+        return match.group(1)
+
+    text = NEEDS_MARKDOWN_LINK.sub(markdown_link, text)
+    if links:
+        url = links[0]
+    else:
+        match = NEEDS_URL.search(text)
+        url = match.group(0).rstrip(".,;:") if match else ""
+    item = {"n": number, "text": text}
+    if url:
+        item["url"] = url
+    return item
+
+
+def _parse_needs(text):
+    lines = (text or "").splitlines()
+    start = next((i + 1 for i, line in enumerate(lines) if _needs_heading(line)), None)
+    if start is None:
+        return []
+    items = []
+    current_number, current_parts = None, []
+
+    def flush():
+        nonlocal current_number, current_parts
+        if current_number is not None:
+            raw = " ".join(part for part in current_parts if part)
+            item = _need_entry(current_number, raw)
+            if item["text"]:
+                items.append(item)
+        current_number, current_parts = None, []
+
+    for line in lines[start:]:
+        if _ends_needs(line):
+            break
+        if re.match(r"\s*[*_`]*later\b[^:\n]{0,40}:", line, re.I):
+            flush()   # the Later: line lists work that is not his yet; its numbers and any lines after it are not items
+            continue
+        matches = list(NEEDS_NUMBER.finditer(line))
+        if matches:
+            for i, match in enumerate(matches):
+                flush()
+                end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
+                current_number = int(match.group(1))
+                current_parts = [line[match.end():end].strip()]
+        elif current_number is not None and line.strip():
+            current_parts.append(line.strip())
+    flush()
+    return items
+
+
+# What a lane's own files may ask of Jonathan. Convention (11 Dec 2026): line 1 STEP-FOR-JONATHAN or QUESTION, or an open question in
+# report.md or cards.md: a heading "Question(s) for Jonathan" / "Open question(s)" with something under it, or a line that opens
+# "Question:" / "Question for Jonathan:" with text after it. "none", "n/a" and a struck-through or answered question are not open.
+QUESTION_HEADING = re.compile(r"^\s{0,3}#{1,6}\s*[*_`]*(?:open\s+)?questions?(?:\s+(?:for|to)\s+jonathan)?[*_`]*\s*:?\s*$", re.I)
+QUESTION_LINE = re.compile(r"^\s*(?:[-*]\s+)?[*_`]*(?:open\s+)?question(?:\s+(?:for|to)\s+jonathan)?[*_`]*\s*:\s*[*_`]*(.+)$", re.I)
+NOTHING_ASKED = re.compile(r"^[\s\-*_`>]*(?:none|n/?a|nothing|no\s+(?:open\s+)?questions?|no\b)[\s.!)\]*_`]*$", re.I)
+CLOSED_QUESTION = re.compile(r"~~|\(\s*(?:answered|closed|resolved)\b|\b(?:answered|resolved)\s*[:.)]", re.I)
+DRAFT_ID = re.compile(r"\br\d{10,}\b")
+READ_LIMIT = 200_000
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(READ_LIMIT)
+    except (OSError, TypeError):
+        return ""
+
+
+def _open_question(text):
+    """True when text holds a question put to Jonathan that is still open."""
+    lines = (text or "").splitlines()
+    under_heading = False
+    for line in lines:
+        if NEEDS_HEADING.match(line):
+            under_heading = bool(QUESTION_HEADING.match(line))
+            continue
+        if not line.strip():
+            continue
+        if CLOSED_QUESTION.search(line):
+            continue
+        if under_heading and not NOTHING_ASKED.match(line):
+            return True
+        found = QUESTION_LINE.match(line)
+        if found and not NOTHING_ASKED.match(found.group(1)):
+            return True
+    return False
+
+
+def lane_asks(word, waits_on, report_text, cards_text):
+    """What a lane asks of Jonathan, read from its line 1 word and its two files: 'step', 'question', 'blocked' or ''."""
+    if word == "STEP-FOR-JONATHAN":
+        return "step"
+    if word == "QUESTION" or _open_question(report_text) or _open_question(cards_text):
+        return "question"
+    if waits_on == "jonathan" and word != "READY":
+        return "blocked"
+    return ""
+
+
+def lane_draft_ids(*texts):
+    """The Gmail draft ids (r followed by digits) a lane's files name; only the ids, never the text around them."""
+    found = []
+    for text in texts:
+        for match in DRAFT_ID.findall(text or ""):
+            if match not in found:
+                found.append(match)
+    return found
+
+
+REF_URL = re.compile(r"https://[^\s<>\"')\]]+")
+REF_FILE = re.compile(r"(?:[\w.-]+/)+([\w.-]+\.(?:md|pdf|html|csv|json|txt|png))")
+REF_GENERIC = {"report.md", "cards.md", "prompt.md", "handoff.md", "status.md", "readme.md", "claude.md", "model.json"}
+
+
+def lane_refs(*texts):
+    """The addresses and file names (a folder in front, so a name alone is not one) a lane's files name: a hand-off item that names one
+    of them is about this lane. Only the tokens are kept, never the text around them; at most 20."""
+    found = []
+    for text in texts:
+        for url in REF_URL.findall(text or ""):
+            url = url.rstrip(".,;:").casefold()
+            if url not in found:
+                found.append(url)
+        for name in REF_FILE.findall(text or ""):
+            name = name.casefold()
+            if name not in REF_GENERIC and len(name) >= 10 and name not in found:
+                found.append(name)
+    return found[:20]
+
+
+def match_needs(items, lanes):
+    """Give each hand-off item the lane it names, as item['lane'], when it does: by the lane's draft id, its folder name, or its name
+    as a whole word (a longer name wins; beta-mail-old is not beta). An item that names no lane is left as it was."""
+    matched = []
+    for item in items:
+        text = item.get("text") or ""
+        item = dict(item)
+        hit = None
+        # the draft ids in the order the item names them: "r7 (replaces r1)" is about the lane that holds r7, not the one still naming r1
+        for draft in dict.fromkeys(DRAFT_ID.findall(text)):
+            holders = [lane for lane in lanes if draft in (lane.get("draft_ids") or [])]
+            if len(holders) == 1:
+                hit = holders[0]
+                break
+        if hit is None:
+            for lane in sorted(lanes, key=lambda l: -len(l.get("folder") or "")):
+                folder = lane.get("folder") or ""
+                if folder and re.search(r"(?<![\w-])" + re.escape(folder) + r"(?![\w-])", text):
+                    hit = lane
+                    break
+        if hit is None:
+            for lane in sorted(lanes, key=lambda l: -len(l.get("name") or "")):
+                name = lane.get("name") or ""
+                if name and re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text, re.I):
+                    hit = lane
+                    break
+        if hit is None:
+            # last, a file or address the lane's own files name and the item names too; only one lane may fit, or it is left alone
+            lowered = text.casefold()
+            fits = [lane for lane in lanes if any(ref in lowered for ref in lane.get("refs") or [])]
+            if len(fits) == 1:
+                hit = fits[0]
+        if hit is not None:
+            item["lane"] = hit["name"]
+        matched.append(item)
+    return matched
+
+
+def collect_needs(lanes=None):
+    """Read the ordered Jonathan list from the newest local hub hand-off, or return an empty list.
+    Given the lane rows, each item that names a lane (see match_needs) carries it, so the page draws one card for the ask."""
+    try:
+        paths = list(state_dir().glob("hub-handoff-*.md"))
+        newest = max(paths, key=lambda path: path.stat().st_mtime_ns, default=None)
+        if newest is None:
+            return []
+        items = _parse_needs(newest.read_text(encoding="utf-8", errors="replace"))
+        return match_needs(items, lanes) if lanes else items
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _lane_paths(row, folder):
+    report = Path(row["report"]) if row and row.get("report") not in ("", "-") else (folder / "report.md" if folder else None)
+    prompt = Path(row["prompt"]) if row and row.get("prompt") not in ("", "-") else (folder / "prompt.md" if folder else None)
+    out_log = folder / "out.log" if folder else None
+    return report, prompt, out_log
+
+
+def _lane_fingerprints(name, row, folder, window, rows):
+    report, prompt, out_log = _lane_paths(row, folder)
+    report_stat = _stat(report) if report else None
+    prompt_stat = _stat(prompt) if prompt else None
+    out_stat = _stat(out_log) if out_log else None
+    transcript = None
+    if row and not _headless(row):
+        sid = lb.live_session(row, rows)
+        transcript = lb.transcript_path(row, sid)
+    transcript_stat = _stat(transcript) if transcript else None
+    row_hash = _fingerprint(row or {})
+    cards_stat = _stat(folder / "cards.md") if folder else None
+    state_fp = _fingerprint([row_hash, window.get("activity") if window else None,
+                              report_stat, out_stat, transcript_stat, cards_stat])
+    card_fp = _fingerprint([prompt_stat, report_stat])
+    return state_fp, card_fp, row_hash, report, prompt, out_log
+
+
+def _unknown_lane(name, folder, now):
+    report = folder / "report.md" if folder else None
+    raw_line = lb.first_line(report) if report else ""
+    line = hd.one_line(raw_line, 140)
+    report_time = None
+    try:
+        report_time = report.stat().st_mtime
+    except OSError:
+        pass
+    cards = hd.lane_cards(folder) if folder else set()
+    return {
+        "name": name, "repo": "unknown", "engine": "unknown", "model": "unknown",
+        "state": "unknown lane", "group": "idle", "report_line1": line, "report_time": report_time,
+        "report_verdict": "written" if line else "not yet", "waits_on": "", "later_date_flag": False,
+        "context_k": None, "recycle_k": None, "context_warning": False, "cards": sorted(cards),
+        "folder": folder.name if folder else "", "draft_ids": [], "asks": "", "refs": [],
+    }
+
+
+def lane_summary(lanes):
+    """The headline, counted from the same rows the page draws. A lane that needs Jonathan stays under waiting even while its window
+    is busy; the headline says how many of those are busy, so working is never read as 0 while a lane is working."""
+    counts = {g: sum(r.get("group") == g for r in lanes) for g in GROUP_ORDER}
+    busy = sum(r.get("group") == "waiting" and r.get("state") == "working" for r in lanes)
+    waiting = f"{counts['waiting']} waiting" + (f" ({busy} busy)" if busy else "")
+    return f"Lane board · {waiting} · {counts['failed']} failed · {counts['working']} working · {counts['idle']} idle"
+
+
+def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None):
+    """Build lane rows from lane_brief only; dispatcher flags are never read."""
+    now_ts = now_epoch(now_ts)
+    cache = cache if isinstance(cache, dict) else {}
+    problems = problems if problems is not None else []
+    root = state_dir() / "lanes"
+    rows, by_name = _index_rows(root)
+    windows, window_problem = _windows()
+    if window_problem:
+        problems.append(window_problem)
+    names = set(windows)
+    names.update(name for name, row in by_name.items() if _headless(row))
+    names.update(_blocked_without_window(by_name, windows, now_ts))
+    previous = {} if full else (cache.get("lanes") if isinstance(cache.get("lanes"), dict) else {})
+    current = {}
+    results = []
+    for name in sorted(names):
+        row = by_name.get(name)
+        folder = _row_folder(row, name, root) if row else _row_folder({}, name, root)
+        if row is None:
+            record = _unknown_lane(name, folder, now_ts)
+            state_fp = _fingerprint(["unknown", _stat(folder / "report.md") if folder else None])
+            card_fp = _fingerprint([_stat(folder / "prompt.md") if folder else None,
+                                    _stat(folder / "report.md") if folder else None])
+            prior = previous.get(name, {})
+            if not full and prior.get("fp") == state_fp and prior.get("card_fp") == card_fp:
+                record = dict(prior.get("record") or record)
+            record["fingerprint"] = state_fp
+            current[name] = {"fp": state_fp, "card_fp": card_fp, "row_hash": "", "record": record}
+            results.append(record)
+            continue
+
+        window = windows.get(name, {})
+        state_fp, card_fp, row_hash, report_path, prompt_path, out_log = _lane_fingerprints(name, row, folder, window, rows)
+        prior = previous.get(name, {})
+        state_changed = full or lane == name or prior.get("fp") != state_fp
+        old_state = (prior.get("record") or {}).get("state") if isinstance(prior.get("record"), dict) else None
+        # a log nobody writes to changes no fingerprint, so a headless lane last seen working is looked at again every time:
+        # the clock and the process, not a file, are what turn it into stopped
+        if _headless(row) and old_state == "working":
+            state_changed = True
+        card_changed = full or prior.get("card_fp") != card_fp
+        old_record = prior.get("record") if isinstance(prior.get("record"), dict) else {}
+        if state_changed:
+            try:
+                row_changed = full or prior.get("row_hash") != row_hash
+                brief = lb.brief(name, now=now_ts, light=True, recycle=row_changed)
+                if brief is None:
+                    raise LookupError("lane index row disappeared")
+            except Exception as exc:
+                problems.append(f"Lane reader failed: {type(exc).__name__}")
+                brief = {"lane": name, "engine": row.get("billing", "unknown"), "status": "unreadable",
+                         "report": {"path": str(report_path or ""), "state": "not yet", "line1": ""},
+                         "context_k": None, "recycle_k": None, "dialog": {"held": False}}
+            if not row_changed:
+                brief["recycle_k"] = old_record.get("recycle_k")
+            rep = brief.get("report") if isinstance(brief.get("report"), dict) else {}
+            report_source = rep.get("path") or report_path
+            raw_line1 = rep.get("line1") or (lb.first_line(report_source) if report_source else "")
+            line1 = hd.one_line(raw_line1, 140)
+            report_time = None
+            try:
+                report_time = Path(rep.get("path") or report_path).stat().st_mtime
+            except (OSError, TypeError):
+                pass
+            waits_on = rep.get("waits_on") or ""
+            word = rep.get("line1_word") or _line1_word(line1)
+            dialog = brief.get("dialog") if isinstance(brief.get("dialog"), dict) else {}
+            status = "dialog" if dialog.get("held") else brief.get("status", "unreadable")
+            verdict = rep.get("state", "not yet")
+            cards_text = _read_text(folder / "cards.md") if folder else ""
+            report_text = _read_text(report_source) if report_source else ""
+            asks = lane_asks(word, waits_on, report_text, cards_text)
+            group = _group(status, word, waits_on, verdict, asks)
+            ctx, recycle = brief.get("context_k"), brief.get("recycle_k")
+            try:
+                ctx_n, recycle_n = float(ctx), float(recycle)
+            except (TypeError, ValueError):
+                ctx_n = recycle_n = None
+            record = {
+                "name": name, "repo": Path(row.get("dir") or "").name or "unknown",
+                "engine": brief.get("engine") or ("claude" if not _headless(row) else row.get("billing", "unknown")),
+                "model": row.get("model") or "unknown", "billing": row.get("billing", ""), "state": status, "group": group,
+                "report_line1": line1, "report_time": report_time, "report_verdict": verdict,
+                "waits_on": waits_on,
+                "later_date_flag": hd.later_date(raw_line1, datetime.fromtimestamp(now_ts, EASTERN)),
+                "stopped_since": brief.get("stopped_since") if status == "stopped" else None,
+                "context_k": ctx_n, "recycle_k": recycle_n,
+                "context_warning": bool(ctx_n is not None and recycle_n and ctx_n >= recycle_n * 0.8),
+                "cards": list(old_record.get("cards", [])),
+                "folder": folder.name if folder else "", "draft_ids": lane_draft_ids(report_text, cards_text), "asks": asks,
+                "refs": lane_refs(report_text, cards_text) if group == "waiting" else [],
+            }
+            if word == "READY" and not asks and status != "dialog":
+                record["idle_why"] = "nothing asked of Jonathan"
+        else:
+            record = dict(old_record)
+
+        if card_changed:
+            record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
+        record["fingerprint"] = state_fp
+        current[name] = {"fp": state_fp, "card_fp": card_fp, "row_hash": row_hash,
+                         "recycle": {"row": row_hash, "k": record.get("recycle_k")}, "record": record}
+        results.append(record)
+    cache["lanes"] = current
+    results.sort(key=lambda r: (GROUP_ORDER.get(r.get("group"), 3), -(r.get("report_time") or 0), r.get("name", "")))
+    return results
+
+
+def _epoch(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _number(value):
+    return float(value) if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                            and math.isfinite(value)) else None
+
+
+def _reading(source, percent, as_of, age_limit, now_ts):
+    stale = bool(as_of is not None and (now_ts < as_of or now_ts - as_of > age_limit))
+    return {"source": source, "percent": percent, "as_of": as_of, "age_limit_s": age_limit,
+            "stale": stale}
+
+
+def _source_cached(cache, name, path, full):
+    prior = cache.get(name) if isinstance(cache.get(name), dict) else {}
+    fp = _stat(path)
+    if not full and fp is not None and fp == prior.get("fp") and isinstance(prior.get("value"), dict):
+        return dict(prior["value"]), fp, True
+    return {}, fp, False
+
+
+def _statusline(path, now_ts, cache, full):
+    value, fp, hit = _source_cached(cache, "statusline", path, full)
+    if not hit:
+        value = {"percent": None, "as_of": None, "reset_at": None}
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            seven = raw.get("seven_day") if isinstance(raw, dict) else None
+            percent = _number(seven.get("used_percentage")) if isinstance(seven, dict) else None
+            as_of = _epoch(raw.get("saved_at")) if isinstance(raw, dict) else None
+            reset = _epoch(seven.get("resets_at")) if isinstance(seven, dict) else None
+            if percent is not None and as_of is not None:
+                value.update(percent=percent, as_of=as_of, reset_at=reset)
+        except (OSError, ValueError, TypeError):
+            pass
+        cache["statusline"] = {"fp": fp, "value": value}
+    return _reading("Claude Code statusline", value["percent"], value["as_of"], AGE_LIMITS["statusline"], now_ts), value["reset_at"]
+
+
+def _calibration(path, now_ts, cache, full):
+    value, fp, hit = _source_cached(cache, "calibration", path, full)
+    if not hit:
+        value = {"percent": None, "as_of": None}
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            percent = _number(raw.get("pct")) if isinstance(raw, dict) else None
+            as_of = _epoch(raw.get("at")) if isinstance(raw, dict) else None
+            if percent is not None and as_of is not None:
+                value.update(percent=percent, as_of=as_of)
+        except (OSError, ValueError, TypeError):
+            pass
+        cache["calibration"] = {"fp": fp, "value": value}
+    return _reading("calibration", value["percent"], value["as_of"], AGE_LIMITS["calibration"], now_ts)
+
+
+def _estimate(path, now_ts, cache, full):
+    value, fp, hit = _source_cached(cache, "estimate", path, full)
+    if not hit:
+        value = {"percent": None, "burn_per_day": None, "projected": None, "resets": None, "as_of": None}
+        try:
+            p = Path(path)
+            line = p.read_text(encoding="utf-8").strip()
+            parsed = hd.parse_budget(line)
+            if parsed:
+                value.update(parsed)
+                value["percent"] = parsed["used"]
+                value["as_of"] = p.stat().st_mtime
+        except OSError:
+            pass
+        cache["estimate"] = {"fp": fp, "value": value}
+    reading = _reading("model-free estimate", value["percent"], value["as_of"], AGE_LIMITS["estimate"], now_ts)
+    reading.update({"burn_per_day": value["burn_per_day"], "projected": value["projected"], "resets": value["resets"]})
+    return reading
+
+
+def run_spend(full=False):
+    """Read the existing lane-spend calculation; a full run ingests, ordinary ticks do not."""
+    cmd = [sys.executable, str(SCRIPTS / "lane_spend.py"), "--json", "--top", "5"]
+    if not full:
+        cmd.append("--no-ingest")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=20, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        value = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+EGG_REPO = "TortoiseWolfe/harmonic-egg"
+EGG_INTERVAL = 3600       # GitHub is asked at most once an hour; the page marks the count stale after three
+
+
+def run_egg_issues():
+    """Open issues of the Harmonic Egg repo, pull requests left out (the search's is:issue), or None."""
+    cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", f"q=repo:{EGG_REPO} is:issue is:open",
+           "-f", "per_page=1", "--jq", ".total_count"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        count = int(result.stdout.strip())
+    except ValueError:
+        return None
+    return count if count >= 0 else None
+
+
+def _harmonic_egg(now_ts, gauge_cache, full):
+    """{count, as_of, age_limit_s}; a failed read keeps the last good count with its old as_of so the page shows its age."""
+    cached = gauge_cache.get("harmonic_egg")
+    good = (isinstance(cached, dict) and _number(cached.get("count")) is not None
+            and _number(cached.get("as_of")) is not None)
+    checked = _number(cached.get("checked_at")) if isinstance(cached, dict) else None
+    if not full and good and checked is not None and 0 <= now_ts - checked < EGG_INTERVAL:
+        return {"count": int(cached["count"]), "as_of": cached["as_of"], "age_limit_s": 3 * EGG_INTERVAL}
+    count = run_egg_issues()
+    if count is not None:
+        gauge_cache["harmonic_egg"] = {"count": count, "as_of": now_ts, "checked_at": now_ts}
+        return {"count": count, "as_of": now_ts, "age_limit_s": 3 * EGG_INTERVAL}
+    if good:
+        gauge_cache["harmonic_egg"] = dict(cached, checked_at=now_ts)
+        return {"count": int(cached["count"]), "as_of": cached["as_of"], "age_limit_s": 3 * EGG_INTERVAL}
+    return None
+
+
+def _ledger_mtime():
+    path = home_dir() / ".local" / "share" / "ledger" / "ledger.db"
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _console(path, now_ts):
+    try:
+        line = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-1].strip()
+    except (OSError, IndexError):
+        return None
+    cells = line.split()
+    if len(cells) < 4:
+        return None
+    try:
+        as_of = datetime.strptime(" ".join(cells[:2]), "%Y-%m-%d %H:%M").timestamp()
+    except ValueError:
+        return None
+    word = cells[3].rstrip(":").lower()
+    return {"ok": word in ("ok", "pass", "passed", "200"), "status_word": word, "as_of": as_of,
+            "stale": now_ts < as_of or now_ts - as_of > 36 * 3600}
+
+
+SHARE_DAYS = 7
+SHARE_ENGINES = ("claude", "agy", "codex", "copilot", "opencode", "local")
+ENGINE_NAMES = {"claude": "Claude", "agy": "Gemini (agy)", "codex": "Codex", "copilot": "Copilot",
+                "opencode": "OpenCode", "local": "Local model"}
+CLAUDE_FAMILIES = ("opus", "sonnet", "haiku", "fable")
+def _engine_blocks(path):
+    """{engine: (until_epoch, resets_at_epoch)} from the engine-blocks file; an unreadable or odd file means no blocks."""
+    data = _load_json(path, {})
+    blocks = {}
+    for engine, rec in (data.items() if isinstance(data, dict) else ()):
+        if not isinstance(rec, dict):
+            continue
+        until = _number(rec.get("until"))
+        resets_at = _number(rec.get("resets_at"))
+        if until is not None or resets_at is not None:
+            blocks[str(engine)] = (until, resets_at)
+    return blocks
+
+
+def _family(engine, model):
+    if engine != "claude":
+        return engine
+    text = str(model or "").lower()
+    for family in CLAUDE_FAMILIES:
+        if family in text:
+            return "claude-" + family
+    return "claude"
+
+
+def engine_share(lanes, now_ts, blocks_path=None):
+    """Which engines and models the lanes were delegated to over the last SHARE_DAYS, and which free ones sat unused.
+
+    Counts come from the lane rows themselves (engine, model, and the report's last write as the lane's date); an engine
+    that is out comes from engine-blocks.json. No allowance number is invented: a free engine with no published count
+    shows its state (used, up, or out until a time), never a percent of a made-up limit."""
+    blocks = _engine_blocks(blocks_path or state_dir() / "engine-blocks.json")
+    window = now_ts - SHARE_DAYS * 86400
+    tally = {}
+    total = 0
+    for row in lanes or []:
+        stamp = _number(row.get("report_time"))
+        if stamp is None or stamp < window or stamp > now_ts + 3600:
+            continue
+        engine = str(row.get("engine") or "unknown")
+        key = _family(engine, row.get("model"))
+        entry = tally.setdefault(key, {"lanes": 0, "working": 0, "engine": engine})
+        entry["lanes"] += 1
+        entry["working"] += 1 if row.get("group") == "working" else 0
+        total += 1
+    for engine in SHARE_ENGINES:
+        if engine != "claude" and engine not in tally:
+            tally[engine] = {"lanes": 0, "working": 0, "engine": engine}
+    rows = []
+    for key, entry in tally.items():
+        engine = entry["engine"]
+        free = engine != "claude"
+        until, rec_reset = blocks.get(engine, (None, None))
+        out = free and until is not None and until > now_ts
+        state = "out" if out else ("up" if free and entry["lanes"] == 0 else "used")
+        resets_at = None
+        if free:
+            if rec_reset is not None and rec_reset > now_ts:
+                resets_at = rec_reset
+            elif out:
+                resets_at = until
+        family = key.split("-", 1)[1] if key.startswith("claude-") else ""
+        label = ENGINE_NAMES.get(engine, engine) + (" " + family.capitalize() if family else "")
+        rows.append({"key": key, "engine": engine, "label": label, "lanes": entry["lanes"],
+                     "working": entry["working"],
+                     "share": round(entry["lanes"] * 100 / total, 1) if total else 0.0,
+                     "free": free, "state": state, "out_until": until if out else None,
+                     "resets_at": resets_at})
+    rows.sort(key=lambda r: (-r["lanes"], r["key"]))
+    return {"window_days": SHARE_DAYS, "total": total, "rows": rows}   # no as_of: a time that moves every tick would rebuild the page every tick
+
+
+def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, problems=None, lanes=None):
+    lane_rows = lanes   # the spend section below reuses the name "lanes" for its own list
+    now_ts = now_epoch(now_ts)
+    cache = cache if isinstance(cache, dict) else {}
+    problems = problems if problems is not None else []
+    ledger = home_dir() / ".config" / "ledger"
+    gauge_cache = cache.get("gauges")
+    if not isinstance(gauge_cache, dict):
+        gauge_cache = {}
+        cache["gauges"] = gauge_cache
+    statusline, status_reset = _statusline(ledger / "statusline-rate-limits.json", now_ts, gauge_cache, full)
+    calibration = _calibration(ledger / "limit-calibration.json", now_ts,
+                                gauge_cache, full)
+    estimate = _estimate(state_dir() / "hub-digest-budget.txt", now_ts, gauge_cache, full)
+    readings = [statusline, calibration, estimate]
+    fresh_values = [r["percent"] for r in readings if r["percent"] is not None and not r["stale"]]
+    disagree = any(abs(a - b) > 10 for i, a in enumerate(fresh_values) for b in fresh_values[i + 1:])
+    reset_at = status_reset
+    if reset_at is None and estimate.get("resets"):
+        reset_at = hd.weekly_reset_ts("Week resets " + estimate["resets"] + ":")
+    days_left = max(0, math.ceil((reset_at - now_ts) / 86400)) if reset_at is not None else None
+
+    spend_cache = cache.get("spend") if isinstance(cache.get("spend"), dict) else {}
+    spend_cache_at = _number(spend_cache.get("at"))
+    if spend_data is UNSET:
+        if not full and spend_cache_at is not None and 0 <= now_ts - spend_cache_at < SPEND_INTERVAL:
+            spend_data = spend_cache.get("json")
+            ingested_at = spend_cache.get("ingested_at")
+        else:
+            spend_data = run_spend(full=full)
+            ingested_at = now_ts if full else _ledger_mtime()
+            if spend_data is not None:
+                cache["spend"] = {"at": now_ts, "ingested_at": ingested_at, "json": spend_data}
+            else:
+                problems.append("Spend reading unavailable")
+    else:
+        ingested_at = spend_data.get("ingested_at") if isinstance(spend_data, dict) else None
+        if ingested_at is None and isinstance(spend_data, dict):
+            ingested_at = now_ts
+        if spend_data is not None:
+            cache["spend"] = {"at": now_ts, "ingested_at": ingested_at, "json": spend_data}
+    if not isinstance(spend_data, dict):
+        spend = {"hub_usd": None, "lanes": [], "total_usd": None, "ingested_at": None, "no_spend": False}
+    else:
+        hub = spend_data.get("hub") if isinstance(spend_data.get("hub"), dict) else {}
+        lanes = spend_data.get("lanes") if isinstance(spend_data.get("lanes"), list) else []
+        ledger_age = _number(ingested_at)
+        if ledger_age is None:
+            spend = {"hub_usd": None, "lanes": [], "total_usd": None, "ingested_at": None, "no_spend": False}
+        else:
+            lanes = [{"name": l.get("name", "unknown"), "usd": _number(l.get("usd")),
+                      "families": l.get("families") if isinstance(l.get("families"), dict) else {}}
+                     for l in lanes[:5] if isinstance(l, dict)]
+            hub_usd = _number(hub.get("usd"))
+            total_usd = _number(spend_data.get("total"))
+            no_spend = (not lanes and (hub_usd is None or hub_usd == 0) and (total_usd is None or total_usd == 0))
+            spend = {"hub_usd": hub_usd, "lanes": lanes, "total_usd": total_usd,
+                     "ingested_at": ledger_age, "no_spend": no_spend,
+                     "summary": [NO_SPEND] if no_spend else hd.spend_section(spend_data, top=5)[1]}
+    console = console_load.load(now_ts, gauge_cache, lane_rows, _console(state_dir() / "console-probe.log", now_ts), full=full)
+    return {
+        "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
+                 "reset_at": reset_at, "days_left": days_left,
+                 "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected")},
+        "spend": spend, "console": console,
+        "harmonic_egg": _harmonic_egg(now_ts, gauge_cache, full),
+        "engines": engine_share(lane_rows, now_ts),
+    }
+
+
+CARDS_CACHE_V = 2   # 2: each card also carries its due day and whether it sits in a Waiting stack (the intake reads both)
+
+
+def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None):
+    now_ts = now_epoch(now_ts)
+    cache = cache if isinstance(cache, dict) else {}
+    problems = problems if problems is not None else []
+    path = state_dir() / "deck-cards-cache.json"
+    fp = _stat(path)
+    cached = cache.get("cards") if isinstance(cache.get("cards"), dict) else {}
+    card_problems = []
+    if not full and fp is not None and fp == cached.get("fp") and cached.get("v") == CARDS_CACHE_V and isinstance(cached.get("list"), list):
+        cards = [dict(card) for card in cached["list"] if isinstance(card, dict)]
+        saved_problems = cached.get("problems")
+        if isinstance(saved_problems, list):
+            card_problems.extend(p for p in saved_problems if isinstance(p, str))
+        stale_boards = sorted({
+            int(card["board"]) for card in cards
+            if isinstance(card.get("board"), int) and isinstance(card.get("read_at"), (int, float))
+            and (now_ts - card["read_at"] < 0 or now_ts - card["read_at"] >= hd.DECK_TTL)
+        })
+        card_problems.extend(f"Deck read failed: board {board}: cached listing is stale" for board in stale_boards)
+    else:
+        meta, dues = {}, {}
+        boards, failures = hd.deck_cards(now_ts, cache=path, meta=meta, dues=dues, cache_only=True, include_stale=True)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        cards = []
+        for board, ids in sorted(boards.items()):
+            entry = raw.get(str(board)) if isinstance(raw, dict) else None
+            read_at = entry.get("t") if isinstance(entry, dict) else None
+            for card_id in ids:
+                info = meta.get(card_id) if isinstance(meta.get(card_id), dict) else {}
+                punch = info.get("punch") if isinstance(info.get("punch"), list) else None
+                if punch is not None:
+                    punch = sorted(
+                        [p for p in punch if isinstance(p, dict)],
+                        key=lambda p: (str(p.get("owner", "")).lower() != "ours",
+                                       str(p.get("owner", "")).lower(), str(p.get("text", ""))),
+                    )
+                cards.append({
+                    "board": int(board), "id": int(card_id),
+                    "title": hd.plain_title(info.get("title", ""), hd.DECK_TITLE_KEPT),
+                    "stack": hd.plain_title(info.get("stack", ""), 30),
+                    "changed": info.get("changed", ""), "read_at": read_at,
+                    "punch": punch, "lanes": [],
+                    "due": dues.get(card_id, ""), "waiting_stack": bool(info.get("waiting_stack")),
+                })
+        card_problems.extend(failures)
+        if not cards and cached.get("list"):
+            cards = [dict(card) for card in cached["list"]]
+        cache["cards"] = {"fp": fp, "v": CARDS_CACHE_V, "list": cards, "problems": card_problems}
+    problems.extend(dict.fromkeys(card_problems))
+    lane_rows = lanes or []
+    names_by_card = {}
+    for row in lane_rows:
+        for card_id in row.get("cards", []):
+            names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
+    for card in cards:
+        card["lanes"] = sorted(set(names_by_card.get(card["id"], [])))
+    return cards, list(dict.fromkeys(card_problems))
+
+
+def _esc(value):
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _age(timestamp, label=""):
+    if not isinstance(timestamp, (int, float)):
+        return "no age"
+    stamp = format(float(timestamp), ".3f").rstrip("0").rstrip(".")
+    label_attr = f' data-label="{_esc(label)}"' if label else ""
+    prefix = _esc(label + " ") if label else ""
+    return f'<span class="age" data-t="{stamp}"{label_attr}>{prefix}now</span>'
+
+
+def _percent(value):
+    return "no reading" if not isinstance(value, (int, float)) or isinstance(value, bool) else f"{value:g}%"
+
+
+def _lane_row(row, cards_by_id=None):
+    name = _esc(row.get("name"))
+    anchor = _esc("lane-" + str(row.get("name", "")))
+    report = _esc(row.get("report_line1") or "no report line")
+    state = _esc(row.get("state") or "unknown")
+    model = _esc(row.get("model") or "unknown")
+    repo = _esc(row.get("repo") or "unknown")
+    context = "—"
+    if row.get("context_k") is not None and row.get("recycle_k") is not None:
+        context = f'{row["context_k"]:g}K of {row["recycle_k"]:g}K'
+    warning = " warning" if row.get("context_warning") else ""
+    later = ' <strong class="later">later date</strong>' if row.get("later_date_flag") else ""
+    cards_by_id = cards_by_id or {}
+    card_links = []
+    for card_id in row.get("cards", []):
+        card = cards_by_id.get(card_id)
+        if card:
+            card_links.append(f'<a href="#card-{int(card["board"])}-{int(card["id"])}">b{int(card["board"])}/{int(card["id"])}</a>')
+        else:
+            card_links.append(_esc(card_id))
+    card_text = " · cards " + ", ".join(card_links) if card_links else ""
+    return (f'<article class="lane{warning}" id="{anchor}"><div><strong>{name}</strong> · {state} · {repo} · '
+            f'{model} · {_esc(row.get("engine"))} · {context}{later}{card_text}</div>'
+            f'<p>{report} <small>{_age(row.get("report_time"), "report")}</small> · '
+            f'{_esc(row.get("report_verdict"))}</p></article>')
+
+
+def _reading_markup(reading):
+    source = _esc(reading.get("source"))
+    value = _percent(reading.get("percent"))
+    stale = bool(reading.get("stale"))
+    age = _age(reading.get("as_of"), "read")
+    cls = ' class="stale"' if stale else ""
+    marker = " STALE" if stale else ""
+    return f"<li{cls}><strong>{source}:</strong> {_esc(value)}{marker} · {age}</li>"
+
+
+def _punch(card):
+    steps = card.get("punch")
+    if steps is None:
+        return "<p>not read yet</p>"
+    if not steps:
+        return "<p>no punch list yet</p>"
+    out = ["<ul>"]
+    for step in steps:
+        mark = "x" if step.get("done") else " "
+        out.append(f'<li>[{mark}] <strong>{_esc(step.get("owner"))}</strong>: {_esc(step.get("text"))}</li>')
+    out.append("</ul>")
+    return "".join(out)
+
+
+def _card_row(card, prefix="card"):
+    lanes = card.get("lanes") or []
+    lane_text = ", ".join(f'<a href="#lane-{_esc(name)}">{_esc(name)}</a>' for name in lanes) if lanes else "no lane named"
+    title = _esc(card.get("title") or "untitled card")
+    head = (f'b{int(card.get("board", 0))}/{int(card.get("id", 0))} "{title}" · {_esc(card.get("stack"))} '
+            f'· changed {_esc(card.get("changed") or "?")} · {len(lanes)} lane(s): {lane_text}')
+    return (f'<details class="card" id="{prefix}-{int(card.get("board", 0))}-{int(card.get("id", 0))}">'
+            f"<summary>{head}</summary><div>{_punch(card)}"
+            f'<p>Deck cache {_age(card.get("read_at"), "read")}</p></div></details>')
+
+
+def _needs_card(card):
+    steps = card.get("punch")
+    if not isinstance(steps, list):
+        return False
+    first_open = next((p for p in steps if isinstance(p, dict) and not p.get("done")), None)
+    return isinstance(first_open, dict) and str(first_open.get("owner", "")).lower() == "ours"
+
+
+def render_html(model):
+    lanes = model.get("lanes") or []
+    needs_lanes = [r for r in lanes if r.get("group") == "waiting"]
+    needs_cards = [c for c in model.get("cards", []) if _needs_card(c)]
+    gauges = model.get("gauges") or {}
+    week = gauges.get("week") or {}
+    spend = gauges.get("spend") or {}
+    lane_groups = {g: [r for r in lanes if r.get("group") == g] for g in ("failed", "working", "idle")}
+    needs_summary = f"Needs you: {len(needs_lanes)} lane(s), {len(needs_cards)} card(s)"
+    week_percent = _percent((week.get("headline") or {}).get("percent"))
+    spend_summary = NO_SPEND if spend.get("no_spend") else _percent(spend.get("hub_usd"))
+    gauge_summary = f"Week: {week_percent}; spend today: {spend_summary}"
+    lane_summary = "Lanes: " + ", ".join(f"{len(lane_groups[g])} {g}" for g in ("failed", "working", "idle"))
+    cards = model.get("cards") or []
+    cards_by_id = {card.get("id"): card for card in cards}
+    card_summary = f"Cards and punch lists: {len(cards)} open"
+    sections = [
+        ("needs", needs_summary, bool(needs_lanes or needs_cards)),
+        ("gauges", gauge_summary, True),
+        ("lanes", lane_summary, bool(lanes)),
+        ("cards", card_summary, bool(cards)),
+    ]
+    first_open = next((name for name, _summary, nonempty in sections if nonempty), None)
+
+    needs_body = "".join(_lane_row(r, cards_by_id) for r in needs_lanes)
+    needs_body += "".join(_card_row(c, "needs-card") for c in needs_cards)
+    if not needs_body:
+        needs_body = "<p>Nothing waiting on you.</p>"
+    gauge_lines = [_reading_markup(week.get("headline") or {})]
+    gauge_lines.extend(_reading_markup(r) for r in week.get("crosschecks", []))
+    disagree = '<p class="warning">Readings disagree by more than 10 points.</p>' if week.get("disagree") else ""
+    reset = "unknown"
+    if week.get("reset_at") is not None:
+        reset = datetime.fromtimestamp(week["reset_at"], EASTERN).strftime("%a %-d %b %-I:%M %p %Z")
+    burn = _percent(week.get("burn_per_day"))
+    projected = _percent(week.get("projected"))
+    days_left = "unknown" if week.get("days_left") is None else str(week["days_left"])
+    spend_summary_lines = spend.get("summary") or ([NO_SPEND] if spend.get("no_spend") else ["no spend reading"])
+    spend_lines = "".join(f"<li>{_esc(line)}</li>" for line in spend_summary_lines)
+    console = gauges.get("console")
+    if console:
+        console_stale = bool(console.get("stale"))
+        console_cls = ' class="stale"' if console_stale else ""
+        console_marker = " STALE" if console_stale else ""
+        console_line = (f'<p{console_cls}>Console check: {_esc(console.get("status_word"))}{console_marker} · '
+                        f'{_age(console.get("as_of"), "checked")}</p>')
+    else:
+        console_line = "<p>Console check: no reading</p>"
+    gauges_body = (f'<p>Week reset: {_esc(reset)} · {days_left} day(s) left · burn/day {_esc(burn)} · '
+                   f'projected {_esc(projected)}</p><ul>{"".join(gauge_lines)}</ul>{disagree}'
+                   f'<h3>Spend today</h3><ul>{spend_lines}</ul>'
+                   f'<p>Ledger {_age(spend.get("ingested_at"), "read")}</p>{console_line}')
+    lane_body_parts = []
+    for group in ("failed", "working", "idle"):
+        lane_body_parts.extend(_lane_row(row, cards_by_id) for row in lane_groups[group])
+    lane_body = "".join(lane_body_parts) or "<p>No lanes on this machine.</p>"
+    card_body = "".join(_card_row(card) for card in sorted(cards, key=lambda c: (c.get("board", 0), c.get("id", 0))))
+    if not card_body:
+        card_body = "<p>No open assigned cards.</p>"
+    bodies = {"needs": needs_body, "gauges": gauges_body, "lanes": lane_body, "cards": card_body}
+    details = []
+    for name, summary, _nonempty in sections:
+        open_attr = " open" if name == first_open else ""
+        summary_text = _esc(summary)
+        if name == "gauges":
+            summary_text += " · " + _age((week.get("headline") or {}).get("as_of"), "read")
+            summary_text += " · ledger " + _age(spend.get("ingested_at"))
+        details.append(f'<details id="section-{name}"{open_attr}><summary>{summary_text}</summary>{bodies[name]}</details>')
+    model_json = json.dumps(model, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    style = """body{font:16px system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#20242a}
+    details{border:1px solid #bbb;border-radius:.4rem;margin:.7rem 0;padding:.6rem 1rem}
+    summary{font-weight:700;cursor:pointer}.lane,.card{margin:.5rem 0}.lane{padding:.5rem;border-left:4px solid #888}
+    .lane.warning,.warning,.problems{border-color:#c60;color:#8a3100}.stale{color:#777}.later{color:#8a3100}
+    p{margin:.4rem 0}.age{color:#555;font-size:.9em}#stopped{background:#a00;color:white;padding:.8rem}"""
+    script = """(function(){const m=JSON.parse(document.getElementById('board-model').textContent);
+    const b=document.getElementById('stopped');function age(t){const s=Math.max(0,Math.floor(Date.now()/1000-t));
+    if(s<60)return 'now';if(s<3600)return Math.floor(s/60)+' min ago';if(s<86400)return Math.floor(s/3600)+' h ago';
+    return Math.floor(s/86400)+' d ago'}function tick(){document.querySelectorAll('[data-t]').forEach(e=>{
+    const t=Number(e.getAttribute('data-t'));if(Number.isFinite(t)){const label=e.getAttribute('data-label')||'';
+    e.textContent=(label?label+' ':'')+age(t)}});b.hidden=Date.now()/1000-m.checked_at<=600}
+    tick();setInterval(tick,15000)})();"""
+    checked = model.get("checked_at", model.get("built_at", 0))
+    problems = model.get("problems") if isinstance(model.get("problems"), list) else []
+    problems_markup = ""
+    if problems:
+        problem_lines = "".join(f"<li>{_esc(line)}</li>" for line in problems)
+        problems_markup = f'<aside class="problems"><strong>Problems</strong><ul>{problem_lines}</ul></aside>'
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta http-equiv="refresh" content="60">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>Lane board · {_esc(model.get("machine", "unknown"))}</title><style>{style}</style></head><body>'
+            '<div id="stopped" hidden>Board stopped refreshing.</div>'
+            f'<h1>{_esc(model.get("summary", "Lane board"))}</h1>{problems_markup}{"".join(details)}'
+            f'<script id="board-model" type="application/json">{model_json}</script><script>{script}</script>'
+            '</body></html>')
+
+
+def _publish_model(web, text):
+    """Put the new model where the page reads it, the moment it is built. The page is served from web/ (a read-only mount of the
+    container) and used to see a new model only when the 5-minute task copied it there, so a report that changed at 2:36 PM was
+    still shown as its old BLOCKED at 2:40 PM (Jonathan, 11 Dec 2026). Only when web/ exists: a build into another folder, or
+    before the task has made it, publishes nothing. A failed copy is never fatal: the next tick or the task tries again."""
+    if not Path(web).is_dir():
+        return
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".model-", dir=str(web))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, Path(web) / "model.json")
+    except OSError:
+        pass
+
+
+def _read_cache(path):
+    value = _load_json(path, {})
+    return value if isinstance(value, dict) else {}
+
+
+def tick(out_dir=None, full=False, lane=None, now=None, force=False):
+    if os.environ.get("LANE_BOARD_OFF") == "1":
+        return 0
+    now_ts = now_epoch(now)
+    target = board_dir(out_dir)
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(target, 0o700)
+    lock_path = target / "lock"
+    with lock_path.open("a+") as lock:
+        os.chmod(lock_path, 0o600)
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        cache_path, model_path, page_path = target / "cache.json", target / "model.json", target / "board.html"
+        cache = {} if full else _read_cache(cache_path)
+        if not full and not lane and not force and now_ts - float(cache.get("last_tick", 0)) < TICK_INTERVAL:
+            return 0
+        problems = []
+        lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
+        gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
+        cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
+        summary = lane_summary(lanes)
+        intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
+                                           deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv")
+        old_model = _load_json(model_path, {})
+        model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
+                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
+        content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
+        if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
+            model["built_at"] = old_model.get("built_at", now_ts)
+        should_write = (cache.get("model_hash") != content_hash or not isinstance(old_model, dict)
+                        or not page_path.is_file()
+                        or now_ts - float(cache.get("last_write", 0)) >= HTML_INTERVAL)
+        model_text = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        _atomic_write(model_path, model_text)
+        _publish_model(target / "web", model_text)
+        if should_write:
+            _atomic_write(page_path, render_html(model))
+            cache["last_write"] = now_ts
+        cache["model_hash"] = content_hash
+        cache["last_tick"] = now_ts
+        _atomic_write(cache_path, json.dumps(cache, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+def deck_refresh(board_ids=None, now=None):
+    now_ts = now_epoch(now)
+    ids = list(board_ids) if board_ids else list(hd.DECK_BOARDS)
+    cache_path = Path(hd.DECK_CACHE)
+    saved = _read_cache(cache_path)
+    for board_id in ids:
+        entry = saved.get(str(board_id))
+        if isinstance(entry, dict):
+            entry["t"] = 0
+    _atomic_write(cache_path, json.dumps(saved, ensure_ascii=False, separators=(",", ":")))
+    successes = 0
+    for board_id in ids:
+        boards, failures = hd.deck_cards(now_ts, cache=cache_path, reader=hd.deck_read_dues,
+                                        board_ids=[board_id])
+        successes += int(board_id in boards)
+        if failures:
+            for line in failures:
+                print(line, file=sys.stderr)
+    tick(force=True)
+    return 0 if successes else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    tick_parser = sub.add_parser("tick")
+    tick_parser.add_argument("--full", action="store_true")
+    tick_parser.add_argument("--lane")
+    tick_parser.add_argument("--out-dir")
+    tick_parser.add_argument("--now", type=float)
+    deck_parser = sub.add_parser("deck-refresh")
+    deck_parser.add_argument("boards", nargs="*", type=int)
+    sub.add_parser("open")
+    sub.add_parser("model")
+    args = parser.parse_args(argv)
+    if args.command == "tick":
+        return tick(args.out_dir, args.full, args.lane, args.now)
+    if args.command == "deck-refresh":
+        return deck_refresh(args.boards)
+    if args.command == "open":
+        page = board_dir() / "board.html"
+        try:
+            windows_path = subprocess.run(["wslpath", "-w", str(page)], capture_output=True, text=True,
+                                          timeout=5, errors="replace").stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            windows_path = str(page)
+        print(windows_path or str(page))
+        print(page.resolve().as_uri())
+        return 0
+    model = _load_json(board_dir() / "model.json")
+    if not isinstance(model, dict):
+        print("lane_board: no model yet", file=sys.stderr)
+        return 1
+    print(json.dumps(model, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

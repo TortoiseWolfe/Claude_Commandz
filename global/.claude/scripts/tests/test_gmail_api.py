@@ -363,6 +363,15 @@ class Commands(Creds):
         self.assertEqual(g.draft_fix_links(did)["changed"], 0)
         self.assertNotIn(("PUT", f"/drafts/{did}"), self.fake.log)
 
+    def test_create_refuses_a_filter_placeholder(self):
+        for kw in ({"html_body": "<p>Apparently [PERSON_x4ebd] deleted y'all.</p>"},
+                   {"text_body": "Ask [EMAIL_ADDRESS_9f3a2b] soon."}):
+            with self.assertRaises(g.GmailError) as cm:
+                g.draft_create("me@example.com", "S", **kw)
+            self.assertIn("privacy-filter placeholder", str(cm.exception))
+        self.assertEqual(self.fake.drafts, {})
+        g.draft_create("me@example.com", "S", "<p>See [1] and [note].</p>")
+
     def test_create_keeps_hrefs_and_sets_reply_thread(self):
         def with_msg(method, url, headers=None, body=None, timeout=60):
             if "/messages/orig" in url:

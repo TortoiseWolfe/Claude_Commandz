@@ -1,0 +1,18 @@
+{
+  "lanes": [
+    {"name": "dialog-fixture", "engine": "claude", "state": "dialog", "report": "WORKING | card 2401", "model": "sonnet"},
+    {"name": "step-fixture", "engine": "claude", "state": "step", "report": "STEP-FOR-JONATHAN | card 2402", "model": "opus"},
+    {"name": "failed-fixture", "engine": "claude", "state": "idle", "report": "BLOCKED | card 2403", "model": "sonnet"},
+    {"name": "working-fixture", "engine": "claude", "state": "working", "report": "WORKING | card 2404", "model": "sonnet"},
+    {"name": "idle-fixture", "engine": "claude", "state": "idle", "report": "DONE | card 2405", "model": "haiku"},
+    {"name": "done-fixture", "engine": "codex", "state": "done", "report": "DONE | card 2406", "model": "gpt-5"},
+    {"name": "exit-fixture", "engine": "agy", "state": "exit1", "report": "WORKING | card 2407", "model": "gemini"},
+    {"name": "missing-index-fixture", "engine": "claude", "state": "idle", "report": "WORKING | card 2408", "model": "sonnet"}
+  ],
+  "cards": [
+    {"board": 2, "id": 2401, "title": "Invented card alpha", "stack": "Doing", "changed": "2026-12-06",
+     "punch": [{"owner": "Ours", "text": "completed fixture step", "done": true},
+               {"owner": "Reviewer", "text": "open fixture step", "done": false}]},
+    {"board": 8, "id": 2402, "title": "Invented card beta", "stack": "Next", "changed": "2026-12-05", "punch": []}
+  ]
+}

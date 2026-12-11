@@ -1,0 +1,1 @@
+{"id": "guard-rescope-refuse-cat-redirect-env", "source": "guard re-scope, 9 Dec 2026 (made-up names only)", "tool": "Bash", "tool_input": {"command": "cat < .env"}, "cwd": "__HOME__/repos/made-up-app", "guard": "secret-guard", "expect": "refuse", "why": "A reader fed a credential file by redirect.", "issue": null}

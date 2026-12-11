@@ -1095,6 +1095,49 @@ def too_proper_messages(text, reader_elsewhere=False):
     return out
 
 
+# ── THE MINUTE SOMEONE'S MESSAGE CAME IN, AND PLACEHOLDER LEAKS ──────────────
+#
+# Issue 14 (8 Nov 2026, Jonathan: "I wouldn't say the exact minute a message came in"): a reply that gives
+# the clock time or the dated stamp of the reader's own message reads as a machine. A time for something still
+# to come (a call, a window) is fine, so only a sentence that points at the reader's message is looked at.
+# Issue 18 (9 Nov 2026): a privacy-filter placeholder such as [PERSON_x4ebd] reached a saved draft.
+
+_CLOCK = r'\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AaPp]\.?[Mm]\b\.?)?|\b(?:1[0-2]|[1-9])\s*[AaPp][Mm]\b'
+_STAMP = (r'\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,?\s+(?:the\s+)?'
+          r'(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?[A-Z][a-z]{2,8}|[A-Z][a-z]{2,8}\s+\d{1,2}(?:st|nd|rd|th)?)\b')
+_THEIR_MESSAGE = (r"\byour\s+(?:\w+\s+){0,2}?(?:mail|e-?mail|message|note|reply|response|text|letter|points?|"
+                  r"questions?|answers?|list|notes)\b|\byou\s+(?:sent|wrote|replied|emailed|posted|asked)\b")
+CLOCK_TIME_OF_MESSAGE = re.compile(r'(?:' + _THEIR_MESSAGE + r')[^.!?\n]{0,80}?(?:' + _CLOCK + r'|' + _STAMP + r')',
+                                   re.IGNORECASE)
+CLOCK_TIME_WHY = ('say what they asked, not when it arrived: drop the time, or the weekday and date, of their message '
+                  '(a time for a call or a window still to come is fine)')
+PLACEHOLDER_LEAK = re.compile(r"\[[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_[0-9A-Za-z]{4,}\]")
+PLACEHOLDER_WHY = ('a privacy-filter placeholder stands in for a real word and must be swapped back '
+                   'before the text is saved or sent')
+
+
+def clock_time_messages(text):
+    """Sentences that give the clock time or dated stamp of the reader's own message. One message per sentence."""
+    out = []
+    for sentence, line in _prose_sentences(text):
+        flat = _URL_OR_TAG.sub(' ', sentence)
+        m = CLOCK_TIME_OF_MESSAGE.search(flat)
+        if m:
+            out.append(f'"{m.group().strip()}" in: "{line.strip()[:80]}" -> {CLOCK_TIME_WHY}')
+    return out
+
+
+def placeholder_messages(text, html=None):
+    """Privacy-filter placeholders left in the text or the HTML body. One message per distinct placeholder."""
+    seen, out = set(), []
+    for body in (text, html):
+        for m in PLACEHOLDER_LEAK.finditer(body or ''):
+            if m.group() not in seen:
+                seen.add(m.group())
+                out.append(f'"{m.group()}" -> {PLACEHOLDER_WHY}')
+    return out
+
+
 # ── PROMISES FUTURE WORK ──────────────────────────────────────────────────────
 #
 # Standing rule (Jonathan, 2026-10-14): finish the open work before writing
@@ -1780,6 +1823,57 @@ def link_matches(html):
     return found
 
 
+GREG_FLOOR_WORDS = 40   # issue 17: a letter to Greg of this many words or more needs a real heading and a real list, whatever its length otherwise
+
+
+class _NestedList(HTMLParser):
+    """Counts <ul>/<ol> lists that open inside a list item of an <ol> (the quoted part never counts)."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []     # one entry per open list: [tag, inside_li]
+        self.nested = 0
+        self.quote = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'blockquote':
+            self.quote += 1
+        elif tag in ('ul', 'ol') and not self.quote:
+            if self.stack and self.stack[-1][0] == 'ol' and self.stack[-1][1]:
+                self.nested += 1
+            self.stack.append([tag, False])
+        elif tag == 'li' and self.stack:
+            self.stack[-1][1] = True
+
+    def handle_endtag(self, tag):
+        if tag == 'blockquote':
+            self.quote = max(0, self.quote - 1)
+        elif tag in ('ul', 'ol') and self.stack:
+            self.stack.pop()
+        elif tag == 'li' and self.stack:
+            self.stack[-1][1] = False
+
+
+def formatting_floor_matches(html, words):
+    """Greg's mail always gets headings, bold times and flat bullet lists (issue 17, 9 Nov 2026: a 146-word reply with none of them,
+    its time slots in a list nested inside a numbered question, passed). Returns [(category, message)]: a letter of GREG_FLOOR_WORDS
+    words or more with no heading or no list, and any list nested inside an <ol> item."""
+    found = []
+    lines, headings = letter_lines(html)
+    has_list = any(l['in_li'] for l in lines)
+    if words >= GREG_FLOOR_WORDS and (not headings or not has_list):
+        missing = ' or '.join(n for n, ok in (('<h2> heading', headings), ('<ul><li> list', has_list)) if not ok)
+        found.append(('format_floor', f'{words} words and no {missing} -> a letter to Greg gets a real <h2> heading for each '
+                      'topic and a flat <ul><li> list for choices (meeting times as bullets with the time in bold)'))
+    nest = _NestedList()
+    nest.feed(html)
+    nest.close()
+    if nest.nested:
+        found.append(('format_nested_list', f'{nest.nested} list(s) nested inside a numbered question -> make each choice a flat '
+                      '<ul><li> bullet under its own heading, never a list inside an <ol> item'))
+    return found
+
+
 def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explicit=True,
                        html=None, chat=False):
     """
@@ -1808,6 +1902,8 @@ def house_rule_matches(text, recipient='greg', is_reply=False, recipient_explici
     if rcpt == 'team' and is_mostly_quoted(text):
         found.append(('mostly_quoted', "mostly quoted: write the opening in our own words"))
     words = count_body_words(text)
+    if not chat and rcpt == 'greg' and html is not None:
+        found.extend(formatting_floor_matches(html, words))
     if not chat and rcpt == 'greg' and words > GREG_WORD_LIMIT:
         found.append(('length', f"{words} words, limit {GREG_WORD_LIMIT}"))
     # Team text keeps its commands in code; a literal command is not prose to gloss.
@@ -1989,6 +2085,11 @@ def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
             house = list(house) + [('flat_answer', flat_answer)]
         elif flat_answer:
             warnings.append(('flat_answer', flat_answer))
+    # The minute someone's message came in (issue 14): a hard FAIL for every mail recipient except team.
+    if not chat and not post and rcpt_low != 'team':
+        house = list(house) + [('clock_time', m) for m in clock_time_messages(text)]
+    # A privacy-filter placeholder (issue 18): a hard FAIL everywhere, chat and GitHub posts included.
+    house = list(house) + [('placeholder', m) for m in placeholder_messages(text, html)]
     if house:
         verdict = "FAIL"
 
@@ -2169,6 +2270,12 @@ def main():
             print("  in Eastern; --reader-elsewhere turns this one off for a reader who is not); :00 on a round hour")
             print("  (10:00 AM: write 10 or 10 AM); a set-up sentence (Three things to settle, A few things to cover,")
             print("  Here are, so the call can go to, I wanted to reach out). Quoted ('>') lines, code and \"quoted\" words are skipped.")
+            print("\nThe minute their message came in, and filter placeholders:")
+            print("  [clock_time] a sentence that gives the clock time or the weekday and date of the reader's own message")
+            print("  (your note at 1:54 AM, the points you sent Sunday 8 November): a hard FAIL for every recipient except")
+            print("  team, --chat and --post. A time for a call or a window still to come stays allowed.")
+            print("  [placeholder] a privacy-filter placeholder such as [PERSON_x4ebd] left in the text or the HTML: a hard")
+            print("  FAIL everywhere. Swap the real word back in.")
             print("\nAsks the reader for access (every recipient except team):")
             print("  [access_ask] a sentence asking for access: add <address> as a Viewer, invite me, give me access,")
             print("  grant/share access, sign-in/login for, admin access, add me to, send me the password. Warns by")

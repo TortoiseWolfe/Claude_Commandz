@@ -1,0 +1,441 @@
+"""The lane board is built only from made-up files and a fake tmux."""
+
+import json
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+from lane_board_common import FIXTURES, board_env, fixture_home, project_slug, tmux_calls  # noqa: E402
+import hub_digest as hd  # noqa: E402
+import lane_board  # noqa: E402
+
+
+class LaneBoardTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = fixture_home(self)
+        self.env = mock.patch.dict(os.environ, board_env(self.fx))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for gh_reader in (mock.patch.object(lane_board, "run_egg_issues", return_value=None),
+                          mock.patch.object(lane_board.intake, "run_issue_list", return_value=None)):
+            gh_reader.start()   # no test asks GitHub
+            self.addCleanup(gh_reader.stop)
+        old_home, old_cache = hd.HOME, hd.DECK_CACHE
+        self.addCleanup(lambda: setattr(hd, "HOME", old_home))
+        self.addCleanup(lambda: setattr(hd, "DECK_CACHE", old_cache))
+        hd.HOME = self.fx["home"]
+
+    def lanes(self):
+        return lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True)
+
+    def test_a_stopped_lane_and_a_failed_report_line_are_failed_never_working(self):
+        self.assertEqual(lane_board._group("stopped", "", "", "not yet"), "failed")
+        done_line = "DONE 10 Dec | PRs 122 and 123 merged"
+        self.assertEqual(lane_board._group("stopped", lane_board._line1_word(done_line), "", "written"), "idle")
+        self.assertEqual(lane_board._group("stopped", "QUEUE EMPTY", "", "written"), "idle")
+        self.assertEqual(lane_board._group("stopped", "BLOCKED", "", "written"), "failed")
+        self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "working")  # busy now beats a stale line 1
+        self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
+        self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
+
+    def test_needs_come_from_the_newest_hub_handoff_waiting_list(self):
+        state = self.fx["home"] / ".claude" / "state"
+        old = state / "hub-handoff-old.md"
+        old.write_text("## Waiting on Jonathan, in order\n1. Old fixture item\n")
+        newest = state / "hub-handoff-new.md"
+        newest.write_text(
+            "# Hub hand-off\n"
+            "## Waiting on Jonathan, in order\n"
+            "1. Open the made-up issue https://example.test/issue/1 2. Review [fixture PR](https://github.com/example/repo/pull/2)\n"
+            "3) Ship the third fixture item\n"
+            "## Done\n"
+            "4. Do not include this item\n"
+        )
+        os.utime(old, (self.fx["now"] - 20, self.fx["now"] - 20))
+        os.utime(newest, (self.fx["now"], self.fx["now"]))
+
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 1, "text": "Open the made-up issue https://example.test/issue/1", "url": "https://example.test/issue/1"},
+            {"n": 2, "text": "Review fixture PR", "url": "https://github.com/example/repo/pull/2"},
+            {"n": 3, "text": "Ship the third fixture item"},
+        ])
+
+    def test_only_the_numbered_waiting_items_count_not_the_later_line_or_the_moved_section(self):
+        # 11 Dec 2026: the heading carries a note after its title, a Later: line lists more numbers, and a Moved section follows
+        text = (
+            "# Hub hand-off\n"
+            "## Waiting on Jonathan, in order (cut from 14 to 2 today + 2 later; the rest moved below)\n"
+            "1. First fixture item\n"
+            "   it carries on here\n"
+            "2. Second fixture item\n"
+            "Later: a rules pass (accept picks); 3. a later one, 4. another later one\n"
+            "Monday window: the fixture-lane list\n"
+            "## Moved off his list (owner holds it)\n"
+            "5. A moved item\n"
+            "## Done\n"
+            "6. A done item\n")
+        self.assertEqual(lane_board._parse_needs(text), [
+            {"n": 1, "text": "First fixture item it carries on here"},
+            {"n": 2, "text": "Second fixture item"},
+        ])
+        bold = "**Waiting on Jonathan, in order**\n1. One\n**Moved off his list**\n2. Two\n"
+        self.assertEqual(lane_board._parse_needs(bold), [{"n": 1, "text": "One"}])
+
+    def test_a_hand_off_item_is_matched_to_the_lane_it_names(self):
+        lanes = [
+            {"name": "alpha-prep", "folder": "2026-12-05-alpha-prep", "draft_ids": []},
+            {"name": "beta-mail", "folder": "2026-12-06-beta-mail", "draft_ids": ["r1969659591086847741"]},
+            {"name": "gamma", "folder": "2026-12-06-gamma", "draft_ids": []},
+            {"name": "beta", "folder": "2026-12-06-beta", "draft_ids": []},
+            {"name": "delta", "folder": "2026-12-06-delta", "draft_ids": [],
+             "refs": ["https://example.test/accelerator/apply", "made-up-script-60s.md"]},
+            {"name": "echo", "folder": "2026-12-06-echo", "draft_ids": [], "refs": ["https://example.test/shared"]},
+            {"name": "fox", "folder": "2026-12-06-fox", "draft_ids": [], "refs": ["https://example.test/shared"]},
+            {"name": "older", "folder": "2026-12-06-older", "draft_ids": ["r1111111111111111"]},
+            {"name": "newer", "folder": "2026-12-06-newer", "draft_ids": ["r7766554433221100", "r1111111111111111"]},
+        ]
+        items = [
+            {"n": 1, "text": "Record the video (alpha-prep has the script)"},
+            {"n": 2, "text": "Draft r1969659591086847741: his send word"},
+            {"n": 3, "text": "Decision U (gamma cards.md): production has no form"},
+            {"n": 4, "text": "Read lanes/2026-12-06-beta/report.md first"},
+            {"n": 5, "text": "Pay the made-up bill"},
+            {"n": 6, "text": "Look at beta-mail-old, which is another thing"},
+            {"n": 7, "text": "Record from hub/made-up-script-60s.md and attach at https://example.test/accelerator/apply"},
+            {"n": 8, "text": "Two lanes name https://example.test/shared, so neither is picked"},
+            {"n": 9, "text": "Draft r7766554433221100 (replaces r1111111111111111): his send word"},
+        ]
+        matched = lane_board.match_needs(items, lanes)
+        self.assertEqual([i.get("lane") for i in matched], ["alpha-prep", "beta-mail", "gamma", "beta", None, None, "delta", None, "newer"])
+        self.assertEqual([i["n"] for i in matched], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        refs = lane_board.lane_refs("see hub/notes/made-up-script-60s.md and report.md, lanes/x/cards.md, https://Example.test/a/b.\n",
+                                    "also https://example.test/a/b and notes.md")
+        self.assertEqual(refs, ["https://example.test/a/b", "made-up-script-60s.md"])
+
+    def test_a_ready_lane_that_asks_nothing_is_idle_and_one_that_asks_is_waiting(self):
+        # 11 Dec 2026: a READY lane whose report asked nothing was counted as needing Jonathan
+        folder = self.fx["lanes"] / "2026-12-07-idle-fixture"
+        report, cards = folder / "report.md", folder / "cards.md"
+
+        def row():
+            return next(r for r in lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True) if r["name"] == "idle-fixture")
+
+        report.write_text("READY 9:00 AM | PR 5 merged on green, nothing for anyone\n\n## Proof\n- a link\n## Questions for Jonathan\n- none\n")
+        quiet = row()
+        self.assertEqual((quiet["group"], quiet["asks"]), ("idle", ""))
+        self.assertIn("nothing asked", quiet["idle_why"])
+
+        report.write_text("READY 9:00 AM | PR 5 merged\n\n## Questions for Jonathan\n- Which of the two made-up names?\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "question"))
+
+        report.write_text("READY 9:00 AM | PR 5 merged\n")
+        cards.write_text("# Cards\n## Decision A: ship the made-up form?\nQuestion: yes or no\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "question"))
+        cards.write_text("")
+        self.assertEqual(row()["group"], "idle")
+
+        report.write_text("STEP-FOR-JONATHAN 9:00 AM | open https://example.test/form\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "step"))
+        report.write_text("QUESTION 9:00 AM | which name?\n")
+        self.assertEqual((row()["group"], row()["asks"]), ("waiting", "question"))
+        # a BLOCKED lane that names Jonathan keeps asking him, as before
+        report.write_text("BLOCKED 9:00 AM | (Jonathan to pay the made-up bill)\n")
+        self.assertEqual(row()["group"], "waiting")
+
+    def test_the_lane_rows_carry_the_draft_ids_and_folder_a_hand_off_item_can_name(self):
+        folder = self.fx["lanes"] / "2026-12-07-idle-fixture"
+        (folder / "report.md").write_text("READY 9:00 AM | made-up draft\n- draft r1969659591086847741 is staged\n")
+        row = next(r for r in self.lanes() if r["name"] == "idle-fixture")
+        self.assertEqual(row["draft_ids"], ["r1969659591086847741"])
+        self.assertEqual(row["folder"], "2026-12-07-idle-fixture")
+
+    def test_the_needs_in_the_model_name_their_lane(self):
+        state = self.fx["home"] / ".claude" / "state"
+        (state / "hub-handoff-new.md").write_text(
+            "## Waiting on Jonathan, in order\n1. Open the form from step-fixture\n2. Pay the made-up bill\n")
+        lanes = self.lanes()
+        needs = lane_board.collect_needs(lanes)
+        self.assertEqual([n.get("lane") for n in needs], ["step-fixture", None])
+
+    def test_needs_are_empty_when_there_is_no_hub_handoff(self):
+        self.assertEqual(lane_board.collect_needs(), [])
+
+    def test_the_headline_counts_working_from_the_lanes_it_summarizes(self):
+        # 10 Dec 2026: the headline said "0 working" while two busy lanes sat under waiting and failed
+        rows = [{"group": "waiting", "state": "working"}, {"group": "waiting", "state": "dialog"},
+                {"group": "working", "state": "working"}, {"group": "failed", "state": "stopped"},
+                {"group": "idle", "state": "done"}]
+        self.assertEqual(lane_board.lane_summary(rows),
+                         "Lane board · 2 waiting (1 busy) · 1 failed · 1 working · 1 idle")
+        self.assertEqual(lane_board.lane_summary([{"group": "idle", "state": "done"}]),
+                         "Lane board · 0 waiting · 0 failed · 0 working · 1 idle")
+        # a busy lane with an older BLOCKED line 1 is working, and the headline counts it
+        group = lane_board._group("working", "BLOCKED", "", "written")
+        self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working"}]),
+                         "Lane board · 0 waiting · 0 failed · 1 working · 0 idle")
+
+    def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
+        # This is the stale dispatcher case: the report is the live source of state.
+        self.assertIn("idle-fixture", json.loads(
+            (self.fx["state"] / "openclaw-dispatch.json").read_text())["lanes"])
+        rows = self.lanes()
+        groups = [row["group"] for row in rows]
+        self.assertEqual(groups, sorted(groups, key={"waiting": 0, "failed": 1, "working": 2, "idle": 3}.get))
+        waiting = [row for row in rows if row["group"] == "waiting"]
+        self.assertEqual([row["name"] for row in waiting], ["dialog-fixture", "step-fixture"])
+        self.assertEqual(next(row for row in rows if row["name"] == "dialog-fixture")["state"], "dialog")
+        idle = next(row for row in rows if row["name"] == "idle-fixture")
+        self.assertEqual(idle["group"], "idle")
+        self.assertNotEqual(idle["group"], "failed")
+        exit_lane = next(row for row in rows if row["name"] == "exit-fixture")
+        self.assertEqual(exit_lane["group"], "failed")
+        self.assertEqual(next(row for row in rows if row["name"] == "missing-index-fixture")["state"], "unknown lane")
+
+    def test_newest_report_first_and_waiting_dialog_never_sends_a_key(self):
+        rows = self.lanes()
+        working = [row for row in rows if row["group"] == "waiting"]
+        self.assertGreaterEqual(working[0]["report_time"], working[1]["report_time"])
+        self.assertTrue(any("dialog-fixture" in call for call in tmux_calls(self.fx)))
+        self.assertFalse(any("send-keys" in call for call in tmux_calls(self.fx)))
+
+    def test_context_threshold_later_date_and_lane_card_links(self):
+        row = next(item for item in self.lanes() if item["name"] == "working-fixture")
+        self.assertEqual((row["context_k"], row["recycle_k"]), (91, 120))
+        self.assertFalse(row["context_warning"])
+        self.assertIn("91K of 120K", lane_board._lane_row(row))
+        transcript = (self.fx["home"] / ".claude" / "projects" /
+                      project_slug(self.fx["repo"]) / "fixture-working-fixture.jsonl")
+        entry = json.loads(transcript.read_text())
+        entry["message"]["usage"]["cache_read_input_tokens"] = 95_000
+        transcript.write_text(json.dumps(entry) + "\n")
+        near_limit = next(item for item in self.lanes() if item["name"] == "working-fixture")
+        self.assertEqual(near_limit["context_k"], 96)
+        self.assertTrue(near_limit["context_warning"])
+        self.assertIn(2404, row["cards"])
+        report = self.fx["lanes"] / "2026-12-07-idle-fixture" / "report.md"
+        report.write_text("DONE by Wed 9 Dec | card 2405\n")
+        rows = lane_board.collect_lanes(now_ts=self.fx["now"], cache={}, full=True)
+        self.assertTrue(next(item for item in rows if item["name"] == "idle-fixture")["later_date_flag"])
+        missing = next(item for item in rows if item["name"] == "missing-index-fixture")
+        self.assertEqual(missing["state"], "unknown lane")
+
+    def test_lane_markup_is_inert_in_the_rendered_page(self):
+        model = {"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"], "machine": "fixture",
+                 "summary": "fixture", "lanes": [{"name": "safe", "group": "idle", "state": "idle",
+                 "repo": "fixture", "report_line1": '<script>alert("x")</script>', "report_time": self.fx["now"],
+                 "report_verdict": "written", "model": "sonnet", "engine": "claude", "context_k": None,
+                 "recycle_k": None, "context_warning": False, "cards": [], "later_date_flag": False,
+                 "waits_on": ""}], "gauges": {}, "cards": [], "problems": []}
+        page = lane_board.render_html(model)
+        self.assertNotIn('<script>alert("x")</script>', page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("\\u003cscript", page)
+        self.assertIn('http-equiv="Content-Security-Policy"', page)
+        self.assertIn('http-equiv="refresh" content="60"', page)
+
+    def test_gauge_ages_limits_disagreement_reset_and_missing_values(self):
+        gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data={
+            "hub": {"usd": 0}, "lanes": [], "total": 0, "ingested_at": self.fx["now"] - 30,
+        })
+        week = gauges["week"]
+        self.assertEqual(week["headline"]["age_limit_s"], 1800)
+        self.assertEqual(week["crosschecks"][0]["age_limit_s"], 26 * 3600)
+        self.assertEqual(week["crosschecks"][1]["age_limit_s"], 90 * 60)
+        self.assertTrue(week["disagree"])
+        self.assertEqual(week["burn_per_day"], 8.5)
+        self.assertEqual(week["projected"], 95.1)
+        self.assertEqual(week["reset_at"], datetime(2026, 12, 9, 11, 0,
+                         tzinfo=ZoneInfo("America/New_York")).timestamp())
+        self.assertGreaterEqual(week["days_left"], 1)
+        self.assertEqual(gauges["spend"]["lanes"], [])
+        self.assertEqual(gauges["spend"]["no_spend"], True)
+
+        statusline = self.fx["home"] / ".config/ledger/statusline-rate-limits.json"
+        statusline.write_text("{half")
+        calibration = self.fx["home"] / ".config/ledger/limit-calibration.json"
+        calibration.unlink()
+        estimate = self.fx["state"] / "hub-digest-budget.txt"
+        estimate.unlink()
+        missing = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data=None)
+        self.assertIsNone(missing["week"]["headline"]["percent"])
+        self.assertIsNone(missing["week"]["crosschecks"][0]["percent"])
+        self.assertIsNone(missing["week"]["crosschecks"][1]["percent"])
+        self.assertIsNone(missing["spend"]["hub_usd"])
+
+    def test_stale_readings_and_every_rendered_age_has_an_epoch(self):
+        statusline = self.fx["home"] / ".config/ledger/statusline-rate-limits.json"
+        statusline.write_text(json.dumps({"seven_day": {"used_percentage": 73.5},
+                                           "saved_at": "2026-12-07T10:00:00Z"}))
+        gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=True, spend_data={
+            "hub": {"usd": 3.0}, "lanes": [], "total": 3, "ingested_at": self.fx["now"] - 20,
+        })
+        self.assertTrue(gauges["week"]["headline"]["stale"])
+        gauges["console"] = {"status_word": "FAIL", "as_of": self.fx["now"] - 37 * 3600, "stale": True}
+        model = {"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"], "machine": "fixture",
+                 "summary": "fixture", "lanes": [], "gauges": gauges, "cards": [], "problems": []}
+        page = lane_board.render_html(model)
+        self.assertIn('class="stale">Console check: FAIL STALE', page)
+        self.assertRegex(page, r'class="age"[^>]*data-t="\d+(?:\.\d+)?"')
+        self.assertNotRegex(page, r'class="age"(?![^>]*data-t=)')
+        script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)
+        self.assertIn("textContent", script)
+        self.assertNotIn("innerHTML", script)
+        self.assertIn("<=600", script)
+        self.assertIn('id="stopped"', page)
+
+    def test_cards_keep_cache_punch_state_and_link_to_lanes(self):
+        lanes = self.lanes()
+        cards, problems = lane_board.collect_cards(now_ts=self.fx["now"], lanes=lanes, cache={})
+        self.assertEqual(problems, [])
+        first = next(card for card in cards if card["id"] == 2401)
+        self.assertEqual(first["punch"][0]["owner"], "Ours")
+        self.assertTrue(first["punch"][0]["done"])
+        self.assertIn("dialog-fixture", first["lanes"])
+        self.assertIn(2401, next(row for row in lanes if row["name"] == "dialog-fixture")["cards"])
+        self.assertEqual(next(card for card in cards if card["id"] == 2402)["punch"], [])
+
+    def test_cache_missing_punch_is_never_claimed_to_be_empty(self):
+        cache_path = self.fx["state"] / "deck-cards-cache.json"
+        data = json.loads(cache_path.read_text())
+        data["2"]["meta"]["2401"].pop("punch")
+        cache_path.write_text(json.dumps(data))
+        cards, _ = lane_board.collect_cards(now_ts=self.fx["now"], lanes=[], cache={})
+        self.assertIsNone(next(card for card in cards if card["id"] == 2401)["punch"])
+
+    def test_cards_link_both_ways_and_escape_member_text(self):
+        card = {"board": 2, "id": 2401, "title": '<svg onload="bad()">', "stack": "Doing",
+                "changed": "2026-12-06", "read_at": self.fx["now"], "lanes": ["dialog-fixture"],
+                "punch": [{"owner": "Ours", "text": '</script><b>unsafe</b>', "done": False},
+                          {"owner": '<img src=x>', "text": "unsafe owner fixture", "done": False}]}
+        lane = {"name": "dialog-fixture", "group": "waiting", "state": "dialog", "repo": "fixture",
+                "report_line1": "QUESTION fixture", "report_time": self.fx["now"], "report_verdict": "written",
+                "model": "fixture-model", "engine": "claude", "context_k": None, "recycle_k": None,
+                "context_warning": False, "cards": [2401], "later_date_flag": False, "waits_on": "jonathan"}
+        page = lane_board.render_html({"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"],
+                                       "machine": "fixture", "lanes": [lane], "gauges": {}, "cards": [card],
+                                       "problems": []})
+        self.assertIn('href="#card-2-2401"', page)
+        self.assertIn('href="#lane-dialog-fixture"', page)
+        self.assertIn('id="needs-card-2-2401"', page)
+        self.assertNotIn('<svg onload="bad()">', page)
+        self.assertNotIn("</script><b>unsafe</b>", page)
+        self.assertIn("&lt;svg", page)
+        self.assertIn("&lt;/script&gt;", page)
+
+    def test_stale_deck_cache_keeps_cards_and_reports_the_failure(self):
+        cache_path = self.fx["state"] / "deck-cards-cache.json"
+        data = json.loads(cache_path.read_text())
+        data["2"]["t"] = self.fx["now"] - 7200
+        cache_path.write_text(json.dumps(data))
+        board_cache = {}
+        cards, problems = lane_board.collect_cards(now_ts=self.fx["now"], lanes=[], cache=board_cache)
+        self.assertIn(2401, [card["id"] for card in cards])
+        self.assertLess(next(card for card in cards if card["id"] == 2401)["read_at"], self.fx["now"])
+        self.assertTrue(any("Deck read failed" in problem for problem in problems))
+        cached_cards, cached_problems = lane_board.collect_cards(
+            now_ts=self.fx["now"] + 30, lanes=[], cache=board_cache)
+        self.assertIn(2401, [card["id"] for card in cached_cards])
+        self.assertTrue(any("Deck read failed" in problem for problem in cached_problems))
+        page = lane_board.render_html({"schema": 1, "checked_at": self.fx["now"], "lanes": [],
+                                       "gauges": {}, "cards": cached_cards, "problems": cached_problems})
+        self.assertIn("Deck read failed", page)
+
+    def test_deck_refresh_resets_only_requested_board_and_ticks(self):
+        cache_path = self.fx["state"] / "deck-cards-cache.json"
+        original = json.loads(cache_path.read_text())
+        with (mock.patch.object(hd, "DECK_CACHE", cache_path),
+              mock.patch.object(hd, "deck_cards", return_value=({2: [2401]}, [])) as deck_cards,
+              mock.patch.object(lane_board, "tick", return_value=0) as tick):
+            self.assertEqual(lane_board.deck_refresh([2]), 0)
+        updated = json.loads(cache_path.read_text())
+        self.assertEqual(updated["2"]["t"], 0)
+        for board in ("8", "11", "12"):
+            self.assertEqual(updated[board]["t"], original[board]["t"])
+        refresh_calls = [call for call in deck_cards.call_args_list if not call.kwargs.get("cache_only")]
+        self.assertEqual(len(refresh_calls), 1)
+        self.assertEqual(refresh_calls[0].kwargs["board_ids"], [2])
+        tick.assert_called_once_with(force=True)
+
+    def test_no_reading_is_not_zero_and_stale_budget_is_parsed_without_refresh(self):
+        estimate = self.fx["state"] / "hub-digest-budget.txt"
+        estimate.write_text("STALE (written 10:00 AM): Week resets Wed 2026-12-09 11:00 AM EST: used 74.2%, "
+                            "burn 8.5% per day, projected 95.1% (24 h rate)\n")
+        os.utime(estimate, (self.fx["now"] - 91 * 60, self.fx["now"] - 91 * 60))
+        with mock.patch.object(lane_board, "run_spend", return_value=None):
+            gauges = lane_board.collect_gauges(now_ts=self.fx["now"], cache={}, full=False, spend_data=None)
+        self.assertTrue(gauges["week"]["crosschecks"][1]["stale"])
+        self.assertEqual(gauges["week"]["projected"], 95.1)
+        self.assertIsNone(gauges["spend"]["hub_usd"])
+
+    def test_spend_reader_reuses_lane_spend_without_ingest_except_for_full_builds(self):
+        response = mock.Mock(returncode=0, stdout='{"hub":{"usd":1},"lanes":[],"total":1}')
+        with mock.patch.object(lane_board.subprocess, "run", return_value=response) as run:
+            self.assertEqual(lane_board.run_spend(full=False)["total"], 1)
+            self.assertIn("--no-ingest", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], 20)
+            lane_board.run_spend(full=True)
+            self.assertNotIn("--no-ingest", run.call_args.args[0])
+
+    def _add_windowless_lane(self, name, report_line, age_days=0):
+        """An index row for a Claude lane that has no tmux window at all."""
+        folder = self.fx["lanes"] / f"2026-12-07-{name}"
+        folder.mkdir()
+        (folder / "prompt.md").write_text("Work on a made-up card\n")
+        report = folder / "report.md"
+        report.write_text(report_line + "\n")
+        stamp = self.fx["now"] - age_days * 86400
+        os.utime(report, (stamp, stamp))
+        row = ["2026-12-07", name, str(self.fx["repo"]), "sonnet", "subscription", str(folder / "prompt.md"),
+               str(report), "-", str(self.fx["now"] - 3600), "high", "off", "120", "-", "-", "-"]
+        index = self.fx["lanes"] / "index.tsv"
+        index.write_text(index.read_text() + "\t".join(row) + "\n")
+
+    def test_a_blocked_lane_with_no_window_is_on_the_board_as_failed_and_other_windowless_lanes_stay_off(self):
+        # 11 Dec 2026: coop-deck-weekly-1208 and coop-stalled were BLOCKED, had no tmux window and were missing from the board
+        self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | made-up thing it waits for")
+        self._add_windowless_lane("nowin-done", "DONE 9:00 AM | made-up")
+        self._add_windowless_lane("nowin-old", "BLOCKED 9:00 AM | made-up", age_days=9)
+        rows = {r["name"]: r for r in self.lanes()}
+        self.assertIn("nowin-blocked", rows)
+        self.assertEqual((rows["nowin-blocked"]["state"], rows["nowin-blocked"]["group"]), ("no window", "failed"))
+        self.assertTrue(rows["nowin-blocked"]["report_line1"].startswith("BLOCKED"))
+        self.assertNotIn("nowin-done", rows, "a finished lane with no window is history, not on the board")
+        self.assertNotIn("nowin-old", rows, "a BLOCKED line over 7 days old is history")
+
+    def test_a_tick_puts_the_new_model_where_the_page_reads_it(self):
+        # 11 Dec 2026: the page showed a 2:16 PM BLOCKED for a lane whose report said QUEUE EMPTY from 2:36 PM, because only the
+        # 5-minute task copied the model into web/ and a report-change tick wrote it nowhere the page looks
+        out = self.fx["state"] / "lane-board"
+        web = out / "web"
+        web.mkdir(parents=True)
+        (web / "model.json").write_text("{}")
+        lane_board.tick(out, full=True, now=self.fx["now"])
+        self.assertEqual((web / "model.json").read_text(), (out / "model.json").read_text())
+        self.assertEqual(oct((web / "model.json").stat().st_mode & 0o777), "0o644")
+        self.assertEqual([p.name for p in web.iterdir()], ["model.json"], "no temp file is left behind")
+        # no web/ folder: nothing is created for the page
+        other = self.fx["root"] / "elsewhere"
+        lane_board.tick(other, full=True, now=self.fx["now"])
+        self.assertFalse((other / "web").exists())
+
+    def test_page_script_and_fixtures_contain_no_private_identifiers_or_tokens(self):
+        files = [SCRIPTS / "lane_board.py", HERE / "test_lane_board.py",
+                 HERE / "test_lane_board_flow.py", HERE / "lane_board_common.py"]
+        files.extend(sorted((HERE / "fixtures" / "lane_board").glob("*")))
+        source = "\n".join(path.read_text(encoding="utf-8") for path in files if path.is_file())
+        self.assertNotRegex(source, r"(?i)\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b")
+        self.assertNotIn("/" + "repos" + "/", source)
+        self.assertNotRegex(source, r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|sk-[a-z0-9]{20,}|bearer\s+\S+)")
+
+
+if __name__ == "__main__":
+    unittest.main()

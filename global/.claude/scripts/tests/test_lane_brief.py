@@ -9,9 +9,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
@@ -200,6 +202,20 @@ class LaneBrief(unittest.TestCase):
         self.pane("alpha", screen="  API Error: 529 overloaded\n")
         self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
 
+    def test_a_live_turn_beats_older_error_text_on_the_pane(self):
+        self.lane("alpha")
+        old_error = "  API Error: an image in the conversation could not be processed\n"
+        live = "✢ Puzzling… (2m 46s · ↓ 16.0k tokens · thinking with high effort)\n❯ \n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n"
+        # the error is older, higher on the screen: the turn running now is working
+        self.pane("alpha", screen=old_error + live)
+        self.assertIn("lane alpha: working", self.run_brief("alpha").stdout)
+        # the error is the last word and nothing is running: still error
+        self.pane("alpha", screen=live.replace("esc to interrupt", "shift+tab") + old_error)
+        self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
+        # a spinner line left on screen with no running-turn footer, then an error: still error
+        self.pane("alpha", screen="✢ Puzzling… (2m 46s)\n" + old_error + "❯ \n")
+        self.assertIn("lane alpha: error", self.run_brief("alpha").stdout)
+
     def test_a_report_after_which_the_lane_got_input_is_stale(self):
         later = {"type": "user", "timestamp": iso(self.report_ts + 600), "message": {"role": "user", "content": "one more thing"}}
         self.lane("alpha", transcript=[later])
@@ -324,6 +340,22 @@ class LaneBrief(unittest.TestCase):
         self.assertIn("quota: codex not blocked (last block ended", out)  # a block that has passed
         self.assertIn("state: working", out)
 
+    def test_a_headless_lane_with_a_quiet_log_and_no_process_is_stopped_not_working(self):
+        old = time.time() - 3 * 3600
+        folder = self.lane("quiet", billing="copilot", sid="-", out_log="starting\nthinking\n")
+        os.utime(folder / "out.log", (old, old))
+        out = self.run_brief("quiet").stdout
+        self.assertIn("lane quiet: headless copilot lane, stopped", out)
+        # a process that still holds the log open is alive however quiet it is
+        with open(folder / "out.log", "a"):
+            self.assertIn("headless copilot lane, working", self.run_brief("quiet").stdout)
+        # a fresh log is working with no process check needed; an exit line is done whatever the age
+        fresh = self.lane("fresh", billing="copilot", sid="-", out_log="thinking\n")
+        self.assertIn("headless copilot lane, working", self.run_brief("fresh").stdout)
+        gone = self.lane("gone", billing="copilot", sid="-", out_log="all done\nexit 0\n")
+        os.utime(gone / "out.log", (old, old))
+        self.assertIn("headless copilot lane, done", self.run_brief("gone").stdout)
+
     def test_unknown_lane_exits_2(self):
         self.lane("alpha")
         r = self.run_brief("alhpa")
@@ -397,12 +429,41 @@ class LaneBrief(unittest.TestCase):
         self.assertIn("lane alpha: headless claude lane, done", out)
         self.assertEqual(self.tmux_calls(), [])
 
+    def test_a_leftover_out_log_does_not_make_a_subscription_lane_headless(self):
+        # 10 Dec 2026: a lane restarted after an opencode run kept that run's out.log and the board read it as "stopped"
+        old = self.report_ts - 7200
+        folder = self.lane("alpha", billing="subscription", out_log="partial\nexit 75\n")
+        os.utime(folder / "out.log", (old, old))
+        self.pane("alpha", screen="  working\n✻ Cooking… (12s · esc to interrupt)\n")
+        out = self.run_brief("alpha").stdout
+        self.assertNotIn("headless", out)
+        self.assertNotIn("stopped", out)
+        self.assertTrue(self.tmux_calls())
+
     def test_text_output_uses_the_12_hour_clock(self):
         self.lane("alpha", handoff="Done: a\nNext: b\n")
         self.pane("alpha", screen="  ok\n")
         out = self.run_brief("alpha").stdout
         for t in re.findall(r"\b\d{1,2}:\d{2}\b(?: [AP]M)?", out.split("screen, last")[0]):
             self.assertRegex(t, r"^\d{1,2}:\d{2} [AP]M$")
+
+    def test_light_brief_keeps_lane_facts_and_captures_the_screen_once(self):
+        self.lane("alpha", ctx_k=91, recycle="120")
+        self.pane("alpha", screen="  Working\n✻ Thinking… (12s)\n")
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "FAKE_TMUX": str(self.tmx), "LANE_SH": str(self.bin / "lane.sh"),
+               "AFA_ENGINES_AVAILABLE": "*"}
+        with mock.patch.dict(os.environ, env):
+            normal = lane_brief.brief("alpha", now=self.report_ts)
+            normal_calls = self.tmux_calls()
+            (self.tmx / "calls.log").write_text("")
+            light = lane_brief.brief("alpha", now=self.report_ts, light=True)
+        light_calls = self.tmux_calls()
+        for key in ("status", "dialog", "report", "context_k", "recycle_k"):
+            self.assertEqual(light[key], normal[key], key)
+        self.assertEqual(sum(call.startswith("capture-pane ") for call in light_calls), 1)
+        self.assertGreater(sum(call.startswith("capture-pane ") for call in normal_calls), 1)
+        self.assertEqual(light["tail"], None)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the sender-"we" check. Run: python3 test_email_voice_check.py"""
-import sys, unittest
+import re, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import email_voice_check as v
@@ -1356,6 +1356,83 @@ class TooProper(unittest.TestCase):
                                '--reader-elsewhere'], capture_output=True, text=True)
         self.assertNotIn('time zone next to a clock time', out2.stdout)
         self.assertIn('names the medium inside the medium', out2.stdout)
+
+
+class ClockTimeAndPlaceholders(unittest.TestCase):
+    def house(self, text, **kw):
+        res = v.detect_llm_signals(text, strict=True, recipient=kw.pop('recipient', 'gail'), **kw)
+        return [c for c, _ in res['house']], res
+
+    def test_time_of_their_message_fails(self):
+        for t in ("Thanks for your note at 1:54 AM, I read it twice.",
+                  "Your message from Sunday 8 November covered three things.",
+                  "The points you sent at 13:15 are all done.",
+                  "About your email of Sunday, November 8: it is fixed."):
+            cats, _ = self.house(t)
+            self.assertIn('clock_time', cats, t)
+
+    def test_future_times_and_other_sentences_pass(self):
+        for t in ("Can we talk Thursday at 10 AM about the call?",
+                  "The deploy window is 9:30 PM tonight.",
+                  "Thanks for your note. The call is at 3 PM.",
+                  "> your note at 1:54 AM\nDone, it is fixed.",
+                  'You said "your note at 1:54 AM" earlier. It is fixed.'):
+            cats, _ = self.house(t)
+            self.assertNotIn('clock_time', cats, t)
+
+    def test_team_and_chat_are_exempt(self):
+        t = "Thanks for your note at 1:54 AM."
+        self.assertNotIn('clock_time', self.house(t, recipient='team')[0])
+        self.assertNotIn('clock_time', [c for c, _ in v.detect_llm_signals(t, strict=True, chat=True)['house']])
+
+    def test_placeholder_in_text_fails_everywhere(self):
+        t = "Apparently, [PERSON_x4ebd] deleted y'all as attendees."
+        for kw in ({}, {'recipient': 'team'}, {'chat': True}):
+            cats, res = self.house(t, **kw)
+            self.assertIn('placeholder', cats, kw)
+            self.assertEqual(res['verdict'], 'FAIL')
+
+    def test_placeholder_in_html_fails(self):
+        cats, _ = self.house("Fine words.", html="<p>Ask [EMAIL_ADDRESS_9f3a2b] soon.</p>")
+        self.assertIn('placeholder', cats)
+
+    def test_ordinary_brackets_pass(self):
+        cats, _ = self.house("See [1] and [note] and [TODO] for the rest.")
+        self.assertNotIn('placeholder', cats)
+
+
+class GregFormattingFloor(unittest.TestCase):
+    """Issue 17: a letter to Greg of 40+ words needs a real heading and a real list, and no list inside an <ol> item."""
+    PLAIN = ("<p>" + " ".join(["Thanks"] * 20) + "</p><p>" + " ".join(["Which"] * 30) + "</p>")
+
+    def cats(self, html, text=None):
+        return [c for c, _ in v.house_rule_matches(text if text is not None else re.sub(r'<[^>]+>', ' ', html), recipient='greg', html=html)]
+
+    def test_a_short_plain_letter_with_no_formatting_fails_at_forty_words(self):
+        self.assertIn('format_floor', self.cats(self.PLAIN))
+
+    def test_a_very_short_letter_is_left_alone(self):
+        self.assertNotIn('format_floor', self.cats("<p>Thanks, done.</p>"))
+
+    def test_a_heading_and_a_flat_list_pass(self):
+        html = ("<h2>New time</h2><p>" + " ".join(["Pick"] * 45) + "</p><ul><li><b>Tue 3 PM</b></li><li><b>Wed 4 PM</b></li></ul>")
+        cats = self.cats(html)
+        self.assertNotIn('format_floor', cats)
+        self.assertNotIn('format_nested_list', cats)
+
+    def test_a_list_with_no_heading_still_fails(self):
+        html = "<p>" + " ".join(["Pick"] * 45) + "</p><ul><li>Tue</li></ul>"
+        self.assertIn('format_floor', self.cats(html))
+
+    def test_a_list_nested_inside_a_numbered_question_fails(self):
+        html = ("<h2>Time</h2><ol><li>When can you meet?<ul><li>Tue 3 PM</li><li>Wed 4 PM</li></ul></li></ol>")
+        self.assertIn('format_nested_list', self.cats(html))
+        flat = "<h2>Time</h2><ol><li>When can you meet?</li></ol><ul><li>Tue 3 PM</li></ul>"
+        self.assertNotIn('format_nested_list', self.cats(flat))
+
+    def test_other_recipients_have_no_floor(self):
+        res = v.house_rule_matches(re.sub(r'<[^>]+>', ' ', self.PLAIN), recipient='team', html=self.PLAIN)
+        self.assertNotIn('format_floor', [c for c, _ in res])
 
 
 if __name__ == '__main__':
