@@ -121,6 +121,8 @@ function classify(row) {
     if (nextData[row.name] && nextData[row.name].who === "the hub") return ["blocked", ""];
     return ["ready", ""];
   }
+  // a READY lane whose report and cards ask nothing of him (the board builder says so) is idle, with that as the reason
+  if (row.idle_why) return ["idle", row.idle_why];
   if (word === "DONE" || word === "QUEUE EMPTY" || row.state === "done") return ["done", ""];
   return ["idle", "no live window and no finished report"];
 }
@@ -193,7 +195,7 @@ function linkRow(about) {
   return p.childNodes.length ? p : null;
 }
 
-function tile(row, state) {
+function tile(row, state, asked) {
   const t = el("article", "tile s-" + state);
   t.dataset.key = row.name;
   t.tabIndex = 0;
@@ -207,6 +209,8 @@ function tile(row, state) {
   else nameEl.textContent = row.name;
   top.append(nameEl, el("span", "badge", LABELS[state]));
   t.append(top, el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
+  // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
+  for (const item of asked || []) t.append(askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
   const links = linkRow(about);
   const step = state === "ready" || /^STEP-FOR-JONATHAN/.test(row.report_line1 || "");
@@ -258,7 +262,22 @@ function tile(row, state) {
   return t;
 }
 
-function handoffNeedNode(item) {
+// One hub hand-off item as a line on a lane's card: its number and its words, linked when it carries a link.
+function askLine(item) {
+  const line = el("div", "line ask-line");
+  line.append(el("b", null, "Hub hand-off #" + String(item.n) + ": "));
+  const link = safeLink(item.url);
+  if (link) {
+    const a = el("a", null, item.text || "");
+    a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
+    line.append(a);
+  } else {
+    line.append(document.createTextNode(item.text || ""));
+  }
+  return line;
+}
+
+function handoffNeedNode(item, lane) {
   const t = el("article", "tile s-need need-handoff");
   t.dataset.key = "handoff:" + String(item.n);
   t.tabIndex = 0;
@@ -274,6 +293,9 @@ function handoffNeedNode(item) {
     line.textContent = item.text || "";
   }
   t.append(top, line);
+  // an item that names a lane which is not itself waiting on him carries that lane's links, so he can act from this card
+  const links = lane ? linkRow(aboutFor(lane)) : null;
+  if (links) t.append(links);
   setTip(t, item.tip || item.text);
   return t;
 }
@@ -852,7 +874,22 @@ function render(model) {
   const hisBlocked = by.blocked.filter(([r]) => reusable(r) && nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
   const handoffNeeds = Array.isArray(model.needs) ? model.needs : [];
-  const needCards = wanted.map(([row, state]) => tile(row, state)).concat(handoffNeeds.map(handoffNeedNode));
+  // One ask is one card: a hand-off item that names a lane already waiting on him rides on that lane's card (two items on one lane
+  // share it); an item for any other lane keeps its own card with that lane's links; an item that names no lane stands alone.
+  const wantedNames = new Set(wanted.map(([row]) => row.name));
+  const laneByName = new Map((model.lanes || []).map(r => [r.name, r]));
+  const onLane = new Map();
+  const alone = [];
+  for (const item of handoffNeeds) {
+    if (item.lane && wantedNames.has(item.lane)) {
+      if (!onLane.has(item.lane)) onLane.set(item.lane, []);
+      onLane.get(item.lane).push(item);
+    } else {
+      alone.push(item);
+    }
+  }
+  const needCards = wanted.map(([row, state]) => tile(row, state, onLane.get(row.name)))
+    .concat(alone.map(item => handoffNeedNode(item, item.lane ? laneByName.get(item.lane) : null)));
   renderIntake(model);
   reconcile(document.getElementById("gauges"), gauges(model, by.working.length, needCards.length));
   sweepNeedles();

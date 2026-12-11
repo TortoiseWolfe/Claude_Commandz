@@ -20,7 +20,7 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 
 ## Need
 
-`{n, text, url?}` from the section headed `Waiting on Jonathan, in order`. One numbered line may contain several numbered items. `url` is present when the item contains an HTTPS address.
+`{n, text, url?, lane?}` from the section whose heading starts `Waiting on Jonathan, in order` (a note after the title is allowed). One numbered line may contain several numbered items. `url` is present when the item contains an HTTPS address. Counting stops at the next heading and at a line starting `Moved off his list`; a `Later:` line and anything under it is not an item. `lane` is the name of the lane the item names, matched by the lane's Gmail draft id, its folder name, or its name as a whole word (longest name first); absent when the item names no lane. The page draws a lane that waits on Jonathan and the hand-off items that name it as one card, so one ask is one count.
 
 ## Lane
 
@@ -39,9 +39,12 @@ All times are epoch seconds in the model and are formatted in the browser or in 
 | `later_date_flag` | bool | `hub_digest.later_date` (3) |
 | `context_k`, `recycle_k` | number or null | (4) |
 | `cards` | int[] | `card_numbers` (6) |
+| `asks` | `step`, `question`, `blocked`, empty | line 1 STEP-FOR-JONATHAN, or QUESTION or an open question in `report.md` or `cards.md` (a heading "Question(s) for Jonathan" or "Open question(s)" with something under it other than none, or a line starting `Question:`), or BLOCKED naming Jonathan |
+| `folder`, `draft_ids` | string, string[] | the lane folder's name; the Gmail draft ids (`r` and digits) its report and cards.md name; used to match hand-off items |
+| `idle_why` | string, optional | `nothing asked of Jonathan` on a READY lane with no `asks` |
 | `fingerprint` | string | the cache key; not rendered |
 
-**Group rule** (first match wins): `dialog` state, or `line1_word` of STEP-FOR-JONATHAN or QUESTION, or `waits_on` equal to
+**Group rule** (first match wins): a `dialog` state → `waiting`; a READY line 1 with `asks` empty → `working` if busy, else `idle` (READY alone says the work is finished, not that he must act); otherwise `line1_word` of STEP-FOR-JONATHAN or QUESTION, or `waits_on` equal to
 `jonathan` → `waiting`; a `working` state → `working`; a stopped state with line 1 starting DONE or QUEUE EMPTY → `idle`; `error`, a stopped state without either finished line, `exitN` with N not 0, `no window` with no report, or a `BLOCKED` word → `failed`; everything else → `idle`. A report written after any failure still wins because `brief` reads it live.
 
 ## Gauges

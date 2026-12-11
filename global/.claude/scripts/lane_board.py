@@ -149,8 +149,14 @@ def _line1_word(line):
     return lb.line1_reading(line or "")[0]
 
 
-def _group(state, line1_word, waits_on, report_verdict):
-    if state == "dialog" or line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
+def _group(state, line1_word, waits_on, report_verdict, asks=None):
+    """asks is what the lane's own files ask of Jonathan ('' for nothing, 'step', 'question', 'blocked'); None means not read.
+    A READY lane counts as waiting on him only when asks says so: READY alone says the work is finished, not that he must act."""
+    if state == "dialog":
+        return "waiting"
+    if line1_word == "READY" and asks is not None and not asks:
+        return "working" if state == "working" else "idle"
+    if line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
         return "waiting"
     # a lane whose window is busy right now is working: an older BLOCKED or FAILED on line 1 is stale until the lane writes a new one
     if state == "working":
@@ -173,7 +179,14 @@ NEEDS_URL = re.compile(r"https://[^\s<>\"')\]]+")
 def _needs_heading(line):
     text = NEEDS_HEADING.sub("", line, count=1).strip()
     text = re.sub(r"[*_`]", "", text).strip().rstrip(":").strip()
-    return text.casefold() == "waiting on jonathan, in order"
+    return text.casefold().startswith("waiting on jonathan, in order")
+
+
+def _ends_needs(line):
+    """True at the next heading, or at a bold or plain line that opens the Moved-off-his-list part, so nothing under it is counted."""
+    if NEEDS_HEADING.match(line):
+        return True
+    return bool(re.match(r"\s*[*_`]*moved off his list\b", line, re.I))
 
 
 def _need_entry(number, raw_text):
@@ -214,8 +227,11 @@ def _parse_needs(text):
         current_number, current_parts = None, []
 
     for line in lines[start:]:
-        if NEEDS_HEADING.match(line):
+        if _ends_needs(line):
             break
+        if re.match(r"\s*[*_`]*later\b[^:\n]{0,40}:", line, re.I):
+            flush()   # the Later: line lists work that is not his yet; its numbers and any lines after it are not items
+            continue
         matches = list(NEEDS_NUMBER.finditer(line))
         if matches:
             for i, match in enumerate(matches):
@@ -229,14 +245,106 @@ def _parse_needs(text):
     return items
 
 
-def collect_needs():
-    """Read the ordered Jonathan list from the newest local hub hand-off, or return an empty list."""
+# What a lane's own files may ask of Jonathan. Convention (11 Dec 2026): line 1 STEP-FOR-JONATHAN or QUESTION, or an open question in
+# report.md or cards.md: a heading "Question(s) for Jonathan" / "Open question(s)" with something under it, or a line that opens
+# "Question:" / "Question for Jonathan:" with text after it. "none", "n/a" and a struck-through or answered question are not open.
+QUESTION_HEADING = re.compile(r"^\s{0,3}#{1,6}\s*[*_`]*(?:open\s+)?questions?(?:\s+(?:for|to)\s+jonathan)?[*_`]*\s*:?\s*$", re.I)
+QUESTION_LINE = re.compile(r"^\s*(?:[-*]\s+)?[*_`]*(?:open\s+)?question(?:\s+(?:for|to)\s+jonathan)?[*_`]*\s*:\s*[*_`]*(.+)$", re.I)
+NOTHING_ASKED = re.compile(r"^[\s\-*_`>]*(?:none|n/?a|nothing|no\s+(?:open\s+)?questions?|no\b)[\s.!)\]*_`]*$", re.I)
+CLOSED_QUESTION = re.compile(r"~~|\(\s*(?:answered|closed|resolved)\b|\b(?:answered|resolved)\s*[:.)]", re.I)
+DRAFT_ID = re.compile(r"\br\d{10,}\b")
+READ_LIMIT = 200_000
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read(READ_LIMIT)
+    except (OSError, TypeError):
+        return ""
+
+
+def _open_question(text):
+    """True when text holds a question put to Jonathan that is still open."""
+    lines = (text or "").splitlines()
+    under_heading = False
+    for line in lines:
+        if NEEDS_HEADING.match(line):
+            under_heading = bool(QUESTION_HEADING.match(line))
+            continue
+        if not line.strip():
+            continue
+        if CLOSED_QUESTION.search(line):
+            continue
+        if under_heading and not NOTHING_ASKED.match(line):
+            return True
+        found = QUESTION_LINE.match(line)
+        if found and not NOTHING_ASKED.match(found.group(1)):
+            return True
+    return False
+
+
+def lane_asks(word, waits_on, report_text, cards_text):
+    """What a lane asks of Jonathan, read from its line 1 word and its two files: 'step', 'question', 'blocked' or ''."""
+    if word == "STEP-FOR-JONATHAN":
+        return "step"
+    if word == "QUESTION" or _open_question(report_text) or _open_question(cards_text):
+        return "question"
+    if waits_on == "jonathan" and word != "READY":
+        return "blocked"
+    return ""
+
+
+def lane_draft_ids(*texts):
+    """The Gmail draft ids (r followed by digits) a lane's files name; only the ids, never the text around them."""
+    found = []
+    for text in texts:
+        for match in DRAFT_ID.findall(text or ""):
+            if match not in found:
+                found.append(match)
+    return found
+
+
+def match_needs(items, lanes):
+    """Give each hand-off item the lane it names, as item['lane'], when it does: by the lane's draft id, its folder name, or its name
+    as a whole word (a longer name wins; beta-mail-old is not beta). An item that names no lane is left as it was."""
+    matched = []
+    for item in items:
+        text = item.get("text") or ""
+        item = dict(item)
+        hit = None
+        for lane in lanes:
+            if any(draft and draft in text for draft in lane.get("draft_ids") or []):
+                hit = lane
+                break
+        if hit is None:
+            for lane in sorted(lanes, key=lambda l: -len(l.get("folder") or "")):
+                folder = lane.get("folder") or ""
+                if folder and re.search(r"(?<![\w-])" + re.escape(folder) + r"(?![\w-])", text):
+                    hit = lane
+                    break
+        if hit is None:
+            for lane in sorted(lanes, key=lambda l: -len(l.get("name") or "")):
+                name = lane.get("name") or ""
+                if name and re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text, re.I):
+                    hit = lane
+                    break
+        if hit is not None:
+            item["lane"] = hit["name"]
+        matched.append(item)
+    return matched
+
+
+def collect_needs(lanes=None):
+    """Read the ordered Jonathan list from the newest local hub hand-off, or return an empty list.
+    Given the lane rows, each item that names a lane (see match_needs) carries it, so the page draws one card for the ask."""
     try:
         paths = list(state_dir().glob("hub-handoff-*.md"))
         newest = max(paths, key=lambda path: path.stat().st_mtime_ns, default=None)
         if newest is None:
             return []
-        return _parse_needs(newest.read_text(encoding="utf-8", errors="replace"))
+        items = _parse_needs(newest.read_text(encoding="utf-8", errors="replace"))
+        return match_needs(items, lanes) if lanes else items
     except (OSError, ValueError, TypeError):
         return []
 
@@ -259,8 +367,9 @@ def _lane_fingerprints(name, row, folder, window, rows):
         transcript = lb.transcript_path(row, sid)
     transcript_stat = _stat(transcript) if transcript else None
     row_hash = _fingerprint(row or {})
+    cards_stat = _stat(folder / "cards.md") if folder else None
     state_fp = _fingerprint([row_hash, window.get("activity") if window else None,
-                              report_stat, out_stat, transcript_stat])
+                              report_stat, out_stat, transcript_stat, cards_stat])
     card_fp = _fingerprint([prompt_stat, report_stat])
     return state_fp, card_fp, row_hash, report, prompt, out_log
 
@@ -280,6 +389,7 @@ def _unknown_lane(name, folder, now):
         "state": "unknown lane", "group": "idle", "report_line1": line, "report_time": report_time,
         "report_verdict": "written" if line else "not yet", "waits_on": "", "later_date_flag": False,
         "context_k": None, "recycle_k": None, "context_warning": False, "cards": sorted(cards),
+        "folder": folder.name if folder else "", "draft_ids": [], "asks": "",
     }
 
 
@@ -361,7 +471,10 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
             dialog = brief.get("dialog") if isinstance(brief.get("dialog"), dict) else {}
             status = "dialog" if dialog.get("held") else brief.get("status", "unreadable")
             verdict = rep.get("state", "not yet")
-            group = _group(status, word, waits_on, verdict)
+            cards_text = _read_text(folder / "cards.md") if folder else ""
+            report_text = _read_text(report_source) if report_source else ""
+            asks = lane_asks(word, waits_on, report_text, cards_text)
+            group = _group(status, word, waits_on, verdict, asks)
             ctx, recycle = brief.get("context_k"), brief.get("recycle_k")
             try:
                 ctx_n, recycle_n = float(ctx), float(recycle)
@@ -378,7 +491,10 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
                 "context_k": ctx_n, "recycle_k": recycle_n,
                 "context_warning": bool(ctx_n is not None and recycle_n and ctx_n >= recycle_n * 0.8),
                 "cards": list(old_record.get("cards", [])),
+                "folder": folder.name if folder else "", "draft_ids": lane_draft_ids(report_text, cards_text), "asks": asks,
             }
+            if word == "READY" and not asks and status != "dialog":
+                record["idle_why"] = "nothing asked of Jonathan"
         else:
             record = dict(old_record)
 
@@ -987,7 +1103,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv")
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(),
+                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
                  "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
