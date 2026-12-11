@@ -23,6 +23,8 @@
 #     Nor a turn that began with the lane's own background job finishing and only went back to waiting (its last tool call re-armed a wait, nothing
 #     asked; peer-inbox line 298, 30 Nov): the same word, monitor.
 #   - a watched lane's report.md line 1 starts STEP-FOR-JONATHAN and has no https:// URL and is not a terminal step (a ! command plus a verdict line such as RESULT: PASS) (step_url_check; the lane is asked to rewrite it)
+#   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN whose ! command is over 40 characters or chains commands with &&, ; or | (step_command_check, issue 41; the lane is sent back
+#     once per distinct line 1 to put the work in a short named command in ~/.local/bin and give him only ! <name>)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a credential (a word ending _KEY, _TOKEN, _SECRET or _PASSWORD) the repo's
 #     GitHub secrets already hold (step_secret_check; `gh secret list` names only; the lane is sent back once per distinct line)
 #   - a watched lane's report.md line 1 is a STEP-FOR-JONATHAN that names a file or folder on this machine that does not exist (step_path_check; the lane is sent back once
@@ -504,6 +506,37 @@ step_url_check() {
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL. A step he runs in a terminal has no page: for that one, line 1 names the command to run starting with ! and the verdict line he reads afterward (for example: run !bash ~/.claude/scripts/launch.sh, then read its last line, RESULT: PASS). Never invent a link for a step that has no page." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# Issue 41 (30 Nov 2026: a lane's STEP-FOR-JONATHAN gave him a 120-character "! git -C ... && python3 ..." line and the hub relayed it; Jonathan: "you should
+# already know that's too long", first said 21 Nov: "way too long"). step_command_check <lane> (no subshell: it sets hit and other) runs when a report
+# changes: when line 1 is a STEP-FOR-JONATHAN with a ! command (the same word step_url_check reads: a ! after the start, a space, a backtick or a quote, then a
+# path or letter), the command is read from that ! to the first closing backtick, quote, ) or ], or, when none opened it, to the first ", ", " then ",
+# " and " or " in a " (a stamp's | is before the command and is never read). Over 40 characters, or holding &&, ; or |, and the lane is named to the hub
+# ("step command too long: <lane>") and typed a note through lane.sh --send: put the work in a short named command in ~/.local/bin (the pattern of
+# wall-install and guard-install) and give him only ! <name>. Once per distinct line 1 (mark .stepcmd-<lane>). A line with no ! command is left alone.
+step_command_check() {
+  local l=$1 rep first rest cmd sum mark len why
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ "$(line1_class "$first")" = step ] || return 0
+  local cmd_re=$'(^|[[:space:](`"\'])![[:space:]]?[A-Za-z./~]'
+  [[ $first =~ $cmd_re ]] || return 0
+  rest=${first#*"${BASH_REMATCH[0]}"}
+  cmd="${BASH_REMATCH[0]: -1}$rest"   # the first command character was part of the match; put it back
+  case "${BASH_REMATCH[0]}" in *'`'*|*'"'*|*"'"*|*'('*) cmd=${cmd%%[\`\"\'\)\]]*} ;; *) cmd=${cmd%%, *}; cmd=${cmd%% then *}; cmd=${cmd%% and *}; cmd=${cmd%% in a *} ;; esac
+  len=${#cmd}; why=""
+  [ "$len" -le 40 ] || why="$len characters"
+  case "$cmd" in *'&&'*|*';'*|*'|'*) why="${why:+$why, }chains commands" ;; esac
+  [ -n "$why" ] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.stepcmd-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  printf '%s' "$sum" > "$mark"
+  echo "step command too long: $l (line 1 of $rep gives him a ! command that is $why); asked the lane to rewrite it"
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md gives Jonathan a ! command that is too long to type ($why). Put the work in a short named command in ~/.local/bin (the pattern of wall-install and guard-install), keep the command's own checks and its PASS or FAIL last line, and rewrite line 1 so he only has to type ! <name>. His words: 'you should already know that's too long.'" || true
   hit=1; other=1
 }
 
@@ -1738,6 +1771,7 @@ while :; do
         board_tick --lane "$l"
       fi
       step_url_check "$l"
+      step_command_check "$l"
       step_secret_check "$l"
       step_path_check "$l"
       ready_install_check "$l"
