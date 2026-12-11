@@ -9,7 +9,7 @@
 # And, with no Docker at all, that the script refuses a checkout that is the home folder, ~/repos or a sign-in folder, and a lane folder outside
 # ~/.claude/state/lanes. Every value here is made up.
 #
-# usage: test_lane_container_docker.sh [IMAGE]    IMAGE defaults to alpine:3.20 (the proof needs a shell, not the engines; lane_container.sh --build makes the real image)
+# usage: run_lane_container_docker.sh [IMAGE]    IMAGE defaults to alpine:3.20 (the proof needs a shell, not the engines; lane_container.sh --build makes the real image)
 # Needs docker. Exit 0 and a last line "PASS <n> checks" when every check holds.
 set -uo pipefail
 
@@ -92,6 +92,8 @@ run "no capabilities" 0 "grep CapEff /proc/self/status"; sees "0000000000000000"
 run "the home folder is a fresh empty one" 0 "ls -A /home/lane; echo \$HOME"; hides ".ssh" "the home folder holds no .ssh"
 run "git hooks are read-only" nonzero "echo x >'$WT/.git/hooks/pre-commit'"
 run "git config is read-only" nonzero "echo x >>'$WT/.git/config'"
+run "a submodule git folder cannot be created under .git/modules" nonzero "mkdir '$WT/.git/modules/x'"
+run ".git cannot be renamed away" nonzero "mv '$WT/.git' '$WT/.git-moved'"
 
 # 6. A linked worktree: the main checkout's git folder is mounted, its hooks and config read-only, its files not at all.
 MAIN="$HOME/repos/client-main"; mkdir -p "$MAIN"; git -C "$MAIN" init -q; git -C "$MAIN" config user.name p; git -C "$MAIN" config user.email p@example.invalid

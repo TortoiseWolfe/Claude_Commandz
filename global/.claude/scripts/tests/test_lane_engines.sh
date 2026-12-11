@@ -474,7 +474,7 @@ assert_contains "$OC_LP" 'opencode: model openrouter/' 'a looping provider falls
 
 # The client guard covers opencode like the other engines, and ~/repos itself is refused too (the free APIs train on input).
 # A client repository no longer refuses opencode (codex stays refused: no real container run finished); (10 Dec 2026, Jonathan's "yes"): opencode runs inside lane_container.sh, which shows it only
-# the worktree and the lane folder. --dry-run prints the command the lane would send (the container itself is proven in test_lane_container_docker.sh).
+# the worktree and the lane folder. --dry-run prints the command the lane would send (the container itself is proven in run_lane_container_docker.sh).
 run_lane --dry-run --engine opencode client-oc "$HOME_TEST/repos/sample-client-repo" sonnet "$PROMPT"
 assert_exit 0 "$LAST_STATUS" 'opencode: a client repository runs in the container'
 assert_contains "$LAST_OUTPUT" 'lane_container.sh' 'opencode on a client repository goes through lane_container.sh'

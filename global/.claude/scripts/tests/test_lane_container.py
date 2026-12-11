@@ -1,15 +1,30 @@
 """Tests for lane_container.sh that need no Docker engine (a fake docker stands in; --dry-run prints the command it would run).
 
-The real isolation proof, from inside a container, is test_lane_container_docker.sh (the shell tests of the CI "shell" job).
+The real isolation proof, from inside a container, is run_lane_container_docker.sh (a person or lane runs it: the CI closed room hides Docker, so it is not a CI step, like run_wall_lock_docker.sh).
 Every name, path and value here is made up.
 """
 import os
 import shlex
+import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tmpdirs import fresh_dir  # noqa: E402
+
 SCRIPT = Path(__file__).resolve().parent.parent / "lane_container.sh"
+
+
+@pytest.fixture
+def tmp_path():
+    """Shadows pytest's tmp_path: its pytest-of-<user> folder would stay in the temp folder (test_no_tmp_leak.py fails on that)."""
+    d = Path(fresh_dir())
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
 
 
 def make_home(tmp_path):
@@ -107,6 +122,7 @@ def test_linked_worktree_mounts_only_the_git_folder_with_hooks_and_config_read_o
     m = mounts(r.stdout)
     assert f"type=bind,src={main}/.git,dst={main}/.git" in m
     assert f"type=bind,src={main}/.git/hooks,dst={main}/.git/hooks,readonly" in m
+    assert f"{main}/.git/modules:ro" in r.stdout
     assert f"type=bind,src={main}/.git/config,dst={main}/.git/config,readonly" in m
     assert not any(x.startswith(f"type=bind,src={main},") for x in m)  # never the main checkout's files
     assert f"type=bind,src={wt}/.git,dst={wt}/.git,readonly" in m  # the worktree's .git file cannot be retargeted
@@ -153,6 +169,8 @@ def test_main_checkout_git_folder_locks_other_worktrees_and_pointers(tmp_path):
     m = mounts(r.stdout)
     assert f"type=bind,src={wt}/.git/worktrees,dst={wt}/.git/worktrees,readonly" in m
     assert f"type=bind,src=/dev/null,dst={wt}/.git/commondir,readonly" in m
+    assert f"type=bind,src={wt}/.git,dst={wt}/.git" in m  # .git is a mount point: it cannot be renamed away
+    assert f"{wt}/.git/modules:ro" in r.stdout  # submodule git folders (hooks, config) cannot be written
     assert f"type=bind,src=/dev/null,dst={wt}/.git/config.worktree,readonly" in m
 
 

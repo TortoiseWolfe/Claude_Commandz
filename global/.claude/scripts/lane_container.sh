@@ -54,7 +54,7 @@ FROM node:22-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates python3 ripgrep \
  && rm -rf /var/lib/apt/lists/*
-# The same versions the tower runs (10 Dec 2026). A new version is a change to this file, tested by tests/test_lane_container_docker.sh.
+# The same versions the tower runs (10 Dec 2026). A new version is a change to this file, tested by tests/run_lane_container_docker.sh.
 RUN npm install -g @openai/codex@0.159.3 @github/copilot@1.0.124 opencode-ai@1.19.4 \
  && npm cache clean --force
 LABEL org.afa.lane-engines="1"
@@ -176,6 +176,7 @@ if [ -f "$checkout/.git" ]; then
 elif [ -d "$checkout/.git" ]; then
   # The main checkout itself: its other worktrees' folders, commondir and config.worktree are read-only as well.
   g="$checkout/.git"
+  args+=(--mount "type=bind,src=$g,dst=$g")  # a mount point cannot be renamed or replaced from inside the container
   if [ -d "$g/worktrees" ]; then args+=(--mount "type=bind,src=$g/worktrees,dst=$g/worktrees,readonly"); else args+=(--tmpfs "$g/worktrees:ro,size=4k"); fi
   for f in commondir config.worktree; do
     plain "$g/$f" || die "the git folder path cannot be mounted: $g/$f"
@@ -187,6 +188,8 @@ for g in ${gitdirs[@]+"${gitdirs[@]}"}; do
   # Hooks and config are never writable, even when the folder does not exist yet (an empty read-only tmpfs goes over it).
   if [ -d "$g/hooks" ]; then args+=(--mount "type=bind,src=$g/hooks,dst=$g/hooks,readonly"); else args+=(--tmpfs "$g/hooks:ro,size=4k"); fi
   [ -f "$g/config" ] && args+=(--mount "type=bind,src=$g/config,dst=$g/config,readonly")
+  # A submodule's git folder holds its own hooks and config that host git would run: modules/ is read-only too (an empty read-only tmpfs when absent).
+  if [ -d "$g/modules" ]; then args+=(--mount "type=bind,src=$g/modules,dst=$g/modules,readonly"); else args+=(--tmpfs "$g/modules:ro,size=4k"); fi
 done
 
 # Settings files inside the worktree: an empty file over each file, an empty read-only tmpfs over each folder. If the list cannot be read the run does
