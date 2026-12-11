@@ -44,12 +44,14 @@ lane --dry-run w1 "$WALL" sonnet "$TMP/p.md"; refused "claude in a listed folder
 lane --dry-run --console w1 "$WALL" sonnet "$TMP/p.md"; refused "--console in a listed folder"
 lane --dry-run --engine agy w1 "$WALL" sonnet "$TMP/p.md"; refused "agy in a listed folder"
 lane --dry-run --engine codex w1 "$WALL" sonnet "$TMP/p.md"; refused "codex in a listed folder"
+lane --dry-run --engine local w1 "$WALL" sonnet "$TMP/p.md"; refused "local in a listed folder"
 has "$LAST_OUT" "(entry 1)" "the refusal names the list entry by number only"
 
 # 2. A folder under a listed one, --allow-client does not override.
 mkdir -p "$WALL/sub"
 lane --dry-run --allow-client w1 "$WALL/sub" sonnet "$TMP/p.md"; refused "a subfolder, with --allow-client"
 lane --dry-run --allow-client --engine agy w1 "$WALL" sonnet "$TMP/p.md"; refused "agy with --allow-client"
+lane --dry-run --allow-client --engine local w1 "$WALL" sonnet "$TMP/p.md"; refused "local with --allow-client"
 
 # 3. --add-dir and the prompt file count too.
 lane --dry-run --add-dir "$WALL" w2 "$OPEN" sonnet "$TMP/p.md"; refused "a listed --add-dir"

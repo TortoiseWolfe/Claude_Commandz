@@ -51,7 +51,7 @@
 # --engine local runs local_lane.sh (beside this script): the same OpenCode, on an Ollama server on this machine (LOCAL_LANE_URL, default
 # http://127.0.0.1:11434), so no prompt, file or key leaves the machine and there is no quota. Model: ollama/<name> (default ollama/qwen3.5:9b);
 # any other model name (a Claude alias) becomes that default. It never falls back to a hosted API: with no server, or the model not pulled, it stops
-# with "local: ..." in out.log. Same client guard as the others for now; the ~/repos rule does not apply (nothing is sent out). Not in the dispatcher's
+# with "local: ..." in out.log. Client-repo refusal and the ~/repos rule do not apply to local (nothing leaves this machine; the no-AI wall in ~/.config/afa/no-ai-paths.txt still applies). Not in the dispatcher's
 # engine order (it is chosen by hand). Pilot numbers: the PR that added it.
 #
 # Settings files (issue 332): every engine that is not Claude (codex, copilot, agy, opencode, local) starts behind lane_hide_secrets.sh. It scans the
@@ -332,8 +332,8 @@ Usage:
 
 Claude is the default engine. Codex, Copilot, agy, opencode and local run headless and write to out.log.
 Their model flag is used only when <model> is not a Claude name.
-Codex, Copilot, agy, opencode and local refuse repositories listed in client-senders.tsv or client-repos.txt,
-and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input). client-repos.txt has one path per line. Blank lines
+Codex, Copilot, agy and opencode refuse repositories listed in client-senders.tsv or client-repos.txt,
+and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input; local runs on this machine, so the client-repo refusal does not apply to it). client-repos.txt has one path per line. Blank lines
 and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
 --headless is only for Claude with --console.
 No-AI wall (issue 228): every engine, claude and --console included, is refused when the folder, any --add-dir or the prompt file sits under a path in
@@ -1056,7 +1056,7 @@ guard_external_engine() {
   local client_file="$HOME/repos/hub/client-senders.tsv"
   local repos_file="$HOME/repos/hub/client-repos.txt"
   local sender_rows sender_paths repo_paths in_worktree common_dir checkout_path checkout_root
-  [ "$engine" = claude ] && return 0
+  [ "$engine" = claude ] || [ "$engine" = local ] && return 0
   [ "$allow_client" = 1 ] && return 0
   if [ "$engine" = opencode ]; then  # ~/repos itself, or any folder above it ($HOME, /), would put the client repos inside the lane's checkout
     local oc_dir oc_repos
