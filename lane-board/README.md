@@ -1,6 +1,6 @@
 # Lane board
 
-A picture of the fleet at **http://localhost:8421/**. One screen: a count for each state (the red Blocked box pulses when a lane has been blocked over 3 days), small gauges for the week, today's spend, the Deck and the Console key, five closed sections (Blocked, Working, Done, Idle, Past runs; one open at a time) and the few tiles that need Jonathan now. Hover or focus a tile for its full report line, repo, model, age, what blocks it and what moves it forward.
+A picture of the fleet at **http://localhost:8421/**. One screen: a count for each state (the red Blocked box pulses when a lane has been blocked over 3 days), small gauges for the week, today's spend, the Deck and the Console key, five closed sections (Blocked, Working, Done, Idle, Past runs; one open at a time) and the tiles that need Jonathan now, including the ordered list from the newest hub hand-off. The Working gauge names ready jobs for the open lane slots. Hover or focus a lane tile for its full report line, repo, model, age, what blocks it and what moves it forward.
 
 | Color | State | Meaning |
 |---|---|---|

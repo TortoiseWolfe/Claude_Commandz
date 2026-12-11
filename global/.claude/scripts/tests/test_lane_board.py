@@ -39,9 +39,38 @@ class LaneBoardTests(unittest.TestCase):
 
     def test_a_stopped_lane_and_a_failed_report_line_are_failed_never_working(self):
         self.assertEqual(lane_board._group("stopped", "", "", "not yet"), "failed")
+        done_line = "DONE 10 Dec | PRs 122 and 123 merged"
+        self.assertEqual(lane_board._group("stopped", lane_board._line1_word(done_line), "", "written"), "idle")
+        self.assertEqual(lane_board._group("stopped", "QUEUE EMPTY", "", "written"), "idle")
+        self.assertEqual(lane_board._group("stopped", "BLOCKED", "", "written"), "failed")
         self.assertEqual(lane_board._group("working", "FAILED", "", "written"), "working")  # busy now beats a stale line 1
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
         self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
+
+    def test_needs_come_from_the_newest_hub_handoff_waiting_list(self):
+        state = self.fx["home"] / ".claude" / "state"
+        old = state / "hub-handoff-old.md"
+        old.write_text("## Waiting on Jonathan, in order\n1. Old fixture item\n")
+        newest = state / "hub-handoff-new.md"
+        newest.write_text(
+            "# Hub hand-off\n"
+            "## Waiting on Jonathan, in order\n"
+            "1. Open the made-up issue https://example.test/issue/1 2. Review [fixture PR](https://github.com/example/repo/pull/2)\n"
+            "3) Ship the third fixture item\n"
+            "## Done\n"
+            "4. Do not include this item\n"
+        )
+        os.utime(old, (self.fx["now"] - 20, self.fx["now"] - 20))
+        os.utime(newest, (self.fx["now"], self.fx["now"]))
+
+        self.assertEqual(lane_board.collect_needs(), [
+            {"n": 1, "text": "Open the made-up issue https://example.test/issue/1", "url": "https://example.test/issue/1"},
+            {"n": 2, "text": "Review fixture PR", "url": "https://github.com/example/repo/pull/2"},
+            {"n": 3, "text": "Ship the third fixture item"},
+        ])
+
+    def test_needs_are_empty_when_there_is_no_hub_handoff(self):
+        self.assertEqual(lane_board.collect_needs(), [])
 
     def test_the_headline_counts_working_from_the_lanes_it_summarizes(self):
         # 10 Dec 2026: the headline said "0 working" while two busy lanes sat under waiting and failed

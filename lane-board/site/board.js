@@ -13,7 +13,6 @@ const LINE_MAX = 110;
 const DAY = 86400;
 const BLOCKED_DAYS = 7;   // a blocked report older than this is history, not a request
 const READY_DAYS = 3;     // so is a "ready for him" older than this
-const NEEDS_MAX = 3;      // one row of tiles; the rest are in the sections below
 const RED_DAYS = 3;       // blocked longer than this goes red at the top
 const DONE_SHOW_DAYS = 2; // done lanes older than this fold into a count
 
@@ -252,6 +251,25 @@ function tile(row, state) {
   else if (row.report_time) t.append(el("div", "age", (state === "blocked" ? "blocked, reported " : "report ") + ageText(row.report_time)));
   if (links && !step) t.append(links);
   info.set(t, {row, state, why: ""});
+  return t;
+}
+
+function handoffNeedNode(item) {
+  const t = el("article", "tile s-need need-handoff");
+  t.dataset.key = "handoff:" + String(item.n);
+  t.tabIndex = 0;
+  const top = el("div", "top");
+  top.append(el("span", "name", "#" + String(item.n)), el("span", "badge", "Hub hand-off"));
+  const line = el("div", "line");
+  const link = safeLink(item.url);
+  if (link) {
+    const a = el("a", null, item.text || "");
+    a.href = link.href; a.target = "_blank"; a.rel = "noopener noreferrer";
+    line.append(a);
+  } else {
+    line.textContent = item.text || "";
+  }
+  t.append(top, line);
   return t;
 }
 
@@ -554,7 +572,8 @@ function gauges(model, working, needs) {
                 percent: !consLit ? null : ok ? 0 : 100, color: BAD})}), !ok));
 
   for (const e of engineGauges(G.engines)) list.push(e);
-  for (const e of loadGauges(working, needs)) list.push(e);
+  const nextJobs = model.intake && Array.isArray(model.intake.next_jobs) ? model.intake.next_jobs : [];
+  for (const e of loadGauges(working, needs, nextJobs)) list.push(e);
   return arranged(list);
 }
 
@@ -592,7 +611,7 @@ function engineGauges(engines) {
 
 // Working now against a target of WORKING_TARGET (under it is room to start more: push high), needs-you against NEEDS_TARGET
 // (over it is too much on Jonathan: keep low).
-function loadGauges(working, needs) {
+function loadGauges(working, needs, nextJobs) {
   const target = (label, n, goal, color, big, sub) => {
     const bar = el("div", "bar target");
     const fill = el("i");
@@ -605,8 +624,11 @@ function loadGauges(working, needs) {
   };
   const wColor = working >= WORKING_TARGET ? COLORS.done : COLORS.working;
   const nColor = needs > NEEDS_TARGET ? COLORS.blocked : needs === NEEDS_TARGET ? COLORS.ready : COLORS.done;
+  const jobs = (Array.isArray(nextJobs) ? nextJobs : []).filter(x => typeof x === "string" && x.trim());
+  const workSub = working >= WORKING_TARGET ? "at the target"
+    : (WORKING_TARGET - working) + " more could run" + (jobs.length ? ": " + jobs.join("; ") : "");
   const w = target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
-    working >= WORKING_TARGET ? "at the target" : (WORKING_TARGET - working) + " more could run");
+    workSub);
   w.dataset.low = "0";
   const n = target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
     needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him");
@@ -792,23 +814,21 @@ function render(model) {
     countCard("idle", by.idle.length, "idle, reusable"),
     countCard("past", past.length, "past runs, finished and gone"),
   ]);
-  // only what needs him now: ready, and blocked for no more than the red limit
+  // Needs you now combines live lane hand-offs with the hub's ordered list.
   const needs = document.getElementById("needs");
   // needs him: a lane ready for him (it asked for him by name), or a blocked lane that is still alive and whose next action is his.
   // A blocked lane that has ended (a finished headless run, no window) cannot be picked up again, so it is a record for the hub:
   // it stays in the Blocked list, where the hub starts, and never sits here.
   const hisBlocked = by.blocked.filter(([r]) => reusable(r) && nextFor(r).who === "Jonathan").sort(newest);
   const wanted = [...by.ready.map(([row]) => [row, "ready"]), ...hisBlocked.map(([row]) => [row, "blocked"])];
+  const handoffNeeds = Array.isArray(model.needs) ? model.needs : [];
+  const needCards = wanted.map(([row, state]) => tile(row, state)).concat(handoffNeeds.map(handoffNeedNode));
   renderIntake(model);
-  reconcile(document.getElementById("gauges"), gauges(model, by.working.length, wanted.length));
+  reconcile(document.getElementById("gauges"), gauges(model, by.working.length, needCards.length));
   sweepNeedles();
-  reconcile(needs, wanted.slice(0, NEEDS_MAX).map(([row, state]) => tile(row, state)));
+  reconcile(needs, needCards);
   const wrap = document.getElementById("needs-wrap");
-  let more = document.getElementById("needs-more");
-  if (!more) { more = el("p", "note"); more.id = "needs-more"; wrap.append(more); }
-  setText(more, wanted.length > NEEDS_MAX ? (wanted.length - NEEDS_MAX) + " more need you: open the Blocked section above." : "");
-  more.hidden = wanted.length <= NEEDS_MAX;
-  wrap.hidden = wanted.length === 0;
+  wrap.hidden = needCards.length === 0;
 
   // Blocked: a dependency list. Lanes are grouped by what blocks them; the group that would free the most lanes is first
   // (then the one with the oldest lane), so the first row is where to start. Oldest lane first inside a group.
