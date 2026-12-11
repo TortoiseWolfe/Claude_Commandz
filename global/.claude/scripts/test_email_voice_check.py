@@ -1358,5 +1358,48 @@ class TooProper(unittest.TestCase):
         self.assertIn('names the medium inside the medium', out2.stdout)
 
 
+class ClockTimeAndPlaceholders(unittest.TestCase):
+    def house(self, text, **kw):
+        res = v.detect_llm_signals(text, strict=True, recipient=kw.pop('recipient', 'gail'), **kw)
+        return [c for c, _ in res['house']], res
+
+    def test_time_of_their_message_fails(self):
+        for t in ("Thanks for your note at 1:54 AM, I read it twice.",
+                  "Your message from Sunday 8 November covered three things.",
+                  "The points you sent at 13:15 are all done.",
+                  "About your email of Sunday, November 8: it is fixed."):
+            cats, _ = self.house(t)
+            self.assertIn('clock_time', cats, t)
+
+    def test_future_times_and_other_sentences_pass(self):
+        for t in ("Can we talk Thursday at 10 AM about the call?",
+                  "The deploy window is 9:30 PM tonight.",
+                  "Thanks for your note. The call is at 3 PM.",
+                  "> your note at 1:54 AM\nDone, it is fixed.",
+                  'You said "your note at 1:54 AM" earlier. It is fixed.'):
+            cats, _ = self.house(t)
+            self.assertNotIn('clock_time', cats, t)
+
+    def test_team_and_chat_are_exempt(self):
+        t = "Thanks for your note at 1:54 AM."
+        self.assertNotIn('clock_time', self.house(t, recipient='team')[0])
+        self.assertNotIn('clock_time', [c for c, _ in v.detect_llm_signals(t, strict=True, chat=True)['house']])
+
+    def test_placeholder_in_text_fails_everywhere(self):
+        t = "Apparently, [PERSON_x4ebd] deleted y'all as attendees."
+        for kw in ({}, {'recipient': 'team'}, {'chat': True}):
+            cats, res = self.house(t, **kw)
+            self.assertIn('placeholder', cats, kw)
+            self.assertEqual(res['verdict'], 'FAIL')
+
+    def test_placeholder_in_html_fails(self):
+        cats, _ = self.house("Fine words.", html="<p>Ask [EMAIL_ADDRESS_9f3a2b] soon.</p>")
+        self.assertIn('placeholder', cats)
+
+    def test_ordinary_brackets_pass(self):
+        cats, _ = self.house("See [1] and [note] and [TODO] for the rest.")
+        self.assertNotIn('placeholder', cats)
+
+
 if __name__ == '__main__':
     unittest.main()

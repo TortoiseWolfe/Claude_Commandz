@@ -497,12 +497,26 @@ def refuse_reply_to_new_email_only(reply_to, *recipient_fields):
                                  "email with its own plain subject, never a reply on a thread). Make a new draft: drop --reply-to, give --subject")
 
 
+# A privacy-filter placeholder such as [PERSON_x4ebd] stands in for a real word before co-op text reaches a
+# vendor model. It must never reach a saved draft (issue 18): the filter's swap-back is not guaranteed.
+PLACEHOLDER_LEAK = re.compile(r"\[[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_[0-9A-Za-z]{4,}\]")
+
+
+def refuse_placeholder_leak(html_body, text_body):
+    """Refuse a draft body that still holds a privacy-filter placeholder like [PERSON_x4ebd]."""
+    for body in (html_body, text_body):
+        m = PLACEHOLDER_LEAK.search(body or "")
+        if m:
+            raise GmailError(f"the body still holds a privacy-filter placeholder, {m.group()}: put the real word back before saving the draft")
+
+
 def draft_create(to, subject, html_body=None, text_body=None, cc=None, reply_to=None, bcc=None, inline=None, attach=None,
                  replace=None, allow_second=False, allow_duplicate=False):
     """replace: id of a draft to rewrite in place (same id, never a second draft).
     A new draft on a thread that already holds one is refused unless allow_second is set.
     A fleet note ([A>B] subject) that repeats a subject and To made in the last 24 hours is refused unless allow_duplicate."""
     refuse_reply_to_new_email_only(reply_to, to, cc, bcc)
+    refuse_placeholder_leak(html_body, text_body)
     thread, reply = None, None
     if reply_to:
         thread, reply = reply_context(reply_to)

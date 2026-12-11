@@ -1095,6 +1095,49 @@ def too_proper_messages(text, reader_elsewhere=False):
     return out
 
 
+# ── THE MINUTE SOMEONE'S MESSAGE CAME IN, AND PLACEHOLDER LEAKS ──────────────
+#
+# Issue 14 (8 Nov 2026, Jonathan: "I wouldn't say the exact minute a message came in"): a reply that gives
+# the clock time or the dated stamp of the reader's own message reads as a machine. A time for something still
+# to come (a call, a window) is fine, so only a sentence that points at the reader's message is looked at.
+# Issue 18 (9 Nov 2026): a privacy-filter placeholder such as [PERSON_x4ebd] reached a saved draft.
+
+_CLOCK = r'\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AaPp]\.?[Mm]\b\.?)?|\b(?:1[0-2]|[1-9])\s*[AaPp][Mm]\b'
+_STAMP = (r'\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,?\s+(?:the\s+)?'
+          r'(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?[A-Z][a-z]{2,8}|[A-Z][a-z]{2,8}\s+\d{1,2}(?:st|nd|rd|th)?)\b')
+_THEIR_MESSAGE = (r"\byour\s+(?:\w+\s+){0,2}?(?:mail|e-?mail|message|note|reply|response|text|letter|points?|"
+                  r"questions?|answers?|list|notes)\b|\byou\s+(?:sent|wrote|replied|emailed|posted|asked)\b")
+CLOCK_TIME_OF_MESSAGE = re.compile(r'(?:' + _THEIR_MESSAGE + r')[^.!?\n]{0,80}?(?:' + _CLOCK + r'|' + _STAMP + r')',
+                                   re.IGNORECASE)
+CLOCK_TIME_WHY = ('say what they asked, not when it arrived: drop the time, or the weekday and date, of their message '
+                  '(a time for a call or a window still to come is fine)')
+PLACEHOLDER_LEAK = re.compile(r"\[[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_[0-9A-Za-z]{4,}\]")
+PLACEHOLDER_WHY = ('a privacy-filter placeholder stands in for a real word and must be swapped back '
+                   'before the text is saved or sent')
+
+
+def clock_time_messages(text):
+    """Sentences that give the clock time or dated stamp of the reader's own message. One message per sentence."""
+    out = []
+    for sentence, line in _prose_sentences(text):
+        flat = _URL_OR_TAG.sub(' ', sentence)
+        m = CLOCK_TIME_OF_MESSAGE.search(flat)
+        if m:
+            out.append(f'"{m.group().strip()}" in: "{line.strip()[:80]}" -> {CLOCK_TIME_WHY}')
+    return out
+
+
+def placeholder_messages(text, html=None):
+    """Privacy-filter placeholders left in the text or the HTML body. One message per distinct placeholder."""
+    seen, out = set(), []
+    for body in (text, html):
+        for m in PLACEHOLDER_LEAK.finditer(body or ''):
+            if m.group() not in seen:
+                seen.add(m.group())
+                out.append(f'"{m.group()}" -> {PLACEHOLDER_WHY}')
+    return out
+
+
 # ── PROMISES FUTURE WORK ──────────────────────────────────────────────────────
 #
 # Standing rule (Jonathan, 2026-10-14): finish the open work before writing
@@ -1989,6 +2032,11 @@ def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
             house = list(house) + [('flat_answer', flat_answer)]
         elif flat_answer:
             warnings.append(('flat_answer', flat_answer))
+    # The minute someone's message came in (issue 14): a hard FAIL for every mail recipient except team.
+    if not chat and not post and rcpt_low != 'team':
+        house = list(house) + [('clock_time', m) for m in clock_time_messages(text)]
+    # A privacy-filter placeholder (issue 18): a hard FAIL everywhere, chat and GitHub posts included.
+    house = list(house) + [('placeholder', m) for m in placeholder_messages(text, html)]
     if house:
         verdict = "FAIL"
 
@@ -2169,6 +2217,12 @@ def main():
             print("  in Eastern; --reader-elsewhere turns this one off for a reader who is not); :00 on a round hour")
             print("  (10:00 AM: write 10 or 10 AM); a set-up sentence (Three things to settle, A few things to cover,")
             print("  Here are, so the call can go to, I wanted to reach out). Quoted ('>') lines, code and \"quoted\" words are skipped.")
+            print("\nThe minute their message came in, and filter placeholders:")
+            print("  [clock_time] a sentence that gives the clock time or the weekday and date of the reader's own message")
+            print("  (your note at 1:54 AM, the points you sent Sunday 8 November): a hard FAIL for every recipient except")
+            print("  team, --chat and --post. A time for a call or a window still to come stays allowed.")
+            print("  [placeholder] a privacy-filter placeholder such as [PERSON_x4ebd] left in the text or the HTML: a hard")
+            print("  FAIL everywhere. Swap the real word back in.")
             print("\nAsks the reader for access (every recipient except team):")
             print("  [access_ask] a sentence asking for access: add <address> as a Viewer, invite me, give me access,")
             print("  grant/share access, sign-in/login for, admin access, add me to, send me the password. Warns by")
