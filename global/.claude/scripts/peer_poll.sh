@@ -147,6 +147,16 @@ echo "$(ts) heartbeat write (exit $?)" >>"$LOG"
 PATH=$HOME/.local/bin:$PATH timeout 60 python3 $S/notes_check.py \
   --publish-file "$STATE/heartbeats/tower.txt" hub/tower/heartbeat.txt >>"$LOG" 2>&1
 echo "$(ts) heartbeat publish (exit $?)" >>"$LOG"
+# The lane list for NX-01's lane board: this tower's own lanes (names, states, line 1 of each report), written and published the
+# same way. Skipped when lane_board.py is not installed yet; a failure is logged and never stops the poller. Published only
+# when the list changed (notes_check.py compares it with the file already up there).
+if [ -f "$S/lane_board.py" ]; then
+  timeout 60 python3 -I "$S/lane_board.py" export-lanes --out "$STATE/heartbeats/tower-lanes.json" >>"$LOG" 2>&1
+  echo "$(ts) lane list write (exit $?)" >>"$LOG"
+  PATH=$HOME/.local/bin:$PATH timeout 60 python3 $S/notes_check.py \
+    --publish-lanes "$STATE/heartbeats/tower-lanes.json" hub/tower/lanes.json >>"$LOG" 2>&1
+  echo "$(ts) lane list publish (exit $?)" >>"$LOG"
+fi
 [[ "$check" == NEW* ]] || exit 0
 # a note for this machine arrived: the exchange is live. A cc:<id> item alone is only a line queued for the hub, so it does not speed the poll up.
 for item in ${check#NEW}; do [[ "$item" == cc:* ]] || { touch "$ACTIVE"; break; }; done

@@ -28,6 +28,7 @@ sys.path.insert(0, str(SCRIPTS))
 import hub_digest as hd  # noqa: E402
 import lane_board_console as console_load  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
+import lane_board_machines as machines  # noqa: E402
 import lane_brief as lb  # noqa: E402
 
 EASTERN = ZoneInfo("America/New_York")
@@ -245,6 +246,9 @@ def _ends_needs(line):
     return bool(re.match(r"\s*[*_`]*moved off his list\b", line, re.I))
 
 
+NEEDS_DONE = re.compile(r"[(\[]\s*done\b", re.I)
+
+
 def _need_entry(number, raw_text):
     text = re.sub(r"\s+", " ", raw_text).strip(" \t-*_ ")
     links = []
@@ -278,7 +282,8 @@ def _parse_needs(text):
         if current_number is not None:
             raw = " ".join(part for part in current_parts if part)
             item = _need_entry(current_number, raw)
-            if item["text"]:
+            # an item the hub has marked "(Done: ..." is finished and no longer his to act on (Jonathan, 12 Dec 2026)
+            if item["text"] and not NEEDS_DONE.match(item["text"]):
                 items.append(item)
         current_number, current_parts = None, []
 
@@ -1184,7 +1189,9 @@ def _read_cache(path):
     return value if isinstance(value, dict) else {}
 
 
-def tick(out_dir=None, full=False, lane=None, now=None, force=False):
+def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote=False, remote_runner=None):
+    """read_remote is on only for the real command line (main) or a test that hands in remote_runner: a bare tick() never asks GitHub."""
+    read_remote = read_remote or remote_runner is not None
     if os.environ.get("LANE_BOARD_OFF") == "1":
         return 0
     now_ts = now_epoch(now)
@@ -1203,7 +1210,11 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         if not full and not lane and not force and now_ts - float(cache.get("last_tick", 0)) < TICK_INTERVAL:
             return 0
         problems = []
-        lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
+        local_lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
+        here = hd.this_machine()
+        remote = (machines.read_remote(now_ts, cache, problems, runner=remote_runner, full=full) if read_remote
+                  else machines.no_reading())
+        lanes = machines.merge_lanes(local_lanes, remote, here)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
@@ -1212,7 +1223,7 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
+                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
                  "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
@@ -1264,11 +1275,20 @@ def main(argv=None):
     tick_parser.add_argument("--now", type=float)
     deck_parser = sub.add_parser("deck-refresh")
     deck_parser.add_argument("boards", nargs="*", type=int)
+    export_parser = sub.add_parser("export-lanes", help="print this machine's lanes as a lane list (the tower publishes it)")
+    export_parser.add_argument("--out")
     sub.add_parser("open")
     sub.add_parser("model")
     args = parser.parse_args(argv)
     if args.command == "tick":
-        return tick(args.out_dir, args.full, args.lane, args.now)
+        return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True)
+    if args.command == "export-lanes":
+        text = machines.export_lanes(collect_lanes(now_epoch(None), {}, full=True), hd.this_machine(), now_epoch(None))
+        if args.out:
+            _atomic_write(Path(args.out).expanduser(), text)
+        else:
+            sys.stdout.write(text)
+        return 0
     if args.command == "deck-refresh":
         return deck_refresh(args.boards)
     if args.command == "open":
