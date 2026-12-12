@@ -769,10 +769,11 @@ test("25. a dollar total is read on a scale that holds it, never pinned at the e
   assert.strictEqual(spent.querySelector(".readout").textContent, "$72");
 });
 
-test("26. the page cannot scroll sideways on a phone: a zero minimum on the grid and three count columns", () => {
+test("26. the page cannot scroll sideways on a phone: a zero minimum on the grid; the seven counts sit on one row on a desktop and in two rows on a phone", () => {
   const css = fs.readFileSync(path.join(SITE, "board.css"), "utf8");
   assert(/#overview\{[^}]*grid-template-columns:minmax\(0,1fr\)/.test(css), "#overview must not use a bare 1fr");
-  assert(/@media \(max-width:600px\)\{#counts\{grid-template-columns:repeat\(3,minmax\(0,1fr\)\)\}/.test(css), "the counts take three columns on a phone");
+  assert(/#counts\{display:grid;grid-template-columns:repeat\(3,minmax\(0,1fr\)\) 1\.7fr repeat\(3,minmax\(0,1fr\)\)/.test(css), "seven columns, so all seven count tiles sit on one row, the Done tile (fourth) the wide one");
+  assert(/@media \(max-width:900px\)\{#counts\{grid-template-columns:repeat\(4,minmax\(0,1fr\)\);grid-auto-flow:dense\}#counts \[data-key="c:done"\]\{grid-column:span 2\}\}/.test(css), "narrow widths: four columns, the Done tile two cells wide, two rows with no gaps");
   assert(/\.ggroup\{[^}]*align-items:start/.test(css), "short cards do not stretch to the tall ones");
   assert(/#gauges\{display:flex;flex-wrap:wrap/.test(css), "the two groups sit side by side on a wide window and stack on a narrow one");
   assert(!/\.gauge\.dial \.big/.test(css), "a dial's value is on the dial");
