@@ -1,5 +1,6 @@
 """Tests for lane_board_intake.py: made-up issues, cards and dates only; gh is a fake and nothing here touches GitHub or a real board."""
 import json
+import re
 import io
 import subprocess
 import sys
@@ -433,6 +434,305 @@ class Movement(unittest.TestCase):
         out = li.collect_intake(NOW, cache, False, [], [], [], deadlines_path=HERE / "no-deadlines.tsv", runner=run)
         today = {p["key"]: p["n"] for p in out["movement"]["closed"]["today"]["parts"]}
         self.assertEqual((today["harmonic-egg"], today["claude-commandz"]), (6, 6))
+
+
+# Jonathan, 12 Dec 2026: "the lane board shows me 78 lanes done ... I should see the incoming 223 going down and the output stacking up finished jobs?"
+# The Out side: finished jobs (issues closed, pull requests merged, Deck cards completed, client mail sent, dated items done), today and over 7 days,
+# each listed newest first with its link, and the week's issues opened against closed.
+def at(hours_ago):
+    return NOW - hours_ago * 3600
+
+
+def found(n, hours_ago, repo="TortoiseWolfe/made-up", title="made-up finished job"):
+    return {"ref": "%s#%d" % (repo, n), "title": title, "url": "https://example.test/%s/%d" % (repo, n), "at": at(hours_ago)}
+
+
+def gh_part(items=None, total=None, as_of=NOW):
+    return {"v": items if items is not None else total, "as_of": as_of}
+
+
+class FakeGh:
+    """gh api search/issues answered by the words in its query; mail answered from messages-list lines."""
+    def __init__(self, closed=(), merged=(), opened=7, code=0, mail_lines=()):
+        self.closed, self.merged, self.opened, self.code, self.mail_lines = list(closed), list(merged), opened, code, list(mail_lines)
+        self.calls = []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        if "messages-list" in cmd:
+            return SimpleNamespace(returncode=self.code, stdout="\n".join(self.mail_lines))
+        q = next((c for c in cmd if c.startswith("q=")), None)
+        if q is None:
+            return SimpleNamespace(returncode=0, stdout="[]")
+        if self.code:
+            return SimpleNamespace(returncode=self.code, stdout="")
+        if "--paginate" not in cmd:
+            return SimpleNamespace(returncode=0, stdout=str(self.opened))
+        items = self.merged if "is:pr" in q else self.closed
+        lines = [json.dumps({"number": i["number"], "title": i["title"], "url": "https://example.test/%d" % i["number"],
+                             "repo": "TortoiseWolfe/made-up", "at": datetime.fromtimestamp(i["at"], li.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}) for i in items]
+        return SimpleNamespace(returncode=0, stdout="\n".join(lines))
+
+
+def raw(n, hours_ago, title="made-up title"):
+    return {"number": n, "title": title, "at": at(hours_ago)}
+
+
+class OutSide(unittest.TestCase):
+    def out(self, gh=None, mail=None, cards=(), rows=(), hist=None, now=NOW):
+        r = rules()
+        lists = {"harmonic-egg": ([], now - 60), "claude-commandz": ([], now - 60)}
+        return li.build_intake(now, r, lists, list(cards), list(rows), [], hist=hist, out_in={"gh": gh, "mail": mail},
+                               deck="https://deck.test/board/{board}/card/{id}")["out"]
+
+    def kinds(self, out):
+        return {k["key"]: k for k in out["kinds"]}
+
+    def test_the_five_kinds_come_in_the_order_issues_prs_cards_mail_dated(self):
+        out = self.out()
+        self.assertEqual([k["key"] for k in out["kinds"]], ["issues", "prs", "cards", "drafts", "dated"])
+        self.assertEqual([k["label"] for k in out["kinds"]],
+                         ["Issues closed", "Pull requests merged", "Deck cards completed", "Client mail sent", "Dated items done"])
+
+    def test_github_kinds_count_today_and_the_week_and_list_newest_first_with_links(self):
+        gh = {"issues_closed": gh_part([found(1, 30), found(2, 2), found(3, 100), found(4, 5)]),
+              "prs_merged": gh_part([found(10, 1), found(11, 60)]), "issues_opened": gh_part(total=9)}
+        k = self.kinds(self.out(gh=gh))
+        self.assertEqual((k["issues"]["today"], k["issues"]["week"]), (2, 4), "midnight is 12:00 AM Eastern; NOW is noon, so 2 h and 5 h ago are today")
+        self.assertEqual([i["ref"].split("#")[1] for i in k["issues"]["items"]], ["2", "4", "1", "3"], "newest first")
+        self.assertEqual([i["today"] for i in k["issues"]["items"]], [True, True, False, False])
+        self.assertTrue(all(i["url"].startswith("https://") for i in k["issues"]["items"]))
+        self.assertEqual((k["prs"]["today"], k["prs"]["week"]), (1, 2))
+
+    def test_an_item_older_than_seven_days_is_dropped_from_a_cached_list(self):
+        gh = {"issues_closed": gh_part([found(1, 24 * 6), found(2, 24 * 8)]), "prs_merged": gh_part([]), "issues_opened": gh_part(total=0)}
+        k = self.kinds(self.out(gh=gh))
+        self.assertEqual(k["issues"]["week"], 1)
+
+    def test_a_long_list_keeps_the_newest_and_the_count_holds_them_all(self):
+        n = li.OUT_LIST_CAP + 12
+        gh = {"issues_closed": gh_part([found(i, i) for i in range(1, n + 1)]), "prs_merged": gh_part([]), "issues_opened": gh_part(total=0)}
+        k = self.kinds(self.out(gh=gh))["issues"]
+        self.assertEqual((k["week"], len(k["items"]), k["more"]), (n, li.OUT_LIST_CAP, 12))
+        self.assertEqual(k["items"][0]["ref"].split("#")[1], "1")
+
+    def test_opened_against_closed_for_the_same_seven_days_with_the_net(self):
+        gh = {"issues_closed": gh_part([found(i, i) for i in range(1, 56)]), "prs_merged": gh_part([found(i, 1) for i in range(1, 159)]),
+              "issues_opened": gh_part(total=148)}
+        out = self.out(gh=gh)
+        self.assertEqual(out["pile"], {"days": 7, "opened": 148, "closed": 55, "merged": 158, "net": 93})
+        shrinking = self.out(gh={"issues_closed": gh_part([found(1, 1), found(2, 1)]), "prs_merged": gh_part([]), "issues_opened": gh_part(total=1)})
+        self.assertEqual(shrinking["pile"]["net"], -1)
+
+    def test_a_kind_with_no_reading_says_none_never_zero_and_the_totals_are_partial(self):
+        out = self.out(gh={"issues_closed": gh_part([found(1, 2)])})
+        k = self.kinds(out)
+        self.assertEqual((k["issues"]["week"], k["prs"]["week"], k["prs"]["today"]), (1, None, None))
+        self.assertIsNone(out["pile"]["opened"])
+        self.assertIsNone(out["pile"]["net"])
+        self.assertTrue(out["partial"])
+        self.assertEqual((out["today_total"], out["week_total"]), (1, 1), "only what was read is added up")
+
+    def test_the_totals_add_every_kind_that_was_read(self):
+        hist = {}
+        self.out(now=NOW - 5 * 3600, cards=[card(1), card(2)], rows=[row("d1"), row("d2")], hist=hist)
+        gh = {"issues_closed": gh_part([found(1, 2), found(2, 40)]), "prs_merged": gh_part([found(5, 3)]), "issues_opened": gh_part(total=4)}
+        mail = {"v": [{"ref": "mail", "title": "made-up reply", "url": "https://example.test/m", "at": at(1)}], "as_of": NOW}
+        out = self.out(gh=gh, mail=mail, cards=[card(1), card(2, stack="Completed")], rows=[row("d1", "done"), row("d2")], hist=hist)
+        k = self.kinds(out)
+        self.assertEqual([(key, k[key]["today"], k[key]["week"]) for key in ("issues", "prs", "cards", "drafts", "dated")],
+                         [("issues", 1, 2), ("prs", 1, 1), ("cards", 1, 1), ("drafts", 1, 1), ("dated", 1, 1)])
+        self.assertEqual((out["today_total"], out["week_total"]), (5, 6))
+        self.assertTrue(out["partial"], "the Deck and dated weeks are still learning on a board 5 hours old")
+
+    def test_a_completed_deck_card_is_listed_with_its_title_and_a_link_and_a_vanished_one_says_so(self):
+        hist = {}
+        self.out(now=NOW - 5 * 3600, cards=[card(1), card(2), card(3)], hist=hist)
+        out = self.out(cards=[card(1), card(2, stack="Completed")], hist=hist)
+        items = {i["ref"]: i for i in self.kinds(out)["cards"]["items"]}
+        self.assertEqual(set(items), {"card 2", "card 3"})
+        self.assertEqual(items["card 2"]["title"], "made-up card 2")
+        self.assertTrue(items["card 2"]["url"].startswith("https://"))
+        self.assertEqual((items["card 3"]["title"], items["card 3"]["url"]), ("left the board", ""))
+
+    def test_a_dated_row_set_done_is_listed_by_name(self):
+        hist = {}
+        self.out(now=NOW - 5 * 3600, rows=[row("d1"), row("d2")], hist=hist)
+        out = self.out(rows=[row("d1", "done"), row("d2")], hist=hist)
+        d = self.kinds(out)["dated"]
+        self.assertEqual([(i["ref"], i["title"]) for i in d["items"]], [("d1", "made-up dated work d1")])
+
+    def test_a_young_board_marks_the_card_and_dated_weeks_as_learning_not_exact(self):
+        hist = {}
+        self.out(now=NOW - 5 * 3600, cards=[card(1)], rows=[row("d1")], hist=hist)
+        out = self.out(cards=[card(1, stack="Completed")], rows=[row("d1", "done")], hist=hist)
+        k = self.kinds(out)
+        self.assertFalse(k["cards"]["exact"])
+        self.assertFalse(k["dated"]["exact"])
+        self.assertTrue(out["partial"])
+
+    def test_the_shipped_rule_file_names_the_github_owner_and_turns_mail_on(self):
+        self.assertEqual(rules()["out"], {"github_owner": "TortoiseWolfe", "mail": True})
+
+
+class OutReads(unittest.TestCase):
+    def test_github_asks_for_issues_closed_prs_merged_and_issues_opened_since_seven_days_ago_for_the_owner(self):
+        run = FakeGh(closed=[raw(1, 2), raw(2, 30)], merged=[raw(9, 1)], opened=148)
+        parts = li.github_out("TortoiseWolfe", NOW, {}, runner=run)
+        qs = [next(c for c in cmd if c.startswith("q=")) for cmd in run.calls]
+        since = li._iso(NOW - 7 * DAY)
+        self.assertEqual(qs, ["q=user:TortoiseWolfe is:issue closed:>=" + since, "q=user:TortoiseWolfe is:pr is:merged merged:>=" + since,
+                              "q=user:TortoiseWolfe is:issue created:>=" + since])
+        self.assertEqual((len(parts["issues_closed"]["v"]), len(parts["prs_merged"]["v"]), parts["issues_opened"]["v"]), (2, 1, 148))
+        self.assertEqual(parts["issues_closed"]["v"][0]["ref"], "TortoiseWolfe/made-up#1")
+        self.assertEqual(parts["issues_closed"]["v"][0]["url"], "https://example.test/1")
+
+    def test_github_is_asked_once_an_hour_and_a_failed_part_keeps_its_last_good_value(self):
+        cache, run = {}, FakeGh(closed=[raw(1, 2)], merged=[], opened=3)
+        li.github_out("o", NOW, cache, runner=run)
+        n = len(run.calls)
+        li.github_out("o", NOW + 600, cache, runner=run)
+        self.assertEqual(len(run.calls), n, "inside the hour nothing is asked")
+        broken = FakeGh(code=1)
+        parts = li.github_out("o", NOW + 7200, cache, runner=broken)
+        self.assertEqual(len(parts["issues_closed"]["v"]), 1, "the last good list stays")
+        self.assertEqual(parts["issues_closed"]["as_of"], NOW, "and keeps its old time")
+        self.assertEqual(li.github_out("fresh", NOW, {}, runner=FakeGh(code=1)), {}, "a part never read is missing, not zero")
+
+    def senders(self, tmp, text):
+        p = Path(tmp) / "senders.tsv"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_only_mail_kind_addresses_are_client_senders(self):
+        with TemporaryDirectory() as tmp:
+            p = self.senders(tmp, "client\trepo_dir\tkind\tgmail_from\nA\t~/a\tmail\tOne@Example.test\nA\t~/a\talerts\tbot@example.test\nB\t~/b\tmail\ttwo@example.test\n")
+            self.assertEqual(li.read_senders(p), ["one@example.test", "two@example.test"])
+            self.assertIsNone(li.read_senders(Path(tmp) / "none.tsv"))
+            self.assertIsNone(li.read_senders(self.senders(tmp, "a\tb\n1\t2\n")))
+
+    def test_sent_mail_lines_become_dated_items_with_a_thread_link_even_when_the_subject_holds_a_bar(self):
+        lines = ["MSG m1 | me@example.test | Me <me@example.test> | Re: made-up | subject | Thu, 10 Dec 2026 11:00:00 -0500 | SENT | t111",
+                 "not a message line"]
+        run = FakeGh(mail_lines=lines)
+        got = li.run_sent_mail(["one@example.test"], NOW - 7 * DAY, runner=run)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["title"], "Re: made-up | subject")
+        self.assertEqual(got[0]["url"], "https://mail.google.com/mail/u/0/#all/t111")
+        self.assertEqual(got[0]["at"], datetime(2026, 12, 10, 11, 0, tzinfo=ET).timestamp())
+        query = next(c for c in run.calls[0] if c.startswith("in:sent"))
+        self.assertIn("to:one@example.test", query)
+        self.assertEqual(li.run_sent_mail(["x@example.test"], NOW, runner=FakeGh(code=1)), None)
+        self.assertEqual(li.run_sent_mail([], NOW, runner=FakeGh()), [], "no client addresses means nothing to count, not a failure")
+
+    def test_mail_is_read_every_ten_minutes_and_a_failed_read_keeps_the_last_list(self):
+        line = "MSG m1 | me@example.test | Me | made-up | Thu, 10 Dec 2026 11:00:00 -0500 | SENT | t1"
+        with TemporaryDirectory() as tmp:
+            p = self.senders(tmp, "client\trepo_dir\tkind\tgmail_from\nA\t~/a\tmail\tone@example.test\n")
+            cache, run = {}, FakeGh(mail_lines=[line])
+            self.assertEqual(len(li.mail_for(p, NOW, cache, runner=run)["v"]), 1)
+            li.mail_for(p, NOW + 300, cache, runner=run)
+            self.assertEqual(len(run.calls), 1)
+            li.mail_for(p, NOW + 900, cache, runner=run)
+            self.assertEqual(len(run.calls), 2)
+            kept = li.mail_for(p, NOW + 5000, cache, runner=FakeGh(code=1))
+            self.assertEqual((len(kept["v"]), kept["as_of"]), (1, NOW + 900))
+            self.assertIsNone(li.mail_for(p, NOW, {}, runner=FakeGh(code=1)))
+            self.assertIsNone(li.mail_for(Path(tmp) / "none.tsv", NOW, {}, runner=run), "no senders file, no reading")
+            self.assertIsNone(li.mail_for(None, NOW, {}, runner=run))
+
+    def test_collect_intake_reads_the_out_side_through_the_same_fake_gh_and_mail_reader(self):
+        line = "MSG m1 | me@example.test | Me | made-up reply | Thu, 10 Dec 2026 11:00:00 -0500 | SENT | t1"
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "senders.tsv"
+            p.write_text("client\trepo_dir\tkind\tgmail_from\nA\t~/a\tmail\tone@example.test\n", encoding="utf-8")
+            run = FakeGh(closed=[raw(1, 2), raw(2, 3)], merged=[raw(7, 1)], opened=11, mail_lines=[line])
+            out = li.collect_intake(NOW, {}, False, [], [], [], deadlines_path=HERE / "no-deadlines.tsv", runner=run, senders_path=p)["out"]
+        k = {x["key"]: x for x in out["kinds"]}
+        self.assertEqual((k["issues"]["week"], k["prs"]["week"], k["drafts"]["week"]), (2, 1, 1))
+        self.assertEqual(out["pile"], {"days": 7, "opened": 11, "closed": 2, "merged": 1, "net": 9})
+
+    def test_collect_intake_notes_a_failed_github_read_and_never_shows_a_zero(self):
+        problems = []
+        out = li.collect_intake(NOW, {}, False, [], [], problems, deadlines_path=HERE / "no-deadlines.tsv", runner=FakeGh(code=1))["out"]
+        k = {x["key"]: x for x in out["kinds"]}
+        self.assertIsNone(k["issues"]["week"])
+        self.assertTrue(any("Out read failed" in p for p in problems))
+
+def act(aid, hours_ago, tmpl, card=None, board=2, stack="Done", before="In progress", title="made-up deck card"):
+    par = {"card": {"id": card, "name": title, "link": "https://deck.test/apps/deck/#/board/%d/card/%d" % (board, card)}, "board": {"id": board, "name": "b"},
+           "stack": {"name": stack}, "stackBefore": {"name": before}}
+    return {"activity_id": aid, "datetime": datetime.fromtimestamp(at(hours_ago), li.UTC).strftime("%Y-%m-%dT%H:%M:%S+00:00"), "subject_rich": [tmpl, par]}
+
+
+MOVED = "{user} has moved the card {card} from list {stackBefore} to {stack}"
+
+
+class FakeFeed:
+    """Nextcloud's Activity feed for Deck, newest first, 200 an page, answered by the since= the caller sends."""
+    def __init__(self, rows, status=200):
+        self.rows, self.status, self.calls = sorted(rows, key=lambda r: -r["activity_id"]), status, []
+
+    def __call__(self, path):
+        self.calls.append(path)
+        if self.status != 200:
+            return self.status, None
+        m = re.search(r"since=(\d+)", path)
+        page = [r for r in self.rows if not m or r["activity_id"] < int(m.group(1))][:200]
+        return 200, {"ocs": {"data": page}}
+
+
+class DeckActivity(unittest.TestCase):
+    def test_a_card_moved_into_a_done_stack_or_marked_done_counts_with_its_title_even_when_not_assigned_to_anyone_we_track(self):
+        feed = FakeFeed([act(1, 2, MOVED, 10), act(2, 30, MOVED, 11, stack="Completed"), act(3, 50, "{user} has marked card {card} as done in list {stack} on board {board}", 12, stack="Backlog"),
+                         act(4, 60, MOVED, 13, stack="In progress", before="Backlog"), act(5, 24 * 9, MOVED, 14)])
+        got = li.run_deck_closed(NOW - 7 * DAY, feed)
+        self.assertEqual([(g["id"], g["board"]) for g in got], [(10, 2), (11, 2), (12, 2)], "newest first; a plain move and a card outside the week are not closed")
+        self.assertEqual(got[0]["title"], "made-up deck card")
+
+    def test_a_card_reopened_after_closing_is_not_counted_and_one_closed_again_counts_once(self):
+        feed = FakeFeed([act(1, 20, MOVED, 10), act(2, 10, MOVED, 10, stack="In progress", before="Done"),
+                         act(3, 20, MOVED, 11), act(4, 15, "{user} has marked the card {card} as undone in list {stack} on board {board}", 11, stack="Done"),
+                         act(5, 12, MOVED, 11), act(6, 40, MOVED, 12), act(7, 5, MOVED, 12, stack="Finished", before="Backlog")])
+        self.assertEqual(sorted(g["id"] for g in li.run_deck_closed(NOW - 7 * DAY, feed)), [11, 12])
+
+    def test_a_board_we_do_not_follow_is_left_out_and_a_long_feed_is_paged(self):
+        rows = [act(i, 1 + i / 1000, "{user} has commented on card {card}", 90) for i in range(1, 450)] + [act(1000, 3, MOVED, 20, board=2), act(1001, 3, MOVED, 21, board=99)]
+        feed = FakeFeed(rows)
+        got = li.run_deck_closed(NOW - 7 * DAY, feed)
+        self.assertEqual([g["id"] for g in got], [20])
+        self.assertGreater(len(feed.calls), 1, "more than 200 entries means more than one page")
+        self.assertIn("since=", feed.calls[1])
+
+    def test_an_unreadable_feed_is_no_reading(self):
+        self.assertIsNone(li.run_deck_closed(NOW - 7 * DAY, FakeFeed([], status=401)))
+        self.assertIsNone(li.run_deck_closed(NOW - 7 * DAY, lambda path: (_ for _ in ()).throw(OSError("down"))))
+
+    def test_deck_is_read_once_an_hour_and_a_failed_read_keeps_the_last_good_list(self):
+        cache, feed = {}, FakeFeed([act(1, 2, MOVED, 10)])
+        self.assertEqual(len(li.deck_closed_for(NOW, cache, fetch=feed)["v"]), 1)
+        n = len(feed.calls)
+        li.deck_closed_for(NOW + 600, cache, fetch=feed)
+        self.assertEqual(len(feed.calls), n)
+        kept = li.deck_closed_for(NOW + 7200, cache, fetch=FakeFeed([], status=500))
+        self.assertEqual((len(kept["v"]), kept["as_of"]), (1, NOW))
+        self.assertIsNone(li.deck_closed_for(NOW, {}, fetch=FakeFeed([], status=500)))
+
+    def test_out_and_the_in_total_both_count_the_cards_the_feed_shows_not_the_snapshot_zero(self):
+        feed = FakeFeed([act(i, 3 + i, MOVED, 100 + i) for i in range(13)])
+        out = li.collect_intake(NOW, {}, False, [card(1)], [], [], deadlines_path=HERE / "no-deadlines.tsv", runner=FakeGh(), deck_fetch=feed)
+        kinds = {k["key"]: k for k in out["out"]["kinds"]}
+        self.assertEqual((kinds["cards"]["week"], kinds["cards"]["today"]), (13, 10), "midnight is 12 hours back at noon: 3 to 12 hours ago is today")
+        self.assertTrue(kinds["cards"]["exact"])
+        parts = {p["key"]: p for p in out["movement"]["closed"]["week"]["parts"]}
+        self.assertEqual(parts["deck"]["n"], 13)
+        self.assertTrue(parts["deck"]["exact"])
+
+    def test_when_the_feed_cannot_be_read_cards_say_no_reading_and_the_problem_is_listed(self):
+        problems = []
+        out = li.collect_intake(NOW, {}, False, [], [], problems, deadlines_path=HERE / "no-deadlines.tsv", runner=FakeGh(), deck_fetch=FakeFeed([], status=500))["out"]
+        self.assertIsNone({k["key"]: k for k in out["kinds"]}["cards"]["week"])
+        self.assertTrue(any("Deck Activity feed" in p for p in problems))
 
 
 if __name__ == "__main__":
