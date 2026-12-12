@@ -822,8 +822,14 @@ function sourceNode(s, model) {
     const states = names.map((n, i) => counts[i] ? counts[i] + " " + n : null).filter(Boolean).join(", ");
     if (states) { words += ", " + states; detail += " · " + states; }
   }
+  // the pool's own movement: closed, opened and net over the week (the Done tile counts lanes, a different pool)
+  const f = s.flow && typeof s.flow.closed === "number" && typeof s.flow.opened === "number" ? s.flow : null;
+  const net = f ? f.opened - f.closed : 0;
+  const flowText = f ? (f.exact ? "week" : "last " + f.days + " d") + ": " + f.closed + " closed, " + f.opened + " opened, net " + (net > 0 ? "+" + net : net < 0 ? "−" + (-net) : "0") : "";
+  if (f) words += ", " + flowText;
   box.setAttribute("aria-label", words);
-  box.append(el("b", "n", typeof s.count === "number" ? String(s.count) : "—"), el("span", "nm", s.name), el("span", "dt", detail));
+  const fl = el("span", "fl" + (net > 0 ? " grows" : ""), f ? flowText : "week: no reading");
+  box.append(el("b", "n", typeof s.count === "number" ? String(s.count) : "—"), el("span", "nm", s.name), el("span", "dt", detail), fl);
   setTip(box, s.tip || [s.name, words].join("\n"));
   return box;
 }
@@ -956,7 +962,7 @@ function render(model) {
       redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0),
     countCard("ready", by.ready.length, "ready for Jonathan"),
     countCard("working", by.working.length, "working"),
-    countCard("done", by.done.length, "done"),
+    countCard("done", by.done.length, "lanes done, not tickets"),
     countCard("parked", by.parked.length, "parked, waiting for a date"),
     countCard("idle", by.idle.length, "idle, reusable"),
     countCard("past", past.length, "past runs, finished and gone"),

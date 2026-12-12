@@ -13,11 +13,14 @@ import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 SCRIPTS = Path(__file__).resolve().parent
 RULES_PATH = SCRIPTS / "lane_board_priorities.json"
 ISSUE_INTERVAL = 3600          # GitHub is asked at most once an hour per repo
 ISSUE_AGE_LIMIT = 3 * 3600     # a list older than this is marked stale on the page
+FLOW_DAYS = 7                  # the window of each backlog tile's movement: closed, opened, net
+FLOW_KEEP = 9 * 86400          # how long the Deck and dated-work snapshots are kept
 TICKET_CAP = 40                # tickets kept in the model per flag, so a long P2 list never crowds out P3 and P4; the counts always hold the full totals
 TITLE_KEPT = 90
 FLAGS = ("P0", "P1", "P2", "P3", "P4")
@@ -100,6 +103,81 @@ def issues_for(repo, now_ts, cache, full=False, runner=None):
         store[repo] = dict(cached, checked_at=now_ts)
         return cached["issues"], cached["as_of"]
     return None, None
+
+
+# ---------------------------------------------------------------- weekly movement of each backlog pool
+# Jonathan, 11 Dec 2026: "Im seeing 75 done but the numbers for what's backlogged look unchanged". The Done tile counts finished LANES, a different
+# pool from the issue and card counts, so each backlog tile now carries its own week: closed, opened, net.
+def run_issue_flow(repo, since, runner=None):
+    """(closed, opened) issue counts since a YYYY-MM-DD date, from GitHub's search totals, pull requests left out, or None."""
+    out = []
+    for field in ("closed", "created"):
+        cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", "q=repo:%s is:issue %s:>=%s" % (repo, field, since),
+               "-f", "per_page=1", "--jq", ".total_count"]
+        try:
+            result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        text = str(getattr(result, "stdout", "")).strip()
+        if result.returncode or not text.isdigit():
+            return None
+        out.append(int(text))
+    return out[0], out[1]
+
+
+def make_flow(closed, opened, since_ts, now_ts, exact):
+    return {"closed": closed, "opened": opened, "net": opened - closed, "days": FLOW_DAYS if exact else round((now_ts - since_ts) / 86400, 1),
+            "since": since_ts, "exact": bool(exact)}
+
+
+def flow_for(repo, now_ts, cache, full=False, runner=None):
+    """The issues' week, asked of GitHub at most once an hour per repo; a failed read keeps the last good one."""
+    store = cache.setdefault("intake_flow", {}) if isinstance(cache, dict) else {}
+    entry = store.get(repo) if isinstance(store.get(repo), dict) else {}
+    good = isinstance(entry.get("flow"), dict)
+    checked = _number(entry.get("checked_at"))
+    if not full and good and checked is not None and 0 <= now_ts - checked < ISSUE_INTERVAL:
+        return entry["flow"]
+    since_ts = now_ts - FLOW_DAYS * 86400
+    got = run_issue_flow(repo, datetime.fromtimestamp(since_ts, ZoneInfo("UTC")).strftime("%Y-%m-%d"), runner)
+    if got is not None:
+        flow = make_flow(got[0], got[1], since_ts, now_ts, True)
+        store[repo] = {"flow": flow, "checked_at": now_ts}
+        return flow
+    if good:
+        store[repo] = dict(entry, checked_at=now_ts)
+        return entry["flow"]
+    return None
+
+
+def snapshot_flow(key, ids, now_ts, hist):
+    """The Deck and dated work have no closed-issue count to ask for, so the board remembers which ids were open: a snapshot is kept when the
+    set changes (or every 6 hours), for 9 days. The week is the snapshot in force 7 days ago (the oldest kept one on a young board) against now.
+    -> a flow, or None until a snapshot at least an hour old exists. hist is the cache's mutable dict; None skips it."""
+    if hist is None or ids is None:
+        return None
+    now_ids = sorted(set(str(i) for i in ids))
+    snaps = [s for s in hist.get(key, []) if isinstance(s, dict) and _number(s.get("t")) is not None and isinstance(s.get("ids"), list)
+             and 0 <= now_ts - s["t"] <= FLOW_KEEP]
+    if not snaps or snaps[-1]["ids"] != now_ids or now_ts - snaps[-1]["t"] >= 6 * 3600:
+        snaps.append({"t": now_ts, "ids": now_ids})
+    hist[key] = snaps
+    cutoff = now_ts - FLOW_DAYS * 86400
+    before = [s for s in snaps if s["t"] <= cutoff]
+    base = before[-1] if before else snaps[0]
+    if now_ts - base["t"] < 3600:
+        return None
+    old, cur = set(base["ids"]), set(now_ids)
+    return make_flow(len(old - cur), len(cur - old), max(base["t"], cutoff), now_ts, bool(before))
+
+
+def flow_words(flow):
+    """'week: 22 closed, 19 opened, net -3' (or 'since 2 d' while the board is still learning the Deck); '' when there is no reading."""
+    if not isinstance(flow, dict):
+        return ""
+    net = flow["net"]
+    span = "week" if flow.get("exact") else "last %s d" % ("%g" % flow["days"])
+    return "%s: %d closed, %d opened, net %s" % (span, flow["closed"], flow["opened"], ("+%d" % net) if net > 0 else ("-%d" % -net) if net < 0 else "0")
 
 
 # ---------------------------------------------------------------- tooltips and links
@@ -338,8 +416,9 @@ def start_list(intake_block):
                           intake_block.get("working", 0))
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None):
-    """issue_lists: {source key: (issues or None, as_of)}. -> the model's intake block."""
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None):
+    """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; hist: the cache's snapshot dict. -> the model's intake block."""
+    flows = flows or {}
     sources, tickets = [], []
     working = sum(1 for l in lanes if l.get("group") == "working")
     deck = deck_template() if deck is None else deck
@@ -350,9 +429,9 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             mine = issue_tickets(src, issues, now_ts, rules) if issues is not None else []
             repo = src.get("repo", "")
             sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
-                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues",
+                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),
                             "url": "https://github.com/%s/issues" % repo if repo else "",
-                            "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, "Click to open the issue list on GitHub"])})
+                            "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, flow_words(flows.get(key)), "Click to open the issue list on GitHub"])})
         elif kind == "deck":
             mine = card_tickets(src, cards or [], now_ts, rules, deck)
             reads = [c["read_at"] for c in cards or [] if isinstance(c.get("read_at"), (int, float))]
@@ -362,6 +441,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             top_board = max(boards, key=lambda b: (boards[b], -(b or 0))) if boards else None
             sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
                             "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
+                            "flow": snapshot_flow(key, ["%s-%s" % (c.get("board"), c.get("id")) for c in cards] if cards else None, now_ts, hist),
                             "url": deck_board_url(deck, top_board),
                             "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
                                                                          "Click to open the busiest board in the Deck"])})
@@ -369,6 +449,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             mine = deadline_tickets(src, deadline_rows, now_ts, rules)
             sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
                             "age_limit_s": 24 * 3600, "client": False, "what": "dated items", "url": "",
+                            "flow": snapshot_flow(key, [t["id"] for t in mine] if deadline_rows is not None else None, now_ts, hist),
                             "tip": make_tip(src["name"] + ": dated items in the next 14 days", ["From hub/deadlines.tsv", "Click to list every dated item in the search"])})
         else:
             continue
@@ -394,18 +475,20 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
 
 def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None):
     rules = rules or load_rules(problems=problems)
-    issue_lists = {}
+    issue_lists, flows = {}, {}
     for src in rules.get("sources", []):
         if src.get("kind") == "issues":
             issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
             if issues is None:
                 problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
             issue_lists[src["key"]] = (issues, as_of)
+            flows[src["key"]] = flow_for(src["repo"], now_ts, cache, full=full, runner=runner)
     rows = None
     if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
         import deadlines as dl
         rows = dl.read_deadlines(deadlines_path)
-    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck)
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows,
+                        hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
 
 
 def main(argv=None):
