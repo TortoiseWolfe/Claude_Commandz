@@ -50,13 +50,14 @@ from report_line import STATES  # noqa: E402  (the one list of the fleet's statu
 from big_output import emit  # noqa: E402
 import deadlines as _dl  # noqa: E402  (hub/deadlines.tsv: the reader, the Deadlines section lines and the wake check)
 from deadlines import contest_check_line, deadline_lines, read_deadlines  # noqa: E402,F401
+import blocked_lanes as _bl  # noqa: E402  (every lane whose report.md line 1 starts BLOCKED; reads them through lane_board_next.py)
 from openclaw_status_digest import clock12, parse_lane_status, parse_roadmap  # noqa: E402
 
-CAP_DEFAULT = 7100  # the page must stay under 7 KB (PAGE_HARD_CAP is the check). 5800 until 29 Oct 2026: the page already sat at 5774,
+CAP_DEFAULT = 10000  # 7100 until 11 Dec 2026: the held "Blocked lanes" section (every blocked lane, never cut short, about 3 KB) needed its room. The page must stay under 10 KB (PAGE_HARD_CAP is the check). Before that: 5800 until 29 Oct 2026: the page already sat at 5774,
                     # so the hub's own-spend line would have pushed the "Waiting on Jonathan" items off the end. 6000 until later that day,
                     # when the "Incoming mail" section (counts plus the unhandled person, job and client-alert rows) needed its room. 6700 until
                     # 3 Nov 2026 (the "Co-op cards" section, about 200 bytes; PAGE_HARD_CAP stays the limit). 6850 until 10 Nov 2026: the section grew to one line
-                    # per card (about 1.5 KB with titles); 7168 is the 7 KB line.
+                    # per card (about 1.5 KB with titles); 7168 was the 7 KB line.
 BUDGET_TTL = 3600
 REPORT_WORD = {"yes": "written", "stale": "stale (new input or a job still running; not done)"}
 GIT_DATE = "format:%a %-I:%M %p"  # git log --date value: 12-hour clock
@@ -244,7 +245,7 @@ def dispatcher_open_questions(dispatcher=None):
 
 PAGE_HEADINGS = ["## Lanes running", "## Machines", "## Open hub-inbox items", "## Employer replies (job mail)", "## Roadmap", "## Budget this week",
                  "## ~/repos, last 10 commits", "## Tidy report"]
-PAGE_HARD_CAP = 7150  # 6144 until 29 Oct 2026 (the Incoming mail section)
+PAGE_HARD_CAP = 10050  # 7150 until 11 Dec 2026 (the Blocked lanes section); 6144 until 29 Oct 2026 (the Incoming mail section)
 
 
 def live_problems(roadmap_body, page, cap=None):
@@ -1642,13 +1643,19 @@ def deadlines_check(a, now):
         sys.stderr.write("hub_digest --deadlines-check: %s: %s\n" % (type(exc).__name__, exc))
 
 
+BLOCKED_TITLE = "Blocked lanes (report line 1 starts BLOCKED, window or none; every row gets an owner this turn: fixed, a lane, the tower or Jonathan)"
+
+
 def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log, tidy_text, budget, now,
                    report_hours=24, open_questions_text="", open_questions_error=None, spend=None, internship=None, hours=None,
-                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None):
+                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None):
     sections = []
 
     if deadlines is not None:   # the first section on the page: a date must never sit under anything else (30 Nov 2026, Hack4Hack)
         sections.append((_dl.TITLE, list(deadlines)))
+
+    if blocked is not None:   # right after the dates: a blocked lane has no window, so no other section lists it (11 Dec 2026, "piling up 23 as blocked")
+        sections.append((BLOCKED_TITLE, [scrub(l) for l in blocked]))
 
     if open_questions_error:
         sections.append(("Open receptionist questions (unavailable)", [f"- {one_line(open_questions_error, 240)}"]))
@@ -1780,8 +1787,8 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 
 
 HELD_LINE_WIDTHS = (170, 140, 115, 95, 80, 65, 55)  # the widths a held section's lines step down through when the page is over its cap
-HELD_FOLD_SOURCES = (("Deadlines", "hub/deadlines.tsv"), ("Co-op cards", "the Deck board"), ("Lanes running", "~/.claude/state/lanes/"))  # where a folded held section's other lines live
-HELD_NARROW_ORDER = (("Lanes running", 55), ("Co-op cards", 55), ("Deadlines", 80))  # (section, narrowest width); a deadline keeps its date and name
+HELD_FOLD_SOURCES = (("Deadlines", "hub/deadlines.tsv"), ("Co-op cards", "the Deck board"), ("Lanes running", "~/.claude/state/lanes/"), ("Blocked lanes", "blocked_lanes.py section"))  # where a folded held section's other lines live
+HELD_NARROW_ORDER = (("Lanes running", 55), ("Co-op cards", 55), ("Blocked lanes", 80), ("Deadlines", 80))  # (section, narrowest width); a deadline keeps its date and name
 
 
 def _narrow(line, limit):
@@ -1800,10 +1807,10 @@ def render(sections, now, machine, cap):
     def protected(t):
         return (t == "Open hub-inbox items" or t.startswith("Open client lines") or t.startswith("New since the last look")
                 or t.startswith("Client mail with no reply") or t.startswith("Deadlines")
-                or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith(HUB_JOB_TITLE))
+                or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes") or t.startswith(HUB_JOB_TITLE))
 
     def held(t):  # the size cap does not cut these sections' lines: it narrows them, and only as the last step before the byte cut folds the last line into "(N more: <file>)"
-        return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running")
+        return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes")
 
     def text():
         out = [f"# Hub status, built {_stamp(now)} on {machine}",
@@ -2001,7 +2008,10 @@ def main(argv=None):
     deadlines = None
     if a.deadlines_file or not a.roadmap_file:
         deadlines = deadlines_section(a.deadlines_file or DEADLINES_FILE, now, status, inbox, [] if a.roadmap_file else archive_texts())
-    secs = build_sections(deadlines=deadlines, roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
+    blocked = None
+    if not a.roadmap_file or a.lanes_dir != str(HOME / ".claude/state/lanes"):   # a test run with a fixture roadmap and no lanes folder of its own skips the live walk
+        blocked = _bl.blocked_section(a.lanes_dir, now.timestamp())
+    secs = build_sections(deadlines=deadlines, blocked=blocked, roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
                           git_log=git_log, tidy_text=tidy, budget=budget, now=now, report_hours=a.report_hours,
                           open_questions_text=open_questions_text, open_questions_error=open_questions_error, spend=spend, internship=internship, hours=hours, mail=mail, machine=machine, unanswered=unanswered,
                           drafts=None if a.roadmap_file else drafts_lines(now=now),

@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""blocked_lanes.py: every lane whose report.md line 1 starts BLOCKED, who takes it, how long it has waited; and the two line-1 checks lane_watch.sh runs on it.
+
+    blocked_lanes.py section [--lanes-dir D] [--now ISO]   the digest's "Blocked lanes" lines (hub_digest.py imports blocked_section from here)
+    blocked_lanes.py check REPORT.md                       exit 0 pass; exit 1 REFUSE (line 1 starts BLOCKED and holds no "Takes it: <who>"); exit 2 ERROR
+    blocked_lanes.py parked REPORT.md LANE [--now ISO]     line 1 "PARKED until <date>" (or "BLOCKED (... parked until <date> ...)") -> one line
+                                                           "<deadline id><TAB><due ISO with offset><TAB><name><TAB><next step>"; exit 1 not a park; exit 3 a park whose date does not read
+
+Use when: nothing looks at a lane once its window closes (Jonathan, 11 Dec 2026: "piling up 23 as blocked isn't progressed, what's the pattern here?!").
+The digest lists every blocked lane, never cut short; the watcher sends back a BLOCKED line that names no one; a dated park gets a row in
+hub/deadlines.tsv so the date wakes the hub. What a blocked lane waits for and who takes it is read by lane_board_next.py (its patterns, not a
+second parser); this file adds only the explicit "Takes it:" label and the folder walk. No model. Nothing from a report is printed except short fields.
+"""
+import argparse
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lane_board_next as lbn  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+LANES_DIR = Path.home() / ".claude/state/lanes"
+FOLDER = re.compile(r"^(\d{4}-\d{2}-\d{2})-(.+)$")
+OVER_HOURS = 48
+SHOW_DAYS = 14        # the digest lists a BLOCKED line written within this many days; older ones are counted on the head line (--all lists them)
+NEXT_SHOWN = 70
+TAKES_SHOWN = 45
+CLIENT_REPOS = ("chattanooga-digital", "eduity", "harmonic-egg")
+CLIENT_NAME = re.compile(r"^(?:coop|cd|he|harmonic-egg|chattanooga)(?:-|$)", re.I)
+TAKES = re.compile(r"\bTakes? it\s*:\s*(\S[^|;]*)", re.I)
+NO_NAME = re.compile(r"^(?:(?:unknown|nobody|none|n/a|tbd)\b|\?+$|<[^>]*>$)", re.I)
+
+
+def takes_it(text):
+    """The words after "Takes it:" on line 1 (cut at the next | or ;), or '' when line 1 names no one. A placeholder ('unknown', '<who>') is no one."""
+    line1 = (text or "").splitlines()[0] if text else ""
+    m = TAKES.search(line1)
+    if not m:
+        return ""
+    who = re.sub(r"\s+", " ", m.group(1)).strip(" .,-*_`")
+    return "" if not who or NO_NAME.match(who) else who
+
+
+def is_blocked(line1):
+    return lbn.first_word(line1) == "BLOCKED"
+
+
+def index_repos(lanes_dir):
+    """{lane name: repo folder name} from the lane index (the last row for a name wins)."""
+    out = {}
+    try:
+        text = (Path(lanes_dir) / "index.tsv").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        p = line.split("\t")
+        if len(p) > 2 and p[1]:
+            out[p[1]] = os.path.basename(p[2].rstrip("/"))
+    return out
+
+
+def is_client(name, repo):
+    low = (repo or "").lower()
+    return low in CLIENT_REPOS or low.startswith("cd-") or bool(CLIENT_NAME.match(name))
+
+
+def newest_folders(lanes_dir):
+    """{lane name: folder} the newest dated folder per lane name. An older BLOCKED run under a name that was started again is not a blocked lane."""
+    best = {}
+    try:
+        entries = sorted(Path(lanes_dir).iterdir())
+    except OSError:
+        return best
+    for d in entries:
+        m = FOLDER.match(d.name)
+        if not m or not d.is_dir():
+            continue
+        best[m.group(2)] = d   # sorted by name, so the later date overwrites the earlier
+    return best
+
+
+def blocked_rows(lanes_dir=None, now_ts=None, over=None):
+    """[row] for every lane (newest folder per name) whose report.md line 1 starts BLOCKED, client and co-op first, oldest first. A lane the board marked
+    ended (lane_board_next.py set --ended) is not blocked any more and is left out while that report is the newest."""
+    lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
+    now_ts = time.time() if now_ts is None else now_ts
+    repos = index_repos(lanes_dir)
+    ended = lbn.load_overrides(lanes_dir.parent.parent.parent) if over is None else over
+    rows = []
+    for name, d in newest_folders(lanes_dir).items():
+        rep = d / "report.md"
+        try:
+            mtime = rep.stat().st_mtime
+        except OSError:
+            continue
+        text = lbn.read_report(str(rep))
+        line1 = text.splitlines()[0] if text else ""
+        if not is_blocked(line1):
+            continue
+        o = ended.get(name)
+        if isinstance(o, dict) and o.get("ended") and abs(float(o.get("as_of") or 0) - mtime) < 2:
+            continue
+        info = lbn.parse(text)
+        said = takes_it(text)
+        rows.append({"name": name, "folder": d.name, "age_hours": max((now_ts - mtime) / 3600.0, 0.0), "mtime": mtime,
+                     "client": is_client(name, repos.get(name, "")), "takes": said, "who": info["who"], "next": info["next"],
+                     "link": info["link"], "line1": line1})
+    rows.sort(key=lambda r: (not r["client"], r["mtime"], r["name"]))
+    return rows
+
+
+def age_text(hours):
+    return "%.1f d" % (hours / 24) if hours >= 24 else "%.0f h" % hours
+
+
+def gist(line1):
+    """What line 1 itself says, when lane_board_next's patterns found no next step in the report: the line without its first word and its Takes it clause."""
+    t = TAKES.sub("", re.sub(r"^\s*BLOCKED\b[\s:,-]*(?:\d{1,2}:\d\d [AP]M\s*\|?\s*)?", "", line1 or ""))
+    t = re.sub(r"\s*\|\s*(?=\||$)", "", t).strip(" |-(")
+    return ("line 1: " + t) if t else "the report does not say"
+
+
+def row_line(r):
+    takes = r["takes"][:TAKES_SHOWN] or ("%s (inferred)" % r["who"] if r["who"] != "unknown" else "NOT STATED")
+    nxt = r["next"] if not r["next"].startswith("unknown") else gist(r["line1"])
+    over = " OVER 48 H" if r["age_hours"] >= OVER_HOURS else ""
+    return "- %s%s | %s%s | takes it: %s | next: %s" % (r["name"], " [client]" if r["client"] else "", age_text(r["age_hours"]), over, takes,
+                                                       lbn.clean(nxt)[:NEXT_SHOWN])
+
+
+def section_lines(rows, days=SHOW_DAYS):
+    """The Blocked lanes lines: a count line first (a folded section keeps its first line), then one line per lane written within `days` days
+    (None: all of them). Older BLOCKED lines are counted on the head line, never dropped silently."""
+    shown = [r for r in rows if days is None or r["age_hours"] <= days * 24]
+    older = len(rows) - len(shown)
+    over = sum(1 for r in shown if r["age_hours"] >= OVER_HOURS)
+    unowned = sum(1 for r in shown if not r["takes"])
+    head = "Blocked lanes: %d | over 48 h: %d | no \"Takes it\" on line 1: %d | client and co-op first, then oldest first" % (len(shown), over, unowned)
+    if older:
+        head += " | %d older than %d days not listed (blocked_lanes.py section --all)" % (older, days)
+    return [head] + [row_line(r) for r in shown]
+
+
+def blocked_section(lanes_dir=None, now_ts=None, days=SHOW_DAYS):
+    return section_lines(blocked_rows(lanes_dir, now_ts), days)
+
+
+# ----- the watcher's checks --------------------------------------------------------------------------------------------------------------
+
+def check(path):
+    text = lbn.read_report(path)
+    if not text:
+        print("ERROR: cannot read %s" % path)
+        return 2
+    line1 = text.splitlines()[0]
+    if not is_blocked(line1):
+        print("PASS: line 1 does not start BLOCKED")
+        return 0
+    who = takes_it(text)
+    if who:
+        print("PASS: Takes it: %s" % who)
+        return 0
+    print("REFUSE: line 1 starts BLOCKED and names no one who takes it")
+    return 1
+
+
+PARK = re.compile(r"\bparked\s+until\s+(.*)", re.I)
+_MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+DAY_MON = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + _MON + r"(?![a-z])", re.I)
+MON_DAY = re.compile(r"\b" + _MON + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b", re.I)
+CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([AP])\.?M\b", re.I)
+DEFAULT_HOUR = 9
+
+
+def parked_due(line1, now):
+    """The due time (aware, Eastern) of a park, or None. line1 is 'PARKED until <date>' or a BLOCKED line saying 'parked until <date>'. Date forms: 2026-12-09,
+    '9 Dec', 'Dec 9' (a weekday name before them is ignored); a clock '11 AM' or '11:30 AM' after the date; with no clock, 9:00 AM. A date more than half a year
+    past rolls to next year ('until 5 Jan' written in December); a date just past stays past, so the row wakes the hub at once."""
+    first = lbn.first_word(line1)
+    if first not in ("PARKED", "BLOCKED"):
+        return None
+    if first == "PARKED":
+        m = re.match(r"\s*PARKED\b\W*(?:until\s+)?(.*)", line1, re.I)
+        rest = m.group(1) if m and re.match(r"\s*PARKED\b\W*until\b", line1, re.I) else None
+    else:
+        m = PARK.search(line1)
+        rest = m.group(1) if m else None
+    if not rest:
+        return None
+    rest = rest[:80]
+    now = now.astimezone(ET) if now.tzinfo else now.replace(tzinfo=ET)
+    y = mo = d = None
+    m = ISO.search(rest)
+    if m:
+        y, mo, d = int(m[1]), int(m[2]), int(m[3])
+        end = m.end()
+    else:
+        m = DAY_MON.search(rest)
+        if m:
+            mo, d, end = _MONTHS[m[2].lower()], int(m[1]), m.end()
+        else:
+            m = MON_DAY.search(rest)
+            if not m:
+                return None
+            mo, d, end = _MONTHS[m[1].lower()], int(m[2]), m.end()
+    hour, minute = DEFAULT_HOUR, 0
+    c = CLOCK.match(re.sub(r"^[\s,]*(?:at\s+)?", "", rest[end:end + 14]))   # a clock must follow the date directly
+    if c:
+        hour, minute = int(c[1]) % 12 + (12 if c[3].upper() == "P" else 0), int(c[2] or 0)
+    try:
+        due = datetime(y or now.year, mo, d, hour, minute, tzinfo=ET)
+        if y is None and (now - due) > timedelta(days=183):
+            due = due.replace(year=due.year + 1)
+    except ValueError:
+        return None
+    return due
+
+
+def parked(path, lane, now):
+    text = lbn.read_report(path)
+    line1 = text.splitlines()[0] if text else ""
+    if not re.match(r"\s*PARKED\b", line1, re.I) and not (is_blocked(line1) and PARK.search(line1)):
+        return 1
+    due = parked_due(line1, now)
+    if due is None:
+        print("ERROR: the park date does not read")
+        return 3
+    slug = re.sub(r"[^a-z0-9]+", "-", re.sub(r"^\d{4}-\d\d-\d\d-", "", lane.lower())).strip("-")[:40] or "lane"
+    rid = "parked-%s-%s" % (slug, due.strftime("%Y%m%d"))
+    print("%s\t%s\t%s\t%s" % (rid, due.isoformat(timespec="minutes"), "Lane %s parked until %s" % (lane, due.strftime("%a %-d %b %-I:%M %p")),
+                              "hub: restart lane %s from its hand-off (lane.sh), or close it with a reason" % lane))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("section")
+    s.add_argument("--lanes-dir")
+    s.add_argument("--now")
+    s.add_argument("--all", action="store_true", help="every BLOCKED lane, however old")
+    c = sub.add_parser("check")
+    c.add_argument("report")
+    p = sub.add_parser("parked")
+    p.add_argument("report")
+    p.add_argument("lane")
+    p.add_argument("--now")
+    a = ap.parse_args(argv)
+    now = datetime.fromisoformat(a.now) if getattr(a, "now", None) else datetime.now(ET)
+    try:
+        if a.cmd == "section":
+            print("\n".join(blocked_section(a.lanes_dir, now.timestamp(), None if a.all else SHOW_DAYS)))
+            return 0
+        if a.cmd == "check":
+            return check(a.report)
+        return parked(a.report, a.lane, now)
+    except Exception as exc:  # the watcher fails open: an error is named, never blamed on the lane
+        print("ERROR: %s: %s" % (type(exc).__name__, exc))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

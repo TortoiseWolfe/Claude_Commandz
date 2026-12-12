@@ -35,6 +35,10 @@
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
 #     keep-live, drop the build or revert (step_music_card_check; music_card_check.py holds the rule; the lane is sent back once per distinct line 1)
+#   - a watched lane's report.md line 1 starts BLOCKED and has no "Takes it: <who>" (blocked_owner_check; blocked_lanes.py check; the lane is sent back
+#     once per distinct line 1) (11 Dec 2026: "piling up 23 as blocked isn't progressed")
+#   - a watched lane's report.md line 1 says PARKED until <date> (parked_wake_check; the date goes into the hub's deadlines list through
+#     muse_poll_record.sh deadline add, so it wakes the hub)
 #   - a watched lane's report.md line 1 says the work is finished (DONE, QUEUE EMPTY) without "items N" and one proof line per item under
 #     "## Proof" (done_proof_check; the lane is sent for the proof). It counts lines and checks a named file exists; it does not open a link.
 #   - a watched lane's report.md line 1 starts with a status word and a time (WORKING 3:05 PM ...) that is more than 2 minutes ahead of the
@@ -713,6 +717,60 @@ step_music_card_check() {
        echo "music card: $l (line 1 of $rep recommends keeping the live music, dropping the build or reverting); sent the lane back"
        "$lane_sh" --send "$l" "Hub: line 1 of your report.md puts a music card in front of Jonathan whose recommended pick is wrong. music_card_check.py says: [${line#REFUSE: }] Rewrite line 1 (run python3 ~/.claude/scripts/music_card_check.py line ${rep} until it says PASS)." >/dev/null 2>&1 || true ;;
     *) echo "music card check could not run: $l (line 1 of $rep; $line)" ;;
+  esac
+  hit=1; other=1
+}
+
+# 11 Dec 2026, Jonathan: "piling up 23 as blocked isn't progressed, what's the pattern here?!" Once a lane's window closes nothing looks at it again, so a
+# blocked lane must say on line 1 who takes the next step. blocked_owner_check <lane> (no subshell: it sets hit and other) runs when a report changes:
+# blocked_lanes.py check <report> reads line 1. REFUSE (exit 1, line 1 starts BLOCKED with no "Takes it: <who>"): the lane is sent back once per distinct
+# line 1 (mark .blockedowner-<lane>). ERROR (exit 2): the hub is told, the lane is not blamed. PASS: nothing. BLOCKED_LANES_PY names the helper (tests set a fake).
+blocked_owner_check() {
+  local l=$1 rep first sum mark out rc=0 line
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [[ $first =~ ^[[:space:]]*BLOCKED ]] || return 0   # only a BLOCKED line 1 is read; the helper is not started for any other report
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.blockedowner-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0   # this line 1 was already sent back
+  out=$(timeout 30 python3 -I "${BLOCKED_LANES_PY:-$HOME/.claude/scripts/blocked_lanes.py}" check "$rep" 2>&1) || rc=$?
+  line=$(printf '%s\n' "$out" | head -n 1)
+  case $rc in
+    0) return 0 ;;
+    1) printf '%s' "$sum" > "$mark"
+       echo "blocked with no owner: $l (line 1 of $rep starts BLOCKED and has no \"Takes it: <who>\"); sent the lane back"
+       "$lane_sh" --send "$l" "Hub: line 1 of your report.md starts BLOCKED but names no one to take the next step. Rewrite line 1 so it ends with | Takes it: <who> (Jonathan, the hub, the tower, Hatch, William, Greg or another lane's name), and keep the Next: line in the body. A blocked lane nobody owns sits there for days. blocked_lanes.py says: [${line#REFUSE: }]" >/dev/null 2>&1 || true ;;
+    *) echo "blocked owner check could not run: $l (line 1 of $rep; $line)" ;;
+  esac
+  hit=1; other=1
+}
+
+# A park with a date has to wake the hub on that date. parked_wake_check <lane> (no subshell: it sets hit and other) runs when a report changes: a line 1
+# that says PARKED until <date> (or BLOCKED ... parked until <date>) is read by blocked_lanes.py parked <report> <lane>, which prints one tab-separated row
+# (id, due time, name, next step); the row is added to the hub's deadlines list with muse_poll_record.sh deadline add (an id already there gets its due
+# moved with deadline set), so the date wakes the hub like any other deadline. Once per distinct line 1 (mark .parked-<lane>). Exit 1 from the helper: not a
+# park. Exit 3: the date does not read, the hub is told and the lane is not blamed. The helper and the recorder are set by BLOCKED_LANES_PY and LANE_WATCH_RECORD.
+parked_wake_check() {
+  local l=$1 rep first sum mark out rc=0 id due name nxt
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [[ ${first,,} == *"parked"* ]] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.parked-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  out=$(timeout 30 python3 -I "${BLOCKED_LANES_PY:-$HOME/.claude/scripts/blocked_lanes.py}" parked "$rep" "$l" 2>&1) || rc=$?
+  case $rc in
+    0) IFS=$'\t' read -r id due name nxt <<<"$(printf '%s\n' "$out" | head -n 1)"
+       printf '%s' "$sum" > "$mark"
+       local rec="${LANE_WATCH_RECORD:-$_lw_dir/muse_poll_record.sh}"
+       if ! "$rec" deadline add "$id" "$due" "$name" internal hub "$nxt" "lane $l report.md line 1" >/dev/null 2>&1; then
+         "$rec" deadline set "$id" due "$due" >/dev/null 2>&1 || true
+       fi
+       echo "parked: $l is parked until $due; added to the hub's deadlines list as $id so that date wakes the hub" ;;
+    1) return 0 ;;
+    3) printf '%s' "$sum" > "$mark"
+       echo "parked with no readable date: $l (line 1 of $rep says parked but blocked_lanes.py cannot read the date); the hub must restart or close it" ;;
+    *) echo "parked check could not run: $l (line 1 of $rep; $(printf '%s\n' "$out" | head -n 1))" ;;
   esac
   hit=1; other=1
 }
@@ -1781,6 +1839,8 @@ while :; do
       ready_install_check "$l"
       step_layout_check "$l"
       step_music_card_check "$l"
+      blocked_owner_check "$l"
+      parked_wake_check "$l"
       stamp_ahead_check "$l"
       done_proof_check "$l"
       # a report changes what is in flight: refresh OpenClaw's status digest, detached so the exit is not held up
