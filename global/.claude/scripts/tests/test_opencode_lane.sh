@@ -30,6 +30,7 @@ case "${action:-ok}" in
   minute-forever) printf 'Error: 429 rate limit. Please retry in 3s\n'; exit 1 ;;
   day) printf 'Error: Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day\n'; exit 1 ;;
   nodelay) printf 'Error: 429 RESOURCE_EXHAUSTED\n'; exit 1 ;;
+  crash) printf 'boom: not a quota problem\n'; exit 7 ;;
   *) printf 'tests ran: this text says rate limit and quota but is not an Error line\n'; exit 0 ;;
 esac
 STUB
@@ -45,7 +46,7 @@ mkdir -p "$HOME_T/.config/gemini" "$HOME_T/.config/openrouter"; printf 'placehol
 export HOME="$HOME_T" OPENCODE_BIN="$TMP/opencode" OPENCODE_QUOTA_DIR="$TMP/quota" OPENCODE_RETRY_SCALE=0.01 OPENCODE_LANE_POLL=0.05
 export STUB_CALLS="$TMP/calls" STUB_PLAN="$TMP/plan" STUB_ARGS="$TMP/args"
 run() {  # <plan lines...>: runs the wrapper with a fresh call log; sets OUT and STATUS
-  : >"$STUB_CALLS"; printf '%s\n' "$@" >"$STUB_PLAN"
+  : >"$STUB_CALLS"; printf '%s\n' "$@" >"$STUB_PLAN"; rm -f "$HAND/report.md"
   set +e; OUT="$(bash "$SCRIPT" "$REPO" "$HAND" "$GEMINI" "$PROMPT" 2>&1)"; STATUS=$?; set -e
 }
 CASES=0
@@ -202,5 +203,24 @@ rm -f "$HOME_T/.claude/scripts/scrub_known_secrets.py"
 run
 [ "$STATUS" = 0 ] || fail "a missing scrubber must not fail the run, got $STATUS: $OUT"
 CASES=$((CASES + 1))
+
+mkdir -p "$HOME_T/.config/gemini" "$HOME_T/.config/openrouter"; printf 'placeholder\n' >"$HOME_T/.config/gemini/api-key"; printf 'placeholder\n' >"$HOME_T/.config/openrouter/api-key"; rm -rf "$TMP/quota"
+# 20. issue 97: a run that dies leaves a one-line FAILED report (read by the lane board); a run that works, or a lane that wrote its own report, does not.
+run "$GEMINI|nodelay" "$ROUTER|nodelay" "$ZEN|nodelay"
+CASES=$((CASES + 1))
+[ "$STATUS" = 75 ] || fail "every provider out should exit 75, got $STATUS: $OUT"
+[ "$(wc -l <"$HAND/report.md")" = 1 ] || fail "report.md should be one line: $(cat "$HAND/report.md" 2>/dev/null)"
+case "$(cat "$HAND/report.md")" in "FAILED | opencode exit 75 | free quota exhausted"*) ;; *) fail "wrong report: $(cat "$HAND/report.md")" ;; esac
+run "$GEMINI|crash"
+CASES=$((CASES + 1))
+[ "$STATUS" = 7 ] || fail "a crash should keep its exit code, got $STATUS: $OUT"
+case "$(cat "$HAND/report.md")" in "FAILED | opencode exit 7 |"*) ;; *) fail "wrong report: $(cat "$HAND/report.md" 2>/dev/null)" ;; esac
+run "$GEMINI|ok"
+CASES=$((CASES + 1))
+[ ! -e "$HAND/report.md" ] || fail "a run that worked writes no report: $(cat "$HAND/report.md")"
+: >"$STUB_CALLS"; printf '%s\n' "$GEMINI|crash" >"$STUB_PLAN"; printf 'DONE | its own report\n' >"$HAND/report.md"
+set +e; bash "$SCRIPT" "$REPO" "$HAND" "$GEMINI" "$PROMPT" >/dev/null 2>&1; set -e
+CASES=$((CASES + 1))
+[ "$(cat "$HAND/report.md")" = "DONE | its own report" ] || fail "the lane's own report must stay: $(cat "$HAND/report.md")"
 
 echo "ok: $CASES cases"
