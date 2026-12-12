@@ -248,6 +248,43 @@ if args[0:2] == ["api", "-X"] and args[2] == "GET":
         self.assertIn(f"content={base64.b64encode(content).decode('ascii')}", calls[1])
         self.assertIn("message=Tower read record: 2 ids", calls[1])
 
+    LANES_PATH = "hub/tower/lanes.json"
+
+    def lane_list(self, extra=None):
+        lane = {"name": "made-up-lane", "state": "working", "group": "working"}
+        lane.update(extra or {})
+        return json.dumps({"schema": "lanes-1", "machine": "tower", "built_at": 1.0, "lanes": [lane]})
+
+    def test_publish_lanes_sends_a_valid_list_with_the_current_sha(self):
+        record = self.test_dir / "lanes.json"
+        record.write_text(self.lane_list(), encoding="utf-8")
+        log = self.make_fake_gh()
+        os.environ["GH_GET"] = json.dumps({"sha": "sha-lanes", "content": base64.b64encode(b"old").decode("ascii")})
+        _count, changed = nc.publish_lanes(str(record), self.LANES_PATH)
+        self.assertTrue(changed)
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("sha=sha-lanes", calls[1])
+        self.assertIn("message=Tower lane list", calls[1])
+
+    def test_publish_lanes_skips_an_unchanged_list(self):
+        record = self.test_dir / "lanes.json"
+        text = self.lane_list()
+        record.write_text(text, encoding="utf-8")
+        log = self.make_fake_gh()
+        os.environ["GH_GET"] = json.dumps({"sha": "s", "content": base64.b64encode(text.encode()).decode("ascii")})
+        _count, changed = nc.publish_lanes(str(record), self.LANES_PATH)
+        self.assertFalse(changed)
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_publish_lanes_refuses_a_bad_file_and_any_other_path(self):
+        record = self.test_dir / "lanes.json"
+        record.write_text(self.lane_list({"token": "made-up"}), encoding="utf-8")
+        with self.assertRaisesRegex(nc.PublishReadError, "not a lane list"):
+            nc.publish_lanes(str(record), self.LANES_PATH)
+        record.write_text(self.lane_list(), encoding="utf-8")
+        with self.assertRaisesRegex(nc.PublishReadError, "only to"):
+            nc.publish_lanes(str(record), "hub/tower/other.json")
+
     def test_everything_already_processed_prints_none_new(self):
         # 1 draft and 1 mail match, but both are already in the processed file
         q_draft = nc.DRAFT_QUERIES[0]
