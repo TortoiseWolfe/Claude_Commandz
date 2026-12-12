@@ -47,6 +47,15 @@ class LaneBoardTests(unittest.TestCase):
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
         self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
 
+    def test_a_merged_lane_that_mentions_a_quota_is_finished_not_failed(self):
+        # issues 128 and 130: line 1 starting MERGED is a finished word, whatever the line says about an engine's quota
+        line = ("MERGED PR 125 merged (b96f6f544b); agy hit its quota (resets in about 6.5 days) after writing the diff. "
+                "Next: nothing for this lane")
+        word = lane_board._line1_word(line)
+        self.assertEqual(word, "MERGED")
+        self.assertEqual(lane_board._group("stopped", word, "", "written"), "idle")
+        self.assertEqual(lane_board._group("no window", word, "", "written"), "idle")
+
     def test_needs_come_from_the_newest_hub_handoff_waiting_list(self):
         state = self.fx["home"] / ".claude" / "state"
         old = state / "hub-handoff-old.md"
