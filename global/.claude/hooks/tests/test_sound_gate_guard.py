@@ -231,6 +231,32 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.allowed(self.run_hook(cmd))
 
+    def test_quoted_text_that_only_mentions_the_merge_command_in_a_text_only_command_passes(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("printf '%%s\\n' '- [A note](note.md) — says gh pr merge 7 -R %s needs the yes' >> /tmp/made-up-index.md" % STAGE,
+                    "echo 'remember: gh pr merge 7 -R %s waits for the yes' >> /tmp/made-up-notes.md" % STAGE,
+                    "~/.claude/scripts/lane.sh --send made-up-lane \"Hub says run gh pr merge 7 -R %s later\"" % STAGE,
+                    "/home/someone/.claude/scripts/lane.sh --send made-up-lane 'gh pr merge 7 -R %s after the checks'" % STAGE,
+                    "NOTE=1 echo \"gh pr merge 7 -R %s\"" % STAGE,
+                    "echo 'gh pr merge 7' && echo 'gh pr merge 8 -R %s'" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_text_only_command_that_can_reach_a_shell_is_still_read_as_a_merge(self):
+        self.set_pr()
+        for cmd in ("echo 'gh pr merge 7 -R %s' | sh" % STAGE, "echo 'gh pr merge 7 -R %s' | bash -s" % STAGE,
+                    "printf '%%s' 'gh pr merge 7 -R %s' | xargs -I{} sh -c {}" % STAGE,
+                    "echo \"$(gh pr merge 7 -R %s)\"" % STAGE, "echo \"`gh pr merge 7 -R %s`\"" % STAGE,
+                    "echo 'x' && bash -c 'gh pr merge 7 -R %s'" % STAGE, "eval 'gh pr merge 7 -R %s'" % STAGE,
+                    "echo 'gh pr merge 7 -R %s' > /tmp/made-up.sh; . /tmp/made-up.sh" % STAGE,
+                    "cat <<EOF | sh\ngh pr merge 7 -R %s\nEOF" % STAGE,
+                    "echo ok; tmux send-keys 'gh pr merge 7 -R %s' Enter" % STAGE,
+                    "lane.sh --send made-up-lane 'x'; bash -c 'gh pr merge 7 -R %s'" % STAGE,
+                    # a program that is not text-only keeps its quoted text readable
+                    "ssh made-up-host 'gh pr merge 7 -R %s'" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
     def test_text_that_can_run_a_merge_is_still_read_as_one(self):
         self.set_pr()
         for cmd in ("bash -c 'gh pr merge 7 -R %s'" % STAGE, "echo 'x' | sh -c 'gh pr merge 7'", "sh -c \"gh pr merge 7 -R %s\"" % STAGE,
