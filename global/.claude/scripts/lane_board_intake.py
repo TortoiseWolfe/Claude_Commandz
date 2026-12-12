@@ -9,6 +9,7 @@ CLI: lane_board_intake.py start-list [--model FILE] prints the model's ready job
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import date, datetime
@@ -32,6 +33,7 @@ DEFAULT_RULES = {
     "p0_labels": [["security", "severity-high"], ["outage"], ["data-loss"], ["incident"]],
     "waiting_labels": {"blocked:client": "the client", "blocked:vendor": "a vendor", "needs-jonathan": "Jonathan"},
     "sources": [],
+    "out": {"github_owner": "", "mail": False},
 }
 
 
@@ -269,7 +271,7 @@ def total_change(hist, total, now_ts, midnight):
     return {"from": int(base["n"]), "to": total, "delta": total - int(base["n"]), "since": base["t"], "midnight": bool(exact)}
 
 
-def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, cards, hist):
+def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, cards, hist, deck_done=...):
     """tickets: every ticket (before the per-flag cap). -> the model's intake["movement"] block: the total, its parts, what closed, how it moved."""
     midnight, week_cut = local_midnight(now_ts), now_ts - FLOW_DAYS * 86400
     total = len(tickets)
@@ -294,6 +296,10 @@ def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, ca
             for cut, out in ((midnight, day), (week_cut, week)):
                 n, exact = _left_since(snaps, cut, lambda i: "deadlines-%s" % i in done_ids)
                 out.append(_part(key, name, "dated items set done", n, exact))
+        elif kind == "deck" and deck_done is not ...:
+            for cut, out in ((midnight, day), (week_cut, week)):
+                n = len([i for i in deck_done["v"] if i["at"] >= cut]) if isinstance(deck_done, dict) else None
+                out.append(_part(key, name, "Deck cards completed", n))
         elif kind == "deck":
             kept = snap_record("deck-open", sorted(open_cards) if cards is not None else None, now_ts, hist)
             snaps = kept[0] if kept else None
@@ -303,6 +309,337 @@ def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, ca
     return {"total": total, "by_flag": {f: sum(1 for t in tickets if t["flag"] == f) for f in FLAGS}, "by_source": by_source,
             "closed": {"today": _sum_parts(day), "week": _sum_parts(week), "week_days": FLOW_DAYS},
             "change": total_change(hist, total, now_ts, midnight), "midnight": midnight}
+
+
+# ---------------------------------------------------------------- the Out side: finished jobs, not finished lanes
+# Jonathan, 12 Dec 2026: "the lane board shows me 78 lanes done, but states clearly that is not closed tickets, how do I know what we're getting
+# done? I should see the incoming 223 going down and the output stacking up finished jobs?" The Done column now leads with finished JOBS: issues
+# closed and pull requests merged across the owner's repos, Deck cards completed, client mail sent and dated items set done, each counted today and
+# over 7 days and listed newest first with its link, beside the week's issues opened against closed. Lanes stay below it.
+OUT_KINDS = (("issues", "Issues closed"), ("prs", "Pull requests merged"), ("cards", "Deck cards completed"),
+             ("drafts", "Client mail sent"), ("dated", "Dated items done"))
+OUT_LIST_CAP = 30                 # items listed per kind; the counts always hold the full totals
+SEARCH_CAP = 1000                 # GitHub's search never returns more than this many results, so a list this long is a floor
+MAIL_INTERVAL = 600               # sent mail is read at most every 10 minutes
+SENDERS_PATH = Path.home() / "repos" / "hub" / "client-senders.tsv"
+UTC = ZoneInfo("UTC")
+SEARCH_JQ = '.items[] | {number, title, url: .html_url, repo: (.repository_url | sub(".*/repos/"; "")), at: .closed_at}'
+
+
+def _iso(ts):
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_ts(text):
+    try:
+        return datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
+    except ValueError:
+        return None
+
+
+def run_search_items(query, runner=None):
+    """Every issue or pull request a GitHub search finds as [{ref, title, url, at}], at being its closed (merged) time, or None."""
+    cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", "q=" + query, "-f", "per_page=100", "--paginate", "--jq", SEARCH_JQ]
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=180, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    hd = _hd()
+    out = []
+    for line in str(result.stdout).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return None
+        at = _iso_ts(item.get("at")) if isinstance(item, dict) else None
+        if at is None or not isinstance(item.get("number"), int):
+            continue
+        out.append({"ref": "%s#%d" % (item.get("repo", ""), item["number"]), "title": hd.plain_title(str(item.get("title", "")), TITLE_KEPT),
+                    "url": str(item.get("url", "")), "at": at})
+    return out
+
+
+def run_search_total(query, runner=None):
+    cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", "q=" + query, "-f", "per_page=1", "--jq", ".total_count"]
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = str(getattr(result, "stdout", "")).strip()
+    return int(text) if not result.returncode and text.isdigit() else None
+
+
+def github_out(owner, now_ts, cache, full=False, runner=None):
+    """What finished on GitHub in the last 7 days across one owner's repos: {"issues_closed": {"v": [...], "as_of"}, "prs_merged": ..., "issues_opened": {"v": n}}.
+    Asked at most once an hour; a part that fails keeps its last good value and its old time, and a part never read is missing."""
+    store = cache.setdefault("intake_out", {}) if isinstance(cache, dict) else {}
+    entry = store.get(owner) if isinstance(store.get(owner), dict) else {}
+    parts = entry.get("parts") if isinstance(entry.get("parts"), dict) else {}
+    checked = _number(entry.get("checked_at"))
+    names = ("issues_closed", "prs_merged", "issues_opened")
+    if not full and all(n in parts for n in names) and checked is not None and 0 <= now_ts - checked < ISSUE_INTERVAL:
+        return parts
+    since = _iso(now_ts - FLOW_DAYS * 86400)
+    asks = {"issues_closed": lambda: run_search_items("user:%s is:issue closed:>=%s" % (owner, since), runner),
+            "prs_merged": lambda: run_search_items("user:%s is:pr is:merged merged:>=%s" % (owner, since), runner),
+            "issues_opened": lambda: run_search_total("user:%s is:issue created:>=%s" % (owner, since), runner)}
+    for name in names:
+        got = asks[name]()
+        if got is not None:
+            parts[name] = {"v": got, "as_of": now_ts}
+    store[owner] = {"parts": parts, "checked_at": now_ts}
+    return parts
+
+
+def read_senders(path):
+    """The client addresses (kind mail) in the hub's client-senders.tsv, or None when the file is missing or has no such columns. Addresses never reach the page."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, TypeError):
+        return None
+    head = lines[0].split("\t") if lines else []
+    if "kind" not in head or "gmail_from" not in head:
+        return None
+    ki, gi = head.index("kind"), head.index("gmail_from")
+    rows = (l.split("\t") for l in lines[1:])
+    return sorted({r[gi].strip().lower() for r in rows if len(r) > max(ki, gi) and r[ki].strip() == "mail" and "@" in r[gi]})
+
+
+def run_sent_mail(addresses, since_ts, runner=None):
+    """Mail sent to those addresses since a time, as [{ref, title, url, at}], through gmail_api.py messages-list (read-only, headers only), or None."""
+    if not addresses:
+        return []
+    import email.utils
+    query = "in:sent after:%d (%s)" % (since_ts, " OR ".join("to:" + a for a in addresses))
+    cmd = [sys.executable, str(SCRIPTS / "gmail_api.py"), "messages-list", query, "--limit", "100", "--full"]
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=180, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    hd = _hd()
+    out = []
+    for line in str(result.stdout).splitlines():
+        if not line.startswith("MSG "):
+            continue
+        parts = line.split(" | ")
+        if len(parts) < 7:
+            continue
+        try:
+            at = email.utils.parsedate_to_datetime(parts[-3]).timestamp()
+        except (TypeError, ValueError):
+            continue
+        out.append({"ref": "mail", "title": hd.plain_title(" | ".join(parts[3:-3]), TITLE_KEPT),
+                    "url": "https://mail.google.com/mail/u/0/#all/" + parts[-1].strip(), "at": at})
+    return out
+
+
+def mail_for(senders_path, now_ts, cache, full=False, runner=None):
+    """Client mail sent in the last 7 days, read at most every 10 minutes; a failed read keeps the last good list. -> {"v": [...], "as_of"} or None."""
+    addresses = read_senders(senders_path) if senders_path else None
+    if addresses is None:
+        return None
+    store = cache.setdefault("intake_mail", {}) if isinstance(cache, dict) else {}
+    good = isinstance(store.get("v"), list) and _number(store.get("as_of")) is not None
+    checked = _number(store.get("checked_at"))
+    if not full and good and checked is not None and 0 <= now_ts - checked < MAIL_INTERVAL:
+        return {"v": store["v"], "as_of": store["as_of"]}
+    got = run_sent_mail(addresses, now_ts - FLOW_DAYS * 86400, runner)
+    if got is not None:
+        store.update({"v": got, "as_of": now_ts, "checked_at": now_ts})
+        return {"v": got, "as_of": now_ts}
+    if good:
+        store["checked_at"] = now_ts
+        return {"v": store["v"], "as_of": store["as_of"]}
+    return None
+
+
+# Deck cards completed come from Nextcloud's own Activity feed for Deck, not from the board's snapshots: a snapshot only sees the open cards
+# assigned to Jonathan, so it read 0 for a week in which the co-op closed 13 cards (hub, 12 Dec 2026: "the Out side must not show 0 where work
+# happened"). A card counts when its last event in the window moved it into a done stack (Done, Completed, Finished) or marked it done, and
+# nothing since moved it out or marked it undone. The feed is read with the Deck reader's own credentials inside this process; they are never printed.
+DECK_INTERVAL = 3600
+DECK_DONE_NAME = re.compile(r"(?i)^(?:done|completed|finished)\b")
+DECK_PAGES = 60
+
+
+def _deck_fetcher():
+    import os
+    import deck_board
+    env = deck_board.read_env(os.path.expanduser(_hd().DECK_ENV), "NEXTCLOUD_PROD")
+    return lambda path: deck_board.get(env["URL"], env["USER"], env["PASS"], path)
+
+
+def _feed_ts(text):
+    """An Activity entry's time, '2026-12-12T20:27:23+00:00' (or ending Z), as epoch seconds; None when it is not one."""
+    try:
+        got = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (got if got.tzinfo else got.replace(tzinfo=UTC)).timestamp()
+
+
+def run_deck_closed(since_ts, fetch=None):
+    """Cards the Activity feed shows closed since since_ts and still closed -> [{id, board, title, at}] newest first, or None when the feed cannot be read."""
+    hd = _hd()
+    try:
+        fetch = fetch or _deck_fetcher()
+        rows, last = [], 0
+        for _ in range(DECK_PAGES):
+            status, body = fetch("/ocs/v2.php/apps/activity/api/v2/activity/deck?format=json&limit=200&previews=false" + ("&since=%d" % last if last else ""))
+            data = ((body or {}).get("ocs") or {}).get("data") if status == 200 and isinstance(body, dict) else None
+            if data is None:
+                return None
+            if not data:
+                break
+            rows += [x for x in data if isinstance(x, dict)]
+            ids = [x.get("activity_id") for x in data if isinstance(x, dict) and isinstance(x.get("activity_id"), int)]
+            stamps = [t for t in (_feed_ts(x.get("datetime")) for x in data if isinstance(x, dict)) if t is not None]
+            if not ids or not stamps or min(stamps) < since_ts:     # the oldest entry on this page is already before the window: nothing older matters
+                break
+            last = min(ids)
+    except (SystemExit, OSError, ImportError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+    boards = set(getattr(hd, "DECK_BOARDS", ()))
+    events = []
+    for x in rows:
+        t, rich = _feed_ts(x.get("datetime")), x.get("subject_rich")
+        if t is None or not isinstance(rich, list) or len(rich) < 2 or not isinstance(rich[1], dict) or not isinstance(rich[0], str):
+            continue
+        tmpl, par = rich[0], rich[1]
+        card, board = par.get("card") or {}, par.get("board") or {}
+        m = re.search(r"/card/(\d+)", str(card.get("link") or ""))
+        try:
+            cid, bid = int(m.group(1)) if m else int(card.get("id")), int(board.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if boards and bid not in boards:
+            continue
+        if "moved the card" in tmpl:
+            kind = "close" if DECK_DONE_NAME.match(str((par.get("stack") or {}).get("name") or "")) else \
+                   "open" if DECK_DONE_NAME.match(str((par.get("stackBefore") or {}).get("name") or "")) else None
+        elif "as undone" in tmpl:
+            kind = "open"
+        elif "as done" in tmpl:
+            kind = "close"
+        else:
+            kind = None
+        if kind:
+            events.append((t, cid, bid, kind, str(card.get("name") or "")))
+    state = {}
+    for t, cid, bid, kind, name in sorted(events):
+        if kind == "close":
+            state[(bid, cid)] = {"id": cid, "board": bid, "title": hd.plain_title(name, TITLE_KEPT), "at": t}
+        else:
+            state.pop((bid, cid), None)
+    return sorted((v for v in state.values() if v["at"] >= since_ts), key=lambda v: -v["at"])
+
+
+def deck_closed_for(now_ts, cache, full=False, fetch=None):
+    """Deck cards closed in the last 7 days, read at most once an hour; a failed read keeps the last good list. -> {"v", "as_of"} or None."""
+    store = cache.setdefault("intake_deck", {}) if isinstance(cache, dict) else {}
+    good = isinstance(store.get("v"), list) and _number(store.get("as_of")) is not None
+    checked = _number(store.get("checked_at"))
+    if not full and good and checked is not None and 0 <= now_ts - checked < DECK_INTERVAL:
+        return {"v": store["v"], "as_of": store["as_of"]}
+    got = run_deck_closed(now_ts - FLOW_DAYS * 86400, fetch)
+    if got is not None:
+        store.update({"v": got, "as_of": now_ts, "checked_at": now_ts})
+        return {"v": got, "as_of": now_ts}
+    if good:
+        store["checked_at"] = now_ts
+        return {"v": store["v"], "as_of": store["as_of"]}
+    return None
+
+
+def _left_list(snaps, cutoff, finished):
+    """(ids, exact): the ids that were open at the cutoff and that `finished` says are done now, each with the time of the first snapshot
+    that no longer held it (when the board first saw it finished). exact is False on a board younger than the cutoff."""
+    if not snaps:
+        return None, False
+    base, exact = snap_base(snaps, cutoff)
+    out = []
+    for i in base["ids"]:
+        if finished(i):
+            out.append((i, next((s["t"] for s in snaps if s["t"] > base["t"] and i not in s["ids"]), base["t"])))
+    return out, exact
+
+
+def _out_kind(key, label, items, exact, midnight, cap=OUT_LIST_CAP):
+    """One kind of finished job: its counts today and over the week, and its newest items (each marked today or not). items None = no reading."""
+    if items is None:
+        return {"key": key, "label": label, "today": None, "week": None, "exact": True, "items": [], "more": 0}
+    ordered = sorted(items, key=lambda i: -i["at"])
+    shown = [dict(i, today=i["at"] >= midnight) for i in ordered[:cap]]
+    return {"key": key, "label": label, "today": sum(1 for i in ordered if i["at"] >= midnight), "week": len(ordered),
+            "exact": bool(exact), "items": shown, "more": len(ordered) - len(shown)}
+
+
+def build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck):
+    """The intake["out"] block: finished jobs by kind, today and over 7 days, newest first with links, and the week's issues opened against closed.
+    out_in: {"gh": github_out's parts or None, "mail": mail_for's answer or None}."""
+    out_in = out_in or {}
+    midnight, week_cut = local_midnight(now_ts), now_ts - FLOW_DAYS * 86400
+    gh = out_in.get("gh") or {}
+    mail = out_in.get("mail")
+
+    def gh_items(name):
+        got = gh.get(name)
+        if not isinstance(got, dict) or not isinstance(got.get("v"), list):
+            return None, True
+        mine = [i for i in got["v"] if i["at"] >= week_cut]
+        return mine, len(mine) < SEARCH_CAP
+
+    issues, issues_exact = gh_items("issues_closed")
+    prs, prs_exact = gh_items("prs_merged")
+    open_cards = {"%s-%s" % (c.get("board"), c.get("id")): c for c in cards or [] if "complet" not in str(c.get("stack", "")).lower()}
+    by_card = {"%s-%s" % (c.get("board"), c.get("id")): c for c in cards or []}
+    card_items, card_exact = None, True
+    deck_read = (out_in or {}).get("deck", ...)
+    if deck_read is not ...:        # the Activity feed was asked: it is the whole truth, or it is no reading, never a snapshot's 0
+        if isinstance(deck_read, dict):
+            card_items = [{"ref": "card %s" % i["id"], "title": i["title"], "url": deck_url(deck, i["board"], i["id"]), "at": i["at"]}
+                          for i in deck_read["v"] if i["at"] >= week_cut]
+    else:
+        kept = snap_record("deck-open", sorted(open_cards) if cards is not None else None, now_ts, hist)
+        if kept:
+            left, card_exact = _left_list(kept[0], week_cut, lambda i: i not in open_cards)
+            card_items = []
+            for i, t in left:
+                c = by_card.get(i)
+                card_items.append({"ref": "card %s" % i.split("-", 1)[-1], "title": _hd().plain_title(str(c.get("title", "")), TITLE_KEPT) if c else "left the board",
+                                   "url": deck_url(deck, c.get("board"), c.get("id")) if c else "", "at": t})
+    done_ids = {str(r.get("id")): r for r in deadline_rows or [] if isinstance(r, dict) and not r.get("_bad") and r.get("state") == "done"}
+    dated_items, dated_exact = None, True
+    kept = snap_record("deadlines-done", [r["id"] for r in deadline_rows if isinstance(r, dict) and not r.get("_bad") and r.get("state") == "open"]
+                       if deadline_rows is not None else None, now_ts, hist)
+    if kept:
+        left, dated_exact = _left_list(kept[0], week_cut, lambda i: str(i) in done_ids)
+        dated_items = []
+        for i, t in left:
+            r = done_ids[str(i)]
+            dated_items.append({"ref": str(i), "title": _hd().plain_title(str(r.get("name", "")), TITLE_KEPT),
+                                "url": source_link(str(r.get("source", "")) + " " + str(r.get("next_step", ""))), "at": t})
+    mail_items = [i for i in mail["v"] if i["at"] >= week_cut] if isinstance(mail, dict) else None
+    kinds = [_out_kind("issues", "Issues closed", issues, issues_exact, midnight), _out_kind("prs", "Pull requests merged", prs, prs_exact, midnight),
+             _out_kind("cards", "Deck cards completed", card_items, card_exact, midnight), _out_kind("drafts", "Client mail sent", mail_items, True, midnight),
+             _out_kind("dated", "Dated items done", dated_items, dated_exact, midnight)]
+    known = [k for k in kinds if k["week"] is not None]
+    opened = gh.get("issues_opened", {}).get("v") if isinstance(gh.get("issues_opened"), dict) else None
+    closed = kinds[0]["week"]
+    pile = {"days": FLOW_DAYS, "opened": opened, "closed": closed, "merged": kinds[1]["week"],
+            "net": (opened - closed) if isinstance(opened, int) and isinstance(closed, int) else None}
+    as_of = [g["as_of"] for g in gh.values() if isinstance(g, dict) and _number(g.get("as_of")) is not None]
+    return {"kinds": kinds, "days": FLOW_DAYS, "midnight": midnight, "owner": (rules.get("out") or {}).get("github_owner", ""),
+            "today_total": sum(k["today"] for k in known), "week_total": sum(k["week"] for k in known),
+            "partial": len(known) < len(kinds) or any(not k["exact"] for k in known), "pile": pile,
+            "as_of": min(as_of) if as_of else None, "mail_as_of": mail.get("as_of") if isinstance(mail, dict) else None}
 
 
 # ---------------------------------------------------------------- tooltips and links
@@ -541,7 +878,7 @@ def start_list(intake_block):
                           intake_block.get("working", 0))
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None):
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
     hist: the cache's snapshot dict. -> the model's intake block."""
     flows = flows or {}
@@ -582,7 +919,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             continue
         tickets.extend(mine)
     tickets.sort(key=sort_key)
-    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist)
+    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist, (out_in or {}).get("deck", ...))
     counts = {f: {"all": 0, "ready": 0} for f in FLAGS}
     for t in tickets:
         counts[t["flag"]]["all"] += 1
@@ -598,10 +935,11 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
     opening = max(0, slots - working - ready_client)
     return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
             "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
-            "tickets": kept, "tickets_total": len(tickets), "movement": movement, "next_jobs": next_job_lines(tickets, slots, working)}
+            "tickets": kept, "tickets_total": len(tickets), "movement": movement,
+            "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
 
 
-def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None):
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False):
     rules = rules or load_rules(problems=problems)
     issue_lists, flows, today = {}, {}, {}
     for src in rules.get("sources", []):
@@ -616,7 +954,17 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
     if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
         import deadlines as dl
         rows = dl.read_deadlines(deadlines_path)
-    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today,
+    out_cfg = rules.get("out") if isinstance(rules.get("out"), dict) else {}
+    owner = out_cfg.get("github_owner")
+    out_in = {"gh": github_out(owner, now_ts, cache, full=full, runner=runner) if owner else None,
+              "mail": mail_for(senders_path, now_ts, cache, full=full, runner=runner) if out_cfg.get("mail") else None}
+    if deck_read or deck_fetch is not None:        # not asked (a test, an old caller): the snapshot reading stays, labelled as it was
+        out_in["deck"] = deck_closed_for(now_ts, cache, full=full, fetch=deck_fetch)
+        if out_in["deck"] is None:
+            problems.append("Out read failed: the Deck Activity feed is unavailable, so Deck cards completed shows no reading")
+    if owner and not out_in["gh"]:
+        problems.append("Out read failed: %s finished work unavailable" % owner)
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in,
                         hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
 
 

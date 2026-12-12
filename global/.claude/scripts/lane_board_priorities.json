@@ -19,6 +19,7 @@
     "latent": "a later trigger",
     "banked": "a later date"
   },
+  "out": {"github_owner": "TortoiseWolfe", "mail": true},
   "sources": [
     {"key": "harmonic-egg", "kind": "issues", "repo": "TortoiseWolfe/harmonic-egg", "name": "Harmonic Egg", "client": true},
     {"key": "claude-commandz", "kind": "issues", "repo": "TortoiseWolfe/Claude_Commandz", "name": "Claude_Commandz", "client": false},

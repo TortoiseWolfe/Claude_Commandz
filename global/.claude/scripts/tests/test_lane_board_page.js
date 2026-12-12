@@ -823,6 +823,87 @@ test("28b. the In total is tallied on the page: the flags and the sources add up
   assert.strictEqual((await openPage([working("real-1")], {}, old)).doc.getElementById("total").hidden, true, "a model from before the total hides the line");
 });
 
+// ---------------------------------------------------------------- the Out side: finished jobs lead the Done section
+const outItemOf = (key, n, ago, today, over) => Object.assign({ref: "Own/Repo#" + n, title: "made-up " + key + " " + n, url: "https://example.test/" + key + "/" + n, at: NOW - ago, today}, over || {});
+const outKindOf = (key, label, today, week, items, over) => Object.assign({key, label, today, week, exact: true, items, more: 0}, over || {});
+const outBlockOf = (over) => Object.assign({
+  kinds: [
+    outKindOf("issues", "Issues closed", 3, 55, [outItemOf("i", 3, 600, true), outItemOf("i", 2, 7200, true), outItemOf("i", 1, 200000, false)], {more: 52}),
+    outKindOf("prs", "Pull requests merged", 16, 158, [outItemOf("p", 9, 300, true), outItemOf("p", 8, 90000, false)]),
+    outKindOf("cards", "Deck cards completed", 1, 2, [{ref: "card 7", title: "made-up card", url: "", at: NOW - 4000, today: true}]),
+    outKindOf("drafts", "Client mail sent", 0, 1, [{ref: "", title: "made-up reply", url: "https://mail.google.com/mail/u/0/#all/t1", at: NOW - 100000, today: false}]),
+    outKindOf("dated", "Dated items done", 0, 0, []),
+  ],
+  today_total: 20, week_total: 216, partial: false,
+  pile: {days: 7, opened: 148, closed: 55, merged: 158, net: 93}, as_of: NOW - 60, mail_as_of: NOW - 60,
+}, over || {});
+const done = (n, age) => lane(n, "idle", "DONE | finished", age);
+const withOut = (over) => gaugeModel({}, {out: outBlockOf(over)});
+
+test("40. Done leads with finished jobs: each kind has its counts for today and 7 days and lists its items newest first, each with its link", async () => {
+  const p = await openPage([done("old-lane", 3600), working("real-1")], {}, withOut());
+  const body = p.doc.getElementById("b-done");
+  const kinds = body.querySelectorAll(".out-kind");
+  assert.deepStrictEqual(kinds.map(k => k.dataset.key), ["issues", "prs", "cards", "drafts", "dated"]);
+  const issues = kinds[0];
+  assert(/Issues closed\s*3 today · 55 in 7 days/.test(issues.querySelector("h4").textContent), issues.querySelector("h4").textContent);
+  assert.deepStrictEqual(issues.querySelectorAll("li.out-item").map(l => l.dataset.key), ["issues:Own/Repo#3", "issues:Own/Repo#2", "issues:Own/Repo#1"]);
+  assert.strictEqual(issues.querySelectorAll("a").map(a => a.getAttribute("href"))[0], "https://example.test/i/3");
+  assert(/\+52 more/.test(issues.textContent), "a long list says how many more are in the count");
+  assert(/16 today · 158 in 7 days/.test(kinds[1].querySelector("h4").textContent));
+  const card = kinds[2].querySelector("li.out-item");
+  assert(!card.querySelector("a") && /card 7 made-up card/.test(card.textContent), "a Deck card with no link is words, never a dead link");
+  assert(/https:\/\/mail\.google\.com/.test(kinds[3].querySelector("a").getAttribute("href")));
+  assert(/none in the last 7 days/.test(kinds[4].textContent), "an empty kind says none, with its 0 counts shown");
+  assert(kinds[0].getAttribute("aria-label").includes("3 today") && kinds[0].getAttribute("aria-label").includes("55 in 7 days"));
+});
+
+test("41. the finished jobs come before the done lanes, and the lane tiles stay below them", async () => {
+  const p = await openPage([done("old-lane", 3600)], {}, withOut());
+  const keys = p.doc.getElementById("b-done").children.map(c => c.dataset.key);
+  assert.deepStrictEqual(keys.slice(0, 2), ["out", "lanes-head"], keys.join(","));
+  assert(keys.indexOf("grid") > keys.indexOf("lanes-head"), "the lane grid is below the heading for lanes");
+  assert(p.doc.getElementById("b-done").querySelector('[data-key="old-lane"]'), "the lane tile is still drawn");
+  assert.strictEqual(p.doc.getElementById("n-done").textContent, "216", "the Done number is jobs, not lanes");
+  assert(/finished jobs in the last 7 days \(20 today\)/.test(p.doc.getElementById("h-done").textContent));
+  const card = p.doc.querySelectorAll("#counts .count").find(c => c.dataset.key === "c:done");
+  assert.strictEqual(card.querySelector("b").textContent, "216");
+  assert(/jobs finished in 7 days \(20 today\)/.test(card.querySelector("span").textContent) && /1 lanes done/.test(card.querySelector("span").textContent), card.querySelector("span").textContent);
+});
+
+test("42. opened against closed over the same 7 days shows the net and whether the pile shrank", async () => {
+  const grew = (await openPage([working("real-1")], {}, withOut())).doc.querySelector("#b-done .out-pile");
+  assert(/148 opened, 55 closed: the pile grew by 93/.test(grew.textContent) && /158 pull requests merged/.test(grew.textContent), grew.textContent);
+  assert(grew.classList.contains("grew"));
+  assert(/148 opened, 55 closed, the pile grew by 93, 158 pull requests merged/.test(grew.getAttribute("aria-label")), grew.getAttribute("aria-label"));
+  const shrank = (await openPage([working("real-1")], {}, withOut({pile: {days: 7, opened: 10, closed: 30, merged: 4, net: -20}}))).doc.querySelector("#b-done .out-pile");
+  assert(/the pile shrank by 20/.test(shrank.textContent) && shrank.classList.contains("shrank"));
+  const none = (await openPage([working("real-1")], {}, withOut({pile: {days: 7, opened: null, closed: 55, merged: null, net: null}}))).doc.querySelector("#b-done .out-pile");
+  assert(/no reading/.test(none.textContent) && !/0 opened/.test(none.textContent), "an unread number says no reading, never zero");
+});
+
+test("43. a kind the board could not read says no reading, never a 0, and a partial total says so", async () => {
+  const model = withOut({partial: true, kinds: outBlockOf().kinds.map(k => k.key === "prs" ? outKindOf("prs", "Pull requests merged", null, null, []) : k)});
+  const p = await openPage([working("real-1")], {}, model);
+  const prs = p.doc.querySelectorAll("#b-done .out-kind").find(k => k.dataset.key === "prs");
+  assert(/no reading/.test(prs.querySelector("h4").textContent) && !/0 today/.test(prs.querySelector("h4").textContent));
+  assert(/some kinds still learning or unread/.test(p.doc.querySelector("#b-done .out-head").textContent));
+  const young = await openPage([working("real-1")], {}, withOut({kinds: outBlockOf().kinds.map(k => k.key === "cards" ? Object.assign({}, k, {exact: false}) : k)}));
+  assert(/Counted from when the board began watching/.test(young.doc.querySelectorAll("#b-done .out-kind").find(k => k.dataset.key === "cards").textContent));
+});
+
+test("44. a link that is not https is shown as words; a model from before the Out side keeps the lane wording", async () => {
+  const bad = outBlockOf();
+  bad.kinds[0].items[0].url = "javascript:alert(1)";
+  const p = await openPage([working("real-1")], {}, withOut({kinds: bad.kinds}));
+  const first = p.doc.querySelectorAll("#b-done .out-kind")[0].querySelector("li.out-item");
+  assert(!first.querySelector("a"), "an unsafe address is never a link");
+  const old = await openPage([done("old-lane", 3600)], {}, gaugeModel());
+  assert.strictEqual(old.doc.querySelectorAll("#b-done .out").length, 0);
+  const card = old.doc.querySelectorAll("#counts .count").find(c => c.dataset.key === "c:done");
+  assert(/lanes done, not tickets/.test(card.querySelector("span").textContent));
+});
+
 test("28a. the Working gauge names the next jobs that can fill its open slots", async () => {
   const jobs = ["P2 harmonic-egg #12 made-up client job", "P4 claude-commandz #20 made-up tooling job"];
   const p = await openPage([working("real-1")], {}, gaugeModel({}, {next_jobs: jobs}));

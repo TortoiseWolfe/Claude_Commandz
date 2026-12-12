@@ -1208,7 +1208,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
-                                           deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv")
+                                           deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
+                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
         old_model = _load_json(model_path, {})
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),

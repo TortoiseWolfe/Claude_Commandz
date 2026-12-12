@@ -923,6 +923,75 @@ function renderIntake(model) {
 }
 
 // ---- the overview strip and the detail sections ----
+// ---- Out: finished jobs, not finished lanes ----
+// Jonathan, 12 Dec 2026: "how do I know what we're getting done? ... the output stacking up finished jobs?"
+function countWords(n) { return n === null || n === undefined ? "no reading" : String(n); }
+
+function outItem(kind, item) {
+  const li = keyed(el("li", item.today ? "out-item is-today" : "out-item"), kind.key + ":" + item.ref);
+  const link = item.url ? safeLink(item.url) : null;
+  const words = (item.ref ? item.ref + " " : "") + (item.title || "");
+  if (link) {
+    const a = el("a", null, words);
+    a.href = link.href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    li.append(a);
+  } else {
+    li.append(el("span", null, words));
+  }
+  li.append(el("span", "out-age", " " + ageText(item.at)));
+  return li;
+}
+
+function outKind(kind) {
+  const sec = keyed(el("section", "out-kind k-" + kind.key), kind.key);
+  const read = kind.week !== null && kind.week !== undefined;
+  sec.setAttribute("aria-label", kind.label + ": " + countWords(kind.today) + " today, " + countWords(kind.week) + " in " + 7 + " days");
+  const head = el("h4", null, kind.label);
+  head.append(el("span", "out-counts", read ? " " + kind.today + " today · " + kind.week + " in 7 days" : " no reading"));
+  sec.append(head);
+  if (read && kind.exact === false) sec.append(el("p", "note out-learning", "Counted from when the board began watching; the full 7 days fills in as it runs."));
+  const ul = el("ul", "out-list");
+  for (const item of kind.items || []) ul.append(outItem(kind, item));
+  if (!read) ul.append(keyed(el("li", "out-item none", "The board could not read this source on its last try, so it shows no number rather than a zero."), "none"));
+  else if (!(kind.items || []).length) ul.append(keyed(el("li", "out-item none", "none in the last 7 days"), "none"));
+  sec.append(ul);
+  if (kind.more > 0) sec.append(el("p", "note out-more", "+" + kind.more + " more in the count, older than the newest " + (kind.items || []).length + " listed"));
+  return sec;
+}
+
+function outPile(pile) {
+  const box = keyed(el("div", "out-pile"), "pile");
+  const days = pile.days || 7;
+  if (pile.opened === null || pile.opened === undefined || pile.closed === null || pile.closed === undefined) {
+    box.append(el("b", null, "Opened against closed"), el("span", null, " no reading for the last " + days + " days"));
+    box.setAttribute("aria-label", "Opened against closed, last " + days + " days: no reading");
+    return box;
+  }
+  const net = pile.net;
+  const verdict = net > 0 ? "the pile grew by " + net : net < 0 ? "the pile shrank by " + (-net) : "the pile held level";
+  box.classList.add(net > 0 ? "grew" : net < 0 ? "shrank" : "level");
+  box.append(el("b", null, "Last " + days + " days, issues"),
+    el("span", "pile-line", pile.opened + " opened, " + pile.closed + " closed: " + verdict));
+  if (pile.merged !== null && pile.merged !== undefined) box.append(el("span", "pile-line", pile.merged + " pull requests merged"));
+  box.setAttribute("aria-label", "Opened against closed, last " + days + " days: " + pile.opened + " opened, " + pile.closed + " closed, " + verdict +
+    (pile.merged !== null && pile.merged !== undefined ? ", " + pile.merged + " pull requests merged" : ""));
+  return box;
+}
+
+function outBlock(out) {
+  const wrap = keyed(el("div", "out"), "out");
+  const head = el("h3", "out-head", "Finished jobs");
+  head.append(el("span", "out-counts", " " + out.today_total + " today · " + out.week_total + " in 7 days" + (out.partial ? " (some kinds still learning or unread)" : "")));
+  wrap.setAttribute("aria-label", "Finished jobs: " + out.today_total + " today, " + out.week_total + " in 7 days");
+  wrap.append(head, outPile(out.pile || {}));
+  const kinds = el("div", "out-kinds");
+  for (const kind of out.kinds || []) kinds.append(outKind(kind));
+  wrap.append(kinds);
+  return wrap;
+}
+
 function countCard(key, n, sub, alarm) {
   const b = el("button", "count s-" + key);
   b.dataset.key = "c:" + key;
@@ -991,6 +1060,7 @@ function render(model) {
   by.blocked.sort((a, b) => newest(b, a));   // blocked: oldest first, the longest-waiting at the top
 
   renderEngine([...by.blocked.map(([r]) => [r, "blocked"]), ...by.working.map(([r]) => [r, "working"]), ...by.ready.map(([r]) => [r, "ready"])]);
+  const out = model.intake && model.intake.out && Array.isArray(model.intake.out.kinds) ? model.intake.out : null;
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
   reconcile(document.getElementById("counts"), [
@@ -998,7 +1068,8 @@ function render(model) {
       redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0),
     countCard("ready", by.ready.length, "ready for Jonathan"),
     countCard("working", by.working.length, "working"),
-    countCard("done", by.done.length, "lanes done, not tickets"),
+    out ? countCard("done", out.week_total, "jobs finished in 7 days (" + out.today_total + " today) · " + by.done.length + " lanes done" + (out.partial ? " · some kinds still learning" : ""))
+        : countCard("done", by.done.length, "lanes done, not tickets"),
     countCard("parked", by.parked.length, "parked, waiting for a date"),
     countCard("idle", by.idle.length, "idle, reusable"),
     countCard("past", past.length, "past runs, finished and gone"),
@@ -1092,7 +1163,10 @@ function render(model) {
 
   const recent = by.done.filter(([r]) => ageDays(r) <= DONE_SHOW_DAYS);
   const folded = by.done.length - recent.length;
-  const db = section("done", by.done.length, "lanes whose report line 1 says DONE or SUPERSEDED · finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count");
+  const laneHint = "lanes whose report line 1 says DONE or SUPERSEDED · finished in the last " + DONE_SHOW_DAYS * 24 + " hours shown · " + folded + " older folded into the count";
+  const db = out
+    ? section("done", out.week_total, "finished jobs in the last 7 days (" + out.today_total + " today): issues closed, pull requests merged, Deck cards completed, client mail sent, dated items done · the " + by.done.length + " done lanes are below")
+    : section("done", by.done.length, laneHint);
   const dg = keyed(el("div", "grid"), "grid");
   for (const [row] of recent) dg.append(tile(row, "done"));
   const note = keyed(el("p", "note", folded + " done lanes older than " + DONE_SHOW_DAYS * 24 + " hours are counted, not shown. A done lane stays on the list until its folder leaves the lane index. Failed one-shot runs are in "), "note");
@@ -1100,7 +1174,12 @@ function render(model) {
   pastLink.href = "#past";
   pastLink.addEventListener("click", ev => { ev.preventDefault(); openSection("past"); });
   note.append(pastLink, document.createTextNode("."));
-  reconcile(db, [dg, note]);
+  if (out) {
+    const lanesHead = keyed(el("h3", "out-head lanes-head", by.done.length + " lanes done (the lanes, not the jobs)"), "lanes-head");
+    reconcile(db, [outBlock(out), lanesHead, dg, note]);
+  } else {
+    reconcile(db, [dg, note]);
+  }
 
   const ib = section("idle", by.idle.length, "lanes with a live window that are not working, or ended or closed · one-shot runs are in Past runs");
   const chips = keyed(el("div", "chips"), "chips");
