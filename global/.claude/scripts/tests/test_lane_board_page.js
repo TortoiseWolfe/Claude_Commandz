@@ -614,6 +614,24 @@ test("18. the Harmonic Egg count sits in the intake beside the Deck count, and s
   assert(/STALE/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').textContent) && /stale/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
 });
 
+test("18b. every backlog tile says its own week (closed, opened, net) and the Done tile says it counts lanes, not tickets", async () => {
+  const src = (key, name, count, what, flow) => ({key, name, count, as_of: NOW - 600, age_limit_s: 10800, what, flow});
+  const p = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [
+    src("harmonic-egg", "Harmonic Egg", 138, "open issues", {closed: 22, opened: 19, net: -3, days: 7, since: NOW - 7 * 86400, exact: true}),
+    src("claude-commandz", "Claude_Commandz", 74, "open issues", {closed: 24, opened: 98, net: 74, days: 7, since: NOW - 7 * 86400, exact: true}),
+    src("deck", "Co-op Deck", 30, "cards", {closed: 1, opened: 2, net: 1, days: 2.5, since: NOW - 2.5 * 86400, exact: false}),
+    src("deadlines", "Dated work", 7, "dated items", null)]}));
+  const tile = k => p.doc.querySelector('#sources [data-key="s:' + k + '"]');
+  assert.strictEqual(tile("harmonic-egg").querySelector(".fl").textContent, "week: 22 closed, 19 opened, net −3");
+  assert(/week: 22 closed, 19 opened, net −3/.test(tile("harmonic-egg").getAttribute("aria-label")), "the aria-label says the week in words");
+  assert.strictEqual(tile("claude-commandz").querySelector(".fl").textContent, "week: 24 closed, 98 opened, net +74");
+  assert(/grows/.test(tile("claude-commandz").querySelector(".fl").className), "a pool that grew is marked");
+  assert.strictEqual(tile("deck").querySelector(".fl").textContent, "last 2.5 d: 1 closed, 2 opened, net +1", "a young reading says how many days it covers");
+  assert.strictEqual(tile("deadlines").querySelector(".fl").textContent, "week: no reading", "no flow is no reading, not zero");
+  const done = p.doc.querySelector('#counts [data-key="c:done"]');
+  assert(/lanes done, not tickets/.test(done.textContent), "the Done tile names its pool");
+});
+
 test("19. a week reading older than its source's refresh is marked stale and dark, with its age, not shown as current", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel({
     week: {headline: reading("statusline", 12, 3 * 3600, 1800), crosschecks: [reading("estimate", 5, 300, 5400)], disagree: true, reset_at: NOW + 3 * 86400, days_left: 3, burn_per_day: 4, projected: 40},

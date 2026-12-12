@@ -265,6 +265,87 @@ class Reading(unittest.TestCase):
         self.assertIsNone(by["harmonic-egg"]["count"])
         self.assertIsNone(by["deadlines"]["as_of"], "a missing deadline file is no reading, not zero")
 
+class Flow(unittest.TestCase):
+    """Each backlog pool carries its own week: closed, opened, net (Jonathan, 11 Dec 2026: "75 done but the numbers for what's backlogged look unchanged")."""
+    def fake_counts(self, closed, opened, code=0):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            q = " ".join(cmd)
+            return SimpleNamespace(returncode=code, stdout=str(closed if "closed:>=" in q else opened))
+        run.calls = calls
+        return run
+
+    def test_issue_flow_asks_github_for_closed_and_created_issues_since_a_date_and_leaves_pull_requests_out(self):
+        run = self.fake_counts(22, 19)
+        self.assertEqual(li.run_issue_flow("o/r", "2026-12-03", runner=run), (22, 19))
+        qs = [c[c.index("-f") + 1] for c in run.calls]
+        self.assertEqual(qs, ["q=repo:o/r is:issue closed:>=2026-12-03", "q=repo:o/r is:issue created:>=2026-12-03"])
+
+    def test_a_failed_or_garbled_flow_read_is_none(self):
+        self.assertIsNone(li.run_issue_flow("o/r", "2026-12-03", runner=self.fake_counts(1, 1, code=1)))
+        self.assertIsNone(li.run_issue_flow("o/r", "2026-12-03", runner=self.fake_counts("x", "y")))
+
+    def test_the_issue_week_is_asked_once_an_hour_and_a_failure_keeps_the_last_good_week(self):
+        cache = {}
+        run = self.fake_counts(22, 19)
+        first = li.flow_for("o/r", NOW, cache, runner=run)
+        self.assertEqual((first["closed"], first["opened"], first["net"], first["exact"]), (22, 19, -3, True))
+        li.flow_for("o/r", NOW + 600, cache, runner=run)
+        self.assertEqual(len(run.calls), 2, "inside the hour GitHub is not asked again")
+        again = li.flow_for("o/r", NOW + 7200, cache, runner=self.fake_counts(0, 0, code=1))
+        self.assertEqual((again["closed"], again["opened"]), (22, 19))
+
+    def test_words_say_closed_opened_and_net_with_a_sign(self):
+        self.assertEqual(li.flow_words(li.make_flow(22, 19, NOW, NOW, True)), "week: 22 closed, 19 opened, net -3")
+        self.assertEqual(li.flow_words(li.make_flow(24, 98, NOW, NOW, True)), "week: 24 closed, 98 opened, net +74")
+        self.assertEqual(li.flow_words(li.make_flow(1, 1, NOW - 2 * DAY, NOW, False)), "last 2 d: 1 closed, 1 opened, net 0")
+        self.assertEqual(li.flow_words(None), "")
+
+    def test_the_deck_week_is_the_ids_that_left_and_joined_against_the_snapshot_a_week_back(self):
+        hist = {}
+        self.assertIsNone(li.snapshot_flow("deck", ["2-1", "2-2", "2-3"], NOW - 8 * DAY, hist), "the first snapshot is no movement yet")
+        li.snapshot_flow("deck", ["2-1", "2-2", "2-3"], NOW - 3 * DAY, hist)
+        flow = li.snapshot_flow("deck", ["2-2", "2-3", "2-4", "2-5"], NOW, hist)
+        self.assertEqual((flow["closed"], flow["opened"], flow["net"], flow["exact"]), (1, 2, 1, True))
+
+    def test_a_young_board_reports_the_days_it_has_and_says_so(self):
+        hist = {}
+        li.snapshot_flow("deck", ["2-1", "2-2"], NOW - 2 * DAY, hist)
+        flow = li.snapshot_flow("deck", ["2-2"], NOW, hist)
+        self.assertEqual((flow["closed"], flow["opened"], flow["exact"], flow["days"]), (1, 0, False, 2.0))
+        self.assertIn("last 2 d", li.flow_words(flow))
+
+    def test_no_snapshot_is_kept_for_a_failed_read_and_old_ones_are_dropped(self):
+        hist = {}
+        self.assertIsNone(li.snapshot_flow("deck", None, NOW, hist))
+        self.assertEqual(hist, {})
+        li.snapshot_flow("deck", ["2-1"], NOW - 12 * DAY, hist)
+        li.snapshot_flow("deck", ["2-1"], NOW, hist)
+        self.assertEqual([s["t"] for s in hist["deck"]], [NOW])
+
+    def test_every_source_in_the_model_carries_its_flow(self):
+        hist = {}
+        li.snapshot_flow("deck", ["2-1", "2-2"], NOW - 4 * DAY, hist)
+        flows = {"harmonic-egg": li.make_flow(22, 19, NOW - 7 * DAY, NOW, True)}
+        r = rules()
+        lists = {"harmonic-egg": ([issue(1)], NOW - 60), "claude-commandz": ([], NOW - 60)}
+        out = li.build_intake(NOW, r, lists, [card(2)], [], [], flows=flows, hist=hist)
+        by = {s["key"]: s for s in out["sources"]}
+        self.assertEqual((by["harmonic-egg"]["flow"]["closed"], by["harmonic-egg"]["flow"]["opened"]), (22, 19))
+        self.assertIn("week: 22 closed, 19 opened, net -3", by["harmonic-egg"]["tip"])
+        self.assertEqual((by["deck"]["flow"]["closed"], by["deck"]["flow"]["opened"]), (1, 0))
+        self.assertIsNone(by["claude-commandz"]["flow"], "a repo with no reading shows no week, not zero")
+
+    def test_collect_intake_fills_the_issue_week_through_the_same_fake_gh(self):
+        cache = {}
+        run = self.fake_counts(5, 7)
+        out = li.collect_intake(NOW, cache, False, [], [], [], deadlines_path=HERE / "no-deadlines.tsv", runner=run)
+        by = {s["key"]: s for s in out["sources"]}
+        self.assertEqual((by["harmonic-egg"]["flow"]["closed"], by["harmonic-egg"]["flow"]["opened"]), (5, 7))
+        self.assertIn("intake_hist", cache)
+
 
 if __name__ == "__main__":
     unittest.main()
