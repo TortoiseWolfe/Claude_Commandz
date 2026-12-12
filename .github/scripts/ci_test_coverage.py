@@ -10,8 +10,11 @@ and the workflow takes its shell and node lists from it, so the lists cannot dri
                                             file that no longer exists fails too
                                             and every shell test in the CI list sources tests/closed_room_guard.sh (test_closed_room.sh must not)
   ci_test_coverage.py list shell|node       the files the shell / node step must run, one per line, relative to global/.claude/scripts
-  ci_test_coverage.py list shell --part I/N the I-th of N equal slices of that list (I counts from 0); the N slices together are the whole
-                                            list and no file is in two, so N jobs can each run one slice side by side
+  ci_test_coverage.py list shell --part I/N the I-th of N slices of that list (I counts from 0); the N slices together are the whole
+                                            list and no file is in two, so N jobs can each run one slice side by side. The slices are cut by
+                                            run time, not by position (issue 60): the seconds each file took are in .github/ci_shell_seconds.tsv
+                                            (a file not listed counts as DEFAULT_SECONDS), and each file, slowest first, goes to the slice
+                                            with the least time so far
   ci_test_coverage.py pytest-ran FILE scripts|hooks
                                             FILE is the output of `pytest --collect-only -q` (one "path::test" line per test); every file that
                                             suite must run needs at least one line in it, so a file that collected no tests (or was ignored) fails
@@ -28,6 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SCRIPTS = "global/.claude/scripts"
 HOOKS = "global/.claude/hooks"
 NOT_RUN = ".github/ci_not_run.tsv"
+SECONDS_FILE = ".github/ci_shell_seconds.tsv"
+DEFAULT_SECONDS = 10  # what a test file missing from SECONDS_FILE is assumed to take
 
 TEST_NAME = re.compile(r"^(test_.+\.(py|sh|js|cjs|mjs)|.+_test\.(py|sh|js|cjs|mjs)|.+\.(test|spec)\.(js|cjs|mjs|ts))$")
 
@@ -128,15 +133,43 @@ def listing(files, runner, not_run):
     return sorted(f[len(rel):] for f in files if f.startswith(rel) and runner_of(f) == runner and f not in not_run)
 
 
-def part_of(items, spec):
-    """Slice I of N ("I/N", I from 0) of a list: every N-th item starting at I. None when the spec is not a valid slice."""
+def read_seconds(root=ROOT):
+    """{path relative to global/.claude/scripts: seconds} from ci_shell_seconds.tsv (two tab-separated columns: seconds, path; # lines and
+    blank lines are comments). A missing file or a bad line gives no weight for it, so the cut falls back to DEFAULT_SECONDS."""
+    out = {}
+    p = os.path.join(root, SECONDS_FILE)
+    if not os.path.exists(p):
+        return out
+    for line in open(p, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) == 2 and cols[0].strip().isdigit():
+            out[cols[1].strip()] = int(cols[0])
+    return out
+
+
+def part_of(items, spec, seconds=None):
+    """Slice I of N ("I/N", I from 0) of a list, None when the spec is not a valid slice.
+    Without seconds: every N-th item starting at I. With seconds ({item: seconds}): the items go slowest first (ties by name) to the slice
+    with the least time so far (ties to the lower number), so no slice holds all the slow files; the slice comes back in list order."""
     m = re.match(r"^(\d+)/(\d+)$", spec or "")
     if not m:
         return None
     i, n = int(m.group(1)), int(m.group(2))
     if n < 1 or i >= n:
         return None
-    return list(items)[i::n]
+    items = list(items)
+    if seconds is None:
+        return items[i::n]
+    totals, mine = [0] * n, set()
+    for item in sorted(items, key=lambda x: (-seconds.get(x, DEFAULT_SECONDS), x)):
+        k = totals.index(min(totals))
+        totals[k] += seconds.get(item, DEFAULT_SECONDS)
+        if k == i:
+            mine.add(item)
+    return [x for x in items if x in mine]
 
 
 def pytest_missing(files, output, suite, not_run=()):
@@ -172,7 +205,7 @@ def main(argv):
             print(f)
         return 0
     if cmd == "list" and len(argv) == 5 and argv[2] in ("shell", "node") and argv[3] == "--part":
-        part = part_of(listing(files, argv[2], read_not_run()[0]), argv[4])
+        part = part_of(listing(files, argv[2], read_not_run()[0]), argv[4], read_seconds() if argv[2] == "shell" else None)
         if part is None:
             # A bad slice must stop the job: printing nothing would look like "no tests in this part" and run none.
             print("::error::--part wants I/N with I from 0 to N-1, got %r" % argv[4], file=sys.stderr)

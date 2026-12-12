@@ -157,6 +157,36 @@ def test_the_real_parts_add_up_to_the_real_list():
     assert sorted(f for i in range(3) for f in run("--part", "%d/3" % i)) == whole
 
 
+def test_a_weighted_cut_keeps_the_slow_files_apart_and_loses_no_file():
+    """Issue 60: cutting by position let one slice collect the slow lane tests and run past the 30 minute cap."""
+    items = ["tests/a%02d.sh" % i for i in range(12)]
+    secs = {"tests/a00.sh": 560, "tests/a03.sh": 552, "tests/a06.sh": 540}  # every third file: one slice by position
+    for n in (1, 2, 3, 4):
+        parts = [cov.part_of(items, "%d/%d" % (i, n), secs) for i in range(n)]
+        flat = [f for p in parts for f in p]
+        assert sorted(flat) == items, n
+        assert len(flat) == len(set(flat)), n
+    by_position = [sum(secs.get(f, cov.DEFAULT_SECONDS) for f in items[i::3]) for i in range(3)]
+    weighted = [sum(secs.get(f, cov.DEFAULT_SECONDS) for f in cov.part_of(items, "%d/3" % i, secs)) for i in range(3)]
+    assert max(by_position) > 1000
+    assert max(weighted) < 800, weighted
+    assert cov.part_of(items, "0/3", secs) == cov.part_of(items, "0/3", dict(secs)), "the cut must be the same on every call"
+    assert cov.part_of(items, "3/3", secs) is None
+
+
+def test_the_real_cut_keeps_every_part_under_half_the_ci_cap():
+    """The slice times come from ci_shell_seconds.tsv. A runner has 30 minutes; the weighted slices must each stay under 15 minutes of listed time."""
+    secs = cov.read_seconds()
+    assert secs, "the seconds file is empty or missing"
+    items = cov.listing(cov.tracked(), "shell", cov.read_not_run()[0])
+    wf = open(os.path.join(REPO, ".github", "workflows", "scripts-tests.yml"), encoding="utf-8").read()
+    n = int(re.findall(r'list shell --part "\$PART/(\d+)"', wf)[0])
+    totals = [sum(secs.get(f, cov.DEFAULT_SECONDS) for f in cov.part_of(items, "%d/%d" % (i, n), secs)) for i in range(n)]
+    assert max(totals) < 900, totals
+    # a listed file that no longer exists is a stale weight
+    assert set(secs) <= set(items), sorted(set(secs) - set(items))
+
+
 def test_the_workflow_runs_every_part_it_cuts():
     """The slice count sits in two places in the workflow: the matrix list and the "/N" handed to the tool. If only one changes, a slice never runs."""
     wf = open(os.path.join(REPO, ".github", "workflows", "scripts-tests.yml"), encoding="utf-8").read()
