@@ -30,6 +30,24 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(n.parse("BLOCKED | Takes it: Jonathan (decision Z)\nNext: Hatch should click it.\n")["who"], "Jonathan")
         self.assertEqual(n.parse("BLOCKED | Takes it: not Jonathan, the hub\n")["who"], "the hub")
 
+    def test_takes_it_sentence_on_line_1_is_the_next_action_when_there_is_no_next_line(self):
+        # the real shape of coop-sso's line 1 (11 Dec 2026), with a made-up tail
+        r = n.parse("BLOCKED 9:28 PM | Takes it: William. Review of org PR 27 is requested; nobody merges there.\n\nNothing else here.\n")
+        self.assertEqual(r["who"], "William")
+        self.assertTrue(r["next"].startswith("William. Review of org PR 27"), r["next"])
+        self.assertFalse(r["next"].startswith("unknown"))
+
+    def test_a_next_line_still_beats_the_takes_it_sentence_and_a_bare_takes_it_adds_no_action(self):
+        r = n.parse("BLOCKED | Takes it: William. Review of org PR 27.\n\nNext: have the hub ask William for review, by the hub\n")
+        self.assertIn("ask William for review", r["next"])
+        bare = n.parse("BLOCKED 1:19 PM | Takes it: William\n")
+        self.assertEqual(bare["who"], "William")
+        self.assertTrue(bare["next"].startswith("unknown"))
+
+    def test_a_takes_it_lane_leaves_the_report_does_not_say_group(self):
+        info = n.parse("BLOCKED 9:28 PM | Takes it: William. Review of org PR 27 is requested.\n")
+        self.assertNotEqual(n.blocker_of(info, "BLOCKED 9:28 PM | Takes it: William. Review of org PR 27 is requested.\n"), n.BLOCKERS[4])
+
     def test_actor_sentence_without_a_label(self):
         r = n.parse("BLOCKED | x\nThe work stopped. Jonathan must provide the staging address.\n")
         self.assertEqual(r["who"], "Jonathan")
