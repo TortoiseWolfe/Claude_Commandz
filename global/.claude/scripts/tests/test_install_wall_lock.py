@@ -58,7 +58,7 @@ class Fixture(unittest.TestCase):
 
     def args(self, *extra):
         return ["--from-dir", GLOBAL, "--home", self.home, "--user", ME, "--lib-dir", self.lib, "--managed", self.managed, "--backup-root", os.path.join(self.tmp, "backups"),
-                "--root-list", self.root_list, "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())] + list(extra)
+                "--root-list", self.root_list, "--log-file", os.path.join(self.tmp, "wall-lock.log"), "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())] + list(extra)
 
     def run_main(self, *extra, argv=None):
         out = io.StringIO()
@@ -1062,6 +1062,27 @@ class RoutineUnderTheLock(Fixture):
         finally:
             iwl.prove = real
         return out.getvalue().splitlines()
+
+    def test_a_failed_install_keeps_its_reason_in_a_log_with_no_control_bytes(self):
+        res = good_results()
+        res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed\rmade-up overwrite\x1b[2J", True)
+        lines = self.apply_with(res)
+        log = os.path.join(self.tmp, "wall-lock.log")
+        text = open(log, encoding="utf-8").read()
+        self.assertEqual(len([l for l in text.splitlines() if "WALL LOCK FAILED" in l]), 2, text)
+        self.assertIn("(the undo is starting)", text.splitlines()[0])
+        self.assertIn("after undoing itself", text.splitlines()[-1])
+        self.assertEqual(oct(os.stat(log).st_mode & 0o777), "0o644")
+        for bad in ("\r", "\x1b", "\x07"):
+            self.assertNotIn(bad, text)
+            self.assertNotIn(bad, "\n".join(lines))
+        self.assertTrue(lines[-1].startswith("WALL LOCK FAILED "), lines[-1])
+
+    def test_clean_reason_turns_control_bytes_into_question_marks(self):
+        self.assertEqual(iwl.clean_reason("a\rb\x1b[2Jc\nd\x07"), "a?b?[2Jc d?")
+
+    def test_a_log_that_cannot_be_written_never_stops_the_undo(self):
+        iwl.log_line(os.path.join(self.tmp, "no-such-folder", "x.log"), "made-up line")
 
     def test_a_working_routine_ends_in_wall_lock_ok(self):
         lines = self.apply_with(good_results())
