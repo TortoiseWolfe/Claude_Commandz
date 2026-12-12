@@ -175,6 +175,8 @@ def _parse_body(text):
             found = m.group(1)
             break
     if found is None:
+        found = takes_it_sentence(line1)
+    if found is None:
         for line in lines:
             if line.lstrip().startswith("#"):
                 continue  # a heading names a section, not an action
@@ -192,6 +194,18 @@ def _parse_body(text):
     if m:
         out["next"] = "Try again at " + m.group(1).upper() + " (the usage limit)"
     return out
+
+
+def takes_it_sentence(line1):
+    """The sentence after "Takes it: WHO." inside line 1 (Hub job 4, 11 Dec 2026: coop-sso's "BLOCKED 9:28 PM | Takes it: William. Review of org PR 27 ..."
+    showed "Moves it: unknown"). Returns "WHO. sentence" so the who is read from it too, or None when line 1 has no such sentence after the who.
+    A Next: line in the body still wins; this stands in only when there is none."""
+    t = TAKES1.search(line1 or "")
+    if not t:
+        return None
+    who, dot, rest = t.group(1).partition(". ")
+    rest = rest.strip() if dot else ""
+    return (who.strip() + ". " + rest) if rest else None
 
 
 def first_word(line):
