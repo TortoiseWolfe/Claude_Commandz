@@ -869,11 +869,47 @@ function intakeNodes(intake, model) {
   return {lead, sub, open, sources, columns};
 }
 
+// The In total, tallied: the flags added up, where the tickets come from, what finished and how the total moved (lane_board_intake.build_movement).
+function partsText(group) {
+  const bits = (group.parts || []).map(p => typeof p.n === "number" ? p.name + " " + p.n + " " + p.what : p.name + ": no reading");
+  return group.total + (bits.length ? " (" + bits.join(", ") + ")" : "") + (group.partial ? " · some parts still learning or unread" : "");
+}
+function changeText(c) {
+  if (!c || typeof c.delta !== "number") return "Total since midnight: no reading yet";
+  const move = c.delta < 0 ? "down " + (-c.delta) : c.delta > 0 ? "up " + c.delta : "unchanged";
+  return "Total since " + (c.midnight ? "midnight" : "the board's first reading, " + ageText(c.since)) + ": " + c.from + " → " + c.to + ", " + move;
+}
+function renderTotal(intake) {
+  const box = document.getElementById("total");
+  const m = intake && intake.movement;
+  if (!m || typeof m.total !== "number") { box.hidden = true; return; }
+  box.hidden = false;
+  const part = cls => box.querySelector("." + cls) || box.appendChild(el("span", cls));
+  const flags = FLAG_ORDER.map(f => ((m.by_flag || {})[f] || 0) + " " + f).join(" + ");
+  const srcs = (m.by_source || []).map(s => s.n + " " + s.name + " " + s.what).join(" + ");
+  const closed = m.closed || {};
+  const today = "Finished today: " + partsText(closed.today || {total: 0, parts: []});
+  const week = "Finished in the last " + (closed.week_days || 7) + " days: " + partsText(closed.week || {total: 0, parts: []});
+  const change = changeText(m.change);
+  const n = box.querySelector(".tot-n") || box.appendChild(el("b", "tot-n"));
+  setText(n, String(m.total));
+  setText(part("tot-what"), "items waiting in In, every flag added up");
+  setText(part("tot-sum"), flags + " = " + m.total);
+  setText(part("tot-src"), srcs + " = " + m.total);
+  setText(part("tot-today"), today);
+  setText(part("tot-week"), week);
+  const ch = part("tot-change");
+  setText(ch, change);
+  ch.className = "tot-change" + (m.change && m.change.delta < 0 ? " down" : m.change && m.change.delta > 0 ? " up" : "");
+  box.setAttribute("aria-label", [m.total + " items waiting in In", flags, today, week, change].join(". "));
+}
+
 function renderIntake(model) {
   const intake = model.intake;
   const wrap = document.getElementById("intake");
   if (!intake || typeof intake !== "object") { wrap.hidden = true; return; }
   wrap.hidden = false;
+  renderTotal(intake);
   const n = intakeNodes(intake, model);
   const box = document.getElementById("opening");
   box.className = "opening" + (n.open > 0 ? " free" : "");

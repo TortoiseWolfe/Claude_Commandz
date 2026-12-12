@@ -347,5 +347,93 @@ class Flow(unittest.TestCase):
         self.assertIn("intake_hist", cache)
 
 
+# Jonathan, 12 Dec 2026: "still looks like 223 total which isn't tallied anywhere?" The In total is every ticket, tallied by flag and by source,
+# and the finished work (issues closed, dated rows set done, Deck cards completed) and the total's change since midnight are in the model.
+def row(rid, state="open", days=3):
+    due = datetime.fromtimestamp(NOW + days * DAY, ET).strftime("%Y-%m-%d")
+    return {"id": rid, "due": due, "name": "made-up dated work " + rid, "kind": "client", "owner": "me", "next_step": "", "source": "",
+            "state": state, "check_by": "", "_bad": ""}
+
+
+class Movement(unittest.TestCase):
+    def fake_one(self, n, code=0):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(" ".join(cmd))
+            return SimpleNamespace(returncode=code, stdout=str(n))
+        run.calls = calls
+        return run
+
+    def intake(self, now=NOW, issues=(), cards=(), rows=(), hist=None, today=None, flows=None):
+        lists = {"harmonic-egg": (list(issues), now - 60), "claude-commandz": ([], now - 60)}
+        return li.build_intake(now, rules(), lists, list(cards), list(rows), [], hist=hist, today=today or {}, flows=flows or {})
+
+    def test_the_total_is_every_ticket_and_equals_the_flags_added_and_the_sources_added(self):
+        many = [issue(n, labels=["blocked:client"] if n % 5 == 0 else []) for n in range(1, li.TICKET_CAP + 20)]
+        out = self.intake(issues=many, cards=[card(1), card(2, lanes=["a-lane"]), card(3, stack="Completed")], rows=[row("d1")])
+        m = out["movement"]
+        self.assertEqual(m["total"], out["tickets_total"])
+        self.assertGreater(m["total"], len(out["tickets"]), "the total counts tickets the per-flag cap left out of the list")
+        self.assertEqual(sum(m["by_flag"].values()), m["total"])
+        self.assertEqual(sum(s["n"] for s in m["by_source"]), m["total"])
+        by = {s["key"]: s["n"] for s in m["by_source"]}
+        self.assertEqual((by["harmonic-egg"], by["claude-commandz"], by["deck"], by["deadlines"]), (len(many), 0, 1, 1))
+
+    def test_issues_closed_today_asks_github_since_eastern_midnight_once_an_hour(self):
+        cache, run = {}, self.fake_one(4)
+        self.assertEqual(li.closed_today_for("o/r", NOW, cache, runner=run), 4)
+        self.assertIn("closed:>=2026-12-10T05:00:00Z", run.calls[0], "midnight in Eastern time, written in UTC")
+        li.closed_today_for("o/r", NOW + 600, cache, runner=run)
+        self.assertEqual(len(run.calls), 1)
+        self.assertEqual(li.closed_today_for("o/r", NOW + 7200, cache, runner=self.fake_one(0, code=1)), 4, "a failed read keeps the day's last good count")
+        tomorrow = NOW + DAY
+        self.assertIsNone(li.closed_today_for("o/r", tomorrow, cache, runner=self.fake_one(0, code=1)), "yesterday's count is never shown as today's")
+        self.assertEqual(li.closed_today_for("o/r", tomorrow, cache, runner=self.fake_one(1)), 1)
+
+    def test_finished_work_counts_issues_dated_rows_set_done_and_deck_cards_completed(self):
+        hist = {}
+        self.intake(now=NOW - 5 * 3600, cards=[card(1), card(2)], rows=[row("d1"), row("d2")], hist=hist)
+        out = self.intake(cards=[card(1), card(2, stack="Completed")], rows=[row("d1", "done"), row("d2")], hist=hist,
+                          today={"harmonic-egg": 2, "claude-commandz": 1}, flows={"harmonic-egg": li.make_flow(24, 22, NOW - 7 * DAY, NOW, True)})
+        today = {p["key"]: p["n"] for p in out["movement"]["closed"]["today"]["parts"]}
+        self.assertEqual(today, {"harmonic-egg": 2, "claude-commandz": 1, "deck": 1, "deadlines": 1})
+        self.assertEqual(out["movement"]["closed"]["today"]["total"], 5)
+        week = {p["key"]: p["n"] for p in out["movement"]["closed"]["week"]["parts"]}
+        self.assertEqual((week["harmonic-egg"], week["claude-commandz"], week["deck"], week["deadlines"]), (24, None, 1, 1))
+        self.assertTrue(out["movement"]["closed"]["week"]["partial"], "a repo with no reading makes the week partial, not zero")
+
+    def test_a_dated_row_set_done_leaves_the_list_on_the_very_next_build_not_the_next_day(self):
+        hist = {}
+        self.assertEqual(self.intake(now=NOW - 600, rows=[row("d1")], hist=hist)["counts"]["P1"]["all"], 1)
+        after = self.intake(rows=[row("d1", "done")], hist=hist)
+        self.assertEqual(after["movement"]["total"], 0)
+        self.assertEqual([t for t in after["tickets"] if t["source"] == "deadlines"], [])
+
+    def test_the_total_change_is_read_against_the_last_reading_before_midnight(self):
+        hist = {}
+        self.intake(now=NOW - 14 * 3600, issues=[issue(n) for n in range(1, 8)], hist=hist)
+        out = self.intake(issues=[issue(n) for n in range(1, 4)], hist=hist)
+        self.assertEqual({k: out["movement"]["change"][k] for k in ("from", "to", "delta", "midnight")}, {"from": 7, "to": 3, "delta": -4, "midnight": True})
+
+    def test_a_board_younger_than_midnight_says_it_counts_from_its_first_reading(self):
+        hist = {}
+        self.intake(now=NOW - 3600, issues=[issue(1), issue(2)], hist=hist)
+        out = self.intake(issues=[issue(1)], hist=hist)
+        self.assertEqual((out["movement"]["change"]["delta"], out["movement"]["change"]["midnight"]), (-1, False))
+
+    def test_without_a_history_there_is_a_total_and_no_made_up_change(self):
+        m = self.intake(issues=[issue(1)])["movement"]
+        self.assertEqual(m["total"], 1)
+        self.assertIsNone(m["change"])
+        self.assertTrue(all(p["n"] is None for p in m["closed"]["week"]["parts"] if p["key"] in ("deck", "deadlines")))
+
+    def test_collect_intake_asks_for_the_days_closed_issues_through_the_same_fake_gh(self):
+        cache, run = {}, self.fake_one(6)
+        out = li.collect_intake(NOW, cache, False, [], [], [], deadlines_path=HERE / "no-deadlines.tsv", runner=run)
+        today = {p["key"]: p["n"] for p in out["movement"]["closed"]["today"]["parts"]}
+        self.assertEqual((today["harmonic-egg"], today["claude-commandz"]), (6, 6))
+
+
 if __name__ == "__main__":
     unittest.main()

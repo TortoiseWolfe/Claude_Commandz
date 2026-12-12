@@ -553,6 +553,12 @@ const intakeBlock = (over) => Object.assign({
     {id: "he-1", source: "harmonic-egg", ref: "#1", title: "made-up outage", url: "https://example.test/1", flag: "P0", ready: true, waiting_on: "", age_days: 2, due: "", due_in: null, why: "label outage"},
     {id: "deck-2-7", source: "deck", ref: "card 7", title: "made-up dated card", url: "", flag: "P1", ready: false, waiting_on: "someone else (Waiting stack)", age_days: 5, due: "2026-12-12", due_in: 2, why: "due in 2 days"},
   ].concat([...Array(8).keys()].map(i => ({id: "he-" + (10 + i), source: "harmonic-egg", ref: "#" + (10 + i), title: "made-up ready job " + i, url: "https://example.test/" + (10 + i), flag: "P2", ready: i < 2, waiting_on: "", age_days: 30 - i, due: "", due_in: null, why: "ready to start"}))),
+  movement: {total: 12, by_flag: {P0: 1, P1: 1, P2: 8, P3: 2, P4: 0}, midnight: NOW - 3600,
+    by_source: [{key: "harmonic-egg", name: "Harmonic Egg", what: "open issues", n: 11}, {key: "deck", name: "Co-op Deck", what: "Deck cards no lane is working", n: 1}],
+    closed: {week_days: 7,
+      today: {total: 3, partial: false, parts: [{key: "harmonic-egg", name: "Harmonic Egg", what: "issues closed", n: 2, exact: true}, {key: "deck", name: "Co-op Deck", what: "Deck cards completed", n: 1, exact: true}]},
+      week: {total: 9, partial: false, parts: [{key: "harmonic-egg", name: "Harmonic Egg", what: "issues closed", n: 7, exact: true}, {key: "deck", name: "Co-op Deck", what: "Deck cards completed", n: 2, exact: true}]}},
+    change: {from: 16, to: 12, delta: -4, since: NOW - 40000, midnight: true}},
   tickets_total: 12,
 }, over || {});
 const gaugeModel = (over, intakeOver) => ({
@@ -795,6 +801,26 @@ test("28. the intake says how many openings there are, and how it got the number
   assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
   const narrow = await openPage([working("real-1")], {}, gaugeModel({}, {fills: ["P0", "P1"]}));
   assert(/ready client jobs? \(P0 to P1\)/.test(narrow.doc.getElementById("opening").textContent), narrow.doc.getElementById("opening").textContent);
+});
+
+test("28b. the In total is tallied on the page: the flags and the sources add up to it, and what finished and how it moved are beside it", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel());
+  const box = p.doc.getElementById("total");
+  assert.strictEqual(box.hidden, false);
+  assert.strictEqual(box.querySelector(".tot-n").textContent, "12");
+  assert.strictEqual(box.querySelector(".tot-sum").textContent, "1 P0 + 1 P1 + 8 P2 + 2 P3 + 0 P4 = 12");
+  assert.strictEqual(box.querySelector(".tot-src").textContent, "11 Harmonic Egg open issues + 1 Co-op Deck Deck cards no lane is working = 12");
+  assert(/^Finished today: 3 \(Harmonic Egg 2 issues closed, Co-op Deck 1 Deck cards completed\)$/.test(box.querySelector(".tot-today").textContent), box.querySelector(".tot-today").textContent);
+  assert(/^Finished in the last 7 days: 9 /.test(box.querySelector(".tot-week").textContent), box.querySelector(".tot-week").textContent);
+  assert.strictEqual(box.querySelector(".tot-change").textContent, "Total since midnight: 16 → 12, down 4");
+  assert(box.querySelector(".tot-change").classList.contains("down"));
+  for (const words of ["12 items waiting in In", "Finished today: 3", "down 4"]) assert(box.getAttribute("aria-label").includes(words), "aria-label lacks " + words);
+  const none = await openPage([working("real-1")], {}, gaugeModel({}, {movement: Object.assign({}, gaugeModel().intake.movement, {change: null,
+    closed: {week_days: 7, today: {total: 0, partial: true, parts: [{key: "harmonic-egg", name: "Harmonic Egg", what: "issues closed", n: null, exact: true}]}, week: {total: 0, partial: true, parts: []}}})}));
+  assert(/Harmonic Egg: no reading/.test(none.doc.getElementById("total").querySelector(".tot-today").textContent), "an unread source says so, never zero");
+  assert(/no reading yet/.test(none.doc.getElementById("total").querySelector(".tot-change").textContent));
+  const old = gaugeModel(); delete old.intake.movement;
+  assert.strictEqual((await openPage([working("real-1")], {}, old)).doc.getElementById("total").hidden, true, "a model from before the total hides the line");
 });
 
 test("28a. the Working gauge names the next jobs that can fill its open slots", async () => {

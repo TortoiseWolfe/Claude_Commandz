@@ -141,6 +141,14 @@ footer{margin-top:1rem;color:var(--muted);font-size:.85rem}
 .stage{display:flex;align-items:baseline;gap:.8rem;margin:.9rem 0 .4rem;padding:0 0 .25rem;border-bottom:1px solid #ffffff22;text-transform:none;letter-spacing:0;font-size:1rem}
 .stage b{font-size:1.15rem;color:var(--text);letter-spacing:.04em;text-transform:uppercase}
 .stage span{color:var(--muted);font-size:.9rem}
+.intake-total{display:grid;grid-template-columns:auto 1fr;gap:.05rem .9rem;align-items:baseline;background:var(--panel);border-left:8px solid #8b5cf6;border-radius:.7rem;padding:.55rem .9rem;margin-bottom:.5rem}
+.intake-total .tot-n{grid-row:1/span 6;font-size:2.6rem;line-height:1;font-variant-numeric:tabular-nums}
+.intake-total .tot-what{font-weight:700}
+.intake-total .tot-sum,.intake-total .tot-src,.intake-total .tot-today,.intake-total .tot-week,.intake-total .tot-change{color:var(--muted);font-size:.9rem;font-variant-numeric:tabular-nums;grid-column:2}
+.intake-total .tot-today,.intake-total .tot-week{color:var(--text)}
+.intake-total .tot-change.down{color:#30a46c;font-weight:700}
+.intake-total .tot-change.up{color:#f5a524;font-weight:700}
+.intake-total[hidden]{display:none}
 .opening{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem 1rem;background:var(--panel);border-left:8px solid #6b7280;border-radius:.7rem;padding:.55rem .9rem}
 .opening.free{border-left-color:#30a46c}
 .opening .lead{font-size:1.25rem}

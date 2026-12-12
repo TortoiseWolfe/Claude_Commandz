@@ -150,10 +150,8 @@ def flow_for(repo, now_ts, cache, full=False, runner=None):
     return None
 
 
-def snapshot_flow(key, ids, now_ts, hist):
-    """The Deck and dated work have no closed-issue count to ask for, so the board remembers which ids were open: a snapshot is kept when the
-    set changes (or every 6 hours), for 9 days. The week is the snapshot in force 7 days ago (the oldest kept one on a young board) against now.
-    -> a flow, or None until a snapshot at least an hour old exists. hist is the cache's mutable dict; None skips it."""
+def snap_record(key, ids, now_ts, hist):
+    """Keep one snapshot of the open ids under hist[key] when the set changes (or every 6 hours), for 9 days. -> (snapshots, sorted ids), or None."""
     if hist is None or ids is None:
         return None
     now_ids = sorted(set(str(i) for i in ids))
@@ -162,6 +160,23 @@ def snapshot_flow(key, ids, now_ts, hist):
     if not snaps or snaps[-1]["ids"] != now_ids or now_ts - snaps[-1]["t"] >= 6 * 3600:
         snaps.append({"t": now_ts, "ids": now_ids})
     hist[key] = snaps
+    return snaps, now_ids
+
+
+def snap_base(snaps, cutoff):
+    """The snapshot in force at cutoff, and True; the oldest kept one and False when the board is younger than that."""
+    before = [s for s in snaps if s["t"] <= cutoff]
+    return (before[-1], True) if before else (snaps[0], False)
+
+
+def snapshot_flow(key, ids, now_ts, hist):
+    """The Deck and dated work have no closed-issue count to ask for, so the board remembers which ids were open: a snapshot is kept when the
+    set changes (or every 6 hours), for 9 days. The week is the snapshot in force 7 days ago (the oldest kept one on a young board) against now.
+    -> a flow, or None until a snapshot at least an hour old exists. hist is the cache's mutable dict; None skips it."""
+    kept = snap_record(key, ids, now_ts, hist)
+    if kept is None:
+        return None
+    snaps, now_ids = kept
     cutoff = now_ts - FLOW_DAYS * 86400
     before = [s for s in snaps if s["t"] <= cutoff]
     base = before[-1] if before else snaps[0]
@@ -178,6 +193,116 @@ def flow_words(flow):
     net = flow["net"]
     span = "week" if flow.get("exact") else "last %s d" % ("%g" % flow["days"])
     return "%s: %d closed, %d opened, net %s" % (span, flow["closed"], flow["opened"], ("+%d" % net) if net > 0 else ("-%d" % -net) if net < 0 else "0")
+
+
+# ---------------------------------------------------------------- the In column's total and the work moving through it
+# Jonathan, 12 Dec 2026: "I don't see any of the numbers for what you're working on going down? still looks like 223 total which isn't tallied
+# anywhere?" The total is every ticket of every flag; the movement is what finished (issues closed, dated rows set done, Deck cards completed)
+# today and in the last 7 days, and how the total moved since local midnight. Local midnight is Eastern time, as the due dates are.
+def local_midnight(now_ts):
+    d = _today(now_ts)
+    import deadlines as dl
+    return datetime(d.year, d.month, d.day, tzinfo=dl.ET).timestamp()
+
+
+def run_issue_closed_since(repo, since_iso, runner=None):
+    """How many issues of the repo closed since an ISO time (pull requests left out), from GitHub's search total, or None."""
+    cmd = ["gh", "api", "-X", "GET", "search/issues", "-f", "q=repo:%s is:issue closed:>=%s" % (repo, since_iso),
+           "-f", "per_page=1", "--jq", ".total_count"]
+    try:
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = str(getattr(result, "stdout", "")).strip()
+    return int(text) if not result.returncode and text.isdigit() else None
+
+
+def closed_today_for(repo, now_ts, cache, full=False, runner=None):
+    """Issues closed since local midnight, asked of GitHub at most once an hour per repo (the same cap as the lists); a failed read keeps
+    the last good count of the same day, and a new day never reuses yesterday's. -> a count, or None."""
+    store = cache.setdefault("intake_today", {}) if isinstance(cache, dict) else {}
+    midnight = local_midnight(now_ts)
+    entry = store.get(repo) if isinstance(store.get(repo), dict) else {}
+    same_day = entry.get("midnight") == midnight and _number(entry.get("n")) is not None
+    checked = _number(entry.get("checked_at"))
+    if not full and same_day and checked is not None and 0 <= now_ts - checked < ISSUE_INTERVAL:
+        return int(entry["n"])
+    iso = datetime.fromtimestamp(midnight, ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+    got = run_issue_closed_since(repo, iso, runner)
+    if got is not None:
+        store[repo] = {"n": got, "midnight": midnight, "checked_at": now_ts}
+        return got
+    if same_day:
+        store[repo] = dict(entry, checked_at=now_ts)
+        return int(entry["n"])
+    return None
+
+
+def _part(key, name, what, n, exact=True):
+    return {"key": key, "name": name, "what": what, "n": n, "exact": bool(exact)}
+
+
+def _sum_parts(parts):
+    known = [p for p in parts if p["n"] is not None]
+    return {"total": sum(p["n"] for p in known), "parts": parts, "partial": len(known) < len(parts) or any(not p["exact"] for p in known)}
+
+
+def _left_since(snaps, cutoff, finished):
+    """(count, exact): of the ids open at the cutoff, how many `finished` says are done now. exact is False on a board younger than the cutoff."""
+    if not snaps:
+        return None, False
+    base, exact = snap_base(snaps, cutoff)
+    return len([i for i in base["ids"] if finished(i)]), exact
+
+
+def total_change(hist, total, now_ts, midnight):
+    """The In total against the last reading before local midnight (the first reading of the board when it is younger).
+    -> {"from", "to", "delta", "since", "midnight"}, or None when hist is missing. One reading is kept when the total changes or every 6 hours."""
+    if hist is None:
+        return None
+    kept = [s for s in hist.get("_total", []) if isinstance(s, dict) and _number(s.get("t")) is not None and _number(s.get("n")) is not None
+            and 0 <= now_ts - s["t"] <= FLOW_KEEP]
+    if not kept or kept[-1]["n"] != total or now_ts - kept[-1]["t"] >= 6 * 3600:
+        kept.append({"t": now_ts, "n": total})
+    hist["_total"] = kept
+    base, exact = snap_base(kept, midnight)
+    return {"from": int(base["n"]), "to": total, "delta": total - int(base["n"]), "since": base["t"], "midnight": bool(exact)}
+
+
+def build_movement(now_ts, tickets, sources_cfg, flows, today, deadline_rows, cards, hist):
+    """tickets: every ticket (before the per-flag cap). -> the model's intake["movement"] block: the total, its parts, what closed, how it moved."""
+    midnight, week_cut = local_midnight(now_ts), now_ts - FLOW_DAYS * 86400
+    total = len(tickets)
+    by_source = []
+    for src in sources_cfg:
+        what = {"issues": "open issues", "deck": "Deck cards no lane is working", "deadlines": "dated items"}.get(src.get("kind"))
+        if what:
+            by_source.append({"key": src["key"], "name": src["name"], "what": what, "n": sum(1 for t in tickets if t["source"] == src["key"])})
+    done_ids = {"deadlines-%s" % r.get("id") for r in deadline_rows or [] if isinstance(r, dict) and not r.get("_bad") and r.get("state") == "done"}
+    open_cards = {"%s-%s" % (c.get("board"), c.get("id")) for c in cards or [] if "complet" not in str(c.get("stack", "")).lower()}
+    day, week = [], []
+    for src in sources_cfg:
+        kind, key, name = src.get("kind"), src.get("key"), src.get("name")
+        if kind == "issues":
+            fl = flows.get(key)
+            day.append(_part(key, name, "issues closed", today.get(key)))
+            week.append(_part(key, name, "issues closed", fl["closed"] if isinstance(fl, dict) else None, bool(fl and fl.get("exact"))))
+        elif kind == "deadlines":
+            kept = snap_record("deadlines-done", [r["id"] for r in deadline_rows if isinstance(r, dict) and not r.get("_bad") and r.get("state") == "open"]
+                               if deadline_rows is not None else None, now_ts, hist)
+            snaps = kept[0] if kept else None
+            for cut, out in ((midnight, day), (week_cut, week)):
+                n, exact = _left_since(snaps, cut, lambda i: "deadlines-%s" % i in done_ids)
+                out.append(_part(key, name, "dated items set done", n, exact))
+        elif kind == "deck":
+            kept = snap_record("deck-open", sorted(open_cards) if cards is not None else None, now_ts, hist)
+            snaps = kept[0] if kept else None
+            for cut, out in ((midnight, day), (week_cut, week)):
+                n, exact = _left_since(snaps, cut, lambda i: i not in open_cards)
+                out.append(_part(key, name, "Deck cards completed", n, exact))
+    return {"total": total, "by_flag": {f: sum(1 for t in tickets if t["flag"] == f) for f in FLAGS}, "by_source": by_source,
+            "closed": {"today": _sum_parts(day), "week": _sum_parts(week), "week_days": FLOW_DAYS},
+            "change": total_change(hist, total, now_ts, midnight), "midnight": midnight}
 
 
 # ---------------------------------------------------------------- tooltips and links
@@ -416,9 +541,11 @@ def start_list(intake_block):
                           intake_block.get("working", 0))
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None):
-    """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; hist: the cache's snapshot dict. -> the model's intake block."""
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None):
+    """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
+    hist: the cache's snapshot dict. -> the model's intake block."""
     flows = flows or {}
+    today = today or {}
     sources, tickets = [], []
     working = sum(1 for l in lanes if l.get("group") == "working")
     deck = deck_template() if deck is None else deck
@@ -455,6 +582,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             continue
         tickets.extend(mine)
     tickets.sort(key=sort_key)
+    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist)
     counts = {f: {"all": 0, "ready": 0} for f in FLAGS}
     for t in tickets:
         counts[t["flag"]]["all"] += 1
@@ -470,12 +598,12 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
     opening = max(0, slots - working - ready_client)
     return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
             "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
-            "tickets": kept, "tickets_total": len(tickets), "next_jobs": next_job_lines(tickets, slots, working)}
+            "tickets": kept, "tickets_total": len(tickets), "movement": movement, "next_jobs": next_job_lines(tickets, slots, working)}
 
 
 def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None):
     rules = rules or load_rules(problems=problems)
-    issue_lists, flows = {}, {}
+    issue_lists, flows, today = {}, {}, {}
     for src in rules.get("sources", []):
         if src.get("kind") == "issues":
             issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
@@ -483,11 +611,12 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
                 problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
             issue_lists[src["key"]] = (issues, as_of)
             flows[src["key"]] = flow_for(src["repo"], now_ts, cache, full=full, runner=runner)
+            today[src["key"]] = closed_today_for(src["repo"], now_ts, cache, full=full, runner=runner)
     rows = None
     if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
         import deadlines as dl
         rows = dl.read_deadlines(deadlines_path)
-    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows,
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today,
                         hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
 
 
