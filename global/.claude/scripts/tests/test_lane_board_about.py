@@ -79,6 +79,13 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(a.purpose("\nPlain first line\n"), "Plain first line")
         self.assertEqual(a.purpose(""), "")
 
+    def test_a_lane_name_with_a_hyphen_and_a_digit_is_not_cut_at_its_hyphen(self):
+        # issue 133: "# Lane he-board-2 (harmonic-egg, ...)" came out as "2 (harmonic-egg, ...)"
+        head = "# Lane he-board-2 (harmonic-egg, sonnet, worktree ~/repos/.worktrees/harmonic-egg--board-2)"
+        self.assertEqual(a.purpose(head), head.lstrip("# "))
+        self.assertEqual(a.purpose(head + "\n\n## Why\nThe board card shows the wrong text.\n\n## Next\nx"), "The board card shows the wrong text.")
+        self.assertEqual(a.purpose("# Lane he-board-2 - fix the card"), "fix the card")
+
     def test_doing_is_the_last_doing_line(self):
         self.assertEqual(a.doing("- Doing: first\nnoise\n- **Doing:** second one\n"), "second one")
         self.assertEqual(a.doing("nothing here"), "")
@@ -135,8 +142,11 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(d["repo_full"], "Own/Repo")
         self.assertEqual(links(d["line1"])["PR 85"], "https://github.com/Own/Repo/pull/85")
 
-    def test_without_a_doing_line_the_title_stands_in_and_without_both_it_says_so(self):
+    def test_without_a_doing_line_report_line_1_stands_in_then_the_title_then_it_says_so(self):
         (self.folder / "status.md").unlink()
+        d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
+        self.assertTrue(d["now"].startswith("WORKING | PR 85 open"))
+        self.model["lanes"][0]["report_line1"] = ""
         d = a.build(self.model, self.web, self.root, now=self.now, git=self.git, mail=self.mail)["demo"]
         self.assertEqual(d["now"], "tidy the demo repo")
         (self.folder / "prompt.md").unlink()

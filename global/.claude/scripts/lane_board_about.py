@@ -83,13 +83,34 @@ def read(path, limit=65536):
 
 # ---- pieces read from a lane's own files ----
 
+WHY_HEAD = re.compile(r"^#{1,4}\s*(?:why|what this is for|purpose)\b", re.I)
+
+
+def _why(prompt_text):
+    """The first line of a prompt's Why section, '' when it has none."""
+    lines = prompt_text.splitlines()
+    for i, line in enumerate(lines):
+        if WHY_HEAD.match(line.strip()):
+            for nxt in lines[i + 1:]:
+                if nxt.lstrip().startswith("#"):
+                    break
+                if nxt.strip() and not nxt.strip().startswith(("<!--", "```")):
+                    return cut(nxt.strip())
+    return ""
+
+
 def purpose(prompt_text):
+    """What the lane is for: its Why section, else its title. A title "Lane NAME: what" drops the prefix, but only at a
+    colon or a dash with a space on both sides, so a name such as he-board-2 is never cut at its own hyphen (issue 133)."""
+    why = _why(prompt_text)
+    if why:
+        return why
     for line in prompt_text.splitlines():
         line = line.strip()
         if not line or line.startswith(("<!--", "```")):
             continue
         line = re.sub(r"^#+\s*", "", line)
-        line = re.sub(r"^Lane\s+[\w.-]+\s*[:—-]\s*", "", line, flags=re.I)
+        line = re.sub(r"^Lane\s+[\w.-]+(?::\s+|\s+[—-]\s+)", "", line, flags=re.I)
         return cut(line)
     return ""
 
@@ -478,7 +499,7 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
             "files": pics,
             "links": collect_links(texts, repo, drafts, deck, served),
         }
-        entry["now"] = entry["now"] or title or "does not say"
+        entry["now"] = entry["now"] or cut(lane.get("report_line1") or "") or title or "does not say"
         if info.get("next"):
             entry["next"] = linkify(info["next"], repo, drafts, deck, served)
         out[name] = entry
