@@ -25,6 +25,11 @@ class ParseTest(unittest.TestCase):
         rule = (SCRIPTS / "lane.sh").read_text(encoding="utf-8")
         self.assertIn("Next: ACTION, by WHO", rule)
 
+    def test_takes_it_on_line_1_names_who_and_the_tower_is_a_name(self):
+        self.assertEqual(n.parse("BLOCKED 1:19 PM | digest cap | Takes it: the tower NCC-74656 | more\n")["who"], "the tower")
+        self.assertEqual(n.parse("BLOCKED | Takes it: Jonathan (decision Z)\nNext: Hatch should click it.\n")["who"], "Jonathan")
+        self.assertEqual(n.parse("BLOCKED | Takes it: not Jonathan, the hub\n")["who"], "the hub")
+
     def test_actor_sentence_without_a_label(self):
         r = n.parse("BLOCKED | x\nThe work stopped. Jonathan must provide the staging address.\n")
         self.assertEqual(r["who"], "Jonathan")

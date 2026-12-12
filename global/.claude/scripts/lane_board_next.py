@@ -30,7 +30,8 @@ READ_BYTES = 16384
 NEXT_MAX = 150
 LABEL = re.compile(r"^[\s>*_`#-]*(?:Next(?: step| action)?|Unblock(?:ing)?|To unblock|What moves it(?: forward)?|Needs? (?:Jonathan|from [A-Za-z]+)|Ask)\b\s*[:—-]\s*(.+)", re.I)
 ACTOR = re.compile(r"\b(?:have|ask|tell|needs?|wait for) (?:the )?(hub|Jonathan|Hatch|Muse|William|Greg)\b|\b(?:the )?(hub|Jonathan|Hatch|Muse|William|Greg) (?:must|should|needs? to|will need to|has to)\b", re.I)
-WHO_NAMES = (("hub", "the hub"), ("jonathan", "Jonathan"), ("hatch", "Hatch"), ("muse", "Hatch"), ("william", "William"), ("greg", "Greg"))
+WHO_NAMES = (("hub", "the hub"), ("jonathan", "Jonathan"), ("hatch", "Hatch"), ("muse", "Hatch"), ("william", "William"), ("greg", "Greg"), ("tower", "the tower"), ("ncc-74656", "the tower"), ("nx-01", "NX-01"))
+TAKES1 = re.compile(r"\bTakes? it\s*:\s*([^|;]+)", re.I)   # a lane's own "Takes it: <who>" on line 1 (11 Dec 2026, blocked-pipeline)
 RETRY = re.compile(r"try again at ([0-9:]+ ?[AP]M)", re.I)
 URL = re.compile(r"https://[^\s<>\"')\]]+")
 SPLIT = re.compile(r"(?<=[.;])\s+|\s\|\s")
@@ -119,6 +120,11 @@ def line1_owner(line1):
     line 1 says it is not for ("not Jonathan"). owner is '' when no bracket names one. Line 1 is the lane's own word, so it beats a body sentence."""
     excluded = {_label(m.group(1)) for m in NOT_NAME.finditer(line1 or "")}
     owner = ""
+    t = TAKES1.search(line1 or "")
+    if t:
+        who = who_in(NOT_NAME.sub("", t.group(1)))
+        if who != "unknown" and who not in excluded:
+            return who, excluded
     m = PAREN.search(line1 or "")
     if m:
         named = NOT_NAME.sub("", m.group(1))
