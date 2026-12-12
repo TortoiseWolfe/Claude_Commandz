@@ -1796,6 +1796,20 @@ def _lane_finished(lane, host, now):
     return None, None
 
 
+def _late_report(lane):
+    """True for a lane closed as dead ("it wrote no report", failed) whose report file now exists, is not empty and is newer than the close.
+    A lane stopped by hand has no such detail; a lane whose own report says it was blocked keeps its failure (report_failure reads it)."""
+    if lane.get("status") != "closed" or not lane.get("failed") or "wrote no" not in str(lane.get("detail", "")):
+        return False
+    rep = Path(lane.get("report") or "")
+    try:
+        if not rep.is_file() or rep.stat().st_size == 0 or rep.stat().st_mtime <= lane.get("report_seen", 0):
+            return False
+        return report_failure(_report_text(str(rep))) is None
+    except OSError:
+        return False
+
+
 def _settle_lane_ask(state, lane_name, text, now):
     """A lane ended. Its report no longer goes to his chat (21 Oct 6:45 PM), so it answered nothing he has seen: the ask stays
     claimed and, once no other lane is still working on it, -> the ask id so the caller puts it on the hub's list (the hub reads the
@@ -1833,6 +1847,11 @@ def _sweep(ctx, host, now=None):
     state = load_state(ctx.state_path)
     out, changed = [], False
     for name, lane in sorted(state["lanes"].items()):
+        if _late_report(lane):
+            # issue 86: it was written down as dead (no report), then wrote one. lane_brief.py and lane.sh --status already read the report; the
+            # failure flag was the only thing still saying it failed. Its report is not posted a second time: the failure line was the hub's note.
+            lane["failed"], changed = False, True
+            lane["detail"] = "its window was gone, then it wrote its report"
         if lane.get("status") == "started":
             verdict, detail = _lane_finished(dict(lane, name=name), host, now)
             if verdict is None:
