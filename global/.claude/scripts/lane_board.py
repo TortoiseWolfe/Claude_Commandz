@@ -218,7 +218,7 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
     if state == "working":
         return "working"
     if state == "stopped":
-        return "idle" if line1_word in ("DONE", "QUEUE EMPTY") else "failed"
+        return "idle" if line1_word in ("DONE", "MERGED", "QUEUE EMPTY") else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):
