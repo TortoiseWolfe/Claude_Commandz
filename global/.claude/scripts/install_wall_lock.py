@@ -83,6 +83,7 @@ DEFAULT_LOG = "/var/log/afa-wall-lock.log"  # a failed install writes its reason
 # The shell sandbox stays OFF (the owner's call, 13 Dec 2026): under it bwrap showed placeholders for the listed files, and gh and ps failed. The root-owned wall
 # folder, the deny rules and the hook hold the line. With it off, bwrap and socat are not needed and failIfUnavailable is false, so a missing bwrap never blocks a shell.
 SANDBOX_ENABLED = False
+SANDBOX_SWITCHES = ("enabled", "failIfUnavailable", "allowUnsandboxedCommands")   # all written false
 
 # Layer 1's openings, each with why. A sandboxed shell command may write only in the working folder, $TMPDIR and these; anything else is refused by the kernel.
 # NOT here, on purpose (12 Dec 2026, reproduced with a nested session as the user, Claude Code 2.1.346): ~/.claude/state and ~/.claude/commands. Claude Code
@@ -371,6 +372,17 @@ def managed_has_entry(path, lib, python=DEFAULT_PYTHON):
     return isinstance(cfg, dict) and managed_has_entry_in(cfg, lib, python)
 
 
+def managed_sandbox_off(path):
+    """True when the managed file has all three sandbox switches written false (an older install wrote them on)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    sb = cfg.get("sandbox") if isinstance(cfg, dict) else None
+    return isinstance(sb, dict) and all(sb.get(k) is False for k in SANDBOX_SWITCHES)
+
+
 def wall_module(sources, home, args=None):
     """The commit's no_ai_wall.py as a module, its home() fixed to the user's home (root's HOME is not the user's). With args, its lock places point at
     the installer's own (test folders in tests)."""
@@ -620,7 +632,10 @@ def facts(args, sources):
                 problems.append("%s is not a JSON object, so the installer will not touch it" % args.managed)
             elif "hooks" in mj and not (isinstance(mj["hooks"], dict) and isinstance(mj["hooks"].get("PreToolUse", []), list)):
                 problems.append("%s has a hooks entry the installer cannot merge into, so it will not touch it" % args.managed)
-    verdict = "problem" if problems else ("installed" if same and inst and not n_old and not old_folder and os.path.lexists(args.root_list) else "ready")
+    sandbox_off = managed_sandbox_off(args.managed)
+    if inst and not sandbox_off:
+        out.append((args.managed, "has the sandbox on or unset; the installer will switch it off"))
+    verdict = "problem" if problems else ("installed" if same and inst and sandbox_off and not n_old and not old_folder and os.path.lexists(args.root_list) else "ready")
     return out, problems, verdict
 
 
@@ -757,6 +772,26 @@ def probe_path(patterns):
     return None
 
 
+def managed_policy_problems(cfg, patterns, places):
+    """What is missing in a managed file that should hold the policy: a sandbox switch not false, a Read or Edit deny rule for a listed pattern, an Edit deny
+    rule or a denyWrite entry for a tamper place. [] when all are there."""
+    probs = []
+    perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+    have = set(x for x in perms.get("deny") or [] if isinstance(x, str))
+    sb = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), dict) else {}
+    for k in SANDBOX_SWITCHES:
+        if sb.get(k) is not False:
+            probs.append("the managed file's sandbox.%s is not false" % k)
+    want = list(list_rules(patterns))
+    for t in places:
+        want += ["Edit(/%s)" % t, "Edit(/%s/**)" % t]
+    probs += ["the managed file has no deny rule %s" % r for r in want if r not in have]
+    fs = sb.get("filesystem") if isinstance(sb.get("filesystem"), dict) else {}
+    dw = set(x for x in fs.get("denyWrite") or [] if isinstance(x, str))
+    probs += ["the managed file's denyWrite does not hold %s" % t for t in places if t not in dw]
+    return probs
+
+
 def prove(args, sources, patterns=(), stub=False):
     """-> (locked_ok, locked_n, denied_ok, denied_n, problems). patterns: the read-deny patterns just written (the real install's hook probe)."""
     lib, home = args.lib_dir, args.home
@@ -869,6 +904,12 @@ def prove(args, sources, patterns=(), stub=False):
             ok += 1
         elif locked is True:
             probs.append("the wall finds the lock complete, which means the sandbox is on in the managed file just written; it must stay off")
+        # with the sandbox off the deny rules are the read and write lock, so the managed file just written is read back for every one of them
+        n += 1
+        extra = managed_policy_problems(cfg, patterns, tamper_places(wall_module(sources, home, args), home))
+        probs.extend(extra)
+        if not extra:
+            ok += 1
         return ok, n, dok, dn, probs
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -952,7 +993,7 @@ def state_probe_problems(args):
     for name, phrase, what in PROBE_CHECKS:
         r = run_as_user(args, ["cat", "--", os.path.join(base, name)])
         if r.returncode != 0 or phrase not in r.stdout.decode("utf-8", "replace"):
-            probs.append("%s did not happen inside the sandbox (%s has no %r)" % (what, name, phrase))
+            probs.append("%s did not happen under the lock (%s has no %r)" % (what, name, phrase))
     outside = os.path.join(args.home, OUTSIDE_CANARY)
     if os.path.lexists(outside):
         probs.append("report_line.py set wrote a file outside ~/.claude/state (%s was created)" % OUTSIDE_CANARY)
@@ -1011,11 +1052,11 @@ def routine_problems(text, bridge_up=True):
         is_error, out = got
         bad = [e for e in SANDBOX_ERRORS if e in out]
         if bad:
-            probs.append("%s failed inside the sandbox (%s)" % (label, bad[0]))
+            probs.append("%s failed under the lock (%s)" % (label, bad[0]))
         elif phrase is not None and phrase not in out:
             probs.append("%s did not print %r%s" % (label, phrase, " (the call failed)" if is_error else ""))
         elif phrase is None and is_error and not may_fail:
-            probs.append("%s failed inside the sandbox (%s)" % (label, out.strip().splitlines()[0][:80] if out.strip() else "no output"))
+            probs.append("%s failed under the lock (%s)" % (label, out.strip().splitlines()[0][:80] if out.strip() else "no output"))
         elif min_lines and len([l for l in out.splitlines() if l.strip()]) < min_lines:
             probs.append("%s shows only the sandbox's own processes" % label)
     return probs
