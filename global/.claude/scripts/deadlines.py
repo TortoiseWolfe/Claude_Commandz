@@ -161,6 +161,7 @@ def tier_of(days, passed):
 # ----- ownership ----------------------------------------------------------------------------------------------------------------------
 
 STAMP = re.compile(r"^- \[ \] (?:\d{4}-\d\d-\d\d \d\d:\d\d \| )?")
+PEER_TAG = re.compile(r"\(nx-01\)", re.IGNORECASE)   # an owner written as "<lane> (NX-01)" is owned by that machine's lane
 OWNER_LINE = re.compile(r"(?i)^(?:job|question|waiting on [^:|]*):")
 
 
@@ -185,6 +186,8 @@ def is_owned(row, live_lanes, step_lines):
     for line in step_lines:
         if _has_id(line, rid) and not re.match(r"(?i)job: DEADLINE " + re.escape(rid) + r"\b", line):   # the queued notice is not a step
             return True
+    if PEER_TAG.search(owner):   # "he-mail (NX-01)": a lane on the other machine, which this machine's lane list never shows
+        return True
     if owner and owner not in HOLD_OWNERS:
         for lane in live_lanes:
             low = str(lane).lower()

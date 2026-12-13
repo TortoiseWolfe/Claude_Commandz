@@ -7,6 +7,7 @@ lanes. The fixed clock is Mon 30 Nov 2026 12:45 PM Eastern, the minute NX-01 lea
 
 import contextlib
 import io
+import os
 import re
 import subprocess
 import sys
@@ -136,6 +137,23 @@ class Ownership(Files):
     def test_a_live_lane_named_in_owner_owns_it(self):
         got = self.lines(row("a", self.SOON, owner="runit-demo"), lanes=["2026-runit-demo", "other"])
         self.assertNotIn("UNOWNED", got[0])
+
+    def test_an_owner_tagged_nx01_is_owned_with_no_lane_list(self):   # he-642 shape: the lane lives on the other machine
+        got = self.lines(row("he-642-made-up", self.SOON, owner="he-mail (NX-01)"))
+        self.assertNotIn("UNOWNED", got[0])
+        self.assertNotIn("UNOWNED", self.lines(row("a", self.SOON, owner="some-lane (nx-01)"))[0])
+
+    def test_an_nx01_lane_on_its_lanes_file_owns_the_row(self):   # contest-entry shape: a bare lane name, listed by NX-01
+        lanes_file = self.write("nx-01-lanes.txt", "# NX-01 lanes\n\nother-lane\ncontest-made-up-council\n")
+        with mock.patch.dict(os.environ, {"HEARTBEAT_NX01_LANES_FILE": str(lanes_file)}):
+            names = hd.lane_names("")
+        self.assertEqual(names, ["other-lane", "contest-made-up-council"])
+        self.assertNotIn("UNOWNED", self.lines(row("a", self.SOON, owner="contest-made-up-council"), lanes=names)[0])
+        self.assertIn("UNOWNED", self.lines(row("a", self.SOON, owner="contest-made-up-council"))[0])
+
+    def test_a_missing_nx01_lanes_file_is_no_names(self):
+        with mock.patch.dict(os.environ, {"HEARTBEAT_NX01_LANES_FILE": str(self.dir / "absent.txt")}):
+            self.assertEqual(hd.peer_lane_names(), [])
 
     def test_a_lane_does_not_own_a_row_held_by_jonathan_or_hatch(self):
         got = self.lines(row("a", self.SOON, owner="Jonathan"), lanes=["jonathan-thing"])

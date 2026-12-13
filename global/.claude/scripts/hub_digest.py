@@ -1638,8 +1638,20 @@ def archive_texts(archive_dir=None, newest=ARCHIVE_FILES_READ):
     return out
 
 
+def peer_lane_names():
+    """Lane names on NX-01, one per line in HEARTBEAT_NX01_LANES_FILE or ~/.claude/state/heartbeats/nx-01-lanes.txt (blank lines and # lines
+    skipped). A missing or unreadable file is no names, never an error. NX-01's heartbeat line holds only a lane count, so this list is its own file."""
+    path = os.environ.get("HEARTBEAT_NX01_LANES_FILE") or str(HOME / ".claude/state/heartbeats/nx-01-lanes.txt")
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")][:200]
+
+
 def lane_names(lane_status):
-    return [n for n, _rep, _st in parse_lane_status(lane_status or "")[0]]
+    """This machine's lane names, then NX-01's from its lanes file, so a deadline row owned by either machine's lane counts as owned."""
+    return [n for n, _rep, _st in parse_lane_status(lane_status or "")[0]] + peer_lane_names()
 
 
 def deadlines_section(path, now, lane_status, inbox_text, archives=()):
