@@ -252,6 +252,60 @@ class Drift(Base):
         self.assertIn("drift 1", p.stdout)
 
 
+class AdoptOldHistory(Base):
+    """A rebuilt repo keeps its old history on other branches; a live file from there is not a hand edit (13 Dec 2026, report_line.py)."""
+
+    def old_branch_version(self, rel, text):
+        """Commit this content to a side branch of origin that main's history never contains, as a rebuild leaves it."""
+        self.git(self.dev, "checkout", "-q", "-b", "old-history")
+        p = self.dev / TREE / rel
+        p.write_text(text)
+        self.git(self.dev, "add", "-A")
+        self.git(self.dev, "commit", "-qm", "old")
+        self.git(self.dev, "push", "-q", "origin", "old-history")
+        self.git(self.dev, "checkout", "-q", "main")
+        self.git(self.work, "fetch", "-q", "origin")
+
+    def test_without_the_flag_an_old_branch_version_is_still_drift(self):
+        self.publish({"a.py": "v1"})
+        self.old_branch_version("a.py", "old-only")
+        self.publish({"a.py": "v2"})
+        self.live("a.py", "old-only")
+        p = self.run_ins("--yes", "--only", "a.py")
+        self.assertIn("DRIFT    a.py", p.stdout)
+        self.assertEqual(self.live("a.py"), "old-only")
+
+    def test_with_the_flag_an_old_branch_version_is_replaced_and_backed_up(self):
+        self.publish({"a.py": "v1"})
+        self.old_branch_version("a.py", "old-only")
+        self.publish({"a.py": "v2"})
+        self.live("a.py", "old-only")
+        p = self.run_ins("--yes", "--only", "a.py", "--adopt-old-history")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.live("a.py"), "v2")
+        self.assertIn("INSTALL OK", p.stdout)
+        undo = [l.split("bash ", 1)[1] for l in p.stdout.splitlines() if l.startswith("undo:")][0]
+        subprocess.run(["bash", undo], check=True, capture_output=True)
+        self.assertEqual(self.live("a.py"), "old-only")
+
+    def test_a_hand_edit_committed_nowhere_stays_drift_even_with_the_flag(self):
+        self.publish({"a.py": "v1"})
+        self.old_branch_version("a.py", "old-only")
+        self.publish({"a.py": "v2"})
+        self.live("a.py", "hand-edited")
+        p = self.run_ins("--yes", "--only", "a.py", "--adopt-old-history")
+        self.assertIn("DRIFT    a.py", p.stdout)
+        self.assertEqual(self.live("a.py"), "hand-edited")
+
+    def test_the_flag_without_only_is_refused_and_changes_nothing(self):
+        self.publish({"a.py": "v1"})
+        self.live("a.py", "v0")
+        p = self.run_ins("--yes", "--adopt-old-history")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("--only", p.stdout + p.stderr)
+        self.assertEqual(self.live("a.py"), "v0")
+
+
 class Wall(Base):
     FILES = {
         "no_ai_wall.py": "repo wall module",
