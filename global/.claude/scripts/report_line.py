@@ -15,7 +15,8 @@ STEP-FOR-JONATHAN needs a full https:// link in the text (lane_watch.sh step_url
 in a terminal and that has no page (issue 202, PR 332), a command to run starting with ! and, after it, the verdict he reads (RESULT: PASS, or a bare
 PASS, FAIL or OK): the same form lane_watch.sh step_url_check lets through.
 The top section (line 1 up to the first heading) is meant to stay under 150 words; set warns on stderr, check fails.
-A missing FILE is created holding just line 1.
+A missing FILE is created holding just line 1. "set" writes only inside ~/.claude/state (state_confine.py): it runs outside the wall's sandbox by a narrow row, so any
+other FILE is refused (exit 2). "check" and "now" only read.
 
 Exit codes: 0 = ok; 1 = check found a problem; 2 = refused (bad state, no link, multi-line text, unreadable file).
 Test hook: the environment variable REPORT_LINE_NOW ("9:05 AM") replaces the clock, so tests can pin the stamp.
@@ -27,6 +28,9 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I leaves the script's own folder off the path
+import state_confine  # noqa: E402
 
 # Longest first, so "QUEUE EMPTY" is not read as "EMPTY" and "ENDED WHILE WORKING" is not read as "ENDED".
 STATES = [
@@ -112,6 +116,9 @@ def read(path):
 
 
 def cmd_set(args):
+    # 13 Dec 2026: with the wall's sandbox on, "set" runs outside it by a narrow row (the sandbox keeps ~/.claude/state read-only), so it must write only there.
+    if not state_confine.require(args.file, "report_line.py set"):
+        return 2
     state = args.state.strip().upper()
     if state not in STATES:
         print("unknown state %r; use one of: %s" % (args.state, ", ".join(STATES)), file=sys.stderr)

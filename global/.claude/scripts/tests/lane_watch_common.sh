@@ -44,6 +44,7 @@ case "$1" in
     esac ;;
   --ctx) cat "$CTX_FILE" ;;
   --turn) cat "${TURN_FILE:-/dev/null}" ;;
+  --unsent) cat "${UNSENT_FILE:-/dev/null}" ;;
   --recycle-point) cat "${POINT_FILE:-/dev/null}" ;;
   --send) printf '%s\t%s\n' "$2" "$3" >> "${SEND_LOG:-/dev/null}"; exit "${FAKE_SEND_EXIT:-0}" ;;
   --recycle)

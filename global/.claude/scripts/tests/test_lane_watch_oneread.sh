@@ -73,6 +73,27 @@ if [ "$(cat "$TMP/fo-1.rc")" = 124 ]; then ok "--follow keeps running after a wa
 if [ "$(grep -c '^WAKE-REASON report$' "$TMP/fo-1")" = 2 ] && grep -q '^  line 1: BLOCKED | first question$' "$TMP/fo-1" && grep -q '^  line 1: QUESTION | second question$' "$TMP/fo-1"; then
   ok "--follow prints each report change as its own block, line 1 included"
 else bad "--follow blocks: $(cat "$TMP/fo-1")"; fi
+# A report is news once. Before the fix --follow never marked it seen, so every poll named it again and only the "identical block" skip hid the
+# repeats: when a sub-check's words changed between polls (issue 184), the same report printed twice. The fake helper below says something new on
+# every call, which is the worst case; one BLOCKED report must still give exactly one block, however many polls pass.
+cat > "$TMP/changing_helper.py" <<'PYEOF'
+import os, sys
+p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "changing_helper.count")
+n = int(open(p).read()) + 1 if os.path.exists(p) else 1
+open(p, "w").write(str(n))
+print("call %d" % n)
+sys.exit(2)
+PYEOF
+rm -f "$TMP/changing_helper.count"
+rl_reset; rm -f "$rl_dir"/.stepurl-* "$rl_dir"/.reportseen-* "$rl_dir"/.blockedowner-*; rm -f "$su_rep"
+( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" LANE_WATCH_POLL=1 BLOCKED_LANES_PY="$TMP/changing_helper.py" \
+    timeout 8 bash "$SCRIPT" --follow --max-min 5 rl > "$TMP/fo-5" 2>&1 ) &
+fw=$!
+sleep 1.5; printf 'BLOCKED | only question\n' > "$su_rep"
+wait "$fw" || true
+n=$(grep -c '^  line 1: BLOCKED | only question$' "$TMP/fo-5" || true)
+if [ "$n" = 1 ]; then ok "--follow names one report once, even when a sub-check's words change on every poll"; else bad "--follow named one report $n times: $(cat "$TMP/fo-5")"; fi
+rm -f "$su_rep"
 rl_reset
 ( rc=0; HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" LANE_WATCH_POLL=1 LANE_RECYCLE_RETRY_SECS=600 \
     timeout 8 bash "$SCRIPT" --max-min 5 rl > "$TMP/fo-2" 2>&1 || rc=$?; echo "$rc" > "$TMP/fo-2.rc" ) &

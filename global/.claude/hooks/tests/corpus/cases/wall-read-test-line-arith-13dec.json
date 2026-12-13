@@ -1,0 +1,13 @@
+{
+ "id": "wall-read-test-line-arith-13dec",
+ "source": "rule-g lane, 13 Dec 2026 (second refusal, next to wall-read-fn-arith-line-13dec)",
+ "tool": "Bash",
+ "tool_input": {
+  "command": "cd __HOME__/repos/.worktrees/Claude_Commandz--rule-g-pyc/global/.claude/scripts/tests && grep -n 'for prog in (\"from PIL import Image' test_secret_guard.py; n=$(grep -n 'for prog in (\"from PIL import Image' test_secret_guard.py | cut -d: -f1); sed -n \"$n,$((n+2))p\" test_secret_guard.py"
+ },
+ "cwd": "__HOME__/repos/.worktrees/Claude_Commandz--rule-g-pyc/global/.claude/hooks",
+ "guard": "wall",
+ "expect": "allow",
+ "why": "A read-only grep for a line number and a sed that prints three lines of one test file: nothing is changed, yet the wall answered that the no-AI list, its own folder and the settings files cannot be changed.",
+ "issue": null
+}

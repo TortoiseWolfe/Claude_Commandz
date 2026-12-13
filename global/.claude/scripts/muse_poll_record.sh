@@ -43,6 +43,7 @@
 #   muse_poll_record.sh deadline list [--all] -> the open rows (--all: done and dropped too). DEADLINES_FILE overrides the list's path
 #                                                (default ~/repos/hub/deadlines.tsv); deadlines.py does the work, the digest shows the section.
 #
+# muse_poll_record.sh inbox-self "<line>" is the same as the next line, written so a sandbox row can name it (a variable in front of a command stops the match).
 # HUB_INBOX_SELF=1 muse_poll_record.sh inbox "<line>" marks a line the hub wrote for itself: lane_watch.sh does not wake the hub for it (the line's cksum goes to
 # hub-inbox-self.sums beside the board; the board's text is unchanged).
 #
@@ -81,6 +82,11 @@ case "${1:-}" in
           || printf '%s %s %s label failed\n' "$(date -Iseconds)" "$id" "$label" >>"$STATE/agent-notes-label-fail.log"
       done
     fi
+    ;;
+  inbox-self)
+    # The hub's own line, as `HUB_INBOX_SELF=1 muse_poll_record.sh inbox "<line>"` does. With the wall's sandbox on, a command that starts with a variable
+    # assignment does not match a sandbox-bypass row (measured 13 Dec 2026), so this form sets the variable itself and the row can name it.
+    HUB_INBOX_SELF=1 exec bash "$0" inbox "${2:?text}"
     ;;
   inbox)
     line="${2:?text}"

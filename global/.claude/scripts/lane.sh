@@ -452,6 +452,7 @@ while [ $# -gt 0 ]; do
     --recycle-point) mode=point; shift ;;
     --turn) mode=turn; shift ;;
     --pane) mode=pane; shift ;;
+    --unsent) mode=unsent; shift ;;
     --tier) mode=tier; shift ;;
     --next-engine) mode=nextengine; shift ;;
     --at-reset) at_reset=1; shift ;;
@@ -1804,6 +1805,9 @@ if [ "$mode" = status ]; then
       if [ "$state" = idle ]; then
         sug="$(pane_input_text dim "$pane_e" | cut_chars 120)"
         [ -z "$sug" ] || sug="  suggestion: \"$sug\""
+        # Issue 75 step 2: an idle lane whose input line still holds typed (normal-colour) text never submitted it; the hub must see that.
+        uns="$(pane_input_text typed "$pane_e" | cut_chars 120)"
+        [ -z "$uns" ] || sug="$sug  UNSENT INPUT: \"$uns\" (press Enter in the lane, or lane.sh --send again)"
       fi
       printf '%-18s report:%-3s %-7s %s%s\n' "$w" "$wrote" "$state" "$last" "$sug"
       ctx="?"; sload="?"   # sload: what the live session held at its first message (issue 128)
@@ -1865,6 +1869,17 @@ send_to() {  # <name> <text...>
   # Control characters (Escape, Enter, Ctrl-C and the rest) in what is typed would be keystrokes in the lane's terminal, not text, so every
   # caller's text loses them here; tab is kept. Security review of issue 165's standing-word message, 25 Nov 2026.
   text="$(printf '%s' "$text" | LC_ALL=C tr -d '\000-\010\012-\037\177')"
+  # Invisible Unicode (zero-width space, joiners, byte-order mark, line and paragraph separators, soft hyphen, the C1 controls) rides along in
+  # text copied from a page or a note. Claude Code removes it from the input box ("Removed 1 invisible character from your prompt") and leaves
+  # the note typed but unsent, so it is dropped here, before the text is typed (issue 75). Tab is kept; text that is not valid UTF-8 is kept as is.
+  text="$(printf '%s' "$text" | python3 -I -c 'import sys, unicodedata
+raw = sys.stdin.buffer.read()
+try:
+    s = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stdout.buffer.write(raw)
+else:
+    sys.stdout.write("".join(c for c in s if c == "\t" or unicodedata.category(c) not in ("Cf", "Cc", "Zl", "Zp")))' 2>/dev/null || printf '%s' "$text")"
   row="$(index_row "$name")"
   if [ -n "$row" ]; then
     IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
@@ -2193,6 +2208,14 @@ if [ "$mode" = pane ]; then
   IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
   if is_headless_billing "${b:-}" || reads_outlog "${b:-}" "${rep:-}"; then echo headless; exit 0; fi
   if pane_is_claude "$1"; then echo claude; else echo "dead $(pane_cmd "$1" | sed 's/^$/nothing/')"; fi
+  exit 0
+fi
+
+# --unsent <name>: the normal-colour text still on the lane's input line, empty when there is none (a dim suggestion is not text; issue 75 step 3).
+# lane_watch.sh's unsent_check reads it for an idle lane, because the plain pane it already holds cannot tell typed text from a grey suggestion.
+if [ "$mode" = unsent ]; then
+  [ $# -eq 1 ] || { echo "usage: lane.sh --unsent <name>" >&2; exit 1; }
+  pane_input_text typed "$(tmux capture-pane -e -p -t "$SESSION:$1" 2>/dev/null || true)" | cut_chars 200
   exit 0
 fi
 
