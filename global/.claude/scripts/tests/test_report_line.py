@@ -63,7 +63,7 @@ class ReportLine(unittest.TestCase):
 
     def test_every_known_state_is_accepted_including_two_and_three_word_ones(self):
         for s in report_line.STATES:
-            r = self.run_tool("set", str(self.f), "--state", s, "--text", "https://example.test/x")
+            r = self.run_tool("set", str(self.f), "--state", s, "--text", "until 16 Dec https://example.test/x")
             self.assertEqual(r.returncode, 0, (s, r.stderr))
             self.assertEqual(report_line.split_state(self.f.read_text().split("\n")[0])[0], s)
 
@@ -154,6 +154,28 @@ class ReportLine(unittest.TestCase):
         self.assertEqual(report_line.split_state("DONEZO 9:00 AM")[0], None)
         self.assertEqual(report_line.split_state("QUEUE EMPTY 9:00 AM")[0], "QUEUE EMPTY")
         self.assertEqual(report_line.split_state("EMPTY 9:00 AM")[0], "EMPTY")
+
+    def test_parked_is_a_state_and_needs_a_date_the_watcher_reads(self):
+        """Issue 194: a hold on someone's word is PARKED, not BLOCKED, and it names the date that wakes the hub."""
+        r = self.run_tool("set", str(self.f), "--state", "PARKED", "--text", "waiting on the owner's decision")
+        self.assertEqual(r.returncode, 2, "no date, so nothing would wake the hub")
+        self.assertFalse(self.f.exists())
+        r = self.run_tool("set", str(self.f), "--state", "PARKED", "--text", "until the owner decides")
+        self.assertEqual(r.returncode, 2, "'until' with no date is not a date")
+        for text in ("until 16 Dec, the owner picks the plan", "until 2026-12-16", "until Dec 16 at 11 AM"):
+            r = self.run_tool("set", str(self.f), "--state", "PARKED", "--text", text)
+            self.assertEqual(r.returncode, 0, (text, r.stderr))
+            first = self.f.read_text().split("\n")[0]
+            self.assertEqual(report_line.split_state(first)[0], "PARKED")
+        # check reads it too: the dated line passes, an undated hand-written one is named
+        at = report_line.datetime.datetime.now().replace(hour=9, minute=5, second=0, microsecond=0).timestamp()
+        os.utime(self.f, (at, at))
+        self.assertEqual(self.run_tool("check", str(self.f)).returncode, 0)
+        self.f.write_text("PARKED 9:05 AM | waiting for the owner\n")
+        os.utime(self.f, (at, at))
+        r = self.run_tool("check", str(self.f))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("PARKED", r.stdout)
 
     def test_the_line_set_reads_the_way_the_watchers_read_it(self):
         """The same two patterns lane_watch.sh uses: the first H:MM AM|PM on line 1, and a state prefix idle_remind_check reads."""

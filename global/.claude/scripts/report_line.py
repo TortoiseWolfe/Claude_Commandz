@@ -10,7 +10,9 @@ word the watchers do not know.
   report_line.py now                                   print the clock as the watchers read it (12-hour, no leading zero)
 
 States: WORKING, DONE, BLOCKED, EMPTY, QUEUE EMPTY, RECYCLE, DRAFTED, MORNING FILE READY, STEP-FOR-JONATHAN, TOWER-STEP, FAILED,
-ENDED WHILE WORKING, HOURLY, STATUS, READY.
+ENDED WHILE WORKING, HOURLY, STATUS, READY, QUESTION, PARKED.
+PARKED is a hold until a date, on someone's word (never BLOCKED): the text must say "until <date>" in a form blocked_lanes.py reads (2026-12-16, 16 Dec,
+Dec 16), because lane_watch.sh's parked_wake_check puts that date on the hub's dates list so it wakes the hub; a park with no date would wake no one.
 STEP-FOR-JONATHAN needs a full https:// link in the text (lane_watch.sh step_url_check wakes the hub when it is missing), or, for a step he runs
 in a terminal and that has no page (issue 202, PR 332), a command to run starting with ! and, after it, the verdict he reads (RESULT: PASS, or a bare
 PASS, FAIL or OK): the same form lane_watch.sh step_url_check lets through.
@@ -36,7 +38,7 @@ import state_confine  # noqa: E402
 STATES = [
     "WORKING", "DONE", "MERGED", "BLOCKED", "EMPTY", "QUEUE EMPTY", "RECYCLE", "DRAFTED", "MORNING FILE READY",
     "STEP-FOR-JONATHAN", "TOWER-STEP", "FAILED", "ENDED WHILE WORKING", "HOURLY", "STATUS", "READY",
-    "QUESTION",
+    "QUESTION", "PARKED",
 ]
 BY_LENGTH = sorted(STATES, key=len, reverse=True)
 MAX_WORDS = 150
@@ -57,6 +59,18 @@ def step_has_target(text):
         return True
     m = _CMD_RE.search(text)
     return bool(m and _VERDICT_RE.search(text[m.end():]))
+
+
+def park_has_date(text):
+    """True when a PARKED text says "until <date>" with a date blocked_lanes.py reads (the reader parked_wake_check uses)."""
+    m = re.search(r"\buntil\b\W*(.*)", text, re.I)
+    if not m:
+        return False
+    try:
+        import blocked_lanes
+        return blocked_lanes.date_due(m.group(1), datetime.datetime.now(blocked_lanes.ET)) is not None
+    except ImportError:
+        return bool(re.search(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3}|\b[A-Za-z]{3}[a-z]*\.?\s+\d{1,2}\b", m.group(1)))
 
 
 def clock():
@@ -130,6 +144,9 @@ def cmd_set(args):
     if state == "STEP-FOR-JONATHAN" and not step_has_target(text):
         print("STEP-FOR-JONATHAN needs the full https:// link of the page in --text, or a terminal step: a !command, then the verdict he reads (RESULT: PASS)", file=sys.stderr)
         return 2
+    if state == "PARKED" and not park_has_date(text):
+        print("PARKED needs 'until <date>' in --text, a date the watcher reads (2026-12-16, 16 Dec or Dec 16); with no date nothing wakes the hub, so say BLOCKED with Takes it, Moves it and Re-check instead", file=sys.stderr)
+        return 2
     line = "%s %s" % (state, clock())
     if text:
         line += " | " + text
@@ -176,6 +193,8 @@ def cmd_check(args):
             mtime = datetime.datetime.fromtimestamp(Path(args.file).stat().st_mtime)
             if st - (mtime.hour * 60 + mtime.minute) > STAMP_SLACK_MIN:
                 out.append("line 1 time is more than %d minutes ahead of the file's last change" % STAMP_SLACK_MIN)
+    if state == "PARKED" and not park_has_date(split_state(first)[1]):
+        out.append("PARKED line 1 has no 'until <date>' the watcher can read")
     if state == "STEP-FOR-JONATHAN" and not step_has_target(first):
         out.append("STEP-FOR-JONATHAN line 1 has no https:// link and is not a terminal step (a !command, then its verdict)")
     n = words(top_section(text))
