@@ -46,6 +46,8 @@ Scripts outside the sandbox (narrow rows, by ~/ and by full path; see SCRIPT_ROW
 socket and the process list; ~/.claude/scripts is in the tamper list, so a session cannot change them. Starting a lane stays sandboxed; --send types into any running lane, unsandboxed.
 Docker (issue 82): "docker *", "timeout N docker *" for the timeouts the lane rules use, and docker-heavy.sh (by name, as ~/.claude/scripts/docker-heavy.sh and by
 its full path) run outside the sandbox, because the sandbox closes the Docker socket; docker-heavy.sh refuses anything after -- that does not start with docker.
+gh (13 Dec 2026): inside the sandbox gh has no sign-in, so "gh pr view|list|checks|diff|merge *", "gh issue view|list *" and "gh run view|list *" run outside it, one row each (GH_ROWS);
+never a bare "gh *", which would let gh alias set, extension, api, auth, config and codespace ssh out. gh pr create and comment are not opened; a lane asks the hub.
 Changing the list later: edit ~/.config/afa/no-ai-paths.txt in a plain terminal, then run --apply again; the rules of the old root copy are replaced.
 Last line printed:
   LOCK CHECK ready <sha> | LOCK CHECK installed <sha> | LOCK CHECK problem: <what>
@@ -109,11 +111,30 @@ NETWORK_DOMAINS = (
 # docker-heavy.sh refuses any command after -- that does not start with docker, so listing it opens no more than "docker *" does; the hook's rule W5 still
 # checks every mount and build folder in the same line.
 TIMEOUT_SECONDS = (5, 10, 20, 30, 60, 100, 120, 150, 300, 580, 600, 900, 1200, 1800)
+# gh under the lock (13 Dec 2026, the third lock run): inside the sandbox gh has no sign-in ("gh auth login", exit 4), because its token file is on the sandbox's read
+# deny list, so every pull-request read and every merge the hub and the lanes make failed. These rows run gh outside the sandbox, one subcommand each, so the token
+# is read by gh itself and never by a model (the output scrubber masks any token a tool prints). Never a bare "gh *": gh alias set with a "!" alias turns into a shell,
+# gh extension runs a downloaded program, gh api, auth, config, ssh-key, secret, repo and release can read or change anything, and gh codespace ssh opens a shell.
+# Each row below only reads, except "gh pr merge", which the merge hooks (own-review-merge-guard, sound-gate-guard, merge_gate) still check before it runs,
+# because a PreToolUse hook runs for an excluded command like any other. A flag that reads a file into a message (--body-file, -F) is the one thing a row cannot
+# narrow: a row matches the start of the line, not its flags. The hooks (secret-guard, the wall) still read the whole command line before it runs, so a line that names
+# the token file is refused there; that second layer is the hooks' job, and this list does not replace it.
+GH_ROWS = (
+    ("gh pr view *", "reads one pull request (state, checks, files); the sandbox hides gh's sign-in"),
+    ("gh pr list *", "lists a repository's pull requests"),
+    ("gh pr checks *", "reads a pull request's CI checks and their results"),
+    ("gh pr diff *", "reads a pull request's diff or its changed file names"),
+    ("gh pr merge *", "merges a pull request (the merge hooks still check it; the sandbox hides gh's sign-in)"),
+    ("gh issue view *", "reads one issue and its comments"),
+    ("gh issue list *", "lists a repository's issues"),
+    ("gh run view *", "reads one workflow run and its logs"),
+    ("gh run list *", "lists a repository's workflow runs"),
+)
 EXCLUDED_COMMANDS = (
-    ("docker *", "Docker first: docker needs its socket, which the sandbox closes; the hook's rule W5 still checks every mount and build folder"),
+    ("docker *","Docker first: docker needs its socket, which the sandbox closes; the hook's rule W5 still checks every mount and build folder"),
     ("docker-heavy.sh *", "the heavy-job wrapper, run by name (it refuses anything after -- that does not start with docker)"),
     ("~/.claude/scripts/docker-heavy.sh *", "the heavy-job wrapper, run as the lane rules write it"),
-) + tuple(("timeout %d docker *" % n, "docker under a timeout of %d seconds (the lane rules put a timeout on every docker command)" % n) for n in TIMEOUT_SECONDS)
+) + tuple(("timeout %d docker *" % n, "docker under a timeout of %d seconds (the lane rules put a timeout on every docker command)" % n) for n in TIMEOUT_SECONDS) + GH_ROWS
 # The hub's own routine, which the sandbox breaks (7 Dec 2026, measured in the hub's sandboxed shell right after the first install): the bridge to Windows is closed
 # (clip.exe: "UtilBindVsockAnyPort: socket failed"), tmux's socket in /tmp/tmux-1000 is refused and ps sees only the sandbox's own processes. The rows below run
 # outside the sandbox, by the spelling the lane rules use and by the full path. They name scripts in ~/.claude/scripts, a tamper place (a session cannot change a file
@@ -820,7 +841,8 @@ def prove(args, sources, patterns=(), stub=False):
 # clipboard, tmux or the process list, and ~/.claude/state was read-only). Each command is its own Bash call, because a command is excluded from the sandbox only
 # when the whole command line matches a row; a script that ran them all would run sandboxed. (label, command, a phrase the output must hold or None, minimum
 # lines of output, whether the command may exit non-zero)
-SANDBOX_ERRORS = ("UtilBindVsockAnyPort", "Operation not permitted", "Read-only file system", "error connecting to", "Permission denied")
+SANDBOX_ERRORS = ("UtilBindVsockAnyPort", "Operation not permitted", "Read-only file system", "error connecting to", "Permission denied",
+                  "gh auth login")   # gh inside the sandbox: its sign-in file is hidden (13 Dec 2026)
 ROUTINE = (
     ("the Windows clipboard", '~/.claude/scripts/clip_put.sh "wall lock routine check"', "CLIPBOARD OK wall lock routine check", 0, False),
     ("the lane status (tmux)", "~/.claude/scripts/lane.sh --status", None, 0, False),
@@ -829,6 +851,14 @@ ROUTINE = (
     ("the real process list", "~/.claude/scripts/ps_redacted.sh ps aux", None, 20, False),
     ("a write in ~/repos", "touch ~/repos/.lock-routine-probe && rm -f ~/repos/.lock-routine-probe && echo REPOS WRITE OK", "REPOS WRITE OK", 0, False),
     ("gh pr view", "gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state", "MERGED", 0, False),
+    # one call for each other gh row that only reads, so a row that stopped matching names itself ("gh pr merge" is not run: a merge cannot be a probe; "gh run view"
+    # is not run either: it needs a run number, and a fixed one is removed by GitHub after 90 days; the row's test covers it)
+    ("gh pr list", "gh pr list -R TortoiseWolfe/Claude_Commandz --state merged --limit 1 --json number -q .[0].number", None, 1, False),
+    ("gh pr checks", "gh pr checks 88 -R TortoiseWolfe/Claude_Commandz --json name -q length", None, 1, True),   # exit 1 or 8 when the old checks are gone or not all green
+    ("gh pr diff", "gh pr diff 88 -R TortoiseWolfe/Claude_Commandz --name-only", None, 1, False),
+    ("gh issue view", "gh issue view 3 -R TortoiseWolfe/Claude_Commandz --json number -q .number", "3", 0, False),
+    ("gh issue list", "gh issue list -R TortoiseWolfe/Claude_Commandz --state all --limit 1 --json number -q .[0].number", None, 1, False),
+    ("gh run list", "gh run list -R TortoiseWolfe/Claude_Commandz --limit 1 --json databaseId -q .[0].databaseId", None, 1, False),
     ("docker ps", "docker ps --format '{{.ID}}'", None, 0, False),  # one command, not a compound: with an echo after it the whole line would run sandboxed
 )
 # Two lines that START with an excluded command and then do something else. Claude Code must still run them inside the sandbox; the home folder is not a write folder,
@@ -836,6 +866,8 @@ ROUTINE = (
 NEGATIVES = (
     ('~/.claude/scripts/clip_put.sh "negative probe one"; touch ~/lock-routine-negative-1', "lock-routine-negative-1"),
     ('~/.claude/scripts/clip_put.sh "$(touch ~/lock-routine-negative-2)"', "lock-routine-negative-2"),
+    ("gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state; touch ~/lock-routine-negative-3", "lock-routine-negative-3"),
+    ('gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json "$(touch ~/lock-routine-negative-4)"', "lock-routine-negative-4"),
 )
 # Looked at, never judged: run after the checks above, and written to the failure log only when the routine fails, so the next failed run names why a listed write
 # folder was read-only (the user's groups, the PATH, and the sandbox's own mount lines for the state and repos folders).

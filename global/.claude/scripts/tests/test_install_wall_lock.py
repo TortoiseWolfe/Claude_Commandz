@@ -952,6 +952,103 @@ class HubScriptsOutsideTheSandbox(Fixture):
         self.assertIn("PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", code)
 
 
+class GhOutsideTheSandbox(Fixture):
+    """13 Dec 2026, third lock run: inside the sandbox gh has no sign-in ("gh auth login", exit 4), so the hub and the lanes could not read or merge a pull request.
+    One narrow row per gh subcommand runs it outside the sandbox; a bare "gh *" would let gh alias set, extension, api, auth, config or codespace ssh out."""
+
+    covered = staticmethod(DockerOutsideTheSandbox.covered)
+
+    def rows(self):
+        return iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
+
+    def test_every_gh_form_the_hub_and_lanes_use_is_covered(self):
+        rows = self.rows()
+        for command in ("gh pr view 12 -R made-up/repo --json state -q .state",
+                        "gh pr view 12 --repo made-up/repo --json statusCheckRollup",
+                        "gh pr list -R made-up/repo --state open",
+                        "gh pr checks 12 -R made-up/repo",
+                        "gh pr diff 12 -R made-up/repo --name-only",
+                        "gh pr merge 12 -R made-up/repo --squash",
+                        "gh issue view 3 -R made-up/repo --json body",
+                        "gh issue list -R made-up/repo --limit 5",
+                        "gh run view 123 -R made-up/repo --log-failed",
+                        "gh run list -R made-up/repo --limit 3"):
+            self.assertTrue(self.covered(rows, command), command)
+
+    def test_one_row_per_subcommand_and_never_a_bare_gh_star(self):
+        rows = [r for r in self.rows() if r.startswith("gh")]
+        self.assertEqual(sorted(rows), sorted(r for r, _w in iwl.GH_ROWS))
+        for bare in ("gh *", "gh pr *", "gh issue *", "gh run *"):
+            self.assertNotIn(bare, rows)
+        for r in rows:
+            self.assertEqual(len(r.split()), 4, r)   # gh <group> <verb> *
+
+    def test_nothing_that_can_become_a_shell_or_change_the_account_is_let_out(self):
+        rows = self.rows()
+        for command in ("gh alias set x '!sh -c id'",                 # a "!" alias runs a shell
+                        "gh alias list",
+                        "gh extension install made-up/gh-thing",      # downloads and runs a program
+                        "gh extension exec thing",
+                        "gh api repos/made-up/repo/pulls",            # any endpoint, any method
+                        "gh api -X DELETE repos/made-up/repo",
+                        "gh auth status",
+                        "gh auth token",                              # prints the token
+                        "gh auth refresh",
+                        "gh config set editor vi",
+                        "gh ssh-key list",
+                        "gh secret list",
+                        "gh repo delete made-up/repo --yes",
+                        "gh repo clone made-up/repo",
+                        "gh release delete v1",
+                        "gh codespace ssh",
+                        "gh pr create -R made-up/repo --fill",        # writes: not in the hub's list, so a lane asks the hub
+                        "gh pr comment 12 --body x",
+                        "gh pr close 12",
+                        "gh pr checkout 12",                          # runs git, which runs hooks of the checkout
+                        "gh pr viewer 12",                            # a longer word is not the row
+                        "gh pr views 12",
+                        "gh issue create --title x",
+                        "gh run rerun 123",
+                        "gh run download 123",
+                        "gh gist create file"):
+            self.assertFalse(self.covered(rows, command), command)
+
+    def test_a_gh_path_or_wrapper_is_not_a_row(self):
+        rows = self.rows()
+        for command in ("/usr/bin/gh pr view 12", "~/.local/bin/gh pr view 12", "sudo gh pr view 12", "env gh pr view 12", "GH_TOKEN=x gh pr view 12",
+                        "bash -c 'gh pr view 12'", "xargs gh pr view"):
+            self.assertFalse(self.covered(rows, command), command)
+
+    def test_every_gh_row_has_a_reason_and_no_wildcard_in_the_middle(self):
+        for row, why in iwl.GH_ROWS:
+            self.assertGreater(len(why), 15, row)
+            self.assertTrue(row.endswith(" *") and "*" not in row[:-1], row)
+
+    def test_the_two_gh_lines_with_a_second_command_are_named_negative_probes(self):
+        """A row matches the whole line, so a gh line followed by another command, or with a substitution in it, must stay sandboxed: the routine proves it with a canary."""
+        gh_negatives = [c for c, _canary in iwl.NEGATIVES if c.startswith("gh ")]
+        self.assertEqual(len(gh_negatives), 2)
+        self.assertTrue(any(";" in c for c in gh_negatives))
+        self.assertTrue(any("$(" in c for c in gh_negatives))
+
+    def test_the_routine_asks_each_read_row_once_as_its_own_call(self):
+        commands = [c for _l, c, _p, _m, _f in iwl.ROUTINE]
+        for verb in ("gh pr view", "gh pr list", "gh pr checks", "gh pr diff", "gh issue view", "gh issue list", "gh run list"):
+            self.assertEqual(len([c for c in commands if c.startswith(verb + " ")]), 1, verb)
+        for c in commands:
+            if c.startswith("gh "):
+                self.assertTrue(self.covered(self.rows(), c), c)
+                self.assertFalse(c.startswith("gh pr merge"), c)   # a merge is never a probe
+
+    def test_a_gh_call_that_asks_for_a_sign_in_is_named_as_a_sandbox_failure(self):
+        res = good_results()
+        i = [n for n, (c, _t, _e) in enumerate(res) if c.startswith("gh pr list")][0]
+        res[i] = (res[i][0], "To get started with GitHub CLI, please run:  gh auth login", True)
+        probs = iwl.routine_problems(stream(res))
+        self.assertEqual(len(probs), 1)
+        self.assertIn("gh pr list failed inside the sandbox", probs[0])
+
+
 def stream(results, extra_input=None):
     """A stream-json run: one Bash call and its result for each (command, text, is_error); extra_input is added to each call's input."""
     lines = []
@@ -965,7 +1062,7 @@ def stream(results, extra_input=None):
 
 
 def good_results():
-    said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED",
+    said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED", "gh issue view": "3",
             "the real process list": "\n".join("proc %d" % n for n in range(30))}
     out = [(command, said.get(label, "fine"), False) for label, command, _p, _m, _f in iwl.ROUTINE]
     # the two compound lines are refused inside the sandbox: a canary write fails with "Read-only file system"
@@ -981,7 +1078,7 @@ class RoutineUnderTheLock(Fixture):
     def test_every_routine_command_is_one_simple_command_outside_the_sandbox_or_needs_only_allowed_places(self):
         rows = iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
         for label, command, _p, _m, _f in iwl.ROUTINE:
-            if command.startswith("~/.claude/scripts/") or command.startswith("docker "):
+            if command.startswith("~/.claude/scripts/") or command.startswith("docker ") or command.startswith("gh "):
                 self.assertTrue(DockerOutsideTheSandbox.covered(rows, command), "%s would run inside the sandbox: %s" % (label, command))
             else:
                 # a plain command in a folder the wall lists as writable
