@@ -23,6 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # python3 -I leaves the script folder off the path
 from lane_brief import lane_folder, lane_row, read_index  # noqa: E402
+import state_confine  # noqa: E402
 
 
 def stamp(now=None):
@@ -36,7 +37,7 @@ def one_line(text):
 
 def report_path(name):
     """-> the lane's report.md path, or None when the lane or its folder is not there."""
-    row = lane_row(read_index(), name)
+    row = lane_row(read_index(os.environ.get("LANE_NOTE_INDEX") or None), name)  # LANE_NOTE_INDEX: the tests' and the wall installer's scratch index
     if row is None:
         return None
     rep = row.get("report", "-")
@@ -117,6 +118,10 @@ def main(argv=None):
     path = report_path(a.lane)
     if path is None:
         print(f"lane_note.py: no folder for lane {a.lane} (no row in index.tsv, or its folder is gone)", file=sys.stderr)
+        return 1
+    # 13 Dec 2026: this runs outside the wall's sandbox by a narrow row (the sandbox keeps ~/.claude/state read-only), and the report path comes from index.tsv, which
+    # a session can edit; so it writes only a file inside ~/.claude/state.
+    if not state_confine.require(path, "lane_note.py"):
         return 1
     if not path.is_file():
         print(f"lane_note.py: {path} does not exist yet; its line 1 is the hub's signal, so write that first", file=sys.stderr)

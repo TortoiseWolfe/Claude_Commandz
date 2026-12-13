@@ -251,6 +251,19 @@ class LaneBoardTests(unittest.TestCase):
         self.assertEqual(exit_lane["group"], "failed")
         self.assertEqual(next(row for row in rows if row["name"] == "missing-index-fixture")["state"], "unknown lane")
 
+    def test_a_window_with_no_index_row_and_no_folder_is_a_no_report_row_not_a_crash(self):
+        # 13 Dec 2026: a tmux window named "fleet" (an ssh prompt, no index row, no hand-off folder) made every tick raise
+        # AttributeError in _unknown_lane (report.stat() on None) and the board went stale after the reboot.
+        (self.fx["tmux"] / "fleet.window").write_text(f"fleet {self.fx['now']} ssh\n")
+        (self.fx["tmux"] / "fleet.cmd").write_text("ssh\n")
+        row = next(item for item in self.lanes() if item["name"] == "fleet")
+        self.assertEqual(row["state"], "unknown lane")
+        self.assertIsNone(row["report_time"])
+        self.assertEqual(row["report_verdict"], "not yet")
+        direct = lane_board._unknown_lane("fleet", None, self.fx["now"])
+        self.assertIsNone(direct["report_time"])
+        self.assertEqual(direct["report_line1"], "")
+
     def test_newest_report_first_and_waiting_dialog_never_sends_a_key(self):
         rows = self.lanes()
         working = [row for row in rows if row["group"] == "waiting"]

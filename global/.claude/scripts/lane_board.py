@@ -505,10 +505,11 @@ def _unknown_lane(name, folder, now):
     raw_line = lb.first_line(report) if report else ""
     line = hd.one_line(raw_line, 140)
     report_time = None
-    try:
-        report_time = report.stat().st_mtime
-    except OSError:
-        pass
+    if report:   # a window with no index row and no hand-off folder (the "fleet" window, 13 Dec 2026) has no report: a no-report row, never a crash
+        try:
+            report_time = report.stat().st_mtime
+        except OSError:
+            pass
     cards = hd.lane_cards(folder) if folder else set()
     return {
         "name": name, "repo": "unknown", "engine": "unknown", "model": "unknown",

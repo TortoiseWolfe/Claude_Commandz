@@ -1,0 +1,13 @@
+{
+ "id": "wall-read-fn-arith-line-13dec",
+ "source": "rule-g lane, 13 Dec 2026",
+ "tool": "Bash",
+ "tool_input": {
+  "command": "cd __HOME__/repos/.worktrees/Claude_Commandz--rule-g-pyc/global/.claude/hooks && n=$(grep -n \"^def _text_may_write_file\" secret-guard.py | cut -d: -f1); sed -n \"$((n-12)),$((n+45))p\" secret-guard.py | cut -c1-260"
+ },
+ "cwd": "__HOME__/repos/.worktrees/Claude_Commandz--rule-g-pyc",
+ "guard": "wall",
+ "expect": "allow",
+ "why": "A read-only grep for a line number and a sed that prints a stretch of lines from one hook file: nothing is changed, yet the wall answered that the no-AI list, its own folder and the settings files cannot be changed.",
+ "issue": null
+}

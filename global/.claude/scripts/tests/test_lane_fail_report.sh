@@ -98,6 +98,26 @@ python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
 assert_eq "$(cat "$H/report.md")" 'BLOCKED the engine wrote this' "a local engine's own report is left alone on exit 0"
 rm -f "$H/report.md"; python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$TMP/not-a-repo"
 assert_eq "$(head -1 "$H/report.md")" 'DONE local exit 0, HEAD unknown, items 1' 'a folder git cannot read says unknown, not a guess'
+
+# Issue 97, item 3: a one-shot run whose prompt says NO REPORT is not read as failed or lost. A clean exit with no report gets a DONE one-shot line 1 and a
+# Proof line naming out.log, for any engine, and a Codex run is not failed with 70 for leaving no report. Without that prompt line nothing changes.
+printf 'answer here\nexit 0\n' >"$H/out.log"
+for eng in copilot codex opencode; do
+  rm -f "$H/report.md"; printf 'Question for you.\nNO REPORT: the answer goes to out.log.\n' >"$H/prompt.md"
+  rc=0; python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 "$eng" "$STATE" "$G" || rc=$?
+  assert_eq "$rc" 0 "a $eng one-shot with NO REPORT in its prompt ends with 0"
+  assert_eq "$(head -1 "$H/report.md")" 'DONE one-shot exit 0, no report asked, items 1' "a $eng exit 0 with NO REPORT in the prompt gets a DONE one-shot line 1"
+  assert_contains "$(cat "$H/report.md")" "- $H/out.log" "the $eng proof line is the full path of out.log"
+done
+rm -f "$H/report.md"; printf 'Please write report.md.\n' >"$H/prompt.md"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 copilot "$STATE" "$G"
+[ ! -e "$H/report.md" ] || fail 'a prompt without NO REPORT still leaves a copilot exit 0 alone'; ok
+rc=0; python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 codex "$STATE" "$G" || rc=$?
+assert_eq "$rc" 70 'a Codex exit 0 with no report and no NO REPORT line is still failed with 70'
+printf 'DONE it did the work\n' >"$H/report.md"; printf 'NO REPORT\n' >"$H/prompt.md"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 copilot "$STATE" "$G"
+assert_eq "$(cat "$H/report.md")" 'DONE it did the work' 'a report the run wrote itself is left alone even with NO REPORT in the prompt'
+rm -f "$H/report.md" "$H/prompt.md"
 rm -f "$H/report.md"; printf 'local: no Ollama server answers\nexit 69\n' >"$H/out.log"
 python3 -I "$HELPER" "$H/report.md" "$H/out.log" 69 local "$STATE" "$G"
 assert_eq "$(cat "$H/report.md")" 'FAILED exit 69 | local: no Ollama server answers' 'a local non-zero exit still gets FAILED'

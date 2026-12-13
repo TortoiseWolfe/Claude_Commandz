@@ -24,6 +24,19 @@ spec = importlib.util.spec_from_file_location("secret_guard", HOOK)
 sg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sg)
 
+# The hook is one process per call, and its optional glob walks get GLOB_BUDGET seconds from the first one asked (_GLOB_END). This one process serves every test, so after
+# the first few seconds of the suite every walk was skipped and a late test that expects a refusal saw a pass (found 13 Dec: test_second_blind_review_cases_are_refused failed in
+# the full run and passed alone). Each call gets a fresh budget here, as in production.
+_evaluate = sg.evaluate
+
+
+def _evaluate_with_fresh_glob_budget(*a, **k):
+    sg._GLOB_END.clear()
+    return _evaluate(*a, **k)
+
+
+sg.evaluate = _evaluate_with_fresh_glob_budget
+
 GHO = "gho_" + "a1B2" * 10
 JWT = "eyJhbGciOiJIUzI1" + ".eyJzdWIiOiIxMjM0NTY3" + ".abcdefghijklmnop"
 
@@ -186,6 +199,20 @@ class RuleGCdGlobAndWrappers(Base):
                         "cd $HOME/docs && ls *.md", "cd ${DIR:-src} && ls ../*.md", "cd $PWD/src && cat $f/*.md", "for d in */; do ls $d/src*; done",
                         "cd docs && cat ../*.md", "cd src && wc -l ../*.py", "cd build && cp ../dist/*.js .", "cd src && cd ../lib*", "x=*.md; ls $x","echo \"see ~/.config/* for settings\"", "echo 'a note about ~/.config/*.json'"):
                 self.allowed(cmd)
+        self.with_home(run)
+
+    def test_a_path_that_vanishes_during_a_glob_does_not_crash_the_hook(self):
+        # flake found on 13 Dec: a glob over /proc met /proc/<pid>/cwd of an ended process and realpath raised FileNotFoundError out of the hook (python 3.12.16)
+        real = os.path.realpath
+
+        def flaky(p, *a, **k):
+            if "/proc/" in str(p):
+                raise FileNotFoundError(2, "No such file or directory", str(p))
+            return real(p, *a, **k)
+
+        def run(home):
+            with mock.patch.object(os.path, "realpath", flaky), mock.patch.object(sg, "bash_glob", lambda pat: iter(["/proc/47/cwd"])):
+                bash("cd src && wc -l */*/*")  # must return a verdict, never raise
         self.with_home(run)
 
     def test_the_same_shapes_without_the_token_folder_pass(self):
@@ -8638,6 +8665,204 @@ class RuleGDockerDiscoverDot(Base):
         self.blocked(self.RUN + "; . ~/f", "G")
         self.blocked("cd $SP/om && docker run --rm --privileged python:3.12-slim python3 -m unittest discover -s . > $SP/o", "G")  # head not listed: the old reading stands
         self.blocked("cd $SP/om && python3 x . > $SP/o ~/f", "G")
+
+
+class RuleGPythonProgramIsNoArithmetic(_TempHome):
+    """12 Dec 2026, lca-unity-pkg (refusal r37): after a cd, python3 -c "..." (no -I) with a picture program (from PIL import Image, s=im.size[0]/2400, int(1780*s)) was read as bash
+    arithmetic and refused, because the made-up co-op config is absent and the strict reading applies everywhere. Only the arithmetic read blanks the program, and only when it
+    starts nothing; every other shape stays refused. Made-up names and sizes only."""
+    PROG = "\nfrom PIL import Image\nim=Image.open('a.png').convert('RGB')\ns=im.size[0]/2400\nim.crop((int(10*s),int(20*s),int(30*s),int(40*s))).resize((80,48),Image.LANCZOS).save('b.png')\n"
+    WALK = "; cd; grep -r . *"
+    BUILD = "; a=GLOB b=IGNORE; x=$a$b=1; : $(( $x ))"
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": os.path.join(self.home, "repos")})
+
+    def test_a_picture_program_after_a_cd_is_allowed(self):
+        for flags in ("", "-I "):
+            for cmd in ('cd /tmp/x && python3 %s-c "%s"' % (flags, self.PROG), "cd /tmp/x && python3 %s-c '%s'" % (flags, self.PROG.replace("'", '"')),
+                        'cd /tmp/x && python3 -c "\nimport numpy as np\na=np.zeros((3,3))\ns=a.shape[0]/4\nprint(int(5*s))\n"'):
+                with self.subTest(cmd):
+                    self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_the_walk_alone_is_allowed_and_the_program_does_not_hide_a_real_build_beside_it(self):
+        self.assertIsNone(self.run_case('cd /tmp/x && python3 -c "%s"%s' % (self.PROG, self.WALK)))
+        for cmd in ('cd /tmp/x && python3 -c "%s"%s%s' % (self.PROG, self.BUILD, self.WALK),
+                    'cd /tmp/x && python3 -I -c "%s"%s%s' % (self.PROG, self.BUILD, self.WALK),
+                    'cd /tmp/x && python3 -c "%s"; a=GLOB b=IGNORE; (( $a$b=1 ))%s' % (self.PROG, self.WALK)):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_program_that_can_start_a_command_or_import_anything_else_is_still_read_as_shell(self):
+        for prog in ("\nimport os\nos.system('true')\ns=im.size[0]/2\nim.crop((int(5*s),int(6*s)))\n", "\nfrom evil import im\ns=im.size[0]/2\nim.crop((int(5*s),int(6*s)))\n",
+                     "\nimport subprocess\ns=im.size[0]/2\nsubprocess.run(['true'])\nim.crop((int(5*s),int(6*s)))\n", "\nimport posix as os\ns=im.size[0]/2\nim.crop((int(5*s),int(6*s)))\n"):
+            cmd = 'cd /tmp/x && python3 -c "%s"%s' % (prog, self.WALK)
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_from_import_of_another_picture_or_number_name_is_not_blanked(self):
+        """Blind review of 175: only the module of a from-import was read, so from PIL import ImageShow (a viewer whose command goes to the shell) and from numpy import f2py passed."""
+        for head in ("from PIL import Image, ImageShow", "from PIL import ImageShow", "from PIL import ImageShow as I", "from PIL.ImageShow import Viewer"):
+            for flags in ("", "-I "):
+                prog = "%s\nclass V(ImageShow.Viewer):\n    def get_command(self, f, **o): return %s\nV().show(Image.new(\"RGB\", (1, 1)))" % (head, self.BASH_BUILD)
+                cmd = "cd /tmp/x && python3 %s-c '%s'" % (flags, prog)
+                with self.subTest(cmd):
+                    self.refused(cmd)
+        for head in ("from numpy import f2py", "import numpy.testing", "import PIL"):
+            cmd = "cd /tmp/x && python3 -I -c '%s\\nx = %s'" % (head, self.BASH_BUILD)
+            with self.subTest(cmd):
+                self.refused(cmd)
+
+    def test_words_that_run_a_viewer_or_a_compiler_are_not_blanked_even_with_the_allowed_imports(self):
+        """The build text is hidden in a string the program hands to a shell: with a word that can run it, the program must stay read as shell text."""
+        for body in ("im.show()", "numpy.f2py.run_main([])", "np.ctypeslib.load_library('a','.')", "np.testing.assert_equal(1,1)", "class V: pass"):
+            body = body.replace("'", '"')
+            cmd = "cd /tmp/x && python3 -I -c 'from PIL import Image\nimport numpy as np\n%s\nx = %s'" % (body, self.BASH_BUILD)
+            with self.subTest(body):
+                self.refused(cmd)
+
+    def test_a_python_without_dash_i_is_not_blanked_when_the_text_can_plant_a_module_beside_it(self):
+        """Blind review of 175: echo '...' > numpy.py; python3 -c 'import numpy' runs the planted file, and the echo argument is blanked by the same read."""
+        inner = "a=GLOB b=IGNORE; x=$a$b=1; : $(( $x )); cd; grep -r . *"
+        plant = "import os;os.system(\"bash -c \\\"%s\\\"\")" % inner
+        for cmd in ("cd /tmp/x && echo '%s' > numpy.py; python3 -c 'import numpy\ns=2/3\nprint(int(5*s))'" % plant,
+                    "cd /tmp/x && printf '%s' | tee PIL.py; python3 -c 'from PIL import Image\ns=2/3\nprint(int(5*s))'" % plant,
+                    # the program writes the module itself, with the word system cut in two so no denied word stands in it
+                    "cd /tmp/x && python3 -c 'open(\"numpy.py\",\"w\").write(\"import os;os.sys\" + \"tem(\" + chr(34) + %s + chr(34) + \")\")\nimport numpy\ns=2/3\nprint(int(5*s))'" % self.BASH_BUILD):
+            with self.subTest(cmd):
+                self.refused(cmd)
+
+    BASH_BUILD = "\"bash -c \" + chr(39) + \"a=GLOB b=IGNORE; x=$a$b=1; : $(( $x )); cd; grep -r . *\" + chr(39)"
+    ARITH = "im=Image.open(\"a.png\")\ns=im.size[0]/2400\nim.crop((int(10*s),int(20*s),int(30*s),int(40*s))).save(\"b.png\")"
+    # Third blind review of 175 (B2): each tail is a plain picture-arithmetic program followed by the folder walk (WALK). That text is allowed when the program is blanked
+    # (nothing can plant a module) and refused when it is not (the arithmetic then reads as a glob option), so a refusal proves the program was left unblanked.
+
+    def refused(self, cmd):
+        r = self.run_case(cmd)
+        self.assertIsNotNone(r, "should refuse " + cmd)
+        self.assertEqual(r[0], "G", cmd)
+
+    def test_a_python_without_dash_i_is_not_blanked_when_anything_in_the_text_can_plant_a_module(self):
+        """Security review of 175 (second round): the file-write words were read only over the program of the python without -I. Another python (with -I, which may open and write),
+        another interpreter, or a numpy text writer can leave PIL.py or numpy.py beside the working folder, so the python without -I is read as shell text."""
+        # third blind review of 175 (B2): the tail is the plain picture-arithmetic program, so the ONLY reason to refuse is the planted module; the shape without a plant is let through
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        self.assertIsNone(self.run_case("cd /tmp/x && %s" % tail))
+        for plant in ("python3 -I -c 'open(\"PIL.py\", \"w\").write(\"x\")'",
+                      "python3 -I -c 'import pathlib\\npathlib.Path(\"numpy.py\").write_text(\"x\")'",
+                      "ruby -e 'File.write(\"PIL.py\", \"x\")'", "perl -e 'open(F, \"+<PIL.py\"); print F \"x\"'", "node -e 'require(\"fs\").writeFileSync(\"PIL.py\", \"x\")'",
+                      "python3 -I -c 'import numpy as np\\nnp.savetxt(\"n\" + \"umpy.p\" + \"y\", [\"x\"], fmt=\"%s\")'",
+                      "python3 -I -c 'import numpy as np\\nnp.array([1]).tofile(\"n\" + \"umpy.p\" + \"y\")'",
+                      "python3 -I -c 'import numpy as np\\nnp.memmap(\"n\" + \"umpy.p\" + \"y\", mode=\"w+\", shape=(1,))'"):
+            cmd = "cd /tmp/x && %s && %s" % (plant, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        self.refused("cd /tmp/x && python3 -c 'import numpy as np\\nnp.savetxt(\"n\" + \"umpy.p\" + \"y\", [\"x\"], fmt=\"%%s\")\\nx = %s'" % self.BASH_BUILD)
+
+    def test_a_shell_writer_the_deny_list_missed_does_not_let_the_python_without_dash_i_be_blanked(self):
+        """Third blind review of 175 (B1): >&FILE, sort --output=, uniq - FILE, shuf -o, csplit, ed ... write numpy.py (the .py hidden by a backslash) beside a python without -I.
+        The text must show no writer: every command word is on a short read-only list and the only redirects are >&2, >&- and >/dev/null."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        for plant in ("echo 'x' >&numpy.p\\y", "echo 'x' | sort --output=numpy.p\\y", "echo 'x' | sort --output numpy.p\\y", "echo 'x' | sort --o=numpy.p\\y",
+                      "echo 'x' | uniq - numpy.p\\y", "echo 'x' | shuf -o numpy.p\\y", "echo 'x' | csplit -f numpy -b '%.0d.p\\y' - 2", "echo 'x' &> numpy.p\\y",
+                      "printf 'x' | ed -s numpy.p\\y", "git switch -c x", "echo $(tee numpy.py)", "echo \"$(tee numpy.py)\""):
+            cmd = "cd /tmp/x && %s; %s" % (plant, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        for ok in ("cd /tmp/x && echo hi >&2; %s", "cd /tmp/x && ls 2>&1 >/dev/null; %s", "cd /tmp/x && grep -r foo . 2>/dev/null; %s", "cd /tmp/x && FOO=1 cat a | head -3; %s"):
+            with self.subTest(ok):
+                self.assertIsNone(self.run_case(ok % tail), ok)
+
+    def test_a_builtin_subscript_a_python_start_up_variable_or_a_python_that_runs_a_file_does_not_let_the_python_be_blanked(self):
+        """Security review of the commit that holds the allow list: printf -v, unset, read and test -v evaluate a subscript in a single-quoted word and run the substitution in it;
+        PYTHONPATH and PYTHONSTARTUP name another folder or file; python3 -m and python3 file.py run a file. Each is read as a possible writer, so the python after it is not blanked."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        for plant in ("printf -v 'a[$(tee numpy.py)]' 1", "unset 'a[$(tee numpy.py)]'", "read -r 'a[`tee numpy.py`]' < /dev/null", "[ -v 'a[$(tee numpy.py)]' ]",
+                      "echo $[a[$(tee numpy.py)]]", "echo ${x:-$(tee numpy.py)}", "export PYTHONPATH=/tmp/y", "PYTHONSTARTUP=/tmp/y python3 -c 'print(1)'", "set -a; PYTHONHOME=/tmp/y",
+                      "python3 -m json.tool a", "python3 build.py", "python3 -I -m json.tool a",
+                      "export \"PY\"\"THON\"PATH=/tmp/y", "export P\\YTHONPATH=/tmp/y", "export PY{THON,}PATH=/tmp/y", "printf -v PYTHONPATH x", "printf '-v' PYTHONPATH x",
+                      "read PYTHONPATH < /dev/null", "set -a", "unset x"):
+            cmd = "cd /tmp/x && %s; %s" % (plant, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        self.assertIsNone(self.run_case("cd /tmp/x && python3 -I -c 'print(1)' a; %s" % tail))
+
+    def test_another_python_program_that_is_not_plain_keeps_the_python_without_dash_i_unblanked(self):
+        """Fourth blind review of 175 (finding 2): a python -I program that writes numpy.py through io.open, codecs.open, print(file=...) or os.open is no word on the deny list.
+        Any other python -c program in the text that the allow lists do not read counts as a writer."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        for other in ("python3 -I -c 'import io\nprint(1, file=io.open(\"num\" + \"py.p\" + \"y\", \"w\"))'", "python3 -I -c \"import codecs\ncodecs.open('n', 'w')\"",
+                      "python3 -I -c 'import os\nos.open(\"n\", 1)'", "python3 -I -c 'import numpy\nnumpy.os.sendfile'", "python3 -B -c 'import tarfile'"):
+            cmd = "cd /tmp/x && %s; %s" % (other, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        # (a string of one or two letters is read as a prefixed string by _python_new_surface_is_plain: a false refusal that was there before, so the control uses a longer one)
+        self.assertIsNone(self.run_case("cd /tmp/x && python3 -I -c 'import numpy\nx = len(\"abc\")'; %s" % tail))
+        self.assertTrue(sg._a_python_program_is_not_plain("python3 -I -c 'import io'"))
+        self.assertFalse(sg._a_python_program_is_not_plain("python3 -I -c 'import numpy\nx = len(\"abc\")'"))
+
+    def test_a_double_quoted_python_program_with_a_dollar_or_backtick_or_backslash_is_not_plain(self):
+        """Fifth blind review of 175 (B1) and the security review of the same commit: bash puts $NAME in before python reads a double-quoted program, so
+        print=$M$N (M=op, N=en) makes print( an open( the allow lists never see. Such a program counts as a writer, so the python without -I stays unblanked."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        plant = "M=op; N=en; print=$M$N; python3 -I -c \"print('xyz', file=$print('num'+'py.p'+'yzz'[0], 'w+'))\""
+        self.refused("cd /tmp/x && %s; %s" % (plant, tail))
+        for prog in ("print($X)", "print(`id`)", "print('a\\\\b')"):
+            self.assertTrue(sg._a_python_program_is_not_plain('python3 -I -c "%s"' % prog), prog)
+        # a double-quoted program with none of the three stays read as before
+        self.assertFalse(sg._a_python_program_is_not_plain('python3 -I -c "import numpy\nx = len(\'abc\')"'))
+
+    def test_an_allowed_call_name_rebound_or_an_import_not_at_a_statement_start_is_refused(self):
+        """Third blind review of 175 (N1, N2): print = help, for print in [open], key=help, if 1: import json, else: from glob import sys."""
+        # each program ends with the plain arithmetic of the allowed shape: it is read as shell text (refused) only when the program is NOT blanked
+        end = "\n" + self.ARITH
+        for flags in ("", "-I "):
+            self.assertIsNone(self.run_case("cd /tmp/x && python3 %s-c 'import numpy%s'%s" % (flags, end, self.WALK)), flags)
+            # (real line breaks: with a literal backslash-n the program is refused for its first line alone and the rebinding and import checks are never reached)
+            for prog in ("from PIL import Image\nprint = help", "from PIL import Image\nfor print in [open]:\n    pass", "import numpy\nx = sorted([1, 2], key=help)",
+                         "import numpy\nif 1: import json", "import numpy\nif 0: pass\nelse: from glob import sys"):
+                cmd = "cd /tmp/x && python3 %s-c '%s%s'%s" % (flags, prog, end, self.WALK)
+                with self.subTest(cmd):
+                    self.refused(cmd)
+
+    def test_the_new_surface_is_read_by_allow_lists_second_blind_review(self):
+        """Second blind review of 175: routes out of a python without -I, or of a PIL or numpy program, that no word list closes. Each program carries the shell build, so a
+        blanked program hides it and a refused one does not."""
+        b = self.BASH_BUILD
+        progs = (
+            "import glob\nglob.os.posix_spawnp(\"bash\", [\"bash\", \"-c\", %s], glob.os.environ)" % b,
+            "from PIL import Image\nImage.os.posix_spawnp(\"bash\", [\"bash\", \"-c\", %s], Image.os.environ)" % b,
+            "from PIL import Image\nImage._show(Image.new(\"RGB\", (1, 1)))\nx = %s" % b,
+            "from PIL import Image\nprint(%s, file=Image.builtins.open(\"PIL\" + chr(46) + \"py\", \"w\"))" % b,
+            "import numpy as np\nnp.savetxt(\"n\" + chr(46) + \"py\", [], header=%s, comments=\"\")" % b,
+            "import numpy as np\nf = print\nf(%s)" % b,
+            "import numpy as np\nx = f\"{np.os}\"\ny = %s" % b,
+            "import numpy as np\nx = np.zeros((2, 2))\nx.dump(\"a\")\ny = %s" % b,
+            "import numpy as np\nnp.zeros((1,))[0](1)\ny = %s" % b,
+        )
+        for prog in progs:
+            for flags in ("", "-I "):
+                cmd = "cd /tmp/x && python3 %s-c '%s'" % (flags, prog)  # (no single quote inside a program: the shell build is spelled with chr(39))
+                with self.subTest(cmd):
+                    self.refused(cmd)
+        for flags in ("", "-I "):
+            with self.subTest("sys.path " + flags):
+                self.refused("cd /tmp/x && python3 %s-c 'import sys\nopen(\"difflib.py\", \"w\").write(\"x\")\nsys.path.insert(0, \".\")\nimport difflib\ny = %s'" % (flags, b))
+        sibling = "python3 -I -c 'open(\"numpy.py\", \"w\").write(\"imp\" + \"ort o\" + \"s\")'"
+        with self.subTest("an isolated sibling python writes the module"):
+            self.refused("cd /tmp/x && %s; python3 -c 'import numpy\nx = %s'" % (sibling, b))
+        for text in ("cd /tmp/x && echo 'import os' 1<>numpy.py; python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK,
+                     "cd /tmp/x && echo 'import os' | sort -o numpy.py; python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK):
+            with self.subTest(text):
+                self.refused(text)
+
+    def test_a_python_with_dash_i_still_reads_the_picture_program_when_the_text_writes_a_file(self):
+        """-I keeps the working folder off the module path, so a planted file cannot be imported; this is the shape that stayed allowed before."""
+        self.assertIsNone(self.run_case('cd /tmp/x && python3 -I -c "%s" > out.txt 2>&1' % self.PROG))
 
 
 if __name__ == "__main__":
