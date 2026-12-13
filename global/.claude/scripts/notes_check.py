@@ -35,6 +35,9 @@ DRAFT_QUERIES = [
     'subject:"NCC-74656>NX-01" newer_than:3d',
     'subject:"Re: [CC>MUSE]" newer_than:3d',
     '"H-7CH" -subject:"[CC>MUSE]" newer_than:3d',
+    # Duet (claude.ai assistant, 13 Dec 2026): our notes go out as [CC>DUET] <topic>; Duet answers as [DUET>CC] Re: <topic>.
+    # Appended last so the positions above stay put.
+    'subject:"DUET>CC" newer_than:3d',
 ]
 
 MAIL_QUERIES = [
@@ -42,6 +45,7 @@ MAIL_QUERIES = [
     'subject:"NCC-74656>NX-01" newer_than:3d -in:draft -label:agent-notes-cc-processed',
     'subject:"Re: [CC>MUSE]" newer_than:3d -in:draft -label:agent-notes-cc-processed',
     '"H-7CH" -subject:"[CC>MUSE]" newer_than:3d -in:draft -label:agent-notes-cc-processed',
+    'subject:"[DUET>CC]" newer_than:3d -in:draft -label:agent-notes-cc-processed',
 ]
 
 # --poll: the same four searches the Haiku check prompt (muse_poll.check.prompt) runs, over its 2-day window, with the
@@ -49,8 +53,8 @@ MAIL_QUERIES = [
 # the fetch: a note this machine wrote, and Hatch answering the tower.
 POLL_DRAFT_QUERIES = [q.replace("newer_than:3d", "newer_than:2d") for q in DRAFT_QUERIES]
 POLL_MAIL_QUERIES = [q.replace("newer_than:3d", "newer_than:2d") for q in MAIL_QUERIES]
-POLL_DRAFT_QUERIES[-1] = '"H-7CH" -subject:"[CC>MUSE]" -subject:"NCC-74656" newer_than:2d'
-POLL_MAIL_QUERIES[-1] = '"H-7CH" -subject:"[CC>MUSE]" -subject:"NCC-74656" newer_than:2d -in:draft -label:agent-notes-cc-processed'
+POLL_DRAFT_QUERIES[3] = '"H-7CH" -subject:"[CC>MUSE]" -subject:"NCC-74656" newer_than:2d'
+POLL_MAIL_QUERIES[3] = '"H-7CH" -subject:"[CC>MUSE]" -subject:"NCC-74656" newer_than:2d -in:draft -label:agent-notes-cc-processed'
 POLL_SKIP_SUBJECT_PREFIXES = ("[NX-01>", "[CC>MUSE] NCC-74656", "Re: [CC>MUSE] NCC-74656")  # notes this machine wrote itself, to NX-01 or to Hatch (issue 262; no colon needed after the tower name, 29 Nov)
 
 LABEL_CC_PROCESSED = "Label_32"
@@ -265,7 +269,7 @@ def check_notes(processed_path, log, poll=False):
 # own signal is Trash; a trashed draft is gone from the Drafts list and needs nothing here.
 #
 # NX-01 owns the Gmail sweeps (the tower has no Gmail token), so this sweep covers EVERY fleet tag in EVERY direction:
-# [MUSE>CC], [CC>MUSE], [NX-01>NCC-74656], [NCC-74656>NX-01], [NCC-74656>MUSE], [MUSE>NCC-74656] and any new [X>Y] pair
+# [MUSE>CC], [CC>MUSE], [DUET>CC], [CC>DUET], [NX-01>NCC-74656], [NCC-74656>NX-01], [NCC-74656>MUSE], [MUSE>NCC-74656] and any new [X>Y] pair
 # ("[CC>MUSE] NCC-74656: <topic>" is the tower's note to Hatch since 6 Nov: see parties())
 # between fleet names. Every draft is paged through (no newest-50 cap). The machine name comes from ~/.config/afa/machine
 # (NX-01 is also "CC", the name the Hatch channel uses). For a subject tag [SRC>DST] the READER is DST (SRC in a "Re:" form,
@@ -288,10 +292,10 @@ def check_notes(processed_path, log, poll=False):
 # so each draft's raw text is saved to ~/.claude/state/draft-sweep/YYYY-MM-DD.jsonl BEFORE it is deleted (the undo).
 # ---------------------------------------------------------------------------------------------------------------
 
-FLEET_NAMES = {"NX-01", "NCC-74656", "CC", "MUSE"}
+FLEET_NAMES = {"NX-01", "NCC-74656", "CC", "MUSE", "DUET"}
 MACHINE_NAMES = {"NX-01": {"NX-01", "CC"}, "NCC-74656": {"NCC-74656"}}
 # A tag name -> the party it belongs to ("CC" is NX-01 on the Hatch channel).
-GROUP = {"NX-01": "NX-01", "CC": "NX-01", "NCC-74656": "NCC-74656", "MUSE": "MUSE"}
+GROUP = {"NX-01": "NX-01", "CC": "NX-01", "NCC-74656": "NCC-74656", "MUSE": "MUSE", "DUET": "DUET"}
 # Published read records, by reader. The tower publishes IDs after each poll; this sweep reads origin/main. Hatch (MUSE) keeps
 # no record: its signal is Trash, and a trashed draft is gone.
 READER_RECORDS = {"NCC-74656": os.path.expanduser("~/repos/hub/tower/peer-notes-processed.txt")}
