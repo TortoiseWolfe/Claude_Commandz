@@ -154,6 +154,21 @@ def blocked_section(lanes_dir=None, now_ts=None, days=SHOW_DAYS):
 
 # ----- the watcher's checks --------------------------------------------------------------------------------------------------------------
 
+def missing_labels(line1, who, now=None):
+    """What a BLOCKED line 1 still lacks of the four-label form (issue 195, 13 Dec 2026: "29 blocked? what keeps this moving"): who takes it, the one action that
+    moves it, and a date the hub looks again (a readable "Re-check:" or a "parked until <date>"). Returns the missing labels, in words the lane can act on."""
+    now = now or datetime.now(ET)
+    fields = lbn.line1_fields(line1)
+    out = []
+    if not who:
+        out.append('"Takes it: <who>" (the person or lane that does the next step)')
+    if not fields.get("moves"):
+        out.append('"Moves it: <the one action that unblocks this>"')
+    if not ((fields.get("recheck") and date_due(fields["recheck"], now)) or parked_due(line1, now)):
+        out.append('"Re-check: <a date, such as 16 Dec or 2026-12-16>" (the day the hub looks again)')
+    return out
+
+
 def check(path):
     text = lbn.read_report(path)
     if not text:
@@ -163,11 +178,11 @@ def check(path):
     if not is_blocked(line1):
         print("PASS: line 1 does not start BLOCKED")
         return 0
-    who = takes_it(text)
-    if who:
-        print("PASS: Takes it: %s" % who)
+    missing = missing_labels(line1, takes_it(text))
+    if not missing:
+        print("PASS: Takes it: %s" % takes_it(text))
         return 0
-    print("REFUSE: line 1 starts BLOCKED and names no one who takes it")
+    print("REFUSE: line 1 starts BLOCKED and is missing %s" % "; ".join(missing))
     return 1
 
 

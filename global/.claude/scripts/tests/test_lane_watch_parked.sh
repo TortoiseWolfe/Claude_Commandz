@@ -48,7 +48,7 @@ bl_try() { # bl_try <mode> <report line 1> <out>
 }
 bl_calls() { wc -l < "$BL_CALLS" | tr -d ' '; }
 rec_calls() { wc -l < "$REC_CALLS" | tr -d ' '; }
-sent_owner() { grep -q "^rl	Hub: line 1 of your report.md starts BLOCKED but names no one" "$SEND_LOG"; }
+sent_owner() { grep -q "^rl	Hub: line 1 of your report.md starts BLOCKED but does not say who moves it" "$SEND_LOG"; }
 
 # PARKED: the date goes into the deadlines list.
 bl_try pass "PARKED until Wed 9 Dec 11 AM | Takes it: the hub" "$TMP/pk-out1"
