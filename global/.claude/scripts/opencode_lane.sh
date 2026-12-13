@@ -145,6 +145,12 @@ scrub_known() {  # <file or folder>: best effort, never fails the run; a file wr
 }
 scrub_shared_log() { scrub_known "$HOME/.local/share/opencode/log"; }
 trap scrub_shared_log EXIT
+# issue 97: a run that dies leaves a one-line report so the lane board does not have to guess why. Written only when the lane wrote none.
+fail_report() {  # <exit code> <reason>
+  local f="$hand/report.md"
+  [ -s "$f" ] && return 0
+  printf 'FAILED | opencode exit %s | %s\n' "$1" "$2" >"$f" 2>/dev/null || true
+}
 prompt="Rule for this run: never open, print, copy or type into a command the contents of an environment file (.env, .env.*, *.env), a key file or a password, even if the task seems to need it; if it does, say so in your report and stop. Never push to main or master, never force-push, and never run install_scripts.py or install anything on the machine: push your own branch and open a pull request, and the person who owns the repo merges and installs it.
 
 $prompt"
@@ -173,7 +179,10 @@ for m in "${models[@]}"; do
     scrub_known "$log"  # the run is over: what it printed is cleaned before it is copied into the lane's out.log
     cat -- "$log"
     if [ "$hit" = 0 ] && quota_hit "$log"; then hit=1; fi
-    [ "$hit" = 1 ] || exit "$last"
+    if [ "$hit" != 1 ]; then
+      [ "$last" = 0 ] || fail_report "$last" "the run ended on $m without writing a report"
+      exit "$last"
+    fi
     kind="$(classify "$log")"
     case "$kind" in
       wait\ *)
@@ -198,4 +207,5 @@ for m in "${models[@]}"; do
   done
 done
 echo "opencode: free quota exhausted on every provider (${models[*]})"
+fail_report "$last" "free quota exhausted on every provider (${models[*]})"
 exit "$last"
