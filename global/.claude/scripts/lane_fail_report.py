@@ -18,6 +18,9 @@ lane.sh runs this after "exit <code>" is written to out.log, on every exit of ev
 2. If the code is not 0 and out.log shows the engine is out of quota with a reset time ("RESOURCE_EXHAUSTED ... Resets in 91h56m"),
    <state dir>/engine-out/<engine>.until holds the epoch second when it resets, and `lane.sh` refuses that engine until then.
 
+1c. Issue 97, item 3: a prompt.md beside report.md with a line starting "NO REPORT" says the run is a one-shot whose answer goes to out.log. A clean exit
+   with no report then gets "DONE one-shot exit 0, no report asked, items 1" and a Proof line naming out.log, and a Codex run is not failed under 3 for it.
+
 3. Issue 540 (6 Dec 2026): a Codex lane whose own sandbox could not start ("bwrap: setting up uid map: Operation not permitted") ran 0 commands,
    could not write its report, and still exited 0, so nothing flagged it for weeks. Now a run whose out.log shows that line, and a Codex run that
    exits 0 and leaves no report, count as failed: with no report of its own, line 1 becomes "FAILED exit 70 | <why>" (70, not the engine's 0), and the
@@ -109,6 +112,23 @@ def done_note(outlog, workdir):
             % (sha, where, os.path.abspath(outlog)))
 
 
+NO_REPORT_RE = re.compile(r"^\s*NO REPORT\b", re.I | re.M)
+
+
+def no_report_asked(report):
+    """True when prompt.md, beside report.md, has a line starting "NO REPORT" (issue 97, item 3): a one-shot run whose answer goes to out.log."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(report)), "prompt.md"), errors="replace") as f:
+            return bool(NO_REPORT_RE.search(f.read(200000)))
+    except OSError:
+        return False
+
+
+def one_shot_note(outlog):
+    return ("DONE one-shot exit 0, no report asked, items 1\n\n## Proof\n- %s (the engine's own output, ends with exit 0; "
+            "written by lane_fail_report.py because the prompt said NO REPORT: read the answer there)\n" % os.path.abspath(outlog))
+
+
 def _no_report(report):
     """True when report.md is missing or empty (a regular file of size 0)."""
     try:
@@ -139,7 +159,8 @@ def main(argv):
     if engine_code == "0" and dead_line:
         why = "the engine's sandbox could not start, so it ran no commands: " + dead_line[:200]
     # Codex is told to write report.md; a clean exit with none means it never did the work.
-    codex_silent = engine == "codex" and engine_code == "0" and not why and _no_report(report)
+    asked_none = engine_code == "0" and no_report_asked(report)
+    codex_silent = engine == "codex" and engine_code == "0" and not why and not asked_none and _no_report(report)
     if codex_silent:
         why = "codex exited 0 but wrote no report.md (it ran nothing useful: read out.log)"
     if why:
@@ -154,11 +175,11 @@ def main(argv):
             writable = True
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         num = re.sub(r"\D", "", code) or "?"
-        if writable and (num != "0" or engine == "local"):
+        if writable and (num != "0" or engine == "local" or asked_none):
             if why:
                 note = "FAILED exit %s | %s\n" % (num, why)
             else:
-                note = ("FAILED exit %s | %s\n" % (num, last_error_line(text))) if num != "0" else done_note(outlog, workdir)
+                note = ("FAILED exit %s | %s\n" % (num, last_error_line(text))) if num != "0" else (done_note(outlog, workdir) if engine == "local" else one_shot_note(outlog))
             fd = os.open(report, flags, 0o644)
             with os.fdopen(fd, "w") as f:
                 f.write(note)
