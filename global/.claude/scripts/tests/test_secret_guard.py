@@ -8783,11 +8783,27 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
         tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
         for plant in ("printf -v 'a[$(tee numpy.py)]' 1", "unset 'a[$(tee numpy.py)]'", "read -r 'a[`tee numpy.py`]' < /dev/null", "[ -v 'a[$(tee numpy.py)]' ]",
                       "echo $[a[$(tee numpy.py)]]", "echo ${x:-$(tee numpy.py)}", "export PYTHONPATH=/tmp/y", "PYTHONSTARTUP=/tmp/y python3 -c 'print(1)'", "set -a; PYTHONHOME=/tmp/y",
-                      "python3 -m json.tool a", "python3 build.py", "python3 -I -m json.tool a"):
+                      "python3 -m json.tool a", "python3 build.py", "python3 -I -m json.tool a",
+                      "export \"PY\"\"THON\"PATH=/tmp/y", "export P\\YTHONPATH=/tmp/y", "export PY{THON,}PATH=/tmp/y", "printf -v PYTHONPATH x", "printf '-v' PYTHONPATH x",
+                      "read PYTHONPATH < /dev/null", "set -a", "unset x"):
             cmd = "cd /tmp/x && %s; %s" % (plant, tail)
             with self.subTest(cmd):
                 self.refused(cmd)
         self.assertIsNone(self.run_case("cd /tmp/x && python3 -I -c 'print(1)' a; %s" % tail))
+
+    def test_another_python_program_that_is_not_plain_keeps_the_python_without_dash_i_unblanked(self):
+        """Fourth blind review of 175 (finding 2): a python -I program that writes numpy.py through io.open, codecs.open, print(file=...) or os.open is no word on the deny list.
+        Any other python -c program in the text that the allow lists do not read counts as a writer."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        for other in ("python3 -I -c 'import io\nprint(1, file=io.open(\"num\" + \"py.p\" + \"y\", \"w\"))'", "python3 -I -c \"import codecs\ncodecs.open('n', 'w')\"",
+                      "python3 -I -c 'import os\nos.open(\"n\", 1)'", "python3 -I -c 'import numpy\nnumpy.os.sendfile'", "python3 -B -c 'import tarfile'"):
+            cmd = "cd /tmp/x && %s; %s" % (other, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        # (a string of one or two letters is read as a prefixed string by _python_new_surface_is_plain: a false refusal that was there before, so the control uses a longer one)
+        self.assertIsNone(self.run_case("cd /tmp/x && python3 -I -c 'import numpy\nx = len(\"abc\")'; %s" % tail))
+        self.assertTrue(sg._a_python_program_is_not_plain("python3 -I -c 'import io'"))
+        self.assertFalse(sg._a_python_program_is_not_plain("python3 -I -c 'import numpy\nx = len(\"abc\")'"))
 
     def test_an_allowed_call_name_rebound_or_an_import_not_at_a_statement_start_is_refused(self):
         """Third blind review of 175 (N1, N2): print = help, for print in [open], key=help, if 1: import json, else: from glob import sys."""
@@ -8795,8 +8811,9 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
         end = "\n" + self.ARITH
         for flags in ("", "-I "):
             self.assertIsNone(self.run_case("cd /tmp/x && python3 %s-c 'import numpy%s'%s" % (flags, end, self.WALK)), flags)
-            for prog in ("from PIL import Image\\nprint = help", "from PIL import Image\\nfor print in [open]:\\n    pass", "import numpy\\nx = sorted([1, 2], key=help)",
-                         "import numpy\\nif 1: import json", "import numpy\\nif 0: pass\\nelse: from glob import sys"):
+            # (real line breaks: with a literal backslash-n the program is refused for its first line alone and the rebinding and import checks are never reached)
+            for prog in ("from PIL import Image\nprint = help", "from PIL import Image\nfor print in [open]:\n    pass", "import numpy\nx = sorted([1, 2], key=help)",
+                         "import numpy\nif 1: import json", "import numpy\nif 0: pass\nelse: from glob import sys"):
                 cmd = "cd /tmp/x && python3 %s-c '%s%s'%s" % (flags, prog, end, self.WALK)
                 with self.subTest(cmd):
                     self.refused(cmd)

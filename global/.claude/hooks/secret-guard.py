@@ -4988,7 +4988,7 @@ _SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&\s*(?:\d+|-)(?=[\s;&|)]|$)|\s*/d
 # Third blind review of 175 (B1): a deny list of writers (sort -o, tee, cp ...) cannot name every program that can write a file (sort --output=, uniq - FILE, shuf -o, csplit, ed, git switch ...),
 # so for a python without -I every command word of the text must be on this short read-only list, read with the quoted words (the python programs included) taken out.
 _PLAIN_COMMANDS = {"cd", "echo", "printf", "grep", "egrep", "fgrep", "ls", "cat", "head", "tail", "wc", "pwd", "true", "false", "test", "[", "date", "basename", "dirname", "tr", "cut", "sleep",
-                   "python", "python3", "export", "read", "set", "unset", "exit", "return"}
+                   "python", "python3", "exit", "return"}  # (no export, set, unset or read: each can set a variable by a name built from pieces)
 _SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until", "in", "!", "{", "}", "time"}
 
 
@@ -5002,8 +5002,9 @@ def _text_may_write_file(cmd):
     text = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""", "0", cmd)
     if re.search(r"""['"\\`]""", text) or _SHELL_WRITES_FILE.search(text):
         return True
-    if re.search(r"(?<![\w.])(?:export|declare|typeset|set|env)\b[^;&|\n]*\bPYTHON\w*|(?<![\w.])PYTHON\w*=", cmd):
-        return True  # PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE put another folder or a start-up file on the python's path
+    bare = re.sub(r"""['"\\]""", "", cmd)  # the words as bash hands them on, quotes and backslashes gone (PY"THON"PATH, P\YTHONPATH)
+    if "PYTHON" in bare or re.search(r"(?<![\w.])printf\b[^;&|\n]*\s-v", bare):
+        return True  # PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE put another folder or a start-up file on the python's path; printf -v sets a variable by a name built from pieces
     text = re.sub(r"\d*>&(?:\d+|-)(?=[\s;&|)]|$)", " ", text)  # a redirect of one stream to another (2>&1, >&2, >&-) is no command separator: its & must not start a word "2"
     for seg in re.split(r"[;&|\n(){}]", text):
         words = seg.split()
@@ -5014,6 +5015,15 @@ def _text_may_write_file(cmd):
             if not re.fullmatch(r"(?:-[IBEsSuO]+ )*-c 0(?: .*)?", " ".join(words[1:])):
                 return True
         elif words and words[0] not in _PLAIN_COMMANDS:
+            return True
+    return False
+
+
+def _a_python_program_is_not_plain(cmd):
+    """Fourth blind review of 175: any python -c program in the text that is not read by the allow lists below may write a file (io.open, codecs.open, print(file=...), tarfile ...;
+    a deny list of writer words cannot close that), so a python without -I in the same text is not blanked."""
+    for m in re.finditer(r"""(?<![\w.])python[0-9.]*\b(?:[ \t]+-[A-Za-z]+)*[ \t]+-c[ \t]*('[^']*'|"(?:[^"\\]|\\.)*")""", cmd):
+        if not _python_new_surface_is_plain(m.group(1)[1:-1]):
             return True
     return False
 
@@ -5301,7 +5311,7 @@ def _blank_data_args(cmd, arith=False):
     out = []
     plain_values = _plain_variable_values(cmd)
     # the text can write a file (a redirect, tee, cp, another interpreter, or any python in it with a writer word): a python without -I could import a module planted beside it
-    planted = bool(arith and (_text_may_write_file(cmd) or _OTHER_WRITERS.search(cmd) or _PY_UNISOLATED_DENIED.search(cmd)))
+    planted = bool(arith and (_text_may_write_file(cmd) or _OTHER_WRITERS.search(cmd) or _PY_UNISOLATED_DENIED.search(cmd) or _a_python_program_is_not_plain(cmd)))
     py_blanked = []  # one entry per python -c program blanked
     awk_state = []  # one entry per awk command word read: False (no program blanked), True (its single-quoted program blanked), "run" (a program that can run commands)
 
