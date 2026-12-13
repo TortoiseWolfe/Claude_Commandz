@@ -1342,7 +1342,7 @@ class RoutineUnderTheLock(Fixture):
         self.assertTrue(any("not executable" in x and "report_line.py" in x for x in said), said)
 
     def test_every_script_the_routine_calls_by_its_path_is_100755_in_the_repo(self):
-        names = {n for n, _a, _w in iwl.SCRIPT_ROWS} | set(iwl.REQUIRED_TEXT)
+        names = {n for n, _a, _w in iwl.SCRIPT_ROWS} | set(iwl.REQUIRED_TEXT) | {"docker-heavy.sh"}
         for name in sorted(names):
             path = os.path.join(HERE, "..", name)
             self.assertTrue(os.access(path, os.X_OK), "%s is not executable in the repo (git mode must be 100755, or the install makes it mode 600)" % name)

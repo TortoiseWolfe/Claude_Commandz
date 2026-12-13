@@ -422,7 +422,7 @@ def scripts_not_current(args):
         except OSError:
             out.append("%s is not installed in ~/.claude/scripts (a missing file, a link or anything but a plain file)" % name)
             continue
-        if name in called and not mode & stat.S_IXUSR:
+        if name in called and (mode & 0o500) != 0o500:  # the owner needs read and execute: an interpreter reads the file
             out.append("%s in ~/.claude/scripts is not executable (mode %s), so a call by its path dies with Permission denied (exit 126); "
                        "it must be mode 100755 in git and installed again" % (name, oct(mode & 0o777)[2:]))
         for flag in sorted(flags):

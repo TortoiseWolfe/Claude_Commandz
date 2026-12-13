@@ -436,6 +436,20 @@ class Confirm(Base):
         self.assertEqual(self.live("a.py"), "a1")
         self.assertIn("INSTALL OK", p.stdout.strip().splitlines()[-1])
 
+    def test_same_bytes_with_no_execute_bit_are_reinstalled_when_git_says_100755(self):
+        """13 Dec 2026: report_line.py and lane_note.py were 100644, went in as mode 600, then became 100755 with their bytes unchanged; the blob match called them same."""
+        self.publish({"run.py": "#!/usr/bin/env python3\nx", "doc.py": "d", "ok.sh": "o"}, modes={"run.py": 0o755, "ok.sh": 0o755})
+        self.live("run.py", "#!/usr/bin/env python3\nx", mode=0o600)   # same bytes, no execute bit -> changed
+        self.live("doc.py", "d", mode=0o600)                          # git says 100644: a mode 600 copy is fine -> same
+        self.live("ok.sh", "o", mode=0o700)                           # same bytes, executable -> same
+        p = self.run_ins("--dry-run")
+        self.assertIn("changed  run.py", p.stdout)
+        self.assertNotIn("doc.py", p.stdout.split("\n\n")[1])
+        self.assertIn("1 changed, 2 same", p.stdout)
+        self.assertEqual(self.run_ins("--yes").returncode, 0)
+        self.assertTrue(os.access(self.home / "scripts" / "run.py", os.X_OK))
+        self.assertIn("same     run.py", self.run_ins("--dry-run", "--list-same").stdout)
+
     def test_the_last_line_counts_every_class(self):
         self.publish({"a.py": "a1", "b.py": "b1"})
         self.live("b.py", "b1")
