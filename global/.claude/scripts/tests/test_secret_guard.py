@@ -8743,6 +8743,21 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
         self.assertIsNotNone(r, "should refuse " + cmd)
         self.assertEqual(r[0], "G", cmd)
 
+    def test_a_python_without_dash_i_is_not_blanked_when_anything_in_the_text_can_plant_a_module(self):
+        """Security review of 175 (second round): the file-write words were read only over the program of the python without -I. Another python (with -I, which may open and write),
+        another interpreter, or a numpy text writer can leave PIL.py or numpy.py beside the working folder, so the python without -I is read as shell text."""
+        tail = "python3 -c 'import numpy\\nx = %s'" % self.BASH_BUILD
+        for plant in ("python3 -I -c 'open(\"PIL.py\", \"w\").write(\"x\")'",
+                      "python3 -I -c 'import pathlib\\npathlib.Path(\"numpy.py\").write_text(\"x\")'",
+                      "ruby -e 'File.write(\"PIL.py\", \"x\")'", "perl -e 'open(F, \"+<PIL.py\"); print F \"x\"'", "node -e 'require(\"fs\").writeFileSync(\"PIL.py\", \"x\")'",
+                      "python3 -I -c 'import numpy as np\\nnp.savetxt(\"n\" + \"umpy.p\" + \"y\", [\"x\"], fmt=\"%s\")'",
+                      "python3 -I -c 'import numpy as np\\nnp.array([1]).tofile(\"n\" + \"umpy.p\" + \"y\")'",
+                      "python3 -I -c 'import numpy as np\\nnp.memmap(\"n\" + \"umpy.p\" + \"y\", mode=\"w+\", shape=(1,))'"):
+            cmd = "cd /tmp/x && %s && %s" % (plant, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        self.refused("cd /tmp/x && python3 -c 'import numpy as np\\nnp.savetxt(\"n\" + \"umpy.p\" + \"y\", [\"x\"], fmt=\"%%s\")\\nx = %s'" % self.BASH_BUILD)
+
     def test_a_python_with_dash_i_still_reads_the_picture_program_when_the_text_writes_a_file(self):
         """-I keeps the working folder off the module path, so a planted file cannot be imported; this is the shape that stayed allowed before."""
         self.assertIsNone(self.run_case('cd /tmp/x && python3 -I -c "%s" > out.txt 2>&1' % self.PROG))

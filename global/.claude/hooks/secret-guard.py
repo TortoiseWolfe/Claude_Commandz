@@ -4978,7 +4978,11 @@ _PY_ARITH_MODULES = {"PIL.Image", "numpy"}   # (never bare PIL: after a .show() 
 # Blind review of 175: Pillow's ImageShow.Viewer.get_command is passed to os.system, numpy has f2py, distutils, testing and ctypeslib, so in the arithmetic read these words
 # are never blanked; and without -I the working folder is on the module path, so a program that can write a file (open, pathlib, a .py name) could plant the module it imports next.
 _PY_ARITH_DENIED = re.compile(r"\b(?:show|ImageShow|Viewer|register\w*|class|def|lambda|f2py|distutils|testing|ctypeslib|lib)\b")
-_PY_UNISOLATED_DENIED = re.compile(r"(?<![\w.])open\b|\b(?:pathlib|Path|write\w*|mkdir\w*|makedirs|touch|rename|replace|symlink|link|unlink|remove|rmtree|copy\w*|move|format)\b|\.py\b")
+_PY_UNISOLATED_DENIED = re.compile(r"(?<![\w.])open\b|\b(?:pathlib|Path|write\w*|mkdir\w*|makedirs|touch|rename|replace|symlink|link|unlink|remove|rmtree|copy\w*|move|format|savetxt|tofile|dump\w*|memmap|fromfile)\b|\.py\b")
+# (numpy's text writers savetxt, tofile, dump* and memmap can write a line of python into numpy.py; PIL's save writes picture bytes, never python, so save stays allowed.)
+# Security review of 175 (second round): this list is read over the WHOLE text, not only over the program of the python that lacks -I, so another python in the text (with -I, which may
+# open and write) counts too; a program that builds the name "py" from pieces needs a writer word from this list to write at all.
+_OTHER_WRITERS = re.compile(r"\b(?:perl|ruby|node|nodejs|php|lua|tclsh|awk|gawk|mawk|xargs|find|eval|exec|expect|dd)\b|\bsed\b[^\n]*\bw[ \t]*[\w./~]")  # other programs that can write a file
 # A shell text that writes a file (a redirect to anything but /dev/null, tee, cp, mv ...) can plant numpy.py or PIL.py beside a python that has no -I: that python is not blanked.
 _SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&|\s*/dev/null)|\b(?:tee|cp|mv|dd|install|ln|touch|truncate|rsync|patch|unzip|tar|curl|wget)\b|\bsed\b[^\n;|&]*\s-\w*i|\bgit\b[^\n;|&]*\b(?:clone|checkout|restore|apply|pull)\b")
 
@@ -5216,7 +5220,8 @@ def _blank_data_args(cmd, arith=False):
     n = len(cmd)
     out = []
     plain_values = _plain_variable_values(cmd)
-    planted = bool(arith and _SHELL_WRITES_FILE.search(cmd))  # the text can write a file: a python without -I could import a module planted beside it
+    # the text can write a file (a redirect, tee, cp, another interpreter, or any python in it with a writer word): a python without -I could import a module planted beside it
+    planted = bool(arith and (_SHELL_WRITES_FILE.search(cmd) or _OTHER_WRITERS.search(cmd) or _PY_UNISOLATED_DENIED.search(cmd)))
     py_blanked = []  # one entry per python -c program blanked
     awk_state = []  # one entry per awk command word read: False (no program blanked), True (its single-quoted program blanked), "run" (a program that can run commands)
 
