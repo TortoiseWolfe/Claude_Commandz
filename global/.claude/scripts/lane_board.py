@@ -160,6 +160,7 @@ def _page_word(line):
 
 
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
+DEAD_RUN_DAYS = 7  # a headless run that died (exit code, error or a FAILED line 1) is a failure to look at for this long, then history
 
 
 def _live_dirs(proc="/proc"):
@@ -445,6 +446,35 @@ def collect_needs(lanes=None):
         return []
 
 
+def _last_active(row, report_time, out_log):
+    """When the lane last did anything: the newest of its report, its out.log and the end of the day the index says it started.
+    None when none is known, and then nothing ages out."""
+    stamps = [report_time]
+    out = _stat(out_log) if out_log else None
+    if out:
+        stamps.append(out[0] / 1e9)
+    try:
+        stamps.append(datetime.strptime((row or {}).get("date", ""), "%Y-%m-%d").replace(tzinfo=EASTERN).timestamp() + 86400)
+    except ValueError:
+        pass
+    stamps = [t for t in stamps if t]
+    return max(stamps) if stamps else None
+
+
+def _aged_group(record, now_ts):
+    """A run that died long ago is history, not a failure to act on. Jonathan's board counted 52 old headless runs
+    (exit1, exit3, exit75, the oldest from October) as failed for ever, 13 Dec 2026. Only a dead run ages out: a BLOCKED line,
+    a stopped lane or a lane with no window keep their own rules. The state word stays, so the tile still says what happened."""
+    if record.get("group") != "failed":
+        return record.get("group")
+    state, word = record.get("state") or "", _line1_word(record.get("report_line1"))
+    dead_run = state == "error" or (re.fullmatch(r"exit\d+", state) and state != "exit0") or word == "FAILED"
+    last = record.get("last_active")
+    if dead_run and word != "BLOCKED" and last and now_ts - last > DEAD_RUN_DAYS * 86400:
+        return "idle"
+    return "failed"
+
+
 def _lane_paths(row, folder):
     report = Path(row["report"]) if row and row.get("report") not in ("", "-") else (folder / "report.md" if folder else None)
     prompt = Path(row["prompt"]) if row and row.get("prompt") not in ("", "-") else (folder / "prompt.md" if folder else None)
@@ -698,6 +728,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
                 "context_k": ctx_n, "recycle_k": recycle_n,
                 "context_warning": bool(ctx_n is not None and recycle_n and ctx_n >= recycle_n * 0.8),
                 "cards": list(old_record.get("cards", [])),
+                "last_active": _last_active(row, report_time, out_log),
                 "folder": folder.name if folder else "", "draft_ids": lane_draft_ids(report_text, cards_text), "asks": asks,
                 "refs": lane_refs(report_text, cards_text) if group == "waiting" else [],
             }
@@ -706,6 +737,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         else:
             record = dict(old_record)
 
+        record["group"] = _aged_group(record, now_ts)
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
         record["live"] = _is_live(row, _line1_word(record.get("report_line1")), live_dirs)

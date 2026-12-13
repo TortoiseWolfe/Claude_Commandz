@@ -137,6 +137,27 @@ class Ownership(Files):
         got = self.lines(row("a", self.SOON, owner="runit-demo"), lanes=["2026-runit-demo", "other"])
         self.assertNotIn("UNOWNED", got[0])
 
+    def _on(self, machine, owner, lanes=()):
+        with mock.patch.dict("os.environ", {"AFA_MACHINE": machine}):
+            return self.lines(row("a", self.SOON, owner=owner), lanes=lanes)[0]
+
+    def test_an_owner_tagged_with_the_other_machine_is_owned(self):
+        self.assertNotIn("UNOWNED", self._on("NX-01", "sh-1566 (NCC-74656)"))
+        self.assertNotIn("UNOWNED", self._on("NCC-74656", "he-mail (NX-01)"))
+
+    def test_an_owner_tagged_with_this_machine_needs_a_live_lane_by_its_bare_name(self):
+        self.assertIn("UNOWNED", self._on("NX-01", "sh-1566 (NX-01)"))
+        self.assertNotIn("UNOWNED", self._on("NX-01", "sh-1566 (NX-01)", lanes=["2026-12-13-sh-1566"]))
+
+    def test_the_other_machine_tag_does_not_match_a_lane_here_or_own_by_name(self):
+        self.assertIn("UNOWNED", self._on("NX-01", "sh-1566 (NX-01)", lanes=["other"]))
+
+    def test_a_tag_that_is_not_a_machine_is_not_a_pass(self):
+        self.assertIn("UNOWNED", self._on("NX-01", "sh-1566 (someone)"))
+
+    def test_an_unknown_machine_never_owns_by_tag(self):
+        self.assertIn("UNOWNED", self._on("", "sh-1566 (NCC-74656)"))
+
     def test_a_lane_does_not_own_a_row_held_by_jonathan_or_hatch(self):
         got = self.lines(row("a", self.SOON, owner="Jonathan"), lanes=["jonathan-thing"])
         self.assertIn("UNOWNED", got[0])

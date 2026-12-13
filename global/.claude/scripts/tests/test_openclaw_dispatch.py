@@ -1132,6 +1132,37 @@ class Sweep(Base):
         (_line, chat), = dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 5)
         self.assertTrue(chat.startswith("%s failed:" % lane) and "(repo client-app)" in chat.split("\n")[0], chat)
 
+    def test_a_dead_lane_that_later_writes_its_report_is_no_longer_failed(self):
+        # issue 86: the dispatcher kept failed=True for a lane that lane_brief.py and lane.sh --status already read as reported
+        self.start("client-app")
+        lane = self.lane_names()[0]
+        self.host.wins.discard(lane)
+        dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 5)
+        self.assertTrue(self.state()["lanes"][lane]["failed"])
+        self.write_report(lane)
+        self.assertEqual(dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 60), [])  # nothing is posted a second time
+        got = self.state()["lanes"][lane]
+        self.assertFalse(got["failed"])
+        self.assertEqual(got["status"], "closed")
+        self.assertEqual(dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 120), [])
+
+    def test_a_dead_lane_whose_late_report_says_it_was_blocked_stays_failed(self):
+        self.start("client-app")
+        lane = self.lane_names()[0]
+        self.host.wins.discard(lane)
+        dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 5)
+        self.write_report(lane, "Permission was denied, so nothing was done.")
+        dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 60)
+        self.assertTrue(self.state()["lanes"][lane]["failed"])
+
+    def test_a_dead_lane_with_no_report_stays_failed(self):
+        self.start("client-app")
+        lane = self.lane_names()[0]
+        self.host.wins.discard(lane)
+        dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 5)
+        dp.sweep(self.ctx, self.host, NOW + dp.DEAD_GRACE + 60)
+        self.assertTrue(self.state()["lanes"][lane]["failed"])
+
     def test_a_long_report_is_one_short_item_with_its_path_and_control_characters_dropped(self):
         # 19 Oct 11:10 PM: "I don't need 5 part reports". One item of at most 150 words; the rest is in the report he can open.
         self.start("client-app")

@@ -1067,6 +1067,18 @@ warn_opencode_items() {  # <prompt-file>
   return 0
 }
 
+# Issue 73 (6 Dec 2026: a lane started with model "sonnet" on --engine opencode ran a Gemini model and nobody was told). opencode runs only its own
+# provider/model names; a Claude alias or a model whose key is missing is swapped (opencode_model). note_opencode_model prints ONE line on stderr naming the
+# model the lane will really run on whenever that is not the model asked for; it never refuses.
+note_opencode_model() {  # <model>
+  local want="$1" got
+  [ "$engine" = opencode ] || return 0
+  got="$(opencode_model "$want")"
+  [ "$got" != "$want" ] || return 0
+  echo "note: opencode does not run the model \"$want\"; this lane runs on $got" >&2
+  return 0
+}
+
 guard_external_engine() {
   local client_file="$HOME/repos/hub/client-senders.tsv"
   local repos_file="$HOME/repos/hub/client-repos.txt"
@@ -1792,6 +1804,9 @@ if [ "$mode" = status ]; then
       if [ "$state" = idle ]; then
         sug="$(pane_input_text dim "$pane_e" | cut_chars 120)"
         [ -z "$sug" ] || sug="  suggestion: \"$sug\""
+        # Issue 75 step 2: an idle lane whose input line still holds typed (normal-colour) text never submitted it; the hub must see that.
+        uns="$(pane_input_text typed "$pane_e" | cut_chars 120)"
+        [ -z "$uns" ] || sug="$sug  UNSENT INPUT: \"$uns\" (press Enter in the lane, or lane.sh --send again)"
       fi
       printf '%-18s report:%-3s %-7s %s%s\n' "$w" "$wrote" "$state" "$last" "$sug"
       ctx="?"; sload="?"   # sload: what the live session held at its first message (issue 128)
@@ -1853,6 +1868,17 @@ send_to() {  # <name> <text...>
   # Control characters (Escape, Enter, Ctrl-C and the rest) in what is typed would be keystrokes in the lane's terminal, not text, so every
   # caller's text loses them here; tab is kept. Security review of issue 165's standing-word message, 25 Nov 2026.
   text="$(printf '%s' "$text" | LC_ALL=C tr -d '\000-\010\012-\037\177')"
+  # Invisible Unicode (zero-width space, joiners, byte-order mark, line and paragraph separators, soft hyphen, the C1 controls) rides along in
+  # text copied from a page or a note. Claude Code removes it from the input box ("Removed 1 invisible character from your prompt") and leaves
+  # the note typed but unsent, so it is dropped here, before the text is typed (issue 75). Tab is kept; text that is not valid UTF-8 is kept as is.
+  text="$(printf '%s' "$text" | python3 -I -c 'import sys, unicodedata
+raw = sys.stdin.buffer.read()
+try:
+    s = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stdout.buffer.write(raw)
+else:
+    sys.stdout.write("".join(c for c in s if c == "\t" or unicodedata.category(c) not in ("Cf", "Cc", "Zl", "Zp")))' 2>/dev/null || printf '%s' "$text")"
   row="$(index_row "$name")"
   if [ -n "$row" ]; then
     IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
@@ -3248,6 +3274,7 @@ dir="$(cd "$dir" && pwd -P)"
 prompt="$(cd "$(dirname "$prompt")" && pwd -P)/$(basename "$prompt")"
 warn_hub_search "$prompt"
 warn_opencode_items "$prompt"
+note_opencode_model "$model"
 
 if [ -n "$clean_room" ]; then
   no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} || exit 1

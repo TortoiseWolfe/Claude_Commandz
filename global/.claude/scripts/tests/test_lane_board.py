@@ -47,6 +47,40 @@ class LaneBoardTests(unittest.TestCase):
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
         self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
 
+    def test_a_dead_run_older_than_a_week_is_history_not_failed(self):
+        # 13 Dec 2026: 52 headless runs that died weeks ago (exit1, exit3, exit75) counted as failed for ever
+        now = 2_000_000_000.0
+        day = 86400
+
+        def rec(state, line1, age_days, group="failed"):
+            return {"state": state, "group": group, "report_line1": line1, "last_active": now - age_days * day}
+
+        for state in ("exit1", "exit3", "exit75", "error"):
+            self.assertEqual(lane_board._aged_group(rec(state, "", 2), now), "failed", state)
+            self.assertEqual(lane_board._aged_group(rec(state, "", 8), now), "idle", state)
+        self.assertEqual(lane_board._aged_group(rec("exit1", "FAILED exit 1 | no report", 30), now), "idle")
+        # the other failure kinds keep their own rules
+        self.assertEqual(lane_board._aged_group(rec("exit1", "BLOCKED: a guard refused", 30), now), "failed")
+        self.assertEqual(lane_board._aged_group(rec("stopped", "", 30), now), "failed")
+        self.assertEqual(lane_board._aged_group(rec("no window", "", 30), now), "failed")
+        # no known activity time: nothing ages out
+        self.assertEqual(lane_board._aged_group({"state": "exit3", "group": "failed", "report_line1": ""}, now), "failed")
+        # a lane in another group is never touched
+        self.assertEqual(lane_board._aged_group(rec("exit3", "", 30, group="waiting"), now), "waiting")
+
+    def test_last_active_is_the_newest_of_report_log_and_start_day(self):
+        folder = self.fx["home"] / "la"
+        folder.mkdir()
+        log = folder / "out.log"
+        log.write_text("x")
+        os.utime(log, (1_700_000_000, 1_700_000_000))
+        newest = lane_board._last_active({"date": "2020-01-01"}, 1_600_000_000.0, log)
+        self.assertEqual(newest, 1_700_000_000.0)
+        # with only the start day known, the end of that day is the answer
+        day_end = lane_board._last_active({"date": "2020-01-01"}, None, None)
+        self.assertTrue(1_577_836_800 < day_end <= 1_577_836_800 + 2 * 86400 + 3600 * 5)
+        self.assertIsNone(lane_board._last_active({"date": "-"}, None, None))
+
     def test_a_merged_lane_that_mentions_a_quota_is_finished_not_failed(self):
         # issues 128 and 130: line 1 starting MERGED is a finished word, whatever the line says about an engine's quota
         line = ("MERGED PR 125 merged (b96f6f544b); agy hit its quota (resets in about 6.5 days) after writing the diff. "
