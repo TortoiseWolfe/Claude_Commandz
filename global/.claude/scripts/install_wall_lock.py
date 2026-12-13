@@ -74,6 +74,7 @@ DEFAULT_BACKUP = "/var/lib/afa-wall-backups"  # root's folder: the undo script r
 DEFAULT_PYTHON = "/usr/bin/python3"  # an absolute path: a bare python3 is found through the user's PATH, which a session can put its own program first in
 OLD_ENTRY = re.compile(r"no-ai-wall/no-ai-wall-guard\.py")
 DEFAULT_ROOT_LIST = "/etc/claude-code/afa-no-ai-paths.txt"
+DEFAULT_LOG = "/var/log/afa-wall-lock.log"  # a failed install writes its reason here, readable by the user
 NEEDED_TOOLS = ("bwrap", "socat")  # Claude Code's Linux sandbox: bubblewrap for the filesystem, socat for the network proxy
 
 # Layer 1's openings, each with why. A sandboxed shell command may write only in the working folder, $TMPDIR and these; anything else is refused by the kernel.
@@ -1001,15 +1002,39 @@ def apply(args, sources):
             if probs:
                 raise Stop("the routine does not work under the lock: " + "; ".join(probs))
     except BaseException as exc:
+        reason = clean_reason(str(exc) if isinstance(exc, Stop) else "%s while installing" % type(exc).__name__)
+        # the reason is written to a file the user can read, and flushed, BEFORE the undo runs (12 Dec 2026: a failed install left only the word WALL on the screen)
+        log_line(args.log_file, "WALL LOCK FAILED %s (the undo is starting)" % reason)
         r = subprocess.run(["bash", undo], capture_output=True, text=True, timeout=120)
-        reason = str(exc) if isinstance(exc, Stop) else "%s while installing" % type(exc).__name__
         if r.returncode == 0:
-            print("WALL LOCK FAILED %s after undoing itself" % reason)
+            line = "WALL LOCK FAILED %s after undoing itself" % reason
         else:
-            print("WALL LOCK FAILED %s; THE UNDO ALSO FAILED, run as root: bash %s" % (reason, undo))
+            line = "WALL LOCK FAILED %s; THE UNDO ALSO FAILED, run as root: bash %s" % (reason, undo)
+        log_line(args.log_file, line)
+        print("the reason is also saved in %s" % args.log_file, flush=True)
+        print(line, flush=True)
         raise SystemExit(1)
     print("backup and undo: %s (run as root: bash %s/undo.sh)" % (bk, bk))
     print("WALL LOCK OK %s locked %d/%d denied %d/%d" % ((args.commit or "dir")[:10], ok, n, dok, dn))
+
+
+def clean_reason(text):
+    """The failure reason with every control byte (a carriage return, an escape, a bell) turned into a visible ? so a failed command's own output cannot
+    overwrite or clear the screen line that names the reason."""
+    return "".join(c if c.isprintable() else "?" for c in text.replace("\n", " "))
+
+
+def log_line(path, line):
+    """Appends one line to the failure log (0644, so the user can read it), flushed and synced. A log that cannot be written never stops the undo."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), line))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
 
 
 def managed_has_entry_in(cfg, lib, python=DEFAULT_PYTHON):
@@ -1038,6 +1063,7 @@ def main(argv=None):
     ap.add_argument("--list-names", choices=("readable", "private"), default="readable",
                     help="readable (default): sessions can read which paths are listed, never their contents; private: the root copy is root-only "
                          "(the names are still in the managed file's deny rules, which Claude Code must read)")
+    ap.add_argument("--log-file", default=DEFAULT_LOG, help="where a failed install writes its reason (default: %s)" % DEFAULT_LOG)
     ap.add_argument("--routine-cmd", help="test option: a stand-in program for claude in step 7")
     ap.add_argument("--owner-uid", type=int, default=0)
     ap.add_argument("--owner-gid", type=int, default=0)
