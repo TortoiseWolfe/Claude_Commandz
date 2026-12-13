@@ -158,6 +158,17 @@ class Recheck(unittest.TestCase):
         self.assertIn("old (", out)
         self.assertNotIn("young (", out)
 
+    def test_a_date_named_in_other_words_wakes_on_that_date_not_on_day_two(self):
+        """Issue 197: until, after and resets <date> count like a Re-check label; a future one does not wake early, a passed one wakes once."""
+        self.lane("2026-12-12-future", "BLOCKED | Takes it: the hub. Moves it: restart. resets 20 Dec", 60)
+        self.lane("2026-12-10-past", "BLOCKED | Takes it: the hub. Moves it: restart. until 11 Dec", 20)
+        self.lane("2026-12-10-after", "BLOCKED | Takes it: the hub. after Dec 12", 20)
+        out = self.due()
+        self.assertIn("past (its named date, 11 Dec, has passed", out)
+        self.assertIn("after (its named date, 12 Dec, has passed", out)
+        self.assertNotIn("future (", out)
+        self.assertEqual(self.due(), "")
+
     def test_a_first_run_does_not_wake_every_ancient_block(self):
         for i in range(12):
             self.lane("2026-11-%02d-x%d" % (i + 1, i), "BLOCKED | Takes it: the hub", 24 * 30)
