@@ -512,6 +512,7 @@ class TestNotesPoll(unittest.TestCase):
     def test_a_duet_reply_in_sent_mail_is_found_and_the_label_hides_it_once_processed(self):
         q = next(q for q in nc.POLL_MAIL_QUERIES if "[DUET>CC]" in q)
         self.assertIn("-label:agent-notes-cc-processed", q)
+        self.assertIn("in:sent", q)  # security review, 13 Dec: inbound mail from anyone with this subject is not a note
         self.fake.messages_by_query[q] = [{"id": "m-duet-sent"}]
         self.add_message_detail("m-duet-sent", subject="[DUET>CC] Re: Probe topic", label_ids=["SENT"])
         self.assertEqual(self.run_poll()[1], "NEW m-duet-sent\n")

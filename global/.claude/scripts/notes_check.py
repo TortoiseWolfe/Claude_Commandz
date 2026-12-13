@@ -45,7 +45,7 @@ MAIL_QUERIES = [
     'subject:"NCC-74656>NX-01" newer_than:3d -in:draft -label:agent-notes-cc-processed',
     'subject:"Re: [CC>MUSE]" newer_than:3d -in:draft -label:agent-notes-cc-processed',
     '"H-7CH" -subject:"[CC>MUSE]" newer_than:3d -in:draft -label:agent-notes-cc-processed',
-    'subject:"[DUET>CC]" newer_than:3d -in:draft -label:agent-notes-cc-processed',
+    'subject:"[DUET>CC]" in:sent newer_than:3d -in:draft -label:agent-notes-cc-processed',  # in:sent: only mail our own account sent counts (a stranger's mail with this subject is never a note)
 ]
 
 # --poll: the same four searches the Haiku check prompt (muse_poll.check.prompt) runs, over its 2-day window, with the
