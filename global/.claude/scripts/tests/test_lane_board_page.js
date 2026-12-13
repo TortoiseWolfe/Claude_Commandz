@@ -1173,3 +1173,38 @@ test("39. a lane whose line 1 says WORKING goes to Working only when a process o
   const no = await openPage([blocked("alpha", 3600), stoppedWorking(false)]);
   assert.strictEqual(no.tile("#b-working", "gauges"), undefined, "no live process: not Working");
 });
+
+test("40. a second machine shows as a strip of chips, and its lanes carry its name", async () => {
+  const far = Object.assign(working("tower-lane"), {machine: "NCC-74656"});
+  const mine = Object.assign(working("mine"), {machine: "TEST"});
+  const machines = [
+    {name: "TEST", this: true, state: "this", lanes: 1, working: 1, waiting: 0, failed: 0},
+    {name: "NCC-74656", this: false, state: "fresh", lanes: 1, working: 1, waiting: 0, failed: 0, list_age: 120},
+  ];
+  const p = await openPage([mine, far], {}, {machines});
+  const strip = p.doc.getElementById("machines");
+  assert.strictEqual(strip.hidden, false, "two machines: the strip shows");
+  const chips = strip.querySelectorAll(".machine-chip");
+  assert.deepStrictEqual(chips.map(c => c.dataset.key), ["TEST", "NCC-74656"]);
+  assert(/1 lane · 1 working/.test(chips[0].textContent), "this machine's chip: " + chips[0].textContent);
+  assert(/list 2m/.test(chips[1].textContent.replace(/\s+/g, " ")) || /list/.test(chips[1].textContent), "the other chip says how fresh its list is: " + chips[1].textContent);
+  assert(p.tile("#b-working", "tower-lane").classList.contains("far"), "a tower lane tile is marked far");
+  assert(/NCC-74656/.test(p.tile("#b-working", "tower-lane").textContent), "and names its machine");
+  assert(!p.tile("#b-working", "mine").classList.contains("far"), "this machine's own lane is not marked");
+  assert(!/TEST/.test(p.tile("#b-working", "mine").querySelector(".meta") ? p.tile("#b-working", "mine").querySelector(".meta").textContent : ""), "and does not repeat the name");
+});
+
+test("41. a heartbeat-only tower says so and never reads as zero lanes; one machine hides the strip", async () => {
+  const machines = [
+    {name: "TEST", this: true, state: "this", lanes: 0, working: 0, waiting: 0, failed: 0},
+    {name: "NCC-74656", this: false, state: "heartbeat", lanes: 0, working: 0, waiting: 0, failed: 0, heartbeat_lanes: 2, heartbeat_age: 600},
+  ];
+  const p = await openPage([working("mine")], {}, {machines});
+  const chip = p.doc.querySelectorAll("#machines .machine-chip")[1];
+  assert(/up, 2 lanes by its heartbeat/.test(chip.textContent) && /no lane list yet/.test(chip.textContent), chip.textContent);
+  assert(!/\b0 lanes\b/.test(chip.textContent), "never shown as 0");
+  const alone = await openPage([working("mine")], {}, {machines: [machines[0]]});
+  assert.strictEqual(alone.doc.getElementById("machines").hidden, true, "one machine: no strip");
+  const none = await openPage([working("mine")]);
+  assert.strictEqual(none.doc.getElementById("machines").hidden, true, "an old model without machines: no strip");
+});

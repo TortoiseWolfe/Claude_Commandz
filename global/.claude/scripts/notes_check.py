@@ -839,7 +839,13 @@ def publish_file(heartbeat_file, repo_path):
     return publish_read(heartbeat_file, repo_path, heartbeat=True)
 
 
-def publish_read(processed_file, repo_path, heartbeat=False):
+def publish_lanes(lanes_file, repo_path):
+    """Publish this machine's lane list (lane_board.py export-lanes) the way the heartbeat goes up. Refuses a file that
+    lane_board_machines.validate_lane_file() does not accept, and any path but the one the board reads."""
+    return publish_read(lanes_file, repo_path, lanes=True)
+
+
+def publish_read(processed_file, repo_path, heartbeat=False, lanes=False):
     """Publish an IDs-only record to the workspace repository's main branch when it has changed."""
     parts = repo_path.split("/")
     if not repo_path or repo_path.startswith("/") or any(part in ("", ".", "..") for part in parts):
@@ -851,7 +857,22 @@ def publish_read(processed_file, repo_path, heartbeat=False):
     except (OSError, UnicodeDecodeError) as e:
         raise PublishReadError(f"cannot read processed file: {e}") from e
     lines = text.splitlines()
-    if heartbeat:
+    if lanes:
+        try:
+            import lane_board_machines as lbm
+        except ImportError:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            try:
+                import lane_board_machines as lbm
+            except ImportError as e:
+                raise PublishReadError("lane_board_machines.py is not installed beside notes_check.py") from e
+        if repo_path != lbm.LIST_PATH:
+            raise PublishReadError(f"a lane list goes only to {lbm.LIST_PATH}")
+        try:
+            lbm.validate_lane_file(text)
+        except lbm.LaneListError as e:
+            raise PublishReadError(f"the file is not a lane list: {e}") from e
+    elif heartbeat:
         if len(lines) != 1 or not HEARTBEAT_LINE_RE.fullmatch(lines[0]):
             raise PublishReadError("the file is not exactly one heartbeat line")
     else:
@@ -888,7 +909,8 @@ def publish_read(processed_file, repo_path, heartbeat=False):
 
     request = [
         "-X", "PUT", endpoint,
-        "-f", ("message=Tower heartbeat line" if heartbeat else f"message=Tower read record: {len(lines)} ids"),
+        "-f", ("message=Tower lane list" if lanes else "message=Tower heartbeat line" if heartbeat
+               else f"message=Tower read record: {len(lines)} ids"),
         "-f", f"content={base64.b64encode(content).decode('ascii')}",
         "-f", "branch=main",
     ]
@@ -916,6 +938,9 @@ def main(argv=None):
                         help="Publish an IDs-only read record to the workspace repository's main branch")
     parser.add_argument("--publish-file", nargs=2, metavar=("HEARTBEAT_FILE", "REPO_PATH"),
                         help="Publish a one-line machine heartbeat file to the workspace repository's main branch; refuses anything else")
+    parser.add_argument("--publish-lanes", nargs=2, metavar=("LANES_FILE", "REPO_PATH"),
+                        help="Publish this machine's lane list (lane_board.py export-lanes) to the workspace repository's main branch; "
+                             "refuses anything lane_board_machines.py does not accept")
     parser.add_argument("--files-saved", metavar="ID",
                         help="Record that the files attached to this note (its draft id or message id) are saved, so --sweep may delete it. "
                              "NX-01 runs this after it pulls the files into a release")
@@ -938,6 +963,14 @@ def main(argv=None):
             print(f"publish-file: {e}", file=sys.stderr)
             return 1
         print(f"heartbeat {'published' if changed else 'unchanged'}")
+        return 0
+    if args.publish_lanes:
+        try:
+            count, changed = publish_lanes(*args.publish_lanes)
+        except PublishReadError as e:
+            print(f"publish-lanes: {e}", file=sys.stderr)
+            return 1
+        print(f"lane list {'published' if changed else 'unchanged'}")
         return 0
     if args.publish_read:
         try:

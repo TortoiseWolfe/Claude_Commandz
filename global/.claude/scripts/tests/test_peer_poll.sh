@@ -50,6 +50,16 @@ check "inside a show window: the 5 min cap makes it due" 'ran b'
 check "show window: the log says so" 'grep -q "show window" "$T/b/home/.claude/state/peer-poll.log"'
 check "peer_poll.sh calls the heartbeat write (one tower line, then a publish attempt that cannot stop the poller)" \
   'grep -q "heartbeat write (exit 0)" "$T/b/home/.claude/state/peer-poll.log" && grep -q "heartbeat publish (exit" "$T/b/home/.claude/state/peer-poll.log" && grep -Eq " tower up_hours=[0-9]+ lanes=[0-9]+ mem_free_mb=[0-9]+$" "$T/b/home/.claude/state/heartbeats/tower.txt"'
+check "peer_poll.sh also writes and publishes the lane list when lane_board.py is installed (a failure is logged, never stops the poller)" \
+  'grep -q "lane list write (exit" "$T/b/home/.claude/state/peer-poll.log" && grep -q "lane list publish (exit" "$T/b/home/.claude/state/peer-poll.log"'
+
+# a scripts folder without lane_board.py: the lane list step is skipped, the heartbeat still goes
+mkdir -p "$T/nolb"; for f in "$D"/*; do [ "$(basename "$f")" = lane_board.py ] || ln -s "$f" "$T/nolb/$(basename "$f")"; done
+mkdir -p "$T/e/home/.config/afa"; seed e 120 10
+printf '*\t00:00\t23:59\n' >"$T/e/home/.config/afa/show-windows.tsv"
+run_poll e PEER_SCRIPTS="$T/nolb"
+check "without lane_board.py the lane list step is skipped and the heartbeat still publishes" \
+  '! grep -q "lane list" "$T/e/home/.claude/state/peer-poll.log" && grep -q "heartbeat publish (exit" "$T/e/home/.claude/state/peer-poll.log"'
 
 mkdir -p "$T/c/home/.config/afa"; seed c 120 3
 printf '*\t00:00\t23:59\n' >"$T/c/home/.config/afa/show-windows.tsv"

@@ -275,6 +275,30 @@ function linkRow(about) {
   return p.childNodes.length ? p : null;
 }
 
+// A lane that runs on the other machine says so; a lane on the machine that drew the page says nothing.
+function isFar(row) { return !!(row.machine && lastModel && lastModel.machine && row.machine !== lastModel.machine); }
+
+// The machine strip: one chip per machine, what it is running, and how fresh the board's reading of it is.
+function machineText(m) {
+  const n = (k, w) => m[k] + " " + w;
+  const parts = [m.lanes + (m.lanes === 1 ? " lane" : " lanes")];
+  if (m.working) parts.push(n("working", "working"));
+  if (m.waiting) parts.push(n("waiting", "waiting"));
+  if (m.failed) parts.push(n("failed", "failed"));
+  const secs = s => ageText(Date.now() / 1000 - s);
+  if (m.this) return parts.join(" · ");
+  if (m.state === "fresh") return parts.join(" · ") + " · list " + secs(m.list_age);
+  if (m.state === "stale") return parts.join(" · ") + " · last seen " + secs(m.list_age) + ", the list is old";
+  if (m.state === "heartbeat") return "up, " + m.heartbeat_lanes + (m.heartbeat_lanes === 1 ? " lane" : " lanes") + " by its heartbeat " + secs(m.heartbeat_age) + " · no lane list yet";
+  return "no reading";
+}
+function machineChip(m) {
+  const c = el("span", "machine-chip" + (m.this ? "" : " far") + (m.state === "stale" || m.state === "none" ? " old" : ""));
+  c.dataset.key = m.name;
+  c.append(el("b", null, m.name), document.createTextNode(" " + machineText(m)));
+  return c;
+}
+
 function tile(row, state, asked) {
   const t = el("article", "tile s-" + state);
   t.dataset.key = row.name;
@@ -291,7 +315,10 @@ function tile(row, state, asked) {
   t.append(top);
   const lamp = lampFor(row, state);
   if (lamp) { t.classList.add("lamp-" + lamp); t.append(lampNode(lamp)); }
-  t.append(el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
+  const meta = el("div", "meta");
+  if (isFar(row)) { t.classList.add("far"); meta.append(el("span", "mach", row.machine), document.createTextNode(" · ")); }
+  meta.append(document.createTextNode([row.repo, row.model].filter(Boolean).join(" · ")));
+  t.append(meta);
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
   for (const item of asked || []) t.append(askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
@@ -391,6 +418,7 @@ function handoffNeedNode(item, lane) {
 
 function chipLane(row, why, state) {
   const c = el("span", "chip-lane", row.name);
+  if (isFar(row)) { c.classList.add("far"); c.prepend(el("span", "mach", row.machine), document.createTextNode(" ")); }
   c.dataset.key = row.name;
   c.tabIndex = 0;
   info.set(c, {row, state: state || "idle", why});
@@ -1042,6 +1070,10 @@ function render(model) {
   lastModel = model;
   const scrollY = window.scrollY;
   setText(document.getElementById("machine"), model.machine || "");
+  const strip = document.getElementById("machines");
+  const ms = (model.machines || []).filter(m => m && typeof m.name === "string");
+  strip.hidden = ms.length < 2;
+  reconcile(strip, ms.map(machineChip));
   const by = {blocked: [], ready: [], working: [], done: [], parked: [], idle: []};
   const past = [];   // finished or dead headless runs: not reusable, so counted and listed, not drawn as tiles
   for (const row of model.lanes || []) {
