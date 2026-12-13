@@ -352,6 +352,26 @@ class Apply(Base):
         self.assertNotIn("setfacl -x u:afa-agent %s " % shlex.quote(self.home), last, "the home's x entry came from the first run")
         self.assertNotIn("userdel", last)
 
+    def test_a_failed_rerun_never_undoes_a_deny_while_the_grants_stay(self):
+        self.apply()
+        late = os.path.join(self.home, ".bash_history")
+        with open(late, "w") as fh:
+            fh.write("x")
+        real_call = type(self.sys).__call__
+
+        class Boom(type(self.sys)):
+            def __call__(inner, argv, data=None):
+                if argv[0] == "setfacl" and argv[-1] == late:
+                    return 1, ""
+                return real_call(inner, argv, data)
+
+        self.sys.__class__ = Boom
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1, "\n".join(lines))
+        undo = open(os.path.join(self.tmp, "bk", sorted(os.listdir(os.path.join(self.tmp, "bk")))[-1], "undo.sh")).read()
+        self.assertIn("# kept:", undo)
+        self.assertNotIn("setfacl -x u:afa-agent", undo)
+
     def test_two_backups_in_the_same_second_get_different_folders(self):
         import datetime as real_dt
         import types

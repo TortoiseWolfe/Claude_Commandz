@@ -118,6 +118,7 @@ class Ctx:
 class Step:
     def __init__(self, name, done, do, undo=(), needs=None):
         self.name, self.done, self.do, self.undo, self.needs = name, done, do, list(undo), needs
+        self.kind = None   # "grant" or "deny" for the ACL steps (see write_undo)
 
 
 def never_ok(ctx, path):
@@ -199,6 +200,10 @@ def acl_steps(ctx):
                       lambda: all(ctx.has_entry(p, who, "") for p in kids) and all(ctx.has_entry(p, who, "", True) for p in folders), apply_kids,
                       [["setfacl", "-x", "u:" + who, p] for p in kids]
                       + [["setfacl", "-k", p] if not ctx.acl(p, True) else ["setfacl", "-d", "-x", "u:" + who, p] for p in folders]))
+    for s in steps[:3]:
+        s.kind = "grant"
+    for s in steps[3:]:
+        s.kind = "deny"
     return steps
 
 
@@ -410,7 +415,13 @@ def write_backup(ctx, steps):
 def write_undo(bk, ctx, steps, state):
     q = shlex.quote
     lines = ["#!/usr/bin/env bash", "# Puts back what install_agent_account.py --apply changed. Run as root. The agent's home folder is kept.", "set -u"]
+    # Fail closed: a deny is taken away only when every grant is taken away in the same undo. A re-run that fails after the first run's grants are
+    # in place must not leave the agent with those grants and no denies.
+    all_grants = sum(1 for s in steps if s.kind == "grant") == 3
     for s in reversed(steps):
+        if s.kind == "deny" and not all_grants:
+            lines.append("# kept: %s (the grants it guards are not undone by this run)" % s.name)
+            continue
         for argv in s.undo:
             if argv[0] in ("groupdel",) and not state["made_group"]:
                 continue
