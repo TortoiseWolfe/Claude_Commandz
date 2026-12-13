@@ -72,7 +72,7 @@ class TaskTest(unittest.TestCase):
     # build: a checkout with no lane-board folder (the main checkout on old history, 12 Dec 2026) builds from the installed commit
     def git(self, *args):
         import subprocess
-        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@localhost", *args],
                        check=True, capture_output=True)
 
     def make_repo(self, with_folder_at_head):
