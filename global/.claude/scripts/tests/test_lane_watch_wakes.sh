@@ -451,9 +451,9 @@ SH
 chmod +x "$cu_lane_sh"
 export CU_CTX="$cu_ctx" CU_LOG="$cu_log"
 cu_save_lane_sh="$lane_sh"; cu_save_dir="$recycle_dir"; lane_sh="$cu_lane_sh"; recycle_dir="$cu_dir"
-cu_read() { # cu_read <answer> [times]: the watcher reads the lane's context that many times (recycle_due runs in a pipeline, as in the loop)
+cu_read() { # cu_read <answer> [times]: the watcher reads the lane's context that many times (recycle_due gets the pane as a here-string, as in recycle_pass)
   local i; echo "$1" > "$cu_ctx"
-  for ((i = 0; i < ${2:-1}; i++)); do printf '%s\n' "$idle_pane" | recycle_due cu-lane || true; done
+  for ((i = 0; i < ${2:-1}; i++)); do recycle_due cu-lane <<<"$idle_pane" || true; done
 }
 cu_name() { # cu_name [limit]: one ctx_unknown_check; the line it printed is in $cu_said
   hit=0; other=0
