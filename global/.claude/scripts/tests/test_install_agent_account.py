@@ -218,7 +218,8 @@ class Apply(Base):
         for c in self.sys.log:
             if c[0] in ("useradd", "usermod"):
                 self.assertFalse(set(c) & set(iaa.FORBIDDEN_GROUPS), c)
-                self.assertNotIn("afa-agent", c[:-1] if c[0] == "usermod" and "-aG" in c else [], c)
+                if c[0] == "usermod" and "-aG" in c:
+                    self.assertNotIn("afa-agent", c, c)   # the agent is never the one added to a group by usermod
 
     def test_no_acl_is_ever_written_on_the_never_list(self):
         self.apply()
@@ -313,6 +314,37 @@ class Apply(Base):
         self.assertNotEqual(rc, 0, "\n".join(lines))
         self.assertIn("is a symlink", "\n".join(lines))
         self.assertFalse([c for c in self.sys.log if c[0] in ("install", "ln") and os.path.join(self.agent_home, ".claude") in c[-1]])
+
+    def test_a_timeout_in_a_step_still_leaves_an_undo_and_undoes_only_this_runs_steps(self):
+        import subprocess
+        sysobj = self.sys
+        real_call = type(sysobj).__call__
+
+        class Boom(type(sysobj)):
+            def __call__(inner, argv, data=None):
+                if argv[0] == "setfacl" and "u:afa-agent:rwX,u:%s:rwX" % ME in argv:
+                    raise subprocess.TimeoutExpired(argv, 600)
+                return real_call(inner, argv, data)
+
+        sysobj.__class__ = Boom
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1, "\n".join(lines))
+        self.assertIn("FAILED", lines[-1])
+        undo = open(os.path.join(self.tmp, "bk", os.listdir(os.path.join(self.tmp, "bk"))[0], "undo.sh")).read()
+        self.assertIn("setfacl -x u:afa-agent", undo)
+        self.assertIn("userdel afa-agent", undo)
+
+    def test_a_failed_second_run_does_not_undo_what_the_first_run_installed(self):
+        self.apply()
+        self.sys.acls[os.path.join(self.home, "repos")] = ["user::rwx"]   # one thing is undone by hand, so the second run has one step to do
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        undo_files = sorted(os.listdir(os.path.join(self.tmp, "bk")))
+        self.assertEqual(len(undo_files), 2)
+        last = open(os.path.join(self.tmp, "bk", undo_files[-1], "undo.sh")).read()
+        self.assertIn(shlex.quote(os.path.join(self.home, "repos")), last)
+        self.assertNotIn("setfacl -x u:afa-agent %s " % shlex.quote(self.home), last, "the home's x entry came from the first run")
+        self.assertNotIn("userdel", last)
 
     def test_two_backups_in_the_same_second_get_different_folders(self):
         import datetime as real_dt

@@ -19,12 +19,18 @@ What it builds (the owner is Jonathan's login; the agent is afa-agent; the share
   1. group afa-work, account afa-agent (no sudo, not in the docker group: that group is root-equivalent), the owner added to the group
   2. permissions by ACL (access control list), nothing moved: the agent may walk (x only) through the owner's home, .claude and .claude/state; may read and
      write ~/repos and ~/.claude/state/lanes (with default entries, so both users can use what the other creates); may only read scripts, hooks, commands,
-     skills and agents. It gets no entry at all on ~/.ssh, ~/.config, ~/.aws, ~/.docker, ~/.codex, ~/.gemini, ~/backups, ~/meetings, settings.json or the wall
+     skills and agents. It is explicitly denied (u:afa-agent:---) on ~/.ssh, ~/.config, ~/.aws, ~/.docker, ~/.codex, ~/.gemini, ~/backups, ~/meetings,
+     settings.json and the wall, and on every other existing file in the home, ~/.claude and ~/.claude/state (a default deny makes new ones inherit it)
   3. links in the agent's own ~/.claude to the owner's scripts, hooks, commands, skills, agents and state, so every ~/.claude/... path in the lane rules works
   4. the lanes folder is set-group-id afa-work; a spool folder and a /run/afa folder (made again at boot by tmpfiles.d) for lane starts and the tmux socket
   5. optional: its own GitHub token (--token-file; read from a file or standard input, never a command line, never printed), stored in the agent's gh config 0600
   6. rootless Docker for the agent (skipped with --no-docker; needs uidmap and docker-ce-rootless-extras, said in the check when missing)
   7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, can write in ~/repos, and has no sudo or docker group
+Known limits (a person decides these before the lanes move to this account; the independent review of 13 Dec raised them):
+  - ~/repos is read-write for the agent, so it could add a .git/hooks file or a core.fsmonitor setting that the owner's next git command runs as the owner,
+    and it can read .env files and hub/claude-private there. Closing that means the agent works in its own clones, or those paths are denied.
+  - The agent owns its own ~/.claude, so hook and managed-settings enforcement must come from the managed settings file, not from its links.
+  - Default entries ignore the umask, and a 0600 file made by one user is unreadable to the other in the shared lanes folder.
 What it does not do: the hub's merge-only GitHub token, the mail draft broker and the lane-start supervisor (later steps), and `claude login` as the agent (a person
 does that once, printed at the end).
 """
@@ -63,7 +69,7 @@ class Stop(Exception):
 
 def real_runner(argv, data=None):
     """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line."""
-    r = subprocess.run(argv, input=data, capture_output=True, timeout=600)
+    r = subprocess.run(argv, input=data, capture_output=True, timeout=3600 if argv[:1] == ["setfacl"] else 600)   # setfacl -R walks every repo
     return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -426,6 +432,8 @@ def say(text):
 def apply(ctx, steps, state):
     bk = write_backup(ctx, steps)
     say("backup and undo.sh: %s" % bk)
+    ran = []   # only what this run did: an undo never removes what an earlier run installed
+    undo = write_undo(bk, ctx, ran, state)
     try:
         for i, s in enumerate(steps, 1):
             if s.done():
@@ -433,13 +441,15 @@ def apply(ctx, steps, state):
             if s.needs and s.needs():
                 raise Stop(s.needs())
             say("step %d of %d: %s" % (i, len(steps), s.name))
+            ran.append(s)
+            write_undo(bk, ctx, ran, state)   # before the step runs, so a crash or a timeout in it still leaves an undo
             s.do()
-        undo = write_undo(bk, ctx, steps, state)
+        undo = write_undo(bk, ctx, ran, state)
         ok, n, probs = proof(ctx)
         if probs:
             raise Stop("; ".join(probs))
-    except (Stop, OSError) as exc:
-        write_undo(bk, ctx, steps, state)
+    except (Stop, OSError, subprocess.SubprocessError, AssertionError, KeyboardInterrupt) as exc:
+        write_undo(bk, ctx, ran, state)
         rc = subprocess.run(["bash", os.path.join(bk, "undo.sh")], capture_output=True).returncode if ctx.a.run_undo else 0
         say("AGENT ACCOUNT FAILED %s after undoing itself%s" % (str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__, "" if rc == 0 else " (undo.sh exit %d)" % rc))
         return 1
