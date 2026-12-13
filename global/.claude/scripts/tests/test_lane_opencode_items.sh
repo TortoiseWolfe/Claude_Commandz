@@ -90,4 +90,21 @@ lane --dry-run --engine opencode oc6 "$OPEN" sonnet "$TMP/numbered.md"
 hasnt "$LAST_OUT" "$W" "a lane swapped off gemini is not warned about"
 mv "$HOME_T/.config/gemini/api-key.off" "$HOME_T/.config/gemini/api-key"
 
+# 7. Issue 73: a model opencode does not run (a Claude alias, or a model whose key is missing) is named in one note line; one it runs as asked is not.
+N='note: opencode does not run the model'
+lane --dry-run --engine opencode oc7a "$OPEN" sonnet "$TMP/one.md"
+[ "$LAST_RC" = 0 ] || fail "the note never refuses ($LAST_OUT)"; ok
+has "$LAST_OUT" "$N \"sonnet\"; this lane runs on google/gemini-3-flash-preview" "a Claude alias gets the note with the real model"
+[ "$(printf '%s\n' "$LAST_OUT" | grep -c "^$N")" = 1 ] || fail "exactly one note line"; ok
+lane --dry-run --engine opencode oc7b "$OPEN" google/gemini-3-flash-preview "$TMP/one.md"
+hasnt "$LAST_OUT" "$N" "a model opencode runs as asked gets no note"
+lane --dry-run --engine opencode oc7c "$OPEN" opencode/big-pickle "$TMP/one.md"
+hasnt "$LAST_OUT" "$N" "an opencode/ model gets no note"
+mv "$HOME_T/.config/gemini/api-key" "$HOME_T/.config/gemini/api-key.off"
+lane --dry-run --engine opencode oc7d "$OPEN" google/gemini-3-flash-preview "$TMP/one.md"
+has "$LAST_OUT" "$N \"google/gemini-3-flash-preview\"; this lane runs on openrouter/" "a model with no key is swapped and the note says to what"
+mv "$HOME_T/.config/gemini/api-key.off" "$HOME_T/.config/gemini/api-key"
+lane --dry-run --claude-because "test fixture" oc7e "$OPEN" sonnet "$TMP/one.md"
+hasnt "$LAST_OUT" "$N" "Claude lanes get no note"
+
 echo "all $checks checks passed"

@@ -1067,6 +1067,18 @@ warn_opencode_items() {  # <prompt-file>
   return 0
 }
 
+# Issue 73 (6 Dec 2026: a lane started with model "sonnet" on --engine opencode ran a Gemini model and nobody was told). opencode runs only its own
+# provider/model names; a Claude alias or a model whose key is missing is swapped (opencode_model). note_opencode_model prints ONE line on stderr naming the
+# model the lane will really run on whenever that is not the model asked for; it never refuses.
+note_opencode_model() {  # <model>
+  local want="$1" got
+  [ "$engine" = opencode ] || return 0
+  got="$(opencode_model "$want")"
+  [ "$got" != "$want" ] || return 0
+  echo "note: opencode does not run the model \"$want\"; this lane runs on $got" >&2
+  return 0
+}
+
 guard_external_engine() {
   local client_file="$HOME/repos/hub/client-senders.tsv"
   local repos_file="$HOME/repos/hub/client-repos.txt"
@@ -3248,6 +3260,7 @@ dir="$(cd "$dir" && pwd -P)"
 prompt="$(cd "$(dirname "$prompt")" && pwd -P)/$(basename "$prompt")"
 warn_hub_search "$prompt"
 warn_opencode_items "$prompt"
+note_opencode_model "$model"
 
 if [ -n "$clean_room" ]; then
   no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} || exit 1
