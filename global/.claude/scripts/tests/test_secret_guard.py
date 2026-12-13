@@ -8777,6 +8777,18 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
             with self.subTest(ok):
                 self.assertIsNone(self.run_case(ok % tail), ok)
 
+    def test_a_builtin_subscript_a_python_start_up_variable_or_a_python_that_runs_a_file_does_not_let_the_python_be_blanked(self):
+        """Security review of the commit that holds the allow list: printf -v, unset, read and test -v evaluate a subscript in a single-quoted word and run the substitution in it;
+        PYTHONPATH and PYTHONSTARTUP name another folder or file; python3 -m and python3 file.py run a file. Each is read as a possible writer, so the python after it is not blanked."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        for plant in ("printf -v 'a[$(tee numpy.py)]' 1", "unset 'a[$(tee numpy.py)]'", "read -r 'a[`tee numpy.py`]' < /dev/null", "[ -v 'a[$(tee numpy.py)]' ]",
+                      "echo $[a[$(tee numpy.py)]]", "echo ${x:-$(tee numpy.py)}", "export PYTHONPATH=/tmp/y", "PYTHONSTARTUP=/tmp/y python3 -c 'print(1)'", "set -a; PYTHONHOME=/tmp/y",
+                      "python3 -m json.tool a", "python3 build.py", "python3 -I -m json.tool a"):
+            cmd = "cd /tmp/x && %s; %s" % (plant, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        self.assertIsNone(self.run_case("cd /tmp/x && python3 -I -c 'print(1)' a; %s" % tail))
+
     def test_an_allowed_call_name_rebound_or_an_import_not_at_a_statement_start_is_refused(self):
         """Third blind review of 175 (N1, N2): print = help, for print in [open], key=help, if 1: import json, else: from glob import sys."""
         # each program ends with the plain arithmetic of the allowed shape: it is read as shell text (refused) only when the program is NOT blanked

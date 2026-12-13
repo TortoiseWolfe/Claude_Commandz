@@ -4995,16 +4995,25 @@ _SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "for", "do", "done", "whi
 def _text_may_write_file(cmd):
     """True unless the text shows no way to write a file: no redirect but >&2, >&- and >/dev/null, and every command word on _PLAIN_COMMANDS. Quoted words are taken out first
     (a quote that cannot be read with certainty, a backslash outside a quote or a backtick counts as a write: the reading is cautious)."""
-    runs = []  # a double-quoted word that holds $( or a backtick runs a command; a single-quoted word is text (the python programs and echo payloads are these)
-    text = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""", lambda m: runs.append(1) or "0" if m.group(0)[0] == '"' and ("$(" in m.group(0) or "`" in m.group(0)) else "0", cmd)
-    if runs or re.search(r"""\$['"]""", cmd) or re.search(r"""['"\\`]|\$\(|[<>]\(""", text) or _SHELL_WRITES_FILE.search(text):
+    # A command substitution anywhere in the text, even inside single quotes, counts: a builtin such as printf -v, read, unset or test -v evaluates an array subscript in
+    # its argument ('a[$(tee numpy.py)]') and runs it. (Security review of the commit: a single-quoted word is not always text.)
+    if re.search(r"""\$\(|`|[<>]\(|\$\[|\$\{""", cmd) or re.search(r"""\$['"]""", cmd):
         return True
+    text = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""", "0", cmd)
+    if re.search(r"""['"\\`]""", text) or _SHELL_WRITES_FILE.search(text):
+        return True
+    if re.search(r"(?<![\w.])(?:export|declare|typeset|set|env)\b[^;&|\n]*\bPYTHON\w*|(?<![\w.])PYTHON\w*=", cmd):
+        return True  # PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE put another folder or a start-up file on the python's path
     text = re.sub(r"\d*>&(?:\d+|-)(?=[\s;&|)]|$)", " ", text)  # a redirect of one stream to another (2>&1, >&2, >&-) is no command separator: its & must not start a word "2"
     for seg in re.split(r"[;&|\n(){}]", text):
         words = seg.split()
         while words and (words[0] in _SHELL_KEYWORDS or re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0])):
             words.pop(0)
-        if words and not (words[0] in _PLAIN_COMMANDS or re.fullmatch(r"python3?(?:\.\d+)?", words[0])):
+        if words and re.fullmatch(r"python3?(?:\.\d+)?", words[0]):
+            # a python is plain only as flags then -c and a quoted program (taken out as 0); -m, a script path or anything else can run a file
+            if not re.fullmatch(r"(?:-[IBEsSuO]+ )*-c 0(?: .*)?", " ".join(words[1:])):
+                return True
+        elif words and words[0] not in _PLAIN_COMMANDS:
             return True
     return False
 
