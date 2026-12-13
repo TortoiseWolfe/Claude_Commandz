@@ -1377,6 +1377,15 @@ class RoutineUnderTheLock(Fixture):
         self.assertTrue(lines[-1].startswith("WALL LOCK OK "), lines[-1])
         self.assertTrue(os.path.isdir(self.lib))
 
+    def test_every_silent_step_prints_a_line_first_and_the_routine_names_its_ten_minutes(self):
+        lines = self.apply_with(good_results())
+        now = [l for l in lines if l.startswith("  now: step ")]
+        self.assertEqual([l.split(":")[1].strip() for l in now], ["step %d of 7" % n for n in (2, 3, 4, 5, 6, 7)], now)
+        self.assertIn("up to 10 minutes", now[-1])
+        self.assertIn("prints nothing until it ends", now[-1])
+        self.assertIn("Ctrl-C", now[-1])
+        self.assertLess(lines.index(now[-1]), len(lines) - 1)
+
     def test_a_routine_that_fails_undoes_the_install_and_never_says_ok(self):
         res = good_results()
         res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed", True)
