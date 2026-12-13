@@ -8805,6 +8805,17 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
         self.assertTrue(sg._a_python_program_is_not_plain("python3 -I -c 'import io'"))
         self.assertFalse(sg._a_python_program_is_not_plain("python3 -I -c 'import numpy\nx = len(\"abc\")'"))
 
+    def test_a_double_quoted_python_program_with_a_dollar_or_backtick_or_backslash_is_not_plain(self):
+        """Fifth blind review of 175 (B1) and the security review of the same commit: bash puts $NAME in before python reads a double-quoted program, so
+        print=$M$N (M=op, N=en) makes print( an open( the allow lists never see. Such a program counts as a writer, so the python without -I stays unblanked."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        plant = "M=op; N=en; print=$M$N; python3 -I -c \"print('xyz', file=$print('num'+'py.p'+'yzz'[0], 'w+'))\""
+        self.refused("cd /tmp/x && %s; %s" % (plant, tail))
+        for prog in ("print($X)", "print(`id`)", "print('a\\\\b')"):
+            self.assertTrue(sg._a_python_program_is_not_plain('python3 -I -c "%s"' % prog), prog)
+        # a double-quoted program with none of the three stays read as before
+        self.assertFalse(sg._a_python_program_is_not_plain('python3 -I -c "import numpy\nx = len(\'abc\')"'))
+
     def test_an_allowed_call_name_rebound_or_an_import_not_at_a_statement_start_is_refused(self):
         """Third blind review of 175 (N1, N2): print = help, for print in [open], key=help, if 1: import json, else: from glob import sys."""
         # each program ends with the plain arithmetic of the allowed shape: it is read as shell text (refused) only when the program is NOT blanked

@@ -5023,7 +5023,10 @@ def _a_python_program_is_not_plain(cmd):
     """Fourth blind review of 175: any python -c program in the text that is not read by the allow lists below may write a file (io.open, codecs.open, print(file=...), tarfile ...;
     a deny list of writer words cannot close that), so a python without -I in the same text is not blanked."""
     for m in re.finditer(r"""(?<![\w.])python[0-9.]*\b(?:[ \t]+-[A-Za-z]+)*[ \t]+-c[ \t]*('[^']*'|"(?:[^"\\]|\\.)*")""", cmd):
-        if not _python_new_surface_is_plain(m.group(1)[1:-1]):
+        prog = m.group(1)[1:-1]
+        if m.group(1)[0] == '"' and re.search(r"[$`\\]", prog):
+            return True  # bash puts $NAME, a substitution and a backslash escape in before python reads a double-quoted program (print=$M$N with M=op N=en is open(): fifth blind review of 175)
+        if not _python_new_surface_is_plain(prog):
             return True
     return False
 
