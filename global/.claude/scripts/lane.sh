@@ -1804,6 +1804,9 @@ if [ "$mode" = status ]; then
       if [ "$state" = idle ]; then
         sug="$(pane_input_text dim "$pane_e" | cut_chars 120)"
         [ -z "$sug" ] || sug="  suggestion: \"$sug\""
+        # Issue 75 step 2: an idle lane whose input line still holds typed (normal-colour) text never submitted it; the hub must see that.
+        uns="$(pane_input_text typed "$pane_e" | cut_chars 120)"
+        [ -z "$uns" ] || sug="$sug  UNSENT INPUT: \"$uns\" (press Enter in the lane, or lane.sh --send again)"
       fi
       printf '%-18s report:%-3s %-7s %s%s\n' "$w" "$wrote" "$state" "$last" "$sug"
       ctx="?"; sload="?"   # sload: what the live session held at its first message (issue 128)

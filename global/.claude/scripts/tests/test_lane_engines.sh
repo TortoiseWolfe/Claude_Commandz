@@ -1063,6 +1063,10 @@ assert_contains "$STATUS_DIM" 'suggestion: "push it"' '--status shows the dim su
 assert_contains "$STATUS_DIM" 'something the lane said' '--status still shows the lane last line'
 assert_not_contains "$(status_with_pane "$TMP/pane-typed")" 'suggestion:' '--status does not call normal-colour text a suggestion'
 assert_not_contains "$(status_with_pane "$TMP/pane-bare")" 'suggestion:' '--status shows no suggestion for an empty prompt'
+# Issue 75 step 2: an idle lane whose input box still holds typed text is flagged, so the hub sees a note that was never submitted.
+assert_contains "$(status_with_pane "$TMP/pane-typed")" 'UNSENT INPUT: "push it"' '--status flags an idle lane whose input line holds typed text'
+assert_not_contains "$STATUS_DIM" 'UNSENT INPUT' '--status does not flag a dim suggestion as unsent input'
+assert_not_contains "$(status_with_pane "$TMP/pane-bare")" 'UNSENT INPUT' '--status does not flag an empty input line'
 
 # A hand-off newer than the report (or with no report) shows its Done and Next first lines under the lane's row; an older one does not.
 HD="$TMP/hand-lane-dir"; mkdir -p "$HD"
