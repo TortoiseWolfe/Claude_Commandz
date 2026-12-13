@@ -152,6 +152,12 @@ def _line1_word(line):
     return lb.line1_reading(line or "")[0]
 
 
+def _page_word(line):
+    """The first capital word of line 1, the way board.js firstWord reads it. It knows PARKED, which lane_brief's state list does not."""
+    m = re.match(r"\s*([A-Z][A-Z-]*)", line or "")
+    return m.group(1) if m else ""
+
+
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
 
 
@@ -476,6 +482,113 @@ def _unknown_lane(name, folder, now):
         "context_k": None, "recycle_k": None, "context_warning": False, "cards": sorted(cards),
         "folder": folder.name if folder else "", "draft_ids": [], "asks": "", "refs": [],
     }
+
+
+# ---------------------------------------------------------------- the headline counts, kept over time (12 Dec 2026, board-unstick)
+# Jonathan, 12 Dec: "I still want to see the total and to know it's going down". The page counts Blocked itself (board.js classify); this reads the same
+# rows the same way for the cases that make up the count, writes one row to history.tsv when a count changes, and hands the page yesterday's number and a
+# 14-day line. A BLOCKED report older than BLOCKED_DAYS is not in the Blocked count, but it is not hidden: it is counted as "older".
+HISTORY_KEEP_DAYS = 60
+HISTORY_LINE_DAYS = 14
+HISTORY_FIELDS = ("blocked", "older", "waiting", "failed", "parked")
+READY_DAYS = 3   # the page's own limit (board.js READY_DAYS) for a lane that waits on Jonathan
+
+
+def _age_days(row, now_ts):
+    t = row.get("stopped_since") if row.get("state") == "stopped" and row.get("stopped_since") else row.get("report_time")
+    return (now_ts - t) / 86400 if t else float("inf")
+
+
+def _next_data(path):
+    """next.json's per-lane facts (the last cycle's), which the page also uses to place a lane: an ended lane is idle, a READY lane the hub takes is Blocked."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8")).get("lanes", {})
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def headline_counts(lanes, now_ts, nxt=None):
+    """{blocked, older, waiting, failed, parked}: the board's headline numbers, read from the lane rows the way board.js places them. blocked is a BLOCKED
+    report (or a failed lane with a window) within BLOCKED_DAYS; older is a BLOCKED report past it; waiting is a lane waiting on Jonathan within READY_DAYS;
+    parked is a PARKED line 1, which is a pause and never part of blocked; failed is every lane in the failed group, as the headline says."""
+    counts = dict.fromkeys(HISTORY_FIELDS, 0)
+    nxt = nxt or {}
+    for row in lanes:
+        word = _page_word(row.get("report_line1"))
+        age = _age_days(row, now_ts)
+        if row.get("group") == "failed":
+            counts["failed"] += 1
+        if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or row.get("group") == "working" or (word == "WORKING" and row.get("live")):
+            continue
+        if word == "PARKED":
+            counts["parked"] += 1
+        elif word in ("DONE", "SUPERSEDED"):
+            continue
+        elif word == "BLOCKED":
+            counts["blocked" if age <= BLOCKED_DAYS else "older"] += 1
+        elif not row.get("report_line1") and row.get("state") != "stopped":
+            continue
+        elif row.get("group") == "failed":
+            if row.get("engine") not in lb.HEADLESS_ENGINES and row.get("state") not in ("stopped", "no window") and age <= BLOCKED_DAYS:
+                counts["blocked"] += 1
+        elif row.get("group") == "waiting" and age <= READY_DAYS:
+            counts["blocked" if (nxt.get(row.get("name")) or {}).get("who") == "the hub" else "waiting"] += 1
+    return counts
+
+
+def _history_rows(path):
+    rows = []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return rows
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 1 + len(HISTORY_FIELDS):
+            try:
+                rows.append((int(parts[0]), {k: int(v) for k, v in zip(HISTORY_FIELDS, parts[1:])}))
+            except ValueError:
+                continue
+    return rows
+
+
+def record_history(path, counts, now_ts):
+    """Append one row (epoch, then the five counts) when any count differs from the last row; drop rows older than HISTORY_KEEP_DAYS. -> all the rows."""
+    rows = _history_rows(path)
+    kept = [r for r in rows if now_ts - r[0] <= HISTORY_KEEP_DAYS * 86400]
+    changed = not rows or rows[-1][1] != counts
+    if changed:
+        kept.append((int(now_ts), dict(counts)))
+    if changed or len(kept) != len(rows):
+        _atomic_write(path, "".join("\t".join([str(t)] + [str(c[k]) for k in HISTORY_FIELDS]) + "\n" for t, c in kept))
+    return kept
+
+
+def trend_block(rows, counts, now_ts):
+    """The model's "trend": per count, now, yesterday (the last reading at least a day old; the first reading when the history is younger, with
+    "exact": false), the change, and HISTORY_LINE_DAYS end-of-day values for the line. Days with no row repeat the last reading."""
+    out = {}
+    day = 86400
+    for key in HISTORY_FIELDS:
+        base, exact = None, True
+        for t, c in rows:
+            if now_ts - t >= day:
+                base = (t, c[key])
+        if base is None and rows:
+            base, exact = (rows[0][0], rows[0][1][key]), False
+        line = []
+        for back in range(HISTORY_LINE_DAYS - 1, -1, -1):
+            cut = now_ts - back * day
+            value = None
+            for t, c in rows:
+                if t <= cut:
+                    value = c[key]
+            line.append(value if value is not None else (rows[0][1][key] if rows else counts[key]))
+        line[-1] = counts[key]
+        out[key] = {"now": counts[key], "yesterday": base[1] if base else counts[key], "since": base[0] if base else int(now_ts),
+                    "exact": exact, "delta": counts[key] - (base[1] if base else counts[key]), "line": line}
+    return out
 
 
 def lane_summary(lanes):
@@ -1211,9 +1324,11 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
         old_model = _load_json(model_path, {})
+        counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
+        history = record_history(target / "history.tsv", counts, now_ts)
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
                  "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
-                 "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
             model["built_at"] = old_model.get("built_at", now_ts)

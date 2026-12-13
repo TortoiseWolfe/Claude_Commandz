@@ -3,6 +3,7 @@
 
     blocked_lanes.py section [--lanes-dir D] [--now ISO]   the digest's "Blocked lanes" lines (hub_digest.py imports blocked_section from here)
     blocked_lanes.py check REPORT.md                       exit 0 pass; exit 1 REFUSE (line 1 starts BLOCKED and holds no "Takes it: <who>"); exit 2 ERROR
+    blocked_lanes.py recheck-due [--lanes-dir D] [--state-dir S] [--now ISO] [--no-mark]   one "blocked re-check: ..." line for BLOCKED lanes whose Re-check date has passed (or 2 days after the report when none is given), once per lane per date
     blocked_lanes.py parked REPORT.md LANE [--now ISO]     line 1 "PARKED until <date>" (or "BLOCKED (... parked until <date> ...)") -> one line
                                                            "<deadline id><TAB><due ISO with offset><TAB><name><TAB><next step>"; exit 1 not a park; exit 3 a park whose date does not read
 
@@ -42,7 +43,8 @@ def takes_it(text):
     m = TAKES.search(line1)
     if not m:
         return ""
-    who = re.sub(r"\s+", " ", m.group(1)).strip(" .,-*_`")
+    who = re.split(r"\b(?:Moves it|Link|Re-check)\s*:", m.group(1), maxsplit=1)[0]   # the four-label line: "Takes it: X. Moves it: ... Link: ... Re-check: ..."
+    who = re.sub(r"\s+", " ", who).strip(" .,-*_`")
     return "" if not who or NO_NAME.match(who) else who
 
 
@@ -192,6 +194,11 @@ def parked_due(line1, now):
     else:
         m = PARK.search(line1)
         rest = m.group(1) if m else None
+    return date_due(rest, now)
+
+
+def date_due(rest, now):
+    """The due time (aware, Eastern) of the first date in `rest` (the forms parked_due lists), or None when none reads."""
     if not rest:
         return None
     rest = rest[:80]
@@ -239,6 +246,58 @@ def parked(path, lane, now):
     return 0
 
 
+# ----- the Re-check wake (12 Dec 2026, board-unstick): a blocked lane is looked at again on the date it named -------------------------------------
+RECHECK_AFTER_DAYS = 2      # no "Re-check:" on line 1: the hub looks again this many days after the report was written
+RECHECK_WINDOW_DAYS = 7     # a report with no readable Re-check is looked at only while it is this young; an older one was named on day 2 and is history now
+RECHECK_NAMED = 4           # lanes named on the one wake line; the rest are counted
+RECHECK_DIR = Path.home() / ".claude/state/blocked-recheck"
+
+
+def recheck_rows(lanes_dir, now, over=None):
+    """[{lane, due, key, why, takes}] for every BLOCKED lane (newest folder per name) whose Re-check date has passed, or, with none given or readable, whose
+    report is more than RECHECK_AFTER_DAYS old. key is the due date: one wake per lane per date."""
+    out = []
+    for r in blocked_rows(lanes_dir, now.timestamp(), over):
+        fields = lbn.line1_fields(r["line1"])
+        due = date_due(fields["recheck"], now) if fields.get("recheck") else None
+        if due is not None:
+            why = "its Re-check date, %s, has passed" % due.strftime("%-d %b")
+        else:
+            if r["age_hours"] > RECHECK_WINDOW_DAYS * 24:
+                continue
+            due = datetime.fromtimestamp(r["mtime"], ET) + timedelta(days=RECHECK_AFTER_DAYS)
+            why = ("its Re-check date does not read and its report is %s old" if fields.get("recheck") else "no Re-check on line 1 and its report is %s old") % age_text(r["age_hours"])
+        if now >= due:
+            out.append({"lane": r["name"], "due": due, "key": due.strftime("%Y-%m-%d"), "why": why, "takes": r["takes"] or r["who"]})
+    return out
+
+
+def recheck_due(lanes_dir=None, state_dir=None, now=None, mark=True):
+    """The one wake line for the BLOCKED lanes due a second look that were not named yet for their date, or ''. Each lane named is marked with its date in state_dir
+    (one file per lane), so it is named once per date, however many times this runs."""
+    lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
+    state_dir = Path(state_dir) if state_dir else RECHECK_DIR
+    now = now or datetime.now(ET)
+    fresh = []
+    for row in recheck_rows(lanes_dir, now):
+        try:
+            seen = (state_dir / row["lane"]).read_text(encoding="utf-8").strip()
+        except OSError:
+            seen = ""
+        if seen != row["key"]:
+            fresh.append(row)
+    if not fresh:
+        return ""
+    if mark:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        for row in fresh:
+            (state_dir / row["lane"]).write_text(row["key"], encoding="utf-8")
+    named = ["%s (%s; takes it: %s)" % (r["lane"], r["why"], (r["takes"] or "nobody named")[:40]) for r in fresh[:RECHECK_NAMED]]
+    more = len(fresh) - len(named)
+    return "blocked re-check: %d blocked lane%s due a second look: %s%s. Look, then move each one (or close it) and set a new Re-check date" % (
+        len(fresh), "" if len(fresh) == 1 else "s", "; ".join(named), "; and %d more (blocked_lanes.py section --all)" % more if more else "")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -248,6 +307,11 @@ def main(argv=None):
     s.add_argument("--all", action="store_true", help="every BLOCKED lane, however old")
     c = sub.add_parser("check")
     c.add_argument("report")
+    rc = sub.add_parser("recheck-due")
+    rc.add_argument("--lanes-dir")
+    rc.add_argument("--state-dir")
+    rc.add_argument("--now")
+    rc.add_argument("--no-mark", action="store_true")
     p = sub.add_parser("parked")
     p.add_argument("report")
     p.add_argument("lane")
@@ -260,6 +324,11 @@ def main(argv=None):
             return 0
         if a.cmd == "check":
             return check(a.report)
+        if a.cmd == "recheck-due":
+            line = recheck_due(a.lanes_dir, a.state_dir, now, not a.no_mark)
+            if line:
+                print(line)
+            return 0
         return parked(a.report, a.lane, now)
     except Exception as exc:  # the watcher fails open: an error is named, never blamed on the lane
         print("ERROR: %s: %s" % (type(exc).__name__, exc))

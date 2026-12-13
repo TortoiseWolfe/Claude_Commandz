@@ -28,10 +28,14 @@ from pathlib import Path
 
 READ_BYTES = 16384
 NEXT_MAX = 150
-LABEL = re.compile(r"^[\s>*_`#-]*(?:Next(?: step| action)?|Unblock(?:ing)?|To unblock|What moves it(?: forward)?|Needs? (?:Jonathan|from [A-Za-z]+)|Ask)\b\s*[:—-]\s*(.+)", re.I)
+LABEL = re.compile(r"^[\s>*_`#-]*(?:Next(?: step| action)?|Unblock(?:ing)?|To unblock|What moves it(?: forward)?|Moves it|Needs? (?:Jonathan|from [A-Za-z]+)|Ask)\b\s*[:—-]\s*(.+)", re.I)
 ACTOR = re.compile(r"\b(?:have|ask|tell|needs?|wait for) (?:the )?(hub|Jonathan|Hatch|Muse|William|Greg)\b|\b(?:the )?(hub|Jonathan|Hatch|Muse|William|Greg) (?:must|should|needs? to|will need to|has to)\b", re.I)
 WHO_NAMES = (("hub", "the hub"), ("jonathan", "Jonathan"), ("hatch", "Hatch"), ("muse", "Hatch"), ("william", "William"), ("greg", "Greg"), ("tower", "the tower"), ("ncc-74656", "the tower"), ("nx-01", "NX-01"))
 TAKES1 = re.compile(r"\bTakes? it\s*:\s*([^|;]+)", re.I)   # a lane's own "Takes it: <who>" on line 1 (11 Dec 2026, blocked-pipeline)
+# The four labels a BLOCKED or STEP-FOR-JONATHAN line 1 carries (12 Dec 2026, board-unstick): "Takes it: <who>. Moves it: <one action>. Link: <url>. Re-check: <date>."
+# Each value runs to the next label, a | or the end. Re-check is read here and not through LABEL: LABEL's text becomes the lane's next action, and a date is not one.
+FIELD_NAMES = r"(?:Takes? it|Moves? it|Link|Re-?check)"
+FIELD = re.compile(r"\b(" + FIELD_NAMES + r")\s*:\s*(.+?)(?=[.;]?\s+" + FIELD_NAMES + r"\s*:|\s\|\s|$)", re.I)
 RETRY = re.compile(r"try again at ([0-9:]+ ?[AP]M)", re.I)
 URL = re.compile(r"https://[^\s<>\"')\]]+")
 SPLIT = re.compile(r"(?<=[.;])\s+|\s\|\s")
@@ -164,10 +168,23 @@ def parse(text):
     return out
 
 
+def line1_fields(line1):
+    """{"takes", "moves", "link", "recheck"} for each of the four labels line 1 carries; a label that is missing or holds a placeholder is left out."""
+    keys = {"takes": "takes", "moves": "moves", "link": "link", "recheck": "recheck"}
+    out = {}
+    for m in FIELD.finditer(line1 or ""):
+        name = re.sub(r"[^a-z]", "", m.group(1).lower())
+        key = "takes" if name.startswith("take") else "moves" if name.startswith("move") else "link" if name == "link" else "recheck"
+        value = re.sub(r"\s+", " ", m.group(2)).strip(" .,;*_`<>")
+        if value and not re.match(r"^(?:unknown|none|n/a|tbd|\?+)$", value, re.I) and key not in out:
+            out[key] = value
+    return out
+
+
 def _parse_body(text):
     lines = text.splitlines()
     line1 = lines[0] if lines else ""
-    out = {"next": "unknown (the report does not say)", "who": "unknown", "link": find_link(lines), "cause": cause_of(line1)}
+    out = {"next": "unknown (the report does not say)", "who": "unknown", "link": find_link(lines), "cause": cause_of(line1), "recheck": ""}
     found = None
     for line in lines[1:]:
         m = LABEL.match(line)
@@ -187,6 +204,14 @@ def _parse_body(text):
                     break
             if found:
                 break
+    fields = line1_fields(line1)
+    out["recheck"] = fields.get("recheck", "")
+    if fields.get("link") and URL.match(fields["link"]):
+        out["link"] = URL.match(fields["link"]).group(0).rstrip(".,;:")
+    if fields.get("moves"):   # the lane's own "Moves it:" on line 1 is the one action it named; it wins over a pattern read of the body
+        out["next"] = clean(fields["moves"])
+        out["who"] = who_in(fields["takes"]) if fields.get("takes") else who_in(fields["moves"])
+        return out
     if found:
         out["next"], out["who"] = clean(found), who_in(found)
         return out
