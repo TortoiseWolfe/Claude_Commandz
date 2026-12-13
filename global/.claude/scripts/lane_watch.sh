@@ -122,7 +122,7 @@
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
-# client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck (other for a line the table does not know). A false wake is counted with
+# client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, unsent-input (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
 # A watcher parses what it reads: no child of it may send long output to a file (big_output.py reads this).
@@ -157,6 +157,7 @@ wake_code() {
     talk) echo client-talk ;;        note) echo note ;;               check) echo check-passed ;;
     heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       docker) echo docker ;;
     memory) echo memory ;;
+    unsent) echo unsent-input ;;
     blocked-recheck) echo blocked-recheck ;;
     *) echo other ;;
   esac
@@ -170,6 +171,7 @@ wake_classify() {
     "waiting on a dialog: "*) kind=dialog; re='^waiting on a dialog: ([^ ]+)' ;;
     "idle: "*"ended a turn"*) kind=turn; re='^idle: ([^ ]+) ' ;;
     "idle: "*"background job"*) kind=job-idle; re='^idle: ([^ ]+) ' ;;
+    "unsent input: "*) kind=unsent; re='^unsent input: ([^ ]+) ' ;;
     "capture ended: "*) kind=capture-end; re='^capture ended: ([^ ]+) ' ;;
     "idle: "*) kind=idle-remind; re='^idle: ([^ ]+) ' ;;
     "handoff: lane "*) kind=handoff; re='^handoff: lane ([^ ]+) ' ;;
@@ -895,6 +897,35 @@ stamp_ahead_check() {
   else
     echo "stamp ahead: $l wrote $tok at $wrote (line 1 of $rep is $diff minutes ahead of the clock); could NOT send the lane its correction (lane.sh exit $rc)"
   fi
+  hit=1; other=1
+}
+
+# unsent_check <lane> <pane>: issue 75 step 3 (7 Dec 2026: five lanes sat idle with the hub's note typed in the input box and never submitted, about an
+# hour lost). Names a lane that has been idle LANE_WATCH_UNSENT_MIN minutes (default 3; 0 turns it off) with normal-colour text still on its input
+# line (lane.sh --unsent; a dim suggestion is not text). Idle means what job_idle_check means. The line is "unsent input: <lane> ..." and comes ONCE
+# per idle stretch (mark .unsent-<lane> holds the done epoch). The text itself is not repeated beyond 120 characters.
+unsent_check() {
+  local l=$1 pane=$2 dl t de now mins limit=${LANE_WATCH_UNSENT_MIN:-3} mark txt
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=3
+  [ "$limit" -gt 0 ] || return 0
+  recycle_locked "$l" && return 0
+  printf '%s\n' "$pane" | dialog_waiting && return 0
+  command grep -aqP '…\s*\(\d+(m \d+)?s' <<<"$pane" && return 0   # still working
+  dl=$(printf '%s\n' "$pane" | turn_done_line)
+  t=$(printf '%s\n' "$dl" | sed -nE 's/.*· done ([0-9]{1,2}:[0-9]{2}( [AP]M)?).*/\1/p')
+  [ -n "$t" ] || return 0
+  now=$(date +%s)
+  de=$(date -d "$t" +%s 2>/dev/null) || return 0
+  [ "$de" -le "$now" ] || de=$(( de - 86400 ))
+  mins=$(( (now - de) / 60 ))
+  [ "$mins" -ge "$limit" ] || return 0
+  mark="$recycle_dir/.unsent-$l"
+  [ "$(cat "$mark" 2>/dev/null)" = "$de" ] && return 0
+  txt=$("$lane_sh" --unsent "$l" 2>/dev/null | head -c 120)
+  [ -n "${txt//[[:space:]]/}" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null
+  printf '%s' "$de" > "$mark" 2>/dev/null || true
+  echo "unsent input: $l has been idle ${mins} min with text still in its input box that was never submitted (\"$txt\"); press Enter in its window, or send the note again with lane.sh --send. Named once for this idle stretch."
   hit=1; other=1
 }
 
@@ -1934,6 +1965,7 @@ while :; do
         if ! recycle_pass "$l" "$pane"; then
           orphan_check "$l" "$pane"
           job_idle_check "$l" "$pane"
+          unsent_check "$l" "$pane"
           capture_end_check "$l" "$pane"
           idle_remind_check "$l" "$pane"
         fi
