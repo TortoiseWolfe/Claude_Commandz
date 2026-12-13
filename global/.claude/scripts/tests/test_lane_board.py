@@ -47,6 +47,15 @@ class LaneBoardTests(unittest.TestCase):
         self.assertEqual(lane_board._group("working", "WORKING", "", "written"), "working")
         self.assertEqual(lane_board._group("done", "DONE", "", "written"), "idle")
 
+    def test_a_merged_lane_that_mentions_a_quota_is_finished_not_failed(self):
+        # issues 128 and 130: line 1 starting MERGED is a finished word, whatever the line says about an engine's quota
+        line = ("MERGED PR 125 merged (b96f6f544b); agy hit its quota (resets in about 6.5 days) after writing the diff. "
+                "Next: nothing for this lane")
+        word = lane_board._line1_word(line)
+        self.assertEqual(word, "MERGED")
+        self.assertEqual(lane_board._group("stopped", word, "", "written"), "idle")
+        self.assertEqual(lane_board._group("no window", word, "", "written"), "idle")
+
     def test_needs_come_from_the_newest_hub_handoff_waiting_list(self):
         state = self.fx["home"] / ".claude" / "state"
         old = state / "hub-handoff-old.md"
@@ -89,6 +98,14 @@ class LaneBoardTests(unittest.TestCase):
         ])
         bold = "**Waiting on Jonathan, in order**\n1. One\n**Moved off his list**\n2. Two\n"
         self.assertEqual(lane_board._parse_needs(bold), [{"n": 1, "text": "One"}])
+
+    def test_an_item_marked_done_is_not_on_his_list(self):
+        text = ("## Waiting on Jonathan, in order\n"
+                "1. Real fixture item\n"
+                "2. (Done: fixture thing finished 12 Dec) its old text\n"
+                "3. **(done: another fixture)** more\n"
+                "4. Another real fixture item\n")
+        self.assertEqual([i["n"] for i in lane_board._parse_needs(text)], [1, 4])
 
     def test_a_hand_off_item_is_matched_to_the_lane_it_names(self):
         lanes = [

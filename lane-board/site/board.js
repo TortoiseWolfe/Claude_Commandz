@@ -275,6 +275,30 @@ function linkRow(about) {
   return p.childNodes.length ? p : null;
 }
 
+// A lane that runs on the other machine says so; a lane on the machine that drew the page says nothing.
+function isFar(row) { return !!(row.machine && lastModel && lastModel.machine && row.machine !== lastModel.machine); }
+
+// The machine strip: one chip per machine, what it is running, and how fresh the board's reading of it is.
+function machineText(m) {
+  const n = (k, w) => m[k] + " " + w;
+  const parts = [m.lanes + (m.lanes === 1 ? " lane" : " lanes")];
+  if (m.working) parts.push(n("working", "working"));
+  if (m.waiting) parts.push(n("waiting", "waiting"));
+  if (m.failed) parts.push(n("failed", "failed"));
+  const secs = s => ageText(Date.now() / 1000 - s);
+  if (m.this) return parts.join(" · ");
+  if (m.state === "fresh") return parts.join(" · ") + " · list " + secs(m.list_age);
+  if (m.state === "stale") return parts.join(" · ") + " · last seen " + secs(m.list_age) + ", the list is old";
+  if (m.state === "heartbeat") return "up, " + m.heartbeat_lanes + (m.heartbeat_lanes === 1 ? " lane" : " lanes") + " by its heartbeat " + secs(m.heartbeat_age) + " · no lane list yet";
+  return "no reading";
+}
+function machineChip(m) {
+  const c = el("span", "machine-chip" + (m.this ? "" : " far") + (m.state === "stale" || m.state === "none" ? " old" : ""));
+  c.dataset.key = m.name;
+  c.append(el("b", null, m.name), document.createTextNode(" " + machineText(m)));
+  return c;
+}
+
 function tile(row, state, asked) {
   const t = el("article", "tile s-" + state);
   t.dataset.key = row.name;
@@ -291,7 +315,10 @@ function tile(row, state, asked) {
   t.append(top);
   const lamp = lampFor(row, state);
   if (lamp) { t.classList.add("lamp-" + lamp); t.append(lampNode(lamp)); }
-  t.append(el("div", "meta", [row.repo, row.model].filter(Boolean).join(" · ")));
+  const meta = el("div", "meta");
+  if (isFar(row)) { t.classList.add("far"); meta.append(el("span", "mach", row.machine), document.createTextNode(" · ")); }
+  meta.append(document.createTextNode([row.repo, row.model].filter(Boolean).join(" · ")));
+  t.append(meta);
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
   for (const item of asked || []) t.append(askLine(item));
   // a card that waits on Jonathan puts what he needs to open first, so he can act from the card
@@ -325,6 +352,7 @@ function tile(row, state, asked) {
     addSegs(moves, about && about.next, n.next);
     act.append(el("dt", null, "Moves it"), moves);
     act.append(el("dt", null, "Takes it"), dd(n.who, n.who === "unknown"));
+    act.append(el("dt", null, "Re-check"), dd(n.recheck || "none named (the hub looks 2 days after the report)", !n.recheck));
     const link = safeLink(n.link);
     const last = el("dd", link ? "" : "unk");
     if (link) {
@@ -391,6 +419,7 @@ function handoffNeedNode(item, lane) {
 
 function chipLane(row, why, state) {
   const c = el("span", "chip-lane", row.name);
+  if (isFar(row)) { c.classList.add("far"); c.prepend(el("span", "mach", row.machine), document.createTextNode(" ")); }
   c.dataset.key = row.name;
   c.tabIndex = 0;
   info.set(c, {row, state: state || "idle", why});
@@ -435,6 +464,7 @@ function fillLaneTip(target, d) {
     add("What blocks it", (n.blocker || BLOCKER_UNKNOWN) + (n.cause ? " (" + n.cause + ")" : ""));
     add("Moves it forward", n.next);
     add("Takes it", n.who);
+    add("Re-check", n.recheck || "none named");
     add("Link", n.link || "none in the report");
   } else if (d.why) {
     add(d.state === "past" ? "What happened" : "Why idle", d.why);
@@ -992,12 +1022,40 @@ function outBlock(out) {
   return wrap;
 }
 
-function countCard(key, n, sub, alarm) {
+// The headline counts over time (lane_board.py trend_block, from history.tsv): "Blocked 7, yesterday 9, down 2", plus the older ones the count leaves out
+// and the last HISTORY days as a line. `shown` is the number this page draws, so the change is against what the page itself says now.
+function trendWords(label, shown, t, older) {
+  if (!t || typeof t.yesterday !== "number") return "";
+  const d = shown - t.yesterday;
+  const move = d < 0 ? "down " + (-d) : d > 0 ? "up " + d : "unchanged";
+  const when = t.exact ? "yesterday" : "first reading " + ageText(t.since);
+  return label + " " + shown + ", " + when + " " + t.yesterday + ", " + move + (older ? " · plus " + older + " older" : "");
+}
+function trendFor(model, key, label, shown, older) {
+  const t = model.trend && model.trend[key];
+  if (!t) return null;
+  return {text: trendWords(label, shown, t, older), delta: shown - t.yesterday, line: t.line};
+}
+function sparkline(values) {
+  const W = 84, H = 22;
+  const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
+  const pts = values.map((v, i) => (i * W / (values.length - 1)).toFixed(1) + "," + (H - 2 - (v - lo) * (H - 4) / span).toFixed(1)).join(" ");
+  const svg = svgNode("svg", {class: "spark", viewBox: "0 0 " + W + " " + H, width: W, height: H, role: "img",
+    "aria-label": "last " + values.length + " days, from " + values[0] + " to " + values[values.length - 1]},
+    svgNode("polyline", {points: pts, fill: "none", stroke: "currentColor", "stroke-width": 1.6, "stroke-linejoin": "round"}));
+  return svg;
+}
+function countCard(key, n, sub, alarm, trend) {
   const b = el("button", "count s-" + key);
   b.dataset.key = "c:" + key;
   b.type = "button";
   if (alarm) b.classList.add("alarm");
   b.append(el("b", null, String(n)), el("span", null, sub));
+  if (trend && trend.text) {
+    const row = el("span", "trend" + (trend.delta < 0 ? " down" : trend.delta > 0 ? " up" : ""), trend.text);
+    if (Array.isArray(trend.line) && trend.line.length > 1 && trend.line.every(v => typeof v === "number")) row.append(sparkline(trend.line));
+    b.append(row);
+  }
   b.addEventListener("click", () => {
     const d = document.getElementById("d-" + (key === "ready" ? "blocked" : key));
     if (key === "ready") { document.getElementById("needs-wrap").scrollIntoView({behavior: "smooth", block: "nearest"}); return; }
@@ -1042,6 +1100,10 @@ function render(model) {
   lastModel = model;
   const scrollY = window.scrollY;
   setText(document.getElementById("machine"), model.machine || "");
+  const strip = document.getElementById("machines");
+  const ms = (model.machines || []).filter(m => m && typeof m.name === "string");
+  strip.hidden = ms.length < 2;
+  reconcile(strip, ms.map(machineChip));
   const by = {blocked: [], ready: [], working: [], done: [], parked: [], idle: []};
   const past = [];   // finished or dead headless runs: not reusable, so counted and listed, not drawn as tiles
   for (const row of model.lanes || []) {
@@ -1061,12 +1123,14 @@ function render(model) {
 
   renderEngine([...by.blocked.map(([r]) => [r, "blocked"]), ...by.working.map(([r]) => [r, "working"]), ...by.ready.map(([r]) => [r, "ready"])]);
   const out = model.intake && model.intake.out && Array.isArray(model.intake.out.kinds) ? model.intake.out : null;
+  const olderBlocked = by.idle.filter(([r, why]) => /blocked or failed more than/.test(why) && firstWord(r.report_line1) === "BLOCKED").length;
   const redRows = by.blocked.filter(([r]) => ageDays(r) > RED_DAYS);
   const oldest = redRows.length ? Math.floor(ageDays(redRows[0][0])) : 0;
   reconcile(document.getElementById("counts"), [
     countCard("blocked", by.blocked.length,
-      redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0),
-    countCard("ready", by.ready.length, "ready for Jonathan"),
+      redRows.length ? redRows.length + " blocked over " + RED_DAYS + " days, oldest " + oldest + " d" : "blocked, none over " + RED_DAYS + " days", redRows.length > 0,
+      trendFor(model, "blocked", "Blocked", by.blocked.length, olderBlocked)),
+    countCard("ready", by.ready.length, "ready for Jonathan", false, trendFor(model, "waiting", "Waiting on you", by.ready.length, 0)),
     countCard("working", by.working.length, "working"),
     out ? countCard("done", out.week_total, "jobs finished in 7 days (" + out.today_total + " today) · " + by.done.length + " lanes done" + (out.partial ? " · some kinds still learning" : ""))
         : countCard("done", by.done.length, "lanes done, not tickets"),

@@ -1581,6 +1581,40 @@ def machine_lines(now=None):
     return lines[:3] or ["- heartbeat report unavailable"]
 
 
+TOWER_IN = re.compile(r"\[NCC-74656>NX-01\]")
+TOWER_STAMP = re.compile(r"^- \[[ x]\] (\d{4}-\d\d-\d\d) (\d\d:\d\d) \|")
+TOWER_WAIT = re.compile(r"\[NX-01>NCC-74656\]|(?i:waiting on tower)")
+TOWER_SILENT_HOURS = 48
+
+
+def tower_alarm_line(inbox_text, now):
+    """-> one Machines line, or None. "Tower silent N days, M waiting" when the newest [NCC-74656>NX-01] line in the inbox (open or ticked) is older
+    than TOWER_SILENT_HOURS and M open lines wait on the tower ([NX-01>NCC-74656] or "Waiting on tower"). 12 Dec 2026: the tower had said nothing for
+    days while 40+ lines waited on it, and the board showed only the lane that was blocked on it. With no tower line at all, the age is unknown and
+    the alarm stays quiet (an inbox that was just archived must not shout)."""
+    newest = None
+    waiting = 0
+    for line in (inbox_text or "").splitlines():
+        m = TOWER_STAMP.match(line)
+        if not m:
+            continue
+        if TOWER_IN.search(line):
+            try:
+                at = datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M").replace(tzinfo=now.tzinfo)
+            except ValueError:
+                continue
+            if newest is None or at > newest:
+                newest = at
+        if line.startswith("- [ ]") and TOWER_WAIT.search(line):
+            waiting += 1
+    if newest is None or not waiting:
+        return None
+    age = now - newest
+    if age.total_seconds() < TOWER_SILENT_HOURS * 3600:
+        return None
+    return f"- Tower silent {age.days} days, {waiting} waiting (newest [NCC-74656>NX-01] note {newest:%Y-%m-%d}; open lines waiting on it: grep 'Waiting on tower' hub-inbox.md)"
+
+
 # ---------------------------------------------------------------------------------------------
 # Deadlines (hub/deadlines.tsv; deadlines.py holds the reader, the tiers and the wake rules)
 
@@ -2015,7 +2049,7 @@ def main(argv=None):
                           git_log=git_log, tidy_text=tidy, budget=budget, now=now, report_hours=a.report_hours,
                           open_questions_text=open_questions_text, open_questions_error=open_questions_error, spend=spend, internship=internship, hours=hours, mail=mail, machine=machine, unanswered=unanswered,
                           drafts=None if a.roadmap_file else drafts_lines(now=now),
-                          coop_cards=coop_cards, machines=machine_lines(now),
+                          coop_cards=coop_cards, machines=machine_lines(now) + [l for l in [tower_alarm_line(inbox, now) if this_machine() in ("NX-01", "unknown") else None] if l],
                           rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)])
     page = render(secs, now, machine, a.cap)
     # Only the default-cap build, the one that writes the live page, is checked and can file an alert. A run with any other cap, raised or

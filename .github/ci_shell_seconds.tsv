@@ -1,0 +1,26 @@
+# Seconds each shell test took on a CI runner (issue 60). ci_test_coverage.py list shell --part I/N cuts the slices by these numbers: the slowest file goes
+# to the slice with the least time so far. Two tab-separated columns: seconds, path relative to global/.claude/scripts. A file not listed counts as 10 seconds.
+# Refresh from the "took Ns: FILE" lines of a green run when a file's time changes a lot; only files that took 15 seconds or more are listed.
+560	tests/test_lane_watch_reminders.sh
+552	tests/test_lane_recycle.sh
+287	tests/test_lane_tools_section.sh
+245	tests/test_lane_watch.sh
+180	tests/test_lane_watch_wakes.sh
+101	tests/test_lane_watch_quiet.sh
+80	tests/test_lane_timer.sh
+77	tests/test_lane_engines.sh
+63	tests/test_lane_tmux_size.sh
+50	tests/test_lane_watch_step_path.sh
+41	tests/test_openclaw_ask_watch.sh
+38	tests/test_lane_watch_step_secret.sh
+36	tests/test_lane_watch_oneread.sh
+36	tests/test_lane_watch_memhold.sh
+36	tests/test_docker_heavy_fifo.sh
+31	tests/test_lane_update.sh
+30	tests/test_docker_heavy_borrow.sh
+27	tests/test_lane_watch_layout.sh
+22	tests/test_lane_watch_music_card.sh
+21	tests/test_lane_add_dir.sh
+21	tests/test_docker_heavy_ollama.sh
+19	tests/test_lane_watch_docker.sh
+18	tests/test_lane_watch_deadlines.sh

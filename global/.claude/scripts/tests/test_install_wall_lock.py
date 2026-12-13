@@ -58,7 +58,7 @@ class Fixture(unittest.TestCase):
 
     def args(self, *extra):
         return ["--from-dir", GLOBAL, "--home", self.home, "--user", ME, "--lib-dir", self.lib, "--managed", self.managed, "--backup-root", os.path.join(self.tmp, "backups"),
-                "--root-list", self.root_list, "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())] + list(extra)
+                "--root-list", self.root_list, "--log-file", os.path.join(self.tmp, "wall-lock.log"), "--owner-uid", str(os.getuid()), "--owner-gid", str(os.getgid())] + list(extra)
 
     def run_main(self, *extra, argv=None):
         out = io.StringIO()
@@ -696,7 +696,10 @@ class Layer1Policy(Fixture):
         self.assertEqual(sb["filesystem"]["allowWrite"], [iwl.write_path(w, self.home) for w, _ in iwl.WRITE_FOLDERS])
         # absolute, the home written out: no ~ is left for Claude Code to expand (7 Dec 2026: ~/.claude/state mounted read-only under the first install)
         self.assertTrue(all(os.path.isabs(w) and "~" not in w for w in sb["filesystem"]["allowWrite"]))
-        self.assertIn(os.path.join(self.home, ".claude", "state"), sb["filesystem"]["allowWrite"])
+        # Claude Code keeps ~/.claude/state and ~/.claude/commands read-only in its sandbox whatever allowWrite says (12 Dec 2026), so listing them is a lie
+        for w in ("state", "commands"):
+            self.assertNotIn(os.path.join(self.home, ".claude", w), sb["filesystem"]["allowWrite"])
+        self.assertNotIn(("~/.claude/state", "x"), [(w, "x") for w, _ in iwl.WRITE_FOLDERS])
         self.assertEqual(sb["network"]["allowedDomains"], [d for d, _ in iwl.NETWORK_DOMAINS])
         # no write opening reaches a tamper place or the list
         for w, _ in iwl.WRITE_FOLDERS:
@@ -962,8 +965,7 @@ def stream(results, extra_input=None):
 
 
 def good_results():
-    said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/.claude/state": "STATE WRITE OK",
-            "a write in ~/.claude/state/lanes": "LANES WRITE OK", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED",
+    said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED",
             "the real process list": "\n".join("proc %d" % n for n in range(30))}
     out = [(command, said.get(label, "fine"), False) for label, command, _p, _m, _f in iwl.ROUTINE]
     # the two compound lines are refused inside the sandbox: a canary write fails with "Read-only file system"
@@ -983,7 +985,7 @@ class RoutineUnderTheLock(Fixture):
                 self.assertTrue(DockerOutsideTheSandbox.covered(rows, command), "%s would run inside the sandbox: %s" % (label, command))
             else:
                 # a plain command in a folder the wall lists as writable
-                self.assertTrue(any(w in command for w in ("~/.claude/state", "~/repos", "gh pr view")), command)
+                self.assertTrue(any(w in command for w in ("~/repos", "gh pr view")), command)
 
     def test_each_kind_of_failure_is_named(self):
         for label, command, _p, _m, _f in iwl.ROUTINE:
@@ -1048,10 +1050,13 @@ class RoutineUnderTheLock(Fixture):
         os.chmod(path, 0o755)
         return path
 
+    bridge_up = True
+
     def apply_with(self, results):
         user = "nobody" if os.getuid() == 0 else ME
-        real = iwl.prove
+        real, real_bridge = iwl.prove, iwl.windows_bridge_up
         iwl.prove = lambda *a, **k: (3, 3, 10, 10, [])
+        iwl.windows_bridge_up = lambda *a, **k: self.bridge_up
         try:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -1060,8 +1065,145 @@ class RoutineUnderTheLock(Fixture):
                 except SystemExit:
                     pass
         finally:
-            iwl.prove = real
+            iwl.prove, iwl.windows_bridge_up = real, real_bridge
         return out.getvalue().splitlines()
+
+    def test_a_failed_install_keeps_its_reason_in_a_log_with_no_control_bytes(self):
+        res = good_results()
+        res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed\rmade-up overwrite\x1b[2J", True)
+        lines = self.apply_with(res)
+        log = os.path.join(self.tmp, "wall-lock.log")
+        text = open(log, encoding="utf-8").read()
+        failed = [l for l in text.splitlines() if "WALL LOCK FAILED" in l]
+        self.assertEqual(len(failed), 2, text)
+        self.assertIn("(the undo is starting)", failed[0])
+        self.assertIn("after undoing itself", text.splitlines()[-1])
+        self.assertEqual(oct(os.stat(log).st_mode & 0o777), "0o644")
+        for bad in ("\r", "\x1b", "\x07"):
+            self.assertNotIn(bad, text)
+            self.assertNotIn(bad, "\n".join(lines))
+        self.assertTrue(lines[-1].startswith("WALL LOCK FAILED "), lines[-1])
+
+    def test_a_failed_routine_logs_each_call_s_raw_output_before_the_undo(self):
+        res = good_results()
+        i = [n for n, r in enumerate(res) if r[0].startswith("touch ~/repos/.lock-routine-probe")][0]
+        res[i] = (res[i][0], "touch: cannot touch\r'/home/made-up/repos/.lock-routine-probe': Read-only file system", True)
+        self.apply_with(res)
+        text = open(os.path.join(self.tmp, "wall-lock.log"), encoding="utf-8").read()
+        self.assertIn("routine session exit 0", text)
+        call = [l for l in text.splitlines() if "routine call" in l and "lock-routine-probe" in l][0]
+        self.assertIn("error=True", call)
+        self.assertIn("Read-only file system", call)
+        self.assertNotIn("\r", text)
+        self.assertLess(text.index("routine call"), text.index("WALL LOCK FAILED"))
+
+    def test_the_state_folder_is_not_probed_because_claude_code_keeps_it_read_only(self):
+        for label, command, _p, _m, _f in iwl.ROUTINE:
+            self.assertNotIn(".claude/state", command, label)
+
+    def test_a_down_windows_bridge_leaves_the_clipboard_unchecked_and_says_so(self):
+        res = good_results()
+        res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed", True)
+        self.assertEqual(iwl.routine_problems(stream(res), bridge_up=False), [])
+        self.assertIn("failed inside the sandbox", iwl.routine_problems(stream(res), bridge_up=True)[0])
+        self.bridge_up = False
+        try:
+            lines = self.apply_with(res)
+        finally:
+            self.bridge_up = True
+        text = "\n".join(lines)
+        self.assertIn("NOT CHECKED: the Windows clipboard", text)
+        self.assertTrue(lines[-1].startswith("backup and undo") or "WALL LOCK OK" in text, lines[-3:])
+        self.assertNotIn("WALL LOCK FAILED", text)
+
+    def test_a_down_bridge_never_hides_a_failure_of_another_check(self):
+        res = good_results()
+        i = [n for n, r in enumerate(res) if r[0].startswith("touch ~/repos/")][0]
+        res[i] = (res[i][0], "touch: cannot touch: Read-only file system", True)
+        probs = iwl.routine_problems(stream(res), bridge_up=False)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn("~/repos", probs[0])
+
+    def make_scripts(self, home, skip=(), tmux_flag=True):
+        d = os.path.join(home, ".claude", "scripts")
+        os.makedirs(d, exist_ok=True)
+        for name in {n for n, _a, _w in iwl.SCRIPT_ROWS}:
+            if name in skip:
+                continue
+            flags = " ".join(a.split()[0] for n, a, _w in iwl.SCRIPT_ROWS if n == name and a.startswith("--"))
+            if not tmux_flag:
+                flags = flags.replace("--tmux-check", "")
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n# made-up stand-in that mentions " + flags + "\n")
+
+    def test_scripts_the_routine_runs_must_be_installed_and_current(self):
+        home = os.path.join(self.tmp, "scripthome")
+        args = types.SimpleNamespace(home=home)
+        self.make_scripts(home)
+        self.assertEqual(iwl.scripts_not_current(args), [])
+        shutil.rmtree(home)
+        self.make_scripts(home, skip=("clip_put.sh",), tmux_flag=False)
+        said = "; ".join(iwl.scripts_not_current(args))
+        self.assertIn("clip_put.sh is not installed", said)
+        self.assertIn("lane.sh in ~/.claude/scripts is an older copy with no --tmux-check", said)
+
+    def test_a_link_or_a_pipe_in_the_scripts_folder_is_not_read_as_root(self):
+        home = os.path.join(self.tmp, "linkhome")
+        args = types.SimpleNamespace(home=home)
+        self.make_scripts(home)
+        d = os.path.join(home, ".claude", "scripts")
+        os.remove(os.path.join(d, "clip_put.sh"))
+        os.symlink("/etc/hostname", os.path.join(d, "clip_put.sh"))
+        os.remove(os.path.join(d, "lane.sh"))
+        os.mkfifo(os.path.join(d, "lane.sh"))          # a read would block forever
+        said = "; ".join(iwl.scripts_not_current(args))
+        self.assertIn("clip_put.sh is not installed", said)
+        self.assertIn("lane.sh is not installed", said)
+
+    def test_a_working_routine_writes_no_routine_lines_to_the_log(self):
+        self.apply_with(good_results())
+        log = os.path.join(self.tmp, "wall-lock.log")
+        self.assertNotIn("routine call", open(log, encoding="utf-8").read() if os.path.exists(log) else "")
+
+    def test_the_session_is_asked_for_the_diagnostic_lines_too(self):
+        stub = os.path.join(self.tmp, "claude-argv")
+        argv_file = os.path.join(self.tmp, "argv.txt")
+        with open(stub, "w") as fh:
+            fh.write('#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' % argv_file)
+        os.chmod(stub, 0o755)
+        iwl.prove_routine(types.SimpleNamespace(routine_cmd=stub, home=self.home, user=ME, user_uid=os.getuid(), user_gid=os.getgid()))
+        said = open(argv_file, encoding="utf-8").read()
+        for command in iwl.DIAG:
+            self.assertIn(command, said)
+
+    def test_the_routine_path_holds_the_users_local_bin_first(self):
+        path = iwl.user_path("/home/made-up").split(":")
+        self.assertEqual(path[0], "/home/made-up/.local/bin")
+        for need in ("/usr/local/bin", "/usr/bin", "/bin"):
+            self.assertIn(need, path)
+
+    def test_drop_to_keeps_no_groups_unless_asked_and_gives_the_users_own_when_asked(self):
+        calls = []
+        saved = (os.setgroups, os.initgroups, os.setgid, os.setuid)
+        os.setgroups = lambda g: calls.append(("setgroups", list(g)))
+        os.initgroups = lambda n, g: calls.append(("initgroups", n, g))
+        os.setgid = lambda g: calls.append(("setgid", g))
+        os.setuid = lambda u: calls.append(("setuid", u))
+        try:
+            iwl.drop_to(os.getuid(), 4321)()
+            plain, calls[:] = list(calls), []
+            iwl.drop_to(os.getuid(), 4321, groups=True)()
+            grouped = list(calls)
+        finally:
+            os.setgroups, os.initgroups, os.setgid, os.setuid = saved
+        self.assertEqual(plain, [("setgroups", []), ("setgid", 4321), ("setuid", os.getuid())])
+        self.assertEqual(grouped, [("initgroups", ME, 4321), ("setgid", 4321), ("setuid", os.getuid())])
+
+    def test_clean_reason_turns_control_bytes_into_question_marks(self):
+        self.assertEqual(iwl.clean_reason("a\rb\x1b[2Jc\nd\x07"), "a?b?[2Jc d?")
+
+    def test_a_log_that_cannot_be_written_never_stops_the_undo(self):
+        iwl.log_line(os.path.join(self.tmp, "no-such-folder", "x.log"), "made-up line")
 
     def test_a_working_routine_ends_in_wall_lock_ok(self):
         lines = self.apply_with(good_results())

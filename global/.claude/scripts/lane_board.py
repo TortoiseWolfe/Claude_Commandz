@@ -28,6 +28,7 @@ sys.path.insert(0, str(SCRIPTS))
 import hub_digest as hd  # noqa: E402
 import lane_board_console as console_load  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
+import lane_board_machines as machines  # noqa: E402
 import lane_brief as lb  # noqa: E402
 
 EASTERN = ZoneInfo("America/New_York")
@@ -152,6 +153,12 @@ def _line1_word(line):
     return lb.line1_reading(line or "")[0]
 
 
+def _page_word(line):
+    """The first capital word of line 1, the way board.js firstWord reads it. It knows PARKED, which lane_brief's state list does not."""
+    m = re.match(r"\s*([A-Z][A-Z-]*)", line or "")
+    return m.group(1) if m else ""
+
+
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
 
 
@@ -218,7 +225,7 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
     if state == "working":
         return "working"
     if state == "stopped":
-        return "idle" if line1_word in ("DONE", "QUEUE EMPTY") else "failed"
+        return "idle" if line1_word in ("DONE", "MERGED", "QUEUE EMPTY") else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):
@@ -243,6 +250,9 @@ def _ends_needs(line):
     if NEEDS_HEADING.match(line):
         return True
     return bool(re.match(r"\s*[*_`]*moved off his list\b", line, re.I))
+
+
+NEEDS_DONE = re.compile(r"[(\[]\s*done\b", re.I)
 
 
 def _need_entry(number, raw_text):
@@ -278,7 +288,8 @@ def _parse_needs(text):
         if current_number is not None:
             raw = " ".join(part for part in current_parts if part)
             item = _need_entry(current_number, raw)
-            if item["text"]:
+            # an item the hub has marked "(Done: ..." is finished and no longer his to act on (Jonathan, 12 Dec 2026)
+            if item["text"] and not NEEDS_DONE.match(item["text"]):
                 items.append(item)
         current_number, current_parts = None, []
 
@@ -476,6 +487,113 @@ def _unknown_lane(name, folder, now):
         "context_k": None, "recycle_k": None, "context_warning": False, "cards": sorted(cards),
         "folder": folder.name if folder else "", "draft_ids": [], "asks": "", "refs": [],
     }
+
+
+# ---------------------------------------------------------------- the headline counts, kept over time (12 Dec 2026, board-unstick)
+# Jonathan, 12 Dec: "I still want to see the total and to know it's going down". The page counts Blocked itself (board.js classify); this reads the same
+# rows the same way for the cases that make up the count, writes one row to history.tsv when a count changes, and hands the page yesterday's number and a
+# 14-day line. A BLOCKED report older than BLOCKED_DAYS is not in the Blocked count, but it is not hidden: it is counted as "older".
+HISTORY_KEEP_DAYS = 60
+HISTORY_LINE_DAYS = 14
+HISTORY_FIELDS = ("blocked", "older", "waiting", "failed", "parked")
+READY_DAYS = 3   # the page's own limit (board.js READY_DAYS) for a lane that waits on Jonathan
+
+
+def _age_days(row, now_ts):
+    t = row.get("stopped_since") if row.get("state") == "stopped" and row.get("stopped_since") else row.get("report_time")
+    return (now_ts - t) / 86400 if t else float("inf")
+
+
+def _next_data(path):
+    """next.json's per-lane facts (the last cycle's), which the page also uses to place a lane: an ended lane is idle, a READY lane the hub takes is Blocked."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8")).get("lanes", {})
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def headline_counts(lanes, now_ts, nxt=None):
+    """{blocked, older, waiting, failed, parked}: the board's headline numbers, read from the lane rows the way board.js places them. blocked is a BLOCKED
+    report (or a failed lane with a window) within BLOCKED_DAYS; older is a BLOCKED report past it; waiting is a lane waiting on Jonathan within READY_DAYS;
+    parked is a PARKED line 1, which is a pause and never part of blocked; failed is every lane in the failed group, as the headline says."""
+    counts = dict.fromkeys(HISTORY_FIELDS, 0)
+    nxt = nxt or {}
+    for row in lanes:
+        word = _page_word(row.get("report_line1"))
+        age = _age_days(row, now_ts)
+        if row.get("group") == "failed":
+            counts["failed"] += 1
+        if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or row.get("group") == "working" or (word == "WORKING" and row.get("live")):
+            continue
+        if word == "PARKED":
+            counts["parked"] += 1
+        elif word in ("DONE", "SUPERSEDED"):
+            continue
+        elif word == "BLOCKED":
+            counts["blocked" if age <= BLOCKED_DAYS else "older"] += 1
+        elif not row.get("report_line1") and row.get("state") != "stopped":
+            continue
+        elif row.get("group") == "failed":
+            if row.get("engine") not in lb.HEADLESS_ENGINES and row.get("state") not in ("stopped", "no window") and age <= BLOCKED_DAYS:
+                counts["blocked"] += 1
+        elif row.get("group") == "waiting" and age <= READY_DAYS:
+            counts["blocked" if (nxt.get(row.get("name")) or {}).get("who") == "the hub" else "waiting"] += 1
+    return counts
+
+
+def _history_rows(path):
+    rows = []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return rows
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 1 + len(HISTORY_FIELDS):
+            try:
+                rows.append((int(parts[0]), {k: int(v) for k, v in zip(HISTORY_FIELDS, parts[1:])}))
+            except ValueError:
+                continue
+    return rows
+
+
+def record_history(path, counts, now_ts):
+    """Append one row (epoch, then the five counts) when any count differs from the last row; drop rows older than HISTORY_KEEP_DAYS. -> all the rows."""
+    rows = _history_rows(path)
+    kept = [r for r in rows if now_ts - r[0] <= HISTORY_KEEP_DAYS * 86400]
+    changed = not rows or rows[-1][1] != counts
+    if changed:
+        kept.append((int(now_ts), dict(counts)))
+    if changed or len(kept) != len(rows):
+        _atomic_write(path, "".join("\t".join([str(t)] + [str(c[k]) for k in HISTORY_FIELDS]) + "\n" for t, c in kept))
+    return kept
+
+
+def trend_block(rows, counts, now_ts):
+    """The model's "trend": per count, now, yesterday (the last reading at least a day old; the first reading when the history is younger, with
+    "exact": false), the change, and HISTORY_LINE_DAYS end-of-day values for the line. Days with no row repeat the last reading."""
+    out = {}
+    day = 86400
+    for key in HISTORY_FIELDS:
+        base, exact = None, True
+        for t, c in rows:
+            if now_ts - t >= day:
+                base = (t, c[key])
+        if base is None and rows:
+            base, exact = (rows[0][0], rows[0][1][key]), False
+        line = []
+        for back in range(HISTORY_LINE_DAYS - 1, -1, -1):
+            cut = now_ts - back * day
+            value = None
+            for t, c in rows:
+                if t <= cut:
+                    value = c[key]
+            line.append(value if value is not None else (rows[0][1][key] if rows else counts[key]))
+        line[-1] = counts[key]
+        out[key] = {"now": counts[key], "yesterday": base[1] if base else counts[key], "since": base[0] if base else int(now_ts),
+                    "exact": exact, "delta": counts[key] - (base[1] if base else counts[key]), "line": line}
+    return out
 
 
 def lane_summary(lanes):
@@ -1184,7 +1302,9 @@ def _read_cache(path):
     return value if isinstance(value, dict) else {}
 
 
-def tick(out_dir=None, full=False, lane=None, now=None, force=False):
+def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote=False, remote_runner=None):
+    """read_remote is on only for the real command line (main) or a test that hands in remote_runner: a bare tick() never asks GitHub."""
+    read_remote = read_remote or remote_runner is not None
     if os.environ.get("LANE_BOARD_OFF") == "1":
         return 0
     now_ts = now_epoch(now)
@@ -1203,7 +1323,11 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
         if not full and not lane and not force and now_ts - float(cache.get("last_tick", 0)) < TICK_INTERVAL:
             return 0
         problems = []
-        lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
+        local_lanes = collect_lanes(now_ts, cache, full=full, lane=lane, problems=problems)
+        here = hd.this_machine()
+        remote = (machines.read_remote(now_ts, cache, problems, runner=remote_runner, full=full) if read_remote
+                  else machines.no_reading())
+        lanes = machines.merge_lanes(local_lanes, remote, here)
         gauges = collect_gauges(now_ts, cache, full=full, problems=problems, lanes=lanes)
         cards, _ = collect_cards(now_ts, lanes, cache, full=full, problems=problems)
         summary = lane_summary(lanes)
@@ -1211,9 +1335,11 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False):
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
                                            senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
         old_model = _load_json(model_path, {})
+        counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
+        history = record_history(target / "history.tsv", counts, now_ts)
         model = {"schema": SCHEMA, "built_at": now_ts, "checked_at": now_ts,
-                 "machine": hd.this_machine(), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
-                 "gauges": gauges, "cards": cards, "intake": intake_block, "problems": problems}
+                 "machine": here, "machines": machines.machine_rows(here, local_lanes, remote), "summary": summary, "lanes": lanes, "needs": collect_needs(lanes),
+                 "gauges": gauges, "cards": cards, "intake": intake_block, "trend": trend_block(history, counts, now_ts), "problems": problems}
         content_hash = _fingerprint({k: v for k, v in model.items() if k not in ("built_at", "checked_at")})
         if cache.get("model_hash") == content_hash and isinstance(old_model, dict):
             model["built_at"] = old_model.get("built_at", now_ts)
@@ -1264,11 +1390,20 @@ def main(argv=None):
     tick_parser.add_argument("--now", type=float)
     deck_parser = sub.add_parser("deck-refresh")
     deck_parser.add_argument("boards", nargs="*", type=int)
+    export_parser = sub.add_parser("export-lanes", help="print this machine's lanes as a lane list (the tower publishes it)")
+    export_parser.add_argument("--out")
     sub.add_parser("open")
     sub.add_parser("model")
     args = parser.parse_args(argv)
     if args.command == "tick":
-        return tick(args.out_dir, args.full, args.lane, args.now)
+        return tick(args.out_dir, args.full, args.lane, args.now, read_remote=True)
+    if args.command == "export-lanes":
+        text = machines.export_lanes(collect_lanes(now_epoch(None), {}, full=True), hd.this_machine(), now_epoch(None))
+        if args.out:
+            _atomic_write(Path(args.out).expanduser(), text)
+        else:
+            sys.stdout.write(text)
+        return 0
     if args.command == "deck-refresh":
         return deck_refresh(args.boards)
     if args.command == "open":

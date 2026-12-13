@@ -37,6 +37,8 @@
 #     keep-live, drop the build or revert (step_music_card_check; music_card_check.py holds the rule; the lane is sent back once per distinct line 1)
 #   - a watched lane's report.md line 1 starts BLOCKED and has no "Takes it: <who>" (blocked_owner_check; blocked_lanes.py check; the lane is sent back
 #     once per distinct line 1) (11 Dec 2026: "piling up 23 as blocked isn't progressed")
+#   - a BLOCKED lane's Re-check date has passed, or, with none, its report is 2 days old (check_blocked_recheck; blocked_lanes.py recheck-due; one wake line, code
+#     blocked-recheck, once per lane per date)
 #   - a watched lane's report.md line 1 says PARKED until <date> (parked_wake_check; the date goes into the hub's deadlines list through
 #     muse_poll_record.sh deadline add, so it wakes the hub)
 #   - a watched lane's report.md line 1 says the work is finished (DONE, QUEUE EMPTY) without "items N" and one proof line per item under
@@ -119,7 +121,7 @@
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
-# client-talk, note, check-passed, heartbeat, deadline, docker (other for a line the table does not know). A false wake is counted with
+# client-talk, note, check-passed, heartbeat, deadline, docker, blocked-recheck (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
 # A watcher parses what it reads: no child of it may send long output to a file (big_output.py reads this).
@@ -153,6 +155,7 @@ wake_code() {
     ask-open) echo ask-open ;;       ask-openclaw) echo ask-openclaw ;; budget) echo budget-reading ;;
     talk) echo client-talk ;;        note) echo note ;;               check) echo check-passed ;;
     heartbeat) echo heartbeat ;;     deadline) echo deadline ;;       docker) echo docker ;;
+    blocked-recheck) echo blocked-recheck ;;
     *) echo other ;;
   esac
 }
@@ -196,6 +199,7 @@ wake_classify() {
     "heartbeat: "*) kind=heartbeat ;;
     "deadline: "*) kind=deadline; re='^deadline: ([^ ]+) ' ;;
     "docker: "*) kind=docker ;;
+    "blocked re-check: "*) kind=blocked-recheck ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1782,10 +1786,28 @@ check_docker() {
   printf '%s\n' "$d"
   wake_exit
 }
+# A BLOCKED lane is looked at again on the date it named (12 Dec 2026, board-unstick; Jonathan: "I'm wondering what's the pattern to keep them from getting
+# stuck"). blocked_lanes.py recheck-due prints one "blocked re-check: ..." line for the BLOCKED lanes whose "Re-check: <date>" on line 1 has passed, or, with none
+# readable, whose report is two days old (and under 7), and marks each lane with that date so it is named once per date. The scan reads every lane folder, so it
+# runs at most every LANE_WATCH_RECHECK_SEC seconds (default 600). A missing or broken helper is silent: it never stops the poll.
+blocked_recheck_last=0
+check_blocked_recheck() {
+  local now d helper=${BLOCKED_RECHECK_PY:-$_lw_dir/blocked_lanes.py} every=${LANE_WATCH_RECHECK_SEC:-600}
+  [[ "$every" =~ ^[0-9]+$ ]] || every=600
+  now=$(date +%s)
+  [ $(( now - blocked_recheck_last )) -ge "$every" ] || return 0
+  blocked_recheck_last=$now
+  [ -f "$helper" ] || return 0
+  d=$(timeout 60 python3 -I "$helper" recheck-due 2>/dev/null | grep '^blocked re-check: ') || return 0
+  [ -n "$d" ] || return 0
+  printf '%s\n' "$d"
+  wake_exit
+}
 check_bridge
 check_calibrate
 check_deadlines
 check_docker
+check_blocked_recheck
 check_outbox
 check_undelivered
 check_open_questions
@@ -1809,6 +1831,7 @@ while :; do
   check_calibrate
   check_deadlines
   check_docker
+  check_blocked_recheck
   check_outbox
   check_undelivered
   check_open_questions

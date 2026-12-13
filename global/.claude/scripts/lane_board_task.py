@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Serve the lane board at http://localhost:8421 from a container, and keep it fresh with one Windows task, \\AFA\\LaneBoard.
 
-    lane_board_task.py build [FOLDER]   build the image lane-board:latest from the repo's lane-board folder (default ~/repos/Claude_Commandz/lane-board)
+    lane_board_task.py build [FOLDER]   build the image lane-board:latest from the repo's lane-board folder (default ~/repos/Claude_Commandz/lane-board;
+                                        when that checkout has no such folder, the folder as it is at the commit the scripts were last installed from,
+                                        archived out of git read-only into a temporary folder; the checkout itself is never touched)
     lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only
     lane_board_task.py refresh          run lane_board.py tick --full, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
@@ -13,10 +15,12 @@ Use when: installing, re-registering or checking the lane board page that opens 
 The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json every minute. The container is bound to 127.0.0.1 only and sees one
 folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
 """
+import io
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -48,8 +52,65 @@ def docker(*args, timeout=DOCKER_TIMEOUT):
     return subprocess.run(["timeout", str(timeout), os.environ.get("LANE_BOARD_DOCKER", "docker"), *args], capture_output=True, text=True, errors="replace")
 
 
+def repo_dir():
+    return home() / "repos" / "Claude_Commandz"
+
+
+def installed_ref():
+    """The commit the scripts were last installed from: install_scripts.py names each backup folder <date>-<commit>, so the newest
+    folder's last part is it. None when there is no such folder."""
+    root = home() / ".claude" / "state" / "scripts-install-backups"
+    try:
+        names = sorted(p.name for p in root.iterdir() if p.is_dir())
+    except OSError:
+        return None
+    for name in reversed(names):
+        tail = name.rsplit("-", 1)[-1]
+        if len(tail) >= 7 and all(c in "0123456789abcdef" for c in tail):
+            return tail
+    return None
+
+
+def archive_folder(dest, ref):
+    """Copy the lane-board folder as it is at REF out of the repo's git objects into DEST (read-only on the repo: the checkout, its branch
+    and its working files are never touched, so a main checkout on old history is no obstacle). Returns the folder, or None with a message."""
+    repo = repo_dir()
+    r = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", ref, "lane-board"], capture_output=True)
+    if r.returncode != 0:
+        print("lane_board_task: git archive %s lane-board in %s failed: %s" % (ref, repo, r.stderr.decode(errors="replace").strip()[-200:]),
+              file=sys.stderr)
+        return None
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
+        for m in tar.getmembers():
+            parts = Path(m.name).parts
+            if m.name.startswith("/") or ".." in parts or not (m.isfile() or m.isdir()) or parts[0] != "lane-board":
+                print("lane_board_task: refusing archive member %r" % m.name, file=sys.stderr)
+                return None
+        tar.extractall(dest, filter="data")
+    return Path(dest) / "lane-board"
+
+
 def build(folder=None):
-    folder = Path(folder) if folder else default_folder()
+    """Build the image. With no FOLDER: the repo checkout's lane-board folder when it has one; otherwise the folder as it is at the commit the
+    scripts were installed from (see installed_ref), archived out of git into a temporary folder that is removed afterwards."""
+    if folder:
+        return _build_from(Path(folder))
+    local = default_folder()
+    if (local / "Dockerfile").is_file():
+        return _build_from(local)
+    ref = installed_ref()
+    if not ref:
+        print("lane_board_task: no Dockerfile in %s and no install record to take the folder from" % local, file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="lane-board-build-") as tmp:
+        got = archive_folder(tmp, ref)
+        if got is None:
+            return 2
+        print("lane_board_task: no lane-board folder in %s; building from commit %s" % (repo_dir(), ref))
+        return _build_from(got)
+
+
+def _build_from(folder):
     if not (folder / "Dockerfile").is_file():
         print("lane_board_task: no Dockerfile in %s" % folder, file=sys.stderr)
         return 2

@@ -6,6 +6,15 @@ header{display:flex;align-items:baseline;gap:1rem;margin-bottom:.7rem}
 h1{font-size:1.5rem;margin:0}h1 span{color:var(--muted);font-weight:400;font-size:1rem;margin-left:.4rem}
 h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:.7rem 0 .4rem}
 #updated{margin-left:auto;color:var(--muted)}
+/* the machine strip under the title, and the tag on a lane that runs on the other machine */
+.machines{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .6rem}
+.machines[hidden]{display:none}
+.machine-chip{background:var(--panel);border:1px solid #343944;border-radius:.5rem;padding:.2rem .6rem;font-size:.85rem;color:var(--muted)}
+.machine-chip b{color:var(--text);margin-right:.2rem}
+.machine-chip.far{border-color:#4a6fa5}
+.machine-chip.old{border-style:dashed;color:#d7b25a}
+.mach{display:inline-block;background:#26364f;color:#bcd4f5;border-radius:.3rem;padding:0 .35rem;font-size:.72rem;font-weight:700;letter-spacing:.03em}
+.tile.far{border-left:3px solid #4a6fa5}
 /* the check-engine light: a red lamp flashing about 0.8 times a second (WCAG 2.3.1 allows 3), steady under reduced motion */
 @keyframes check-engine{0%{opacity:1}50%{opacity:.12}}
 .lamp i,.engine .bulb{display:inline-block;width:.85rem;height:.85rem;border-radius:50%;flex:none;background:#ff2a2f;box-shadow:0 0 .55rem .12rem #ff2a2fcc,inset 0 0 0 2px #ffb3b5}
@@ -23,12 +32,17 @@ h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--mut
 @media (prefers-reduced-motion:reduce){.lamp-lit i,.engine.lit .bulb{animation:none}}
 #stopped{background:var(--blocked);color:#fff;padding:.7rem 1rem;border-radius:.5rem;margin-bottom:.8rem;font-weight:700}
 #overview{display:grid;grid-template-columns:minmax(0,1fr);gap:.7rem}
-#counts{display:grid;grid-template-columns:1.5fr repeat(5,minmax(0,1fr));gap:.5rem}
-@media (max-width:600px){#counts{grid-template-columns:repeat(3,minmax(0,1fr))}body{padding:.7rem .7rem 1.2rem}}
-.count{all:unset;box-sizing:border-box;cursor:pointer;background:var(--panel);border:2px solid var(--c);border-radius:.7rem;padding:.55rem .8rem;display:flex;flex-direction:column;justify-content:center;min-height:72px}
+#counts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) 1.7fr repeat(3,minmax(0,1fr));gap:.4rem}   /* the seven tiles on one row; the Done tile (fourth) carries the long label */
+@media (max-width:900px){#counts{grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-flow:dense}#counts [data-key="c:done"]{grid-column:span 2}}   /* a phone or a narrow window: two rows, the wide Done tile taking two cells, no gaps */
+@media (max-width:600px){body{padding:.7rem .7rem 1.2rem}}
+.count{all:unset;box-sizing:border-box;cursor:pointer;background:var(--panel);border:2px solid var(--c);border-radius:.6rem;padding:.35rem .55rem;display:flex;flex-direction:column;justify-content:center;min-height:0}
 .count:focus-visible{outline:3px solid #fff}
-.count b{font-size:1.8rem;line-height:1;color:var(--c)}
-.count span{font-size:.82rem;color:var(--muted);margin-top:.2rem;text-wrap:balance}
+.count b{font-size:1.6rem;line-height:1;color:var(--c)}
+.count span{font-size:.76rem;line-height:1.2;color:var(--muted);margin-top:.15rem;text-wrap:balance}
+.count .trend{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-size:.72rem;line-height:1.2;color:var(--muted);margin-top:.2rem}
+.count .trend.down{color:#7ee2a8}
+.count .trend.up{color:#ffb3b6}
+.count .spark{flex:none}
 .count.alarm{background:var(--blocked);border-color:#ff8a8e;animation:pulse 2.4s ease-in-out infinite}
 .count.alarm b,.count.alarm span{color:#fff}
 @keyframes pulse{50%{box-shadow:0 0 0 5px #e5484d55}}

@@ -127,9 +127,9 @@ jobs:
           if [ "$SUITE_RESULT" != "success" ] || [ "$LEAK_RESULT" != "success" ]; then echo "::error::pytest suite ended as $SUITE_RESULT and pytest leak as $LEAK_RESULT; both must be success"; exit 1; fi
 
   # Issue 72: one job running every shell test in a row took 19 minutes 59 seconds of its 20-minute limit on main, so the next added test
-  # cancelled the job. The shell tests now run as three slices side by side, each on its own runner (so no two tests share a machine, the
+  # cancelled the job. The shell tests now run as four slices side by side (cut by each file's run time, .github/ci_shell_seconds.tsv, issue 60), each on its own runner (so no two tests share a machine, the
   # same as before), and the "shell" job below, the name the branch protection requires, passes only when every slice passed.
-  # The slice count is written twice here (the matrix list and the "/3" in the step); tests/test_ci_test_coverage.py fails if they disagree.
+  # The slice count is written twice here (the matrix list and the "/4" in the step); tests/test_ci_test_coverage.py fails if they disagree.
   shell-part:
     name: shell part ${{ matrix.part }}
     runs-on: ubuntu-latest
@@ -137,7 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2]
+        part: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -159,7 +159,7 @@ jobs:
           # The list comes from ci_test_coverage.py, the same rule the "shell" job checks, so a file cannot fall out of the glob.
           # Files in .github/ci_not_run.tsv (test_openclaw_uid_stage.sh needs the WSL distro) are left out of it, with the reason and issue printed by that job.
           # A bad slice makes the tool exit non-zero; without this check the loop below would read an empty list and the job would only fail on "no shell test ran".
-          python3 "$GITHUB_WORKSPACE/.github/scripts/ci_test_coverage.py" list shell --part "$PART/3" >"$RUNNER_TEMP/shell-part.txt"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/ci_test_coverage.py" list shell --part "$PART/4" >"$RUNNER_TEMP/shell-part.txt"
           while IFS= read -r t; do
             echo "::group::$t"
             began=$SECONDS

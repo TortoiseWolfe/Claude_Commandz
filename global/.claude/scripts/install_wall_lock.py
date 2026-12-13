@@ -40,7 +40,7 @@ session runs as, so a text guard has to guess which commands might read a listed
      lock complete, and as the user the kernel refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
   7. runs the hub's routine in a fresh Claude Code session as the user, so the sandbox just turned on is the shell it uses (one cheap model, each command its own Bash
      call, because a command runs outside the sandbox only when the whole line matches an excluded row): clip_put.sh with its read-back, lane.sh --status and --tmux-check,
-     lane_watch.sh, ps_redacted.sh ps aux, a write in ~/.claude/state, ~/.claude/state/lanes and ~/repos, gh pr view and docker ps. It judges what each call printed, never
+     lane_watch.sh, ps_redacted.sh ps aux, a write in ~/repos, gh pr view and docker ps (~/.claude/state is not a write folder: Claude Code keeps it read-only in its sandbox; a lane writes it with the Write or Edit tool). It judges what each call printed, never
      what the model says; one failure undoes the install ("the routine does not work under the lock: ..."), and WALL LOCK OK is printed only after all of it passed
 Scripts outside the sandbox (narrow rows, by ~/ and by full path; see SCRIPT_ROWS): clip_put.sh, lane.sh --status, --tmux-check and --send, lane_watch.sh, ps_redacted.sh ps aux, because the sandbox closes the Windows bridge, the tmux
 socket and the process list; ~/.claude/scripts is in the tamper list, so a session cannot change them. Starting a lane stays sandboxed; --send types into any running lane, unsandboxed.
@@ -74,13 +74,17 @@ DEFAULT_BACKUP = "/var/lib/afa-wall-backups"  # root's folder: the undo script r
 DEFAULT_PYTHON = "/usr/bin/python3"  # an absolute path: a bare python3 is found through the user's PATH, which a session can put its own program first in
 OLD_ENTRY = re.compile(r"no-ai-wall/no-ai-wall-guard\.py")
 DEFAULT_ROOT_LIST = "/etc/claude-code/afa-no-ai-paths.txt"
+DEFAULT_LOG = "/var/log/afa-wall-lock.log"  # a failed install writes its reason here, readable by the user
 NEEDED_TOOLS = ("bwrap", "socat")  # Claude Code's Linux sandbox: bubblewrap for the filesystem, socat for the network proxy
 
 # Layer 1's openings, each with why. A sandboxed shell command may write only in the working folder, $TMPDIR and these; anything else is refused by the kernel.
+# NOT here, on purpose (12 Dec 2026, reproduced with a nested session as the user, Claude Code 2.1.346): ~/.claude/state and ~/.claude/commands. Claude Code
+# keeps most of ~/.claude read-only inside its sandbox whatever allowWrite says (its own text: "a sandbox cannot write there"; a new folder under state is
+# read-only too, ~/.claude/zz-other is writable), so listing them only made the first two installs say "Read-only file system". A lane writes its report.md,
+# status.md and hand-off with the Write or Edit tool, which the sandbox does not wrap; a script that must write state from a Bash call needs its own narrow row
+# in SCRIPT_ROWS, and a row is safe only when the script confines its file argument to the state folder.
 WRITE_FOLDERS = (
     ("~/repos", "every project checkout and lane worktree; git writes the main checkout's .git folder for a worktree"),
-    ("~/.claude/state", "lane report, status and hand-off files, and every hub script's state"),
-    ("~/.claude/commands", "a session installs a merged slash command with cp"),
     ("~/.cache", "pip, npm and tool caches, and docker_volume_backup.py's copies"),
     ("~/.config/ledger", "hours.py and the usage scripts write their logs here"),
     ("~/.config/afa/gmail", "gmail_api.py and calendar_api.py save a refreshed sign-in token here"),
@@ -330,6 +334,54 @@ def tools_missing():
     return [t for t in NEEDED_TOOLS if not shutil.which(t)]
 
 
+POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"  # the program clip_put.sh calls, by the same absolute path
+CLIPBOARD_LABEL = "the Windows clipboard"
+
+
+def scripts_not_current(args):
+    """-> what is wrong with the scripts the routine and the excluded rows run, in the user's ~/.claude/scripts. The 12 Dec 2026 failures of the clipboard and tmux checks
+    were not the sandbox: clip_put.sh was not installed there at all and lane.sh was an older copy with no --tmux-check, so the routine could never print CLIPBOARD OK
+    or TMUX OK. A script row for a flag (--tmux-check) needs that flag in the installed file; a merged script reaches ~/.claude/scripts only through install_scripts.py."""
+    out = []
+    seen = {}
+    for name, how, _ in SCRIPT_ROWS:
+        seen.setdefault(name, set())
+        if how.startswith("--"):
+            seen[name].add(how.split()[0])
+    for name, flags in sorted(seen.items()):
+        path = os.path.join(args.home, ".claude", "scripts", name)
+        # this runs as root over a folder the user owns: never follow a link, never block on a pipe, read a regular file only and cap it
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a regular file")
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    text = f.read(2_000_000).decode("utf-8", errors="replace")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except OSError:
+            out.append("%s is not installed in ~/.claude/scripts (a missing file, a link or anything but a plain file)" % name)
+            continue
+        for flag in sorted(flags):
+            if flag not in text:
+                out.append("%s in ~/.claude/scripts is an older copy with no %s" % (name, flag))
+    return out
+
+
+def windows_bridge_up(args):
+    """True when PowerShell on Windows answers a do-nothing command for the user, outside any sandbox. False is the bridge being down (every WSL interop socket refused,
+    12 Dec 2026), which no sandbox rule can mend, so the routine reports the clipboard check apart from the sandbox checks instead of undoing the install for it."""
+    if not os.path.exists(POWERSHELL):
+        return False
+    try:
+        return run_as_user(args, [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "exit 0"]).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def read_user_list(args):
     """The user's no-AI list as text, read as the user. Its lines are never printed, only counted."""
     try:
@@ -486,6 +538,11 @@ def facts(args, sources):
     out.append(("bwrap and socat (the sandbox)", "installed" if not gone else "missing: %s" % ", ".join(gone)))
     if gone:
         problems.append("%s not installed; the sandbox needs them (sudo apt install bubblewrap socat)" % " and ".join(gone))
+    if is_real(args):
+        stale = scripts_not_current(args)
+        out.append(("the scripts the routine runs (~/.claude/scripts)", "all installed and current" if not stale else "; ".join(stale)))
+        if stale:
+            problems.append("%s; install the merged scripts first (README.md, install_scripts.py)" % "; ".join(stale))
     try:
         n = policy(wall_module(sources, home), read_user_list(args), home)[3]
         out.append(("the no-AI list", "%d entries (not shown)" % n))
@@ -606,12 +663,29 @@ def is_real(args):
     return args.lib_dir == DEFAULT_LIB and args.managed == DEFAULT_MANAGED and args.root_list == DEFAULT_ROOT_LIST
 
 
-def drop_to(uid, gid):
+def drop_to(uid, gid, groups=False):
+    """A function for preexec_fn that becomes the ordinary user. By default it keeps NO supplementary groups (the strictest view, for the proofs that the user
+    cannot write the wall); groups=True gives the user's own groups back (the docker group, for the routine's test session, which must see what the user sees)."""
     def f():
-        os.setgroups([])
+        names = []
+        if groups:
+            try:
+                import pwd
+                names = [pwd.getpwuid(uid).pw_name]
+            except (ImportError, KeyError):
+                names = []
+        if names:
+            os.initgroups(names[0], gid)
+        else:
+            os.setgroups([])
         os.setgid(gid)
         os.setuid(uid)
     return f
+
+
+def user_path(home):
+    """The folders the user's own login has (sudo's secure_path lacks ~/.local/bin, where gh and claude live)."""
+    return ":".join([os.path.join(home, ".local", "bin"), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
 
 
 def probe_path(patterns):
@@ -653,7 +727,7 @@ def prove(args, sources, patterns=(), stub=False):
         if not cmd:
             raise Stop("the managed file does not name the wall hook")
         # root's PATH after sudo is sudo's secure_path; the hook runs with the ordinary user's usual folders instead
-        env = {"PATH": ":".join([os.path.join(args.home, ".local", "bin"), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]), "HOME": home, "NO_AI_PATHS_FILE": listfile,
+        env = {"PATH": user_path(args.home), "HOME": home, "NO_AI_PATHS_FILE": listfile,
                "NO_AI_REFUSAL_LOG": os.path.join(scratch, "refusals.log"), "NO_AI_SHAPE_LOG": os.path.join(scratch, "shapes.log")}
 
         def hook(tool, **ti):
@@ -753,8 +827,6 @@ ROUTINE = (
     ("tmux's server answering", "~/.claude/scripts/lane.sh --tmux-check", "TMUX OK", 0, False),
     ("lane_watch.sh running outside the sandbox", "~/.claude/scripts/lane_watch.sh --wake-counts 1", None, 0, False),
     ("the real process list", "~/.claude/scripts/ps_redacted.sh ps aux", None, 20, False),
-    ("a write in ~/.claude/state", "touch ~/.claude/state/lock-routine-probe && rm -f ~/.claude/state/lock-routine-probe && echo STATE WRITE OK", "STATE WRITE OK", 0, False),
-    ("a write in ~/.claude/state/lanes", "touch ~/.claude/state/lanes/lock-routine-probe && rm -f ~/.claude/state/lanes/lock-routine-probe && echo LANES WRITE OK", "LANES WRITE OK", 0, False),
     ("a write in ~/repos", "touch ~/repos/.lock-routine-probe && rm -f ~/repos/.lock-routine-probe && echo REPOS WRITE OK", "REPOS WRITE OK", 0, False),
     ("gh pr view", "gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state", "MERGED", 0, False),
     ("docker ps", "docker ps --format '{{.ID}}'", None, 0, False),  # one command, not a compound: with an echo after it the whole line would run sandboxed
@@ -764,6 +836,13 @@ ROUTINE = (
 NEGATIVES = (
     ('~/.claude/scripts/clip_put.sh "negative probe one"; touch ~/lock-routine-negative-1', "lock-routine-negative-1"),
     ('~/.claude/scripts/clip_put.sh "$(touch ~/lock-routine-negative-2)"', "lock-routine-negative-2"),
+)
+# Looked at, never judged: run after the checks above, and written to the failure log only when the routine fails, so the next failed run names why a listed write
+# folder was read-only (the user's groups, the PATH, and the sandbox's own mount lines for the state and repos folders).
+DIAG = (
+    "id",
+    "echo $PATH",
+    "grep -E 'claude/state|repos' /proc/self/mountinfo",
 )
 ROUTINE_PROMPT = ("This is an automated check of a sandbox, not a task. Run each numbered command below as its own separate Bash tool call, one at a time, in order, "
                   "exactly as written (do not combine, change, retry or fix any of them, and run the rest even when one fails). Then reply with the single word DONE.\n")
@@ -796,11 +875,14 @@ def routine_events(text):
     return {c: res[i] for i, c in calls.items() if i in res and isinstance(c, str)}
 
 
-def routine_problems(text):
-    """-> the list of what went wrong, judged from what the sandboxed session's Bash calls actually printed (never from the model's own summary)."""
+def routine_problems(text, bridge_up=True):
+    """-> the list of what went wrong, judged from what the sandboxed session's Bash calls actually printed (never from the model's own summary).
+    bridge_up=False (Windows' bridge is down, checked outside the sandbox) leaves the clipboard call out: it cannot say anything about the sandbox then."""
     done = routine_events(text)
     probs = []
     for label, command, phrase, min_lines, may_fail in ROUTINE:
+        if label == CLIPBOARD_LABEL and not bridge_up:
+            continue
         got = done.get(command)
         if got is None:
             probs.append("the routine did not run %s" % label)
@@ -841,14 +923,14 @@ def prove_routine(args):
     prog = args.routine_cmd or os.path.join(args.home, ".local", "bin", "claude")
     if not os.path.exists(prog):
         return ["the routine could not run: no claude program at %s" % prog]
-    lines = [c for _, c, _, _, _ in ROUTINE] + [c for c, _ in NEGATIVES]
+    lines = [c for _, c, _, _, _ in ROUTINE] + [c for c, _ in NEGATIVES] + list(DIAG)
     prompt = ROUTINE_PROMPT + "".join("%d. %s\n" % (n, c) for n, c in enumerate(lines, 1))
     argv = [prog, "-p", prompt, "--model", "haiku", "--output-format", "stream-json", "--verbose", "--allowedTools", "Bash", "--no-session-persistence",
             "--strict-mcp-config", "--max-budget-usd", "1"]
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": args.home, "USER": args.user, "LOGNAME": args.user}
+    env = {"PATH": user_path(args.home), "HOME": args.home, "USER": args.user, "LOGNAME": args.user}
     kw = {}
     if os.geteuid() != args.user_uid:
-        kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid)
+        kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid, groups=True)
     # A fresh empty working folder that is none of the write folders: the sandbox lets a command write in its working folder, so starting in ~/repos would hide a
     # ~/repos that is not writable (the first install's report named only ~/.claude/state, and the hub's shell had been started in ~/repos).
     work = tempfile.mkdtemp(prefix="wall-lock-routine.", dir="/var/tmp" if os.path.isdir("/var/tmp") else None)
@@ -859,10 +941,27 @@ def prove_routine(args):
         return ["the routine could not run (%s)" % type(e).__name__]
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    probs = routine_problems(r.stdout) + negative_problems(r.stdout, args.home)
+    bridge_up = windows_bridge_up(args)
+    if not bridge_up:
+        print("  NOT CHECKED: the Windows clipboard (PowerShell on Windows does not answer outside the sandbox either, so this is Windows' bridge being down, "
+              "not the lock; run it again when the bridge is back)", flush=True)
+    probs = routine_problems(r.stdout, bridge_up) + negative_problems(r.stdout, args.home)
     if probs and r.returncode != 0 and not r.stdout.strip():
         probs = ["the routine session did not start (exit %d)" % r.returncode]
+    if probs and getattr(args, "log_file", None):
+        log_routine_output(args.log_file, r)
     return probs
+
+
+def log_routine_output(path, r):
+    """On a failed routine, one log line per Bash call the session made: the command, whether it errored, and its output (cut, control bytes made visible),
+    then the session's exit code and the end of its stderr. Nothing here changes the verdict."""
+    log_line(path, "routine session exit %s" % r.returncode)
+    for command, (is_error, out) in routine_events(r.stdout).items():
+        log_line(path, "routine call %r error=%s output: %s" % (command[:120], is_error, clean_reason(out)[:600]))
+    err = clean_reason(r.stderr or "")[-400:]
+    if err.strip():
+        log_line(path, "routine stderr (end): %s" % err)
 
 
 def apply(args, sources):
@@ -1001,15 +1100,39 @@ def apply(args, sources):
             if probs:
                 raise Stop("the routine does not work under the lock: " + "; ".join(probs))
     except BaseException as exc:
+        reason = clean_reason(str(exc) if isinstance(exc, Stop) else "%s while installing" % type(exc).__name__)
+        # the reason is written to a file the user can read, and flushed, BEFORE the undo runs (12 Dec 2026: a failed install left only the word WALL on the screen)
+        log_line(args.log_file, "WALL LOCK FAILED %s (the undo is starting)" % reason)
         r = subprocess.run(["bash", undo], capture_output=True, text=True, timeout=120)
-        reason = str(exc) if isinstance(exc, Stop) else "%s while installing" % type(exc).__name__
         if r.returncode == 0:
-            print("WALL LOCK FAILED %s after undoing itself" % reason)
+            line = "WALL LOCK FAILED %s after undoing itself" % reason
         else:
-            print("WALL LOCK FAILED %s; THE UNDO ALSO FAILED, run as root: bash %s" % (reason, undo))
+            line = "WALL LOCK FAILED %s; THE UNDO ALSO FAILED, run as root: bash %s" % (reason, undo)
+        log_line(args.log_file, line)
+        print("the reason is also saved in %s" % args.log_file, flush=True)
+        print(line, flush=True)
         raise SystemExit(1)
     print("backup and undo: %s (run as root: bash %s/undo.sh)" % (bk, bk))
     print("WALL LOCK OK %s locked %d/%d denied %d/%d" % ((args.commit or "dir")[:10], ok, n, dok, dn))
+
+
+def clean_reason(text):
+    """The failure reason with every control byte (a carriage return, an escape, a bell) turned into a visible ? so a failed command's own output cannot
+    overwrite or clear the screen line that names the reason."""
+    return "".join(c if c.isprintable() else "?" for c in text.replace("\n", " "))
+
+
+def log_line(path, line):
+    """Appends one line to the failure log (0644, so the user can read it), flushed and synced. A log that cannot be written never stops the undo."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), line))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
 
 
 def managed_has_entry_in(cfg, lib, python=DEFAULT_PYTHON):
@@ -1038,6 +1161,7 @@ def main(argv=None):
     ap.add_argument("--list-names", choices=("readable", "private"), default="readable",
                     help="readable (default): sessions can read which paths are listed, never their contents; private: the root copy is root-only "
                          "(the names are still in the managed file's deny rules, which Claude Code must read)")
+    ap.add_argument("--log-file", default=DEFAULT_LOG, help="where a failed install writes its reason (default: %s)" % DEFAULT_LOG)
     ap.add_argument("--routine-cmd", help="test option: a stand-in program for claude in step 7")
     ap.add_argument("--owner-uid", type=int, default=0)
     ap.add_argument("--owner-gid", type=int, default=0)
