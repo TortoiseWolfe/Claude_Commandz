@@ -1727,7 +1727,11 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         return False
 
     def inside(path, below=False):  # the folder, below it, or one of its parents (a find, grep -r, cp -r or tar of a parent walks into it); below: not the parents
-        real = os.path.realpath(os.path.expanduser(gmail_norm(path)))
+        expanded = os.path.expanduser(gmail_norm(path))
+        try:
+            real = os.path.realpath(expanded)
+        except OSError:  # a glob over /proc names /proc/<pid>/cwd of a process that ended before the lookup: python 3.12.16 raises instead of returning the path (a flaky crash of the hook)
+            real = os.path.abspath(expanded)  # the path as written, still judged against the folder
         return real == folder or (real in parents and not (strict or below)) or real.startswith(folder + os.sep)
 
     def from_bases(word, below=False):  # a relative word (and the same without its leading ../ parts) tried from every folder the shell may stand in
@@ -4963,11 +4967,118 @@ PYTHON_PLAIN_FLAGS = {"-I", "-S", "-B", "-u", "-E", "-s", "-O", "-OO", "-q", "-b
 _PY_SAFE_MODULES = {"re", "json", "sys", "math", "collections", "itertools", "functools", "datetime", "string", "textwrap", "csv", "pathlib", "glob", "hashlib",
                     "base64", "time", "typing", "statistics", "operator", "fnmatch", "difflib", "html", "urllib.parse", "unicodedata", "os", "os.path"}
 _PY_OS_ATTRS = r"(?:path|environ|getcwd|listdir|sep|walk|stat|getenv|linesep|scandir|fspath|name|cpu_count)"
-_PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|delattr|globals|locals|vars|breakpoint|modules|system|popen|spawn\w*|fork\w*|posix_spawn|startfile|kill|"
-                              r"load\w*|import_module|open_code|memoryview|ctypes|subprocess|pty|runpy|importlib)\b")
+_PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|delattr|globals|locals|vars|breakpoint|modules|system|popen|spawn\w*|fork\w*|posix_spawn\w*|startfile|kill|sys\s*\.\s*(?:path|meta_path|path_hooks|path_importer_cache)|"
+                              r"load\w*|import_module|open_code|memoryview|ctypes|subprocess|pty|runpy|importlib)\b|(?<=\.)(?:os|builtins|sys|subprocess|tempfile)\b")
 
 
-def _python_program_starts_nothing(prog):
+# 12 Dec 2026, lca-unity-pkg (refusal r37): the arithmetic read of the wide glob-option check blanks a python -c program with or without -I, and lets a program import these two
+# picture and number libraries too. That read only decides whether bash could take the program's text for arithmetic (s=a/2400 then int(1780*s)); it never lets a call through
+# that another check refuses, and a module that sits in the working folder runs its own code, never this call's text.
+_PY_ARITH_MODULES = {"PIL.Image", "numpy"}   # (never bare PIL: after a .show() it holds PIL.ImageShow, which runs a command; "from PIL import" takes the name Image only, below)
+# Blind review of 175: Pillow's ImageShow.Viewer.get_command is passed to os.system, numpy has f2py, distutils, testing and ctypeslib, so in the arithmetic read these words
+# are never blanked; and without -I the working folder is on the module path, so a program that can write a file (open, pathlib, a .py name) could plant the module it imports next.
+_PY_ARITH_DENIED = re.compile(r"\w*show\w*|\b(?:ImageShow|Viewer|register\w*|class|def|lambda|f2py|distutils|testing|ctypeslib|lib)\b")
+_PY_UNISOLATED_DENIED = re.compile(r"(?<![\w.])open\b|\b(?:pathlib|Path|write\w*|mkdir\w*|makedirs|touch|rename|replace|symlink|link|unlink|remove|rmtree|copy\w*|move|format|savetxt|tofile|dump\w*|memmap|fromfile)\b|\.py\b")
+# (numpy's text writers savetxt, tofile, dump* and memmap can write a line of python into numpy.py; PIL's save writes picture bytes, never python, so save stays allowed.)
+# Security review of 175 (second round): this list is read over the WHOLE text, not only over the program of the python that lacks -I, so another python in the text (with -I, which may
+# open and write) counts too; a program that builds the name "py" from pieces needs a writer word from this list to write at all.
+_OTHER_WRITERS = re.compile(r"\b(?:perl|ruby|node|nodejs|php|lua|tclsh|awk|gawk|mawk|xargs|find|eval|exec|expect|dd)\b|\bsed\b[^\n]*\bw[ \t]*[\w./~]")  # other programs that can write a file
+# A shell text that writes a file (a redirect to anything but /dev/null, tee, cp, mv ...) can plant numpy.py or PIL.py beside a python that has no -I: that python is not blanked.
+_SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&\s*(?:\d+|-)(?=[\s;&|)]|$)|\s*/dev/null(?=[\s;&|)]|$))|<>")  # (>&FILE is a redirect of both streams to FILE: only >&2, >&- and >/dev/null are let through)
+# Third blind review of 175 (B1): a deny list of writers (sort -o, tee, cp ...) cannot name every program that can write a file (sort --output=, uniq - FILE, shuf -o, csplit, ed, git switch ...),
+# so for a python without -I every command word of the text must be on this short read-only list, read with the quoted words (the python programs included) taken out.
+_PLAIN_COMMANDS = {"cd", "echo", "printf", "grep", "egrep", "fgrep", "ls", "cat", "head", "tail", "wc", "pwd", "true", "false", "test", "[", "date", "basename", "dirname", "tr", "cut", "sleep",
+                   "python", "python3", "exit", "return"}  # (no export, set, unset or read: each can set a variable by a name built from pieces)
+_SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until", "in", "!", "{", "}", "time"}
+
+
+def _text_may_write_file(cmd):
+    """True unless the text shows no way to write a file: no redirect but >&2, >&- and >/dev/null, and every command word on _PLAIN_COMMANDS. Quoted words are taken out first
+    (a quote that cannot be read with certainty, a backslash outside a quote or a backtick counts as a write: the reading is cautious)."""
+    # A command substitution anywhere in the text, even inside single quotes, counts: a builtin such as printf -v, read, unset or test -v evaluates an array subscript in
+    # its argument ('a[$(tee numpy.py)]') and runs it. (Security review of the commit: a single-quoted word is not always text.)
+    if re.search(r"""\$\(|`|[<>]\(|\$\[|\$\{""", cmd) or re.search(r"""\$['"]""", cmd):
+        return True
+    text = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""", "0", cmd)
+    if re.search(r"""['"\\`]""", text) or _SHELL_WRITES_FILE.search(text):
+        return True
+    bare = re.sub(r"""['"\\]""", "", cmd)  # the words as bash hands them on, quotes and backslashes gone (PY"THON"PATH, P\YTHONPATH)
+    if "PYTHON" in bare or re.search(r"(?<![\w.])printf\b[^;&|\n]*\s-v", bare):
+        return True  # PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, PYTHONUSERBASE put another folder or a start-up file on the python's path; printf -v sets a variable by a name built from pieces
+    text = re.sub(r"\d*>&(?:\d+|-)(?=[\s;&|)]|$)", " ", text)  # a redirect of one stream to another (2>&1, >&2, >&-) is no command separator: its & must not start a word "2"
+    for seg in re.split(r"[;&|\n(){}]", text):
+        words = seg.split()
+        while words and (words[0] in _SHELL_KEYWORDS or re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0])):
+            words.pop(0)
+        if words and re.fullmatch(r"python3?(?:\.\d+)?", words[0]):
+            # a python is plain only as flags then -c and a quoted program (taken out as 0); -m, a script path or anything else can run a file
+            if not re.fullmatch(r"(?:-[IBEsSuO]+ )*-c 0(?: .*)?", " ".join(words[1:])):
+                return True
+        elif words and words[0] not in _PLAIN_COMMANDS:
+            return True
+    return False
+
+
+def _a_python_program_is_not_plain(cmd):
+    """Fourth blind review of 175: any python -c program in the text that is not read by the allow lists below may write a file (io.open, codecs.open, print(file=...), tarfile ...;
+    a deny list of writer words cannot close that), so a python without -I in the same text is not blanked."""
+    for m in re.finditer(r"""(?<![\w.])python[0-9.]*\b(?:[ \t]+-[A-Za-z]+)*[ \t]+-c[ \t]*('[^']*'|"(?:[^"\\]|\\.)*")""", cmd):
+        prog = m.group(1)[1:-1]
+        if m.group(1)[0] == '"' and re.search(r"[$`\\]", prog):
+            return True  # bash puts $NAME, a substitution and a backslash escape in before python reads a double-quoted program (print=$M$N with M=op N=en is open(): fifth blind review of 175)
+        if not _python_new_surface_is_plain(prog):
+            return True
+    return False
+
+
+# Second blind review of 175: a word list cannot close every route out of a program that imports PIL or numpy (Image.os.posix_spawnp, Image.builtins.open, Image._show,
+# sys.path.insert, a writer built from pieces). The new surface (a python without -I, or any program that imports PIL or numpy) is therefore read by an ALLOW list: only these
+# imports, only these attribute names after a dot, only these bare calls, plain strings, and no call of a call. Anything else is read as shell text, as before 175.
+_PY_NEW_IMPORTS = {"numpy", "math", "PIL.Image"}
+_PY_NEW_CALLS = {"int", "float", "len", "range", "print", "min", "max", "abs", "round", "sum", "str", "list", "tuple", "enumerate", "zip", "sorted", "bool", "divmod", "pow"}
+_PY_NEW_ATTRS = set((
+    "open convert size crop resize save thumbnail rotate transpose filter paste getbbox width height mode LANCZOS BICUBIC BILINEAR NEAREST BOX HAMMING new split merge point "
+    "getpixel putpixel shape zeros ones array asarray dtype uint8 uint16 float32 float64 int32 int64 mean min max sum astype reshape arange linspace clip floor ceil sqrt abs "
+    "argmax argmin flatten tolist append join items keys values strip pi cos sin tan atan2 hypot radians degrees isclose log exp").split())
+
+
+def _python_new_surface_is_plain(prog):
+    """True when the program of the arithmetic read uses only the allow lists above. Used for a python without -I and for any program that mentions PIL or numpy."""
+    if re.search(r"""(?<![\w.])[A-Za-z]{1,2}['"]|'{3}|"{3}|\\\n""", prog):
+        return False  # a prefixed string (an f-string runs code inside its braces), a triple-quoted string, a continued line
+    text = re.sub(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\"""", "0", prog)  # (a string becomes a number: its text is never read as code)
+    text = re.sub(r"#[^\n]*", "", text)
+    if re.search(r"""['"]""", text):
+        return False  # a quote left over: not read with certainty
+    # third blind review of 175 (N2): an import or from anywhere in the text counts (if 1: import json), not only at the start of a statement; the from-statements are read first
+    # and taken out, so the import word inside "from PIL import Image" is not read twice.
+    for m in re.finditer(r"(?<![\w.])from\b([^\n;]*)", text):
+        if not re.fullmatch(r"PIL\s+import\s+Image(?:\s+as\s+\w+)?", m.group(1).strip()):
+            return False
+    text = re.sub(r"(?<![\w.])from\b[^\n;]*", "", text)
+    for m in re.finditer(r"(?<![\w.])import\b([^\n;]*)", text):
+        for part in m.group(1).strip().split(","):
+            if re.split(r"\s+as\s+", part.strip())[0] not in _PY_NEW_IMPORTS:
+                return False
+    body = re.sub(r"(?<![\w.])import\b[^\n;]*", "", text)
+    # third blind review of 175 (N1): a bare allowed call name is only ever called; `print = help`, `for print in [open]`, `key=help` could rebind it to a call that is not on the list
+    for name in _PY_NEW_CALLS:
+        if re.search(r"(?<![\w.])" + name + r"\b(?!\s*\()", body):
+            return False
+    if re.search(r"(?<![\w.])(?:help|exit|quit|input|copyright|credits|license)\b", body):
+        return False  # builtins that can start a pager or read the terminal, even when only named
+    if re.search(r"[\)\]]\s*\(", body):
+        return False  # a call of a call (f(x)(y), a[0](y))
+    for m in re.finditer(r"\.\s*([A-Za-z_]\w*)", body):
+        if m.group(1) not in _PY_NEW_ATTRS:
+            return False
+    for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", body):
+        if m.group(1) not in _PY_NEW_CALLS and not re.match(r"(?:if|elif|while|for|in|and|or|not|return|assert|lambda)$", m.group(1)):
+            return False  # a call of a bare name that is not a plain builtin (a name assigned a function, help(), exit())
+    return True
+
+
+def _python_program_starts_nothing(prog, arith=False, isolated=True):
     """True when a python -c program cannot start a child process or run code it builds: every import (import a, b / from a import b) is from a short list of modules
     (os only as os.path, os.environ and a few plain attributes, never aliased), no name with a double underscore, and none of eval, exec, compile, getattr, system, popen,
     spawn, fork, subprocess, importlib, load* and the like appears anywhere in the text (a string that holds one of them counts too: the reading is by words, not by syntax)."""
@@ -4975,6 +5086,8 @@ def _python_program_starts_nothing(prog):
     # json is the json module); they are the one use of a load* word that is let through. Any other load* word (pickle.load, a bare load, loadlib) still counts.
     if not prog.isascii() or _PY_DENIED_WORDS.search(re.sub(r"(?<![\w.])json\.loads?(?=\()", "json.parse", prog)):
         return False  # (python reads a name by its NFKC form, so a full-width eval is eval: no non-ASCII character is read at all, security review of the first draft)
+    if arith and (_PY_ARITH_DENIED.search(prog) or (not isolated and _PY_UNISOLATED_DENIED.search(prog))):
+        return False
     for m in re.finditer(r"(?<![\w.])(import|from)(?![\w])", prog):
         tail = prog[m.end():]
         if m.group(1) == "from":
@@ -4984,14 +5097,20 @@ def _python_program_starts_nothing(prog):
             names = [mod.group(1)]
             if mod.group(1) == "os":
                 return False  # from os import system: a name with no os. in front of it
+            if arith and names == ["PIL"]:
+                names = []  # the one from-import of the arithmetic read: its names are read at the import word below, and only Image passes
         else:
+            if arith and re.search(r"(?:^|[;\n])[ \t]*from[ \t]+PIL[ \t]+$", prog[:m.start()]):
+                if not re.match(r"[ \t]+Image(?:[ \t]+as[ \t]+\w+)?[ \t]*(?:[;\n]|$)", tail):
+                    return False  # from PIL import ImageShow (or Image, ImageShow): another name can hold a viewer that runs a command
+                continue
             mods = re.match(r"\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)", tail)
             if not mods:
                 return False
             if re.search(r"\bos\b\s+as\b", mods.group(1)):
                 return False
             names = [re.split(r"\s+as\s+", part.strip())[0] for part in mods.group(1).split(",")]
-        if any(name not in _PY_SAFE_MODULES for name in names):
+        if any(name not in _PY_SAFE_MODULES and not (arith and name in _PY_ARITH_MODULES) for name in names):
             return False
     # os (imported or not) is read only as os.<plain attribute>; a bare os, o = os or os.system is not
     for m in re.finditer(r"(?<![\w.])os(?![\w])", prog):
@@ -5000,6 +5119,8 @@ def _python_program_starts_nothing(prog):
         if re.search(r"(?:^|[;\n])\s*import\s[^\n;]*$", prog[:m.start()]):
             continue  # the os of an "import re, os" statement (an alias was refused above)
         return False  # a bare os (o = os, a string that names it) is counted: a name could be aliased
+    if arith and (not isolated or re.search(r"\b(?:PIL|numpy)\b", prog)) and not _python_new_surface_is_plain(prog):
+        return False  # the new surface of 175 is read by the allow lists, not by words alone
     return True
 
 
@@ -5024,7 +5145,7 @@ def _plain_variable_values(cmd):
     return values
 
 
-def _double_quoted_python_program_starts_nothing(cmd, i, values):
+def _double_quoted_python_program_starts_nothing(cmd, i, values, arith=False, isolated=True):
     """cmd[i] is the opening double quote of the program word of python -c. Read the program as the shell hands it to python (\\\\ \\" \\$ \\` unescaped, a $NAME that
     _plain_variable_values holds put in); a $( ), a backtick, any other $ expansion or a name the command does not assign once to a plain word makes it False."""
     n = len(cmd)
@@ -5051,7 +5172,7 @@ def _double_quoted_python_program_starts_nothing(cmd, i, values):
         return "$"
 
     prog = re.sub(r'\\([\\"$`\n])|\$([A-Za-z_]\w*)|(\$)', put, span)
-    return not bad and _python_program_starts_nothing(prog)
+    return not bad and _python_program_starts_nothing(prog, arith, isolated)
 
 
 def _python_command_names(text):
@@ -5172,7 +5293,7 @@ def _without_any_quoted(cmd):
     return "".join(out)
 
 
-def _blank_data_args(cmd):
+def _blank_data_args(cmd, arith=False):
     """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
     so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
     command word. The text is read as bash reads it, from the start: a command word is the first word after an unquoted ; & | ( or newline,
@@ -5180,7 +5301,9 @@ def _blank_data_args(cmd):
     the whole text as it is) for everything the reader cannot place with certainty: a backtick, $' or $" , ${, a heredoc or here-string, a comment,
     the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
     A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
-    quotes, runs a command, so it is None as before."""
+    quotes, runs a command, so it is None as before.
+    With arith (the arithmetic read of _glob_option_reaches_folder only), the -c program of any python with plain flags is read, not only of python -I, and it may import
+    PIL.Image (from PIL import Image) and numpy (_PY_ARITH_MODULES); a python without -I is read only when the text writes no file and the program writes none (blind review of 175)."""
     # 1 Dec 2026, band-tracks n6: the << of an awk program that looks for git's conflict markers ('/^<<<<<<< /{p=1}') is text inside single quotes, not a heredoc, but the
     # early-out read it as one, so the program was never blanked and its p{print ..} was taken for a command word built at run time. A single-quoted span is read as text here
     # when the quotes can be read with certainty (no $', an unclosed quote ends the reading); otherwise the whole text is looked at as before.
@@ -5190,6 +5313,8 @@ def _blank_data_args(cmd):
     n = len(cmd)
     out = []
     plain_values = _plain_variable_values(cmd)
+    # the text can write a file (a redirect, tee, cp, another interpreter, or any python in it with a writer word): a python without -I could import a module planted beside it
+    planted = bool(arith and (_text_may_write_file(cmd) or _OTHER_WRITERS.search(cmd) or _PY_UNISOLATED_DENIED.search(cmd) or _a_python_program_is_not_plain(cmd)))
     py_blanked = []  # one entry per python -c program blanked
     awk_state = []  # one entry per awk command word read: False (no program blanked), True (its single-quoted program blanked), "run" (a program that can run commands)
 
@@ -5201,6 +5326,7 @@ def _blank_data_args(cmd):
         word_ok = True     # the word so far is plain text (no quote, $, \\ or glob)
         cmd_word = None    # the finished first word of this simple command, when plain
         in_word = False
+        py_iso = True      # the python of this command has -I (set at its -c)
         py_state = None    # python -c: "py" after a python command word and its plain flags, "c" right after the -c (the next word is the program), else None
         lane_state = 0     # 1 after the installed lane.sh as the command word, 2 after its --send, 3 after the lane name: the next quoted word is a message (FA12)
         word_quoted = False  # the word so far holds a quote, a backslash or a $( ): its plain letters are not all of it
@@ -5233,7 +5359,8 @@ def _blank_data_args(cmd):
                     # only an isolated python (-I: no PYTHON* variable, no user site, and the working folder is not on the module path) has its -c program left out: without
                     # it an import of re or json can load a re.py or json.py that sits in the working folder (security review of the first draft)
                     if word_ok and word == "-c":
-                        py_state = "c" if py_state == "pyI" else None
+                        py_iso = py_state == "pyI"
+                        py_state = "c" if py_iso or (arith and not planted) else None  # (no -I and a text that writes a file: not blanked, the module could be planted)
                     elif word_ok and word == "-I":
                         py_state = "pyI"
                     else:
@@ -5309,7 +5436,7 @@ def _blank_data_args(cmd):
                 if j < 0:
                     return None
                 blank = blank_ok()
-                if py_state == "c" and not in_word and not nested and depth == 0 and _python_program_starts_nothing(cmd[i + 1:j]):
+                if py_state == "c" and not in_word and not nested and depth == 0 and _python_program_starts_nothing(cmd[i + 1:j], arith, py_iso):
                     blank = True  # the single-quoted program of python -c (hub case 1, 30 Nov 2026): text for python, and it starts nothing
                     py_blanked.append(True)
                 # awk -F'|' and awk -F '|': the value of -F is a field separator, a string awk never runs, not the program (refusal 63, 6 Dec 2026: the | of -F'|' read as a
@@ -5329,7 +5456,7 @@ def _blank_data_args(cmd):
             elif ch == '"':
                 blank = blank_ok()
                 if not blank and py_state == "c" and not in_word and not nested and depth == 0:
-                    blank = _double_quoted_python_program_starts_nothing(cmd, i, plain_values)
+                    blank = _double_quoted_python_program_starts_nothing(cmd, i, plain_values, arith, py_iso)
                     if blank:
                         py_blanked.append(True)
                 in_word, word_ok, word_quoted = True, False, True
@@ -6433,7 +6560,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # gap 5: arithmetic that could set a variable by a built name names an option the way a built name in declare does (a relative word after a cd is then refused too).
     # It is read outside the quoted data arguments, since a python or awk program holds a[i] and x=y that are no bash arithmetic
     if wide and not named:
-        arith_text = _blank_data_args(cmd)
+        arith_text = _blank_data_args(cmd, True)
         # a $[ .. ] inside a double-quoted argument is still evaluated by bash, so a text that holds one is read whole
         named = _arith_builds_name(cmd if "$[" in cmd else arith_text if arith_text is not None else (_neutral_echo_text(cmd) or cmd))
     # what could only make an option possible (a variable command word, a word that can define an alias) is looked for outside the quoted arguments of
