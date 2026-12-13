@@ -968,7 +968,6 @@ class GhOutsideTheSandbox(Fixture):
                         "gh pr list -R made-up/repo --state open",
                         "gh pr checks 12 -R made-up/repo",
                         "gh pr diff 12 -R made-up/repo --name-only",
-                        "gh pr merge 12 -R made-up/repo --squash",
                         "gh issue view 3 -R made-up/repo --json body",
                         "gh issue list -R made-up/repo --limit 5",
                         "gh run view 123 -R made-up/repo --log-failed",
@@ -1024,12 +1023,21 @@ class GhOutsideTheSandbox(Fixture):
             self.assertGreater(len(why), 15, row)
             self.assertTrue(row.endswith(" *") and "*" not in row[:-1], row)
 
-    def test_the_two_gh_lines_with_a_second_command_are_named_negative_probes(self):
-        """A row matches the whole line, so a gh line followed by another command, or with a substitution in it, must stay sandboxed: the routine proves it with a canary."""
+    def test_gh_pr_merge_is_not_a_row_because_it_can_run_git_outside_the_sandbox(self):
+        """Blind review, 13 Dec: without -R gh deletes the local branch after a merge, running git (hooks, config) unsandboxed in a folder a session can write."""
+        for row, _why in iwl.GH_ROWS:
+            self.assertNotIn("merge", row)
+        for command in ("gh pr merge 12 -R made-up/repo --squash", "gh pr merge 12 --delete-branch"):
+            self.assertFalse(self.covered(self.rows(), command), command)
+
+    def test_the_three_gh_lines_with_a_second_command_a_substitution_or_a_redirect_are_named_negative_probes(self):
+        """A row matches the whole line, so a gh line followed by another command, with a substitution in it, or redirected to a file (gh's -q prints text the caller chooses) must stay sandboxed: the routine proves it with a canary."""
         gh_negatives = [c for c, _canary in iwl.NEGATIVES if c.startswith("gh ")]
-        self.assertEqual(len(gh_negatives), 2)
+        self.assertEqual(len(gh_negatives), 3)
         self.assertTrue(any(";" in c for c in gh_negatives))
         self.assertTrue(any("$(" in c for c in gh_negatives))
+        self.assertTrue(any(" > " in c for c in gh_negatives))
+        self.assertEqual(len(set(canary for _c, canary in iwl.NEGATIVES)), len(iwl.NEGATIVES))
 
     def test_the_routine_asks_each_read_row_once_as_its_own_call(self):
         commands = [c for _l, c, _p, _m, _f in iwl.ROUTINE]
@@ -1041,12 +1049,15 @@ class GhOutsideTheSandbox(Fixture):
                 self.assertFalse(c.startswith("gh pr merge"), c)   # a merge is never a probe
 
     def test_a_gh_call_that_asks_for_a_sign_in_is_named_as_a_sandbox_failure(self):
+        """Uses the "gh pr checks" row: it may fail (old checks gone), so only the named sign-in error makes it a sandbox failure; the other rows would be caught anyway."""
         res = good_results()
-        i = [n for n, (c, _t, _e) in enumerate(res) if c.startswith("gh pr list")][0]
+        i = [n for n, (c, _t, _e) in enumerate(res) if c.startswith("gh pr checks")][0]
         res[i] = (res[i][0], "To get started with GitHub CLI, please run:  gh auth login", True)
         probs = iwl.routine_problems(stream(res))
         self.assertEqual(len(probs), 1)
-        self.assertIn("gh pr list failed inside the sandbox", probs[0])
+        self.assertIn("gh pr checks failed inside the sandbox (gh auth login)", probs[0])
+        res[i] = (res[i][0], "no checks reported on the 'main' branch", True)   # an honest failure of the row itself is not a sandbox failure
+        self.assertEqual(iwl.routine_problems(stream(res)), [])
 
 
 def stream(results, extra_input=None):
@@ -1082,7 +1093,7 @@ class RoutineUnderTheLock(Fixture):
                 self.assertTrue(DockerOutsideTheSandbox.covered(rows, command), "%s would run inside the sandbox: %s" % (label, command))
             else:
                 # a plain command in a folder the wall lists as writable
-                self.assertTrue(any(w in command for w in ("~/repos", "gh pr view")), command)
+                self.assertTrue("~/repos" in command, command)
 
     def test_each_kind_of_failure_is_named(self):
         for label, command, _p, _m, _f in iwl.ROUTINE:
