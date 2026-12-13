@@ -350,11 +350,20 @@ def scripts_not_current(args):
             seen[name].add(how.split()[0])
     for name, flags in sorted(seen.items()):
         path = os.path.join(args.home, ".claude", "scripts", name)
+        # this runs as root over a folder the user owns: never follow a link, never block on a pipe, read a regular file only and cap it
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                text = f.read()
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a regular file")
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    text = f.read(2_000_000).decode("utf-8", errors="replace")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         except OSError:
-            out.append("%s is not installed in ~/.claude/scripts" % name)
+            out.append("%s is not installed in ~/.claude/scripts (a missing file, a link or anything but a plain file)" % name)
             continue
         for flag in sorted(flags):
             if flag not in text:

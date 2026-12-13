@@ -1147,6 +1147,19 @@ class RoutineUnderTheLock(Fixture):
         self.assertIn("clip_put.sh is not installed", said)
         self.assertIn("lane.sh in ~/.claude/scripts is an older copy with no --tmux-check", said)
 
+    def test_a_link_or_a_pipe_in_the_scripts_folder_is_not_read_as_root(self):
+        home = os.path.join(self.tmp, "linkhome")
+        args = types.SimpleNamespace(home=home)
+        self.make_scripts(home)
+        d = os.path.join(home, ".claude", "scripts")
+        os.remove(os.path.join(d, "clip_put.sh"))
+        os.symlink("/etc/hostname", os.path.join(d, "clip_put.sh"))
+        os.remove(os.path.join(d, "lane.sh"))
+        os.mkfifo(os.path.join(d, "lane.sh"))          # a read would block forever
+        said = "; ".join(iwl.scripts_not_current(args))
+        self.assertIn("clip_put.sh is not installed", said)
+        self.assertIn("lane.sh is not installed", said)
+
     def test_a_working_routine_writes_no_routine_lines_to_the_log(self):
         self.apply_with(good_results())
         log = os.path.join(self.tmp, "wall-lock.log")
