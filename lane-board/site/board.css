@@ -39,6 +39,10 @@ h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--mut
 .count:focus-visible{outline:3px solid #fff}
 .count b{font-size:1.6rem;line-height:1;color:var(--c)}
 .count span{font-size:.76rem;line-height:1.2;color:var(--muted);margin-top:.15rem;text-wrap:balance}
+.count .trend{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-size:.72rem;line-height:1.2;color:var(--muted);margin-top:.2rem}
+.count .trend.down{color:#7ee2a8}
+.count .trend.up{color:#ffb3b6}
+.count .spark{flex:none}
 .count.alarm{background:var(--blocked);border-color:#ff8a8e;animation:pulse 2.4s ease-in-out infinite}
 .count.alarm b,.count.alarm span{color:#fff}
 @keyframes pulse{50%{box-shadow:0 0 0 5px #e5484d55}}

@@ -1208,3 +1208,22 @@ test("41. a heartbeat-only tower says so and never reads as zero lanes; one mach
   const none = await openPage([working("mine")]);
   assert.strictEqual(none.doc.getElementById("machines").hidden, true, "an old model without machines: no strip");
 });
+
+test("17. the Blocked card says its total, yesterday, the change and the older ones, with a line; PARKED stays out of the count", async () => {
+  const day = 86400;
+  const trend = {blocked: {now: 2, yesterday: 4, since: NOW - 2 * day, exact: true, delta: -2, line: [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 2]},
+                 waiting: {now: 0, yesterday: 0, since: NOW - 2 * day, exact: true, delta: 0, line: [0, 0, 0]}};
+  const p = await openPage([blocked("alpha", 3600), blocked("beta", 7200), lane("old", "failed", "BLOCKED | stuck since last month", 20 * day),
+                            lane("sleeper", "idle", "PARKED until Wed 16 Dec | Takes it: the hub", 3600)], {}, {trend});
+  assert.strictEqual(p.count("blocked"), 2, "PARKED and the old block are not in the Blocked number");
+  const card = p.doc.querySelector('#counts [data-key="c:blocked"]');
+  const words = card.querySelector(".trend").textContent;
+  assert(/Blocked 2, yesterday 4, down 2/.test(words), words);
+  assert(/plus 1 older/.test(words), words);
+  assert(card.querySelector(".spark polyline"), "the 14-day line is drawn");
+  assert(/ready/.test(p.doc.querySelector('#counts [data-key="c:ready"]').textContent), "the other card still draws");
+  const flat = await openPage([blocked("alpha", 3600)], {}, {trend: {blocked: {now: 1, yesterday: 1, since: NOW - 2 * day, exact: true, delta: 0, line: [1, 1]}}});
+  assert(/Blocked 1, yesterday 1, unchanged/.test(flat.doc.querySelector('#counts [data-key="c:blocked"] .trend').textContent));
+  const none = await openPage([blocked("alpha", 3600)]);
+  assert.strictEqual(none.doc.querySelector('#counts [data-key="c:blocked"] .trend'), null, "no trend data, no trend line");
+});
