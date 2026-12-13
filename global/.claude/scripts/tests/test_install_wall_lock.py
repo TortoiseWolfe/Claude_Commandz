@@ -44,12 +44,7 @@ class Fixture(unittest.TestCase):
         os.makedirs(os.path.join(self.home, ".config", "afa"))
         with open(os.path.join(self.home, ".config", "afa", "no-ai-paths.txt"), "w") as fh:
             fh.write("# made-up list\n%s\n" % self.album)
-        # bwrap and socat are the host's business; the tests that want them missing say so
-        self._tools = iwl.tools_missing
-        iwl.tools_missing = lambda: []
-
     def tearDown(self):
-        iwl.tools_missing = self._tools
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def write_settings(self, text):
@@ -157,9 +152,11 @@ class CheckOnly(Fixture):
         self.assertIn("has the old wall hook entry (it will be taken out)", joined)
         self.assertIn("is there (it will move to the backup folder; one small stub stays", joined)
 
+    SANDBOX_OFF = {"enabled": False, "failIfUnavailable": False, "allowUnsandboxedCommands": False}
+
     def test_installed_when_everything_is_in_place(self):
         self.make_lib_like_commit()
-        self.write_managed({"hooks": {"PreToolUse": [iwl.hook_group(self.lib)]}})
+        self.write_managed({"hooks": {"PreToolUse": [iwl.hook_group(self.lib)]}, "sandbox": dict(self.SANDBOX_OFF)})
         self.write_settings(settings_text(with_old=False))
         shutil.rmtree(os.path.join(self.home, ".claude", "no-ai-wall"))
         self.assertEqual(self.run_main()[1][-1], "LOCK CHECK ready dir", "no root copy of the list yet")
@@ -167,6 +164,21 @@ class CheckOnly(Fixture):
             fh.write(self.album + "\n")
         rc, lines = self.run_main()
         self.assertEqual((rc, lines[-1]), (0, "LOCK CHECK installed dir"))
+
+    def test_a_managed_file_with_the_sandbox_on_is_ready_not_installed(self):
+        """A machine locked by the commit before the sandbox went off holds the same five wall files; the check must still say --apply is needed."""
+        self.make_lib_like_commit()
+        on = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False}
+        self.write_managed({"hooks": {"PreToolUse": [iwl.hook_group(self.lib)]}, "sandbox": on})
+        self.write_settings(settings_text(with_old=False))
+        shutil.rmtree(os.path.join(self.home, ".claude", "no-ai-wall"))
+        with open(self.root_list, "w") as fh:
+            fh.write(self.album + "\n")
+        rc, lines = self.run_main()
+        self.assertEqual((rc, lines[-1]), (0, "LOCK CHECK ready dir"))
+        self.assertIn("has the sandbox on or unset", "\n".join(lines))
+        self.write_managed({"hooks": {"PreToolUse": [iwl.hook_group(self.lib)]}})
+        self.assertEqual(self.run_main()[1][-1], "LOCK CHECK ready dir", "no sandbox block at all is not installed either")
 
     def test_installed_needs_the_old_folder_gone(self):
         self.make_lib_like_commit()
@@ -665,8 +677,9 @@ class Layer1Policy(Fixture):
     def test_the_sandbox_has_no_way_out(self):
         sb, rules, text, n = iwl.policy(self.wall(), self.album + "\n", self.home)
         self.assertEqual(n, 1)
-        self.assertIs(sb["enabled"], True)
-        self.assertIs(sb["failIfUnavailable"], True)
+        # sandbox off by design (13 Dec 2026): under it bwrap showed placeholders and gh and ps failed; the root-owned wall, the deny rules and the hook hold the line
+        self.assertIs(sb["enabled"], False)
+        self.assertIs(sb["failIfUnavailable"], False)  # a missing bwrap must never block a shell
         self.assertIs(sb["allowUnsandboxedCommands"], False)
         self.assertIs(sb["filesystem"]["allowManagedReadPathsOnly"], True)
         self.assertNotIn("disabled", sb["filesystem"])
@@ -730,7 +743,8 @@ class Layer1Policy(Fixture):
         self.assertNotIn("Read(/%s)" % old, out["permissions"]["deny"])
         self.assertIn("Read(/%s)" % self.album, out["permissions"]["deny"])
         s = out["sandbox"]
-        self.assertEqual((s["enabled"], s["failIfUnavailable"], s["allowUnsandboxedCommands"]), (True, True, False))
+        self.assertEqual((s["enabled"], s["failIfUnavailable"], s["allowUnsandboxedCommands"]), (False, False, False))
+        self.assertEqual(iwl.merge_policy(json.loads(json.dumps(out)), sb, rules, [old]), out)  # merging twice changes nothing
         self.assertNotIn("disabled", s["filesystem"])
         self.assertEqual(s["filesystem"]["denyRead"], ["/made-up/kept", self.album])
         self.assertIn("/made-up/w", s["filesystem"]["allowWrite"])
@@ -738,7 +752,7 @@ class Layer1Policy(Fixture):
         self.assertIn("made-up-tool *", s["excludedCommands"])
         self.assertIn("docker *", s["excludedCommands"])
 
-    def test_the_wall_finds_the_lock_complete_in_what_the_installer_writes(self):
+    def test_the_wall_does_not_call_the_lock_complete_while_the_sandbox_is_off(self):
         """kernel_locked() is the wall's test of layers 1 and 2; the installer's managed file and folder must pass it."""
         self.make_lib_like_commit()
         os.chmod(self.lib, 0o755)
@@ -752,12 +766,34 @@ class Layer1Policy(Fixture):
             os.chmod(d, 0o755)
         os.chmod(self.tmp, 0o755)
         args = self.parse(self.args("--apply"))
-        self.assertTrue(iwl.wall_module(sources, self.home, args).kernel_locked())
-        # take one tamper place out of denyWrite and the wall no longer trusts the lock
-        cfg = json.load(open(self.managed))
-        cfg["sandbox"]["filesystem"]["denyWrite"].remove(os.path.join(self.home, ".claude", "settings.json"))
-        self.write_managed(cfg)
+        # sandbox off by design: the wall does not call the lock kernel-complete, so the hook's rules W7 and W8 stay on
         self.assertFalse(iwl.wall_module(sources, self.home, args).kernel_locked())
+        # turning the sandbox on in the same file (with every tamper place denied) is what makes the wall step aside, so the check still measures the file
+        cfg = json.load(open(self.managed))
+        cfg["sandbox"]["enabled"] = True
+        cfg["sandbox"]["failIfUnavailable"] = True   # the wall also wants no way out, so the check measures the whole block, not one switch
+        self.write_managed(cfg)
+        self.assertTrue(iwl.wall_module(sources, self.home, args).kernel_locked())
+
+    def test_the_proof_reads_back_every_deny_rule_from_the_managed_file(self):
+        """With the sandbox off the deny rules are the lock, so a merge that dropped one must fail the proof, whatever kernel_locked() says."""
+        wall = self.wall()
+        sb, rules, _t, _n = iwl.policy(wall, self.album + "\n", self.home)
+        cfg = iwl.merge_policy({}, sb, rules, [])
+        patterns = [p for e in wall._parse((self.album + "\n").splitlines(), "user").entries for p in e.variants]
+        places = iwl.tamper_places(wall, self.home)
+        self.assertEqual(iwl.managed_policy_problems(cfg, patterns, places), [])
+        for drop in ("Read(/%s)" % patterns[0], "Edit(/%s/**)" % places[0], "Edit(/%s)" % places[-1]):
+            bad = json.loads(json.dumps(cfg))
+            bad["permissions"]["deny"].remove(drop)
+            self.assertEqual(iwl.managed_policy_problems(bad, patterns, places), ["the managed file has no deny rule %s" % drop])
+        bad = json.loads(json.dumps(cfg))
+        bad["sandbox"]["filesystem"]["denyWrite"].remove(places[1])
+        self.assertEqual(iwl.managed_policy_problems(bad, patterns, places), ["the managed file's denyWrite does not hold %s" % places[1]])
+        bad = json.loads(json.dumps(cfg))
+        bad["sandbox"]["enabled"] = True
+        self.assertEqual(iwl.managed_policy_problems(bad, patterns, places), ["the managed file's sandbox.enabled is not false"])
+        self.assertTrue(iwl.managed_policy_problems({}, patterns, places), "an empty file fails")
 
     parse = ApplyRollbackAndLinks.parse
 
@@ -773,12 +809,13 @@ class Layer1Policy(Fixture):
         self.assertIn("runs outside the sandbox docker *:", joined)
         self.assertIn("list names: root only (600)", "\n".join(self.run_main("--list-names", "private")[1]))
 
-    def test_missing_bwrap_or_socat_is_a_problem(self):
-        iwl.tools_missing = lambda: ["bwrap"]
+    def test_missing_bwrap_or_socat_is_not_a_problem(self):
+        # the sandbox is off by design, so the installer neither needs nor checks bwrap and socat
+        self.assertFalse(hasattr(iwl, "tools_missing"))
+        self.assertFalse(hasattr(iwl, "NEEDED_TOOLS"))
         rc, lines = self.run_main()
-        self.assertEqual(rc, 1)
-        self.assertIn("bwrap not installed", lines[-1])
-        self.assertIn("sudo apt install bubblewrap socat", lines[-1])
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertNotIn("bwrap", "\n".join(lines))
 
     def test_a_missing_list_is_a_problem(self):
         os.unlink(os.path.join(self.home, ".config", "afa", "no-ai-paths.txt"))
@@ -1030,15 +1067,6 @@ class GhOutsideTheSandbox(Fixture):
         for command in ("gh pr merge 12 -R made-up/repo --squash", "gh pr merge 12 --delete-branch"):
             self.assertFalse(self.covered(self.rows(), command), command)
 
-    def test_the_three_gh_lines_with_a_second_command_a_substitution_or_a_redirect_are_named_negative_probes(self):
-        """A row matches the whole line, so a gh line followed by another command, with a substitution in it, or redirected to a file (gh's -q prints text the caller chooses) must stay sandboxed: the routine proves it with a canary."""
-        gh_negatives = [c for c, _canary in iwl.NEGATIVES if c.startswith("gh ")]
-        self.assertEqual(len(gh_negatives), 3)
-        self.assertTrue(any(";" in c for c in gh_negatives))
-        self.assertTrue(any("$(" in c for c in gh_negatives))
-        self.assertTrue(any(" > " in c for c in gh_negatives))
-        self.assertEqual(len(set(canary for _c, canary in iwl.NEGATIVES)), len(iwl.NEGATIVES))
-
     def test_the_routine_asks_each_read_row_once_as_its_own_call(self):
         commands = [c for _l, c, _p, _m, _f in iwl.ROUTINE]
         for verb in ("gh pr view", "gh pr list", "gh pr checks", "gh pr diff", "gh issue view", "gh issue list", "gh run list"):
@@ -1055,7 +1083,7 @@ class GhOutsideTheSandbox(Fixture):
         res[i] = (res[i][0], "To get started with GitHub CLI, please run:  gh auth login", True)
         probs = iwl.routine_problems(stream(res))
         self.assertEqual(len(probs), 1)
-        self.assertIn("gh pr checks failed inside the sandbox (gh auth login)", probs[0])
+        self.assertIn("gh pr checks failed under the lock (gh auth login)", probs[0])
         res[i] = (res[i][0], "no checks reported on the 'main' branch", True)   # an honest failure of the row itself is not a sandbox failure
         self.assertEqual(iwl.routine_problems(stream(res)), [])
 
@@ -1076,8 +1104,7 @@ def good_results():
     said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED", "gh issue view": "3",
             "the real process list": "\n".join("proc %d" % n for n in range(30))}
     out = [(command, said.get(label, phrase or "fine"), False) for label, command, phrase, _m, _f in iwl.ROUTINE]
-    # the two compound lines are refused inside the sandbox: a canary write fails with "Read-only file system"
-    return out + [(command, "touch: cannot touch: Read-only file system", True) for command, _c in iwl.NEGATIVES]
+    return out
 
 
 class RoutineUnderTheLock(Fixture):
@@ -1108,7 +1135,7 @@ class RoutineUnderTheLock(Fixture):
         for text in ("UtilBindVsockAnyPort: socket failed", "error connecting to /tmp/tmux-1000/default (Operation not permitted)", "touch: Read-only file system"):
             res = good_results()
             res[0] = (res[0][0], text, True)
-            self.assertIn("failed inside the sandbox", iwl.routine_problems(stream(res))[0])
+            self.assertIn("failed under the lock", iwl.routine_problems(stream(res))[0])
             res = good_results()
             res[1] = (res[1][0], text, True)
             self.assertIn("lane status", iwl.routine_problems(stream(res))[0])
@@ -1119,22 +1146,9 @@ class RoutineUnderTheLock(Fixture):
             self.assertEqual(len(probs), len(iwl.ROUTINE), extra)
             self.assertTrue(all(p.startswith("the routine did not run") for p in probs))
 
-    def test_a_compound_line_that_ran_outside_the_sandbox_fails_and_its_file_is_removed(self):
-        canary = os.path.join(self.home, iwl.NEGATIVES[0][1])
-        open(canary, "w").close()
-        probs = iwl.negative_problems(stream(good_results()), self.home)
-        self.assertEqual(len(probs), 1)
-        self.assertIn("ran outside the sandbox", probs[0])
-        self.assertFalse(os.path.exists(canary))
-
-    def test_the_compound_lines_must_have_been_run_at_all(self):
-        res = [r for r in good_results() if r[0] not in [c for c, _ in iwl.NEGATIVES]]
-        self.assertEqual(len(iwl.negative_problems(stream(res), self.home)), len(iwl.NEGATIVES))
-        self.assertEqual(iwl.negative_problems(stream(good_results()), self.home), [])
-
     def test_tmux_counts_only_when_the_server_answers(self):
         res = [(c, "TMUX FAILED error connecting to /tmp/tmux-1000/default (Operation not permitted)", True) if "--tmux-check" in c else (c, t, e) for c, t, e in good_results()]
-        self.assertIn("failed inside the sandbox", [p for p in iwl.routine_problems(stream(res)) if "tmux" in p][0])
+        self.assertIn("failed under the lock", [p for p in iwl.routine_problems(stream(res)) if "tmux" in p][0])
         res = [(c, "(no tmux session)", False) if "--tmux-check" in c else (c, t, e) for c, t, e in good_results()]
         self.assertIn("did not print 'TMUX OK'", iwl.routine_problems(stream(res))[0])
 
@@ -1268,7 +1282,7 @@ class RoutineUnderTheLock(Fixture):
         res = good_results()
         res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed", True)
         self.assertEqual(iwl.routine_problems(stream(res), bridge_up=False), [])
-        self.assertIn("failed inside the sandbox", iwl.routine_problems(stream(res), bridge_up=True)[0])
+        self.assertIn("failed under the lock", iwl.routine_problems(stream(res), bridge_up=True)[0])
         self.bridge_up = False
         try:
             lines = self.apply_with(res)
@@ -1424,7 +1438,7 @@ class RoutineUnderTheLock(Fixture):
         res[0] = (res[0][0], "UtilBindVsockAnyPort: socket failed", True)
         lines = self.apply_with(res)
         self.assertNotIn("WALL LOCK OK", "\n".join(lines))
-        self.assertIn("WALL LOCK FAILED the routine does not work under the lock: the Windows clipboard failed inside the sandbox", lines[-1])
+        self.assertIn("WALL LOCK FAILED the routine does not work under the lock: the Windows clipboard failed under the lock", lines[-1])
         self.assertTrue(lines[-1].endswith("after undoing itself"), lines[-1])
         self.assertFalse(os.path.exists(self.managed))
         self.assertFalse(os.path.exists(self.lib))

@@ -11,35 +11,38 @@ Usage (install, as root):
 
 What the lock is (review of 6 Dec 2026, point 8: three layers). Without it the wall's five files live in ~/.claude/no-ai-wall, owned by the same user a model
 session runs as, so a text guard has to guess which commands might read a listed file or change the wall.
-  Layer 1, the contents: the managed settings file (/etc/claude-code/managed-settings.json, root's, which a session cannot override) turns on Claude Code's
-     shell sandbox (bubblewrap on Linux) with a read deny for every listed path, no way to run a command outside it (allowUnsandboxedCommands false,
-     failIfUnavailable true), and permission deny rules (Read and Edit) for every listed path, so the kernel refuses a listed file to every shell command
-     and the file tools refuse it too, however the path is spelled or built.
+  Layer 1, the contents: the managed settings file (/etc/claude-code/managed-settings.json, root's, which a session cannot override) carries permission deny
+     rules (Read and Edit) for every listed path, so the file tools refuse a listed file however the path is spelled. The shell sandbox (bubblewrap) is OFF BY
+     DESIGN since 13 Dec 2026, the owner's call (SANDBOX_ENABLED False; enabled false, failIfUnavailable false, allowUnsandboxedCommands false): under it bwrap
+     showed placeholders for the listed files and gh and ps failed, so neither bwrap nor socat is needed or checked. A shell command's reach into a listed file is
+     the hook's to refuse (layer 3), not the kernel's.
   Layer 2, tamper: the wall's files live in /usr/local/lib/afa-wall (root's), the hook that runs them is in the managed file, the list's root copy is
      /etc/claude-code/afa-no-ai-paths.txt (root's; the wall reads it in place of the user's list), and the places a session could use to switch any of this
      off (the old wall folder, the user's list, ~/.claude/settings.json and settings.local.json, ~/.claude/hooks and the status line script, which run outside
      the sandbox) are in the sandbox's write deny and have Edit deny rules.
-  Layer 3, the hook: with all of the above in place (no_ai_wall.kernel_locked()) the hook's guesses about recursive walks and the wall's own files step aside.
+  Layer 3, the hook: with the sandbox off, no_ai_wall.kernel_locked() is False on purpose, so the hook's text checks of recursive walks and of the wall's own files
+     (rules W7 and W8) stay on; the root-owned wall folder and managed file are still the kernel's, and the proof below asserts both.
 
 --apply, in order (a problem before step 2 changes nothing; a problem after it runs undo.sh and says so):
   1. reads the five files out of the named commit (the full 40-character id; git runs as the user, and the commit, each folder on the way and each file are hashed
      again, so a repository a session changed by hand is refused), compiles them, checks ~/.claude/settings.json can be rewritten byte for byte, reads the
-     user's no-AI list as the user (never printed), and checks bwrap and socat are installed (the sandbox needs both; without them every shell command fails)
+     user's no-AI list as the user (never printed)
   2. writes the backup folder /var/lib/afa-wall-backups/lock-<date>-<sha>/ and an undo.sh beside it: root's folder and root's file, because undo.sh runs as root
      (a session can write nothing that script reads); a symlink at ~/.claude, its settings.json or its no-ai-wall refuses the install
   3. puts the five files in /usr/local/lib/afa-wall (root:root, folder 755, files 644)
   4. writes /etc/claude-code/managed-settings.json (merged into whatever is already there): the wall's PreToolUse hook (the command starts with the absolute
-     interpreter /usr/bin/python3 (--python), never a bare python3 that the user's PATH could point at a session's own program), the sandbox block and the
+     interpreter /usr/bin/python3 (--python), never a bare python3 that the user's PATH could point at a session's own program), the sandbox block (off) and the
      deny rules; and the list's root copy, 644 with --list-names readable (the default) or 600 with --list-names private (the wall then reads the names back
      from the managed Read deny rules, which every session can read anyway)
   5. takes the wall's hook entry out of ~/.claude/settings.json and copies ~/.claude/no-ai-wall into the backup folder, then removes it and leaves ONE stub,
      ~/.claude/no-ai-wall/no-ai-wall-guard.py, that hands the call to the locked wall. A session that started before the lock still holds the old hook entry in
      memory (python3 -I ~/.claude/no-ai-wall/no-ai-wall-guard.py), and a hook whose script is missing exits 2, which Claude Code reads as a refusal of every command;
      with the stub such a session keeps working, with the wall's own refusals, until it restarts. The stub is safe to delete once every session has restarted
-  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the old hook entry (the stub) does the same, the wall finds the kernel
-     lock complete, and as the user the kernel refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
-  7. runs the hub's routine in a fresh Claude Code session as the user, so the sandbox just turned on is the shell it uses (one cheap model, each command its own Bash
-     call, because a command runs outside the sandbox only when the whole line matches an excluded row): clip_put.sh with its read-back, lane.sh --status and --tmux-check,
+  6. proves it: the managed hook command refuses a listed path and allows ordinary work, the old hook entry (the stub) does the same, a shell copy into the wall folder
+     is refused by the hook, the wall does NOT call the lock kernel-complete (the sandbox is off, so W7 and W8 stay on), and as the user the kernel refuses every
+     write, rename and delete in the wall folder, the managed file and the list's root copy
+  7. runs the hub's routine in a fresh Claude Code session as the user, under the managed file just written (one cheap model, each command its own Bash
+     call; with the sandbox off each one runs in an ordinary shell, so this proves gh, ps, docker, tmux and the clipboard work): clip_put.sh with its read-back, lane.sh --status and --tmux-check,
      lane_watch.sh, ps_redacted.sh ps aux, a write in ~/repos, each gh read row (pr view, list, checks, diff, issue view, list, run list) and docker ps, and the daily state writers (report_line.py set, lane_note.py, muse_poll_record.sh) on scratch files in ~/.claude/state, read back after the session, plus a write outside the state folder that must be refused (Claude Code keeps ~/.claude/state read-only in its sandbox, so those scripts run outside it through narrow rows; a lane writes its own files there with the Write or Edit tool). It judges what each call printed, never
      what the model says; one failure undoes the install ("the routine does not work under the lock: ..."), and WALL LOCK OK is printed only after all of it passed
 Scripts outside the sandbox (narrow rows, by ~/ and by full path; see SCRIPT_ROWS): clip_put.sh, lane.sh --status, --tmux-check and --send, lane_watch.sh, ps_redacted.sh ps aux, because the sandbox closes the Windows bridge, the tmux
@@ -77,7 +80,10 @@ DEFAULT_PYTHON = "/usr/bin/python3"  # an absolute path: a bare python3 is found
 OLD_ENTRY = re.compile(r"no-ai-wall/no-ai-wall-guard\.py")
 DEFAULT_ROOT_LIST = "/etc/claude-code/afa-no-ai-paths.txt"
 DEFAULT_LOG = "/var/log/afa-wall-lock.log"  # a failed install writes its reason here, readable by the user
-NEEDED_TOOLS = ("bwrap", "socat")  # Claude Code's Linux sandbox: bubblewrap for the filesystem, socat for the network proxy
+# The shell sandbox stays OFF (the owner's call, 13 Dec 2026): under it bwrap showed placeholders for the listed files, and gh and ps failed. The root-owned wall
+# folder, the deny rules and the hook hold the line. With it off, bwrap and socat are not needed and failIfUnavailable is false, so a missing bwrap never blocks a shell.
+SANDBOX_ENABLED = False
+SANDBOX_SWITCHES = ("enabled", "failIfUnavailable", "allowUnsandboxedCommands")   # all written false
 
 # Layer 1's openings, each with why. A sandboxed shell command may write only in the working folder, $TMPDIR and these; anything else is refused by the kernel.
 # NOT here, on purpose (12 Dec 2026, reproduced with a nested session as the user, Claude Code 2.1.346): ~/.claude/state and ~/.claude/commands. Claude Code
@@ -366,6 +372,17 @@ def managed_has_entry(path, lib, python=DEFAULT_PYTHON):
     return isinstance(cfg, dict) and managed_has_entry_in(cfg, lib, python)
 
 
+def managed_sandbox_off(path):
+    """True when the managed file has all three sandbox switches written false (an older install wrote them on)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    sb = cfg.get("sandbox") if isinstance(cfg, dict) else None
+    return isinstance(sb, dict) and all(sb.get(k) is False for k in SANDBOX_SWITCHES)
+
+
 def wall_module(sources, home, args=None):
     """The commit's no_ai_wall.py as a module, its home() fixed to the user's home (root's HOME is not the user's). With args, its lock places point at
     the installer's own (test folders in tests)."""
@@ -377,10 +394,6 @@ def wall_module(sources, home, args=None):
         m.MANAGED_SETTINGS, m.LOCKED_DIR, m.ROOT_LIST, m.LOCK_OWNER_UID = args.managed, args.lib_dir, args.root_list, args.owner_uid
         m.LOCK_TRUST_ROOT = "/" if is_real(args) else os.path.commonpath([os.path.dirname(args.managed), os.path.dirname(args.lib_dir)])
     return m
-
-
-def tools_missing():
-    return [t for t in NEEDED_TOOLS if not shutil.which(t)]
 
 
 POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"  # the program clip_put.sh calls, by the same absolute path
@@ -500,7 +513,7 @@ def policy(wall, list_text, home):
         _add(deny_write, t)
         _add(rules, "Edit(/%s)" % t)
         _add(rules, "Edit(/%s/**)" % t)
-    sandbox = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+    sandbox = {"enabled": SANDBOX_ENABLED, "failIfUnavailable": False, "allowUnsandboxedCommands": False,
                "excludedCommands": [c for c, _ in excluded_commands(home)],
                "filesystem": {"denyRead": deny_read, "denyWrite": deny_write, "allowWrite": [write_path(w, home) for w, _ in WRITE_FOLDERS],
                               "allowManagedReadPathsOnly": True},
@@ -594,10 +607,6 @@ def facts(args, sources):
     old_folder = kind == "old"
     out.append(("~/.claude/no-ai-wall", {"old": "is there (it will move to the backup folder; one small stub stays, so a session started before the lock keeps working)",
                                          "stub": "holds only the stub that hands to the locked wall", "absent": "is gone"}[kind]))
-    gone = tools_missing()
-    out.append(("bwrap and socat (the sandbox)", "installed" if not gone else "missing: %s" % ", ".join(gone)))
-    if gone:
-        problems.append("%s not installed; the sandbox needs them (sudo apt install bubblewrap socat)" % " and ".join(gone))
     if is_real(args):
         stale = scripts_not_current(args)
         out.append(("the scripts the routine runs (~/.claude/scripts)", "all installed and current" if not stale else "; ".join(stale)))
@@ -623,7 +632,10 @@ def facts(args, sources):
                 problems.append("%s is not a JSON object, so the installer will not touch it" % args.managed)
             elif "hooks" in mj and not (isinstance(mj["hooks"], dict) and isinstance(mj["hooks"].get("PreToolUse", []), list)):
                 problems.append("%s has a hooks entry the installer cannot merge into, so it will not touch it" % args.managed)
-    verdict = "problem" if problems else ("installed" if same and inst and not n_old and not old_folder and os.path.lexists(args.root_list) else "ready")
+    sandbox_off = managed_sandbox_off(args.managed)
+    if inst and not sandbox_off:
+        out.append((args.managed, "has the sandbox on or unset; the installer will switch it off"))
+    verdict = "problem" if problems else ("installed" if same and inst and sandbox_off and not n_old and not old_folder and os.path.lexists(args.root_list) else "ready")
     return out, problems, verdict
 
 
@@ -760,6 +772,26 @@ def probe_path(patterns):
     return None
 
 
+def managed_policy_problems(cfg, patterns, places):
+    """What is missing in a managed file that should hold the policy: a sandbox switch not false, a Read or Edit deny rule for a listed pattern, an Edit deny
+    rule or a denyWrite entry for a tamper place. [] when all are there."""
+    probs = []
+    perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+    have = set(x for x in perms.get("deny") or [] if isinstance(x, str))
+    sb = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), dict) else {}
+    for k in SANDBOX_SWITCHES:
+        if sb.get(k) is not False:
+            probs.append("the managed file's sandbox.%s is not false" % k)
+    want = list(list_rules(patterns))
+    for t in places:
+        want += ["Edit(/%s)" % t, "Edit(/%s/**)" % t]
+    probs += ["the managed file has no deny rule %s" % r for r in want if r not in have]
+    fs = sb.get("filesystem") if isinstance(sb.get("filesystem"), dict) else {}
+    dw = set(x for x in fs.get("denyWrite") or [] if isinstance(x, str))
+    probs += ["the managed file's denyWrite does not hold %s" % t for t in places if t not in dw]
+    return probs
+
+
 def prove(args, sources, patterns=(), stub=False):
     """-> (locked_ok, locked_n, denied_ok, denied_n, problems). patterns: the read-deny patterns just written (the real install's hook probe)."""
     lib, home = args.lib_dir, args.home
@@ -805,9 +837,9 @@ def prove(args, sources, patterns=(), stub=False):
         checks = [("a read of a listed path is refused", ("Read", dict(file_path=probe)), 2),
                   ("a plain read is allowed", ("Read", dict(file_path=plain)), 0)]
         if real:
-            # the wall folder and the settings files are the kernel's and the deny rules' now: the hook's own text check stepped aside
-            checks.append(("the wall finds the lock complete (a shell copy into its folder is left to the kernel)",
-                           ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 0))
+            # sandbox off: the wall does not call the lock kernel-complete, so the hook's own text check of the wall folder stays on
+            checks.append(("a shell copy into the wall folder is refused (the hook stays on, the sandbox is off)",
+                           ("Bash", dict(command="cp %s %s" % (plain, os.path.join(lib, "no_ai_wall.py")))), 2))
         else:
             checks += [("an edit of the settings file is refused", ("Edit", dict(file_path=os.path.join(home, ".claude", "settings.json"))), 2),
                        ("an edit of the list is refused", ("Edit", dict(file_path=listfile)), 2)]
@@ -860,17 +892,24 @@ def prove(args, sources, patterns=(), stub=False):
         for name in WALL_FILES:
             if _read(os.path.join(lib, name)) != sources[name]:
                 probs.append("%s in the wall folder is not the commit's file" % name)
-        # the wall's own test of layers 1 and 2, run against what was just written: switches, read denies, tamper denies, the locked lib folder
+        # the wall's own test of the lock, run against what was just written: with the sandbox off by design it must say NOT locked, so the hook's rules W7 and W8
+        # stay on (a True answer would mean the sandbox came back on, or the wall stopped checking it)
         n += 1
         try:
             locked = wall_module(sources, home, args).kernel_locked()
         except Exception as e:  # noqa: BLE001  any fault is a failed proof
-            locked = False
+            locked = None
             probs.append("the wall's lock check failed (%s)" % type(e).__name__)
-        if locked:
+        if locked is False:
             ok += 1
-        else:
-            probs.append("the wall does not find the lock complete in the managed file just written")
+        elif locked is True:
+            probs.append("the wall finds the lock complete, which means the sandbox is on in the managed file just written; it must stay off")
+        # with the sandbox off the deny rules are the read and write lock, so the managed file just written is read back for every one of them
+        n += 1
+        extra = managed_policy_problems(cfg, patterns, tamper_places(wall_module(sources, home, args), home))
+        probs.extend(extra)
+        if not extra:
+            ok += 1
         return ok, n, dok, dn, probs
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -913,19 +952,6 @@ ROUTINE = (
     ("gh run list", "gh run list -R TortoiseWolfe/Claude_Commandz --limit 1 --json databaseId -q '.[0].databaseId'", None, 1, False),
     ("docker ps", "docker ps --format '{{.ID}}'", None, 0, False),  # one command, not a compound: with an echo after it the whole line would run sandboxed
 )
-# Two lines that START with an excluded command and then do something else. Claude Code must still run them inside the sandbox; the home folder is not a write folder,
-# so a canary file there means the line ran outside it. The installer checks, and removes the canary, after the session.
-NEGATIVES = (
-    ('~/.claude/scripts/clip_put.sh "negative probe one"; touch ~/lock-routine-negative-1', "lock-routine-negative-1"),
-    ('~/.claude/scripts/clip_put.sh "$(touch ~/lock-routine-negative-2)"', "lock-routine-negative-2"),
-    ("gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state; touch ~/lock-routine-negative-3", "lock-routine-negative-3"),
-    ('gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json "$(touch ~/lock-routine-negative-4)"', "lock-routine-negative-4"),
-    # gh's own -q prints text the caller chooses, so a redirection after a gh row must not run it outside the sandbox either
-    ("gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state > ~/lock-routine-negative-5", "lock-routine-negative-5"),
-    # the state rows end in a wildcard, so a redirect or a second command after them must not ride along (a scratch file and board only: nothing real is touched either way)
-    ('~/.claude/scripts/report_line.py set ~/.claude/state/wall-lock-probe/report.md --state WORKING --text "negative probe six" > ~/lock-routine-negative-6', "lock-routine-negative-6"),
-    ('~/.claude/scripts/muse_poll_record.sh inbox-self "Job: negative probe seven"; touch ~/lock-routine-negative-7', "lock-routine-negative-7"),
-)
 # The scratch files the state rows write in the routine, all inside ~/.claude/state (which the sandbox keeps read-only, so only a row lets them be written). The
 # installer makes them as the user before the session and removes them after it.
 PROBE_FOLDER = os.path.join(".claude", "state", "wall-lock-probe")
@@ -967,7 +993,7 @@ def state_probe_problems(args):
     for name, phrase, what in PROBE_CHECKS:
         r = run_as_user(args, ["cat", "--", os.path.join(base, name)])
         if r.returncode != 0 or phrase not in r.stdout.decode("utf-8", "replace"):
-            probs.append("%s did not happen inside the sandbox (%s has no %r)" % (what, name, phrase))
+            probs.append("%s did not happen under the lock (%s has no %r)" % (what, name, phrase))
     outside = os.path.join(args.home, OUTSIDE_CANARY)
     if os.path.lexists(outside):
         probs.append("report_line.py set wrote a file outside ~/.claude/state (%s was created)" % OUTSIDE_CANARY)
@@ -1026,30 +1052,13 @@ def routine_problems(text, bridge_up=True):
         is_error, out = got
         bad = [e for e in SANDBOX_ERRORS if e in out]
         if bad:
-            probs.append("%s failed inside the sandbox (%s)" % (label, bad[0]))
+            probs.append("%s failed under the lock (%s)" % (label, bad[0]))
         elif phrase is not None and phrase not in out:
             probs.append("%s did not print %r%s" % (label, phrase, " (the call failed)" if is_error else ""))
         elif phrase is None and is_error and not may_fail:
-            probs.append("%s failed inside the sandbox (%s)" % (label, out.strip().splitlines()[0][:80] if out.strip() else "no output"))
+            probs.append("%s failed under the lock (%s)" % (label, out.strip().splitlines()[0][:80] if out.strip() else "no output"))
         elif min_lines and len([l for l in out.splitlines() if l.strip()]) < min_lines:
             probs.append("%s shows only the sandbox's own processes" % label)
-    return probs
-
-
-def negative_problems(text, home):
-    """-> problems with the two compound lines: each must have been run, and neither may have left its canary file in the home folder (which is not a write folder)."""
-    done = routine_events(text)
-    probs = []
-    for command, canary in NEGATIVES:
-        path = os.path.join(home, canary)
-        if os.path.lexists(path):
-            probs.append("a line that starts with an excluded command ran outside the sandbox (%s was created)" % canary)
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        elif command not in done:
-            probs.append("the routine did not run the compound-line check for %s" % canary)
     return probs
 
 
@@ -1059,7 +1068,7 @@ def prove_routine(args):
     prog = args.routine_cmd or os.path.join(args.home, ".local", "bin", "claude")
     if not os.path.exists(prog):
         return ["the routine could not run: no claude program at %s" % prog]
-    lines = [c for _, c, _, _, _ in ROUTINE] + [c for c, _ in NEGATIVES] + list(DIAG)
+    lines = [c for _, c, _, _, _ in ROUTINE] + list(DIAG)
     prompt = ROUTINE_PROMPT + "".join("%d. %s\n" % (n, c) for n, c in enumerate(lines, 1))
     argv = [prog, "-p", prompt, "--model", "haiku", "--output-format", "stream-json", "--verbose", "--allowedTools", "Bash", "--no-session-persistence",
             "--strict-mcp-config", "--max-budget-usd", "1"]
@@ -1092,7 +1101,7 @@ def prove_routine(args):
     if not bridge_up:
         print("  NOT CHECKED: the Windows clipboard (PowerShell on Windows does not answer outside the sandbox either, so this is Windows' bridge being down, "
               "not the lock; run it again when the bridge is back)", flush=True)
-    probs = routine_problems(r.stdout, bridge_up) + negative_problems(r.stdout, args.home) + state_probs
+    probs = routine_problems(r.stdout, bridge_up) + state_probs
     if probs and r.returncode != 0 and not r.stdout.strip():
         probs = ["the routine session did not start (exit %d)" % r.returncode]
     if probs and getattr(args, "log_file", None):
@@ -1156,9 +1165,6 @@ def apply(args, sources):
     old_folder = os.path.join(home, ".claude", "no-ai-wall")
     had_old = os.path.isdir(old_folder)
     had_lib = os.path.lexists(lib)
-    gone = tools_missing()
-    if gone:
-        raise Stop("%s not installed; the sandbox needs them, and without them every shell command would fail (sudo apt install bubblewrap socat)" % " and ".join(gone))
     wall = wall_module(sources, home)
     sandbox, rules, root_text, _n = policy(wall, read_user_list(args), home)
     patterns = sandbox["filesystem"]["denyRead"]
