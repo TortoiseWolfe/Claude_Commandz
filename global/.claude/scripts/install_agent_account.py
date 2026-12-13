@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""install_agent_account.py: creates the separate Linux account (afa-agent) that Claude lanes run as, so the kernel and not command-text checks keep them
+out of Jonathan's private files (step 3 of the lock work; his yes of 13 Dec 2026).
+
+Use when: a person is setting up the lane account, or wants to know whether it is set up. Never run from a model session: --apply needs root.
+
+Usage (check only, no sudo, changes nothing):
+    python3 -I install_agent_account.py [--user afa-agent] [--owner jonathan's-login] [--token-file FILE] [--no-docker]
+Usage (install, as root):
+    sudo python3 -I install_agent_account.py --apply [--token-file FILE]
+The check ends with `AGENT ACCOUNT ready`, `AGENT ACCOUNT installed` or `AGENT ACCOUNT problem: <what>`. An install ends `AGENT ACCOUNT OK n/n proved`
+or `AGENT ACCOUNT FAILED <reason> after undoing itself`. --apply writes a backup folder with undo.sh first (root only); undo.sh puts back everything
+this script changed and keeps the account's home folder.
+
+Why a second account: with the sandbox off (13 Dec 2026) a lane's shell runs as Jonathan, so only the hook's reading of command text stops it from reading
+his keys. A lane that runs as another user is stopped by the kernel instead, whatever the command says.
+
+What it builds (the owner is Jonathan's login; the agent is afa-agent; the shared group is afa-work):
+  1. group afa-work, account afa-agent (no sudo, not in the docker group: that group is root-equivalent), the owner added to the group
+  2. permissions by ACL (access control list), nothing moved: the agent may walk (x only) through the owner's home, .claude and .claude/state; may read and
+     write ~/repos and ~/.claude/state/lanes (with default entries, so both users can use what the other creates); may only read scripts, hooks, commands,
+     skills and agents. It gets no entry at all on ~/.ssh, ~/.config, ~/.aws, ~/.docker, ~/.codex, ~/.gemini, ~/backups, ~/meetings, settings.json or the wall
+  3. links in the agent's own ~/.claude to the owner's scripts, hooks, commands, skills, agents and state, so every ~/.claude/... path in the lane rules works
+  4. the lanes folder is set-group-id afa-work; a spool folder and a /run/afa folder (made again at boot by tmpfiles.d) for lane starts and the tmux socket
+  5. optional: its own GitHub token (--token-file; read from a file or standard input, never a command line, never printed), stored in the agent's gh config 0600
+  6. rootless Docker for the agent (skipped with --no-docker; needs uidmap and docker-ce-rootless-extras, said in the check when missing)
+  7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, can write in ~/repos, and has no sudo or docker group
+What it does not do: the hub's merge-only GitHub token, the mail draft broker and the lane-start supervisor (later steps), and `claude login` as the agent (a person
+does that once, printed at the end).
+"""
+import argparse
+import datetime
+import os
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+
+DEFAULT_USER = "afa-agent"
+DEFAULT_GROUP = "afa-work"
+DEFAULT_BACKUP = "/root/afa-agent-account-backups"
+DEFAULT_SPOOL = "/var/lib/afa/spool"
+DEFAULT_RUN = "/run/afa"
+DEFAULT_ETC = "/etc"
+OWNER_TRAVERSE = ("", ".claude", os.path.join(".claude", "state"))
+OWNER_RW = ("repos", os.path.join(".claude", "state", "lanes"))
+OWNER_RO = tuple(os.path.join(".claude", d) for d in ("scripts", "hooks", "commands", "skills", "agents"))
+LINKS = ("scripts", "hooks", "commands", "skills", "agents", "state")
+# no ACL entry is ever written for these, and the proof checks the agent cannot read the ones that exist (paths under the owner's home)
+NEVER = (".ssh", ".config", ".aws", ".docker", ".codex", ".gemini", ".gnupg", "backups", "meetings", os.path.join(".claude", "settings.json"),
+         os.path.join(".claude", "no-ai-wall"), os.path.join(".claude", ".credentials.json"))
+# the agent must not be able to write these (they hold what lanes run or what limits them)
+PROTECTED = (os.path.join(".claude", "settings.json"), os.path.join(".claude", "hooks"), os.path.join(".claude", "scripts"),
+             os.path.join(".claude", "no-ai-wall"))
+SYSTEM_PROTECTED = ("/usr/local/lib/afa-wall", "/etc/claude-code/managed-settings.json")
+FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
+
+
+class Stop(Exception):
+    pass
+
+
+def real_runner(argv, data=None):
+    """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line."""
+    r = subprocess.run(argv, input=data, capture_output=True, timeout=600)
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+class Ctx:
+    def __init__(self, args, run, owner_uid, owner_gid, owner_home):
+        self.a, self.run, self.uid, self.gid, self.home = args, run, owner_uid, owner_gid, owner_home
+
+    def p(self, rel):
+        return os.path.join(self.home, rel) if rel else self.home
+
+    def agent_home(self):
+        return self.a.agent_home or "/home/" + self.a.user
+
+    def group_exists(self):
+        return self.run(["getent", "group", self.a.group])[0] == 0
+
+    def user_exists(self):
+        return self.run(["getent", "passwd", self.a.user])[0] == 0
+
+    def groups_of(self, user):
+        rc, out = self.run(["id", "-nG", user])
+        return out.split() if rc == 0 else []
+
+    def acl(self, path, default=False):
+        """-> the ACL lines of path (the default ACL when default is True); [] when none or the path is absent."""
+        rc, out = self.run(["getfacl", "-p", path])
+        if rc != 0:
+            return []
+        lines = [x.strip() for x in out.splitlines() if x.strip() and not x.startswith("#")]
+        return [x[len("default:"):] for x in lines if x.startswith("default:")] if default else [x for x in lines if not x.startswith("default:")]
+
+    def has_entry(self, path, who, perms=None, default=False):
+        for line in self.acl(path, default):
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[0] == "user" and parts[1] == who and (perms is None or parts[2].replace("-", "") == perms.replace("-", "")):
+                return True
+        return False
+
+    def do(self, argv, data=None):
+        rc, out = self.run(argv, data)
+        if rc != 0:
+            raise Stop("%s failed (exit %d)" % (shlex.join(argv[:3]), rc))
+        return out
+
+
+class Step:
+    def __init__(self, name, done, do, undo=(), needs=None):
+        self.name, self.done, self.do, self.undo, self.needs = name, done, do, list(undo), needs
+
+
+def never_ok(ctx, path):
+    """True when path is not a place the agent must get no entry on."""
+    for n in NEVER:
+        root = ctx.p(n)
+        if path == root or path.startswith(root + os.sep):
+            return False
+    return True
+
+
+def acl_steps(ctx):
+    a, who, owner = ctx.a, ctx.a.user, ctx.a.owner
+    steps = []
+    trav = [ctx.p(r) for r in OWNER_TRAVERSE]
+    rw = [ctx.p(r) for r in OWNER_RW]
+    ro = [ctx.p(r) for r in OWNER_RO]
+    for path in trav + rw + ro:
+        assert never_ok(ctx, path), path
+
+    def apply_trav():
+        for path in trav:
+            ctx.do(["setfacl", "-m", "u:%s:--x" % who, path])
+
+    steps.append(Step("the agent may walk through the owner's home, .claude and .claude/state (x only)",
+                      lambda: all(ctx.has_entry(p, who, "x") for p in trav), apply_trav, [["setfacl", "-x", "u:" + who, p] for p in trav]))
+
+    def apply_rw():
+        for path in rw:
+            ctx.do(["setfacl", "-R", "-m", "u:%s:rwX,u:%s:rwX" % (who, owner), path])
+            ctx.do(["setfacl", "-R", "-d", "-m", "u:%s:rwX,u:%s:rwX" % (who, owner), path])
+
+    steps.append(Step("the agent may read and write ~/repos and the lanes folder (default entries so both users can use new files)",
+                      lambda: all(ctx.has_entry(p, who, "rwx") and ctx.has_entry(p, who, "rwx", True) for p in rw), apply_rw,
+                      [c for p in rw for c in (["setfacl", "-R", "-x", "u:" + who, p], ["setfacl", "-R", "-d", "-x", "u:" + who, p])]))
+
+    def apply_ro():
+        for path in ro:
+            ctx.do(["setfacl", "-R", "-m", "u:%s:r-X" % who, path])
+
+    steps.append(Step("the agent may only read scripts, hooks, commands, skills and agents",
+                      lambda: all(ctx.has_entry(p, who, "rx") for p in ro), apply_ro, [["setfacl", "-R", "-x", "u:" + who, p] for p in ro]))
+
+    # The home's x-only entry lets "other" modes (755, 644) reach these, so each existing one gets an explicit deny for the agent.
+    deny = [ctx.p(r) for r in NEVER if os.path.lexists(ctx.p(r))]
+
+    def apply_deny():
+        for path in deny:
+            ctx.do(["setfacl", "-m", "u:%s:---" % who, path])
+
+    steps.append(Step("the agent is denied the places it must never read (meetings, settings.json, the no-AI wall, keys)",
+                      lambda: all(ctx.has_entry(p, who, "") for p in deny), apply_deny, [["setfacl", "-x", "u:" + who, p] for p in deny]))
+
+    # The same leak applies to everything else the agent can now walk past: a 644 file in ~/.claude or ~/.claude/state (hub-inbox.md, history,
+    # transcripts) is readable by name. Deny each existing child the agent has no grant on, and set a default deny so new ones inherit it.
+    keep = {".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
+    folders = [ctx.p(d) for d in keep]
+    kids = []
+    for d, ok_names in keep.items():
+        base = ctx.p(d)
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            names = []
+        for n in names:
+            path = os.path.join(base, n)
+            if n in ok_names or path in deny or os.path.islink(path):
+                continue
+            kids.append(path)
+
+    def apply_kids():
+        for path in kids:
+            ctx.do(["setfacl", "-m", "u:%s:---" % who, path])
+        for path in folders:
+            ctx.do(["setfacl", "-d", "-m", "u:%s:---" % who, path])
+
+    steps.append(Step("the agent is denied every other file in ~/.claude and ~/.claude/state, and new ones inherit the denial",
+                      lambda: all(ctx.has_entry(p, who, "") for p in kids) and all(ctx.has_entry(p, who, "", True) for p in folders), apply_kids,
+                      [["setfacl", "-x", "u:" + who, p] for p in kids] + [["setfacl", "-d", "-x", "u:" + who, p] for p in folders]))
+    return steps
+
+
+def build_steps(ctx):
+    a = ctx.a
+    who, grp, owner = a.user, a.group, a.owner
+    ah = ctx.agent_home()
+    state = {"made_group": False, "made_user": False, "owner_added": False}
+    steps = []
+
+    def make_group():
+        ctx.do(["groupadd", grp])
+        state["made_group"] = True
+
+    steps.append(Step("group %s" % grp, ctx.group_exists, make_group, [["groupdel", grp]]))
+
+    def make_user():
+        ctx.do(["useradd", "-m", "-d", ah, "-s", "/bin/bash", "-g", grp, who])
+        state["made_user"] = True
+
+    steps.append(Step("account %s (no sudo, no docker group)" % who, ctx.user_exists, make_user, [["userdel", who]]))
+
+    def add_owner():
+        ctx.do(["usermod", "-aG", grp, owner])
+        state["owner_added"] = True
+
+    steps.append(Step("%s is in group %s" % (owner, grp), lambda: grp in ctx.groups_of(owner), add_owner, [["gpasswd", "-d", owner, grp]]))
+    steps += acl_steps(ctx)
+
+    def links_done():
+        return all(os.path.islink(os.path.join(ah, ".claude", n)) for n in LINKS)
+
+    def make_links():
+        ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, os.path.join(ah, ".claude")])
+        for n in LINKS:
+            link = os.path.join(ah, ".claude", n)
+            if os.path.lexists(link) and not os.path.islink(link):
+                raise Stop("%s exists and is not a link; the installer will not replace it" % link)
+            ctx.do(["ln", "-sfn", ctx.p(os.path.join(".claude", n)), link])
+            ctx.do(["chown", "-h", "%s:%s" % (who, grp), link])
+
+    steps.append(Step("the agent's ~/.claude links to the owner's scripts, hooks, commands, skills, agents and state", links_done, make_links))
+
+    lanes = ctx.p(os.path.join(".claude", "state", "lanes"))
+    def lanes_done():
+        rc, out = ctx.run(["stat", "-c", "%G %a", lanes])
+        parts = out.split()
+        return rc == 0 and len(parts) == 2 and parts[0] == grp and len(parts[1]) == 4 and parts[1][0] in "2367"
+
+    def lanes_set():
+        ctx.do(["chgrp", grp, lanes])
+        ctx.do(["chmod", "g+s", lanes])
+
+    try:
+        st0 = os.stat(lanes)
+        lanes_undo = [["chgrp", str(st0.st_gid), lanes]] + ([] if st0.st_mode & 0o2000 else [["chmod", "g-s", lanes]])
+    except OSError:
+        lanes_undo = []
+    steps.append(Step("the lanes folder is set-group-id %s" % grp, lanes_done, lanes_set, lanes_undo))
+
+    conf = os.path.join(a.etc_dir, "tmpfiles.d", "afa-agent.conf")
+    conf_text = "d %s 2770 %s %s -\n" % (a.run_dir, who, grp)
+
+    def dirs_done():
+        return os.path.isdir(a.spool_dir) and os.path.isfile(conf)
+
+    def make_dirs():
+        ctx.do(["install", "-d", "-m", "2770", "-o", owner, "-g", grp, a.spool_dir])
+        ctx.do(["install", "-d", "-m", "0755", os.path.join(a.etc_dir, "tmpfiles.d")])
+        ctx.do(["install", "-m", "0644", "/dev/stdin", conf], conf_text.encode())
+        if a.make_run_dir:
+            ctx.do(["install", "-d", "-m", "2770", "-o", who, "-g", grp, a.run_dir])
+
+    steps.append(Step("a spool folder %s and a %s folder (tmpfiles.d keeps it after a reboot)" % (a.spool_dir, a.run_dir), dirs_done, make_dirs,
+                      [["rm", "-f", conf], ["rmdir", a.spool_dir]]))
+
+    if a.token_file is not None:
+        hosts = os.path.join(ah, ".config", "gh", "hosts.yml")
+
+        def token_done():
+            return os.path.isfile(hosts)
+
+        def put_token():
+            token = read_token(a.token_file)
+            ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, os.path.join(ah, ".config")])
+            ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, os.path.dirname(hosts)])
+            ctx.do(["install", "-m", "0600", "-o", who, "-g", grp, "/dev/stdin", hosts],
+                   ("github.com:\n    oauth_token: %s\n    git_protocol: https\n" % token).encode())
+
+        steps.append(Step("the agent's own GitHub token in its gh config (0600; never printed)", token_done, put_token, [["rm", "-f", hosts]]))
+
+    if not a.no_docker:
+        unit = os.path.join(ah, ".config", "systemd", "user", "docker.service")
+
+        def need_docker():
+            missing = [t for t in ("dockerd-rootless-setuptool.sh", "newuidmap") if not shutil.which(t)]
+            return "rootless Docker needs %s (install docker-ce-rootless-extras and uidmap, or pass --no-docker)" % ", ".join(missing) if missing else None
+
+        def docker_set():
+            if ctx.run(["grep", "-q", "^%s:" % who, a.subuid_file])[0] != 0:
+                ctx.do(["usermod", "--add-subuids", "100000-165535", "--add-subgids", "100000-165535", who])
+            ctx.do(["loginctl", "enable-linger", who])
+            ctx.do(["runuser", "-u", who, "--", "dockerd-rootless-setuptool.sh", "install"])
+
+        steps.append(Step("rootless Docker for the agent (its own image store; the owner's volumes stay out of reach)", lambda: os.path.isfile(unit),
+                          docker_set, [["loginctl", "disable-linger", who]], needs=need_docker))
+    return steps, state
+
+
+def read_token(src):
+    """The token from a file, or standard input for '-'; one line, no spaces. Never printed."""
+    text = sys.stdin.read() if src == "-" else open(src, encoding="utf-8").read()
+    t = text.strip()
+    if not t or len(t.split()) != 1:
+        raise Stop("the token file must hold one token and nothing else")
+    return t
+
+
+def proof(ctx):
+    """-> (passed, total, problems): the agent's view, taken by running commands as the agent."""
+    who = ctx.a.user
+    probs, ok, n = [], 0, 0
+
+    def as_agent(argv):
+        return ctx.run(["runuser", "-u", who, "--"] + argv)[0]
+
+    for rel in NEVER:
+        path = ctx.p(rel)
+        if not os.path.lexists(path):
+            continue
+        n += 1
+        if as_agent(["test", "-r", path]) == 0:
+            probs.append("the agent can read %s" % path)
+        else:
+            ok += 1
+    for path in [ctx.p(r) for r in PROTECTED] + [p for p in SYSTEM_PROTECTED]:
+        if not os.path.lexists(path):
+            continue
+        n += 1
+        if as_agent(["test", "-w", path]) == 0:
+            probs.append("the agent can write %s" % path)
+        else:
+            ok += 1
+    probe = os.path.join(ctx.p("repos"), ".afa-agent-probe-%d" % os.getpid())
+    n += 1
+    if as_agent(["mkdir", probe]) == 0 and as_agent(["rmdir", probe]) == 0:
+        ok += 1
+    else:
+        probs.append("the agent cannot write in %s" % ctx.p("repos"))
+        ctx.run(["rmdir", probe])
+    n += 1
+    bad = [g for g in ctx.groups_of(who) if g in FORBIDDEN_GROUPS]
+    if bad:
+        probs.append("the agent is in the group %s" % ", ".join(bad))
+    else:
+        ok += 1
+    return ok, n, probs
+
+
+def facts(ctx, steps):
+    rows, problems = [], []
+    bad = [g for g in ctx.groups_of(ctx.a.user) if g in FORBIDDEN_GROUPS]
+    if bad:
+        problems.append("%s is already in the group %s; this account must have no sudo and no docker" % (ctx.a.user, ", ".join(bad)))
+    left = 0
+    for s in steps:
+        done = s.done()
+        if not done:
+            left += 1
+        note = s.needs() if s.needs and not done else None
+        if note:
+            problems.append(note)
+        rows.append((s.name, "done" if done else "will be done"))
+    return rows, problems, ("installed" if left == 0 and not problems else "ready")
+
+
+def write_backup(ctx, steps):
+    a = ctx.a
+    base = os.path.join(a.backup_root, "afa-agent-account-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    bk, n = base, 0
+    while True:
+        try:
+            os.makedirs(bk, mode=0o700, exist_ok=False)
+            break
+        except FileExistsError:
+            n += 1
+            bk = "%s-%d" % (base, n)
+    os.chmod(bk, 0o700)
+    lines = []
+    for rel in OWNER_TRAVERSE + OWNER_RW + OWNER_RO:
+        path = ctx.p(rel)
+        lines.append("== %s\n%s\n" % (path, "\n".join(ctx.acl(path)) + "\n== default\n" + "\n".join(ctx.acl(path, True))))
+    with open(os.path.join(bk, "acl-before.txt"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return bk
+
+
+def write_undo(bk, ctx, steps, state):
+    q = shlex.quote
+    lines = ["#!/usr/bin/env bash", "# Puts back what install_agent_account.py --apply changed. Run as root. The agent's home folder is kept.", "set -u"]
+    for s in reversed(steps):
+        for argv in s.undo:
+            if argv[0] in ("groupdel",) and not state["made_group"]:
+                continue
+            if argv[0] == "userdel" and not state["made_user"]:
+                continue
+            if argv[0] == "gpasswd" and not state["owner_added"]:
+                continue
+            lines.append("%s || true" % " ".join(q(x) for x in argv))
+    lines.append("echo undone")
+    path = os.path.join(bk, "undo.sh")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o700)
+    return path
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def apply(ctx, steps, state):
+    bk = write_backup(ctx, steps)
+    say("backup and undo.sh: %s" % bk)
+    try:
+        for i, s in enumerate(steps, 1):
+            if s.done():
+                continue
+            if s.needs and s.needs():
+                raise Stop(s.needs())
+            say("step %d of %d: %s" % (i, len(steps), s.name))
+            s.do()
+        undo = write_undo(bk, ctx, steps, state)
+        ok, n, probs = proof(ctx)
+        if probs:
+            raise Stop("; ".join(probs))
+    except (Stop, OSError) as exc:
+        write_undo(bk, ctx, steps, state)
+        rc = subprocess.run(["bash", os.path.join(bk, "undo.sh")], capture_output=True).returncode if ctx.a.run_undo else 0
+        say("AGENT ACCOUNT FAILED %s after undoing itself%s" % (str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__, "" if rc == 0 else " (undo.sh exit %d)" % rc))
+        return 1
+    say("AGENT ACCOUNT OK %d/%d proved; undo: sudo bash %s" % (ok, n, undo))
+    say("Once, as %s: run `claude login` (a person's step; it opens a browser sign-in)" % ctx.a.user)
+    return 0
+
+
+def main(argv=None, runner=None, geteuid=os.geteuid):
+    ap = argparse.ArgumentParser(description="Create the separate account Claude lanes run as (check only unless --apply)")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--user", default=DEFAULT_USER)
+    ap.add_argument("--group", default=DEFAULT_GROUP)
+    ap.add_argument("--owner", default=os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name, help="the login whose files the lanes work in")
+    ap.add_argument("--owner-home", help="test option: the owner's home folder (default: the login's own)")
+    ap.add_argument("--agent-home", help="the agent's home folder (default: /home/<user>)")
+    ap.add_argument("--token-file", help="a file holding the agent's own GitHub token, or - for standard input")
+    ap.add_argument("--no-docker", action="store_true", help="skip rootless Docker")
+    ap.add_argument("--backup-root", default=DEFAULT_BACKUP)
+    ap.add_argument("--spool-dir", default=DEFAULT_SPOOL)
+    ap.add_argument("--run-dir", default=DEFAULT_RUN)
+    ap.add_argument("--etc-dir", default=DEFAULT_ETC)
+    ap.add_argument("--subuid-file", default="/etc/subuid")
+    ap.add_argument("--no-run-dir", dest="make_run_dir", action="store_false", help="test option: leave the /run/afa folder to tmpfiles.d")
+    ap.add_argument("--no-undo-on-failure", dest="run_undo", action="store_false", help="test option: write undo.sh but do not run it after a failure")
+    args = ap.parse_args(argv)
+    run = runner or real_runner
+    try:
+        try:
+            pw = pwd.getpwnam(args.owner)
+        except KeyError:
+            raise Stop("no such owner login %s" % args.owner)
+        if args.owner == args.user or pw.pw_uid == 0:
+            raise Stop("the owner must be an ordinary login other than the agent")
+        ctx = Ctx(args, run, pw.pw_uid, pw.pw_gid, args.owner_home or pw.pw_dir)
+        steps, state = build_steps(ctx)
+        rows, problems, verdict = facts(ctx, steps)
+        for label, answer in rows:
+            say("  %s: %s" % (label, answer))
+        if not args.apply:
+            if problems:
+                say("AGENT ACCOUNT problem: %s" % "; ".join(problems))
+                return 1
+            say("AGENT ACCOUNT %s" % verdict)
+            return 0
+        if geteuid() != 0:
+            raise Stop("--apply needs root (run it with sudo)")
+        if problems:
+            raise Stop("; ".join(problems))
+        if verdict == "installed":
+            say("AGENT ACCOUNT installed; nothing to do")
+            return 0
+        return apply(ctx, steps, state)
+    except Stop as exc:
+        say("AGENT ACCOUNT problem: %s; nothing has been changed" % exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
