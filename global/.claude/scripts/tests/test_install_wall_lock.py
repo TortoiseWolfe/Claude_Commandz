@@ -1115,14 +1115,15 @@ class RoutineUnderTheLock(Fixture):
             d = "%s/.claude/scripts/" % spelling
             for command in (d + "report_line.py set /x/report.md --state DONE --text 'a b'", "python3 " + d + "report_line.py set /x --state DONE --text y",
                             "python3 -I " + d + "report_line.py set /x --state DONE --text y", d + "lane_note.py lane-x 'a note'", "python3 " + d + "lane_note.py lane-x n",
-                            d + "muse_poll_record.sh client-seen 'a b' --card 12", d + "muse_poll_record.sh deadline set row next_step 'x'", d + "muse_poll_record.sh deadline add 'x'",
+                            d + "muse_poll_record.sh deadline set row next_step 'x'", d + "muse_poll_record.sh deadline add 'x'",
                             d + "muse_poll_record.sh inbox 'Job: x'", d + "muse_poll_record.sh inbox-self 'Job: x'", d + "muse_poll_record.sh processed 12", d + "muse_poll_record.sh tick x"):
                 self.assertTrue(cov(rows, command), command)
 
     def test_the_state_rows_leave_out_the_subcommands_that_hand_an_argument_to_another_script(self):
         rows = iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
         cov = DockerOutsideTheSandbox.covered
-        for command in ("~/.claude/scripts/muse_poll_record.sh", "~/.claude/scripts/muse_poll_record.sh ledger --inbox /x", "~/.claude/scripts/muse_poll_record.sh expire x",
+        for command in ("~/.claude/scripts/muse_poll_record.sh", "~/.claude/scripts/muse_poll_record.sh client-seen 'a' --fyi",   # client-seen runs mail_index.py from ~/repos, which the sandbox can write
+                        "~/.claude/scripts/muse_poll_record.sh ledger --inbox /x", "~/.claude/scripts/muse_poll_record.sh expire x",
                         "~/.claude/scripts/muse_poll_record.sh archive x", "~/.claude/scripts/muse_poll_record.sh open x", "~/.claude/scripts/muse_poll_record.sh deadline list",
                         "~/.claude/scripts/report_line.py check x", "~/.claude/scripts/report_line.py", "~/.claude/scripts/lane_note.pyx a b",
                         "python3 ~/.claude/scripts/muse_poll_record.sh inbox x", "python3 -c 'import os' ~/.claude/scripts/lane_note.py a"):

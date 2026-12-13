@@ -149,7 +149,8 @@ SCRIPT_ROWS = (
     ("muse_poll_record.sh", "tick *", "ticks one board line that matches a text, with a dated backup beside the board"),
     ("muse_poll_record.sh", "client-mail *", "queues a client-mail line and skips ids already on the board or in client-mail-seen.txt"),
     ("muse_poll_record.sh", "client-talk *", "queues a client-talk line for the co-op chat"),
-    ("muse_poll_record.sh", "client-seen *", "marks client message ids seen (client-mail-seen.txt, the board, the mail index) only with a reply, a card or --fyi; ids are checked to a fixed shape"),
+    # NO row for client-seen (13 Dec 2026, security review of PR 173): it runs ~/repos/hub/scripts/mail_index.py, and the sandbox can write ~/repos, so a row would let a session
+    # plant code there and run it outside the sandbox. It gets its row once mail_index.py is installed under ~/.claude/scripts (tamper-listed) and the script's default points there.
     ("muse_poll_record.sh", "deadline add *", "adds one row to the deadline list in ~/repos/hub and its Job line on the board"),
     ("muse_poll_record.sh", "deadline set *", "changes one field of a deadline row; state done or dropped also ticks its Job line"),
 )
