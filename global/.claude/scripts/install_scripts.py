@@ -37,6 +37,7 @@ The guard is only compared, never printed and never installed here (hooks are st
 
 Options: --repo DIR (default ~/repos/Claude_Commandz), --home DIR (default ~/.claude), --ref REF (default origin/main),
 --only FILE... (install just those files, named relative to the scripts folder, with the same checks, backup and undo; every other file is left out of the plan; --ref may name a commit, e.g. the one a pull request merged at),
+--adopt-old-history (only with --only: a live file committed on some other branch or tag, which is how a rebuilt repo's old history shows up, counts as changed instead of DRIFT; a file with a hand edit committed nowhere stays DRIFT),
 --no-fetch, --dry-run, --yes, --list-same, --strict. Exit codes: 0 done (or nothing to do), drift alone included (the last line says
 "drift N" and the summary names the files; issue 148: a `set -e` install chain must reach its next step), 1 done but a file was held
 back (a script that needs the wall's folder), or with --strict also when a file drifted, 2 could not run (nothing was changed),
@@ -162,7 +163,13 @@ def live_mode_has_exec(path):
         return False
 
 
-def classify(repo, ref, home, only=None):
+def in_any_ref(repo, rel, blob):
+    """True when some commit on any branch or tag holds this file with exactly this content (git log --all: the old history a rebuilt repo keeps)."""
+    r = git(repo, "log", "--all", "-1", "--format=%H", f"--find-object={blob}", "--", f"{TREE}/{rel}", check=False)
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
+def classify(repo, ref, home, only=None, adopt=False):
     live_dir = os.path.join(home, "scripts")
     plan = {"new": [], "changed": [], "same": [], "drift": [], "wall": [], "other": [], "held": []}
     missing = wall_home_missing(home)
@@ -193,6 +200,8 @@ def classify(repo, ref, home, only=None):
                 continue
         elif blob_id(live) in history_ids(repo, ref, rel):
             kind_of = "changed"
+        elif adopt and in_any_ref(repo, rel, blob_id(live)):
+            kind_of = "changed"  # --adopt-old-history: committed on another branch (the pre-rebuild history), so replacing it loses nothing
         else:
             plan["drift"].append(rel)
             continue
@@ -414,6 +423,8 @@ def main(argv=None):
     ap.add_argument("--list-same", action="store_true")
     ap.add_argument("--only", nargs="+", action="extend", metavar="FILE", help="install only these files (paths relative to the scripts folder, e.g. lane.sh tests/test_x.sh; "
                     "the flag may be given more than once); a name that is not in the tree at the ref ends the run before anything is changed")
+    ap.add_argument("--adopt-old-history", action="store_true", help="with --only: a live file that is not in the ref's history but IS committed on another branch or tag "
+                    "(the old history a rebuilt repo keeps) counts as changed, not drift; a hand edit that was never committed anywhere is still drift")
     ap.add_argument("--strict", action="store_true", help="exit 1 when a file drifted (the default exits 0 for drift alone; issue 148)")
     a = ap.parse_args(argv)
     repo, home = a.repo, a.home
@@ -441,7 +452,9 @@ def main(argv=None):
         absent = sorted(only - set(tree_files(repo, sha)))
         if absent:
             die("--only names files that are not in " + TREE + " at " + sha[:7] + ": " + ", ".join(x.encode("unicode_escape").decode() for x in absent))
-    plan = classify(repo, sha, home, only)
+    if a.adopt_old_history and not only:
+        die("--adopt-old-history needs --only FILE...: it is for naming the few files a rebuilt repo's history left as drift, not for the whole folder")
+    plan = classify(repo, sha, home, only, a.adopt_old_history)
     print_summary(plan, sha[:7], subject, a.list_same, home)
     if plan["held"]:
         print_wall_help(sha)
