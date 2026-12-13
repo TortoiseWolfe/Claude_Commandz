@@ -10,7 +10,8 @@ What it refuses (the rules themselves live in ../scripts/sound_yes.py, which mer
     from GitHub (gh pr view), never taken from the command's words. If it cannot be read, the merge is refused.
   - Every gh pr merge must name its repo: -R OWNER/REPO or the pull request's full address. A bare number is refused, because what it means
     depends on the folder and environment the command runs in. The merge phrase inside a commit, comment or pull request message (the value of -m,
-    --message, -b, --body, --title, --notes or --comment) is text, not a merge.
+    --message, -b, --body, --title, --notes or --comment) is text, not a merge. So is quoted text in a command that only prints or sends text (echo, printf, lane.sh --send), unless the command holds
+  a heredoc or anything that could hand the text to a shell (a pipe into sh or bash, bash -c, eval, xargs, a command substitution).
   - gh api .../merges (a branch merge) in a guarded repo, and a GraphQL merge mutation anywhere (it does not show its repo).
   - base44 deploy / base44 publish run in a checkout of a guarded repo whose sound files (HEAD, committed) are not a build he said yes to.
   - Anything that writes to the sound-yes folder (the Write and Edit tools, or a shell command that names it and is not
@@ -235,6 +236,39 @@ def mask_messages(command):
     return QUOTED.sub(blank, command)
 
 
+# Text-only commands: echo and printf print their words, and lane.sh --send types a message into a lane's window (a model reads it, no shell does).
+INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
+# Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
+RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
+                    r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
+
+
+def blank_inert_text(masked):
+    """Blank the quoted strings of a command segment that only prints or sends text (echo, printf, lane.sh --send), so a memory note or a lane message that
+    merely MENTIONS the merge command is not read as a merge. Nothing is blanked when the command holds a heredoc or anything that could run text (a pipe
+    into a shell, bash -c, eval, xargs, a command substitution outside single quotes...); a double-quoted string with $( or a backtick is kept. Same length."""
+    if "<<" in masked:
+        return masked
+    plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
+    if RUNNER.search(plain):
+        return masked
+
+    def keep_or_blank(m):
+        text = m.group(0)
+        if text[0] == '"' and ("$(" in text or "`" in text):
+            return text
+        return "Q" * len(text)
+    out, last = [], 0
+    for sep in list(SEPARATOR.finditer(plain)) + [None]:
+        end = sep.start() if sep else len(plain)
+        seg = masked[last:end]
+        out.append(QUOTED.sub(keep_or_blank, seg) if INERT_START.match(plain[last:end]) else seg)
+        if sep:
+            out.append(masked[end:sep.end()])
+        last = sep.end() if sep else end
+    return "".join(out)
+
+
 def check_merges(command, cwd):
     masked = mask_messages(command)
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
@@ -243,7 +277,7 @@ def check_merges(command, cwd):
         a, b = segment(plain, m.start())
         todo.append(("pr", command[m.start():b]))
     # Inside quotes (bash -c 'gh pr merge 5 -R o/r'), and with quote marks or backslashes around a word ("gh" pr merge).
-    bare = re.sub(r"[\"'\\]", "", masked)
+    bare = re.sub(r"[\"'\\]", "", blank_inert_text(masked))
     for m in PR_MERGE_QUOTED.finditer(bare):
         a, b = segment(bare, m.start())
         todo.append(("pr", bare[m.start():b]))

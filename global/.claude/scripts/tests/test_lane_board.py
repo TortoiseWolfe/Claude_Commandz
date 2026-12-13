@@ -99,6 +99,14 @@ class LaneBoardTests(unittest.TestCase):
         bold = "**Waiting on Jonathan, in order**\n1. One\n**Moved off his list**\n2. Two\n"
         self.assertEqual(lane_board._parse_needs(bold), [{"n": 1, "text": "One"}])
 
+    def test_an_item_marked_done_is_not_on_his_list(self):
+        text = ("## Waiting on Jonathan, in order\n"
+                "1. Real fixture item\n"
+                "2. (Done: fixture thing finished 12 Dec) its old text\n"
+                "3. **(done: another fixture)** more\n"
+                "4. Another real fixture item\n")
+        self.assertEqual([i["n"] for i in lane_board._parse_needs(text)], [1, 4])
+
     def test_a_hand_off_item_is_matched_to_the_lane_it_names(self):
         lanes = [
             {"name": "alpha-prep", "folder": "2026-12-05-alpha-prep", "draft_ids": []},

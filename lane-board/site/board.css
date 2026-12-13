@@ -6,6 +6,15 @@ header{display:flex;align-items:baseline;gap:1rem;margin-bottom:.7rem}
 h1{font-size:1.5rem;margin:0}h1 span{color:var(--muted);font-weight:400;font-size:1rem;margin-left:.4rem}
 h2{font-size:.9rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:.7rem 0 .4rem}
 #updated{margin-left:auto;color:var(--muted)}
+/* the machine strip under the title, and the tag on a lane that runs on the other machine */
+.machines{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .6rem}
+.machines[hidden]{display:none}
+.machine-chip{background:var(--panel);border:1px solid #343944;border-radius:.5rem;padding:.2rem .6rem;font-size:.85rem;color:var(--muted)}
+.machine-chip b{color:var(--text);margin-right:.2rem}
+.machine-chip.far{border-color:#4a6fa5}
+.machine-chip.old{border-style:dashed;color:#d7b25a}
+.mach{display:inline-block;background:#26364f;color:#bcd4f5;border-radius:.3rem;padding:0 .35rem;font-size:.72rem;font-weight:700;letter-spacing:.03em}
+.tile.far{border-left:3px solid #4a6fa5}
 /* the check-engine light: a red lamp flashing about 0.8 times a second (WCAG 2.3.1 allows 3), steady under reduced motion */
 @keyframes check-engine{0%{opacity:1}50%{opacity:.12}}
 .lamp i,.engine .bulb{display:inline-block;width:.85rem;height:.85rem;border-radius:50%;flex:none;background:#ff2a2f;box-shadow:0 0 .55rem .12rem #ff2a2fcc,inset 0 0 0 2px #ffb3b5}
