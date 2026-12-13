@@ -24,7 +24,7 @@ useradd -m -s /bin/bash owner
 chmod 750 "$H"   # a typical home: other users cannot walk in
 as_owner mkdir -p "$H/repos/proj" "$H/.claude/state/lanes/lane1" "$H/.claude/scripts" "$H/.claude/hooks" "$H/.claude/commands" "$H/.claude/skills" \
   "$H/.claude/agents" "$H/.claude/no-ai-wall" "$H/.ssh" "$H/.config/gh" "$H/backups" "$H/meetings"
-for f in .ssh/id_made_up .config/gh/hosts.yml backups/dump meetings/call.mp4 .claude/settings.json .claude/.credentials.json .claude/state/hub-inbox.md \
+for f in .ssh/id_made_up .config/gh/hosts.yml backups/dump meetings/call.mp4 .claude/settings.json .claude/.credentials.json .claude/state/hub-inbox.md .gitconfig \
          repos/proj/readme.txt .claude/scripts/tool.py .claude/hooks/hook.py .claude/state/lanes/lane1/report.md; do
   as_owner sh -c "echo made-up > '$H/$f'"
 done
@@ -51,6 +51,9 @@ id -nG owner | grep -qw afa-work && ok "owner is in afa-work" || bad "owner is n
 ! can cat "$H/.claude/settings.json" && ok "agent cannot read settings.json" || bad "agent can read settings.json"
 ! can cat "$H/.claude/.credentials.json" && ok "agent cannot read the Claude sign-in" || bad "agent can read the Claude sign-in"
 ! can cat "$H/.claude/state/hub-inbox.md" && ok "agent cannot read ~/.claude/state files outside lanes" || bad "agent can read hub-inbox"
+! can cat "$H/.gitconfig" && ok "agent cannot read a 644 file in the owner's home" || bad "agent can read ~/.gitconfig"
+as_owner sh -c "echo made-up > '$H/.claude/state/made-later.md'; echo made-up > '$H/made-later.txt'"
+! can cat "$H/.claude/state/made-later.md" && ! can cat "$H/made-later.txt" && ok "agent cannot read files the owner makes after the install" || bad "agent can read a file made after the install"
 ! can ls "$H" && ok "agent cannot list the owner's home (walk only)" || bad "agent can list the owner's home"
 ! can ls "$H/.claude/state" && ok "agent cannot list ~/.claude/state (walk only)" || bad "agent can list ~/.claude/state"
 can cat "$H/repos/proj/readme.txt" && ok "agent can read repos" || bad "agent cannot read repos"

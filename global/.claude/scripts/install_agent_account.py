@@ -165,9 +165,9 @@ def acl_steps(ctx):
     steps.append(Step("the agent is denied the places it must never read (meetings, settings.json, the no-AI wall, keys)",
                       lambda: all(ctx.has_entry(p, who, "") for p in deny), apply_deny, [["setfacl", "-x", "u:" + who, p] for p in deny]))
 
-    # The same leak applies to everything else the agent can now walk past: a 644 file in ~/.claude or ~/.claude/state (hub-inbox.md, history,
+    # The same leak applies to everything else the agent can now walk past: a 644 file in the home, ~/.claude or ~/.claude/state (hub-inbox.md, history,
     # transcripts) is readable by name. Deny each existing child the agent has no grant on, and set a default deny so new ones inherit it.
-    keep = {".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
+    keep = {"": {"repos", ".claude"}, ".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
     folders = [ctx.p(d) for d in keep]
     kids = []
     for d, ok_names in keep.items():
@@ -188,7 +188,7 @@ def acl_steps(ctx):
         for path in folders:
             ctx.do(["setfacl", "-d", "-m", "u:%s:---" % who, path])
 
-    steps.append(Step("the agent is denied every other file in ~/.claude and ~/.claude/state, and new ones inherit the denial",
+    steps.append(Step("the agent is denied every other file in the home, ~/.claude and ~/.claude/state, and new ones inherit the denial",
                       lambda: all(ctx.has_entry(p, who, "") for p in kids) and all(ctx.has_entry(p, who, "", True) for p in folders), apply_kids,
                       [["setfacl", "-x", "u:" + who, p] for p in kids] + [["setfacl", "-d", "-x", "u:" + who, p] for p in folders]))
     return steps
@@ -223,7 +223,17 @@ def build_steps(ctx):
     def links_done():
         return all(os.path.islink(os.path.join(ah, ".claude", n)) for n in LINKS)
 
+    def no_symlink_dirs(path):
+        """Root works inside the agent's home, which the agent controls: refuse when a folder on the way to path (path itself too) is a symlink."""
+        rel = os.path.relpath(path, ah)
+        cur = ah
+        for part in [""] + [x for x in rel.split(os.sep) if x]:
+            cur = os.path.join(cur, part) if part else cur
+            if os.path.islink(cur):
+                raise Stop("%s is a symlink; the installer will not work through it as root" % cur)
+
     def make_links():
+        no_symlink_dirs(os.path.join(ah, ".claude"))
         ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, os.path.join(ah, ".claude")])
         for n in LINKS:
             link = os.path.join(ah, ".claude", n)
@@ -275,6 +285,7 @@ def build_steps(ctx):
 
         def put_token():
             token = read_token(a.token_file)
+            no_symlink_dirs(hosts)
             ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, os.path.join(ah, ".config")])
             ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, os.path.dirname(hosts)])
             ctx.do(["install", "-m", "0600", "-o", who, "-g", grp, "/dev/stdin", hosts],

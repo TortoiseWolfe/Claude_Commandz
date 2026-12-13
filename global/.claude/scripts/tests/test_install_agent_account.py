@@ -243,13 +243,15 @@ class Apply(Base):
     def test_other_files_in_claude_and_state_are_denied_and_new_ones_inherit_it(self):
         inbox = os.path.join(self.home, ".claude", "state", "hub-inbox.md")
         history = os.path.join(self.home, ".claude", "history.jsonl")
-        for p in (inbox, history):
+        gitconfig = os.path.join(self.home, ".gitconfig")
+        for p in (inbox, history, gitconfig):
             with open(p, "w") as fh:
                 fh.write("x")
         self.apply()
-        for p in (inbox, history):
+        for p in (inbox, history, gitconfig):
             self.assertIn("user:afa-agent:", self.sys.acls[p], p)
-        for d in (os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude", "state")):
+        self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, "repos")])
+        for d in (self.home, os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude", "state")):
             self.assertIn("default:user:afa-agent:", self.sys.acls[d], d)
         # what the agent is granted stays granted: the lanes folder and the read-only folders get no deny
         self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, ".claude", "state", "lanes")])
@@ -302,6 +304,15 @@ class Apply(Base):
         self.assertEqual((rc, lines[-1]), (0, "AGENT ACCOUNT installed; nothing to do"))
         self.assertEqual(self.sys.mutating(), [])
         self.assertEqual(len(os.listdir(os.path.join(self.tmp, "bk"))), 1, "no second backup folder for a run that changed nothing")
+
+    def test_a_symlinked_folder_in_the_agents_home_stops_the_install(self):
+        os.makedirs(self.agent_home, exist_ok=True)
+        os.symlink(self.tmp, os.path.join(self.agent_home, ".claude"))
+        self.sys.users["afa-agent"] = self.agent_home
+        rc, lines = self.apply()
+        self.assertNotEqual(rc, 0, "\n".join(lines))
+        self.assertIn("is a symlink", "\n".join(lines))
+        self.assertFalse([c for c in self.sys.log if c[0] in ("install", "ln") and os.path.join(self.agent_home, ".claude") in c[-1]])
 
     def test_two_backups_in_the_same_second_get_different_folders(self):
         import datetime as real_dt
