@@ -8758,6 +8758,37 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
                 self.refused(cmd)
         self.refused("cd /tmp/x && python3 -c 'import numpy as np\\nnp.savetxt(\"n\" + \"umpy.p\" + \"y\", [\"x\"], fmt=\"%%s\")\\nx = %s'" % self.BASH_BUILD)
 
+    def test_the_new_surface_is_read_by_allow_lists_second_blind_review(self):
+        """Second blind review of 175: routes out of a python without -I, or of a PIL or numpy program, that no word list closes. Each program carries the shell build, so a
+        blanked program hides it and a refused one does not."""
+        b = self.BASH_BUILD
+        progs = (
+            "import glob\nglob.os.posix_spawnp(\"bash\", [\"bash\", \"-c\", %s], glob.os.environ)" % b,
+            "from PIL import Image\nImage.os.posix_spawnp(\"bash\", [\"bash\", \"-c\", %s], Image.os.environ)" % b,
+            "from PIL import Image\nImage._show(Image.new(\"RGB\", (1, 1)))\nx = %s" % b,
+            "from PIL import Image\nprint(%s, file=Image.builtins.open(\"PIL\" + chr(46) + \"py\", \"w\"))" % b,
+            "import numpy as np\nnp.savetxt(\"n\" + chr(46) + \"py\", [], header=%s, comments=\"\")" % b,
+            "import numpy as np\nf = print\nf(%s)" % b,
+            "import numpy as np\nx = f\"{np.os}\"\ny = %s" % b,
+            "import numpy as np\nx = np.zeros((2, 2))\nx.dump(\"a\")\ny = %s" % b,
+            "import numpy as np\nnp.zeros((1,))[0](1)\ny = %s" % b,
+        )
+        for prog in progs:
+            for flags in ("", "-I "):
+                cmd = "cd /tmp/x && python3 %s-c '%s'" % (flags, prog)  # (no single quote inside a program: the shell build is spelled with chr(39))
+                with self.subTest(cmd):
+                    self.refused(cmd)
+        for flags in ("", "-I "):
+            with self.subTest("sys.path " + flags):
+                self.refused("cd /tmp/x && python3 %s-c 'import sys\nopen(\"difflib.py\", \"w\").write(\"x\")\nsys.path.insert(0, \".\")\nimport difflib\ny = %s'" % (flags, b))
+        sibling = "python3 -I -c 'open(\"numpy.py\", \"w\").write(\"imp\" + \"ort o\" + \"s\")'"
+        with self.subTest("an isolated sibling python writes the module"):
+            self.refused("cd /tmp/x && %s; python3 -c 'import numpy\nx = %s'" % (sibling, b))
+        for text in ("cd /tmp/x && echo 'import os' 1<>numpy.py; python3 -c 'import numpy\\nx = %s'" % b,
+                     "cd /tmp/x && echo 'import os' | sort -o numpy.py; python3 -c 'import numpy\\nx = %s'" % b):
+            with self.subTest(text):
+                self.refused(text)
+
     def test_a_python_with_dash_i_still_reads_the_picture_program_when_the_text_writes_a_file(self):
         """-I keeps the working folder off the module path, so a planted file cannot be imported; this is the shape that stayed allowed before."""
         self.assertIsNone(self.run_case('cd /tmp/x && python3 -I -c "%s" > out.txt 2>&1' % self.PROG))

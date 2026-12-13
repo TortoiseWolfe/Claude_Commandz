@@ -4967,8 +4967,8 @@ PYTHON_PLAIN_FLAGS = {"-I", "-S", "-B", "-u", "-E", "-s", "-O", "-OO", "-q", "-b
 _PY_SAFE_MODULES = {"re", "json", "sys", "math", "collections", "itertools", "functools", "datetime", "string", "textwrap", "csv", "pathlib", "glob", "hashlib",
                     "base64", "time", "typing", "statistics", "operator", "fnmatch", "difflib", "html", "urllib.parse", "unicodedata", "os", "os.path"}
 _PY_OS_ATTRS = r"(?:path|environ|getcwd|listdir|sep|walk|stat|getenv|linesep|scandir|fspath|name|cpu_count)"
-_PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|delattr|globals|locals|vars|breakpoint|modules|system|popen|spawn\w*|fork\w*|posix_spawn|startfile|kill|"
-                              r"load\w*|import_module|open_code|memoryview|ctypes|subprocess|pty|runpy|importlib)\b")
+_PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|delattr|globals|locals|vars|breakpoint|modules|system|popen|spawn\w*|fork\w*|posix_spawn\w*|startfile|kill|sys\s*\.\s*(?:path|meta_path|path_hooks|path_importer_cache)|"
+                              r"load\w*|import_module|open_code|memoryview|ctypes|subprocess|pty|runpy|importlib)\b|(?<=\.)(?:os|builtins|sys|subprocess|tempfile)\b")
 
 
 # 12 Dec 2026, lca-unity-pkg (refusal r37): the arithmetic read of the wide glob-option check blanks a python -c program with or without -I, and lets a program import these two
@@ -4977,14 +4977,54 @@ _PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|del
 _PY_ARITH_MODULES = {"PIL.Image", "numpy"}   # (never bare PIL: after a .show() it holds PIL.ImageShow, which runs a command; "from PIL import" takes the name Image only, below)
 # Blind review of 175: Pillow's ImageShow.Viewer.get_command is passed to os.system, numpy has f2py, distutils, testing and ctypeslib, so in the arithmetic read these words
 # are never blanked; and without -I the working folder is on the module path, so a program that can write a file (open, pathlib, a .py name) could plant the module it imports next.
-_PY_ARITH_DENIED = re.compile(r"\b(?:show|ImageShow|Viewer|register\w*|class|def|lambda|f2py|distutils|testing|ctypeslib|lib)\b")
+_PY_ARITH_DENIED = re.compile(r"\w*show\w*|\b(?:ImageShow|Viewer|register\w*|class|def|lambda|f2py|distutils|testing|ctypeslib|lib)\b")
 _PY_UNISOLATED_DENIED = re.compile(r"(?<![\w.])open\b|\b(?:pathlib|Path|write\w*|mkdir\w*|makedirs|touch|rename|replace|symlink|link|unlink|remove|rmtree|copy\w*|move|format|savetxt|tofile|dump\w*|memmap|fromfile)\b|\.py\b")
 # (numpy's text writers savetxt, tofile, dump* and memmap can write a line of python into numpy.py; PIL's save writes picture bytes, never python, so save stays allowed.)
 # Security review of 175 (second round): this list is read over the WHOLE text, not only over the program of the python that lacks -I, so another python in the text (with -I, which may
 # open and write) counts too; a program that builds the name "py" from pieces needs a writer word from this list to write at all.
 _OTHER_WRITERS = re.compile(r"\b(?:perl|ruby|node|nodejs|php|lua|tclsh|awk|gawk|mawk|xargs|find|eval|exec|expect|dd)\b|\bsed\b[^\n]*\bw[ \t]*[\w./~]")  # other programs that can write a file
 # A shell text that writes a file (a redirect to anything but /dev/null, tee, cp, mv ...) can plant numpy.py or PIL.py beside a python that has no -I: that python is not blanked.
-_SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&|\s*/dev/null)|\b(?:tee|cp|mv|dd|install|ln|touch|truncate|rsync|patch|unzip|tar|curl|wget)\b|\bsed\b[^\n;|&]*\s-\w*i|\bgit\b[^\n;|&]*\b(?:clone|checkout|restore|apply|pull)\b")
+_SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&|\s*/dev/null)|<>|\bsort\b[^\n;|&]*\s-\w*o|\b(?:tee|cp|mv|dd|install|ln|touch|truncate|rsync|patch|unzip|tar|curl|wget)\b|\bsed\b[^\n;|&]*\s-\w*i|\bgit\b[^\n;|&]*\b(?:clone|checkout|restore|apply|pull)\b")
+
+
+# Second blind review of 175: a word list cannot close every route out of a program that imports PIL or numpy (Image.os.posix_spawnp, Image.builtins.open, Image._show,
+# sys.path.insert, a writer built from pieces). The new surface (a python without -I, or any program that imports PIL or numpy) is therefore read by an ALLOW list: only these
+# imports, only these attribute names after a dot, only these bare calls, plain strings, and no call of a call. Anything else is read as shell text, as before 175.
+_PY_NEW_IMPORTS = {"numpy", "math", "PIL.Image"}
+_PY_NEW_CALLS = {"int", "float", "len", "range", "print", "min", "max", "abs", "round", "sum", "str", "list", "tuple", "enumerate", "zip", "sorted", "bool", "divmod", "pow"}
+_PY_NEW_ATTRS = set((
+    "open convert size crop resize save thumbnail rotate transpose filter paste getbbox width height mode LANCZOS BICUBIC BILINEAR NEAREST BOX HAMMING new split merge point "
+    "getpixel putpixel shape zeros ones array asarray dtype uint8 uint16 float32 float64 int32 int64 mean min max sum astype reshape arange linspace clip floor ceil sqrt abs "
+    "argmax argmin flatten tolist append join items keys values strip pi cos sin tan atan2 hypot radians degrees isclose log exp").split())
+
+
+def _python_new_surface_is_plain(prog):
+    """True when the program of the arithmetic read uses only the allow lists above. Used for a python without -I and for any program that mentions PIL or numpy."""
+    if re.search(r"""(?<![\w.])[A-Za-z]{1,2}['"]|'{3}|"{3}|\\\n""", prog):
+        return False  # a prefixed string (an f-string runs code inside its braces), a triple-quoted string, a continued line
+    text = re.sub(r"""'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*\"""", "0", prog)  # (a string becomes a number: its text is never read as code)
+    text = re.sub(r"#[^\n]*", "", text)
+    if re.search(r"""['"]""", text):
+        return False  # a quote left over: not read with certainty
+    for m in re.finditer(r"(?:^|[;\n])[ \t]*(import|from)\b([^\n;]*)", text):
+        rest = m.group(2).strip()
+        if m.group(1) == "from":
+            if not re.fullmatch(r"PIL\s+import\s+Image(?:\s+as\s+\w+)?", rest):
+                return False
+            continue
+        for part in rest.split(","):
+            if re.split(r"\s+as\s+", part.strip())[0] not in _PY_NEW_IMPORTS:
+                return False
+    body = re.sub(r"(?:^|(?<=[;\n]))[ \t]*(?:import|from)\b[^\n;]*", "", text)
+    if re.search(r"[\)\]]\s*\(", body):
+        return False  # a call of a call (f(x)(y), a[0](y))
+    for m in re.finditer(r"\.\s*([A-Za-z_]\w*)", body):
+        if m.group(1) not in _PY_NEW_ATTRS:
+            return False
+    for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", body):
+        if m.group(1) not in _PY_NEW_CALLS and not re.match(r"(?:if|elif|while|for|in|and|or|not|return|assert|lambda)$", m.group(1)):
+            return False  # a call of a bare name that is not a plain builtin (a name assigned a function, help(), exit())
+    return True
 
 
 def _python_program_starts_nothing(prog, arith=False, isolated=True):
@@ -5028,6 +5068,8 @@ def _python_program_starts_nothing(prog, arith=False, isolated=True):
         if re.search(r"(?:^|[;\n])\s*import\s[^\n;]*$", prog[:m.start()]):
             continue  # the os of an "import re, os" statement (an alias was refused above)
         return False  # a bare os (o = os, a string that names it) is counted: a name could be aliased
+    if arith and (not isolated or re.search(r"\b(?:PIL|numpy)\b", prog)) and not _python_new_surface_is_plain(prog):
+        return False  # the new surface of 175 is read by the allow lists, not by words alone
     return True
 
 
