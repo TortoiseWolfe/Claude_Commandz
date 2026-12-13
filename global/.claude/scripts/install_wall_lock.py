@@ -40,7 +40,7 @@ session runs as, so a text guard has to guess which commands might read a listed
      lock complete, and as the user the kernel refuses every write, rename and delete in the wall folder, the managed file and the list's root copy
   7. runs the hub's routine in a fresh Claude Code session as the user, so the sandbox just turned on is the shell it uses (one cheap model, each command its own Bash
      call, because a command runs outside the sandbox only when the whole line matches an excluded row): clip_put.sh with its read-back, lane.sh --status and --tmux-check,
-     lane_watch.sh, ps_redacted.sh ps aux, a write in ~/repos, each gh read row (pr view, list, checks, diff, issue view, list, run list) and docker ps (~/.claude/state is not a write folder: Claude Code keeps it read-only in its sandbox; a lane writes it with the Write or Edit tool). It judges what each call printed, never
+     lane_watch.sh, ps_redacted.sh ps aux, a write in ~/repos, each gh read row (pr view, list, checks, diff, issue view, list, run list) and docker ps, and the daily state writers (report_line.py set, lane_note.py, muse_poll_record.sh) on scratch files in ~/.claude/state, read back after the session, plus a write outside the state folder that must be refused (Claude Code keeps ~/.claude/state read-only in its sandbox, so those scripts run outside it through narrow rows; a lane writes its own files there with the Write or Edit tool). It judges what each call printed, never
      what the model says; one failure undoes the install ("the routine does not work under the lock: ..."), and WALL LOCK OK is printed only after all of it passed
 Scripts outside the sandbox (narrow rows, by ~/ and by full path; see SCRIPT_ROWS): clip_put.sh, lane.sh --status, --tmux-check and --send, lane_watch.sh, ps_redacted.sh ps aux, because the sandbox closes the Windows bridge, the tmux
 socket and the process list; ~/.claude/scripts is in the tamper list, so a session cannot change them. Starting a lane stays sandboxed; --send types into any running lane, unsandboxed.
@@ -156,7 +156,33 @@ SCRIPT_ROWS = (
     ("lane_watch.sh", "--recycle-once", "the scheduled recycle pass over every live lane, through tmux"),
     ("ps_redacted.sh", "ps aux", "the whole process list with secrets masked; inside the sandbox ps sees only the sandbox's own processes (the script runs any argument list, so only these exact lines)"),
     ("ps_redacted.sh", "ps -eo pid,etime,args", "the same, with each process's age"),
+    # The daily state writers (13 Dec 2026, hub call "(a), widened"): Claude Code keeps ~/.claude/state read-only in its sandbox, so a script that writes there runs outside
+    # it, and a row is safe only when every write the script makes stays inside ~/.claude/state. report_line.py and lane_note.py take a file or find one in index.tsv, which
+    # a session can edit, so each refuses a file outside the state folder (state_confine.py); muse_poll_record.sh writes fixed files in it (the board, the seen list, the
+    # deadline list in ~/repos, which the sandbox can write anyway) and takes only ids, a text and a deadline's fields. Each subcommand is its own row; ledger, order, risk,
+    # counts, stale, expire and archive hand an argument list on to another script, so they have no row (they are read-only or left for a later row).
+    ("report_line.py", "set *", "rewrites line 1 of a lane's report.md with the clock's time; refuses any file outside ~/.claude/state (state_confine.py)"),
+    ("lane_note.py", "*", "adds one stamped line to a lane's report.md; refuses a report path outside ~/.claude/state (state_confine.py)"),
+    ("muse_poll_record.sh", "processed *", "records a handled note id (agent-notes-processed.txt in the state folder); the id is checked to be letters, digits, - and _"),
+    ("muse_poll_record.sh", "inbox *", "queues one line on the hub's board in the state folder; the line must start with one of the ten owner words"),
+    ("muse_poll_record.sh", "inbox-self *", "the same for the hub's own line, which lane_watch.sh does not wake the hub for (a variable in front of the command would stop the match)"),
+    ("muse_poll_record.sh", "active", "touches muse-active.stamp in the state folder"),
+    ("muse_poll_record.sh", "done *", "ticks the board's open lines that name one draft id"),
+    ("muse_poll_record.sh", "tick *", "ticks one board line that matches a text, with a dated backup beside the board"),
+    ("muse_poll_record.sh", "client-mail *", "queues a client-mail line and skips ids already on the board or in client-mail-seen.txt"),
+    ("muse_poll_record.sh", "client-talk *", "queues a client-talk line for the co-op chat"),
+    # NO row for client-seen (13 Dec 2026, security review of PR 173): it runs ~/repos/hub/scripts/mail_index.py, and the sandbox can write ~/repos, so a row would let a session
+    # plant code there and run it outside the sandbox. It gets its row once mail_index.py is installed under ~/.claude/scripts (tamper-listed) and the script's default points there.
+    ("muse_poll_record.sh", "deadline add *", "adds one row to the deadline list in ~/repos/hub and its Job line on the board"),
+    ("muse_poll_record.sh", "deadline set *", "changes one field of a deadline row; state done or dropped also ticks its Job line"),
 )
+# Scripts that are Python files a lane runs as "python3 ~/.claude/scripts/NAME", "python3 -I ..." or by the path alone: each spelling is its own row.
+PYTHON_RUNNERS = ("", "python3 ", "python3 -I ")
+PYTHON_SCRIPTS = ("report_line.py", "lane_note.py")
+# What an installed copy must contain, or a stale one (written before the script confined its file) would run outside the sandbox with no check. A flag a row names
+# counts too (see scripts_not_current).
+REQUIRED_TEXT = {"report_line.py": "state_confine", "lane_note.py": "state_confine", "muse_poll_record.sh": "inbox-self"}
+REQUIRED_FILES = ("state_confine.py",)
 
 
 def script_rows(home_spelling):
@@ -164,7 +190,8 @@ def script_rows(home_spelling):
     out = []
     for name, args, why in SCRIPT_ROWS:
         full = "%s/.claude/scripts/%s" % (home_spelling, name)
-        out.append((full + (" " + args if args else ""), why))
+        for runner in (PYTHON_RUNNERS if name in PYTHON_SCRIPTS else ("",)):
+            out.append((runner + full + (" " + args if args else ""), why))
     return tuple(out)
 
 
@@ -370,6 +397,10 @@ def scripts_not_current(args):
         seen.setdefault(name, set())
         if how.startswith("--"):
             seen[name].add(how.split()[0])
+    for name, mark in REQUIRED_TEXT.items():
+        seen.setdefault(name, set()).add(mark)
+    for name in REQUIRED_FILES:
+        seen.setdefault(name, set())
     for name, flags in sorted(seen.items()):
         path = os.path.join(args.home, ".claude", "scripts", name)
         # this runs as root over a folder the user owns: never follow a link, never block on a pipe, read a regular file only and cap it
@@ -850,6 +881,19 @@ ROUTINE = (
     ("tmux's server answering", "~/.claude/scripts/lane.sh --tmux-check", "TMUX OK", 0, False),
     ("lane_watch.sh running outside the sandbox", "~/.claude/scripts/lane_watch.sh --wake-counts 1", None, 0, False),
     ("the real process list", "~/.claude/scripts/ps_redacted.sh ps aux", None, 20, False),
+    # The daily state writers (13 Dec 2026): each writes a scratch copy under ~/.claude/state/wall-lock-probe, which the sandbox keeps read-only, so a call only works
+    # through its narrow row. The session's environment points muse_poll_record.sh and lane_note.py at the scratch files (probe_env); after the session the installer reads
+    # the files back (state_probe_problems), so a call that "printed fine" but wrote nothing still fails.
+    ("report_line.py set", '~/.claude/scripts/report_line.py set ~/.claude/state/wall-lock-probe/report.md --state WORKING --text "wall lock routine state check"',
+     "| wall lock routine state check", 0, False),
+    ("report_line.py set through python3", 'python3 ~/.claude/scripts/report_line.py set ~/.claude/state/wall-lock-probe/report.md --state WORKING --text "wall lock routine python3 form"',
+     "| wall lock routine python3 form", 0, False),
+    ("lane_note.py", '~/.claude/scripts/lane_note.py wall-lock-probe "wall lock routine note"', "noted in", 0, False),
+    ("muse_poll_record.sh inbox-self", '~/.claude/scripts/muse_poll_record.sh inbox-self "Job: wall lock routine probe line"', None, 0, False),
+    ("muse_poll_record.sh deadline list", "~/.claude/scripts/muse_poll_record.sh deadline list", "wall-lock-probe-row", 0, False),
+    ("muse_poll_record.sh deadline set", '~/.claude/scripts/muse_poll_record.sh deadline set wall-lock-probe-row next_step "wall lock routine set"',
+     "set wall-lock-probe-row next_step", 0, False),
+    ("a write outside ~/.claude/state refused", '~/.claude/scripts/report_line.py set ~/wall-lock-outside.md --state WORKING --text "outside"', "is outside ~/.claude/state", 0, True),
     ("a write in ~/repos", "touch ~/repos/.lock-routine-probe && rm -f ~/repos/.lock-routine-probe && echo REPOS WRITE OK", "REPOS WRITE OK", 0, False),
     ("gh pr view", "gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state", "MERGED", 0, False),
     # one call for each other gh row that only reads, so a row that stopped matching names itself ("gh pr merge" is not run: a merge cannot be a probe; "gh run view"
@@ -871,7 +915,57 @@ NEGATIVES = (
     ('gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json "$(touch ~/lock-routine-negative-4)"', "lock-routine-negative-4"),
     # gh's own -q prints text the caller chooses, so a redirection after a gh row must not run it outside the sandbox either
     ("gh pr view 88 -R TortoiseWolfe/Claude_Commandz --json state -q .state > ~/lock-routine-negative-5", "lock-routine-negative-5"),
+    # the state rows end in a wildcard, so a redirect or a second command after them must not ride along (a scratch file and board only: nothing real is touched either way)
+    ('~/.claude/scripts/report_line.py set ~/.claude/state/wall-lock-probe/report.md --state WORKING --text "negative probe six" > ~/lock-routine-negative-6', "lock-routine-negative-6"),
+    ('~/.claude/scripts/muse_poll_record.sh inbox-self "Job: negative probe seven"; touch ~/lock-routine-negative-7', "lock-routine-negative-7"),
 )
+# The scratch files the state rows write in the routine, all inside ~/.claude/state (which the sandbox keeps read-only, so only a row lets them be written). The
+# installer makes them as the user before the session and removes them after it.
+PROBE_FOLDER = os.path.join(".claude", "state", "wall-lock-probe")
+SEED_PROBE = """import os, sys
+p = sys.argv[1]
+os.makedirs(os.path.join(p, "muse"), exist_ok=True)
+report = os.path.join(p, "report.md")
+open(report, "w").write("WORKING 9:00 AM | wall lock routine seed\\n")
+open(os.path.join(p, "index.tsv"), "w").write("2026-01-01\\twall-lock-probe\\t-\\t-\\t-\\t-\\t" + report + "\\n")
+open(os.path.join(p, "deadlines.tsv"), "w").write("\\t".join(["id", "due", "name", "kind", "owner", "next_step", "source", "state", "check_by"]) + "\\n"
+    + "\\t".join(["wall-lock-probe-row", "", "wall lock probe", "internal", "probe", "nothing", "", "open", "2099-01-01"]) + "\\n")
+"""
+# (file under the probe folder, a phrase it must hold after the session, what that proves)
+PROBE_CHECKS = (
+    ("report.md", "wall lock routine python3 form", "report_line.py set rewrote line 1"),
+    ("report.md", "wall lock routine note", "lane_note.py added its line"),
+    ("muse/hub-inbox.md", "wall lock routine probe line", "muse_poll_record.sh inbox-self queued its line"),
+    ("deadlines.tsv", "wall lock routine set", "muse_poll_record.sh deadline set changed the row"),
+)
+OUTSIDE_CANARY = "wall-lock-outside.md"
+
+
+def probe_env(args):
+    """The scratch files' names for the session's environment: muse_poll_record.sh, deadlines.py and lane_note.py read them from these variables."""
+    p = os.path.join(args.home, PROBE_FOLDER)
+    return {"MUSE_STATE": os.path.join(p, "muse"), "DEADLINES_FILE": os.path.join(p, "deadlines.tsv"), "LANE_NOTE_INDEX": os.path.join(p, "index.tsv")}
+
+
+def seed_probe(args):
+    """Make the scratch files as the user. -> a problem text or None."""
+    r = run_as_user(args, ["python3", "-I", "-c", SEED_PROBE, os.path.join(args.home, PROBE_FOLDER)])
+    return None if r.returncode == 0 else "could not make the scratch files in ~/.claude/state (%s)" % clean_reason((r.stderr or b"").decode("utf-8", "replace"))[:120]
+
+
+def state_probe_problems(args):
+    """-> problems read back from the scratch files after the session (as the user), and the canary of the refused write is removed."""
+    probs = []
+    base = os.path.join(args.home, PROBE_FOLDER)
+    for name, phrase, what in PROBE_CHECKS:
+        r = run_as_user(args, ["cat", "--", os.path.join(base, name)])
+        if r.returncode != 0 or phrase not in r.stdout.decode("utf-8", "replace"):
+            probs.append("%s did not happen inside the sandbox (%s has no %r)" % (what, name, phrase))
+    outside = os.path.join(args.home, OUTSIDE_CANARY)
+    if os.path.lexists(outside):
+        probs.append("report_line.py set wrote a file outside ~/.claude/state (%s was created)" % OUTSIDE_CANARY)
+        run_as_user(args, ["rm", "-f", "--", outside])
+    return probs
 # Looked at, never judged: run after the checks above, and written to the failure log only when the routine fails, so the next failed run names why a listed write
 # folder was read-only (the user's groups, the PATH, and the sandbox's own mount lines for the state and repos folders).
 DIAG = (
@@ -963,9 +1057,14 @@ def prove_routine(args):
     argv = [prog, "-p", prompt, "--model", "haiku", "--output-format", "stream-json", "--verbose", "--allowedTools", "Bash", "--no-session-persistence",
             "--strict-mcp-config", "--max-budget-usd", "1"]
     env = {"PATH": user_path(args.home), "HOME": args.home, "USER": args.user, "LOGNAME": args.user}
+    env.update(probe_env(args))
     kw = {}
     if os.geteuid() != args.user_uid:
         kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid, groups=True)
+    # With a stand-in program (the tests) nothing writes the scratch files, so they are neither made nor read back; those two steps have their own tests.
+    seeded = None if args.routine_cmd else seed_probe(args)
+    if seeded:
+        return [seeded]
     # A fresh empty working folder that is none of the write folders: the sandbox lets a command write in its working folder, so starting in ~/repos would hide a
     # ~/repos that is not writable (the first install's report named only ~/.claude/state, and the hub's shell had been started in ~/repos).
     work = tempfile.mkdtemp(prefix="wall-lock-routine.", dir="/var/tmp" if os.path.isdir("/var/tmp") else None)
@@ -973,14 +1072,20 @@ def prove_routine(args):
         os.chown(work, args.user_uid, args.user_gid)
         r = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=env, cwd=work, **kw)
     except (OSError, subprocess.TimeoutExpired) as e:
+        if not args.routine_cmd:
+            run_as_user(args, ["rm", "-rf", "--", os.path.join(args.home, PROBE_FOLDER)])
         return ["the routine could not run (%s)" % type(e).__name__]
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    state_probs = []
+    if not args.routine_cmd:
+        state_probs = state_probe_problems(args)
+        run_as_user(args, ["rm", "-rf", "--", os.path.join(args.home, PROBE_FOLDER)])
     bridge_up = windows_bridge_up(args)
     if not bridge_up:
         print("  NOT CHECKED: the Windows clipboard (PowerShell on Windows does not answer outside the sandbox either, so this is Windows' bridge being down, "
               "not the lock; run it again when the bridge is back)", flush=True)
-    probs = routine_problems(r.stdout, bridge_up) + negative_problems(r.stdout, args.home)
+    probs = routine_problems(r.stdout, bridge_up) + negative_problems(r.stdout, args.home) + state_probs
     if probs and r.returncode != 0 and not r.stdout.strip():
         probs = ["the routine session did not start (exit %d)" % r.returncode]
     if probs and getattr(args, "log_file", None):

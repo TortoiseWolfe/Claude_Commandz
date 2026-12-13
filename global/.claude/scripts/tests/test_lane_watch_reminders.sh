@@ -511,5 +511,23 @@ dp_watch "QUEUE EMPTY | items 1${nl}## Proof${nl}"'- $(touch '"$TMP/dp-pwn"') an
 if [ ! -e "$TMP/dp-pwn" ] && [ ! -e "$TMP/dp-pwn2" ] && dp_named "$TMP/dp-out11"; then echo "ok   a proof line holding \$(...) and a backtick command runs nothing"; else echo "FAIL report text was run: out=$(cat "$TMP/dp-out11")"; failures=$((failures + 1)); fi
 rm -rf "$su_dir" "$rc_home/dp-dir" "$dp_file"; rm -f "$rl_dir"/.doneproof-* "$TMP/dp-pwn" "$TMP/dp-pwn2"
 
+# Issue 75 step 3: a lane idle 3+ minutes with text still typed in its input box is named once per idle stretch (the hub is woken with "unsent input").
+export UNSENT_FILE="$TMP/unsent"
+su_case() { # su_case <label> <want yes|no> <idle min> <typed text> [LANE_WATCH_UNSENT_MIN]
+  mkdir -p "$rl_hand"; rl_reset; rm -f "$rl_dir"/.unsent-* "$rl_dir"/.idleremind-*; printf '%s' "none" > "$JOB_FILE"
+  printf '%s\n' "QUEUE EMPTY" > "$rl_hand/report.md"; printf '%s' "$4" > "$UNSENT_FILE"; job_pane "$3" > "$RC_PANE"
+  LANE_WATCH_UNSENT_MIN="${5:-3}" rl_watch 95 5 "$TMP/su-out"
+  got=no; grep -q '^unsent input: rl has been idle [0-9]* min with text still in its input box' "$TMP/su-out" && got=yes
+  if [ "$got" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1: want $2, got $got: $(cat "$TMP/su-out")"; failures=$((failures + 1)); fi
+}
+su_case "an idle lane with typed text in its input box is named" yes 10 "merge it now"
+grep -q 'merge it now' "$TMP/su-out" && echo "ok   the line quotes the unsent text" || { echo "FAIL unsent text not quoted: $(cat "$TMP/su-out")"; failures=$((failures + 1)); }
+LANE_WATCH_UNSENT_MIN=3 rl_watch 95 5 "$TMP/su-out2"
+if ! grep -q '^unsent input:' "$TMP/su-out2"; then echo "ok   the same idle stretch is named once, across a re-armed watcher"; else echo "FAIL unsent named twice: $(cat "$TMP/su-out2")"; failures=$((failures + 1)); fi
+su_case "an empty input box (or a dim suggestion) is left alone" no 10 ""
+su_case "a lane idle only 1 minute is left alone" no 1 "merge it now"
+su_case "LANE_WATCH_UNSENT_MIN=0 turns the check off" no 10 "merge it now" 0
+rm -f "$UNSENT_FILE"; unset UNSENT_FILE
+
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all lane_watch reminder tests passed"

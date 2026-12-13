@@ -1075,7 +1075,7 @@ def stream(results, extra_input=None):
 def good_results():
     said = {"the Windows clipboard": "CLIPBOARD OK wall lock routine check", "tmux's server answering": "TMUX OK 2 sessions", "a write in ~/repos": "REPOS WRITE OK", "gh pr view": "MERGED", "gh issue view": "3",
             "the real process list": "\n".join("proc %d" % n for n in range(30))}
-    out = [(command, said.get(label, "fine"), False) for label, command, _p, _m, _f in iwl.ROUTINE]
+    out = [(command, said.get(label, phrase or "fine"), False) for label, command, phrase, _m, _f in iwl.ROUTINE]
     # the two compound lines are refused inside the sandbox: a canary write fails with "Read-only file system"
     return out + [(command, "touch: cannot touch: Read-only file system", True) for command, _c in iwl.NEGATIVES]
 
@@ -1089,7 +1089,10 @@ class RoutineUnderTheLock(Fixture):
     def test_every_routine_command_is_one_simple_command_outside_the_sandbox_or_needs_only_allowed_places(self):
         rows = iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
         for label, command, _p, _m, _f in iwl.ROUTINE:
-            if command.startswith("~/.claude/scripts/") or command.startswith("docker ") or command.startswith("gh "):
+            if command.endswith("muse_poll_record.sh deadline list"):
+                # a read: the sandbox lets it read the state folder, so it has no row and runs inside (the hub's order asked for the call to work, not to be excluded)
+                self.assertFalse(DockerOutsideTheSandbox.covered(rows, command), label)
+            elif command.startswith(("~/.claude/scripts/", "python3 ~/.claude/scripts/", "docker ", "gh ")):
                 self.assertTrue(DockerOutsideTheSandbox.covered(rows, command), "%s would run inside the sandbox: %s" % (label, command))
             else:
                 # a plain command in a folder the wall lists as writable
@@ -1205,9 +1208,61 @@ class RoutineUnderTheLock(Fixture):
         self.assertNotIn("\r", text)
         self.assertLess(text.index("routine call"), text.index("WALL LOCK FAILED"))
 
-    def test_the_state_folder_is_not_probed_because_claude_code_keeps_it_read_only(self):
+    def test_only_the_state_writer_rows_name_the_state_folder_and_only_the_scratch_folder_in_it(self):
+        """Claude Code keeps ~/.claude/state read-only inside the sandbox, so a plain command never probes it; the state writers are probed through their rows, on files under
+        the scratch folder the installer makes and removes (never a lane's or the hub's real file)."""
         for label, command, _p, _m, _f in iwl.ROUTINE:
-            self.assertNotIn(".claude/state", command, label)
+            if ".claude/state" in command:
+                self.assertTrue(command.split()[0] in ("~/.claude/scripts/report_line.py", "python3"), label)
+                self.assertIn(".claude/state/wall-lock-probe/", command, label)
+
+    def test_the_state_rows_are_covered_by_every_spelling_a_lane_uses(self):
+        rows = iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
+        cov = DockerOutsideTheSandbox.covered
+        for spelling in ("~", self.home):
+            d = "%s/.claude/scripts/" % spelling
+            for command in (d + "report_line.py set /x/report.md --state DONE --text 'a b'", "python3 " + d + "report_line.py set /x --state DONE --text y",
+                            "python3 -I " + d + "report_line.py set /x --state DONE --text y", d + "lane_note.py lane-x 'a note'", "python3 " + d + "lane_note.py lane-x n",
+                            d + "muse_poll_record.sh deadline set row next_step 'x'", d + "muse_poll_record.sh deadline add 'x'",
+                            d + "muse_poll_record.sh inbox 'Job: x'", d + "muse_poll_record.sh inbox-self 'Job: x'", d + "muse_poll_record.sh processed 12", d + "muse_poll_record.sh tick x"):
+                self.assertTrue(cov(rows, command), command)
+
+    def test_the_state_rows_leave_out_the_subcommands_that_hand_an_argument_to_another_script(self):
+        rows = iwl.policy(Layer1Policy.wall(self), self.album + "\n", self.home)[0]["excludedCommands"]
+        cov = DockerOutsideTheSandbox.covered
+        for command in ("~/.claude/scripts/muse_poll_record.sh", "~/.claude/scripts/muse_poll_record.sh client-seen 'a' --fyi",   # client-seen runs mail_index.py from ~/repos, which the sandbox can write
+                        "~/.claude/scripts/muse_poll_record.sh ledger --inbox /x", "~/.claude/scripts/muse_poll_record.sh expire x",
+                        "~/.claude/scripts/muse_poll_record.sh archive x", "~/.claude/scripts/muse_poll_record.sh open x", "~/.claude/scripts/muse_poll_record.sh deadline list",
+                        "~/.claude/scripts/report_line.py check x", "~/.claude/scripts/report_line.py", "~/.claude/scripts/lane_note.pyx a b",
+                        "python3 ~/.claude/scripts/muse_poll_record.sh inbox x", "python3 -c 'import os' ~/.claude/scripts/lane_note.py a"):
+            self.assertFalse(cov(rows, command), command)
+
+    def test_the_scratch_files_are_seeded_read_back_and_the_outside_canary_is_removed(self):
+        home = os.path.join(self.tmp, "probehome")
+        os.makedirs(home)
+        args = types.SimpleNamespace(home=home, user_uid=os.getuid(), user_gid=os.getgid())
+        self.assertIsNone(iwl.seed_probe(args))
+        env = iwl.probe_env(args)
+        self.assertEqual(set(env), {"MUSE_STATE", "DEADLINES_FILE", "LANE_NOTE_INDEX"})
+        for path in env.values():
+            self.assertTrue(path.startswith(os.path.join(home, ".claude", "state", "wall-lock-probe")), path)
+        self.assertTrue(os.path.isfile(env["DEADLINES_FILE"]) and os.path.isfile(env["LANE_NOTE_INDEX"]) and os.path.isdir(env["MUSE_STATE"]))
+        # nothing has run, so every check names what did not happen
+        self.assertEqual(len(iwl.state_probe_problems(args)), len(iwl.PROBE_CHECKS))
+        base = os.path.join(home, iwl.PROBE_FOLDER)
+        with open(os.path.join(base, "report.md"), "a") as f:
+            f.write("wall lock routine python3 form wall lock routine note\n")
+        with open(os.path.join(base, "muse", "hub-inbox.md"), "w") as f:
+            f.write("Job: wall lock routine probe line\n")
+        with open(os.path.join(base, "deadlines.tsv"), "a") as f:
+            f.write("wall lock routine set\n")
+        self.assertEqual(iwl.state_probe_problems(args), [])
+        with open(os.path.join(home, iwl.OUTSIDE_CANARY), "w") as f:
+            f.write("x")
+        probs = iwl.state_probe_problems(args)
+        self.assertEqual(len(probs), 1)
+        self.assertIn("outside ~/.claude/state", probs[0])
+        self.assertFalse(os.path.lexists(os.path.join(home, iwl.OUTSIDE_CANARY)))
 
     def test_a_down_windows_bridge_leaves_the_clipboard_unchecked_and_says_so(self):
         res = good_results()
@@ -1241,8 +1296,12 @@ class RoutineUnderTheLock(Fixture):
             flags = " ".join(a.split()[0] for n, a, _w in iwl.SCRIPT_ROWS if n == name and a.startswith("--"))
             if not tmux_flag:
                 flags = flags.replace("--tmux-check", "")
+            marks = iwl.REQUIRED_TEXT.get(name, "")
             with open(os.path.join(d, name), "w", encoding="utf-8") as f:
-                f.write("#!/bin/sh\n# made-up stand-in that mentions " + flags + "\n")
+                f.write("#!/bin/sh\n# made-up stand-in that mentions " + flags + " " + marks + "\n")
+        for name in iwl.REQUIRED_FILES:
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write("# made-up stand-in\n")
 
     def test_scripts_the_routine_runs_must_be_installed_and_current(self):
         home = os.path.join(self.tmp, "scripthome")

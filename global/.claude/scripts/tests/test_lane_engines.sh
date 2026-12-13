@@ -1067,6 +1067,11 @@ assert_not_contains "$(status_with_pane "$TMP/pane-bare")" 'suggestion:' '--stat
 assert_contains "$(status_with_pane "$TMP/pane-typed")" 'UNSENT INPUT: "push it"' '--status flags an idle lane whose input line holds typed text'
 assert_not_contains "$STATUS_DIM" 'UNSENT INPUT' '--status does not flag a dim suggestion as unsent input'
 assert_not_contains "$(status_with_pane "$TMP/pane-bare")" 'UNSENT INPUT' '--status does not flag an empty input line'
+# Issue 75 step 3: lane.sh --unsent <name> prints the typed text on the input line (lane_watch.sh reads it), nothing for a dim suggestion or an empty box.
+unsent_with_pane() { TMUX_PANE_FILE="$1" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane HOME="$HOME_TEST" PATH="$BIN:$PATH" TMUX_CALLS="$TMP/status-calls" TMUX_SENT="$TMP/status-sent" bash "$SCRIPT" --unsent default-lane 2>&1; }
+assert_contains "$(unsent_with_pane "$TMP/pane-typed")" 'push it' '--unsent prints the typed text on the input line'
+assert_not_contains "$(unsent_with_pane "$TMP/pane-dim")" 'push it' '--unsent prints nothing for a dim suggestion'
+[ -z "$(unsent_with_pane "$TMP/pane-bare")" ] && checks=$((checks + 1)) || fail '--unsent prints nothing for an empty input line'
 
 # A hand-off newer than the report (or with no report) shows its Done and Next first lines under the lane's row; an older one does not.
 HD="$TMP/hand-lane-dir"; mkdir -p "$HD"

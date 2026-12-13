@@ -452,6 +452,7 @@ while [ $# -gt 0 ]; do
     --recycle-point) mode=point; shift ;;
     --turn) mode=turn; shift ;;
     --pane) mode=pane; shift ;;
+    --unsent) mode=unsent; shift ;;
     --tier) mode=tier; shift ;;
     --next-engine) mode=nextengine; shift ;;
     --at-reset) at_reset=1; shift ;;
@@ -2207,6 +2208,14 @@ if [ "$mode" = pane ]; then
   IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
   if is_headless_billing "${b:-}" || reads_outlog "${b:-}" "${rep:-}"; then echo headless; exit 0; fi
   if pane_is_claude "$1"; then echo claude; else echo "dead $(pane_cmd "$1" | sed 's/^$/nothing/')"; fi
+  exit 0
+fi
+
+# --unsent <name>: the normal-colour text still on the lane's input line, empty when there is none (a dim suggestion is not text; issue 75 step 3).
+# lane_watch.sh's unsent_check reads it for an idle lane, because the plain pane it already holds cannot tell typed text from a grey suggestion.
+if [ "$mode" = unsent ]; then
+  [ $# -eq 1 ] || { echo "usage: lane.sh --unsent <name>" >&2; exit 1; }
+  pane_input_text typed "$(tmux capture-pane -e -p -t "$SESSION:$1" 2>/dev/null || true)" | cut_chars 200
   exit 0
 fi
 

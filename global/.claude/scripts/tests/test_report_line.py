@@ -24,10 +24,15 @@ BODY = "\n## Hub merges\nline a\nline b\n"
 class ReportLine(unittest.TestCase):
     def setUp(self):
         self.d = Path(fresh_dir(self))
-        self.f = self.d / "report.md"
+        # `set` writes only inside ~/.claude/state, so the tool runs with a made-up HOME and the report lives under it
+        self.home = self.d / "home"
+        self.state = self.home / ".claude" / "state"
+        self.state.mkdir(parents=True)
+        self.f = self.state / "report.md"
 
     def run_tool(self, *args, now: "str | None" = "9:05 AM"):
         env = dict(os.environ)
+        env["HOME"] = str(self.home)
         if now:
             env["REPORT_LINE_NOW"] = now
         else:

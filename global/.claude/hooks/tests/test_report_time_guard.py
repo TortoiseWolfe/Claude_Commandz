@@ -208,7 +208,8 @@ class ReportLineAgrees(Case):
     def test_the_line_report_line_writes_is_left_alone_by_later_edits(self):
         # report_line.py is a Bash call, so the guard never sees it; what it wrote must not be refused when the lane
         # then edits further down the file.
-        env = dict(os.environ, REPORT_LINE_NOW="3:15 PM")
+        # report_line.py set writes only inside ~/.claude/state, so the throwaway folder is the home for this call.
+        env = dict(os.environ, REPORT_LINE_NOW="3:15 PM", HOME=self.tmp.name)
         res = subprocess.run([sys.executable, "-I", str(REPORT_LINE), "set", str(self.report), "--state", "WORKING", "--text", "item 2"],
                              capture_output=True, text=True, env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
