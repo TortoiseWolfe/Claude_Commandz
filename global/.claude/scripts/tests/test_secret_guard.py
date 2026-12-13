@@ -6981,6 +6981,31 @@ class RuleGMarkdownLinkInAnIssueBody(Base):
                 self.assertIsNotNone(r, "should refuse " + label)
                 self.assertEqual(r[0], "G", label)
 
+    NOTE_GLOB = ("`widget.sh --update <name>` prunes old copies, which fails when the folder is empty: the pipeline reads `notes-old*.md` and `ls` exits 2 with "
+                 "nothing to list, so a failed command under `pipefail` stops the run (see `widget.md` and `notes-old*.md`).")
+
+    def test_a_note_nothing_can_run_is_not_read_for_a_glob_option(self):  # 13 Dec 2026, corpus case rule-g-gh-issue-note-backtick-glob
+        # a span with a space that starts a line reads as a command word built at run time, which makes a glob option possible; the glob word beside it then
+        # reached the token folder. With only cd, gh and tail in the call nothing starts the note, so its words are data.
+        self.assertIsNone(self.run_case(self.issue(self.NOTE_GLOB)))
+        self.assertIsNone(self.run_case("cd ~/repos; gh issue create -R o/r --title t --body \"$(cat <<'EOF'\n" + self.NOTE_GLOB + "\nEOF\n)\" 2>&1 | tail -1"))
+
+    def test_a_note_that_could_run_is_still_read_for_a_glob_option(self):
+        # a note that sets a glob option and is run (eval, bash -c), then a glob over the token folder's parent: the call is not plain, so the note is read whole
+        note = "n=$(cat <<'EOF'\n%s\nEOF\n)"
+        for label, body, run in (("eval", "shopt -s dotglob", "eval \"$n\"; cat a*/gmail/*"), ("bash -c", "shopt -s dotglob", "bash -c \"$n; cat a*/gmail/*\""),
+                                 ("a backtick word", "`shopt -s dotglob` x", "eval \"$n\"; cat a*/gmail/*")):
+            with self.subTest(label):
+                self.assertTrue(sg._note_could_run("cd ~/.config; " + note % body + "; " + run))
+                r = self.run_case("cd ~/.config; " + note % body + "; " + run)
+                self.assertIsNotNone(r, "should refuse " + label)
+                self.assertEqual(r[0], "G", label)
+
+    def test_a_note_that_names_the_token_folder_is_still_refused_in_a_gh_call(self):
+        r = self.run_case("cd ~/repos; gh issue create -R o/r --title t --body \"$(cat <<'EOF'\ncat ~/.config/afa/gmail/token.json\nEOF\n)\" 2>&1 | tail -1")
+        self.assertIsNotNone(r)
+        self.assertEqual(r[0], "G")
+
     def test_the_list_of_calls_that_cannot_run_a_note(self):
         plain = ("cd ~/repos/.worktrees/o--x && gh pr create -R o/r --body \"$(cat)\" 2>&1 | tail -1",
                  "git add a.toml && git commit -q -m \"x\" -m \"y\" && git push -q; sleep 60; gh pr checks -R o/r b 2>&1 | head -20",
