@@ -229,10 +229,10 @@ class LaneBoardTests(unittest.TestCase):
                          "Lane board · 2 waiting (1 busy) · 1 failed · 1 working · 1 idle")
         self.assertEqual(lane_board.lane_summary([{"group": "idle", "state": "done"}]),
                          "Lane board · 0 waiting · 0 failed · 0 working · 1 idle")
-        # a busy lane with an older BLOCKED line 1 is working, and the headline counts it
+        # a busy lane with a BLOCKED line 1 is blocked, not working (13 Dec 2026, issue 227), and the headline counts it as failed
         group = lane_board._group("working", "BLOCKED", "", "written")
         self.assertEqual(lane_board.lane_summary([{"group": group, "state": "working"}]),
-                         "Lane board · 0 waiting · 0 failed · 1 working · 0 idle")
+                         "Lane board · 0 waiting · 1 failed · 0 working · 0 idle")
 
     def test_lane_groups_order_and_dispatcher_failure_does_not_override_a_written_report(self):
         # This is the stale dispatcher case: the report is the live source of state.
@@ -502,37 +502,9 @@ class LaneBoardTests(unittest.TestCase):
         self.assertNotIn("gone-run", names, "a headless run with no folder is history even with its window left open")
         self.assertIn("live-claude", names, "a Claude lane with a window stays")
 
-    def _fake_proc(self, procs):
-        """A made-up /proc: {pid: (comm, cwd)}; a cwd of None leaves the link unreadable."""
-        root = self.fx["state"] / "fake-proc"
-        root.mkdir()
-        for pid, (comm, cwd) in procs.items():
-            d = root / str(pid)
-            d.mkdir()
-            (d / "comm").write_text(comm + "\n")
-            if cwd:
-                os.symlink(cwd, d / "cwd")
-        (root / "self").mkdir()
-        return str(root)
-
-    def test_live_dirs_reads_only_claude_processes_and_their_folders(self):
-        proc = self._fake_proc({101: ("claude", "/w/Repo--topic"), 102: ("node", "/w/other"), 103: ("claude", None), 104: ("bash", "/w/x")})
-        self.assertEqual(lane_board._live_dirs(proc), {"/w/Repo--topic"})
-        self.assertEqual(lane_board._live_dirs(str(self.fx["state"] / "no-such-proc")), set())
-
-    def test_a_working_line_is_live_only_with_a_claude_process_in_the_lanes_own_folder(self):
-        row = {"dir": "/w/Repo--port"}
-        self.assertTrue(lane_board._is_live(row, "WORKING", {"/w/Repo--port"}))
-        self.assertTrue(lane_board._is_live(row, "WORKING", {"/w/Repo--port/sub"}), "a process started below the folder counts")
-        self.assertFalse(lane_board._is_live(row, "WORKING", {"/w/Repo--other", "/w/Repo--port-2"}), "another worktree is another lane")
-        self.assertFalse(lane_board._is_live(row, "DONE", {"/w/Repo--port"}), "only a WORKING line is looked at")
-        self.assertFalse(lane_board._is_live(None, "WORKING", {"/w/Repo--port"}))
-        self.assertFalse(lane_board._is_live({"dir": ""}, "WORKING", {"/w/Repo--port"}))
-
     def test_every_row_carries_the_live_flag_even_from_the_cache(self):
         self._add_windowless_lane("nowin-blocked", "BLOCKED 9:00 AM | made-up thing it waits for")
-        with mock.patch.object(lane_board, "_live_dirs", return_value={str(self.fx["repo"])}):
-            rows = {r["name"]: r for r in self.lanes()}
+        rows = {r["name"]: r for r in self.lanes()}
         self.assertIs(rows["nowin-blocked"]["live"], False, "a BLOCKED line is never live")
 
     def test_a_tick_puts_the_new_model_where_the_page_reads_it(self):

@@ -1105,7 +1105,8 @@ test("34. a BLOCKED lane with no window shows a dim lamp, not a flashing one; a 
   const stale = Object.assign(lane("busy-1", "working", "BLOCKED | an old line", 600), {state: "working"});
   const q = await openPage([stale]);
   const t = q.doc.querySelectorAll(".tile").find(x => x.dataset.key === "busy-1");
-  assert(t.querySelector(".lamp-lit"), "the lamp follows line 1: a working lane with BLOCKED on line 1 flashes");
+  assert(t.querySelector(".lamp-lit"), "the lamp follows line 1: a busy lane with BLOCKED on line 1 is Blocked and flashes");
+  assert(q.tile("#b-blocked", "busy-1"), "it sits under Blocked, not Working (issue 227)");
   // older than a week is history, not a request
   const old = await openPage([blocked("ancient", 9 * 86400)]);
   assert(!old.doc.querySelectorAll(".tile").some(x => x.querySelector(".lamp")), "no lamp on a BLOCKED line over 7 days old");
@@ -1191,7 +1192,7 @@ test("40. a second machine shows as a strip of chips, and its lanes carry its na
   assert(p.tile("#b-working", "tower-lane").classList.contains("far"), "a tower lane tile is marked far");
   assert(/NCC-74656/.test(p.tile("#b-working", "tower-lane").textContent), "and names its machine");
   assert(!p.tile("#b-working", "mine").classList.contains("far"), "this machine's own lane is not marked");
-  assert(!/TEST/.test(p.tile("#b-working", "mine").querySelector(".meta") ? p.tile("#b-working", "mine").querySelector(".meta").textContent : ""), "and does not repeat the name");
+  assert(/TEST/.test(p.tile("#b-working", "mine").querySelector(".meta").textContent), "and this machine's own lane names its machine too (issue 227)");
 });
 
 test("41. a heartbeat-only tower says so and never reads as zero lanes; one machine hides the strip", async () => {
@@ -1226,4 +1227,22 @@ test("17. the Blocked card says its total, yesterday, the change and the older o
   assert(/Blocked 1, yesterday 1, unchanged/.test(flat.doc.querySelector('#counts [data-key="c:blocked"] .trend').textContent));
   const none = await openPage([blocked("alpha", 3600)]);
   assert.strictEqual(none.doc.querySelector('#counts [data-key="c:blocked"] .trend'), null, "no trend data, no trend line");
+});
+
+test("227. every card names its machine, a BLOCKED line 1 is never under Working, and a dead lane is not Working", async () => {
+  const mine = Object.assign(working("mine-a"), {machine: "TEST"});
+  const far = Object.assign(working("far-a"), {machine: "NCC-74656"});
+  const stuck = Object.assign(lane("far-stuck", "working", "BLOCKED | the guard refused it", 600), {machine: "NCC-74656", state: "working"});
+  const mineBlocked = Object.assign(blocked("mine-stuck", 600), {machine: "TEST"});
+  // a lane whose line 1 says WORKING, old, with no live process of its own: the builder sets group idle and live false
+  const dead = Object.assign(lane("long-dead", "idle", "WORKING", 17 * 86400), {machine: "TEST", live: false, state: "done"});
+  const p = await openPage([mine, far, stuck, mineBlocked, dead]);
+  const names = sel => p.doc.querySelectorAll(sel + " .tile").map(t => t.dataset.key).sort();
+  assert.deepStrictEqual(names("#b-working"), ["far-a", "mine-a"], "only the two live lanes are under Working");
+  assert.deepStrictEqual(names("#b-blocked"), ["far-stuck", "mine-stuck"], "both BLOCKED lanes are under Blocked, on either machine");
+  for (const [sec, key, mach] of [["#b-working", "mine-a", "TEST"], ["#b-working", "far-a", "NCC-74656"], ["#b-blocked", "far-stuck", "NCC-74656"], ["#b-blocked", "mine-stuck", "TEST"]]) {
+    const meta = p.tile(sec, key).querySelector(".meta").textContent;
+    assert(meta.includes(mach), key + " names its machine " + mach + ": " + meta);
+  }
+  assert(!p.doc.querySelectorAll(".tile").some(t => t.dataset.key === "long-dead"), "the dead lane is not drawn as a tile at all");
 });
