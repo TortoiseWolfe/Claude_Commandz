@@ -200,7 +200,7 @@ class Cli(Lanes):
         names = [ln.split(" | ")[0] for ln in r.stdout.splitlines()]
         self.assertEqual(sorted(names), ["- hub", "- notj", "- nx", "- tower"])
         hub = [ln for ln in r.stdout.splitlines() if ln.startswith("- hub ")][0]
-        self.assertIn("moves it: run the install", hub)
+        self.assertIn('unverified): "run the install"', hub)
         self.assertIn("re-check: 16 Dec", hub)
 
     def test_hub_rows_says_none_when_nothing_is_the_hubs(self):

@@ -170,7 +170,8 @@ def owned_by_hub(takes):
 
 def hub_rows(lanes_dir=None, now_ts=None):
     """One line per BLOCKED lane whose Takes it is the hub, NX-01 or the tower, oldest first, for /prep to work this turn; 'none' when there are none.
-    A PARKED lane is not BLOCKED and never listed."""
+    A PARKED lane is not BLOCKED and never listed. The "Takes it" and "Moves it" words are the lane's own text, so they are quoted and labelled unverified:
+    a lane can name the hub as its owner, and the hub works out the action from a live check, never by running what the text says."""
     now_ts = time.time() if now_ts is None else now_ts
     out = []
     for r in blocked_rows(lanes_dir, now_ts):
@@ -178,7 +179,7 @@ def hub_rows(lanes_dir=None, now_ts=None):
             continue
         f = lbn.line1_fields(r["line1"])
         moves = f.get("moves") or (r["next"] if not r["next"].startswith("unknown") else gist(r["line1"]))
-        out.append("- %s | %s | takes it: %s | moves it: %s | re-check: %s" % (
+        out.append("- %s | %s | takes it: %s | moves it (the lane's own words, unverified): \"%s\" | re-check: %s" % (
             r["name"], age_text(r["age_hours"]), r["takes"][:TAKES_SHOWN], lbn.clean(moves)[:NEXT_SHOWN], f.get("recheck") or "none given"))
     return out or ["none"]
 
