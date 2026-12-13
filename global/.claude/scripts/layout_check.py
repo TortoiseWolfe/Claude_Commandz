@@ -66,6 +66,33 @@ def needs_check(url):
     return host in LOOPBACK or host == me or host == me + ".local"
 
 
+MEDIA_EXTENSIONS = (".mp3", ".wav", ".ogg", ".flac", ".m4a", ".mp4", ".webm", ".mov")
+
+
+def is_media_path(url):
+    """True when the address's path ends in an audio or video file name (the query and the # part are not read). Such a link is a sound or a film, not a page."""
+    try:
+        return urlparse(url).path.lower().endswith(MEDIA_EXTENSIONS)
+    except ValueError:
+        return False
+
+
+def content_type(url):
+    """The Content-Type the address answers a HEAD request with, lower case and without its parameters; "" when it cannot be read (then the page is measured as before)."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "layout-check"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    except Exception:  # (any failure here only means the page is measured as it always was)
+        return ""
+
+
+def is_media(url):
+    """An audio or video file by its name or by what it answers: skipped, never measured."""
+    return is_media_path(url) or content_type(url).startswith(("audio/", "video/"))
+
+
 def judge(m):
     """The rule, from measured numbers (see the header). Returns {passed, problems, span_ratio, wide_band_share, screens, ...}."""
     vw, vh = float(m["viewport_width"]), float(m["viewport_height"])
@@ -139,6 +166,11 @@ def main(argv):
     if urlparse(url).scheme not in ("http", "https") or not urlparse(url).hostname:
         print("ERROR the address must be an http:// or https:// page: %s" % url)
         return 2
+    if is_media(url):
+        print("SKIP %s: an audio or video file is not a page, so there is no layout to measure" % url)
+        if as_json:
+            print(json.dumps({"passed": True, "skipped": True, "url": url}))
+        return 0
     try:
         r = judge(measure(url, shot))
     except LayoutError as e:
