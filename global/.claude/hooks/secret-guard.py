@@ -4967,7 +4967,13 @@ _PY_DENIED_WORDS = re.compile(r"__|\b(?:eval|exec\w*|compile|getattr|setattr|del
                               r"load\w*|import_module|open_code|memoryview|ctypes|subprocess|pty|runpy|importlib)\b")
 
 
-def _python_program_starts_nothing(prog):
+# 12 Dec 2026, lca-unity-pkg (refusal r37): the arithmetic read of the wide glob-option check blanks a python -c program with or without -I, and lets a program import these two
+# picture and number libraries too. That read only decides whether bash could take the program's text for arithmetic (s=a/2400 then int(1780*s)); it never lets a call through
+# that another check refuses, and a module that sits in the working folder runs its own code, never this call's text.
+_PY_ARITH_MODULES = {"PIL", "PIL.Image", "numpy"}
+
+
+def _python_program_starts_nothing(prog, arith=False):
     """True when a python -c program cannot start a child process or run code it builds: every import (import a, b / from a import b) is from a short list of modules
     (os only as os.path, os.environ and a few plain attributes, never aliased), no name with a double underscore, and none of eval, exec, compile, getattr, system, popen,
     spawn, fork, subprocess, importlib, load* and the like appears anywhere in the text (a string that holds one of them counts too: the reading is by words, not by syntax)."""
@@ -4985,13 +4991,15 @@ def _python_program_starts_nothing(prog):
             if mod.group(1) == "os":
                 return False  # from os import system: a name with no os. in front of it
         else:
+            if arith and re.search(r"(?:^|[;\n])[ \t]*from[ \t]+[\w.]+[ \t]+$", prog[:m.start()]):
+                continue  # the import word of "from PIL import Image": its module was read at the from, and the names it brings in run nothing of this text
             mods = re.match(r"\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)", tail)
             if not mods:
                 return False
             if re.search(r"\bos\b\s+as\b", mods.group(1)):
                 return False
             names = [re.split(r"\s+as\s+", part.strip())[0] for part in mods.group(1).split(",")]
-        if any(name not in _PY_SAFE_MODULES for name in names):
+        if any(name not in _PY_SAFE_MODULES and not (arith and name in _PY_ARITH_MODULES) for name in names):
             return False
     # os (imported or not) is read only as os.<plain attribute>; a bare os, o = os or os.system is not
     for m in re.finditer(r"(?<![\w.])os(?![\w])", prog):
@@ -5024,7 +5032,7 @@ def _plain_variable_values(cmd):
     return values
 
 
-def _double_quoted_python_program_starts_nothing(cmd, i, values):
+def _double_quoted_python_program_starts_nothing(cmd, i, values, arith=False):
     """cmd[i] is the opening double quote of the program word of python -c. Read the program as the shell hands it to python (\\\\ \\" \\$ \\` unescaped, a $NAME that
     _plain_variable_values holds put in); a $( ), a backtick, any other $ expansion or a name the command does not assign once to a plain word makes it False."""
     n = len(cmd)
@@ -5051,7 +5059,7 @@ def _double_quoted_python_program_starts_nothing(cmd, i, values):
         return "$"
 
     prog = re.sub(r'\\([\\"$`\n])|\$([A-Za-z_]\w*)|(\$)', put, span)
-    return not bad and _python_program_starts_nothing(prog)
+    return not bad and _python_program_starts_nothing(prog, arith)
 
 
 def _python_command_names(text):
@@ -5172,7 +5180,7 @@ def _without_any_quoted(cmd):
     return "".join(out)
 
 
-def _blank_data_args(cmd):
+def _blank_data_args(cmd, arith=False):
     """Hub cases 1 and 2 of 28 Nov 2026: cmd with the inside of every quoted argument of echo, grep, egrep and fgrep replaced by underscores,
     so that a word in a quoted message or search pattern (grep -i "source", echo "($f) ...") is not taken for an alias, a source or a variable
     command word. The text is read as bash reads it, from the start: a command word is the first word after an unquoted ; & | ( or newline,
@@ -5180,7 +5188,9 @@ def _blank_data_args(cmd):
     the whole text as it is) for everything the reader cannot place with certainty: a backtick, $' or $" , ${, a heredoc or here-string, a comment,
     the word case, an unclosed quote or bracket, a function, an alias or a changed command name, or text that feeds a shell.
     A backtick inside a single-quoted word is text (hub case 8a: grep -hoE 'https?://[^ )`"]+\\.deb'); one anywhere else, bare or inside double
-    quotes, runs a command, so it is None as before."""
+    quotes, runs a command, so it is None as before.
+    With arith (the arithmetic read of _glob_option_reaches_folder only), the -c program of any python with plain flags is read, not only of python -I, and it may import
+    PIL and numpy (_PY_ARITH_MODULES)."""
     # 1 Dec 2026, band-tracks n6: the << of an awk program that looks for git's conflict markers ('/^<<<<<<< /{p=1}') is text inside single quotes, not a heredoc, but the
     # early-out read it as one, so the program was never blanked and its p{print ..} was taken for a command word built at run time. A single-quoted span is read as text here
     # when the quotes can be read with certainty (no $', an unclosed quote ends the reading); otherwise the whole text is looked at as before.
@@ -5233,7 +5243,7 @@ def _blank_data_args(cmd):
                     # only an isolated python (-I: no PYTHON* variable, no user site, and the working folder is not on the module path) has its -c program left out: without
                     # it an import of re or json can load a re.py or json.py that sits in the working folder (security review of the first draft)
                     if word_ok and word == "-c":
-                        py_state = "c" if py_state == "pyI" else None
+                        py_state = "c" if py_state == "pyI" or arith else None
                     elif word_ok and word == "-I":
                         py_state = "pyI"
                     else:
@@ -5309,7 +5319,7 @@ def _blank_data_args(cmd):
                 if j < 0:
                     return None
                 blank = blank_ok()
-                if py_state == "c" and not in_word and not nested and depth == 0 and _python_program_starts_nothing(cmd[i + 1:j]):
+                if py_state == "c" and not in_word and not nested and depth == 0 and _python_program_starts_nothing(cmd[i + 1:j], arith):
                     blank = True  # the single-quoted program of python -c (hub case 1, 30 Nov 2026): text for python, and it starts nothing
                     py_blanked.append(True)
                 # awk -F'|' and awk -F '|': the value of -F is a field separator, a string awk never runs, not the program (refusal 63, 6 Dec 2026: the | of -F'|' read as a
@@ -5329,7 +5339,7 @@ def _blank_data_args(cmd):
             elif ch == '"':
                 blank = blank_ok()
                 if not blank and py_state == "c" and not in_word and not nested and depth == 0:
-                    blank = _double_quoted_python_program_starts_nothing(cmd, i, plain_values)
+                    blank = _double_quoted_python_program_starts_nothing(cmd, i, plain_values, arith)
                     if blank:
                         py_blanked.append(True)
                 in_word, word_ok, word_quoted = True, False, True
@@ -6433,7 +6443,7 @@ def _glob_option_reaches_folder(cmd, cwd=None, wide=False):
     # gap 5: arithmetic that could set a variable by a built name names an option the way a built name in declare does (a relative word after a cd is then refused too).
     # It is read outside the quoted data arguments, since a python or awk program holds a[i] and x=y that are no bash arithmetic
     if wide and not named:
-        arith_text = _blank_data_args(cmd)
+        arith_text = _blank_data_args(cmd, True)
         # a $[ .. ] inside a double-quoted argument is still evaluated by bash, so a text that holds one is read whole
         named = _arith_builds_name(cmd if "$[" in cmd else arith_text if arith_text is not None else (_neutral_echo_text(cmd) or cmd))
     # what could only make an option possible (a variable command word, a word that can define an alias) is looked for outside the quoted arguments of

@@ -8640,5 +8640,43 @@ class RuleGDockerDiscoverDot(Base):
         self.blocked("cd $SP/om && python3 x . > $SP/o ~/f", "G")
 
 
+class RuleGPythonProgramIsNoArithmetic(_TempHome):
+    """12 Dec 2026, lca-unity-pkg (refusal r37): after a cd, python3 -c "..." (no -I) with a picture program (from PIL import Image, s=im.size[0]/2400, int(1780*s)) was read as bash
+    arithmetic and refused, because the made-up co-op config is absent and the strict reading applies everywhere. Only the arithmetic read blanks the program, and only when it
+    starts nothing; every other shape stays refused. Made-up names and sizes only."""
+    PROG = "\nfrom PIL import Image\nim=Image.open('a.png').convert('RGB')\ns=im.size[0]/2400\nim.crop((int(10*s),int(20*s),int(30*s),int(40*s))).resize((80,48),Image.LANCZOS).save('b.png')\n"
+    WALK = "; cd; grep -r . *"
+    BUILD = "; a=GLOB b=IGNORE; x=$a$b=1; : $(( $x ))"
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": os.path.join(self.home, "repos")})
+
+    def test_a_picture_program_after_a_cd_is_allowed(self):
+        for flags in ("", "-I "):
+            for cmd in ('cd /tmp/x && python3 %s-c "%s"' % (flags, self.PROG), "cd /tmp/x && python3 %s-c '%s'" % (flags, self.PROG.replace("'", '"')),
+                        'cd /tmp/x && python3 -c "\nimport numpy as np\na=np.zeros((3,3))\ns=a.shape[0]/4\nprint(int(5*s))\n"'):
+                with self.subTest(cmd):
+                    self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_the_walk_alone_is_allowed_and_the_program_does_not_hide_a_real_build_beside_it(self):
+        self.assertIsNone(self.run_case('cd /tmp/x && python3 -c "%s"%s' % (self.PROG, self.WALK)))
+        for cmd in ('cd /tmp/x && python3 -c "%s"%s%s' % (self.PROG, self.BUILD, self.WALK),
+                    'cd /tmp/x && python3 -I -c "%s"%s%s' % (self.PROG, self.BUILD, self.WALK),
+                    'cd /tmp/x && python3 -c "%s"; a=GLOB b=IGNORE; (( $a$b=1 ))%s' % (self.PROG, self.WALK)):
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+    def test_a_program_that_can_start_a_command_or_import_anything_else_is_still_read_as_shell(self):
+        for prog in ("\nimport os\nos.system('true')\ns=im.size[0]/2\nim.crop((int(5*s),int(6*s)))\n", "\nfrom evil import im\ns=im.size[0]/2\nim.crop((int(5*s),int(6*s)))\n",
+                     "\nimport subprocess\ns=im.size[0]/2\nsubprocess.run(['true'])\nim.crop((int(5*s),int(6*s)))\n", "\nimport posix as os\ns=im.size[0]/2\nim.crop((int(5*s),int(6*s)))\n"):
+            cmd = 'cd /tmp/x && python3 -c "%s"%s' % (prog, self.WALK)
+            with self.subTest(cmd):
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
