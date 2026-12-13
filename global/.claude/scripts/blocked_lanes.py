@@ -253,15 +253,30 @@ RECHECK_NAMED = 4           # lanes named on the one wake line; the rest are cou
 RECHECK_DIR = Path.home() / ".claude/state/blocked-recheck"
 
 
+NAMED_DATE = re.compile(r"\b(?:until|after|resets?|on)\s+(.*)", re.I)
+
+
+def named_date(line1, fields, now):
+    """(due, label) of the date a BLOCKED line 1 names, or (None, label): the "Re-check:" label first; with none, the first date after the word until, after,
+    resets or on (issue 197: "BLOCKED | ... resets 15 Dec" was woken on day 2 and never on its own date). label is "recheck" when a Re-check text was given."""
+    if fields.get("recheck"):
+        return date_due(fields["recheck"], now), "recheck"
+    for m in NAMED_DATE.finditer(line1 or ""):
+        due = date_due(m.group(1), now)
+        if due is not None:
+            return due, "words"
+    return None, ""
+
+
 def recheck_rows(lanes_dir, now, over=None):
     """[{lane, due, key, why, takes}] for every BLOCKED lane (newest folder per name) whose Re-check date has passed, or, with none given or readable, whose
     report is more than RECHECK_AFTER_DAYS old. key is the due date: one wake per lane per date."""
     out = []
     for r in blocked_rows(lanes_dir, now.timestamp(), over):
         fields = lbn.line1_fields(r["line1"])
-        due = date_due(fields["recheck"], now) if fields.get("recheck") else None
+        due, label = named_date(r["line1"], fields, now)
         if due is not None:
-            why = "its Re-check date, %s, has passed" % due.strftime("%-d %b")
+            why = "its %s, %s, has passed" % ("Re-check date" if label == "recheck" else "named date", due.strftime("%-d %b"))
         else:
             if r["age_hours"] > RECHECK_WINDOW_DAYS * 24:
                 continue
