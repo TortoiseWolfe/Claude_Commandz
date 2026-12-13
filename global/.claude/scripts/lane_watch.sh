@@ -1912,6 +1912,7 @@ while :; do
         seen[$l]=$s   # WORKING rewritten with new words: progress, not news (lw-quiet, 4 Dec 2026). The checks below still run and wake on their own.
       else
         echo "report: $l ($(report_of "$l"))${note:+ -- $note; do not close it} -- a report does not end a lane; keep it open (it recycles itself at its own line, $(recycle_line "$l")K)"; hit=1; other=1
+        seen[$l]=$s   # a report is news once: under --follow the watcher goes on, and without this every poll named the same report again (issue 184)
         echo "  line 1: $(wake_line1 "$(report_of "$l")")"   # issue 101: the hub no longer reads the file to learn what changed
         board_tick --lane "$l"
       fi
