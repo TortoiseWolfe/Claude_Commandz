@@ -73,6 +73,14 @@ for c in claude node 2.1.40; do
   assert_contains "$(cat "$PROJ/live-sess.jsonl")" "hello there from $c" "the text reached the lane's transcript ($c)"
 done
 
+# Issue 75: invisible Unicode in the text (zero-width space, joiner, word joiner, byte-order mark, line separator, soft hyphen) is dropped before
+# typing, because Claude Code strips it from the input box and leaves the note unsent. Visible text, a tab and an accented letter survive.
+rm -f "$ST/keys.log"
+FAKE_PANE_CMD=claude lane --send lv-lane "$(printf 'inv\xe2\x80\x8bisible\xe2\x80\x8d note\xe2\x81\xa0 with\xef\xbb\xbf gaps\xe2\x80\xa8 and\xc2\xad soft\tcaf\xc3\xa9')"
+assert_eq "$LAST_RC" 0 '--send of text with invisible characters proceeds'
+got="$(python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().splitlines()[-1])["message"]["content"])' "$PROJ/live-sess.jsonl")"
+assert_eq "$got" "$(printf 'invisible note with gaps and soft\tcafé')" 'the transcript holds the text with every invisible character removed'
+
 # --recycle on a bash pane: no keys, exit 1, and a FAILED row in recycle.log (tab format: date, name, FAILED, reason).
 rm -f "$ST/keys.log" "$RLOG"
 FAKE_PANE_CMD=bash lane --recycle lv-lane

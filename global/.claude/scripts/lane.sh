@@ -1865,6 +1865,17 @@ send_to() {  # <name> <text...>
   # Control characters (Escape, Enter, Ctrl-C and the rest) in what is typed would be keystrokes in the lane's terminal, not text, so every
   # caller's text loses them here; tab is kept. Security review of issue 165's standing-word message, 25 Nov 2026.
   text="$(printf '%s' "$text" | LC_ALL=C tr -d '\000-\010\012-\037\177')"
+  # Invisible Unicode (zero-width space, joiners, byte-order mark, line and paragraph separators, soft hyphen, the C1 controls) rides along in
+  # text copied from a page or a note. Claude Code removes it from the input box ("Removed 1 invisible character from your prompt") and leaves
+  # the note typed but unsent, so it is dropped here, before the text is typed (issue 75). Tab is kept; text that is not valid UTF-8 is kept as is.
+  text="$(printf '%s' "$text" | python3 -I -c 'import sys, unicodedata
+raw = sys.stdin.buffer.read()
+try:
+    s = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.stdout.buffer.write(raw)
+else:
+    sys.stdout.write("".join(c for c in s if c == "\t" or unicodedata.category(c) not in ("Cf", "Cc", "Zl", "Zp")))' 2>/dev/null || printf '%s' "$text")"
   row="$(index_row "$name")"
   if [ -n "$row" ]; then
     IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
