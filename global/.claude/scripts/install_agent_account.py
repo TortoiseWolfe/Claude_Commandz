@@ -192,11 +192,13 @@ def acl_steps(ctx):
         for path in kids:
             ctx.do(["setfacl", "-m", "u:%s:---" % who, path])
         for path in folders:
-            ctx.do(["setfacl", "-d", "-m", "u:%s:---" % who, path])
+            # a default ACL ignores the umask, so name every default entry: new files get owner-only (no group, no other), never wider than before
+            ctx.do(["setfacl", "-d", "-m", "u::rwx,g::---,o::---,u:%s:---" % who, path])
 
     steps.append(Step("the agent is denied every other file in the home, ~/.claude and ~/.claude/state, and new ones inherit the denial",
                       lambda: all(ctx.has_entry(p, who, "") for p in kids) and all(ctx.has_entry(p, who, "", True) for p in folders), apply_kids,
-                      [["setfacl", "-x", "u:" + who, p] for p in kids] + [["setfacl", "-d", "-x", "u:" + who, p] for p in folders]))
+                      [["setfacl", "-x", "u:" + who, p] for p in kids]
+                      + [["setfacl", "-k", p] if not ctx.acl(p, True) else ["setfacl", "-d", "-x", "u:" + who, p] for p in folders]))
     return steps
 
 

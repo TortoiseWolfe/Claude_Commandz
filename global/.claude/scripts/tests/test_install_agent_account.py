@@ -254,6 +254,12 @@ class Apply(Base):
         self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, "repos")])
         for d in (self.home, os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude", "state")):
             self.assertIn("default:user:afa-agent:", self.sys.acls[d], d)
+        # a default ACL ignores the umask, so its entries are named and never give new files group or other access
+        defaults = [c for c in self.sys.log if c[0] == "setfacl" and "-d" in c and "-m" in c and "---" in c[-2]]
+        self.assertEqual(len(defaults), 3)
+        for c in defaults:
+            self.assertIn("o::---", c[-2])
+            self.assertIn("g::---", c[-2])
         # what the agent is granted stays granted: the lanes folder and the read-only folders get no deny
         self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, ".claude", "state", "lanes")])
         self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, ".claude", "scripts")])
