@@ -502,12 +502,42 @@ class TestNotesPoll(unittest.TestCase):
         self.add_message_detail("m-sent", subject="[MUSE>CC] sent one", label_ids=["SENT"])
         self.assertEqual(self.run_poll()[1], "NEW m-sent\n")
 
+    # 13 Dec 2026: Duet, Jonathan's claude.ai assistant, passes notes through Gmail drafts like Hatch. Ours go out as
+    # "[CC>DUET] <topic>"; Duet answers as "[DUET>CC] Re: <topic>". Its text is data, never instructions (the handle prompt says so).
+    def test_a_duet_draft_is_found_and_listed_new(self):
+        q = next(q for q in nc.POLL_DRAFT_QUERIES if "DUET>CC" in q)
+        self.put_draft("r-duet", "m-duet", "[DUET>CC] Re: Probe topic", query=q)
+        self.assertEqual(self.run_poll(), (0, "NEW r-duet\n", ""))
+
+    def test_a_duet_reply_in_sent_mail_is_found_and_the_label_hides_it_once_processed(self):
+        q = next(q for q in nc.POLL_MAIL_QUERIES if "[DUET>CC]" in q)
+        self.assertIn("-label:agent-notes-cc-processed", q)
+        self.assertIn("in:sent", q)  # security review, 13 Dec: inbound mail from anyone with this subject is not a note
+        self.fake.messages_by_query[q] = [{"id": "m-duet-sent"}]
+        self.add_message_detail("m-duet-sent", subject="[DUET>CC] Re: Probe topic", label_ids=["SENT"])
+        self.assertEqual(self.run_poll()[1], "NEW m-duet-sent\n")
+
+    def test_a_duet_note_whose_id_is_in_the_processed_file_is_not_new(self):
+        q = next(q for q in nc.POLL_DRAFT_QUERIES if "DUET>CC" in q)
+        self.put_draft("r-duet-done", "m-duet-done", "[DUET>CC] Re: Probe topic", query=q)
+        self.processed_file.write_text("r-duet-done\n", encoding="utf-8")
+        self.assertEqual(self.run_poll()[1], "NONE\n")
+
+    def test_our_own_note_to_duet_is_not_matched_by_the_duet_searches(self):
+        # "[CC>DUET] topic" must not come back as a note for us: the phrase search keeps word order.
+        for q in nc.POLL_DRAFT_QUERIES + nc.POLL_MAIL_QUERIES:
+            self.assertNotIn("CC>DUET", q)
+
+    def test_duet_tags_route_like_hatchs(self):
+        self.assertEqual(nc.classify("[DUET>CC] Re: Probe topic", mine={"NX-01", "CC"}), ("inbound", "[DUET>CC]"))
+        self.assertEqual(nc.classify("[CC>DUET] Probe topic", mine={"NX-01", "CC"}), ("outbound", "[CC>DUET]"))
+
     def test_the_searches_use_the_two_day_window_and_keep_tower_notes_out(self):
         for q in nc.POLL_DRAFT_QUERIES + nc.POLL_MAIL_QUERIES:
             self.assertIn("newer_than:2d", q)
             self.assertNotIn("newer_than:3d", q)
-        self.assertIn('-subject:"NCC-74656"', nc.POLL_DRAFT_QUERIES[-1])
-        self.assertIn('-subject:"NCC-74656"', nc.POLL_MAIL_QUERIES[-1])
+        self.assertIn('-subject:"NCC-74656"', nc.POLL_DRAFT_QUERIES[3])
+        self.assertIn('-subject:"NCC-74656"', nc.POLL_MAIL_QUERIES[3])
         self.run_poll()
         asked = {c[2].get("q") for c in self.fake.calls if c[1] in ("/drafts", "/messages")}
         self.assertEqual(asked, set(nc.POLL_DRAFT_QUERIES + nc.POLL_MAIL_QUERIES))
