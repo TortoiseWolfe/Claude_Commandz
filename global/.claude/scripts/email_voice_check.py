@@ -1095,6 +1095,107 @@ def too_proper_messages(text, reader_elsewhere=False):
     return out
 
 
+# ── THE HUB'S OWN WORDS ──────────────────────────────────────────────────────
+#
+# 13 Dec 2026, Jonathan, on a draft to William that said "staging first and production in a window":
+# "not something I'd ever say, what does that even mean ... what fucking window?" The hub's working words
+# ("a window", "lane", "the hub", "drain") mean nothing to the person reading. Flagged only in the hub's sense:
+# a release-slot "window" needs release words in the same sentence, "lane" is let through for roads, pools and
+# memory, "the hub" for a community hub, "drain" for plumbing and batteries. Under --strict a hard FAIL
+# (otherwise a warning), for every recipient except team, chat and GitHub posts.
+
+_RELEASE_WORDS = re.compile(
+    r"\b(?:production|prod|staging|deploy(?:ed|ing|ment|s)?|releas(?:e|es|ed|ing)|go(?:es)?\s+live|going\s+live|ship(?:s|ped|ping)?|"
+    r"roll(?:s|ed|ing)?\s*out|rollout|push(?:ed|ing)?\s+(?:it|this|that|the\s+\w+)\s+live|maintenance|install(?:ed|ing)?)\b", re.IGNORECASE)
+HUB_WINDOW_PHRASE = re.compile(
+    r"\b(?:production|prod|release|deploy(?:ment)?|maintenance|change|staging|install)\s+windows?\b"
+    r"|\bin\s+(?:a|the|our)\s+(?:\w+\s+)?window\b|\bthe\s+window\b", re.IGNORECASE)
+_LANE_LITERAL_BEFORE = (r"bike|bicycle|turn|traffic|bus|left|right|center|centre|middle|passing|fast|slow|car|hov|swim|swimming|bowling|express|"
+                        r"first|second|third|fourth|fifth|sixth|\d+(?:st|nd|rd|th)?|merge|merging|carpool|emergency|cycle|cycling|parking|truck|travel|running|shipping|memory|data|race|diamond|bike-?share")
+_LANE_LITERAL_AFTER = r"closure|closures|closed|change|changes|departure|markings?|restrictions?|line|lines|ends?|splits?"
+HUB_LANE = re.compile(r"(?<![\w-])(?P<pre>(?:" + _LANE_LITERAL_BEFORE + r")\s+)?lanes?\b(?P<post>\s+(?:" + _LANE_LITERAL_AFTER + r")\b)?", re.IGNORECASE)
+_HUB_LITERAL_BEFORE = (r"community|transit|transport|transportation|innovation|tech|technology|learning|regional|local|main|central|city|civic|digital|data|"
+                       r"network|usb|wi-?fi|smart|co-?working|maker|resource|creative|family|youth|small|new|neighbou?rhood|business|startup|"
+                       r"travel|shopping|arts|music|health|knowledge|logistics|air|airline|shipping|distribution|social|culture|cultural")
+HUB_THE_HUB = re.compile(r"\b(?:" + _HUB_LITERAL_BEFORE + r")\s+hub\b|\bthe\s+hub\b(?!\s+of\b)", re.IGNORECASE)
+HUB_DRAIN = re.compile(
+    r"\bdrain(?:s|ed|ing)?\s+(?:the\s+|these\s+|those\s+|our\s+|your\s+)?(?:queue|backlog|inbox|rows?|blocked|board|cards?|tickets?|list|questions?|items?|them)\b",
+    re.IGNORECASE)
+HUB_WORD_WHY = {
+    'window': 'a "window" is the hub\'s word for a release slot and means nothing to the reader: say the day, e.g. "Monday night", or cut it',
+    'lane': '"lane" is the hub\'s word for one running assistant job: say who or what does it ("our developer", "the check that runs overnight"), or cut it',
+    'hub': '"the hub" is our own working name for the control point: say who does it (we, a person by name) or cut it',
+    'drain': '"drain" is the hub\'s word for working through a queue: say what happens ("I answer each one today"), or cut it',
+}
+
+
+def hub_word_hits(text):
+    """[(kind, words, line)] for the hub's own words used outside their plain sense. Skips quoted reply lines, code and quotation marks."""
+    hits = []
+    for prose, line in _prose_lines(text):
+        where = line.strip()[:80]
+        clean = _URL_OR_TAG.sub(' ', prose)
+        for sentence in re.split(r'(?<=[.!?])\s+', clean):
+            release = bool(_RELEASE_WORDS.search(sentence))
+            for m in HUB_WINDOW_PHRASE.finditer(sentence):
+                named = re.match(r"(?:production|prod|release|deploy|maintenance|change|staging|install)", m.group(), re.IGNORECASE)
+                if named or release:
+                    hits.append(('window', m.group().strip(), where))
+            for m in HUB_LANE.finditer(sentence):
+                if not m.group('pre') and not m.group('post'):
+                    hits.append(('lane', m.group().strip(), where))
+            for m in HUB_THE_HUB.finditer(sentence):
+                if m.group().lower().startswith('the hub'):
+                    hits.append(('hub', m.group().strip(), where))
+            for m in HUB_DRAIN.finditer(sentence):
+                hits.append(('drain', m.group().strip(), where))
+    return hits
+
+
+def hub_word_messages(text):
+    seen, out = set(), []
+    for kind, words, where in hub_word_hits(text):
+        key = (kind, words.lower(), where)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f'"{words}" in: "{where}" -> hub word; {HUB_WORD_WHY[kind]}')
+    return out
+
+
+# ── "BECAUSE" CHAINS (William) ───────────────────────────────────────────────
+#
+# 13 Dec 2026, Jonathan: a draft to William stacked reasons ("Bookmarks because ..., Registration because ...,
+# and user_oidc because ...") and read as a list of excuses. Three or more "because" in one sentence, or in one
+# run of sentences with no blank line between them, is flagged under --recipient william only. Tone and recited
+# process stay with the senior reviewer: this only counts the stack.
+BECAUSE_WORD = re.compile(r"\bbecause\b", re.IGNORECASE)
+BECAUSE_CHAIN_MIN = 3
+BECAUSE_CHAIN_WHY = ('three or more reasons stacked read as excuses: lead with what we did or need, then give '
+                     'the one reason that matters, or split the rest into separate points')
+
+
+def because_chain_messages(text):
+    """[message] for each paragraph (lines with no blank line between) holding BECAUSE_CHAIN_MIN or more "because"."""
+    out, run = [], []
+
+    def flush():
+        if run:
+            n = sum(len(BECAUSE_WORD.findall(p)) for p, _ in run)
+            if n >= BECAUSE_CHAIN_MIN:
+                where = next((ln.strip() for p, ln in run if BECAUSE_WORD.search(p)), '')[:80]
+                out.append(f'{n} "because" in one run of sentences, starting: "{where}" -> because chain; {BECAUSE_CHAIN_WHY}')
+        run.clear()
+
+    for prose, line in _prose_lines(text):
+        if not prose.strip():
+            flush()
+        else:
+            run.append((_URL_OR_TAG.sub(' ', prose), line))
+    flush()
+    return out
+
+
 # ── THE MINUTE SOMEONE'S MESSAGE CAME IN, AND PLACEHOLDER LEAKS ──────────────
 #
 # Issue 14 (8 Nov 2026, Jonathan: "I wouldn't say the exact minute a message came in"): a reply that gives
@@ -2045,6 +2146,20 @@ def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
     # chat and GitHub posts.
     if not chat and not post and rcpt_low != 'team':
         house = list(house) + [('too_proper', m) for m in too_proper_messages(text, reader_elsewhere)]
+    # The hub's own words (13 Dec): a hard FAIL under --strict, a warning otherwise, for the same recipients.
+    if not chat and not post and rcpt_low != 'team':
+        hub_words = [('hub_word', m) for m in hub_word_messages(text)]
+        if strict:
+            house = list(house) + hub_words
+        else:
+            warnings += hub_words
+    # Stacked "because" reasons (13 Dec): William only; a hard FAIL under --strict, a warning otherwise.
+    if not chat and not post and rcpt_low == 'william':
+        chains = [('because_chain', m) for m in because_chain_messages(text)]
+        if strict:
+            house = list(house) + chains
+        else:
+            warnings += chains
     # An unexplained acronym warns; under --strict it is a hard FAIL (27 Oct rule).
     if not chat:
         acr = [('acronym', m) for m in acronym_messages(text)]

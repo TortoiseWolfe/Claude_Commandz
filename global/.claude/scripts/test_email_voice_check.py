@@ -1205,6 +1205,99 @@ class ChatVoice(unittest.TestCase):
 JONS_OPENING = "Three things to settle by email, so Monday's 10:00 AM Eastern call can go to building."
 
 
+# 13 Dec 2026: Jonathan, on a draft to William that said "staging first and production in a window":
+# "not something I'd ever say, what does that even mean ... what fucking window?"
+class HubWords(unittest.TestCase):
+    def hub(self, text, recipient='william', strict=True, **kw):
+        res = v.detect_llm_signals(text + "\nJon", strict=strict, recipient=recipient, **kw)
+        return res, [m for c, m in res['house'] if c == 'hub_word']
+
+    def test_in_a_window_fails_with_the_plain_word_hint(self):
+        res, found = self.hub("We try it on staging first, then production in a window.")
+        self.assertEqual(res['verdict'], 'FAIL')
+        self.assertEqual(len(found), 1, found)
+        self.assertIn('in a window', found[0])
+        self.assertIn('say the day, e.g. "Monday night", or cut it', found[0])
+
+    def test_production_window_fails(self):
+        self.assertTrue(self.hub("The production window is not set yet.")[1])
+        self.assertTrue(self.hub("We need a maintenance window for it.")[1])
+
+    def test_the_window_fails_next_to_release_words(self):
+        self.assertTrue(self.hub("It goes live in the window we agreed.")[1])
+        self.assertTrue(self.hub("We deploy to production once the window opens.")[1])
+
+    def test_a_literal_window_is_fine(self):
+        for t in ("The sign sits in a window on Market Street.", "Please close the window before you leave.",
+                  "She waved from the window of the shop."):
+            self.assertEqual(self.hub(t)[1], [], t)
+
+    def test_lane_fails_but_roads_and_pools_pass(self):
+        self.assertTrue(self.hub("A lane is checking the backups tonight.")[1])
+        self.assertTrue(self.hub("I started a new lane for the migration.")[1])
+        for t in ("The bike lane on Broad Street is closed.", "We swim in the third lane.", "The lane closure ends Friday."):
+            self.assertEqual(self.hub(t)[1], [], t)
+
+    def test_the_hub_fails_but_a_community_hub_passes(self):
+        self.assertTrue(self.hub("I will ask the hub to look at it.")[1])
+        for t in ("The community hub opens at nine.", "Chattanooga is the hub of the region.", "The USB hub is on the desk."):
+            self.assertEqual(self.hub(t)[1], [], t)
+
+    def test_drain_fails_for_queues_but_pipes_and_batteries_pass(self):
+        self.assertTrue(self.hub("I will drain the queue on Monday.")[1])
+        self.assertTrue(self.hub("We drain the blocked rows first.")[1])
+        for t in ("The storm drain was clogged.", "The update does not drain the battery."):
+            self.assertEqual(self.hub(t)[1], [], t)
+
+    def test_a_warning_without_strict_and_exempt_for_team_chat_and_posts(self):
+        text = "Then production in a window."
+        res, found = self.hub(text, strict=False)
+        self.assertEqual(found, [])
+        self.assertTrue(any(c == 'hub_word' for c, _ in res['warnings']))
+        self.assertEqual(self.hub(text, recipient='team')[1], [])
+        self.assertEqual(self.hub(text, chat=True)[1], [])
+        self.assertEqual(self.hub(text, post=True)[1], [])
+
+    def test_quoted_words_are_left_alone(self):
+        self.assertEqual(self.hub('He said "production in a window" and we asked what it meant.')[1], [])
+
+
+# 13 Dec 2026: a draft to William stacked three reasons; tone and recited process stay with the senior reviewer.
+class BecauseChain(unittest.TestCase):
+    SENTENCE = ("Bookmarks because the app needs a saved list, Registration because new members must sign up, "
+                "and user_oidc because sign-in goes through it.")
+
+    def chain(self, text, recipient='william', strict=True, **kw):
+        res = v.detect_llm_signals(text + "\nJon", strict=strict, recipient=recipient, **kw)
+        return res, [m for c, m in res['house'] if c == 'because_chain'], [m for c, m in res['warnings'] if c == 'because_chain']
+
+    def test_three_reasons_in_one_sentence_fail_for_william(self):
+        res, found, _ = self.chain(self.SENTENCE)
+        self.assertEqual(res['verdict'], 'FAIL')
+        self.assertEqual(len(found), 1, found)
+        self.assertIn('3 "because"', found[0])
+
+    def test_three_reasons_across_one_run_of_sentences_fail(self):
+        text = "Bookmarks because we need a list. Registration because members sign up. user_oidc because sign-in uses it."
+        self.assertEqual(len(self.chain(text)[1]), 1)
+
+    def test_two_reasons_pass(self):
+        self.assertEqual(self.chain("Bookmarks because we need a list, and Registration because members sign up.")[1], [])
+
+    def test_reasons_split_by_a_blank_line_are_not_one_run(self):
+        text = "Bookmarks because we need a list.\n\nRegistration because members sign up.\n\nuser_oidc because sign-in uses it."
+        self.assertEqual(self.chain(text)[1], [])
+
+    def test_not_flagged_for_other_recipients(self):
+        for r in ('greg', 'team'):
+            self.assertEqual(self.chain(self.SENTENCE, recipient=r)[1], [], r)
+
+    def test_without_strict_it_warns_instead_of_failing(self):
+        _, found, warned = self.chain(self.SENTENCE, strict=False)
+        self.assertEqual(found, [])
+        self.assertEqual(len(warned), 1)
+
+
 class TooProper(unittest.TestCase):
     def proper(self, text, recipient='greg', strict=True, **kw):
         res = v.detect_llm_signals(text, strict=strict, recipient=recipient, **kw)
