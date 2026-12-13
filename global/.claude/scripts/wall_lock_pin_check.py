@@ -62,6 +62,8 @@ def newest_touching(fetch, repo, branch, paths=PATHS):
             continue  # a file main does not hold (yet): nothing to be stale against
         try:
             sha, date = rows[0]["sha"], rows[0]["commit"]["committer"]["date"]
+            if not isinstance(sha, str) or not isinstance(date, str):
+                raise TypeError("sha or date is not text")
         except (KeyError, TypeError):
             raise LookupFailed("unreadable commit row for " + path)
         rows_by_sha.setdefault(sha, (sha, date, path))
@@ -98,11 +100,11 @@ def check(fetch, repo, branch, pin):
             return True, "PIN CHECK ok: pinned %s has the newest change to the installer and its files (%s)." % (pin[:7], newest[0][0][:7])
         head = fetch("https://api.github.com/repos/%s/commits/%s" % (repo, branch))
         head_sha = head.get("sha") if isinstance(head, dict) else None
-        if not isinstance(head_sha, str) or len(head_sha) != 40:
+        if not isinstance(head_sha, str) or len(head_sha) != 40 or any(c not in "0123456789abcdef" for c in head_sha):  # (it is pasted into a command a person runs)
             raise LookupFailed("no head commit for " + branch)
     except LookupFailed as e:
         return False, "PIN CHECK refused: could not check the pin (%s); nothing was changed. Run it again; if it keeps failing the pin or the network is the cause." % e
-    return False, ("PIN STALE: pinned %s is older than %s (changed %s), the newest commit on %s that touches the installer or a file it copies. Nothing was changed. "
+    return False, ("PIN STALE: pinned %s lacks %s (changed %s), the newest commit on %s that touches the installer or a file it copies. Nothing was changed. "
                    "re-pin: sed -i 's/^c=.*/c=%s/' %s" % (pin[:7], missing[0][:7], missing[2], branch, head_sha, LAUNCHER))
 
 
