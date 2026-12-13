@@ -12,6 +12,7 @@ Prints "PIN CHECK ok ..." and exits 0, or prints the refusal ("PIN STALE ... re-
 repo, no sign-in) and changes nothing. A lookup that fails is a refusal too: the check never passes on a guess."""
 
 import argparse
+import http.client
 import json
 import sys
 import urllib.error
@@ -19,7 +20,7 @@ import urllib.request
 
 REPO = "TortoiseWolfe/Claude_Commandz"
 
-# The installer and every file it copies (WALL_FILES in install_wall_lock.py and the three it installs beside them).
+# The installer, every file it copies (WALL_FILES in install_wall_lock.py; a test holds this list to it) and the three more files the hub's job named.
 PATHS = (
     "global/.claude/scripts/install_wall_lock.py",
     "global/.claude/no-ai-wall/no-ai-wall-guard.py",
@@ -45,13 +46,14 @@ def http_json(url):
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         raise LookupFailed("%s (%s)" % (url, e))
 
 
 def newest_touching(fetch, repo, branch, paths=PATHS):
-    """(sha, date) of the newest commit on the branch that touches any of the paths; the date is the committer's, an ISO text that sorts as time."""
-    best = None
+    """The newest commit on the branch for EACH path, as a list of (sha, date, path) with a commit named once (a commit that touched two files is one row), newest first.
+    A pin must hold every one of them: the commit with the latest date is not known to contain the others (a merge, a wrong clock), so no single commit stands for them all."""
+    rows_by_sha = {}
     for path in paths:
         rows = fetch("https://api.github.com/repos/%s/commits?sha=%s&path=%s&per_page=1" % (repo, branch, path))
         if not isinstance(rows, list):
@@ -62,36 +64,46 @@ def newest_touching(fetch, repo, branch, paths=PATHS):
             sha, date = rows[0]["sha"], rows[0]["commit"]["committer"]["date"]
         except (KeyError, TypeError):
             raise LookupFailed("unreadable commit row for " + path)
-        if best is None or date > best[1]:
-            best = (sha, date)
-    return best
+        rows_by_sha.setdefault(sha, (sha, date, path))
+    return sorted(rows_by_sha.values(), key=lambda r: r[1], reverse=True)
 
 
-def pin_holds(fetch, repo, pin, newest):
-    """True when the pinned commit is the newest change itself or comes after it (the newest is in the pin's history)."""
-    if pin == newest:
-        return True
-    cmp = fetch("https://api.github.com/repos/%s/compare/%s...%s" % (repo, newest, pin))
+def _status(fetch, repo, base, head):
+    cmp = fetch("https://api.github.com/repos/%s/compare/%s...%s" % (repo, base, head))
     status = cmp.get("status") if isinstance(cmp, dict) else None
-    if status in ("ahead", "identical"):
-        return True  # the pin is ahead of the newest change: it has it
-    if status in ("behind", "diverged"):
-        return False
-    raise LookupFailed("compare answered no status")
+    if status not in ("ahead", "identical", "behind", "diverged"):
+        raise LookupFailed("compare answered no usable status")
+    return status
+
+
+def first_missing(fetch, repo, pin, newest):
+    """The first (newest-first) commit in the list that the pin does not contain, or None when the pin has them all. A commit holds when it is the pin or the pin is ahead of it."""
+    for row in newest:
+        if row[0] != pin and _status(fetch, repo, row[0], pin) not in ("ahead", "identical"):
+            return row
+    return None
 
 
 def check(fetch, repo, branch, pin):
-    """Returns (ok, message). Never raises: a failed lookup is a refusal."""
+    """Returns (ok, message). A failed lookup is a refusal, never a pass."""
     try:
         newest = newest_touching(fetch, repo, branch)
-        if newest is None:
+        if not newest:
             return False, "PIN CHECK refused: no commit on %s touches the installer or its files; nothing was changed." % branch
-        if pin_holds(fetch, repo, pin, newest[0]):
-            return True, "PIN CHECK ok: pinned %s has the newest change to the installer and its files (%s)." % (pin[:7], newest[0][:7])
+        # the pin must be a commit of the branch itself (not a fork's or an unmerged branch's): the branch is ahead of it or the same
+        if pin != newest[0][0] and _status(fetch, repo, pin, branch) not in ("ahead", "identical"):
+            return False, "PIN CHECK refused: pinned %s is not a commit on %s (an unmerged branch or a fork); nothing was changed." % (pin[:7], branch)
+        missing = first_missing(fetch, repo, pin, newest)
+        if missing is None:
+            return True, "PIN CHECK ok: pinned %s has the newest change to the installer and its files (%s)." % (pin[:7], newest[0][0][:7])
+        head = fetch("https://api.github.com/repos/%s/commits/%s" % (repo, branch))
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(head_sha, str) or len(head_sha) != 40:
+            raise LookupFailed("no head commit for " + branch)
     except LookupFailed as e:
-        return False, "PIN CHECK refused: could not read GitHub (%s); nothing was changed. Run it again when the network is back." % e
-    return False, ("PIN STALE: pinned %s is older than %s, the newest commit on %s that touches the installer or a file it copies. Nothing was changed. "
-                   "re-pin: sed -i 's/^c=.*/c=%s/' %s" % (pin[:7], newest[0][:7], branch, newest[0], LAUNCHER))
+        return False, "PIN CHECK refused: could not check the pin (%s); nothing was changed. Run it again; if it keeps failing the pin or the network is the cause." % e
+    return False, ("PIN STALE: pinned %s is older than %s (changed %s), the newest commit on %s that touches the installer or a file it copies. Nothing was changed. "
+                   "re-pin: sed -i 's/^c=.*/c=%s/' %s" % (pin[:7], missing[0][:7], missing[2], branch, head_sha, LAUNCHER))
 
 
 def main(argv=None):
