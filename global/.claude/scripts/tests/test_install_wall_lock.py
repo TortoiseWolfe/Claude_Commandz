@@ -1069,14 +1069,67 @@ class RoutineUnderTheLock(Fixture):
         lines = self.apply_with(res)
         log = os.path.join(self.tmp, "wall-lock.log")
         text = open(log, encoding="utf-8").read()
-        self.assertEqual(len([l for l in text.splitlines() if "WALL LOCK FAILED" in l]), 2, text)
-        self.assertIn("(the undo is starting)", text.splitlines()[0])
+        failed = [l for l in text.splitlines() if "WALL LOCK FAILED" in l]
+        self.assertEqual(len(failed), 2, text)
+        self.assertIn("(the undo is starting)", failed[0])
         self.assertIn("after undoing itself", text.splitlines()[-1])
         self.assertEqual(oct(os.stat(log).st_mode & 0o777), "0o644")
         for bad in ("\r", "\x1b", "\x07"):
             self.assertNotIn(bad, text)
             self.assertNotIn(bad, "\n".join(lines))
         self.assertTrue(lines[-1].startswith("WALL LOCK FAILED "), lines[-1])
+
+    def test_a_failed_routine_logs_each_call_s_raw_output_before_the_undo(self):
+        res = good_results()
+        i = [n for n, r in enumerate(res) if "lock-routine-probe && rm -f ~/.claude/state/lock" in r[0] or r[0].startswith("touch ~/.claude/state/lock")][0]
+        res[i] = (res[i][0], "touch: cannot touch\r'/home/made-up/.claude/state/lock-routine-probe': Read-only file system", True)
+        self.apply_with(res)
+        text = open(os.path.join(self.tmp, "wall-lock.log"), encoding="utf-8").read()
+        self.assertIn("routine session exit 0", text)
+        call = [l for l in text.splitlines() if "routine call" in l and "lock-routine-probe" in l][0]
+        self.assertIn("error=True", call)
+        self.assertIn("Read-only file system", call)
+        self.assertNotIn("\r", text)
+        self.assertLess(text.index("routine call"), text.index("WALL LOCK FAILED"))
+
+    def test_a_working_routine_writes_no_routine_lines_to_the_log(self):
+        self.apply_with(good_results())
+        log = os.path.join(self.tmp, "wall-lock.log")
+        self.assertNotIn("routine call", open(log, encoding="utf-8").read() if os.path.exists(log) else "")
+
+    def test_the_session_is_asked_for_the_diagnostic_lines_too(self):
+        stub = os.path.join(self.tmp, "claude-argv")
+        argv_file = os.path.join(self.tmp, "argv.txt")
+        with open(stub, "w") as fh:
+            fh.write('#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' % argv_file)
+        os.chmod(stub, 0o755)
+        iwl.prove_routine(types.SimpleNamespace(routine_cmd=stub, home=self.home, user=ME, user_uid=os.getuid(), user_gid=os.getgid()))
+        said = open(argv_file, encoding="utf-8").read()
+        for command in iwl.DIAG:
+            self.assertIn(command, said)
+
+    def test_the_routine_path_holds_the_users_local_bin_first(self):
+        path = iwl.user_path("/home/made-up").split(":")
+        self.assertEqual(path[0], "/home/made-up/.local/bin")
+        for need in ("/usr/local/bin", "/usr/bin", "/bin"):
+            self.assertIn(need, path)
+
+    def test_drop_to_keeps_no_groups_unless_asked_and_gives_the_users_own_when_asked(self):
+        calls = []
+        saved = (os.setgroups, os.initgroups, os.setgid, os.setuid)
+        os.setgroups = lambda g: calls.append(("setgroups", list(g)))
+        os.initgroups = lambda n, g: calls.append(("initgroups", n, g))
+        os.setgid = lambda g: calls.append(("setgid", g))
+        os.setuid = lambda u: calls.append(("setuid", u))
+        try:
+            iwl.drop_to(os.getuid(), 4321)()
+            plain, calls[:] = list(calls), []
+            iwl.drop_to(os.getuid(), 4321, groups=True)()
+            grouped = list(calls)
+        finally:
+            os.setgroups, os.initgroups, os.setgid, os.setuid = saved
+        self.assertEqual(plain, [("setgroups", []), ("setgid", 4321), ("setuid", os.getuid())])
+        self.assertEqual(grouped, [("initgroups", ME, 4321), ("setgid", 4321), ("setuid", os.getuid())])
 
     def test_clean_reason_turns_control_bytes_into_question_marks(self):
         self.assertEqual(iwl.clean_reason("a\rb\x1b[2Jc\nd\x07"), "a?b?[2Jc d?")

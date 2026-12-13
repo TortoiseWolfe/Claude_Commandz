@@ -607,12 +607,29 @@ def is_real(args):
     return args.lib_dir == DEFAULT_LIB and args.managed == DEFAULT_MANAGED and args.root_list == DEFAULT_ROOT_LIST
 
 
-def drop_to(uid, gid):
+def drop_to(uid, gid, groups=False):
+    """A function for preexec_fn that becomes the ordinary user. By default it keeps NO supplementary groups (the strictest view, for the proofs that the user
+    cannot write the wall); groups=True gives the user's own groups back (the docker group, for the routine's test session, which must see what the user sees)."""
     def f():
-        os.setgroups([])
+        names = []
+        if groups:
+            try:
+                import pwd
+                names = [pwd.getpwuid(uid).pw_name]
+            except (ImportError, KeyError):
+                names = []
+        if names:
+            os.initgroups(names[0], gid)
+        else:
+            os.setgroups([])
         os.setgid(gid)
         os.setuid(uid)
     return f
+
+
+def user_path(home):
+    """The folders the user's own login has (sudo's secure_path lacks ~/.local/bin, where gh and claude live)."""
+    return ":".join([os.path.join(home, ".local", "bin"), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
 
 
 def probe_path(patterns):
@@ -654,7 +671,7 @@ def prove(args, sources, patterns=(), stub=False):
         if not cmd:
             raise Stop("the managed file does not name the wall hook")
         # root's PATH after sudo is sudo's secure_path; the hook runs with the ordinary user's usual folders instead
-        env = {"PATH": ":".join([os.path.join(args.home, ".local", "bin"), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]), "HOME": home, "NO_AI_PATHS_FILE": listfile,
+        env = {"PATH": user_path(args.home), "HOME": home, "NO_AI_PATHS_FILE": listfile,
                "NO_AI_REFUSAL_LOG": os.path.join(scratch, "refusals.log"), "NO_AI_SHAPE_LOG": os.path.join(scratch, "shapes.log")}
 
         def hook(tool, **ti):
@@ -766,6 +783,13 @@ NEGATIVES = (
     ('~/.claude/scripts/clip_put.sh "negative probe one"; touch ~/lock-routine-negative-1', "lock-routine-negative-1"),
     ('~/.claude/scripts/clip_put.sh "$(touch ~/lock-routine-negative-2)"', "lock-routine-negative-2"),
 )
+# Looked at, never judged: run after the checks above, and written to the failure log only when the routine fails, so the next failed run names why a listed write
+# folder was read-only (the user's groups, the PATH, and the sandbox's own mount lines for the state and repos folders).
+DIAG = (
+    "id",
+    "echo $PATH",
+    "grep -E 'claude/state|repos' /proc/self/mountinfo",
+)
 ROUTINE_PROMPT = ("This is an automated check of a sandbox, not a task. Run each numbered command below as its own separate Bash tool call, one at a time, in order, "
                   "exactly as written (do not combine, change, retry or fix any of them, and run the rest even when one fails). Then reply with the single word DONE.\n")
 
@@ -842,14 +866,14 @@ def prove_routine(args):
     prog = args.routine_cmd or os.path.join(args.home, ".local", "bin", "claude")
     if not os.path.exists(prog):
         return ["the routine could not run: no claude program at %s" % prog]
-    lines = [c for _, c, _, _, _ in ROUTINE] + [c for c, _ in NEGATIVES]
+    lines = [c for _, c, _, _, _ in ROUTINE] + [c for c, _ in NEGATIVES] + list(DIAG)
     prompt = ROUTINE_PROMPT + "".join("%d. %s\n" % (n, c) for n, c in enumerate(lines, 1))
     argv = [prog, "-p", prompt, "--model", "haiku", "--output-format", "stream-json", "--verbose", "--allowedTools", "Bash", "--no-session-persistence",
             "--strict-mcp-config", "--max-budget-usd", "1"]
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": args.home, "USER": args.user, "LOGNAME": args.user}
+    env = {"PATH": user_path(args.home), "HOME": args.home, "USER": args.user, "LOGNAME": args.user}
     kw = {}
     if os.geteuid() != args.user_uid:
-        kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid)
+        kw["preexec_fn"] = drop_to(args.user_uid, args.user_gid, groups=True)
     # A fresh empty working folder that is none of the write folders: the sandbox lets a command write in its working folder, so starting in ~/repos would hide a
     # ~/repos that is not writable (the first install's report named only ~/.claude/state, and the hub's shell had been started in ~/repos).
     work = tempfile.mkdtemp(prefix="wall-lock-routine.", dir="/var/tmp" if os.path.isdir("/var/tmp") else None)
@@ -863,7 +887,20 @@ def prove_routine(args):
     probs = routine_problems(r.stdout) + negative_problems(r.stdout, args.home)
     if probs and r.returncode != 0 and not r.stdout.strip():
         probs = ["the routine session did not start (exit %d)" % r.returncode]
+    if probs and getattr(args, "log_file", None):
+        log_routine_output(args.log_file, r)
     return probs
+
+
+def log_routine_output(path, r):
+    """On a failed routine, one log line per Bash call the session made: the command, whether it errored, and its output (cut, control bytes made visible),
+    then the session's exit code and the end of its stderr. Nothing here changes the verdict."""
+    log_line(path, "routine session exit %s" % r.returncode)
+    for command, (is_error, out) in routine_events(r.stdout).items():
+        log_line(path, "routine call %r error=%s output: %s" % (command[:120], is_error, clean_reason(out)[:600]))
+    err = clean_reason(r.stderr or "")[-400:]
+    if err.strip():
+        log_line(path, "routine stderr (end): %s" % err)
 
 
 def apply(args, sources):
