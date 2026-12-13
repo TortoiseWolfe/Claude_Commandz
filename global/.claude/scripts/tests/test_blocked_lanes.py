@@ -182,8 +182,28 @@ class Cli(Lanes):
         self.assertTrue(r.stdout.startswith("REFUSE"))
 
     def test_check_passes_with_takes_it_and_for_other_words(self):
-        self.assertEqual(self.run_cli("check", str(self.lane("2026-12-11-a", "BLOCKED x | Takes it: the hub"))).returncode, 0)
+        full = "BLOCKED 9:00 AM | x. Takes it: the hub. Moves it: run the install. Link: https://example.test/p. Re-check: 16 Dec"
+        self.assertEqual(self.run_cli("check", str(self.lane("2026-12-11-a", full))).returncode, 0)
         self.assertEqual(self.run_cli("check", str(self.lane("2026-12-11-b", "DONE 1 items"))).returncode, 0)
+        parked = "BLOCKED 9:00 AM | x. Takes it: Jonathan. Moves it: pick the plan. parked until 16 Dec"
+        self.assertEqual(self.run_cli("check", str(self.lane("2026-12-11-c", parked))).returncode, 0)
+
+    def test_check_names_each_missing_label(self):
+        """Issue 195: a taker alone is not enough; the line must also say what moves it and when the hub looks again."""
+        cases = {
+            "BLOCKED 9:00 AM | x | Takes it: the hub": ["Moves it", "Re-check"],
+            "BLOCKED 9:00 AM | x. Takes it: the hub. Moves it: run the install": ["Re-check"],
+            "BLOCKED 9:00 AM | x. Takes it: the hub. Moves it: run the install. Re-check: soon": ["Re-check"],
+            "BLOCKED 9:00 AM | x. Moves it: run the install. Re-check: 16 Dec": ["Takes it"],
+            "BLOCKED 9:00 AM | x. Takes it: the hub. Re-check: 16 Dec": ["Moves it"],
+        }
+        for n, (line, want) in enumerate(cases.items()):
+            r = self.run_cli("check", str(self.lane("2026-12-11-m%d" % n, line)))
+            self.assertEqual(r.returncode, 1, line)
+            for label in want:
+                self.assertIn(label, r.stdout, line)
+            for label in {"Takes it", "Moves it", "Re-check"} - set(want):
+                self.assertNotIn('"%s' % label, r.stdout, line)
 
     def test_check_error_on_a_missing_file(self):
         self.assertEqual(self.run_cli("check", str(self.lanes / "none.md")).returncode, 2)

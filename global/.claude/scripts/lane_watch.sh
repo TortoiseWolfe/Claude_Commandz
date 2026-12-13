@@ -35,7 +35,7 @@
 #     name) and layout_check.py says the page is one long column (step_layout_check; the lane is sent back with the measured numbers)
 #   - a watched lane's report.md line 1 holds a music card (a "card:" or "recommend...:" marker and a music word) whose recommended pick is
 #     keep-live, drop the build or revert (step_music_card_check; music_card_check.py holds the rule; the lane is sent back once per distinct line 1)
-#   - a watched lane's report.md line 1 starts BLOCKED and has no "Takes it: <who>" (blocked_owner_check; blocked_lanes.py check; the lane is sent back
+#   - a watched lane's report.md line 1 starts BLOCKED and lacks "Takes it: <who>", "Moves it: <action>" or a readable "Re-check: <date>" (blocked_owner_check; blocked_lanes.py check; the lane is sent back
 #     once per distinct line 1) (11 Dec 2026: "piling up 23 as blocked isn't progressed")
 #   - a BLOCKED lane's Re-check date has passed, or, with none, its report is 2 days old (check_blocked_recheck; blocked_lanes.py recheck-due; one wake line, code
 #     blocked-recheck, once per lane per date)
@@ -736,7 +736,7 @@ step_music_card_check() {
 
 # 11 Dec 2026, Jonathan: "piling up 23 as blocked isn't progressed, what's the pattern here?!" Once a lane's window closes nothing looks at it again, so a
 # blocked lane must say on line 1 who takes the next step. blocked_owner_check <lane> (no subshell: it sets hit and other) runs when a report changes:
-# blocked_lanes.py check <report> reads line 1. REFUSE (exit 1, line 1 starts BLOCKED with no "Takes it: <who>"): the lane is sent back once per distinct
+# blocked_lanes.py check <report> reads line 1. REFUSE (exit 1, line 1 starts BLOCKED and lacks Takes it, Moves it or a readable Re-check date; issue 195): the lane is sent back once per distinct
 # line 1 (mark .blockedowner-<lane>). ERROR (exit 2): the hub is told, the lane is not blamed. PASS: nothing. BLOCKED_LANES_PY names the helper (tests set a fake).
 blocked_owner_check() {
   local l=$1 rep first sum mark out rc=0 line
@@ -751,8 +751,8 @@ blocked_owner_check() {
   case $rc in
     0) return 0 ;;
     1) printf '%s' "$sum" > "$mark"
-       echo "blocked with no owner: $l (line 1 of $rep starts BLOCKED and has no \"Takes it: <who>\"); sent the lane back"
-       "$lane_sh" --send "$l" "Hub: line 1 of your report.md starts BLOCKED but names no one to take the next step. Rewrite line 1 so it ends with | Takes it: <who> (Jonathan, the hub, the tower, Hatch, William, Greg or another lane's name), and keep the Next: line in the body. A blocked lane nobody owns sits there for days. blocked_lanes.py says: [${line#REFUSE: }]" >/dev/null 2>&1 || true ;;
+       echo "blocked line incomplete: $l (line 1 of $rep starts BLOCKED and lacks a label: ${line#REFUSE: }); sent the lane back"
+       "$lane_sh" --send "$l" "Hub: line 1 of your report.md starts BLOCKED but does not say who moves it, what moves it and when the hub looks again. Rewrite line 1 in this form: BLOCKED | <why>. Takes it: <who> (Jonathan, the hub, the tower, Hatch, William, Greg or another lane's name). Moves it: <the one action that unblocks this>. Link: <https page, if there is one>. Re-check: <a date, such as 16 Dec>. If the hold is only waiting for someone's word, use PARKED until <date> instead of BLOCKED. A blocked lane nobody looks at again sits there for days. blocked_lanes.py says: [${line#REFUSE: }]" >/dev/null 2>&1 || true ;;
     *) echo "blocked owner check could not run: $l (line 1 of $rep; $line)" ;;
   esac
   hit=1; other=1
