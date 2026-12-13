@@ -80,17 +80,26 @@ def is_media_path(url):
 def content_type(url):
     """The Content-Type the address answers a HEAD request with, lower case and without its parameters; "" when it cannot be read (then the page is measured as before)."""
     import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None  # (a redirect answer is read as it is; the request never leaves the address that was asked)
+
     try:
+        # No proxy from the environment (a local address must not be sent to another machine) and no redirect followed.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "layout-check"})
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with opener.open(req, timeout=5) as r:
             return (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     except Exception:  # (any failure here only means the page is measured as it always was)
         return ""
 
 
 def is_media(url):
-    """An audio or video file by its name or by what it answers: skipped, never measured."""
-    return is_media_path(url) or content_type(url).startswith(("audio/", "video/"))
+    """An audio or video file by its name or by what it answers: skipped, never measured. The HEAD request is sent only to a page on this machine."""
+    if is_media_path(url):
+        return True
+    return needs_check(url) and content_type(url).startswith(("audio/", "video/"))
 
 
 def judge(m):

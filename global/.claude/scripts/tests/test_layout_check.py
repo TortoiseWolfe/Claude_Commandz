@@ -221,6 +221,54 @@ def test_a_link_that_answers_audio_or_video_is_media_even_without_an_extension()
         stop()
 
 
+def test_no_head_request_goes_to_an_address_that_is_not_on_this_machine(monkeypatch):
+    calls = []
+    monkeypatch.setattr(layout_check, "content_type", lambda url: calls.append(url) or "audio/mpeg")
+    assert not layout_check.is_media("http://example.invalid/clip")
+    assert calls == []
+    assert layout_check.is_media("http://127.0.0.1:1/clip")
+    assert calls == ["http://127.0.0.1:1/clip"]
+
+
+def test_the_head_request_ignores_a_proxy_and_follows_no_redirect(monkeypatch):
+    import http.server
+    import threading
+    far_hits = []
+
+    class Far(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            far_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    far = http.server.HTTPServer(("127.0.0.1", 0), Far)
+    threading.Thread(target=far.serve_forever, daemon=True).start()
+    far_url = "http://127.0.0.1:%d/elsewhere" % far.server_address[1]
+
+    class Near(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("Location", far_url)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    near = http.server.HTTPServer(("127.0.0.1", 0), Near)
+    threading.Thread(target=near.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")  # a proxy that nothing listens on: used, the request would fail
+        assert layout_check.content_type("http://127.0.0.1:%d/page" % near.server_address[1]) == ""
+        assert far_hits == []
+        assert layout_check.content_type(far_url) == "audio/mpeg"  # (and the proxy variable did not break a direct request)
+    finally:
+        for s in (far, near):
+            s.shutdown()
+            s.server_close()
+
+
 def test_cli_skips_a_media_link_without_opening_a_browser(tmp_path):
     p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=300, wide=0.0, scroll=5200))), "http://127.0.0.1:8420/clip-hook1-bars17-24.mp3")
     assert p.returncode == 0, p.stdout + p.stderr
