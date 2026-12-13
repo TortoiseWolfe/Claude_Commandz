@@ -17,6 +17,7 @@ echo "$@" >> "$FAKE_LOG"
 case "$1" in
   inspect) if [ -f "$FAKE_STATE" ]; then cat "$FAKE_STATE"; exit 0; else exit 1; fi ;;
   image) [ -f "$FAKE_IMAGE" ] && exit 0 || exit 1 ;;
+  build) echo "built-from-listing: $(ls "$4" | tr '\\n' ' ')" >> "$FAKE_LOG"; exit 0 ;;
   *) exit 0 ;;
 esac
 """
@@ -67,6 +68,69 @@ class TaskTest(unittest.TestCase):
 
     def test_up_refuses_without_an_image(self):
         self.assertEqual(t.up(), 2)
+
+    # build: a checkout with no lane-board folder (the main checkout on old history, 12 Dec 2026) builds from the installed commit
+    def git(self, *args):
+        import subprocess
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+
+    def make_repo(self, with_folder_at_head):
+        """A repo in the made-up home: commit A holds lane-board/, commit B (HEAD) holds it only when with_folder_at_head. Returns A's short id."""
+        import subprocess
+        self.repo = self.home / "repos" / "Claude_Commandz"
+        (self.repo / "lane-board").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "lane-board" / "Dockerfile").write_text("FROM scratch\n")
+        (self.repo / "lane-board" / "index.html").write_text("<p>page</p>\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "A")
+        a = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if not with_folder_at_head:
+            self.git("rm", "-q", "-r", "lane-board")
+            (self.repo / "other.txt").write_text("x\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "B")
+        return a
+
+    def record_install(self, short):
+        (self.home / ".claude/state/scripts-install-backups" / ("20261212-202450-" + short)).mkdir(parents=True)
+
+    def test_build_without_a_lane_board_folder_uses_the_installed_commit_and_leaves_the_checkout_alone(self):
+        a = self.make_repo(with_folder_at_head=False)
+        self.record_install(a)
+        before = sorted(p.name for p in self.repo.iterdir())
+        self.assertEqual(t.build(), 0)
+        calls = self.calls()
+        build = [c for c in calls if c.startswith("build ")][0]
+        folder = build.split()[-1]
+        self.assertTrue(folder.endswith("/lane-board"), folder)
+        self.assertIn("built-from-listing: Dockerfile index.html", " ".join(calls))
+        self.assertFalse(Path(folder).exists(), "the temporary copy is removed after the build")
+        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), before, "the checkout is not touched")
+
+    def test_build_prefers_the_checkouts_own_folder_when_it_has_one(self):
+        self.make_repo(with_folder_at_head=True)
+        self.assertEqual(t.build(), 0)
+        build = [c for c in self.calls() if c.startswith("build ")][0]
+        self.assertEqual(build.split()[-1], str(self.repo / "lane-board"))
+
+    def test_build_without_a_folder_or_an_install_record_stops_and_builds_nothing(self):
+        self.make_repo(with_folder_at_head=False)
+        self.assertEqual(t.build(), 2)
+        self.assertEqual([c for c in self.calls() if c.startswith("build ")], [])
+
+    def test_build_with_an_install_record_the_repo_does_not_know_stops(self):
+        self.make_repo(with_folder_at_head=False)
+        self.record_install("deadbee")
+        self.assertEqual(t.build(), 2)
+        self.assertEqual([c for c in self.calls() if c.startswith("build ")], [])
+
+    def test_build_takes_the_newest_install_record(self):
+        a = self.make_repo(with_folder_at_head=False)
+        (self.home / ".claude/state/scripts-install-backups/20261101-000000-deadbee").mkdir(parents=True)
+        self.record_install(a)
+        self.assertEqual(t.installed_ref(), a)
 
     def test_refresh_copies_only_model_json(self):
         board = self.home / ".claude/state/lane-board"
