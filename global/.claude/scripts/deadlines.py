@@ -180,8 +180,35 @@ def _has_id(line, rid):
     return re.search(r"(?<![\w-])" + re.escape(rid) + r"(?![\w-])", line) is not None
 
 
-def is_owned(row, live_lanes, step_lines):
+MACHINE_TAGS = ("nx-01", "ncc-74656")   # the two machines; an owner like "sh-1566 (NCC-74656)" names a lane on that machine
+OWNER_TAG = re.compile(r"^(.*?)\s*\(([^()]+)\)\s*$")
+
+
+def this_machine():
+    """This machine's tag, lower case: $AFA_MACHINE, else ~/.config/afa/machine, else '' (unknown)."""
+    name = os.environ.get("AFA_MACHINE")
+    if name is None:
+        try:
+            name = (Path.home() / ".config" / "afa" / "machine").read_text()
+        except OSError:
+            name = ""
+    return name.strip().lower()
+
+
+def _split_owner(owner):
+    """'sh-1566 (NCC-74656)' -> ('sh-1566', 'ncc-74656'); an owner with no machine tag -> (owner, '')."""
+    m = OWNER_TAG.match(owner)
+    if m and m.group(2).strip() in MACHINE_TAGS:
+        return m.group(1).strip(), m.group(2).strip()
+    return owner, ""
+
+
+def is_owned(row, live_lanes, step_lines, machine=None):
     rid, owner = row["id"], row["owner"].strip().lower()
+    owner, tag = _split_owner(owner)
+    mine = this_machine() if machine is None else machine.strip().lower()
+    if tag and mine and tag != mine:
+        return True   # a lane on the other machine owns it; this machine cannot see that lane, so it must not wake the hub
     for line in step_lines:
         if _has_id(line, rid) and not re.match(r"(?i)job: DEADLINE " + re.escape(rid) + r"\b", line):   # the queued notice is not a step
             return True
