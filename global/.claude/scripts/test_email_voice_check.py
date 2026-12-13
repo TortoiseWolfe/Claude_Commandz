@@ -1262,6 +1262,42 @@ class HubWords(unittest.TestCase):
         self.assertEqual(self.hub('He said "production in a window" and we asked what it meant.')[1], [])
 
 
+# 13 Dec 2026: a draft to William stacked three reasons; tone and recited process stay with the senior reviewer.
+class BecauseChain(unittest.TestCase):
+    SENTENCE = ("Bookmarks because the app needs a saved list, Registration because new members must sign up, "
+                "and user_oidc because sign-in goes through it.")
+
+    def chain(self, text, recipient='william', strict=True, **kw):
+        res = v.detect_llm_signals(text + "\nJon", strict=strict, recipient=recipient, **kw)
+        return res, [m for c, m in res['house'] if c == 'because_chain'], [m for c, m in res['warnings'] if c == 'because_chain']
+
+    def test_three_reasons_in_one_sentence_fail_for_william(self):
+        res, found, _ = self.chain(self.SENTENCE)
+        self.assertEqual(res['verdict'], 'FAIL')
+        self.assertEqual(len(found), 1, found)
+        self.assertIn('3 "because"', found[0])
+
+    def test_three_reasons_across_one_run_of_sentences_fail(self):
+        text = "Bookmarks because we need a list. Registration because members sign up. user_oidc because sign-in uses it."
+        self.assertEqual(len(self.chain(text)[1]), 1)
+
+    def test_two_reasons_pass(self):
+        self.assertEqual(self.chain("Bookmarks because we need a list, and Registration because members sign up.")[1], [])
+
+    def test_reasons_split_by_a_blank_line_are_not_one_run(self):
+        text = "Bookmarks because we need a list.\n\nRegistration because members sign up.\n\nuser_oidc because sign-in uses it."
+        self.assertEqual(self.chain(text)[1], [])
+
+    def test_not_flagged_for_other_recipients(self):
+        for r in ('greg', 'team'):
+            self.assertEqual(self.chain(self.SENTENCE, recipient=r)[1], [], r)
+
+    def test_without_strict_it_warns_instead_of_failing(self):
+        _, found, warned = self.chain(self.SENTENCE, strict=False)
+        self.assertEqual(found, [])
+        self.assertEqual(len(warned), 1)
+
+
 class TooProper(unittest.TestCase):
     def proper(self, text, recipient='greg', strict=True, **kw):
         res = v.detect_llm_signals(text, strict=strict, recipient=recipient, **kw)

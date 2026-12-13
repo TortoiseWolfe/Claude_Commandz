@@ -1163,6 +1163,39 @@ def hub_word_messages(text):
     return out
 
 
+# ── "BECAUSE" CHAINS (William) ───────────────────────────────────────────────
+#
+# 13 Dec 2026, Jonathan: a draft to William stacked reasons ("Bookmarks because ..., Registration because ...,
+# and user_oidc because ...") and read as a list of excuses. Three or more "because" in one sentence, or in one
+# run of sentences with no blank line between them, is flagged under --recipient william only. Tone and recited
+# process stay with the senior reviewer: this only counts the stack.
+BECAUSE_WORD = re.compile(r"\bbecause\b", re.IGNORECASE)
+BECAUSE_CHAIN_MIN = 3
+BECAUSE_CHAIN_WHY = ('three or more reasons stacked read as excuses: lead with what we did or need, then give '
+                     'the one reason that matters, or split the rest into separate points')
+
+
+def because_chain_messages(text):
+    """[message] for each paragraph (lines with no blank line between) holding BECAUSE_CHAIN_MIN or more "because"."""
+    out, run = [], []
+
+    def flush():
+        if run:
+            n = sum(len(BECAUSE_WORD.findall(p)) for p, _ in run)
+            if n >= BECAUSE_CHAIN_MIN:
+                where = next((ln.strip() for p, ln in run if BECAUSE_WORD.search(p)), '')[:80]
+                out.append(f'{n} "because" in one run of sentences, starting: "{where}" -> because chain; {BECAUSE_CHAIN_WHY}')
+        run.clear()
+
+    for prose, line in _prose_lines(text):
+        if not prose.strip():
+            flush()
+        else:
+            run.append((_URL_OR_TAG.sub(' ', prose), line))
+    flush()
+    return out
+
+
 # ── THE MINUTE SOMEONE'S MESSAGE CAME IN, AND PLACEHOLDER LEAKS ──────────────
 #
 # Issue 14 (8 Nov 2026, Jonathan: "I wouldn't say the exact minute a message came in"): a reply that gives
@@ -2120,6 +2153,13 @@ def detect_llm_signals(text, strict=False, recipient='greg', is_reply=False,
             house = list(house) + hub_words
         else:
             warnings += hub_words
+    # Stacked "because" reasons (13 Dec): William only; a hard FAIL under --strict, a warning otherwise.
+    if not chat and not post and rcpt_low == 'william':
+        chains = [('because_chain', m) for m in because_chain_messages(text)]
+        if strict:
+            house = list(house) + chains
+        else:
+            warnings += chains
     # An unexplained acronym warns; under --strict it is a hard FAIL (27 Oct rule).
     if not chat:
         acr = [('acronym', m) for m in acronym_messages(text)]
