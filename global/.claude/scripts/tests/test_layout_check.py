@@ -179,6 +179,123 @@ def test_cli_json_flag_prints_one_json_object_last(tmp_path):
     assert obj["passed"] is False and obj["span_ratio"] == 0.375
 
 
+# --- audio and video files are not pages (13 Dec 2026, band-song: an mp3 link was measured as "one long column") --------------------
+
+def test_a_link_to_an_audio_or_video_file_name_is_media():
+    for name in ("mp3", "wav", "ogg", "flac", "m4a", "mp4", "webm", "mov", "MP3"):
+        assert layout_check.is_media_path("http://localhost:8420/clip-hook1-bars17-24.%s" % name), name
+    assert layout_check.is_media_path("http://localhost:8420/clip.mp3?t=3#x")
+
+
+def test_an_html_page_or_a_name_that_only_contains_an_extension_is_not_media():
+    for url in ("http://localhost:8420/boss.html", "http://localhost:8420/mp3/", "http://localhost:8420/mp3.html", "http://localhost:8420/?f=a.mp3"):
+        assert not layout_check.is_media_path(url), url
+
+
+def _serve(content_types):
+    """A throw-away local web server: path -> Content-Type. Returns (base url, stop function)."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Type", content_types.get(self.path, "text/html"))
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return "http://127.0.0.1:%d" % srv.server_address[1], lambda: (srv.shutdown(), srv.server_close())
+
+
+def test_a_link_that_answers_audio_or_video_is_media_even_without_an_extension():
+    base, stop = _serve({"/clip": "audio/mpeg", "/film": "video/mp4; codecs=avc1", "/page": "text/html; charset=utf-8"})
+    try:
+        assert layout_check.is_media(base + "/clip")
+        assert layout_check.is_media(base + "/film")
+        assert not layout_check.is_media(base + "/page")
+    finally:
+        stop()
+
+
+def test_no_head_request_goes_to_an_address_that_is_not_on_this_machine(monkeypatch):
+    calls = []
+    monkeypatch.setattr(layout_check, "content_type", lambda url: calls.append(url) or "audio/mpeg")
+    assert not layout_check.is_media("http://example.invalid/clip")
+    assert calls == []
+    assert layout_check.is_media("http://127.0.0.1:1/clip")
+    assert calls == ["http://127.0.0.1:1/clip"]
+
+
+def test_the_head_request_ignores_a_proxy_and_follows_no_redirect(monkeypatch):
+    import http.server
+    import threading
+    far_hits = []
+
+    class Far(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            far_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    far = http.server.HTTPServer(("127.0.0.1", 0), Far)
+    threading.Thread(target=far.serve_forever, daemon=True).start()
+    far_url = "http://127.0.0.1:%d/elsewhere" % far.server_address[1]
+
+    class Near(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(302)
+            self.send_header("Location", far_url)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    near = http.server.HTTPServer(("127.0.0.1", 0), Near)
+    threading.Thread(target=near.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")  # a proxy that nothing listens on: used, the request would fail
+        assert layout_check.content_type("http://127.0.0.1:%d/page" % near.server_address[1]) == ""
+        assert far_hits == []
+        assert layout_check.content_type(far_url) == "audio/mpeg"  # (and the proxy variable did not break a direct request)
+    finally:
+        for s in (far, near):
+            s.shutdown()
+            s.server_close()
+
+
+def test_cli_skips_a_media_link_without_opening_a_browser(tmp_path):
+    p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=300, wide=0.0, scroll=5200))), "http://127.0.0.1:8420/clip-hook1-bars17-24.mp3")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.splitlines()[0].startswith("SKIP")
+    assert not (tmp_path / "docker-calls").exists()
+
+
+def test_cli_skips_a_link_whose_answer_is_audio(tmp_path):
+    base, stop = _serve({"/clip": "audio/mpeg"})
+    try:
+        p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=300, wide=0.0, scroll=5200))), base + "/clip")
+    finally:
+        stop()
+    assert p.returncode == 0 and p.stdout.splitlines()[0].startswith("SKIP")
+    assert not (tmp_path / "docker-calls").exists()
+
+
+def test_cli_still_measures_an_html_page_beside_it(tmp_path):
+    base, stop = _serve({})
+    try:
+        p = run(tmp_path, fake_docker(tmp_path, json.dumps(metrics(span=720, wide=0.0, scroll=5200))), base + "/boss.html")
+    finally:
+        stop()
+    assert p.returncode == 1 and p.stdout.splitlines()[0].startswith("FAIL")
+    assert (tmp_path / "docker-calls").exists()
+
+
 def test_the_reference_pages_exist_for_the_smoke_run():
     d = SCRIPTS / "tests" / "fixtures" / "layout_check"
     assert (d / "grid.html").is_file() and (d / "one_column.html").is_file() and (d / "tall_grid.html").is_file()

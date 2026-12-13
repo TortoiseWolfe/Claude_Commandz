@@ -676,7 +676,7 @@ ready_install_check() {
 # 1920x1080 in a headless browser container. FAIL: the lane is sent back with the measured numbers. ERROR (no browser, no image): the hub is told, the
 # lane is not blamed. PASS: nothing. LAYOUT_CHECK names the helper (the tests set a fake).
 step_layout_check() {
-  local l=$1 rep first machine me u h url="" out rc=0 line
+  local l=$1 rep first machine me u h p url="" out rc=0 line
   rep=$(report_of "$l"); [ -n "$rep" ] || return 0
   first=$(head -n 1 "$rep" 2>/dev/null)
   [ "$(line1_class "$first")" = step ] || return 0
@@ -684,6 +684,10 @@ step_layout_check() {
   me=$(hostname 2>/dev/null | tr 'A-Z' 'a-z')
   for u in $(printf '%s' "$first" | grep -oE "https?://[^[:space:]<>\"')]+" || true); do
     u=${u%[.,;:]}
+    # 13 Dec 2026 (band-song): an audio or video file is not a page (the check measured an mp3 link as "one long column"); a link whose path ends in one is passed over, and
+    # another link on the line is still looked at. A link with no such ending whose response is audio/* or video/* is skipped by layout_check.py itself.
+    p=${u%%[?#]*}; p=$(printf '%s' "$p" | tr 'A-Z' 'a-z')
+    case $p in *.mp3|*.wav|*.ogg|*.flac|*.m4a|*.mp4|*.webm|*.mov) continue ;; esac
     h=${u#*://}; h=${h%%[/?#]*}
     case $h in *@*) continue ;; esac
     h=$(printf '%s' "${h%:[0-9]*}" | tr 'A-Z' 'a-z')

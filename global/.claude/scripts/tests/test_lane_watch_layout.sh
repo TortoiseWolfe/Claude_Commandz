@@ -83,5 +83,21 @@ if [ "$(lc_calls)" = 1 ] && sent_layout; then echo "ok   a touched report is lay
 else echo "FAIL recheck: calls=$(lc_calls) out=$(cat "$TMP/lc-out10")"; failures=$((failures + 1)); fi
 rm -f "$su_rep" "$rc_home/.config/afa/machine"
 
+# 13 Dec 2026 (band-song): a link to an audio or video file is not a page. It is passed over (the helper is never run), and a page link on the same line is still checked.
+lc_fresh() { rm -f "$su_rep" "$rl_dir/.reportseen-rl"; lc_try "$@"; }  # (no report and no seen-stamp left from the case before: a stamp of a report that is gone wakes the watcher on an empty report, and it exits before the new line is written)
+for ext in mp3 wav ogg flac m4a mp4 webm mov MP3; do
+  lc_fresh NCC-74656 fail "STEP-FOR-JONATHAN open http://localhost:8420/clip-hook1-bars17-24.$ext and listen, done when you have said which take" "$TMP/lc-out11"
+  if [ "$(lc_calls)" = 0 ] && ! sent_layout; then echo "ok   a .$ext link is not layout-checked"
+  else echo "FAIL .$ext link checked: calls=$(lc_calls) out=$(cat "$TMP/lc-out11")"; failures=$((failures + 1)); fi
+done
+lc_fresh NCC-74656 fail "STEP-FOR-JONATHAN listen to http://127.0.0.1:8420/clip.mp3?t=3 then open http://127.0.0.1:8765/boss.html on the tower screen" "$TMP/lc-out12"
+if [ "$(lc_calls)" = 1 ] && grep -q '^http://127.0.0.1:8765/boss.html$' "$LC_CALLS" && sent_layout; then
+  echo "ok   an mp3 link beside an html page: the page is still checked"
+else echo "FAIL mp3 beside page: calls=$(lc_calls) out=$(cat "$TMP/lc-out12")"; failures=$((failures + 1)); fi
+lc_fresh NCC-74656 fail "STEP-FOR-JONATHAN open http://127.0.0.1:8765/mp3/index.html on the tower screen" "$TMP/lc-out13"
+if [ "$(lc_calls)" = 1 ] && sent_layout; then echo "ok   a page whose folder is called mp3 is still checked"
+else echo "FAIL mp3 folder page: calls=$(lc_calls) out=$(cat "$TMP/lc-out13")"; failures=$((failures + 1)); fi
+rm -f "$su_rep" "$rc_home/.config/afa/machine"
+
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all lane_watch layout tests passed"
