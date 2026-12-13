@@ -2,6 +2,7 @@
 """blocked_lanes.py: every lane whose report.md line 1 starts BLOCKED, who takes it, how long it has waited; and the two line-1 checks lane_watch.sh runs on it.
 
     blocked_lanes.py section [--lanes-dir D] [--now ISO]   the digest's "Blocked lanes" lines (hub_digest.py imports blocked_section from here)
+    blocked_lanes.py hub-rows [--lanes-dir D] [--now ISO]  one line per BLOCKED lane the hub, NX-01 or the tower takes (or "none"): /prep works each one in its own turn (issue 196)
     blocked_lanes.py check REPORT.md                       exit 0 pass; exit 1 REFUSE (line 1 starts BLOCKED and holds no "Takes it: <who>"); exit 2 ERROR
     blocked_lanes.py recheck-due [--lanes-dir D] [--state-dir S] [--now ISO] [--no-mark]   one "blocked re-check: ..." line for BLOCKED lanes whose Re-check date has passed (or 2 days after the report when none is given), once per lane per date
     blocked_lanes.py parked REPORT.md LANE [--now ISO]     line 1 "PARKED until <date>" (or "BLOCKED (... parked until <date> ...)") -> one line
@@ -150,6 +151,36 @@ def section_lines(rows, days=SHOW_DAYS):
 
 def blocked_section(lanes_dir=None, now_ts=None, days=SHOW_DAYS):
     return section_lines(blocked_rows(lanes_dir, now_ts), days)
+
+
+# ----- the rows the hub itself owns (issue 196, 13 Dec 2026) ---------------------------------------------------------------------------------
+
+HUB_OWNER = re.compile(r"\b(?:the\s+)?hub\b|\bnx-?01\b|\bncc-?74656\b|\bthe\s+tower\b|\btower\b", re.I)
+
+
+def owned_by_hub(takes):
+    """True when a "Takes it" text names the hub, NX-01 or the tower before it names anyone else (Jonathan, a client, another person): "the hub",
+    "NX-01", "the tower NCC-74656", "not Jonathan, the hub". "Jonathan, then the hub" is Jonathan's row."""
+    m = HUB_OWNER.search(takes or "")
+    if not m:
+        return False
+    first_other = re.search(r"\b(?:jonathan|william|greg|hatch|gail|emily)\b", (takes or "")[:m.start()], re.I)
+    return not first_other or bool(re.search(r"\bnot\s*$", (takes or "")[:first_other.start()], re.I))
+
+
+def hub_rows(lanes_dir=None, now_ts=None):
+    """One line per BLOCKED lane whose Takes it is the hub, NX-01 or the tower, oldest first, for /prep to work this turn; 'none' when there are none.
+    A PARKED lane is not BLOCKED and never listed."""
+    now_ts = time.time() if now_ts is None else now_ts
+    out = []
+    for r in blocked_rows(lanes_dir, now_ts):
+        if not owned_by_hub(r["takes"]):
+            continue
+        f = lbn.line1_fields(r["line1"])
+        moves = f.get("moves") or (r["next"] if not r["next"].startswith("unknown") else gist(r["line1"]))
+        out.append("- %s | %s | takes it: %s | moves it: %s | re-check: %s" % (
+            r["name"], age_text(r["age_hours"]), r["takes"][:TAKES_SHOWN], lbn.clean(moves)[:NEXT_SHOWN], f.get("recheck") or "none given"))
+    return out or ["none"]
 
 
 # ----- the watcher's checks --------------------------------------------------------------------------------------------------------------
@@ -305,6 +336,9 @@ def main(argv=None):
     s.add_argument("--lanes-dir")
     s.add_argument("--now")
     s.add_argument("--all", action="store_true", help="every BLOCKED lane, however old")
+    h = sub.add_parser("hub-rows")
+    h.add_argument("--lanes-dir")
+    h.add_argument("--now")
     c = sub.add_parser("check")
     c.add_argument("report")
     rc = sub.add_parser("recheck-due")
@@ -321,6 +355,9 @@ def main(argv=None):
     try:
         if a.cmd == "section":
             print("\n".join(blocked_section(a.lanes_dir, now.timestamp(), None if a.all else SHOW_DAYS)))
+            return 0
+        if a.cmd == "hub-rows":
+            print("\n".join(hub_rows(a.lanes_dir, now.timestamp())))
             return 0
         if a.cmd == "check":
             return check(a.report)

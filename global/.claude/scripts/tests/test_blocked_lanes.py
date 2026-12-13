@@ -185,6 +185,28 @@ class Cli(Lanes):
         self.assertEqual(self.run_cli("check", str(self.lane("2026-12-11-a", "BLOCKED x | Takes it: the hub"))).returncode, 0)
         self.assertEqual(self.run_cli("check", str(self.lane("2026-12-11-b", "DONE 1 items"))).returncode, 0)
 
+    def test_hub_rows_lists_only_blocked_lanes_the_hub_nx01_or_the_tower_takes(self):
+        """Issue 196: the rows /prep must work itself; Jonathan's rows, parked lanes and other words are not listed."""
+        self.lane("2026-12-11-hub", "BLOCKED 9:00 AM | x. Takes it: the hub. Moves it: run the install. Re-check: 16 Dec")
+        self.lane("2026-12-11-nx", "BLOCKED 9:00 AM | x. Takes it: NX-01. Moves it: restart docker")
+        self.lane("2026-12-11-tower", "BLOCKED 9:00 AM | x | Takes it: the tower NCC-74656")
+        self.lane("2026-12-11-notj", "BLOCKED 9:00 AM | x. Takes it: not Jonathan, the hub. Moves it: merge it")
+        self.lane("2026-12-11-jon", "BLOCKED 9:00 AM | x. Takes it: Jonathan. Moves it: pick")
+        self.lane("2026-12-11-jonhub", "BLOCKED 9:00 AM | x. Takes it: Jonathan, then the hub")
+        self.lane("2026-12-11-park", "PARKED 9:00 AM | until 16 Dec. Takes it: the hub")
+        self.lane("2026-12-11-none", "BLOCKED 9:00 AM | x")
+        r = self.run_cli("hub-rows", "--lanes-dir", str(self.lanes))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        names = [ln.split(" | ")[0] for ln in r.stdout.splitlines()]
+        self.assertEqual(sorted(names), ["- hub", "- notj", "- nx", "- tower"])
+        hub = [ln for ln in r.stdout.splitlines() if ln.startswith("- hub ")][0]
+        self.assertIn("moves it: run the install", hub)
+        self.assertIn("re-check: 16 Dec", hub)
+
+    def test_hub_rows_says_none_when_nothing_is_the_hubs(self):
+        self.lane("2026-12-11-jon", "BLOCKED 9:00 AM | x. Takes it: Jonathan")
+        self.assertEqual(self.run_cli("hub-rows", "--lanes-dir", str(self.lanes)).stdout.strip(), "none")
+
     def test_check_error_on_a_missing_file(self):
         self.assertEqual(self.run_cli("check", str(self.lanes / "none.md")).returncode, 2)
 
