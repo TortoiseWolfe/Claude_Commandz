@@ -4984,7 +4984,29 @@ _PY_UNISOLATED_DENIED = re.compile(r"(?<![\w.])open\b|\b(?:pathlib|Path|write\w*
 # open and write) counts too; a program that builds the name "py" from pieces needs a writer word from this list to write at all.
 _OTHER_WRITERS = re.compile(r"\b(?:perl|ruby|node|nodejs|php|lua|tclsh|awk|gawk|mawk|xargs|find|eval|exec|expect|dd)\b|\bsed\b[^\n]*\bw[ \t]*[\w./~]")  # other programs that can write a file
 # A shell text that writes a file (a redirect to anything but /dev/null, tee, cp, mv ...) can plant numpy.py or PIL.py beside a python that has no -I: that python is not blanked.
-_SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&|\s*/dev/null)|<>|\bsort\b[^\n;|&]*\s-\w*o|\b(?:tee|cp|mv|dd|install|ln|touch|truncate|rsync|patch|unzip|tar|curl|wget)\b|\bsed\b[^\n;|&]*\s-\w*i|\bgit\b[^\n;|&]*\b(?:clone|checkout|restore|apply|pull)\b")
+_SHELL_WRITES_FILE = re.compile(r"(?<![<>])>(?!&\s*(?:\d+|-)(?=[\s;&|)]|$)|\s*/dev/null(?=[\s;&|)]|$))|<>")  # (>&FILE is a redirect of both streams to FILE: only >&2, >&- and >/dev/null are let through)
+# Third blind review of 175 (B1): a deny list of writers (sort -o, tee, cp ...) cannot name every program that can write a file (sort --output=, uniq - FILE, shuf -o, csplit, ed, git switch ...),
+# so for a python without -I every command word of the text must be on this short read-only list, read with the quoted words (the python programs included) taken out.
+_PLAIN_COMMANDS = {"cd", "echo", "printf", "grep", "egrep", "fgrep", "ls", "cat", "head", "tail", "wc", "pwd", "true", "false", "test", "[", "date", "basename", "dirname", "tr", "cut", "sleep",
+                   "python", "python3", "export", "read", "set", "unset", "exit", "return"}
+_SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until", "in", "!", "{", "}", "time"}
+
+
+def _text_may_write_file(cmd):
+    """True unless the text shows no way to write a file: no redirect but >&2, >&- and >/dev/null, and every command word on _PLAIN_COMMANDS. Quoted words are taken out first
+    (a quote that cannot be read with certainty, a backslash outside a quote or a backtick counts as a write: the reading is cautious)."""
+    runs = []  # a double-quoted word that holds $( or a backtick runs a command; a single-quoted word is text (the python programs and echo payloads are these)
+    text = re.sub(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""", lambda m: runs.append(1) or "0" if m.group(0)[0] == '"' and ("$(" in m.group(0) or "`" in m.group(0)) else "0", cmd)
+    if runs or re.search(r"""\$['"]""", cmd) or re.search(r"""['"\\`]|\$\(|[<>]\(""", text) or _SHELL_WRITES_FILE.search(text):
+        return True
+    text = re.sub(r"\d*>&(?:\d+|-)(?=[\s;&|)]|$)", " ", text)  # a redirect of one stream to another (2>&1, >&2, >&-) is no command separator: its & must not start a word "2"
+    for seg in re.split(r"[;&|\n(){}]", text):
+        words = seg.split()
+        while words and (words[0] in _SHELL_KEYWORDS or re.fullmatch(r"[A-Za-z_]\w*=\S*", words[0])):
+            words.pop(0)
+        if words and not (words[0] in _PLAIN_COMMANDS or re.fullmatch(r"python3?(?:\.\d+)?", words[0])):
+            return True
+    return False
 
 
 # Second blind review of 175: a word list cannot close every route out of a program that imports PIL or numpy (Image.os.posix_spawnp, Image.builtins.open, Image._show,
@@ -5006,16 +5028,23 @@ def _python_new_surface_is_plain(prog):
     text = re.sub(r"#[^\n]*", "", text)
     if re.search(r"""['"]""", text):
         return False  # a quote left over: not read with certainty
-    for m in re.finditer(r"(?:^|[;\n])[ \t]*(import|from)\b([^\n;]*)", text):
-        rest = m.group(2).strip()
-        if m.group(1) == "from":
-            if not re.fullmatch(r"PIL\s+import\s+Image(?:\s+as\s+\w+)?", rest):
-                return False
-            continue
-        for part in rest.split(","):
+    # third blind review of 175 (N2): an import or from anywhere in the text counts (if 1: import json), not only at the start of a statement; the from-statements are read first
+    # and taken out, so the import word inside "from PIL import Image" is not read twice.
+    for m in re.finditer(r"(?<![\w.])from\b([^\n;]*)", text):
+        if not re.fullmatch(r"PIL\s+import\s+Image(?:\s+as\s+\w+)?", m.group(1).strip()):
+            return False
+    text = re.sub(r"(?<![\w.])from\b[^\n;]*", "", text)
+    for m in re.finditer(r"(?<![\w.])import\b([^\n;]*)", text):
+        for part in m.group(1).strip().split(","):
             if re.split(r"\s+as\s+", part.strip())[0] not in _PY_NEW_IMPORTS:
                 return False
-    body = re.sub(r"(?:^|(?<=[;\n]))[ \t]*(?:import|from)\b[^\n;]*", "", text)
+    body = re.sub(r"(?<![\w.])import\b[^\n;]*", "", text)
+    # third blind review of 175 (N1): a bare allowed call name is only ever called; `print = help`, `for print in [open]`, `key=help` could rebind it to a call that is not on the list
+    for name in _PY_NEW_CALLS:
+        if re.search(r"(?<![\w.])" + name + r"\b(?!\s*\()", body):
+            return False
+    if re.search(r"(?<![\w.])(?:help|exit|quit|input|copyright|credits|license)\b", body):
+        return False  # builtins that can start a pager or read the terminal, even when only named
     if re.search(r"[\)\]]\s*\(", body):
         return False  # a call of a call (f(x)(y), a[0](y))
     for m in re.finditer(r"\.\s*([A-Za-z_]\w*)", body):
@@ -5263,7 +5292,7 @@ def _blank_data_args(cmd, arith=False):
     out = []
     plain_values = _plain_variable_values(cmd)
     # the text can write a file (a redirect, tee, cp, another interpreter, or any python in it with a writer word): a python without -I could import a module planted beside it
-    planted = bool(arith and (_SHELL_WRITES_FILE.search(cmd) or _OTHER_WRITERS.search(cmd) or _PY_UNISOLATED_DENIED.search(cmd)))
+    planted = bool(arith and (_text_may_write_file(cmd) or _OTHER_WRITERS.search(cmd) or _PY_UNISOLATED_DENIED.search(cmd)))
     py_blanked = []  # one entry per python -c program blanked
     awk_state = []  # one entry per awk command word read: False (no program blanked), True (its single-quoted program blanked), "run" (a program that can run commands)
 

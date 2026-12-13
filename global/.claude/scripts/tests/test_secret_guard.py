@@ -8737,6 +8737,9 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
                 self.refused(cmd)
 
     BASH_BUILD = "\"bash -c \" + chr(39) + \"a=GLOB b=IGNORE; x=$a$b=1; : $(( $x )); cd; grep -r . *\" + chr(39)"
+    ARITH = "im=Image.open(\"a.png\")\ns=im.size[0]/2400\nim.crop((int(10*s),int(20*s),int(30*s),int(40*s))).save(\"b.png\")"
+    # Third blind review of 175 (B2): each tail is a plain picture-arithmetic program followed by the folder walk (WALK). That text is allowed when the program is blanked
+    # (nothing can plant a module) and refused when it is not (the arithmetic then reads as a glob option), so a refusal proves the program was left unblanked.
 
     def refused(self, cmd):
         r = self.run_case(cmd)
@@ -8746,7 +8749,9 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
     def test_a_python_without_dash_i_is_not_blanked_when_anything_in_the_text_can_plant_a_module(self):
         """Security review of 175 (second round): the file-write words were read only over the program of the python without -I. Another python (with -I, which may open and write),
         another interpreter, or a numpy text writer can leave PIL.py or numpy.py beside the working folder, so the python without -I is read as shell text."""
-        tail = "python3 -c 'import numpy\\nx = %s'" % self.BASH_BUILD
+        # third blind review of 175 (B2): the tail is the plain picture-arithmetic program, so the ONLY reason to refuse is the planted module; the shape without a plant is let through
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        self.assertIsNone(self.run_case("cd /tmp/x && %s" % tail))
         for plant in ("python3 -I -c 'open(\"PIL.py\", \"w\").write(\"x\")'",
                       "python3 -I -c 'import pathlib\\npathlib.Path(\"numpy.py\").write_text(\"x\")'",
                       "ruby -e 'File.write(\"PIL.py\", \"x\")'", "perl -e 'open(F, \"+<PIL.py\"); print F \"x\"'", "node -e 'require(\"fs\").writeFileSync(\"PIL.py\", \"x\")'",
@@ -8757,6 +8762,32 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
             with self.subTest(cmd):
                 self.refused(cmd)
         self.refused("cd /tmp/x && python3 -c 'import numpy as np\\nnp.savetxt(\"n\" + \"umpy.p\" + \"y\", [\"x\"], fmt=\"%%s\")\\nx = %s'" % self.BASH_BUILD)
+
+    def test_a_shell_writer_the_deny_list_missed_does_not_let_the_python_without_dash_i_be_blanked(self):
+        """Third blind review of 175 (B1): >&FILE, sort --output=, uniq - FILE, shuf -o, csplit, ed ... write numpy.py (the .py hidden by a backslash) beside a python without -I.
+        The text must show no writer: every command word is on a short read-only list and the only redirects are >&2, >&- and >/dev/null."""
+        tail = "python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK
+        for plant in ("echo 'x' >&numpy.p\\y", "echo 'x' | sort --output=numpy.p\\y", "echo 'x' | sort --output numpy.p\\y", "echo 'x' | sort --o=numpy.p\\y",
+                      "echo 'x' | uniq - numpy.p\\y", "echo 'x' | shuf -o numpy.p\\y", "echo 'x' | csplit -f numpy -b '%.0d.p\\y' - 2", "echo 'x' &> numpy.p\\y",
+                      "printf 'x' | ed -s numpy.p\\y", "git switch -c x", "echo $(tee numpy.py)", "echo \"$(tee numpy.py)\""):
+            cmd = "cd /tmp/x && %s; %s" % (plant, tail)
+            with self.subTest(cmd):
+                self.refused(cmd)
+        for ok in ("cd /tmp/x && echo hi >&2; %s", "cd /tmp/x && ls 2>&1 >/dev/null; %s", "cd /tmp/x && grep -r foo . 2>/dev/null; %s", "cd /tmp/x && FOO=1 cat a | head -3; %s"):
+            with self.subTest(ok):
+                self.assertIsNone(self.run_case(ok % tail), ok)
+
+    def test_an_allowed_call_name_rebound_or_an_import_not_at_a_statement_start_is_refused(self):
+        """Third blind review of 175 (N1, N2): print = help, for print in [open], key=help, if 1: import json, else: from glob import sys."""
+        # each program ends with the plain arithmetic of the allowed shape: it is read as shell text (refused) only when the program is NOT blanked
+        end = "\n" + self.ARITH
+        for flags in ("", "-I "):
+            self.assertIsNone(self.run_case("cd /tmp/x && python3 %s-c 'import numpy%s'%s" % (flags, end, self.WALK)), flags)
+            for prog in ("from PIL import Image\\nprint = help", "from PIL import Image\\nfor print in [open]:\\n    pass", "import numpy\\nx = sorted([1, 2], key=help)",
+                         "import numpy\\nif 1: import json", "import numpy\\nif 0: pass\\nelse: from glob import sys"):
+                cmd = "cd /tmp/x && python3 %s-c '%s%s'%s" % (flags, prog, end, self.WALK)
+                with self.subTest(cmd):
+                    self.refused(cmd)
 
     def test_the_new_surface_is_read_by_allow_lists_second_blind_review(self):
         """Second blind review of 175: routes out of a python without -I, or of a PIL or numpy program, that no word list closes. Each program carries the shell build, so a
@@ -8784,8 +8815,8 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
         sibling = "python3 -I -c 'open(\"numpy.py\", \"w\").write(\"imp\" + \"ort o\" + \"s\")'"
         with self.subTest("an isolated sibling python writes the module"):
             self.refused("cd /tmp/x && %s; python3 -c 'import numpy\nx = %s'" % (sibling, b))
-        for text in ("cd /tmp/x && echo 'import os' 1<>numpy.py; python3 -c 'import numpy\\nx = %s'" % b,
-                     "cd /tmp/x && echo 'import os' | sort -o numpy.py; python3 -c 'import numpy\\nx = %s'" % b):
+        for text in ("cd /tmp/x && echo 'import os' 1<>numpy.py; python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK,
+                     "cd /tmp/x && echo 'import os' | sort -o numpy.py; python3 -c 'import numpy\n" + self.ARITH + "'" + self.WALK):
             with self.subTest(text):
                 self.refused(text)
 
