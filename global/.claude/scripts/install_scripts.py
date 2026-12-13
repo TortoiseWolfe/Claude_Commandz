@@ -47,6 +47,7 @@ import hashlib
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -154,6 +155,13 @@ def wall_home_missing(home, locked=None):
     return out
 
 
+def live_mode_has_exec(path):
+    try:
+        return bool(os.stat(path).st_mode & stat.S_IXUSR)
+    except OSError:
+        return False
+
+
 def classify(repo, ref, home, only=None):
     live_dir = os.path.join(home, "scripts")
     plan = {"new": [], "changed": [], "same": [], "drift": [], "wall": [], "other": [], "held": []}
@@ -176,8 +184,13 @@ def classify(repo, ref, home, only=None):
         if live is None:
             kind_of = "new"
         elif blob_id(live) == sha:
-            plan["same"].append(rel)
-            continue
+            # the same bytes are not the same file when git says 100755 and the live copy has no owner execute bit (13 Dec 2026: report_line.py and
+            # lane_note.py went in as mode 600 from a 100644 tree, and their fixed 100755 mode left every blob unchanged, so nothing reinstalled them)
+            if mode == "100755" and not live_mode_has_exec(os.path.join(live_dir, rel)):
+                kind_of = "changed"
+            else:
+                plan["same"].append(rel)
+                continue
         elif blob_id(live) in history_ids(repo, ref, rel):
             kind_of = "changed"
         else:

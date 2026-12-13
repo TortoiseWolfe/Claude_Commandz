@@ -1299,6 +1299,7 @@ class RoutineUnderTheLock(Fixture):
             marks = iwl.REQUIRED_TEXT.get(name, "")
             with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\n# made-up stand-in that mentions " + flags + " " + marks + "\n")
+            os.chmod(os.path.join(d, name), 0o755)
         for name in iwl.REQUIRED_FILES:
             with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                 f.write("# made-up stand-in\n")
@@ -1313,6 +1314,38 @@ class RoutineUnderTheLock(Fixture):
         said = "; ".join(iwl.scripts_not_current(args))
         self.assertIn("clip_put.sh is not installed", said)
         self.assertIn("lane.sh in ~/.claude/scripts is an older copy with no --tmux-check", said)
+
+    def test_a_script_the_routine_calls_by_its_path_must_be_executable(self):
+        """13 Dec 2026: report_line.py and lane_note.py were 100644 in git, so they were installed mode 600 and the routine's bare-path calls died with exit 126."""
+        home = os.path.join(self.tmp, "exechome")
+        args = types.SimpleNamespace(home=home)
+        self.make_scripts(home)
+        d = os.path.join(home, ".claude", "scripts")
+        os.chmod(os.path.join(d, "report_line.py"), 0o600)
+        os.chmod(os.path.join(d, "lane_note.py"), 0o644)
+        said = iwl.scripts_not_current(args)
+        self.assertEqual(len(said), 2, said)
+        self.assertIn("report_line.py in ~/.claude/scripts is not executable (mode 600)", said[1])
+        self.assertIn("lane_note.py in ~/.claude/scripts is not executable (mode 644)", said[0])
+        self.assertIn("Permission denied (exit 126)", said[0])
+        # a file that is only imported needs no execute bit
+        os.chmod(os.path.join(d, "report_line.py"), 0o755)
+        os.chmod(os.path.join(d, "lane_note.py"), 0o755)
+        os.chmod(os.path.join(d, "state_confine.py"), 0o600)
+        self.assertEqual(iwl.scripts_not_current(args), [])
+
+    def test_the_exec_bit_failure_is_a_problem_the_check_reports_before_any_change(self):
+        home = os.path.join(self.tmp, "execfacts")
+        self.make_scripts(home)
+        os.chmod(os.path.join(home, ".claude", "scripts", "report_line.py"), 0o600)
+        said = iwl.scripts_not_current(types.SimpleNamespace(home=home))
+        self.assertTrue(any("not executable" in x and "report_line.py" in x for x in said), said)
+
+    def test_every_script_the_routine_calls_by_its_path_is_100755_in_the_repo(self):
+        names = {n for n, _a, _w in iwl.SCRIPT_ROWS} | set(iwl.REQUIRED_TEXT) | {"docker-heavy.sh"}
+        for name in sorted(names):
+            path = os.path.join(HERE, "..", name)
+            self.assertTrue(os.access(path, os.X_OK), "%s is not executable in the repo (git mode must be 100755, or the install makes it mode 600)" % name)
 
     def test_a_link_or_a_pipe_in_the_scripts_folder_is_not_read_as_root(self):
         home = os.path.join(self.tmp, "linkhome")
@@ -1376,6 +1409,15 @@ class RoutineUnderTheLock(Fixture):
         lines = self.apply_with(good_results())
         self.assertTrue(lines[-1].startswith("WALL LOCK OK "), lines[-1])
         self.assertTrue(os.path.isdir(self.lib))
+
+    def test_every_silent_step_prints_a_line_first_and_the_routine_names_its_ten_minutes(self):
+        lines = self.apply_with(good_results())
+        now = [l for l in lines if l.startswith("  now: step ")]
+        self.assertEqual([l.split(":")[1].strip() for l in now], ["step %d of 7" % n for n in (2, 3, 4, 5, 6, 7)], now)
+        self.assertIn("up to 10 minutes", now[-1])
+        self.assertIn("prints nothing until it ends", now[-1])
+        self.assertIn("Ctrl-C", now[-1])
+        self.assertLess(lines.index(now[-1]), len(lines) - 1)
 
     def test_a_routine_that_fails_undoes_the_install_and_never_says_ok(self):
         res = good_results()

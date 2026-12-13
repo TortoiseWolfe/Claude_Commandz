@@ -399,16 +399,20 @@ def scripts_not_current(args):
             seen[name].add(how.split()[0])
     for name, mark in REQUIRED_TEXT.items():
         seen.setdefault(name, set()).add(mark)
+    called = set(seen)  # the routine and the excluded rows call these by their path, so each needs its execute bit; a file only imported (REQUIRED_FILES) does not
     for name in REQUIRED_FILES:
         seen.setdefault(name, set())
     for name, flags in sorted(seen.items()):
         path = os.path.join(args.home, ".claude", "scripts", name)
         # this runs as root over a folder the user owns: never follow a link, never block on a pipe, read a regular file only and cap it
+        mode = 0
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
                     raise OSError("not a regular file")
+                mode = st.st_mode
                 with os.fdopen(fd, "rb") as f:
                     fd = -1
                     text = f.read(2_000_000).decode("utf-8", errors="replace")
@@ -418,6 +422,9 @@ def scripts_not_current(args):
         except OSError:
             out.append("%s is not installed in ~/.claude/scripts (a missing file, a link or anything but a plain file)" % name)
             continue
+        if name in called and (mode & 0o500) != 0o500:  # the owner needs read and execute: an interpreter reads the file
+            out.append("%s in ~/.claude/scripts is not executable (mode %s), so a call by its path dies with Permission denied (exit 126); "
+                       "it must be mode 100755 in git and installed again" % (name, oct(mode & 0o777)[2:]))
         for flag in sorted(flags):
             if flag not in text:
                 out.append("%s in ~/.claude/scripts is an older copy with no %s" % (name, flag))
@@ -1104,6 +1111,11 @@ def log_routine_output(path, r):
         log_line(path, "routine stderr (end): %s" % err)
 
 
+def say(text):
+    """One progress line before a step that prints nothing while it runs (13 Dec 2026: the routine session is silent for up to 10 minutes and the owner pressed Ctrl-C a minute in)."""
+    print("  now: %s" % text, flush=True)
+
+
 def apply(args, sources):
     lib, home, managed = args.lib_dir, args.home, args.managed
     if os.geteuid() != args.owner_uid:
@@ -1157,6 +1169,7 @@ def apply(args, sources):
 
     # nothing above changed anything; from here on a failure runs the undo
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    say("step 2 of 7: saving a backup of what is there now and an undo script (no output until it ends)")
     root = args.backup_root
     if os.path.lexists(root):
         if not _owner_only(root, args.owner_uid, True) or os.lstat(root).st_mode & 0o077:
@@ -1180,6 +1193,7 @@ def apply(args, sources):
     undo = make_undo(bk, args, had_lib, had_managed, had_old, True, settings_mode, had_root_list)
     try:
         # 3. the wall folder
+        say("step 3 of 7: writing the wall folder (no output until it ends)")
         stage = lib + ".new"
         shutil.rmtree(stage, ignore_errors=True)
         os.makedirs(stage, mode=0o755)
@@ -1191,6 +1205,7 @@ def apply(args, sources):
             shutil.move(lib, os.path.join(bk, "lib-before"))
         os.rename(stage, lib)
         # 4. the managed hook
+        say("step 4 of 7: writing the managed hook and the root copy of the list (no output until it ends)")
         os.makedirs(os.path.dirname(managed), mode=0o755, exist_ok=True)
         os.chmod(os.path.dirname(managed), 0o755)
         os.chown(os.path.dirname(managed), args.owner_uid, args.owner_gid)
@@ -1208,6 +1223,7 @@ def apply(args, sources):
         # the list's root copy: the wall reads it in place of the user's list from now on
         write_atomic(args.root_list, root_text.encode(), 0o644 if args.list_names == "readable" else 0o600, args.owner_uid, args.owner_gid)
         # 5. the user's settings and the old folder
+        say("step 5 of 7: updating your settings file and the old wall folder (no output until it ends)")
         if n_old:
             ind, ascii_, nl = style
             # written and moved into place by the ordinary user, never by root, so a link swapped in meanwhile only affects the user's own files
@@ -1231,11 +1247,13 @@ def apply(args, sources):
             if w.returncode != 0:
                 raise Stop("the stub for sessions started before the lock could not be written")
         # 6. proof
+        say("step 6 of 7: proving the lock with test commands run as you (no output until it ends)")
         ok, n, dok, dn, probs = prove(args, sources, patterns, stub=had_old)
         if probs:
             raise Stop("; ".join(probs))
         # 7. the hub's routine, in a fresh sandboxed session under the lock (a test folder install skips it unless --routine-cmd names a stand-in)
         if is_real(args) or args.routine_cmd:
+            say("step 7 of 7: the routine: a fresh Claude Code session runs the hub's own commands under the lock; this takes up to 10 minutes and prints nothing until it ends, so do not press Ctrl-C (a stop undoes the install)")
             probs = prove_routine(args)
             if probs:
                 raise Stop("the routine does not work under the lock: " + "; ".join(probs))
