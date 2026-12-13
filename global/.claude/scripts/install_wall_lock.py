@@ -399,16 +399,20 @@ def scripts_not_current(args):
             seen[name].add(how.split()[0])
     for name, mark in REQUIRED_TEXT.items():
         seen.setdefault(name, set()).add(mark)
+    called = set(seen)  # the routine and the excluded rows call these by their path, so each needs its execute bit; a file only imported (REQUIRED_FILES) does not
     for name in REQUIRED_FILES:
         seen.setdefault(name, set())
     for name, flags in sorted(seen.items()):
         path = os.path.join(args.home, ".claude", "scripts", name)
         # this runs as root over a folder the user owns: never follow a link, never block on a pipe, read a regular file only and cap it
+        mode = 0
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
                     raise OSError("not a regular file")
+                mode = st.st_mode
                 with os.fdopen(fd, "rb") as f:
                     fd = -1
                     text = f.read(2_000_000).decode("utf-8", errors="replace")
@@ -418,6 +422,9 @@ def scripts_not_current(args):
         except OSError:
             out.append("%s is not installed in ~/.claude/scripts (a missing file, a link or anything but a plain file)" % name)
             continue
+        if name in called and not mode & stat.S_IXUSR:
+            out.append("%s in ~/.claude/scripts is not executable (mode %s), so a call by its path dies with Permission denied (exit 126); "
+                       "it must be mode 100755 in git and installed again" % (name, oct(mode & 0o777)[2:]))
         for flag in sorted(flags):
             if flag not in text:
                 out.append("%s in ~/.claude/scripts is an older copy with no %s" % (name, flag))
