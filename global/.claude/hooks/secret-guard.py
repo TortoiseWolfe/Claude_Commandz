@@ -7583,36 +7583,37 @@ def _without_data_heredoc_bodies(cmd):
     if "<<" not in cmd:
         return cmd
     try:
-        # The splitter takes the last line equal to a tag as the end of the body, a shell takes the first: `tee Makefile <<'make'` ... `make` then a bare `make` runs the second.
-        # So a tag must show as a line exactly as often as it was declared, or the whole text is read.
-        decl = re.findall(r"<<-?[ \t]*['\"]?(\w+)", cmd)
-        seen = [ln.strip() for ln in cmd.split("\n")]
-        if any(seen.count(t) != decl.count(t) for t in set(decl)):
-            return cmd
-        code, _bodies, opaque, _send = split_data_heredocs(cmd)
-        code = str(code)
-        # `tee x.sh <<'EOF' ... EOF` then `bash x.sh` (or ./x.sh, or $RUN) stores a script and runs it: when anything in the command can run a file, the written text may be code
-        if _feeds_shell(code) or re.search(r"(?:^|[;&|(\n])[ \t]*(?:\.{0,2}/|~/|\$)", code):
-            return cmd
-        # An allowlist, not a denylist (automated review of PR 255): anything after the line that stores the text must be a plain inert command, so `tee Makefile <<'EOF'`
-        # then `make`, or any other program that runs or reads back what was written, keeps the body in the reading. The feeding line and its closing tag are skipped.
-        # Second review of PR 255: a closing-tag line is skipped once per tag the feeding lines declared (a tag named `make` then a bare `make` runs it), and a feeding line
-        # is the storing command alone (cat, tee or gh, no `;`, `&`, `|`, backtick or `$`), never skipped for holding `<<`.
-        tags = re.findall(r"<<-?[ \t]*['\"]?(\w+)", code)
-        for line in code.split("\n"):
-            if not line.strip():
-                continue
+        # Our own walk, with the shell's rule and an allowlist (three reviews of PR 255): a body ends at the FIRST line that is exactly its tag (split_data_heredocs takes the
+        # last, so a bare `make` after a tag named `make` was hidden from it); the tag is quoted, because an unquoted body is expanded and can run; every line outside a
+        # body is either a lone cat, tee or gh feeding line or a plain inert command, so nothing in the command can run or read back what was stored. Anything else,
+        # a here-string, an unterminated body or a second command on a feeding line reads the whole text, as before.
+        quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")"
+        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
+        lines = cmd.split("\n")
+        kept = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
             if "<<" in line:
-                rest = re.sub(r"<<-?[ \t]*['\"]?\w+['\"]?", " ", line)
-                if "<<" in rest or not re.fullmatch(r"[ \t]*(?:cat|tee|gh)\b[^;&|`$()\n]*", rest):
+                decls = re.findall(quoted, line)
+                rest = re.sub(quoted, " ", line)
+                if not decls or "<<" in rest or not re.fullmatch(r"[ \t]*(?:cat|tee|gh)\b[^;&|`$()\n]*", rest):
                     return cmd
+                kept.append(line)
+                for dash, t1, t2 in decls:
+                    tag = t1 or t2
+                    i += 1
+                    while i < len(lines) and (lines[i].lstrip("\t") if dash else lines[i]) != tag:
+                        i += 1
+                    if i >= len(lines):
+                        return cmd
+                i += 1
                 continue
-            if line.strip() in tags:
-                tags.remove(line.strip())
-                continue
-            if not re.fullmatch(r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*", line):
+            if line.strip() and not re.fullmatch(inert, line):
                 return cmd
-        return code + "".join("\n" + str(o) for o in opaque)
+            kept.append(line)
+            i += 1
+        return "\n".join(kept)
     except Exception:
         return cmd
 

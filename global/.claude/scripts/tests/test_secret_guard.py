@@ -4023,6 +4023,8 @@ class HubItemC14Dec(Base):
         self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF\nls")
         self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF\nwc -l hub-pending.md\ntail -3 hub-pending.md")
         self.allowed("tee -a notes.md <<'EOF'\n" + self.PROSE + "\nEOF")
+        self.allowed("cat >> n.md <<-'EOF'\n\t" + self.PROSE + "\n\tEOF")
+        self.allowed("cat >> a.md <<'ONE'\n" + self.PROSE + "\nONE\ncat >> b.md <<\"TWO\"\n" + self.PROSE + "\nTWO")
         self.allowed("gh issue create --title t --body-file - <<'EOF'\n" + self.PROSE + "\nEOF")
 
     def test_a_heredoc_a_shell_or_a_run_can_read_is_still_a_read(self):
@@ -4041,6 +4043,12 @@ class HubItemC14Dec(Base):
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nmake <<'X'\nX",
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\ncat <<'X' | sh\nX",
                     "cat >> n.md <<'EOF' ; make\nview " + self.SET + " more\nEOF",
+                    # third review: a fake declaration inside the body evens the count of a tag named like a command; a here-string; a tag the shell closes early; an unterminated body
+                    "tee Makefile <<'make'\nall:\n\tcat " + self.SET + "\nx <<'make'\nmake\nmake",
+                    "cat >> n.md <<<'x'\nview " + self.SET + " more",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nEOF\nmake",
+                    "cat >> n.md <<'EOF'\nview " + self.SET + " more",
+                    "cat >> n.md <<'EOF'\nview " + self.SET + " more\n EOF\nmake",
                     "cat >> n.md <<'EOF'\nview " + self.SET + " more\nEOF\nmake",
                     # an unquoted body is expanded by the shell, so it is not text: kept as before
                     "cat >> hub-pending.md <<EOF\n" + self.PROSE + "\nEOF"):
