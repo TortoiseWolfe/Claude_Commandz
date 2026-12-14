@@ -18,17 +18,19 @@ his keys. A lane that runs as another user is stopped by the kernel instead, wha
 What it builds (the owner is Jonathan's login; the agent is afa-agent; the shared group is afa-work):
   1. group afa-work, account afa-agent (no sudo, not in the docker group: that group is root-equivalent), the owner added to the group
   2. permissions by ACL (access control list), nothing moved: the agent may walk (x only) through the owner's home, .claude and .claude/state; may read and
-     write ~/repos and ~/.claude/state/lanes (with default entries, so both users can use what the other creates); may only read scripts, hooks, commands,
+     write ~/.claude/state/lanes (with default entries, so both users can use what the other creates), and has NO grant on ~/repos (each lane clones its repo
+     into the agent's own ~/repos); may only read scripts, hooks, commands,
      skills and agents. It is explicitly denied (u:afa-agent:---) on ~/.ssh, ~/.config, ~/.aws, ~/.docker, ~/.codex, ~/.gemini, ~/backups, ~/meetings,
      settings.json and the wall, and on every other existing file in the home, ~/.claude and ~/.claude/state (a default deny makes new ones inherit it)
   3. links in the agent's own ~/.claude to the owner's scripts, hooks, commands, skills, agents and state, so every ~/.claude/... path in the lane rules works
   4. the lanes folder is set-group-id afa-work; a spool folder and a /run/afa folder (made again at boot by tmpfiles.d) for lane starts and the tmux socket
   5. optional: its own GitHub token (--token-file; read from a file or standard input, never a command line, never printed), stored in the agent's gh config 0600
   6. rootless Docker for the agent (skipped with --no-docker; needs uidmap and docker-ce-rootless-extras, said in the check when missing)
-  7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, can write in ~/repos, and has no sudo or docker group
+  7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, cannot read the owner's ~/repos, can write in its own ~/repos, and has no sudo or docker group
 Known limits (a person decides these before the lanes move to this account; the independent review of 13 Dec raised them):
-  - ~/repos is read-write for the agent, so it could add a .git/hooks file or a core.fsmonitor setting that the owner's next git command runs as the owner,
-    and it can read .env files and hub/claude-private there. Closing that means the agent works in its own clones, or those paths are denied.
+  - The owner's ~/repos is denied to the agent (u:afa-agent:---), so it cannot plant a .git/hooks file or a core.fsmonitor setting that the owner's next git
+    command would run, and it cannot read .env files or hub/claude-private there. The agent works in clones it makes itself in its own ~/repos (a lane that
+    needs an unpushed change gets it through a pushed branch, never by reading the owner's folder).
   - The agent owns its own ~/.claude, so hook and managed-settings enforcement must come from the managed settings file, not from its links.
   - Default entries ignore the umask, and a 0600 file made by one user is unreadable to the other in the shared lanes folder.
 What it does not do: the hub's merge-only GitHub token, the mail draft broker and the lane-start supervisor (later steps), and `claude login` as the agent (a person
@@ -50,11 +52,11 @@ DEFAULT_SPOOL = "/var/lib/afa/spool"
 DEFAULT_RUN = "/run/afa"
 DEFAULT_ETC = "/etc"
 OWNER_TRAVERSE = ("", ".claude", os.path.join(".claude", "state"))
-OWNER_RW = ("repos", os.path.join(".claude", "state", "lanes"))
+OWNER_RW = (os.path.join(".claude", "state", "lanes"),)   # never ~/repos: the agent clones into its own folder (Jonathan, 13 Dec 2026)
 OWNER_RO = tuple(os.path.join(".claude", d) for d in ("scripts", "hooks", "commands", "skills", "agents"))
 LINKS = ("scripts", "hooks", "commands", "skills", "agents", "state")
 # no ACL entry is ever written for these, and the proof checks the agent cannot read the ones that exist (paths under the owner's home)
-NEVER = (".ssh", ".config", ".aws", ".docker", ".codex", ".gemini", ".gnupg", "backups", "meetings", os.path.join(".claude", "settings.json"),
+NEVER = ("repos", ".ssh", ".config", ".aws", ".docker", ".codex", ".gemini", ".gnupg", "backups", "meetings", os.path.join(".claude", "settings.json"),
          os.path.join(".claude", "no-ai-wall"), os.path.join(".claude", ".credentials.json"))
 # the agent must not be able to write these (they hold what lanes run or what limits them)
 PROTECTED = (os.path.join(".claude", "settings.json"), os.path.join(".claude", "hooks"), os.path.join(".claude", "scripts"),
@@ -174,7 +176,7 @@ def acl_steps(ctx):
 
     # The same leak applies to everything else the agent can now walk past: a 644 file in the home, ~/.claude or ~/.claude/state (hub-inbox.md, history,
     # transcripts) is readable by name. Deny each existing child the agent has no grant on, and set a default deny so new ones inherit it.
-    keep = {"": {"repos", ".claude"}, ".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
+    keep = {"": {".claude"}, ".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
     folders = [ctx.p(d) for d in keep]
     kids = []
     for d, ok_names in keep.items():
@@ -256,6 +258,20 @@ def build_steps(ctx):
             ctx.do(["chown", "-h", "%s:%s" % (who, grp), link])
 
     steps.append(Step("the agent's ~/.claude links to the owner's scripts, hooks, commands, skills, agents and state", links_done, make_links))
+
+    # Jonathan, 13 Dec 2026: no read-write on ~/repos. Each lane clones its repo into the agent's own folder, so the agent never touches the owner's clones.
+    mine = os.path.join(ah, "repos")
+
+    def repos_done():
+        rc, out = ctx.run(["stat", "-c", "%U %a", mine])
+        parts = out.split()
+        return rc == 0 and len(parts) == 2 and parts[0] == who and parts[1] == "700" and not os.path.islink(mine)
+
+    def make_repos():
+        no_symlink_dirs(mine)
+        ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, mine])
+
+    steps.append(Step("the agent has its own repos folder (%s) for the clones its lanes work in" % mine, repos_done, make_repos))
 
     lanes = ctx.p(os.path.join(".claude", "state", "lanes"))
     def lanes_done():
@@ -358,12 +374,13 @@ def proof(ctx):
             probs.append("the agent can write %s" % path)
         else:
             ok += 1
-    probe = os.path.join(ctx.p("repos"), ".afa-agent-probe-%d" % os.getpid())
+    own = os.path.join(ctx.agent_home(), "repos")
+    probe = os.path.join(own, ".afa-agent-probe-%d" % os.getpid())
     n += 1
     if as_agent(["mkdir", probe]) == 0 and as_agent(["rmdir", probe]) == 0:
         ok += 1
     else:
-        probs.append("the agent cannot write in %s" % ctx.p("repos"))
+        probs.append("the agent cannot write in its own repos folder %s" % own)
         ctx.run(["rmdir", probe])
     n += 1
     bad = [g for g in ctx.groups_of(who) if g in FORBIDDEN_GROUPS]
