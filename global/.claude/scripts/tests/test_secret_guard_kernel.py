@@ -133,6 +133,15 @@ class FolderLockedByTheKernel(Home):
     def test_a_command_that_names_another_mail_folder_is_not_lifted(self):
         self.refused("cat /tmp/made-up-other/afa/gmail/token.json")
 
+    def test_any_other_spelling_of_the_folder_is_not_lifted(self):
+        for c in ("cd ~/.config/afa && cat gmail/token.json", "cat ~/.config/a'f'a/gm''ail/token.json", "cat ~/.config/a*/gm*/token.json",
+                  "cat ~/.config/afa/gmail/token.json ~/.config/afa/gmail/../gmail/client.json /etc/hostname; ls ~/.config"):
+            self.refused(c)
+
+    def test_a_shell_or_interpreter_or_wrapper_is_not_lifted(self):
+        for c in ("bash -c '" + LOG_LOOP.replace("'", "") + "'", "env -S 'true' " + LOG_LOOP, "wsl.exe -e " + LOG_LOOP, "python3 -c 1; " + LOG_LOOP):
+            self.refused(c)
+
 
 class BlockerOwnership(unittest.TestCase):
     """A permission error on lstat is a lock only when the folder that refuses us is someone else's."""

@@ -7808,7 +7808,7 @@ def _blocker_is_not_ours(path):
 
 
 # Words that run a command as another user or in another place, where the kernel's answer about this user proves nothing (a root shell opens the folder).
-_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr)(?![\w.-])")
+_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr|wsl|wsl\.exe|cmd\.exe|powershell(?:\.exe)?|pwsh|flatpak-spawn|busybox|toolbox|distrobox|kubectl|bwrap|script|env|xargs|find|eval|exec|source|bash|sh|zsh|python3?|node|perl|ruby)(?![\w.-])")
 
 
 def _mail_folder_state(path):
@@ -7872,11 +7872,16 @@ def _kernel_lifts_mail_rule(cmd):
             primary.append(os.path.expanduser(os.environ["AFA_GMAIL_DIR"]))
         # every word that names a mail folder must be the locked one of ours, not some other folder the kernel was never asked about
         home = os.path.expanduser("~")
+        rest = cmd
         for w in re.findall(r"[^\s'\"=;|&()<>]*afa/gmail[^\s'\"=;|&()<>]*", cmd):
-            w = w.replace("$HOME", home).replace("${HOME}", home)
-            w = os.path.expanduser(w)
-            if not any(w == p or w.startswith(p + "/") for p in primary):
+            w2 = os.path.expanduser(w.replace("$HOME", home).replace("${HOME}", home))
+            if not any(w2 == p or w2.startswith(p + "/") for p in primary):
                 return False
+            rest = rest.replace(w, " ")
+        # fail closed: once the plain words naming our own locked folder are taken out, no other piece of the command may mention the folder in any spelling
+        # (quote fragments, a glob, a variable, a cd into ~/.config), because the guard cannot say where such a word ends up
+        if re.search(r"afa|gmail|\.config", rest, re.I):
+            return False
         locked = False
         for p in cands:
             state = _mail_folder_state(p)
