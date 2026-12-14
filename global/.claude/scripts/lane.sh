@@ -181,6 +181,8 @@
 #     memory index (MEMORY.md, about 4K tokens) is not loaded: the rule file carries the rules;
 #   - skillOverrides "off" for every skill and command not in LANE_SKILLS_KEEP, and syncClaudeAiSkills false so the
 #     claude.ai-synced skills (anthropic-skills:*) are not loaded (the skill listing is about 14K tokens).
+#     --skills-keep <name[,name]> (start or --resume) lets one lane keep skills the rest have off, such as artifact-design for a design lane;
+#     the list is recorded in ~/.claude/state/lanes/.skills/<lane folder name>.txt, so --restart and --resume keep it (--skills-keep none clears it).
 #
 # The hub (claude started in ~/repos) gets the same lean launch from hub_lean.py through a project settings file, so it
 # needs no flags. Every Claude lane start refreshes that file, so a machine that mostly runs lanes keeps it current.
@@ -315,7 +317,7 @@ usage() {
   local cb; cb="$(codex_back_phrase)"; [ -z "$cb" ] || cb=" $cb"
   cat <<'USAGE' | sed "s| @CODEX_BACK@|${cb//&/\\&}|g"
 Usage:
-  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--add-dir <path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
+  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
   lane.sh --status
   lane.sh --send <name> <text>
   lane.sh [--dry-run] --model <name> <model>
@@ -331,6 +333,7 @@ Usage:
   lane.sh --recycle-point <name>
   (--recycle-at <K> --recycle <name> sets the line and lifts a stop: the third recycle in 30 minutes is the last until then)
   (start and --resume also take --recycle-at <K>, --add-dir <path> (repeatable) and --project-mcp <name[,name]>: project .mcp.json servers a lane keeps on; the rest stay off)
+  (start and --resume also take --skills-keep <name[,name]>: skills this one lane keeps in its listing although lanes switch them off, such as artifact-design; recorded in ~/.claude/state/lanes/.skills/<lane folder name>.txt so --restart and --resume keep them; --skills-keep none clears the list)
 
 Claude is the default engine. Codex, Copilot, agy, opencode and local run headless and write to out.log.
 Their model flag is used only when <model> is not a Claude name.
@@ -374,7 +377,7 @@ NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose
 [ -r "$NO_AI_WALL_SH" ] || { echo "refusing: ~/.claude/no-ai-wall/no_ai_wall.sh is missing, so the no-AI wall cannot be checked" >&2; exit 1; }
 # shellcheck source=../no-ai-wall/no_ai_wall.sh
 . "$NO_AI_WALL_SH"
-add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=()
+add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
@@ -404,6 +407,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "--project-mcp requires a server name, or a comma list of them" >&2; exit 1; }
       project_mcp_opt="$2"; shift 2 ;;
     --project-mcp=*) project_mcp_opt="${1#*=}"; shift ;;
+    --skills-keep)
+      [ $# -ge 2 ] || { echo "--skills-keep requires a skill name, or a comma list of them (or none)" >&2; exit 1; }
+      skills_keep_opt="$2"; shift 2 ;;
+    --skills-keep=*) skills_keep_opt="${1#*=}"; shift ;;
     --deny)
       [ $# -ge 2 ] || { echo "--deny requires a permission rule, e.g. --deny 'Bash(ssh:*)'" >&2; exit 1; }
       deny_opt+=("$2"); shift 2 ;;
@@ -609,6 +616,12 @@ if [ -n "$project_mcp_opt" ]; then
   [[ "$project_mcp_opt" =~ ^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*$ ]] \
     || { echo "--project-mcp needs server names of letters, digits, _ . - separated by commas, got: $project_mcp_opt" >&2; exit 1; }
   case "$mode" in start|resume) ;; *) echo "--project-mcp only applies when starting or resuming a lane" >&2; exit 1 ;; esac
+fi
+if [ -n "$skills_keep_opt" ]; then
+  [[ "$skills_keep_opt" =~ ^(none|[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*)$ ]] \
+    || { echo "--skills-keep needs skill names of letters, digits, _ . : - separated by commas, or none, got: $skills_keep_opt" >&2; exit 1; }
+  case "$mode" in start|resume) ;; *) echo "--skills-keep only applies when starting or resuming a lane" >&2; exit 1 ;; esac
+  [ "$engine" = claude ] || { echo "--skills-keep only applies to Claude lanes (skill listings are a Claude Code setting), not $engine" >&2; exit 1; }
 fi
 if [ "${#deny_opt[@]}" -gt 0 ]; then
   case "$mode" in start|resume) ;; *) echo "--deny only applies when starting or resuming a lane" >&2; exit 1 ;; esac
@@ -863,7 +876,7 @@ shared_read_flags() {  # <lane folder> <colon list already given>: "--add-dir 'p
 shared_read_denies() {  # <lane folder>: space-separated Edit rules, or nothing
   local d="${1:-.}" st="$HOME/.claude/state" root rel repo r out=""
   case "$HOME" in *[[:space:]]*) return 0 ;; esac
-  for r in "$st/lanes/.deny/**" "$st/lanes/.rules/**" "$st/lanes/index.tsv" "$st/heartbeat" "$st/heartbeat.gap"; do out+="Edit(/$r) "; done
+  for r in "$st/lanes/.deny/**" "$st/lanes/.rules/**" "$st/lanes/.skills/**" "$st/lanes/index.tsv" "$st/heartbeat" "$st/heartbeat.gap"; do out+="Edit(/$r) "; done
   root="$(cd "$HOME/repos" 2>/dev/null && pwd -P)" || root=""
   case "$d/" in "$root/.worktrees/"*)
     if [ -n "$root" ]; then rel="${d#"$root"/.worktrees/}"; repo="${rel%%/*}"; repo="${repo%%--*}"
@@ -1472,12 +1485,35 @@ print(json.dumps(names, separators=(",", ":")))
 ' "${1:-.}" 2>/dev/null || echo '[]'
 }
 
+# Per-lane opt-in (Jonathan, 13 Dec 2026, "yes" to design lanes keeping the artifact-design skill): the skills a lane keeps beyond
+# LANE_SKILLS_KEEP live one name per line in ~/.claude/state/lanes/.skills/<lane folder name>.txt, hub-owned like the .deny files (a lane
+# cannot edit it: shared_read_denies). --skills-keep <a,b> at a start or --resume writes the file (it replaces the list; "none" removes it,
+# and a dry run writes nothing), so --restart and --resume keep the skills with no flag. Each line is checked again on read; a bad line is
+# ignored with a warning, so a damaged file can only leave a skill off, never open a door. Prints the names space-separated, or nothing.
+skills_keep_extra() {  # <lane folder> [write]
+  local f="$HOME/.claude/state/lanes/.skills/$(basename "${1:-}").txt" r; local -a all=()
+  [ -n "${1:-}" ] || return 0
+  if [ "${2:-}" = write ] && [ -n "$skills_keep_opt" ] && [ "$dry" = 0 ]; then
+    if [ "$skills_keep_opt" = none ]; then rm -f "$f"
+    else mkdir -p "$(dirname "$f")"; printf '%s\n' ${skills_keep_opt//,/ } >"$f"; fi
+  fi
+  [ "$dry" = 0 ] || [ -z "$skills_keep_opt" ] || { [ "$skills_keep_opt" = none ] || printf '%s' "${skills_keep_opt//,/ }"; return 0; }
+  if [ -s "$f" ]; then
+    while IFS= read -r r; do
+      [ -z "$r" ] && continue
+      [[ "$r" =~ ^[A-Za-z0-9_.:-]+$ ]] || { echo "WARNING: $f holds a line that is not a skill name ($r); ignored" >&2; continue; }
+      all+=("$r")
+    done <"$f"
+  fi
+  [ "${#all[@]}" -eq 0 ] || printf '%s' "${all[*]}"
+}
+
 # JSON object {"skill":"off",...} for every skill dir and command file in the claude home that is not in LANE_SKILLS_KEEP,
 # plus the built-in auto-mode-setup.
-lane_skill_overrides() {
+lane_skill_overrides() {  # [extra skill names this lane keeps, space separated]
   python3 -I -c '
 import json, os, sys
-home, keep = sys.argv[1], set(sys.argv[2].split())
+home, keep = sys.argv[1], set(sys.argv[2].split()) | set(sys.argv[4].split())
 names = set(sys.argv[3].split())
 
 for sub, is_skill in (("commands", False), ("skills", True)):
@@ -1497,7 +1533,7 @@ off = {n: "off" for n in sorted(names - keep)}
 # a skillOverrides entry of "off" turns off both the command and the offer.
 off["auto-mode-setup"] = "off"
 print(json.dumps(off, separators=(",", ":")))
-' "${LANE_CLAUDE_HOME:-$HOME/.claude}" "$LANE_SKILLS_KEEP" "$LANE_BUILTIN_SKILLS_OFF" 2>/dev/null || echo '{}'
+' "${LANE_CLAUDE_HOME:-$HOME/.claude}" "$LANE_SKILLS_KEEP" "$LANE_BUILTIN_SKILLS_OFF" "${1:-}" 2>/dev/null || echo '{}'
 }
 
 # --deny rules live one per line in ~/.claude/state/lanes/.deny/<lane folder name>.txt, outside the lane's own folder (the lane may write
@@ -1581,7 +1617,7 @@ print(",".join(out))
     json+=',"disabledMcpjsonServers":'"$mcp"
   fi
   [ -f "$LANE_RULES" ] && json+=",\"claudeMdExcludes\":[\"$LANE_WORKSPACE_MD\"],\"autoMemoryEnabled\":false"
-  json+=',"skillOverrides":'"$(lane_skill_overrides)"',"syncClaudeAiSkills":false'
+  json+=',"skillOverrides":'"$(lane_skill_overrides "$(skills_keep_extra "${8:-}" write)")"',"syncClaudeAiSkills":false'
   # rules_reminder.py: every 30 tool calls, or when the same command fails twice, the lane's three key rules come back into view (at most twice per kind).
   local rr='[{"matcher":"*","hooks":[{"type":"command","command":"python3 '"$HOME"'/.claude/hooks/rules_reminder.py --role lane"}]}]'
   json+=',"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"'"$HOME"'/.claude/scripts/lane_session_hook.sh"}]}],"PostToolUse":'"$rr"',"PostToolUseFailure":'"$rr"'}'
