@@ -164,7 +164,11 @@ def apply(system, owner, pw, immutable=True):
     path = os.path.join(home, REL)
     system.make_locked_folder(home, pw.pw_uid, pw.pw_gid)
     marked = system.chattr("+i", path) if immutable else False
-    code, out = system.as_owner(owner, PROOF, path)
+    try:
+        code, out = system.as_owner(owner, PROOF, path)
+    except Exception as exc:  # the proof could not run (runuser missing...): an unproven placeholder is taken back, never left behind
+        undo(system, home, quiet=True)
+        raise Stop("the proof could not run (%s); the placeholder was taken back" % exc)
     if code != 0 or out != "DENIED":
         undo(system, home, quiet=True)
         raise Stop("the kernel did not refuse the owner (%s)" % (out or "exit %d" % code))

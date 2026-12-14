@@ -7808,7 +7808,7 @@ def _blocker_is_not_ours(path):
 
 
 # Words that run a command as another user or in another place, where the kernel's answer about this user proves nothing (a root shell opens the folder).
-_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr|wsl|wsl\.exe|cmd\.exe|powershell(?:\.exe)?|pwsh|flatpak-spawn|busybox|toolbox|distrobox|kubectl|bwrap|script|env|xargs|find|eval|exec|source|bash|sh|zsh|python3?|node|perl|ruby)(?![\w.-])")
+_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr|wsl|wsl\.exe|cmd\.exe|powershell(?:\.exe)?|pwsh|flatpak-spawn|busybox|toolbox|distrobox|kubectl|bwrap|script|env|xargs|find|eval|exec|source|bash|sh|zsh|python3?|node|perl|ruby|sudoedit|run0|nerdctl|incus|runas|gsudo)(?!\w)")  # a . or - after the word still counts: docker-compose, bash.exe, python3.12
 
 
 def _mail_folder_state(path):
@@ -7860,27 +7860,38 @@ def _kernel_lifts_mail_rule(cmd):
     proves nothing about the primary places. Any error or doubt is False."""
     try:
         cmd = cmd or ""
+        # read the command the way rule G does: quotes and backslashes gone, ~ and $HOME written out, x/../ folded. Every check below runs on both spellings, so a
+        # word split by empty quotes (s''udo, .con''fig) or climbing out with .. is seen as what it is
+        norm = gmail_norm(cmd)
+        both = (cmd, norm)
         # the kernel's answer is about this user in this place: a command that changes user or place (sudo, docker, ssh...), moves the folder with AFA_GMAIL_DIR, or
         # changes the lock itself (chmod, chown, chattr, mv, rm, ln, umount) is not covered by it
-        if _PRIVILEGE_WORDS.search(cmd) or "AFA_GMAIL_DIR" in cmd:
+        if any(_PRIVILEGE_WORDS.search(t) or "AFA_GMAIL_DIR" in t for t in both):
             return False
-        if re.search(r"(?<![\w.-])(chmod|chown|chgrp|chattr|setfacl|mv|rm|rmdir|ln|umount|mount|install|rsync|cp)(?![\w.-])", cmd) and re.search(r"\.config|afa", cmd):
+        if any(re.search(r"(?<![\w.-])(chmod|chown|chgrp|chattr|setfacl|mv|rm|rmdir|ln|umount|mount|install|rsync|cp)(?![\w.-])", t) and re.search(r"\.config|afa", t)
+               for t in both):
             return False
         cands = _mail_folder_candidates()
         primary = [os.path.expanduser("~/.config/afa/gmail")]
         if os.environ.get("AFA_GMAIL_DIR"):
             primary.append(os.path.expanduser(os.environ["AFA_GMAIL_DIR"]))
         # every word that names a mail folder must be the locked one of ours, not some other folder the kernel was never asked about
-        home = os.path.expanduser("~")
-        rest = cmd
-        for w in re.findall(r"[^\s'\"=;|&()<>]*afa/gmail[^\s'\"=;|&()<>]*", cmd):
-            w2 = os.path.expanduser(w.replace("$HOME", home).replace("${HOME}", home))
+        rest = norm
+        for w in re.findall(r"[^\s=;|&()<>]*afa/gmail[^\s=;|&()<>]*", norm):
+            # a plain path only: no glob, brace, backtick, variable or `..` segment, and it must sit under one of our own primary folders
+            if re.search(r"[*?\[\]{}`$]", w) or ".." in w.split("/"):
+                return False
+            w2 = os.path.normpath(w)
             if not any(w2 == p or w2.startswith(p + "/") for p in primary):
                 return False
             rest = rest.replace(w, " ")
         # fail closed: once the plain words naming our own locked folder are taken out, no other piece of the command may mention the folder in any spelling
-        # (quote fragments, a glob, a variable, a cd into ~/.config), because the guard cannot say where such a word ends up
-        if re.search(r"afa|gmail|\.config", rest, re.I):
+        # (a glob, a variable, a cd into ~/.config), because the guard cannot say where such a word ends up
+        if re.search(r"afa|gmail|\.config", rest, re.I) or _names_mail_folder_raw(rest):
+            return False
+        # an unquoted word that mixes a glob character with a / can match the folder without naming it (cd /; cat home/*/.c*/a*/g*/t*)
+        bare = re.sub(r"\$\{[^}]*\}", "v", re.sub(r"'[^']*'|\"[^\"]*\"", " ", cmd))  # quoted text and ${var...} are not globs
+        if any(("/" in w and re.search(r"[*?\[{]", w)) for w in re.split(r"[\s;|&()<>]+", bare)):
             return False
         locked = False
         for p in cands:

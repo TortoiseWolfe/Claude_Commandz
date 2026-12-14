@@ -134,9 +134,23 @@ class FolderLockedByTheKernel(Home):
         self.refused("cat /tmp/made-up-other/afa/gmail/token.json")
 
     def test_any_other_spelling_of_the_folder_is_not_lifted(self):
-        for c in ("cd ~/.config/afa && cat gmail/token.json", "cat ~/.config/a'f'a/gm''ail/token.json", "cat ~/.config/a*/gm*/token.json",
+        for c in ("cd ~/.config/afa && cat gmail/token.json", "cat ~/.config/a*/gm*/token.json",
                   "cat ~/.config/afa/gmail/token.json ~/.config/afa/gmail/../gmail/client.json /etc/hostname; ls ~/.config"):
             self.refused(c)
+
+    def test_a_spelling_that_only_normalizing_shows_is_not_lifted(self):
+        for c in ("cat ~/.config/afa/gmail/../../../../made-up-other/.config/afa/gmail/token.json", "cat /made/up/.con''fig/a''fa/gm''ail/token.json",
+                  "s''udo cat ~/.config/afa/gmail/token.json", "docker-compose run x cat /c/afa/gmail/token.json",
+                  "cat ~/.config/afa/gmail/../../../../made-up-other/.config/afa/gmail/token.json"):
+            self.refused(c)
+
+    def test_a_glob_that_can_reach_the_folder_is_not_lifted(self):
+        # no folder matches in this made-up home, so the call is judged by the kernel check alone
+        for c in ("cd /; cat home/*/.c*/a*/g*/t*", "cat /home/made-up-other/.c?nfig/a?a/g?ail/token.json", "cat /home/made-up-other/{.config,x}/afa/g*"):
+            self.assertFalse(sg._kernel_lifts_mail_rule(c), c)
+
+    def test_the_log_loop_still_lifts_after_normalizing(self):
+        self.assertTrue(sg._kernel_lifts_mail_rule(LOG_LOOP))
 
     def test_a_shell_or_interpreter_or_wrapper_is_not_lifted(self):
         for c in ("bash -c '" + LOG_LOOP.replace("'", "") + "'", "env -S 'true' " + LOG_LOOP, "wsl.exe -e " + LOG_LOOP, "python3 -c 1; " + LOG_LOOP):

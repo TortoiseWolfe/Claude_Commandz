@@ -114,6 +114,17 @@ class Check(unittest.TestCase):
 
 
 class Apply(unittest.TestCase):
+    def test_a_proof_that_cannot_run_takes_the_placeholder_back(self):
+        s = Fake()
+
+        def broken(owner, code, arg):
+            raise OSError("runuser missing")
+        s.as_owner = broken
+        code, out = run(s, "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("taken back", out)
+        self.assertIsNone(s.state)
+
     def test_apply_needs_root(self):
         s = Fake(euid=1000)
         code, out = run(s, "--apply")
