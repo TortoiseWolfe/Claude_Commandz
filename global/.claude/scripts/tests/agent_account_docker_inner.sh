@@ -38,6 +38,7 @@ id afa-agent >/dev/null 2>&1 && bad "check created the account" || ok "check cre
 # the real apply, as root, with the agent's token read from a file
 out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token --apply 2>&1)
 echo "$out" | tail -3
+FIRST_UNDO=$(printf '%s\n' "$out" | sed -n 's/.*undo: sudo bash \(.*undo\.sh\).*/\1/p' | tail -1)   # the install's own undo; later runs (an upgrade) make their own folders
 case "$(printf '%s\n' "$out" | grep -c 'AGENT ACCOUNT OK')" in 1) ok "apply proved itself" ;; *) bad "apply did not print AGENT ACCOUNT OK"; printf '%s\n' "$out" | tail -12 ;; esac
 
 id -nG afa-agent | grep -qwE 'sudo|docker|wheel|adm|root' && bad "agent is in a powerful group" || ok "agent has no sudo or docker group"
@@ -78,6 +79,13 @@ can cat /home/afa-agent/.claude/state/lanes/lane1/report.md && ok "agent reaches
 out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token 2>&1); expect_last "check after install" "AGENT ACCOUNT installed" "$out"
 out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token --apply 2>&1); expect_last "second apply" "AGENT ACCOUNT installed; nothing to do" "$out"
 
+# an upgrade from the earlier version, which granted the agent read-write on ~/repos (recursively and as a default): a re-run strips it
+setfacl -R -m u:afa-agent:rwX "$H/repos"; setfacl -R -d -m u:afa-agent:rwX "$H/repos"
+can cat "$H/repos/proj/readme.txt" && ok "(setup) the old grant is back and the agent reads repos" || bad "(setup) the old grant did not take"
+out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token --apply 2>&1); case "$out" in *"AGENT ACCOUNT OK"*) ok "upgrade apply finished" ;; *) bad "upgrade apply"; printf '%s\n' "$out" | tail -8 ;; esac
+! can cat "$H/repos/proj/readme.txt" && ok "after the upgrade the agent cannot read a file under the owner's repos" || bad "old grant still reads"
+getfacl -R -p "$H/repos" 2>/dev/null | grep -E "^(default:)?user:afa-agent:" | sed 's/^default://' | cut -d: -f3 | grep -q "[rwx]" && bad "a read/write entry for the agent is left under repos" || ok "no read/write entry for the agent is left under repos"
+
 # the owner's own access did not change
 as_owner cat "$H/.ssh/id_made_up" >/dev/null && ok "owner still reads ~/.ssh" || bad "owner lost ~/.ssh"
 [ "$(stat -c %a "$H/.ssh/id_made_up")" = 600 ] && ok "owner's key file mode untouched" || bad "key mode changed"
@@ -87,10 +95,11 @@ printf '%s\n' "$out" | grep -q madeUpToken && bad "token printed" || ok "token n
 grep -rq madeUpToken /root/afa-agent-account-backups 2>/dev/null && bad "token in the backup folder" || ok "token not in the backup folder"
 
 # undo
-UNDO=$(ls -d /root/afa-agent-account-backups/*/ | head -1)undo.sh
+UNDO="$FIRST_UNDO"
 [ -f "$UNDO" ] && ok "undo.sh written" || bad "undo.sh missing"
 [ "$(stat -c %a "$UNDO")" = 700 ] && ok "undo.sh is root-only" || bad "undo.sh mode"
 bash "$UNDO" >/tmp/undo.out 2>&1; tail -1 /tmp/undo.out | grep -q undone && ok "undo ran" || { bad "undo did not finish"; tail -5 /tmp/undo.out; }
+ls -d /root/afa-agent-account-backups/*/ | sed 's/^/  backup folder: /'; echo "  undo.sh used: $UNDO ($(wc -l < "$UNDO") lines)"; tail -4 /tmp/undo.out | sed 's/^/  undo said: /' 
 id afa-agent >/dev/null 2>&1 && bad "undo left the account" || ok "undo removed the account"
 getent group afa-work >/dev/null && bad "undo left the group" || ok "undo removed the group"
 getfacl -p "$H/repos" 2>/dev/null | grep -q afa-agent && bad "undo left an ACL entry on repos" || ok "undo removed the ACL entries"

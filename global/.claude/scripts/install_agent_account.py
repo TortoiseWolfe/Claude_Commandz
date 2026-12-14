@@ -164,6 +164,30 @@ def acl_steps(ctx):
     steps.append(Step("the agent may only read scripts, hooks, commands, skills and agents",
                       lambda: all(ctx.has_entry(p, who, "rx") for p in ro), apply_ro, [["setfacl", "-R", "-x", "u:" + who, p] for p in ro]))
 
+    # An earlier version of this installer gave the agent read-write on ~/repos, recursively and as a default. Taking "repos" out of the grant list is not
+    # enough on an upgrade: those entries stay on every file and folder below it (a clone's .git/hooks and .git/config among them), so strip them first.
+    # -P: a physical walk, never through a symlink (the folder below was once the agent's to change).
+    old_repos = ctx.p("repos")
+
+    def leftover_repos_grants():
+        if not os.path.isdir(old_repos):
+            return False
+        rc, out = ctx.run(["getfacl", "-R", "-p", old_repos])
+        for line in out.splitlines():
+            parts = line.strip().split(":")
+            if parts and parts[0] == "default":
+                parts = parts[1:]
+            if len(parts) >= 3 and parts[0] == "user" and parts[1] == who and set(parts[2].split()[0] if parts[2].split() else "") & set("rwx"):
+                return True
+        return rc != 0
+
+    def strip_repos_grants():
+        ctx.do(["setfacl", "-R", "-P", "-x", "u:" + who, old_repos])
+        ctx.do(["setfacl", "-R", "-P", "-d", "-x", "u:" + who, old_repos])
+
+    if os.path.isdir(old_repos):
+        steps.append(Step("the agent keeps no grant left by an earlier install anywhere under the owner's ~/repos", lambda: not leftover_repos_grants(), strip_repos_grants))
+
     # The home's x-only entry lets "other" modes (755, 644) reach these, so each existing one gets an explicit deny for the agent.
     deny = [ctx.p(r) for r in NEVER if os.path.lexists(ctx.p(r))]
 
@@ -268,8 +292,10 @@ def build_steps(ctx):
         return rc == 0 and len(parts) == 2 and parts[0] == who and parts[1] == "700" and not os.path.islink(mine)
 
     def make_repos():
+        # The agent makes its own folder as itself: root never follows a path inside a home the agent controls (it could swap a folder for a link between the check and the call).
         no_symlink_dirs(mine)
-        ctx.do(["install", "-d", "-m", "0700", "-o", who, "-g", grp, mine])
+        ctx.do(["runuser", "-u", who, "--", "mkdir", "-p", "-m", "0700", mine])
+        ctx.do(["runuser", "-u", who, "--", "chmod", "0700", mine])
 
     steps.append(Step("the agent has its own repos folder (%s) for the clones its lanes work in" % mine, repos_done, make_repos))
 
