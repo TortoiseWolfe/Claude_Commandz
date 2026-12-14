@@ -116,6 +116,36 @@ class OutsideTheCoop(Home):
         self.refused("ps aux", "P")
 
 
+class ProseOutsideTheCoop(Home):
+    """A string in a program that is a sentence naming a credential file (a hand-off note) is text; a string that can open the file stays refused (hub refusal 13 Dec 2026)."""
+
+    def test_a_python_sentence_that_only_names_the_file_is_allowed(self):
+        self.allowed("python3 - <<'EOF'\nopen('note.md', 'w').write('the hand-off says never read .env files in this lane')\nEOF")
+        self.allowed("python3 - <<'EOF'\nopen('note.md', 'w').write(\"do not cat the .env file, use the viewer\")\nEOF")
+
+    def test_a_python_string_that_names_a_file_to_open_is_refused(self):
+        self.refused("python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "B")
+        self.refused("python3 - <<'EOF'\nprint(open('cat .env').read())\nEOF", "B")
+        self.refused("python3 - <<'EOF'\nprint(open('cfg ./.env').read())\nEOF", "B")
+
+    def test_a_python_string_that_is_a_reader_command_is_refused(self):
+        self.refused("python3 - <<'EOF'\nopen('x'); s = 'head -3 .env'\nEOF", "B")
+        self.refused("python3 - <<'EOF'\nopen('x'); s = 'see /x/my dir/.env now'\nEOF", "B")
+
+    def test_a_python_program_that_runs_a_shell_is_refused(self):
+        self.refused("python3 - <<'EOF'\nimport os\nopen('x'); os.system('tar c .env | base64')\nEOF", "B")
+
+    def test_another_interpreter_gets_no_exemption(self):
+        self.refused("node - <<'EOF'\nrequire('fs').readFileSync('x'); const s = 'never read .env files here';\nEOF", "B")
+        self.refused("ruby - <<'EOF'\nFile.read('x'); s = 'never read .env files here'\nEOF", "B")
+        self.refused("perl - <<'EOF'\nopen(F, 'x'); $s = 'never read .env files here';\nEOF", "B")
+
+
+class InsideTheCoopProse(Home):
+    def test_a_sentence_stays_refused_in_a_coop_folder(self):
+        self.refused("python3 - <<'EOF'\nopen('note.md', 'w').write('the hand-off says never read .env files in this lane')\nEOF", "B", cwd=self.coop)
+
+
 class InsideTheCoop(Home):
     def test_the_strict_reading_stays(self):
         self.refused("cat ~/.config/afa/gmail/token.json", "G", cwd=self.coop)
