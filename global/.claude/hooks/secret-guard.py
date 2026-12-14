@@ -7876,6 +7876,11 @@ _FILE_READ_CALL = re.compile(r"\b(?:open|readFile|readFileSync|read_text|read_by
 _STRING_LITERAL = re.compile(r"""(['"])((?:(?!\1)[^\n])+?)\1""")
 
 
+_PY_STRING_CUTTING = re.compile(r"\.\s*(?:split|rsplit|splitlines|partition|rpartition|replace|strip|lstrip|rstrip|join|find|rfind|index|rindex|translate|encode|decode|"
+                                r"removeprefix|removesuffix|format|format_map|expandtabs|center|ljust|rjust|zfill|lower|upper|title|swapcase|casefold|capitalize|"
+                                r"findall|finditer|match|search|sub)\s*\(|\[|\bre\b|\b(?:chr|ord|bytes|bytearray|map|filter|iter|next|format|str)\b")
+
+
 def _is_prose_literal(text):
     """True when a string literal of a program is a sentence that only MENTIONS a credential file's name (hub refusal 13 Dec 2026: a Python string in a hand-off note, "...or read
     .env files"), not a file the program can open. A sentence has at least three words; a name that points at a file has a path mark (/, \\ or ~) in its own word; a string that
@@ -7906,7 +7911,9 @@ def _scoped_credential_read(cmd):
         if _INTERPRETER.search(cmd) and _FILE_READ_CALL.search(cmd):
             # a sentence is let through only in a plain python program: no other interpreter named, and no word that can start a command or run built code (_PY_DENIED_WORDS),
             # since a string handed to a shell call can be a command whatever it reads like
-            prose_ok = all(m.group(0).startswith("python") for m in _INTERPRETER.finditer(cmd)) and not _PY_DENIED_WORDS.search(cmd)
+            # A sentence that the program can cut a file name out of (a string method, a subscript or slice, re, chr, bytes) is not prose either (security review of 238).
+            prose_ok = (all(m.group(0).startswith("python") for m in _INTERPRETER.finditer(cmd)) and not _PY_DENIED_WORDS.search(cmd)
+                        and not _PY_STRING_CUTTING.search(cmd))
             for m in _STRING_LITERAL.finditer(cmd):
                 label = sensitive_in(m.group(2))
                 if label and not (prose_ok and _is_prose_literal(m.group(2))):

@@ -132,6 +132,16 @@ class ProseOutsideTheCoop(Home):
         self.refused("python3 - <<'EOF'\nopen('x'); s = 'head -3 .env'\nEOF", "B")
         self.refused("python3 - <<'EOF'\nopen('x'); s = 'see /x/my dir/.env now'\nEOF", "B")
 
+    def test_a_sentence_the_program_can_cut_a_file_name_out_of_is_refused(self):
+        # security review of 238: a "prose" literal sliced or split into the file name that open() then reads
+        for body in ("s = 'never read .env files here'\nprint(open(s.split()[2]).read())",
+                     "s = 'never read .env files here'\nprint(open(s[11:15]).read())",
+                     "s = 'never read .env files here'\nprint(open(s.replace('never read ', '').split()[0]).read())",
+                     "import re\ns = 'never read .env files here'\nprint(open(re.search(r'\\S*env', s).group(0)).read())",
+                     "s = 'never read .env files here'\nprint(open(next(w for w in s.split() if w.startswith('.'))).read())"):
+            with self.subTest(body=body):
+                self.refused("python3 - <<'EOF'\n%s\nEOF" % body, "B")
+
     def test_a_python_program_that_runs_a_shell_is_refused(self):
         self.refused("python3 - <<'EOF'\nimport os\nopen('x'); os.system('tar c .env | base64')\nEOF", "B")
 
