@@ -23,6 +23,7 @@ cat >"$TMP/opencode" <<'STUB'
 printf '%s\n' "$*" >>"$STUB_ARGS"
 model=""; while [ $# -gt 0 ]; do [ "$1" = --model ] && { model="$2"; shift; }; shift; done
 echo "$model" >>"$STUB_CALLS"
+echo "${XDG_DATA_HOME:-unset}" >>"$STUB_XDG"
 n=$(grep -cFx "$model" "$STUB_CALLS")
 action=$(grep -F "$model|" "$STUB_PLAN" 2>/dev/null | sed -n "${n}p" | cut -d'|' -f2 || true)
 case "${action:-ok}" in
@@ -44,7 +45,7 @@ count() { grep -cFx -- "$2" "$1" || true; }
 # The existing cases run with both provider keys present; the keyless cases at the end remove them. (Key files hold a placeholder.)
 mkdir -p "$HOME_T/.config/gemini" "$HOME_T/.config/openrouter"; printf 'placeholder\n' >"$HOME_T/.config/gemini/api-key"; printf 'placeholder\n' >"$HOME_T/.config/openrouter/api-key"
 export HOME="$HOME_T" OPENCODE_BIN="$TMP/opencode" OPENCODE_QUOTA_DIR="$TMP/quota" OPENCODE_RETRY_SCALE=0.01 OPENCODE_LANE_POLL=0.05
-export STUB_CALLS="$TMP/calls" STUB_PLAN="$TMP/plan" STUB_ARGS="$TMP/args"
+export STUB_CALLS="$TMP/calls" STUB_PLAN="$TMP/plan" STUB_ARGS="$TMP/args" STUB_XDG="$TMP/xdg"
 run() {  # <plan lines...>: runs the wrapper with a fresh call log; sets OUT and STATUS
   : >"$STUB_CALLS"; printf '%s\n' "$@" >"$STUB_PLAN"; rm -f "$HAND/report.md"
   set +e; OUT="$(bash "$SCRIPT" "$REPO" "$HAND" "$GEMINI" "$PROMPT" 2>&1)"; STATUS=$?; set -e
@@ -222,5 +223,42 @@ CASES=$((CASES + 1))
 set +e; bash "$SCRIPT" "$REPO" "$HAND" "$GEMINI" "$PROMPT" >/dev/null 2>&1; set -e
 CASES=$((CASES + 1))
 [ "$(cat "$HAND/report.md")" = "DONE | its own report" ] || fail "the lane's own report must stay: $(cat "$HAND/report.md")"
+
+# 21. 13 Dec 2026: four OpenCode lanes died together on "database is locked": they shared ~/.local/share/opencode/opencode.db (4.8 GB, one session
+# had written 3 GB of message events). Each lane now runs with its own data folder inside its hand-off folder, so no two lanes share a database;
+# nothing is linked or copied in from the shared folder (provider keys come through the environment; a link would sit inside the lane's allowed paths).
+SHARED="$HOME_T/.local/share/opencode"; mkdir -p "$SHARED"; printf '{}' >"$SHARED/mcp-auth.json"; printf 'x' >"$SHARED/opencode.db"
+HAND2="$TMP/hand2"; mkdir -p "$HAND2"
+: >"$STUB_XDG"; run "$GEMINI|ok"
+set +e; : >"$STUB_CALLS"; printf '%s\n' "$GEMINI|ok" >"$STUB_PLAN"; bash "$SCRIPT" "$REPO" "$HAND2" "$GEMINI" "$PROMPT" >/dev/null 2>&1; set -e
+CASES=$((CASES + 1))
+[ "$(sed -n 1p "$STUB_XDG")" = "$HAND/opencode-data" ] || fail "lane 1 should run with XDG_DATA_HOME=$HAND/opencode-data, got: $(cat "$STUB_XDG")"
+[ "$(sed -n 2p "$STUB_XDG")" = "$HAND2/opencode-data" ] || fail "lane 2 should run with its own data folder, got: $(cat "$STUB_XDG")"
+[ -d "$HAND/opencode-data" ] || fail "the lane's data folder should exist"
+[ -z "$(find "$HAND/opencode-data" -type l 2>/dev/null)" ] || fail "nothing from the shared folder may be linked into the lane's data folder"
+[ ! -e "$HAND/opencode-data/opencode/mcp-auth.json" ] || fail "no shared sign-in file may appear in the lane's data folder"
+[ ! -e "$HAND/opencode-data/opencode/opencode.db" ] || fail "the shared database must not be linked or copied"
+[ "$(cat "$SHARED/opencode.db")" = x ] || fail "the shared database must be left exactly as it was"
+# a lane that already has a data folder keeps it (a resume), and OPENCODE_LANE_SHARED_DATA=1 is not a thing: the shared folder is never used again
+run "$GEMINI|ok"
+[ -d "$HAND/opencode-data" ] || fail "a second run in the same lane keeps its data folder"
+
+# 22. the lane's own database is scrubbed when its run is over (it is not the shared one lane_hide_secrets.sh scrubs): the scrubber is called once with that file.
+mkdir -p "$HOME_T/.claude/scripts"
+printf '#!/usr/bin/env python3\nimport sys\nopen(sys.argv[0] + ".called", "a").write(" ".join(sys.argv[1:]) + "\\n")\n' >"$HOME_T/.claude/scripts/scrub_sqlite_secrets.py"
+mkdir -p "$HAND/opencode-data/opencode"; : >"$HAND/opencode-data/opencode/opencode.db"
+run "$GEMINI|ok"
+CASES=$((CASES + 1))
+grep -qF "$HAND/opencode-data/opencode/opencode.db" "$HOME_T/.claude/scripts/scrub_sqlite_secrets.py.called" 2>/dev/null || fail "the lane's database should be scrubbed at the end: $(cat "$HOME_T/.claude/scripts/scrub_sqlite_secrets.py.called" 2>/dev/null)"
+! grep -qF "$SHARED/opencode.db" "$HOME_T/.claude/scripts/scrub_sqlite_secrets.py.called" || fail "this script must not scrub the shared database"
+
+# 23. the lane's own log and tool output are scrubbed whatever their age: the scrubber gets each file, with --min-age 0, not the folder.
+mkdir -p "$HAND/opencode-data/opencode/log" "$HAND/opencode-data/opencode/tool-output"; : >"$HAND/opencode-data/opencode/log/a.log"; : >"$HAND/opencode-data/opencode/tool-output/tool_1"
+printf '#!/usr/bin/env python3\nimport sys\nopen(sys.argv[0] + ".called", "a").write(" ".join(sys.argv[1:]) + "\\n")\n' >"$HOME_T/.claude/scripts/scrub_known_secrets.py"
+run "$GEMINI|ok"
+CASES=$((CASES + 1))
+for f in log/a.log tool-output/tool_1; do
+  grep -qF -- "--min-age 0 $HAND/opencode-data/opencode/$f" "$HOME_T/.claude/scripts/scrub_known_secrets.py.called" 2>/dev/null || fail "$f should be scrubbed with --min-age 0: $(cat "$HOME_T/.claude/scripts/scrub_known_secrets.py.called" 2>/dev/null)"
+done
 
 echo "ok: $CASES cases"
