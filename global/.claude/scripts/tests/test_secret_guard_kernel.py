@@ -146,7 +146,13 @@ class FolderLockedByTheKernel(Home):
 
     def test_a_moved_home_or_a_cd_walk_is_not_lifted(self):
         for c in ("HOME=/srv/made-up; cat ~/.config/afa/gmail/token.json", "export HOME=/srv/made-up; cat $HOME/.config/afa/gmail/token.json",
-                  "cd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*", "cat ~/.config/afa/gmail/../gmail/token.json"):
+                  "cd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*", "cat ~/.config/afa/gmail/../gmail/token.json",
+                  "cat ~/.config/afa/gmail/.'.'/gmail/token.json", "v=HOME; printf -v $v /srv/made-up; cat ~/.config/afa/gmail/token.json",
+                  "declare HOME=/srv/made-up; cat ~/.config/afa/gmail/token.json", "read HOME <<< /srv/made-up; cat ~/.config/afa/gmail/token.json",
+                  "printf -v H${x}OME /srv/made-up; cat ~/.config/afa/gmail/token.json", "export H${x}OME=/srv/made-up; cat ~/.config/afa/gmail/token.json",
+                  # a backslash-quote or a comment quote must not hide an unquoted glob walk between them
+                  "echo \\\"; cd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*; echo \\\"; cat ~/.config/afa/gmail/token.json",
+                  "# don't\ncd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*\n# it's\ncat ~/.config/afa/gmail/token.json"):
             self.assertFalse(sg._kernel_lifts_mail_rule(c), c)
 
     def test_a_glob_that_can_reach_the_folder_is_not_lifted(self):

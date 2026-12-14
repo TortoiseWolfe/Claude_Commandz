@@ -7808,7 +7808,7 @@ def _blocker_is_not_ours(path):
 
 
 # Words that run a command as another user or in another place, where the kernel's answer about this user proves nothing (a root shell opens the folder).
-_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr|wsl|wsl\.exe|cmd\.exe|powershell(?:\.exe)?|pwsh|flatpak-spawn|busybox|toolbox|distrobox|kubectl|bwrap|script|env|xargs|find|eval|exec|source|bash|sh|zsh|python3?|node|perl|ruby|sudoedit|run0|nerdctl|incus|runas|gsudo)(?!\w)")  # a . or - after the word still counts: docker-compose, bash.exe, python3.12
+_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr|wsl|wsl\.exe|cmd\.exe|powershell(?:\.exe)?|pwsh|flatpak-spawn|busybox|toolbox|distrobox|kubectl|bwrap|script|env|xargs|find|eval|exec|source|bash|sh|zsh|python3?|node|perl|ruby|sudoedit|run0|nerdctl|incus|runas|gsudo|declare|typeset|export|local|readonly|read|printf|let|unset|set|getopts|mapfile|readarray)(?!\w)")  # a . or - after the word still counts: docker-compose, bash.exe, python3.12
 
 
 def _mail_folder_state(path):
@@ -7848,6 +7848,49 @@ def _can_make_folder(path):
             return False
         return os.access(cur, os.W_OK | os.X_OK, effective_ids=True)
     return False
+
+
+def _unquoted_text_or_none(cmd):
+    """The command with its quoted text, backslash pairs and comments taken out, scanned left to right the way bash reads it (a backslash and the character after
+    it are one unit, single quotes hold everything to the next single quote, double quotes allow a backslash pair inside). None when the scan cannot be sure:
+    an unclosed quote, a # comment (a quote inside one opens nothing), $'..' text, or a command substitution inside double quotes. Third blind review of PR 246:
+    a regex that paired quote characters hid unquoted globs behind echo \\" ...; echo \\"."""
+    out = []
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            i += 2
+            out.append(" ")
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            i = j + 1
+            out.append(" ")
+        elif c == '"':
+            i += 1
+            while True:
+                if i >= n:
+                    return None
+                if cmd[i] == "\\":
+                    i += 2
+                elif cmd[i] == '"':
+                    i += 1
+                    break
+                elif cmd[i] == "`" or cmd.startswith("$(", i):
+                    return None
+                else:
+                    i += 1
+            out.append(" ")
+        elif c == "$" and cmd.startswith("$'", i):
+            return None
+        elif c == "#" and (not out or re.match(r"[\s;|&()<>]", out[-1][-1:] or " ")):
+            return None
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def _kernel_lifts_mail_rule(cmd):
@@ -7890,15 +7933,22 @@ def _kernel_lifts_mail_rule(cmd):
         if re.search(r"afa|gmail|\.config", rest, re.I) or _names_mail_folder_raw(rest):
             return False
         # an unquoted word that mixes a glob character with a / can match the folder without naming it (cd /; cat home/*/.c*/a*/g*/t*)
-        bare = re.sub(r"\$\{[^}]*\}", "v", re.sub(r"'[^']*'|\"[^\"]*\"", " ", cmd))  # quoted text and ${var...} are not globs
+        bare = _unquoted_text_or_none(cmd)  # read the way bash reads quotes, backslashes and comments; None when it cannot be read with certainty
+        if bare is None:
+            return False
+        bare = re.sub(r"\$\{[^}]*\}", "v", bare)  # ${var...} is not a glob
         # (also one cd at a time: cd .c?nfig; cd a?a; cd g*), so any unquoted glob or brace character at all means no lift
         if re.search(r"[*?\[{]", bare):
+            return False
+        # a ~ or $HOME word is the folder only while HOME is untouched: a variable assigned by a built name (printf -v H${x}OME ...) never spells HOME in the text
+        if re.search(r"~|\$\{?HOME", cmd) and _home_may_change(cmd):
             return False
         # the folder moves when HOME is assigned (HOME=/srv/x; cat ~/...): gmail_norm already wrote every read of $HOME out, so a HOME left over is something else
         if re.search(r"(?<![\w$])HOME(?!\w)", norm):
             return False
         # a .. segment in the raw text: the folded spelling above is lexical, a symlink in the path would still lead elsewhere
-        if re.search(r"(?:^|[/\s'\"=:])\.\.(?:[/\s'\";|&)]|$)", cmd):
+        unfolded = re.sub(r"[\"'\\]", "", cmd)  # quotes and backslashes out, nothing folded: ".'.'/x" is ../x
+        if re.search(r"(?:^|[/\s=:])\.\.(?:[/\s;|&)]|$)", unfolded):
             return False
         locked = False
         for p in cands:
