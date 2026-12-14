@@ -117,6 +117,10 @@ class SweepBase(unittest.TestCase):
         self.processed.write_text("", encoding="utf-8")
         self.sweep_dir = self.dir / "sweep"
         self.files_saved = self.dir / "note-files-saved.txt"  # never the real record under ~/.claude/state
+        self.meta_cache = self.dir / "draft-meta-cache.json"  # never the real cache under ~/.claude/state
+        q = mock.patch.object(nc, "DRAFT_META_CACHE", str(self.meta_cache))  # for the tests that call nc.sweep themselves
+        q.start()
+        self.addCleanup(q.stop)
         self.log = nc.Logger(str(self.dir / "log.txt"))
         self.fake = FakeFolder()
         p = mock.patch.object(g, "api", self.fake)
@@ -125,11 +129,11 @@ class SweepBase(unittest.TestCase):
 
     mine = {"NX-01", "CC"}
 
-    def run_sweep(self, apply=False):
+    def run_sweep(self, apply=False, now=NOW):
         out = io.StringIO()
         with redirect_stdout(out):
-            res = nc.sweep(str(self.processed), self.log, apply=apply, now=NOW, sweep_dir=str(self.sweep_dir), out=out,
-                           mine=self.mine, files_saved_path=str(self.files_saved))
+            res = nc.sweep(str(self.processed), self.log, apply=apply, now=now, sweep_dir=str(self.sweep_dir), out=out,
+                           mine=self.mine, files_saved_path=str(self.files_saved), meta_cache_path=str(self.meta_cache))
         return res, out.getvalue()
 
     def mark(self, *ids):
@@ -870,6 +874,79 @@ class FilesGate(SweepBase):
         self.run_sweep(apply=True)
         # only notes the sweep was about to delete get the extra full read: here just the one metadata read
         self.assertEqual(self.fake.calls.count(("GET", "/drafts/r-1")), 1)
+
+
+class MetaCache(SweepBase):
+    """Issue 220: a sweep reads a draft's metadata once, not on every run, while the draft is unchanged."""
+
+    def reads(self, did):
+        return self.fake.calls.count(("GET", f"/drafts/{did}"))
+
+    def test_an_unchanged_draft_is_not_read_again(self):
+        for did in ("d1", "d2", "d3"):
+            self.fake.add(did, "[MUSE>CC] note " + did, 5)
+        self.run_sweep()
+        self.assertEqual([self.reads(d) for d in ("d1", "d2", "d3")], [1, 1, 1])
+        self.run_sweep()
+        self.assertEqual([self.reads(d) for d in ("d1", "d2", "d3")], [1, 1, 1], "second run must serve all three from the saved copy")
+
+    def test_the_answer_is_the_same_from_the_cache(self):
+        self.fake.add("d1", "[MUSE>CC] note one", 5)
+        self.fake.add("d2", "plain draft of his", 5)
+        self.mark("d1")
+        first, _ = self.run_sweep()
+        second, _ = self.run_sweep()
+        self.assertEqual(first, second)
+
+    def test_an_edited_draft_is_read_again(self):
+        self.fake.add("d1", "[MUSE>CC] first words", 5)
+        self.fake.add("d2", "[MUSE>CC] other note", 5)
+        self.run_sweep()
+        self.fake.drafts["d1"].update(mid="m-d1-v2", subject="[MUSE>CC] second words")
+        self.run_sweep()
+        self.assertEqual((self.reads("d1"), self.reads("d2")), (2, 1))
+        saved = json.loads(self.meta_cache.read_text(encoding="utf-8"))
+        self.assertEqual(saved["d1"]["rec"]["subject"], "[MUSE>CC] second words")
+        self.assertEqual(saved["d1"]["message_id"], "m-d1-v2")
+
+    def test_a_copy_older_than_the_limit_is_read_again(self):
+        self.fake.add("d1", "[MUSE>CC] note", 5)
+        self.run_sweep()
+        self.run_sweep(now=NOW + nc.DRAFT_META_TTL - 1)
+        self.assertEqual(self.reads("d1"), 1)
+        self.run_sweep(now=NOW + nc.DRAFT_META_TTL + 1)
+        self.assertEqual(self.reads("d1"), 2)
+
+    def test_a_deleted_draft_leaves_the_cache(self):
+        self.fake.add("d1", "[MUSE>CC] note", 5)
+        self.fake.add("d2", "[MUSE>CC] other", 5)
+        self.run_sweep()
+        del self.fake.drafts["d2"]
+        self.run_sweep()
+        self.assertEqual(sorted(json.loads(self.meta_cache.read_text(encoding="utf-8"))), ["d1"])
+
+    def test_the_cache_file_is_owner_only(self):
+        self.fake.add("d1", "[MUSE>CC] note", 5)
+        self.run_sweep()
+        self.assertEqual(self.meta_cache.stat().st_mode & 0o777, 0o600)
+
+    def test_a_broken_cache_file_costs_one_full_read_and_no_error(self):
+        self.fake.add("d1", "[MUSE>CC] note", 5)
+        self.meta_cache.write_text("{not json", encoding="utf-8")
+        self.run_sweep()
+        self.assertEqual(self.reads("d1"), 1)
+        json.loads(self.meta_cache.read_text(encoding="utf-8"))  # rewritten whole
+
+    def test_a_label_the_sweep_gave_is_saved_with_the_copy(self):
+        self.fake.add("d1", "[MUSE>CC] fresh", 1.0)       # too young to delete, so it stays and gets the labels
+        self.mark("d1")
+        self.run_sweep(apply=True)
+        self.assertEqual(self.fake.labelled, [("m-d1", ("Label_31", "Label_32"))])
+        saved = json.loads(self.meta_cache.read_text(encoding="utf-8"))
+        self.assertIn(nc.LABEL_CC_PROCESSED, saved["d1"]["rec"]["labels"])
+        # the next run serves the saved copy, sees the label and does not label it a second time
+        self.run_sweep(apply=True)
+        self.assertEqual(len(self.fake.labelled), 1)
 
 
 class FilesSavedRecord(unittest.TestCase):
