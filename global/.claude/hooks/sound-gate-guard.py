@@ -240,7 +240,7 @@ def mask_messages(command):
 INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 # Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
 RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
-                    r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
+                    r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk|make|ninja|just|rake|npm|npx|deno|bun)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
 
 
 def blank_inert_text(masked):
@@ -269,7 +269,75 @@ def blank_inert_text(masked):
     return "".join(out)
 
 
+HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\([A-Za-z_]\w*)|([A-Za-z_]\w*))(?=[\s;|&<>()]|$)")
+# The commands whose heredoc is only text: cat and tee (a file written), git commit and tag (a message), gh issue, pr and release comment, create or edit, lane.sh --send.
+TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
+
+
+def without_data_heredocs(command):
+    """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
+    only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that quoted the merge command was read as a merge. Allowlist, fail closed:
+    the body is cut only when the command that holds the marker is a text sink (TEXT_SINK), the delimiter is one plain word or one quoted string, the body is
+    quoted or does not expand ($, a backtick, a backslash), the line has no quote that fails to close, no # and no (( , the `<<` is not after a backslash or inside
+    quotes, the terminator line exists, a file the heredoc writes is not named again anywhere else in the command (cat > f <<'EOF' ... then bash f), and nothing
+    outside the bodies is a runner (sh, bash, python, eval, xargs, a substitution...). Lines outside the bodies, the marker line and the terminator are kept, so
+    a redirect on the marker line (cat > state/sound-yes/x <<'EOF') is still read. A script written now and run by a later call is the documented limit."""
+    if "<<" not in command:
+        return command
+    lines = command.split("\n")
+    kept, cut, i, written, marker_text, safe = [], False, 0, [], [], set()
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        if "<<" not in line:
+            continue
+        blanked = QUOTED.sub(lambda m: "Q" * len(m.group(0)), line)
+        # a `<<` still there after the quoted strings are blanked is outside quotes; the delimiter is read from the real line (same positions)
+        starts = [p.start() for p in re.finditer(r"(?<!<)<<(?!<)", blanked)]
+        marks = [HEREDOC_MARK.match(line, p) for p in starts]
+        uncertain = ("'" in blanked or '"' in blanked or "#" in blanked or "((" in blanked or not marks or any(m is None for m in marks)
+                     or "\\" in blanked)  # a backslash anywhere on the line: an escape, or a line continuation that joins the next line (security review of 239)
+        # strict line shape (fourth security review of 239): the whole line is one text sink, or a chain of them joined by &&, each with exactly one marker and no
+        # separator, pipe, group, brace or backtick: cat <<'A' | sh, cat <<'A' && bash f and x; cat <<'A' are all left whole
+        parts = blanked.split("&&")
+        if not uncertain and not all(TEXT_SINK.match(pt) and len(re.findall(r"(?<!<)<<(?!<)", pt)) == 1 and not re.search(r"[;|&(){}`]", pt) for pt in parts):
+            uncertain = True
+        if uncertain:
+            return command  # a heredoc we cannot read has a body we cannot skip: a marker inside it could be cut though the outer command runs it (fifth security review of 239)
+        li = len(kept) - 1
+        for n, m in enumerate(marks):
+            a, b = segment(blanked, starts[n])
+            delim = next(g for g in m.groups()[1:] if g is not None)
+            quoted = m.group(2) is not None or m.group(3) is not None or m.group(4) is not None
+            j = i
+            while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
+                j += 1
+            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
+                kept.extend(lines[i:j + 1])
+            else:
+                kept.append(lines[j])
+                safe.update((li, len(kept) - 1))  # kept lines are tracked by position, never by their text
+                cut = True
+                marker_text.append(line)
+                written += re.findall(r">>?[ \t]*([^\s;|&<>()]+)", blanked[a:b]) + re.findall(r"(?<![\w-])tee[ \t]+(?:-\S+[ \t]+)*([^\s;|&<>()-][^\s;|&<>()]*)", blanked[a:b])
+            i = j + 1
+    if not cut:
+        return command
+    rest = "\n".join(kept)
+    here = "\n".join(marker_text)
+    if any(t != "/dev/null" and rest.count(t) > here.count(t) for t in written):
+        return command
+    # a command that writes a file with a heredoc is cut only when it is nothing else: any other line (a later command, a body that stayed) could run the file
+    if any(t != "/dev/null" for t in written) and any(k not in safe for k in range(len(kept))):
+        return command
+    if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
+        return command
+    return rest
+
+
 def check_merges(command, cwd):
+    command = without_data_heredocs(command)
     masked = mask_messages(command)
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
     todo = []
@@ -339,6 +407,7 @@ def check_publish(command, cwd):
 
 
 def check_yes_writes(tool, tool_input, command):
+    command = without_data_heredocs(command) if tool == "Bash" else command
     if tool != "Bash":
         path = tool_input.get("file_path") or tool_input.get("path") or ""
         if isinstance(path, str) and YES_FOLDER.search(expand(path)):

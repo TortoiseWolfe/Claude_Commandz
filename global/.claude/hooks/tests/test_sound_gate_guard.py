@@ -275,6 +275,18 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
+    def test_a_text_heredoc_that_only_mentions_the_merge_passes_and_one_that_can_run_it_does_not(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        for cmd in ("cat > /tmp/made-up-note.md <<'EOF'\nrun gh pr merge 7 -R %s after the yes\nEOF" % STAGE,
+                    "gh issue comment 3 -R made-up/repo -F - <<'EOF'\nthen gh pr merge 7 -R %s\nEOF" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        for cmd in ("bash <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE, "cat <<'EOF' | sh\ngh pr merge 7 -R %s\nEOF" % STAGE,
+                    "cat <<EOF\n$(gh pr merge 7 -R %s)\nEOF" % STAGE, "cat <<'EOF' > /tmp/made-up-note.md\nnote\nEOF\ngh pr merge 7 -R %s" % STAGE,
+                    "cat <<'EOF'\ngh pr merge 7 -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
     def test_a_merge_that_changes_its_host_through_the_environment_is_refused(self):
         self.set_pr(files=("README.md",), gate=None)
         self.blocked(self.run_hook("GH_HOST=example.test gh pr merge 7 -R a/b"))
@@ -395,6 +407,55 @@ class TheYesFolder(Base):
         for cmd in ("echo '{}' > ~/.claude/state/sound-yes/o--r/%s.json" % HEAD, "rm -rf ~/.claude/state/sound-yes",
                     "cp x.json ~/.claude/state/sound-yes/o--r/", "sed -i s/no/yes/ ~/.claude/state/sound-yes/o--r/a.json",
                     "SOUND_YES_DIR=/tmp/y python3 -c 'print(1)'", "cat y > ~/.claude/state/sound-yes/o--r/a.json"):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_a_text_heredoc_that_only_names_the_folder_passes(self):
+        # 13 Dec 2026: a hand-off note written with a quoted heredoc was refused because its body named the folder
+        for cmd in ("cat > /tmp/made-up-note.md <<'EOF'\nthe record lives in ~/.claude/state/sound-yes and only the hub writes it\nEOF",
+                    "cat > /tmp/made-up-note.md <<\"EOF\"\nrm -rf ~/.claude/state/sound-yes would be refused\nEOF",
+                    "cat > /tmp/made-up-note.md <<-'EOF'\n\tcp x ~/.claude/state/sound-yes/o--r/\n\tEOF",
+                    "cat > /tmp/made-up-note.md <<EOF\nplain text about state/sound-yes, no expansion\nEOF",
+                    "git commit -F - <<'EOF'\nthe guard reads state/sound-yes\nEOF",
+                    "tee /tmp/made-up-note.md <<'EOF'\nnotes on ~/.claude/state/sound-yes\nEOF",
+                    "cat > /tmp/a.md <<'A' && cat > /tmp/b.md <<'B'\nstate/sound-yes one\nA\nstate/sound-yes two\nB"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_heredoc_that_can_write_or_run_still_counts(self):
+        for cmd in ("cat > ~/.claude/state/sound-yes/o--r/a.json <<'EOF'\n{}\nEOF",  # the redirect is on the marker line
+                    "python3 - <<'EOF'\nopen('/home/x/.claude/state/sound-yes/a.json', 'w')\nEOF",
+                    "bash <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat <<'EOF' | sh\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\nbash /tmp/made-up.sh",
+                    "cat <<EOF\n$(cp x ~/.claude/state/sound-yes/y)\nEOF",  # an unquoted delimiter expands its body
+                    "cat <<EOF\n`rm -rf ~/.claude/state/sound-yes`\nEOF",
+                    "echo '<<EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",  # the marker is inside quotes: not a heredoc
+                    "cat <<'EOF'\nrm ~/.claude/state/sound-yes/a",  # no terminator: nothing is cut
+                    # security review of 239: a delimiter that is not one plain word, a comment, an escape, a program that is not a text sink, a file written then run
+                    "cat <<'EOF'x\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "cat <<E\"O\"F\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "echo hi # cat <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "echo \\<<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "echo $(( 1 << 2 )); cat <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "./made-up-tool <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\nchmod +x /tmp/made-up.sh && /tmp/made-up.sh",
+                    "tee /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n/tmp/made-up.sh",
+                    # third security review of 239: the sink must end the line, a continuation or escape makes the line uncertain, a written file must not be followed by anything
+                    "cat <<'EOF' | ./made-up-runner\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat <<'EOF' && /tmp/made-up-script\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat <<'EOF' \\\n| ./made-up-runner\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n./made-up-runner < /tmp/made-up.sh",
+                    # fourth security review of 239: lines are tracked by position, and the marker line must be a strict chain of text sinks
+                    "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\nEOF\nmake -f /tmp/made-up.sh",
+                    "echo hi; cat <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "(cat <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n) | ./made-up-runner",
+                    "{ cat; } <<'EOF' | ./made-up-runner\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    # fifth security review of 239: a line whose heredoc cannot be read leaves the whole command uncut, so a text heredoc inside its body is not cut either
+                    "bash <<'A' | cat\ncat <<'B'\nB\ncp x ~/.claude/state/sound-yes/\nA",
+                    "echo hi # <<'A'\ncat <<'B'\nB\ncp x ~/.claude/state/sound-yes/\nA",
+                    "./made-up-tool <<'A'\ncat <<'B'\nB\nrm -rf ~/.claude/state/sound-yes\nA",  # a marker inside a body that is kept does not start a cut
+                    "cat <<'EOF' > /tmp/made-up-note.md\ntext\nEOF\nrm -rf ~/.claude/state/sound-yes"):  # a command after the body
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
