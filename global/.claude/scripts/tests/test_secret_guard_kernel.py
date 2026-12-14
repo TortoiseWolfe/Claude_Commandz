@@ -150,6 +150,9 @@ class FolderLockedByTheKernel(Home):
                   "cat ~/.config/afa/gmail/.'.'/gmail/token.json", "v=HOME; printf -v $v /srv/made-up; cat ~/.config/afa/gmail/token.json",
                   "declare HOME=/srv/made-up; cat ~/.config/afa/gmail/token.json", "read HOME <<< /srv/made-up; cat ~/.config/afa/gmail/token.json",
                   "printf -v H${x}OME /srv/made-up; cat ~/.config/afa/gmail/token.json", "export H${x}OME=/srv/made-up; cat ~/.config/afa/gmail/token.json",
+                  "cd ${x:-/srv/made-up}; cd ${x:-.c?nfig}; cd ${x:-a?a}; cd ${x:-g*}; cat ${x:-t*}; cat ~/.config/afa/gmail/token.json",
+                  "cat <<E\ndon't\nE\ncd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*\ncat <<E\nit's\nE\ncat ~/.config/afa/gmail/token.json",
+                  "cat <<E\nit's\nE\ncd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*; echo '\ncat ~/.config/afa/gmail/token.json",
                   # a backslash-quote or a comment quote must not hide an unquoted glob walk between them
                   "echo \\\"; cd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*; echo \\\"; cat ~/.config/afa/gmail/token.json",
                   "# don't\ncd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*\n# it's\ncat ~/.config/afa/gmail/token.json"):

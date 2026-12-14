@@ -7885,6 +7885,11 @@ def _unquoted_text_or_none(cmd):
             out.append(" ")
         elif c == "$" and cmd.startswith("$'", i):
             return None
+        elif c == "<" and cmd.startswith("<<<", i):
+            out.append("   ")  # a here-string is one ordinary word
+            i += 3
+        elif c == "<" and cmd.startswith("<<", i):
+            return None  # a here-document body is text, not shell: a quote inside it would pair with a real one and hide code between them
         elif c == "#" and (not out or re.match(r"[\s;|&()<>]", out[-1][-1:] or " ")):
             return None
         else:
@@ -7936,7 +7941,9 @@ def _kernel_lifts_mail_rule(cmd):
         bare = _unquoted_text_or_none(cmd)  # read the way bash reads quotes, backslashes and comments; None when it cannot be read with certainty
         if bare is None:
             return False
-        bare = re.sub(r"\$\{[^}]*\}", "v", bare)  # ${var...} is not a glob
+        if re.search(r"\$\{[^}]*[*?\[{]", bare):
+            return False  # the default word of ${x:-g*} is globbed when unquoted
+        bare = re.sub(r"\$\{[^}]*\}", "v", bare)  # ${var...} with no glob character inside is not a glob
         # (also one cd at a time: cd .c?nfig; cd a?a; cd g*), so any unquoted glob or brace character at all means no lift
         if re.search(r"[*?\[{]", bare):
             return False
