@@ -26,6 +26,7 @@ class FakeSystem:
         self.log = []
         self.token_seen = []
         self.meta = {}
+        self.agent_owned = []  # what `find -user afa-agent` finds under the owner's repos
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
@@ -83,6 +84,8 @@ class FakeSystem:
         if c == "chmod":
             self.meta[argv[2]] = (self.meta.get(argv[2], ("owner", ""))[0], "2775")
             return 0, ""
+        if c == "find":
+            return 0, "\n".join(self.agent_owned)
         if c in ("chown", "loginctl", "systemd-tmpfiles", "groupdel", "userdel", "gpasswd", "rm", "rmdir"):
             return 0, ""
         if c == "grep":
@@ -133,7 +136,7 @@ class FakeSystem:
         return 0, ""
 
     def mutating(self):
-        read = ("getent", "id", "getfacl", "grep", "stat")
+        read = ("getent", "id", "getfacl", "grep", "stat", "find")
         return [c for c in self.log if c[0] not in read]
 
 
@@ -327,6 +330,22 @@ class Apply(Base):
         first_strip = next(i for i, c in enumerate(self.sys.log) if c[0] == "setfacl" and "-x" in c and c[-1] == repos)
         deny = next(i for i, c in enumerate(self.sys.log) if c[0] == "setfacl" and c[-1] == repos and "u:afa-agent:---" in c)
         self.assertLess(first_strip, deny)
+
+    def test_files_the_agent_wrote_under_the_owners_repos_are_named_for_review(self):
+        # security review of 224: stripping the grant does not undo what the agent already planted (a clone's hook or config runs as the owner)
+        repos = os.path.join(self.home, "repos")
+        hook = os.path.join(repos, "proj", ".git", "hooks", "pre-commit")
+        self.sys.agent_owned = [os.path.join(repos, "proj", "a.txt"), hook, os.path.join(repos, "proj", ".git", "config")]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        text = "\n".join(lines)
+        self.assertIn("WARNING: 3 file(s) under %s belong to afa-agent" % repos, text)
+        self.assertIn(hook, text)
+        self.assertNotIn("a.txt", text)  # hooks and config come first when there are any
+
+    def test_no_warning_when_the_agent_owns_nothing_under_the_owners_repos(self):
+        rc, lines = self.apply()
+        self.assertNotIn("WARNING", "\n".join(lines))
 
     def test_a_clean_repos_gets_no_strip(self):
         rc, lines = self.apply()

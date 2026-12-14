@@ -481,6 +481,24 @@ def write_undo(bk, ctx, steps, state):
     return path
 
 
+def agent_made_under_repos(ctx):
+    """-> warning lines (empty when none): files under the owner's ~/repos that the agent owns, left by an earlier install that let it write there.
+    Stripping its grant does not make what it wrote trustworthy: a hook or config the agent planted in a clone runs as the owner. Read-only, never changes a file."""
+    old = ctx.p("repos")
+    if not os.path.isdir(old):
+        return []
+    rc, out = ctx.run(["find", "-P", old, "-user", ctx.a.user, "-print"])
+    mine = [x for x in out.splitlines() if x.strip()]
+    if rc != 0 or not mine:
+        return []
+    risky = [x for x in mine if "/.git/hooks/" in x or x.endswith("/.git/config") or x.endswith("/.gitmodules")]
+    lines = ["WARNING: %d file(s) under %s belong to %s (written while an earlier install let it write there). Review them before running git in those clones:" % (len(mine), old, ctx.a.user)]
+    lines += ["  " + x for x in (risky or mine)[:20]]
+    if len(risky or mine) > 20:
+        lines.append("  ... and %d more (find -P %s -user %s)" % (len(risky or mine) - 20, old, ctx.a.user))
+    return lines
+
+
 def say(text):
     print(text, flush=True)
 
@@ -510,6 +528,8 @@ def apply(ctx, steps, state):
         say("AGENT ACCOUNT FAILED %s after undoing itself%s" % (str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__, "" if rc == 0 else " (undo.sh exit %d)" % rc))
         return 1
     say("AGENT ACCOUNT OK %d/%d proved; undo: sudo bash %s" % (ok, n, undo))
+    for line in agent_made_under_repos(ctx):
+        say(line)
     say("Once, as %s: run `claude login` (a person's step; it opens a browser sign-in)" % ctx.a.user)
     return 0
 
