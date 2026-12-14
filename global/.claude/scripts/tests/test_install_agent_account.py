@@ -1,0 +1,481 @@
+"""Tests for install_agent_account.py against a fake system: users, groups and ACLs held in memory, files under a temporary folder. Made-up names only.
+The real kernel's answers (can the agent read ~/.ssh) are proved in Docker by run_agent_account_docker.sh."""
+import contextlib
+import io
+import os
+import pwd
+import shlex
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import install_agent_account as iaa  # noqa: E402
+
+ME = pwd.getpwuid(os.getuid()).pw_name
+
+
+class FakeSystem:
+    """Answers the commands the installer runs, and records every one. A command it does not know fails the test."""
+
+    def __init__(self, tmp, with_docker_group=False):
+        self.tmp = tmp
+        self.groups = {"sudo": [], "docker": []}
+        self.users = {}
+        self.acls = {}       # path -> list of entries; a default entry starts with "default:"
+        self.log = []
+        self.token_seen = []
+        self.meta = {}
+        self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
+        self.fail = None     # a command prefix that returns 1
+        if with_docker_group:
+            self.groups["docker"].append("afa-agent")
+
+    def __call__(self, argv, data=None):
+        self.log.append(list(argv))
+        if data is not None:
+            self.token_seen.append(data.decode())
+        if self.fail and argv[: len(self.fail)] == self.fail:
+            return 1, ""
+        c = argv[0]
+        if c == "getent":
+            if argv[1] == "group":
+                return (0, "%s:x:%d:" % (argv[2], 5000 + len(argv[2]))) if argv[2] in self.groups else (2, "")
+            return (0, "%s:x:1:1::/h:/bin/bash" % argv[2]) if argv[2] in self.users else (2, "")
+        if c == "id":
+            u = argv[2]
+            if u not in self.users and u != ME:
+                return 1, ""
+            return 0, " ".join(g for g, m in self.groups.items() if u in m)
+        if c == "groupadd":
+            self.groups[argv[1]] = []
+            return 0, ""
+        if c == "useradd":
+            name = argv[-1]
+            self.users[name] = argv[argv.index("-d") + 1]
+            os.makedirs(self.users[name], exist_ok=True)
+            self.groups.setdefault(argv[argv.index("-g") + 1], []).append(name)
+            return 0, ""
+        if c == "usermod" and argv[1] == "-aG":
+            self.groups[argv[2]].append(argv[3])
+            return 0, ""
+        if c == "usermod":
+            return 0, ""
+        if c == "setfacl":
+            return self.setfacl(argv[1:])
+        if c == "getfacl":
+            return (0, "\n".join(self.acls[argv[2]]) + "\n") if argv[2] in self.acls else (1, "")
+        if c == "install":
+            return self.install(argv[1:], data)
+        if c == "ln":
+            os.symlink(argv[2], argv[3]) if not os.path.lexists(argv[3]) else None
+            return 0, ""
+        if c == "stat":
+            g, m = self.meta.get(argv[3], ("owner", "0755"))
+            return 0, "%s %s\n" % (g, m)
+        if c == "chgrp":
+            self.meta[argv[2]] = (argv[1], self.meta.get(argv[2], ("", "0755"))[1])
+            return 0, ""
+        if c == "chmod":
+            self.meta[argv[2]] = (self.meta.get(argv[2], ("owner", ""))[0], "2775")
+            return 0, ""
+        if c in ("chown", "loginctl", "systemd-tmpfiles", "groupdel", "userdel", "gpasswd", "rm", "rmdir"):
+            return 0, ""
+        if c == "grep":
+            return 1, ""
+        if c == "runuser":
+            verb = argv[argv.index("--") + 1:]
+            if verb[0] == "test":
+                return (0 if self.agent_can.get((verb[1], verb[2]), False) else 1), ""
+            if verb[0] in ("mkdir", "rmdir"):
+                return (0 if self.agent_can.get(("write", os.path.dirname(verb[1])), False) else 1), ""
+            return 0, ""
+        raise AssertionError("the installer ran an unknown command: %r" % argv)
+
+    def setfacl(self, a):
+        recursive = "-R" in a
+        default = "-d" in a
+        remove = "-x" in a
+        spec, path = a[-2], a[-1]
+        entries = self.acls.setdefault(path, [])
+        for item in spec.split(","):
+            if remove:
+                entries[:] = [e for e in entries if not e.startswith(("default:" if default else "") + "user:" + item.split(":")[-1])] \
+                    if item.startswith("u:") is False else [e for e in entries if e.split(":")[1] != item.split(":")[1]]
+                continue
+            who, perms = item.split(":")[1], item.split(":")[2].lower().replace("-", "")
+            entries.append(("default:" if default else "") + "user:%s:%s" % (who, perms))
+        return 0, ""
+
+    def install(self, a, data):
+        paths = [x for x in a if not x.startswith("-")]
+        flags = [a[i - 1] for i, x in enumerate(a) if not x.startswith("-") and i and a[i - 1] in ("-m", "-o", "-g")]
+        path = a[-1]
+        if "-d" in a:
+            os.makedirs(path, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data or b"")
+        return 0, ""
+
+    def mutating(self):
+        read = ("getent", "id", "getfacl", "grep", "stat")
+        return [c for c in self.log if c[0] not in read]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = self._t.name
+        self.home = os.path.join(self.tmp, "owner")
+        for rel in ("repos", ".claude/state/lanes", ".claude/scripts", ".claude/hooks", ".claude/commands", ".claude/skills", ".claude/agents", ".ssh",
+                    ".config/gh", "backups"):
+            os.makedirs(os.path.join(self.home, rel))
+        with open(os.path.join(self.home, ".claude", "settings.json"), "w") as fh:
+            fh.write("{}")
+        self.sys = FakeSystem(self.tmp)
+        for path in [self.home, os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude/state")]:
+            self.sys.acls[path] = ["user::rwx"]
+        for rel in ("repos", ".claude/state/lanes", ".claude/scripts", ".claude/hooks", ".claude/commands", ".claude/skills", ".claude/agents"):
+            self.sys.acls[os.path.join(self.home, rel)] = ["user::rwx"]
+        self.agent_home = os.path.join(self.tmp, "home", "afa-agent")
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def argv(self, *extra):
+        return ["--owner", ME, "--owner-home", self.home, "--agent-home", self.agent_home, "--backup-root", os.path.join(self.tmp, "bk"),
+                "--spool-dir", os.path.join(self.tmp, "spool"), "--run-dir", os.path.join(self.tmp, "run"), "--etc-dir", os.path.join(self.tmp, "etc"),
+                "--subuid-file", os.path.join(self.tmp, "subuid"), "--no-docker", "--no-run-dir", "--no-undo-on-failure"] + list(extra)
+
+    def main(self, *extra, euid=0):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(self.argv(*extra), runner=self.sys, geteuid=lambda: euid)
+        return rc, buf.getvalue().splitlines()
+
+    def allow_proof(self, ok=True):
+        """What the fake kernel tells the agent: nothing private readable or protected writable, repos writable (or the reverse)."""
+        for rel in iaa.NEVER:
+            self.sys.agent_can[("-r", os.path.join(self.home, rel))] = not ok
+        for rel in iaa.PROTECTED:
+            self.sys.agent_can[("-w", os.path.join(self.home, rel))] = not ok
+        self.sys.agent_can[("write", os.path.join(self.home, "repos"))] = ok
+
+
+class CheckOnly(Base):
+    def test_the_default_changes_nothing_and_says_ready(self):
+        rc, lines = self.main()
+        self.assertEqual((rc, lines[-1]), (0, "AGENT ACCOUNT ready"))
+        self.assertEqual(self.sys.mutating(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "bk")))
+
+    def test_every_step_is_listed_in_order(self):
+        _, lines = self.main()
+        names = [x.split(":")[0].strip() for x in lines[:-1]]
+        self.assertEqual(names[0], "group afa-work")
+        self.assertIn("account afa-agent (no sudo, no docker group)", names)
+        self.assertLess(names.index("group afa-work"), names.index("account afa-agent (no sudo, no docker group)"))
+
+    def test_apply_needs_root(self):
+        rc, lines = self.main("--apply", euid=1000)
+        self.assertEqual(rc, 1)
+        self.assertIn("needs root", lines[-1])
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_the_owner_cannot_be_the_agent_or_root(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(self.argv() + ["--user", ME], runner=self.sys)
+        self.assertEqual(rc, 1)
+        self.assertIn("other than the agent", buf.getvalue())
+
+    def test_an_agent_already_in_the_docker_group_is_a_problem(self):
+        self.sys = FakeSystem(self.tmp, with_docker_group=True)
+        self.sys.users["afa-agent"] = self.agent_home
+        rc, lines = self.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("already in the group docker", lines[-1])
+
+
+class Apply(Base):
+    def apply(self, *extra):
+        self.allow_proof(True)
+        return self.main("--apply", *extra)
+
+    def test_apply_creates_in_order_and_proves(self):
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertRegex(lines[-2], r"^AGENT ACCOUNT OK \d+/\d+ proved; undo: sudo bash .*undo\.sh$")
+        cmds = [c[0] for c in self.sys.mutating()]
+        self.assertLess(cmds.index("groupadd"), cmds.index("useradd"))
+        self.assertLess(cmds.index("useradd"), cmds.index("setfacl"))
+        self.assertEqual(self.sys.log.count(["groupadd", "afa-work"]), 1)
+
+    def test_the_agent_is_never_given_sudo_or_docker(self):
+        self.apply()
+        for c in self.sys.log:
+            if c[0] in ("useradd", "usermod"):
+                self.assertFalse(set(c) & set(iaa.FORBIDDEN_GROUPS), c)
+                if c[0] == "usermod" and "-aG" in c:
+                    self.assertNotIn("afa-agent", c, c)   # the agent is never the one added to a group by usermod
+
+    def test_no_acl_is_ever_written_on_the_never_list(self):
+        self.apply()
+        never = [os.path.join(self.home, n) for n in iaa.NEVER]
+        denied = []
+        for c in self.sys.log:
+            if c[0] == "setfacl":
+                for n in never:
+                    if c[-1] == n or c[-1].startswith(n + os.sep):
+                        # the only entry allowed there is the explicit deny, never a grant, never recursive
+                        self.assertEqual(c[:-1], ["setfacl", "-m", "u:afa-agent:---"], c)
+                        self.assertEqual(c[-1], n, c)
+                        denied.append(n)
+        existing = [n for n in never if os.path.lexists(n)]
+        self.assertTrue(existing)
+        self.assertEqual(sorted(denied), sorted(existing))
+        for n in existing:
+            self.assertEqual([e for e in self.sys.acls[n] if e.startswith("user:afa-agent")], ["user:afa-agent:"], n)
+        # and the owner's home itself gets x only
+        self.assertIn("user:afa-agent:x", self.sys.acls[self.home])
+
+    def test_other_files_in_claude_and_state_are_denied_and_new_ones_inherit_it(self):
+        inbox = os.path.join(self.home, ".claude", "state", "hub-inbox.md")
+        history = os.path.join(self.home, ".claude", "history.jsonl")
+        gitconfig = os.path.join(self.home, ".gitconfig")
+        for p in (inbox, history, gitconfig):
+            with open(p, "w") as fh:
+                fh.write("x")
+        self.apply()
+        for p in (inbox, history, gitconfig):
+            self.assertIn("user:afa-agent:", self.sys.acls[p], p)
+        self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, "repos")])
+        for d in (self.home, os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude", "state")):
+            self.assertIn("default:user:afa-agent:", self.sys.acls[d], d)
+        # a default ACL ignores the umask, so its entries are named and never give new files group or other access
+        defaults = [c for c in self.sys.log if c[0] == "setfacl" and "-d" in c and "-m" in c and "---" in c[-2]]
+        self.assertEqual(len(defaults), 3)
+        for c in defaults:
+            self.assertIn("o::---", c[-2])
+            self.assertIn("g::---", c[-2])
+        # what the agent is granted stays granted: the lanes folder and the read-only folders get no deny
+        self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, ".claude", "state", "lanes")])
+        self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, ".claude", "scripts")])
+
+    def test_scripts_and_hooks_are_read_only_for_the_agent(self):
+        self.apply()
+        for rel in iaa.OWNER_RO:
+            entries = self.sys.acls[os.path.join(self.home, rel)]
+            self.assertIn("user:afa-agent:rx", entries)
+            self.assertNotIn("user:afa-agent:rwx", entries)
+
+    def test_repos_and_lanes_have_default_entries_for_both_users(self):
+        self.apply()
+        for rel in iaa.OWNER_RW:
+            entries = self.sys.acls[os.path.join(self.home, rel)]
+            for who in ("afa-agent", ME):
+                self.assertIn("user:%s:rwx" % who, entries)
+                self.assertIn("default:user:%s:rwx" % who, entries)
+
+    def test_links_in_the_agents_claude_folder(self):
+        self.apply()
+        for n in iaa.LINKS:
+            link = os.path.join(self.agent_home, ".claude", n)
+            self.assertTrue(os.path.islink(link), n)
+            self.assertEqual(os.readlink(link), os.path.join(self.home, ".claude", n))
+
+    def test_a_real_file_where_a_link_belongs_is_refused_and_kept(self):
+        os.makedirs(os.path.join(self.agent_home, ".claude"))
+        keep = os.path.join(self.agent_home, ".claude", "hooks")
+        with open(keep, "w") as fh:
+            fh.write("mine")
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("is not a link", lines[-1])
+        self.assertEqual(open(keep).read(), "mine")
+
+    def test_the_spool_folder_and_the_tmpfiles_line(self):
+        self.apply()
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "spool")))
+        text = open(os.path.join(self.tmp, "etc", "tmpfiles.d", "afa-agent.conf")).read()
+        self.assertEqual(text, "d %s 2770 afa-agent afa-work -\n" % os.path.join(self.tmp, "run"))
+
+    def test_a_second_run_changes_nothing_and_says_installed(self):
+        self.apply()
+        self.sys.log.clear()
+        rc, lines = self.main()
+        self.assertEqual((rc, lines[-1]), (0, "AGENT ACCOUNT installed"), "\n".join(lines))
+        rc, lines = self.apply()
+        self.assertEqual((rc, lines[-1]), (0, "AGENT ACCOUNT installed; nothing to do"))
+        self.assertEqual(self.sys.mutating(), [])
+        self.assertEqual(len(os.listdir(os.path.join(self.tmp, "bk"))), 1, "no second backup folder for a run that changed nothing")
+
+    def test_a_symlinked_folder_in_the_agents_home_stops_the_install(self):
+        os.makedirs(self.agent_home, exist_ok=True)
+        os.symlink(self.tmp, os.path.join(self.agent_home, ".claude"))
+        self.sys.users["afa-agent"] = self.agent_home
+        rc, lines = self.apply()
+        self.assertNotEqual(rc, 0, "\n".join(lines))
+        self.assertIn("is a symlink", "\n".join(lines))
+        self.assertFalse([c for c in self.sys.log if c[0] in ("install", "ln") and os.path.join(self.agent_home, ".claude") in c[-1]])
+
+    def test_a_timeout_in_a_step_still_leaves_an_undo_and_undoes_only_this_runs_steps(self):
+        import subprocess
+        sysobj = self.sys
+        real_call = type(sysobj).__call__
+
+        class Boom(type(sysobj)):
+            def __call__(inner, argv, data=None):
+                if argv[0] == "setfacl" and "u:afa-agent:rwX,u:%s:rwX" % ME in argv:
+                    raise subprocess.TimeoutExpired(argv, 600)
+                return real_call(inner, argv, data)
+
+        sysobj.__class__ = Boom
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1, "\n".join(lines))
+        self.assertIn("FAILED", lines[-1])
+        undo = open(os.path.join(self.tmp, "bk", os.listdir(os.path.join(self.tmp, "bk"))[0], "undo.sh")).read()
+        self.assertIn("setfacl -x u:afa-agent", undo)
+        self.assertIn("userdel afa-agent", undo)
+
+    def test_a_failed_second_run_does_not_undo_what_the_first_run_installed(self):
+        self.apply()
+        self.sys.acls[os.path.join(self.home, "repos")] = ["user::rwx"]   # one thing is undone by hand, so the second run has one step to do
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        undo_files = sorted(os.listdir(os.path.join(self.tmp, "bk")))
+        self.assertEqual(len(undo_files), 2)
+        last = open(os.path.join(self.tmp, "bk", undo_files[-1], "undo.sh")).read()
+        self.assertIn(shlex.quote(os.path.join(self.home, "repos")), last)
+        self.assertNotIn("setfacl -x u:afa-agent %s " % shlex.quote(self.home), last, "the home's x entry came from the first run")
+        self.assertNotIn("userdel", last)
+
+    def test_a_failed_rerun_never_undoes_a_deny_while_the_grants_stay(self):
+        self.apply()
+        late = os.path.join(self.home, ".bash_history")
+        with open(late, "w") as fh:
+            fh.write("x")
+        real_call = type(self.sys).__call__
+
+        class Boom(type(self.sys)):
+            def __call__(inner, argv, data=None):
+                if argv[0] == "setfacl" and argv[-1] == late:
+                    return 1, ""
+                return real_call(inner, argv, data)
+
+        self.sys.__class__ = Boom
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1, "\n".join(lines))
+        undo = open(os.path.join(self.tmp, "bk", sorted(os.listdir(os.path.join(self.tmp, "bk")))[-1], "undo.sh")).read()
+        self.assertIn("# kept:", undo)
+        self.assertNotIn("setfacl -x u:afa-agent", undo)
+
+    def test_two_backups_in_the_same_second_get_different_folders(self):
+        import datetime as real_dt
+        import types
+        fixed = real_dt.datetime(2026, 12, 13, 12, 0, 0)
+        fake = types.SimpleNamespace(datetime=types.SimpleNamespace(now=lambda: fixed))
+        real = iaa.datetime
+        iaa.datetime = fake
+        try:
+            a = types.SimpleNamespace(backup_root=os.path.join(self.tmp, "bk"), user="afa-agent")
+            ctx = iaa.Ctx(a, self.sys, os.getuid(), os.getgid(), self.home)
+            one, two = iaa.write_backup(ctx, []), iaa.write_backup(ctx, [])
+        finally:
+            iaa.datetime = real
+        self.assertNotEqual(one, two)
+        self.assertTrue(os.path.isdir(one) and os.path.isdir(two))
+
+    def test_a_failed_proof_fails_the_install(self):
+        self.allow_proof(False)
+        self.sys.agent_can[("-r", os.path.join(self.home, ".ssh"))] = True
+        rc, lines = self.main("--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("AGENT ACCOUNT FAILED the agent can read %s" % os.path.join(self.home, ".ssh"), lines[-1])
+
+    def test_a_failed_command_stops_before_later_steps(self):
+        self.allow_proof(True)
+        self.sys.fail = ["useradd"]
+        rc, lines = self.main("--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED useradd", lines[-1])
+        self.assertNotIn("setfacl", [c[0] for c in self.sys.log])
+
+    def test_undo_sh_is_root_only_and_reverses_what_was_made(self):
+        self.apply()
+        bk = os.path.join(self.tmp, "bk")
+        (d,) = os.listdir(bk)
+        undo = os.path.join(bk, d, "undo.sh")
+        self.assertEqual(os.stat(os.path.join(bk, d)).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(undo).st_mode & 0o777, 0o700)
+        text = open(undo).read()
+        for want in ("setfacl -x u:afa-agent %s" % shlex.quote(self.home), "userdel afa-agent", "groupdel afa-work", "gpasswd -d %s afa-work" % ME):
+            self.assertIn(want, text)
+        self.assertLess(text.index("userdel"), text.index("groupdel"))
+        self.assertTrue(os.path.exists(os.path.join(bk, d, "acl-before.txt")))
+
+    def test_undo_keeps_a_group_and_user_it_did_not_make(self):
+        self.sys.groups["afa-work"] = []
+        self.sys.users["afa-agent"] = self.agent_home
+        os.makedirs(self.agent_home)
+        self.apply()
+        (d,) = os.listdir(os.path.join(self.tmp, "bk"))
+        text = open(os.path.join(self.tmp, "bk", d, "undo.sh")).read()
+        self.assertNotIn("userdel", text)
+        self.assertNotIn("groupdel", text)
+
+
+class Token(Base):
+    def test_the_token_goes_to_stdin_and_a_0600_file_never_to_a_command_line_or_the_screen(self):
+        tf = os.path.join(self.tmp, "tok")
+        with open(tf, "w") as fh:
+            fh.write("ghp_madeup1234567890\n")
+        self.allow_proof(True)
+        rc, lines = self.main("--apply", "--token-file", tf)
+        self.assertEqual(rc, 0, "\n".join(lines))
+        hosts = os.path.join(self.agent_home, ".config", "gh", "hosts.yml")
+        self.assertIn("ghp_madeup1234567890", open(hosts).read())
+        self.assertNotIn("ghp_madeup1234567890", "\n".join(lines))
+        for c in self.sys.log:
+            self.assertNotIn("ghp_madeup1234567890", " ".join(c))
+        install = [c for c in self.sys.log if c[0] == "install" and c[-1] == hosts][0]
+        self.assertEqual(install[install.index("-m") + 1], "0600")
+        (d,) = os.listdir(os.path.join(self.tmp, "bk"))
+        for name in os.listdir(os.path.join(self.tmp, "bk", d)):
+            self.assertNotIn("ghp_madeup", open(os.path.join(self.tmp, "bk", d, name)).read())
+
+    def test_a_token_file_with_two_words_is_refused(self):
+        tf = os.path.join(self.tmp, "tok")
+        with open(tf, "w") as fh:
+            fh.write("one two\n")
+        self.allow_proof(True)
+        rc, lines = self.main("--apply", "--token-file", tf)
+        self.assertEqual(rc, 1)
+        self.assertIn("one token", lines[-1])
+        self.assertNotIn("one two", "\n".join(lines))
+
+    def test_without_a_token_file_no_token_step_runs(self):
+        _, lines = self.main()
+        self.assertNotIn("GitHub token", "\n".join(lines))
+
+
+class Docker(Base):
+    def test_rootless_docker_missing_tools_is_a_problem_not_a_surprise(self):
+        argv = [a for a in self.argv() if a != "--no-docker"]
+        buf = io.StringIO()
+        real = iaa.shutil.which
+        iaa.shutil.which = lambda n: None
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = iaa.main(argv, runner=self.sys)
+        finally:
+            iaa.shutil.which = real
+        self.assertEqual(rc, 1)
+        self.assertIn("rootless Docker needs dockerd-rootless-setuptool.sh, newuidmap", buf.getvalue())
+        self.assertEqual(self.sys.mutating(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
