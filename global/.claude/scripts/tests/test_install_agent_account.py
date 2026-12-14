@@ -65,7 +65,7 @@ class FakeSystem:
         if c == "setfacl":
             return self.setfacl(argv[1:])
         if c == "getfacl":
-            return (0, "\n".join(self.acls[argv[2]]) + "\n") if argv[2] in self.acls else (1, "")
+            return (0, "\n".join(self.acls[argv[-1]]) + "\n") if argv[-1] in self.acls else (1, "")
         if c == "install":
             return self.install(argv[1:], data)
         if c == "ln":
@@ -91,6 +91,10 @@ class FakeSystem:
             verb = argv[argv.index("--") + 1:]
             if verb[0] == "test":
                 return (0 if self.agent_can.get((verb[1], verb[2]), False) else 1), ""
+            if verb[0] == "mkdir" and "-m" in verb:
+                os.makedirs(verb[-1], exist_ok=True)
+                self.own[verb[-1]] = (argv[argv.index("-u") + 1], verb[verb.index("-m") + 1].lstrip("0"))
+                return 0, ""
             if verb[0] in ("mkdir", "rmdir"):
                 return (0 if self.agent_can.get(("write", os.path.dirname(verb[1])), False) else 1), ""
             return 0, ""
@@ -104,8 +108,11 @@ class FakeSystem:
         entries = self.acls.setdefault(path, [])
         for item in spec.split(","):
             if remove:
-                entries[:] = [e for e in entries if not e.startswith(("default:" if default else "") + "user:" + item.split(":")[-1])] \
-                    if item.startswith("u:") is False else [e for e in entries if e.split(":")[1] != item.split(":")[1]]
+                if item.startswith("u:"):
+                    pre = ("default:" if default else "") + "user:" + item.split(":")[1] + ":"
+                    entries[:] = [e for e in entries if not e.startswith(pre)]
+                else:
+                    entries[:] = [e for e in entries if not e.startswith(("default:" if default else "") + "user:" + item.split(":")[-1])]
                 continue
             who, perms = item.split(":")[1], item.split(":")[2].lower().replace("-", "")
             entries.append(("default:" if default else "") + "user:%s:%s" % (who, perms))
@@ -295,12 +302,37 @@ class Apply(Base):
         self.assertEqual(rc, 0, "\n".join(lines))
         mine = os.path.join(self.agent_home, "repos")
         self.assertTrue(os.path.isdir(mine))
-        made = [c for c in self.sys.log if c[0] == "install" and mine in c]
+        self.assertEqual([c for c in self.sys.log if c[0] == "install" and mine in c], [], "root must not run a path-following install inside the agent's home for it")
+        made = [c for c in self.sys.log if c[0] == "runuser" and "mkdir" in c and mine in c]
         self.assertEqual(len(made), 1)
-        self.assertEqual(made[0][made[0].index("-o") + 1], "afa-agent")
+        self.assertEqual(made[0][made[0].index("-u") + 1], "afa-agent")
         self.assertIn("0700", made[0])
+        self.assertEqual(self.sys.own[mine], ("afa-agent", "700"))
         grants = [c for c in self.sys.log if c[0] == "setfacl" and os.path.join(self.home, "repos") in c and "-m" in c and "rwX" in " ".join(c)]
         self.assertEqual(grants, [], "no read-write grant may name the owner's ~/repos")
+
+    def test_an_upgrade_strips_the_grant_an_earlier_install_left_under_the_owners_repos(self):
+        # security review of 224: the old install granted rwX recursively with a default; taking repos off the list leaves those entries behind
+        repos = os.path.join(self.home, "repos")
+        self.sys.acls[repos] = ["user::rwx", "user:afa-agent:rwx", "default:user:afa-agent:rwx", "default:user::rwx"]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        strips = [c for c in self.sys.log if c[0] == "setfacl" and "-x" in c and c[-1] == repos]
+        self.assertEqual(len(strips), 2)
+        for c in strips:
+            self.assertIn("-R", c)
+            self.assertIn("-P", c)
+        self.assertEqual([e for e in self.sys.acls[repos] if "afa-agent" in e and "rwx" in e], [], "the old rwx entries are gone")
+        # the strip runs before the top-level deny, which then stays
+        first_strip = next(i for i, c in enumerate(self.sys.log) if c[0] == "setfacl" and "-x" in c and c[-1] == repos)
+        deny = next(i for i, c in enumerate(self.sys.log) if c[0] == "setfacl" and c[-1] == repos and "u:afa-agent:---" in c)
+        self.assertLess(first_strip, deny)
+
+    def test_a_clean_repos_gets_no_strip(self):
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        repos = os.path.join(self.home, "repos")
+        self.assertEqual([c for c in self.sys.log if c[0] == "setfacl" and "-x" in c and c[-1] == repos], [])
 
     def test_the_proof_fails_when_the_agent_can_read_the_owners_repos(self):
         self.allow_proof()
