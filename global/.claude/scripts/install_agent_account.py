@@ -487,15 +487,27 @@ def agent_made_under_repos(ctx):
     old = ctx.p("repos")
     if not os.path.isdir(old):
         return []
-    rc, out = ctx.run(["find", "-P", old, "-user", ctx.a.user, "-print"])
-    mine = [x for x in out.splitlines() if x.strip()]
-    if rc != 0 or not mine:
+    rc, out = ctx.run(["find", "-P", old, "-user", ctx.a.user, "-print0"])
+    mine = [x for x in out.split("\0") if x]   # NUL-split: a file name can hold a newline, and the agent chose these names
+    if rc != 0 and not mine:
+        return ["WARNING: could not scan %s for files %s wrote there; run `find -P %s -user %s` by hand and review what it lists" % (old, ctx.a.user, old, ctx.a.user)]
+    if not mine:
         return []
+
+    def shown(x):
+        return x.encode("unicode_escape").decode("ascii")   # control characters and non-ASCII show as \n, \x1b, \u202e: a name cannot fake a line of this report
+
+    odd = [x for x in mine if shown(x) != x]
     risky = [x for x in mine if "/.git/hooks/" in x or x.endswith("/.git/config") or x.endswith("/.gitmodules")]
     lines = ["WARNING: %d file(s) under %s belong to %s (written while an earlier install let it write there). Review them before running git in those clones:" % (len(mine), old, ctx.a.user)]
-    lines += ["  " + x for x in (risky or mine)[:20]]
-    if len(risky or mine) > 20:
-        lines.append("  ... and %d more (find -P %s -user %s)" % (len(risky or mine) - 20, old, ctx.a.user))
+    if rc != 0:
+        lines.append("  The scan was incomplete (find exit %d): run `find -P %s -user %s` by hand for the rest." % (rc, old, ctx.a.user))
+    if odd:
+        lines.append("  %d name(s) hold control or non-ASCII characters (shown escaped); treat them as suspect." % len(odd))
+    pick = (risky or mine)
+    lines += ["  " + shown(x) for x in pick[:200]]
+    if len(pick) > 200:
+        lines.append("  ... and %d more (find -P %s -user %s)" % (len(pick) - 200, old, ctx.a.user))
     return lines
 
 

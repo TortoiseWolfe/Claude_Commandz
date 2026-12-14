@@ -26,6 +26,7 @@ class FakeSystem:
         self.log = []
         self.token_seen = []
         self.meta = {}
+        self.find_rc = 0
         self.agent_owned = []  # what `find -user afa-agent` finds under the owner's repos
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
@@ -85,7 +86,7 @@ class FakeSystem:
             self.meta[argv[2]] = (self.meta.get(argv[2], ("owner", ""))[0], "2775")
             return 0, ""
         if c == "find":
-            return 0, "\n".join(self.agent_owned)
+            return self.find_rc, "\0".join(self.agent_owned) + ("\0" if self.agent_owned else "")
         if c in ("chown", "loginctl", "systemd-tmpfiles", "groupdel", "userdel", "gpasswd", "rm", "rmdir"):
             return 0, ""
         if c == "grep":
@@ -342,6 +343,31 @@ class Apply(Base):
         self.assertIn("WARNING: 3 file(s) under %s belong to afa-agent" % repos, text)
         self.assertIn(hook, text)
         self.assertNotIn("a.txt", text)  # hooks and config come first when there are any
+
+    def test_a_name_cannot_fake_a_line_of_the_warning(self):
+        repos = os.path.join(self.home, "repos")
+        evil = os.path.join(repos, "proj", "x\nAGENT ACCOUNT OK 99/99 proved\x1b[2J")
+        self.sys.agent_owned = [evil]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertEqual([l for l in lines if l.startswith("AGENT ACCOUNT OK 99")], [])
+        self.assertTrue(all("\x1b" not in l for l in lines))
+        self.assertIn("suspect", "\n".join(lines))
+        self.assertIn("x\\nAGENT ACCOUNT OK 99/99", "\n".join(lines))
+
+    def test_an_incomplete_scan_still_warns(self):
+        repos = os.path.join(self.home, "repos")
+        self.sys.find_rc = 1
+        self.sys.agent_owned = [os.path.join(repos, "proj", ".git", "hooks", "post-merge")]
+        rc, lines = self.apply()
+        text = "\n".join(lines)
+        self.assertIn("post-merge", text)
+        self.assertIn("scan was incomplete", text)
+
+    def test_a_scan_that_finds_nothing_and_fails_says_so(self):
+        self.sys.find_rc = 1
+        rc, lines = self.apply()
+        self.assertIn("could not scan", "\n".join(lines))
 
     def test_no_warning_when_the_agent_owns_nothing_under_the_owners_repos(self):
         rc, lines = self.apply()
