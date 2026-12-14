@@ -416,7 +416,9 @@ class TheYesFolder(Base):
                     "cat > /tmp/made-up-note.md <<\"EOF\"\nrm -rf ~/.claude/state/sound-yes would be refused\nEOF",
                     "cat > /tmp/made-up-note.md <<-'EOF'\n\tcp x ~/.claude/state/sound-yes/o--r/\n\tEOF",
                     "cat > /tmp/made-up-note.md <<EOF\nplain text about state/sound-yes, no expansion\nEOF",
-                    "git commit -F - <<'EOF'\nthe guard reads state/sound-yes\nEOF"):
+                    "git commit -F - <<'EOF'\nthe guard reads state/sound-yes\nEOF",
+                    "tee /tmp/made-up-note.md <<'EOF'\nnotes on ~/.claude/state/sound-yes\nEOF",
+                    "cat > /tmp/a.md <<'A' && cat > /tmp/b.md <<'B'\nstate/sound-yes one\nA\nstate/sound-yes two\nB"):
             with self.subTest(cmd=cmd):
                 self.allowed(self.run_hook(cmd))
 
@@ -430,6 +432,16 @@ class TheYesFolder(Base):
                     "cat <<EOF\n`rm -rf ~/.claude/state/sound-yes`\nEOF",
                     "echo '<<EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",  # the marker is inside quotes: not a heredoc
                     "cat <<'EOF'\nrm ~/.claude/state/sound-yes/a",  # no terminator: nothing is cut
+                    # security review of 239: a delimiter that is not one plain word, a comment, an escape, a program that is not a text sink, a file written then run
+                    "cat <<'EOF'x\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "cat <<E\"O\"F\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "echo hi # cat <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "echo \\<<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "echo $(( 1 << 2 )); cat <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "./made-up-tool <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
+                    "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\nchmod +x /tmp/made-up.sh && /tmp/made-up.sh",
+                    "tee /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n/tmp/made-up.sh",
+                    "./made-up-tool <<'A'\ncat <<'B'\nB\nrm -rf ~/.claude/state/sound-yes\nA",  # a marker inside a body that is kept does not start a cut
                     "cat <<'EOF' > /tmp/made-up-note.md\ntext\nEOF\nrm -rf ~/.claude/state/sound-yes"):  # a command after the body
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))

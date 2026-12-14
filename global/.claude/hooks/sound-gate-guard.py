@@ -269,19 +269,23 @@ def blank_inert_text(masked):
     return "".join(out)
 
 
-HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\([A-Za-z_]\w*)|([A-Za-z_]\w*))")
+HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\([A-Za-z_]\w*)|([A-Za-z_]\w*))(?=[\s;|&<>()]|$)")
+# The commands whose heredoc is only text: cat and tee (a file written), git commit and tag (a message), gh issue, pr and release comment, create or edit, lane.sh --send.
+TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
 def without_data_heredocs(command):
     """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
-    only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that mentioned gh pr merge was read as a merge. The body stays when
-    anything could run it: the command (outside the bodies) holds a runner (sh, bash, python, eval, xargs, a substitution...), the delimiter is not quoted and
-    the body expands ($ or a backtick or a backslash), the `<<` sits inside quotes, a quote on the line does not close, or the terminator line is missing.
-    Lines outside the bodies, the marker and the terminator are kept, so a redirect on the marker line (cat > state/sound-yes/x <<'EOF') is still read."""
+    only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that quoted the merge command was read as a merge. Allowlist, fail closed:
+    the body is cut only when the command that holds the marker is a text sink (TEXT_SINK), the delimiter is one plain word or one quoted string, the body is
+    quoted or does not expand ($, a backtick, a backslash), the line has no quote that fails to close, no # and no (( , the `<<` is not after a backslash or inside
+    quotes, the terminator line exists, a file the heredoc writes is not named again anywhere else in the command (cat > f <<'EOF' ... then bash f), and nothing
+    outside the bodies is a runner (sh, bash, python, eval, xargs, a substitution...). Lines outside the bodies, the marker line and the terminator are kept, so
+    a redirect on the marker line (cat > state/sound-yes/x <<'EOF') is still read. A script written now and run by a later call is the documented limit."""
     if "<<" not in command:
         return command
     lines = command.split("\n")
-    kept, cut, i = [], False, 0
+    kept, cut, i, written, marker_text = [], False, 0, [], []
     while i < len(lines):
         line = lines[i]
         kept.append(line)
@@ -289,30 +293,34 @@ def without_data_heredocs(command):
         if "<<" not in line:
             continue
         blanked = QUOTED.sub(lambda m: "Q" * len(m.group(0)), line)
-        if "'" in blanked or '"' in blanked:
-            continue  # a quote that does not close on this line: the shell's reading and ours may differ, keep what follows
-        # a `<<` that is still there after the quoted strings are blanked is outside quotes; the delimiter is read from the real line (same positions)
-        real = [HEREDOC_MARK.match(line, p.start()) for p in re.finditer(r"(?<!<)<<(?!<)", blanked)]
-        if not real or any(m is None for m in real):
+        # a `<<` still there after the quoted strings are blanked is outside quotes; the delimiter is read from the real line (same positions)
+        starts = [p.start() for p in re.finditer(r"(?<!<)<<(?!<)", blanked)]
+        marks = [HEREDOC_MARK.match(line, p) for p in starts]
+        uncertain = ("'" in blanked or '"' in blanked or "#" in blanked or "((" in blanked or not marks or any(m is None for m in marks)
+                     or any("\\" in blanked[:p] for p in starts))
+        if uncertain:
             continue
-        for m in real:
+        for n, m in enumerate(marks):
+            a, b = segment(blanked, starts[n])
             delim = next(g for g in m.groups()[1:] if g is not None)
             quoted = m.group(2) is not None or m.group(3) is not None or m.group(4) is not None
             j = i
             while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
                 j += 1
-            if j >= len(lines) or not delim:
-                continue
-            body = lines[i:j]
-            if not quoted and re.search(r"[$`\\]", "\n".join(body)):
+            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
                 kept.extend(lines[i:j + 1])
             else:
                 kept.append(lines[j])
                 cut = True
+                marker_text.append(line)
+                written += re.findall(r">>?[ \t]*([^\s;|&<>()]+)", blanked[a:b]) + re.findall(r"(?<![\w-])tee[ \t]+(?:-\S+[ \t]+)*([^\s;|&<>()-][^\s;|&<>()]*)", blanked[a:b])
             i = j + 1
     if not cut:
         return command
     rest = "\n".join(kept)
+    here = "\n".join(marker_text)
+    if any(t != "/dev/null" and rest.count(t) > here.count(t) for t in written):
+        return command
     if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
         return command
     return rest
