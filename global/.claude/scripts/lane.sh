@@ -1485,6 +1485,32 @@ print(json.dumps(names, separators=(",", ":")))
 ' "${1:-.}" 2>/dev/null || echo '[]'
 }
 
+# A connector lane started in a folder whose project settings deny claude.ai servers (deniedMcpServers) loads none of those servers:
+# hub_lean.py writes such a list into ~/repos/.claude/settings.json for the hub, and every lane started in ~/repos read it too, so a
+# --connectors lane there saw 6 servers and no Base44 (13 Dec 2026, poster-maker-find). A deny cannot be undone from the lane's own
+# --settings (the lists merge), so such a lane starts with --setting-sources user,local: the project settings file is not read. The lane
+# loses nothing it needs: plugins off, Artifact tools off, bashOutputMaxChars and hooks all come from the lane's own --settings.
+# Prints "yes" when the folder, or one above it, has a .claude/settings.json with a non-empty deniedMcpServers; nothing otherwise.
+project_denies_mcp() {  # <dir>
+  python3 -I -c '
+import json, os, sys
+d = os.path.abspath(sys.argv[1])
+while True:
+    try:
+        with open(os.path.join(d, ".claude", "settings.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict) and cfg.get("deniedMcpServers"):
+            print("yes")
+            break
+    except (OSError, ValueError):
+        pass
+    parent = os.path.dirname(d)
+    if parent == d:
+        break
+    d = parent
+' "${1:-.}" 2>/dev/null || true
+}
+
 # Per-lane opt-in (Jonathan, 13 Dec 2026, "yes" to design lanes keeping the artifact-design skill): the skills a lane keeps beyond
 # LANE_SKILLS_KEEP live one name per line in ~/.claude/state/lanes/.skills/<lane folder name>.txt, hub-owned like the .deny files (a lane
 # cannot edit it: shared_read_denies). --skills-keep <a,b> at a start or --resume writes the file (it replaces the list; "none" removes it,
@@ -1636,6 +1662,7 @@ print(",".join(out))
   fi
   json+='}'
   printf -- '--settings %q' "$json"
+  [ "$2" = on ] && [ "$(project_denies_mcp "${5:-.}")" = yes ] && printf -- ' --setting-sources user,local'
   local off="$LANE_TOOLS_OFF" sd
   [ -z "${7:-}" ] || [ "$7" = - ] || off="${off:+$off }${7//,/ }"
   sd="$(shared_read_denies "${5:-.}")"; [ -z "$sd" ] || off="${off:+$off }$sd"  # last, so the hub's own rules keep their place
