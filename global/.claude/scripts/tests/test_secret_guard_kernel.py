@@ -144,9 +144,14 @@ class FolderLockedByTheKernel(Home):
                   "cat ~/.config/afa/gmail/../../../../made-up-other/.config/afa/gmail/token.json"):
             self.refused(c)
 
+    def test_a_moved_home_or_a_cd_walk_is_not_lifted(self):
+        for c in ("HOME=/srv/made-up; cat ~/.config/afa/gmail/token.json", "export HOME=/srv/made-up; cat $HOME/.config/afa/gmail/token.json",
+                  "cd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*", "cat ~/.config/afa/gmail/../gmail/token.json"):
+            self.assertFalse(sg._kernel_lifts_mail_rule(c), c)
+
     def test_a_glob_that_can_reach_the_folder_is_not_lifted(self):
         # no folder matches in this made-up home, so the call is judged by the kernel check alone
-        for c in ("cd /; cat home/*/.c*/a*/g*/t*", "cat /home/made-up-other/.c?nfig/a?a/g?ail/token.json", "cat /home/made-up-other/{.config,x}/afa/g*"):
+        for c in ("cd /; cat home/*/.c*/a*/g*/t*","cat /home/made-up-other/.c?nfig/a?a/g?ail/token.json", "cat /home/made-up-other/{.config,x}/afa/g*"):
             self.assertFalse(sg._kernel_lifts_mail_rule(c), c)
 
     def test_the_log_loop_still_lifts_after_normalizing(self):

@@ -7891,7 +7891,14 @@ def _kernel_lifts_mail_rule(cmd):
             return False
         # an unquoted word that mixes a glob character with a / can match the folder without naming it (cd /; cat home/*/.c*/a*/g*/t*)
         bare = re.sub(r"\$\{[^}]*\}", "v", re.sub(r"'[^']*'|\"[^\"]*\"", " ", cmd))  # quoted text and ${var...} are not globs
-        if any(("/" in w and re.search(r"[*?\[{]", w)) for w in re.split(r"[\s;|&()<>]+", bare)):
+        # (also one cd at a time: cd .c?nfig; cd a?a; cd g*), so any unquoted glob or brace character at all means no lift
+        if re.search(r"[*?\[{]", bare):
+            return False
+        # the folder moves when HOME is assigned (HOME=/srv/x; cat ~/...): gmail_norm already wrote every read of $HOME out, so a HOME left over is something else
+        if re.search(r"(?<![\w$])HOME(?!\w)", norm):
+            return False
+        # a .. segment in the raw text: the folded spelling above is lexical, a symlink in the path would still lead elsewhere
+        if re.search(r"(?:^|[/\s'\"=:])\.\.(?:[/\s'\";|&)]|$)", cmd):
             return False
         locked = False
         for p in cands:
