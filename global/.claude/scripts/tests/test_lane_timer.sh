@@ -15,8 +15,8 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
 # Test 1: Basic timer fires after target time (70s target, must fire within 30s after = 70-100s)
-target=$(date -d "+70 seconds" "+%Y-%m-%d %H:%M:%S")
 start_epoch=$(date +%s)
+target=$(date -d "@$((start_epoch + 70))" "+%Y-%m-%d %H:%M:%S")
 outfile="$TMP/fired.txt"
 
 "$SCRIPT" test-timer "$target" -- touch "$outfile"
