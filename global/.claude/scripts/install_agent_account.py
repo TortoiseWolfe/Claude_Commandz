@@ -22,6 +22,9 @@ What it builds (the owner is Jonathan's login; the agent is afa-agent; the share
      into the agent's own ~/repos); may only read scripts, hooks, commands,
      skills and agents. It is explicitly denied (u:afa-agent:---) on ~/.ssh, ~/.config, ~/.aws, ~/.docker, ~/.codex, ~/.gemini, ~/backups, ~/meetings,
      settings.json and the wall, and on every other existing file in the home, ~/.claude and ~/.claude/state (a default deny makes new ones inherit it)
+  2b. on WSL only (a 9p or drvfs mount such as /mnt/c): the Windows drive is mode 777 and cannot hold an ACL, so the agent could read the owner's whole Windows
+     home. /etc/wsl.conf gets [automount] options = "umask=077" (owner only; a copy of the old file is kept and undo.sh puts it back). WSL reads it at its next
+     start, so the run ends WSL RESTART NEEDED (`wsl --shutdown` in Windows) until a second run proves the agent cannot open the drive
   3. links in the agent's own ~/.claude to the owner's scripts, hooks, commands, skills, agents and state, so every ~/.claude/... path in the lane rules works
   4. the lanes folder is set-group-id afa-work; a spool folder and a /run/afa folder (made again at boot by tmpfiles.d) for lane starts and the tmux socket
   5. optional: its own GitHub token (--token-file; read from a file or standard input, never a command line, never printed), stored in the agent's gh config 0600
@@ -70,6 +73,10 @@ SYSTEM_PROTECTED = ("/usr/local/lib/afa-wall", "/etc/claude-code/managed-setting
 # and the kernel's own pseudo filesystems (proc, sysfs, devpts: never a home folder, but the one a container can show the real kernel refusing)
 NO_ACL_FS = frozenset(("v9fs", "9p", "drvfs", "ntfs", "ntfs3", "fuseblk", "fuse", "msdos", "vfat", "exfat", "cifs", "smb", "smb2", "nfs", "nfs4",
                        "proc", "sysfs", "devpts"))
+# WSL mounts each Windows drive (/mnt/c) as 9p or drvfs, owned by the owner, mode 777 and unable to hold an ACL: any local account, the agent too, can read the
+# whole Windows home through it. The one thing that closes it from inside Linux is the mount's own umask, set in /etc/wsl.conf (read at the next WSL start).
+WINDOWS_FS = "9p,drvfs,v9fs"
+WINDOWS_MOUNT_OPTIONS = "umask=077"
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
 # the programs this script runs, and the Debian package that holds each; the container ones only when rootless containers are on
 TOOLS = (("getfacl", "acl"), ("setfacl", "acl"), ("newuidmap", "uidmap"), ("newgidmap", "uidmap"))
@@ -124,6 +131,7 @@ def real_runner(argv, data=None):
 class Ctx:
     def __init__(self, args, run, owner_uid, owner_gid, owner_home):
         self.a, self.run, self.uid, self.gid, self.home = args, run, owner_uid, owner_gid, owner_home
+        self.restart_needed = []   # Windows drives closed in wsl.conf that stay open until WSL restarts
 
     def p(self, rel):
         return os.path.join(self.home, rel) if rel else self.home
@@ -171,6 +179,85 @@ class Step:
     def __init__(self, name, done, do, undo=(), needs=None):
         self.name, self.done, self.do, self.undo, self.needs = name, done, do, list(undo), needs
         self.kind = None   # "grant" or "deny" for the ACL steps (see write_undo)
+
+
+def windows_mounts(ctx):
+    """-> the folders where a Windows drive is mounted (WSL: /mnt/c); [] on a machine that has none."""
+    rc, out = ctx.run(["findmnt", "-rn", "-t", WINDOWS_FS, "-o", "TARGET"])
+    return sorted(x for x in out.splitlines() if x.startswith("/")) if rc == 0 else []
+
+
+def agent_can_open(ctx, path):
+    """True when the agent can list or enter path, run as the agent (root only; the check-only run never asks)."""
+    return any(ctx.run(["runuser", "-u", ctx.a.user, "--", "test", flag, path])[0] == 0 for flag in ("-r", "-x"))
+
+
+def wsl_conf_has_umask(text):
+    """True when the [automount] section of a wsl.conf text carries an options line that holds the owner-only umask."""
+    section = None
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+        elif section == "automount" and line.replace(" ", "").lower().startswith("options="):
+            return WINDOWS_MOUNT_OPTIONS in line.replace(" ", "")
+    return False
+
+
+def wsl_conf_with_umask(text):
+    """-> (new text, None), or (None, why) when the file already has an [automount] options line a person must merge by hand."""
+    lines, out, section, added = text.splitlines(), [], None, False
+    for line in lines:
+        bare = line.split("#", 1)[0].strip()
+        if bare.startswith("[") and bare.endswith("]"):
+            if section == "automount" and not added:
+                out.append('options = "%s"' % WINDOWS_MOUNT_OPTIONS)
+                added = True
+            section = bare[1:-1].strip().lower()
+        elif section == "automount" and bare.replace(" ", "").lower().startswith("options="):
+            return None, "its [automount] section already has an options line (%s)" % bare
+        out.append(line)
+    if section == "automount" and not added:
+        out.append('options = "%s"' % WINDOWS_MOUNT_OPTIONS)
+        added = True
+    if not added:
+        out += ([""] if out else []) + ["[automount]", 'options = "%s"' % WINDOWS_MOUNT_OPTIONS]
+    return "\n".join(out) + "\n", None
+
+
+def windows_steps(ctx):
+    """The step that closes the Windows drives to the agent. Nothing on a machine with no Windows mount."""
+    mounts = windows_mounts(ctx)
+    if not mounts:
+        return []
+    conf = os.path.join(ctx.a.etc_dir, "wsl.conf")
+    before = os.path.join(ctx.a.backup_root, "wsl.conf.before-afa-agent")
+
+    def read():
+        try:
+            with open(conf, encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def needs():
+        _, why = wsl_conf_with_umask(read())
+        return ("%s cannot be changed here: %s; add %s to its options by hand (a person's choice), then run this again" % (conf, why, WINDOWS_MOUNT_OPTIONS)) if why and not wsl_conf_has_umask(read()) else None
+
+    def do():
+        ctx.run(["rm", "-f", before, before + ".absent"])
+        if os.path.exists(conf):
+            ctx.do(["cp", "-a", conf, before])
+        else:
+            ctx.do(["install", "-m", "0600", "/dev/null", before + ".absent"])
+        new, why = wsl_conf_with_umask(read())
+        if why:
+            raise Stop("%s: %s" % (conf, why))
+        ctx.do(["install", "-m", "0644", "/dev/stdin", conf], new.encode())
+
+    undo = [["sh", "-c", 'if [ -f "$1" ]; then cp -a "$1" "$2"; elif [ -f "$1.absent" ]; then rm -f "$2"; fi', "sh", before, conf]]
+    return [Step("the agent cannot read the Windows drive (%s): %s gets the mount option %s, so only the owner reads it; it applies after `wsl --shutdown` from Windows"
+                 % (", ".join(mounts), conf, WINDOWS_MOUNT_OPTIONS), lambda: wsl_conf_has_umask(read()), do, undo, needs=needs)]
 
 
 def never_ok(ctx, path):
@@ -324,6 +411,7 @@ def build_steps(ctx):
 
     steps.append(Step("%s is in group %s" % (owner, grp), lambda: grp in ctx.groups_of(owner), add_owner, [["gpasswd", "-d", owner, grp]]))
     steps += acl_steps(ctx)
+    steps += windows_steps(ctx)
 
     def links_done():
         return all(os.path.islink(os.path.join(ah, ".claude", n)) for n in LINKS)
@@ -439,6 +527,28 @@ def read_token(src):
     return t
 
 
+def windows_proof(ctx):
+    """-> (passed, total, problems) for the Windows drives, taken as the agent. A drive that wsl.conf already closes but WSL has not yet remounted passes, and
+    is remembered in ctx.restart_needed so the end of the run says so."""
+    ok, n, probs = 0, 0, []
+    try:
+        with open(os.path.join(ctx.a.etc_dir, "wsl.conf"), encoding="utf-8") as fh:
+            set_up = wsl_conf_has_umask(fh.read())
+    except OSError:
+        set_up = False
+    for mount in windows_mounts(ctx):
+        n += 1
+        if not agent_can_open(ctx, mount):
+            ok += 1
+        elif set_up:
+            ok += 1
+            if mount not in ctx.restart_needed:
+                ctx.restart_needed.append(mount)
+        else:
+            probs.append("the agent can read the Windows drive %s (and all of the owner's Windows home)" % mount)
+    return ok, n, probs
+
+
 def proof(ctx):
     """-> (passed, total, problems): the agent's view, taken by running commands as the agent."""
     who = ctx.a.user
@@ -464,6 +574,8 @@ def proof(ctx):
             probs.append("the agent can write %s" % path)
         else:
             ok += 1
+    w_ok, w_n, w_probs = windows_proof(ctx)
+    ok, n, probs = ok + w_ok, n + w_n, probs + w_probs
     own = os.path.join(ctx.agent_home(), "repos")
     probe = os.path.join(own, ".afa-agent-probe-%d" % os.getpid())
     n += 1
@@ -491,6 +603,11 @@ def proof(ctx):
         else:
             probs.append("the agent's docker command (%s) is missing, was changed, or podman does not answer; run `podman info` as %s to see why" % (shim, who))
     return ok, n, probs
+
+
+def restart_lines(ctx):
+    return ["WSL RESTART NEEDED: the agent can still read %s (all of the owner's Windows home) until WSL restarts; close every lane, run `wsl --shutdown` in "
+            "Windows, open WSL again, then run this script once more to prove it" % m for m in ctx.restart_needed]
 
 
 def facts(ctx, steps):
@@ -618,6 +735,8 @@ def apply(ctx, steps, state):
     say("AGENT ACCOUNT OK %d/%d proved; undo: sudo bash %s" % (ok, n, undo))
     for line in agent_made_under_repos(ctx):
         say(line)
+    for line in restart_lines(ctx):
+        say(line)
     say("Once, as %s: run `claude login` (a person's step; it opens a browser sign-in)" % ctx.a.user)
     return 0
 
@@ -673,7 +792,12 @@ def main(argv=None, runner=None, geteuid=os.geteuid, which=shutil.which):
             raise Stop("; ".join(problems))
         if verdict == "installed":
             say("AGENT ACCOUNT installed; nothing to do")
-            return 0
+            probs = windows_proof(ctx)[2]
+            for line in probs:
+                say("AGENT ACCOUNT problem: %s" % line)
+            for line in restart_lines(ctx):
+                say(line)
+            return 1 if probs else 0
         return apply(ctx, steps, state)
     except Stop as exc:
         say("AGENT ACCOUNT problem: %s; nothing has been changed" % exc)

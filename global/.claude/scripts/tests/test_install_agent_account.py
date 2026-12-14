@@ -5,6 +5,8 @@ import io
 import os
 import pwd
 import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +34,7 @@ class FakeSystem:
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
         self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
+        self.winmounts = []  # where `findmnt -t 9p,drvfs` says a Windows drive is mounted
         if with_docker_group:
             self.groups["docker"].append("afa-agent")
 
@@ -64,6 +67,11 @@ class FakeSystem:
             self.groups[argv[2]].append(argv[3])
             return 0, ""
         if c == "usermod":
+            return 0, ""
+        if c == "findmnt":
+            return 0, "".join(m + "\n" for m in self.winmounts)
+        if c == "cp":
+            shutil.copy2(argv[-2], argv[-1])
             return 0, ""
         if c == "setfacl":
             return self.setfacl(argv[1:])
@@ -140,7 +148,7 @@ class FakeSystem:
         return 0, ""
 
     def mutating(self):
-        read = ("getent", "id", "getfacl", "grep", "stat", "find")
+        read = ("getent", "id", "getfacl", "grep", "stat", "find", "findmnt")
         return [c for c in self.log if c[0] not in read]
 
 
@@ -788,6 +796,141 @@ class Containers(Base):
         before = len([c for c in self.sys.log if c[-1] == self.shim()])
         self.run_apply()
         self.assertEqual(len([c for c in self.sys.log if c[-1] == self.shim()]), before)
+
+
+class WindowsDrive(Base):
+    """14 Dec 2026: on WSL the Windows drive (/mnt/c) is mounted mode 777 for everyone and cannot hold an ACL, so the agent could read the owner's whole
+    Windows home (~/.aws there is a link onto it). The one close from inside Linux is the mount's own umask in /etc/wsl.conf, read when WSL next starts."""
+
+    def setUp(self):
+        super().setUp()
+        self.sys.winmounts = ["/mnt/c"]
+        self.conf = os.path.join(self.tmp, "etc", "wsl.conf")
+        os.makedirs(os.path.dirname(self.conf))
+
+    def write_conf(self, text):
+        with open(self.conf, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def read_conf(self):
+        with open(self.conf, encoding="utf-8") as fh:
+            return fh.read()
+
+    def apply(self):
+        self.allow_proof(True)
+        return self.main("--apply")
+
+    def test_the_check_lists_the_step_and_changes_nothing(self):
+        _, lines = self.main()
+        rows = [x for x in lines if "cannot read the Windows drive" in x]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertIn("/mnt/c", rows[0])
+        self.assertTrue(rows[0].endswith("will be done"))
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_no_windows_drive_means_no_step(self):
+        self.sys.winmounts = []
+        _, lines = self.main()
+        self.assertEqual([x for x in lines if "Windows" in x], [])
+
+    def test_apply_adds_the_owner_only_umask_and_keeps_the_rest_of_the_file(self):
+        self.write_conf("[boot]\nsystemd=true\ncommand = service foo start\n")
+        self.sys.agent_can[("-r", "/mnt/c")] = True   # the running kernel still shows it open: WSL has not restarted
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        text = self.read_conf()
+        self.assertIn("[boot]\nsystemd=true\ncommand = service foo start\n", text)
+        self.assertIn('[automount]\noptions = "umask=077"', text)
+        self.assertTrue(iaa.wsl_conf_has_umask(text))
+
+    def test_while_the_drive_is_still_open_the_run_says_to_restart_wsl_and_does_not_fail(self):
+        self.write_conf("[boot]\nsystemd=true\n")
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertTrue(any(x.startswith("WSL RESTART NEEDED") and "/mnt/c" in x and "wsl --shutdown" in x for x in lines), lines)
+
+    def test_a_drive_still_open_with_no_conf_line_fails_the_proof_and_is_undone(self):
+        self.write_conf("[boot]\nsystemd=true\n")
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        self.sys.fail = ["install", "-m", "0644", "/dev/stdin", self.conf]   # the conf cannot be written, so the drive stays open
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+
+    def test_the_proof_names_a_drive_the_agent_can_read_when_nothing_closes_it(self):
+        self.write_conf('[automount]\noptions = "metadata"\n')   # a line a person must merge by hand
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        rc, lines = self.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("options line", lines[-1])
+        self.assertIn("by hand", lines[-1])
+
+    def test_a_drive_the_agent_cannot_open_passes_with_no_restart_line(self):
+        self.write_conf("[boot]\nsystemd=true\n")
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertEqual([x for x in lines if x.startswith("WSL RESTART")], [])
+
+    def test_an_existing_automount_section_without_options_gets_the_line_inside_it(self):
+        new, why = iaa.wsl_conf_with_umask("[automount]\nenabled = true\n\n[network]\nhostname = box\n")
+        self.assertIsNone(why)
+        self.assertEqual(new, '[automount]\nenabled = true\n\noptions = "umask=077"\n[network]\nhostname = box\n')
+        self.assertTrue(iaa.wsl_conf_has_umask(new))
+
+    def test_a_file_that_already_has_the_umask_is_done_and_left_alone(self):
+        self.write_conf('[automount]\noptions = "metadata, umask=077"\n')
+        _, lines = self.main()
+        row = [x for x in lines if "cannot read the Windows drive" in x][0]
+        self.assertTrue(row.endswith("done"), row)
+
+    def test_a_commented_line_is_not_the_setting(self):
+        self.assertFalse(iaa.wsl_conf_has_umask('[automount]\n# options = "umask=077"\n'))
+        self.assertFalse(iaa.wsl_conf_has_umask('[boot]\noptions = "umask=077"\n'))
+
+    def test_the_undo_puts_back_the_file_that_was_there(self):
+        original = "[boot]\nsystemd=true\n"
+        self.write_conf(original)
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        bk = os.path.join(self.tmp, "bk")
+        undo = os.path.join(bk, sorted(d for d in os.listdir(bk) if d.startswith("afa-agent-account-"))[0], "undo.sh")
+        with open(undo, encoding="utf-8") as fh:
+            text = fh.read()
+        wsl_lines = [x for x in text.splitlines() if "wsl.conf" in x]
+        self.assertEqual(len(wsl_lines), 1, text)
+        self.assertNotEqual(self.read_conf(), original)
+        subprocess.run(["bash", "-c", wsl_lines[0]], check=True)
+        self.assertEqual(self.read_conf(), original)
+
+    def test_the_undo_removes_a_file_this_run_made(self):
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        bk = os.path.join(self.tmp, "bk")
+        undo = os.path.join(bk, sorted(d for d in os.listdir(bk) if d.startswith("afa-agent-account-"))[0], "undo.sh")
+        with open(undo, encoding="utf-8") as fh:
+            line = [x for x in fh.read().splitlines() if "wsl.conf" in x][0]
+        self.assertTrue(os.path.exists(self.conf))
+        subprocess.run(["bash", "-c", line], check=True)
+        self.assertFalse(os.path.exists(self.conf))
+
+    def test_an_undo_that_starts_before_any_copy_exists_leaves_the_file_alone(self):
+        self.write_conf("[boot]\nsystemd=true\n")
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        self.apply()
+        bk = os.path.join(self.tmp, "bk")
+        undo = os.path.join(bk, sorted(d for d in os.listdir(bk) if d.startswith("afa-agent-account-"))[0], "undo.sh")
+        with open(undo, encoding="utf-8") as fh:
+            line = [x for x in fh.read().splitlines() if "wsl.conf" in x][0]
+        for name in os.listdir(bk):
+            if name.startswith("wsl.conf"):
+                os.unlink(os.path.join(bk, name))
+        with open(self.conf, "a", encoding="utf-8") as fh:
+            fh.write("# edited later\n")
+        keep = self.read_conf()
+        subprocess.run(["bash", "-c", line], check=True)
+        self.assertEqual(self.read_conf(), keep)
 
 
 if __name__ == "__main__":
