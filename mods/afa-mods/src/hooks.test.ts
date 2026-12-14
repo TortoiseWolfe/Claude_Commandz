@@ -1088,3 +1088,107 @@ describe('blast radius, the guard never crashes on a production deploy call', ()
     expect(sha256Hex(BIG)).toHaveLength(64)
   })
 })
+
+// 14 Dec: agent-e2e ran `timeout 200 docker exec agent-e2e-bed bash -c '... rm -rf /run/afa-probe ...'` and it was held as a delete on this
+// machine. docker is asked what the container mounts; a path no mount covers is the container's own.
+describe('blast radius, rm inside docker exec', () => {
+  const E2E = `timeout 200 docker exec agent-e2e-bed bash -c 'mkdir -p /run/afa-probe; rm -rf /run/afa-probe'`
+  const inspected = (mounts: unknown[], head = 'false|') => `${head}|${JSON.stringify(mounts)}\n`
+  // the container answer: a string is what `docker container inspect` printed; null is a refusal (not running, no such container)
+  const go = async ($: any, on: any, command: string, container: string | null, vars: Record<string, string> = {}) => {
+    setup(on, vars)
+    const seen = { asked: '', log: '', argv: [] as string[][] }
+    on('session.surfaces', () => ({ value: ['terminal'] }))
+    on('fs.stat', () => ({ value: { kind: 'directory', size: 0, mtimeMs: 0, isLink: false } }))
+    on('fs.list', () => ({ value: [{ name: 'a' }] }))
+    on('process.run', (_$: any, e: any) => {
+      seen.argv.push(e.argv)
+      if (e.argv[1] === 'container' && e.argv[2] === 'inspect') {
+        return { value: container === null ? { exitCode: 1, stdout: '', stderr: 'Error: No such container' } : { exitCode: 0, stdout: container, stderr: '' } }
+      }
+      return { value: { exitCode: 0, stdout: e.argv[1] === 'volume' ? '\n' : `${e.argv.at(-1)}\n`, stderr: '' } }
+    })
+    on('tool.call', { tool: 'AskUserQuestion' }, ($: any, e: any) => {
+      seen.asked = JSON.stringify(e)
+      return answer(e, 'Hold, ask me again')
+    })
+    on('fs.write', ($: any, e: any) => {
+      seen.log += e.text
+      return { value: undefined }
+    })
+    on('tool.call', { tool: 'Bash' }, () => ({ result: 'ok', text: 'ok' }))
+    const r: any = await $.tool.call({ tool: 'Bash', command })
+    return { seen, r }
+  }
+  test('the agent-e2e command runs without asking: /run/afa-probe is the container own path', async ($, on) => {
+    const { seen, r } = await go($, on, E2E, inspected([]))
+    expect(seen.asked).toBe('')
+    expect(r.deny).toBeUndefined()
+    // docker was asked about that one container, with the engine named in the command, never a shell string
+    expect(seen.argv.filter(a => a[2] === 'inspect').map(a => [a[0], a.at(-1)])).toEqual([['docker', 'agent-e2e-bed']])
+  })
+  test('a path the container bind-mounts from this machine still asks, naming the host folder', async ($, on) => {
+    const mounts = [{ Type: 'bind', Source: `${HOME}/work`, Destination: '/data' }]
+    const { seen, r } = await go($, on, `docker exec agent-e2e-bed sh -c 'rm -rf /data/old'`, inspected(mounts))
+    expect(seen.asked).toContain('/data is ~/work on this machine (a host folder mounted into the container)')
+    expect(r.deny).toContain('refused at the prompt')
+  })
+  test('a Docker volume the container mounts runs without asking', async ($, on) => {
+    const mounts = [{ Type: 'volume', Name: 'pgdata', Source: '/var/lib/docker/volumes/pgdata/_data', Destination: '/var/lib/pg' }]
+    const { seen, r } = await go($, on, `docker exec db sh -c 'rm -rf /var/lib/pg/old'`, inspected(mounts))
+    expect(seen.asked).toBe('')
+    expect(r.deny).toBeUndefined()
+    // the volume is asked about too: a local volume made over a host folder is that folder
+    expect(seen.argv.some(a => a[1] === 'volume' && a.at(-1) === 'pgdata')).toBe(true)
+  })
+  test('a command that also makes or replaces containers is not judged by what docker reports before it runs', async ($, on) => {
+    const cmd = `docker rm -f c && docker run -d --cpus 1 --name c -v ${HOME}:/h alpine sleep 9 && docker exec c sh -c 'rm -rf /h/x'`
+    const { seen, r } = await go($, on, cmd, inspected([]))
+    expect(seen.argv.filter(a => a[2] === 'inspect')).toEqual([])
+    expect(seen.asked).toContain('/h/x')
+    expect(r.deny).toContain('refused at the prompt')
+  })
+  test('the same rm on this machine still asks', async ($, on) => {
+    const { seen, r } = await go($, on, `rm -rf /run/afa-probe`, inspected([]))
+    expect(seen.asked).toContain('/run/afa-probe')
+    expect(r.deny).toContain('refused at the prompt')
+  })
+  for (const [what, container] of [
+    ['a container docker refuses to describe', null],
+    ['an answer that is not understood', 'garbage'],
+    ['a privileged container', inspected([], 'true|')],
+    ['a container sharing the host processes', inspected([], 'false|host')],
+  ] as const) {
+    test(`${what} keeps the host reading and asks`, async ($, on) => {
+      const { seen, r } = await go($, on, E2E, container)
+      expect(seen.asked).toContain('/run/afa-probe')
+      expect(r.deny).toContain('refused at the prompt')
+    })
+  }
+  describe('in a lane nobody watches', () => {
+    const lane = { AFA_LANE_UNATTENDED: '1', AFA_LANE_HAND: `${HOME}/handoff/lane` }
+    test('the agent-e2e command runs, with no refusal and no dialog', async ($, on) => {
+      const { seen, r } = await go($, on, E2E, inspected([]), lane)
+      expect(r.deny).toBeUndefined()
+      expect(seen.asked).toBe('')
+    })
+    test('a bind-mounted host path outside the lane folder is refused, not waited on', async ($, on) => {
+      const mounts = [{ Type: 'bind', Source: `${HOME}/work`, Destination: '/data' }]
+      const { seen, r } = await go($, on, `docker exec c sh -c 'rm -rf /data/old'`, inspected(mounts), lane)
+      expect(seen.asked).toBe('')
+      expect(r.deny).toContain('did not wait')
+    })
+    test('a bind-mounted folder inside the lane folder runs, logged as the lane folder', async ($, on) => {
+      const mounts = [{ Type: 'bind', Source: `${HOME}/repos/.worktrees/ScriptHammer--skip-conformance/build`, Destination: '/b' }]
+      const { seen, r } = await go($, on, `docker exec c sh -c 'rm -rf /b/x'`, inspected(mounts), lane)
+      expect(r.deny).toBeUndefined()
+      expect(seen.asked).toBe('')
+      expect(seen.log).toContain('allowed (lane folder) | rm -rf')
+    })
+    test('the plain host rm is still refused', async ($, on) => {
+      const { seen, r } = await go($, on, `rm -rf /run/afa-probe`, inspected([]), lane)
+      expect(seen.asked).toBe('')
+      expect(r.deny).toBeDefined()
+    })
+  })
+})

@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Runs INSIDE the systemd test bed started by run_agent_account_e2e.sh (a Debian 12 container with systemd as process 1, podman, uidmap, slirp4netns,
+# fuse-overlayfs and dbus-user-session, like the tower). /w is the repo, read-only. Everything here is made up.
+# It runs the real command a person runs, `sudo bash install_agent_account.sh` as an ordinary login, and expects the last line to be
+# `AGENT ACCOUNT OK n/n proved`; then the backup's undo.sh (the box must be back as it was), then the install again.
+set -u
+H=/home/owner
+OUT=/tmp/e2e
+pass=0
+failn=0
+ok()  { pass=$((pass + 1)); echo "PASS $1"; }
+bad() { failn=$((failn + 1)); echo "FAIL $1"; }
+as_owner() { runuser -u owner -- "$@"; }
+last_is() {  # last_is <label> <wanted start of the verdict line> <file>; the verdict is followed by reminders for a person (WSL restart, claude login)
+  local hit
+  hit=$(grep -m1 -F -- "$2" "$3" | grep -- "^$2")
+  if [ -n "$hit" ]; then ok "$1: $hit"; else bad "$1: wanted a line starting '$2', got none"; tail -12 "$3"; fi
+}
+
+# systemd must be process 1 and up, or this is not a machine like the tower
+[ "$(cat /proc/1/comm)" = systemd ] && ok "systemd is process 1" || { bad "process 1 is $(cat /proc/1/comm), not systemd"; exit 1; }
+# the bus socket can come a moment after PID 1 starts: retry until systemctl can talk to it (up to 60 s), then wait for the boot to finish
+for _ in $(seq 1 60); do systemctl is-system-running >/dev/null 2>&1 && break; systemctl is-system-running 2>&1 | grep -q -E '^(running|degraded|starting|initializing)$' && break; sleep 1; done
+running=$(timeout 90 systemctl is-system-running --wait 2>&1)
+case "$running" in running|degraded) ok "systemd is up ($running)" ;; *) bad "systemd state: $running"; exit 1 ;; esac
+# booting mounts and cleans /tmp, so the output folder is made only now
+mkdir -p "$OUT" && chmod 1777 "$OUT"
+
+# an owner account with a home laid out like the tower's
+useradd -m -s /bin/bash owner
+echo 'owner ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/owner && chmod 440 /etc/sudoers.d/owner
+chmod 700 "$H"   # the tower's home is 700
+as_owner mkdir -p "$H/repos/proj" "$H/.claude/state/lanes/lane1" "$H/.claude/scripts" "$H/.claude/hooks" "$H/.claude/commands" "$H/.claude/skills" \
+  "$H/.claude/agents" "$H/.claude/no-ai-wall" "$H/.ssh" "$H/.config/gh" "$H/.aws" "$H/.docker" "$H/.codex" "$H/.gemini" "$H/backups" "$H/meetings"
+for f in .ssh/id_made_up .config/gh/hosts.yml .aws/credentials .aws/config .docker/config.json .codex/auth.json backups/dump meetings/call.mp4 .claude/settings.json \
+         .claude/.credentials.json .claude/state/hub-inbox.md .gitconfig repos/proj/readme.txt .claude/scripts/tool.py .claude/hooks/hook.py \
+         .claude/state/lanes/lane1/report.md; do
+  as_owner sh -c "echo made-up > '$H/$f'"
+done
+chmod 700 "$H/.ssh" "$H/.config" "$H/.aws" "$H/backups"; chmod 600 "$H/.ssh/id_made_up" "$H/.claude/.credentials.json" "$H/.aws/credentials"
+( cd "$H/repos/proj" && as_owner git init -q . && as_owner git -c user.email=a@b.c -c user.name=made-up add -A && as_owner git -c user.email=a@b.c -c user.name=made-up commit -q -m first )
+
+# a stand-in for the Windows drive: a folder anyone can open (WSL's /mnt/c is mode 777), and a findmnt that lists it the way WSL does
+mkdir -p /mnt/c/Users/owner && chmod 777 /mnt/c /mnt/c/Users /mnt/c/Users/owner && echo made-up > /mnt/c/Users/owner/doc.txt && chmod 666 /mnt/c/Users/owner/doc.txt
+cat > /usr/local/bin/findmnt <<'EOF'
+#!/bin/sh
+# test bed only: the tower's /mnt/c line for the Windows-drive query, the real findmnt for everything else
+case "$*" in
+  *9p,drvfs,v9fs*) printf '%s\n' '/mnt/c rw,noatime,aname=drvfs;path=C:\x5c;uid=1000;gid=1000;symlinkroot=/mnt/,cache=5,access=client,msize=65536,trans=fd,rfd=7,wfd=7' ;;
+  *) exec /usr/bin/findmnt "$@" ;;
+esac
+EOF
+chmod 755 /usr/local/bin/findmnt
+printf '[boot]\nsystemd=true\n' > /etc/wsl.conf   # the tower's file has no [automount] section
+
+# the tower's /etc/subuid: one line, the owner's
+grep -E '^owner:' /etc/subuid >/dev/null && ok "owner has the one subuid line" || bad "owner has no subuid line: $(cat /etc/subuid)"
+
+snap() {  # snap <file>: everything the install touches, in a form that can be compared
+  {
+    echo "== passwd/group names"; cut -d: -f1 /etc/passwd | sort; cut -d: -f1 /etc/group | sort
+    echo "== subuid/subgid"; cat /etc/subuid /etc/subgid
+    echo "== owner groups"; id -nG owner
+    echo "== wsl.conf"; cat /etc/wsl.conf
+    echo "== tmpfiles.d"; ls /etc/tmpfiles.d 2>/dev/null
+    echo "== /var/lib/afa"; ls -la /var/lib/afa 2>&1 | sed 's/ [A-Z][a-z][a-z] .*:[0-9][0-9] / /'
+    echo "== owner tree modes and ACLs"
+    find "$H" -mindepth 0 -not -path "$H/repos/proj/.git/*" -printf '%p %U:%G %m\n' | sort
+    getfacl -R -p "$H" 2>/dev/null
+  } > "$1"
+}
+snap "$OUT/before.txt"
+
+# the preflight: no sudo, changes nothing, finishes with a verdict well inside 30 seconds
+SRC=/w/global/.claude/scripts
+start=$(date +%s)
+as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check1.txt" 2>&1
+secs=$(( $(date +%s) - start ))
+last_is "check-only before the install" "AGENT ACCOUNT" "$OUT/check1.txt"
+[ "$secs" -lt 30 ] && ok "check-only took ${secs}s (under 30)" || bad "check-only took ${secs}s"
+snap "$OUT/after-check.txt"; diff -q "$OUT/before.txt" "$OUT/after-check.txt" >/dev/null && ok "check-only changed nothing" || { bad "check-only changed something"; diff "$OUT/before.txt" "$OUT/after-check.txt" | head -20; }
+
+# the real install, the command a person types
+cd "$H/repos/proj" || exit 1
+as_owner sudo bash "$SRC/install_agent_account.sh" >"$OUT/install1.txt" 2>&1
+last_is "first install" "AGENT ACCOUNT OK" "$OUT/install1.txt"
+FIRST_UNDO=$(sed -n 's/.*undo: sudo bash //p' "$OUT/install1.txt" | tail -1)
+tail -25 "$OUT/install1.txt" | sed 's/^/  install1: /'
+[ -f "$FIRST_UNDO" ] && ok "undo.sh written ($FIRST_UNDO)" || bad "no undo.sh named by the install"
+
+# the preflight after the install, and what the kernel tells the agent
+as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check2.txt" 2>&1
+last_is "check-only after the install" "AGENT ACCOUNT installed" "$OUT/check2.txt"
+A=afa-agent
+can() { runuser -u "$A" -- "$@" >/dev/null 2>&1; }
+! can cat "$H/.aws/credentials" && ok "agent cannot read ~/.aws" || bad "agent can read ~/.aws"
+! can cat "$H/.ssh/id_made_up" && ok "agent cannot read ~/.ssh" || bad "agent can read ~/.ssh"
+! can cat "$H/repos/proj/readme.txt" && ok "agent cannot read the owner's repos" || bad "agent can read the owner's repos"
+can cat "$H/.claude/scripts/tool.py" && ok "agent can read scripts" || bad "agent cannot read scripts"
+! can sh -c "echo x >> '$H/.claude/scripts/tool.py'" && ok "agent cannot write scripts" || bad "agent can write scripts"
+# the agent's containers: the command the lanes use, run the way a lane runs it (a login shell as the agent), not just the installer's own probe
+runuser -l "$A" -c 'docker info >/dev/null 2>"'"$OUT"'/docker-info.err"' && ok "agent's docker command answers in a login shell" || { bad "agent's docker command does not answer in a login shell"; head -5 "$OUT/docker-info.err"; }
+# with a login session of the agent open (logind makes /run/user/<uid> its own tmpfs), from a folder the agent cannot enter: the way a lane runs it
+runuser -l "$A" -c 'sleep 40' & sleep 3
+( cd "$H/repos/proj" && runuser -u "$A" -- /home/$A/.local/bin/docker info >/dev/null 2>"$OUT/docker-info2.err" ) && ok "agent's docker command answers with a login session open, from a folder it cannot enter" || { bad "agent's docker command fails with a login session open"; head -5 "$OUT/docker-info2.err"; }
+kill %1 2>/dev/null; wait 2>/dev/null
+# the preflight must name a podman problem before anything is changed: take away the setuid bit on newuidmap, look, put it back
+chmod u-s /usr/bin/newuidmap
+snap "$OUT/before-break.txt"
+as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check-broken.txt" 2>&1
+chmod u+s /usr/bin/newuidmap
+grep -qi "podman" "$OUT/check-broken.txt" && ok "check-only names the podman problem" || { bad "check-only says nothing about podman with newuidmap broken"; tail -8 "$OUT/check-broken.txt"; }
+snap "$OUT/after-break.txt"; diff -q "$OUT/before-break.txt" "$OUT/after-break.txt" >/dev/null && ok "check-only with the problem changed nothing" || bad "check-only with the problem changed something"
+
+# undo: the box must be back as it was
+bash "$FIRST_UNDO" >"$OUT/undo1.txt" 2>&1
+last_is "undo.sh" "undone" "$OUT/undo1.txt"
+tail -6 "$OUT/undo1.txt" | sed 's/^/  undo: /'
+id "$A" >/dev/null 2>&1 && bad "undo left the account" || ok "undo removed the account"
+snap "$OUT/after-undo.txt"
+# what is allowed to differ: nothing in the owner's home, accounts or /etc; the agent's own home, the root backup folder and a run folder are kept on purpose
+if diff "$OUT/before.txt" "$OUT/after-undo.txt" >"$OUT/undo.diff"; then ok "after undo the box is as it was (accounts, subuid, wsl.conf, tmpfiles.d, /var/lib/afa, owner tree and ACLs identical)"; else bad "after undo the box differs from before"; head -30 "$OUT/undo.diff"; fi
+
+# the second install, from the undone state
+as_owner sudo bash "$SRC/install_agent_account.sh" >"$OUT/install2.txt" 2>&1
+last_is "second install" "AGENT ACCOUNT OK" "$OUT/install2.txt"
+tail -6 "$OUT/install2.txt" | sed 's/^/  install2: /'
+as_owner sudo bash "$SRC/install_agent_account.sh" >"$OUT/install3.txt" 2>&1
+last_is "a third run changes nothing" "AGENT ACCOUNT installed; nothing to do" "$OUT/install3.txt"
+runuser -l "$A" -c 'docker info >/dev/null 2>&1' && ok "agent's docker command answers after the reinstall" || bad "agent's docker command does not answer after the reinstall"
+
+echo "agent account e2e: $pass passed, $failn failed"
+[ "$failn" = 0 ]
