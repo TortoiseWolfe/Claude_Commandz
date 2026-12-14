@@ -102,6 +102,24 @@ class ComposeTest(unittest.TestCase):
             self.assertEqual(run(prompt)[0], ["core"], prompt)
         self.assertIn("mail", run("Read the gmail thread.")[0])
 
+    def test_r49_words_inside_other_words_load_nothing_extra(self):
+        # Rules pass R49: lever, sign-in, log-in and co-op matched "clever", "dialog in", "aggregate" and "scoop"; resume needed a job word;
+        # bare email and inbox loaded the mail part for any code lane that mentions an email address field.
+        for prompt in ("A clever fix.", "Open the dialog in the app.", "Aggregate the counts.", "Pick up the scoop.", "Resume the lane.",
+                       "Validate the email field.", "Show the inbox count in the header."):
+            self.assertEqual(run(prompt)[0], ["core"], prompt)
+
+    def test_r49_real_triggers_still_load_their_part(self):
+        cases = {"A gmail draft": "mail", "Sign in to GoDaddy": "browser", "Apply to the job": "browser", "Fill the Lever form": "browser",
+                 "Fix the resume upload": "browser", "Use the fleet browser": "browser", "Nextcloud Deck card": "coop", "The co-op call": "coop",
+                 "Write the client email": "mail", "Send an email to Greg": "mail"}
+        for prompt, part in cases.items():
+            self.assertIn(part, run(prompt)[0], prompt)
+
+    def test_r49_a_browser_driver_word_needs_the_fleet(self):
+        self.assertEqual(run("Install playwright for the unit tests.")[0], ["core"])
+        self.assertIn("browser", run("Drive the fleet through playwright on 9334.")[0])
+
     def test_missing_prompt_gets_every_part(self):
         self.assertEqual(run("", missing_prompt=True)[0], PARTS)
 
@@ -175,7 +193,7 @@ class ComposeTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
 
 
-def run_rules(spec, prompt="Check the browser sign-in page and the draft in the inbox, then the calendar.", name="x"):
+def run_rules(spec, prompt="Check the browser sign-in page and the draft in Gmail, then the calendar.", name="x"):
     """Run with --rules SPEC (None: no option). Returns (returncode, stderr, stdout parts, text or None)."""
     with tempfile.TemporaryDirectory() as tmp:
         d = rules_dir(tmp)
@@ -259,7 +277,7 @@ class RulesOptionTest(unittest.TestCase):
         sys.path.insert(0, str(SCRIPT.parent))
         import lane_rules_compose as m
         self.assertEqual(m.pick("x", "", "off", "plain fix"), ["core"])
-        self.assertIn("mail", m.pick_hits("x", "", "off", "the inbox"))
+        self.assertIn("mail", m.pick_hits("x", "", "off", "the gmail thread"))
 
 
 if __name__ == "__main__":
