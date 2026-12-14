@@ -34,13 +34,19 @@ ORDER = ["core", "mail", "browser", "streams", "coop", "fleet"]
 # Plain word lists. Matched against lower-case "name + folder + first 30000 characters of the task" (the prompt above
 # its "Tools you already have" list, so a tool's description cannot load a part).
 TRIGGERS = {
-    "mail": r"gmail|e-?mail|inbox|newsletter|listmonk",
-    "browser": r"browser|sign[- ]?in|log ?in|login|chromium|playwright|puppeteer|\bcdp\b|cloudflare|captcha|passkey|"
-               r"\bapply\b|job form|application form|\bforms? (?:fill|submit|answers)|lever|greenhouse|ashby|rippling|"
-               r"upwork|godaddy|stripe|resume|career|cover letter|agent_browser|oauth|2fa|\bsudo\b|collaborator|webauthn|\bsso\b",
+    # Rules pass R49 (candidate items 40 to 43): word boundaries so "clever", "dialog in" and "scoop" load nothing; bare email,
+    # inbox, browser, stripe, collaborator, career and sudo are gone; resume and apply need a job word; a browser driver word needs the fleet.
+    # "draft" and "reply to" were also proposed for mail but are left out: test_mail_words_draft_and_calendar_alone_do_not_load_mail holds that
+    # they load nothing by themselves, and adding them would load mail more often, not less.
+    "mail": r"gmail|client e-?mail|e-?mail to |listmonk|newsletter",
+    "browser": r"\bsign[- ]?in\b|\blog[- ]?in\b|login|cloudflare|captcha|passkey|apply (?:to|for) (?:the |a )?job|job apply|job form|"
+               r"application form|\bforms? (?:fill|submit|answers)|\blever\b|greenhouse|ashby|rippling|upwork|godaddy|"
+               r"resume (?:form|upload|builder)|\bresume\.(?:rtf|docx|pdf)|cover letter|agent_browser|fleet browser|oauth|2fa|\bsso\b|webauthn|"
+               r"(?:playwright|puppeteer|chromium)\b[^\n]{0,80}(?:fleet|9334|agent_browser)|"
+               r"(?:fleet|9334|agent_browser)[^\n]{0,80}\b(?:playwright|puppeteer|chromium)",
     "streams": r"\bstreams?\b|twitch|youtube|\bband\b|wagon|\bsongs?\b|music|lyric|jingle|blender|sketchup|site[- ]model|"
                r"data/sites|photogrammetry|\bobs\b|rtmp|album|ffmpeg|turnaround|poem|\b3d\b",
-    "coop": r"co-?op|\bcd-|nextcloud|\bdeck\b|hubzilla|civicrm|talk post",
+    "coop": r"\bco-?op\b|\bcd-|nextcloud|nextcloud deck|deck card|deck board|hubzilla|civicrm|talk post",
     "fleet": r"lane\.sh|lane_watch|lane_session|dispatch|openclaw|--engine|\bcodex\b|opencode|\bagy\b|copilot|budget|"
              r"usage_calibrate|claude_commandz|hub_digest|hub_lean",
 }
