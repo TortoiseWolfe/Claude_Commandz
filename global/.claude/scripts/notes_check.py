@@ -312,6 +312,11 @@ READ_RECORD_ID_RE = re.compile(r"^(?:r-?\d+|[0-9a-fA-F]{16})$")
 LABEL_AGENT_NOTES = "Label_31"
 MACHINE_FILE = os.path.expanduser("~/.config/afa/machine")
 SWEEP_DIR = os.path.expanduser("~/.claude/state/draft-sweep")
+# Issue 220: the sweep used to read every draft's metadata (20 to 30 requests) on every run, about 1,500 a day. The metadata of a draft is kept here
+# by draft ID and reused while Gmail still lists the same message ID for it (an edit to a draft gives it a new message ID) and the copy is younger
+# than DRAFT_META_TTL. The age limit is what bounds a label that changed without a new message ID (the other machine's sweep labels drafts too).
+DRAFT_META_CACHE = os.path.expanduser("~/.claude/state/draft-meta-cache.json")
+DRAFT_META_TTL = 3600.0
 _REPLY_RE = re.compile(r"^\s*(re|fwd?|aw)\s*:", re.I)
 _TAG_RE = re.compile(r"\[([A-Za-z0-9-]+)>([A-Za-z0-9-]+)\]")
 
@@ -502,6 +507,53 @@ def _draft_meta(did):
     rec = _msg_meta(m)
     rec["draft_id"], rec["message_id"] = did, m.get("id")
     return rec
+
+
+def _load_meta_cache(path):
+    """The saved draft metadata: draft ID -> {message_id, fetched, rec}. A missing, unreadable or odd file is an empty cache, never an error."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if isinstance(v, dict) and isinstance(v.get("rec"), dict) and isinstance(v.get("fetched"), (int, float))}
+
+
+def _save_meta_cache(path, entries):
+    """Write the cache beside itself and rename it over the old one, mode 0600 (it holds subjects and addresses). A failure only costs the next run its savings."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(entries, f)
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _collect_meta(listed, now, cache_path):
+    """The metadata record of every listed (draft ID, message ID) pair, reading a draft from Gmail only when it has no usable saved copy.
+    Returns (records, entries): entries is what to save once the sweep is done (only drafts that are still listed, so a deleted draft leaves
+    the cache). A record in entries is the same object as in records, so a label the sweep applies afterwards is saved with it."""
+    old = _load_meta_cache(cache_path)
+    recs, entries = [], {}
+    for did, mid in listed:
+        e = old.get(did)
+        if e and mid and e.get("message_id") == mid and 0 <= now - e["fetched"] < DRAFT_META_TTL:
+            rec, fetched = e["rec"], e["fetched"]
+        else:
+            rec, fetched = _draft_meta(did), now
+        if rec:
+            recs.append(rec)
+            entries[did] = {"message_id": rec.get("message_id"), "fetched": fetched, "rec": rec}
+    return recs, entries
 
 
 def _signed_hatch(did):
@@ -762,8 +814,9 @@ def write_status(path, now, recs, fleet, records, paths, sources=None, files_wai
 
 
 def sweep(processed_path, log, apply=False, now=None, sweep_dir=None, out=None, owner=None, mine=None, reader_records=None,
-          status_path=None, files_saved_path=None):
+          status_path=None, files_saved_path=None, meta_cache_path=None):
     out = out or sys.stdout
+    meta_cache_path = DRAFT_META_CACHE if meta_cache_path is None else meta_cache_path
     files_saved_path = FILES_SAVED if files_saved_path is None else files_saved_path
     # The mailbox owner is read from the account once per run, never written into this public repo. If the lookup
     # fails the GmailError ends the sweep before anything is listed or deleted.
@@ -773,11 +826,12 @@ def sweep(processed_path, log, apply=False, now=None, sweep_dir=None, out=None, 
     mine = my_names() if mine is None else mine
     paths = processed_path if isinstance(processed_path, (list, tuple)) else [processed_path]
     processed = set().union(*(_read_processed(x) for x in paths))
-    recs = [r for r in (_draft_meta(did) for did, _ in _list_all_drafts()) if r]
+    recs, meta_entries = _collect_meta(_list_all_drafts(), now, meta_cache_path)
     cache = {}
     paths = READER_RECORDS if reader_records is None else reader_records
     records, record_sources = load_records(paths)
     labelled = label_absorbed(recs, processed, mine, apply)
+    _save_meta_cache(meta_cache_path, meta_entries)
     rows = [(r,) + decide(r, processed, now, cache, owner, mine, records) for r in recs]
     rows, files_waiting = _gate_files(rows, files_saved_path, log)
     by_tag = {}
