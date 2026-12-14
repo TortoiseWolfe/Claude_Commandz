@@ -87,6 +87,20 @@ cat >"$conf" <<JSON
 JSON
 export OPENCODE_CONFIG="$conf"
 
+# Every lane gets its own OpenCode data folder (database, log, tool output, snapshots) inside its hand-off folder. 13 Dec 2026: four lanes died within
+# five seconds of each other with "Failed to execute statement ... SQLiteError: database is locked" (OpenCode's own log, ref err_d89f5fcd). They all
+# wrote to ONE database, ~/.local/share/opencode/opencode.db, which had grown to 4.8 GB because one session stored 3 GB of message-update events (one
+# of them 116 MB); SQLite lets one writer in at a time, so a write that long made the others time out. A folder per lane means no two lanes ever
+# share a database. The provider sign-in files OpenCode keeps in its data folder are linked in, so a lane still reads the shared sign-in; the
+# database itself is never copied, linked or touched, and the old shared one stays where it is.
+shared_data="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+data_home="$hand/opencode-data"
+mkdir -p -- "$data_home/opencode"
+for f in auth.json mcp-auth.json; do
+  [ -f "$shared_data/$f" ] && [ ! -e "$data_home/opencode/$f" ] && ln -s -- "$shared_data/$f" "$data_home/opencode/$f"
+done
+export XDG_DATA_HOME="$data_home"
+
 # A provider whose key is not on this machine is left out: opencode started on google/* with no key does not say so, it fails at once with "Unexpected
 # server error" (ref err_...), which is not a quota line, so the wrapper exited instead of trying the next provider (stw-117-ci, 6 Nov 2026: failed twice
 # on a tower with no ~/.config/gemini). opencode/* (its own free tier) needs no key and always stays, so the list is never empty.
@@ -143,7 +157,12 @@ scrub_known() {  # <file or folder>: best effort, never fails the run; a file wr
   [ -r "$s" ] && [ -e "$1" ] || return 0
   if [ -f "$1" ]; then python3 -I "$s" --min-age 0 "$1" >/dev/null 2>&1 || true; else python3 -I "$s" "$1" >/dev/null 2>&1 || true; fi
 }
-scrub_shared_log() { scrub_known "$HOME/.local/share/opencode/log"; }
+scrub_lane_db() {  # the lane's own database: what a command printed is scrubbed when the run is over (the shared one is scrubbed by lane_hide_secrets.sh at a lane start)
+  local s="$HOME/.claude/scripts/scrub_sqlite_secrets.py" d="$data_home/opencode/opencode.db"
+  [ -r "$s" ] && [ -f "$d" ] || return 0
+  python3 -I "$s" --repos "${LANE_SCAN_REPOS:-$HOME/repos}" "$d" >/dev/null 2>&1 || true
+}
+scrub_shared_log() { scrub_known "$data_home/opencode/log"; scrub_known "$HOME/.local/share/opencode/log"; scrub_lane_db; }  # the lane's own log and database, then the old shared log
 trap scrub_shared_log EXIT
 # issue 97: a run that dies leaves a one-line report so the lane board does not have to guess why. Written only when the lane wrote none.
 fail_report() {  # <exit code> <reason>
