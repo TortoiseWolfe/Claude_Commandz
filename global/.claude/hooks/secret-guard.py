@@ -8080,8 +8080,13 @@ def evaluate(payload):
         if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
         if g and g != "send" and _kernel_lifts_mail_rule(cmd):
-            _scope_warning("rule G (the operating system shows no open mail token folder)")
-            g = None
+            # gmail_credential_use answers "folder" from its early branches, before it looks for a send address, so a command that names both would lose
+            # the send refusal here: look at the whole text for one (strict on purpose; only a command that was refused already gets this look)
+            if names_send(gmail_norm(cmd)):
+                g = "send"
+            else:
+                _scope_warning("rule G (the operating system shows no open mail token folder)")
+                g = None
         coop = _in_coop_scope(cmd, payload.get("cwd"))
         if g and g != "send" and not coop:
             g = _scoped_gmail_verdict(cmd, payload.get("cwd"), g)  # the guard re-scope: outside the co-op, only a proven read (or an unreadable call that names the folder)

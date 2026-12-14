@@ -125,6 +125,11 @@ class FolderLockedByTheKernel(Home):
     def test_a_gmail_send_address_is_refused_whatever_the_kernel_says(self):
         self.refused("curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/send -d @body.json")
 
+    def test_a_send_address_in_a_command_that_also_names_the_folder_is_refused(self):
+        # the folder branch answers first, so without a second look at the whole text the lift would drop the send refusal too
+        self.refused("ls ~/.config/afa/gmail; curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/send -d @b.json")
+        self.refused("curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/send -d @b.json; " + LOG_LOOP)
+
     def test_other_rules_are_not_touched(self):
         self.refused("cat ~/.claude/.credentials.json", rule="B")
 
