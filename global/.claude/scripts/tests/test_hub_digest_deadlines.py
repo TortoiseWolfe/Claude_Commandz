@@ -137,6 +137,18 @@ class Ownership(Files):
         got = self.lines(row("a", self.SOON, owner="runit-demo"), lanes=["2026-runit-demo", "other"])
         self.assertNotIn("UNOWNED", got[0])
 
+    def test_an_nx01_lane_on_its_lanes_file_owns_the_row(self):   # contest-entry shape: a bare lane name, listed by NX-01
+        lanes_file = self.write("nx-01-lanes.txt", "# NX-01 lanes\n\nother-lane\ncontest-made-up-council\n")
+        with mock.patch.dict("os.environ", {"HEARTBEAT_NX01_LANES_FILE": str(lanes_file)}):
+            names = hd.lane_names("")
+        self.assertEqual(names, ["other-lane", "contest-made-up-council"])
+        self.assertNotIn("UNOWNED", self.lines(row("a", self.SOON, owner="contest-made-up-council"), lanes=names)[0])
+        self.assertIn("UNOWNED", self.lines(row("a", self.SOON, owner="contest-made-up-council"))[0])
+
+    def test_a_missing_nx01_lanes_file_is_no_names(self):
+        with mock.patch.dict("os.environ", {"HEARTBEAT_NX01_LANES_FILE": str(self.dir / "absent.txt")}):
+            self.assertEqual(hd.peer_lane_names(), [])
+
     def _on(self, machine, owner, lanes=()):
         with mock.patch.dict("os.environ", {"AFA_MACHINE": machine}):
             return self.lines(row("a", self.SOON, owner=owner), lanes=lanes)[0]
