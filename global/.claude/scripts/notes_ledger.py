@@ -60,7 +60,7 @@ EVIDENCE_OLD_H = 24
 # 10 AM, three hours before an ear-check that needs the morning, so the short margin is 4. The hub can change the number here.
 SHORT_MARGIN_H = 4
 LONG_MARGIN_H = 24
-OWNERS = ["Waiting on Hatch", "Waiting on tower", "Waiting on NX-01", "Waiting on NCC-74656", "Job", "Client mail", "Client alert",
+OWNERS = ["Waiting on Hatch", "Waiting on tower", "Waiting on NX-01", "Waiting on NCC-74656", "Waiting on William", "Waiting on Greg", "Job", "Client mail", "Client alert",
           "Client talk", "Question", "Hub"]
 
 HEAD = re.compile(r"^- \[(?P<box>[ x])\] (?P<day>\d{4}-\d\d-\d\d)(?: (?P<hm>\d\d:\d\d))?(?: \| (?P<rest>.*))?$")

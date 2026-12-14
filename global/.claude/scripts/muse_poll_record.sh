@@ -49,7 +49,7 @@
 #
 # The board is ~/.claude/state/hub-inbox.md on NX-01 (it was muse-inbox.md until 21 Oct 2026; that name is now a symlink) and
 # peer-inbox.md on any other machine. HUB_INBOX overrides the path, and the older MUSE_INBOX still works. Every line begins with the owner
-# of the next move: Waiting on Hatch, Waiting on tower, Waiting on NX-01, Waiting on NCC-74656, Job, Client mail, Client alert, Client talk, Question or Hub. Every writer takes
+# of the next move: Waiting on Hatch, Waiting on tower, Waiting on NX-01, Waiting on NCC-74656, Waiting on William, Waiting on Greg (the co-op's two people: hub_digest.py card_states marks a co-op card blocked only from a line that waits on a named person who is not Jonathan or the fleet), Job, Client mail, Client alert, Client talk, Question or Hub. Every writer takes
 # hub-inbox.lock (flock) beside the board, so the archive run and the appends never interleave.
 set -euo pipefail
 STATE=${MUSE_STATE:-$HOME/.claude/state}
@@ -65,7 +65,7 @@ fi
 INBOX=${HUB_INBOX:-${MUSE_INBOX:-$STATE/$BOARD}}
 [[ -e "$INBOX" ]] && INBOX=$(readlink -f "$INBOX")   # sed -i on the old symlink name would replace the link with a file
 LOCK=$(dirname "$INBOX")/hub-inbox.lock
-CANON_RE='^(Waiting on Hatch|Waiting on tower|Waiting on NX-01|Waiting on NCC-74656|Job|Client mail|Client alert|Client talk|Question|Hub):'
+CANON_RE='^(Waiting on Hatch|Waiting on tower|Waiting on NX-01|Waiting on NCC-74656|Waiting on William|Waiting on Greg|Job|Client mail|Client alert|Client talk|Question|Hub):'
 lock() { mkdir -p "$(dirname "$LOCK")"; exec 9>>"$LOCK"; flock -w 60 9 || { echo "hub-inbox is locked by another writer" >&2; exit 1; }; }
 case "${1:-}" in
   processed)
@@ -93,7 +93,7 @@ case "${1:-}" in
     line="${line//$'\n'/ }"
     line="${line//$'\r'/}"   # a line from a Windows tool ends in a carriage return; stored, it would hide the note id from the duplicate and done checks
     if ! [[ "$line" =~ $CANON_RE ]]; then
-      echo "unknown prefix: start the line with Waiting on Hatch:, Waiting on tower:, Waiting on NX-01:, Waiting on NCC-74656:, Job:, Client mail:, Client alert:, Client talk:, Question: or Hub: (the owner of the next move)" >&2
+      echo "unknown prefix: start the line with Waiting on Hatch:, Waiting on tower:, Waiting on NX-01:, Waiting on NCC-74656:, Waiting on William:, Waiting on Greg:, Job:, Client mail:, Client alert:, Client talk:, Question: or Hub: (the owner of the next move)" >&2
       exit 1
     fi
     lock
