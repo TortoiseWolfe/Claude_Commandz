@@ -156,5 +156,95 @@ class LockedWallTests(Base):
         self.assertRegex(self.last(out), r"^CORPUS PASS \d+ cases$")
 
 
+class LockedMachine(unittest.TestCase):
+    """A machine with the OS lock: the lock's folders hold the real list. The check runs itself again with them hidden, and fails closed if it cannot."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gcc_under_test", SCRIPT)
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+        self._t = tempfile.TemporaryDirectory()
+        self.addCleanup(self._t.cleanup)
+        self.lock = Path(self._t.name) / "lock"
+        self.lock.mkdir()
+        self.m.LOCK_PATHS = (str(self.lock), str(Path(self._t.name) / "absent"))
+        os.environ.pop(self.m.HIDDEN_ENV, None)
+        self.addCleanup(os.environ.pop, self.m.HIDDEN_ENV, None)
+
+    def test_an_empty_or_absent_lock_changes_nothing(self):
+        self.assertFalse(self.m.lock_visible())
+
+    def test_a_lock_folder_with_a_file_is_visible_and_the_name_is_not_read(self):
+        (self.lock / "a-made-up-entry.txt").write_text("made-up\n", encoding="utf-8")
+        self.assertTrue(self.m.lock_visible())
+
+    def test_the_hiding_command_mounts_an_empty_folder_over_each_lock_path_then_runs_the_check(self):
+        cmd = self.m.hide_cmd(["python3", "x"])
+        self.assertEqual(cmd[:3], ["unshare", "-rm", "sh"])
+        self.assertEqual(cmd[-2:], ["python3", "x"])
+        self.assertIn("mount -t tmpfs", cmd[4])
+        self.assertEqual(cmd[cmd.index("--") - 2:cmd.index("--")], list(self.m.LOCK_PATHS))
+
+    def run_main(self, probe_rc, rerun_rc=0):
+        (self.lock / "a-made-up-entry.txt").write_text("made-up\n", encoding="utf-8")
+        calls = []
+
+        def fake(cmd, **kw):
+            calls.append((cmd, kw))
+            return subprocess.CompletedProcess(cmd, probe_rc if cmd[-1] == "true" else rerun_rc)
+        self.m.subprocess = type("S", (), {"run": staticmethod(fake), "CompletedProcess": subprocess.CompletedProcess,
+                                           "TimeoutExpired": subprocess.TimeoutExpired})
+        import io
+        import contextlib
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.m.main(["--root", str(self.lock)])
+        return rc, out.getvalue(), calls
+
+    def test_a_visible_lock_reruns_the_same_check_in_the_namespace(self):
+        rc, out, calls = self.run_main(probe_rc=0, rerun_rc=0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1]["env"][self.m.HIDDEN_ENV], "1")
+        self.assertIn(str(SCRIPT), calls[1][0])
+        self.assertIn("--root", calls[1][0])
+
+    def test_the_rerun_result_is_the_result(self):
+        rc, out, calls = self.run_main(probe_rc=0, rerun_rc=1)
+        self.assertEqual(rc, 1)
+
+    def test_no_namespace_means_fail_not_pass(self):
+        rc, out, calls = self.run_main(probe_rc=1)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertRegex(out, r"^CORPUS FAIL corpus: .*private mount namespace")
+        self.assertNotIn("a-made-up-entry", out)
+
+    def test_still_visible_inside_the_namespace_fails_and_does_not_loop(self):
+        os.environ[self.m.HIDDEN_ENV] = "1"
+        (self.lock / "a-made-up-entry.txt").write_text("made-up\n", encoding="utf-8")
+        import io
+        import contextlib
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.m.main(["--root", str(self.lock)])
+        self.assertEqual(rc, 1)
+        self.assertRegex(out.getvalue(), r"^CORPUS FAIL corpus: .*still hold files")
+        self.assertNotIn("a-made-up-entry", out.getvalue())
+
+    def test_the_locked_wall_flag_never_hides_anything(self):
+        (self.lock / "a-made-up-entry.txt").write_text("made-up\n", encoding="utf-8")
+        calls = []
+        self.m.subprocess = type("S", (), {"run": staticmethod(lambda *a, **k: calls.append(a)), "TimeoutExpired": subprocess.TimeoutExpired})
+        self.m.check = lambda root, lw: ([], 1, 0)
+        import io
+        import contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = self.m.main(["--root", str(self.lock), "--locked-wall", str(self.lock)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

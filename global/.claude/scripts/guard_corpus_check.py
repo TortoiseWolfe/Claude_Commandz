@@ -9,6 +9,8 @@ Usage: python3 -I guard_corpus_check.py --root <a global/.claude folder>
   expect "refuse": the named guard must exit 2. expect "allow" and not in known-open.txt: every hook must exit 0. A known-open case
   is never a failure here; the count of those that every hook now allows is printed (a fix). A hook exit other than 0 or 2, a
   timeout, or a missing corpus or hook file is a failure.
+  On a machine with the OS lock the check runs itself again in a private mount namespace (unshare -rm) with the lock's folders empty, so the
+  wall reads the corpus's made-up list; if that namespace cannot be made it fails closed. --locked-wall runs as before, without hiding anything.
   Last line: CORPUS PASS <n> cases, or one CORPUS FAIL <case id>: <reason> line per failing case. Exit 0 on pass, 1 on fail.
 """
 import argparse
@@ -195,11 +197,53 @@ def check(root, locked_wall=None):
     return fails, len(cases), now_allowed
 
 
+# The OS lock's root-owned places (the managed settings and list, the installed wall). While they hold files the wall reads the real list
+# and ignores the corpus's made-up one, so every wall must-refuse case would exit 0 on a locked machine. The check then runs itself again in a
+# private mount namespace where those folders are empty: the wall is run as it is, with nothing changed, and nothing in them is read or printed.
+LOCK_PATHS = ("/etc/claude-code", "/usr/local/lib/afa-wall")
+HIDDEN_ENV = "GUARD_CORPUS_LOCK_HIDDEN"
+HIDE_SH = 'for p in "$@"; do shift; [ "$p" = -- ] && break; [ -d "$p" ] && { mount -t tmpfs none "$p" || exit 97; }; done; exec "$@"'
+
+
+def lock_visible():
+    """True when any lock folder holds anything. The names inside are never listed, only counted."""
+    for p in LOCK_PATHS:
+        try:
+            if os.path.isdir(p) and any(True for _ in os.scandir(p)):
+                return True
+        except OSError:
+            return True  # a folder that cannot be read is treated as holding the list
+    return False
+
+
+def hide_cmd(tail):
+    return ["unshare", "-rm", "sh", "-c", HIDE_SH, "sh", *LOCK_PATHS, "--", *tail]
+
+
+def rerun_hidden(argv):
+    """Run this same check again with the lock folders empty. Fails closed: if the namespace cannot be made, the check does not pass."""
+    env = dict(os.environ, **{HIDDEN_ENV: "1"})
+    try:
+        probe = subprocess.run(hide_cmd(["true"]), env=env, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        probe = None
+    if probe is None or probe.returncode != 0:
+        print("CORPUS FAIL corpus: the OS lock's folders are on this machine and a private mount namespace to hide them could not be made, so the wall cases cannot be run")
+        return 1
+    return subprocess.run(hide_cmd([sys.executable, "-I", os.path.abspath(__file__), *argv]), env=env).returncode
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--root", required=True, help="a global/.claude folder holding hooks/ and no-ai-wall/")
     ap.add_argument("--locked-wall", help="an installed OS-locked wall folder (/usr/local/lib/afa-wall): run the wall hook from it instead of a copy in the made-up home")
     a = ap.parse_args(argv)
+    a.root = os.path.abspath(a.root)
+    if not a.locked_wall and lock_visible():
+        if os.environ.get(HIDDEN_ENV) == "1":
+            print("CORPUS FAIL corpus: the OS lock's folders still hold files inside the private mount namespace, so the wall cases cannot be run")
+            return 1
+        return rerun_hidden((sys.argv[1:] if argv is None else list(argv)))
     fails, n, now_allowed = check(a.root, a.locked_wall)
     for line in fails:
         print("CORPUS FAIL " + line)
