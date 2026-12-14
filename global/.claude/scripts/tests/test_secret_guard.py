@@ -8692,6 +8692,38 @@ class RuleGDockerDiscoverDot(Base):
         self.blocked("cd $SP/om && python3 x . > $SP/o ~/f", "G")
 
 
+class RuleGSedAddressScriptIsSedText(_TempHome):
+    """13 Dec 2026, a hub bookkeeping call (refusal): after a cd to the home folder and a variable command word ($R), sed -i "/| word\\$/s/A/B/" file was refused. The double-quoted
+    script has an address in front of its substitution, so it was read as bash words (a $ inside, relative to a folder above the token folder). A double-quoted script that is
+    only substitutions, each with an optional line number or /regex/ address, holds no backtick, no $ except an escaped \\$ and no other backslash, and is sed's own text. Every
+    other double-quoted sed word is read as before. Made-up names only."""
+    PRE = "cd ~ && R=~/.claude/scripts/made_up_record.sh; $R tick \"r111\" \"done: made-up note\" 2>&1 | tail -1; "
+    FILE = " ~/.claude/state/made-up-inbox.md"
+
+    def run_case(self, cmd):
+        return sg.evaluate({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": os.path.join(self.home, "repos")})
+
+    def test_a_double_quoted_substitution_with_an_address_is_sed_text(self):
+        for script in ('/| r222\\$/s/OLD WORDS/NEW WORDS/', '3s/old/new/', '/a/,/b/s/old/new/g', '2,4!s/old/new/', '/| r222\\$/s/OLD, one: two/lane=made-up (an owner\'s word)/;s/x/y/'):
+            with self.subTest(script):
+                cmd = self.PRE + 'sed -i "%s"%s' % (script, self.FILE)
+                self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_the_whole_made_up_tick_call_is_allowed(self):
+        cmd = (self.PRE + '$R tick "r222" "done: another note" 2>&1 | tail -1; sed -i "/| r333\\$/s/NO OWNER YET, due soon/lane=hub (made-up)/"' + self.FILE
+               + '; grep -c "^- \\[ \\].*r333\\|^- \\[ \\].*r444"' + self.FILE)
+        self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_a_double_quoted_sed_word_that_holds_more_than_a_substitution_is_still_read_as_words(self):
+        for script in ('/| $x/s/old/new/', '/| r222\\$/s/old/$x/', '/| r222\\$/s/old/`id`/', '/`id`/s/old/new/', '/| r222\\$/s/old/new/e', '/| r222\\$/s/old/new/w out',
+                       '/| r222\\$/s/old/new/;p', '/| r222\\$/s/old/new/;s/a/b/w out', '/$(id)/s/old/new/', '/${x}/s/old/new/', '/| r222$x/s/old/new/'):
+            with self.subTest(script):
+                cmd = self.PRE + 'sed -i "%s"%s' % (script, self.FILE)
+                r = self.run_case(cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
+                self.assertEqual(r[0], "G", cmd)
+
+
 class RuleGPythonProgramIsNoArithmetic(_TempHome):
     """12 Dec 2026, lca-unity-pkg (refusal r37): after a cd, python3 -c "..." (no -I) with a picture program (from PIL import Image, s=im.size[0]/2400, int(1780*s)) was read as bash
     arithmetic and refused, because the made-up co-op config is absent and the strict reading applies everywhere. Only the arithmetic read blanks the program, and only when it
@@ -8888,6 +8920,42 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
     def test_a_python_with_dash_i_still_reads_the_picture_program_when_the_text_writes_a_file(self):
         """-I keeps the working folder off the module path, so a planted file cannot be imported; this is the shape that stayed allowed before."""
         self.assertIsNone(self.run_case('cd /tmp/x && python3 -I -c "%s" > out.txt 2>&1' % self.PROG))
+
+    # 14 Dec 2026, lca-unity-pkg round 37 (after PR 230 was installed): the call was a cd, a Unity run (timeout 900 "<Unity.exe>" ..), then python3 -c with the same picture
+    # program. The Unity run is a program the guard cannot read, so it may write PIL.py beside the working folder, and a python without -I imports from there: the program is
+    # read as shell text (the planted-module rule above), its s=im.size[0]/2400 and int(10*s) then read as arithmetic, and the glob walk after the cd refuses. That refusal is the
+    # rule working, so it stays; python3 -I -c (no working folder on the module path) is the form that passes, and these two tests pin both. Made-up names only.
+    UNITY = 'timeout 900 "/opt/made-up/Unity.exe" -batchmode -quit >/dev/null 2>&1; echo rc=$?; grep -c "error CS" r.log; '
+
+    def test_a_picture_program_after_a_program_run_needs_python_dash_i(self):
+        self.refused('cd /tmp/x && %scd /tmp/y && python3 -c "%s"' % (self.UNITY, self.PROG))
+        self.assertIsNone(self.run_case('cd /tmp/x && %scd /tmp/y && python3 -I -c "%s"' % (self.UNITY, self.PROG)))
+
+    def test_a_program_run_before_the_picture_program_does_not_hide_a_real_build(self):
+        build = "; a=GLOB b=IGNORE; x=$a$b=1; : $(( $x ))"
+        self.refused('cd /tmp/x && %scd /tmp/y && python3 -I -c "%s"%s%s' % (self.UNITY, self.PROG, build, self.WALK))
+
+    # 14 Dec 2026, band-sync: a README paragraph written by a python heredoc held "is read (`judge_mono` returns at ..", and after a cd the word (`judge_mono` is unresolved. The word
+    # after read made the call count as one that builds a variable name (BUILT_NAME), which arms the glob check for every word. A word with a ( or ) before its first $ or
+    # backtick is no variable name, so it does not. Made-up paragraph and names only.
+    PROSE = "the step is judged before its pitch is read (`judge_mono` returns early) and then `other_name` runs"
+    PROSE_CD = "cd ~/repos/made-up/tools/band && "
+
+    def test_prose_that_says_read_and_a_backtick_word_is_not_a_built_variable_name(self):
+        for tpl in ("python3 - <<'EOF'\np='README.md'\ns=open(p).read()\nnew='''%s'''\nopen(p,'w').write(s.replace('x', new))\nEOF",
+                    "echo '%s'", "cat > notes.md <<'EOF'\n%s\nEOF", "printf '%%s\\n' '%s'"):
+            cmd = self.PROSE_CD + (tpl % self.PROSE if "%s" in tpl else tpl)
+            with self.subTest(cmd):
+                self.assertIsNone(self.run_case(cmd), cmd)
+
+    def test_a_read_or_mapfile_of_a_built_name_is_still_refused(self):
+        for cmd in ('read $x; cd; grep -r . *', 'read `echo a`; cd; grep -r . *', 'read a$b; cd; grep -r . *', 'mapfile ${a}b < /dev/null; cd; grep -r . *',
+                    'read -r $x < /dev/null; cd; grep -r . *', 'read a;$x; cd; grep -r . *', 'echo (read `echo a`); cd; grep -r . *',
+                    # blind review: read takes a[expr], and bash evaluates the subscript as arithmetic, so a paren after the start of the word can still set a built name
+                    "read 'a[($n=1)]' < /dev/null; cd; grep -r . *", "read 'a[(1)+$n]' < /dev/null; cd; grep -r . *"):
+            with self.subTest(cmd):
+                r = self.run_case("cd /tmp/x && " + cmd)
+                self.assertIsNotNone(r, "should refuse " + cmd)
 
 
 if __name__ == "__main__":

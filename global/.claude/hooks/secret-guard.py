@@ -3517,7 +3517,10 @@ def _code_segments_use(text):
 # (a tab written IFS=$'\t' reads as $t in the text with quotes removed, which is then a variable and counts as a set IFS: a harmless extra look, never a miss)
 IFS_SET = re.compile(r"""(?<![\w-])IFS(?![\w-])(?!=(?:$|[\s;&|)]|''(?=$|[\s;&|)])|""(?=$|[\s;&|)]))|=(?:\$'(?:\\[tnr]|[ ,:|;])*'|'[ ,:|;]*'|"[ ,:|;]*"|[,:|]*)[ \t]+(?:read|mapfile|readarray)\b)""")
 # a variable name built at run time in a declare, typeset, local, export, readonly or env assignment, or in printf -v or read: declare ${x}IGNORE=x
-BUILT_NAME = r"(?<![\w.-])(?:(?:declare|typeset|local|export|readonly|env)\b(?:[ \t]+-\S+)*[ \t]+[\w]*[$`{][^\s=;&|]*=|printf[ \t]+-v[ \t]*\S*[$`{]|(?:read|mapfile|readarray)\b(?:[ \t]+-\S+)*[ \t]+\S*[$`{])"
+BUILT_NAME = r"(?<![\w.-])(?:(?:declare|typeset|local|export|readonly|env)\b(?:[ \t]+-\S+)*[ \t]+[\w]*[$`{][^\s=;&|]*=|printf[ \t]+-v[ \t]*\S*[$`{]|(?:read|mapfile|readarray)\b(?:[ \t]+-\S+)*[ \t]+(?![()])\S*[$`{])"
+# Hub refusal 14 Dec 2026 (band-sync, a README paragraph in a python heredoc: "is read (`judge_mono` returns at ..."): in prose the word after read is "(`judge_mono`". A word of read
+# that STARTS with a ( or ) is never a variable name (bash reads read (x as a syntax error), so it builds no name. Every other word still counts, including a word with a paren
+# later: read takes a[expr], and bash evaluates a subscript as arithmetic, so read 'a[($n=1)]' can set a variable whose name is built at run time (blind review of this change).
 GLOB_OPTION = re.compile("|".join((r"(?<![\w-])(?:dotglob|nocaseglob|extglob|globstar|GLOBIGNORE|BASHOPTS|globdots|glob_dots|extendedglob|extended_glob|kshglob|ksh_glob|setopt|unsetopt|globskipdots|globasciiranges)(?![\w-])",
                                    # fifth blind review: zsh reads option names without regard to case or underscores (GLOB_DOTS, NO_CASE_GLOB), and globasciiranges off
                                    # makes [A-Z] follow the locale's order
@@ -3830,13 +3833,20 @@ INERT_SEPARATOR_COMMANDS = {"echo", "grep", "egrep", "fgrep"}  # the separator r
 _SED_SUBSTITUTION = re.compile(r"s([^\w\s\\])(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1(?:(?!\1)[^\\\n]|\\(?!\1)[^\n])*\1[gGiIpmM0-9]*")
 
 
+# an address in front of a sed substitution (hub refusal 13 Dec 2026: sed -i "/| word\$/s/A/B/" file): a line number or a /regex/, and a range of two, then an optional !. The regex may
+# hold an escaped character, but never a backtick or a $ that starts an expansion, which a double-quoted word would carry out before sed saw it.
+_SED_ADDRESS_ONE = r"(?:\d+|/(?:[^/\\\n`$]|\$(?![\w{(])|\\[^\n])*/)"
+_SED_ADDRESS = re.compile(_SED_ADDRESS_ONE + r"(?:[ \t]*,[ \t]*" + _SED_ADDRESS_ONE + r")?[ \t]*!?[ \t]*")
+
+
 def _sed_substitutions_only(body):
     """True when body is one or more sed substitution scripts (_SED_SUBSTITUTION) joined by ; (hub, 6 Dec 2026: sed 's/^> *//;s/ *$//' trims both ends of a line, and a
     script of two substitutions is as inert as one). Each one must end at its flags (g G i I p m M and digits, never e or w) and be followed by ; or the end, so a
     second command that is not a substitution (an e, w, r or y command, a block) makes the whole body not match."""
     pos = 0
     while True:
-        m = _SED_SUBSTITUTION.match(body, pos)
+        a = _SED_ADDRESS.match(body, pos)
+        m = _SED_SUBSTITUTION.match(body, a.end() if a else pos)
         if m is None:
             return False
         pos = m.end()
@@ -3849,7 +3859,9 @@ def _sed_substitutions_only(body):
             pos += 1
 
 
-_SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)'([^']*)'")
+# (a double-quoted script too, since 13 Dec 2026: sed -i "/| word\$/s/a/b/" file. Bash expands inside double quotes, so only a body with no backtick, no $ (except an escaped \$,
+# which sed then sees as a plain $) and no other backslash is read as sed's text: the body bash hands to sed is then exactly the text that is read here)
+_SED_WORD_WITH_SCRIPT = re.compile(r"(?<![\w.-])sed((?:[ \t]+-[\w.-]+)*)([ \t]+)(?:'([^']*)'|\"((?:[^\"\\`$]|\\\$)*)\")")
 
 
 def _outside_quotes_at(text, end):
@@ -3951,10 +3963,11 @@ def _without_sed_scripts(text):
     command word). A script is blanked only where the text in front of its word sed leaves bash outside every quote (_outside_quotes_at: automated review of the first
     draft, a sed 's|a|"; alias x=y; echo "|g' inside a double-quoted word paired differently for a plain regex than for bash). Every other word is looked at as before."""
     def blank(m):
-        body = m.group(3)
+        quote = "'" if m.group(3) is not None else '"'
+        body = m.group(3) if m.group(3) is not None else m.group(4)
         if not _sed_substitutions_only(body) or not (_outside_quotes_at(text, m.start()) or _outside_quotes_through_substitutions(text, m.start())):
             return m.group(0)
-        return "sed" + m.group(1) + m.group(2) + "'" + "_" * len(body) + "'"
+        return "sed" + m.group(1) + m.group(2) + quote + "_" * len(body) + quote
     return _SED_WORD_WITH_SCRIPT.sub(blank, text)
 
 
@@ -4034,7 +4047,7 @@ def _inert_quoted_separators(text):
             return True
         if python_program(kind, at, body, end):
             return True
-        return cmd_word == "sed" and body is not None and _SED_SUBSTITUTION.fullmatch(body) is not None
+        return cmd_word == "sed" and body is not None and _sed_substitutions_only(body)
 
     while i < n:
         c = text[i]
@@ -7863,6 +7876,32 @@ _FILE_READ_CALL = re.compile(r"\b(?:open|readFile|readFileSync|read_text|read_by
 _STRING_LITERAL = re.compile(r"""(['"])((?:(?!\1)[^\n])+?)\1""")
 
 
+_PY_STRING_CUTTING = re.compile(r"\.\s*(?:split|rsplit|splitlines|partition|rpartition|replace|strip|lstrip|rstrip|join|find|rfind|index|rindex|translate|encode|decode|"
+                                r"removeprefix|removesuffix|format|format_map|expandtabs|center|ljust|rjust|zfill|lower|upper|title|swapcase|casefold|capitalize|"
+                                r"findall|finditer|match|search|sub)\s*\(|\[|%|\*|\bre\b|\b(?:chr|ord|bytes|bytearray|map|filter|iter|next|format|str|slice|operator|itertools|functools)\b")
+# Fail closed (second security review of 238): a sentence is prose only when every file-read call of the program opens a plain string literal. open(a_name_or_expression),
+# read_text(), readFile(...) and the like could take their file from anywhere, so they keep the literal a name.
+_PY_LITERAL_OPEN = re.compile(r"\bopen\s*\(\s*(['\"])[^'\"\n\\]*\1\s*[,)]")   # the whole first argument is one plain literal (no + or % after it, no escapes inside)
+# Fail closed (fourth security review of 238): no denylist of modules. A prose program may use the builtins only, so any import (os, io, shutil, sqlite3, zipfile, any name) turns the exemption off.
+_PY_OTHER_READERS = re.compile(r"\bimport\b|\b(?:shutil|fileinput|linecache|codecs|sendfile|copyfile\w*|pathlib|Path|glob|scandir|walk|listdir|FileIO|mmap|sqlite3|zipfile|tarfile|shlex|textwrap|configparser|dotenv)\b")
+
+
+def _reads_only_literal_files(cmd):
+    return all(_PY_LITERAL_OPEN.match(cmd, m.start()) for m in _FILE_READ_CALL.finditer(cmd))
+
+
+def _is_prose_literal(text):
+    """True when a string literal of a program is a sentence that only MENTIONS a credential file's name (hub refusal 13 Dec 2026: a Python string in a hand-off note, "...or read
+    .env files"), not a file the program can open. A sentence has at least three words; a name that points at a file has a path mark (/, \\ or ~) in its own word; a string that
+    reads as a reader command with a credential file argument ("head -3 .env") is a command, not prose. Anything else, a one- or two-word string, stays a name."""
+    words = text.split()
+    if len(words) < 3:
+        return False
+    if any(sensitive_in(w) and re.search(r"[/\\~]", w) for w in words):
+        return False
+    return not _credential_file_args(words)
+
+
 def _scoped_credential_read(cmd):
     """Outside the co-op folders, rule B's refusal stands only when a reader's file argument is a credential file. A command with a quote that does not close cannot be
     read: allowed with a warning."""
@@ -7878,10 +7917,15 @@ def _scoped_credential_read(cmd):
             if label:
                 return label
         # a program run by an interpreter (a heredoc or -c text) that opens a credential file named as a string in its own text is a read of that file too
-        if _INTERPRETER.search(cmd) and _FILE_READ_CALL.search(cmd):
+        if _INTERPRETER.search(cmd) and (_FILE_READ_CALL.search(cmd) or _PY_OTHER_READERS.search(cmd)):
+            # a sentence is let through only in a plain python program: no other interpreter named, and no word that can start a command or run built code (_PY_DENIED_WORDS),
+            # since a string handed to a shell call can be a command whatever it reads like
+            # A sentence that the program can cut a file name out of (a string method, a subscript or slice, re, chr, bytes) is not prose either (security review of 238).
+            prose_ok = (all(m.group(0).startswith("python") for m in _INTERPRETER.finditer(cmd)) and not _PY_DENIED_WORDS.search(cmd)
+                        and not _PY_STRING_CUTTING.search(cmd) and not _PY_OTHER_READERS.search(cmd) and _reads_only_literal_files(cmd))
             for m in _STRING_LITERAL.finditer(cmd):
                 label = sensitive_in(m.group(2))
-                if label:
+                if label and not (prose_ok and _is_prose_literal(m.group(2))):
                     return label
     except ValueError:
         # a quote the strict split cannot follow (bash's $'\'' reads as an open quote there) must not hide a credential file: read the words loosely, a

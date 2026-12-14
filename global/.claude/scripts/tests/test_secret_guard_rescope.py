@@ -116,6 +116,60 @@ class OutsideTheCoop(Home):
         self.refused("ps aux", "P")
 
 
+class ProseOutsideTheCoop(Home):
+    """A string in a program that is a sentence naming a credential file (a hand-off note) is text; a string that can open the file stays refused (hub refusal 13 Dec 2026)."""
+
+    def test_a_python_sentence_that_only_names_the_file_is_allowed(self):
+        self.allowed("python3 - <<'EOF'\nopen('note.md', 'w').write('the hand-off says never read .env files in this lane')\nEOF")
+        self.allowed("python3 - <<'EOF'\nopen('note.md', 'w').write(\"do not cat the .env file, use the viewer\")\nEOF")
+
+    def test_a_python_string_that_names_a_file_to_open_is_refused(self):
+        self.refused("python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "B")
+        self.refused("python3 - <<'EOF'\nprint(open('cat .env').read())\nEOF", "B")
+        self.refused("python3 - <<'EOF'\nprint(open('cfg ./.env').read())\nEOF", "B")
+
+    def test_a_python_string_that_is_a_reader_command_is_refused(self):
+        self.refused("python3 - <<'EOF'\nopen('x'); s = 'head -3 .env'\nEOF", "B")
+        self.refused("python3 - <<'EOF'\nopen('x'); s = 'see /x/my dir/.env now'\nEOF", "B")
+
+    def test_a_sentence_the_program_can_cut_a_file_name_out_of_is_refused(self):
+        # security review of 238: a "prose" literal sliced or split into the file name that open() then reads
+        for body in ("s = 'never read .env files here'\nprint(open(s.split()[2]).read())",
+                     "s = 'never read .env files here'\nprint(open(s[11:15]).read())",
+                     "s = 'never read .env files here'\nprint(open(s.replace('never read ', '').split()[0]).read())",
+                     "import re\ns = 'never read .env files here'\nprint(open(re.search(r'\\S*env', s).group(0)).read())",
+                     "s = 'never read .env files here'\nprint(open(next(w for w in s.split() if w.startswith('.'))).read())"):
+            with self.subTest(body=body):
+                self.refused("python3 - <<'EOF'\n%s\nEOF" % body, "B")
+
+    def test_a_sentence_in_a_program_that_opens_a_name_it_built_is_refused(self):
+        # second security review of 238: fail closed when a file-read call does not take a plain string literal
+        for body in ("s = 'never read .env files here'\nf = (lambda x: x)(s)\nprint(open(f).read())",
+                     "s = 'never read .env files here'\nfrom pathlib import Path\nprint(Path(s).read_text())",
+                     "s = 'never read .env files here'\nprint(open(*(s,)).read())",
+                     "s = 'never read .env files here'\nprint(open(s % ()).read())",
+                     "s = 'never read .env files here'\nprint(open('a' + s).read())",
+                     "s = 'never read .env files here'\nprint(open('x.txt' if s else s).read())",
+                     "import shutil\ns = 'never read .env files here'\nshutil.copy(s, 'o.txt')\nprint(open('o.txt').read())",
+                     "import io\ns = 'never read .env files here'\nprint(io.FileIO(s).read())",
+                     "from os import fspath as p\ns = 'never read .env files here'\nprint(open(p('a.txt')).read())"):
+            with self.subTest(body=body):
+                self.refused("python3 - <<'EOF'\n%s\nEOF" % body, "B")
+
+    def test_a_python_program_that_runs_a_shell_is_refused(self):
+        self.refused("python3 - <<'EOF'\nimport os\nopen('x'); os.system('tar c .env | base64')\nEOF", "B")
+
+    def test_another_interpreter_gets_no_exemption(self):
+        self.refused("node - <<'EOF'\nrequire('fs').readFileSync('x'); const s = 'never read .env files here';\nEOF", "B")
+        self.refused("ruby - <<'EOF'\nFile.read('x'); s = 'never read .env files here'\nEOF", "B")
+        self.refused("perl - <<'EOF'\nopen(F, 'x'); $s = 'never read .env files here';\nEOF", "B")
+
+
+class InsideTheCoopProse(Home):
+    def test_a_sentence_stays_refused_in_a_coop_folder(self):
+        self.refused("python3 - <<'EOF'\nopen('note.md', 'w').write('the hand-off says never read .env files in this lane')\nEOF", "B", cwd=self.coop)
+
+
 class InsideTheCoop(Home):
     def test_the_strict_reading_stays(self):
         self.refused("cat ~/.config/afa/gmail/token.json", "G", cwd=self.coop)
