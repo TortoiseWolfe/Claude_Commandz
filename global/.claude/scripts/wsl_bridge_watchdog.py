@@ -28,6 +28,12 @@ one to the file `heal-streak` and the next heal waits HEAL_GAP_S * 2**streak (30
 probe answers, a probe that answers inside the gap, or healthy blocks reset it. The hub is still told the bridge is down (the alert file
 is rate-limited to every half hour as before); only the cache drop is rationed. A dry run never writes the streak.
 
+Early heal (14 Dec 2026): in heal.log for 13 and 14 Dec, 163 of 177 probe=FAIL lines read "heal-skipped ... backing off after 0 failed heals":
+the last heal had worked (streak 0), the cache refilled and the bridge fell again 2 to 7 minutes later, then waited out the five-minute gap.
+Of 85 outages those two days, 49 ended only with the next heal (median 148 s, longest 2702 s) and 36 ended on their own (median 68 s). So a
+down bridge at streak 0 is healed once EARLY_HEAL_S (120 s) after the last heal, and the early heal is stamped in `early-heal`: no second
+early heal inside EARLY_HEAL_EVERY_S (30 minutes). A heal that fails still sets the streak, so the doubling gap takes over from there.
+
 Disk guard (20 Oct 2026): the root filesystem ran out of inodes (67,108,864 of 67,108,864 used, 431 GB of space free) because test folders
 piled up in /tmp, and every Bash call in every session failed. Every run also reads statvfs("/") and wakes the hub through the same alert
 file at 85% of inodes or 90% of space used, naming the biggest /tmp name patterns. And it removes /tmp/cc-test-* folders (the prefix
@@ -51,6 +57,8 @@ MIN_BLOCKS = int(os.environ.get("WSL_BRIDGE_MIN_BLOCKS", "200"))  # order-7 equi
 COMPACT_ONLY_MIN_FREE_KB = 2 * 1024 * 1024
 HEAL_GAP_S = 300  # never heal twice inside five minutes ...
 BACKOFF_MAX_S = 3600  # ... and after each heal that does not bring the bridge back the gap doubles, up to an hour (1 Dec 2026, see the module docstring)
+EARLY_HEAL_S = 120  # a bridge that falls again this long after a heal that worked (streak 0) may be healed early, once ...
+EARLY_HEAL_EVERY_S = 1800  # ... and at most this often, so a cache that refills every few minutes cannot bring back the 1 Dec cache-drop storm
 ALERT_GAP_S = 1800  # a standing failure re-wakes the hub at most every half hour
 IMAGE = "alpine:3"
 
@@ -496,17 +504,25 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
     elif low:
         streak = read_streak(sd)
         gap = heal_gap(streak)
-        if file_age(os.path.join(sd, "last-heal"), t) < gap:
+        inside_gap = file_age(os.path.join(sd, "last-heal"), t) < gap
+        early = False
+        if inside_gap:
             probe_ok = probe()
             if probe_ok:
                 write_streak(sd, 0)
                 notes.append("heal-skipped(<%ds since the last, bridge answers)" % gap)
+            elif (streak == 0 and file_age(os.path.join(sd, "last-heal"), t) >= EARLY_HEAL_S
+                  and file_age(os.path.join(sd, "early-heal"), t) >= EARLY_HEAL_EVERY_S):
+                inside_gap, early = False, True  # the last heal worked and the bridge fell again: one early heal, rationed
+                notes.append("early-heal(bridge DOWN %ds after a heal that worked)" % file_age(os.path.join(sd, "last-heal"), t))
             else:
                 notes.append("heal-skipped(<%ds since the last, bridge DOWN: backing off after %d failed heal%s)" % (gap, streak, "" if streak == 1 else "s"))
-        else:
+        if not inside_gap:
             steps, route, after, _ = heal(read, root, buddy)
             root_failed = any(x.endswith("-failed") for x in steps)
             write_stamped(os.path.join(sd, "last-heal"), stamp(t) + "\n", t)
+            if early:
+                write_stamped(os.path.join(sd, "early-heal"), stamp(t) + "\n", t)
             probe_ok = probe()
             write_streak(sd, 0 if probe_ok else streak + 1)
     elif args.probe and not args.dry_run:

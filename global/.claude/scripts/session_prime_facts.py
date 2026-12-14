@@ -36,7 +36,7 @@ from pathlib import Path
 
 HOME = Path.home()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hub_digest import alert_hub, one_line, report_first_line, tidy_summary  # noqa: E402
+from hub_digest import alert_hub, one_line, report_first_line, tidy_cached, tidy_summary  # noqa: E402
 
 HUB_REPO = "TortoiseWolfe/workspace"
 STAMP = re.compile(r"<!-- roadmap-stamp v1 [^>]*-->")
@@ -431,7 +431,7 @@ def gather(args, now):
     if private_hub:
         f["lanes"] = lanes_reported(args.lanes_dir, since)
         f["inbox"] = ticked_since(inbox_text(args, since), since)
-        f["tidy"] = tidy_summary(sh(["bash", str(HOME / "repos/hub/scripts/tidy-report.sh")], timeout=40, check=False))
+        f["tidy"] = tidy_summary(tidy_cached())
     return dict(repo=repo, num=num, machine=machine, body=body, updated_at=updated_at, last_comment=last,
                 branch=branch, tip_sha=tip_sha, facts=f, private_hub=private_hub)
 

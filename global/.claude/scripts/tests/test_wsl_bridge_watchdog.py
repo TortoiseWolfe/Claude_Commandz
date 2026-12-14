@@ -375,6 +375,57 @@ class Watchdog(unittest.TestCase):
         self.go(box, probe=True, dt=120)
         self.assertFalse(os.path.exists(path))
 
+    # ---- 14 Dec 2026: the heal worked (streak 0), the cache refilled and the bridge fell again 2 to 7 minutes later; the old gap
+    # left it down until five minutes had passed. One early heal, at most once every EARLY_HEAL_EVERY_S.
+    def healed_then_refilled(self):
+        box = Box(effects={"drop_caches": (HEALED, HIGH_FREE)})
+        self.go(box)  # a heal whose probe answers: streak 0
+        box.files["/proc/buddyinfo"], box.files["/proc/meminfo"] = FAILING, LOW_FREE  # the cache refilled
+        return box
+
+    def test_a_bridge_that_falls_again_after_a_good_heal_is_healed_early_once(self):
+        box = self.healed_then_refilled()
+        n = len(box.scripts)
+        rc, out = self.go(box, probe=[False, True], dt=wd.EARLY_HEAL_S + 5)
+        self.assertGreater(len(box.scripts), n, "healed well inside the five-minute gap")
+        self.assertIn("early-heal", out)
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.sd, "early-heal")))
+
+    def test_no_early_heal_before_the_early_wait(self):
+        box = self.healed_then_refilled()
+        n = len(box.scripts)
+        rc, out = self.go(box, probe=False, dt=wd.EARLY_HEAL_S - 30)
+        self.assertEqual(len(box.scripts), n)
+        self.assertIn("heal-skipped", out)
+        self.assertNotIn("early-heal", out)
+        self.assertEqual(rc, 2)
+
+    def test_a_second_early_heal_waits_for_the_early_ration(self):
+        box = self.healed_then_refilled()
+        self.go(box, probe=[False, True], dt=wd.EARLY_HEAL_S + 5)  # the early heal, and the bridge answers after it
+        box.files["/proc/buddyinfo"], box.files["/proc/meminfo"] = FAILING, LOW_FREE
+        n = len(box.scripts)
+        rc, out = self.go(box, probe=False, dt=wd.EARLY_HEAL_S + 5)
+        self.assertEqual(len(box.scripts), n, "no second early heal inside half an hour")
+        self.assertNotIn("early-heal", out)
+        box.files["/proc/buddyinfo"], box.files["/proc/meminfo"] = FAILING, LOW_FREE
+        self.go(box, probe=[False, True], dt=wd.EARLY_HEAL_EVERY_S)
+        self.assertGreater(len(box.scripts), n, "the ration is over")
+
+    def test_no_early_heal_after_a_failed_heal(self):
+        box = self.downed()  # streak 1: the doubling gap rules, not the early heal
+        n = len(box.scripts)
+        self.go(box, probe=False, dt=wd.EARLY_HEAL_S + 5)
+        self.assertEqual(len(box.scripts), n)
+
+    def test_an_early_heal_that_fails_starts_the_doubling_gap(self):
+        box = self.healed_then_refilled()
+        box.effects["drop_caches"] = (PARTIAL, LOW_FREE)
+        self.go(box, probe=[False, False], dt=wd.EARLY_HEAL_S + 5)
+        with open(os.path.join(self.sd, "heal-streak")) as f:
+            self.assertEqual(f.read().strip(), "1")
+
     def test_the_alert_names_what_is_filling_the_cache(self):
         box = Box(effects={"drop_caches": (PARTIAL, LOW_FREE)})
         self.go(box, probe=False, churn="pid 160023 244MB/s (lane greg-drafts-check) bfs -S dfs / -iname x")
