@@ -7461,11 +7461,11 @@ def _quoted_viewer_path(seg):
     return False
 
 
-_TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?python3?[ \t]+(?:-[IuB][ \t]+)*-[ \t]+<<[ \t]*(?P<q>['\"])(?P<tag>\w+)(?P=q))\n(?P<body>(?:(?!(?P=tag)$)[^\n]*\n)*)(?P=tag)$")
+_TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?python3?[ \t]+(?:-[IuB][ \t]+)*-(?:[ \t]+\"\$(?P<var>[A-Za-z_]\w*)\")?[ \t]+<<[ \t]*(?P<q>['\"])(?P<tag>\w+)(?P=q))\n(?P<body>(?:(?!(?P=tag)$)[^\n]*\n)*)(?P=tag)$")
 _TEXT_EDIT_METHODS = {"read", "write", "replace", "count"}
 
 
-def _text_edit_only(body):
+def _text_edit_only(body, argv=None):
     """True when a python program (a heredoc body) can do nothing but read one named file, replace and count text in it and write it back: no print, no import,
     no name, call or expression beyond that, and the file name is a plain string that names no sensitive file. Such a program cannot show or read a credential
     file, whatever its replacement strings say (guard-redesign refusal 7, 4 Dec 2026: str.replace on lock-steps.sh, the new text naming a settings file's path).
@@ -7498,13 +7498,20 @@ def _text_edit_only(body):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
             opened.add(node.args[0].id if node.args and isinstance(node.args[0], ast.Name) else None)
     for stmt in tree.body:
+        if argv is not None and isinstance(stmt, ast.Import) and len(stmt.names) == 1 and stmt.names[0].name == "sys" and stmt.names[0].asname is None:
+            continue  # (14 Dec 2026: `import sys` only to read the one file name the shell handed over, as sys.argv[1]; argv is that name, checked by the caller)
         if isinstance(stmt, ast.Assign):
-            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name) or not (isinstance(stmt.value, ast.Constant) or isinstance(stmt.value, ast.Call)):
+            v = stmt.value
+            is_argv = (argv is not None and isinstance(v, ast.Subscript) and isinstance(v.value, ast.Attribute) and v.value.attr == "argv"
+                       and isinstance(v.value.value, ast.Name) and v.value.value.id == "sys" and isinstance(v.slice, ast.Constant) and v.slice.value == 1)
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name) or not (is_argv or isinstance(stmt.value, ast.Constant) or isinstance(stmt.value, ast.Call)):
                 return False
-            if not plain_expr(stmt.value):
+            if not is_argv and not plain_expr(stmt.value):
                 return False
             name = stmt.targets[0].id
-            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str) and paths.get(name, []) is not None:
+            if is_argv and paths.get(name, []) is not None:
+                paths.setdefault(name, []).append(argv)
+            elif isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str) and paths.get(name, []) is not None:
                 paths.setdefault(name, []).append(stmt.value.value)
             else:
                 paths[name] = None  # a name that is ever given anything but a plain string is no safe file name
@@ -7526,10 +7533,30 @@ def _text_edit_only(body):
 _OUTSIDE_PLAIN = {"cd", "echo", "printf", "grep", "egrep", "fgrep", "sed", "head", "tail", "wc", "ls", "cut", "sort", "uniq", "true", "pwd", "diff", "cmp", "stat"}
 
 
-def _outside_runs_nothing(outside):
+_NOTE_NAME = re.compile(r"(?:~/|\$HOME/|/)?[\w.+-][\w./+-]*\.(?:md|txt)")
+_INSTALLED_SCRIPT = re.compile(r"~/\.claude/scripts/[\w.-]+\.sh")
+_NOTE_VAR_REBINDER = re.compile(r"(?<![\w.$-])(?:read|mapfile|readarray|getopts|declare|typeset|local|export|readonly|unset|eval|source|for|select|let|set)(?![\w-])"
+                                r"|printf[ \t]+-v|\(\(|\$\{[^}]*:?=|\$'|\w\[[^\]]*\]\+?=")
+
+
+def _argv_note_value(cmd, var):
+    """The file name that the shell variable var holds when `python3 - "$var" <<'TAG'` hands one note to a text-edit program (14 Dec 2026), or None. It must be assigned
+    once, on a line of its own ahead of the program, to a plain name of a note (.md or .txt): at most ~/ or $HOME/ in front, then letters, digits and . / + - only; no
+    ..; no sensitive name; HOME never assigned in the command (so ~ and $HOME stay the owner's home). The value returned has the leading ~/ or $HOME/ made /h/."""
+    if re.search(r"(?<![\w$])HOME\+?=", cmd) or len(re.findall(r"(?<![\w$])" + re.escape(var) + r"\+?=", cmd)) != 1:
+        return None
+    m = re.search(r"(?m)^" + re.escape(var) + r"=(\S+)[ \t]*$", cmd)
+    if not m or not _NOTE_NAME.fullmatch(m.group(1)) or ".." in m.group(1) or sensitive_in(m.group(1)):
+        return None
+    return re.sub(r"^(?:~/|\$HOME/)", "/h/", m.group(1))
+
+
+def _outside_runs_nothing(outside, scripts_ok=False):
     """True when every command of the text around a text-edit heredoc is a plain reader (cd, echo, grep, sed without -i, head, wc, ls ..) or a shell run only for a
     syntax check (bash -n FILE): nothing there can run the file the program just wrote (blind review of 4 Dec 2026, item 3: `bash lock-steps.sh` after the edit).
     A command word with a slash, a variable or anything not listed here keeps the old answer."""
+    if scripts_ok:
+        outside = re.sub(r"(?<=\s)\d?>&\d(?=\s|\||$)", " ", outside)  # (2>&1 only copies one output to the other; the segment split would read its & as a command end)
     for seg in split_segments(outside):
         if not seg.strip():
             continue
@@ -7544,6 +7571,8 @@ def _outside_runs_nothing(outside):
         if word in ("bash", "sh"):
             if words[i + 1:i + 2] != ["-n"]:
                 return False
+        elif scripts_ok and i == 0 and _INSTALLED_SCRIPT.fullmatch(word) and not re.search(r"[$`]|[<>]\(", seg) and all(re.fullmatch(r"[\w.-]*|\d?>&\d", a) for a in words[i + 1:]):
+            continue  # (the program edited a plain note, never this script: an installed script of the owner's, run with plain words, reads nothing the note says)
         elif word not in _OUTSIDE_PLAIN:
             return False
         if re.search(r"`|\$\(|[<>]\(", seg) or re.search(r"[$`]|[<>]\(", blank_quotes(seg)):  # (the raw text first: fail closed whatever the quoting; third security review of PR 485)
@@ -7575,7 +7604,17 @@ def _without_text_edit_programs(cmd):
         return cmd
     outside = _TEXT_EDIT_HEREDOC.sub(lambda m: m.group("head") + "\n" + m.group("tag"), cmd)  # (the command lines alone: a body's own read() is no shadowing)
     rest = _TEXT_EDIT_HEREDOC.sub("", cmd)  # (everything but the programs and their python3 - lines)
-    if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest):
+    # 14 Dec 2026 (hub refusal, a note edited with `python3 - "$f" <<'PY'`): the head may hand over one note's name in a shell variable (_argv_note_value); only then may an
+    # installed script of the owner's run beside it, since the note is not that script
+    argv = {m.start(): _argv_note_value(cmd, m.group("var")) if m.group("var") else None for m in matches}
+    # Security review of PR 258: nothing beside the program may bind the note's variable another way (printf -v, read, declare, a for loop, eval ..) after its name was checked
+    # (second review: a builtin spelled with quotes, p'rintf' -v, is not seen by name, so the variable's own name may stand once in the text around the programs, on its
+    # assignment line, and nowhere else)
+    # (third review: both checks run on the text with its quotes and backslashes taken out, the way the shell joins p'rintf' into printf)
+    bare = re.sub(r"['\"\\]", "", rest)
+    notes_only = (all(m.group("var") and argv[m.start()] for m in matches) and not _NOTE_VAR_REBINDER.search(rest) and not _NOTE_VAR_REBINDER.search(bare)
+                  and all(len(re.findall(r"(?<![\w.$-])" + re.escape(m.group("var")) + r"(?![\w-])", bare)) == 1 for m in matches))
+    if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest, scripts_ok=notes_only):
         return cmd
     out, last = [], 0
     for m in matches:
@@ -7584,7 +7623,9 @@ def _without_text_edit_programs(cmd):
             shlex.split(cmd[:m.start()], posix=True)
         except ValueError:
             return cmd
-        if "<<" in cmd[:m.start()] or not _text_edit_only(m.group("body")):
+        if m.group("var") and not argv[m.start()]:
+            out.append(cmd[last:m.end()])  # (a variable head whose value is not a plain note name: the program stays in the text)
+        elif "<<" in cmd[:m.start()] or not _text_edit_only(m.group("body"), argv[m.start()]):
             out.append(cmd[last:m.end()])
         else:
             out.append(before + m.group("head") + "\n" + m.group("tag"))
