@@ -292,6 +292,43 @@ class LogSkips(Base):
     def test_pytest_deselected_is_refused(self):
         self.refused(self.with_log("=== 12 passed, 1 deselected ===\n"), "deselected")
 
+    # 13 Dec 2026 (workspace PRs 150 and 151): pipeline-tests runs "-m 'not requires_blender'" and prints "104 passed, 9 deselected"; blender-tests runs
+    # "-m 'requires_blender'" and prints "9 passed, 104 deselected". Each job's deselected tests are exactly what the other job ran, so nothing was left out.
+    # Both jobs print their summary twice (the test output and the workflow's own "tail -1"), as the real logs do.
+    @staticmethod
+    def marker_log(expr, passed, deselected):
+        cmd = "2026-12-14T03:31:33.0Z   -m '%s' \\\n" % expr
+        line = "2026-12-14T03:31:35.8Z %d passed, %d deselected in 2.11s\n" % (passed, deselected)
+        return "2026-12-14T03:31:33.0Z python3 -m pytest -q \\\n" + cmd + line + line
+
+    def pair(self, a=(104, 9), b=(9, 104), expr_b="requires_blender", extra=None):
+        logs = {"101": self.marker_log("not requires_blender", *a), "102": self.marker_log(expr_b, *b)}
+        logs.update(extra or {})
+        roll = [job("pipeline-tests", 101), job("blender-tests", 102)]
+        return self.go(scenario(pr=pr_json(rollup=roll), logs=logs))
+
+    def test_deselected_tests_that_the_opposite_marker_job_ran_are_clean(self):
+        r = self.pair()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_deselected_tests_the_opposite_job_did_not_run_are_refused(self):
+        self.refused(self.pair(b=(8, 104)), "deselected")  # the other job passed 8, not the 9 that were left out
+
+    def test_deselected_without_an_opposite_marker_is_refused(self):
+        self.refused(self.pair(expr_b="slow"), "deselected")  # a different filter is not the opposite one
+
+    def test_a_real_skip_in_the_opposite_job_still_refuses(self):
+        extra = {"102": self.marker_log("requires_blender", 9, 104).replace("9 passed,", "9 passed, 1 skipped,")}
+        self.refused(self.pair(extra=extra), "skipped")
+
+    def test_one_job_cannot_vouch_for_two(self):
+        roll = [job("pipeline-tests", 101), job("pipeline-tests-2", 103), job("blender-tests", 102)]
+        logs = {"101": self.marker_log("not requires_blender", 104, 9), "103": self.marker_log("not requires_blender", 104, 9),
+                "102": self.marker_log("requires_blender", 9, 104)}
+        r = self.go(scenario(pr=pr_json(rollup=roll), logs=logs))
+        self.refused(r, "deselected")
+
     def test_pytest_xfailed_is_refused(self):
         self.refused(self.with_log("=== 12 passed, 1 xfailed in 1.0s ===\n"), "xfailed")
 

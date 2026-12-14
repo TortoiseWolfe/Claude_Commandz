@@ -12,7 +12,7 @@ It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   1. the repo is on the own-review list, or is not on the list of repos we merge in (a missing list refuses too, and so does
   a line there that does not name its owner in full), 2. the pull request is not open, is a draft or conflicts,
   3. merge_gate.py does not say GREEN, 4. the CI (continuous integration, the automatic checks) logs show any skipped,
-  deselected, expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
+  deselected (unless another job of the run used the opposite pytest -m marker filter and passed exactly that many), expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
   test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a log cannot be fetched, or a job whose
   log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, or a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary),
   5. the diff touches a database migration or a deploy step, or anything under .github/ (a change to the CI itself can make
@@ -231,10 +231,15 @@ def clean_line(raw):
     return STAMP.sub("", ANSI.sub("", raw)).rstrip("\r")
 
 
-def scan_log(text):
-    """(summaries seen, [(skip count, line)] for every line with a skip-like count above zero)."""
+def scan_log(text, totals=None):
+    """(summaries seen, [(skip count, line)] for every line with a skip-like count above zero).
+    With a dict as `totals`, a pytest "N deselected" is not counted as unclean here: the dict gets "passed" and "deselected", each the
+    largest count on any pytest summary line of this log (a workflow often prints the same summary twice, once by pytest and once by its
+    own "tail -1", so adding lines up would double it). check_logs then decides whether the deselected tests ran in another job."""
     summaries = 0
     skips = []
+    if totals is not None:
+        totals.update(passed=0, deselected=0)
     for raw in text.splitlines():
         line = clean_line(raw)
         if not line.strip():
@@ -246,7 +251,13 @@ def scan_log(text):
             counts = [(int(part.split()[0]), set(part.lower().split()[1:])) for part in m.group(1).split(", ")]
             if any(words & PYTEST_RESULT for _, words in counts):
                 saw = True
-                found += sum(n for n, words in counts if words & PYTEST_UNCLEAN)
+                unclean = PYTEST_UNCLEAN - {"deselected"} if totals is not None else PYTEST_UNCLEAN
+                found += sum(n for n, words in counts if words & unclean)
+                if totals is not None:
+                    for n, words in counts:
+                        for key in ("passed", "deselected"):
+                            if words == {key}:
+                                totals[key] = max(totals[key], n)
         if JEST.match(line) or VITEST.match(line):
             saw = True
             found += sum(int(n) for n, w in COUNT_WORD.findall(line) if w.lower() in ("skipped", "todo"))
@@ -308,6 +319,51 @@ def scan_log(text):
     return summaries, skips
 
 
+MARKER_ARG = re.compile(r"""(?<![\w.-])-m\s+(?:'([^']+)'|"([^"]+)"|([A-Za-z_]\w*))""")
+MARKER_NAME = re.compile(r"^(?:not )?[A-Za-z_]\w*$")
+
+
+def marker_filter(text):
+    """The one pytest "-m" marker expression a job's log shows, or None when it shows none or more than one, or one that is not a plain
+    marker name or "not <name>". `python3 -m pytest` is not a marker filter, so a "-m" that follows "python" is left out."""
+    found = set()
+    for raw in text.splitlines():
+        line = clean_line(raw)
+        for m in MARKER_ARG.finditer(line):
+            if re.search(r"python[\d.]*\s*$", line[:m.start()]):
+                continue
+            expr = " ".join((m.group(1) or m.group(2) or m.group(3)).split())
+            found.add(expr)
+    if len(found) != 1:
+        return None
+    expr = found.pop()
+    return expr if MARKER_NAME.match(expr) else None
+
+
+def opposite_filter(expr):
+    return expr[4:] if expr.startswith("not ") else "not " + expr
+
+
+def unmatched_deselect(runs):
+    """runs: [(job name, marker filter or None, passed, deselected)] for the pytest jobs of one pull request. Returns (name, deselected) of
+    the first job whose deselected tests are not proved to have run elsewhere, or None. A deselect is proved only when another job of the
+    same run used the opposite -m filter and passed exactly that many tests (its skips were refused already), and one job vouches for one other."""
+    vouched = set()
+    for i, (name, expr, passed, deselected) in enumerate(runs):
+        if not deselected:
+            continue
+        match = None
+        if expr:
+            for j, (_, other, other_passed, _d) in enumerate(runs):
+                if j != i and j not in vouched and other == opposite_filter(expr) and other_passed == deselected:
+                    match = j
+                    break
+        if match is None:
+            return name, deselected
+        vouched.add(match)
+    return None
+
+
 def job_log(repo, job_id):
     """One Actions job's log. A job log carries colour codes, and gh refuses to print those unless it is told it may."""
     path = "repos/%s/actions/jobs/%s/logs" % (repo, job_id)
@@ -324,6 +380,7 @@ def check_logs(repo, pr):
     quiet = []
     quiet_logs = []  # (name, log) per quiet job, so two jobs with one name never share a log
     summarized = set()
+    runs = []  # (job name, -m marker filter, passed, deselected) per job, for the deselect check below
     name_count = {}  # how many checks carry each lower-case name; a roll-up may name only a job that is the one job of its name
     ran = False
     for item in pr.get("statusCheckRollup") or []:
@@ -338,7 +395,9 @@ def check_logs(repo, pr):
             refuse("could not fetch the CI log for job %r (%s); zero skips is not proven; the hub checks this one"
                    % (name, (err.strip() or "gh failed")[:200]))
         jobs += 1
-        seen, skips = scan_log(out)
+        totals = {}
+        seen, skips = scan_log(out, totals)
+        runs.append((name, marker_filter(out), totals["passed"], totals["deselected"]))
         if skips:
             n, line = skips[0]
             refuse("job %r shows %d skipped or unclean test(s): %r; fix the skip, or the hub decides this one" % (name, n, line[:200]))
@@ -348,6 +407,10 @@ def check_logs(repo, pr):
         else:
             quiet.append(name)
             quiet_logs.append((name, out))
+    bad = unmatched_deselect(runs)
+    if bad:
+        refuse("job %r shows %d deselected test(s) that no other job of this run is proved to have run (it needs a job with the opposite -m "
+               "marker filter that passed exactly that many); fix the filter, or the hub decides this one" % bad)
     if not ran:
         refuse("could not find a test summary in the CI logs, so zero skips is not proven; the hub checks this one")
 
