@@ -650,12 +650,45 @@ BUDGET_VARIABLE = "FLEET_BUDGET"
 NO_BUDGET = "budget report unavailable"
 
 
+def calibration_floor(cal_file, now_ts):
+    """claude.ai's own weekly figure from the calibration file as a LOWER BOUND for "used so far", or None. Usage only rises inside a
+    week, so a reading taken in the current window can never be beaten by a lower estimate; the window is the calibration's own
+    resets_at (epoch seconds) or, failing that, its week_start plus seven days. A reading from before the last reset says nothing about
+    this week and gives None (14 Dec 2026: the estimate read 15.2% and then 55% against a 72% reading taken at 7:30 AM)."""
+    try:
+        cal = json.loads(Path(cal_file).read_text())
+        pct = float(cal["pct"])
+        at = datetime.fromisoformat(cal["at"]).timestamp()
+        if cal.get("resets_at") is not None:
+            ends = float(cal["resets_at"])
+        else:
+            ends = datetime.fromisoformat(cal["week_start"]).timestamp() + 7 * 86400
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not (0 < pct <= 100) or not (at <= now_ts < ends):
+        return None
+    return pct
+
+
+def floor_budget(budget, cal_file, now_ts):
+    """The budget line with "used" raised to the calibration's reading when the estimate is below it; the projection moves by the same
+    amount, the burn is left alone. Any line this cannot read is returned as it came."""
+    parsed = parse_budget(budget)
+    floor = calibration_floor(cal_file, now_ts)
+    if not parsed or floor is None or parsed["used"] >= floor:
+        return budget
+    out = re.sub(r"used \d+(?:\.\d+)?%", "used %.1f%%" % floor, budget, count=1)
+    if parsed["projected"] is not None:
+        out = re.sub(r"projected \d+(?:\.\d+)?%", "projected %.1f%%" % (parsed["projected"] + floor - parsed["used"]), out, count=1)
+    return out
+
+
 def with_calibration(budget, cal_file, now_ts):
     """The calibration suffix goes only on a fresh figure: it reports the calibration's own time, so on a STALE or missing line it would
-    make an old number read as freshly measured (issue 303)."""
+    make an old number read as freshly measured (issue 303). The figure itself is raised to the calibration reading when it is lower."""
     if budget == NO_BUDGET or budget.startswith(STALE_BUDGET):
         return budget
-    return budget + calibration_note(cal_file, now_ts)
+    return floor_budget(budget, cal_file, now_ts) + calibration_note(cal_file, now_ts)
 
 
 def budget_published_value(budget, phase_line, now):
