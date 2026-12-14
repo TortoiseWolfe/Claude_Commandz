@@ -4036,6 +4036,11 @@ class HubItemC14Dec(Base):
                     "tee Makefile <<'EOF'\nall:\n\tcat " + self.SET + "\nEOF\nmake",
                     "tee .git/hooks/pre-commit <<'EOF'\ncat " + self.SET + "\nEOF\ngit commit -m x",
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nls; make",
+                    # second review: a tag named like a command, a second heredoc line that is not a plain store, a feeding line that chains another command
+                    "tee Makefile <<'make'\nall:\n\tcat " + self.SET + "\nmake\nmake",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nmake <<'X'\nX",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\ncat <<'X' | sh\nX",
+                    "cat >> n.md <<'EOF' ; make\nview " + self.SET + " more\nEOF",
                     "cat >> n.md <<'EOF'\nview " + self.SET + " more\nEOF\nmake",
                     # an unquoted body is expanded by the shell, so it is not text: kept as before
                     "cat >> hub-pending.md <<EOF\n" + self.PROSE + "\nEOF"):

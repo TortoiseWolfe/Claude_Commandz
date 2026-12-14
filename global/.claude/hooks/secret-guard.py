@@ -7583,6 +7583,12 @@ def _without_data_heredoc_bodies(cmd):
     if "<<" not in cmd:
         return cmd
     try:
+        # The splitter takes the last line equal to a tag as the end of the body, a shell takes the first: `tee Makefile <<'make'` ... `make` then a bare `make` runs the second.
+        # So a tag must show as a line exactly as often as it was declared, or the whole text is read.
+        decl = re.findall(r"<<-?[ \t]*['\"]?(\w+)", cmd)
+        seen = [ln.strip() for ln in cmd.split("\n")]
+        if any(seen.count(t) != decl.count(t) for t in set(decl)):
+            return cmd
         code, _bodies, opaque, _send = split_data_heredocs(cmd)
         code = str(code)
         # `tee x.sh <<'EOF' ... EOF` then `bash x.sh` (or ./x.sh, or $RUN) stores a script and runs it: when anything in the command can run a file, the written text may be code
@@ -7590,9 +7596,19 @@ def _without_data_heredoc_bodies(cmd):
             return cmd
         # An allowlist, not a denylist (automated review of PR 255): anything after the line that stores the text must be a plain inert command, so `tee Makefile <<'EOF'`
         # then `make`, or any other program that runs or reads back what was written, keeps the body in the reading. The feeding line and its closing tag are skipped.
-        tags = set(re.findall(r"<<-?[ \t]*['\"]?(\w+)", code))
+        # Second review of PR 255: a closing-tag line is skipped once per tag the feeding lines declared (a tag named `make` then a bare `make` runs it), and a feeding line
+        # is the storing command alone (cat, tee or gh, no `;`, `&`, `|`, backtick or `$`), never skipped for holding `<<`.
+        tags = re.findall(r"<<-?[ \t]*['\"]?(\w+)", code)
         for line in code.split("\n"):
-            if "<<" in line or line.strip() in tags or not line.strip():
+            if not line.strip():
+                continue
+            if "<<" in line:
+                rest = re.sub(r"<<-?[ \t]*['\"]?\w+['\"]?", " ", line)
+                if "<<" in rest or not re.fullmatch(r"[ \t]*(?:cat|tee|gh)\b[^;&|`$()\n]*", rest):
+                    return cmd
+                continue
+            if line.strip() in tags:
+                tags.remove(line.strip())
                 continue
             if not re.fullmatch(r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*", line):
                 return cmd
