@@ -6980,6 +6980,25 @@ def _quoted_print_only(segs, ops, k, cmd, prose_ok):
     return j > k + 1  # (a bare echo or printf with no clipboard program after it keeps the old reading: only the hub's clipboard put is let through)
 
 
+def _names_send_in_any_reading(cmd):
+    """True when any reading of the command text names a Gmail send address: as typed, with line continuations joined either way bash or a quote-blind
+    reader joins them, and with the text of every heredoc body kept in (strict on purpose: it only runs for a command rule G refused already, to keep the
+    send refusal the kernel lift must never drop; security review of the push). A failure to read is a yes."""
+    try:
+        forms = [cmd, _join_continuations(cmd), _join_shell_continuations(cmd), _blind_join_differs(cmd), _blank_plain_date(cmd)]
+        for form in forms:
+            if not form:
+                continue
+            if names_send(gmail_norm(form)):
+                return True
+            for seg in split_segments(form):
+                if names_send(gmail_norm(seg)):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
 def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
@@ -7822,6 +7841,117 @@ def _names_mail_folder_raw(cmd):
     return False
 
 
+# The operating system's own answer about the mail token's folder (Jonathan, 4 Dec 2026, "Lock with the OS"; the hub's ask of 14 Dec 2026 for the refused read of a
+# failed-test log, whose command used ${var// /-} and could not be read). Reading a command's words to guess whether it opens the folder is what makes false
+# refusals, and on a machine without the private co-op list every call is read in the strict way. The kernel does not guess: for each place the folder can be it
+# says "no such folder" (nothing to read or copy), "you may not enter it" (a folder owned by another user, such as the lane account's view of the owner's home), or
+# "open". Asked fresh on every refusal, never remembered. Only a folder that is not open lifts the refusal of a read; a Gmail send address stays refused everywhere.
+def _mail_folder_candidates():
+    """Every place a mail token folder can be reached from this process: our own, the one AFA_GMAIL_DIR names, and each other user's home we can list."""
+    out = [os.path.expanduser("~/.config/afa/gmail")]
+    if os.environ.get("AFA_GMAIL_DIR"):
+        out.append(os.path.expanduser(os.environ["AFA_GMAIL_DIR"]))
+    for base in ("/home", "/mnt/c/Users", "/Users"):
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        out.extend(os.path.join(base, n, ".config", "afa", "gmail") for n in names)
+    out.append("/root/.config/afa/gmail")
+    seen, uniq = set(), []
+    for p in out:
+        if p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return uniq
+
+
+def _blocker_is_not_ours(path):
+    """For a path whose lstat said "permission denied": walk down from / to the first folder we may not enter, and say True only when it is a real folder owned
+    by another user. A folder we own (or any doubt) is False: the owner can chmod it back, so it proves nothing."""
+    try:
+        if os.geteuid() == 0:
+            return False
+        cur = "/"
+        for part in [p for p in path.split("/") if p]:
+            nxt = os.path.join(cur, part)
+            if not os.access(cur, os.X_OK, effective_ids=True):
+                st = os.lstat(cur)
+                return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid != os.geteuid()
+            cur = nxt
+        return False
+    except OSError:
+        return False
+
+
+def _mail_folder_state(path):
+    """What the kernel says about one folder for this process: "absent", "locked" or "open". Any doubt is "open"."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except PermissionError:
+        # a folder above it refuses us the way in: that is a lock only when the folder that refuses is someone else's (we, or root, could open or change one we own)
+        return "locked" if _blocker_is_not_ours(path) else "open"
+    except OSError:
+        return "open"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return "open"
+    uid = os.geteuid()
+    if uid == 0 or st.st_uid == uid:
+        return "open"         # the owner (or root) can open it, or change who can: no lock
+    try:
+        if os.access(path, os.X_OK, effective_ids=True) or os.access(path, os.R_OK, effective_ids=True):
+            return "open"
+    except OSError:
+        return "open"
+    return "locked"
+
+
+def _can_make_folder(path):
+    """True when this process could create `path`: the nearest folder above it that exists lets us write and enter."""
+    cur = os.path.dirname(path)
+    while cur and cur != os.path.dirname(cur):
+        try:
+            os.lstat(cur)
+        except FileNotFoundError:
+            cur = os.path.dirname(cur)
+            continue
+        except OSError:
+            return False
+        return os.access(cur, os.W_OK | os.X_OK, effective_ids=True)
+    return False
+
+
+def _kernel_lifts_mail_rule(cmd=None):
+    """True when the operating system says this account cannot open the mail token folder, so rule G's text-based refusal steps aside for every command. The
+    command is not read at all: a lock the kernel enforces holds for every spelling of every command, and a parser of command text kept losing to a new spelling
+    (six blind reviews of PR 246, each finding one; Jonathan rejected that treadmill on 4 Dec 2026 in favour of the OS lock). The places that prove it are our own
+    ~/.config/afa/gmail and the one AFA_GMAIL_DIR names. Each must be locked (a folder we may not enter) or missing and not ours to create (a command could
+    otherwise make it); a missing one we could create means no lift. At least one must be locked: a machine where every folder is merely missing has nothing
+    locked, and keeps the strict reading (the lock is install_mail_lock.py, a person's step). Every other candidate (other users' homes, /root) can only take the
+    lift away, when it is open: a folder we cannot enter because of a parent folder proves nothing about the primary places. Any error or doubt is False. A Gmail
+    send address is refused elsewhere and never reaches this question."""
+    try:
+        primary = [os.path.expanduser("~/.config/afa/gmail")]
+        if os.environ.get("AFA_GMAIL_DIR"):
+            primary.append(os.path.expanduser(os.environ["AFA_GMAIL_DIR"]))
+        locked = False
+        for p in _mail_folder_candidates():
+            state = _mail_folder_state(p)
+            if state == "open":
+                return False
+            if p not in primary:
+                continue
+            if state == "locked":
+                locked = True
+            elif _can_make_folder(p):
+                return False
+        return locked
+    except Exception:
+        return False
+
+
 def _scoped_gmail_verdict(cmd, cwd, old):
     """Outside the co-op folders: the old verdict `old` (a non-send rule G refusal) stands only for a proven read or a command that cannot be read and names the folder."""
     try:
@@ -8026,6 +8156,14 @@ def evaluate(payload):
                 g = None
         if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
+        if g and g != "send" and _kernel_lifts_mail_rule(cmd):
+            # gmail_credential_use answers "folder" from its early branches, before it looks for a send address, so a command that names both would lose
+            # the send refusal here: look at the whole text for one (strict on purpose; only a command that was refused already gets this look)
+            if _names_send_in_any_reading(cmd):
+                g = "send"
+            else:
+                _scope_warning("rule G (the operating system shows no open mail token folder)")
+                g = None
         coop = _in_coop_scope(cmd, payload.get("cwd"))
         if g and g != "send" and not coop:
             g = _scoped_gmail_verdict(cmd, payload.get("cwd"), g)  # the guard re-scope: outside the co-op, only a proven read (or an unreadable call that names the folder)

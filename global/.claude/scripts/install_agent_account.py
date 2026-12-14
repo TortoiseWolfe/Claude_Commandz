@@ -25,7 +25,11 @@ What it builds (the owner is Jonathan's login; the agent is afa-agent; the share
   3. links in the agent's own ~/.claude to the owner's scripts, hooks, commands, skills, agents and state, so every ~/.claude/... path in the lane rules works
   4. the lanes folder is set-group-id afa-work; a spool folder and a /run/afa folder (made again at boot by tmpfiles.d) for lane starts and the tmux socket
   5. optional: its own GitHub token (--token-file; read from a file or standard input, never a command line, never printed), stored in the agent's gh config 0600
-  6. rootless Docker for the agent (skipped with --no-docker; needs uidmap and docker-ce-rootless-extras, said in the check when missing)
+  6. rootless containers for the agent (skipped with --no-docker): Debian's podman, run by the agent itself, with a `docker` command in the agent's own
+     ~/.local/bin that calls it (`docker compose` calls podman-compose). Not Docker Desktop's engine and not the docker group: that engine runs as root and
+     reaches every folder it is told to mount, so a lane that could talk to it could read what the kernel hides from the agent. Needs the Debian packages
+     named by --print-packages; the check lists every missing one on a single line instead of stopping at the first
+     (`sudo bash install_agent_account.sh` installs them and then runs --apply)
   7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, cannot read the owner's ~/repos, can write in its own ~/repos, and has no sudo or docker group
 Known limits (a person decides these before the lanes move to this account; the independent review of 13 Dec raised them):
   - The owner's ~/repos is denied to the agent (u:afa-agent:---), so it cannot plant a .git/hooks file or a core.fsmonitor setting that the owner's next git
@@ -63,15 +67,46 @@ PROTECTED = (os.path.join(".claude", "settings.json"), os.path.join(".claude", "
              os.path.join(".claude", "no-ai-wall"))
 SYSTEM_PROTECTED = ("/usr/local/lib/afa-wall", "/etc/claude-code/managed-settings.json")
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
+# the programs this script runs, and the Debian package that holds each; the container ones only when rootless containers are on
+TOOLS = (("getfacl", "acl"), ("setfacl", "acl"), ("newuidmap", "uidmap"), ("newgidmap", "uidmap"))
+CONTAINER_TOOLS = (("podman", "podman"), ("slirp4netns", "slirp4netns"), ("fuse-overlayfs", "fuse-overlayfs"), ("podman-compose", "podman-compose"))
+# what `docker` is for the agent: podman, which runs as the agent and needs no daemon and no group
+DOCKER_SHIM = """#!/bin/sh
+# docker for the lane account: rootless podman (written by install_agent_account.py; the agent has no docker group on purpose)
+if [ "$1" = compose ]; then shift; exec podman-compose "$@"; fi
+exec podman "$@"
+"""
 
 
 class Stop(Exception):
     pass
 
 
+def missing_packages(args, which=shutil.which):
+    """-> the Debian packages whose programs this run needs and the machine lacks, each once, in install order."""
+    tools = TOOLS + (() if args.no_docker else CONTAINER_TOOLS)
+    out = []
+    for tool, pkg in tools:
+        if not which(tool) and pkg not in out:
+            out.append(pkg)
+    return out
+
+
+def all_packages(no_docker=False):
+    out = []
+    for _, pkg in TOOLS + (() if no_docker else CONTAINER_TOOLS):
+        if pkg not in out:
+            out.append(pkg)
+    return out
+
+
 def real_runner(argv, data=None):
-    """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line."""
-    r = subprocess.run(argv, input=data, capture_output=True, timeout=3600 if argv[:1] == ["setfacl"] else 600)   # setfacl -R walks every repo
+    """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line. A program that is not installed is exit 127."""
+    try:
+        # no terminal for the child (a program run as the agent must not reach root's tty): its own session, and standard input empty unless data is given
+        r = subprocess.run(argv, input=data if data is not None else b"", capture_output=True, start_new_session=True, timeout=3600 if argv[:1] == ["setfacl"] else 600)   # setfacl -R walks every repo
+    except FileNotFoundError:
+        return 127, ""
     return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -349,20 +384,18 @@ def build_steps(ctx):
         steps.append(Step("the agent's own GitHub token in its gh config (0600; never printed)", token_done, put_token, [["rm", "-f", hosts]]))
 
     if not a.no_docker:
-        unit = os.path.join(ah, ".config", "systemd", "user", "docker.service")
+        shim = os.path.join(ah, ".local", "bin", "docker")
 
-        def need_docker():
-            missing = [t for t in ("dockerd-rootless-setuptool.sh", "newuidmap") if not shutil.which(t)]
-            return "rootless Docker needs %s (install docker-ce-rootless-extras and uidmap, or pass --no-docker)" % ", ".join(missing) if missing else None
-
-        def docker_set():
+        def containers_set():
             if ctx.run(["grep", "-q", "^%s:" % who, a.subuid_file])[0] != 0:
                 ctx.do(["usermod", "--add-subuids", "100000-165535", "--add-subgids", "100000-165535", who])
-            ctx.do(["loginctl", "enable-linger", who])
-            ctx.do(["runuser", "-u", who, "--", "dockerd-rootless-setuptool.sh", "install"])
+            no_symlink_dirs(shim)   # root writes inside the agent's home, which the agent controls (security review of the push)
+            for d in (os.path.join(ah, ".local"), os.path.dirname(shim)):   # one by one: install -d would leave the parent owned by root, and podman keeps its images in ~/.local/share
+                ctx.do(["install", "-d", "-m", "0755", "-o", who, "-g", grp, d])
+            ctx.do(["install", "-m", "0755", "-o", who, "-g", grp, "/dev/stdin", shim], DOCKER_SHIM.encode())   # last, so a half-done step is not called done
 
-        steps.append(Step("rootless Docker for the agent (its own image store; the owner's volumes stay out of reach)", lambda: os.path.isfile(unit),
-                          docker_set, [["loginctl", "disable-linger", who]], needs=need_docker))
+        steps.append(Step("rootless containers for the agent: podman as %s, and a docker command in %s (its own image store; the owner's Docker Desktop engine stays out of reach)"
+                          % (who, os.path.dirname(shim)), lambda: os.path.isfile(shim), containers_set, [["rm", "-f", shim]]))
     return steps, state
 
 
@@ -414,6 +447,18 @@ def proof(ctx):
         probs.append("the agent is in the group %s" % ", ".join(bad))
     else:
         ok += 1
+    if not ctx.a.no_docker:
+        n += 1
+        shim = os.path.join(ctx.agent_home(), ".local", "bin", "docker")
+        # The proof never runs a program the agent can rewrite: the shim's text is compared with ours, and the fixed system podman is what runs as the agent.
+        try:
+            shim_ok = not os.path.islink(shim) and open(shim).read() == DOCKER_SHIM
+        except OSError:
+            shim_ok = False
+        if shim_ok and as_agent(["podman", "info"]) == 0:
+            ok += 1
+        else:
+            probs.append("the agent's docker command (%s) is missing, was changed, or podman does not answer; run `podman info` as %s to see why" % (shim, who))
     return ok, n, probs
 
 
@@ -546,7 +591,7 @@ def apply(ctx, steps, state):
     return 0
 
 
-def main(argv=None, runner=None, geteuid=os.geteuid):
+def main(argv=None, runner=None, geteuid=os.geteuid, which=shutil.which):
     ap = argparse.ArgumentParser(description="Create the separate account Claude lanes run as (check only unless --apply)")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--user", default=DEFAULT_USER)
@@ -555,7 +600,8 @@ def main(argv=None, runner=None, geteuid=os.geteuid):
     ap.add_argument("--owner-home", help="test option: the owner's home folder (default: the login's own)")
     ap.add_argument("--agent-home", help="the agent's home folder (default: /home/<user>)")
     ap.add_argument("--token-file", help="a file holding the agent's own GitHub token, or - for standard input")
-    ap.add_argument("--no-docker", action="store_true", help="skip rootless Docker")
+    ap.add_argument("--no-docker", action="store_true", help="skip rootless containers (podman for the agent)")
+    ap.add_argument("--print-packages", action="store_true", help="print the Debian packages this needs, one line, and stop")
     ap.add_argument("--backup-root", default=DEFAULT_BACKUP)
     ap.add_argument("--spool-dir", default=DEFAULT_SPOOL)
     ap.add_argument("--run-dir", default=DEFAULT_RUN)
@@ -564,8 +610,15 @@ def main(argv=None, runner=None, geteuid=os.geteuid):
     ap.add_argument("--no-run-dir", dest="make_run_dir", action="store_false", help="test option: leave the /run/afa folder to tmpfiles.d")
     ap.add_argument("--no-undo-on-failure", dest="run_undo", action="store_false", help="test option: write undo.sh but do not run it after a failure")
     args = ap.parse_args(argv)
+    if args.print_packages:
+        say(" ".join(all_packages(args.no_docker)))
+        return 0
     run = runner or real_runner
     try:
+        missing = missing_packages(args, which)
+        if missing:
+            raise Stop("these Debian packages are missing: %s (install them with `sudo apt-get install -y %s`, or run `sudo bash install_agent_account.sh`, which does both)"
+                       % (", ".join(missing), " ".join(missing)))
         try:
             pw = pwd.getpwnam(args.owner)
         except KeyError:
