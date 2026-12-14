@@ -7370,7 +7370,9 @@ STDIN_FILTERS = {  # Claude_Commandz issue 351: filters that read standard input
     "wc": re.compile(r"^-[lwcm]$"),
     "sort": re.compile(r"^-[unrf]$"),
     "uniq": re.compile(r"^-[cdu]$"),
+    "cut": re.compile(r"^-c(?:\d+(?:-\d*)?|-\d+)?$"),  # hub item C, 14 Dec 2026: cut -c1-150 only (a character range of stdin); -f, -d and a file operand are not here
 }
+VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>&1(?=[ \t]*\|)")  # the viewer's own errors into the same pipe, before the first | only
 TMP_REDIRECT = re.compile(r"^(?P<head>.*?)\s+>>?\s*(?P<path>/tmp/[\w./-]+)(?:\s+2>&1)?$", re.S)
 
 
@@ -7393,6 +7395,9 @@ def _stdin_filter(seg):
         # a bare number is the count of a head or tail, and only straight after its -n or -c (anywhere else it would name a file)
         if words[0] in ("head", "tail") and re.fullmatch(r"\d+", w) and words[k - 1] in ("-n", "-c"):
             continue
+        # cut -c 1-150: the character range, straight after its -c (anywhere else a word would name a file)
+        if words[0] == "cut" and re.fullmatch(r"\d+(?:-\d*)?|-\d+", w) and words[k - 1] == "-c":
+            continue
         return False
     return True
 
@@ -7407,6 +7412,9 @@ def viewer_output_only(cmd):
         path = m.group("path")
         return (".." not in path and not sensitive_in(path) and is_viewer_segment(m.group("head"))
                 and not re.search(r"[|&;\n]", m.group("head")))
+    # hub item C, 14 Dec 2026: `redact_view.py FILE 2>&1 | head -40 | cut -c1-150` was refused: the viewer's `2>&1` is a redirect, so no segment was the viewer. The stderr
+    # merge only sends the viewer's own (masked) messages down the same pipe, so it is dropped here, right after the viewer and straight before the first pipe.
+    s = VIEWER_STDERR.sub(r"\1", s, count=1)
     segs, ops = split_segments_ops(s)
     if len(segs) < 2 or any(op != "|" for op in ops[1:]) or not is_viewer_segment(segs[0]):
         return False
@@ -7565,8 +7573,29 @@ def _without_text_edit_programs(cmd):
     return "".join(out) + cmd[last:]
 
 
+def _without_data_heredoc_bodies(cmd):
+    """Hub item C, 14 Dec 2026: rule B read each line of a heredoc body as a command line, so a note appended with `cat >> hub-pending.md <<'EOF'` whose prose named a
+    credential-bearing path and held a word that is also a reader's name (view, more, sort, join, paste, fold, source) was refused as a print of that file. The body of a
+    heredoc whose line only stores or posts its input (split_data_heredocs: cat, tee, gh issue, git commit and the like; an interpreter, a shell, a pipe into one, a
+    variable in front or any doubt is not data) is text, never a command and never a file name read, so it is left out of this check. The command line that feeds it
+    stays checked in full (`cat ~/.claude/settings.json <<'EOF'` and `cat >> ~/.claude/settings.json <<'EOF'` still name the file), and a note stepped over by a
+    substitution that could run it is put back. Rule A (a literal secret) and the token folder's own checks read the bodies elsewhere. Any failure reads the whole text."""
+    if "<<" not in cmd:
+        return cmd
+    try:
+        code, _bodies, opaque, _send = split_data_heredocs(cmd)
+        code = str(code)
+        # `tee x.sh <<'EOF' ... EOF` then `bash x.sh` (or ./x.sh, or $RUN) stores a script and runs it: when anything in the command can run a file, the written text may be code
+        if _feeds_shell(code) or re.search(r"(?:^|[;&|(\n])[ \t]*(?:\.{0,2}/|~/|\$)", code):
+            return cmd
+        return code + "".join("\n" + str(o) for o in opaque)
+    except Exception:
+        return cmd
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
+    cmd = _without_data_heredoc_bodies(cmd)
     if viewer_output_only(cmd):
         return None
     all_segs, all_ops = split_segments_ops(cmd)
