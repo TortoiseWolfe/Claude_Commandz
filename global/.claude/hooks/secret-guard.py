@@ -7389,7 +7389,9 @@ STDIN_FILTERS = {  # Claude_Commandz issue 351: filters that read standard input
     "wc": re.compile(r"^-[lwcm]$"),
     "sort": re.compile(r"^-[unrf]$"),
     "uniq": re.compile(r"^-[cdu]$"),
+    "cut": re.compile(r"^-c(?:\d+(?:-\d*)?|-\d+)?$"),  # hub item C, 14 Dec 2026: cut -c1-150 only (a character range of stdin); -f, -d and a file operand are not here
 }
+VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>&1(?=[ \t]*\|)")  # the viewer's own errors into the same pipe, before the first | only
 TMP_REDIRECT = re.compile(r"^(?P<head>.*?)\s+>>?\s*(?P<path>/tmp/[\w./-]+)(?:\s+2>&1)?$", re.S)
 
 
@@ -7412,6 +7414,9 @@ def _stdin_filter(seg):
         # a bare number is the count of a head or tail, and only straight after its -n or -c (anywhere else it would name a file)
         if words[0] in ("head", "tail") and re.fullmatch(r"\d+", w) and words[k - 1] in ("-n", "-c"):
             continue
+        # cut -c 1-150: the character range, straight after its -c (anywhere else a word would name a file)
+        if words[0] == "cut" and re.fullmatch(r"\d+(?:-\d*)?|-\d+", w) and words[k - 1] == "-c":
+            continue
         return False
     return True
 
@@ -7426,6 +7431,9 @@ def viewer_output_only(cmd):
         path = m.group("path")
         return (".." not in path and not sensitive_in(path) and is_viewer_segment(m.group("head"))
                 and not re.search(r"[|&;\n]", m.group("head")))
+    # hub item C, 14 Dec 2026: `redact_view.py FILE 2>&1 | head -40 | cut -c1-150` was refused: the viewer's `2>&1` is a redirect, so no segment was the viewer. The stderr
+    # merge only sends the viewer's own (masked) messages down the same pipe, so it is dropped here, right after the viewer and straight before the first pipe.
+    s = VIEWER_STDERR.sub(r"\1", s, count=1)
     segs, ops = split_segments_ops(s)
     if len(segs) < 2 or any(op != "|" for op in ops[1:]) or not is_viewer_segment(segs[0]):
         return False
@@ -7584,8 +7592,58 @@ def _without_text_edit_programs(cmd):
     return "".join(out) + cmd[last:]
 
 
+def _without_data_heredoc_bodies(cmd):
+    """Hub item C, 14 Dec 2026: rule B read each line of a heredoc body as a command line, so a note appended with `cat >> hub-pending.md <<'EOF'` whose prose named a
+    credential-bearing path and held a word that is also a reader's name (view, more, sort, join, paste, fold, source) was refused as a print of that file. The body of a
+    heredoc whose line only stores or posts its input (split_data_heredocs: cat, tee, gh issue, git commit and the like; an interpreter, a shell, a pipe into one, a
+    variable in front or any doubt is not data) is text, never a command and never a file name read, so it is left out of this check. The command line that feeds it
+    stays checked in full (`cat ~/.claude/settings.json <<'EOF'` and `cat >> ~/.claude/settings.json <<'EOF'` still name the file), and a note stepped over by a
+    substitution that could run it is put back. Rule A (a literal secret) and the token folder's own checks read the bodies elsewhere. Any failure reads the whole text."""
+    if "<<" not in cmd:
+        return cmd
+    try:
+        # Our own walk, with the shell's rule and an allowlist (three reviews of PR 255): a body ends at the FIRST line that is exactly its tag (split_data_heredocs takes the
+        # last, so a bare `make` after a tag named `make` was hidden from it); the tag is quoted, because an unquoted body is expanded and can run; every line outside a
+        # body is either a lone cat, tee or gh feeding line or a plain inert command, so nothing in the command can run or read back what was stored. Anything else,
+        # a here-string, an unterminated body or a second command on a feeding line reads the whole text, as before.
+        # Fourth review: the tag word ends right at its closing quote (`<<'EOF'x` is the word EOFx); a feeding line holds only plain words and `>` or `>>`, never a quote,
+        # `#`, backslash (a continuation joins the next line, so a "body" would be commands), `$` or backtick, which are the ways a line can differ between this walk and the
+        # shell; and gh is limited to the issue forms that only post text (gh alias, gh api and gh extension can run things, gh pr create can run a git hook).
+        quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")(?=[ \t]|$)"
+        feeder = r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))(?:[ \t]+(?:>>?[ \t]*)?[\w./~=:,@%+\-]+)*[ \t]*"
+        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
+        lines = cmd.split("\n")
+        kept = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if "<<" in line:
+                decls = re.findall(quoted, line)
+                rest = re.sub(quoted, " ", line)
+                if not decls or "<<" in rest or not re.fullmatch(feeder, rest):
+                    return cmd
+                kept.append(line)
+                for dash, t1, t2 in decls:
+                    tag = t1 or t2
+                    i += 1
+                    while i < len(lines) and (lines[i].lstrip("\t") if dash else lines[i]) != tag:
+                        i += 1
+                    if i >= len(lines):
+                        return cmd
+                i += 1
+                continue
+            if line.strip() and not re.fullmatch(inert, line):
+                return cmd
+            kept.append(line)
+            i += 1
+        return "\n".join(kept)
+    except Exception:
+        return cmd
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
+    cmd = _without_data_heredoc_bodies(cmd)
     if viewer_output_only(cmd):
         return None
     all_segs, all_ops = split_segments_ops(cmd)

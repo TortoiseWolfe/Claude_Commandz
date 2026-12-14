@@ -4008,6 +4008,84 @@ class Issue351ViewerPipelineAndProse(Base):
         self.allowed(v + " | tail -c 100")
 
 
+class HubItemC14Dec(Base):
+    """Hub item C, 14 Dec 2026: two refusals of plain work. (1) A note appended with `cat >> hub-pending.md <<'EOF'` whose prose named the user settings file and held a
+    word that is also a reader's name (view, more, sort) was refused as a print of that file: the body was read line by line as commands. (2) `redact_view.py FILE 2>&1 |
+    head -40 | cut -c1-150`, the very command the refusal text recommends, was refused for the `2>&1` and for `cut`. A real read, a body run by a shell and a command line
+    that names the file all stay refused."""
+    SET = "~/.claude/settings.json"
+    VIEW = "python3 ~/.claude/scripts/redact_view.py "
+    PROSE = "Item C: view " + SET + " more closely; the sort of match that refuses a note is the bug."
+
+    def test_a_prose_note_stored_with_a_quoted_heredoc_is_not_a_read(self):
+        self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF")
+        self.allowed("cat >> hub-pending.md <<'EOF'\nthe lane's " + self.PROSE + "\nEOF")
+        self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF\nls")
+        self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF\nwc -l hub-pending.md\ntail -3 hub-pending.md")
+        self.allowed("tee -a notes.md <<'EOF'\n" + self.PROSE + "\nEOF")
+        self.allowed("cat >> n.md <<-'EOF'\n\t" + self.PROSE + "\n\tEOF")
+        self.allowed("cat >> a.md <<'ONE'\n" + self.PROSE + "\nONE\ncat >> b.md <<\"TWO\"\n" + self.PROSE + "\nTWO")
+        self.allowed("gh issue create --title t --body-file - <<'EOF'\n" + self.PROSE + "\nEOF")
+
+    def test_a_heredoc_a_shell_or_a_run_can_read_is_still_a_read(self):
+        for cmd in ("bash <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "cat <<'EOF' | bash\ncat " + self.SET + "\nEOF",
+                    "python3 - <<'EOF'\nprint(open('/home/dev/.claude/settings.json').read())\nEOF",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nbash x.sh",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\n./x.sh",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\n$RUN x.sh",
+                    # PR 255 review: anything but a plain inert command after the stored text can run or read it back
+                    "tee Makefile <<'EOF'\nall:\n\tcat " + self.SET + "\nEOF\nmake",
+                    "tee .git/hooks/pre-commit <<'EOF'\ncat " + self.SET + "\nEOF\ngit commit -m x",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nls; make",
+                    # second review: a tag named like a command, a second heredoc line that is not a plain store, a feeding line that chains another command
+                    "tee Makefile <<'make'\nall:\n\tcat " + self.SET + "\nmake\nmake",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nmake <<'X'\nX",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\ncat <<'X' | sh\nX",
+                    "cat >> n.md <<'EOF' ; make\nview " + self.SET + " more\nEOF",
+                    # third review: a fake declaration inside the body evens the count of a tag named like a command; a here-string; a tag the shell closes early; an unterminated body
+                    "tee Makefile <<'make'\nall:\n\tcat " + self.SET + "\nx <<'make'\nmake\nmake",
+                    "cat >> n.md <<<'x'\nview " + self.SET + " more",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nEOF\nmake",
+                    "cat >> n.md <<'EOF'\nview " + self.SET + " more",
+                    "cat >> n.md <<'EOF'\nview " + self.SET + " more\n EOF\nmake",
+                    # fourth review: a tag word that goes on past its quote, a backslash continuation that makes the "body" the command's own words, a shell comment or an open
+                    # quote on the feeding line that the shell does not read as a heredoc, and gh forms that can run things
+                    "tee x.sh <<'EOF'x\ncat " + self.SET + "\nEOFx",
+                    "cat >> n.md <<'EOF' \\\ncat " + self.SET + "\nEOF",
+                    "cat >> n.md # <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "gh api graphql --input - <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "gh alias set go --shell <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "gh pr create --body-file - <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "cat >> n.md <<'EOF'\nview " + self.SET + " more\nEOF\nmake",
+                    # an unquoted body is expanded by the shell, so it is not text: kept as before
+                    "cat >> hub-pending.md <<EOF\n" + self.PROSE + "\nEOF"):
+            self.blocked(cmd, "B")
+        # an open quote on the feeding line: another rule may refuse it first, but it is refused whichever rule reads it
+        self.blocked("cat \"x <<'EOF'\n\"; cat " + self.SET + "; echo \"\nEOF")
+        self.blocked("cat 'x <<'EOF'\n'; cat " + self.SET + "; echo '\nEOF")
+
+    def test_the_command_line_that_feeds_a_heredoc_is_still_read(self):
+        self.blocked("cat " + self.SET + " <<'EOF'\nx\nEOF", "B")
+        self.blocked("cat >> " + self.SET + " <<'EOF'\nx\nEOF", "B")
+
+    def test_the_viewer_with_its_stderr_piped_into_plain_filters_is_allowed(self):
+        v = self.VIEW + self.SET
+        self.allowed(v + " 2>&1 | head -40")
+        self.allowed(v + " 2>&1 | head -40 | cut -c1-150")
+        self.allowed(v + " | cut -c1-150")
+        self.allowed(v + " | cut -c 1-150")
+        self.allowed(v + " 2>&1 | grep hook | wc -l")
+
+    def test_a_stderr_merge_or_a_cut_that_could_leak_is_refused(self):
+        v = self.VIEW + self.SET
+        for cmd in (v + " 2>&1 | head -3 " + self.SET, v + " 2>&1 | cut -c1-5 " + self.SET, v + " 2>&1 | cut -d, -f1", v + " 2>&1 | cut -f1", v + " | cut -c 1-5 5", v + " | cut -c1-5 -f2",
+                    v + " 2>&1 | bash", v + " 2>&1 > ~/out.txt", v + " 2>&1; cat " + self.SET, v + " 2>&1 && cat " + self.SET,
+                    "cd /tmp; " + v + " 2>&1 | head", "cat " + self.SET + " 2>&1 | head -3 " + self.SET,
+                    "python3 /tmp/redact_view.py " + self.SET + " 2>&1 | head"):
+            self.blocked(cmd)
+
+
 class RuleGHubProseAndScriptVariable30Nov(Base):
     """Hub case 8 of 30 Nov 2026 (Claude_Commandz, job-30nov-night.md): three of the tower hub's own commands were refused for words in their prose, and none read
     or copied the token folder. (1) Two lane.sh --send messages in one call: the script path is held in a variable (L=~/.claude/scripts/lane.sh; $L --send ...), the
