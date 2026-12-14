@@ -22,7 +22,7 @@ In order (it stops at the first problem, and until step 4 nothing has been chang
      an undo.sh, written before the first copy. The wall's installer keeps its own backup and undo.sh as well.
   5. the no-AI wall: the commit's own global/.claude/no-ai-wall/install.sh, run with that commit; its last line must be WALL OK.
      Under the OS lock (install_wall_lock.py: the wall's five files in /usr/local/lib/afa-wall) that installer refuses, so this command instead reads
-     the locked folder, no sudo, and compares it with the commit's five files BEFORE any change (the check runs ahead of step 4): the same files pass
+     the locked folder, no sudo, and compares it with the commit's five files BEFORE any change (the check runs right after step 1): the same files pass
      and the install goes on; different, missing or extra files stop with nothing changed and print the one sudo line that updates the lock.
   6. the secret guard's two hook files, secret_resolve.py first, then secret-guard.py, into ~/.claude/hooks/. A live copy that equals no version
      in the commit's history is UNMATCHED (the 7 Dec 2026 history swap rewrote every old version, so this is expected, not a local edit):
@@ -283,7 +283,7 @@ def main(argv=None):
     items += [("scripts/" + n, d, read_live(os.path.join(home, "scripts", n))) for n, d in script_new.items()]
     for repo_path, live_name in WALL_FILES:
         d = blob(repo, sha, repo_path)
-        if d is not None:
+        if d is not None and lock_diff is None:  # under the lock the live copy is the locked folder, which equals the commit (checked above): nothing new to test
             items.append(("wall/" + live_name, d, read_live(os.path.join(home, "no-ai-wall", live_name))))
     bad = terms_test(items, terms)
     if bad:
@@ -308,8 +308,9 @@ def main(argv=None):
             die("the guard corpus did not pass at %s; nothing was changed" % short)
 
         if a.dry_run:
-            print("DRY RUN: nothing changed, nothing backed up. Would run the wall installer, copy %d hook file(s), then install_scripts --only %d file(s) (%d unmatched file(s) backed up and replaced)."
-                  % (len([h for h in plan_hooks if h[1] != "same"]), len(a.scripts), len(unmatched)))
+            print("DRY RUN: nothing changed, nothing backed up. Would %s, copy %d hook file(s), then install_scripts --only %d file(s) (%d unmatched file(s) backed up and replaced)."
+                  % ("leave the wall alone (the locked wall is the commit's)" if lock_diff is not None else "run the wall installer",
+                     len([h for h in plan_hooks if h[1] != "same"]), len(a.scripts), len(unmatched)))
             return 0
         if not a.yes:
             print("Install? [y/N] ", end="", flush=True)

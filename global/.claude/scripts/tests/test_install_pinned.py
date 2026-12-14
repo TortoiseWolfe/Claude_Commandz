@@ -287,7 +287,15 @@ class OsLock(Base):
         p = self.run_ip(c, "--dry-run", env={"WALL_LOCKED_DIR": str(self.lock_dir(files))})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("DRY RUN: nothing changed", p.stdout)
+        self.assertIn("leave the wall alone", p.stdout)
         self.assertEqual(self.backups(), [])
+
+    def test_a_matching_locked_wall_is_not_held_to_the_old_wall_folder_in_the_terms_test(self):
+        # the wall's old folder holds only a stub after a lock install; the locked copy equals the commit, so a made-up term inside it must not stop the install
+        files = {n: "wall file " + n + " zorbulon" for n in WALL_NAMES}
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall=WALL_BAD, wall_files=files)
+        p = self.run_ip(c, "--yes", env={"WALL_LOCKED_DIR": str(self.lock_dir(files))})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_no_lock_folder_keeps_the_wall_installer_path(self):
         c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall_files={n: "wall file " + n for n in WALL_NAMES})
