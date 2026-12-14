@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -109,6 +110,41 @@ class EggGaugeTests(unittest.TestCase):
         path.write_text(json.dumps({"seven_day": {"used_percentage": 12.0}, "saved_at": "2026-12-07T15:20:00Z"}))
         head = self.gauges()["week"]["headline"]
         self.assertFalse(head["stale"])
+
+    def write_week(self, statusline, estimate, calibration):
+        ledger = self.fx["home"] / ".config/ledger"
+        iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).isoformat()
+        (ledger / "statusline-rate-limits.json").write_text(json.dumps({
+            "seven_day": {"used_percentage": statusline, "resets_at": self.now + 2 * 86400}, "saved_at": self.now - 60}))
+        (self.fx["state"] / "hub-digest-budget.txt").write_text(
+            "Week resets Wed 2026-12-09 11:00 AM EST: used %.1f%%, burn 15.2%% per day, projected %.1f%% (24 h rate)\n"
+            % (estimate, estimate + 31.6))
+        if calibration is not None:
+            (ledger / "limit-calibration.json").write_text(json.dumps(calibration | {"at": iso(self.now - 3600)}))
+
+    def test_a_lower_gauge_and_a_lower_estimate_are_raised_to_this_weeks_claude_ai_reading(self):
+        # 14 Dec 2026: the board said 55% beside a 72% reading taken that morning
+        self.write_week(statusline=40.0, estimate=55.0, calibration={"pct": 72.0, "resets_at": self.now + 2 * 86400})
+        week = self.gauges()["week"]
+        self.assertEqual(week["headline"]["percent"], 72.0)
+        self.assertEqual(week["headline"]["raised_from"], 40.0)
+        est = week["crosschecks"][1]
+        self.assertEqual((est["percent"], est["raised_from"]), (72.0, 55.0))
+        self.assertAlmostEqual(week["projected"], 72.0 + 31.6)
+        self.assertFalse(week["disagree"])
+
+    def test_a_calibration_from_an_earlier_week_raises_nothing(self):
+        self.write_week(statusline=40.0, estimate=55.0, calibration={"pct": 72.0, "resets_at": self.now - 86400})
+        week = self.gauges()["week"]
+        self.assertEqual(week["headline"]["percent"], 40.0)
+        self.assertNotIn("raised_from", week["headline"])
+        self.assertEqual(week["crosschecks"][1]["percent"], 55.0)
+
+    def test_a_higher_gauge_is_never_lowered_to_the_calibration(self):
+        self.write_week(statusline=73.0, estimate=73.0, calibration={"pct": 72.0, "resets_at": self.now + 2 * 86400})
+        week = self.gauges()["week"]
+        self.assertEqual(week["headline"]["percent"], 73.0)
+        self.assertNotIn("raised_from", week["headline"])
 
 
 if __name__ == "__main__":

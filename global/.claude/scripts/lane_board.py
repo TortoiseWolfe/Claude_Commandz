@@ -855,17 +855,38 @@ def _statusline(path, now_ts, cache, full):
 def _calibration(path, now_ts, cache, full):
     value, fp, hit = _source_cached(cache, "calibration", path, full)
     if not hit:
-        value = {"percent": None, "as_of": None}
+        value = {"percent": None, "as_of": None, "ends": None}
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
             percent = _number(raw.get("pct")) if isinstance(raw, dict) else None
             as_of = _epoch(raw.get("at")) if isinstance(raw, dict) else None
+            ends = _epoch(raw.get("resets_at")) if isinstance(raw, dict) else None
+            if ends is None and isinstance(raw, dict) and _epoch(raw.get("week_start")) is not None:
+                ends = _epoch(raw.get("week_start")) + 7 * 86400
             if percent is not None and as_of is not None:
-                value.update(percent=percent, as_of=as_of)
+                value.update(percent=percent, as_of=as_of, ends=ends)
         except (OSError, ValueError, TypeError):
             pass
         cache["calibration"] = {"fp": fp, "value": value}
-    return _reading("calibration", value["percent"], value["as_of"], AGE_LIMITS["calibration"], now_ts)
+    reading = _reading("calibration", value["percent"], value["as_of"], AGE_LIMITS["calibration"], now_ts)
+    reading["window_ends"] = value.get("ends")
+    return reading
+
+
+def _raise_to_calibration(reading, calibration, now_ts):
+    """Usage only rises inside a week, so a claude.ai reading taken in the current window is a floor for every other source: a lower
+    figure (a quiet session's old gauge, an estimate over a short ledger) is raised to it and says so. A reading from before the last
+    reset, or with no known window, is no floor (14 Dec 2026: the board showed 55% against a 72% claude.ai reading)."""
+    floor, ends = calibration.get("percent"), calibration.get("window_ends")
+    if floor is None or ends is None or reading.get("percent") is None or reading["percent"] >= floor:
+        return reading
+    if not (calibration["as_of"] <= now_ts < ends):
+        return reading
+    out = dict(reading)
+    out.update(percent=floor, raised_from=reading["percent"])
+    if out.get("projected") is not None:
+        out["projected"] = out["projected"] + floor - reading["percent"]
+    return out
 
 
 def _estimate(path, now_ts, cache, full):
@@ -1060,6 +1081,8 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     calibration = _calibration(ledger / "limit-calibration.json", now_ts,
                                 gauge_cache, full)
     estimate = _estimate(state_dir() / "hub-digest-budget.txt", now_ts, gauge_cache, full)
+    statusline = _raise_to_calibration(statusline, calibration, now_ts)
+    estimate = _raise_to_calibration(estimate, calibration, now_ts)
     readings = [statusline, calibration, estimate]
     fresh_values = [r["percent"] for r in readings if r["percent"] is not None and not r["stale"]]
     disagree = any(abs(a - b) > 10 for i, a in enumerate(fresh_values) for b in fresh_values[i + 1:])

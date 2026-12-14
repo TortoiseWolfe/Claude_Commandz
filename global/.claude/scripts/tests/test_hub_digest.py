@@ -767,6 +767,53 @@ class CalibrationNote(unittest.TestCase):
         self.assertTrue(hd.BUDGET_RESET_RE.match(line))
 
 
+class CalibrationFloor(unittest.TestCase):
+    """14 Dec 2026: the weekly figure read 15.2%, then 55%, against a 72% claude.ai reading taken at 7:30 AM. Usage only rises inside a
+    week, so a reading from the current window is a lower bound for the estimate; a reading from an earlier week is not."""
+    ET = ZoneInfo("America/New_York")
+    LINE = "Week resets Wed 2026-12-16 11:00 AM EST: used 55.0%, burn 15.2% per day, projected 86.6% (24 h rate)"
+    NOW = datetime(2026, 12, 14, 10, 0, tzinfo=ET)
+
+    def cal(self, **over):
+        d = {"pct": 72.0, "at": "2026-12-14T07:30:02-05:00", "week_start": "2026-12-09T11:00:00-05:00", "resets_at": 1797436800}
+        d.update(over)
+        f = Path(fresh_dir("cal")) / "limit-calibration.json"
+        f.write_text(json.dumps(d))
+        return str(f)
+
+    def test_a_lower_estimate_is_raised_to_the_claude_ai_reading_and_the_projection_moves_with_it(self):
+        out = hd.with_calibration(self.LINE, self.cal(), self.NOW.timestamp())
+        self.assertTrue(out.startswith("Week resets Wed 2026-12-16 11:00 AM EST: used 72.0%, burn 15.2% per day, projected 103.6% (24 h rate)"), out)
+        self.assertTrue(out.endswith(" | checked against claude.ai 7:30 AM"))
+        self.assertTrue(hd.BUDGET_RESET_RE.match(out))
+
+    def test_a_higher_estimate_is_left_alone(self):
+        line = self.LINE.replace("used 55.0%", "used 73.0%").replace("projected 86.6%", "projected 105.6%")
+        self.assertEqual(hd.floor_budget(line, self.cal(), self.NOW.timestamp()), line)
+
+    def test_a_reading_from_before_the_last_reset_is_no_floor(self):
+        old = self.cal(at="2026-12-02T07:30:00-05:00", week_start="2026-12-02T11:00:00-05:00", resets_at=1796832000)
+        self.assertEqual(hd.floor_budget(self.LINE, old, self.NOW.timestamp()), self.LINE)
+
+    def test_without_resets_at_the_window_is_the_week_start_plus_seven_days(self):
+        f = self.cal(resets_at=None)
+        self.assertEqual(hd.calibration_floor(f, self.NOW.timestamp()), 72.0)
+        later = datetime(2026, 12, 16, 12, 0, tzinfo=self.ET).timestamp()
+        self.assertIsNone(hd.calibration_floor(f, later))
+
+    def test_a_missing_or_broken_file_or_a_line_it_cannot_read_changes_nothing(self):
+        now = self.NOW.timestamp()
+        self.assertEqual(hd.floor_budget(self.LINE, "/nonexistent/x.json", now), self.LINE)
+        bad = Path(fresh_dir("cal")) / "x.json"
+        bad.write_text("not json")
+        self.assertEqual(hd.floor_budget(self.LINE, str(bad), now), self.LINE)
+        self.assertEqual(hd.floor_budget("budget report unavailable", self.cal(), now), "budget report unavailable")
+
+    def test_a_stale_line_is_never_raised(self):
+        stale = "STALE (written 5:38 AM): " + self.LINE
+        self.assertEqual(hd.with_calibration(stale, self.cal(), self.NOW.timestamp()), stale)
+
+
 class StaleBudget(unittest.TestCase):
     """Issue 303: when the refresh gives no headline, the old figure is never returned bare and never gets a fresh 'checked' suffix."""
     ET = ZoneInfo("America/New_York")
