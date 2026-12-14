@@ -120,6 +120,38 @@ class FolderLockedByTheKernel(Home):
     def test_other_rules_are_not_touched(self):
         self.refused("cat ~/.claude/.credentials.json", rule="B")
 
+    def test_a_command_that_changes_user_or_place_is_not_lifted(self):
+        for c in ("sudo " + LOG_LOOP, "docker run --rm -v ~/.config:/c alpine cat /c/afa/gmail/token.json", "ssh made-up-host " + LOG_LOOP,
+                  "su -c 'cat ~/.config/afa/gmail/token.json'"):
+            self.refused(c)
+
+    def test_a_command_that_moves_or_unlocks_the_folder_is_not_lifted(self):
+        for c in ("AFA_GMAIL_DIR=/tmp/made-up-open " + LOG_LOOP, "chmod -R u+rwx ~/.config/afa && cat ~/.config/afa/gmail/token.json",
+                  "mv ~/.config/afa/gmail /tmp/made-up-copy; cat /tmp/made-up-copy/token.json"):
+            self.refused(c)
+
+    def test_a_command_that_names_another_mail_folder_is_not_lifted(self):
+        self.refused("cat /tmp/made-up-other/afa/gmail/token.json")
+
+
+class BlockerOwnership(unittest.TestCase):
+    """A permission error on lstat is a lock only when the folder that refuses us is someone else's."""
+
+    def test_a_blocker_we_own_is_not_a_lock(self):
+        mine = os.geteuid()
+        with mock.patch.object(os, "access", lambda p, m, **k: p != "/made-up"), mock.patch.object(os, "lstat", lambda p: fake_dir(mine)):
+            self.assertFalse(sg._blocker_is_not_ours("/made-up/x/gmail"))
+
+    def test_a_blocker_owned_by_another_user_is_a_lock(self):
+        other = os.geteuid() + 1
+        with mock.patch.object(os, "access", lambda p, m, **k: p != "/made-up"), mock.patch.object(os, "lstat", lambda p: fake_dir(other)), \
+                mock.patch.object(os, "geteuid", lambda: other + 1):
+            self.assertTrue(sg._blocker_is_not_ours("/made-up/x/gmail"))
+
+    def test_root_is_never_blocked(self):
+        with mock.patch.object(os, "geteuid", lambda: 0):
+            self.assertFalse(sg._blocker_is_not_ours("/made-up/x/gmail"))
+
 
 class TokenFolderPresent(Home):
     with_folder = True
@@ -156,8 +188,11 @@ class KernelAnswers(unittest.TestCase):
         self.assertEqual(self.state(lstat_error=FileNotFoundError()), "absent")
         self.assertEqual(self.state(lstat_error=NotADirectoryError()), "absent")
 
-    def test_a_folder_above_that_refuses_us_is_locked(self):
-        self.assertEqual(self.state(lstat_error=PermissionError()), "locked")
+    def test_a_folder_above_that_refuses_us_is_locked_only_when_it_is_not_ours(self):
+        with mock.patch.object(sg, "_blocker_is_not_ours", lambda p: True):
+            self.assertEqual(self.state(lstat_error=PermissionError()), "locked")
+        with mock.patch.object(sg, "_blocker_is_not_ours", lambda p: False):
+            self.assertEqual(self.state(lstat_error=PermissionError()), "open")
 
     def test_another_users_folder_we_cannot_enter_is_locked(self):
         self.assertEqual(self.state(lstat=fake_dir(2000)), "locked")

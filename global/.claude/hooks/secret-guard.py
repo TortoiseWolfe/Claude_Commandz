@@ -7789,6 +7789,28 @@ def _mail_folder_candidates():
     return uniq
 
 
+def _blocker_is_not_ours(path):
+    """For a path whose lstat said "permission denied": walk down from / to the first folder we may not enter, and say True only when it is a real folder owned
+    by another user. A folder we own (or any doubt) is False: the owner can chmod it back, so it proves nothing."""
+    try:
+        if os.geteuid() == 0:
+            return False
+        cur = "/"
+        for part in [p for p in path.split("/") if p]:
+            nxt = os.path.join(cur, part)
+            if not os.access(cur, os.X_OK, effective_ids=True):
+                st = os.lstat(cur)
+                return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid != os.geteuid()
+            cur = nxt
+        return False
+    except OSError:
+        return False
+
+
+# Words that run a command as another user or in another place, where the kernel's answer about this user proves nothing (a root shell opens the folder).
+_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr)(?![\w.-])")
+
+
 def _mail_folder_state(path):
     """What the kernel says about one folder for this process: "absent", "locked" or "open". Any doubt is "open"."""
     try:
@@ -7796,7 +7818,8 @@ def _mail_folder_state(path):
     except (FileNotFoundError, NotADirectoryError):
         return "absent"
     except PermissionError:
-        return "locked"       # a folder above it refuses us the way in
+        # a folder above it refuses us the way in: that is a lock only when the folder that refuses is someone else's (we, or root, could open or change one we own)
+        return "locked" if _blocker_is_not_ours(path) else "open"
     except OSError:
         return "open"
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
@@ -7836,10 +7859,24 @@ def _kernel_lifts_mail_rule(cmd):
     homes, /root) can only take the lift away, when it is open: a folder we cannot enter because of a parent folder (the lane account, root's home in a container)
     proves nothing about the primary places. Any error or doubt is False."""
     try:
+        cmd = cmd or ""
+        # the kernel's answer is about this user in this place: a command that changes user or place (sudo, docker, ssh...), moves the folder with AFA_GMAIL_DIR, or
+        # changes the lock itself (chmod, chown, chattr, mv, rm, ln, umount) is not covered by it
+        if _PRIVILEGE_WORDS.search(cmd) or "AFA_GMAIL_DIR" in cmd:
+            return False
+        if re.search(r"(?<![\w.-])(chmod|chown|chgrp|chattr|setfacl|mv|rm|rmdir|ln|umount|mount|install|rsync|cp)(?![\w.-])", cmd) and re.search(r"\.config|afa", cmd):
+            return False
         cands = _mail_folder_candidates()
         primary = [os.path.expanduser("~/.config/afa/gmail")]
         if os.environ.get("AFA_GMAIL_DIR"):
             primary.append(os.path.expanduser(os.environ["AFA_GMAIL_DIR"]))
+        # every word that names a mail folder must be the locked one of ours, not some other folder the kernel was never asked about
+        home = os.path.expanduser("~")
+        for w in re.findall(r"[^\s'\"=;|&()<>]*afa/gmail[^\s'\"=;|&()<>]*", cmd):
+            w = w.replace("$HOME", home).replace("${HOME}", home)
+            w = os.path.expanduser(w)
+            if not any(w == p or w.startswith(p + "/") for p in primary):
+                return False
         locked = False
         for p in cands:
             state = _mail_folder_state(p)
