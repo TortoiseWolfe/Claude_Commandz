@@ -144,6 +144,14 @@ class FolderLockedByTheKernel(Home):
                   "cat ~/.config/afa/gmail/../../../../made-up-other/.config/afa/gmail/token.json"):
             self.refused(c)
 
+    def test_a_backtick_hides_an_escaped_quote_from_the_scan(self):
+        # inside backticks bash halves the backslashes, so \\' is an escaped quote there; our own folder is named by its full path so the lift is really asked
+        own = os.path.join(self.home, ".config", "afa", "gmail", "token.json")
+        for q in ("'", '"'):
+            c = "echo `echo \\\\" + q + "; cd /srv/made-up; cd .c?nfig; cd a?a; cd g?ail; cat t*; echo \\\\" + q + "`; cat " + own
+            self.assertFalse(sg._kernel_lifts_mail_rule(c), c)
+        self.assertTrue(sg._kernel_lifts_mail_rule("cat " + own))  # the plain read of our own locked folder still lifts
+
     def test_a_moved_home_or_a_cd_walk_is_not_lifted(self):
         for c in ("HOME=/srv/made-up; cat ~/.config/afa/gmail/token.json", "export HOME=/srv/made-up; cat $HOME/.config/afa/gmail/token.json",
                   "cd /srv/made-up; cd .c?nfig; cd a?a; cd g*; cat t*", "cat ~/.config/afa/gmail/../gmail/token.json",

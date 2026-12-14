@@ -7885,6 +7885,8 @@ def _unquoted_text_or_none(cmd):
             out.append(" ")
         elif c == "$" and cmd.startswith("$'", i):
             return None
+        elif c == "`":
+            return None  # inside backticks bash halves every backslash first, so a \\' there is an escaped quote and this scan would pair it wrongly
         elif c == "<" and cmd.startswith("<<<", i):
             out.append("   ")  # a here-string is one ordinary word
             i += 3
