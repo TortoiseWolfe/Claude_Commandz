@@ -106,7 +106,7 @@ def _atomic_write(path, text):
 
 
 def _windows():
-    fmt = "#{window_name}\t#{window_activity}\t#{pane_current_command}"
+    fmt = "#{window_name}\t#{window_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}"
     try:
         result = subprocess.run(["tmux", "list-windows", "-t", "lanes", "-F", fmt],
                                 capture_output=True, text=True, timeout=3, errors="replace")
@@ -118,10 +118,12 @@ def _windows():
     for line in result.stdout.splitlines():
         cells = line.split("\t")
         if len(cells) < 2:
-            cells = line.split(None, 2)
+            cells = line.split(None, 4)
         if cells and cells[0]:
             windows[cells[0]] = {"activity": cells[1] if len(cells) > 1 else "",
-                                 "command": cells[2] if len(cells) > 2 else ""}
+                                 "command": cells[2] if len(cells) > 2 else "",
+                                 "path": cells[3] if len(cells) > 3 else "",
+                                 "pid": cells[4].strip() if len(cells) > 4 else ""}
     return windows, ""
 
 
@@ -163,34 +165,81 @@ BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOC
 DEAD_RUN_DAYS = 7  # a headless run that died (exit code, error or a FAILED line 1) is a failure to look at for this long, then history
 
 
-def _live_dirs(proc="/proc"):
-    """Working folders of the running claude processes. Only each process's short name and its working folder are read (never its
-    command line or environment, which can hold secrets). A folder that cannot be read is skipped."""
-    found = set()
+def _proc_table(proc="/proc"):
+    """{pid: (parent pid, short name, working folder)} for every process that can be read. Only each process's short name, parent and
+    working folder are read (never its command line or environment, which can hold secrets). One that cannot be read is skipped."""
+    table = {}
     try:
         entries = [e for e in os.listdir(proc) if e.isdigit()]
     except OSError:
-        return found
+        return table
     for pid in entries:
         try:
             with open(os.path.join(proc, pid, "comm"), encoding="utf-8", errors="replace") as f:
-                if f.read().strip() != "claude":
-                    continue
-            found.add(os.readlink(os.path.join(proc, pid, "cwd")))
-        except OSError:
+                comm = f.read().strip()
+            with open(os.path.join(proc, pid, "stat"), encoding="utf-8", errors="replace") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            cwd = os.readlink(os.path.join(proc, pid, "cwd"))
+        except (OSError, ValueError, IndexError):
             continue
-    return found
+        table[int(pid)] = (ppid, comm, cwd)
+    return table
 
 
-def _is_live(row, word, live_dirs):
-    """A lane whose line 1 says WORKING and whose own folder (the one it was started in, which may be a worktree) holds a running
-    claude process is alive, even when no tmux window or log says so. Jonathan, 11 Dec 2026: a working lane showed 'stopped'."""
-    if word != "WORKING" or not row:
+def _descendants(pid, table):
+    """The processes below pid (children, their children, and so on), oldest pid first. An unknown or empty pid has none."""
+    try:
+        root = int(pid)
+    except (TypeError, ValueError):
+        return []
+    kids = {}
+    for child, (parent, _comm, _cwd) in table.items():
+        kids.setdefault(parent, []).append(child)
+    found, todo = [], [root]
+    while todo:
+        for child in kids.get(todo.pop(), []):
+            if child not in found:
+                found.append(child)
+                todo.append(child)
+    return sorted(found)
+
+
+def _is_live(word, window, table):
+    """A lane whose line 1 says WORKING is alive only when a claude process runs under its own tmux window's pane. The old test matched
+    any claude process whose folder was the lane's start folder or below, so a lane that died 17 days ago was shown as working
+    whenever another lane or the hub had claude open in the same repo (13 Dec 2026, issue 227). A lane working in a worktree is
+    still found, because the process is matched to the window, not to a folder."""
+    if word != "WORKING" or not window or not window.get("pid"):
         return False
-    folder = (row.get("dir") or "").rstrip("/")
-    if not folder:
-        return False
-    return any(d == folder or d.startswith(folder + "/") for d in live_dirs)
+    return any(table[p][1] == "claude" for p in _descendants(window["pid"], table))
+
+
+WORKTREES = ".worktrees"
+
+
+def _short_folder(path):
+    """A working folder as the card names it: the first folder under ~/repos (a worktree is its own folder under .worktrees), else its last part."""
+    parts = Path(path).parts
+    if "repos" in parts:
+        rest = parts[parts.index("repos") + 1:]
+        if rest and rest[0] == WORKTREES:
+            rest = rest[1:]
+        if rest:
+            return rest[0]
+    return Path(path).name
+
+
+def _window_folder(window, table):
+    """The folder the lane's window works in now, not the one the lane was started in (13 Dec 2026, issue 227: a lane working in a
+    worktree of another repo still named the repo it started in). A process under the window's pane that runs in a worktree wins, the
+    newest first; otherwise the pane's own folder. '' when there is no window or no folder is known."""
+    if not window:
+        return ""
+    for p in reversed(_descendants(window.get("pid"), table)):
+        cwd = table[p][2]
+        if f"/{WORKTREES}/" in cwd + "/":
+            return _short_folder(cwd)
+    return _short_folder(window["path"]) if window.get("path") else ""
 
 
 def _blocked_without_window(by_name, windows, now_ts):
@@ -222,9 +271,10 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
         return "working" if state == "working" else "idle"
     if line1_word in ("STEP-FOR-JONATHAN", "QUESTION") or waits_on == "jonathan":
         return "waiting"
-    # a lane whose window is busy right now is working: an older BLOCKED or FAILED on line 1 is stale until the lane writes a new one
+    # a BLOCKED line 1 puts the lane under Blocked even while its window is busy (13 Dec 2026, issue 227: a lane showed Working and
+    # BLOCKED at once). Any other busy lane is working: an older FAILED on line 1 is stale until the lane writes a new one
     if state == "working":
-        return "working"
+        return "failed" if line1_word == "BLOCKED" else "working"
     if state == "stopped":
         return "idle" if line1_word in ("DONE", "MERGED", "QUEUE EMPTY") else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
@@ -555,7 +605,7 @@ def headline_counts(lanes, now_ts, nxt=None):
         age = _age_days(row, now_ts)
         if row.get("group") == "failed":
             counts["failed"] += 1
-        if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or row.get("group") == "working" or (word == "WORKING" and row.get("live")):
+        if word == "CLOSED" or (nxt.get(row.get("name")) or {}).get("ended") or (row.get("group") == "working" and word != "BLOCKED") or (word == "WORKING" and row.get("live")):
             continue
         if word == "PARKED":
             counts["parked"] += 1
@@ -651,7 +701,7 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
     # a headless run whose lane folder the hub has archived has no log left to read, so it would read "working" for ever: it is history
     names.update(name for name, row in by_name.items() if _headless(row) and _row_folder(row, name, root))
     names.update(_blocked_without_window(by_name, windows, now_ts))
-    live_dirs = _live_dirs()
+    table = _proc_table()
     previous = {} if full else (cache.get("lanes") if isinstance(cache.get("lanes"), dict) else {})
     current = {}
     results = []
@@ -741,7 +791,10 @@ def collect_lanes(now_ts=None, cache=None, full=False, lane=None, problems=None)
         record["group"] = _aged_group(record, now_ts)
         if card_changed:
             record["cards"] = sorted(hd.lane_cards(folder)) if folder else []
-        record["live"] = _is_live(row, _line1_word(record.get("report_line1")), live_dirs)
+        record["live"] = _is_live(_line1_word(record.get("report_line1")), window, table)
+        here = _window_folder(window, table)
+        if here:
+            record["repo"] = here
         record["fingerprint"] = state_fp
         current[name] = {"fp": state_fp, "card_fp": card_fp, "row_hash": row_hash,
                          "recycle": {"row": row_hash, "k": record.get("recycle_k")}, "record": record}
