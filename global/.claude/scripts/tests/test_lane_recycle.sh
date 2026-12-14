@@ -47,7 +47,11 @@ if [ "$1" = capture-pane ]; then
 fi
 case "$1" in
   has-session) exit 0 ;;
-  list-windows) printf "%s\n" rl-lane sh-lane q-lane rk-lane rk-fast pol-opus pol-ent pol-acme-mail pol-site pol-sonnet ;;
+  # The lane is listed FIRST and the rest arrive after a pause, so a reader that leaves at the first match (grep -q in a pipe under pipefail)
+  # is hit by SIGPIPE every time, not only on a busy machine. That was the "three tries, no more: wanted 3, got 2" flake (issue 24): a try
+  # whose window check wrongly said "no window" typed nothing. lane.sh reads the list into a variable first; test_lane_window_list.sh holds
+  # the same fake on its own.
+  list-windows) echo rl-lane; /bin/sleep 0.05; printf "%s\n" sh-lane q-lane rk-lane rk-fast pol-opus pol-ent pol-acme-mail pol-site pol-sonnet ;;
   capture-pane) cat "$FAKE_ST/pane" ;;
   display)
     # pane_is_claude uses: tmux display -p -t "lanes:<name>" '#{pane_current_command}'
