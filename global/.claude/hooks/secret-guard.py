@@ -7882,7 +7882,8 @@ _PY_STRING_CUTTING = re.compile(r"\.\s*(?:split|rsplit|splitlines|partition|rpar
 # Fail closed (second security review of 238): a sentence is prose only when every file-read call of the program opens a plain string literal. open(a_name_or_expression),
 # read_text(), readFile(...) and the like could take their file from anywhere, so they keep the literal a name.
 _PY_LITERAL_OPEN = re.compile(r"\bopen\s*\(\s*(['\"])[^'\"\n\\]*\1\s*[,)]")   # the whole first argument is one plain literal (no + or % after it, no escapes inside)
-_PY_OTHER_READERS = re.compile(r"\b(?:shutil|fileinput|linecache|codecs|sendfile|copyfile\w*|pathlib|Path|glob|scandir|walk|listdir)\b")
+# Fail closed (fourth security review of 238): no denylist of modules. A prose program may use the builtins only, so any import (os, io, shutil, sqlite3, zipfile, any name) turns the exemption off.
+_PY_OTHER_READERS = re.compile(r"\bimport\b|\b(?:shutil|fileinput|linecache|codecs|sendfile|copyfile\w*|pathlib|Path|glob|scandir|walk|listdir|FileIO|mmap|sqlite3|zipfile|tarfile|shlex|textwrap|configparser|dotenv)\b")
 
 
 def _reads_only_literal_files(cmd):
@@ -7916,7 +7917,7 @@ def _scoped_credential_read(cmd):
             if label:
                 return label
         # a program run by an interpreter (a heredoc or -c text) that opens a credential file named as a string in its own text is a read of that file too
-        if _INTERPRETER.search(cmd) and _FILE_READ_CALL.search(cmd):
+        if _INTERPRETER.search(cmd) and (_FILE_READ_CALL.search(cmd) or _PY_OTHER_READERS.search(cmd)):
             # a sentence is let through only in a plain python program: no other interpreter named, and no word that can start a command or run built code (_PY_DENIED_WORDS),
             # since a string handed to a shell call can be a command whatever it reads like
             # A sentence that the program can cut a file name out of (a string method, a subscript or slice, re, chr, bytes) is not prose either (security review of 238).
