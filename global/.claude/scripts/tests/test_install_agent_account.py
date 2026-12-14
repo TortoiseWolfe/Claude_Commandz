@@ -169,7 +169,7 @@ class Base(unittest.TestCase):
     def main(self, *extra, euid=0):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = iaa.main(self.argv(*extra), runner=self.sys, geteuid=lambda: euid)
+            rc = iaa.main(self.argv(*extra), runner=self.sys, geteuid=lambda: euid, which=lambda tool: "/usr/bin/" + tool)
         return rc, buf.getvalue().splitlines()
 
     def allow_proof(self, ok=True):
@@ -204,7 +204,7 @@ class CheckOnly(Base):
     def test_the_owner_cannot_be_the_agent_or_root(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = iaa.main(self.argv() + ["--user", ME], runner=self.sys)
+            rc = iaa.main(self.argv() + ["--user", ME], runner=self.sys, which=lambda tool: "/usr/bin/" + tool)
         self.assertEqual(rc, 1)
         self.assertIn("other than the agent", buf.getvalue())
 
@@ -570,20 +570,152 @@ class Token(Base):
         self.assertNotIn("GitHub token", "\n".join(lines))
 
 
-class Docker(Base):
-    def test_rootless_docker_missing_tools_is_a_problem_not_a_surprise(self):
+class MissingPackages(Base):
+    """A machine without acl, uidmap or podman gets one line naming every missing package; the check never crashes and never changes anything (14 Dec 2026:
+    the tower's check died with FileNotFoundError 'getfacl')."""
+
+    def check(self, present=(), *extra, keep_no_docker=False):
+        argv = [a for a in self.argv(*extra) if keep_no_docker or a != "--no-docker"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(argv, runner=self.sys, which=lambda tool: ("/usr/bin/" + tool) if tool in present else None)
+        return rc, buf.getvalue().splitlines()
+
+    def test_every_missing_package_is_named_once_on_one_line(self):
+        rc, lines = self.check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("missing: acl, uidmap, podman, slirp4netns, fuse-overlayfs, podman-compose (", lines[0])
+        self.assertIn("sudo apt-get install -y acl uidmap podman slirp4netns fuse-overlayfs podman-compose", lines[0])
+        self.assertTrue(lines[0].endswith("nothing has been changed"))
+        self.assertEqual(self.sys.log, [])
+
+    def test_a_package_that_holds_two_missing_programs_is_named_once(self):
+        _, lines = self.check(present=("podman", "slirp4netns", "fuse-overlayfs", "podman-compose"))
+        self.assertIn("missing: acl, uidmap (", lines[0])
+
+    def test_only_the_missing_ones_are_named(self):
+        _, lines = self.check(present=("getfacl", "setfacl", "newuidmap", "newgidmap", "podman", "slirp4netns", "fuse-overlayfs"))
+        self.assertIn("missing: podman-compose (", lines[0])
+
+    def test_without_containers_only_acl_and_uidmap_are_asked_for(self):
+        _, lines = self.check(keep_no_docker=True)
+        self.assertIn("missing: acl, uidmap (", lines[0])
+        self.assertNotIn("podman", lines[0])
+
+    def test_apply_with_a_missing_package_changes_nothing(self):
+        rc, lines = self.check((), "--apply")
+        self.assertEqual((rc, self.sys.log), (1, []))
+        self.assertIn("missing: acl", lines[0])
+
+    def test_print_packages_lists_what_the_shell_script_installs(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(iaa.main(["--print-packages"], runner=self.sys), 0)
+        self.assertEqual(buf.getvalue().split(), ["acl", "uidmap", "podman", "slirp4netns", "fuse-overlayfs", "podman-compose"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            iaa.main(["--print-packages", "--no-docker"], runner=self.sys)
+        self.assertEqual(buf.getvalue().split(), ["acl", "uidmap"])
+
+    def test_a_program_that_is_not_installed_is_exit_127_not_a_crash(self):
+        self.assertEqual(iaa.real_runner(["made-up-program-that-is-not-installed"]), (127, ""))
+
+
+class Containers(Base):
+    """The agent gets rootless podman through a docker command of its own; it never gets the docker group or Docker Desktop's engine."""
+
+    def run_apply(self):
+        self.allow_proof()
+        argv = [a for a in self.argv("--apply") if a != "--no-docker"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(argv, runner=self.sys, geteuid=lambda: 0, which=lambda tool: "/usr/bin/" + tool)
+        return rc, buf.getvalue().splitlines()
+
+    def shim(self):
+        return os.path.join(self.agent_home, ".local", "bin", "docker")
+
+    def test_the_step_is_listed_in_the_check(self):
         argv = [a for a in self.argv() if a != "--no-docker"]
         buf = io.StringIO()
-        real = iaa.shutil.which
-        iaa.shutil.which = lambda n: None
-        try:
-            with contextlib.redirect_stdout(buf):
-                rc = iaa.main(argv, runner=self.sys)
-        finally:
-            iaa.shutil.which = real
-        self.assertEqual(rc, 1)
-        self.assertIn("rootless Docker needs dockerd-rootless-setuptool.sh, newuidmap", buf.getvalue())
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(argv, runner=self.sys, which=lambda tool: "/usr/bin/" + tool)
+        self.assertEqual(rc, 0)
+        self.assertIn("rootless containers for the agent: podman as afa-agent", buf.getvalue())
         self.assertEqual(self.sys.mutating(), [])
+
+    def test_apply_writes_a_docker_command_that_calls_podman(self):
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 0, lines[-4:])
+        with open(self.shim(), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertTrue(text.startswith("#!/bin/sh\n"))
+        self.assertIn('exec podman "$@"', text)
+        self.assertIn('exec podman-compose "$@"', text)
+        self.assertTrue([x for x in lines if x.startswith("AGENT ACCOUNT OK")], lines[-4:])
+
+    def test_the_folders_above_the_command_are_the_agents_not_roots(self):
+        self.run_apply()
+        made = [c for c in self.sys.log if c[0] == "install" and "-d" in c and c[-1] in (os.path.join(self.agent_home, ".local"), os.path.dirname(self.shim()))]
+        self.assertEqual(len(made), 2)
+        self.assertTrue(all(c[c.index("-o") + 1] == "afa-agent" for c in made))
+        self.assertLess(self.sys.log.index(made[0]), self.sys.log.index(made[1]))
+
+    def test_the_command_is_written_last_and_runs_as_the_agent(self):
+        self.run_apply()
+        writes = [c for c in self.sys.log if c[0] == "install" and c[-1] == self.shim()]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0][writes[0].index("-o") + 1], "afa-agent")
+        self.assertEqual(writes[0][writes[0].index("-m") + 1], "0755")
+
+    def test_no_docker_group_no_linger_no_daemon(self):
+        self.run_apply()
+        flat = [" ".join(c) for c in self.sys.log]
+        self.assertFalse([c for c in flat if "docker" in c and ("usermod" in c or "gpasswd" in c or "-aG" in c)])
+        self.assertFalse([c for c in flat if "enable-linger" in c or "dockerd" in c])
+        self.assertNotIn("docker", self.sys.groups.get("afa-work", []))
+
+    def test_the_proof_runs_the_system_podman_as_the_agent_never_the_agents_own_file(self):
+        self.run_apply()
+        self.assertIn(["runuser", "-u", "afa-agent", "--", "podman", "info"], self.sys.log)
+        self.assertFalse([c for c in self.sys.log if c[:5] == ["runuser", "-u", "afa-agent", "--", self.shim()]])
+
+    def test_podman_that_does_not_answer_fails_and_names_why(self):
+        self.sys.fail = ["runuser", "-u", "afa-agent", "--", "podman", "info"]
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("podman does not answer", lines[-1])
+
+    def test_a_command_the_agent_rewrote_after_the_install_fails_the_proof(self):
+        self.allow_proof()
+        os.makedirs(os.path.dirname(self.shim()), exist_ok=True)
+        with open(self.shim(), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho changed\n")
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("was changed", lines[-1])
+
+    def test_a_symlinked_local_folder_stops_the_step_before_root_writes(self):
+        os.makedirs(self.agent_home, exist_ok=True)
+        os.symlink(self.tmp, os.path.join(self.agent_home, ".local"))
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("is a symlink", "\n".join(lines))
+        self.assertEqual([c for c in self.sys.log if c[0] == "install" and c[-1] == self.shim()], [])
+
+    def test_undo_takes_the_command_away(self):
+        self.run_apply()
+        bk = os.path.join(self.tmp, "bk")
+        undo = os.path.join(bk, sorted(os.listdir(bk))[0], "undo.sh")
+        with open(undo, encoding="utf-8") as fh:
+            self.assertIn("rm -f %s" % self.shim(), fh.read())
+
+    def test_a_second_run_does_not_write_it_again(self):
+        self.run_apply()
+        before = len([c for c in self.sys.log if c[-1] == self.shim()])
+        self.run_apply()
+        self.assertEqual(len([c for c in self.sys.log if c[-1] == self.shim()]), before)
 
 
 if __name__ == "__main__":
