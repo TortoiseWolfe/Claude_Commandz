@@ -168,10 +168,11 @@ DENY="$HOME_T/repos/hub-like"; NODENY="$HOME_T/repos/plain-settings"; mkdir -p "
 printf '{"deniedMcpServers":[{"serverName":"claude.ai Base44"}]}\n' >"$DENY/.claude/settings.json"
 printf '{"deniedMcpServers":[]}\n' >"$NODENY/.claude/settings.json"
 sources_flag() { python3 -I -c '
-import sys
+import shlex, sys
 for line in sys.stdin.read().splitlines():
     if line.startswith("tmux send-keys") and "--settings" in line:
-        print("--setting-sources user,local" in line); break
+        words = shlex.split(shlex.split(line)[4])
+        print("--setting-sources" in words and words[words.index("--setting-sources") + 1] == "user,local"); break
 ' <<<"$LAST_OUT"; }
 lane --dry-run --connectors --claude-because "needs Docker" deny-on "$DENY" sonnet "$P"
 [ "$LAST_RC" = 0 ] || fail "dry run in a folder with a deny list failed: $LAST_OUT"; ok
