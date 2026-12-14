@@ -153,6 +153,23 @@ class ChannelWatch(unittest.TestCase):
         self.assertEqual(second.stdout, "")
         self.assertEqual((self.state / "hub-inbox.md").read_text().count("Client talk:"), 1)
 
+    def test_a_resend_key_posted_in_talk_never_reaches_the_inbox_line_or_the_dry_run(self):
+        # Workspace issue 152 (14 Dec 2026): a co-op Resend key posted in Talk was quoted into a "Client talk:" line. Invented value, built from pieces.
+        key = "re_" + "Qx7Zk2Lm" + "_" + "Pq9Rt4Vw8Yb3Nc6Hd1Sf5Jg0"
+        self.state.mkdir(parents=True)
+        (self.state / "client-talk-watched.txt").write_text("")
+        self.write_room([self.message(2882, "@TurtleWolfe the new send-only key is " + key + " please set it up")])
+        dry = self.run_watch("--dry-run", "--since", "2026-10-01")
+        self.assertNotIn(key[:10], dry.stdout + dry.stderr)
+        first = self.run_watch()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        board = (self.state / "hub-inbox.md").read_text()
+        self.assertEqual(board.count("Client talk:"), 1)
+        self.assertIn("<redacted:resend-key>", board)
+        self.assertNotIn(key[:10], board)
+        self.assertNotIn(key[-10:], board)
+        self.assertNotIn(key[:10], (self.state / "client-tag.wake").read_text())
+
     def test_own_empty_and_previously_watched_messages_do_not_queue(self):
         self.state.mkdir(parents=True)
         (self.state / "client-talk-watched.txt").write_text("talk:room_test:3\n")
