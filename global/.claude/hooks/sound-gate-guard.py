@@ -285,7 +285,7 @@ def without_data_heredocs(command):
     if "<<" not in command:
         return command
     lines = command.split("\n")
-    kept, cut, i, written, marker_text = [], False, 0, [], []
+    kept, cut, i, written, marker_text, terms = [], False, 0, [], [], []
     while i < len(lines):
         line = lines[i]
         kept.append(line)
@@ -297,7 +297,7 @@ def without_data_heredocs(command):
         starts = [p.start() for p in re.finditer(r"(?<!<)<<(?!<)", blanked)]
         marks = [HEREDOC_MARK.match(line, p) for p in starts]
         uncertain = ("'" in blanked or '"' in blanked or "#" in blanked or "((" in blanked or not marks or any(m is None for m in marks)
-                     or any("\\" in blanked[:p] for p in starts))
+                     or "\\" in blanked)  # a backslash anywhere on the line: an escape, or a line continuation that joins the next line (security review of 239)
         if uncertain:
             continue
         for n, m in enumerate(marks):
@@ -307,10 +307,14 @@ def without_data_heredocs(command):
             j = i
             while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
                 j += 1
-            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
+            tail = blanked[b:].strip()
+            # the text sink must be the whole pipeline: nothing after it on the line, or only `&&` and then another heredoc marker (cat <<'A' | sh, cat <<'A' && bash f are not cut)
+            sink_ends_line = tail == "" or (tail.startswith("&&") and n < len(marks) - 1)
+            if j >= len(lines) or not delim or not sink_ends_line or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
                 kept.extend(lines[i:j + 1])
             else:
                 kept.append(lines[j])
+                terms.append(lines[j])
                 cut = True
                 marker_text.append(line)
                 written += re.findall(r">>?[ \t]*([^\s;|&<>()]+)", blanked[a:b]) + re.findall(r"(?<![\w-])tee[ \t]+(?:-\S+[ \t]+)*([^\s;|&<>()-][^\s;|&<>()]*)", blanked[a:b])
@@ -320,6 +324,9 @@ def without_data_heredocs(command):
     rest = "\n".join(kept)
     here = "\n".join(marker_text)
     if any(t != "/dev/null" and rest.count(t) > here.count(t) for t in written):
+        return command
+    # a command that writes a file with a heredoc is cut only when it is nothing else: any other line (a later command, a body that stayed) could run the file
+    if any(t != "/dev/null" for t in written) and any(l not in marker_text and l not in terms for l in kept):
         return command
     if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
         return command

@@ -441,6 +441,11 @@ class TheYesFolder(Base):
                     "./made-up-tool <<'EOF'\nrm -rf ~/.claude/state/sound-yes\nEOF",
                     "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\nchmod +x /tmp/made-up.sh && /tmp/made-up.sh",
                     "tee /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n/tmp/made-up.sh",
+                    # third security review of 239: the sink must end the line, a continuation or escape makes the line uncertain, a written file must not be followed by anything
+                    "cat <<'EOF' | ./made-up-runner\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat <<'EOF' && /tmp/made-up-script\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat <<'EOF' \\\n| ./made-up-runner\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    "cat > /tmp/made-up.sh <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n./made-up-runner < /tmp/made-up.sh",
                     "./made-up-tool <<'A'\ncat <<'B'\nB\nrm -rf ~/.claude/state/sound-yes\nA",  # a marker inside a body that is kept does not start a cut
                     "cat <<'EOF' > /tmp/made-up-note.md\ntext\nEOF\nrm -rf ~/.claude/state/sound-yes"):  # a command after the body
             with self.subTest(cmd=cmd):
