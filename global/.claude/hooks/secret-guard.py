@@ -7535,6 +7535,8 @@ _OUTSIDE_PLAIN = {"cd", "echo", "printf", "grep", "egrep", "fgrep", "sed", "head
 
 _NOTE_NAME = re.compile(r"(?:~/|\$HOME/|/)?[\w.+-][\w./+-]*\.(?:md|txt)")
 _INSTALLED_SCRIPT = re.compile(r"~/\.claude/scripts/[\w.-]+\.sh")
+_NOTE_VAR_REBINDER = re.compile(r"(?<![\w.$-])(?:read|mapfile|readarray|getopts|declare|typeset|local|export|readonly|unset|eval|source|for|select|let|set)(?![\w-])"
+                                r"|printf[ \t]+-v|\(\(|\$\{[^}]*:?=|\$'|\w\[[^\]]*\]\+?=")
 
 
 def _argv_note_value(cmd, var):
@@ -7569,7 +7571,7 @@ def _outside_runs_nothing(outside, scripts_ok=False):
         if word in ("bash", "sh"):
             if words[i + 1:i + 2] != ["-n"]:
                 return False
-        elif scripts_ok and _INSTALLED_SCRIPT.fullmatch(word) and all(re.fullmatch(r"[\w.-]*|\d?>&\d", a) for a in words[i + 1:]):
+        elif scripts_ok and i == 0 and _INSTALLED_SCRIPT.fullmatch(word) and not re.search(r"[$`]|[<>]\(", seg) and all(re.fullmatch(r"[\w.-]*|\d?>&\d", a) for a in words[i + 1:]):
             continue  # (the program edited a plain note, never this script: an installed script of the owner's, run with plain words, reads nothing the note says)
         elif word not in _OUTSIDE_PLAIN:
             return False
@@ -7605,7 +7607,8 @@ def _without_text_edit_programs(cmd):
     # 14 Dec 2026 (hub refusal, a note edited with `python3 - "$f" <<'PY'`): the head may hand over one note's name in a shell variable (_argv_note_value); only then may an
     # installed script of the owner's run beside it, since the note is not that script
     argv = {m.start(): _argv_note_value(cmd, m.group("var")) if m.group("var") else None for m in matches}
-    notes_only = all(m.group("var") and argv[m.start()] for m in matches)
+    # Security review of PR 258: nothing beside the program may bind the note's variable another way (printf -v, read, declare, a for loop, eval ..) after its name was checked
+    notes_only = all(m.group("var") and argv[m.start()] for m in matches) and not _NOTE_VAR_REBINDER.search(rest)
     if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest, scripts_ok=notes_only):
         return cmd
     out, last = [], 0

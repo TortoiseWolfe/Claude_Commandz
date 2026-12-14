@@ -8033,6 +8033,18 @@ class RuleBNoteHandedToTextEdit(Base):
                 self.blocked(self.edit(run=tail), "B")
         self.run_pinned(run)
 
+    def test_the_installed_script_takes_no_name_prefix_and_nothing_else_can_bind_the_note_variable(self):
+        """Security review of PR 258: a NAME=value word in front of the installed script (PATH, BASH_ENV, LD_PRELOAD) changes what runs; a printf -v, read, declare or
+        for loop beside the program could bind the note variable to another file after the name was checked."""
+        def run():
+            for tail in ("PATH=/tmp/p ~/.claude/scripts/x.sh", "BASH_ENV=/tmp/e ~/.claude/scripts/x.sh", "LD_PRELOAD=/tmp/l.so ~/.claude/scripts/x.sh", "X=1 ~/.claude/scripts/x.sh",
+                         "command ~/.claude/scripts/x.sh", "exec ~/.claude/scripts/x.sh"):
+                self.blocked(self.edit(run=tail), "B")
+            for bind in ("printf -v f %s ~/.claude/%s\n" % (self.SET, ""), "read f <<< ~/.claude/%s\n" % self.SET, "declare f=~/.claude/%s\n" % self.SET,
+                         "export f=~/.claude/%s\n" % self.SET, "for f in ~/.claude/%s; do :; done\n" % self.SET, "mapfile f < x\n", "unset f\n", "eval f=x\n"):
+                self.blocked(self.NOTE + bind + self.HEAD + self.TEXT + self.TAIL + self.RUN, "B")
+        self.run_pinned(run)
+
     def test_the_variable_head_is_not_read_as_the_plain_head_when_the_name_is_bad(self):
         def run():
             self.blocked(self.edit(note="f=~/.claude/%s\n" % self.SET, run=""), "B")
