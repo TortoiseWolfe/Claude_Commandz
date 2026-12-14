@@ -67,6 +67,19 @@ INBOX=${HUB_INBOX:-${MUSE_INBOX:-$STATE/$BOARD}}
 LOCK=$(dirname "$INBOX")/hub-inbox.lock
 CANON_RE='^(Waiting on Hatch|Waiting on tower|Waiting on NX-01|Waiting on NCC-74656|Waiting on William|Waiting on Greg|Job|Client mail|Client alert|Client talk|Question|Hub):'
 lock() { mkdir -p "$(dirname "$LOCK")"; exec 9>>"$LOCK"; flock -w 60 9 || { echo "hub-inbox is locked by another writer" >&2; exit 1; }; }
+# Text that quotes chat or mail is masked by secret_scrubber.py BEFORE it is stored or cut to length (a cut can split a key so its
+# shape no longer matches). 14 Dec 2026, workspace issue 152: the Talk poller quoted a co-op Resend key into a "Client talk:" line and the
+# hub's context read it. Tier 2 for a client line (it also masks the value of a field named password, secret, token or api key), tier 1 for
+# any other line (token shapes, known values, key blocks). A missing scrubber writes nothing and fails the call, so the caller retries and
+# no raw text lands on the board; a scrubber that crashes prints its own withheld notice, never the text.
+SCRUBBER=${SECRET_SCRUBBER:-$(dirname "$(readlink -f "$0")")/secret_scrubber.py}
+scrub_line() {
+  local out
+  [[ -f "$SCRUBBER" ]] || { echo "secret_scrubber.py is missing: nothing was written" >&2; return 1; }
+  out=$(printf '%s' "$2" | python3 -I "$SCRUBBER" --filter --tier "$1") && [[ -n "$out" || -z "$2" ]] \
+    || { echo "secret_scrubber.py failed: nothing was written" >&2; return 1; }
+  printf '%s' "$out"
+}
 case "${1:-}" in
   processed)
     id="${2:?note id}"
@@ -96,6 +109,7 @@ case "${1:-}" in
       echo "unknown prefix: start the line with Waiting on Hatch:, Waiting on tower:, Waiting on NX-01:, Waiting on NCC-74656:, Waiting on William:, Waiting on Greg:, Job:, Client mail:, Client alert:, Client talk:, Question: or Hub: (the owner of the next move)" >&2
       exit 1
     fi
+    if [[ "$line" =~ ^Client\ (mail|alert|talk): ]]; then line=$(scrub_line 2 "$line") || exit 1; else line=$(scrub_line 1 "$line") || exit 1; fi
     lock
     # The same note queued twice (a handler that retried) writes one line: a line whose last "|" field is a note id already on the
     # board, ticked or open, is not added again. Lines with no id-shaped last field are always added.
@@ -148,6 +162,7 @@ case "${1:-}" in
     label="${2:?label}"; client="${3:?client}"; ids="${4:?ids}"
     [[ "$label" == "Client mail" || "$label" == "Client alert" ]] || { echo "bad label" >&2; exit 1; }
     client="${client//$'\n'/ }"; client="${client//|/ }"
+    client=$(scrub_line 2 "$client") || exit 1
     lock
     keep=()
     for id in $ids; do
@@ -167,6 +182,8 @@ case "${1:-}" in
     client="${2:?client}"; detail="${3:?detail}"; ids="${4:?ids}"
     client="${client//$'\n'/ }"; client="${client//$'\r'/ }"; client="${client//|/\/}"
     detail="${detail//$'\n'/ }"; detail="${detail//$'\r'/ }"; detail="${detail//|/\/}"
+    client=$(scrub_line 2 "$client") || exit 1
+    detail=$(scrub_line 2 "$detail") || exit 1
     lock
     keep=()
     for id in $ids; do

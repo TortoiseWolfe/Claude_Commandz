@@ -26,8 +26,23 @@ def expanded_env_path(name, default):
     return Path(os.path.expanduser(os.environ.get(name, default)))
 
 
+def scrub_secrets(text):
+    """Chat text quoted into an inbox line is masked by secret_scrubber.py (tier 2) before it is cut to length.
+
+    14 Dec 2026, workspace issue 152: a co-op Resend key posted in Talk was quoted into a "Client talk:" line and reached the hub's
+    context. If the scrubber cannot be loaded or run, the text is withheld, never passed on raw."""
+    try:
+        path = Path(__file__).with_name("secret_scrubber.py")
+        spec = importlib.util.spec_from_file_location("secret_scrubber_for_channel_watch", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.scrub_text(str(text), tier=2)[0]
+    except Exception:
+        return "[withheld: the secret scrubber could not run]"
+
+
 def safe_text(value):
-    text = " ".join(str(value).splitlines())
+    text = " ".join(scrub_secrets(value).splitlines())
     text = text.replace("|", "/")
     return "".join(" " if char in "\t\v\f" else char
                    for char in text if unicodedata.category(char) != "Cc")

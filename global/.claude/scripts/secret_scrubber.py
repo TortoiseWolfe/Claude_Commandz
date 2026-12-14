@@ -114,6 +114,9 @@ def known_needles():
 SHAPES = re.compile(_rv.TOKENS.pattern + "|" + "|".join([
     r"sbp_[A-Za-z0-9]{20,}", r"sb_secret_[A-Za-z0-9_-]{10,}",
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+    # Resend API key: re_ then 20 or more letters, digits or underscores (real keys are about 36 long). It must hold a digit and a letter,
+    # and must not sit inside a longer word (pre_, are_), so a code name like re_import_module_for_tests stays readable.
+    r"(?<![A-Za-z0-9_])re_(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{20,}",
 ]))
 PEM = _rv.PEM
 PEM_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
@@ -156,6 +159,8 @@ def _shape_label(tok):
         return "jwt"
     if tok.startswith(("sbp_", "sb_secret_")):
         return "supabase-key"
+    if tok.startswith("re_"):
+        return "resend-key"
     return "token"
 
 
