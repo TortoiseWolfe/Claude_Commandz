@@ -147,7 +147,10 @@ class ProseOutsideTheCoop(Home):
         for body in ("s = 'never read .env files here'\nf = (lambda x: x)(s)\nprint(open(f).read())",
                      "s = 'never read .env files here'\nfrom pathlib import Path\nprint(Path(s).read_text())",
                      "s = 'never read .env files here'\nprint(open(*(s,)).read())",
-                     "s = 'never read .env files here'\nprint(open(s % ()).read())"):
+                     "s = 'never read .env files here'\nprint(open(s % ()).read())",
+                     "s = 'never read .env files here'\nprint(open('a' + s).read())",
+                     "s = 'never read .env files here'\nprint(open('x.txt' if s else s).read())",
+                     "import shutil\ns = 'never read .env files here'\nshutil.copy(s, 'o.txt')\nprint(open('o.txt').read())"):
             with self.subTest(body=body):
                 self.refused("python3 - <<'EOF'\n%s\nEOF" % body, "B")
 

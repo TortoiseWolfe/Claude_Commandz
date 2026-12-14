@@ -7881,7 +7881,8 @@ _PY_STRING_CUTTING = re.compile(r"\.\s*(?:split|rsplit|splitlines|partition|rpar
                                 r"findall|finditer|match|search|sub)\s*\(|\[|%|\*|\bre\b|\b(?:chr|ord|bytes|bytearray|map|filter|iter|next|format|str|slice|operator|itertools|functools)\b")
 # Fail closed (second security review of 238): a sentence is prose only when every file-read call of the program opens a plain string literal. open(a_name_or_expression),
 # read_text(), readFile(...) and the like could take their file from anywhere, so they keep the literal a name.
-_PY_LITERAL_OPEN = re.compile(r"\bopen\s*\(\s*(['\"])")
+_PY_LITERAL_OPEN = re.compile(r"\bopen\s*\(\s*(['\"])[^'\"\n\\]*\1\s*[,)]")   # the whole first argument is one plain literal (no + or % after it, no escapes inside)
+_PY_OTHER_READERS = re.compile(r"\b(?:shutil|fileinput|linecache|codecs|sendfile|copyfile\w*|pathlib|Path|glob|scandir|walk|listdir)\b")
 
 
 def _reads_only_literal_files(cmd):
@@ -7920,7 +7921,7 @@ def _scoped_credential_read(cmd):
             # since a string handed to a shell call can be a command whatever it reads like
             # A sentence that the program can cut a file name out of (a string method, a subscript or slice, re, chr, bytes) is not prose either (security review of 238).
             prose_ok = (all(m.group(0).startswith("python") for m in _INTERPRETER.finditer(cmd)) and not _PY_DENIED_WORDS.search(cmd)
-                        and not _PY_STRING_CUTTING.search(cmd) and _reads_only_literal_files(cmd))
+                        and not _PY_STRING_CUTTING.search(cmd) and not _PY_OTHER_READERS.search(cmd) and _reads_only_literal_files(cmd))
             for m in _STRING_LITERAL.finditer(cmd):
                 label = sensitive_in(m.group(2))
                 if label and not (prose_ok and _is_prose_literal(m.group(2))):
