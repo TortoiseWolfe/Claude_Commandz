@@ -895,9 +895,40 @@ def save_acls(ctx, bk, number, step):
     os.chmod(step.snapshot, 0o600)
 
 
+SAFE_RESTORE_PY = r'''
+import os, sys
+snap, out, roots = sys.argv[1], sys.argv[2], [os.path.normpath(r) for r in sys.argv[3:]]
+def safe(path):
+    path = os.path.normpath(path)
+    for root in roots:
+        if path == root or path.startswith(root + os.sep):
+            if os.path.islink(root):
+                return False
+            cur = root
+            for part in [p for p in path[len(root):].split(os.sep) if p]:
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    return False
+            return os.path.lexists(path)
+    return False
+keep = []
+for block in open(snap, encoding="utf-8").read().split("\n\n"):
+    head = [l for l in block.splitlines() if l.startswith("# file: ")]
+    if head and safe(head[0][len("# file: "):]):
+        keep.append(block)
+with open(out, "w", encoding="utf-8") as fh:
+    fh.write("\n\n".join(keep) + "\n\n")
+os.chmod(out, 0o600)
+'''
+
+
 def write_undo(bk, ctx, steps, state):
     q = shlex.quote
     lines = ["#!/usr/bin/env bash", "# Puts back what install_agent_account.py --apply changed. Run as root. The agent's home folder is kept.", "set -u"]
+    # The restore steps below name paths inside folders the agent can write. A running agent could swap one for a link between the check and the restore.
+    who = ctx.a.user
+    # So the account's processes (a lane, or the idle helpers rootless podman leaves behind) are stopped first; the account is about to go.
+    lines.append("if getent passwd %s >/dev/null; then loginctl terminate-user %s 2>/dev/null; pkill -KILL -u %s 2>/dev/null; sleep 1; fi" % (q(who), q(who), q(who)))
     # Fail closed: a deny is taken away only when every grant is taken away in the same undo. A re-run that fails after the first run's grants are
     # in place must not leave the agent with those grants and no denies.
     all_grants = sum(1 for s in steps if s.kind == "grant") == 3
@@ -914,7 +945,11 @@ def write_undo(bk, ctx, steps, state):
                 continue
             lines.append("%s || true" % " ".join(q(x) for x in argv))
         if s.snapshot:
-            lines.append("setfacl --restore=%s || true" % q(s.snapshot))
+            # undo runs as root, and the agent can write inside the lanes folder: a path it has since replaced with a link must not be restored by name
+            # (that would change the owner, mode and ACL of whatever the link points at). The filter drops every such stanza first.
+            roots = [p for p, _ in s.acl]
+            lines.append("python3 -I -c %s %s %s %s || true" % (q(SAFE_RESTORE_PY), q(s.snapshot), q(s.snapshot + ".safe"), " ".join(q(r) for r in roots)))
+            lines.append("setfacl --restore=%s || true" % q(s.snapshot + ".safe"))
     lines.append("echo undone")
     path = os.path.join(bk, "undo.sh")
     with open(path, "w", encoding="utf-8") as fh:

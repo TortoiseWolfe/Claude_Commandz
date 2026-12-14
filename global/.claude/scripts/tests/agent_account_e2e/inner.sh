@@ -6,7 +6,6 @@
 set -u
 H=/home/owner
 OUT=/tmp/e2e
-mkdir -p "$OUT" && chmod 1777 "$OUT"   # the agent writes here too
 pass=0
 failn=0
 ok()  { pass=$((pass + 1)); echo "PASS $1"; }
@@ -20,8 +19,12 @@ last_is() {  # last_is <label> <wanted start of the verdict line> <file>; the ve
 
 # systemd must be process 1 and up, or this is not a machine like the tower
 [ "$(cat /proc/1/comm)" = systemd ] && ok "systemd is process 1" || { bad "process 1 is $(cat /proc/1/comm), not systemd"; exit 1; }
-timeout 90 systemctl is-system-running --wait >"$OUT/running.txt" 2>&1
-case "$(cat "$OUT/running.txt")" in running|degraded) ok "systemd is up ($(cat "$OUT/running.txt"))" ;; *) bad "systemd state: $(cat "$OUT/running.txt")"; exit 1 ;; esac
+# the bus socket can come a moment after PID 1 starts: retry until systemctl can talk to it (up to 60 s), then wait for the boot to finish
+for _ in $(seq 1 60); do systemctl is-system-running >/dev/null 2>&1 && break; systemctl is-system-running 2>&1 | grep -q -E '^(running|degraded|starting|initializing)$' && break; sleep 1; done
+running=$(timeout 90 systemctl is-system-running --wait 2>&1)
+case "$running" in running|degraded) ok "systemd is up ($running)" ;; *) bad "systemd state: $running"; exit 1 ;; esac
+# booting mounts and cleans /tmp, so the output folder is made only now
+mkdir -p "$OUT" && chmod 1777 "$OUT"
 
 # an owner account with a home laid out like the tower's
 useradd -m -s /bin/bash owner

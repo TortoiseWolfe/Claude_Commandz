@@ -582,6 +582,26 @@ class Apply(Base):
         if "userdel" in text:
             self.assertLess(text.rindex("setfacl --restore"), text.index("userdel"))
 
+    def test_undo_never_restores_through_a_link_the_agent_left(self):
+        """undo.sh runs as root and restores by path name inside a folder the agent can write: a stanza whose path is now a link, or sits under one, is dropped."""
+        import subprocess, sys
+        root = os.path.join(self.tmp, "lanes")
+        os.makedirs(os.path.join(root, "real"))
+        os.makedirs(os.path.join(self.tmp, "elsewhere"))
+        open(os.path.join(root, "real", "f"), "w").close()
+        os.symlink(os.path.join(self.tmp, "elsewhere"), os.path.join(root, "swapped"))   # was a folder when the snapshot was taken
+        os.symlink(os.path.join(self.tmp, "elsewhere"), os.path.join(root, "real", "ln"))
+        paths = [root, os.path.join(root, "real"), os.path.join(root, "real", "f"), os.path.join(root, "swapped"),
+                 os.path.join(root, "swapped", "x"), os.path.join(root, "real", "ln"), os.path.join(root, "gone")]
+        snap = os.path.join(self.tmp, "snap.txt")
+        with open(snap, "w") as fh:
+            fh.write("".join("# file: %s\n# owner: owner\nuser::rwx\n\n" % p for p in paths))
+        out = snap + ".safe"
+        subprocess.run([sys.executable, "-I", "-c", iaa.SAFE_RESTORE_PY, snap, out, root], check=True)
+        kept = [l[len("# file: "):] for l in open(out).read().splitlines() if l.startswith("# file: ")]
+        self.assertEqual(kept, [root, os.path.join(root, "real"), os.path.join(root, "real", "f")])
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
+
     def test_undo_keeps_a_group_and_user_it_did_not_make(self):
         self.sys.groups["afa-work"] = []
         self.sys.users["afa-agent"] = self.agent_home
