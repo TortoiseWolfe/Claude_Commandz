@@ -943,6 +943,26 @@ class WindowsDrive(Base):
 
     DOOR = "/mnt/wsl/docker-desktop-bind-mounts/Debian/4a14abc"
 
+    def test_a_mount_of_the_owners_windows_users_folder_counts_but_program_files_does_not(self):
+        self.sys.noise_mounts = ["/mnt/u rw,aname=drvfs;path=D:\\x5cUsers\\x5cme;uid=1000", "/mnt/p rw,aname=drvfs;path=C:\\x5cProgram\\x5cFiles;uid=1000",
+                                 "/mnt/v rw,aname=drvfs;path=C:\\x5cUsersX;uid=1000"]
+        ctx = iaa.Ctx(None, self.sys, 0, 0, self.home)
+        self.assertEqual(iaa.windows_mounts(ctx), ["/mnt/c", "/mnt/u"])
+
+    def test_an_open_drive_that_wsl_does_not_automount_is_a_failed_proof_not_a_restart_note(self):
+        """An fstab mount or a custom folder: wsl.conf's automount options never reach it, so a restart would not close it."""
+        self.sys.winmounts = ["/data/windows"]
+        self.write_conf("[boot]\nsystemd=true\n")
+        self.sys.agent_can[("-r", "/data/windows")] = True
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1, "\n".join(lines))
+        self.assertIn("/data/windows", lines[-1])
+        self.assertEqual([x for x in lines if x.startswith("WSL RESTART")], [])
+
+    def test_a_mount_directly_under_mnt_wsl_is_a_door_too(self):
+        self.assertEqual(iaa.door_parent("/mnt/wsl/odd"), "/mnt/wsl/odd")
+        self.assertIsNone(iaa.door_parent("/mnt/wsl"))
+
     def test_review_14_dec_parser_cases(self):
         """Security review of this change: a BOM, a tab before =, a U+2028 inside a comment, CRLF, an options line to merge into, and look-alike masks."""
         new, why = iaa.wsl_conf_with_umask("\ufeff[automount]\r\nenabled=true\r\n")

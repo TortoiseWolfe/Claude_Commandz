@@ -78,6 +78,9 @@ NO_ACL_FS = frozenset(("v9fs", "9p", "drvfs", "ntfs", "ntfs3", "fuseblk", "fuse"
 # whole Windows home through it. The one thing that closes it from inside Linux is the mount's own umask, set in /etc/wsl.conf (read at the next WSL start).
 WINDOWS_FS = "9p,drvfs,v9fs"
 WINDOWS_MOUNT_OPTIONS = "umask=077"
+# a whole drive (path=C:\) or anything under X:\Users (an owner's Windows home); other one-folder mounts (C:\Program Files, GPU drivers) hold nothing private
+WINDOWS_HOME_PATH = r"path=[A-Za-z]:(?:(?:\\x5c|\\)(?:[;,]|$)|$|(?:\\x5c|\\)Users(?:\\x5c|\\|[;,]|$))"
+AUTOMOUNT_TARGET = re.compile(r"/mnt/[a-z]$")   # only a drive WSL itself automounts is governed by wsl.conf; an fstab or other mount that is open is a failed proof
 DOOR_ROOT = "/mnt/wsl"   # Docker Desktop bind-mounts the C: drive again here, mode 777, from its own side: wsl.conf does not apply to that mount
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
 # the programs this script runs, and the Debian package that holds each; the container ones only when rootless containers are on
@@ -198,7 +201,7 @@ def windows_mount_options(ctx):
         return found
     for line in out.splitlines():
         target, _, opts = line.partition(" ")
-        if target.startswith("/") and re.search(r"path=[A-Za-z]:(\\x5c|\\)?(?=[;,]|$)", opts):
+        if target.startswith("/") and re.search(WINDOWS_HOME_PATH, opts):
             found[_unhex(target)] = opts
     return found
 
@@ -210,7 +213,7 @@ def windows_mounts(ctx):
 def door_parent(mount):
     """-> the root-owned folder to deny the agent on for a drive that Docker Desktop mounts under /mnt/wsl (wsl.conf never reaches it), else None."""
     parts = mount.split("/")
-    return "/".join(parts[:4]) if mount.startswith(DOOR_ROOT + "/") and len(parts) > 4 else None
+    return "/".join(parts[:4]) if mount.startswith(DOOR_ROOT + "/") and len(parts) >= 4 and parts[3] else None
 
 
 def agent_can_open(ctx, path):
@@ -308,7 +311,7 @@ def restart_pending(ctx, ask=True):
     except (OSError, ValueError):
         return []
     return sorted(m for m, live in windows_mount_options(ctx).items()
-                  if set_up and door_parent(m) is None and not live_has_umask(live) and (not ask or agent_can_open(ctx, m)))
+                  if set_up and AUTOMOUNT_TARGET.match(m) and not live_has_umask(live) and (not ask or agent_can_open(ctx, m)))
 
 
 def windows_steps(ctx):
