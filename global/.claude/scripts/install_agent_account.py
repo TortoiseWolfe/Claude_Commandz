@@ -899,6 +899,8 @@ SAFE_RESTORE_PY = r'''
 import os, sys
 snap, out, roots = sys.argv[1], sys.argv[2], [os.path.normpath(r) for r in sys.argv[3:]]
 def safe(path):
+    if "\\" in path:   # getfacl writes an odd character as a backslash escape, which setfacl decodes: a name we cannot match one for one is never restored
+        return False
     path = os.path.normpath(path)
     for root in roots:
         if path == root or path.startswith(root + os.sep):
@@ -909,7 +911,14 @@ def safe(path):
                 cur = os.path.join(cur, part)
                 if os.path.islink(cur):
                     return False
-            return os.path.lexists(path)
+            if not os.path.lexists(path):
+                return False
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return False
+            # a file with a second hard link could be one the agent linked in from elsewhere
+            return not (os.path.isfile(path) and st.st_nlink > 1)
     return False
 keep = []
 for block in open(snap, encoding="utf-8").read().split("\n\n"):
@@ -928,7 +937,11 @@ def write_undo(bk, ctx, steps, state):
     # The restore steps below name paths inside folders the agent can write. A running agent could swap one for a link between the check and the restore.
     who = ctx.a.user
     # So the account's processes (a lane, or the idle helpers rootless podman leaves behind) are stopped first; the account is about to go.
-    lines.append("if getent passwd %s >/dev/null; then loginctl terminate-user %s 2>/dev/null; pkill -KILL -u %s 2>/dev/null; sleep 1; fi" % (q(who), q(who), q(who)))
+    # An account this installer made is locked first (no new login, no new linger), then its processes are killed until none is left.
+    if state["made_user"]:
+        lines.append("if getent passwd %s >/dev/null; then usermod -L %s 2>/dev/null; loginctl disable-linger %s 2>/dev/null; fi" % (q(who), q(who), q(who)))
+    lines.append("if getent passwd %s >/dev/null; then for _ in 1 2 3 4 5 6 7 8 9 10; do loginctl terminate-user %s 2>/dev/null; pkill -KILL -u %s 2>/dev/null; "
+                 "pgrep -u %s >/dev/null 2>&1 || break; sleep 1; done; fi" % (q(who), q(who), q(who), q(who)))
     # Fail closed: a deny is taken away only when every grant is taken away in the same undo. A re-run that fails after the first run's grants are
     # in place must not leave the agent with those grants and no denies.
     all_grants = sum(1 for s in steps if s.kind == "grant") == 3

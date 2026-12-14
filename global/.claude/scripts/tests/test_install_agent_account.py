@@ -591,15 +591,17 @@ class Apply(Base):
         open(os.path.join(root, "real", "f"), "w").close()
         os.symlink(os.path.join(self.tmp, "elsewhere"), os.path.join(root, "swapped"))   # was a folder when the snapshot was taken
         os.symlink(os.path.join(self.tmp, "elsewhere"), os.path.join(root, "real", "ln"))
-        paths = [root, os.path.join(root, "real"), os.path.join(root, "real", "f"), os.path.join(root, "swapped"),
-                 os.path.join(root, "swapped", "x"), os.path.join(root, "real", "ln"), os.path.join(root, "gone")]
+        os.link(os.path.join(root, "real", "f"), os.path.join(root, "real", "hard"))   # a second name for one file: could be linked in from elsewhere
+        paths = [root, os.path.join(root, "real"), os.path.join(root, "swapped"),
+                 os.path.join(root, "swapped", "x"), os.path.join(root, "real", "ln"), os.path.join(root, "gone"),
+                 os.path.join(root, "real", "f"), os.path.join(root, "real", "hard"), os.path.join(root, "real\\134x")]
         snap = os.path.join(self.tmp, "snap.txt")
         with open(snap, "w") as fh:
             fh.write("".join("# file: %s\n# owner: owner\nuser::rwx\n\n" % p for p in paths))
         out = snap + ".safe"
         subprocess.run([sys.executable, "-I", "-c", iaa.SAFE_RESTORE_PY, snap, out, root], check=True)
         kept = [l[len("# file: "):] for l in open(out).read().splitlines() if l.startswith("# file: ")]
-        self.assertEqual(kept, [root, os.path.join(root, "real"), os.path.join(root, "real", "f")])
+        self.assertEqual(kept, [root, os.path.join(root, "real")])   # not the links, the hard-linked files, the escaped name or the missing path
         self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
 
     def test_undo_keeps_a_group_and_user_it_did_not_make(self):
