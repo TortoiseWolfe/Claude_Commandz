@@ -304,7 +304,7 @@ def without_data_heredocs(command):
         if not uncertain and not all(TEXT_SINK.match(pt) and len(re.findall(r"(?<!<)<<(?!<)", pt)) == 1 and not re.search(r"[;|&(){}`]", pt) for pt in parts):
             uncertain = True
         if uncertain:
-            continue
+            return command  # a heredoc we cannot read has a body we cannot skip: a marker inside it could be cut though the outer command runs it (fifth security review of 239)
         li = len(kept) - 1
         for n, m in enumerate(marks):
             a, b = segment(blanked, starts[n])

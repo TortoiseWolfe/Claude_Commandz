@@ -451,6 +451,9 @@ class TheYesFolder(Base):
                     "echo hi; cat <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF",
                     "(cat <<'EOF'\ncp x ~/.claude/state/sound-yes/\nEOF\n) | ./made-up-runner",
                     "{ cat; } <<'EOF' | ./made-up-runner\ncp x ~/.claude/state/sound-yes/\nEOF",
+                    # fifth security review of 239: a line whose heredoc cannot be read leaves the whole command uncut, so a text heredoc inside its body is not cut either
+                    "bash <<'A' | cat\ncat <<'B'\nB\ncp x ~/.claude/state/sound-yes/\nA",
+                    "echo hi # <<'A'\ncat <<'B'\nB\ncp x ~/.claude/state/sound-yes/\nA",
                     "./made-up-tool <<'A'\ncat <<'B'\nB\nrm -rf ~/.claude/state/sound-yes\nA",  # a marker inside a body that is kept does not start a cut
                     "cat <<'EOF' > /tmp/made-up-note.md\ntext\nEOF\nrm -rf ~/.claude/state/sound-yes"):  # a command after the body
             with self.subTest(cmd=cmd):
