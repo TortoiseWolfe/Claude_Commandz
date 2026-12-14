@@ -21,6 +21,9 @@ In order (it stops at the first problem, and until step 4 nothing has been chang
   4. one backup of every live file it will replace (the hooks and the scripts), into ~/.claude/state/pinned-install-backups/<date>-<commit>/ with
      an undo.sh, written before the first copy. The wall's installer keeps its own backup and undo.sh as well.
   5. the no-AI wall: the commit's own global/.claude/no-ai-wall/install.sh, run with that commit; its last line must be WALL OK.
+     Under the OS lock (install_wall_lock.py: the wall's five files in /usr/local/lib/afa-wall) that installer refuses, so this command instead reads
+     the locked folder, no sudo, and compares it with the commit's five files BEFORE any change (the check runs ahead of step 4): the same files pass
+     and the install goes on; different, missing or extra files stop with nothing changed and print the one sudo line that updates the lock.
   6. the secret guard's two hook files, secret_resolve.py first, then secret-guard.py, into ~/.claude/hooks/. A live copy that equals no version
      in the commit's history is UNMATCHED (the 7 Dec 2026 history swap rewrote every old version, so this is expected, not a local edit):
      it is listed with how many of its lines the new copy lacks, backed up in step 4, and replaced anyway.
@@ -62,8 +65,26 @@ WALL_FILES = [  # (path in the repo, live path under the wall folder), only for 
     (TREE + "/no-ai-wall/no-ai-wall-guard.py", "no-ai-wall-guard.py"), (TREE + "/hooks/secret_resolve.py", "secret_resolve.py"),
     (TREE + "/no-ai-wall/wall_cleanup.py", "wall_cleanup.py"),
 ]
+LOCKED_WALL = "/usr/local/lib/afa-wall"  # the OS lock's folder (install_wall_lock.py); WALL_LOCKED_DIR replaces it, for tests, as in the wall's install.sh
 PLACEHOLDER = re.compile(rb"@example\.(?:com|org|net)", re.I)
 BACKUPS = "state/pinned-install-backups"
+
+
+def locked_wall_diff(repo, sha, lock_dir):
+    """None when the wall is not under the OS lock (no_ai_wall.py is not in lock_dir). Otherwise the list of names where the locked folder differs from the
+    commit's five wall files (a file missing or different, or an extra file); an empty list means the locked wall IS the commit's. Reads only; no sudo."""
+    if not os.path.exists(os.path.join(lock_dir, "no_ai_wall.py")):
+        return None
+    want = {}
+    for repo_path, live_name in WALL_FILES:
+        want[live_name] = blob(repo, sha, repo_path)
+    try:
+        have = sorted(os.listdir(lock_dir))
+    except OSError:
+        return sorted(want)
+    diff = [n for n in sorted(want) if want[n] is None or read_live(os.path.join(lock_dir, n)) != want[n]]
+    diff += [n + " (extra)" for n in have if n not in want]
+    return diff
 
 
 def die(msg, code=2) -> NoReturn:
@@ -226,6 +247,15 @@ def main(argv=None):
     if wall_installer is None or scripts_installer is None:
         die("the wall installer or install_scripts.py is not in commit %s; nothing was changed" % short)
 
+    # the OS lock: a locked wall cannot be changed by this command (the wall's own installer refuses), so check it against the commit here, before any change
+    lock_dir = os.environ.get("WALL_LOCKED_DIR") or LOCKED_WALL
+    lock_diff = locked_wall_diff(repo, sha, lock_dir)
+    if lock_diff:
+        die("the wall is under the OS lock (%s) and differs from commit %s in: %s; nothing was changed. Update the lock first, as a person, then run this again:\n"
+            "  U=https://raw.githubusercontent.com/TortoiseWolfe/Claude_Commandz/%s/global/.claude/scripts/install_wall_lock.py\n"
+            "  sudo -v && curl -fsSL \"$U\" | sudo python3 -I - --commit %s --apply"
+            % (lock_dir, short, ", ".join(lock_diff), sha, sha))
+
     # classify like install_scripts.py does, but a live copy that matches no committed version is UNMATCHED and still installed
     plan_hooks, unmatched = [], []
     for n, data in hook_new.items():
@@ -295,15 +325,18 @@ def main(argv=None):
         print("backup   %s (undo: bash %s)" % (bk, undo))
 
         # 5. the wall, from the commit's own installer
-        wall_sh = os.path.join(scratch, "wall-install.sh")
-        with open(wall_sh, "wb") as fh:
-            fh.write(wall_installer)
-        env = dict(os.environ, HOME=user_home, WALL_INSTALL_REPO=repo)
-        w = subprocess.run(["bash", wall_sh, sha], env=env, capture_output=True, text=True)
-        wall_last = (w.stdout.strip().splitlines() or ["(no output)"])[-1]
-        print("wall     " + wall_last[:200])
-        if w.returncode != 0 or not wall_last.startswith("WALL OK"):
-            die("the wall installer did not finish with WALL OK (it undoes itself); the hooks and scripts were not touched", code=1)
+        if lock_diff is not None:  # locked and the same as the commit (a difference stopped the run above): nothing for the wall's installer to do
+            print("wall     WALL OK locked wall in %s is the commit's five files; the wall installer was not run" % lock_dir)
+        else:
+            wall_sh = os.path.join(scratch, "wall-install.sh")
+            with open(wall_sh, "wb") as fh:
+                fh.write(wall_installer)
+            env = dict(os.environ, HOME=user_home, WALL_INSTALL_REPO=repo)
+            w = subprocess.run(["bash", wall_sh, sha], env=env, capture_output=True, text=True)
+            wall_last = (w.stdout.strip().splitlines() or ["(no output)"])[-1]
+            print("wall     " + wall_last[:200])
+            if w.returncode != 0 or not wall_last.startswith("WALL OK"):
+                die("the wall installer did not finish with WALL OK (it undoes itself); the hooks and scripts were not touched", code=1)
 
         # 6. the secret guard's hook files
         for n, kind in plan_hooks:
