@@ -4021,6 +4021,7 @@ class HubItemC14Dec(Base):
         self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF")
         self.allowed("cat >> hub-pending.md <<'EOF'\nthe lane's " + self.PROSE + "\nEOF")
         self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF\nls")
+        self.allowed("cat >> hub-pending.md <<'EOF'\n" + self.PROSE + "\nEOF\nwc -l hub-pending.md\ntail -3 hub-pending.md")
         self.allowed("tee -a notes.md <<'EOF'\n" + self.PROSE + "\nEOF")
         self.allowed("gh issue create --title t --body-file - <<'EOF'\n" + self.PROSE + "\nEOF")
 
@@ -4031,6 +4032,11 @@ class HubItemC14Dec(Base):
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nbash x.sh",
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\n./x.sh",
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\n$RUN x.sh",
+                    # PR 255 review: anything but a plain inert command after the stored text can run or read it back
+                    "tee Makefile <<'EOF'\nall:\n\tcat " + self.SET + "\nEOF\nmake",
+                    "tee .git/hooks/pre-commit <<'EOF'\ncat " + self.SET + "\nEOF\ngit commit -m x",
+                    "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nls; make",
+                    "cat >> n.md <<'EOF'\nview " + self.SET + " more\nEOF\nmake",
                     # an unquoted body is expanded by the shell, so it is not text: kept as before
                     "cat >> hub-pending.md <<EOF\n" + self.PROSE + "\nEOF"):
             self.blocked(cmd, "B")

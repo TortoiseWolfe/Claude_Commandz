@@ -7588,6 +7588,14 @@ def _without_data_heredoc_bodies(cmd):
         # `tee x.sh <<'EOF' ... EOF` then `bash x.sh` (or ./x.sh, or $RUN) stores a script and runs it: when anything in the command can run a file, the written text may be code
         if _feeds_shell(code) or re.search(r"(?:^|[;&|(\n])[ \t]*(?:\.{0,2}/|~/|\$)", code):
             return cmd
+        # An allowlist, not a denylist (automated review of PR 255): anything after the line that stores the text must be a plain inert command, so `tee Makefile <<'EOF'`
+        # then `make`, or any other program that runs or reads back what was written, keeps the body in the reading. The feeding line and its closing tag are skipped.
+        tags = set(re.findall(r"<<-?[ \t]*['\"]?(\w+)", code))
+        for line in code.split("\n"):
+            if "<<" in line or line.strip() in tags or not line.strip():
+                continue
+            if not re.fullmatch(r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*", line):
+                return cmd
         return code + "".join("\n" + str(o) for o in opaque)
     except Exception:
         return cmd
