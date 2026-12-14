@@ -669,6 +669,13 @@ other|n|n|WAITING ON-DECK
 other|n|n|WAITING UNTIL 7:00 PM
 other|n|n|WAITING
 other|n|n|waiting on NX-01
+parked|n|y|PARKED until 16 Dec 2026 | waiting for the date
+parked|n|y|PARKED
+parked|n|y|PARKED: waiting for the date
+other|n|n|PARKEDX until 16 Dec 2026
+other|n|n|PARKED-ISH until 16 Dec 2026
+other|n|n|parked until 16 Dec 2026
+other|n|n|Hub: PARKED until 16 Dec 2026
 done|y|y|DONE
 done|y|y|DONE 4:00 PM items 3
 done|y|y|DONE needs hub 0
