@@ -66,6 +66,10 @@ NEVER = ("repos", ".ssh", ".config", ".aws", ".docker", ".codex", ".gemini", ".g
 PROTECTED = (os.path.join(".claude", "settings.json"), os.path.join(".claude", "hooks"), os.path.join(".claude", "scripts"),
              os.path.join(".claude", "no-ai-wall"))
 SYSTEM_PROTECTED = ("/usr/local/lib/afa-wall", "/etc/claude-code/managed-settings.json")
+# filesystem types (what `stat -f -c %T` prints) that cannot hold an ACL entry: WSL's Windows drives are v9fs, plus FAT, NTFS, SMB, NFS and FUSE mounts,
+# and the kernel's own pseudo filesystems (proc, sysfs, devpts: never a home folder, but the one a container can show the real kernel refusing)
+NO_ACL_FS = frozenset(("v9fs", "9p", "drvfs", "ntfs", "ntfs3", "fuseblk", "fuse", "msdos", "vfat", "exfat", "cifs", "smb", "smb2", "nfs", "nfs4",
+                       "proc", "sysfs", "devpts"))
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
 # the programs this script runs, and the Debian package that holds each; the container ones only when rootless containers are on
 TOOLS = (("getfacl", "acl"), ("setfacl", "acl"), ("newuidmap", "uidmap"), ("newgidmap", "uidmap"))
@@ -100,13 +104,20 @@ def all_packages(no_docker=False):
     return out
 
 
+LAST_ERR = ""   # the first line of standard error of the last command real_runner ran, so a failure can say why
+
+
 def real_runner(argv, data=None):
     """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line. A program that is not installed is exit 127."""
+    global LAST_ERR
+    LAST_ERR = ""
     try:
         # no terminal for the child (a program run as the agent must not reach root's tty): its own session, and standard input empty unless data is given
         r = subprocess.run(argv, input=data if data is not None else b"", capture_output=True, start_new_session=True, timeout=3600 if argv[:1] == ["setfacl"] else 600)   # setfacl -R walks every repo
     except FileNotFoundError:
         return 127, ""
+    err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+    LAST_ERR = err[0][:120] if err else ""
     return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -148,7 +159,11 @@ class Ctx:
     def do(self, argv, data=None):
         rc, out = self.run(argv, data)
         if rc != 0:
-            raise Stop("%s failed (exit %d)" % (shlex.join(argv[:3]), rc))
+            # Name the path the command failed on and why (the first line of its error), so a person can see which one it was. The path is the last
+            # word that is not an option; setfacl and the other commands here take it last.
+            path = next((x for x in reversed(argv) if not x.startswith("-")), "")
+            why = LAST_ERR if self.run is real_runner else ""
+            raise Stop("%s failed (exit %d)%s%s" % (shlex.join(argv[:3]), rc, " on " + path if os.sep in path else "", ": " + why if why else ""))
         return out
 
 
@@ -188,7 +203,7 @@ def acl_steps(ctx):
             ctx.do(["setfacl", "-R", "-m", "u:%s:rwX,u:%s:rwX" % (who, owner), path])
             ctx.do(["setfacl", "-R", "-d", "-m", "u:%s:rwX,u:%s:rwX" % (who, owner), path])
 
-    steps.append(Step("the agent may read and write ~/repos and the lanes folder (default entries so both users can use new files)",
+    steps.append(Step("the agent may read and write the lanes folder, and nothing under ~/repos (default entries so both users can use new files)",
                       lambda: all(ctx.has_entry(p, who, "rwx") and ctx.has_entry(p, who, "rwx", True) for p in rw), apply_rw,
                       [c for p in rw for c in (["setfacl", "-R", "-x", "u:" + who, p], ["setfacl", "-R", "-d", "-x", "u:" + who, p])]))
 
@@ -230,8 +245,24 @@ def acl_steps(ctx):
         for path in deny:
             ctx.do(["setfacl", "-m", "u:%s:---" % who, path])
 
+    def deny_cannot_hold():
+        """A denial is an ACL entry, and some filesystems (a Windows drive under WSL, FAT, NTFS, SMB, FUSE) cannot hold one: setfacl fails there, or a
+        link in the home leads onto one (~/.aws -> /mnt/c/Users/<login>/.aws). Say so before anything is changed, naming the path and where it really is."""
+        bad = []
+        for path in deny:
+            real = os.path.realpath(path)
+            rc, out = ctx.run(["stat", "-f", "-c", "%T", real])
+            kind = out.strip()
+            if rc == 0 and kind in NO_ACL_FS:
+                bad.append("%s%s is on a %s filesystem" % (path, " (a link to %s)" % real if real != path else "", kind))
+        if not bad:
+            return None
+        return ("%s: ACLs cannot be set there, so the agent could read it whatever this script does. Move it into the home folder, or remove the link, then run "
+                "this again (a person's choice: it is the owner's own data)" % "; ".join(bad))
+
     steps.append(Step("the agent is denied the places it must never read (meetings, settings.json, the no-AI wall, keys)",
-                      lambda: all(ctx.has_entry(p, who, "") for p in deny), apply_deny, [["setfacl", "-x", "u:" + who, p] for p in deny]))
+                      lambda: all(ctx.has_entry(p, who, "") for p in deny), apply_deny, [["setfacl", "-x", "u:" + who, p] for p in deny],
+                      needs=deny_cannot_hold))
 
     # The same leak applies to everything else the agent can now walk past: a 644 file in the home, ~/.claude or ~/.claude/state (hub-inbox.md, history,
     # transcripts) is readable by name. Deny each existing child the agent has no grant on, and set a default deny so new ones inherit it.

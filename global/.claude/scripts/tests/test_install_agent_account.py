@@ -31,6 +31,7 @@ class FakeSystem:
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
+        self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
         if with_docker_group:
             self.groups["docker"].append("afa-agent")
 
@@ -74,6 +75,8 @@ class FakeSystem:
             os.symlink(argv[2], argv[3]) if not os.path.lexists(argv[3]) else None
             return 0, ""
         if c == "stat":
+            if argv[1] == "-f":   # the filesystem type of a path: ["stat", "-f", "-c", "%T", path]
+                return 0, self.fstype.get(os.path.realpath(argv[4]), "ext2/ext3") + "\n"
             if argv[2] == "%U %a":
                 u, m = self.own.get(argv[3], ("nobody", "755"))
                 return 0, "%s %s\n" % (u, m)
@@ -534,6 +537,75 @@ class Apply(Base):
         text = open(os.path.join(self.tmp, "bk", d, "undo.sh")).read()
         self.assertNotIn("userdel", text)
         self.assertNotIn("groupdel", text)
+
+
+class FailureNamesThePath(Base):
+    """The 14 Dec install on the tower ended 'setfacl -m u:afa-agent:--- failed (exit 1)' with no path: ~/.aws there is a link onto a Windows drive."""
+
+    def apply(self, *extra):
+        self.allow_proof(True)
+        return self.main("--apply", *extra)
+
+    def link_aws_onto(self, kind):
+        """Make ~/.aws a link to a folder that the fake says is on the filesystem `kind`."""
+        target = os.path.join(self.tmp, "windows-drive", ".aws")
+        os.makedirs(target, exist_ok=True)
+        os.symlink(target, os.path.join(self.home, ".aws"))
+        self.sys.fstype[os.path.realpath(target)] = kind
+        return os.path.realpath(target)
+
+    def test_a_failed_setfacl_names_its_path(self):
+        ssh = os.path.join(self.home, ".ssh")
+        self.sys.fail = ["setfacl", "-m", "u:afa-agent:---", ssh]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("AGENT ACCOUNT FAILED setfacl -m u:afa-agent:--- failed (exit 1) on %s" % ssh, lines[-1])
+
+    def test_a_link_onto_a_drive_that_cannot_hold_acls_is_a_problem_before_anything_changes(self):
+        real = self.link_aws_onto("v9fs")
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("AGENT ACCOUNT problem: ", lines[-1])
+        self.assertIn(os.path.join(self.home, ".aws"), lines[-1])
+        self.assertIn("a link to %s" % real, lines[-1])
+        self.assertIn("v9fs", lines[-1])
+        self.assertIn("nothing has been changed", lines[-1])
+        self.assertEqual(self.sys.mutating(), [], "nothing at all is changed")
+
+    def test_the_check_says_the_same_without_root(self):
+        self.link_aws_onto("v9fs")
+        rc, lines = self.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("AGENT ACCOUNT problem: ", lines[-1])
+        self.assertIn(".aws", lines[-1])
+
+    def test_every_filesystem_in_the_list_is_caught_and_an_ordinary_one_is_not(self):
+        for kind in sorted(iaa.NO_ACL_FS):
+            self.sys.fstype.clear()
+            link = os.path.join(self.home, ".aws")
+            if os.path.lexists(link):
+                os.unlink(link)
+            self.link_aws_onto(kind)
+            rc, _ = self.main()
+            self.assertEqual(rc, 1, kind)
+        os.unlink(os.path.join(self.home, ".aws"))
+        self.sys.fstype.clear()
+        self.link_aws_onto("ext2/ext3")
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+
+    def test_the_lanes_step_says_it_grants_nothing_under_repos(self):
+        _, lines = self.main()
+        rows = [x for x in lines if "the agent may read and write" in x]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertNotIn("read and write ~/repos", rows[0])
+        self.assertIn("nothing under ~/repos", rows[0])
+        self.apply()
+        for c in self.sys.log:   # and no setfacl in the whole install names the owner's repos with anything but the deny or the strip of an old grant
+            if c[0] == "setfacl" and c[-1] == os.path.join(self.home, "repos"):
+                self.assertTrue("u:afa-agent:---" in c or "-x" in c, c)
+                if "u:afa-agent:---" in c:
+                    self.assertNotIn("-R", c)   # the deny is one entry on the folder, never recursive
 
 
 class Token(Base):

@@ -17,7 +17,7 @@ expect_last() {  # expect_last <label> <wanted start of the last output line> <o
 }
 can()  { as_agent "$@" >/dev/null 2>&1; }
 
-apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq acl >/dev/null 2>&1
+apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq acl uidmap >/dev/null 2>&1
 command -v setfacl >/dev/null && ok "acl tools installed" || { bad "setfacl missing"; echo "wall: agent account docker proof: $pass passed, $failn failed"; exit 1; }
 
 useradd -m -s /bin/bash owner
@@ -34,6 +34,23 @@ echo "ghp_madeUpTokenForTheProof123" > /tmp/token; chmod 600 /tmp/token
 # the check changes nothing
 out=$(python3 -I "$S" --owner owner --no-docker 2>&1); expect_last "check says ready" "AGENT ACCOUNT ready" "$out"
 id afa-agent >/dev/null 2>&1 && bad "check created the account" || ok "check created nothing"
+
+# the 14 Dec tower failure: a link in the home onto a place that cannot hold an ACL (there: ~/.aws -> the Windows drive, a 9p mount; here: /proc, which the
+# container's real kernel also refuses an ACL on). It must be named before anything changes, with the path and where the link leads.
+as_owner ln -s /proc/sys "$H/.aws"
+out=$(python3 -I "$S" --owner owner --no-docker 2>&1); last=$(printf '%s\n' "$out" | tail -1)
+case "$last" in "AGENT ACCOUNT problem:"*"$H/.aws"*"a link to /proc/sys"*"proc filesystem"*) ok "check names the link and the filesystem that cannot hold the denial" ;; *) bad "check on a link onto /proc: $last" ;; esac
+out=$(python3 -I "$S" --owner owner --no-docker --apply 2>&1); last=$(printf '%s\n' "$out" | tail -1)
+case "$last" in "AGENT ACCOUNT problem:"*"$H/.aws"*"nothing has been changed") ok "apply refuses before changing anything: ${last:0:100}..." ;; *) bad "apply on a link onto /proc: $last" ;; esac
+id afa-agent >/dev/null 2>&1 && bad "the refused apply made the account" || ok "the refused apply made no account"
+[ -d /root/afa-agent-account-backups ] && bad "the refused apply wrote a backup folder" || ok "the refused apply wrote nothing"
+# a link that leads nowhere is not caught early; the real setfacl fails on it, and the FAILED line must name the path and the reason, and the undo must leave nothing
+rm "$H/.aws"; as_owner ln -s /nonexistent-aws "$H/.aws"
+out=$(python3 -I "$S" --owner owner --no-docker --apply 2>&1); last=$(printf '%s\n' "$out" | tail -1)
+case "$last" in "AGENT ACCOUNT FAILED setfacl -m u:afa-agent:--- failed (exit 1) on $H/.aws: "*"after undoing itself") ok "a failed setfacl names its path and why: ${last:0:170}" ;; *) bad "failed setfacl line: $last" ;; esac
+id afa-agent >/dev/null 2>&1 && bad "the failed install left the account" || ok "the failed install undid itself (no account)"
+getfacl -p "$H" 2>/dev/null | grep -q afa-agent && bad "the failed install left an ACL entry on the home" || ok "the failed install left no ACL entry on the home"
+rm "$H/.aws"
 
 # the real apply, as root, with the agent's token read from a file
 out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token --apply 2>&1)
