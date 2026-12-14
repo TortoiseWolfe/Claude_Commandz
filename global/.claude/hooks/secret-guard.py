@@ -7807,10 +7807,6 @@ def _blocker_is_not_ours(path):
         return False
 
 
-# Words that run a command as another user or in another place, where the kernel's answer about this user proves nothing (a root shell opens the folder).
-_PRIVILEGE_WORDS = re.compile(r"(?<![\w.-])(sudo|doas|su|runuser|pkexec|setpriv|nsenter|chroot|unshare|newgrp|sg|docker|podman|ssh|machinectl|systemd-run|lxc|ctr|wsl|wsl\.exe|cmd\.exe|powershell(?:\.exe)?|pwsh|flatpak-spawn|busybox|toolbox|distrobox|kubectl|bwrap|script|env|xargs|find|eval|exec|source|bash|sh|zsh|python3?|node|perl|ruby|sudoedit|run0|nerdctl|incus|runas|gsudo|declare|typeset|export|local|readonly|read|printf|let|unset|set|getopts|mapfile|readarray)(?!\w)")  # a . or - after the word still counts: docker-compose, bash.exe, python3.12
-
-
 def _mail_folder_state(path):
     """What the kernel says about one folder for this process: "absent", "locked" or "open". Any doubt is "open"."""
     try:
@@ -7850,117 +7846,21 @@ def _can_make_folder(path):
     return False
 
 
-def _unquoted_text_or_none(cmd):
-    """The command with its quoted text, backslash pairs and comments taken out, scanned left to right the way bash reads it (a backslash and the character after
-    it are one unit, single quotes hold everything to the next single quote, double quotes allow a backslash pair inside). None when the scan cannot be sure:
-    an unclosed quote, a # comment (a quote inside one opens nothing), $'..' text, or a command substitution inside double quotes. Third blind review of PR 246:
-    a regex that paired quote characters hid unquoted globs behind echo \\" ...; echo \\"."""
-    out = []
-    i, n = 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        if c == "\\":
-            i += 2
-            out.append(" ")
-        elif c == "'":
-            j = cmd.find("'", i + 1)
-            if j < 0:
-                return None
-            i = j + 1
-            out.append(" ")
-        elif c == '"':
-            i += 1
-            while True:
-                if i >= n:
-                    return None
-                if cmd[i] == "\\":
-                    i += 2
-                elif cmd[i] == '"':
-                    i += 1
-                    break
-                elif cmd[i] == "`" or cmd.startswith("$(", i):
-                    return None
-                else:
-                    i += 1
-            out.append(" ")
-        elif c == "$" and cmd.startswith("$'", i):
-            return None
-        elif c == "`":
-            return None  # inside backticks bash halves every backslash first, so a \\' there is an escaped quote and this scan would pair it wrongly
-        elif c == "<" and cmd.startswith("<<<", i):
-            out.append("   ")  # a here-string is one ordinary word
-            i += 3
-        elif c == "<" and cmd.startswith("<<", i):
-            return None  # a here-document body is text, not shell: a quote inside it would pair with a real one and hide code between them
-        elif c == "#" and (not out or re.match(r"[\s;|&()<>]", out[-1][-1:] or " ")):
-            return None
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-def _kernel_lifts_mail_rule(cmd):
-    """True when the operating system says no mail token folder can be opened from here, so a rule G refusal that came from reading the command's words is lifted.
-    The places that prove it are the primary ones: our own ~/.config/afa/gmail and the one AFA_GMAIL_DIR names, because those are where the mail tool keeps its
-    token. Each must be locked (a folder we may not enter) or missing and not ours to create (a command the guard cannot read could otherwise make it); a missing
-    one we could create means no lift. At least one primary must be locked: a machine where every folder is merely missing has nothing locked, and keeps the
-    strict reading (the lock is install_mail_lock.py, a person's step, or the lane account's own view of the owner's home). Every other candidate (other users'
-    homes, /root) can only take the lift away, when it is open: a folder we cannot enter because of a parent folder (the lane account, root's home in a container)
-    proves nothing about the primary places. Any error or doubt is False."""
+def _kernel_lifts_mail_rule(cmd=None):
+    """True when the operating system says this account cannot open the mail token folder, so rule G's text-based refusal steps aside for every command. The
+    command is not read at all: a lock the kernel enforces holds for every spelling of every command, and a parser of command text kept losing to a new spelling
+    (six blind reviews of PR 246, each finding one; Jonathan rejected that treadmill on 4 Dec 2026 in favour of the OS lock). The places that prove it are our own
+    ~/.config/afa/gmail and the one AFA_GMAIL_DIR names. Each must be locked (a folder we may not enter) or missing and not ours to create (a command could
+    otherwise make it); a missing one we could create means no lift. At least one must be locked: a machine where every folder is merely missing has nothing
+    locked, and keeps the strict reading (the lock is install_mail_lock.py, a person's step). Every other candidate (other users' homes, /root) can only take the
+    lift away, when it is open: a folder we cannot enter because of a parent folder proves nothing about the primary places. Any error or doubt is False. A Gmail
+    send address is refused elsewhere and never reaches this question."""
     try:
-        cmd = cmd or ""
-        # read the command the way rule G does: quotes and backslashes gone, ~ and $HOME written out, x/../ folded. Every check below runs on both spellings, so a
-        # word split by empty quotes (s''udo, .con''fig) or climbing out with .. is seen as what it is
-        norm = gmail_norm(cmd)
-        both = (cmd, norm)
-        # the kernel's answer is about this user in this place: a command that changes user or place (sudo, docker, ssh...), moves the folder with AFA_GMAIL_DIR, or
-        # changes the lock itself (chmod, chown, chattr, mv, rm, ln, umount) is not covered by it
-        if any(_PRIVILEGE_WORDS.search(t) or "AFA_GMAIL_DIR" in t for t in both):
-            return False
-        if any(re.search(r"(?<![\w.-])(chmod|chown|chgrp|chattr|setfacl|mv|rm|rmdir|ln|umount|mount|install|rsync|cp)(?![\w.-])", t) and re.search(r"\.config|afa", t)
-               for t in both):
-            return False
-        cands = _mail_folder_candidates()
         primary = [os.path.expanduser("~/.config/afa/gmail")]
         if os.environ.get("AFA_GMAIL_DIR"):
             primary.append(os.path.expanduser(os.environ["AFA_GMAIL_DIR"]))
-        # every word that names a mail folder must be the locked one of ours, not some other folder the kernel was never asked about
-        rest = norm
-        for w in re.findall(r"[^\s=;|&()<>]*afa/gmail[^\s=;|&()<>]*", norm):
-            # a plain path only: no glob, brace, backtick, variable or `..` segment, and it must sit under one of our own primary folders
-            if re.search(r"[*?\[\]{}`$]", w) or ".." in w.split("/"):
-                return False
-            w2 = os.path.normpath(w)
-            if not any(w2 == p or w2.startswith(p + "/") for p in primary):
-                return False
-            rest = rest.replace(w, " ")
-        # fail closed: once the plain words naming our own locked folder are taken out, no other piece of the command may mention the folder in any spelling
-        # (a glob, a variable, a cd into ~/.config), because the guard cannot say where such a word ends up
-        if re.search(r"afa|gmail|\.config", rest, re.I) or _names_mail_folder_raw(rest):
-            return False
-        # an unquoted word that mixes a glob character with a / can match the folder without naming it (cd /; cat home/*/.c*/a*/g*/t*)
-        bare = _unquoted_text_or_none(cmd)  # read the way bash reads quotes, backslashes and comments; None when it cannot be read with certainty
-        if bare is None:
-            return False
-        if re.search(r"\$\{[^}]*[*?\[{]", bare):
-            return False  # the default word of ${x:-g*} is globbed when unquoted
-        bare = re.sub(r"\$\{[^}]*\}", "v", bare)  # ${var...} with no glob character inside is not a glob
-        # (also one cd at a time: cd .c?nfig; cd a?a; cd g*), so any unquoted glob or brace character at all means no lift
-        if re.search(r"[*?\[{]", bare):
-            return False
-        # a ~ or $HOME word is the folder only while HOME is untouched: a variable assigned by a built name (printf -v H${x}OME ...) never spells HOME in the text
-        if re.search(r"~|\$\{?HOME", cmd) and _home_may_change(cmd):
-            return False
-        # the folder moves when HOME is assigned (HOME=/srv/x; cat ~/...): gmail_norm already wrote every read of $HOME out, so a HOME left over is something else
-        if re.search(r"(?<![\w$])HOME(?!\w)", norm):
-            return False
-        # a .. segment in the raw text: the folded spelling above is lexical, a symlink in the path would still lead elsewhere
-        unfolded = re.sub(r"[\"'\\]", "", cmd)  # quotes and backslashes out, nothing folded: ".'.'/x" is ../x
-        if re.search(r"(?:^|[/\s=:])\.\.(?:[/\s;|&)]|$)", unfolded):
-            return False
         locked = False
-        for p in cands:
+        for p in _mail_folder_candidates():
             state = _mail_folder_state(p)
             if state == "open":
                 return False
