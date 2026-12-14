@@ -7980,6 +7980,79 @@ class RuleBTextEditHeredoc(Base):
         self.in_home(run)
 
 
+class RuleBNoteHandedToTextEdit(Base):
+    """14 Dec 2026 (hub refusal): `f=NOTE.md` then `python3 - "$f" <<'PY'` that reads sys.argv[1], replaces a heading with note text naming a settings file's path and writes the note
+    back, then one installed script run. Same class as RuleBTextEditHeredoc, but the file name comes in as an argument. The name must be one plain .md or .txt note assigned once; the
+    program stays read, replace, count and write; the only command allowed beside it that is not a plain reader is one installed ~/.claude/scripts/NAME.sh with plain words."""
+    SET = "settings.json"
+    NOTE = "f=~/.claude/state/note.md\n"
+    HEAD = "python3 - \"$f\" <<'PY'\nimport sys\np = sys.argv[1]\ns = open(p).read()\n"
+    TEXT = "s = s.replace('## A', '## A\\n- the committed .claude/%s runs a tool; exit 127')\n" % SET
+    TAIL = "open(p, 'w').write(s)\nPY\n"
+    RUN = "~/.claude/scripts/some_watch.sh 2>&1 | tail -20"
+
+    def edit(self, note=None, head=None, text=None, run=None):
+        return (self.NOTE if note is None else note) + (self.HEAD if head is None else head) + (self.TEXT if text is None else text) + self.TAIL + (self.RUN if run is None else run)
+
+    def run_pinned(self, fn):
+        with mock.patch.dict(os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin"}):
+            fn()
+
+    def test_the_refused_shape_passes(self):
+        def run():
+            self.allowed(self.edit())
+            self.allowed(self.edit(run=""))
+            self.allowed(self.edit(note="f=$HOME/.claude/state/note.txt\n"))
+            self.allowed(self.edit(note="f=/tmp/x/note.md\n"))
+        self.run_pinned(run)
+
+    def test_the_note_must_be_one_plain_note_assigned_once(self):
+        def run():
+            for note in ("f=~/.claude/%s\n" % self.SET,                   # a sensitive file
+                         "f=~/.claude/state/note.sh\n", "f=~/.claude/state/a.json\n",   # not a note
+                         "f=~/.claude/state/../%s\n" % self.SET,
+                         "f=$(echo n).md\n", "f=\"$X\".md\n", "f=~/.claude/state/*.md\n",
+                         "f=a.md\nf=b.md\n", "f=a.md\nf+=b\n", "HOME=/x\nf=~/n.md\n", ""):
+                self.blocked(self.edit(note=note), "B")
+        self.run_pinned(run)
+
+    def test_the_program_stays_read_replace_count_and_write(self):
+        def run():
+            for head in ("python3 - \"$f\" <<'PY'\nimport sys\np = sys.argv[1]\nprint(open(p).read())\n",
+                         "python3 - \"$f\" <<'PY'\nimport sys, os\np = sys.argv[1]\ns = open(p).read()\n",
+                         "python3 - \"$f\" <<'PY'\nimport sys\np = sys.argv[2]\ns = open(p).read()\n",
+                         "python3 - \"$f\" <<'PY'\nimport sys\np = sys.argv[1]\nq = p\ns = open(q).read()\n",
+                         "python3 - \"$f\" <<'PY'\nimport sys\ns = open(sys.argv[1]).read()\n"):
+                self.blocked(self.edit(head=head), "B")
+        self.run_pinned(run)
+
+    def test_only_one_installed_script_with_plain_words_may_run_beside_it(self):
+        def run():
+            for tail in ("~/.claude/scripts/../x.sh", "./some_watch.sh", "~/.claude/hooks/x.sh", "~/.claude/scripts/x.py", "bash ~/.claude/scripts/x.sh", "/tmp/x.sh",
+                         "~/.claude/scripts/x.sh ~/.claude/%s" % self.SET, "~/.claude/scripts/x.sh $f", "~/.claude/scripts/x.sh \"$(date)\"", "~/.claude/scripts/x.sh; cat ~/.claude/%s" % self.SET):
+                self.blocked(self.edit(run=tail), "B")
+        self.run_pinned(run)
+
+    def test_the_installed_script_takes_no_name_prefix_and_nothing_else_can_bind_the_note_variable(self):
+        """Security review of PR 258: a NAME=value word in front of the installed script (PATH, BASH_ENV, LD_PRELOAD) changes what runs; a printf -v, read, declare or
+        for loop beside the program could bind the note variable to another file after the name was checked."""
+        def run():
+            for tail in ("PATH=/tmp/p ~/.claude/scripts/x.sh", "BASH_ENV=/tmp/e ~/.claude/scripts/x.sh", "LD_PRELOAD=/tmp/l.so ~/.claude/scripts/x.sh", "X=1 ~/.claude/scripts/x.sh",
+                         "command ~/.claude/scripts/x.sh", "exec ~/.claude/scripts/x.sh"):
+                self.blocked(self.edit(run=tail), "B")
+            for bind in ("printf -v f %s ~/.claude/%s\n" % (self.SET, ""), "read f <<< ~/.claude/%s\n" % self.SET, "declare f=~/.claude/%s\n" % self.SET,
+                         "export f=~/.claude/%s\n" % self.SET, "for f in ~/.claude/%s; do :; done\n" % self.SET, "mapfile f < x\n", "unset f\n", "eval f=x\n",
+                         "p'rintf' -v f %s ~/.claude/%s\n" % ("%s", self.SET), "\"read\" f <<< x\n", "r\\ead f <<< x\n", "printf -v 'f' %s x\n", "'printf' '-v' f x\n", "command printf -v f x\n"):
+                self.blocked(self.NOTE + bind + self.HEAD + self.TEXT + self.TAIL + self.RUN, "B")
+        self.run_pinned(run)
+
+    def test_the_variable_head_is_not_read_as_the_plain_head_when_the_name_is_bad(self):
+        def run():
+            self.blocked(self.edit(note="f=~/.claude/%s\n" % self.SET, run=""), "B")
+            self.blocked("python3 - \"$f\" <<'PY'\nimport sys\np = sys.argv[1]\ns = open(p).read()\n" + self.TEXT + self.TAIL, "B")   # f never assigned
+        self.run_pinned(run)
+
+
 class RuleGClipboardText(Base):
     """Hub case, 4 Dec 2026: a printf of one single-quoted line (a command for Jonathan to paste) piped only to clip.exe was refused for the afa config folder named
     inside the quotes. Text printed to a clipboard program opens nothing; every real read, copy, cd or glob of the folder, and every sink that could run the text, stays refused."""

@@ -91,6 +91,26 @@ class Board(unittest.TestCase):
             self.assertEqual(run(["inbox", p + ": x | y | z"], self.st).returncode, 0, p)
         self.assertEqual(self.board.read_text().count("\n"), BOARD.count("\n") + 10)
 
+    def test_waiting_on_a_named_co_op_person_is_accepted_and_the_digest_reads_who(self):
+        # The digest marks a co-op card blocked only from a line that waits on a named person (hub_digest.card_states), so the
+        # recorder has to take that line, and the digest has to read the same name back from what the recorder wrote.
+        for who, card, mid in (("William", 113, "1a2682b6836b73c4"), ("Greg", 253, "1a26ca1bffa608d0")):
+            r = run(["inbox", f"Waiting on {who}: card {card} the ask, asked in sent mail 11 Dec, Gmail {mid}"], self.st)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        found = hd.inbox_card_lines(self.board.read_text())
+        self.assertEqual([(x[1], x[2]) for x in found[113]], [("william", True)])
+        self.assertEqual([(x[1], x[2]) for x in found[253]], [("greg", True)])
+        self.assertNotIn(found[113][0][1], hd.NOT_BLOCKERS)
+        self.assertNotIn(found[253][0][1], hd.NOT_BLOCKERS)
+
+    def test_waiting_on_any_other_name_is_still_refused(self):
+        before = self.board.read_text()
+        for line in ("Waiting on Bob: card 1 x", "Waiting on William Roush: x", "Waiting on Gregg: x", "Waiting on Williams: x"):
+            r = run(["inbox", line], self.st)
+            self.assertEqual(r.returncode, 1, line)
+            self.assertIn("unknown prefix", r.stderr)
+        self.assertEqual(self.board.read_text(), before)
+
     def test_the_same_note_id_is_queued_once(self):
         line = "Job: fresh thing | for the director | abcdef123456"
         self.assertEqual(run(["inbox", line], self.st).returncode, 0)

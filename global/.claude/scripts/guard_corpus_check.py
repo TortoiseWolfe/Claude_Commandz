@@ -30,6 +30,9 @@ def wall_src(root, name):
     return Path(root) / ("hooks" if name == "secret_resolve.py" else "no-ai-wall") / name
 GUARDS = ("wall", "secret-guard", "docker-first")
 TIMEOUT = 120
+# The hooks run on a fixed PATH, never the runner's: secret-guard reads a python3 (or git, gh, date) standing ahead of the system copy as a plant and refuses
+# every text-edit heredoc, and a CI runner's setup-python folder does exactly that (PR 258, 14 Dec 2026: the corpus passed here and failed in CI).
+HOOK_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
 def corpus_dir(root):
@@ -128,7 +131,7 @@ def run_hook_detail(home, hook_path, case):
     command = case["tool_input"]["command"].replace("__HOME__", str(home))
     os.makedirs(cwd, exist_ok=True)
     payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": case["tool"], "tool_input": {"command": command}, "cwd": cwd})
-    env = {"HOME": str(home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DOCKER_FIRST_LOG": os.devnull, "PYTHONUTF8": "1"}
+    env = {"HOME": str(home), "PATH": HOOK_PATH, "DOCKER_FIRST_LOG": os.devnull, "PYTHONUTF8": "1"}
     try:
         r = subprocess.run([sys.executable, "-I", str(hook_path)], input=payload, capture_output=True, text=True,
                            timeout=TIMEOUT, cwd=str(home), env=env)

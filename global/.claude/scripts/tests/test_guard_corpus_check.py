@@ -49,6 +49,20 @@ class CheckTests(Base):
         self.assertEqual(code, 0, out)
         self.assertRegex(self.last(out), r"^CORPUS PASS \d+ cases$")
 
+    def test_the_runners_own_path_does_not_change_the_verdict(self):
+        """PR 258, 14 Dec 2026: a CI runner puts its setup-python folder, with its own python3, ahead of /usr/bin. secret-guard reads that as a planted python3 and
+        refuses every text-edit heredoc, so the corpus passed here and failed there. The checker runs the hooks on a fixed PATH."""
+        with tempfile.TemporaryDirectory() as t:
+            shadow = Path(t) / "bin"
+            shadow.mkdir()
+            real = Path(os.path.realpath("/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable)).read_bytes()
+            (shadow / "python3").write_bytes(real + b"\n# a different file\n")
+            (shadow / "python3").chmod(0o755)
+            env = dict(os.environ, PATH=str(shadow) + ":" + os.environ.get("PATH", "/usr/bin:/bin"))
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--root", str(REAL_ROOT)], capture_output=True, text=True, timeout=600, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertRegex(self.last(r.stdout), r"^CORPUS PASS \d+ cases$")
+
     def test_a_guard_that_now_allows_a_must_refuse_case_fails_naming_it_without_the_command(self):
         case = self.must_refuse_docker_case()
         (self.root / "hooks" / "docker-first-guard.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
