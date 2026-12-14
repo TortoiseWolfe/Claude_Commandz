@@ -133,7 +133,10 @@ mkdir -p "$WT/proj--stale"; printf 'gitdir: %s/proj--gone/.git/worktrees/x\n' "$
 lane wt "$WORK" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 0 ] || fail "a start in a repo with checkouts works ($LAST_OUT)"; ok
 c="$(last_cmd)"
-has "$c" "--add-dir $WT/proj--topic-a --add-dir $WT/proj--topic-b " "both checkouts of the lane's repo are added, each before a flag"
+# 14 Dec 2026: a claude lane gets ~/repos/.worktrees whole (below), which covers every checkout in it, so the checkouts are not listed one by one (one lane carried 110 of
+# them, and every recycle recorded them again). The other engines have no such grant and keep one --add-dir per checkout (the codex check further down).
+hasnt "$c" "--add-dir $WT/proj--topic-a" "a claude lane does not list each checkout of its repo"
+hasnt "$c" "--add-dir $WT/proj--topic-b" "...any of them"
 hasnt "$c" "projx--other" "a repo whose name starts the same is not matched"
 hasnt "$c" "elsewhere--c" "another repo's checkout is not added"
 hasnt "$c" "proj--stale" "a leftover folder that git no longer lists is not added"
@@ -142,34 +145,40 @@ hasnt "$c" "proj--stale" "a leftover folder that git no longer lists is not adde
 has "$c" "--add-dir $WT " "the .worktrees folder is added, so worktrees made after launch read without the dialog"
 [ "$(printf '%s' "$c" | grep -o -- "--add-dir $WT " | wc -l)" = 1 ] || fail "the .worktrees folder is added once ($c)"; ok
 has "$c" "$LANES/$(date +%F)-wt" "the hand-off folder is still added"
-[ "$(ad_of wt)" = "$WT/proj--topic-a:$WT/proj--topic-b" ] || fail "column 15 holds the checkouts, got $(ad_of wt)"; ok
+[ "$(ad_of wt)" = - ] || fail "column 15 holds no checkouts for a claude lane, got $(ad_of wt)"; ok
 lane --add-dir "$STREAM" wt2 "$WORK/" sonnet "$TMP/p1.md"
-[ "$(ad_of wt2)" = "$STREAM:$WT/proj--topic-a:$WT/proj--topic-b" ] || fail "an explicit --add-dir stays, the checkouts follow it, got $(ad_of wt2)"; ok
+[ "$(ad_of wt2)" = "$STREAM" ] || fail "an explicit --add-dir stays and no checkouts follow it, got $(ad_of wt2)"; ok
 mkdir -p "$WORK/sub"
 lane wt3 "$WORK/sub" sonnet "$TMP/p1.md"
-has "$(last_cmd)" "--add-dir $WT/proj--topic-a " "a lane started in a folder inside the repo gets the repo's checkouts"
+hasnt "$(last_cmd)" "--add-dir $WT/proj--topic-a" "a lane started in a folder inside the repo lists no checkout"
+has "$(last_cmd)" "--add-dir $WT " "...but gets the whole .worktrees folder"
 lane wt4 "$WT/proj--topic-a" sonnet "$TMP/p1.md"
-has "$(last_cmd)" "--add-dir $WT/proj--topic-b " "a lane started in a checkout gets its repo's other checkouts"
+hasnt "$(last_cmd)" "--add-dir $WT/proj--topic-b" "a lane started in a checkout lists no other checkout"
+has "$(last_cmd)" "--add-dir $WT " "...but gets the whole .worktrees folder, which covers them"
 hasnt "$(last_cmd)" "elsewhere--c" "...and not another repo's"
 lane out "$TMP/outside" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 0 ] && hasnt "$(last_cmd)" "$WT" "a lane outside ~/repos gets no checkout"
 [ "$(ad_of out)" = - ] || fail "column 15 is - outside ~/repos, got $(ad_of out)"; ok
-lane --dry-run dry "$WORK" sonnet "$TMP/p1.md"
-has "$LAST_OUT" "proj--topic-a" "a dry run shows the checkouts"
+lane --dry-run --allow-client --engine codex dry "$WORK" sonnet "$TMP/p1.md"
+has "$LAST_OUT" "$WT/proj--topic-a" "a codex lane, with no .worktrees grant, still gets each checkout of its repo"
+has "$LAST_OUT" "$WT/proj--topic-b" "...every one of them"
+hasnt "$LAST_OUT" "projx--other" "...and not a repo whose name starts the same"
+hasnt "$LAST_OUT" "proj--stale" "...nor a leftover folder git no longer lists"
 # a checkout made after the lane started is picked up by --resume, and a removed one is dropped
 G worktree add -q -b tl "$WT/proj--late"; G worktree remove --force "$WT/proj--topic-b"
 printf '2026-11-04\twtr\t%s\tsonnet\tsubscription\t%s\t%s\tsess-2\t1700000000\thigh\toff\t100\t-\t-\t%s\n' "$WORK" "$LANES/wtr/prompt.md" "$LANES/wtr/report.md" "$WT/proj--topic-a:$WT/proj--topic-b" >>"$LANES/index.tsv"
 lane --resume wtr
 [ "$LAST_RC" = 0 ] || fail "--resume with a new checkout works ($LAST_OUT)"; ok
-has "$(last_cmd)" "--add-dir $WT/proj--late " "--resume adds a checkout made since the start"
+hasnt "$(last_cmd)" "--add-dir $WT/proj--late" "--resume lists no checkout made since the start (the .worktrees folder covers it)"
 hasnt "$(last_cmd)" "topic-b" "--resume drops a removed checkout"
-[ "$(ad_of wtr)" = "$WT/proj--topic-a:$WT/proj--late" ] || fail "the index follows, got $(ad_of wtr)"; ok
+has "$(last_cmd)" "--add-dir $WT " "--resume still passes the .worktrees folder"
+[ "$(ad_of wtr)" = - ] || fail "the recorded checkouts are dropped from the index, got $(ad_of wtr)"; ok
 # 18 Nov 2026: a list an older lane.sh recorded can hold a leftover folder that still exists but that git no longer lists; it is dropped from the start line and from column 15
 printf '2026-11-04\twts\t%s\tsonnet\tsubscription\t%s\t%s\tsess-3\t1700000000\thigh\toff\t100\t-\t-\t%s\n' "$WORK" "$LANES/wtr/prompt.md" "$LANES/wtr/report.md" "$WT/proj--stale:$WT/proj--topic-a" >>"$LANES/index.tsv"
 lane --resume wts
 [ "$LAST_RC" = 0 ] || fail "--resume with a recorded leftover folder works ($LAST_OUT)"; ok
 hasnt "$(last_cmd)" "proj--stale" "--resume drops a recorded folder that git does not list"
-has "$(last_cmd)" "--add-dir $WT/proj--topic-a " "--resume keeps the recorded folder that git lists"
+hasnt "$(last_cmd)" "--add-dir $WT/proj--topic-a" "--resume does not list a recorded checkout the .worktrees folder covers"
 hasnt "$(ad_of wts)" "proj--stale" "the index row is rewritten without the leftover folder"
 # a symlink and a name with a colon are never added (the colon would split the list in column 15)
 ln -s "$TMP/outside" "$WT/proj--link"; G worktree add -q -b tc "$WT/proj--co:lon"
@@ -193,7 +202,7 @@ has "$c" "--add-dir $HOME_T/.claude/state " "the state folder (hub and peer inbo
 has "$c" "--add-dir $TMPC/claude-$(id -u) " "Claude's temp folder is added"
 has "$c" "--add-dir $WORK " "a lane in a worktree gets the repo's main checkout"
 has "$c" "--add-dir $WT " "a lane gets ~/repos/.worktrees, so worktrees it makes later read without the dialog (7 Nov 2026)"
-[ "$(ad_of sh1)" = "$WT/proj--topic-a" ] || fail "column 15 holds only the checkouts, got $(ad_of sh1)"; ok
+[ "$(ad_of sh1)" = - ] || fail "column 15 holds nothing recorded, got $(ad_of sh1)"; ok
 shared sh2 "$WORK" sonnet "$TMP/p1.md"
 c="$(last_cmd)"
 has "$c" "--add-dir $HOME_T/.claude/state " "a lane in the main checkout gets the state folder"

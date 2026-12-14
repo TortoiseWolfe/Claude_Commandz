@@ -1165,6 +1165,29 @@ rec_row() {  # rec_row <lane> <minutes ago>: a recycled row in recycle.log
 }
 failed_rows() { { grep -a $'\tq-lane\tFAILED\t' "$RLOG" 2>/dev/null || true; } | wc -l | tr -d ' '; }
 
+# a2. 14 Dec 2026: a start that holds a big share of the line is named on the FIRST recycle, before the loop. The fake session starts at 20K against a
+# line of 100K (20%): quiet at the default warning share (40%), named when the warning share is set to 10%.
+heavy_rows() { { grep -a $'\tq-lane\tSTART-HEAVY\t' "$RLOG" 2>/dev/null || true; } | wc -l | tr -d ' '; }
+stp_reset; : >"$RLOG"
+FAKE_WRITE_HANDOFF=1 lane --recycle q-lane
+assert_exit 0 "$LAST_RC" 'a recycle with a light start works'
+assert_eq "$(heavy_rows)" 0 'a start under the warning share writes no START-HEAVY row'
+stp_reset; : >"$RLOG"
+FAKE_WRITE_HANDOFF=1 LANE_START_SHARE_PCT=10 lane --recycle q-lane
+assert_exit 0 "$LAST_RC" 'a recycle with a heavy start still works'
+assert_eq "$(heavy_rows)" 1 'a start over the warning share writes one START-HEAVY row at the first recycle'
+hrow="$(grep -a $'\tq-lane\tSTART-HEAVY\t' "$RLOG")"
+assert_contains "$hrow" 'holds 20K at its first message' 'the row names the start load'
+assert_contains "$hrow" '% of its 100K line' 'the row names the share and the line'
+assert_contains "$hrow" '(the warning is at 10%)' 'the row names the warning share'
+assert_contains "$hrow" 'CLAUDE.md first' 'the row says where to look first'
+[ ! -f "$STOPF" ] || fail 'a START-HEAVY row sets no stop marker'; ok
+# a second recycle inside the window is not named again; the loop guard speaks then
+stp_reset; : >"$RLOG"; rec_row q-lane 10
+FAKE_WRITE_HANDOFF=1 LANE_START_SHARE_PCT=10 lane --recycle q-lane
+assert_eq "$(heavy_rows)" 0 'the second recycle in the window writes no second START-HEAVY row'
+: >"$RLOG"
+
 # a. two recycled rows in the window, then a recycle that succeeds: the third is the last
 stp_reset; rec_row q-lane 20; rec_row q-lane 10
 FAKE_WRITE_HANDOFF=1 lane --recycle q-lane

@@ -800,6 +800,22 @@ ad_merge() {  # <recorded colon list or -> [new path...]: the union, recorded on
   for p in "${all[@]}"; do out="${out:+$out:}$p"; done
   printf '%s' "${out:--}"
 }
+# 14 Dec 2026: one lane carried 110 --add-dir folders, one per Claude_Commandz checkout, and every one rode along in the row's recorded list at each
+# recycle. A claude lane under ~/repos is given ~/repos/.worktrees as a whole (shared_read_flags), which already covers every checkout in it, so
+# the extra folders only made the start longer (about 5K tokens on top of the instruction files) and the recorded list longer. This drops them,
+# for a claude lane only: a folder under ~/repos/.worktrees, when the lane's own folder is under ~/repos and so gets that grant. Every other folder stays.
+ad_drop_covered() {  # <lane folder> <colon list or ->: the colon list, or "-", without the folders ~/repos/.worktrees already covers
+  local d="$1" root p out=""; local -a l=()
+  root="$(cd "$HOME/repos" 2>/dev/null && pwd -P)" || root=""
+  case "$d/" in "$root/"*) [ -n "$root" ] || { printf '%s' "${2:--}"; return 0; } ;; *) printf '%s' "${2:--}"; return 0 ;; esac
+  IFS=: read -ra l <<<"${2:--}"
+  for p in "${l[@]}"; do
+    { [ -z "$p" ] || [ "$p" = - ]; } && continue
+    case "$p/" in "$root/.worktrees/"*) continue ;; esac
+    out="${out:+$out:}$p"
+  done
+  printf '%s' "${out:--}"
+}
 # "--add-dir 'path' " for each folder in a colon list ("-" or empty = nothing), to go before the other claude flags (the option takes a
 # list, so a flag must follow it or the prompt would be read as a folder).
 ad_flags() {  # <colon list>
@@ -2845,6 +2861,15 @@ PY
   stopped_now=0
   if [ "$recycle_at_set" != 1 ]; then
     rcount="$(recent_recycles "$name")"
+    # 14 Dec 2026: one lane started at 79K against a 165K line (48%) and was stopped by the loop guard on its third recycle, with no earlier word of why.
+    # A start that holds LANE_START_SHARE_PCT (default 40) percent or more of the line the lane had is named on the FIRST recycle in the window, with what
+    # the start loads, so the hub can shrink it before the loop. A START-HEAVY row is a hub wake in lane_watch.sh (recycle_failures), once per recycle log row.
+    if [ "$rcount" -le 1 ] && [[ "$startk" =~ ^[0-9]+$ ]] && [ "$rk_now" -gt 0 ] && [ $(( startk * 100 )) -ge $(( ${LANE_START_SHARE_PCT:-40} * rk_now )) ]; then
+      ibytes=0; for _f in "$dir/CLAUDE.md" "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)/CLAUDE.md"; do [ -f "$_f" ] && ibytes=$(( ibytes + $(wc -c <"$_f") )); done
+      adn=0; [ "${ad:--}" = - ] || adn="$(printf '%s' "$ad" | tr ':' '\n' | grep -c .)" || adn=0
+      printf '%s\t%s\tSTART-HEAVY\ta fresh session holds %sK at its first message, %s%% of its %sK line (the warning is at %s%%); instruction files under %s add up to %s bytes and %s folders are added with --add-dir. Shrink what it loads at the start (CLAUDE.md first) before it loops.\n' \
+        "$(date -Is)" "$name" "$startk" "$(( startk * 100 / rk_now ))" "$rk_now" "${LANE_START_SHARE_PCT:-40}" "$(basename "$dir")" "$ibytes" "$adn" >>"$rlog"
+    fi
     if [ "$rcount" -ge "${LANE_THRASH_COUNT:-3}" ]; then
       stopped_now=1
       sload="an unknown amount"; [[ "$startk" =~ ^[0-9]+$ ]] && sload="${startk}K"
@@ -3208,10 +3233,11 @@ if [ "$mode" = resume ]; then
   pm="${project_mcp_opt:-${pm:--}}"
   [ -z "$project_mcp_opt" ] || index_set "$name" 14 "$pm"
   # The extra folders it started with stay; any --add-dir given now is added and recorded.
-  mapfile -t _own < <(own_checkouts "$dir")
+  _own=(); [ "$engine" = claude ] || mapfile -t _own < <(own_checkouts "$dir")   # a claude lane gets ~/repos/.worktrees whole (ad_drop_covered)
   if [ "${#add_dirs_new[@]}" -gt 0 ] || [ "${#_own[@]}" -gt 0 ] || [ "${ad:--}" != - ]; then
     _ad_old="${ad:--}"
     ad="$(ad_merge "${ad:--}" ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${_own[@]+"${_own[@]}"})"
+    [ "$engine" != claude ] || ad="$(ad_drop_covered "$dir" "$ad")"
     [ "$dry" = 1 ] || [ "$ad" = "$_ad_old" ] || index_set "$name" 15 "$ad"
   fi
   adf="$(ad_flags "${ad:--}")$(shared_read_flags "$dir" "${ad:--}")"
@@ -3473,8 +3499,9 @@ lock_lane_worktree "$dir" "$name"
 lane_t0=$(date +%s)
 target="$SESSION:$name"
 # Extra folders: the previous row's (same folder only, like the recycle line) plus any --add-dir given now.
-mapfile -t _own < <(own_checkouts "$dir")
+_own=(); [ "$engine" = claude ] || mapfile -t _own < <(own_checkouts "$dir")   # a claude lane gets ~/repos/.worktrees whole (ad_drop_covered)
 ad_start="$(ad_merge "${prev_ad:--}" ${add_dirs_new[@]+"${add_dirs_new[@]}"} ${_own[@]+"${_own[@]}"})"
+[ "$engine" != claude ] || ad_start="$(ad_drop_covered "$dir" "$ad_start")"
 adsf="$(ad_flags "$ad_start")"
 adsf_claude="$adsf$(shared_read_flags "$dir" "$ad_start")"  # claude only: the shared read folders; the other engines keep $adsf
 # Project MCP servers: --project-mcp wins; on a restart (same folder) the previous row's value carries over.
