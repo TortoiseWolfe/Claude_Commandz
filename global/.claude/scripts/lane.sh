@@ -2419,7 +2419,7 @@ if [ "$mode" = recycle ]; then
       done
       cp -p "$handoff" "$hand/handoff-prev$((max + 1)).md" || return 1
     fi
-    ls -t "$hand"/handoff-prev*.md 2>/dev/null | tail -n +"$((keep + 1))" | while IFS= read -r f; do rm -f -- "$f"; done
+    { ls -t "$hand"/handoff-prev*.md 2>/dev/null || true; } | tail -n +"$((keep + 1))" | while IFS= read -r f; do rm -f -- "$f"; done
     return 0
   }
   # Input queued in the lane (typed while it was mid-turn: our own request, a task notification, anything) would run, or sit in the input
@@ -3048,6 +3048,11 @@ if [ "$mode" = update ]; then
   if [ -d "$lockd" ] && [ -n "$(find "$lockd" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then rmdir "$lockd" 2>/dev/null || true; fi
   mkdir "$lockd" 2>/dev/null || { echo "$name is already being recycled or updated ($lockd)" >&2; exit 1; }
   trap 'rm -f "$note" "$note.err"; rmdir "$lockd" 2>/dev/null || true' EXIT
+  # Any command that fails under set -e from here on says so: one line on stderr and UPDATE-FAILED in recycle.log, never a silent exit (issue 225).
+  set -E
+  # Not inside a subshell or a command substitution (BASH_SUBSHELL > 0): there set -e is off and a failure the code tolerates (pgrep finding no child yet) must not stop the update;
+  # a failed pipeline stage shows up once, in this shell, through pipefail.
+  trap 'rc=$?; [ "$BASH_SUBSHELL" -gt 0 ] || ufail "stopped at line $LINENO by a failed command (exit $rc): $BASH_COMMAND"' ERR
   # The restart must pass before anything is ended.
   bash "${BASH_SOURCE[0]}" --dry-run "${ra[@]}" "$name" "$dir" "$m" "$note" >/dev/null 2>"$note.err" || ufail "the restart would be refused ($(tail -1 "$note.err" | cut -c1-200)); the lane was left running"
   # Keep the hand-off the lane is about to overwrite as handoff-prev<N>.md (as --recycle does) and prune.
@@ -3059,7 +3064,8 @@ if [ "$mode" = update ]; then
     done
     cp -p "$handoff" "$hand/handoff-prev$((max + 1)).md" || ufail "could not keep the old handoff.md as a handoff-prev file"
   fi
-  ls -t "$hand"/handoff-prev*.md 2>/dev/null | tail -n +"$(( ${LANE_HANDOFF_PREV_KEEP:-5} + 1 ))" | while IFS= read -r f; do rm -f -- "$f"; done
+  # No handoff-prev file is normal (a new lane): ls then exits 2, and under pipefail that stopped the update here, silently (issue 225).
+  { ls -t "$hand"/handoff-prev*.md 2>/dev/null || true; } | tail -n +"$(( ${LANE_HANDOFF_PREV_KEEP:-5} + 1 ))" | while IFS= read -r f; do rm -f -- "$f"; done
   before="$(stat -c '%Y.%s' "$handoff" 2>/dev/null || echo none)"; t0="$(date +%s)"
   send_to "$name" "$msg_handoff" >/dev/null || ufail "the hand-off request did not reach the lane; it was left running"
   end=$(( t0 + ${LANE_UPDATE_WAIT_SECS:-600} )); written=0
