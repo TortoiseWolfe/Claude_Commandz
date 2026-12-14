@@ -10,7 +10,35 @@ unset CLAUDE_CODE_SESSION_ID AFA_HUB_SESSION_ID
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane_watch.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-watch.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+# "timeout N bash lane_watch.sh" stops the watcher only: whatever the poll that was running at that moment had started (the fake helper behind a check, the
+# fake bridge watchdog, the report poster, a recycle) lives on and writes into $TMP a moment later. That put a stray line in the next case's call log
+# (test_lane_watch_recheck.sh "the scan runs once per interval", 2 calls for 1) and, at the end of a test, made "rm -rf" lose to a file written while it
+# ran ("Directory not empty", then set -e failed a test whose every case had passed, 13 Dec 2026). The window is the poll that lands on the kill (a
+# 6 second kill and a 1 second poll meet on a fast machine). reap_tmp_procs stops every process whose command line names this test's own folder (each is
+# a fake or a helper of this run) until a pass finds none; a case calls it right after its watcher ends, and the exit cleanup calls it before "rm -rf".
+reap_tmp_procs() {
+  local n p pid cmd found
+  for n in 1 2 3 4 5; do
+    found=0
+    for p in /proc/[0-9]*; do
+      pid=${p#/proc/}
+      [ "$pid" = "$$" ] && continue
+      cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
+      case "$cmd" in *"$TMP/"*) kill -9 "$pid" 2>/dev/null && found=1 ;; esac
+    done
+    [ "$found" = 0 ] && return 0
+  done
+  return 0
+}
+cleanup_tmp() {
+  local n
+  for n in 1 2 3 4 5; do
+    reap_tmp_procs
+    rm -rf "$TMP" 2>/dev/null && return 0
+  done
+  rm -rf "$TMP"
+}
+trap cleanup_tmp EXIT
 # The watcher runs wsl_bridge_watchdog.py from every poll: tests get a fake one and their own state folder, never the live VM or state.
 export WSL_BRIDGE_WATCHDOG="$TMP/fake-watchdog.py" WSL_BRIDGE_STATE="$TMP/bridge-state"
 export WATCHDOG_RAN="$TMP/watchdog-ran"
