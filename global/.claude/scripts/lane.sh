@@ -1490,24 +1490,18 @@ print(json.dumps(names, separators=(",", ":")))
 # --connectors lane there saw 6 servers and no Base44 (13 Dec 2026, poster-maker-find). A deny cannot be undone from the lane's own
 # --settings (the lists merge), so such a lane starts with --setting-sources user,local: the project settings file is not read. The lane
 # loses nothing it needs: plugins off, Artifact tools off, bashOutputMaxChars and hooks all come from the lane's own --settings.
-# Prints "yes" when the folder, or one above it, has a .claude/settings.json with a non-empty deniedMcpServers; nothing otherwise.
+# Prints "yes" when the folder itself has a .claude/settings.json with a non-empty deniedMcpServers; nothing otherwise. Only the lane's own
+# folder counts: Claude Code reads project settings from there, not from the folders above it.
 project_denies_mcp() {  # <dir>
   python3 -I -c '
 import json, os, sys
-d = os.path.abspath(sys.argv[1])
-while True:
-    try:
-        with open(os.path.join(d, ".claude", "settings.json"), encoding="utf-8") as f:
-            cfg = json.load(f)
-        if isinstance(cfg, dict) and cfg.get("deniedMcpServers"):
-            print("yes")
-            break
-    except (OSError, ValueError):
-        pass
-    parent = os.path.dirname(d)
-    if parent == d:
-        break
-    d = parent
+try:
+    with open(os.path.join(os.path.abspath(sys.argv[1]), ".claude", "settings.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    if isinstance(cfg, dict) and cfg.get("deniedMcpServers"):
+        print("yes")
+except (OSError, ValueError):
+    pass
 ' "${1:-.}" 2>/dev/null || true
 }
 

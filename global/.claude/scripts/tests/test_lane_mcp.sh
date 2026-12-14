@@ -178,7 +178,7 @@ lane --dry-run --connectors --claude-because "needs Docker" deny-on "$DENY" sonn
 [ "$LAST_RC" = 0 ] || fail "dry run in a folder with a deny list failed: $LAST_OUT"; ok
 [ "$(sources_flag)" = True ] || fail "a connector lane in a folder whose settings deny servers starts with --setting-sources user,local"; ok
 lane --dry-run --connectors --claude-because "needs Docker" deny-sub "$DENY/sub" sonnet "$P"
-[ "$(sources_flag)" = True ] || fail "a deny list in a folder above the lane's folder counts too"; ok
+[ "$(sources_flag)" = False ] || fail "only the lane's own folder counts: Claude Code does not read the settings of the folders above it"; ok
 lane --dry-run --claude-because "needs Docker" deny-off "$DENY" sonnet "$P"
 [ "$(sources_flag)" = False ] || fail "a lane with connectors off keeps reading the project settings"; ok
 lane --dry-run --connectors --claude-because "needs Docker" deny-empty "$NODENY" sonnet "$P"
