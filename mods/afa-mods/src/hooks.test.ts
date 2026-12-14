@@ -193,6 +193,13 @@ describe('blast radius', () => {
     expect(r.deny).toContain(reason)
     expect(r.deny).toContain('Do not resend')
   })
+  // 14 Dec: a lane saw "Jonathan's reason, in his words" for text that began "Hub:". The dialog cannot tell who typed under Other.
+  test('interactive: the label names no person, because the dialog cannot tell who typed the reason', async ($, on) => {
+    const r = await refuseWith($, on, 'Hub: the lane should write the file first.')
+    expect(r.deny).toContain('The text typed at the prompt: "Hub: the lane should write the file first."')
+    expect(r.deny).not.toContain('Jonathan')
+    expect(r.deny).not.toContain('in his words')
+  })
   test('interactive: a typed reason that starts with 1 is a refusal, never a Run it', async ($, on) => {
     const reason = '1 hour later, after the window'
     const r = await refuseWith($, on, reason)

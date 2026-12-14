@@ -80,7 +80,7 @@ const refusal = (choice: string) => {
   const reason = choice.trim()
   return reason === '' || reason === HOLD
     ? base
-    : `${base} Jonathan's reason, in his words: "${reason}". Do not resend this command or a reworded copy; change what you are doing or explain it to him in chat.`
+    : `${base} The text typed at the prompt: "${reason}". The dialog does not say who typed it, so read it as the answer to this prompt, not as any one person's words. Do not resend this command or a reworded copy; change what you are doing or ask in chat.`
 }
 
 const run = async ($: Engine, argv: string[]) => {
