@@ -240,7 +240,7 @@ def mask_messages(command):
 INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 # Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
 RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
-                    r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
+                    r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk|make|ninja|just|rake|npm|npx|deno|bun)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
 
 
 def blank_inert_text(masked):
@@ -285,7 +285,7 @@ def without_data_heredocs(command):
     if "<<" not in command:
         return command
     lines = command.split("\n")
-    kept, cut, i, written, marker_text, terms = [], False, 0, [], [], []
+    kept, cut, i, written, marker_text, safe = [], False, 0, [], [], set()
     while i < len(lines):
         line = lines[i]
         kept.append(line)
@@ -298,8 +298,14 @@ def without_data_heredocs(command):
         marks = [HEREDOC_MARK.match(line, p) for p in starts]
         uncertain = ("'" in blanked or '"' in blanked or "#" in blanked or "((" in blanked or not marks or any(m is None for m in marks)
                      or "\\" in blanked)  # a backslash anywhere on the line: an escape, or a line continuation that joins the next line (security review of 239)
+        # strict line shape (fourth security review of 239): the whole line is one text sink, or a chain of them joined by &&, each with exactly one marker and no
+        # separator, pipe, group, brace or backtick: cat <<'A' | sh, cat <<'A' && bash f and x; cat <<'A' are all left whole
+        parts = blanked.split("&&")
+        if not uncertain and not all(TEXT_SINK.match(pt) and len(re.findall(r"(?<!<)<<(?!<)", pt)) == 1 and not re.search(r"[;|&(){}`]", pt) for pt in parts):
+            uncertain = True
         if uncertain:
             continue
+        li = len(kept) - 1
         for n, m in enumerate(marks):
             a, b = segment(blanked, starts[n])
             delim = next(g for g in m.groups()[1:] if g is not None)
@@ -307,14 +313,11 @@ def without_data_heredocs(command):
             j = i
             while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
                 j += 1
-            tail = blanked[b:].strip()
-            # the text sink must be the whole pipeline: nothing after it on the line, or only `&&` and then another heredoc marker (cat <<'A' | sh, cat <<'A' && bash f are not cut)
-            sink_ends_line = tail == "" or (tail.startswith("&&") and n < len(marks) - 1)
-            if j >= len(lines) or not delim or not sink_ends_line or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
+            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
                 kept.extend(lines[i:j + 1])
             else:
                 kept.append(lines[j])
-                terms.append(lines[j])
+                safe.update((li, len(kept) - 1))  # kept lines are tracked by position, never by their text
                 cut = True
                 marker_text.append(line)
                 written += re.findall(r">>?[ \t]*([^\s;|&<>()]+)", blanked[a:b]) + re.findall(r"(?<![\w-])tee[ \t]+(?:-\S+[ \t]+)*([^\s;|&<>()-][^\s;|&<>()]*)", blanked[a:b])
@@ -326,7 +329,7 @@ def without_data_heredocs(command):
     if any(t != "/dev/null" and rest.count(t) > here.count(t) for t in written):
         return command
     # a command that writes a file with a heredoc is cut only when it is nothing else: any other line (a later command, a body that stayed) could run the file
-    if any(t != "/dev/null" for t in written) and any(l not in marker_text and l not in terms for l in kept):
+    if any(t != "/dev/null" for t in written) and any(k not in safe for k in range(len(kept))):
         return command
     if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
         return command
