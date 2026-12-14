@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { classify, hostRmSegment, namedVolumesOf } from './lib'
-import type { Hold } from './lib'
+import { classify, execCallOf, execContainersOf, hostRmSegment, mountsOfInspect, namedVolumesOf } from './lib'
+import type { Hold, Mount } from './lib'
 import { touches } from './touches'
 import type { Probe } from './touches'
 
@@ -266,5 +266,144 @@ describe('what the dialog says about an rm inside docker run', () => {
   test('docker exec still gets the plain host reading it had', async () => {
     const text = await touches(probe(), held(`docker exec app sh -c 'rm -rf /w/x'`)[0], HOME)
     expect(text).toContain('/w/x (not found)')
+  })
+})
+// 14 Dec: agent-e2e ran `timeout 200 docker exec agent-e2e-bed bash -c '... rm -rf /run/afa-probe ...'` and Blast Radius held it as a delete of
+// /run/afa-probe on this machine ("not found"). The rm runs in the disposable container. docker exec is judged through that container's mounts.
+describe('rm -rf inside docker exec: judged in the container, not on this machine', () => {
+  const E2E = `timeout 200 docker exec agent-e2e-bed bash -c 'mkdir -p /run/afa-probe; touch /run/afa-probe/x; rm -rf /run/afa-probe'`
+  const inContainer = (command: string, mounts: Record<string, Mount[] | null> = { 'agent-e2e-bed': [] }): Hold[] =>
+    classify(command, 0, { home: HOME, execMounts: Object.fromEntries(Object.entries(mounts).flatMap(([k, v]) => [[`docker:${k}`, v], [`podman:${k}`, v]])) }).filter(h => h.kind !== 'docker run without limits')
+  const bind = (source: string, target: string): Mount => ({ source, target, kind: 'host' })
+
+  test("the agent-e2e command: a path the container's mounts do not cover is the container's own, so nothing is held", () => {
+    expect(inContainer(E2E)).toEqual([])
+    expect(inContainer(`docker exec agent-e2e-bed sh -c 'rm -rf /run/afa-probe'`)).toEqual([])
+    expect(inContainer(`podman exec -it agent-e2e-bed sh -c 'rm -rf /run/afa-probe /var/tmp/x'`)).toEqual([])
+    expect(inContainer(`docker container exec -u root -e A=b agent-e2e-bed sh -c 'rm -rf /run/afa-probe'`)).toEqual([])
+    expect(inContainer(`docker exec agent-e2e-bed sh -c 'rm -rf /run/afa-probe/*'`)).toEqual([])
+  })
+  test('the same rm typed on this machine is still held', () => {
+    expect(held(`rm -rf /run/afa-probe`).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(held(`bash -c 'rm -rf /run/afa-probe'`).map(h => h.kind)).toEqual(['rm -rf'])
+    // a docker exec of a container nobody asked docker about keeps the host reading it always had
+    expect(classify(E2E, 0, { home: HOME }).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(inContainer(E2E, { other: [] }).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(inContainer(E2E, { 'agent-e2e-bed': null }).map(h => h.kind)).toEqual(['rm -rf'])
+  })
+  test('a path the container bind-mounts from this machine is a host path and stays held', () => {
+    const holds = inContainer(`docker exec agent-e2e-bed sh -c 'rm -rf /data/old'`, { 'agent-e2e-bed': [bind(`${HOME}/work`, '/data')] })
+    expect(holds.map(h => h.kind)).toEqual(['rm -rf'])
+    expect(holds[0].container).toEqual([{ path: '/data/old', kind: 'host', mountAt: '/data', folder: `${HOME}/work`, host: `${HOME}/work/old` }])
+    // the rm of the whole mount, and a pattern inside it
+    expect(inContainer(`docker exec c sh -c 'rm -rf /data'`, { c: [bind(`${HOME}/work`, '/data')] }).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(inContainer(`docker exec c sh -c 'rm -rf /data/*'`, { c: [bind(`${HOME}/work`, '/data')] }).map(h => h.kind)).toEqual(['rm -rf'])
+    // a path above the mount reaches into it
+    expect(inContainer(`docker exec c sh -c 'rm -rf /'`, { c: [bind(`${HOME}/work`, '/data')] }).map(h => h.kind)).toEqual(['rm -rf'])
+  })
+  test('a bind mount of this machine own scratch is not held, like a host rm of it', () => {
+    expect(inContainer(`docker exec c sh -c 'rm -rf /w/x'`, { c: [bind('/tmp/probe', '/w')] })).toEqual([])
+  })
+  test('only the paths that reach this machine are named: the container own file beside them is left out', () => {
+    const holds = inContainer(`docker exec c sh -c 'rm -rf /run/afa-probe /data/old'`, { c: [bind(`${HOME}/work`, '/data')] })
+    expect(holds[0].container?.map(m => m.path)).toEqual(['/data/old'])
+    expect(hostRmSegment(holds[0])).toEqual({ segment: `rm -rf ${HOME}/work/old` })
+  })
+  test('a Docker volume the container mounts is not a folder on this machine', () => {
+    expect(inContainer(`docker exec c sh -c 'rm -rf /var/lib/pg/old'`, { c: [{ source: 'pgdata', target: '/var/lib/pg', kind: 'volume' }] })).toEqual([])
+    expect(inContainer(`docker exec c sh -c 'rm -rf /t/x'`, { c: [{ source: '', target: '/t', kind: 'volume' }] })).toEqual([])
+  })
+  test('a volume docker reports as a host folder, or could not be asked about, is held', () => {
+    const vol: Mount[] = [{ source: 'pgdata', target: '/var/lib/pg', kind: 'volume' }]
+    const cmd = `docker exec c sh -c 'rm -rf /var/lib/pg/old'`
+    expect(classify(cmd, 0, { home: HOME, execMounts: { 'docker:c': vol }, volumeDevices: { pgdata: `${HOME}/pg` } }).map(h => h.container?.[0]?.kind)).toEqual(['host'])
+    expect(classify(cmd, 0, { home: HOME, execMounts: { 'docker:c': vol }, uninspectedVolumes: ['pgdata'] }).map(h => h.container?.[0]?.kind)).toEqual(['unresolved'])
+  })
+  test('a relative path or one built by a variable could land in a mount, so it is held', () => {
+    expect(inContainer(`docker exec c sh -c 'rm -rf build'`, { c: [] }).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(inContainer(`docker exec c sh -c 'rm -rf $DIR/x'`, { c: [] }).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(inContainer(`docker exec c sh -c 'rm -rf /a/../data/x'`, { c: [bind(`${HOME}/work`, '/data')] }).map(h => h.kind)).toEqual(['rm -rf'])
+  })
+  test('an exec this reading does not trust keeps the host reading', () => {
+    const mounts = { c: [] as Mount[] }
+    for (const cmd of [
+      `docker exec --privileged c sh -c 'rm -rf /x'`,
+      `docker exec --made-up c sh -c 'rm -rf /x'`,
+      `docker exec $NAME sh -c 'rm -rf /x'`,
+      `env DOCKER_HOST=tcp://h docker exec c sh -c 'rm -rf /x'`,
+    ]) {
+      expect(inContainer(cmd, mounts).map(h => h.kind)).toEqual(['rm -rf'])
+    }
+  })
+  test('a docker run started from inside an exec is judged by its own mounts again', () => {
+    const holds = inContainer(`docker exec c sh -c 'docker run --rm --cpus 1 -v /home/t/work:/w alpine sh -c "rm -rf /w/x"'`, { c: [] })
+    expect(holds.map(h => h.kind)).toEqual(['rm -rf'])
+  })
+  test('the other holds are untouched by exec: a force push or a prune still holds', () => {
+    expect(inContainer(`docker exec c sh -c 'git push --force'`, { c: [] }).map(h => h.kind)).toEqual(['git push --force'])
+    expect(inContainer(`docker exec c sh -c 'docker system prune -af'`, { c: [] }).map(h => h.kind)).toEqual(['docker system prune'])
+  })
+})
+
+describe('docker exec: which container, and what docker says it mounts', () => {
+  test('execCallOf reads the container behind timeout, options and grouped flags', () => {
+    expect(execCallOf('timeout 200 docker exec agent-e2e-bed bash -c x')).toEqual({ tool: 'docker', container: 'agent-e2e-bed' })
+    expect(execCallOf('timeout -k 5 60 nohup docker exec -it -u root c.1 sh')).toEqual({ tool: 'docker', container: 'c.1' })
+    expect(execCallOf('podman container exec -itu root c sh')).toEqual({ tool: 'podman', container: 'c' })
+    expect(execCallOf('docker exec -e A=b --workdir /w -- c sh')).toEqual({ tool: 'docker', container: 'c' })
+    expect(execCallOf('docker exec -uroot c sh')).toEqual({ tool: 'docker', container: 'c' })
+  })
+  test('execCallOf says nothing for anything it does not read exactly', () => {
+    for (const seg of ['docker run c sh', 'docker exec', 'docker exec -it', 'docker exec $C sh', 'docker --context x exec c sh', 'timeout docker exec c sh', 'docker exec --privileged c sh', 'docker exec -z c sh', 'docker exec -itz c sh', 'echo docker exec c'])
+      expect(execCallOf(seg)).toBeUndefined()
+  })
+  test('execContainersOf finds the containers in a command, inside sh -c and quotes too', () => {
+    expect(execContainersOf(`docker exec a sh -c 'rm -rf /x' && podman exec b sh -c 'rm -rf /y'`).map(c => c.container)).toEqual(['a', 'b'])
+    expect(execContainersOf(`timeout 200 bash -c "docker exec c rm -rf /y"`).map(c => c.container)).toEqual(['c'])
+    expect(execContainersOf('rm -rf /x')).toEqual([])
+    expect(execContainersOf(Array.from({ length: 8 }, (_, i) => `docker exec c${i} true`).join(' ; '))).toHaveLength(5)
+  })
+  test('a docker container and a podman container with the same name are two containers: each is asked about and judged by its own mounts', () => {
+    expect(execContainersOf(`docker exec c true; podman exec c true`).map(c => `${c.tool}:${c.container}`)).toEqual(['docker:c', 'podman:c'])
+    const cmd = `docker exec c sh -c 'rm -rf /run/x'`
+    expect(classify(cmd, 0, { home: HOME, execMounts: { 'podman:c': [] } }).map(h => h.kind)).toEqual(['rm -rf'])
+    expect(classify(cmd, 0, { home: HOME, execMounts: { 'docker:c': [] } }).filter(h => h.kind !== 'docker run without limits')).toEqual([])
+  })
+  test('execContainersOf answers only when every docker word is an exec call: what docker reports now must be what the command sees', () => {
+    for (const cmd of [
+      `docker rm -f c && docker run -d --name c -v $HOME:/h alpine sleep 9 && docker exec c sh -c 'rm -rf /h/x'`,
+      `docker compose up -d && docker exec c sh -c 'rm -rf /h/x'`,
+      `docker exec c sh -c 'docker rm -f c; rm -rf /h/x'`,
+      `docker exec a sh -c 'docker exec b rm -rf /h/x'`,
+      `DOCKER_HOST=unix:///other.sock docker exec c sh -c 'rm -rf /x'`,
+      `export DOCKER_CONTEXT=remote; docker exec c sh -c 'rm -rf /x'`,
+      `docker exec c sh -c 'rm -rf /x' && echo docker`,
+      `/usr/bin/docker rm -f c && docker exec c sh -c 'rm -rf /h/x'`,
+      `./docker run -d --name c -v $HOME:/h alpine sleep 9; docker exec c sh -c 'rm -rf /h/x'`,
+    ])
+      expect(execContainersOf(cmd)).toEqual([])
+  })
+  const mountsJson = JSON.stringify([
+    { Type: 'bind', Source: '/home/t/work', Destination: '/data', Mode: '', RW: true },
+    { Type: 'volume', Name: 'pgdata', Source: '/var/lib/docker/volumes/pgdata/_data', Destination: '/var/lib/pg' },
+    { Type: 'tmpfs', Destination: '/t' },
+  ])
+  test('mountsOfInspect reads bind, volume and tmpfs mounts', () => {
+    expect(mountsOfInspect(`false||${mountsJson}\n`)).toEqual([
+      { source: '/home/t/work', target: '/data', kind: 'host' },
+      { source: 'pgdata', target: '/var/lib/pg', kind: 'volume' },
+      { source: '', target: '/t', kind: 'volume' },
+    ])
+    expect(mountsOfInspect('false|private|[]')).toEqual([])
+    expect(mountsOfInspect('false||null')).toEqual([])
+  })
+  test('mountsOfInspect gives up on a privileged container, one sharing the host processes, and anything it does not understand', () => {
+    expect(mountsOfInspect(`true||${mountsJson}`)).toBeNull()
+    expect(mountsOfInspect(`false|host|${mountsJson}`)).toBeNull()
+    expect(mountsOfInspect('')).toBeNull()
+    expect(mountsOfInspect('false||not json')).toBeNull()
+    expect(mountsOfInspect('false||{"a":1}')).toBeNull()
+    expect(mountsOfInspect('false||[{"Type":"bind","Source":"rel","Destination":"/d"}]')).toBeNull()
+    expect(mountsOfInspect('false||[{"Type":"bind","Source":"/h","Destination":"d"}]')).toBeNull()
   })
 })

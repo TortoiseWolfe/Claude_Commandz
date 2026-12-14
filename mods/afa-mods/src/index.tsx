@@ -7,12 +7,14 @@ import {
   composeRunsOf,
   composeServiceLimit,
   countInbox,
+  execContainersOf,
   explain,
   hasExitLine,
   hostRmSegment,
   laneFix,
   leaseKeyOf,
   leasePushesOf,
+  mountsOfInspect,
   namedVolumesOf,
   ownScratchTargets,
   recentLanes,
@@ -23,7 +25,7 @@ import {
   failureText,
   weather,
 } from './lib'
-import type { Hold } from './lib'
+import type { Hold, Mount } from './lib'
 import { leaseIsSafe } from './lease'
 import type { GitRun } from './lease'
 import { envKeyLines } from './prodread'
@@ -181,11 +183,26 @@ export const register: Register = on => {
     // A named Docker volume made over a host folder (local driver, device=/path) is that folder: ask docker, only when an rm is in play.
     const volumeDevices: Record<string, string> = {}
     const uninspectedVolumes: string[] = []
+    // A command run through `docker exec NAME` / `podman exec NAME` is judged inside that container: ask what it mounts. A container that cannot be
+    // asked about (not running, docker missing, a timeout, privileged, sharing the host's processes) is left out, and its commands keep the host reading.
+    const execMounts: Record<string, Mount[] | null> = {}
+    if (/\brm\b/.test(e.command)) {
+      for (const { tool, container } of execContainersOf(e.command)) {
+        try {
+          const r = await $.process.run([tool, 'container', 'inspect', '--format', '{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{json .Mounts}}', '--', container], { timeoutMs: 10_000 })
+          const mounts = r.exitCode === 0 ? mountsOfInspect(r.stdout) : null
+          if (mounts) execMounts[`${tool}:${container}`] = mounts
+        } catch {
+          // not asked: the host reading stands
+        }
+      }
+    }
     if (/\brm\b/.test(e.command)) {
       // Every named volume is asked about, and only an answer from docker clears it. A volume docker does not know, or cannot be asked
       // about (docker missing, a timeout), is unknown: the same command may make it, so no text rule can call it new. It is held,
-      // and listed apart, never as text that could be read as a path.
-      for (const name of namedVolumesOf(e.command)) {
+      // and listed apart, never as text that could be read as a path. The volumes a container to exec in mounts are asked about the same way.
+      const execVolumes = Object.values(execMounts).flatMap(ms => (ms ?? []).filter(m => m.kind === 'volume' && m.source !== '').map(m => m.source))
+      for (const name of new Set([...namedVolumesOf(e.command), ...execVolumes])) {
         try {
           const r = await $.process.run(['docker', 'volume', 'inspect', '--format', '{{index .Options "device"}}', '--', name], { timeoutMs: 10_000 })
           const device = r.stdout.trim()
@@ -248,7 +265,7 @@ export const register: Register = on => {
       }
       if (push && (await leaseIsSafe(push, push.cwd ?? e.cwd, run))) leaseSafe.push(leaseKeyOf(push, e.cwd))
     }
-    const baseEnv = { home, cwd: e.cwd, tmpdir, volumeDevices, uninspectedVolumes, composeLimited, leaseSafe }
+    const baseEnv = { home, cwd: e.cwd, tmpdir, volumeDevices, uninspectedVolumes, execMounts, composeLimited, leaseSafe }
     // classify asks for the files a production call needs (the forwarder, the deploy script it sources, then the repo's dotenv file); read what it asks
     // for, up to four rounds, then classify with their text. A file over 400000 characters is not read, so it is held; the forwarder is further bounded
     // by forwarderIsPlain's 40-line limit, the deploy script only by its SHA-256 pin. The dotenv file is reduced to its key names the moment it is read
