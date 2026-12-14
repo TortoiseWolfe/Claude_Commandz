@@ -78,8 +78,10 @@ NO_ACL_FS = frozenset(("v9fs", "9p", "drvfs", "ntfs", "ntfs3", "fuseblk", "fuse"
 # whole Windows home through it. The one thing that closes it from inside Linux is the mount's own umask, set in /etc/wsl.conf (read at the next WSL start).
 WINDOWS_FS = "9p,drvfs,v9fs"
 WINDOWS_MOUNT_OPTIONS = "umask=077"
-# a whole drive (path=C:\) or anything under X:\Users (an owner's Windows home); other one-folder mounts (C:\Program Files, GPU drivers) hold nothing private
-WINDOWS_HOME_PATH = r"path=[A-Za-z]:(?:(?:\\x5c|\\)(?:[;,]|$)|$|(?:\\x5c|\\)Users(?:\\x5c|\\|[;,]|$))"
+# Windows paths ignore case, so every match is case-insensitive. A drive mount is checked unless it is on this short list of places that hold nothing private:
+# the GPU-driver mount (aname=drivers) and a folder of program files or of Windows itself (the kernel prints a mount option up to its first space, so the real
+# Docker mount shows as path=C:\Program and nothing after it). Anything else (an unknown folder, a Users folder in any spelling) is checked.
+HARMLESS_MOUNT = re.compile(r"aname=drivers(?:[;,]|$)|path=[a-z]:(?:\\x5c|\\)(?:program(?:(?:\\x20| )files(?:(?:\\x5c|\\)|(?:\\x20| )|[;,]|$)|$)|windows(?:(?:\\x5c|\\)|[;,]|$))", re.I)
 AUTOMOUNT_TARGET = re.compile(r"/mnt/[a-z]$")   # only a drive WSL itself automounts is governed by wsl.conf; an fstab or other mount that is open is a failed proof
 DOOR_ROOT = "/mnt/wsl"   # Docker Desktop bind-mounts the C: drive again here, mode 777, from its own side: wsl.conf does not apply to that mount
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
@@ -193,15 +195,14 @@ def _unhex(text):
 
 def windows_mount_options(ctx):
     """-> {folder: the mount's live options} for each place a whole Windows drive is mounted: /mnt/c, and Docker Desktop's own copy of it under
-    /mnt/wsl/docker-desktop-bind-mounts. A mount of one folder of a drive (/Docker/host) or of the GPU drivers (/usr/lib/wsl/drivers) is not the owner's home
-    and is left out. {} on a machine with no Windows drive."""
+    /mnt/wsl/docker-desktop-bind-mounts. Only a mount on the short HARMLESS_MOUNT list (program files, Windows itself, the GPU drivers) is left out; any other is checked. {} on a machine with no Windows drive."""
     rc, out = ctx.run(["findmnt", "-rn", "-t", WINDOWS_FS, "-o", "TARGET,OPTIONS"])
     found = {}
     if rc != 0:
         return found
     for line in out.splitlines():
         target, _, opts = line.partition(" ")
-        if target.startswith("/") and re.search(WINDOWS_HOME_PATH, opts):
+        if target.startswith("/") and ("path=" in opts or "aname=drvfs" in opts) and not HARMLESS_MOUNT.search(opts):
             found[_unhex(target)] = opts
     return found
 

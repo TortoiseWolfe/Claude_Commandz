@@ -35,7 +35,7 @@ class FakeSystem:
         self.fail = None     # a command prefix that returns 1
         self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
         self.winmounts = []  # where `findmnt -t 9p,drvfs` says a whole Windows drive is mounted
-        self.noise_mounts = ["/Docker/host rw,aname=drvfs;path=C:\\x5cProgram\\x5cFiles;uid=1000", "/usr/lib/wsl/drivers ro,aname=drivers;fmask=222;dmask=222"]
+        self.noise_mounts = ["/Docker/host rw,aname=drvfs;path=C:\\x5cProgram\\x20Files\\x5cDocker;uid=1000", "/usr/lib/wsl/drivers ro,aname=drivers;fmask=222;dmask=222"]
         if with_docker_group:
             self.groups["docker"].append("afa-agent")
 
@@ -943,11 +943,17 @@ class WindowsDrive(Base):
 
     DOOR = "/mnt/wsl/docker-desktop-bind-mounts/Debian/4a14abc"
 
-    def test_a_mount_of_the_owners_windows_users_folder_counts_but_program_files_does_not(self):
-        self.sys.noise_mounts = ["/mnt/u rw,aname=drvfs;path=D:\\x5cUsers\\x5cme;uid=1000", "/mnt/p rw,aname=drvfs;path=C:\\x5cProgram\\x5cFiles;uid=1000",
-                                 "/mnt/v rw,aname=drvfs;path=C:\\x5cUsersX;uid=1000"]
+    def test_every_drive_mount_is_checked_except_program_files_windows_and_the_gpu_drivers_in_any_case(self):
+        """Fail closed (automated review, 14 Dec): Windows paths ignore case and a home can be reached as Users, USERS or an odd folder."""
+        self.sys.noise_mounts = [
+            "/mnt/u rw,aname=drvfs;path=D:\\x5cUsers\\x5cme;uid=1000", "/mnt/w rw,aname=drvfs;path=D:\\x5cUSERS;uid=1000",
+            "/mnt/x rw,aname=drvfs;path=D:\\x5cDocuments\\x20and\\x20Settings;uid=1000", "/mnt/y rw,aname=drvfs;path=C:\\x5cUsersX;uid=1000",
+            "/mnt/z rw,aname=drvfs;path=C:\\x5cProgramData;uid=1000",
+            "/Docker/host rw,aname=drvfs;path=C:\\x5cProgram\\x20Files\\x5cDocker\\x5cDocker\\x5cresources;uid=1000",
+            "/p1 rw,aname=drvfs;path=C:\\x5cPROGRAM\\x20FILES\\x20(x86)\\x5cApp;uid=1000", "/p3 rw,noatime,aname=drvfs;path=C:\\x5cProgram", "/p2 rw,aname=drvfs;path=C:\\x5cWindows\\x5cSystem32;uid=1000",
+            "/usr/lib/wsl/drivers ro,aname=drivers;fmask=222;dmask=222"]
         ctx = iaa.Ctx(None, self.sys, 0, 0, self.home)
-        self.assertEqual(iaa.windows_mounts(ctx), ["/mnt/c", "/mnt/u"])
+        self.assertEqual(iaa.windows_mounts(ctx), ["/mnt/c", "/mnt/u", "/mnt/w", "/mnt/x", "/mnt/y", "/mnt/z"])
 
     def test_an_open_drive_that_wsl_does_not_automount_is_a_failed_proof_not_a_restart_note(self):
         """An fstab mount or a custom folder: wsl.conf's automount options never reach it, so a restart would not close it."""
