@@ -8041,7 +8041,8 @@ class RuleBNoteHandedToTextEdit(Base):
                          "command ~/.claude/scripts/x.sh", "exec ~/.claude/scripts/x.sh"):
                 self.blocked(self.edit(run=tail), "B")
             for bind in ("printf -v f %s ~/.claude/%s\n" % (self.SET, ""), "read f <<< ~/.claude/%s\n" % self.SET, "declare f=~/.claude/%s\n" % self.SET,
-                         "export f=~/.claude/%s\n" % self.SET, "for f in ~/.claude/%s; do :; done\n" % self.SET, "mapfile f < x\n", "unset f\n", "eval f=x\n"):
+                         "export f=~/.claude/%s\n" % self.SET, "for f in ~/.claude/%s; do :; done\n" % self.SET, "mapfile f < x\n", "unset f\n", "eval f=x\n",
+                         "p'rintf' -v f %s ~/.claude/%s\n" % ("%s", self.SET), "\"read\" f <<< x\n", "r\\ead f <<< x\n", "printf -v 'f' %s x\n"):
                 self.blocked(self.NOTE + bind + self.HEAD + self.TEXT + self.TAIL + self.RUN, "B")
         self.run_pinned(run)
 

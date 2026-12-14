@@ -7608,7 +7608,10 @@ def _without_text_edit_programs(cmd):
     # installed script of the owner's run beside it, since the note is not that script
     argv = {m.start(): _argv_note_value(cmd, m.group("var")) if m.group("var") else None for m in matches}
     # Security review of PR 258: nothing beside the program may bind the note's variable another way (printf -v, read, declare, a for loop, eval ..) after its name was checked
-    notes_only = all(m.group("var") and argv[m.start()] for m in matches) and not _NOTE_VAR_REBINDER.search(rest)
+    # (second review: a builtin spelled with quotes, p'rintf' -v, is not seen by name, so the variable's own name may stand once in the text around the programs, on its
+    # assignment line, and nowhere else)
+    notes_only = (all(m.group("var") and argv[m.start()] for m in matches) and not _NOTE_VAR_REBINDER.search(rest)
+                  and all(len(re.findall(r"(?<![\w.$-])" + re.escape(m.group("var")) + r"(?![\w-])", rest)) == 1 for m in matches))
     if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest, scripts_ok=notes_only):
         return cmd
     out, last = [], 0
