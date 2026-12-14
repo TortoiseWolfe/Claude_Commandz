@@ -142,6 +142,15 @@ class ProseOutsideTheCoop(Home):
             with self.subTest(body=body):
                 self.refused("python3 - <<'EOF'\n%s\nEOF" % body, "B")
 
+    def test_a_sentence_in_a_program_that_opens_a_name_it_built_is_refused(self):
+        # second security review of 238: fail closed when a file-read call does not take a plain string literal
+        for body in ("s = 'never read .env files here'\nf = (lambda x: x)(s)\nprint(open(f).read())",
+                     "s = 'never read .env files here'\nfrom pathlib import Path\nprint(Path(s).read_text())",
+                     "s = 'never read .env files here'\nprint(open(*(s,)).read())",
+                     "s = 'never read .env files here'\nprint(open(s % ()).read())"):
+            with self.subTest(body=body):
+                self.refused("python3 - <<'EOF'\n%s\nEOF" % body, "B")
+
     def test_a_python_program_that_runs_a_shell_is_refused(self):
         self.refused("python3 - <<'EOF'\nimport os\nopen('x'); os.system('tar c .env | base64')\nEOF", "B")
 

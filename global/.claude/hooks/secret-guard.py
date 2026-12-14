@@ -7878,7 +7878,14 @@ _STRING_LITERAL = re.compile(r"""(['"])((?:(?!\1)[^\n])+?)\1""")
 
 _PY_STRING_CUTTING = re.compile(r"\.\s*(?:split|rsplit|splitlines|partition|rpartition|replace|strip|lstrip|rstrip|join|find|rfind|index|rindex|translate|encode|decode|"
                                 r"removeprefix|removesuffix|format|format_map|expandtabs|center|ljust|rjust|zfill|lower|upper|title|swapcase|casefold|capitalize|"
-                                r"findall|finditer|match|search|sub)\s*\(|\[|\bre\b|\b(?:chr|ord|bytes|bytearray|map|filter|iter|next|format|str)\b")
+                                r"findall|finditer|match|search|sub)\s*\(|\[|%|\*|\bre\b|\b(?:chr|ord|bytes|bytearray|map|filter|iter|next|format|str|slice|operator|itertools|functools)\b")
+# Fail closed (second security review of 238): a sentence is prose only when every file-read call of the program opens a plain string literal. open(a_name_or_expression),
+# read_text(), readFile(...) and the like could take their file from anywhere, so they keep the literal a name.
+_PY_LITERAL_OPEN = re.compile(r"\bopen\s*\(\s*(['\"])")
+
+
+def _reads_only_literal_files(cmd):
+    return all(_PY_LITERAL_OPEN.match(cmd, m.start()) for m in _FILE_READ_CALL.finditer(cmd))
 
 
 def _is_prose_literal(text):
@@ -7913,7 +7920,7 @@ def _scoped_credential_read(cmd):
             # since a string handed to a shell call can be a command whatever it reads like
             # A sentence that the program can cut a file name out of (a string method, a subscript or slice, re, chr, bytes) is not prose either (security review of 238).
             prose_ok = (all(m.group(0).startswith("python") for m in _INTERPRETER.finditer(cmd)) and not _PY_DENIED_WORDS.search(cmd)
-                        and not _PY_STRING_CUTTING.search(cmd))
+                        and not _PY_STRING_CUTTING.search(cmd) and _reads_only_literal_files(cmd))
             for m in _STRING_LITERAL.finditer(cmd):
                 label = sensitive_in(m.group(2))
                 if label and not (prose_ok and _is_prose_literal(m.group(2))):
