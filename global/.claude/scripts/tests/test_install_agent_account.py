@@ -34,7 +34,8 @@ class FakeSystem:
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
         self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
-        self.winmounts = []  # where `findmnt -t 9p,drvfs` says a Windows drive is mounted
+        self.winmounts = []  # where `findmnt -t 9p,drvfs` says a whole Windows drive is mounted
+        self.noise_mounts = ["/Docker/host rw,aname=drvfs;path=C:\\x5cProgram\\x5cFiles;uid=1000", "/usr/lib/wsl/drivers ro,aname=drivers;fmask=222;dmask=222"]
         if with_docker_group:
             self.groups["docker"].append("afa-agent")
 
@@ -69,7 +70,8 @@ class FakeSystem:
         if c == "usermod":
             return 0, ""
         if c == "findmnt":
-            return 0, "".join(m + "\n" for m in self.winmounts)
+            rows = ["%s rw,noatime,aname=drvfs;path=C:\\x5c;uid=1000;gid=1000" % m for m in self.winmounts]
+            return 0, "".join(r + "\n" for r in rows + self.noise_mounts)
         if c == "cp":
             shutil.copy2(argv[-2], argv[-1])
             return 0, ""
@@ -105,6 +107,8 @@ class FakeSystem:
         if c == "runuser":
             verb = argv[argv.index("--") + 1:]
             if verb[0] == "test":
+                if any(e.startswith("user:afa-agent:") and e.split(":")[2] == "" for d in self.ancestors(verb[2]) for e in self.acls.get(d, [])):
+                    return 1, ""   # a deny entry on a folder above stops the agent, as the kernel does
                 return (0 if self.agent_can.get((verb[1], verb[2]), False) else 1), ""
             if verb[0] == "mkdir" and "-m" in verb:
                 os.makedirs(verb[-1], exist_ok=True)
@@ -114,6 +118,10 @@ class FakeSystem:
                 return (0 if self.agent_can.get(("write", os.path.dirname(verb[1])), False) else 1), ""
             return 0, ""
         raise AssertionError("the installer ran an unknown command: %r" % argv)
+
+    def ancestors(self, path):
+        parts = path.split("/")
+        return ["/".join(parts[:i]) or "/" for i in range(1, len(parts))]
 
     def setfacl(self, a):
         recursive = "-R" in a
@@ -853,16 +861,17 @@ class WindowsDrive(Base):
     def test_a_drive_still_open_with_no_conf_line_fails_the_proof_and_is_undone(self):
         self.write_conf("[boot]\nsystemd=true\n")
         self.sys.agent_can[("-r", "/mnt/c")] = True
-        self.sys.fail = ["install", "-m", "0644", "/dev/stdin", self.conf]   # the conf cannot be written, so the drive stays open
+        self.sys.fail = ["cp", "-a", self.conf]   # the backup copy fails: the run stops, is undone, and wsl.conf is left as it was
         rc, lines = self.apply()
         self.assertEqual(rc, 1)
+        self.assertNotIn("umask=077", self.read_conf())
 
     def test_the_proof_names_a_drive_the_agent_can_read_when_nothing_closes_it(self):
-        self.write_conf('[automount]\noptions = "metadata"\n')   # a line a person must merge by hand
+        self.write_conf('[automount]\noptions = "umask=022"\n')   # a mask that leaves others in: a person must settle it
         self.sys.agent_can[("-r", "/mnt/c")] = True
         rc, lines = self.main()
         self.assertEqual(rc, 1)
-        self.assertIn("options line", lines[-1])
+        self.assertIn("already sets a mask", lines[-1])
         self.assertIn("by hand", lines[-1])
 
     def test_a_drive_the_agent_cannot_open_passes_with_no_restart_line(self):
@@ -931,6 +940,92 @@ class WindowsDrive(Base):
         keep = self.read_conf()
         subprocess.run(["bash", "-c", line], check=True)
         self.assertEqual(self.read_conf(), keep)
+
+    DOOR = "/mnt/wsl/docker-desktop-bind-mounts/Debian/4a14abc"
+
+    def test_review_14_dec_parser_cases(self):
+        """Security review of this change: a BOM, a tab before =, a U+2028 inside a comment, CRLF, an options line to merge into, and look-alike masks."""
+        new, why = iaa.wsl_conf_with_umask("\ufeff[automount]\r\nenabled=true\r\n")
+        self.assertIsNone(why)
+        self.assertEqual(new.count("[automount]"), 1, new)
+        self.assertTrue(iaa.wsl_conf_has_umask(new))
+        new, why = iaa.wsl_conf_with_umask('[automount]\noptions\t= "metadata"\n')
+        self.assertIsNone(why)
+        self.assertEqual(new, '[automount]\noptions = "metadata,umask=077"\n')
+        new, _ = iaa.wsl_conf_with_umask("[boot]\n# a\u2028systemd=true\n")
+        self.assertIn("# a\u2028systemd=true\n", new)
+        for text in ('[automount]\noptions = "umask=077,fmask=000"\n', '[automount]\noptions = "umask=022"\n', '[automount]\noptions = "umask=0770"\n',
+                     '[automount]\noptions = "umask=077,dmask=007"\n', '[automount]\noptions = "umask=zz"\n'):
+            self.assertFalse(iaa.wsl_conf_has_umask(text), text)
+            self.assertIsNotNone(iaa.wsl_conf_with_umask(text)[1], text)
+        self.assertTrue(iaa.wsl_conf_has_umask('[automount]\noptions = "metadata,umask=0777"\n'))
+
+    def test_a_live_mount_that_already_has_the_umask_is_known_from_findmnt(self):
+        self.assertTrue(iaa.live_has_umask("rw,noatime,aname=drvfs;path=C:\\x5c;umask=077;uid=1000"))
+        self.assertFalse(iaa.live_has_umask("rw,noatime,aname=drvfs;path=C:\\x5c;uid=1000"))
+        self.assertFalse(iaa.live_has_umask("rw,aname=drvfs;umask=077;fmask=000"))
+
+    def test_a_conf_that_is_not_utf8_stops_the_run_with_a_plain_line_and_changes_nothing(self):
+        with open(self.conf, "wb") as fh:
+            fh.write(b"[boot]\nsystemd=\xe9\n")
+        rc, lines = self.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("UTF-8", lines[-1])
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_a_second_apply_never_overwrites_the_first_runs_backup_and_the_undo_leaves_a_later_edit_alone(self):
+        self.write_conf("[boot]\nsystemd=true\n")
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        self.apply()
+        bk = os.path.join(self.tmp, "bk")
+        undo = os.path.join(bk, sorted(d for d in os.listdir(bk) if d.startswith("afa-agent-account-"))[0], "undo.sh")
+        with open(undo, encoding="utf-8") as fh:
+            line = [x for x in fh.read().splitlines() if "wsl.conf" in x][0]
+        with open(self.conf, "a", encoding="utf-8") as fh:
+            fh.write("# the owner added this later\n")
+        edited = self.read_conf()
+        out = subprocess.run(["bash", "-c", line], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(self.read_conf(), edited)
+        self.assertIn("left alone", out)
+
+    def test_only_a_whole_drive_counts_and_each_folder_once(self):
+        self.sys.winmounts = ["/mnt/c", "/mnt/c", self.DOOR]   # /mnt/c is stacked twice on the tower; /Docker/host and the GPU drivers are in noise_mounts
+        ctx = iaa.Ctx(None, self.sys, 0, 0, self.home)
+        self.assertEqual(iaa.windows_mounts(ctx), ["/mnt/c", self.DOOR])
+
+    def test_door_parent_is_the_folder_under_mnt_wsl_and_nothing_else(self):
+        self.assertEqual(iaa.door_parent(self.DOOR), "/mnt/wsl/docker-desktop-bind-mounts")
+        self.assertIsNone(iaa.door_parent("/mnt/c"))
+        self.assertIsNone(iaa.door_parent("/mnt/wsl"))
+
+    def test_docker_desktops_own_copy_of_the_drive_is_denied_by_acl_and_proved(self):
+        """14 Dec: /mnt/wsl/docker-desktop-bind-mounts/Debian/<hash> is a second mount of C: (a drive), mode 777, not touched by wsl.conf."""
+        self.sys.winmounts = ["/mnt/c", self.DOOR]
+        self.write_conf("[boot]\nsystemd=true\n")
+        self.sys.acls["/mnt/wsl/docker-desktop-bind-mounts"] = ["user::rwx"]
+        self.sys.agent_can[("-r", "/mnt/c")] = True
+        self.sys.agent_can[("-r", self.DOOR)] = True   # open until the deny entry on the folder above it stops the agent
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertIn(["setfacl", "-m", "u:afa-agent:---", "/mnt/wsl/docker-desktop-bind-mounts"], self.sys.log)
+        self.assertEqual([x for x in lines if x.startswith("WSL RESTART")], [x for x in lines if x.startswith("WSL RESTART") and "/mnt/c" in x and self.DOOR not in x])
+
+    def test_a_door_that_stays_open_is_a_failed_proof_even_with_wsl_conf_set(self):
+        self.sys.winmounts = [self.DOOR]
+        self.sys.acls["/mnt/wsl/docker-desktop-bind-mounts"] = ["user::rwx"]
+        self.sys.agent_can[("-r", self.DOOR)] = True
+        self.sys.fail = ["setfacl", "-m", "u:afa-agent:---", "/mnt/wsl/docker-desktop-bind-mounts"]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("setfacl", lines[-1])
+
+    def test_a_door_folder_that_cannot_hold_an_acl_is_a_problem_before_anything_changes(self):
+        self.sys.winmounts = [self.DOOR]
+        self.sys.fstype["/mnt/wsl/docker-desktop-bind-mounts"] = "9p"
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("ACLs cannot be set there", lines[-1])
+        self.assertEqual(self.sys.mutating(), [])
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ import argparse
 import datetime
 import os
 import pwd
+import re
 import shlex
 import shutil
 import subprocess
@@ -77,6 +78,7 @@ NO_ACL_FS = frozenset(("v9fs", "9p", "drvfs", "ntfs", "ntfs3", "fuseblk", "fuse"
 # whole Windows home through it. The one thing that closes it from inside Linux is the mount's own umask, set in /etc/wsl.conf (read at the next WSL start).
 WINDOWS_FS = "9p,drvfs,v9fs"
 WINDOWS_MOUNT_OPTIONS = "umask=077"
+DOOR_ROOT = "/mnt/wsl"   # Docker Desktop bind-mounts the C: drive again here, mode 777, from its own side: wsl.conf does not apply to that mount
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
 # the programs this script runs, and the Debian package that holds each; the container ones only when rootless containers are on
 TOOLS = (("getfacl", "acl"), ("setfacl", "acl"), ("newuidmap", "uidmap"), ("newgidmap", "uidmap"))
@@ -131,7 +133,7 @@ def real_runner(argv, data=None):
 class Ctx:
     def __init__(self, args, run, owner_uid, owner_gid, owner_home):
         self.a, self.run, self.uid, self.gid, self.home = args, run, owner_uid, owner_gid, owner_home
-        self.restart_needed = []   # Windows drives closed in wsl.conf that stay open until WSL restarts
+        self.bk = None   # this run's backup folder, once apply() has made it
 
     def p(self, rel):
         return os.path.join(self.home, rel) if rel else self.home
@@ -177,14 +179,38 @@ class Ctx:
 
 class Step:
     def __init__(self, name, done, do, undo=(), needs=None):
-        self.name, self.done, self.do, self.undo, self.needs = name, done, do, list(undo), needs
+        self.name, self.done, self.do, self.undo, self.needs = name, done, do, (undo if callable(undo) else list(undo)), needs
         self.kind = None   # "grant" or "deny" for the ACL steps (see write_undo)
 
 
+def _unhex(text):
+    """findmnt -r writes a space or a backslash in a path as \\xNN."""
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), text)
+
+
+def windows_mount_options(ctx):
+    """-> {folder: the mount's live options} for each place a whole Windows drive is mounted: /mnt/c, and Docker Desktop's own copy of it under
+    /mnt/wsl/docker-desktop-bind-mounts. A mount of one folder of a drive (/Docker/host) or of the GPU drivers (/usr/lib/wsl/drivers) is not the owner's home
+    and is left out. {} on a machine with no Windows drive."""
+    rc, out = ctx.run(["findmnt", "-rn", "-t", WINDOWS_FS, "-o", "TARGET,OPTIONS"])
+    found = {}
+    if rc != 0:
+        return found
+    for line in out.splitlines():
+        target, _, opts = line.partition(" ")
+        if target.startswith("/") and re.search(r"path=[A-Za-z]:(\\x5c|\\)?(?=[;,]|$)", opts):
+            found[_unhex(target)] = opts
+    return found
+
+
 def windows_mounts(ctx):
-    """-> the folders where a Windows drive is mounted (WSL: /mnt/c); [] on a machine that has none."""
-    rc, out = ctx.run(["findmnt", "-rn", "-t", WINDOWS_FS, "-o", "TARGET"])
-    return sorted(x for x in out.splitlines() if x.startswith("/")) if rc == 0 else []
+    return sorted(windows_mount_options(ctx))
+
+
+def door_parent(mount):
+    """-> the root-owned folder to deny the agent on for a drive that Docker Desktop mounts under /mnt/wsl (wsl.conf never reaches it), else None."""
+    parts = mount.split("/")
+    return "/".join(parts[:4]) if mount.startswith(DOOR_ROOT + "/") and len(parts) > 4 else None
 
 
 def agent_can_open(ctx, path):
@@ -192,60 +218,142 @@ def agent_can_open(ctx, path):
     return any(ctx.run(["runuser", "-u", ctx.a.user, "--", "test", flag, path])[0] == 0 for flag in ("-r", "-x"))
 
 
+def masks_cover(items):
+    """True when mount option items give an owner-only umask: a umask of at least 077, and no umask, fmask or dmask anywhere that leaves group or other bits."""
+    seen = False
+    for item in items:
+        key, _, val = item.strip().partition("=")
+        key = key.strip().lower()
+        if key in ("umask", "fmask", "dmask"):
+            try:
+                v = int(val.strip(), 8)
+            except ValueError:
+                return False
+            if v & 0o077 != 0o077:
+                return False
+            seen = seen or key == "umask"
+    return seen
+
+
+def live_has_umask(opts):
+    """True when a mount's live options (findmnt) already carry the owner-only umask: the mount was made after wsl.conf got the line."""
+    return masks_cover(re.split(r"[;,]", opts))
+
+
+def _conf_lines(text):
+    return [x.rstrip("\r") for x in text.lstrip("﻿").split("\n")]
+
+
+def _options_items(line):
+    """-> the items of a wsl.conf `options = "a,b"` line, or None when the line is something else (a comment too)."""
+    m = re.match(r"options\s*=\s*(.*)$", line.split("#", 1)[0].strip(), re.I)
+    return [x.strip() for x in m.group(1).strip().strip("\"'").split(",") if x.strip()] if m else None
+
+
+def _section(line):
+    bare = line.split("#", 1)[0].strip()
+    return bare[1:-1].strip().lower() if bare.startswith("[") and bare.endswith("]") else None
+
+
 def wsl_conf_has_umask(text):
-    """True when the [automount] section of a wsl.conf text carries an options line that holds the owner-only umask."""
+    """True when the [automount] section of a wsl.conf text has an options line that gives an owner-only umask."""
     section = None
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].strip()
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip().lower()
-        elif section == "automount" and line.replace(" ", "").lower().startswith("options="):
-            return WINDOWS_MOUNT_OPTIONS in line.replace(" ", "")
+    for line in _conf_lines(text):
+        name = _section(line)
+        if name is not None:
+            section = name
+        elif section == "automount":
+            items = _options_items(line)
+            if items is not None:
+                return masks_cover(items)
     return False
 
 
 def wsl_conf_with_umask(text):
-    """-> (new text, None), or (None, why) when the file already has an [automount] options line a person must merge by hand."""
-    lines, out, section, added = text.splitlines(), [], None, False
-    for line in lines:
-        bare = line.split("#", 1)[0].strip()
-        if bare.startswith("[") and bare.endswith("]"):
+    """-> (new text, None), or (None, why) when the file's [automount] options line sets a mask that leaves others access, which a person must settle."""
+    out, section, added = [], None, False
+    for line in _conf_lines(text):
+        name = _section(line)
+        if name is not None:
             if section == "automount" and not added:
                 out.append('options = "%s"' % WINDOWS_MOUNT_OPTIONS)
                 added = True
-            section = bare[1:-1].strip().lower()
-        elif section == "automount" and bare.replace(" ", "").lower().startswith("options="):
-            return None, "its [automount] section already has an options line (%s)" % bare
+            section = name
+        elif section == "automount":
+            items = _options_items(line)
+            if items is not None:
+                if any(x.split("=")[0].strip().lower() in ("umask", "fmask", "dmask") for x in items):
+                    return None, "its [automount] options line already sets a mask that leaves group or other access (%s)" % ",".join(items)
+                line = 'options = "%s"' % ",".join(items + [WINDOWS_MOUNT_OPTIONS])
+                added = True
         out.append(line)
     if section == "automount" and not added:
         out.append('options = "%s"' % WINDOWS_MOUNT_OPTIONS)
         added = True
     if not added:
+        while out and not out[-1]:
+            out.pop()
         out += ([""] if out else []) + ["[automount]", 'options = "%s"' % WINDOWS_MOUNT_OPTIONS]
+    while out and not out[-1]:
+        out.pop()
     return "\n".join(out) + "\n", None
 
 
-def windows_steps(ctx):
-    """The step that closes the Windows drives to the agent. Nothing on a machine with no Windows mount."""
-    mounts = windows_mounts(ctx)
-    if not mounts:
+def restart_pending(ctx, ask=True):
+    """-> the automounted drives that wsl.conf closes but that were mounted before it did, so they stay open until WSL restarts. ask=True keeps only
+    the drives the agent can really open (root only); the check-only run passes False and lists every drive whose live options lack the umask."""
+    try:
+        with open(os.path.join(ctx.a.etc_dir, "wsl.conf"), encoding="utf-8") as fh:
+            set_up = wsl_conf_has_umask(fh.read())
+    except (OSError, ValueError):
         return []
+    return sorted(m for m, live in windows_mount_options(ctx).items()
+                  if set_up and door_parent(m) is None and not live_has_umask(live) and (not ask or agent_can_open(ctx, m)))
+
+
+def windows_steps(ctx):
+    """The steps that close the Windows drives to the agent. Nothing on a machine with no Windows mount."""
+    allm = windows_mounts(ctx)
+    mounts = [m for m in allm if door_parent(m) is None]
+    doors = sorted({door_parent(m) for m in allm} - {None})
+    steps = []
+    who = ctx.a.user
+
+    def door_cannot_hold():
+        for d in doors:
+            rc, out = ctx.run(["stat", "-f", "-c", "%T", d])
+            if rc == 0 and out.strip() in NO_ACL_FS:
+                return "%s is on a %s filesystem: ACLs cannot be set there, so the agent could read the Windows drive through it" % (d, out.strip())
+        return None
+
+    if doors:
+        steps.append(Step("the agent is denied Docker Desktop's own copy of the Windows drive (%s); WSL recreates that folder at each start, so run this again after one"
+                          % ", ".join(doors), lambda: all(ctx.has_entry(d, who, "") for d in doors),
+                          lambda: [ctx.do(["setfacl", "-m", "u:%s:---" % who, d]) for d in doors], [["setfacl", "-x", "u:" + who, d] for d in doors],
+                          needs=door_cannot_hold))
+    if not mounts:
+        return steps
     conf = os.path.join(ctx.a.etc_dir, "wsl.conf")
-    before = os.path.join(ctx.a.backup_root, "wsl.conf.before-afa-agent")
 
     def read():
         try:
             with open(conf, encoding="utf-8") as fh:
                 return fh.read()
-        except OSError:
+        except FileNotFoundError:
             return ""
+        except (OSError, ValueError) as exc:
+            raise Stop("%s cannot be read as UTF-8 text (%s); fix it by hand, then run this again" % (conf, type(exc).__name__))
 
     def needs():
-        _, why = wsl_conf_with_umask(read())
-        return ("%s cannot be changed here: %s; add %s to its options by hand (a person's choice), then run this again" % (conf, why, WINDOWS_MOUNT_OPTIONS)) if why and not wsl_conf_has_umask(read()) else None
+        text = read()
+        _, why = wsl_conf_with_umask(text)
+        return ("%s cannot be changed here: %s; set it to include %s by hand (a person's choice), then run this again" % (conf, why, WINDOWS_MOUNT_OPTIONS)) if why and not wsl_conf_has_umask(text) else None
 
     def do():
-        ctx.run(["rm", "-f", before, before + ".absent"])
+        bk = ctx.bk
+        if not bk:
+            raise Stop("no backup folder to keep the old %s in" % conf)
+        before, after = os.path.join(bk, "wsl.conf.before"), os.path.join(bk, "wsl.conf.after")
         if os.path.exists(conf):
             ctx.do(["cp", "-a", conf, before])
         else:
@@ -253,11 +361,26 @@ def windows_steps(ctx):
         new, why = wsl_conf_with_umask(read())
         if why:
             raise Stop("%s: %s" % (conf, why))
-        ctx.do(["install", "-m", "0644", "/dev/stdin", conf], new.encode())
+        target = os.path.realpath(conf)   # a link stays a link; the new file is written beside the real one and moved over it, never half-written
+        tmp = target + ".afa-agent-new"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(new)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+        ctx.do(["cp", "-a", target, after])
 
-    undo = [["sh", "-c", 'if [ -f "$1" ]; then cp -a "$1" "$2"; elif [ -f "$1.absent" ]; then rm -f "$2"; fi', "sh", before, conf]]
-    return [Step("the agent cannot read the Windows drive (%s): %s gets the mount option %s, so only the owner reads it; it applies after `wsl --shutdown` from Windows"
-                 % (", ".join(mounts), conf, WINDOWS_MOUNT_OPTIONS), lambda: wsl_conf_has_umask(read()), do, undo, needs=needs)]
+    def undo():
+        if not ctx.bk:
+            return []
+        before, after = os.path.join(ctx.bk, "wsl.conf.before"), os.path.join(ctx.bk, "wsl.conf.after")
+        # puts the old file back only when the file is still exactly what this install wrote; a later edit by the owner is left alone and said so
+        script = ('if [ -f "$1" ] && cmp -s "$3" "$2"; then cp -a "$1" "$2"; elif [ -f "$1.absent" ] && cmp -s "$3" "$2"; then rm -f "$2"; '
+                  'else echo "wsl.conf was changed after this install; left alone: take umask=077 out of its [automount] options by hand"; fi')
+        return [["sh", "-c", script, "sh", before, conf, after]]
+
+    steps.append(Step("the agent cannot read the Windows drive (%s): %s gets the mount option %s, so only the owner reads it; it applies after `wsl --shutdown` from Windows"
+                      % (", ".join(mounts), conf, WINDOWS_MOUNT_OPTIONS), lambda: wsl_conf_has_umask(read()), do, undo, needs=needs))
+    return steps
 
 
 def never_ok(ctx, path):
@@ -528,22 +651,19 @@ def read_token(src):
 
 
 def windows_proof(ctx):
-    """-> (passed, total, problems) for the Windows drives, taken as the agent. A drive that wsl.conf already closes but WSL has not yet remounted passes, and
-    is remembered in ctx.restart_needed so the end of the run says so."""
+    """-> (passed, total, problems) for the Windows drives, taken as the agent. A drive that wsl.conf closes but that was mounted before the line was added
+    passes while WSL has not restarted (restart_pending says which); a drive that is open although its live options carry the umask, or that no line of
+    wsl.conf covers (Docker Desktop's own copy, an fstab mount), is a problem."""
     ok, n, probs = 0, 0, []
-    try:
-        with open(os.path.join(ctx.a.etc_dir, "wsl.conf"), encoding="utf-8") as fh:
-            set_up = wsl_conf_has_umask(fh.read())
-    except OSError:
-        set_up = False
-    for mount in windows_mounts(ctx):
+    pending = set(restart_pending(ctx))
+    for mount, live in sorted(windows_mount_options(ctx).items()):
         n += 1
         if not agent_can_open(ctx, mount):
             ok += 1
-        elif set_up:
+        elif mount in pending:
             ok += 1
-            if mount not in ctx.restart_needed:
-                ctx.restart_needed.append(mount)
+        elif live_has_umask(live):
+            probs.append("the agent can read the Windows drive %s although it is mounted owner-only (an fstab entry or another mask is opening it)" % mount)
         else:
             probs.append("the agent can read the Windows drive %s (and all of the owner's Windows home)" % mount)
     return ok, n, probs
@@ -605,9 +725,9 @@ def proof(ctx):
     return ok, n, probs
 
 
-def restart_lines(ctx):
-    return ["WSL RESTART NEEDED: the agent can still read %s (all of the owner's Windows home) until WSL restarts; close every lane, run `wsl --shutdown` in "
-            "Windows, open WSL again, then run this script once more to prove it" % m for m in ctx.restart_needed]
+def restart_lines(ctx, ask=True):
+    return ["WSL RESTART NEEDED: the agent %s read %s (all of the owner's Windows home) until WSL restarts; close every lane, run `wsl --shutdown` in "
+            "Windows, open WSL again, then run this script once more to prove it" % ("can still" if ask else "may still", m) for m in restart_pending(ctx, ask)]
 
 
 def facts(ctx, steps):
@@ -658,7 +778,7 @@ def write_undo(bk, ctx, steps, state):
         if s.kind == "deny" and not all_grants:
             lines.append("# kept: %s (the grants it guards are not undone by this run)" % s.name)
             continue
-        for argv in s.undo:
+        for argv in (s.undo() if callable(s.undo) else s.undo):
             if argv[0] in ("groupdel",) and not state["made_group"]:
                 continue
             if argv[0] == "userdel" and not state["made_user"]:
@@ -710,6 +830,7 @@ def say(text):
 
 def apply(ctx, steps, state):
     bk = write_backup(ctx, steps)
+    ctx.bk = bk
     say("backup and undo.sh: %s" % bk)
     ran = []   # only what this run did: an undo never removes what an earlier run installed
     undo = write_undo(bk, ctx, ran, state)
@@ -785,6 +906,8 @@ def main(argv=None, runner=None, geteuid=os.geteuid, which=shutil.which):
                 say("AGENT ACCOUNT problem: %s" % "; ".join(problems))
                 return 1
             say("AGENT ACCOUNT %s" % verdict)
+            for line in restart_lines(ctx, ask=False):
+                say(line)
             return 0
         if geteuid() != 0:
             raise Stop("--apply needs root (run it with sudo)")
