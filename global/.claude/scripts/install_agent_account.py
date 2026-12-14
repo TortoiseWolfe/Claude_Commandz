@@ -942,6 +942,8 @@ def write_undo(bk, ctx, steps, state):
         lines.append("if getent passwd %s >/dev/null; then usermod -L %s 2>/dev/null; loginctl disable-linger %s 2>/dev/null; fi" % (q(who), q(who), q(who)))
     lines.append("if getent passwd %s >/dev/null; then for _ in 1 2 3 4 5 6 7 8 9 10; do loginctl terminate-user %s 2>/dev/null; pkill -KILL -u %s 2>/dev/null; "
                  "pgrep -u %s >/dev/null 2>&1 || break; sleep 1; done; fi" % (q(who), q(who), q(who), q(who)))
+    # Still running after all that: restoring now could race it, so stop here; nothing has been changed yet.
+    lines.append("if getent passwd %s >/dev/null && pgrep -u %s >/dev/null 2>&1; then echo 'a process of %s is still running; stop it, then run this again'; exit 1; fi" % (q(who), q(who), who))
     # Fail closed: a deny is taken away only when every grant is taken away in the same undo. A re-run that fails after the first run's grants are
     # in place must not leave the agent with those grants and no denies.
     all_grants = sum(1 for s in steps if s.kind == "grant") == 3
