@@ -4049,10 +4049,21 @@ class HubItemC14Dec(Base):
                     "tee x.sh <<'EOF'\ncat " + self.SET + "\nEOF\nEOF\nmake",
                     "cat >> n.md <<'EOF'\nview " + self.SET + " more",
                     "cat >> n.md <<'EOF'\nview " + self.SET + " more\n EOF\nmake",
+                    # fourth review: a tag word that goes on past its quote, a backslash continuation that makes the "body" the command's own words, a shell comment or an open
+                    # quote on the feeding line that the shell does not read as a heredoc, and gh forms that can run things
+                    "tee x.sh <<'EOF'x\ncat " + self.SET + "\nEOFx",
+                    "cat >> n.md <<'EOF' \\\ncat " + self.SET + "\nEOF",
+                    "cat >> n.md # <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "gh api graphql --input - <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "gh alias set go --shell <<'EOF'\ncat " + self.SET + "\nEOF",
+                    "gh pr create --body-file - <<'EOF'\ncat " + self.SET + "\nEOF",
                     "cat >> n.md <<'EOF'\nview " + self.SET + " more\nEOF\nmake",
                     # an unquoted body is expanded by the shell, so it is not text: kept as before
                     "cat >> hub-pending.md <<EOF\n" + self.PROSE + "\nEOF"):
             self.blocked(cmd, "B")
+        # an open quote on the feeding line: another rule may refuse it first, but it is refused whichever rule reads it
+        self.blocked("cat \"x <<'EOF'\n\"; cat " + self.SET + "; echo \"\nEOF")
+        self.blocked("cat 'x <<'EOF'\n'; cat " + self.SET + "; echo '\nEOF")
 
     def test_the_command_line_that_feeds_a_heredoc_is_still_read(self):
         self.blocked("cat " + self.SET + " <<'EOF'\nx\nEOF", "B")

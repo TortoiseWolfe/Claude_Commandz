@@ -7587,7 +7587,11 @@ def _without_data_heredoc_bodies(cmd):
         # last, so a bare `make` after a tag named `make` was hidden from it); the tag is quoted, because an unquoted body is expanded and can run; every line outside a
         # body is either a lone cat, tee or gh feeding line or a plain inert command, so nothing in the command can run or read back what was stored. Anything else,
         # a here-string, an unterminated body or a second command on a feeding line reads the whole text, as before.
-        quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")"
+        # Fourth review: the tag word ends right at its closing quote (`<<'EOF'x` is the word EOFx); a feeding line holds only plain words and `>` or `>>`, never a quote,
+        # `#`, backslash (a continuation joins the next line, so a "body" would be commands), `$` or backtick, which are the ways a line can differ between this walk and the
+        # shell; and gh is limited to the issue forms that only post text (gh alias, gh api and gh extension can run things, gh pr create can run a git hook).
+        quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")(?=[ \t]|$)"
+        feeder = r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))(?:[ \t]+(?:>>?[ \t]*)?[\w./~=:,@%+\-]+)*[ \t]*"
         inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
         lines = cmd.split("\n")
         kept = []
@@ -7597,7 +7601,7 @@ def _without_data_heredoc_bodies(cmd):
             if "<<" in line:
                 decls = re.findall(quoted, line)
                 rest = re.sub(quoted, " ", line)
-                if not decls or "<<" in rest or not re.fullmatch(r"[ \t]*(?:cat|tee|gh)\b[^;&|`$()\n]*", rest):
+                if not decls or "<<" in rest or not re.fullmatch(feeder, rest):
                     return cmd
                 kept.append(line)
                 for dash, t1, t2 in decls:
