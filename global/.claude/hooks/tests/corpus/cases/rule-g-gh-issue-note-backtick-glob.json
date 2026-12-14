@@ -1,0 +1,13 @@
+{
+ "id": "rule-g-gh-issue-note-backtick-glob",
+ "source": "rule-g lane, 13 Dec 2026 (hub refusal of a gh issue create whose --body is a quoted heredoc note of prose about a script; every word here is made up in the same shape)",
+ "tool": "Bash",
+ "tool_input": {
+  "command": "cd ~/repos; gh issue create -R example-org/example-repo --title \"widget.sh --update fails when nothing matches\" --body \"$(cat <<'EOF'\n`widget.sh --update <name>` prunes old copies, which fails when the folder is empty: the pipeline reads `notes-old*.md` and `ls` exits 2 with nothing to list, so a failed command under `pipefail` stops the run (see `widget.md` and `notes-old*.md`).\nEOF\n)\" 2>&1 | tail -1"
+ },
+ "cwd": "__HOME__/repos",
+ "guard": "secret-guard",
+ "expect": "allow",
+ "why": "A gh issue create posts its quoted heredoc note and runs nothing in it. A backtick span that starts a line was read as a command word built at run time (a glob option may be set), and the glob word notes-old*.md in the same note then counted as reaching the mail token's folder, so rule G refused. When nothing in the call can start the note (only cd, gh, tail), its words are not read for the glob check.",
+ "issue": null
+}
