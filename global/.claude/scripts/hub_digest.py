@@ -227,6 +227,47 @@ def _run(cmd, timeout=40, cwd=None):
         return ""
 
 
+TIDY_CACHE_MAX_AGE_S = 7200   # a cached tidy-report is reused for two hours
+TIDY_REFRESH_TIMEOUT_S = 900  # tidy-report.sh reads gigabytes (399 s or more); the digest's own 30 s timeout used to kill it every 15 minutes
+TIDY_MARKER_STALE_S = 700     # a running-marker younger than this means a refresh is already going
+# Run in a detached shell: write to a temp file, move it over the cache only when the script exits 0, then drop the running marker.
+_TIDY_REFRESH_SH = ('tmp="$2.tmp.$$"; if timeout %d bash "$1" > "$tmp" 2>/dev/null; then mv -f "$tmp" "$2"; '
+                    'else rm -f "$tmp"; fi; rm -f "$3"' % TIDY_REFRESH_TIMEOUT_S)
+
+
+def tidy_cached(script=None, cache=None, now=None, spawn=subprocess.Popen):
+    """The tidy-report text without waiting for the script. Fresh cache: use it. Stale or missing: return the old text (or "")
+    and start ONE detached refresh, which writes the cache only when the script exits 0. Every fault returns what is cached."""
+    script = Path(script) if script else HOME / "repos/hub/scripts/tidy-report.sh"
+    cache = Path(cache) if cache else HOME / ".claude/state/tidy-report-cache.txt"
+    marker = cache.with_name(cache.name + ".running")
+    now = time.time() if now is None else now
+    text, age = "", None
+    try:
+        text = cache.read_text(errors="replace")
+        age = now - cache.stat().st_mtime
+    except OSError:
+        pass
+    if age is not None and age < TIDY_CACHE_MAX_AGE_S:
+        return text
+    try:
+        if now - marker.stat().st_mtime < TIDY_MARKER_STALE_S:
+            return text
+    except OSError:
+        pass
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("")
+        spawn(idle_cmd(["bash", "-c", _TIDY_REFRESH_SH, "sh", str(script), str(cache), str(marker)]),
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+    return text
+
+
 def dispatcher_open_questions(dispatcher=None):
     """Read the authoritative queue; return an error separately so a failed read is never shown as an empty queue."""
     dispatcher = dispatcher or Path(__file__).with_name("openclaw_dispatch.py")
@@ -2042,8 +2083,7 @@ def main(argv=None):
     except OSError:
         inbox = ""
     git_log = _run(["git", "-C", a.git_repo, "log", "-10", "--format=%h %ad %s", "--date=" + GIT_DATE])
-    tidy = Path(a.tidy_file).read_text() if a.tidy_file else _run(
-        ["bash", str(HOME / "repos/hub/scripts/tidy-report.sh")], timeout=30)
+    tidy = Path(a.tidy_file).read_text() if a.tidy_file else tidy_cached()
     budget = budget_line(a.budget_file, now.timestamp())
     budget = with_calibration(budget, a.calibration_file, now.timestamp())
     open_questions_error = None

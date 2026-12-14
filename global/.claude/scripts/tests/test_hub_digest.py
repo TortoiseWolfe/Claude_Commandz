@@ -2363,5 +2363,76 @@ class JobsForTheHubTests(unittest.TestCase):
         self.assertFalse(any(t.startswith("Jobs for the hub") for t, _ in none))
 
 
+class TidyCacheTests(unittest.TestCase):
+    """tidy_cached: a fresh cache is used as is; a stale one is returned while ONE detached refresh runs. Made-up script and text."""
+
+    def setUp(self):
+        self.d = Path(fresh_dir(self))
+        self.cache = self.d / "tidy-cache.txt"
+        self.marker = self.d / "tidy-cache.txt.running"
+        self.script = self.d / "fake-tidy.sh"
+        self.script.write_text("printf '## Worktrees to move or remove\\n- one\\n'\n")
+        self.calls = []
+
+    def spawn(self, argv, **kw):
+        self.calls.append((argv, kw))
+
+    def test_fresh_cache_is_used_and_nothing_starts(self):
+        self.cache.write_text("fresh text")
+        now = self.cache.stat().st_mtime + 60
+        self.assertEqual(hd.tidy_cached(self.script, self.cache, now, self.spawn), "fresh text")
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.marker.exists())
+
+    def test_stale_cache_returns_old_text_and_starts_one_detached_refresh(self):
+        self.cache.write_text("old text")
+        now = self.cache.stat().st_mtime + hd.TIDY_CACHE_MAX_AGE_S + 1
+        self.assertEqual(hd.tidy_cached(self.script, self.cache, now, self.spawn), "old text")
+        self.assertEqual(len(self.calls), 1)
+        argv, kw = self.calls[0]
+        self.assertTrue(kw["start_new_session"])
+        self.assertEqual(kw["stdout"], subprocess.DEVNULL)
+        self.assertEqual(argv[-3:], [str(self.script), str(self.cache), str(self.marker)])
+        self.assertTrue(self.marker.exists())
+
+    def test_a_young_running_marker_blocks_a_second_refresh(self):
+        self.cache.write_text("old text")
+        self.marker.write_text("")
+        now = self.marker.stat().st_mtime + hd.TIDY_MARKER_STALE_S - 5
+        os.utime(self.cache, (now - 99999, now - 99999))
+        self.assertEqual(hd.tidy_cached(self.script, self.cache, now, self.spawn), "old text")
+        self.assertEqual(self.calls, [])
+
+    def test_an_old_running_marker_does_not_block(self):
+        self.marker.write_text("")
+        now = self.marker.stat().st_mtime + hd.TIDY_MARKER_STALE_S + 5
+        self.assertEqual(hd.tidy_cached(self.script, self.cache, now, self.spawn), "")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_failed_start_clears_the_marker_and_returns_the_cache(self):
+        def boom(argv, **kw):
+            raise OSError("no fork")
+        self.cache.write_text("old text")
+        now = self.cache.stat().st_mtime + hd.TIDY_CACHE_MAX_AGE_S + 1
+        self.assertEqual(hd.tidy_cached(self.script, self.cache, now, boom), "old text")
+        self.assertFalse(self.marker.exists())
+
+    def test_the_refresh_writes_the_cache_only_on_exit_zero(self):
+        # Run the real detached command line to completion, waiting for it here.
+        for body, expect in (("printf 'made up line\\n'\n", "made up line\n"), ("printf 'half'\nexit 1\n", None)):
+            self.script.write_text(body)
+            if self.cache.exists():
+                self.cache.unlink()
+            procs = []
+            hd.tidy_cached(self.script, self.cache, 1e12, lambda argv, **kw: procs.append(subprocess.Popen(argv)))
+            procs[0].wait(timeout=60)
+            if expect is None:
+                self.assertFalse(self.cache.exists())
+            else:
+                self.assertEqual(self.cache.read_text(), expect)
+            self.assertFalse(self.marker.exists())
+            self.assertEqual([p.name for p in self.d.iterdir() if ".tmp." in p.name], [])
+
+
 if __name__ == "__main__":
     unittest.main()
