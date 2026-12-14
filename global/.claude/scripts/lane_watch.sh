@@ -353,7 +353,8 @@ recycle_due() {
   printf '%s\n' "$pane" | dialog_waiting && return 1
   c=$("$lane_sh" --ctx "$l" 2>/dev/null)
   # Count the readings that came back as exactly a question mark (ctx_unknown_check names the lane); a number or n/a ends the run.
-  # In files, because this runs in a pipeline's subshell. Writes nothing to standard output.
+  # In files, so the count survives between polls. Writes nothing to standard output. The pane comes in as a here-string, not a pipeline:
+  # a pipeline's writer prints "printf: write error: Broken pipe" into the log when timeout kills the reader first and SIGPIPE is ignored.
   if [ "$c" = "?" ]; then
     n=$(cat "$recycle_dir/.ctxunknown-$l" 2>/dev/null) || n=0
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
@@ -1210,7 +1211,7 @@ green_pr_check() {
 recycle_pass() {
   local l=$1 pane=$2 quiet=${3:-}
   [ "$(recycle_tried_age "$l")" -ge "$recycle_retry" ] || return 1
-  printf '%s\n' "$pane" | recycle_due "$l" || return 1
+  recycle_due "$l" <<<"$pane" || return 1
   recycle_thrash "$l" "$quiet" && return 0   # a lane recycled again and again is named to the hub instead
   date +%s > "$recycle_dir/.recycle-$l.tried"
   setsid nohup timeout 1500 "$lane_sh" --recycle "$l" >>"$recycle_dir/recycle.out" 2>&1 </dev/null 3>&- 4<&- &
