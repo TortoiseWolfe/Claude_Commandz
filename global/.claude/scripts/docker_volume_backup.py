@@ -6,7 +6,7 @@ volume-backup schedule was empty and no copy existed anywhere. This script is th
 restarts Docker Desktop, and can be run by hand before any other restart.
 
     docker_volume_backup.py [--dest DIR] [--docker docker|docker.exe] [--image IMAGE] [--keep N] [--budget SECONDS]
-                            [--skip REGEX] [--windows-paths] [--dry-run]
+                            [--skip REGEX] [--windows-paths] [--dry-run] [--names-file FILE] [--verify]
 
 What it does:
 - Lists volumes with `docker volume ls`. Anonymous volumes (a 64-character hex name) and cache volumes are skipped (DEFAULT_SKIP: node_modules,
@@ -15,6 +15,10 @@ What it does:
   an image that is already on the machine (the first of --image, alpine, busybox that `docker image inspect` finds), so it never pulls.
 - Each container gets a memory and CPU cap and a timeout, and the whole run has a time budget, so a restart is never held up for long.
 - Nothing is deleted, pruned, stopped or moved except this script's own older backup sets: only the newest --keep sets (default 3) stay.
+- --names-file FILE copies EXACTLY the volumes named in FILE (one name per line, blank lines and # lines ignored), anonymous 64-hex names
+  included, and skips the anonymous/cache filter (the caller chose the list). A name that is not a volume any more is reported as
+  "not present" and is not a failure. In this mode old sets are never pruned (it is a one-off copy someone will check before removing).
+- --verify runs `gzip -t` on each finished tarball; a tarball that fails the test counts as a failed copy and is deleted.
 - A live database volume is copied while its server runs, so the copy is crash-consistent (what the database would see after a power cut),
   not a clean dump.
 
@@ -129,6 +133,8 @@ def main(argv=None, runner=run, now=time.time, out=sys.stdout):
     ap.add_argument("--skip", default=DEFAULT_SKIP)
     ap.add_argument("--windows-paths", action="store_true", help="pass the backup folder to docker.exe as a Windows path")
     ap.add_argument("--dry-run", action="store_true", help="list what would be copied; copy nothing")
+    ap.add_argument("--names-file", default="", help="copy exactly the volumes named in this file (one per line), whatever their names")
+    ap.add_argument("--verify", action="store_true", help="test each finished tarball with gzip -t")
     try:
         a = ap.parse_args(argv)
         re.compile(a.skip)
@@ -140,9 +146,26 @@ def main(argv=None, runner=run, now=time.time, out=sys.stdout):
     if err:
         print("docker_volume_backup: skipped, %s; nothing to read, nothing changed" % err, file=out)
         return 0
-    keep, skipped = wanted_volumes(names, a.skip)
+    missing = []
+    if a.names_file:
+        try:
+            with open(a.names_file) as f:
+                listed = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+        except OSError as e:
+            print("docker_volume_backup: bad arguments (cannot read --names-file: %s)" % e.strerror, file=out)
+            return 2
+        have = set(names)
+        listed = list(dict.fromkeys(listed))
+        keep = [n for n in listed if n in have]
+        missing = [n for n in listed if n not in have]
+        skipped = [n for n in names if n not in set(keep)]
+        for n in missing:
+            print("not present: " + n, file=out)
+    else:
+        keep, skipped = wanted_volumes(names, a.skip)
     if not keep:
-        print("docker_volume_backup: nothing to back up (%d volumes, %d anonymous or cache, all skipped)" % (len(names), len(skipped)), file=out)
+        print("docker_volume_backup: nothing to back up (%d volumes, %d anonymous or cache, all skipped%s)" % (
+            len(names), len(skipped), ", %d named in --names-file not present" % len(missing) if a.names_file else ""), file=out)
         return 0
     if a.dry_run:
         for n in keep:
@@ -170,10 +193,19 @@ def main(argv=None, runner=run, now=time.time, out=sys.stdout):
             failed.append((n, "time budget used up"))
             continue
         ok, detail = backup_one(a.docker, image, n, set_dir, a.windows_paths, runner, timeout=int(min(PER_VOLUME_S, left)))
+        if ok and a.verify:
+            tgz = os.path.join(set_dir, n + ".tgz")
+            rc, _ = runner(["gzip", "-t", tgz], 600)
+            if rc != 0:
+                ok, detail = False, "gzip -t failed"
+                try:
+                    os.remove(tgz)
+                except OSError:
+                    pass
         (done if ok else failed).append((n, detail))
         print("%s %s: %s" % ("copied" if ok else "FAILED", n, detail), file=out)
 
-    gone = prune_old_sets(a.dest, a.keep) if not failed else []
+    gone = prune_old_sets(a.dest, a.keep) if not failed and not a.names_file else []
     if failed:
         print("docker_volume_backup: FAILED, %d copied, %d not copied (%s) in %s" % (len(done), len(failed), ", ".join(n for n, _ in failed), set_dir), file=out)
         return 1
