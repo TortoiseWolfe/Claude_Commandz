@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import install_agent_account as iaa  # noqa: E402
@@ -33,6 +34,7 @@ class FakeSystem:
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
+        self.podman_owner = 0   # the exit code of `podman info` run for the owner in a throwaway home (the check-only look at rootless podman)
         self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
         self.winmounts = []  # where `findmnt -t 9p,drvfs` says a whole Windows drive is mounted
         self.noise_mounts = ["/Docker/host rw,aname=drvfs;path=C:\\x5cProgram\\x20Files\\x5cDocker;uid=1000", "/usr/lib/wsl/drivers ro,aname=drivers;fmask=222;dmask=222"]
@@ -69,6 +71,10 @@ class FakeSystem:
             return 0, ""
         if c == "usermod":
             return 0, ""
+        if c == "timeout" and argv[2] == "getfacl":   # the bounded scan of the owner's ~/repos: the same answer as the bare getfacl
+            return self(argv[2:], data)
+        if c == "timeout" or (c == "runuser" and "timeout" in argv[:6] and "podman" in argv):   # podman_problem's throwaway-home look; never a change
+            return self.podman_owner, ""
         if c == "findmnt":
             rows = ["%s rw,noatime,aname=drvfs;path=C:\\x5c;uid=1000;gid=1000" % m for m in self.winmounts]
             return 0, "".join(r + "\n" for r in rows + self.noise_mounts)
@@ -78,7 +84,11 @@ class FakeSystem:
         if c == "setfacl":
             return self.setfacl(argv[1:])
         if c == "getfacl":
-            return (0, "\n".join(self.acls[argv[-1]]) + "\n") if argv[-1] in self.acls else (1, "")
+            if argv[-1] in self.acls:
+                head = "# file: %s\n" % argv[-1] if "-P" in argv else ""   # the real getfacl names the file; a snapshot is read back by that line
+                return 0, head + "\n".join(self.acls[argv[-1]]) + "\n"
+            # a path with no entry of ours: the real getfacl still answers (base entries only) when "-p -P" is given; a bare lookup stays a failure
+            return (0, "# file: %s\nuser::rwx\n" % argv[-1]) if "-P" in argv else (1, "")
         if c == "install":
             return self.install(argv[1:], data)
         if c == "ln":
@@ -156,8 +166,8 @@ class FakeSystem:
         return 0, ""
 
     def mutating(self):
-        read = ("getent", "id", "getfacl", "grep", "stat", "find", "findmnt")
-        return [c for c in self.log if c[0] not in read]
+        read = ("getent", "id", "getfacl", "grep", "stat", "find", "findmnt", "timeout")
+        return [c for c in self.log if c[0] not in read and c[-2:] != ["--log-level=error", "info"]]   # that last pair is a read: podman info in a throwaway home
 
 
 class Base(unittest.TestCase):
@@ -338,6 +348,7 @@ class Apply(Base):
         # security review of 224: the old install granted rwX recursively with a default; taking repos off the list leaves those entries behind
         repos = os.path.join(self.home, "repos")
         self.sys.acls[repos] = ["user::rwx", "user:afa-agent:rwx", "default:user:afa-agent:rwx", "default:user::rwx"]
+        self.sys.users["afa-agent"] = self.agent_home   # an upgrade: the account is already there (a fresh run has nothing to strip and skips the scan)
         rc, lines = self.apply()
         self.assertEqual(rc, 0, "\n".join(lines))
         strips = [c for c in self.sys.log if c[0] == "setfacl" and "-x" in c and c[-1] == repos]
@@ -531,6 +542,14 @@ class Apply(Base):
         self.assertIn("FAILED useradd", lines[-1])
         self.assertNotIn("setfacl", [c[0] for c in self.sys.log])
 
+    def test_a_getfacl_that_fails_before_an_acl_step_stops_the_install(self):
+        self.allow_proof(True)
+        self.sys.fail = ["getfacl", "-p", "-P"]
+        rc, lines = self.main("--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("could not record the ACLs", lines[-1])
+        self.assertNotIn("setfacl", [c[0] for c in self.sys.log])
+
     def test_undo_sh_is_root_only_and_reverses_what_was_made(self):
         self.apply()
         bk = os.path.join(self.tmp, "bk")
@@ -543,6 +562,47 @@ class Apply(Base):
             self.assertIn(want, text)
         self.assertLess(text.index("userdel"), text.index("groupdel"))
         self.assertTrue(os.path.exists(os.path.join(bk, d, "acl-before.txt")))
+
+    def test_undo_puts_the_saved_acls_back_whole(self):
+        """Taking the agent's entries away leaves the mask (a 755 folder reads 775) and default ACL base lines; so every ACL step saves what it will touch
+        first and undo.sh restores it."""
+        self.apply()
+        bk = os.path.join(self.tmp, "bk")
+        (d,) = os.listdir(bk)
+        text = open(os.path.join(bk, d, "undo.sh")).read()
+        saved = sorted(f for f in os.listdir(os.path.join(bk, d)) if f.startswith("acl-step-"))
+        self.assertEqual(len(saved), 5, saved)   # walk, read-write, read-only, the denies, the other denies
+        for f in saved:
+            self.assertIn("setfacl --restore=%s" % shlex.quote(os.path.join(bk, d, f)), text)
+            self.assertEqual(os.stat(os.path.join(bk, d, f)).st_mode & 0o777, 0o600)
+        self.assertIn(self.home, open(os.path.join(bk, d, saved[0])).read())
+        # the restore comes after the named entries are taken away, and before the account goes
+        # (undo runs the steps last to first, so each step's own removal precedes its own restore: compare the last of each)
+        self.assertLess(text.rindex("setfacl -x u:afa-agent"), text.rindex("setfacl --restore"))
+        if "userdel" in text:
+            self.assertLess(text.rindex("setfacl --restore"), text.index("userdel"))
+
+    def test_undo_never_restores_through_a_link_the_agent_left(self):
+        """undo.sh runs as root and restores by path name inside a folder the agent can write: a stanza whose path is now a link, or sits under one, is dropped."""
+        import subprocess, sys
+        root = os.path.join(self.tmp, "lanes")
+        os.makedirs(os.path.join(root, "real"))
+        os.makedirs(os.path.join(self.tmp, "elsewhere"))
+        open(os.path.join(root, "real", "f"), "w").close()
+        os.symlink(os.path.join(self.tmp, "elsewhere"), os.path.join(root, "swapped"))   # was a folder when the snapshot was taken
+        os.symlink(os.path.join(self.tmp, "elsewhere"), os.path.join(root, "real", "ln"))
+        os.link(os.path.join(root, "real", "f"), os.path.join(root, "real", "hard"))   # a second name for one file: could be linked in from elsewhere
+        paths = [root, os.path.join(root, "real"), os.path.join(root, "swapped"),
+                 os.path.join(root, "swapped", "x"), os.path.join(root, "real", "ln"), os.path.join(root, "gone"),
+                 os.path.join(root, "real", "f"), os.path.join(root, "real", "hard"), os.path.join(root, "real\\134x")]
+        snap = os.path.join(self.tmp, "snap.txt")
+        with open(snap, "w") as fh:
+            fh.write("".join("# file: %s\n# owner: owner\nuser::rwx\n\n" % p for p in paths))
+        out = snap + ".safe"
+        subprocess.run([sys.executable, "-I", "-c", iaa.SAFE_RESTORE_PY, snap, out, root], check=True)
+        kept = [l[len("# file: "):] for l in open(out).read().splitlines() if l.startswith("# file: ")]
+        self.assertEqual(kept, [root, os.path.join(root, "real")])   # not the links, the hard-linked files, the escaped name or the missing path
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
 
     def test_undo_keeps_a_group_and_user_it_did_not_make(self):
         self.sys.groups["afa-work"] = []
@@ -766,23 +826,129 @@ class Containers(Base):
 
     def test_the_proof_runs_the_system_podman_as_the_agent_never_the_agents_own_file(self):
         self.run_apply()
-        self.assertIn(["runuser", "-u", "afa-agent", "--", "podman", "info"], self.sys.log)
+        proofs = [c for c in self.sys.log if c[:4] == ["runuser", "-u", "afa-agent", "--"] and c[4:6] == ["sh", "-c"]]
+        self.assertEqual(len(proofs), 1)
+        self.assertTrue(proofs[0][6].endswith("exec podman --log-level=error info"), proofs[0][6])
+        self.assertIn(iaa.PODMAN_RUN_SH, proofs[0][6])   # the runtime folder is the shim's own, so a login of the agent cannot change the answer
         self.assertFalse([c for c in self.sys.log if c[:5] == ["runuser", "-u", "afa-agent", "--", self.shim()]])
 
     def test_podman_that_does_not_answer_fails_and_names_why(self):
-        self.sys.fail = ["runuser", "-u", "afa-agent", "--", "podman", "info"]
+        self.sys.fail = ["runuser", "-u", "afa-agent", "--", "sh", "-c"]
         rc, lines = self.run_apply()
         self.assertEqual(rc, 1)
-        self.assertIn("podman does not answer", lines[-1])
+        self.assertIn("podman does not answer as afa-agent", lines[-1])
 
-    def test_a_command_the_agent_rewrote_after_the_install_fails_the_proof(self):
+    def test_a_changed_command_and_a_podman_that_will_not_start_are_told_apart(self):
+        # the agent rewrites its own docker command between the install and the proof: the proof names that, not podman
         self.allow_proof()
+        shim = self.shim()
+
+        def runner(argv, data=None):
+            result = self.sys(argv, data)
+            if argv[0] == "install" and argv[-1] == shim:   # the install has just written it; the agent edits it before the proof reads it
+                with open(shim, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\necho changed\n")
+            return result
+        runner.log = self.sys.log
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main([a for a in self.argv("--apply") if a != "--no-docker"], runner=runner, geteuid=lambda: 0, which=lambda tool: "/usr/bin/" + tool)
+        last = buf.getvalue().splitlines()[-1]
+        self.assertEqual(rc, 1)
+        self.assertIn("is missing or was changed", last)
+        self.assertNotIn("podman does not answer", last)
+
+    def test_the_command_and_the_proof_share_one_runtime_folder_that_is_not_run_user(self):
+        # 14 Dec 2026, found in the test bed: with a login of the agent open, /run/user/<uid> exists as logind's own tmpfs and podman stops on it
+        self.assertIn(iaa.PODMAN_RUN_SH, iaa.DOCKER_SHIM)
+        self.assertNotIn("/run/user", iaa.PODMAN_RUN_SH)
+        self.assertTrue(iaa.PODMAN_RUN_SH.startswith("XDG_RUNTIME_DIR=/tmp/"))
+        self.run_apply()
+        with open(self.shim(), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), iaa.DOCKER_SHIM)
+
+    def test_a_command_from_an_older_install_is_written_again(self):
         os.makedirs(os.path.dirname(self.shim()), exist_ok=True)
         with open(self.shim(), "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\necho changed\n")
+            fh.write("#!/bin/sh\nexec podman \"$@\"\n")
+        argv = [a for a in self.argv() if a != "--no-docker"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(argv, runner=self.sys, which=lambda tool: "/usr/bin/" + tool)
+        self.assertEqual(rc, 0)
+        self.assertRegex(buf.getvalue(), r"podman as afa-agent.*: will be done")
+
+    def test_every_program_the_installer_runs_starts_in_the_root_folder(self):
+        # the agent may not enter the owner's home: a program run as the agent from there stopped podman with "cannot chdir"
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        with mock.patch.object(iaa.subprocess, "run", fake_run):
+            iaa.real_runner(["true"])
+        self.assertEqual(seen.get("cwd"), "/")
+
+
+    # the check-only run looks at rootless podman before anything is changed (the first real install ran past it and failed at the very end)
+    def check(self, euid=1000):
+        argv = [a for a in self.argv() if a != "--no-docker"]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = iaa.main(argv, runner=self.sys, geteuid=lambda: euid, which=lambda tool: "/usr/bin/" + tool)
+        return rc, buf.getvalue().splitlines()
+
+    def test_podman_that_starts_for_the_owner_is_no_problem_and_changes_nothing(self):
+        rc, lines = self.check()
+        self.assertEqual((rc, lines[-1]), (0, "AGENT ACCOUNT ready"))
+        self.assertEqual(self.sys.mutating(), [])
+        looks = [c for c in self.sys.log if c[-2:] == ["--log-level=error", "info"]]
+        self.assertEqual(len(looks), 1)
+        self.assertEqual(looks[0][:2], ["timeout", str(iaa.PODMAN_CHECK_SECONDS)])
+        home = [x for x in looks[0] if x.startswith("HOME=")][0][len("HOME="):]
+        self.assertFalse(os.path.exists(home))   # the throwaway home is gone
+
+    def test_podman_that_fails_for_the_owner_is_named_before_any_change(self):
+        self.sys.podman_owner = 125
+        rc, lines = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("AGENT ACCOUNT problem: rootless podman does not start as %s" % ME, lines[-1])
+        self.assertIn("exit 125", lines[-1])
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_a_podman_that_hangs_is_a_problem_not_a_hang(self):
+        self.sys.podman_owner = 124
+        rc, lines = self.check()
+        self.assertEqual(rc, 1)
+        self.assertIn("gave no answer in %d seconds" % iaa.PODMAN_CHECK_SECONDS, lines[-1])
+
+    def test_apply_stops_before_the_first_change_when_podman_does_not_start(self):
+        self.sys.podman_owner = 1
         rc, lines = self.run_apply()
         self.assertEqual(rc, 1)
-        self.assertIn("was changed", lines[-1])
+        self.assertIn("rootless podman does not start", lines[-1])
+        self.assertEqual(self.sys.mutating(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "bk")))
+
+    def test_the_look_is_asked_once_however_often_the_check_asks(self):
+        self.run_apply()
+        self.assertEqual(len([c for c in self.sys.log if c[-2:] == ["--log-level=error", "info"] and "timeout" in c]), 1)
+
+    def test_as_root_the_look_runs_as_the_owner_in_a_home_the_owner_holds(self):
+        _, _ = self.check(euid=0)
+        looks = [c for c in self.sys.log if c[-2:] == ["--log-level=error", "info"] and "timeout" in c]
+        self.assertEqual(looks[0][:5], ["runuser", "-u", ME, "--", "timeout"])
+
+    def test_the_install_asks_usermod_for_a_range_the_owner_does_not_hold(self):
+        with open(os.path.join(self.tmp, "subuid"), "w") as fh:
+            fh.write("%s:100000:65536\n" % ME)
+        with open(os.path.join(self.tmp, "subgid"), "w") as fh:
+            fh.write("%s:100000:65536\n" % ME)
+        self.run_apply()
+        mods = [c for c in self.sys.log if c[0] == "usermod" and "--add-subuids" in c]
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0][mods[0].index("--add-subuids") + 1], "165536-231071")
+        self.assertEqual(mods[0][mods[0].index("--add-subgids") + 1], "165536-231071")
 
     def test_a_symlinked_local_folder_stops_the_step_before_root_writes(self):
         os.makedirs(self.agent_home, exist_ok=True)
@@ -804,6 +970,35 @@ class Containers(Base):
         before = len([c for c in self.sys.log if c[-1] == self.shim()])
         self.run_apply()
         self.assertEqual(len([c for c in self.sys.log if c[-1] == self.shim()]), before)
+
+
+class SubidRange(unittest.TestCase):
+    """The fallback when useradd did not give the agent a subuid range must never hand back ids the owner already holds."""
+
+    def make(self, uid_lines, gid_lines=None):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "subuid"), "w") as fh:
+            fh.write(uid_lines)
+        with open(os.path.join(d, "subgid"), "w") as fh:
+            fh.write(uid_lines if gid_lines is None else gid_lines)
+        return os.path.join(d, "subuid")
+
+    def test_an_empty_or_missing_file_starts_at_the_usual_100000(self):
+        self.assertEqual(iaa.free_subid_range(self.make("")), 100000)
+        self.assertEqual(iaa.free_subid_range("/nonexistent-folder/subuid"), 100000)
+
+    def test_the_owners_range_is_never_given_again(self):
+        # this machine's file: one line, the owner's, 100000:65536. The old fixed 100000-165535 sat on it.
+        self.assertEqual(iaa.free_subid_range(self.make("owner:100000:65536\n")), 165536)
+
+    def test_a_gap_that_is_big_enough_is_used_and_one_that_is_not_is_skipped(self):
+        text = "a:100000:65536\nb:200000:65536\n"
+        self.assertEqual(iaa.free_subid_range(self.make(text)), 165536 if 165536 + 65536 <= 200000 else 265536)
+        self.assertEqual(iaa.free_subid_range(self.make("a:100000:65536\nb:170000:65536\n")), 235536)
+
+    def test_a_range_used_only_in_the_group_file_counts_too(self):
+        self.assertEqual(iaa.free_subid_range(self.make("", "owner:100000:65536\n")), 165536)
 
 
 class WindowsDrive(Base):
