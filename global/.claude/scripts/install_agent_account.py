@@ -103,7 +103,8 @@ def all_packages(no_docker=False):
 def real_runner(argv, data=None):
     """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line. A program that is not installed is exit 127."""
     try:
-        r = subprocess.run(argv, input=data, capture_output=True, timeout=3600 if argv[:1] == ["setfacl"] else 600)   # setfacl -R walks every repo
+        # no terminal for the child (a program run as the agent must not reach root's tty): its own session, and standard input empty unless data is given
+        r = subprocess.run(argv, input=data if data is not None else b"", capture_output=True, start_new_session=True, timeout=3600 if argv[:1] == ["setfacl"] else 600)   # setfacl -R walks every repo
     except FileNotFoundError:
         return 127, ""
     return r.returncode, r.stdout.decode("utf-8", "replace")
@@ -388,6 +389,7 @@ def build_steps(ctx):
         def containers_set():
             if ctx.run(["grep", "-q", "^%s:" % who, a.subuid_file])[0] != 0:
                 ctx.do(["usermod", "--add-subuids", "100000-165535", "--add-subgids", "100000-165535", who])
+            no_symlink_dirs(shim)   # root writes inside the agent's home, which the agent controls (security review of the push)
             for d in (os.path.join(ah, ".local"), os.path.dirname(shim)):   # one by one: install -d would leave the parent owned by root, and podman keeps its images in ~/.local/share
                 ctx.do(["install", "-d", "-m", "0755", "-o", who, "-g", grp, d])
             ctx.do(["install", "-m", "0755", "-o", who, "-g", grp, "/dev/stdin", shim], DOCKER_SHIM.encode())   # last, so a half-done step is not called done
@@ -448,10 +450,15 @@ def proof(ctx):
     if not ctx.a.no_docker:
         n += 1
         shim = os.path.join(ctx.agent_home(), ".local", "bin", "docker")
-        if as_agent([shim, "info"]) == 0:
+        # The proof never runs a program the agent can rewrite: the shim's text is compared with ours, and the fixed system podman is what runs as the agent.
+        try:
+            shim_ok = not os.path.islink(shim) and open(shim).read() == DOCKER_SHIM
+        except OSError:
+            shim_ok = False
+        if shim_ok and as_agent(["podman", "info"]) == 0:
             ok += 1
         else:
-            probs.append("the agent's docker command (%s info) does not answer; run it as %s to see why" % (shim, who))
+            probs.append("the agent's docker command (%s) is missing, was changed, or podman does not answer; run `podman info` as %s to see why" % (shim, who))
     return ok, n, probs
 
 

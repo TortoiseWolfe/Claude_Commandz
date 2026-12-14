@@ -676,15 +676,33 @@ class Containers(Base):
         self.assertFalse([c for c in flat if "enable-linger" in c or "dockerd" in c])
         self.assertNotIn("docker", self.sys.groups.get("afa-work", []))
 
-    def test_the_proof_asks_the_agents_own_docker_command(self):
+    def test_the_proof_runs_the_system_podman_as_the_agent_never_the_agents_own_file(self):
         self.run_apply()
-        self.assertIn(["runuser", "-u", "afa-agent", "--", self.shim(), "info"], self.sys.log)
+        self.assertIn(["runuser", "-u", "afa-agent", "--", "podman", "info"], self.sys.log)
+        self.assertFalse([c for c in self.sys.log if c[:5] == ["runuser", "-u", "afa-agent", "--", self.shim()]])
 
-    def test_a_docker_command_that_does_not_answer_fails_and_names_why(self):
-        self.sys.fail = ["runuser", "-u", "afa-agent", "--", self.shim(), "info"]
+    def test_podman_that_does_not_answer_fails_and_names_why(self):
+        self.sys.fail = ["runuser", "-u", "afa-agent", "--", "podman", "info"]
         rc, lines = self.run_apply()
         self.assertEqual(rc, 1)
-        self.assertIn("does not answer", lines[-1])
+        self.assertIn("podman does not answer", lines[-1])
+
+    def test_a_command_the_agent_rewrote_after_the_install_fails_the_proof(self):
+        self.allow_proof()
+        os.makedirs(os.path.dirname(self.shim()), exist_ok=True)
+        with open(self.shim(), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho changed\n")
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("was changed", lines[-1])
+
+    def test_a_symlinked_local_folder_stops_the_step_before_root_writes(self):
+        os.makedirs(self.agent_home, exist_ok=True)
+        os.symlink(self.tmp, os.path.join(self.agent_home, ".local"))
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("is a symlink", "\n".join(lines))
+        self.assertEqual([c for c in self.sys.log if c[0] == "install" and c[-1] == self.shim()], [])
 
     def test_undo_takes_the_command_away(self):
         self.run_apply()
