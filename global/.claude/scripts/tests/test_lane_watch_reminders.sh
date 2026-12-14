@@ -98,6 +98,13 @@ remind_case "WAITING ONE (a longer word) on line 1 is still named" yes 90 "WAITI
 remind_case "WAITING ON-DECK (a hyphen joins the word) on line 1 is still named" yes 90 "WAITING ON-DECK pile"
 remind_case "lower-case 'waiting on' on line 1 is not a status word, so the lane is named" yes 90 "waiting on NX-01"
 remind_case "WAITING ON only later on the line does not count" yes 90 "WORKING | WAITING ON NX-01 later"
+# Issue 240 (13 Dec 2026): PARKED at the start of line 1 is a hold with a wake date, so it rests like BLOCKED; look-alikes are still named.
+remind_case "PARKED until a date on line 1 is left alone" no 90 "PARKED until 16 Dec 2026 | waiting for the date"
+remind_case "a bare PARKED on line 1 is left alone" no 90 "PARKED"
+remind_case "PARKEDX (a longer word) on line 1 is still named" yes 90 "PARKEDX until 16 Dec 2026"
+remind_case "PARKED-ISH (a hyphen joins the word) on line 1 is still named" yes 90 "PARKED-ISH until 16 Dec 2026"
+remind_case "lower-case 'parked' on line 1 is still named" yes 90 "parked until 16 Dec 2026"
+remind_case "Hub: PARKED (not at the start) on line 1 is still named" yes 90 "Hub: PARKED until 16 Dec 2026"
 # The job-idle check does not read line 1: a lane that says WAITING ON and has sat idle 45 minutes with a job still running is named once for the job
 # (no idle-remind line), and not again for the same idle stretch.
 mkdir -p "$rl_hand"; rl_reset; rm -f "$rl_dir"/.idleremind-* "$rl_dir"/.jobidle-*; printf '%s' "job" > "$JOB_FILE"
@@ -106,6 +113,10 @@ LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out"
 if grep -q '^idle: rl has been idle [0-9]* min with a background job still running' "$TMP/wj-out" && ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/wj-out"; then echo "ok   WAITING ON with a stuck job: the job-idle line comes, the idle-remind line does not"; else echo "FAIL WAITING ON with a stuck job: $(cat "$TMP/wj-out")"; failures=$((failures + 1)); fi
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out2"
 if ! grep -q '^idle: rl' "$TMP/wj-out2"; then echo "ok   WAITING ON with a stuck job: the same idle stretch is named once, across a re-armed watcher"; else echo "FAIL WAITING ON job named twice: $(cat "$TMP/wj-out2")"; failures=$((failures + 1)); fi
+# Issue 240: the same holds for PARKED: the job-idle check does not read line 1, so a stuck job under a PARKED line is still named once, with no idle reminder.
+rm -f "$rl_dir"/.idleremind-* "$rl_dir"/.jobidle-*; : > "$SEND_LOG"; printf '%s\n' "PARKED until 16 Dec 2026 | waiting for the date" > "$rl_hand/report.md"
+LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out4"
+if grep -q '^idle: rl has been idle [0-9]* min with a background job still running' "$TMP/wj-out4" && ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/wj-out4"; then echo "ok   PARKED with a stuck job: the job-idle line comes, the idle-remind line does not"; else echo "FAIL PARKED with a stuck job: $(cat "$TMP/wj-out4")"; failures=$((failures + 1)); fi
 printf '%s\n' "WORKING (still building)" > "$rl_hand/report.md"; rm -f "$rl_dir"/.idleremind-* "$rl_dir"/.jobidle-*; : > "$SEND_LOG"
 LANE_WATCH_IDLE_REMIND_MIN=20 rl_watch 95 5 "$TMP/wj-out3"
 if grep -q 'background job still running' "$TMP/wj-out3" && ! grep -q 'report line 1 is not QUEUE EMPTY' "$TMP/wj-out3" && [ "$(reminded)" -ge 1 ]; then echo "ok   a WORKING line 1 with a stuck job: the hub gets the job-idle line, the lane gets the idle reminder"; else echo "FAIL WORKING with a stuck job: $(cat "$TMP/wj-out3")"; failures=$((failures + 1)); fi

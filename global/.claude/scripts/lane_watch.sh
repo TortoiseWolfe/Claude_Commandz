@@ -473,6 +473,9 @@ orphan_check() {
 #            (issue 230: stream-push "WAITING ON NX-01" on 26 Nov and album-studio "WAITING ON ear_eval2 part 2" on 27 Nov were named every
 #            20 minutes). Only the idle reminder reads it; job_idle_check looks at the pane and the job, never at line 1, so a stuck job is
 #            still named once. "WAITING UNTIL ...", a bare WAITING, "WAITING ONE" and lowercase "waiting on" stay other.
+#   parked   PARKED at the start (capitals, then a character that is not a letter, digit, underscore or hyphen, or the end): "PARKED until <date> | ...",
+#            a deliberate hold with a wake date (issue 240: a parked lane was reminded three times in an hour). Rests like BLOCKED in line1_rests;
+#            "PARKEDX", lowercase "parked" and "Hub: PARKED" stay other.
 #   done     DONE as the whole first word, unless DONE is followed by BY, UNTIL, TILL, DEADLINE, DUE, BEFORE or ETA (stamp_ahead_check's target
 #            words): that says when the lane WILL be done, so it is other. 6 Nov 2026: two finished lanes wrote DONE and were named, one after
 #            197 minutes, and the hub had to ask each to rewrite the line as QUEUE EMPTY.
@@ -483,6 +486,7 @@ line1_class() {
   case "$first" in "BLOCKED"*) echo blocked; return 0 ;; esac
   [[ $first =~ ^STEP-FOR-JONATHAN([^A-Za-z0-9_-]|$) ]] && { echo step; return 0; }
   [[ $first =~ ^WAITING\ ON([^A-Za-z0-9_-]|$) ]] && { echo waiting; return 0; }
+  [[ $first =~ ^PARKED([^A-Za-z0-9_-]|$) ]] && { echo parked; return 0; }
   if [[ $first =~ ^([A-Z]+(-[A-Z]+)*)([^A-Za-z0-9_-]|$) ]]; then
     w=${BASH_REMATCH[1]}
     case "-$w-" in *-HUB-*|*-JONATHAN-*) echo waiting; return 0 ;; esac
@@ -1069,10 +1073,11 @@ memhold_check() {
 # no spinner, no recycle under way, and a "· done H:MM" line that old. The mark .idleremind-<lane> holds "<done epoch> <last named epoch>",
 # so a re-armed watcher keeps the spacing and a new turn (new done time) starts a new stretch. LANE_WATCH_IDLE_REMIND_MIN=0 turns it off.
 #
-# line1_rests <report line 1>: true when the line says the lane has nothing to start, so the idle reminder leaves it alone. Five kinds:
+# line1_rests <report line 1>: true when the line says the lane has nothing to start, so the idle reminder leaves it alone. Six kinds:
 #   QUEUE EMPTY or BLOCKED at the start (the standing rule's two endings);
 #   EMPTY <time> | ..., what the lane prompts have always asked for as the end-of-queue line (6 Nov: six lanes wrote it and were named every 20 min);
 #   WAITING ON at the start (the lane names what it waits on, issue 230), treated like BLOCKED;
+#   PARKED at the start (a hold with a wake date, issue 240), treated like BLOCKED;
 #   a first word that names who the lane waits on: HUB or JONATHAN as one hyphen-joined part of it (HUB-ACT, NEED-HUB, READY-FOR-HUB,
 #     STEP-FOR-JONATHAN). The hub is woken once by the report itself; naming the lane again every 20 minutes woke it for nothing (8 Nov,
 #     a lane waiting on "HUB-ACT 3:23 AM | ..." was named at 24 minutes and after);
@@ -1082,7 +1087,7 @@ memhold_check() {
 # DONE-ISH and "Hub: ..." are not taken. LC_ALL=C is set for this function only: [A-Z] means the 26 plain capitals on every machine.
 line1_rests() {
   local first=$1 low
-  case "$(line1_class "$first")" in empty|blocked|step|waiting) return 0 ;; done) ;; *) return 1 ;; esac
+  case "$(line1_class "$first")" in empty|blocked|step|waiting|parked) return 0 ;; done) ;; *) return 1 ;; esac
   low=${first,,}
   [[ ! $low =~ needs?\ (the\ )?(hub|jonathan):?\ *[1-9] ]]
 }
