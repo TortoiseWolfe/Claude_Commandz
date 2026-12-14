@@ -130,6 +130,12 @@ class FolderLockedByTheKernel(Home):
         self.refused("ls ~/.config/afa/gmail; curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/send -d @b.json")
         self.refused("curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/send -d @b.json; " + LOG_LOOP)
 
+    def test_a_send_address_split_over_a_line_continuation_is_refused(self):
+        self.refused("ls ~/.config/afa/gmail; curl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/\\\nsend -d @b.json")
+
+    def test_a_send_address_in_a_heredoc_body_is_refused(self):
+        self.refused("ls ~/.config/afa/gmail; sh <<'EOF'\ncurl -s https://gmail.googleapis.com/gmail/v1/users/me/messages/send -d @b.json\nEOF")
+
     def test_other_rules_are_not_touched(self):
         self.refused("cat ~/.claude/.credentials.json", rule="B")
 

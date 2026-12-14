@@ -6980,6 +6980,25 @@ def _quoted_print_only(segs, ops, k, cmd, prose_ok):
     return j > k + 1  # (a bare echo or printf with no clipboard program after it keeps the old reading: only the hub's clipboard put is let through)
 
 
+def _names_send_in_any_reading(cmd):
+    """True when any reading of the command text names a Gmail send address: as typed, with line continuations joined either way bash or a quote-blind
+    reader joins them, and with the text of every heredoc body kept in (strict on purpose: it only runs for a command rule G refused already, to keep the
+    send refusal the kernel lift must never drop; security review of the push). A failure to read is a yes."""
+    try:
+        forms = [cmd, _join_continuations(cmd), _join_shell_continuations(cmd), _blind_join_differs(cmd), _blank_plain_date(cmd)]
+        for form in forms:
+            if not form:
+                continue
+            if names_send(gmail_norm(form)):
+                return True
+            for seg in split_segments(form):
+                if names_send(gmail_norm(seg)):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
 def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
@@ -8082,7 +8101,7 @@ def evaluate(payload):
         if g and g != "send" and _kernel_lifts_mail_rule(cmd):
             # gmail_credential_use answers "folder" from its early branches, before it looks for a send address, so a command that names both would lose
             # the send refusal here: look at the whole text for one (strict on purpose; only a command that was refused already gets this look)
-            if names_send(gmail_norm(cmd)):
+            if _names_send_in_any_reading(cmd):
                 g = "send"
             else:
                 _scope_warning("rule G (the operating system shows no open mail token folder)")
