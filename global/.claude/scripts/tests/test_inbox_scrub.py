@@ -9,6 +9,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
@@ -41,7 +42,11 @@ def scrubber_env(root):
 class Shapes(unittest.TestCase):
     def setUp(self):
         self.env = scrubber_env(fresh_dir(self))
-        os.environ.update(self.env)
+        # Put the old values back afterwards: test_secret_guard.py and others read KNOWN_SECRETS_DIR from the process
+        # environment, and this folder is gone once the test ends (CI run 49360622921: three of them failed on it).
+        patcher = mock.patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_a_bare_resend_key_in_prose_is_masked(self):
         out, n = ss.scrub_text("Greg: here is the new key " + RESEND + " use it for mail", tier=2, needles=[])
