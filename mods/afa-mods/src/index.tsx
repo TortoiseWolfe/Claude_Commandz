@@ -191,7 +191,7 @@ export const register: Register = on => {
         try {
           const r = await $.process.run([tool, 'container', 'inspect', '--format', '{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{json .Mounts}}', '--', container], { timeoutMs: 10_000 })
           const mounts = r.exitCode === 0 ? mountsOfInspect(r.stdout) : null
-          if (mounts) execMounts[container] = mounts
+          if (mounts) execMounts[`${tool}:${container}`] = mounts
         } catch {
           // not asked: the host reading stands
         }

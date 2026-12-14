@@ -119,7 +119,8 @@ over a host folder is, as for `docker run`); a path under a bind mount is the ho
 its host path, refused with the reason in an unattended lane). A relative path or one built by a variable could land in a mount, so it stays held. The host reading stays, as before, for anything
 the check cannot read: a docker option before `exec` such as `-H`, `--privileged`, an option it does not know, a container name that is not a plain word,
 a container docker cannot be asked about (stopped, missing, a timeout), a privileged container or one sharing the host's processes, and an answer it does not understand. A symlink inside the
-container that leads into a mount is not followed (the check reads text, not the container's files).
+container that leads into a mount is not followed (the check reads text, not the container's files). The engine and the container name are asked about together, so a docker container and a
+podman container with the same name are judged by their own mounts. Any other docker or podman word in the command, including one after a path such as `/usr/bin/docker rm`, gives the host reading back.
 A `docker run` or `docker compose run` (also podman and docker-compose) with no CPU cap and no `timeout` in front is held with the
 one-line fix: add `--cpus N` (and a timeout), as `timeout <secs> docker run --cpus <n> --memory <m> ...`, or run it through `~/.claude/scripts/docker-heavy.sh -- docker ...`
 (19 Oct: one uncapped run took 14.6 of 16 cores and the machine stopped answering). A cap is `--cpus`, `--cpu-quota` or

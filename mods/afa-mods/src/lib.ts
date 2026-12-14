@@ -146,7 +146,7 @@ export function leasePushesOf(command: string): LeasePush[] {
 // What the caller proved: this exact push, in this exact folder. The folder is the session's own when the command did not cd.
 export const leaseKeyOf = (p: LeasePush, fallbackCwd?: string): string => JSON.stringify([p.cwd ?? fallbackCwd ?? '', p.remote ?? null, p.ref, p.sha, p.spec])
 
-export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; execMounts?: Record<string, Mount[] | null>; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
+export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; execMounts?: Record<string, Mount[] | null> /* keyed `tool:container` */; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
 
 const strip = (s: string) =>
   s
@@ -839,9 +839,11 @@ function execCallsIn(command: string, depth: number): { tool: 'docker' | 'podman
 // word inside the text an exec runs, or a variable that points docker elsewhere (DOCKER_HOST and the like) leaves the host reading in place.
 export function execContainersOf(command: string): { tool: 'docker' | 'podman'; container: string }[] {
   const calls = execCallsIn(command, 0)
-  const engineWords = command.match(/(?<![\w./-])(?:docker(?:-compose)?|podman(?:-compose)?|nerdctl|buildah|kubectl|ctr|crictl)(?![\w.-])/gi)?.length ?? 0
+  // A word after a slash (`/usr/bin/docker rm c`) counts too: counting more words only gives the host reading back.
+  const engineWords = command.match(/(?<![\w.-])(?:docker(?:-compose)?|podman(?:-compose)?|nerdctl|buildah|kubectl|ctr|crictl)(?![\w.-])/gi)?.length ?? 0
   if (calls.length === 0 || engineWords !== calls.length || /\b(?:DOCKER|PODMAN|CONTAINER)_[A-Z_]*|--context\b|\bdocker\s+context\b/i.test(command)) return []
-  return [...new Map(calls.map(c => [c.container, c])).values()].slice(0, 5)
+  // One entry per engine and container: a docker container and a podman container can share a name and mount different things.
+  return [...new Map(calls.map(c => [`${c.tool}:${c.container}`, c])).values()].slice(0, 5)
 }
 
 // What `docker container inspect --format {{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{json .Mounts}}` printed, as the mounts of the container.
@@ -1284,7 +1286,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
     const parsed = DOCKER_RUN.test(seg) ? parseMounts(seg) : undefined
     // `docker exec NAME ...`: the text runs in that container, seen through the mounts docker reported for it (a container docker was not asked about keeps the host reading)
     const exec = parsed ? undefined : execCallOf(seg)
-    const execMounts = exec ? env.execMounts?.[exec.container] : undefined
+    const execMounts = exec ? env.execMounts?.[`${exec.tool}:${exec.container}`] : undefined
     const inner: Scope = execMounts
       ? { ...scope, mounts: execMounts, incomplete: false, exec: true, timeout: scope.timeout || segmentTimeout(seg) }
       : { ...scope, mounts: parsed ? parsed.mounts : scope.mounts, incomplete: parsed ? parsed.incomplete : scope.incomplete, exec: parsed ? false : scope.exec, timeout: scope.timeout || segmentTimeout(seg) }
