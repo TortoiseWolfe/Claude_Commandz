@@ -187,6 +187,61 @@ class PruneTests(Base):
         self.assertEqual(rc, 1)
         self.assertEqual(len([d for d in self.sets() if d.startswith("2026010")]), 3)
 
+    def names_file(self, lines):
+        path = os.path.join(self.dest, "names.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def test_names_file_copies_exactly_the_listed_volumes_anonymous_included(self):
+        fake = FakeDocker([ANON, "db-data", "other", "x_node_modules"])
+        nf = self.names_file(["# a comment", ANON, "x_node_modules", "", "gone-volume"])
+        rc, out = self.go(fake, "--names-file", nf)
+        self.assertEqual(rc, 0)
+        self.assertIn("copied " + ANON, out)
+        self.assertIn("copied x_node_modules", out)
+        self.assertNotIn("db-data", out.replace("not present", ""))
+        self.assertNotIn("copied other", out)
+        self.assertIn("not present: gone-volume", out)
+
+    def test_names_file_unreadable_is_exit_2(self):
+        rc, out = self.go(FakeDocker(["a"]), "--names-file", os.path.join(self.dest, "nope.txt"))
+        self.assertEqual(rc, 2)
+
+    def test_names_file_never_prunes_old_sets(self):
+        for s in ("20260101-000001", "20260102-000001", "20260103-000001"):
+            os.makedirs(os.path.join(self.dest, s))
+        nf = self.names_file(["db-data"])
+        rc, _ = self.go(FakeDocker(["db-data"]), "--names-file", nf, "--keep", "1")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([d for d in self.sets() if d.startswith("2026010")]), 3)
+
+    def test_names_file_dry_run_copies_nothing(self):
+        nf = self.names_file([ANON])
+        fake = FakeDocker([ANON])
+        rc, out = self.go(fake, "--names-file", nf, "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("would copy " + ANON, out)
+        self.assertNotIn(["run"], [v[:1] for v in fake.verbs()])
+
+    def test_verify_failure_counts_as_a_failed_copy_and_removes_the_tarball(self):
+        class BadGzip(FakeDocker):
+            def __call__(self, argv, timeout):
+                if argv[0] == "gzip":
+                    self.calls.append(list(argv))
+                    return 1, "not in gzip format"
+                return super().__call__(argv, timeout)
+        rc, out = self.go(BadGzip(["db-data"]), "--verify")
+        self.assertEqual(rc, 1)
+        self.assertIn("gzip -t failed", out)
+        self.assertFalse(any(f.endswith(".tgz") for r, _, fs in os.walk(self.dest) for f in fs))
+
+    def test_verify_passes_a_good_tarball(self):
+        fake = FakeDocker(["db-data"])
+        rc, _ = self.go(fake, "--verify")
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(c[0] == "gzip" for c in fake.calls))
+
 
 if __name__ == "__main__":
     unittest.main()
