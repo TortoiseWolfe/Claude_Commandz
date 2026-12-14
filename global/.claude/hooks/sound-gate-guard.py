@@ -269,7 +269,57 @@ def blank_inert_text(masked):
     return "".join(out)
 
 
+HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\([A-Za-z_]\w*)|([A-Za-z_]\w*))")
+
+
+def without_data_heredocs(command):
+    """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
+    only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that mentioned gh pr merge was read as a merge. The body stays when
+    anything could run it: the command (outside the bodies) holds a runner (sh, bash, python, eval, xargs, a substitution...), the delimiter is not quoted and
+    the body expands ($ or a backtick or a backslash), the `<<` sits inside quotes, a quote on the line does not close, or the terminator line is missing.
+    Lines outside the bodies, the marker and the terminator are kept, so a redirect on the marker line (cat > state/sound-yes/x <<'EOF') is still read."""
+    if "<<" not in command:
+        return command
+    lines = command.split("\n")
+    kept, cut, i = [], False, 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        if "<<" not in line:
+            continue
+        blanked = QUOTED.sub(lambda m: "Q" * len(m.group(0)), line)
+        if "'" in blanked or '"' in blanked:
+            continue  # a quote that does not close on this line: the shell's reading and ours may differ, keep what follows
+        # a `<<` that is still there after the quoted strings are blanked is outside quotes; the delimiter is read from the real line (same positions)
+        real = [HEREDOC_MARK.match(line, p.start()) for p in re.finditer(r"(?<!<)<<(?!<)", blanked)]
+        if not real or any(m is None for m in real):
+            continue
+        for m in real:
+            delim = next(g for g in m.groups()[1:] if g is not None)
+            quoted = m.group(2) is not None or m.group(3) is not None or m.group(4) is not None
+            j = i
+            while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
+                j += 1
+            if j >= len(lines) or not delim:
+                continue
+            body = lines[i:j]
+            if not quoted and re.search(r"[$`\\]", "\n".join(body)):
+                kept.extend(lines[i:j + 1])
+            else:
+                kept.append(lines[j])
+                cut = True
+            i = j + 1
+    if not cut:
+        return command
+    rest = "\n".join(kept)
+    if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
+        return command
+    return rest
+
+
 def check_merges(command, cwd):
+    command = without_data_heredocs(command)
     masked = mask_messages(command)
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
     todo = []
@@ -339,6 +389,7 @@ def check_publish(command, cwd):
 
 
 def check_yes_writes(tool, tool_input, command):
+    command = without_data_heredocs(command) if tool == "Bash" else command
     if tool != "Bash":
         path = tool_input.get("file_path") or tool_input.get("path") or ""
         if isinstance(path, str) and YES_FOLDER.search(expand(path)):
