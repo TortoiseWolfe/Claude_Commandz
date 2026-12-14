@@ -18,17 +18,19 @@ his keys. A lane that runs as another user is stopped by the kernel instead, wha
 What it builds (the owner is Jonathan's login; the agent is afa-agent; the shared group is afa-work):
   1. group afa-work, account afa-agent (no sudo, not in the docker group: that group is root-equivalent), the owner added to the group
   2. permissions by ACL (access control list), nothing moved: the agent may walk (x only) through the owner's home, .claude and .claude/state; may read and
-     write ~/repos and ~/.claude/state/lanes (with default entries, so both users can use what the other creates); may only read scripts, hooks, commands,
+     write ~/.claude/state/lanes (with default entries, so both users can use what the other creates), and has NO grant on ~/repos (each lane clones its repo
+     into the agent's own ~/repos); may only read scripts, hooks, commands,
      skills and agents. It is explicitly denied (u:afa-agent:---) on ~/.ssh, ~/.config, ~/.aws, ~/.docker, ~/.codex, ~/.gemini, ~/backups, ~/meetings,
      settings.json and the wall, and on every other existing file in the home, ~/.claude and ~/.claude/state (a default deny makes new ones inherit it)
   3. links in the agent's own ~/.claude to the owner's scripts, hooks, commands, skills, agents and state, so every ~/.claude/... path in the lane rules works
   4. the lanes folder is set-group-id afa-work; a spool folder and a /run/afa folder (made again at boot by tmpfiles.d) for lane starts and the tmux socket
   5. optional: its own GitHub token (--token-file; read from a file or standard input, never a command line, never printed), stored in the agent's gh config 0600
   6. rootless Docker for the agent (skipped with --no-docker; needs uidmap and docker-ce-rootless-extras, said in the check when missing)
-  7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, can write in ~/repos, and has no sudo or docker group
+  7. proof, run as the agent: it cannot read the never-list that exists, cannot write the protected places, cannot read the owner's ~/repos, can write in its own ~/repos, and has no sudo or docker group
 Known limits (a person decides these before the lanes move to this account; the independent review of 13 Dec raised them):
-  - ~/repos is read-write for the agent, so it could add a .git/hooks file or a core.fsmonitor setting that the owner's next git command runs as the owner,
-    and it can read .env files and hub/claude-private there. Closing that means the agent works in its own clones, or those paths are denied.
+  - The owner's ~/repos is denied to the agent (u:afa-agent:---), so it cannot plant a .git/hooks file or a core.fsmonitor setting that the owner's next git
+    command would run, and it cannot read .env files or hub/claude-private there. The agent works in clones it makes itself in its own ~/repos (a lane that
+    needs an unpushed change gets it through a pushed branch, never by reading the owner's folder).
   - The agent owns its own ~/.claude, so hook and managed-settings enforcement must come from the managed settings file, not from its links.
   - Default entries ignore the umask, and a 0600 file made by one user is unreadable to the other in the shared lanes folder.
 What it does not do: the hub's merge-only GitHub token, the mail draft broker and the lane-start supervisor (later steps), and `claude login` as the agent (a person
@@ -50,11 +52,11 @@ DEFAULT_SPOOL = "/var/lib/afa/spool"
 DEFAULT_RUN = "/run/afa"
 DEFAULT_ETC = "/etc"
 OWNER_TRAVERSE = ("", ".claude", os.path.join(".claude", "state"))
-OWNER_RW = ("repos", os.path.join(".claude", "state", "lanes"))
+OWNER_RW = (os.path.join(".claude", "state", "lanes"),)   # never ~/repos: the agent clones into its own folder (Jonathan, 13 Dec 2026)
 OWNER_RO = tuple(os.path.join(".claude", d) for d in ("scripts", "hooks", "commands", "skills", "agents"))
 LINKS = ("scripts", "hooks", "commands", "skills", "agents", "state")
 # no ACL entry is ever written for these, and the proof checks the agent cannot read the ones that exist (paths under the owner's home)
-NEVER = (".ssh", ".config", ".aws", ".docker", ".codex", ".gemini", ".gnupg", "backups", "meetings", os.path.join(".claude", "settings.json"),
+NEVER = ("repos", ".ssh", ".config", ".aws", ".docker", ".codex", ".gemini", ".gnupg", "backups", "meetings", os.path.join(".claude", "settings.json"),
          os.path.join(".claude", "no-ai-wall"), os.path.join(".claude", ".credentials.json"))
 # the agent must not be able to write these (they hold what lanes run or what limits them)
 PROTECTED = (os.path.join(".claude", "settings.json"), os.path.join(".claude", "hooks"), os.path.join(".claude", "scripts"),
@@ -162,6 +164,30 @@ def acl_steps(ctx):
     steps.append(Step("the agent may only read scripts, hooks, commands, skills and agents",
                       lambda: all(ctx.has_entry(p, who, "rx") for p in ro), apply_ro, [["setfacl", "-R", "-x", "u:" + who, p] for p in ro]))
 
+    # An earlier version of this installer gave the agent read-write on ~/repos, recursively and as a default. Taking "repos" out of the grant list is not
+    # enough on an upgrade: those entries stay on every file and folder below it (a clone's .git/hooks and .git/config among them), so strip them first.
+    # -P: a physical walk, never through a symlink (the folder below was once the agent's to change).
+    old_repos = ctx.p("repos")
+
+    def leftover_repos_grants():
+        if not os.path.isdir(old_repos):
+            return False
+        rc, out = ctx.run(["getfacl", "-R", "-p", old_repos])
+        for line in out.splitlines():
+            parts = line.strip().split(":")
+            if parts and parts[0] == "default":
+                parts = parts[1:]
+            if len(parts) >= 3 and parts[0] == "user" and parts[1] == who and set(parts[2].split()[0] if parts[2].split() else "") & set("rwx"):
+                return True
+        return rc != 0
+
+    def strip_repos_grants():
+        ctx.do(["setfacl", "-R", "-P", "-x", "u:" + who, old_repos])
+        ctx.do(["setfacl", "-R", "-P", "-d", "-x", "u:" + who, old_repos])
+
+    if os.path.isdir(old_repos):
+        steps.append(Step("the agent keeps no grant left by an earlier install anywhere under the owner's ~/repos", lambda: not leftover_repos_grants(), strip_repos_grants))
+
     # The home's x-only entry lets "other" modes (755, 644) reach these, so each existing one gets an explicit deny for the agent.
     deny = [ctx.p(r) for r in NEVER if os.path.lexists(ctx.p(r))]
 
@@ -174,7 +200,7 @@ def acl_steps(ctx):
 
     # The same leak applies to everything else the agent can now walk past: a 644 file in the home, ~/.claude or ~/.claude/state (hub-inbox.md, history,
     # transcripts) is readable by name. Deny each existing child the agent has no grant on, and set a default deny so new ones inherit it.
-    keep = {"": {"repos", ".claude"}, ".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
+    keep = {"": {".claude"}, ".claude": {"scripts", "hooks", "commands", "skills", "agents", "state"}, os.path.join(".claude", "state"): {"lanes"}}
     folders = [ctx.p(d) for d in keep]
     kids = []
     for d, ok_names in keep.items():
@@ -256,6 +282,22 @@ def build_steps(ctx):
             ctx.do(["chown", "-h", "%s:%s" % (who, grp), link])
 
     steps.append(Step("the agent's ~/.claude links to the owner's scripts, hooks, commands, skills, agents and state", links_done, make_links))
+
+    # Jonathan, 13 Dec 2026: no read-write on ~/repos. Each lane clones its repo into the agent's own folder, so the agent never touches the owner's clones.
+    mine = os.path.join(ah, "repos")
+
+    def repos_done():
+        rc, out = ctx.run(["stat", "-c", "%U %a", mine])
+        parts = out.split()
+        return rc == 0 and len(parts) == 2 and parts[0] == who and parts[1] == "700" and not os.path.islink(mine)
+
+    def make_repos():
+        # The agent makes its own folder as itself: root never follows a path inside a home the agent controls (it could swap a folder for a link between the check and the call).
+        no_symlink_dirs(mine)
+        ctx.do(["runuser", "-u", who, "--", "mkdir", "-p", "-m", "0700", mine])
+        ctx.do(["runuser", "-u", who, "--", "chmod", "0700", mine])
+
+    steps.append(Step("the agent has its own repos folder (%s) for the clones its lanes work in" % mine, repos_done, make_repos))
 
     lanes = ctx.p(os.path.join(".claude", "state", "lanes"))
     def lanes_done():
@@ -358,12 +400,13 @@ def proof(ctx):
             probs.append("the agent can write %s" % path)
         else:
             ok += 1
-    probe = os.path.join(ctx.p("repos"), ".afa-agent-probe-%d" % os.getpid())
+    own = os.path.join(ctx.agent_home(), "repos")
+    probe = os.path.join(own, ".afa-agent-probe-%d" % os.getpid())
     n += 1
     if as_agent(["mkdir", probe]) == 0 and as_agent(["rmdir", probe]) == 0:
         ok += 1
     else:
-        probs.append("the agent cannot write in %s" % ctx.p("repos"))
+        probs.append("the agent cannot write in its own repos folder %s" % own)
         ctx.run(["rmdir", probe])
     n += 1
     bad = [g for g in ctx.groups_of(who) if g in FORBIDDEN_GROUPS]
@@ -438,6 +481,36 @@ def write_undo(bk, ctx, steps, state):
     return path
 
 
+def agent_made_under_repos(ctx):
+    """-> warning lines (empty when none): files under the owner's ~/repos that the agent owns, left by an earlier install that let it write there.
+    Stripping its grant does not make what it wrote trustworthy: a hook or config the agent planted in a clone runs as the owner. Read-only, never changes a file."""
+    old = ctx.p("repos")
+    if not os.path.isdir(old):
+        return []
+    rc, out = ctx.run(["find", "-P", old, "-user", ctx.a.user, "-print0"])
+    mine = [x for x in out.split("\0") if x]   # NUL-split: a file name can hold a newline, and the agent chose these names
+    if rc != 0 and not mine:
+        return ["WARNING: could not scan %s for files %s wrote there; run `find -P %s -user %s` by hand and review what it lists" % (old, ctx.a.user, old, ctx.a.user)]
+    if not mine:
+        return []
+
+    def shown(x):
+        return x.encode("unicode_escape").decode("ascii")   # control characters and non-ASCII show as \n, \x1b, \u202e: a name cannot fake a line of this report
+
+    odd = [x for x in mine if shown(x) != x]
+    risky = [x for x in mine if "/.git/hooks/" in x or x.endswith("/.git/config") or x.endswith("/.gitmodules")]
+    lines = ["WARNING: %d file(s) under %s belong to %s (written while an earlier install let it write there). Review them before running git in those clones:" % (len(mine), old, ctx.a.user)]
+    if rc != 0:
+        lines.append("  The scan was incomplete (find exit %d): run `find -P %s -user %s` by hand for the rest." % (rc, old, ctx.a.user))
+    if odd:
+        lines.append("  %d name(s) hold control or non-ASCII characters (shown escaped); treat them as suspect." % len(odd))
+    pick = (risky or mine)
+    lines += ["  " + shown(x) for x in pick[:200]]
+    if len(pick) > 200:
+        lines.append("  ... and %d more (find -P %s -user %s)" % (len(pick) - 200, old, ctx.a.user))
+    return lines
+
+
 def say(text):
     print(text, flush=True)
 
@@ -467,6 +540,8 @@ def apply(ctx, steps, state):
         say("AGENT ACCOUNT FAILED %s after undoing itself%s" % (str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__, "" if rc == 0 else " (undo.sh exit %d)" % rc))
         return 1
     say("AGENT ACCOUNT OK %d/%d proved; undo: sudo bash %s" % (ok, n, undo))
+    for line in agent_made_under_repos(ctx):
+        say(line)
     say("Once, as %s: run `claude login` (a person's step; it opens a browser sign-in)" % ctx.a.user)
     return 0
 

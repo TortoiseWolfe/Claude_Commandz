@@ -26,6 +26,9 @@ class FakeSystem:
         self.log = []
         self.token_seen = []
         self.meta = {}
+        self.find_rc = 0
+        self.agent_owned = []  # what `find -user afa-agent` finds under the owner's repos
+        self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
         if with_docker_group:
@@ -64,13 +67,16 @@ class FakeSystem:
         if c == "setfacl":
             return self.setfacl(argv[1:])
         if c == "getfacl":
-            return (0, "\n".join(self.acls[argv[2]]) + "\n") if argv[2] in self.acls else (1, "")
+            return (0, "\n".join(self.acls[argv[-1]]) + "\n") if argv[-1] in self.acls else (1, "")
         if c == "install":
             return self.install(argv[1:], data)
         if c == "ln":
             os.symlink(argv[2], argv[3]) if not os.path.lexists(argv[3]) else None
             return 0, ""
         if c == "stat":
+            if argv[2] == "%U %a":
+                u, m = self.own.get(argv[3], ("nobody", "755"))
+                return 0, "%s %s\n" % (u, m)
             g, m = self.meta.get(argv[3], ("owner", "0755"))
             return 0, "%s %s\n" % (g, m)
         if c == "chgrp":
@@ -79,6 +85,8 @@ class FakeSystem:
         if c == "chmod":
             self.meta[argv[2]] = (self.meta.get(argv[2], ("owner", ""))[0], "2775")
             return 0, ""
+        if c == "find":
+            return self.find_rc, "\0".join(self.agent_owned) + ("\0" if self.agent_owned else "")
         if c in ("chown", "loginctl", "systemd-tmpfiles", "groupdel", "userdel", "gpasswd", "rm", "rmdir"):
             return 0, ""
         if c == "grep":
@@ -87,6 +95,10 @@ class FakeSystem:
             verb = argv[argv.index("--") + 1:]
             if verb[0] == "test":
                 return (0 if self.agent_can.get((verb[1], verb[2]), False) else 1), ""
+            if verb[0] == "mkdir" and "-m" in verb:
+                os.makedirs(verb[-1], exist_ok=True)
+                self.own[verb[-1]] = (argv[argv.index("-u") + 1], verb[verb.index("-m") + 1].lstrip("0"))
+                return 0, ""
             if verb[0] in ("mkdir", "rmdir"):
                 return (0 if self.agent_can.get(("write", os.path.dirname(verb[1])), False) else 1), ""
             return 0, ""
@@ -100,8 +112,11 @@ class FakeSystem:
         entries = self.acls.setdefault(path, [])
         for item in spec.split(","):
             if remove:
-                entries[:] = [e for e in entries if not e.startswith(("default:" if default else "") + "user:" + item.split(":")[-1])] \
-                    if item.startswith("u:") is False else [e for e in entries if e.split(":")[1] != item.split(":")[1]]
+                if item.startswith("u:"):
+                    pre = ("default:" if default else "") + "user:" + item.split(":")[1] + ":"
+                    entries[:] = [e for e in entries if not e.startswith(pre)]
+                else:
+                    entries[:] = [e for e in entries if not e.startswith(("default:" if default else "") + "user:" + item.split(":")[-1])]
                 continue
             who, perms = item.split(":")[1], item.split(":")[2].lower().replace("-", "")
             entries.append(("default:" if default else "") + "user:%s:%s" % (who, perms))
@@ -113,6 +128,8 @@ class FakeSystem:
         path = a[-1]
         if "-d" in a:
             os.makedirs(path, exist_ok=True)
+            if "-o" in a:
+                self.own[path] = (a[a.index("-o") + 1], a[a.index("-m") + 1].lstrip("0") if "-m" in a else "755")
         else:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as fh:
@@ -120,7 +137,7 @@ class FakeSystem:
         return 0, ""
 
     def mutating(self):
-        read = ("getent", "id", "getfacl", "grep", "stat")
+        read = ("getent", "id", "getfacl", "grep", "stat", "find")
         return [c for c in self.log if c[0] not in read]
 
 
@@ -161,7 +178,7 @@ class Base(unittest.TestCase):
             self.sys.agent_can[("-r", os.path.join(self.home, rel))] = not ok
         for rel in iaa.PROTECTED:
             self.sys.agent_can[("-w", os.path.join(self.home, rel))] = not ok
-        self.sys.agent_can[("write", os.path.join(self.home, "repos"))] = ok
+        self.sys.agent_can[("write", os.path.join(self.agent_home, "repos"))] = ok
 
 
 class CheckOnly(Base):
@@ -251,7 +268,9 @@ class Apply(Base):
         self.apply()
         for p in (inbox, history, gitconfig):
             self.assertIn("user:afa-agent:", self.sys.acls[p], p)
-        self.assertNotIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, "repos")])
+        # the owner's ~/repos is denied outright (no read, no write) and never granted
+        self.assertIn("user:afa-agent:", self.sys.acls[os.path.join(self.home, "repos")])
+        self.assertNotIn("user:afa-agent:rwx", self.sys.acls[os.path.join(self.home, "repos")])
         for d in (self.home, os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude", "state")):
             self.assertIn("default:user:afa-agent:", self.sys.acls[d], d)
         # a default ACL ignores the umask, so its entries are named and never give new files group or other access
@@ -278,6 +297,94 @@ class Apply(Base):
             for who in ("afa-agent", ME):
                 self.assertIn("user:%s:rwx" % who, entries)
                 self.assertIn("default:user:%s:rwx" % who, entries)
+
+    def test_the_owners_repos_get_no_grant_and_the_agent_gets_its_own_repos_folder(self):
+        # Jonathan, 13 Dec 2026: no read-write on ~/repos; each lane clones into the agent's own folder
+        self.assertNotIn("repos", iaa.OWNER_RW)
+        self.assertIn("repos", iaa.NEVER)
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        mine = os.path.join(self.agent_home, "repos")
+        self.assertTrue(os.path.isdir(mine))
+        self.assertEqual([c for c in self.sys.log if c[0] == "install" and mine in c], [], "root must not run a path-following install inside the agent's home for it")
+        made = [c for c in self.sys.log if c[0] == "runuser" and "mkdir" in c and mine in c]
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0][made[0].index("-u") + 1], "afa-agent")
+        self.assertIn("0700", made[0])
+        self.assertEqual(self.sys.own[mine], ("afa-agent", "700"))
+        grants = [c for c in self.sys.log if c[0] == "setfacl" and os.path.join(self.home, "repos") in c and "-m" in c and "rwX" in " ".join(c)]
+        self.assertEqual(grants, [], "no read-write grant may name the owner's ~/repos")
+
+    def test_an_upgrade_strips_the_grant_an_earlier_install_left_under_the_owners_repos(self):
+        # security review of 224: the old install granted rwX recursively with a default; taking repos off the list leaves those entries behind
+        repos = os.path.join(self.home, "repos")
+        self.sys.acls[repos] = ["user::rwx", "user:afa-agent:rwx", "default:user:afa-agent:rwx", "default:user::rwx"]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        strips = [c for c in self.sys.log if c[0] == "setfacl" and "-x" in c and c[-1] == repos]
+        self.assertEqual(len(strips), 2)
+        for c in strips:
+            self.assertIn("-R", c)
+            self.assertIn("-P", c)
+        self.assertEqual([e for e in self.sys.acls[repos] if "afa-agent" in e and "rwx" in e], [], "the old rwx entries are gone")
+        # the strip runs before the top-level deny, which then stays
+        first_strip = next(i for i, c in enumerate(self.sys.log) if c[0] == "setfacl" and "-x" in c and c[-1] == repos)
+        deny = next(i for i, c in enumerate(self.sys.log) if c[0] == "setfacl" and c[-1] == repos and "u:afa-agent:---" in c)
+        self.assertLess(first_strip, deny)
+
+    def test_files_the_agent_wrote_under_the_owners_repos_are_named_for_review(self):
+        # security review of 224: stripping the grant does not undo what the agent already planted (a clone's hook or config runs as the owner)
+        repos = os.path.join(self.home, "repos")
+        hook = os.path.join(repos, "proj", ".git", "hooks", "pre-commit")
+        self.sys.agent_owned = [os.path.join(repos, "proj", "a.txt"), hook, os.path.join(repos, "proj", ".git", "config")]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        text = "\n".join(lines)
+        self.assertIn("WARNING: 3 file(s) under %s belong to afa-agent" % repos, text)
+        self.assertIn(hook, text)
+        self.assertNotIn("a.txt", text)  # hooks and config come first when there are any
+
+    def test_a_name_cannot_fake_a_line_of_the_warning(self):
+        repos = os.path.join(self.home, "repos")
+        evil = os.path.join(repos, "proj", "x\nAGENT ACCOUNT OK 99/99 proved\x1b[2J")
+        self.sys.agent_owned = [evil]
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertEqual([l for l in lines if l.startswith("AGENT ACCOUNT OK 99")], [])
+        self.assertTrue(all("\x1b" not in l for l in lines))
+        self.assertIn("suspect", "\n".join(lines))
+        self.assertIn("x\\nAGENT ACCOUNT OK 99/99", "\n".join(lines))
+
+    def test_an_incomplete_scan_still_warns(self):
+        repos = os.path.join(self.home, "repos")
+        self.sys.find_rc = 1
+        self.sys.agent_owned = [os.path.join(repos, "proj", ".git", "hooks", "post-merge")]
+        rc, lines = self.apply()
+        text = "\n".join(lines)
+        self.assertIn("post-merge", text)
+        self.assertIn("scan was incomplete", text)
+
+    def test_a_scan_that_finds_nothing_and_fails_says_so(self):
+        self.sys.find_rc = 1
+        rc, lines = self.apply()
+        self.assertIn("could not scan", "\n".join(lines))
+
+    def test_no_warning_when_the_agent_owns_nothing_under_the_owners_repos(self):
+        rc, lines = self.apply()
+        self.assertNotIn("WARNING", "\n".join(lines))
+
+    def test_a_clean_repos_gets_no_strip(self):
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        repos = os.path.join(self.home, "repos")
+        self.assertEqual([c for c in self.sys.log if c[0] == "setfacl" and "-x" in c and c[-1] == repos], [])
+
+    def test_the_proof_fails_when_the_agent_can_read_the_owners_repos(self):
+        self.allow_proof()
+        self.sys.agent_can[("-r", os.path.join(self.home, "repos"))] = True
+        rc, lines = self.main("--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("the agent can read %s" % os.path.join(self.home, "repos"), "\n".join(lines))
 
     def test_links_in_the_agents_claude_folder(self):
         self.apply()
@@ -342,13 +449,14 @@ class Apply(Base):
 
     def test_a_failed_second_run_does_not_undo_what_the_first_run_installed(self):
         self.apply()
-        self.sys.acls[os.path.join(self.home, "repos")] = ["user::rwx"]   # one thing is undone by hand, so the second run has one step to do
+        lanes = os.path.join(self.home, ".claude", "state", "lanes")
+        self.sys.acls[lanes] = ["user::rwx"]   # one grant is undone by hand, so the second run has one step to do
         rc, lines = self.apply()
         self.assertEqual(rc, 0, "\n".join(lines))
         undo_files = sorted(os.listdir(os.path.join(self.tmp, "bk")))
         self.assertEqual(len(undo_files), 2)
         last = open(os.path.join(self.tmp, "bk", undo_files[-1], "undo.sh")).read()
-        self.assertIn(shlex.quote(os.path.join(self.home, "repos")), last)
+        self.assertIn(shlex.quote(lanes), last)
         self.assertNotIn("setfacl -x u:afa-agent %s " % shlex.quote(self.home), last, "the home's x entry came from the first run")
         self.assertNotIn("userdel", last)
 
@@ -393,7 +501,8 @@ class Apply(Base):
         self.sys.agent_can[("-r", os.path.join(self.home, ".ssh"))] = True
         rc, lines = self.main("--apply")
         self.assertEqual(rc, 1)
-        self.assertIn("AGENT ACCOUNT FAILED the agent can read %s" % os.path.join(self.home, ".ssh"), lines[-1])
+        self.assertIn("AGENT ACCOUNT FAILED", lines[-1])
+        self.assertIn("the agent can read %s" % os.path.join(self.home, ".ssh"), lines[-1])
 
     def test_a_failed_command_stops_before_later_steps(self):
         self.allow_proof(True)
