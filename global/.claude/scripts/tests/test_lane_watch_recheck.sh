@@ -18,6 +18,7 @@ rc_watch() { # rc_watch <out> [script]
   rm -f "$rl_dir"/.reportseen-*
   ( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" BLOCKED_RECHECK_PY="${2:-$fake}" LANE_WATCH_RECHECK_SEC=1 LANE_WATCH_POLL=1 \
       timeout 6 bash "$SCRIPT" --max-min 5 rl > "$1" 2>&1 ) || true
+  reap_tmp_procs   # a helper the killed watcher had just started must not write into the next case's files
 }
 
 # A past Re-check date: the helper prints its one line, the watcher prints it once with WAKE-REASON blocked-recheck first.
@@ -39,6 +40,7 @@ if ! grep -q 'blocked re-check' "$TMP/rc-out2" && [ -s "$FAKE_RC_CALLS" ]; then 
 : > "$FAKE_RC_CALLS"
 ( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" BLOCKED_RECHECK_PY="$fake" LANE_WATCH_RECHECK_SEC=600 LANE_WATCH_POLL=1 \
     timeout 6 bash "$SCRIPT" --max-min 5 rl > "$TMP/rc-out3" 2>&1 ) || true
+reap_tmp_procs
 if [ "$(wc -l < "$FAKE_RC_CALLS" | tr -d ' ')" = 1 ]; then echo "ok   the scan runs once per interval, not on every poll"; else echo "FAIL throttle: calls=$(cat "$FAKE_RC_CALLS")"; failures=$((failures + 1)); fi
 
 # Text that is not a re-check line never wakes, and a missing helper is skipped without a word.

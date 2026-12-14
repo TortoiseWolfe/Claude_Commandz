@@ -254,6 +254,31 @@ lane --dry-run --add-dir "$TMP/nowhere" --update up-lane
 [ "$LAST_RC" = 1 ] || fail "--add-dir with a missing folder is refused ($LAST_OUT)"; assert_contains "$LAST_OUT" "no such folder" "says why"
 rm -f "$TLOG" "$HOME_T/repos/hub/client-senders.tsv" "$HOME_T/repos/hub/client-repos.txt"
 
+# A lane folder with no handoff.md and no handoff-prev*.md (issue 225): the prune finds nothing, and the update goes on to message the lane. It
+# used to stop right there with exit 2 and no output, so nothing showed it had run. The lane here never writes a hand-off, so it is left running.
+mv "$HAND/handoff.md" "$TMP/handoff.md.aside"
+ls "$HAND"/handoff-prev*.md >/dev/null 2>&1 && fail "the empty-folder case starts with a handoff-prev file in the folder"; ok
+LANE_UPDATE_WAIT_SECS=3 lane --update up-lane
+[ "$LAST_RC" = 1 ] || fail "an empty hand-off folder is not a silent exit 2 (rc=$LAST_RC, out: $LAST_OUT)"; ok
+assert_contains "$LAST_OUT" "left running" "an empty hand-off folder still gets the hand-off request and a clear refusal"
+[ -s "$ST/sent.log" ] || fail "an empty hand-off folder: the lane was never messaged"; ok
+alive "$OLDPID" || fail "an empty hand-off folder: the process was ended"; ok
+mv "$TMP/handoff.md.aside" "$HAND/handoff.md"; rm -f "$ST/sent.log"
+# Any other command that fails inside --update says where it stopped (one line on stderr, UPDATE-FAILED in recycle.log), never a bare exit.
+# The failing command here is the prune's rm: a stand-in rm in the stub folder fails for a hand-off-prev file and passes every other call to the real one.
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in *handoff-prev*) exit 1;; esac; done\nexec /bin/rm "$@"\n' >"$BIN/rm"; chmod +x "$BIN/rm"
+printf 'old\n' >"$HAND/handoff-prev9.md"
+LANE_HANDOFF_PREV_KEEP=0 lane --update up-lane
+rm -f "$BIN/rm"
+[ "$LAST_RC" = 1 ] || fail "a failed command inside --update ends it with exit 1 (rc=$LAST_RC, out: $LAST_OUT)"; ok
+assert_contains "$LAST_OUT" "update up-lane FAILED: stopped at line" "a failed command inside --update prints one line saying where it stopped"
+assert_not_contains "$LAST_OUT" "left running" "the prune failure is reported before the lane is messaged"
+[ "$(grep -c "FAILED" <<<"$LAST_OUT")" = 1 ] || fail "a failed prune is reported once, not once per shell ($LAST_OUT)"; ok
+[ ! -s "$ST/sent.log" ] || fail "the lane was messaged after the prune failed"; ok
+grep -q "UPDATE-FAILED" "$LANES/recycle.log" || fail "a failed command inside --update is logged"; ok
+alive "$OLDPID" || fail "a failed prune ended the lane"; ok
+rm -f "$HAND"/handoff-prev*.md
+
 # A lane that never writes handoff.md is left running.
 export LANE_UPDATE_WAIT_SECS=3
 lane --update up-lane
@@ -277,6 +302,7 @@ T1=$(date +%s)
 # SIGTERM alone ends a normal claude: the roll must not sit out the SIGKILL wait.
 [ $((T1 - T0)) -lt 30 ] || fail "the roll waited for SIGKILL ($((T1 - T0))s): SIGTERM was not sent"; ok
 assert_contains "$LAST_OUT" "updated up-lane from 2.1.318 to 2.1.319" "the roll says what it did"
+assert_not_contains "$LAST_OUT" "FAILED" "a command the roll tolerates (pgrep before the new claude exists) is not reported as a failure (review of the ERR trap)"
 alive "$OLDPID" && fail "the old claude process is still alive"; ok
 alive "$CURPID" || fail "another lane's process was ended"; ok
 [ "$(cat "$ST/kills.log")" = "@7" ] || fail "the window was closed by id"; ok

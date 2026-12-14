@@ -1584,8 +1584,13 @@ client_line_open() {
 # When sourced (by the test script), stop here with the functions defined.
 # "report stale: ..." when lane.sh --status says the lane's report.md is not its last word (input arrived after it, or a background job is
 # still running), else nothing. 19 Oct: a lane was closed on "report:yes idle" while it was mid-work.
+# The awk reads every line to the end and never exits early: an early exit closes the pipe while lane.sh is still writing, lane.sh dies of SIGPIPE
+# (status 141), and a caller that runs under "set -o pipefail" (the test suite does) takes the whole assignment as failed and stops without a word.
 stale_note() {
-  "$lane_sh" --status --full 2>/dev/null | awk -v n="$1" '$1 == n && $2 == "report:stale" {f = 1; next} f && /report stale:/ {sub(/^[[:space:]]+/, ""); print; exit} f && !/^[[:space:]]/ {exit}'
+  "$lane_sh" --status --full 2>/dev/null | awk -v n="$1" '
+    $1 == n && $2 == "report:stale" {f = 1; next}
+    f && /report stale:/ {sub(/^[[:space:]]+/, ""); print; f = 0; next}
+    f && !/^[[:space:]]/ {f = 0}'
 }
 [[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
 

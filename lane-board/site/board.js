@@ -131,6 +131,10 @@ function classify(row) {
   if (word === "CLOSED") return ["idle", "closed: its report line 1 starts CLOSED"];
   const ended = nextData[row.name] && nextData[row.name].ended;
   if (ended) return ["idle", "ended: " + ended];
+  // a BLOCKED line 1 is Blocked even while the lane's window is busy (13 Dec 2026, issue 227: a card sat under Working and read BLOCKED)
+  if (word === "BLOCKED") {
+    return age <= BLOCKED_DAYS ? ["blocked", ""] : ["idle", "blocked or failed more than " + BLOCKED_DAYS + " days ago"];
+  }
   if (row.group === "working") return ["working", ""];
   // Jonathan, 11 Dec 2026, "piling up 23 as blocked isn't progressed": a card sits where the first word of its report line 1 puts it,
   // and only BLOCKED is Blocked (and flashes). WORKING counts when a process of the lane is alive in any worktree (the builder sets live).
@@ -275,7 +279,7 @@ function linkRow(about) {
   return p.childNodes.length ? p : null;
 }
 
-// A lane that runs on the other machine says so; a lane on the machine that drew the page says nothing.
+// A lane on the other machine is marked far; every card still names its own machine.
 function isFar(row) { return !!(row.machine && lastModel && lastModel.machine && row.machine !== lastModel.machine); }
 
 // The machine strip: one chip per machine, what it is running, and how fresh the board's reading of it is.
@@ -316,7 +320,9 @@ function tile(row, state, asked) {
   const lamp = lampFor(row, state);
   if (lamp) { t.classList.add("lamp-" + lamp); t.append(lampNode(lamp)); }
   const meta = el("div", "meta");
-  if (isFar(row)) { t.classList.add("far"); meta.append(el("span", "mach", row.machine), document.createTextNode(" · ")); }
+  // every card names its machine (13 Dec 2026, issue 227); a lane on the other machine is also marked far
+  if (isFar(row)) t.classList.add("far");
+  if (row.machine) meta.append(el("span", "mach", row.machine), document.createTextNode(" · "));
   meta.append(document.createTextNode([row.repo, row.model].filter(Boolean).join(" · ")));
   t.append(meta);
   // the hub hand-off items that name this lane are drawn here, on its one card, never as cards of their own
@@ -419,7 +425,8 @@ function handoffNeedNode(item, lane) {
 
 function chipLane(row, why, state) {
   const c = el("span", "chip-lane", row.name);
-  if (isFar(row)) { c.classList.add("far"); c.prepend(el("span", "mach", row.machine), document.createTextNode(" ")); }
+  if (isFar(row)) c.classList.add("far");
+  if (row.machine) c.prepend(el("span", "mach", row.machine), document.createTextNode(" "));
   c.dataset.key = row.name;
   c.tabIndex = 0;
   info.set(c, {row, state: state || "idle", why});

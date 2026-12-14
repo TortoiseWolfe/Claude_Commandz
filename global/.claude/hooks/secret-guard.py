@@ -3428,11 +3428,11 @@ def _body_rows(body):
 
 def _opaque_use(opaque, plain_names=False):
     """"folder", "send" or None for comments and heredoc bodies that are not data: each row on its own (no quote state carries over, so one
-    unsplittable row cannot hide the others), and a ShellBody also as one block. plain_names: a SubstBody note is read with its dotted file-name
-    backtick spans as plain words (_plain_file_name_spans); the caller says so only when nothing in the call could run the note."""
+    unsplittable row cannot hide the others), and a ShellBody also as one block. plain_names: nothing in the call could run the note, so a SubstBody note is not
+    read for a glob option (13 Dec 2026); its rows are still read below. _plain_file_name_spans is kept for callers that still blank dotted file names."""
     for body in opaque:
-        if isinstance(body, SubstBody) and _glob_option_reaches_folder(_plain_file_name_spans(str(body)) if plain_names else str(body), None, wide=True):
-            return "folder"
+        if isinstance(body, SubstBody) and not plain_names and _glob_option_reaches_folder(str(body), None, wide=True):
+            return "folder"  # (plain_names: nothing in the call can start the note, so its words are no glob words; see the same test in gmail_credential_use)
         for row in _body_rows(body):
             for seg in split_segments(row):
                 norm = gmail_norm(seg)
@@ -7001,7 +7001,12 @@ def gmail_credential_use(cmd, cwd=None, _blind=False):
     cmd, bodies, opaque, send_cmd = split
     # (a note stepped over by $(cat <<'EOF' ... EOF) is read together with the code: a glob option set around it, and run later as $msg, applies to it)
     plain = not _note_could_run(cmd)
-    if _glob_option_reaches_folder(cmd + "".join("\n" + (_plain_file_name_spans(str(o)) if plain else str(o)) for o in opaque if isinstance(o, SubstBody)), cwd, wide=True):
+    # Hub refusal, 13 Dec 2026 (a `gh issue create --body "$(cat <<'EOF' ... EOF)"` whose note was prose about a script: a backtick span at the start of a line read as a command word
+    # built at run time, which makes a glob option possible, and `handoff-prev*.md` in the same note then read as a glob word after the cd). When nothing in the call can start the
+    # note (plain: _note_could_run is False, so every command is cd, sleep, tail, head, true, git or gh with an ordinary subcommand, no variable, no substitution but the note itself)
+    # the note is only posted: no glob option can be set by it and no glob word in it is expanded, so its words are not read for the glob check at all. The note is still searched
+    # for the folder's name and its rows are still read by _opaque_use below; a call that is not plain (a variable, eval, a shell, an interpreter) reads the whole note as before.
+    if _glob_option_reaches_folder(cmd + "".join("\n" + str(o) for o in opaque if isinstance(o, SubstBody) and not plain), cwd, wide=True):
         return "folder"
     for body in bodies:  # a data body is not split into words, but one that names the token folder is still refused
         if isinstance(body, NoteBody):
