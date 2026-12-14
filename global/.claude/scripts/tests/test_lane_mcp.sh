@@ -161,4 +161,28 @@ lane --restart mcp-restart "$WITH" sonnet "$P"
 [ "$LAST_RC" = 0 ] || fail "next-day --restart failed: $LAST_OUT"; ok
 [ "$(awk -F'\t' '$2=="mcp-restart"{print $14}' "$LANES/index.tsv" | tail -1)" = files ] || fail "next-day --restart keeps project-mcp; got: $(awk -F'\t' '$2=="mcp-restart"{print $14}' "$LANES/index.tsv" | tail -1)"; ok
 
+# A folder whose project settings deny claude.ai servers (hub_lean.py writes that into ~/repos/.claude/settings.json for the hub): a
+# --connectors lane started there must not read the project settings, or it loses every denied connector (13 Dec 2026: Base44 missing
+# from a lane started in ~/repos). The flag is added only with connectors on and only when a deny list is there.
+DENY="$HOME_T/repos/hub-like"; NODENY="$HOME_T/repos/plain-settings"; mkdir -p "$DENY/.claude" "$DENY/sub" "$NODENY/.claude"
+printf '{"deniedMcpServers":[{"serverName":"claude.ai Base44"}]}\n' >"$DENY/.claude/settings.json"
+printf '{"deniedMcpServers":[]}\n' >"$NODENY/.claude/settings.json"
+sources_flag() { python3 -I -c '
+import sys
+for line in sys.stdin.read().splitlines():
+    if line.startswith("tmux send-keys") and "--settings" in line:
+        print("--setting-sources user,local" in line); break
+' <<<"$LAST_OUT"; }
+lane --dry-run --connectors --claude-because "needs Docker" deny-on "$DENY" sonnet "$P"
+[ "$LAST_RC" = 0 ] || fail "dry run in a folder with a deny list failed: $LAST_OUT"; ok
+[ "$(sources_flag)" = True ] || fail "a connector lane in a folder whose settings deny servers starts with --setting-sources user,local"; ok
+lane --dry-run --connectors --claude-because "needs Docker" deny-sub "$DENY/sub" sonnet "$P"
+[ "$(sources_flag)" = True ] || fail "a deny list in a folder above the lane's folder counts too"; ok
+lane --dry-run --claude-because "needs Docker" deny-off "$DENY" sonnet "$P"
+[ "$(sources_flag)" = False ] || fail "a lane with connectors off keeps reading the project settings"; ok
+lane --dry-run --connectors --claude-because "needs Docker" deny-empty "$NODENY" sonnet "$P"
+[ "$(sources_flag)" = False ] || fail "an empty deny list adds nothing"; ok
+lane --dry-run --connectors --claude-because "needs Docker" deny-none "$PLAIN" sonnet "$P"
+[ "$(sources_flag)" = False ] || fail "a folder with no settings file adds nothing"; ok
+
 printf 'ok: %d checks\n' "$checks"
