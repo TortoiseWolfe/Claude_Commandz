@@ -146,7 +146,7 @@ export function leasePushesOf(command: string): LeasePush[] {
 // What the caller proved: this exact push, in this exact folder. The folder is the session's own when the command did not cd.
 export const leaseKeyOf = (p: LeasePush, fallbackCwd?: string): string => JSON.stringify([p.cwd ?? fallbackCwd ?? '', p.remote ?? null, p.ref, p.sha, p.spec])
 
-export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
+export type ScratchEnv = { leaseSafe?: string[]; home?: string; cwd?: string; tmpdir?: string; volumeDevices?: Record<string, string>; uninspectedVolumes?: string[]; execMounts?: Record<string, Mount[] | null>; composeLimited?: string[]; prodScripts?: Record<string, string>; prodWanted?: Set<string>; prodWantedEnv?: Set<string>; deployPins?: DeployPins; deployEnvKeys?: ReadonlySet<string> }
 
 const strip = (s: string) =>
   s
@@ -340,7 +340,7 @@ function isProdDeploy(seg: string): boolean {
 // volume ('volume': named, anonymous or tmpfs). The source is the text as written, not yet resolved.
 export type Mount = { source: string; target: string; kind: 'host' | 'volume' }
 // incomplete: the mount list may miss mounts (a compose file, --volumes-from, a flag not read), so an unlisted path is not known to be the container's own
-type Scope = { home: string; cwd?: string; vars: Map<string, string | null>; mounts?: Mount[]; incomplete?: boolean; devices: Record<string, string>; uninspected: string[]; timeout?: boolean }
+type Scope = { home: string; cwd?: string; vars: Map<string, string | null>; mounts?: Mount[]; incomplete?: boolean; devices: Record<string, string>; uninspected: string[]; timeout?: boolean; exec?: boolean }
 
 // One path an rm names inside a container, seen through the mounts: where it really is.
 export type Mapped =
@@ -756,6 +756,119 @@ export function namedVolumesOf(command: string, depth = 0): string[] {
   return [...names]
 }
 
+// ---- docker exec / podman exec: the text runs inside a container that already exists ----
+// 14 Dec: `timeout 200 docker exec agent-e2e-bed bash -c '... rm -rf /run/afa-probe ...'` was held as a delete of /run/afa-probe on this
+// machine. The rm runs in the container, so it is judged through that container's mounts (docker inspect): a path a mount does not cover is
+// the container's own, a Docker volume is not a folder here, and a path under a bind mount is the host folder it comes from, held as a host rm.
+// What the check cannot read (a docker option before `exec`, a container docker cannot be asked about, a privileged one) keeps the host reading.
+
+const EXEC_BOOL = new Set(['-d', '-i', '-t', '--detach', '--interactive', '--tty'])
+const EXEC_VALUE = new Set(['-e', '-u', '-w', '--env', '--env-file', '--user', '--workdir', '--detach-keys'])
+const EXEC_SHORT_BOOL = new Set(['d', 'i', 't'])
+const EXEC_SHORT_VALUE = new Set(['e', 'u', 'w'])
+const CONTAINER_NAME = /^[A-Za-z0-9][\w.-]*$/
+
+// The container a segment runs text in: `[timeout N | nohup | time] docker|podman [container] exec [options] CONTAINER ...`, nothing else.
+// undefined: not an exec, or one this reading does not trust (a docker option before `exec`, --privileged, an option it does not know,
+// a container word that is not a plain name, such as a variable).
+export function execCallOf(seg: string): { tool: 'docker' | 'podman'; container: string } | undefined {
+  const t = strip(seg).replace(/^\\/, '').split(/\s+/).filter(Boolean)
+  let i = 0
+  for (let step = 0; step < 4 && i < t.length; step += 1) {
+    if (t[i] === 'nohup' || t[i] === 'time') {
+      i += 1
+    } else if (t[i] === 'timeout') {
+      i += 1
+      while (i < t.length && t[i].startsWith('-')) i += TIMEOUT_VALUE_OPTION.test(t[i]) ? 2 : 1
+      if (!/^\d+(?:\.\d+)?[smhd]?$/.test(t[i] ?? '')) return undefined
+      i += 1
+    } else break
+  }
+  const tool = t[i]
+  if (tool !== 'docker' && tool !== 'podman') return undefined
+  i += 1
+  if (t[i] === 'container') i += 1
+  if (t[i] !== 'exec') return undefined
+  i += 1
+  for (; i < t.length; i += 1) {
+    const w = t[i]
+    if (w === '--' || !w.startsWith('-')) {
+      const name = w === '--' ? t[i + 1] : w
+      return name !== undefined && CONTAINER_NAME.test(name) ? { tool, container: name } : undefined
+    }
+    if (w.startsWith('--')) {
+      if (w === '--privileged' || w.startsWith('--privileged=')) return undefined
+      if (EXEC_BOOL.has(w) || w.includes('=')) continue
+      if (EXEC_VALUE.has(w)) i += 1
+      else return undefined
+    } else if (w.length === 2) {
+      if (EXEC_SHORT_VALUE.has(w[1])) i += 1
+      else if (!EXEC_SHORT_BOOL.has(w[1])) return undefined
+    } else {
+      // grouped short flags (-it, -itu root) or one with its value attached (-uroot)
+      const letters = [...w.slice(1)]
+      const at = letters.findIndex(c => !EXEC_SHORT_BOOL.has(c))
+      if (at < 0) continue
+      if (!EXEC_SHORT_VALUE.has(letters[at])) return undefined
+      if (at === letters.length - 1) i += 1
+    }
+  }
+  return undefined
+}
+
+// Every exec call of a command, in order, found at its top level and inside `sh -c` and wrappers, but not inside another exec's own text.
+function execCallsIn(command: string, depth: number): { tool: 'docker' | 'podman'; container: string }[] {
+  const calls: { tool: 'docker' | 'podman'; container: string }[] = []
+  for (const raw of segmentsOf(command)) {
+    const seg = strip(raw).replace(/^\\/, '')
+    const call = execCallOf(seg)
+    if (call) {
+      calls.push(call)
+      continue
+    }
+    const wrapped = /^(?:ba|z)?sh\s+-c\s+(.*)$/.exec(seg)
+    if (depth < 3 && wrapped) calls.push(...execCallsIn(wrapped[1].replace(/^["']|["']$/g, ''), depth + 1))
+    else if (depth < 3 && runsQuoted(seg)) for (const piece of quotedPieces(seg)) calls.push(...execCallsIn(piece, depth + 1))
+  }
+  return calls
+}
+
+// The containers a command runs text in, so the caller can ask docker (or podman) what each one mounts. At most a handful are asked about.
+// What docker reports now is only what the command sees if nothing in the command changes it, so this answers only for a command where every
+// docker or podman word is one of these exec calls: a `docker run --name`, `docker rm`, `docker compose up`, `docker cp`, `docker start`, a docker
+// word inside the text an exec runs, or a variable that points docker elsewhere (DOCKER_HOST and the like) leaves the host reading in place.
+export function execContainersOf(command: string): { tool: 'docker' | 'podman'; container: string }[] {
+  const calls = execCallsIn(command, 0)
+  const engineWords = command.match(/(?<![\w./-])(?:docker(?:-compose)?|podman(?:-compose)?|nerdctl|buildah|kubectl|ctr|crictl)(?![\w.-])/gi)?.length ?? 0
+  if (calls.length === 0 || engineWords !== calls.length || /\b(?:DOCKER|PODMAN|CONTAINER)_[A-Z_]*|--context\b|\bdocker\s+context\b/i.test(command)) return []
+  return [...new Map(calls.map(c => [c.container, c])).values()].slice(0, 5)
+}
+
+// What `docker container inspect --format {{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{json .Mounts}}` printed, as the mounts of the container.
+// null: a privileged container or one sharing the host's process space (it can reach the host without a mount), or an answer that is not understood.
+export function mountsOfInspect(stdout: string): Mount[] | null {
+  const m = /^(true|false)\|([^|\n]*)\|(.*)$/s.exec(stdout.trim())
+  if (!m || m[1] === 'true' || m[2].trim().toLowerCase().startsWith('host')) return null
+  let list: unknown
+  try {
+    list = JSON.parse(m[3] === 'null' ? '[]' : m[3])
+  } catch {
+    return null
+  }
+  if (!Array.isArray(list)) return null
+  const out: Mount[] = []
+  for (const x of list as Record<string, unknown>[]) {
+    const target = typeof x?.Destination === 'string' ? x.Destination : ''
+    if (!target.startsWith('/')) return null
+    const source = typeof x.Source === 'string' ? x.Source : ''
+    if (x.Type === 'volume') out.push({ source: typeof x.Name === 'string' ? x.Name : '', target, kind: 'volume' })
+    else if (x.Type === 'tmpfs') out.push({ source: '', target, kind: 'volume' })
+    else if (source.startsWith('/')) out.push({ source, target, kind: 'host' })
+    else return null
+  }
+  return out
+}
+
 // Split an rm path at its first pattern character: `base` is the folder the pattern expands in (the whole path when it has none).
 export function globBase(path: string): { base: string; glob: boolean } {
   const g = path.search(/[*?[{]/)
@@ -810,7 +923,7 @@ function mapRmTargets(targets: string[], mounts: Mount[], scope: Scope): Mapped[
     out.push(
       ...(entries.length > 0
         ? entries
-        : [{ path, kind: 'uncovered' as const, why: 'no -v or --mount of this command covers it, so it is a path inside the container itself (or in a volume a compose file adds)' }]),
+        : [{ path, kind: 'uncovered' as const, why: scope.exec ? 'no mount of the container covers it, so it is a path inside the container itself' : 'no -v or --mount of this command covers it, so it is a path inside the container itself (or in a volume a compose file adds)' }]),
     )
   }
   return out
@@ -818,10 +931,12 @@ function mapRmTargets(targets: string[], mounts: Mount[], scope: Scope): Mapped[
 
 // Nothing to ask about: a Docker volume is not a folder here; a host folder is judged as a host rm would be (own scratch only);
 // a path no mount covers is the container's own, held unless it is scratch by the same text rule a host rm gets.
-function containerPathIsHarmless(m: Mapped, env: ScratchEnv, incomplete = false): boolean {
+// In a container that already exists (docker exec) a full path no mount covers is that container's own file, not a file on this machine; a path
+// that is relative to a working directory the command does not show, or built by a variable, could land in a mount and stays held.
+function containerPathIsHarmless(m: Mapped, env: ScratchEnv, incomplete = false, exec = false): boolean {
   if (m.kind === 'volume') return true
   if (m.kind === 'host') return isOwnScratch(m.host, new Map(), env)
-  if (m.kind === 'uncovered') return !incomplete && isOwnScratch(m.path, new Map(), env)
+  if (m.kind === 'uncovered') return exec ? m.path.startsWith('/') && !/[$`]/.test(m.path) : !incomplete && isOwnScratch(m.path, new Map(), env)
   return false
 }
 
@@ -1167,7 +1282,12 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
     trackCd(seg, command, scope)
     // `docker run -v SRC:DST ...`: the text it runs sees its paths through these mounts
     const parsed = DOCKER_RUN.test(seg) ? parseMounts(seg) : undefined
-    const inner: Scope = { ...scope, mounts: parsed ? parsed.mounts : scope.mounts, incomplete: parsed ? parsed.incomplete : scope.incomplete, timeout: scope.timeout || segmentTimeout(seg) }
+    // `docker exec NAME ...`: the text runs in that container, seen through the mounts docker reported for it (a container docker was not asked about keeps the host reading)
+    const exec = parsed ? undefined : execCallOf(seg)
+    const execMounts = exec ? env.execMounts?.[exec.container] : undefined
+    const inner: Scope = execMounts
+      ? { ...scope, mounts: execMounts, incomplete: false, exec: true, timeout: scope.timeout || segmentTimeout(seg) }
+      : { ...scope, mounts: parsed ? parsed.mounts : scope.mounts, incomplete: parsed ? parsed.incomplete : scope.incomplete, exec: parsed ? false : scope.exec, timeout: scope.timeout || segmentTimeout(seg) }
     const wrapped = /^(?:ba|z)?sh\s+-c\s+(.*)$/.exec(seg)
     if (wrapped && depth < 3) {
       holds.push(...classifyWithEnv(wrapped[1].replace(/^["']|["']$/g, ''), depth + 1, env, inner))
@@ -1195,10 +1315,12 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
     if (/^(?:\S*\/)?rm$/.test(t[0])) {
       const r = flags.some(f => /^-[^-]*[rR]/.test(f) || f === '--recursive')
       const f = flags.some(f => /^-[^-]*f/.test(f) || f === '--force')
-      if (r && f && scope.mounts && (scope.mounts.length > 0 || scope.incomplete)) {
+      if (r && f && scope.mounts && (scope.mounts.length > 0 || scope.incomplete || scope.exec)) {
         // inside a container that has mounts: judge each path by what it really is on this machine
         const mapped = mapRmTargets(targetsOf(seg).map(unquote), scope.mounts, scope)
-        if (mapped.some(m => !containerPathIsHarmless(m, env, scope.incomplete))) holds.push({ kind: 'rm -rf', hard: false, segment: seg, container: mapped })
+        const risky = mapped.filter(m => !containerPathIsHarmless(m, env, scope.incomplete, scope.exec))
+        // in an existing container the card and a lane's refusal name only the paths that reach this machine, not the container's own files beside them
+        if (risky.length > 0) holds.push({ kind: 'rm -rf', hard: false, segment: seg, container: scope.exec ? risky : mapped })
       } else if (r && f && !ownScratchTargets(command, env, depth).some(group => group.segment === seg)) {
         add('rm -rf', false)
       }

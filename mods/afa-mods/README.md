@@ -111,7 +111,15 @@ container's own arguments is not a mount. When the list may be incomplete (compo
 path no mount covers is held, not assumed to be the container's own scratch. A named volume that `docker volume inspect` reports
 as bound to a host folder is judged as that folder; one docker cannot answer for (daemon down, timeout, or a volume it does not know yet, which the same command may make) is held, and every
 named volume is asked about, with no cap. A quote left in an option word, or an image word that is not plausible, also marks the
-list incomplete, and a source that is not a legal volume name is judged as a folder. `docker exec` has no mounts to read and is unchanged.
+list incomplete, and a source that is not a legal volume name is judged as a folder.
+`docker exec` and `podman exec` (14 Dec 2026, agent-e2e: `timeout 200 docker exec agent-e2e-bed bash -c '... rm -rf /run/afa-probe ...'` was held as a delete on this machine) are judged inside the
+container. When the command has an `rm`, the hook asks the engine what the container mounts (`docker container inspect`, read only, 10 second limit, the container name is one plain word) and reads
+the quoted text through those mounts, the same way a `docker run -v` is read: a path no mount covers is the container's own file and runs; a Docker volume is not a folder here (a local volume made
+over a host folder is, as for `docker run`); a path under a bind mount is the host folder the mount comes from and is judged as a host `rm` (held unless it is scratch, listed on the dialog with
+its host path, refused with the reason in an unattended lane). A relative path or one built by a variable could land in a mount, so it stays held. The host reading stays, as before, for anything
+the check cannot read: a docker option before `exec` such as `-H`, `--privileged`, an option it does not know, a container name that is not a plain word,
+a container docker cannot be asked about (stopped, missing, a timeout), a privileged container or one sharing the host's processes, and an answer it does not understand. A symlink inside the
+container that leads into a mount is not followed (the check reads text, not the container's files).
 A `docker run` or `docker compose run` (also podman and docker-compose) with no CPU cap and no `timeout` in front is held with the
 one-line fix: add `--cpus N` (and a timeout), as `timeout <secs> docker run --cpus <n> --memory <m> ...`, or run it through `~/.claude/scripts/docker-heavy.sh -- docker ...`
 (19 Oct: one uncapped run took 14.6 of 16 cores and the machine stopped answering). A cap is `--cpus`, `--cpu-quota` or
