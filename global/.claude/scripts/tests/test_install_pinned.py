@@ -48,9 +48,11 @@ class Base(unittest.TestCase):
     def git(self, repo, *args):
         return self.sh("git", "-C", str(repo), *args)
 
-    def publish(self, hooks=None, scripts=None, wall=WALL_OK, corpus=CORPUS_OK, installer=REAL_INSTALL_SCRIPTS, modes=None, push=True):
-        """Commit to dev (and push to origin main); the files are {name: text}. Returns the commit."""
+    def publish(self, hooks=None, scripts=None, wall=WALL_OK, corpus=CORPUS_OK, installer=REAL_INSTALL_SCRIPTS, modes=None, push=True, wall_files=None):
+        """Commit to dev (and push to origin main); the files are {name: text}. wall_files is {live name: text} for the wall's five files. Returns the commit."""
         files = {TREE + "/hooks/" + k: v for k, v in (hooks or {}).items()}
+        for k, v in (wall_files or {}).items():
+            files[TREE + ("/hooks/" if k == "secret_resolve.py" else "/no-ai-wall/") + k] = v
         files.update({TREE + "/scripts/" + k: v for k, v in (scripts or {}).items()})
         files[TREE + "/no-ai-wall/install.sh"] = wall
         files[TREE + "/scripts/guard_corpus_check.py"] = corpus
@@ -77,10 +79,10 @@ class Base(unittest.TestCase):
         p.write_text(text)
         os.chmod(p, mode)
 
-    def run_ip(self, commit, *args, stdin="", hooks=("h.py",), scripts=("s.py",)):
+    def run_ip(self, commit, *args, stdin="", hooks=("h.py",), scripts=("s.py",), env=None):
         cmd = [sys.executable, "-I", str(SCRIPT), commit, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
                "--hooks", *hooks, "--scripts", *scripts, *args]
-        return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=GIT_ENV)
+        return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=dict(GIT_ENV, **(env or {})))
 
     def backups(self):
         d = self.home / "state" / "pinned-install-backups"
@@ -222,6 +224,93 @@ class Install(Base):
         self.assertIn("PINNED INSTALL FAILED the scripts step failed", p.stdout)
         self.assertEqual(self.live("hooks", "h.py"), "h-local")
         self.assertEqual(self.live("scripts", "s.py"), "s-local")
+
+
+WALL_NAMES = ("no_ai_wall.py", "no_ai_wall.sh", "no-ai-wall-guard.py", "secret_resolve.py", "wall_cleanup.py")
+
+
+class OsLock(Base):
+    """The OS lock (install_wall_lock.py) puts the wall's five files in a root-owned folder and the wall's own installer then refuses; the pinned install
+    checks that folder against the commit instead. WALL_LOCKED_DIR stands in for /usr/local/lib/afa-wall; WALL_BAD is the installer, so any run of it fails."""
+
+    def lock_dir(self, files):
+        d = self.root / "locked"
+        d.mkdir()
+        for k, v in files.items():
+            (d / k).write_text(v)
+        return d
+
+    def test_a_locked_wall_equal_to_the_commit_passes_and_the_install_goes_on(self):
+        files = {n: "wall file " + n for n in WALL_NAMES}
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall=WALL_BAD, wall_files=files)
+        d = self.lock_dir(files)
+        p = self.run_ip(c, "--yes", env={"WALL_LOCKED_DIR": str(d)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("WALL OK locked wall", p.stdout)
+        self.assertTrue(p.stdout.strip().splitlines()[-1].startswith("PINNED INSTALL OK %s" % c[:7]), p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertEqual(self.live("scripts", "s.py"), "s2")
+        self.assertFalse((self.user / "wall-ran").exists())  # the wall's installer never ran
+        for n in WALL_NAMES:  # and the locked folder was only read
+            self.assertEqual((d / n).read_text(), files[n])
+
+    def test_a_locked_wall_that_differs_stops_before_any_change_and_prints_the_one_sudo_line(self):
+        files = {n: "wall file " + n for n in WALL_NAMES}
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall=WALL_OK, wall_files=files)
+        self.live("hooks", "h.py", "h-local")
+        d = self.lock_dir(dict(files, **{"no_ai_wall.py": "an older wall"}))
+        (d / "stray.py").write_text("x")
+        p = self.run_ip(c, "--yes", env={"WALL_LOCKED_DIR": str(d)})
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("the wall is under the OS lock", p.stderr)
+        self.assertIn("no_ai_wall.py", p.stderr)
+        self.assertIn("stray.py (extra)", p.stderr)
+        self.assertNotIn("wall_cleanup.py,", p.stderr)  # the files that match are not named
+        self.assertIn("sudo -v && curl -fsSL \"$U\" | sudo python3 -I - --commit %s --apply" % c, p.stderr)
+        self.assertIn("/%s/global/.claude/scripts/install_wall_lock.py" % c, p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "h-local")
+        self.assertIsNone(self.live("scripts", "s.py"))
+        self.assertEqual(self.backups(), [])
+        self.assertFalse((self.user / "wall-ran").exists())
+
+    def test_a_locked_wall_with_a_file_missing_stops_too(self):
+        files = {n: "wall file " + n for n in WALL_NAMES}
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall_files=files)
+        d = self.lock_dir({k: v for k, v in files.items() if k != "wall_cleanup.py"})
+        p = self.run_ip(c, "--dry-run", env={"WALL_LOCKED_DIR": str(d)})
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("wall_cleanup.py", p.stderr)
+
+    def test_a_dry_run_on_a_matching_locked_wall_changes_nothing(self):
+        files = {n: "wall file " + n for n in WALL_NAMES}
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall=WALL_BAD, wall_files=files)
+        p = self.run_ip(c, "--dry-run", env={"WALL_LOCKED_DIR": str(self.lock_dir(files))})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("DRY RUN: nothing changed", p.stdout)
+        self.assertIn("leave the wall alone", p.stdout)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_matching_locked_wall_is_not_held_to_the_old_wall_folder_in_the_terms_test(self):
+        # the wall's old folder holds only a stub after a lock install; the locked copy equals the commit, so a made-up term inside it must not stop the install
+        files = {n: "wall file " + n + " zorbulon" for n in WALL_NAMES}
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall=WALL_BAD, wall_files=files)
+        p = self.run_ip(c, "--yes", env={"WALL_LOCKED_DIR": str(self.lock_dir(files))})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_no_lock_folder_keeps_the_wall_installer_path(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"}, wall_files={n: "wall file " + n for n in WALL_NAMES})
+        p = self.run_ip(c, "--yes", env={"WALL_LOCKED_DIR": str(self.root / "no-such-lock-folder")})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("wall ran " + c, (self.user / "wall-ran").read_text())
+        self.assertNotIn("locked wall", p.stdout)
+
+    def test_a_folder_without_no_ai_wall_py_is_not_a_lock(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        d = self.root / "empty-lock"
+        d.mkdir()
+        p = self.run_ip(c, "--yes", env={"WALL_LOCKED_DIR": str(d)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("wall ran " + c, (self.user / "wall-ran").read_text())
 
 
 class TermsTest(unittest.TestCase):
