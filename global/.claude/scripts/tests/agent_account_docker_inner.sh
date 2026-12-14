@@ -80,9 +80,10 @@ out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token 2>&1); e
 out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token --apply 2>&1); expect_last "second apply" "AGENT ACCOUNT installed; nothing to do" "$out"
 
 # an upgrade from the earlier version, which granted the agent read-write on ~/repos (recursively and as a default): a re-run strips it
-setfacl -R -m u:afa-agent:rwX "$H/repos"; setfacl -R -d -m u:afa-agent:rwX "$H/repos"
+setfacl -R -m u:afa-agent:rwX "$H/repos"; chown afa-agent "$H/repos/proj/agent-planted.txt" 2>/dev/null || { echo planted > "$H/repos/proj/agent-planted.txt"; chown afa-agent "$H/repos/proj/agent-planted.txt"; }; setfacl -R -d -m u:afa-agent:rwX "$H/repos"
 can cat "$H/repos/proj/readme.txt" && ok "(setup) the old grant is back and the agent reads repos" || bad "(setup) the old grant did not take"
 out=$(python3 -I "$S" --owner owner --no-docker --token-file /tmp/token --apply 2>&1); case "$out" in *"AGENT ACCOUNT OK"*) ok "upgrade apply finished" ;; *) bad "upgrade apply"; printf '%s\n' "$out" | tail -8 ;; esac
+case "$out" in *"WARNING: "*"belong to afa-agent"*) ok "the upgrade names the files the agent wrote under the owner's repos" ;; *) bad "no warning about agent-owned files"; printf '%s\n' "$out" | tail -6 ;; esac
 ! can cat "$H/repos/proj/readme.txt" && ok "after the upgrade the agent cannot read a file under the owner's repos" || bad "old grant still reads"
 getfacl -R -p "$H/repos" 2>/dev/null | grep -E "^(default:)?user:afa-agent:" | sed 's/^default://' | cut -d: -f3 | grep -q "[rwx]" && bad "a read/write entry for the agent is left under repos" || ok "no read/write entry for the agent is left under repos"
 
