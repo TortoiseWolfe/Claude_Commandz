@@ -266,7 +266,7 @@ ua_case() { # ua_case <label> <want fire|quiet> <transcript text file content al
   local out got=quiet
   rm -f "$ua_rec"/.unanswered-*
   out=$(ua_run)
-  printf '%s\n' "$out" | grep -q '^unanswered: your question to the owner at [0-9]*:[0-9][0-9] [AP]M has had no reply for [0-9]* min; send it to Hatch as one \[CC>MUSE\] note draft' && got=fire
+  printf '%s\n' "$out" | grep -q '^unanswered: your question to the owner at [0-9]*:[0-9][0-9] [AP]M has had no reply for [0-9]* min; send it to Hatch as one board note, an \[NX-01>HATCH\] issue on TortoiseWolfe/workspace' && got=fire
   if [ "$got" = "$2" ]; then echo "ok   unanswered: $1"; else echo "FAIL unanswered $1: want $2, got $got: $out"; failures=$((failures + 1)); fi
 }
 { ua_user 40 "do the thing"; ua_asst a-old 20 "Done. Which option do you want, A or B?"; } > "$ua_proj/s.jsonl"
