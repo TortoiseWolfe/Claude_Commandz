@@ -221,6 +221,20 @@ class Parked(unittest.TestCase):
         self.assertIsNone(self.due("PARKED waiting for the hub"))
         self.assertIsNone(self.due("PARKED until someday"))
 
+    def test_a_24_hour_clock_is_read_as_that_hour(self):
+        # issue 271: 'PARKED until 2026-12-14 20:00' was read as 9:00 AM and woke the hub at once
+        self.assertEqual(self.due("PARKED until 2026-12-14 20:00"), datetime(2026, 12, 14, 20, 0, tzinfo=ET))
+        self.assertEqual(self.due("PARKED until 14 Dec 08:30 | waits"), datetime(2026, 12, 14, 8, 30, tzinfo=ET))
+
+    def test_an_unreadable_clock_is_flagged_not_turned_into_nine_am(self):
+        import contextlib
+        import io
+        for line in ("PARKED until 2026-12-14 25:00", "PARKED until 2026-12-14 20:75", "PARKED until 14 Dec 13 PM"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(self.due(line), line)
+            self.assertIn("WARNING", err.getvalue(), line)
+
     def test_a_clock_far_away_is_not_the_parks_clock(self):
         self.assertEqual(self.due("PARKED until 14 Dec | the 2 PM call is separate").hour, 9)
 
