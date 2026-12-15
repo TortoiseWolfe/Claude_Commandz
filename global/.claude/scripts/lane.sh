@@ -1810,9 +1810,10 @@ strip_ansi() { sed -E 's/\x1b\[[0-9;:?]*[A-Za-z]//g'; }
 # must lie between the last two (the box sits between them, the status bar below). The history echo of
 # a note already submitted ("❯ Hub: ...", higher up) is never read as text still waiting in the box (14 Dec 2026:
 # a broadcast garbled a pane and the watcher took such an echo for unsent input). A garbled pane can show only one
-# rule (the other scrolled away or was overwritten): then the arrow line must lie within the 8 lines above it, so an
-# echo 26 lines up is not the box. A pane with no rule at all (a short capture, a test fixture) keeps the old reading:
-# the last arrow line.
+# rule (the other scrolled away or was overwritten): that rule is the top or the bottom of the box, so the arrow line
+# must lie within the 8 lines below it (preferred) or the 8 lines above it; an echo 26 lines up is not the box, and
+# neither is one just above a top rule whose box sits below it. A pane with no rule at all (a short capture, a test
+# fixture) keeps the old reading: the last arrow line.
 pane_input_text() {
   python3 -I -c '
 import re, sys
@@ -1824,11 +1825,9 @@ lines = pane.split("\n")
 rules = [k for k, ln in enumerate(lines) if rule.match(csi.sub("", ln))]
 if len(rules) >= 2:
     lo, hi = rules[-2], rules[-1]
-elif rules:
-    lo, hi = rules[0] - 9, rules[0]
 else:
     lo, hi = -1, len(lines)
-dim, found = False, None
+dim, arrows = False, []
 for idx, line in enumerate(lines):
     out = {"typed": "", "dim": ""}
     arrow, i = None, 0
@@ -1866,8 +1865,16 @@ for idx, line in enumerate(lines):
         if arrow is False:
             continue
         out["dim" if dim else "typed"] += c
-    if arrow and lo < idx < hi:
-        found = out
+    if arrow:
+        arrows.append((idx, out))
+def last_between(a, b):
+    got = [o for k, o in arrows if a < k < b]
+    return got[-1] if got else None
+if len(rules) == 1:
+    # The one rule left may be the top of the box (the arrow line below it) or the bottom (the arrow line above it).
+    found = last_between(rules[0], rules[0] + 9) or last_between(rules[0] - 9, rules[0])
+else:
+    found = last_between(lo, hi)
 print(found[want].strip() if found else "")
 ' "$1" <<<"$2"
 }
