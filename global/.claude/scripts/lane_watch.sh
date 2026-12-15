@@ -160,6 +160,7 @@ wake_code() {
     unsent) echo unsent-input ;;
     blocked-recheck) echo blocked-recheck ;;
     filler) echo filler ;;
+    rootcheck) echo rootcheck ;;
     *) echo other ;;
   esac
 }
@@ -207,6 +208,7 @@ wake_classify() {
     "memory: "*) kind=memory ;;
     "blocked re-check: "*) kind=blocked-recheck ;;
     "filler: "*) kind=filler ;;
+    "rootcheck: "*) kind=rootcheck ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1883,6 +1885,22 @@ check_memory() {
     "$mb" "$limit" "${top:+; biggest containers: $top}"
   wake_exit
 }
+# The 15-minute root check stopped running (Claude_Commandz issue 180: on 13 Dec the WSL service jammed, the 3:15 AM pass never ran, nothing woke the hub and
+# the outage was found by hand). wsl_root_check.py writes wsl-root-check.last on every run, so a stamp older than LANE_WATCH_ROOTCHECK_MAX_MIN minutes
+# (default 20) means the check itself is not running. check_rootcheck prints ONE "rootcheck: ..." line per stale spell and wakes the hub; the mark
+# .rootstale in $recycle_dir keeps it quiet until a fresh stamp clears it. No stamp file at all (a machine that does not run the check) is silent.
+# LANE_WATCH_ROOTCHECK_LAST names the stamp file (default ~/.claude/state/wsl-root-check.last).
+check_rootcheck() {
+  local f=${LANE_WATCH_ROOTCHECK_LAST:-$HOME/.claude/state/wsl-root-check.last} max=${LANE_WATCH_ROOTCHECK_MAX_MIN:-20} mark="$recycle_dir/.rootstale" age
+  [[ "$max" =~ ^[0-9]+$ ]] || max=20
+  [ -f "$f" ] || return 0
+  age=$(( ( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0) ) / 60 ))
+  if [ "$age" -lt "$max" ]; then rm -f "$mark" 2>/dev/null; return 0; fi
+  [ ! -e "$mark" ] || return 0
+  mkdir -p "$recycle_dir" 2>/dev/null; : > "$mark"
+  printf 'rootcheck: the 15-minute root check has not run for %d minutes (its stamp wsl-root-check.last is older than %d). If wsl.exe answers "Wsl/Service/0x8007274c" the WSL service itself is jammed and the fix is a full Windows restart, a step for Jonathan; a root re-run cannot work then.\n' "$age" "$max"
+  wake_exit
+}
 # A BLOCKED lane is looked at again on the date it named (12 Dec 2026, board-unstick; Jonathan: "I'm wondering what's the pattern to keep them from getting
 # stuck"). blocked_lanes.py recheck-due prints one "blocked re-check: ..." line for the BLOCKED lanes whose "Re-check: <date>" on line 1 has passed, or, with none
 # readable, whose report is two days old (and under 7), and marks each lane with that date so it is named once per date. The scan reads every lane folder, so it
@@ -1930,6 +1948,7 @@ while :; do
   check_deadlines
   check_docker
   check_filler
+  check_rootcheck
   check_memory
   check_blocked_recheck
   check_outbox
