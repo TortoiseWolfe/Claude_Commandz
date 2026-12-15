@@ -2423,6 +2423,27 @@ class JobsForTheHubTests(unittest.TestCase):
         text += "- [x] 2026-11-08 15:25 | Job: the hub did this | done | 1a2b3c4d5e6f7a8b\n"
         self.assertEqual(hd.hub_job_lines(text, self.now), [])
 
+    def test_a_job_that_starts_with_the_other_machines_name_is_left_out(self):
+        # issue 188: "Job: NX-01: ..." names the hub in its text but is NX-01's job; the tower page must not list it or warn on it
+        text = self.inbox(("2026-11-08 15:00", "Job: NX-01: install the board notes (NX-01's hub does it)"),
+                          ("2026-11-08 15:00", "Job: NCC-74656: restart the poller for the hub"),
+                          ("2026-11-08 15:00", "Job: tower: pull main for the hub"),
+                          ("2026-11-08 15:20", "Job: for the hub: chase Hatch"))
+        tower = hd.hub_job_lines(text, self.now, machine="NCC-74656")
+        self.assertEqual(len(tower), 4)  # the warning, then NCC-74656's, the tower's and the plain one
+        self.assertIn("NCC-74656: restart", "".join(tower))
+        self.assertNotIn("NX-01: install", "".join(tower))
+        nx = hd.hub_job_lines(text, self.now, machine="NX-01")
+        self.assertIn("NX-01: install", "".join(nx))
+        self.assertNotIn("NCC-74656: restart", "".join(nx))
+        self.assertNotIn("tower: pull", "".join(nx))
+        self.assertEqual(len(nx), 3)
+        self.assertEqual(len(hd.hub_job_lines(text, self.now, machine="unknown")), 5)  # warning + all four
+
+    def test_the_warning_stops_when_only_the_other_machines_jobs_are_old(self):
+        text = self.inbox(("2026-11-08 10:00", "Job: NX-01: something for the hub"))
+        self.assertEqual(hd.hub_job_lines(text, self.now, machine="NCC-74656"), [])
+
     def test_newest_first_and_the_section_is_on_the_page(self):
         text = self.inbox(("2026-11-08 10:00", "Job: older one for the hub"), ("2026-11-08 15:20", "Job: newer one for the director"))
         lines = hd.hub_job_lines(text, self.now)

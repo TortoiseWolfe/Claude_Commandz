@@ -485,15 +485,29 @@ def _job_age(minutes):
     return f"{minutes // 1440} days"
 
 
-def hub_job_lines(inbox_text, now, hours=HUB_JOB_HOURS, warn_min=HUB_JOB_WARN_MIN):
+# A Job line that starts with a machine's name ("Job: NX-01: ...") is that machine's job; the other machine's hub must not list or warn on it (issue 188).
+MACHINE_JOB_NAMES = {"NX-01": ("nx-01",), "NCC-74656": ("ncc-74656", "tower")}
+
+
+def _job_for_other_machine(title, machine):
+    """True when `title` ("Job: <text>") starts with the name of a machine other than `machine` (NX-01, or NCC-74656 / tower). An unknown machine skips nothing."""
+    if machine not in MACHINE_JOB_NAMES:
+        return False
+    text = re.sub(r"^Job:\s*(?:\[[^\]]*\]\s*)?", "", title.strip(), flags=re.I).lower()
+    return any(text.startswith(n + ":") for other, names in MACHINE_JOB_NAMES.items() if other != machine for n in names)
+
+
+def hub_job_lines(inbox_text, now, hours=HUB_JOB_HOURS, warn_min=HUB_JOB_WARN_MIN, machine=None):
     """Every open Job line from the last `hours` hours whose title names the director or the hub, newest first, with its age; [] when none.
     Issue 15 (8 Nov 2026): a job for the hub sat 50 minutes because the page showed job lines by count only. When any listed line is older
-    than warn_min minutes, a WARNING line comes first so the size cap, which trims from the end, keeps it."""
+    than warn_min minutes, a WARNING line comes first so the size cap, which trims from the end, keeps it.
+    A line that starts with the other machine's name ("Job: NX-01: ...") is left out (issue 188); `machine` defaults to ~/.config/afa/machine."""
     cutoff = now - timedelta(hours=hours)
+    machine = this_machine() if machine is None else machine
     found = []
     for line in (inbox_text or "").splitlines():
         m = HUB_JOB_LINE.match(line)
-        if not m or not HUB_JOB_NAMES.search(m.group(3)):
+        if not m or not HUB_JOB_NAMES.search(m.group(3)) or _job_for_other_machine(m.group(3), machine):
             continue
         try:
             when = datetime.strptime(m.group(1) + " " + m.group(2), "%Y-%m-%d %H:%M")
