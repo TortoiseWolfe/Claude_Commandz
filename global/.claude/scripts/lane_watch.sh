@@ -1119,11 +1119,23 @@ line1_working_until() {
   [ "$now" -lt $(( te + grace * 60 )) ]
 }
 
+# True while the hub's maintenance marker (~/.claude/state/maintenance-window.json, planned shutdown of WSL) exists and its hard_end has not passed.
+# lane.sh refuses to start or resume a lane then; the watcher stops telling idle lanes to "start the next item". A marker past hard_end is ignored.
+maintenance_window_on() {
+  local f="$HOME/.claude/state/maintenance-window.json"
+  [ -e "$f" ] || return 1
+  python3 - "$f" <<'PY' 2>/dev/null
+import json, sys, datetime
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if datetime.datetime.now(datetime.timezone.utc) < datetime.datetime.fromisoformat(d["hard_end"]) else 1)
+PY
+}
 idle_remind_check() {
   local l=$1 pane=$2 dl t de now mins limit=${LANE_WATCH_IDLE_REMIND_MIN:-20} mark prev rep first pde pnow pn n maxn=${LANE_WATCH_IDLE_REMIND_MAX:-3}
   [[ "$limit" =~ ^[0-9]+$ ]] || limit=20
   [[ "$maxn" =~ ^[0-9]+$ ]] || maxn=3
   [ "$limit" -gt 0 ] || return 0
+  maintenance_window_on && return 0   # the reminder says "start the next item"; nothing new starts while a maintenance window is on
   recycle_locked "$l" && return 0
   printf '%s\n' "$pane" | dialog_waiting && return 0
   command grep -aqP '…\s*\(\d+(m \d+)?s' <<<"$pane" && return 0   # still working
