@@ -44,6 +44,8 @@ export WSL_BRIDGE_WATCHDOG="$TMP/fake-watchdog.py" WSL_BRIDGE_STATE="$TMP/bridge
 export WATCHDOG_RAN="$TMP/watchdog-ran"
 # The watcher probes the Docker engine from every poll (check_docker, issue 213): tests point it at a script that is not there, so no test asks real Docker.
 export DOCKER_DOWN_WATCH_PY="$TMP/no-docker-watch.py"
+# The free-slot wake (check_filler, issue 211) reads the real board model; tests point it at a script that is not there. tests/test_lane_watch_filler.sh turns it on.
+export LANE_WATCH_FILLER_PY="$TMP/no-filler.py"
 # The low-memory warning (check_memory, issue 37) reads the real /proc/meminfo; it is off here so a busy test machine never wakes a test. tests/test_lane_watch_lowmem.sh turns it on.
 export LANE_WATCH_LOW_MEM_MB=0
 printf 'import os\nopen(os.environ["WATCHDOG_RAN"], "a").write("ran\\n")\n' > "$WSL_BRIDGE_WATCHDOG"
