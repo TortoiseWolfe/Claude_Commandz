@@ -985,6 +985,24 @@ class Containers(Base):
         _, lines = self.check(1000)
         self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(lines))
 
+    # the 15 Dec live check: the walk over ~/repos took about 80 s there, but this scan had its own fixed 10 s, so it ignored --scan-seconds and the 180 s of
+    # --apply, and the step could never be proven done
+    def old_grant_walk_seconds(self, euid, *args):
+        self.sys.users["afa-agent"] = self.agent_home
+        self.main(*args, euid=euid)
+        walks = [c for c in self.sys.log if c[0] == "timeout" and c[2] == "getfacl" and "-R" in c and "-s" in c]
+        self.assertEqual(len(walks), 1, walks)
+        return walks[0][1]
+
+    def test_the_old_grant_walk_gets_the_check_time_for_the_owner(self):
+        self.assertEqual(self.old_grant_walk_seconds(1000), str(iaa.ID_SCAN_SECONDS))
+
+    def test_the_old_grant_walk_gets_the_apply_time_for_root(self):
+        self.assertEqual(self.old_grant_walk_seconds(0), str(iaa.ID_SCAN_APPLY_SECONDS))
+
+    def test_scan_seconds_sets_the_old_grant_walk_too(self):
+        self.assertEqual(self.old_grant_walk_seconds(1000, "--scan-seconds", "600"), "600")
+
     def test_apply_stops_before_the_first_change_when_podman_does_not_start(self):
         self.sys.podman_owner = 1
         rc, lines = self.run_apply()

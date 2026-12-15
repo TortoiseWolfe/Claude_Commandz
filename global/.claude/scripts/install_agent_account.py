@@ -66,7 +66,6 @@ DEFAULT_BACKUP = "/root/afa-agent-account-backups"
 DEFAULT_SPOOL = "/var/lib/afa/spool"
 DEFAULT_RUN = "/run/afa"
 DEFAULT_ETC = "/etc"
-SCAN_SECONDS = 10   # the longest the check-only run spends walking the owner's ~/repos for entries an earlier install left
 OWNER_TRAVERSE = ("", ".claude", os.path.join(".claude", "state"))
 OWNER_RW = (os.path.join(".claude", "state", "lanes"),)   # never ~/repos: the agent clones into its own folder (Jonathan, 13 Dec 2026)
 OWNER_RO = tuple(os.path.join(".claude", d) for d in ("scripts", "hooks", "commands", "skills", "agents"))
@@ -537,7 +536,9 @@ def acl_steps(ctx):
             return False   # an entry for a login that does not exist prints as a number and never matches; and the walk below is what made the check hang on a big ~/repos
         # -s skips files that only have the basic entries; the walk is bounded (a big ~/repos holds hundreds of thousands of files), and a scan that does not
         # finish counts as "not proven clean": the step then runs, and removing an entry that is not there is harmless
-        rc, out = ctx.run(["timeout", str(SCAN_SECONDS), "getfacl", "-R", "-s", "-p", old_repos])
+        # The same time as the other walk (10 s for the check, 180 s for --apply, --scan-seconds N for either): a fixed 10 s here left this step "will be
+        # done" for ever on a big ~/repos (the walk takes about 80 s on the tower), and the apply's own re-check of it then failed.
+        rc, out = ctx.run(["timeout", str(ctx.scan_budget()), "getfacl", "-R", "-s", "-p", old_repos])
         if rc == 124:
             return True
         for line in out.splitlines():
