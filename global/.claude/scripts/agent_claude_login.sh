@@ -71,7 +71,8 @@ else
   cp -- "$src" "$tmp/claude" || fail "could not copy $src"
   [ "$(sha256sum "$tmp/claude" | cut -d' ' -f1)" = "$sum" ] || fail "the copy does not match $src (the file changed while it was copied)"
   as_agent mkdir -p "$ahome/.local/share/claude/versions" "$ahome/.local/bin" || fail "could not make the account's folders"
-  sudo -n install -o "$agent" -g "$(id -gn "$agent")" -m 755 "$tmp/claude" "$dest.partial" || fail "could not install the copy"
+  # written by the account itself, never by root: root never writes a path the account controls (a link it planted could point anywhere)
+  as_agent sh -c 'umask 022; rm -f -- "$1"; cat > "$1" && chmod 755 "$1"' _ "$dest.partial" < "$tmp/claude" || fail "could not install the copy"
   as_agent mv -f "$dest.partial" "$dest" || fail "could not put the copy in place"
   echo "== installed $dest"
 fi
@@ -91,7 +92,10 @@ if as_agent "$link" auth status --text >/dev/null 2>&1; then
   echo "== $agent is already signed in; nothing to do"
 else
   echo "== signing $agent in: claude prints a web address; open it in your browser, sign in with the Claude account the lanes should use, then paste the code here"
-  sudo -u "$agent" -H -i "$link" auth login || fail "claude auth login did not finish (its own words are above)"
+  # The account's program runs on its own pseudo-terminal (root starts `script`, then drops to the account with a clean environment and no login profile),
+  # so it cannot push keystrokes into your terminal or use your sudo ticket, which belongs to your terminal.
+  inner=$(printf '%q ' runuser -u "$agent" -- env -i HOME="$ahome" PATH=/usr/local/bin:/usr/bin:/bin TERM="${TERM:-dumb}" "$link" auth login)
+  sudo -n script -q -e -c "$inner" /dev/null || fail "claude auth login did not finish (its own words are above)"
 fi
 status=$(as_agent "$link" auth status --text 2>&1 | head -n 3)
 if as_agent "$link" auth status --text >/dev/null 2>&1; then
