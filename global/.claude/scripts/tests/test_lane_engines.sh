@@ -1034,6 +1034,20 @@ assert_not_contains "$LAST_OUTPUT" 'push it' 'a dim suggestion in the bottom box
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-echo-empty-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'continue this work'
 assert_contains "$LAST_OUTPUT" 'the input line emptied' '--send reads the same bottom box: the echo above it is not text that did not take'
 
+# A garbled pane can keep only one rule (the other scrolled away or was overwritten by a broadcast). The echo far above it is still not the box;
+# an arrow line right above that one rule is.
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '  example reply line one' '' '  example reply line two' '' '  example reply line three' '' \
+  '  example reply line four' '' '  example reply line five' '' '✻ Worked for 4m 2s · done 10:00 AM' 'Weather: clear' \
+  "$RULE" 'Broadcast message from operator@example-host (Mon Dec 14 10:00:00 2026):' 'example maintenance notice' >"$TMP/pane-one-rule-echo"
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '⏺ Done.' '✻ Worked for 4m 2s · done 10:00 AM' \
+  "${ESC}[38;5;246m❯${NBSP}${ESC}[39mnote still waiting in the box" "$RULE" '  ⏵⏵ auto mode on' >"$TMP/pane-one-rule-box"
+TMUX_PANE_FILE="$TMP/pane-one-rule-echo" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_exit 0 "$LAST_STATUS" '--unsent reads the one-rule garbled pane'
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'with one rule left, a history echo far above it is not unsent input'
+TMUX_PANE_FILE="$TMP/pane-one-rule-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_contains "$LAST_OUTPUT" 'note still waiting in the box' 'with one rule left, an arrow line right above it is still unsent input'
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'and the echo above that is not mixed in'
+
 # Delivered is the words in the lane's transcript: a user turn there holding the text sent makes --send exit 0.
 SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"; mkdir -p "$HOME_TEST/.claude/projects/$SLUG"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"

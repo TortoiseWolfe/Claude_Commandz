@@ -1806,8 +1806,10 @@ strip_ansi() { sed -E 's/\x1b\[[0-9;:?]*[A-Za-z]//g'; }
 # Only the bottom input box counts: when the pane shows two or more horizontal rules, the arrow line
 # must lie between the last two (the box sits between them, the status bar below). The history echo of
 # a note already submitted ("❯ Hub: ...", higher up) is never read as text still waiting in the box (14 Dec 2026:
-# a broadcast garbled a pane and the watcher took such an echo for unsent input). A pane with fewer than two
-# rules (a short capture, a test fixture) keeps the old reading: the last arrow line.
+# a broadcast garbled a pane and the watcher took such an echo for unsent input). A garbled pane can show only one
+# rule (the other scrolled away or was overwritten): then the arrow line must lie within the 8 lines above it, so an
+# echo 26 lines up is not the box. A pane with no rule at all (a short capture, a test fixture) keeps the old reading:
+# the last arrow line.
 pane_input_text() {
   python3 -I -c '
 import re, sys
@@ -1817,7 +1819,12 @@ csi = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]")
 rule = re.compile(r"^\s*[─━]{10,}")
 lines = pane.split("\n")
 rules = [k for k, ln in enumerate(lines) if rule.match(csi.sub("", ln))]
-lo, hi = (rules[-2], rules[-1]) if len(rules) >= 2 else (-1, len(lines))
+if len(rules) >= 2:
+    lo, hi = rules[-2], rules[-1]
+elif rules:
+    lo, hi = rules[0] - 9, rules[0]
+else:
+    lo, hi = -1, len(lines)
 dim, found = False, None
 for idx, line in enumerate(lines):
     out = {"typed": "", "dim": ""}
