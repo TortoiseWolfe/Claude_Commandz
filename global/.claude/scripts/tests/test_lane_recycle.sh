@@ -508,6 +508,17 @@ assert_contains "$LAST_OUT" 'NOT SENT' 'the refusal says nothing was sent'
 [ ! -e "$ST/sent.log" ] && [ ! -s "$ST/pending" ] || fail 'keys were typed into a dialog'; ok
 printf '%s\n' '⏺ Merged.' '✻ Worked for 4m 2s · done 1:05 PM' '❯ ' >"$ST/pane"
 
+# The Blast Radius "Run it?" dialog shows none of Claude Code's own phrases: --send and --recycle must still see it (issue 129).
+reset_fake; cur_for rl-lane; printf '%s\n' 'Blast Radius stopped a command before it ran' '  rm -rf /tmp/proof' '  1. Hold, ask me again' '  2. Run it' '  3. Other' >"$ST/pane"
+lane --send rl-lane 'hello blast'
+assert_exit 1 "$LAST_RC" '--send to a lane on the Blast Radius dialog is refused'
+assert_contains "$LAST_OUT" 'NOT SENT' 'the Blast Radius refusal says nothing was sent'
+[ ! -e "$ST/sent.log" ] && [ ! -s "$ST/pending" ] || fail 'keys were typed into the Blast Radius dialog'; ok
+FAKE_WRITE_HANDOFF=1 LANE_RECYCLE_IDLE_SECS=2 lane --recycle rl-lane
+assert_exit 1 "$LAST_RC" 'a lane on the Blast Radius dialog is not recycled'
+[ ! -e "$ST/sent.log" ] || fail 'recycle typed into the Blast Radius dialog'; ok
+printf '%s\n' '⏺ Merged.' '✻ Worked for 4m 2s · done 1:05 PM' '❯ ' >"$ST/pane"
+
 # Each lane has its own line, kept in a twelfth index column across a recycle. A first recycle after a long run keeps it; one within 20
 # minutes of the lane's start or last recycle means its working set outgrew the line, so the next line is 20K higher (never above
 # 0.84 x the window cap - 40K = 128K).
