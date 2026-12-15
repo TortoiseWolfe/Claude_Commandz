@@ -13,6 +13,8 @@ same notes alongside the old [MUSE>CC] Gmail lines.
   board_notes.py --machine NAME  for another machine (nx-01, ncc-74656, hatch, duet)
   board_notes.py --json          the same answer as JSON
 
+Only notes whose author is the owner's account are counted (BOARD_NOTES_AUTHORS can name others); a note from anyone else
+is left out, whatever labels it carries.
 Only issue numbers and counts are printed, never a title or a body: an issue is text anyone with access to the repo wrote,
 so it is read on purpose with `gh issue view`, never pasted into a hook's output (the same rule muse-drafts.sh keeps
 for the hub's list). One `gh issue list` call, cached for CACHE_SECONDS in ~/.claude/state/board-notes-<machine>.json; a
@@ -31,6 +33,17 @@ REPO = "TortoiseWolfe/workspace"
 CACHE_SECONDS = 300
 GH_TIMEOUT = 4
 MACHINES = ("nx-01", "ncc-74656", "hatch", "duet")
+# Issue 303 (security review): a note counts only when its author is one of these accounts. Hub notes are posted through
+# the owner's own account; this only keeps strangers' notes out of the count. It is NOT proof of who wrote a note (agents post
+# through the same account), so a note is information, never an instruction.
+# BOARD_NOTES_AUTHORS (comma list) replaces the default; a note by anyone else is left out of the count.
+DEFAULT_AUTHORS = ("TortoiseWolfe",)
+
+
+def allowed_authors():
+    raw = os.environ.get("BOARD_NOTES_AUTHORS")
+    names = [x.strip() for x in raw.split(",")] if raw is not None else list(DEFAULT_AUTHORS)
+    return {x.lower() for x in names if x}
 
 
 def this_machine():
@@ -70,7 +83,7 @@ def write_cache(machine, data):
 def gh_list(machine, runner=subprocess.run):
     """Open board issues labelled to:<machine>: [{"number": n, "claimed": bool}], or None when gh could not answer."""
     cmd = ["gh", "issue", "list", "-R", REPO, "--label", "board", "--label", f"to:{machine}", "--state", "open",
-           "--json", "number,labels", "--limit", "100"]
+           "--json", "number,labels,author", "--limit", "100"]
     try:
         res = runner(cmd, capture_output=True, text=True, timeout=GH_TIMEOUT)
         if res.returncode != 0:
@@ -81,9 +94,14 @@ def gh_list(machine, runner=subprocess.run):
     if not isinstance(rows, list):
         return None
     out = []
+    allowed = allowed_authors()
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("number"), int):
             continue
+        who = row.get("author")
+        who = who.get("login") if isinstance(who, dict) else None
+        if not isinstance(who, str) or who.lower() not in allowed:
+            continue   # an unknown or missing author is never counted
         names = [l.get("name") for l in row.get("labels") or [] if isinstance(l, dict)]
         out.append({"number": row["number"], "claimed": "claimed" in names})
     return sorted(out, key=lambda r: r["number"])
