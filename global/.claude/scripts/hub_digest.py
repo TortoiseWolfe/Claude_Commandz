@@ -835,30 +835,36 @@ def peer_review_repos(path=None):
 
 def gh_review_since(repos, since, run=None):
     """True when the authenticated gh user submitted a review on a pull request in one of the repos at or after `since` (an aware datetime);
-    False when none; None when gh failed (reported on stderr, never raised). gh search prs --reviewed-by finds the candidates (it filters by
-    PR update date, whole days), then the reviews of each are read for the exact submitted_at. Repos that gh cannot search are skipped."""
+    False when none in a repo gh could search; None when gh failed (reported on stderr, never raised) or when no listed repo could be searched
+    (nothing was checked, so no miss is claimed). gh search prs --reviewed-by finds the candidates (it filters by PR update date, whole
+    days), then the reviews of each are read for the exact submitted_at. A repo this login cannot search is skipped quietly."""
     if run is None:
         run = subprocess.run
-    def gh(args):
+    def gh(args, quiet=False):
         try:
             r = run(["gh"] + args, capture_output=True, text=True, timeout=10)   # the whole digest build has 60 s
         except (OSError, subprocess.SubprocessError) as exc:
-            sys.stderr.write("hub_digest: peer-review check failed: %s\n" % type(exc).__name__)
+            if not quiet:
+                sys.stderr.write("hub_digest: peer-review check failed: %s\n" % type(exc).__name__)
             return None
         if r.returncode != 0:
-            sys.stderr.write("hub_digest: peer-review check failed: %s\n" % (r.stderr or "").strip()[:200])
+            if not quiet:
+                sys.stderr.write("hub_digest: peer-review check failed: %s\n" % (r.stderr or "").strip()[:200])
             return None
         return r.stdout
     me = gh(["api", "user", "--jq", ".login"])
     if me is None:
         return None
     me = me.strip()
+    searched = 0
     for repo in repos:
         found = gh(["search", "prs", "--repo", repo, "--reviewed-by", "@me", "--updated", ">=" + since.date().isoformat(),
-                    "--json", "number", "--jq", ".[].number", "--limit", "30"])
+                    "--json", "number", "--jq", ".[].number", "--limit", "30"], quiet=True)
         if found is None:
-            # gh cannot search this repo (e.g., private repo not accessible); skip it
+            # This login cannot search the repo (no such repo or no access: gh answers "cannot be searched"): skip it, say nothing,
+            # and never count it as a miss. The two-line error used to print on every build.
             continue
+        searched += 1
         for number in found.split():
             rows = gh(["api", f"repos/{repo}/pulls/{number}/reviews", "--paginate", "--jq", ".[] | [.user.login, .submitted_at] | @tsv"])
             if rows is None:
@@ -872,7 +878,8 @@ def gh_review_since(repos, since, run=None):
                     continue
                 if who == me and posted >= since:
                     return True
-    return False
+    # No review found. That is a real miss only if at least one repo could be read; when none could, nothing was checked: unknown.
+    return False if searched else None
 
 
 DRIFT_STATE = HOME / ".claude/state/script-drift.json"   # script_drift.py --write, run daily by openclaw_status_refresh.sh
