@@ -831,7 +831,7 @@ function ticketNode(t) {
   // dated work says its full due time and who has it; anything else keeps the day count
   const dueBit = t.due_text ? t.due_text + (t.due_rel ? " · " + t.due_rel : "")
     : typeof t.due_in === "number" ? (t.due_in < 0 ? (-t.due_in) + " d late" : t.due_in === 0 ? "due today" : "due in " + t.due_in + " d") : null;
-  const bits = [t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"), dueBit,
+  const bits = [t.held ? "held: " + (t.held_why || "waiting on " + (t.waiting_on || "someone")) : t.ready ? "ready to start" : "waiting on " + (t.waiting_on || "someone"), dueBit,
                 t.owner ? "owner " + t.owner : null,
                 typeof t.age_days === "number" ? "waiting " + t.age_days + " d" : null].filter(Boolean);
   const meta = el("div", "t-meta", bits.join(" · "));
