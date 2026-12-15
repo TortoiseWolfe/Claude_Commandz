@@ -1008,6 +1008,32 @@ assert_contains "$LAST_OUTPUT" 'DID NOT TAKE' 'a colour with a 2 in its paramete
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-carry" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'continue this work'
 assert_contains "$LAST_OUTPUT" 'the input line emptied' 'dim carried over from an earlier line still applies'
 
+# Only the bottom input box (between the last two rules, above the status bar) is the input line. A synthetic pane made like one a "wall" broadcast
+# garbled: the history echo of a note already submitted ("❯ Hub: ...") sits high up, broadcast lines are mixed in below it, and the real box is empty.
+RULE=$(printf '─%.0s' $(seq 1 60))
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '⏺ Done, answered above.' '' \
+  'Broadcast message from operator@example-host (Mon Dec 14 10:00:00 2026):' 'example maintenance notice, line one' 'example maintenance notice, line two' '' \
+  '✻ Worked for 4m 2s · done 10:00 AM' "$RULE" 'example maintenance notice, line three' "$RULE" '  ⏵⏵ auto mode on' >"$TMP/pane-echo-empty-box"
+# The same pane with the box redrawn: its own arrow line is empty (this one the old reading also got right).
+sed 's/^example maintenance notice, line three$/❯ /' "$TMP/pane-echo-empty-box" >"$TMP/pane-echo-redrawn-box"
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '⏺ Done, answered above.' '' '✻ Worked for 4m 2s · done 10:00 AM' \
+  "$RULE" "${ESC}[38;5;246m❯${NBSP}${ESC}[39mnote still waiting in the box" "$RULE" '  ⏵⏵ auto mode on' >"$TMP/pane-echo-typed-box"
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '✻ Worked for 4m 2s · done 10:00 AM' \
+  "$RULE" "${ESC}[38;5;246m❯${NBSP}${ESC}[39m${ESC}[2mpush it${ESC}[22m" "$RULE" '  ⏵⏵ auto mode on' >"$TMP/pane-echo-dim-box"
+TMUX_PANE_FILE="$TMP/pane-echo-empty-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_exit 0 "$LAST_STATUS" '--unsent reads the garbled pane'
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'a history echo above a garbled input box (no arrow of its own) is not unsent input'
+TMUX_PANE_FILE="$TMP/pane-echo-redrawn-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'a history echo above a redrawn empty input box is not unsent input'
+TMUX_PANE_FILE="$TMP/pane-echo-typed-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_contains "$LAST_OUTPUT" 'note still waiting in the box' 'text in the bottom input box is still unsent input'
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'and the history echo above it is not mixed in'
+TMUX_PANE_FILE="$TMP/pane-echo-dim-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'a dim suggestion in the bottom box with an echo above is empty'
+assert_not_contains "$LAST_OUTPUT" 'push it' 'a dim suggestion in the bottom box is not typed text'
+LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-echo-empty-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'continue this work'
+assert_contains "$LAST_OUTPUT" 'the input line emptied' '--send reads the same bottom box: the echo above it is not text that did not take'
+
 # Delivered is the words in the lane's transcript: a user turn there holding the text sent makes --send exit 0.
 SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"; mkdir -p "$HOME_TEST/.claude/projects/$SLUG"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"

@@ -1768,14 +1768,23 @@ strip_ansi() { sed -E 's/\x1b\[[0-9;:?]*[A-Za-z]//g'; }
 # Text on the lane's input line (last line starting with the prompt arrow), from a capture-pane -e
 # pane. "typed" is the normal-colour text; "dim" is Claude Code's grey suggestion (SGR 2), which
 # Enter does not submit and which is not Jonathan's words. Attributes carry across lines, as in tmux.
+# Only the bottom input box counts: when the pane shows two or more horizontal rules, the arrow line
+# must lie between the last two (the box sits between them, the status bar below). The history echo of
+# a note already submitted ("❯ Hub: ...", higher up) is never read as text still waiting in the box (14 Dec 2026:
+# a broadcast garbled a pane and the watcher took such an echo for unsent input). A pane with fewer than two
+# rules (a short capture, a test fixture) keeps the old reading: the last arrow line.
 pane_input_text() {
   python3 -I -c '
 import re, sys
 want, pane = sys.argv[1], sys.stdin.read()
 sgr = re.compile(r"\x1b\[([0-9;:]*)m")
 csi = re.compile(r"\x1b\[[0-9;:?]*[A-Za-z]")
+rule = re.compile(r"^\s*[─━]{10,}")
+lines = pane.split("\n")
+rules = [k for k, ln in enumerate(lines) if rule.match(csi.sub("", ln))]
+lo, hi = (rules[-2], rules[-1]) if len(rules) >= 2 else (-1, len(lines))
 dim, found = False, None
-for line in pane.split("\n"):
+for idx, line in enumerate(lines):
     out = {"typed": "", "dim": ""}
     arrow, i = None, 0
     while i < len(line):
@@ -1812,7 +1821,7 @@ for line in pane.split("\n"):
         if arrow is False:
             continue
         out["dim" if dim else "typed"] += c
-    if arrow:
+    if arrow and lo < idx < hi:
         found = out
 print(found[want].strip() if found else "")
 ' "$1" <<<"$2"
