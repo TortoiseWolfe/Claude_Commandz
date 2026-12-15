@@ -106,6 +106,7 @@ FALLBACK="agent-notes ($WHEN) check the GitHub board for notes to this machine f
 # so it adds no time to the prompt hook's limit, and BOARD_NOTES_CMD replaces it in tests. A missing script or a failed call adds nothing.
 BOARD_TMP=$(mktemp 2>/dev/null) || BOARD_TMP=""
 BOARD_PID=""
+trap '[ -z "$BOARD_TMP" ] || rm -f "$BOARD_TMP"' EXIT   # every exit path below, not only the ones that reach add_board
 if [ -n "$BOARD_TMP" ]; then
   if [ -n "${BOARD_NOTES_CMD:-}" ]; then
     ( timeout -k 1 5 bash -c "$BOARD_NOTES_CMD" >"$BOARD_TMP" 2>/dev/null 8>&- ) & BOARD_PID=$!

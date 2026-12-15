@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
 HOOKS = SCRIPTS.parent / "hooks"
 sys.path.insert(0, str(SCRIPTS))
+from tmpdirs import fresh_dir  # noqa: E402
 import board_notes as bn  # noqa: E402
 import hub_digest as hd  # noqa: E402
 
@@ -39,10 +40,9 @@ ROWS = [{"number": 160, "labels": [{"name": "board"}, {"name": "to:nx-01"}]},
 
 class BoardNotesTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = type("T", (), {"name": fresh_dir(self)})()
         os.environ["BOARD_NOTES_CACHE_DIR"] = self.tmp.name
         self.addCleanup(lambda: os.environ.pop("BOARD_NOTES_CACHE_DIR", None))
-        self.addCleanup(self.tmp.cleanup)
 
     def test_counts_open_notes_and_the_claimed_ones_by_number(self):
         gh = fake_gh(ROWS)
@@ -106,7 +106,7 @@ class BoardNotesTests(unittest.TestCase):
 
 
 class HookTests(unittest.TestCase):
-    def run_hook(self, board_cmd):
+    def run_hook(self, board_cmd, box=None, lock_under_file=False):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             (home / "repos").mkdir()
@@ -115,7 +115,21 @@ class HookTests(unittest.TestCase):
             env = dict(os.environ, HOME=str(home), CLAUDE_PROJECT_DIR=str(home / "repos"), NOTES_CHECK_CMD="echo 'notes: none new'",
                        MUSE_POLL_LOCK=str(home / "muse-poll.lock"), BOARD_NOTES_CMD=board_cmd)
             env.pop("MUSE_POLL", None)
+            if box:
+                env["TMPDIR"] = box
+            if lock_under_file:
+                (home / "afile").write_text("x")
+                env["MUSE_POLL_LOCK"] = str(home / "afile" / "sub" / "muse-poll.lock")   # mkdir -p fails: the hook exits 1
             return subprocess.run(["bash", str(HOOKS / "muse-drafts.sh")], input="{}", capture_output=True, text=True, env=env, timeout=30)
+
+    def test_the_hook_leaves_no_temp_file_behind_even_when_it_exits_early(self):
+        # the normal run and an early exit (the lock folder cannot be made) both remove the board reader's output file
+        box = fresh_dir(self)
+        r = self.run_hook("echo 'board notes for nx-01: 1 open, #5'", box)
+        self.assertEqual(os.listdir(box), [], r.stderr)
+        r = self.run_hook("echo 'board notes for nx-01: 1 open, #5'", box, lock_under_file=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(box), [], r.stderr)
 
     def test_the_hook_adds_the_board_line_and_points_new_notes_at_the_board(self):
         r = self.run_hook("echo 'board notes for nx-01: 2 open (1 claimed), #153 #160'")
