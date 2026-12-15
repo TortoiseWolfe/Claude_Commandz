@@ -69,6 +69,10 @@ snap() {  # snap <file>: everything the install touches, in a form that can be c
     getfacl -R -p "$H" 2>/dev/null
   } > "$1"
 }
+# 14 Dec 2026: old files that already carry the number useradd would hand out next (node archives unpacked with their numbers kept, a CI runner's tool cache),
+# one tree with user and group 1001 and one with the group only, outside the lanes folder; the account must be made on a number none of them carries
+mkdir -p "$H/cache/node/include" "$H/cache/gid-only" && echo made-up > "$H/cache/node/include/node.h" && echo made-up > "$H/cache/gid-only/x"
+chown -R 1001:1001 "$H/cache/node"; chgrp -R 1001 "$H/cache/gid-only"
 snap "$OUT/before.txt"
 
 # the preflight: no sudo, changes nothing, finishes with a verdict well inside 30 seconds
@@ -92,6 +96,10 @@ tail -25 "$OUT/install1.txt" | sed 's/^/  install1: /'
 as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check2.txt" 2>&1
 last_is "check-only after the install" "AGENT ACCOUNT installed" "$OUT/check2.txt"
 A=afa-agent
+AUID=$(id -u "$A"); AGID=$(id -g "$A")
+{ [ "$AUID" != 1001 ] && [ "$AGID" != 1001 ]; } && ok "the agent was made on free numbers (uid $AUID, gid $AGID), not on 1001 that old files carry" || bad "the agent took uid $AUID gid $AGID"
+stray=$(find "$H" -xdev -path "$H/.claude/state/lanes" -prune -o \( -user "$A" -o -group afa-work \) -print | head -5)
+[ -z "$stray" ] && ok "the agent owns no file in the owner's home outside the lanes folder" || { bad "the agent owns files that already existed: $stray"; }
 can() { runuser -u "$A" -- "$@" >/dev/null 2>&1; }
 ! can cat "$H/.aws/credentials" && ok "agent cannot read ~/.aws" || bad "agent can read ~/.aws"
 ! can cat "$H/.ssh/id_made_up" && ok "agent cannot read ~/.ssh" || bad "agent can read ~/.ssh"
@@ -128,6 +136,52 @@ tail -6 "$OUT/install2.txt" | sed 's/^/  install2: /'
 as_owner sudo bash "$SRC/install_agent_account.sh" >"$OUT/install3.txt" 2>&1
 last_is "a third run changes nothing" "AGENT ACCOUNT installed; nothing to do" "$OUT/install3.txt"
 runuser -l "$A" -c 'docker info >/dev/null 2>&1' && ok "agent's docker command answers after the reinstall" || bad "agent's docker command does not answer after the reinstall"
+
+# an account that already sits on a number files carry (what Jonathan's machine had): a file the agent owns is named, with the one command that gives it back
+echo made-up > "$H/cache/node/stray.txt"; chown "$A" "$H/cache/node/stray.txt"
+start=$(date +%s)
+as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check-stray.txt" 2>&1
+secs=$(( $(date +%s) - start ))
+grep -q "problem:.*1 file(s) under $H already carry the number of $A" "$OUT/check-stray.txt" && ok "check-only names the file the agent owns that it did not make (${secs}s)" || { bad "check-only did not name the stray file"; tail -6 "$OUT/check-stray.txt"; }
+as_owner sudo bash "$SRC/install_agent_account.sh" >"$OUT/install-stray.txt" 2>&1
+grep -q "already carry the number of $A" "$OUT/install-stray.txt" && ok "the install refuses and says why" || { bad "the install did not refuse"; tail -6 "$OUT/install-stray.txt"; }
+FIX=$(sed -n 's/.*Give them back with `\(.*\)` (changes only.*/\1/p' "$OUT/check-stray.txt" | head -1)
+[ -n "$FIX" ] && ok "the printed fix: $FIX" || bad "no fix command printed"
+as_owner timeout 60 sudo bash -c "$FIX" >"$OUT/fix.txt" 2>&1
+[ "$(stat -c %U "$H/cache/node/stray.txt")" = owner ] && ok "the printed fix gave the file back to the owner" || bad "the printed fix did not give the file back"
+as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check-fixed.txt" 2>&1
+last_is "check-only after the fix" "AGENT ACCOUNT installed" "$OUT/check-fixed.txt"
+
+# reown_agent_files.sh: the one step that gives the files back AND finishes whatever the check still lists (here: an old grant under ~/repos)
+REOWN=/w/global/.claude/scripts/reown_agent_files.sh
+reown() { runuser -l owner -c "REOWN_SRC=/w bash $REOWN $*"; }
+seed() {
+  echo made-up > "$H/cache/node/stray2.txt"; chown "$A" "$H/cache/node/stray2.txt"
+  setfacl -m "u:$A:rwx" "$H/repos/proj/readme.txt"
+}
+seed
+as_owner timeout 120 python3 -I "$SRC/install_agent_account.py" >"$OUT/check-seeded.txt" 2>&1
+grep -q "already carry the number of $A" "$OUT/check-seeded.txt" && ok "check-only names the seeded stray file" || bad "check-only does not name the seeded stray file"
+reown --check-only >"$OUT/reown-check.txt" 2>&1; rc=$?
+{ ! grep -q "REOWN OK" "$OUT/reown-check.txt" && grep -q "NOT DONE\|steps left" "$OUT/reown-check.txt"; } && ok "reown --check-only says work is left and does not claim success" || { bad "--check-only did not say work is left with a stray file and a grant seeded"; tail -5 "$OUT/reown-check.txt"; }
+[ "$(stat -c %U "$H/cache/node/stray2.txt")" = "$A" ] && ok "reown --check-only changed nothing" || bad "reown --check-only changed the file"
+reown >"$OUT/reown1.txt" 2>&1; rc=$?
+tail -12 "$OUT/reown1.txt" | sed 's/^/  reown1: /'
+{ [ "$rc" = 0 ] && grep -q "^== REOWN OK" "$OUT/reown1.txt"; } && ok "reown: gave back the file, finished the install, ended == REOWN OK" || bad "reown did not end == REOWN OK (exit $rc)"
+[ "$(stat -c %U "$H/cache/node/stray2.txt")" = owner ] && ok "reown: the stray file is the owner's again" || bad "reown: the stray file is still the agent's"
+getfacl -p "$H/repos/proj/readme.txt" 2>/dev/null | grep -q "^user:$A:" && bad "reown: the agent's grant under ~/repos is still there" || ok "reown: the agent's grant under ~/repos is gone"
+reown >"$OUT/reown2.txt" 2>&1; rc=$?
+{ [ "$rc" = 0 ] && grep -q "^== REOWN OK" "$OUT/reown2.txt"; } && ok "reown: a second run also ends == REOWN OK" || { bad "reown second run (exit $rc)"; tail -6 "$OUT/reown2.txt"; }
+# work the install step cannot finish must end == NOT DONE with exit 1, never a quiet success: a copy of the installer whose install script does nothing
+FAKE=/tmp/fake-src; mkdir -p "$FAKE/global/.claude/scripts"
+cp /w/global/.claude/scripts/install_agent_account.py "$FAKE/global/.claude/scripts/"
+printf '#!/bin/sh\nexit 0\n' > "$FAKE/global/.claude/scripts/install_agent_account.sh"; chmod -R a+rX "$FAKE"
+seed
+runuser -l owner -c "REOWN_SRC=$FAKE bash $REOWN" >"$OUT/reown3.txt" 2>&1; rc=$?
+tail -4 "$OUT/reown3.txt" | sed 's/^/  reown3: /'
+{ [ "$rc" = 1 ] && grep -q "^== NOT DONE" "$OUT/reown3.txt" && ! grep -q "REOWN OK" "$OUT/reown3.txt"; } && ok "reown: work left after the install step ends == NOT DONE with exit 1, never REOWN OK" || { bad "reown with an install step that does nothing (exit $rc)"; tail -6 "$OUT/reown3.txt"; }
+reown >"$OUT/reown4.txt" 2>&1
+grep -q "^== REOWN OK" "$OUT/reown4.txt" && ok "reown: the real run then clears it" || bad "reown: the real run did not clear the seeded work"
 
 echo "agent account e2e: $pass passed, $failn failed"
 [ "$failn" = 0 ]

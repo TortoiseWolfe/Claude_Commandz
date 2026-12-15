@@ -16,7 +16,10 @@ Why a second account: with the sandbox off (13 Dec 2026) a lane's shell runs as 
 his keys. A lane that runs as another user is stopped by the kernel instead, whatever the command says.
 
 What it builds (the owner is Jonathan's login; the agent is afa-agent; the shared group is afa-work):
-  1. group afa-work, account afa-agent (no sudo, not in the docker group: that group is root-equivalent), the owner added to the group
+  1. group afa-work, account afa-agent (no sudo, not in the docker group: that group is root-equivalent), the owner added to the group. Both are made on
+     numbers (from 50000 up) that no account, no group and no file under the owner's home uses, never on the next free one: 14 Dec 2026 the next free one,
+     1001, was the number of about 11,000 old files in the home (node archives unpacked with their numbers kept), which then belonged to the agent. An
+     account that already sits on a number files carry is refused, with the one command that gives them back to the owner
   2. permissions by ACL (access control list), nothing moved: the agent may walk (x only) through the owner's home, .claude and .claude/state; may read and
      write ~/.claude/state/lanes (with default entries, so both users can use what the other creates), and has NO grant on ~/repos (each lane clones its repo
      into the agent's own ~/repos); may only read scripts, hooks, commands,
@@ -109,6 +112,14 @@ DOCKER_SHIM = ("#!/bin/sh\n"
 SUBID_COUNT = 65536
 SUBID_START = 100000
 PODMAN_CHECK_SECONDS = 25   # the longest the check waits for `podman info` in a throwaway home
+# The agent's user and group numbers. A file that already exists and carries the number the account is given would belong to the agent from its first
+# second (node tool archives and container images are full of 1001). So the numbers are chosen, never left to useradd: the first ones from ID_START up that
+# no account, no group and no file under the owner's home uses (the lanes folder is the one place the agent's own files belong, and is left out).
+ID_START = 50000
+ID_END = 59999
+ID_SCAN_SECONDS = 10     # the longest the check-only run spends reading every owner and group number under the owner's home (the whole check must end inside 30 s; on the
+                         # tower the walk takes 35 to 65 s for 5.5 million files, so --scan-seconds N gives a run that must be complete more time)
+ID_SCAN_APPLY_SECONDS = 180
 
 
 class Stop(Exception):
@@ -167,6 +178,66 @@ class Ctx:
 
     def group_exists(self):
         return self.run(["getent", "group", self.a.group])[0] == 0
+
+    def lanes_dir(self):
+        return self.p(os.path.join(".claude", "state", "lanes"))
+
+    def scan_budget(self):
+        return self.a.scan_seconds or (ID_SCAN_APPLY_SECONDS if self.euid == 0 else ID_SCAN_SECONDS)
+
+    def home_ids(self):
+        """-> {every owner number and group number of a file under the owner's home, outside the lanes folder}. One walk (`find`, same disk only, so never
+        /mnt/c), cached. Raises Stop when the walk does not finish: a number is only free if the whole home was read."""
+        if getattr(self, "_home_ids", None) is None:
+            budget = self.scan_budget()
+            rc, out = self.run(["timeout", str(budget), "sh", "-c", 'find -P "$1" -xdev -path "$2" -prune -o -printf "%U %G\\n" | sort -u', "sh", self.home, self.lanes_dir()])
+            if rc != 0:
+                raise Stop("could not read the owner and group numbers of every file under %s in %d seconds (exit %d), so no number for %s can be proved free; "
+                           "run `sudo python3 -I install_agent_account.py --apply` (which waits %d seconds) or add --scan-seconds N" % (self.home, budget, rc, self.a.user, ID_SCAN_APPLY_SECONDS))
+            self._home_ids = {int(w) for w in out.split() if w.isdigit()}
+        return self._home_ids
+
+    def system_ids(self):
+        """-> {every user number and group number the machine's account and group databases hold}."""
+        found = set()
+        for db in ("passwd", "group"):
+            for line in self.run(["getent", db])[1].splitlines():
+                parts = line.split(":")
+                for i in ((2, 3) if db == "passwd" else (2,)):
+                    if len(parts) > i and parts[i].isdigit():
+                        found.add(int(parts[i]))
+        return found
+
+    def pick_ids(self):
+        """-> (uid, gid) for a new account: no account, group or file under the owner's home uses either. A home folder an earlier install kept keeps the
+        numbers it already has, when those are free; Raises Stop when none is."""
+        if getattr(self, "_ids", None):
+            return self._ids   # chosen once: the group made first would otherwise make the user's pick differ
+        taken = self.home_ids() | self.system_ids()
+        ah = self.agent_home()
+        want = [None, None]
+        if os.path.isdir(ah):
+            st = os.stat(ah)
+            want = [st.st_uid if st.st_uid not in taken else None, st.st_gid if st.st_gid not in taken else None]
+        picked = []
+        for w in want:
+            n = w if w is not None else ID_START
+            while n in taken:
+                n += 1
+            if n > ID_END:
+                raise Stop("no free user number between %d and %d for %s" % (ID_START, ID_END, self.a.user))
+            picked.append(n)
+        if want[0] is None and os.path.isdir(ah) and os.stat(ah).st_uid != picked[0]:
+            raise Stop("the folder %s kept from an earlier install belongs to number %d, which something else now uses; move it away (`sudo mv %s %s.old`) and run this again"
+                       % (ah, os.stat(ah).st_uid, shlex.quote(ah), shlex.quote(ah)))
+        self._ids = (picked[0], picked[1])
+        return self._ids
+
+    def collisions(self, uid, gid):
+        """-> (paths, complete): files under the owner's home, outside the lanes folder, that already carry the agent's user or group number."""
+        rc, out = self.run(["timeout", str(self.scan_budget()), "find", "-P", self.home, "-xdev", "-path", self.lanes_dir(), "-prune",
+                            "-o", "(", "-uid", str(uid), "-o", "-gid", str(gid), ")", "-print0"])
+        return [x for x in out.split("\0") if x], rc in (0, 1)
 
     def user_exists(self):
         return self.run(["getent", "passwd", self.a.user])[0] == 0
@@ -551,17 +622,57 @@ def build_steps(ctx):
     state = {"made_group": False, "made_user": False, "owner_added": False}
     steps = []
 
+    def ids_note():
+        """-> the sentence naming why no free numbers can be picked, or None. Asked by the check-only run, so it comes before anything changes."""
+        try:
+            ctx.pick_ids()
+        except Stop as exc:
+            return str(exc)
+        return None
+
     def make_group():
-        ctx.do(["groupadd", grp])
+        ctx.do(["groupadd", "-g", str(ctx.pick_ids()[1]), grp])
         state["made_group"] = True
 
-    steps.append(Step("group %s" % grp, ctx.group_exists, make_group, [["groupdel", grp]]))
+    steps.append(Step("group %s" % grp, ctx.group_exists, make_group, [["groupdel", grp]], needs=ids_note))
 
     def make_user():
-        ctx.do(["useradd", "-m", "-d", ah, "-s", "/bin/bash", "-g", grp, who])
+        uid, gid = ctx.pick_ids()
+        ctx.do(["useradd", "-m", "-u", str(uid), "-d", ah, "-s", "/bin/bash", "-g", grp, who])
         state["made_user"] = True
 
-    steps.append(Step("account %s (no sudo, no docker group)" % who, ctx.user_exists, make_user, [["userdel", who]]))
+    steps.append(Step("account %s (no sudo, no docker group)" % who, ctx.user_exists, make_user, [["userdel", who]], needs=ids_note))
+
+    def agent_numbers():
+        """-> (uid, gid) of the account that exists, or None."""
+        rc, out = ctx.run(["getent", "passwd", who])
+        rg, og = ctx.run(["getent", "group", grp])
+        try:
+            return int(out.split(":")[2]), int(og.split(":")[2]) if rg == 0 else -1
+        except (IndexError, ValueError):
+            return None
+
+    def collision_note():
+        """-> the sentence naming the files an account made earlier already owns, with the one command that gives them back, or None. Walks the home once."""
+        if "collision" not in state:
+            state["collision"] = collision_text()
+        return state["collision"]
+
+    def collision_text():
+        nums = agent_numbers()
+        if nums is None:
+            return None
+        paths, complete = ctx.collisions(*nums)
+        if not paths:
+            return None if complete else ("could not finish reading %s in %d seconds to see whether files there already carry %s's number; run this again with --scan-seconds N "
+                                          "(the whole home takes up to a minute or two) or `sudo python3 -I install_agent_account.py --apply`" % (ctx.home, ctx.scan_budget(), who))
+        shown = lambda x: x.encode("unicode_escape").decode("ascii")
+        fix = ("sudo find -P %s -xdev -path %s -prune -o -user %s -exec chown -h %s {} +" % (shlex.quote(ctx.home), shlex.quote(ctx.lanes_dir()), shlex.quote(who), shlex.quote(owner)))
+        return ("%s%d file(s) under %s already carry the number of %s (uid %d, gid %d) and so belong to it, e.g. %s. They are not its own: an account made on a free number "
+                "owns none. Give them back with `%s` (changes only those files), then run this again" % ("" if complete else "at least ", len(paths), ctx.home, who, nums[0], nums[1], shown(paths[0]), fix))
+
+    steps.append(Step("no file that already existed in the owner's home carries the agent's number", lambda: collision_note() is None or not ctx.user_exists(),
+                      lambda: None, needs=collision_note))
 
     def add_owner():
         ctx.do(["usermod", "-aG", grp, owner])
@@ -851,7 +962,7 @@ def facts(ctx, steps):
         if not done:
             left += 1
         note = s.needs() if s.needs and not done else None
-        if note:
+        if note and note not in problems:
             problems.append(note)
         rows.append((s.name, "done" if done else "will be done"))
     return rows, problems, ("installed" if left == 0 and not problems else "ready")
@@ -1051,6 +1162,7 @@ def main(argv=None, runner=None, geteuid=os.geteuid, which=shutil.which):
     ap.add_argument("--owner-home", help="test option: the owner's home folder (default: the login's own)")
     ap.add_argument("--agent-home", help="the agent's home folder (default: /home/<user>)")
     ap.add_argument("--token-file", help="a file holding the agent's own GitHub token, or - for standard input")
+    ap.add_argument("--scan-seconds", type=int, default=0, help="the longest to spend reading every file's owner under the owner's home (default 10 for the check, 180 for --apply)")
     ap.add_argument("--no-docker", action="store_true", help="skip rootless containers (podman for the agent)")
     ap.add_argument("--print-packages", action="store_true", help="print the Debian packages this needs, one line, and stop")
     ap.add_argument("--backup-root", default=DEFAULT_BACKUP)

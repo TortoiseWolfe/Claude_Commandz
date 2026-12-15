@@ -31,6 +31,12 @@ class FakeSystem:
         self.meta = {}
         self.find_rc = 0
         self.agent_owned = []  # what `find -user afa-agent` finds under the owner's repos
+        self.passwd_rows, self.group_rows = ["root:x:0:0::/root:/bin/sh"], ["root:x:0:"]   # `getent passwd` and `getent group`, whole
+        self.uids, self.gids = {}, {}   # the number getent gives a named user or group, when a test needs one
+        self.home_pairs = []   # (uid, gid) of files under the owner's home, outside the lanes folder
+        self.walk_rc = 0       # the exit code of that walk (124: it timed out)
+        self.carrying = []     # files under the owner's home that already carry the agent's user or group number
+        self.carry_rc = 0      # the exit code of that walk (124: it ran out of time)
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
@@ -48,20 +54,26 @@ class FakeSystem:
         if self.fail and argv[: len(self.fail)] == self.fail:
             return 1, ""
         c = argv[0]
+        if c == "getent" and len(argv) == 2:   # the whole database: the numbers already taken on the machine
+            return 0, "\n".join(self.passwd_rows if argv[1] == "passwd" else self.group_rows) + "\n"
         if c == "getent":
             if argv[1] == "group":
-                return (0, "%s:x:%d:" % (argv[2], 5000 + len(argv[2]))) if argv[2] in self.groups else (2, "")
-            return (0, "%s:x:1:1::/h:/bin/bash" % argv[2]) if argv[2] in self.users else (2, "")
+                return (0, "%s:x:%d:" % (argv[2], self.gids.get(argv[2], 5000 + len(argv[2])))) if argv[2] in self.groups else (2, "")
+            return (0, "%s:x:%d:1::/h:/bin/bash" % (argv[2], self.uids.get(argv[2], 1))) if argv[2] in self.users else (2, "")
         if c == "id":
             u = argv[2]
             if u not in self.users and u != ME:
                 return 1, ""
             return 0, " ".join(g for g, m in self.groups.items() if u in m)
         if c == "groupadd":
-            self.groups[argv[1]] = []
+            self.groups[argv[-1]] = []
+            if "-g" in argv:
+                self.gids[argv[-1]] = int(argv[argv.index("-g") + 1])
             return 0, ""
         if c == "useradd":
             name = argv[-1]
+            if "-u" in argv:
+                self.uids[name] = int(argv[argv.index("-u") + 1])
             self.users[name] = argv[argv.index("-d") + 1]
             os.makedirs(self.users[name], exist_ok=True)
             self.groups.setdefault(argv[argv.index("-g") + 1], []).append(name)
@@ -71,6 +83,10 @@ class FakeSystem:
             return 0, ""
         if c == "usermod":
             return 0, ""
+        if c == "timeout" and argv[2] == "sh":   # the walk of the owner's home for every owner and group number in use: "uid gid" lines, no repeats
+            return self.walk_rc, "".join("%d %d\n" % pair for pair in self.home_pairs)
+        if c == "timeout" and argv[2] == "find":   # the walk for files that already carry the agent's numbers
+            return self.carry_rc, "\0".join(self.carrying) + ("\0" if self.carrying else "")
         if c == "timeout" and argv[2] == "getfacl":   # the bounded scan of the owner's ~/repos: the same answer as the bare getfacl
             return self(argv[2:], data)
         if c == "timeout" or (c == "runuser" and "timeout" in argv[:6] and "podman" in argv):   # podman_problem's throwaway-home look; never a change
@@ -257,7 +273,7 @@ class Apply(Base):
         cmds = [c[0] for c in self.sys.mutating()]
         self.assertLess(cmds.index("groupadd"), cmds.index("useradd"))
         self.assertLess(cmds.index("useradd"), cmds.index("setfacl"))
-        self.assertEqual(self.sys.log.count(["groupadd", "afa-work"]), 1)
+        self.assertEqual(self.sys.log.count(["groupadd", "-g", "50000", "afa-work"]), 1)
 
     def test_the_agent_is_never_given_sudo_or_docker(self):
         self.apply()
@@ -999,6 +1015,104 @@ class SubidRange(unittest.TestCase):
 
     def test_a_range_used_only_in_the_group_file_counts_too(self):
         self.assertEqual(iaa.free_subid_range(self.make("", "owner:100000:65536\n")), 165536)
+
+
+class NumbersNoFileUses(Base):
+    """14 Dec 2026: the account took the next free number, 1001, and so owned about 11,000 old files in the owner's home that already carried it (node archives
+    unpacked with their numbers kept). A new account is made on a number no account, no group and no file under the owner's home uses; an account that
+    already sits on a used number is refused, with the one command that gives those files back."""
+
+    def run_apply(self):
+        self.allow_proof(True)
+        return self.main("--apply")
+
+    def test_a_free_number_is_chosen_and_passed_to_groupadd_and_useradd(self):
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        useradd = [c for c in self.sys.log if c[0] == "useradd"][0]
+        self.assertEqual(useradd[useradd.index("-u") + 1], "50000")
+        self.assertEqual(self.sys.log.count(["groupadd", "-g", "50000", "afa-work"]), 1)
+
+    def test_a_number_a_file_in_the_owners_home_carries_is_skipped(self):
+        self.sys.home_pairs = [(50000, 50001), (1000, 1000), (50002, 50003)]
+        self.run_apply()
+        useradd = [c for c in self.sys.log if c[0] == "useradd"][0]
+        self.assertEqual(useradd[useradd.index("-u") + 1], "50004")
+        self.assertEqual(self.sys.log.count(["groupadd", "-g", "50004", "afa-work"]), 1)
+
+    def test_a_number_the_machines_account_or_group_list_holds_is_skipped(self):
+        self.sys.passwd_rows.append("someone:x:50000:50000::/h:/bin/sh")
+        self.sys.group_rows.append("someone:x:50001:")
+        self.run_apply()
+        useradd = [c for c in self.sys.log if c[0] == "useradd"][0]
+        self.assertEqual(useradd[useradd.index("-u") + 1], "50002")
+
+    def test_a_walk_that_does_not_finish_is_a_problem_and_nothing_changes(self):
+        self.sys.walk_rc = 124
+        rc, lines = self.run_apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("could not read the owner and group numbers of every file", "\n".join(lines))
+        self.assertEqual(self.sys.mutating(), [])
+        rc, lines = self.main()   # the check-only run says the same, in its own words, and still changes nothing
+        self.assertEqual(rc, 1)
+        self.assertIn("problem:", lines[-1])
+
+    def test_an_account_whose_number_files_already_carry_is_refused_with_the_fix(self):
+        self.sys.users["afa-agent"] = self.agent_home
+        self.sys.groups["afa-work"] = ["afa-agent"]
+        self.sys.uids["afa-agent"], self.sys.gids["afa-work"] = 1001, 1002
+        self.sys.carrying = [os.path.join(self.home, "repos", "x", "old file"), os.path.join(self.home, "b")]
+        rc, lines = self.main()
+        text = "\n".join(lines)
+        self.assertEqual(rc, 1, text)
+        self.assertIn("2 file(s) under %s already carry the number of afa-agent (uid 1001, gid 1002)" % self.home, text)
+        self.assertIn("old file", text)
+        self.assertIn("-xdev -path %s -prune -o -user afa-agent -exec chown -h %s {} +" % (os.path.join(self.home, ".claude", "state", "lanes"), ME), text)
+        rc, lines = self.run_apply()   # apply refuses before it changes anything
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_an_account_no_old_file_carries_is_fine_and_the_walk_runs_once(self):
+        self.sys.users["afa-agent"] = self.agent_home
+        self.sys.groups["afa-work"] = ["afa-agent"]
+        self.sys.uids["afa-agent"], self.sys.gids["afa-work"] = 50000, 50000
+        rc, lines = self.main()
+        self.assertNotIn("already carry", "\n".join(lines))
+        self.assertEqual(len([c for c in self.sys.log if c[0] == "timeout" and c[2] == "find"]), 1)
+
+    def existing_agent(self):
+        self.sys.users["afa-agent"] = self.agent_home
+        self.sys.groups["afa-work"] = ["afa-agent"]
+        self.sys.uids["afa-agent"], self.sys.gids["afa-work"] = 1001, 1002
+
+    def test_a_walk_cut_short_after_finding_files_says_at_least_and_not_a_flat_count(self):
+        self.existing_agent()
+        self.sys.carrying, self.sys.carry_rc = [os.path.join(self.home, "a"), os.path.join(self.home, "b")], 124
+        rc, lines = self.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("at least 2 file(s) under", "\n".join(lines))
+
+    def test_a_walk_cut_short_that_found_nothing_is_a_problem_naming_the_option(self):
+        self.existing_agent()
+        self.sys.carry_rc = 124
+        rc, lines = self.main(euid=1000)
+        self.assertEqual(rc, 1)
+        self.assertIn("--scan-seconds N", "\n".join(lines))
+        self.assertIn("in 10 seconds", "\n".join(lines))
+
+    def test_scan_seconds_sets_the_time_both_walks_get(self):
+        self.existing_agent()
+        self.main("--scan-seconds", "300")
+        walks = [c for c in self.sys.log if c[0] == "timeout" and c[2] in ("find", "sh")]
+        self.assertTrue(walks and all(c[1] == "300" for c in walks), walks)
+
+    def test_the_fix_never_names_the_lanes_folder_as_something_to_change(self):
+        self.sys.users["afa-agent"] = self.agent_home
+        self.sys.groups["afa-work"] = []
+        self.sys.carrying = [os.path.join(self.home, "a")]
+        _, lines = self.main()
+        find = [c for c in self.sys.log if c[0] == "timeout" and c[2] == "find"][0]
+        self.assertEqual(find[find.index("-path") + 1], os.path.join(self.home, ".claude", "state", "lanes"))
 
 
 class WindowsDrive(Base):
