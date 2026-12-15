@@ -386,6 +386,17 @@ def load_counts():
     return rows
 
 
+INTERPRETERS = ("/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3")
+
+
+def _root_safe(path):
+    """True when path and its folder are owned by root and not writable by group or others (no interpreter planted by a session)."""
+    try:
+        return all(st.st_uid == 0 and not st.st_mode & 0o022 for st in (os.stat(path), os.stat(os.path.dirname(path))))
+    except OSError:
+        return False
+
+
 def _sha256(path):
     try:
         with open(path, "rb") as fh:
@@ -675,8 +686,8 @@ class Shell:
         """The positions in args of a vetted counts-only script's data-folder values, or an empty set. Only for one bare simple command:
         python3 -I <registered script, same bytes, standard library only> [--env V] <registered subcommand> then `--flag value` pairs only.
         Only the value of a flag the registry names for that subcommand is excused; every other word is still judged."""
-        if words[0] not in ("python", "python3", "/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3") or any(_is_redirect(a) or ".." in a for a in words):
-            return set()  # a bare interpreter name, or one in a root-owned folder; never ./python3 or a path a session could write
+        if words[0] not in INTERPRETERS or not _root_safe(words[0]) or any(_is_redirect(a) or ".." in a for a in words):
+            return set()  # only an absolute interpreter that root owns in a folder only root writes: no PATH lookup, no ./python3, nothing a session can plant
         if args[:1] != ["-I"]:
             return set()  # -I: no script folder, PYTHONPATH or user site on sys.path, so only the hashed file and the standard library run
         at = 1

@@ -503,6 +503,9 @@ class CountsOnlyScripts(Fixture):
 
     def setUp(self):
         super().setUp()
+        real = w._root_safe
+        w._root_safe = lambda path: path in w.INTERPRETERS  # the stand-in machine has no root-owned interpreter to check
+        self.addCleanup(setattr, w, "_root_safe", real)
         self.script = os.path.join(self.home, "repos", "tools", "moves.py")
         os.makedirs(os.path.dirname(self.script))
         with open(self.script, "w") as fh:
@@ -528,17 +531,17 @@ class CountsOnlyScripts(Fixture):
     def refused(self, cmd, rule="W4"):
         self.assertEqual(self.run_cmd(cmd), rule, cmd)
 
-    base = "python3 -I ~/repos/tools/moves.py --env ~/repos/x/.env "
+    base = "/usr/bin/python3 -I ~/repos/tools/moves.py --env ~/repos/x/.env "
 
     def test_export_with_listed_out_is_allowed(self):
         self.ok(self.base + "export --out %s --report %s" % (self.album, self.report))
         self.ok(self.base + "restore --in %s --report %s" % (self.album, self.report))
-        self.ok("python3 -I ~/repos/tools/moves.py rollback --in ~/made-up-private-album/run1")
+        self.ok("/usr/bin/python3 -I ~/repos/tools/moves.py rollback --in ~/made-up-private-album/run1")
 
     def test_the_listed_folder_is_still_refused_to_everything_else(self):
         album = "~/made-up-private-album/run1"
         for cmd in ("cat %s/dump.sql" % album, "grep -r x %s" % album, "head -c 9 %s/dump.sql" % album, "cp -r %s /tmp/claude-1000/x" % album,
-                    "python3 -I ~/repos/other/moves.py export --out " + album, "python3 -I ~/repos/tools/moves.py export --out " + album + " --out2 " + album):
+                    "/usr/bin/python3 -I ~/repos/other/moves.py export --out " + album, "/usr/bin/python3 -I ~/repos/tools/moves.py export --out " + album + " --out2 " + album):
             self.assertIsNotNone(self.run_cmd(cmd), cmd)
 
     def test_an_unregistered_subcommand_or_flag_is_refused(self):
@@ -577,16 +580,20 @@ class CountsOnlyScripts(Fixture):
     def test_a_symlink_or_dotdot_script_path_is_not_the_registered_script(self):
         link = os.path.join(self.home, "repos", "tools", "alias.py")
         os.symlink(self.script, link)
-        self.refused("python3 -I ~/repos/tools/alias.py export --out " + self.album)
-        self.refused("python3 -I ~/repos/tools/../tools/moves.py export --out " + self.album)
+        self.refused("/usr/bin/python3 -I ~/repos/tools/alias.py export --out " + self.album)
+        self.refused("/usr/bin/python3 -I ~/repos/tools/../tools/moves.py export --out " + self.album)
 
     def test_the_interpreter_must_be_plain_and_isolated(self):
         tail = "~/repos/tools/moves.py export --out " + self.album
         self.ok("/usr/bin/python3 -I " + tail)
-        self.ok("python -I " + tail)
-        for cmd in ("python3 " + tail, "python3 -B " + tail, "python3 -u -I " + tail, "./python3 -I " + tail, "~/bin/python3 -I " + tail,
+        for cmd in ("python3 -I " + tail, "python -I " + tail, "python3 " + tail, "python3 -B " + tail, "python3 -u -I " + tail, "./python3 -I " + tail, "~/bin/python3 -I " + tail,
                     "/tmp/claude-1000/python3 -I " + tail, "python3.12 -I " + tail):
             self.refused(cmd)
+
+    def test_an_interpreter_a_session_owns_is_not_root_safe(self):
+        mine = os.path.join(self.home, "repos", "tools")
+        self.assertFalse(w._root_safe(self.script))
+        self.assertFalse(w._root_safe(os.path.join(mine, "no-such-file")))
 
     def test_a_session_cannot_write_the_user_registry(self):
         for tool, ti in (("Write", dict(file_path=self.reg, content="x")), ("Edit", dict(file_path=self.reg, old_string="a", new_string="b"))):
