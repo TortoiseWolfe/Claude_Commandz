@@ -1751,6 +1751,41 @@ else:
 ' "$f" 2>/dev/null || echo "?"
 }
 
+# instr_bytes <dir> <session-id>: "<loaded> <now>" bytes: what the session's own start loaded from instruction files under a repo (the
+# "instructions" records before its first turn, type Project), and what those same files weigh now. 14 Dec 2026, the cause of the heavy starts:
+# cc-rebuild's first turn held 53.9K with a 63 KB CLAUDE.md in its checkout and its fresh session after /clear held 32.2K with the 8 KB one on
+# main (bridge-frag 58.5K to 36.8K the same way); the 100+ --add-dir folders added about 38 tokens each and no instruction text. "0 0" when unknown.
+instr_bytes() {
+  local f
+  f="$(transcript_of "$1" "$2")"
+  [ -n "$f" ] && [ -r "$f" ] || { echo "0 0"; return 0; }
+  python3 -I -c '
+import sys, json, os, itertools
+old = now = 0
+for line in itertools.islice(open(sys.argv[1], "rb"), 120):
+    try:
+        o = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(o, dict):
+        continue
+    if o.get("type") == "assistant" and not o.get("isSidechain"):
+        break
+    a = o.get("attachment")
+    if o.get("type") != "attachment" or not isinstance(a, dict) or a.get("type") != "instructions":
+        continue
+    for x in a.get("files") or []:
+        if not isinstance(x, dict) or x.get("type") != "Project" or not isinstance(x.get("content"), str):
+            continue
+        old += len(x["content"].encode("utf-8", "replace"))
+        try:
+            now += os.path.getsize(x.get("path") or "")
+        except OSError:
+            pass
+print(old, now)
+' "$f" 2>/dev/null || echo "0 0"
+}
+
 is_headless_billing() {
   case "$1" in codex|copilot|agy|opencode|local) return 0 ;; *) return 1 ;; esac
 }
@@ -2374,12 +2409,23 @@ if [ "$mode" = recycle ]; then
     rk="$recycle_at_opt"
   fi
   rk_now="$(lane_recycle_k "${rk:-}" "${p:-}" "$dir" "${conn:--}")"
-  rk_next="$rk_now"; startk='?'
+  rk_next="$rk_now"; startk='?'; startk_old=""; instr_old=0; instr_now=0
   if [ "$recycle_at_set" != 1 ]; then
     # The line the new row carries is never lower than what the lane holds at its first message plus the working room (issue 34): a lane
     # that starts at 100K with a 127K line is back at it in minutes however often it is cleared. The session being cleared is the measure;
     # the fresh one loads the same rules and tool lists. A line already above that stays.
     startk="$([ -n "${id:-}" ] && [ "$id" != - ] && start_k "$dir" "$id" || echo '?')"; startk="${startk%K}"
+    # The cleared session's start is the measure, but the fresh one loads the instruction files as they are NOW. A session started on an old
+    # checkout (a 63 KB CLAUDE.md) overstates a fresh one by the difference, about 2.6 bytes a token (measured 14 Dec: 55 KB for 21.6K tokens).
+    startk_old="$startk"; instr_old=0; instr_now=0
+    if [[ "$startk" =~ ^[0-9]+$ ]] && [ -n "${id:-}" ] && [ "$id" != - ]; then
+      read -r instr_old instr_now < <(instr_bytes "$dir" "$id") || true
+      if [[ "${instr_old:-}" =~ ^[0-9]+$ ]] && [[ "${instr_now:-}" =~ ^[0-9]+$ ]] && [ "$instr_old" -gt "$instr_now" ]; then
+        startk=$(( startk - (instr_old - instr_now) * 10 / 26 / 1000 )); [ "$startk" -ge 1 ] || startk=1
+      else
+        startk_old=""
+      fi
+    fi
     # One instruction file more for each other working copy the prompt names (issue 83, item 4).
     copies_k=$(( $(named_copies "${p:-}" "$dir") * LANE_INSTRUCTION_K ))
     if [[ "$startk" =~ ^[0-9]+$ ]] && [ $(( startk + LANE_WORKING_ROOM_K + copies_k )) -gt "$rk_next" ]; then rk_next=$(( startk + LANE_WORKING_ROOM_K + copies_k )); fi
@@ -2856,6 +2902,7 @@ PY
     printf '%s\t%s\t%s\tclosed\t%s\n' "$(date -Is)" "$name" "${tier_closed_model:-?}" "$(one_line "$tier_closed")" >>"$LANE_TIER_LOG"
   fi
   start_note=""; [[ "$startk" =~ ^[0-9]+$ ]] && start_note=", start load ${startk}K"
+  [ -z "$startk_old" ] || start_note="$start_note (the cleared session held ${startk_old}K at its first message with $(( instr_old / 1000 )) KB of instruction files; they are $(( instr_now / 1000 )) KB now)"
   printf '%s\t%s\trecycled\tfrom %s (session %s) to session %s, line %sK%s\n' "$(date -Is)" "$name" "$ctxk" "${id:--}" "$newid" "$rk_next" "$start_note" >>"$rlog"
   rm -f "$HOME/.claude/state/lanes/.recycle-helper-fails-$name"
   stopped_now=0
@@ -2867,7 +2914,7 @@ PY
     if [ "$rcount" -le 1 ] && [[ "$startk" =~ ^[0-9]+$ ]] && [ "$rk_now" -gt 0 ] && [ $(( startk * 100 )) -ge $(( ${LANE_START_SHARE_PCT:-40} * rk_now )) ]; then
       ibytes=0; for _f in "$dir/CLAUDE.md" "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)/CLAUDE.md"; do [ -f "$_f" ] && ibytes=$(( ibytes + $(wc -c <"$_f") )); done
       adn=0; [ "${ad:--}" = - ] || adn="$(printf '%s' "$ad" | tr ':' '\n' | grep -c .)" || adn=0
-      printf '%s\t%s\tSTART-HEAVY\ta fresh session holds %sK at its first message, %s%% of its %sK line (the warning is at %s%%); instruction files under %s add up to %s bytes and %s folders are added with --add-dir. Shrink what it loads at the start (CLAUDE.md first) before it loops.\n' \
+      printf '%s\t%s\tSTART-HEAVY\ta fresh session holds %sK at its first message, %s%% of its %sK line (the warning is at %s%%); instruction files under %s add up to %s bytes and %s folders are added with --add-dir (about 38 tokens each, no instruction text; the big part of a heavy start is an instruction file such as a 63 KB CLAUDE.md in an old checkout: rebase the lane onto main). Shrink what it loads at the start (CLAUDE.md first) before it loops.\n' \
         "$(date -Is)" "$name" "$startk" "$(( startk * 100 / rk_now ))" "$rk_now" "${LANE_START_SHARE_PCT:-40}" "$(basename "$dir")" "$ibytes" "$adn" >>"$rlog"
     fi
     if [ "$rcount" -ge "${LANE_THRASH_COUNT:-3}" ]; then

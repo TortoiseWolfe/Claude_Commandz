@@ -1188,6 +1188,20 @@ FAKE_WRITE_HANDOFF=1 LANE_START_SHARE_PCT=10 lane --recycle q-lane
 assert_eq "$(heavy_rows)" 0 'the second recycle in the window writes no second START-HEAVY row'
 : >"$RLOG"
 
+# a3. 14 Dec 2026: a session started on an old checkout (a 63 KB CLAUDE.md) held 54K at its first message; its fresh session after /clear held 32K
+# with the 8 KB file. The recycle measures the cleared session but takes off what its instruction files weigh less now (about 2.6 bytes a token), and says so.
+stp_reset; : >"$RLOG"
+CMD_FILE="$HOME_T/instr-CLAUDE.md"; head -c 8000 /dev/zero | tr '\0' 'x' >"$CMD_FILE"
+{ python3 -I -c '
+import json, sys
+print(json.dumps({"type": "attachment", "attachment": {"type": "instructions", "files": [{"path": sys.argv[1], "type": "Project", "content": "y" * 63000}]}}))
+' "$CMD_FILE"; usage_rec 130000 54000; } >"$PROJ/old-sess.jsonl"
+FAKE_WRITE_HANDOFF=1 lane --recycle q-lane
+assert_exit 0 "$LAST_RC" 'a recycle of a session started on a heavy instruction file works'
+# (63000 - 8000) * 10 / 26 / 1000 = 21K off 54K
+assert_contains "$LAST_OUT" 'start load 33K (the cleared session held 54K at its first message with 63 KB of instruction files; they are 8 KB now)' 'the recycle names the fresh start and the old one'
+: >"$RLOG"
+
 # a. two recycled rows in the window, then a recycle that succeeds: the third is the last
 stp_reset; rec_row q-lane 20; rec_row q-lane 10
 FAKE_WRITE_HANDOFF=1 lane --recycle q-lane
