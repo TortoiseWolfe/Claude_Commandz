@@ -2,6 +2,7 @@
 import json
 import re
 import io
+import os
 import subprocess
 import sys
 import unittest
@@ -9,6 +10,7 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
@@ -185,8 +187,59 @@ class Openings(unittest.TestCase):
         self.assertEqual(len(out["tickets"]), li.TICKET_CAP)
 
 
+class MachineScope(unittest.TestCase):
+    """Issue 309: a source that belongs to one machine (harmonic-egg is NX-01's) is never named as filler on the other machine."""
+    def block(self):
+        return build(issues=[issue(1, ["outage"], title="fixture outage"), issue(2, age=20, title="older fixture job")], lanes=[{"group": "working"}])
+
+    def test_the_rule_file_gives_harmonic_egg_to_nx01(self):
+        by = {s["key"]: s for s in rules()["sources"]}
+        self.assertEqual(by["harmonic-egg"]["machine"], "nx-01")
+        self.assertNotIn("machine", by["claude-commandz"])
+        self.assertEqual(self.block()["source_machines"], {"harmonic-egg": "nx-01"})
+
+    def test_the_tower_names_none_of_nx01s_jobs_and_nx01_still_names_them(self):
+        block = self.block()
+        self.assertEqual(li.start_list(block, machine="NCC-74656"), [])
+        self.assertEqual(len(li.start_list(block, machine="NX-01")), 2)
+        with TemporaryDirectory() as folder:
+            tower_state, nx_state = Path(folder) / "tower.json", Path(folder) / "nx.json"
+            self.assertIsNone(li.start_wake(block, tower_state, NOW, built_at=NOW, machine="NCC-74656"))
+            self.assertFalse(tower_state.exists())
+            self.assertIn("2 ready job(s) have no lane: P0 harmonic-egg x1, P2 harmonic-egg x1", li.start_wake(block, nx_state, NOW, built_at=NOW, machine="NX-01"))
+
+    def test_a_peers_jobs_do_not_use_up_the_free_slots_of_this_machines_own(self):
+        lists = {"harmonic-egg": ([issue(1, title="peer job one"), issue(2, title="peer job two")], NOW), "claude-commandz": ([issue(9, title="own job")], NOW)}
+        rule = rules()
+        rule["sources"] = [dict(s, client=True) if s["key"] == "claude-commandz" else s for s in rule["sources"]]   # a ready P2 job of this machine's own
+        block = li.build_intake(NOW, rule, lists, [], [], [{"group": "working"}] * 3)     # two free slots, three ready jobs
+        lists["harmonic-egg"] = ([issue(n, age=30, title="peer job") for n in range(1, 4)], NOW)     # older, so they sort first and would fill both slots
+        block = li.build_intake(NOW, rule, lists, [], [], [{"group": "working"}] * 3)
+        self.assertEqual([j.split(" ")[1] for j in li.start_list(block, machine="NX-01")], ["harmonic-egg", "harmonic-egg"])
+        self.assertEqual(li.start_list(block, machine="NCC-74656"), ["P2 claude-commandz #9 own job"])
+
+    def test_an_unknown_machine_takes_nothing_that_belongs_to_a_peer(self):
+        self.assertEqual(li.start_list(self.block(), machine=""), [])
+
+    def test_the_command_reads_this_machine_from_the_environment(self):
+        with TemporaryDirectory() as folder:
+            model = Path(folder) / "model.json"
+            model.write_text(json.dumps({"built_at": NOW, "intake": self.block()}))
+            argv = ["start-wake", "--model", str(model), "--state", str(Path(folder) / "s.json"), "--now", str(NOW)]
+            for machine, quiet in (("NCC-74656", True), ("NX-01", False)):
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, {"AFA_MACHINE": machine}), redirect_stdout(out):
+                    self.assertEqual(li.main(argv), 0)
+                self.assertEqual(out.getvalue() == "", quiet, machine)
+
+
 class StartWake(unittest.TestCase):
     """Issue 211: a free lane slot with a ready P0 to P2 job and no lane on it makes one "filler:" line for the hub."""
+    def setUp(self):
+        patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})     # these jobs are Harmonic Egg's: NX-01 takes them
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def block(self, working=1, issues=None):
         return build(issues=issues if issues is not None else [issue(1, ["outage"], title="fixture outage"), issue(2, age=20, title="older fixture job")],
                      lanes=[{"group": "working"}] * working)
@@ -244,6 +297,11 @@ class StartWake(unittest.TestCase):
 
 
 class StartList(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})     # these jobs are Harmonic Egg's: NX-01 takes them
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_start_list_prints_slots_minus_working_ready_jobs_in_sort_order(self):
         out = build(issues=[issue(1, ["outage"], age=2, title="fixture outage"),
                             issue(2, age=20, title="older fixture job"),

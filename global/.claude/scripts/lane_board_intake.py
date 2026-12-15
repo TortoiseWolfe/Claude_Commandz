@@ -11,9 +11,13 @@ CLI: lane_board_intake.py start-wake [--model FILE] [--state FILE] [--gap-min N]
      check_filler runs it on every poll and wakes the hub with the line. A "ready" ticket is one with nobody holding it (a ticket owned by a lane is "held", never ready).
      It prints nothing when the model is older than --max-age-min (default 30), when no slot is free, when the jobs are the ones it already named, or when it
      named jobs less than --gap-min (default 30) minutes ago; the state file keeps the last list and time.
+     Machine scope (issue 309): a source in lane_board_priorities.json may carry "machine": "nx-01"; its jobs belong to that machine's lanes. Both commands read this
+     machine from $AFA_MACHINE or ~/.config/afa/machine and leave out every job of a source that belongs to the other machine (or, when this machine is unknown,
+     to any machine): a peer machine's job is asked about, never taken, so it must not wake this hub as filler.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -895,10 +899,36 @@ def next_job_lines(tickets, slots, working):
     return [_job_line(ticket) for ticket in ready[:limit]]
 
 
-def start_list(intake_block):
-    """Read next job names from a model intake block, including older blocks without next_jobs."""
+def this_machine():
+    """This machine's tag in lower case: $AFA_MACHINE, else ~/.config/afa/machine, else '' (unknown)."""
+    name = os.environ.get("AFA_MACHINE")
+    if name is None:
+        try:
+            name = (Path.home() / ".config" / "afa" / "machine").read_text(encoding="utf-8")
+        except OSError:
+            name = ""
+    return name.strip().lower()
+
+
+def other_machine_sources(intake_block, machine=None):
+    """The source keys whose jobs belong to a machine other than this one (the block's source_machines, copied from the rule file)."""
+    mine = this_machine() if machine is None else str(machine).strip().lower()
+    owned = intake_block.get("source_machines") if isinstance(intake_block, dict) else None
+    if not isinstance(owned, dict):
+        return set()
+    return {key for key, who in owned.items() if isinstance(who, str) and who.strip() and who.strip().lower() != mine}
+
+
+def start_list(intake_block, machine=None):
+    """Read next job names from a model intake block, including older blocks without next_jobs.
+    Jobs of a source that belongs to the other machine are left out (issue 309); the list is then rebuilt from the tickets, so the
+    free slots go to jobs this machine may take instead of being used up by the peer's."""
     if not isinstance(intake_block, dict):
         return []
+    away = other_machine_sources(intake_block, machine)
+    if away:
+        tickets = [t for t in intake_block.get("tickets", []) if isinstance(t, dict) and t.get("source") not in away]
+        return next_job_lines(tickets, intake_block.get("slots", 0), intake_block.get("working", 0))
     saved = intake_block.get("next_jobs")
     if isinstance(saved, list):
         return [line for line in saved if isinstance(line, str) and line.strip()]
@@ -906,7 +936,7 @@ def start_list(intake_block):
                           intake_block.get("working", 0))
 
 
-def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_age_min=30):
+def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_age_min=30, machine=None):
     """The one "filler: ..." line for the hub when a free lane slot has a ready P0 to P2 job with no lane on it; None when there is nothing new to say.
     The jobs are start_list(), cut to the flags the rules say fill slots. The same list is named once; a changed list is named at most every gap_min minutes."""
     state_path = Path(state_path)
@@ -915,7 +945,7 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
     if built_at is not None and now_ts - float(built_at) > max_age_min * 60:
         return None                      # a stale board says nothing about free slots now; keep the state
     fills = [f for f in intake_block.get("fills") or ["P0", "P1", "P2"] if isinstance(f, str)]
-    jobs = [line for line in start_list(intake_block) if line.split(" ", 1)[0] in fills]
+    jobs = [line for line in start_list(intake_block, machine) if line.split(" ", 1)[0] in fills]
     try:
         prev = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(prev, dict):
@@ -1006,6 +1036,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
     opening = max(0, slots - working - ready_client)
     return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
             "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
+            "source_machines": {s["key"]: str(s["machine"]).strip().lower() for s in rules.get("sources", []) if s.get("key") and str(s.get("machine") or "").strip()},
             "tickets": kept, "tickets_total": len(tickets), "movement": movement,
             "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
 

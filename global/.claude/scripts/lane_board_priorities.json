@@ -21,7 +21,7 @@
   },
   "out": {"github_owner": "TortoiseWolfe", "mail": true},
   "sources": [
-    {"key": "harmonic-egg", "kind": "issues", "repo": "TortoiseWolfe/harmonic-egg", "name": "Harmonic Egg", "client": true},
+    {"key": "harmonic-egg", "kind": "issues", "repo": "TortoiseWolfe/harmonic-egg", "name": "Harmonic Egg", "client": true, "machine": "nx-01"},
     {"key": "claude-commandz", "kind": "issues", "repo": "TortoiseWolfe/Claude_Commandz", "name": "Claude_Commandz", "client": false},
     {"key": "deck", "kind": "deck", "name": "Co-op Deck", "client": true},
     {"key": "deadlines", "kind": "deadlines", "name": "Dated work", "client": false, "client_kinds": ["client"]}
