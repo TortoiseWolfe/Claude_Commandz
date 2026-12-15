@@ -42,6 +42,17 @@ elif args[:2] == ["pr", "diff"]:
         if sc.get("diff_fail"):
             sys.stderr.write("no diff\\n"); sys.exit(1)
         print(sc["diff"])
+elif args[:1] == ["api"] and "/contents/" in args[-1]:
+    wf = sc.get("workflows")
+    if wf is None:
+        sys.stderr.write("HTTP 404\\n"); sys.exit(1)
+    path = args[-1].split("/contents/", 1)[1].split("?")[0]
+    if path == ".github/workflows":
+        print(json.dumps([{"type": "file", "path": p} for p in wf]))
+    elif path in wf:
+        sys.stdout.write(wf[path])
+    else:
+        sys.stderr.write("HTTP 404\\n"); sys.exit(1)
 elif args[:1] == ["api"]:
     allowed = "--allow-escape-sequences" in args
     if allowed and sc.get("old_gh"):
@@ -802,6 +813,128 @@ class NoWayAround(Base):
         r = self.go(None, repo="not-a-repo")
         self.refused(r, "OWNER/REPO")
         self.assertEqual(self.calls_made(), [])
+
+
+WF_BUILD = """name: CI
+on: [push]
+jobs:
+  compile:
+    name: infra - compile
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: server/infra
+    steps:
+      - uses: actions/checkout@abc123 # v4
+      - uses: actions/setup-node@def456 # v4
+        with:
+          node-version: '22'
+      # a comment between steps
+      - name: Install dependencies
+        run: npm ci
+      - name: npm audit (report only)
+        continue-on-error: true
+        run: npm audit --audit-level=high
+      - name: Typecheck
+        run: npx --no-install tsc --noEmit -p .
+  unit:
+    name: unit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@abc123
+      - run: npm ci
+      - run: npm test
+"""
+
+
+class BuildOnlyJobs(Base):
+    """14 Dec 2026: a green compile job ("npm ci", "npm audit", "tsc --noEmit") prints no test summary and was refused as unknown. The
+    workflow file at the checked commit now says whether a job runs any test command; a name list cannot keep up with the repos we merge in."""
+
+    def run_pr(self, workflows, name="infra - compile", *extra):
+        rollup = [job("pytest", 101), job(name, 102)]
+        logs = {"101": PYTEST_OK, "102": "added 40 packages\nfound 0 vulnerabilities\n"}
+        return self.go(scenario(pr=pr_json(rollup), logs=logs, workflows=workflows), *extra)
+
+    def test_a_job_that_only_installs_audits_and_compiles_is_build_only(self):
+        r = self.run_pr({".github/workflows/ci.yml": WF_BUILD})
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("MERGED", r.stdout)
+        self.assertIn("no test summary in: infra - compile", r.stdout)
+        # the workflow is read at the commit the checks ran on, never at the branch tip
+        reads = [c[-1] for c in self.calls_made() if c[:1] == ["api"] and "/contents/" in c[-1]]
+        self.assertTrue(reads and all(x.endswith("ref=" + HEAD) for x in reads), reads)
+
+    def test_words_in_comments_do_not_count_as_yaml(self):
+        wf = "# That gates *deploys*, see &note and ... \n" + WF_BUILD.replace("  compile:", "  # the *compile* job & more\n  compile:", 1)
+        self.assertEqual(self.run_pr({".github/workflows/ci.yml": wf}).returncode, 0)
+
+    def test_the_job_is_found_by_its_id_when_it_has_no_name(self):
+        wf = WF_BUILD.replace("    name: infra - compile\n", "")
+        r = self.run_pr({".github/workflows/ci.yml": wf}, "compile")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_test_command_in_any_run_step_makes_it_a_test_job_again(self):
+        for cmd in ("npm test", "npx vitest run", "pytest -q", "python -m unittest", "npm run build:web", "make check", "go test ./..."):
+            wf = WF_BUILD.replace("run: npm ci\n      - name: npm audit", "run: npm ci\n      - run: %s\n      - name: npm audit" % cmd, 1)
+            with self.subTest(cmd):
+                self.refused(self.run_pr({".github/workflows/ci.yml": wf}), "job 'infra - compile' is green but its log shows no test summary")
+
+    def test_a_test_command_after_a_compile_in_one_block_or_one_line_is_caught(self):
+        for body in ("run: npm ci && npm test", "run: |\n          npm ci\n          npm test", "run: npm ci; npm test",
+                     "run: npm ci | tee out.txt", "run: $(echo npm) test", "run: npm ci\n        env:\n          X: 1\n      - run: ./scripts/check.sh"):
+            wf = WF_BUILD.replace("run: npm ci\n", body + "\n", 1)
+            with self.subTest(body):
+                self.refused(self.run_pr({".github/workflows/ci.yml": wf}), "not a known non-test job")
+
+    def test_an_action_that_is_not_plain_set_up_makes_it_unknown(self):
+        wf = WF_BUILD.replace("      - name: Install dependencies", "      - uses: some-org/run-everything@v1\n      - name: Install dependencies", 1)
+        self.refused(self.run_pr({".github/workflows/ci.yml": wf}), "not a known non-test job")
+
+    def test_a_job_that_calls_a_reusable_workflow_or_uses_a_matrix_or_container_is_unknown(self):
+        for extra in ("    uses: ./.github/workflows/shared.yml\n", "    strategy:\n      matrix:\n        n: [1, 2]\n",
+                      "    container: node:22\n", "    services:\n      db:\n        image: postgres\n"):
+            wf = WF_BUILD.replace("    runs-on: ubuntu-24.04\n    defaults:", "    runs-on: ubuntu-24.04\n" + extra + "    defaults:", 1)
+            with self.subTest(extra):
+                self.refused(self.run_pr({".github/workflows/ci.yml": wf}), "not a known non-test job")
+
+    def test_two_jobs_with_one_name_in_the_workflows_are_unknown(self):
+        other = WF_BUILD.split("  unit:")[0].replace("name: CI", "name: Other")
+        self.refused(self.run_pr({".github/workflows/ci.yml": WF_BUILD, ".github/workflows/other.yml": other}), "not a known non-test job")
+
+    def test_a_missing_or_unreadable_workflow_keeps_the_old_refusal(self):
+        self.refused(self.run_pr(None), "not a known non-test job")
+        self.refused(self.run_pr({}), "not a known non-test job")
+        self.refused(self.run_pr({".github/workflows/ci.yml": "jobs: [not, a, mapping\n"}), "not a known non-test job")
+
+    def test_a_yaml_anchor_or_flow_style_steps_or_a_second_document_is_not_trusted(self):
+        for wf in (WF_BUILD.replace("      - name: Typecheck", "      - &t\n        name: Typecheck", 1),
+                   WF_BUILD.replace("    steps:\n      - uses: actions/checkout@abc123 # v4", "    steps: [{run: npm ci}]\n    xsteps:\n      - uses: actions/checkout@abc123 # v4", 1),
+                   WF_BUILD + "---\nname: Second\n"):
+            with self.subTest(wf[:0]):
+                self.refused(self.run_pr({".github/workflows/ci.yml": wf}), "not a known non-test job")
+
+    def test_a_test_job_that_prints_nothing_is_still_refused_even_when_a_build_job_is_in_the_file(self):
+        rollup = [job("pytest", 100), job("unit", 101)]
+        r = self.go(scenario(pr=pr_json(rollup), logs={"100": PYTEST_OK, "101": "all done\n"}, workflows={".github/workflows/ci.yml": WF_BUILD}))
+        self.refused(r, "job 'unit' is green but its log shows no test summary")
+
+    def test_an_unreadable_job_log_is_still_refused_for_a_build_job(self):
+        r = self.go(scenario(pr=pr_json([job("pytest", 101), job("infra - compile", 102)]), logs={"101": PYTEST_OK},
+                             workflows={".github/workflows/ci.yml": WF_BUILD}))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(self.merges(), [])
+
+    def test_the_reader_alone(self):
+        jobs = lane_merge.workflow_jobs(WF_BUILD)
+        self.assertEqual(sorted(jobs), ["infra - compile", "unit"])
+        self.assertTrue(lane_merge.job_is_build_only(jobs["infra - compile"][0]))
+        self.assertFalse(lane_merge.job_is_build_only(jobs["unit"][0]))
+        for ok in ("npm ci", "npm ci --ignore-scripts", "npm audit --audit-level=high", "npx --no-install tsc --noEmit -p .", "tsc --noEmit",
+                   "python -m pip install -r requirements.txt", "go build ./...", "cargo check --all-targets"):
+            self.assertTrue(lane_merge.build_commands_only([ok]), ok)
+        for bad in ("npm test", "npm run test:ci", "tsc && node dist/index.js", "npm ci > /dev/null", "npm ci || true", "pytest", "./run.sh", "cargo test", ""):
+            self.assertFalse(lane_merge.build_commands_only([bad]), bad)
 
 
 class ScanUnits(unittest.TestCase):

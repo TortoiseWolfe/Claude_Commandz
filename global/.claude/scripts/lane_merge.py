@@ -14,7 +14,7 @@ It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   3. merge_gate.py does not say GREEN, 4. the CI (continuous integration, the automatic checks) logs show any skipped,
   deselected (unless another job of the run used the opposite pytest -m marker filter and passed exactly that many), expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
   test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a log cannot be fetched, or a job whose
-  log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, or a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary),
+  log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary, or a build-only job: the workflow file at the checked commit shows that job with only set-up steps and install, audit or compile commands, no test command),
   5. the diff touches a database migration or a deploy step, or anything under .github/ (a change to the CI itself can make
   its own checks pass); old names count too, so a renamed or deleted file is seen, 6. the branch moved while it was checked,
   7. gh itself will not merge (branch protection that needs a review ends here).
@@ -23,7 +23,7 @@ The two lists are private files, one pattern per line (OWNER/REPO or OWNER/*, an
 merge-repos.txt names the repos we merge in, and everything else is refused; own-review-repos.txt names repos that keep
 their own review, and it wins when a repo is on both. Nobody here merges in an own-review repo, not a lane and not the hub
 (the refusal says so; own-review-merge-guard.py in the hooks folder refuses the plain gh commands for every session).
-What it cannot see: a known non-test job passes on its green badge alone, and so does a check that is not an Actions job
+What it cannot see: a known non-test job and a build-only job (read from the workflow at the checked commit; only a plain list of set-up and install, audit or compile commands counts) pass on their green badge alone, and so does a check that is not an Actions job
 (no log to read), as long as one other job shows a summary. Each is named after "no test summary in:" or "not readable:".
 After the merge it re-reads the pull request, and only then appends one line to <state dir>/merge-rollup-YYYY-MM-DD.md.
 Exit codes: 0 = merged (or, with --check, would merge); 1 = refused or not confirmed.
@@ -203,6 +203,232 @@ QUIET_JOBS = frozenset({"gitleaks", "email-guard", "shell"})
 # log line, in lower case, never from a list here.
 ROLLUP_PAIR = r"[A-Za-z0-9][A-Za-z0-9 ._()/-]*: [a-z]+"
 ROLLUP_LINE = re.compile(r"^%s(?:; %s)*$" % (ROLLUP_PAIR, ROLLUP_PAIR))
+
+
+# A build-only job (a compile, an install, an audit) prints no test summary either, and no list of names can keep up with the
+# repos we merge in (harmonic-egg's "infrastructure — compile" was refused on 14 Dec 2026 although it only installs and compiles).
+# So the workflow file at the checked commit decides: the job must be the only one of its display name in .github/workflows, hold no
+# job-level `uses:` and no `container`/`services` trick, use only plain set-up actions, and every `run:` command must match BUILD_RUN.
+# Anything this small reader does not recognise (a flow-style steps list, an anchor, a shell pipe, a ${{ }} expression) says "not
+# build-only", so the old refusal stands. A pull request cannot change this file and still merge here: anything under .github/ is refused.
+SETUP_ACTIONS = ("actions/checkout", "actions/setup-node", "actions/setup-python", "actions/setup-go", "actions/setup-java",
+                 "actions/cache", "actions/upload-artifact", "actions/download-artifact")
+BUILD_RUN = [re.compile(p + r"$") for p in (
+    r"npm (?:ci|install)(?: --[a-z-]+(?:=[\w./-]+)?)*",
+    r"npm audit(?: --[a-z-]+(?:[= ][\w./-]+)?)*",
+    r"(?:npx(?: --no-install)? )?tsc(?: (?:--[A-Za-z]+|-p \.|-p [\w./-]+|[\w./-]+\.json))*",
+    r"python3? -m pip install(?: (?:-r [\w./-]+|--[a-z-]+|[\w./=-]+))+",
+    r"pip install(?: (?:-r [\w./-]+|--[a-z-]+|[\w./=-]+))+",
+    r"go build(?: [\w./-]+)*",
+    r"cargo (?:build|check|fetch)(?: --[a-z-]+)*",
+)]
+WORKFLOW_FILES_MAX = 40
+WORKFLOW_BYTES_MAX = 300000
+
+
+def _unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        return v[1:-1]
+    return v
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def workflow_jobs(text):
+    """{job display name in lower case: [job facts]} read from one workflow file, or None when the file is not in the plain shape this
+    reader knows. A job fact is a dict: uses_job (bool), odd (bool: container, services or a flow-style steps list), steps: [{"uses": text or
+    None, "run": [command lines]}]. Two jobs with one display name give a list of two."""
+    lines = text.splitlines()
+    code = "\n".join(re.sub(r"(?:^|\s)#.*$", "", l) for l in lines)   # comments hold words like *deploys* that are not YAML
+    if "\t" in text or re.search(r"(?m)^\s*(?:---|\.\.\.)\s*$", code.lstrip("\n").split("\n", 1)[-1]) or re.search(r"(?m)(?:^|[:\s])[&*][A-Za-z_]", code):
+        return None   # a tab, a second document, an anchor or an alias: not the plain shape this reader knows
+    jobs_at = next((i for i, l in enumerate(lines) if l.rstrip() == "jobs:"), None)
+    if jobs_at is None:
+        return None
+    body = [(i, l) for i, l in enumerate(lines[jobs_at + 1:], jobs_at + 1) if l.strip() and not l.lstrip().startswith("#")]
+    out = {}
+    cur = None  # (job id, [(lineno, line)])
+    blocks = []
+    key_ind = None
+    for i, l in body:
+        ind = _indent(l)
+        if ind == 0:
+            break  # the next top-level key ends `jobs:`
+        if key_ind is None:
+            key_ind = ind
+        if ind == key_ind:
+            if not re.match(r"^[A-Za-z0-9_-]+:\s*$", l.strip()):
+                return None
+            cur = (l.strip()[:-1], [])
+            blocks.append(cur)
+        elif cur is not None:
+            cur[1].append(l)
+        else:
+            return None
+    for job_id, jl in blocks:
+        facts = parse_job(jl)
+        if facts is None:
+            return None
+        name = (facts.pop("name") or job_id).strip().lower()
+        out.setdefault(name, []).append(facts)
+    return out
+
+
+def parse_job(jl):
+    """The facts of one job from its indented lines (see workflow_jobs), or None when a line is not in the shape the reader knows."""
+    if not jl:
+        return None
+    pind = min(_indent(l) for l in jl)
+    facts = {"name": None, "uses_job": False, "odd": False, "steps": []}
+    i = 0
+    n = len(jl)
+    while i < n:
+        l = jl[i]
+        ind = _indent(l)
+        if ind != pind:
+            i += 1
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", l.strip())
+        if not m:
+            return None
+        key, val = m.group(1), m.group(2)
+        if key == "name" and val and not val.startswith(("|", ">")):
+            facts["name"] = _unquote(val.split(" #")[0])
+        elif key == "uses":
+            facts["uses_job"] = True
+        elif key in ("container", "services", "strategy"):
+            facts["odd"] = True   # a matrix renames the check, and a container or a service can carry the test run
+        elif key == "steps":
+            if val:
+                facts["odd"] = True   # `steps: [..]` or an anchor: not the plain list this reader knows
+            else:
+                j = i + 1
+                chunk = []
+                while j < n and (jl[j].strip() == "" or _indent(jl[j]) > pind or (_indent(jl[j]) == pind and jl[j].lstrip().startswith("- "))):
+                    chunk.append(jl[j])
+                    j += 1
+                steps = parse_steps(chunk)
+                if steps is None:
+                    facts["odd"] = True
+                else:
+                    facts["steps"] = steps
+                i = j
+                continue
+        i += 1
+    return facts
+
+
+def parse_steps(chunk):
+    steps = []
+    cur = None
+    dash_ind = None
+    k = 0
+    lines = chunk
+    while k < len(lines):
+        l = lines[k]
+        if not l.strip() or l.lstrip().startswith("#"):
+            k += 1
+            continue
+        ind = _indent(l)
+        body = l.strip()
+        if body.startswith("- "):
+            if dash_ind is None:
+                dash_ind = ind
+            if ind == dash_ind:
+                cur = {"uses": None, "run": [], "keys_at": ind + 2}
+                steps.append(cur)
+                body = body[2:].strip()
+                key_ind = dash_ind + 2
+            else:
+                k += 1
+                continue
+        else:
+            if cur is None:
+                return None
+            key_ind = cur["keys_at"]
+            if ind != key_ind:
+                k += 1
+                continue
+        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", body)
+        if not m:
+            return None
+        key, val = m.group(1), m.group(2)
+        if key == "uses":
+            cur["uses"] = _unquote(val.split(" #")[0])
+        elif key == "run":
+            if val[:1] in "|>":
+                block = []
+                k += 1
+                while k < len(lines) and (not lines[k].strip() or _indent(lines[k]) > key_ind):
+                    block.append(lines[k].strip())
+                    k += 1
+                cur["run"].extend(block)
+                continue
+            if val[:1] in "&*[{" or not val:
+                return None
+            cur["run"].append(_unquote(val))
+        k += 1
+    return steps
+
+
+def build_commands_only(run_lines):
+    """True when every command in a `run:` block is a plain install, audit or compile command (BUILD_RUN)."""
+    text = []
+    for raw in run_lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        text.append(line)
+    joined = " ".join(l[:-1].strip() if l.endswith("\\") else l + " &&" for l in text).rstrip("&").strip()
+    if not joined:
+        return False
+    if any(c in joined for c in "|;`$<>(){}\"'") or "||" in joined or " #" in joined:
+        return False
+    parts = [p.strip() for p in joined.split("&&") if p.strip()]
+    return bool(parts) and all(any(rx.match(part) for rx in BUILD_RUN) for part in parts)
+
+
+def job_is_build_only(facts):
+    if facts["uses_job"] or facts["odd"] or not facts["steps"]:
+        return False
+    ran_a_command = False
+    for step in facts["steps"]:
+        if step["uses"] is not None:
+            if step["run"] or not step["uses"].split("@")[0] in SETUP_ACTIONS:
+                return False
+            continue
+        if not step["run"] or not build_commands_only(step["run"]):
+            return False
+        ran_a_command = True
+    return ran_a_command
+
+
+def build_only_jobs(repo, head, names):
+    """The subset of `names` (lower case check names) that the workflow files at commit `head` show as build-only jobs."""
+    rc, out, _ = gh(["api", "repos/%s/contents/.github/workflows?ref=%s" % (repo, head)], 60)
+    if rc != 0:
+        return set()
+    try:
+        listing = json.loads(out)
+        files = [f["path"] for f in listing if f.get("type") == "file" and str(f.get("path", "")).endswith((".yml", ".yaml"))]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return set()
+    if not files or len(files) > WORKFLOW_FILES_MAX:
+        return set()
+    seen = {}
+    for path in files:
+        rc, text, _ = gh(["api", "-H", "Accept: application/vnd.github.raw", "repos/%s/contents/%s?ref=%s" % (repo, path, head)], 60)
+        if rc != 0 or len(text) > WORKFLOW_BYTES_MAX:
+            return set()   # a workflow we cannot read could be the one that holds the name: refuse as before
+        found = workflow_jobs(text)
+        if found is None:
+            continue   # a file this reader cannot parse names no job it vouches for
+        for name, facts in found.items():
+            seen.setdefault(name, []).extend(facts)
+    return {n for n in names if len(seen.get(n, [])) == 1 and job_is_build_only(seen[n][0])}
 
 
 ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -421,6 +647,10 @@ def check_logs(repo, pr):
 
     unknown = [name for name, log in quiet_logs
                if name.strip().lower() not in QUIET_JOBS and not rolls_up(log, name)]
+    if unknown and pr.get("headRefOid"):
+        # a build-only job (the workflow at the checked commit shows no test command in it) is quiet on purpose
+        build_only = build_only_jobs(repo, pr["headRefOid"], {n.strip().lower() for n in unknown})
+        unknown = [n for n in unknown if n.strip().lower() not in build_only]
     if unknown:
         refuse("job %r is green but its log shows no test summary, and it is not a known non-test job (%s); it may be a test "
                "job that ran nothing, so zero skips is not proven; the hub checks this one"
