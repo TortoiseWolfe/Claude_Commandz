@@ -53,7 +53,7 @@
 #     claude again. 28 Oct 2026: a lane killed its own claude with pgrep -f, sat at a bash prompt for 3 hours and nothing woke the hub.
 #   - a recycle (see below) failed
 #   - the hub asked the owner a question in the terminal and he has not answered in LANE_WATCH_UNANSWERED_MIN minutes (default 15; 0 or off
-#     disables): unanswered_check names it once, so the question can go to Hatch as one [CC>MUSE] note draft
+#     disables): unanswered_check names it once, so the question can go to Hatch as one board note (an issue on TortoiseWolfe/workspace)
 #   - Jonathan asks from OpenClaw (a new "Jonathan via OpenClaw:" line in hub-inbox.md)
 #   - a message of Jonathan's reached no lane and not the hub's list (openclaw_reconcile.py; it files each one with the hub as it wakes)
 #   - a post for Jonathan's chat has failed to land for 15 minutes (openclaw_dispatch.py queue check). Every poll also tries the
@@ -1379,7 +1379,7 @@ hub_handoff_check() {
 }
 
 # Unanswered-question wake. The hub asked the owner something in the terminal and 15 minutes (LANE_WATCH_UNANSWERED_MIN; 0 or "off" turns
-# it off) later he has not answered: the question goes to his phone assistant as one [CC>MUSE] note draft. Reads only the last 200 lines of
+# it off) later he has not answered: the question goes to his phone assistant as one board note (an issue on TortoiseWolfe/workspace). Reads only the last 200 lines of
 # the hub's own transcript (hub_transcript, same folder as hub_handoff_check). Fires when the last assistant text comes after the last typed user
 # message (not a tool_result, not isMeta, not a "<" wrapper), its final paragraph outside fenced code holds a "?" or "your call" /
 # "which do you want" / "do you want" / "should I", and it is old enough. A question card (AskUserQuestion) with no tool_result yet
@@ -1477,7 +1477,7 @@ stamp(e)
   mkdir -p "$recycle_dir" 2>/dev/null
   : > "$recycle_dir/.unanswered-$uuid"
   find "$recycle_dir" -maxdepth 1 -name '.unanswered-*' -mtime +3 -delete 2>/dev/null
-  echo "unanswered: your question to the owner at $clock has had no reply for $age min; send it to Hatch as one [CC>MUSE] note draft (one question, its link, what yes and no do), then carry on with work that does not need the answer."
+  echo "unanswered: your question to the owner at $clock has had no reply for $age min; send it to Hatch as one board note, an [NX-01>HATCH] issue on TortoiseWolfe/workspace with the Board note form, never a Gmail draft (one question, its link, what yes and no do), then carry on with work that does not need the answer."
   hit=1; other=1
 }
 

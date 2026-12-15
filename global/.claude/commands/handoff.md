@@ -41,9 +41,9 @@ finishes it rather than starting from nothing.
 
 ## 3. The first waiting question goes to Hatch (ONLY when he has gone)
 **Skip when Jonathan has typed in this session in the last two hours** (he is at the screen; the next hub asks him there).
-Only if he has been silent that long and a question is still unanswered, send the first one to Hatch as ONE `[CC>MUSE]` draft through the agent-notes
-skill: self-contained, two layers, repo and number in plain text, no URL (Gmail rewrites them), and say his quoted
-answer back counts as his word (feedback_unanswered_questions_go_to_hatch.md). Read the latest `[CC>MUSE]` drafts on
+Only if he has been silent that long and a question is still unanswered, send the first one to Hatch as ONE board note (a `[NX-01>HATCH]` issue on TortoiseWolfe/workspace, through the agent-notes
+skill: self-contained, two layers), and say his quoted
+answer back counts as his word (feedback_unanswered_questions_go_to_hatch.md). Read the open board notes to Hatch on
 the topic first. The rest stay in the file's order for the next hub.
 
 ## 4. Roadmap

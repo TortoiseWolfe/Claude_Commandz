@@ -29,7 +29,7 @@ If the working directory is ~/repos (the private hub repo TortoiseWolfe/workspac
    Then read the page's "Deadlines" section (its first section: grant and contest dates inside 14 days, from `hub/deadlines.tsv`). Every row there gets an owner and a next step this turn, before client mail (Jonathan, 30 Nov: "don't let one sneak up last minute next time"):
    - Lane work: start the lane, then `~/.claude/scripts/muse_poll_record.sh deadline set <id> owner <lane>`.
    - A step for Jonathan: put it to him as one step on his screen through the hub, with a `Question:` line that carries the row id.
-   - A step for Hatch: a `[CC>MUSE]` note, and a `Waiting on Hatch:` line that carries the row id.
+   - A step for Hatch: a board note (a `[NX-01>HATCH]` issue on TortoiseWolfe/workspace made with the Board note form, labels `board`, `from:nx-01`, `to:hatch`; the agent-notes skill has the steps), never a Gmail draft, and a `Waiting on Hatch:` line that carries the row id and the issue number.
    - A row marked PASSED: ask about it in this turn, then `deadline set <id> state done` or `state dropped`. A new date told to us goes in with `deadline add` (it queues its own Job line); `deadline list` shows the open rows.
    The page says "hub/deadlines.tsv missing" when the list is gone: create it from the seed, then carry on.
 

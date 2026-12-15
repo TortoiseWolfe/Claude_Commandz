@@ -61,11 +61,14 @@ class WrongTowerTagTests(unittest.TestCase):
             (Path(tmp) / "scripts" / "muse_poll.handle.prompt").write_text('older ones were "%s", so also search for them\n' % WRONG)
             self.assertEqual(outgoing_uses(tmp), [])
 
-    def test_the_shared_lane_prompt_names_the_right_tag_for_notes_to_hatch(self):
+    def test_the_shared_lane_prompt_sends_notes_to_the_github_board_not_a_gmail_draft(self):
         import openclaw_dispatch as dp
         prompt = dp.TEMPLATE.format(repo="r", dir="/x", task="t", report="/x/report.md", work_rule="w", extra_rules="")
-        self.assertIn("[CC>MUSE] <machine>: <topic>", prompt)
-        self.assertIn("never '[<machine>>MUSE]'", prompt)
+        # 14 Dec 2026: "why are we still pinging email instead of the message board on github?"
+        self.assertIn("GitHub issue on TortoiseWolfe/workspace", prompt)
+        self.assertIn("Board note form", prompt)
+        self.assertIn("never a Gmail draft", prompt)
+        self.assertNotIn("[CC>MUSE]", prompt)
 
 
 if __name__ == "__main__":
