@@ -2111,10 +2111,23 @@ class DigestFixesTests(unittest.TestCase):
                 return r
             return mock.Mock(returncode=1, stderr="error")
 
-        with mock.patch("subprocess.run", side_effect=mock_run):
-            # Should return False (no review found) not None (error)
-            result = hd.gh_review_since(["TechJoySoftware/consemble"], datetime(2026, 1, 1), run=mock_run)
-            self.assertIs(result, False, "Should return False for unsearchable repo, not None")
+        import contextlib, io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            # Nothing could be searched: unknown (None), not a claimed miss, and no error text on every build.
+            result = hd.gh_review_since(["acme/one", "acme/two"], datetime(2026, 1, 1), run=mock_run)
+        self.assertIsNone(result)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_peer_review_one_readable_repo_still_counts_a_miss(self):
+        """One repo this login cannot search is skipped; a readable repo with no review is still a real False."""
+        def run(cmd, **kw):
+            if cmd[1:3] == ["api", "user"]:
+                return subprocess.CompletedProcess(cmd, 0, "me\n", "")
+            if "acme/hidden" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "Invalid search query: cannot be searched")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        self.assertIs(hd.gh_review_since(["acme/hidden", "acme/open"], datetime(2026, 1, 1), run=run), False)
 
     def test_item5_deck_boards_includes_11_and_12(self):
         """Item 5: DECK_BOARDS should include boards 11 and 12."""
