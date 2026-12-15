@@ -3,7 +3,8 @@
 # (not root, not from a lane):
 #     bash agent_claude_login.sh                (the step: installs the program for the account if it is missing, then signs the account in)
 #     bash agent_claude_login.sh --no-login     (installs and proves the program, stops before the sign-in)
-#     bash agent_claude_login.sh --check-only   (no sudo, changes nothing: says what it would do)
+#     bash agent_claude_login.sh --check-only   (no sudo, changes nothing; exit 0 = the account visibly has this exact version, 4 = it visibly does not,
+#                                                3 = CANNOT TELL: the account's home is closed to you without sudo, so it says nothing either way)
 # Why: the account is made with no `claude` program: your copy sits under ~/.local/share, which only you can enter, and the account gets no access there, so
 # `claude login` as the account ends "command not found".
 # What it does, in order (sudo asks for your password once):
@@ -50,11 +51,34 @@ echo "== your Claude Code: $src, version $ver, sha256 ${sum:0:16}..."
 echo "== it will be installed for $agent at $dest, linked from $link"
 
 if [ "$mode" = check ]; then
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$dest" ] && [ -x "$dest" ] && [ "$(sha256sum "$dest" 2>/dev/null | cut -d' ' -f1)" = "$sum" ]; then
-    echo "== check only: $agent already has this version, the same file"
-  else
-    echo "== check only: $agent does not (visibly) have it yet; run without --check-only to install it and sign in"
-  fi
+  # The account's folders are private: without sudo the owner often cannot look inside them, and then "not found" means "cannot tell", never "not installed".
+  # seen <path> walks down from the account's home: 0 = it is there, 1 = we could open every folder above it and it is not there, 2 = a folder above it is closed to us.
+  seen() {
+    local cur=$ahome part
+    for part in $(printf '%s' "${1#"$ahome"/}" | tr / ' '); do
+      [ -x "$cur" ] || return 2
+      cur="$cur/$part"
+      [ -e "$cur" ] || [ -L "$cur" ] || return 1
+    done
+    return 0
+  }
+  cannot_tell() {
+    echo "== check only: CANNOT TELL. A folder of $agent's under $ahome is closed to you, so without sudo this check cannot see whether $agent has Claude Code. It says nothing about whether it is installed."
+    echo "== to find out, run without --check-only (it asks for sudo, skips the copy when $agent already has this exact file, and then signs in if needed), or with --no-login to stop before the sign-in"
+    exit 3
+  }
+  not_there() { echo "== check only: $agent does not have this version ($1); run without --check-only to install it and sign in"; exit 4; }
+  seen "$link"; r=$?
+  [ "$r" != 2 ] || cannot_tell
+  [ "$r" != 1 ] || not_there "no $link"
+  [ "$(readlink "$link")" = "$dest" ] || not_there "$link points at $(readlink "$link")"
+  seen "$dest"; r=$?
+  [ "$r" != 2 ] || cannot_tell
+  [ "$r" != 1 ] || not_there "no $dest"
+  have=$(sha256sum "$dest" 2>/dev/null | cut -d' ' -f1)
+  [ -n "$have" ] || cannot_tell
+  [ "$have" = "$sum" ] || not_there "$dest is a different file"
+  echo "== check only: $agent already has this version, the same file"
   exit 0
 fi
 

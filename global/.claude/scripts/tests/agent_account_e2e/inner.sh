@@ -244,7 +244,12 @@ echo "claude login bed: owner's program is $([ "$REAL" = 1 ] && echo "the real b
 AH=/home/$A
 getfacl -R -p "$H" 2>/dev/null > "$OUT/acl-before-claude.txt"
 runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check.txt" 2>&1; rc=$?
-{ [ "$rc" = 0 ] && grep -q "does not (visibly) have it" "$OUT/cl-check.txt" && [ ! -e "$AH/.local/bin/claude" ]; } && ok "claude login: --check-only finishes, names the plan, changes nothing" || { bad "claude login: --check-only (exit $rc)"; cat "$OUT/cl-check.txt"; }
+{ [ "$rc" = 4 ] && grep -q "does not have this version" "$OUT/cl-check.txt" && [ ! -e "$AH/.local/bin/claude" ]; } && ok "claude login: --check-only where it can see the account has nothing says so (exit 4) and changes nothing" || { bad "claude login: --check-only before the install (exit $rc)"; cat "$OUT/cl-check.txt"; }
+# the real machine's case: a private folder of the account's that the owner cannot enter. The answer must be "cannot tell" (exit 3), never "not installed".
+M_LOCAL=$(stat -c %a "$AH/.local"); chmod 700 "$AH/.local"
+runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check-closed0.txt" 2>&1; rc=$?
+chmod "$M_LOCAL" "$AH/.local"
+{ [ "$rc" = 3 ] && grep -q "CANNOT TELL" "$OUT/cl-check-closed0.txt" && ! grep -qi "does not have\|not installed" "$OUT/cl-check-closed0.txt"; } && ok "claude login: --check-only on a closed folder says plainly it cannot tell and exits 3" || { bad "claude login: --check-only closed (exit $rc)"; cat "$OUT/cl-check-closed0.txt"; }
 bash "$CL" >"$OUT/cl-root.txt" 2>&1; rc=$?
 { [ "$rc" = 1 ] && grep -q "^== NOT DONE: run this as your own login" "$OUT/cl-root.txt"; } && ok "claude login: run as root it refuses" || { bad "claude login: as root (exit $rc)"; cat "$OUT/cl-root.txt"; }
 printf '#!/bin/sh\necho 2.1.347\n' > /tmp/cl-writable; chown owner:owner /tmp/cl-writable; chmod 777 /tmp/cl-writable
@@ -261,6 +266,25 @@ getfacl -R -p "$H" 2>/dev/null | cmp -s - "$OUT/acl-before-claude.txt" && ok "th
 m1=$(stat -c %Y "$AH/.local/share/claude/versions/$CLVER")
 runuser -l owner -c "bash $CL --no-login" >"$OUT/cl-install2.txt" 2>&1; rc=$?
 { [ "$rc" = 0 ] && grep -q "already has version" "$OUT/cl-install2.txt" && [ "$(stat -c %Y "$AH/.local/share/claude/versions/$CLVER")" = "$m1" ]; } && ok "claude login: a second run leaves the copy as it is" || { bad "claude login: second run (exit $rc)"; cat "$OUT/cl-install2.txt"; }
+# --check-only after the install. The account's own folders are private, so as installed it cannot see them: exit 3, never "not installed".
+runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check-asis.txt" 2>&1; rc=$?
+{ [ "$rc" = 3 ] && grep -q "CANNOT TELL" "$OUT/cl-check-asis.txt"; } && ok "claude login: --check-only after the install, folders private as made, says it cannot tell (exit 3)" || { bad "claude login: --check-only after install, as made (exit $rc)"; cat "$OUT/cl-check-asis.txt"; }
+# with every folder on the way opened for one check (as root; the modes are put back), it can see: exit 0 and says the account has this exact file
+OPENED="$AH $AH/.local $AH/.local/bin $AH/.local/share $AH/.local/share/claude $AH/.local/share/claude/versions $AH/.local/share/claude/versions/$CLVER"
+MODES=$(stat -c '%a %n' $OPENED)
+for d in $OPENED; do chmod go+rx "$d"; done   # the owner is in the account's group, whose bits come first
+runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check-open.txt" 2>&1; rc=$?
+{ [ "$rc" = 0 ] && grep -q "already has this version, the same file" "$OUT/cl-check-open.txt"; } && ok "claude login: --check-only after the install says the account has this file (exit 0)" || { bad "claude login: --check-only after install (exit $rc)"; cat "$OUT/cl-check-open.txt"; namei -l "$AH/.local/share/claude/versions/$CLVER" "$AH/.local/bin/claude"; getfacl -p "$AH" "$AH/.local" 2>&1 | head -20; runuser -u owner -- sh -c "test -x $AH/.local/share/claude/versions; echo trav=\$?; sha256sum $AH/.local/share/claude/versions/$CLVER | cut -c1-16"; }
+# the same, with a private folder in the way: still "cannot tell", never "not installed"
+chmod 700 "$AH/.local"
+runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check-closed.txt" 2>&1; rc=$?
+chmod "$M_LOCAL" "$AH/.local"
+{ [ "$rc" = 3 ] && grep -q "CANNOT TELL" "$OUT/cl-check-closed.txt"; } && ok "claude login: --check-only after the install, folder closed, says it cannot tell (exit 3)" || { bad "claude login: --check-only after install, closed (exit $rc)"; cat "$OUT/cl-check-closed.txt"; }
+mv "$AH/.local/bin/claude" "$AH/.local/bin/claude.away"
+runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check-open2.txt" 2>&1; rc=$?
+mv "$AH/.local/bin/claude.away" "$AH/.local/bin/claude"
+echo "$MODES" | while read -r m n; do chmod "$m" "$n"; done
+{ [ "$rc" = 4 ] && grep -q "does not have this version" "$OUT/cl-check-open2.txt"; } && ok "claude login: --check-only with the link gone says it is not installed (exit 4)" || { bad "claude login: --check-only, link gone (exit $rc)"; cat "$OUT/cl-check-open2.txt"; }
 # up to the browser sign-in: the account's own claude starts the login and prints the web address (nothing signs in here)
 timeout 30 runuser -u "$A" -- sh -c "cd / && HOME=$AH $AH/.local/bin/claude auth login </dev/null" >"$OUT/cl-login-start.txt" 2>&1
 grep -q "https://" "$OUT/cl-login-start.txt" && ok "the account's claude starts the sign-in and prints a web address: $(grep -o 'https://[^ ]*' "$OUT/cl-login-start.txt" | head -1 | cut -c1-60)..." || { bad "the account's claude did not print a sign-in address"; head -5 "$OUT/cl-login-start.txt"; }
