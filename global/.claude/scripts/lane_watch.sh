@@ -159,6 +159,7 @@ wake_code() {
     memory) echo memory ;;
     unsent) echo unsent-input ;;
     blocked-recheck) echo blocked-recheck ;;
+    filler) echo filler ;;
     *) echo other ;;
   esac
 }
@@ -205,6 +206,7 @@ wake_classify() {
     "docker: "*) kind=docker ;;
     "memory: "*) kind=memory ;;
     "blocked re-check: "*) kind=blocked-recheck ;;
+    "filler: "*) kind=filler ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1837,6 +1839,20 @@ check_docker() {
   printf '%s\n' "$d"
   wake_exit
 }
+# A free lane slot with ready work nobody has started (Claude_Commandz issue 211: the board's In column sat at 228 with 0 working; lane_board_intake.py
+# computed next_jobs but nothing read them). check_filler runs `lane_board_intake.py start-wake`, which prints one "filler: ..." line when the board is fresh,
+# a slot is free and a ready P0 to P2 job has no lane on it, once per distinct list and at most every 30 minutes, and wakes the hub with it. A missing or
+# broken script, or a board with nothing to say, is silent: it never stops the poll. LANE_WATCH_FILLER=off turns it off.
+filler_py="${LANE_WATCH_FILLER_PY:-$_lw_dir/lane_board_intake.py}"
+check_filler() {
+  local d
+  [ "${LANE_WATCH_FILLER:-}" != off ] || return 0
+  [ -f "$filler_py" ] || return 0
+  d=$(timeout 30 python3 -I "$filler_py" start-wake 2>/dev/null | grep '^filler: ') || return 0
+  [ -n "$d" ] || return 0
+  printf '%s\n' "$d"
+  wake_exit
+}
 # Issue 37 (7 Nov 2026: the tower ran out of memory twice, an uncapped container at 7.7 GB and then two test stacks beside an Ollama container, and the system
 # killed the lane watcher both times). check_memory reads MemAvailable (LANE_WATCH_MEMINFO, default /proc/meminfo) on every poll; under LANE_WATCH_LOW_MEM_MB
 # (default 3072) it prints ONE "memory: ..." line per low spell, naming the three biggest containers (LANE_WATCH_DOCKER_STATS, a command, default
@@ -1907,6 +1923,7 @@ while :; do
   check_calibrate
   check_deadlines
   check_docker
+  check_filler
   check_memory
   check_blocked_recheck
   check_outbox

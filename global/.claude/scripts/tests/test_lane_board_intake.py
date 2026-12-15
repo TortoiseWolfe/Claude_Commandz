@@ -185,6 +185,63 @@ class Openings(unittest.TestCase):
         self.assertEqual(len(out["tickets"]), li.TICKET_CAP)
 
 
+class StartWake(unittest.TestCase):
+    """Issue 211: a free lane slot with a ready P0 to P2 job and no lane on it makes one "filler:" line for the hub."""
+    def block(self, working=1, issues=None):
+        return build(issues=issues if issues is not None else [issue(1, ["outage"], title="fixture outage"), issue(2, age=20, title="older fixture job")],
+                     lanes=[{"group": "working"}] * working)
+
+    def test_a_free_slot_and_a_ready_job_names_the_jobs_once(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            line = li.start_wake(self.block(), state, NOW, built_at=NOW)
+            self.assertTrue(line.startswith("filler: 4 lane slot(s) free (1 of 5 working) and 2 ready job(s) have no lane: P0 harmonic-egg #1 fixture outage; P2"))
+            self.assertIsNone(li.start_wake(self.block(), state, NOW + 7200, built_at=NOW + 7200))   # the same list is named once
+
+    def test_a_changed_list_waits_for_the_gap(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            li.start_wake(self.block(), state, NOW, built_at=NOW)
+            other = self.block(issues=[issue(3, title="a different fixture job")])
+            self.assertIsNone(li.start_wake(other, state, NOW + 600, built_at=NOW + 600))             # 10 minutes: too soon
+            self.assertIn("#3 a different fixture job", li.start_wake(other, state, NOW + 1900, built_at=NOW + 1900))
+
+    def test_no_free_slot_no_ready_job_or_a_stale_board_say_nothing(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            self.assertIsNone(li.start_wake(self.block(working=5), state, NOW, built_at=NOW))
+            self.assertIsNone(li.start_wake(self.block(issues=[]), state, NOW, built_at=NOW))
+            self.assertIsNone(li.start_wake(self.block(), state, NOW, built_at=NOW - 3600))
+            self.assertFalse(state.exists())
+
+    def test_only_the_flags_that_fill_slots_count(self):
+        block = self.block()
+        block["next_jobs"] = ["P3 harmonic-egg #9 a low job", "P4 harmonic-egg #10 a lowest job"]
+        with TemporaryDirectory() as folder:
+            self.assertIsNone(li.start_wake(block, Path(folder) / "filler.json", NOW, built_at=NOW))
+
+    def test_a_job_that_gets_a_lane_clears_the_memory_so_the_next_one_wakes(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            li.start_wake(self.block(), state, NOW, built_at=NOW)
+            self.assertIsNone(li.start_wake(self.block(issues=[]), state, NOW + 60, built_at=NOW + 60))
+            self.assertFalse(state.exists())
+            self.assertIsNotNone(li.start_wake(self.block(), state, NOW + 120, built_at=NOW + 120))
+
+    def test_the_command_prints_the_line_and_nothing_when_quiet(self):
+        with TemporaryDirectory() as folder:
+            model = Path(folder) / "model.json"
+            model.write_text(json.dumps({"built_at": NOW, "intake": self.block()}))
+            argv = ["start-wake", "--model", str(model), "--state", str(Path(folder) / "s.json"), "--now", str(NOW)]
+            first, second = io.StringIO(), io.StringIO()
+            with redirect_stdout(first):
+                self.assertEqual(li.main(argv), 0)
+            with redirect_stdout(second):
+                self.assertEqual(li.main(argv), 0)
+        self.assertTrue(first.getvalue().startswith("filler: "))
+        self.assertEqual(second.getvalue(), "")
+
+
 class StartList(unittest.TestCase):
     def test_start_list_prints_slots_minus_working_ready_jobs_in_sort_order(self):
         out = build(issues=[issue(1, ["outage"], age=2, title="fixture outage"),

@@ -6,6 +6,11 @@ Use when: the lane board page has to show the factory's INPUT (waiting work as t
 The rules live in one file beside this one, lane_board_priorities.json. Nothing here calls a model. GitHub is asked at most once an hour per repo (gh api, pull requests left out); a failed read keeps the last good list with its old time so the page shows its age.
 Tests: tests/test_lane_board_intake.py (made-up issues and cards only, gh replaced by a fake).
 CLI: lane_board_intake.py start-list [--model FILE] prints the model's ready jobs for open lane slots.
+CLI: lane_board_intake.py start-wake [--model FILE] [--state FILE] [--gap-min N] [--max-age-min N] prints ONE "filler: ..." line when a lane slot is free and a
+     ready P0 to P2 job has no lane on it (issue 211: the board's In column sat at 228 with 0 working, because nothing started lanes from next_jobs). lane_watch.sh's
+     check_filler runs it on every poll and wakes the hub with the line. A "ready" ticket is one with nobody holding it (a ticket owned by a lane is "held", never ready).
+     It prints nothing when the model is older than --max-age-min (default 30), when no slot is free, when the jobs are the ones it already named, or when it
+     named jobs less than --gap-min (default 30) minutes ago; the state file keeps the last list and time.
 """
 import argparse
 import json
@@ -901,6 +906,43 @@ def start_list(intake_block):
                           intake_block.get("working", 0))
 
 
+def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_age_min=30):
+    """The one "filler: ..." line for the hub when a free lane slot has a ready P0 to P2 job with no lane on it; None when there is nothing new to say.
+    The jobs are start_list(), cut to the flags the rules say fill slots. The same list is named once; a changed list is named at most every gap_min minutes."""
+    state_path = Path(state_path)
+    if not isinstance(intake_block, dict):
+        return None
+    if built_at is not None and now_ts - float(built_at) > max_age_min * 60:
+        return None                      # a stale board says nothing about free slots now; keep the state
+    fills = [f for f in intake_block.get("fills") or ["P0", "P1", "P2"] if isinstance(f, str)]
+    jobs = [line for line in start_list(intake_block) if line.split(" ", 1)[0] in fills]
+    try:
+        prev = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(prev, dict):
+            prev = {}
+    except (OSError, ValueError):
+        prev = {}
+    if not jobs:
+        if prev:
+            try:
+                state_path.unlink()
+            except OSError:
+                pass
+        return None
+    key = "\n".join(jobs)
+    if prev.get("key") == key or now_ts - float(prev.get("at") or 0) < gap_min * 60:
+        return None
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps({"key": key, "at": now_ts}), encoding="utf-8")
+    except OSError:
+        return None                      # cannot remember it: stay quiet rather than wake on every poll
+    free = max(0, int(intake_block.get("slots") or 0) - int(intake_block.get("working") or 0))
+    shown = "; ".join(jobs[:3]) + ("; and %d more (lane_board_intake.py start-list)" % (len(jobs) - 3) if len(jobs) > 3 else "")
+    return "filler: %d lane slot(s) free (%d of %d working) and %d ready job(s) have no lane: %s" % (
+        free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
+
+
 def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
     hist: the cache's snapshot dict. -> the model's intake block."""
@@ -996,6 +1038,12 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     start_parser = sub.add_parser("start-list", help="print the ready jobs for the currently free lane slots")
     start_parser.add_argument("--model", default=str(Path.home() / ".claude" / "state" / "lane-board" / "model.json"))
+    wake_parser = sub.add_parser("start-wake", help="print one filler line when a free slot has a ready P0 to P2 job with no lane")
+    wake_parser.add_argument("--model", default=str(Path.home() / ".claude" / "state" / "lane-board" / "model.json"))
+    wake_parser.add_argument("--state", default=str(Path.home() / ".claude" / "state" / "lane-board" / "filler-wake.json"))
+    wake_parser.add_argument("--gap-min", type=int, default=30)
+    wake_parser.add_argument("--max-age-min", type=int, default=30)
+    wake_parser.add_argument("--now", type=float, default=None)
     args = parser.parse_args(argv)
     try:
         model = json.loads(Path(args.model).read_text(encoding="utf-8"))
@@ -1006,6 +1054,12 @@ def main(argv=None):
     if not isinstance(intake_block, dict):
         print("lane_board_intake: model has no intake", file=sys.stderr)
         return 1
+    if args.command == "start-wake":
+        import time
+        line = start_wake(intake_block, args.state, args.now if args.now is not None else time.time(), model.get("built_at"), args.gap_min, args.max_age_min)
+        if line:
+            print(line)
+        return 0
     for line in start_list(intake_block):
         print(line)
     return 0
