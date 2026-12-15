@@ -1208,6 +1208,7 @@ DECK_TITLE_SHOWN = 30   # characters of a member-written card title the page sho
 _NUM = r"#?\d+(?:\s*\([^)]*\))?"   # a card number, with an optional parenthetical after it: "153 (self-hosted git, Forgejo trial)"
 CARD_REF = re.compile(r"\bcards?\s+(" + _NUM + r"(?:\s*(?:,|and|&)\s*" + _NUM + r")*)", re.I)
 HASH_REF = re.compile(r"(?<![\w&])#(\d+)\b")
+BOARD_REF = re.compile(r"(?<![\w/])b\d{1,3}/(\d+)\b")   # "b11/199": a board-prefixed card, the form the page itself prints; it names a card on any line, with no co-op word needed
 CARD_WORDS = re.compile(r"(?i)\bco-?op\b|\bdeck\b|\bC\.D\b|\bcards?\b")   # "#N" counts as a card only on a line that says one of these
 CARD_URL = re.compile(r"deck/(?:#/)?board/\d+/card/(\d+)", re.I)
 STALLED_CARDS_LINE = re.compile(r"(?i)(?:^|\|)\s*stalled[-\s]?cards?\s*[:=]\s*(.+)$")  # "STALLED-CARDS: 118, 156, 171" or "stalled cards = 118 156" at line start or after |
@@ -1351,13 +1352,15 @@ def deck_cards(now_ts, cache=None, reader=deck_read_dues, ttl=DECK_TTL, dues=Non
 
 def card_numbers(text):
     """Every card number a block of text names, line by line: 'card N', 'cards N and M' / 'N, M (note) and K', 'deck/board/B/card/N',
-    and '#N' on a line that also says co-op, Deck, C.D or card (a GitHub issue number on any other line is not a card).
+    and '#N' on a line that also says co-op, Deck, C.D or card (a GitHub issue number on any other line is not a card),
+    and the board-prefixed form the page prints, 'b11/199' or 'b12/155', on any line.
     Also reads a 'STALLED-CARDS: N, M, K' or 'stalled cards = N M K' line."""
     out = set()
     for line in (text or "").splitlines():
         for m in CARD_REF.finditer(line):
             out.update(int(n) for n in re.findall(r"\d+", re.sub(r"\([^)]*\)", " ", m.group(1))))
         out.update(int(n) for n in CARD_URL.findall(line))
+        out.update(int(n) for n in BOARD_REF.findall(line))
         if CARD_WORDS.search(line):
             out.update(int(n) for n in HASH_REF.findall(line))
         m = STALLED_CARDS_LINE.search(line)
