@@ -2047,6 +2047,14 @@ class DigestFixesTests(unittest.TestCase):
         self.assertEqual(sorted(hd.card_numbers("Stalled-Cards: 118, 156 (note) and 171")), [118, 156, 171])
         self.assertEqual(sorted(hd.card_numbers("cards 118 and 156\nSTALLED-CARDS: 171")), [118, 156, 171])
 
+    def test_board_prefixed_refs_name_a_card(self):
+        """b11/199 and b12/155 (the form the page prints) are card references on any line; a path or a word that merely holds one is not."""
+        self.assertEqual(sorted(hd.card_numbers("Waiting on William: b11/199 and b12/155 need a decision")), [155, 199])
+        self.assertEqual(sorted(hd.card_numbers("moved b2/192 to Waiting (r-1234567890123456)")), [192])
+        self.assertEqual(hd.card_numbers("see docs/b2/192 or tab11/199 or b11/"), set())
+        inbox = "- [ ] 2026-12-10 09:00 | Waiting on Greg: reply for b2/192 | detail | 18c2f0a1b2c3d4e5\n"
+        self.assertIn(192, hd.inbox_card_lines(inbox))
+
     def test_item2_covered_cards_not_stalled_no_owner(self):
         """Item 2: Cards covered by a lane (via STALLED-CARDS) should not show 'stalled, no owner'."""
         lane_dir = self.lanes_dir / "2026-12-01-coop-mine"
