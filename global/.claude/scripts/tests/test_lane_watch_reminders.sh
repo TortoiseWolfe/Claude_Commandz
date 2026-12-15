@@ -157,6 +157,7 @@ case "$1 $2" in
   "pr view") [ "$mode" = closed ] && echo MERGED || echo OPEN ;;
   "pr checks")
     case "$mode" in
+      partial) printf 'pytest\tpass\t3m\thttps://x/1\nshell\tpass\t9m\thttps://x/2\n' ;;
       pending) printf 'pytest\tpass\t3m\thttps://x/1\nshell\tpending\t0\thttps://x/2\n' ;;
       fail)    printf 'pytest\tfail\t3m\thttps://x/1\nshell\tpass\t9m\thttps://x/2\n' ;;
       none)    echo "no checks reported on the 'x' branch" ;;
@@ -165,6 +166,13 @@ case "$1 $2" in
 esac
 SH
 chmod +x "$TMP/fakebin-rc/gh"
+# A fake merge_gate.py answers from $GH_MODE too: "partial" is gh listing only the checks that exist so far (2 pass) while the gate expects 8.
+cat > "$TMP/fake_merge_gate.py" <<'PY'
+import os, sys
+mode = open(os.environ["GH_MODE"]).read().strip()
+print({"pass": "GREEN 3/3 skips 0", "partial": "PENDING 2/8 skips 0; waiting on: pytest suite, shell part 0", "pending": "PENDING 2/3 skips 0", "skips": "SKIPS 2/3 skips 1"}.get(mode, "RED"))
+PY
+export LANE_WATCH_MERGE_GATE="$TMP/fake_merge_gate.py"
 gr_hub="$rc_home/repos/hub"; mkdir -p "$gr_hub"
 printf '# clients\n~/repos/Acme-Client\n' > "$gr_hub/client-repos.txt"
 printf 'a@x.test\tBeta-Client\n' > "$gr_hub/client-senders.tsv"
@@ -179,12 +187,14 @@ green_case() { # green_case <label> <want yes|no> <mode> <report line> [skip-lis
   if [ "$got" = "$want" ]; then echo "ok   $label"; else echo "FAIL $label: want $want, got $got: $(cat "$TMP/gr-out")"; failures=$((failures + 1)); fi
 }
 green_case "all checks passed on his own repo's PR wakes the hub" yes pass '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'
-grep -q '3 checks, 1 skipped' "$TMP/gr-out" && grep -q -- '--squash --delete-branch (the watcher does not merge)' "$TMP/gr-out" \
+grep -q '3 checks, 0 skipped' "$TMP/gr-out" && grep -q -- '--squash --delete-branch (the watcher does not merge)' "$TMP/gr-out" \
   && echo "ok   the line counts the checks and skips, and says the watcher does not merge" || { echo "FAIL green line text: $(cat "$TMP/gr-out")"; failures=$((failures + 1)); }
 if ! grep -qE '^pr merge' "$GH_LOG"; then echo "ok   the watcher never ran gh pr merge"; else echo "FAIL watcher merged: $(cat "$GH_LOG")"; failures=$((failures + 1)); fi
 LANE_WATCH_GREEN_EVERY=0 rl_watch 95 5 "$TMP/gr-out2"
 if ! grep -q '^green:' "$TMP/gr-out2"; then echo "ok   the same PR is named once, across a re-armed watcher"; else echo "FAIL green named twice: $(cat "$TMP/gr-out2")"; failures=$((failures + 1)); fi
 green_case "a check still pending is left alone" no pending '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'
+green_case "2 of 8 checks listed and passing is not green: the gate says PENDING (issue 260)" no partial '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'
+green_case "a skipped check is not green" no skips '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'
 green_case "a failed check is left alone" no fail '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'
 green_case "a PR with no checks is left alone" no none '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'
 green_case "a PR that is no longer open is left alone" no closed '- gh pr merge 12 -R TortoiseWolfe/Claude_Commandz --squash --delete-branch'

@@ -1162,7 +1162,8 @@ idle_remind_check() {
 # itself: the hub keeps the one place where the client-repo rule is applied. Only Jonathan's own repos get the line: the owner must be
 # TortoiseWolfe or TurtleWolfe, and the repo's name must not appear in ~/repos/hub/client-repos.txt (the last folder of each path) or in
 # column 2 of client-senders.tsv; if either list cannot be read the check says nothing (a client PR must never be called ready by mistake).
-# "Green" means `gh pr checks` lists at least one check, none pending, failing or cancelled, and the PR is still open. The mark
+# "Green" means `gh pr checks` lists at least one check, none pending, failing or cancelled, the PR is still open, and merge_gate.py (the
+# root-owned copy, else ~/.claude/scripts; LANE_WATCH_MERGE_GATE names another) prints GREEN n/n skips 0, so a half-started CI run never counts. The mark
 # .green-<lane>-<owner>-<repo>-<n> in $recycle_dir keeps it to one wake per PR, even across re-armed watchers. gh is asked at most once per
 # LANE_WATCH_GREEN_EVERY seconds (default 120) per watcher, and LANE_WATCH_GREEN_EVERY=off turns the check off.
 green_last=0
@@ -1180,7 +1181,7 @@ green_own_repo() { # green_own_repo <owner/repo>: 0 only for one of his own repo
   return 0
 }
 green_pr_check() {
-  local l=$1 every=${LANE_WATCH_GREEN_EVERY:-120} rep line rest tok pr repo mark out total skipped now
+  local l=$1 every=${LANE_WATCH_GREEN_EVERY:-120} rep line rest tok pr repo mark out total skipped now gate verdict
   [ "$every" = off ] && return 0
   [[ "$every" =~ ^[0-9]+$ ]] || every=120
   now=$(date +%s)
@@ -1201,8 +1202,13 @@ green_pr_check() {
     [ -n "$out" ] || continue
     printf '%s\n' "$out" | command grep -qiE '(^|[[:space:]])(pending|fail|cancel)|no checks' && continue
     printf '%s\n' "$out" | command grep -qiE '(^|[[:space:]])pass' || continue
-    total=$(printf '%s\n' "$out" | command grep -c .)
-    skipped=$(printf '%s\n' "$out" | command grep -ciE '(^|[[:space:]])skipp') || skipped=0
+    # gh pr checks lists only the check runs that exist so far: jobs that start after an earlier one are missing, so "2 pass, none pending" can
+    # be 2 of 8 (issue 260, 14 Dec). The verdict comes from merge_gate.py, which knows the expected set; only its GREEN line wakes the hub.
+    gate=${LANE_WATCH_MERGE_GATE:-/usr/local/lib/afa-merge/merge_gate.py}; [ -f "$gate" ] || gate="$HOME/.claude/scripts/merge_gate.py"
+    [ -f "$gate" ] || continue
+    verdict=$(timeout 90 python3 "$gate" "$pr" -R "$repo" 2>/dev/null | head -1) || true
+    [[ "$verdict" =~ ^GREEN\ ([0-9]+)/([0-9]+)\ skips\ 0 ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || continue
+    total=${BASH_REMATCH[2]}; skipped=0
     mkdir -p "$recycle_dir" 2>/dev/null
     : > "$mark" 2>/dev/null || true
     echo "green: $l's pull request $pr in $repo has every check passed ($total checks, $skipped skipped) and is listed under Hub merges in its report; it is one of his own repos, so the standing rule is: gh pr merge $pr -R $repo --squash --delete-branch (the watcher does not merge)."
