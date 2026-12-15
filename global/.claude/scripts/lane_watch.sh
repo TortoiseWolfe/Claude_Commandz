@@ -1231,12 +1231,14 @@ recycle_log_seen=$(cat "$recycle_log_seen_file" 2>/dev/null || true)
 [[ "$recycle_log_seen" =~ ^[0-9]+$ ]] || recycle_log_seen=$(stat -c %s "$recycle_log" 2>/dev/null || echo 0)
 # Sets recycle_fail_out and update_fail_out (one "lane: reason" per line); called without a subshell so the offset sticks.
 recycle_failures() {
-  local size rows; recycle_fail_out=''; update_fail_out=''
+  local size rows; recycle_fail_out=''; update_fail_out=''; heavy_out=''
   size=$(stat -c %s "$recycle_log" 2>/dev/null) || return 0
   [ "$size" -gt "$recycle_log_seen" ] || { recycle_log_seen=$size; printf '%s' "$size" > "$recycle_log_seen_file" 2>/dev/null; return 0; }
   rows=$(tail -c +"$((recycle_log_seen + 1))" "$recycle_log")
   recycle_fail_out=$(printf '%s\n' "$rows" | awk -F'\t' '$3 == "FAILED" {print $2 ": " $4}')
   update_fail_out=$(printf '%s\n' "$rows" | awk -F'\t' '$3 == "UPDATE-FAILED" {print $2 ": " $4}')
+  # A START-HEAVY row (lane.sh --recycle): the fresh session already holds a big share of the recycle line at its first message, named at the first recycle, before it loops.
+  heavy_out=$(printf '%s\n' "$rows" | awk -F'\t' '$3 == "START-HEAVY" {print $2 ": " $4}')
   recycle_log_seen=$size
   printf '%s' "$size" > "$recycle_log_seen_file" 2>/dev/null
 }
@@ -2003,6 +2005,7 @@ while :; do
   recycle_failures
   while read -r f; do [ -n "$f" ] && { echo "update failed: ${f%%: *}: ${f#*: } (the update did not finish: look at the lane's window; if the lane is still running, lane.sh --update ${f%%: *} tries again)"; hit=1; other=1; }; done <<<"$update_fail_out"
   while read -r f; do [ -n "$f" ] && { echo "recycle failed: $f (the lane keeps its context; recycle it by hand with lane.sh --recycle)"; hit=1; other=1; }; done <<<"$recycle_fail_out"
+  while read -r f; do [ -n "$f" ] && { echo "heavy start: $f"; hit=1; other=1; }; done <<<"$heavy_out"
   spend_check
   if [ -n "$spend_out" ]; then
     while IFS=$'\t' read -r n usd fam; do

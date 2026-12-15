@@ -164,6 +164,14 @@ printf '2026-11-10T09:10:00-04:00\tof-lane\trecycled\tearlier run said FAILED an
 out=$(of_run)
 if ! printf '%s\n' "$out" | grep -q '^update failed:\|^recycle failed:'; then echo "ok   a row whose reason text holds FAILED but whose third column is another word is not named"
 else echo "FAIL reason text matched: $out"; failures=$((failures + 1)); fi
+# 14 Dec 2026: a START-HEAVY row (lane.sh --recycle: a fresh session holds a big share of the line at its first message) is named as "heavy start",
+# once, and neither as a recycle failure nor as an update failure.
+printf '2026-12-14T09:00:00-04:00\tof-lane\tSTART-HEAVY\ta fresh session holds 79K at its first message, 47%% of its 165K line\n' >> "$of_log"
+out=$(of_run)
+if printf '%s\n' "$out" | grep -q '^heavy start: of-lane: a fresh session holds 79K' && ! printf '%s\n' "$out" | grep -q '^recycle failed:\|^update failed:'; then echo "ok   a START-HEAVY row is named as a heavy start, and not as a failure"
+else echo "FAIL START-HEAVY row: $out"; failures=$((failures + 1)); fi
+out=$(of_run)
+if ! printf '%s\n' "$out" | grep -q '^heavy start:'; then echo "ok   ... and only once"; else echo "FAIL START-HEAVY row reported twice: $out"; failures=$((failures + 1)); fi
 
 # A new open line in this machine's own inbox wakes the hub once: peer-inbox.md off NX-01, hub-inbox.md on NX-01. The first run (no state file)
 # records what is open without waking, and a ticked line is forgotten. (1 Nov: twelve tower notes sat unseen for hours.)

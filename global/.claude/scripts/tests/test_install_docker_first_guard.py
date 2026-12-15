@@ -369,7 +369,7 @@ class AllowRuleTests(Base):
         form = "python3 -I /usr/local/lib/afa-merge/lane_merge.py <n> -R OWNER/REPO"
         self.assertTrue(idg.ALLOW_RULE.startswith("Bash(python3 -I /usr/local/lib/afa-merge/lane_merge.py "))
         root = Path(__file__).resolve().parents[4]
-        for rel in ("CLAUDE.md", "README.md", "global/.claude/scripts/lane_merge.py"):
+        for rel in ("REFRESH.md", "README.md", "global/.claude/scripts/lane_merge.py"):  # 14 Dec 2026: the script notes moved from CLAUDE.md to REFRESH.md
             self.assertIn(form, (root / rel).read_text(), rel)
 
     def test_added_once_and_a_second_run_changes_nothing(self):
