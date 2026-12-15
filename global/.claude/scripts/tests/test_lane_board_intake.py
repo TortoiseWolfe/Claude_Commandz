@@ -735,5 +735,45 @@ class DeckActivity(unittest.TestCase):
         self.assertTrue(any("Deck Activity feed" in p for p in problems))
 
 
+# Issue 278: dated rows that a lane already owns, or that wait for a production window, counted as ready and took every free lane slot, so the
+# ready tickets behind them never reached a lane.
+class HeldRows(unittest.TestCase):
+    def held_rows(self):
+        owned = [dict(row("owned-%d" % i, days=2), owner="fixture-lane-%d (NX-01)" % i) for i in range(2)]
+        windowed = [dict(row("window-%d" % i, days=3), owner="", next_step="Change it in the Sunday afternoon window, then close") for i in range(2)]
+        return owned + windowed
+
+    def build_with(self, rows, issues):
+        lists = {"harmonic-egg": (issues, NOW - 60), "claude-commandz": ([], NOW - 60)}
+        return li.build_intake(NOW, rules(), lists, [], rows, [{"group": "working"}])
+
+    def test_start_list_skips_four_held_p1_rows_and_returns_the_p2_tickets(self):
+        out = self.build_with(self.held_rows(), [issue(n, title="fixture ready job %d" % n) for n in range(1, 8)])
+        self.assertEqual(sum(1 for t in out["tickets"] if t["flag"] == "P1"), 4)
+        self.assertEqual(len(out["next_jobs"]), 4)
+        self.assertTrue(all(j.startswith("P2 harmonic-egg #") for j in out["next_jobs"]), out["next_jobs"])
+
+    def test_a_held_row_is_not_ready_and_says_why(self):
+        out = self.build_with(self.held_rows(), [])
+        by = {t["item_id"]: t for t in out["tickets"]}
+        self.assertFalse(by["owned-0"]["ready"])
+        self.assertTrue(by["owned-0"]["held"])
+        self.assertIn("fixture-lane-0", by["owned-0"]["held_why"])
+        self.assertFalse(by["window-0"]["ready"])
+        self.assertIn("Sunday afternoon window", by["window-0"]["held_why"])
+        self.assertEqual(out["counts"]["P1"]["ready"], 0)
+
+    def test_a_row_with_no_owner_and_no_window_still_starts(self):
+        out = self.build_with([dict(row("free-1", days=2), owner="", next_step="Write it up")], [])
+        t = out["tickets"][0]
+        self.assertTrue(t["ready"])
+        self.assertNotIn("held", t)
+        self.assertEqual(len(out["next_jobs"]), 1)
+
+    def test_a_person_owner_does_not_hold_a_row(self):
+        out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Decide")], [])
+        self.assertTrue(out["tickets"][0]["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

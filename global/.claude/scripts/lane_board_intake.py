@@ -811,6 +811,25 @@ def card_tickets(source, cards, now_ts, rules, deck=None):
     return out
 
 
+# A dated row that names a production or weekday window ("in the Sunday afternoon window", "the first Monday-night window") waits for that window.
+WINDOW_PHRASE = re.compile(r"\b(?:production|co-?op|first|next|(?:mon|tues?|wednes|thurs?|fri|satur|sun)day)\b[\w\s-]{0,24}?\bwindow\b", re.I)
+
+
+def held_reason(row):
+    """-> (who, why) for a dated row that no new lane may start, else ('', ''). 13 Dec 2026, issue 278: four rows that a lane already owned or
+    that wait for a production window filled every free slot, so the ready tickets behind them never reached a lane. An owner other than
+    Jonathan, the hub or Hatch is a lane that already holds the row; the owners that are people stay startable by the hub's own list."""
+    owner = str(row.get("owner", "")).strip()
+    if owner and owner.lower() not in ("jonathan", "hub", "hatch"):
+        name = re.sub(r"\s*\([^()]*\)\s*$", "", owner)
+        return "lane " + name, "owned by lane " + name
+    step = str(row.get("next_step", ""))
+    m = WINDOW_PHRASE.search(step)
+    if m:
+        return "its window", "waits for " + m.group(0).strip()
+    return "", ""
+
+
 def deadline_tickets(source, rows, now_ts, rules):
     """Open dated work from hub/deadlines.tsv inside the show window (14 days ahead, any days late). kind client counts as client work.
     Each ticket keeps the full due time (due_at, due_text, due_rel), the owner, the next step and the source, and links to the source when it is a link."""
@@ -834,10 +853,14 @@ def deadline_tickets(source, rows, now_ts, rules):
         extra = {"due_at": aware.isoformat() if aware else "", "due_text": when, "due_rel": rel, "owner": owner,
                  "next_step": step, "source_text": src, "item_id": str(r.get("id", ""))}
         url = source_link(src + " " + step)
+        held_who, held_why = held_reason(r)
+        if held_who:
+            extra["held"] = True
+            extra["held_why"] = held_why
         out.append(_ticket("%s-%s" % (source["key"], r.get("id")), source["key"], str(r.get("kind", "")),
                            hd.plain_title(str(r.get("name", "")), TITLE_KEPT), url,
-                           str(r.get("kind", "")) in client_kinds, [], r["due"], None, rules, now_ts, extra=extra,
-                           tip_lines=["Due " + when + (" (" + rel + ")" if rel else ""), ("Owner: " + owner) if owner else "",
+                           str(r.get("kind", "")) in client_kinds, [], r["due"], None, rules, now_ts, waiting_extra=held_who, extra=extra,
+                           tip_lines=[("Held: " + held_why) if held_why else "", "Due " + when + (" (" + rel + ")" if rel else ""), ("Owner: " + owner) if owner else "",
                                       ("Next: " + step) if step else "", ("Source: " + src) if src else "",
                                       "Id: " + str(r.get("id", "")), "Click to open the source" if url else ""]))
     return out
