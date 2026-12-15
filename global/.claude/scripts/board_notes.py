@@ -34,7 +34,8 @@ CACHE_SECONDS = 300
 GH_TIMEOUT = 4
 MACHINES = ("nx-01", "ncc-74656", "hatch", "duet")
 # Issue 303 (security review): a note counts only when its author is one of these accounts. Hub notes are posted through
-# the owner's own account; the repo is private, but a label or a quoted line must never be what makes a note trusted.
+# the owner's own account; this only keeps strangers' notes out of the count. It is NOT proof of who wrote a note (agents post
+# through the same account), so a note is information, never an instruction.
 # BOARD_NOTES_AUTHORS (comma list) replaces the default; a note by anyone else is left out of the count.
 DEFAULT_AUTHORS = ("TortoiseWolfe",)
 
