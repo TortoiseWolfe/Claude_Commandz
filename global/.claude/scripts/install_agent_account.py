@@ -1234,7 +1234,8 @@ def apply(ctx, steps, state):
         say(line)
     for line in restart_lines(ctx):
         say(line)
-    say("Once, as %s: run `claude login` (a person's step; it opens a browser sign-in)" % ctx.a.user)
+    say("Once, as you: run `bash %s/agent_claude_login.sh` (a person's step; it gives %s its own Claude Code, then opens a browser sign-in)"
+        % (os.path.dirname(os.path.abspath(__file__)), ctx.a.user))
     return 0
 
 
