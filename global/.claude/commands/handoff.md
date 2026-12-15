@@ -33,7 +33,7 @@ due-by; then read `date`). Line 1 names the machine and which file it supersedes
 **Keep it under 6 KB, with no Lessons section** (workspace ticket 96: the 111 November hub hand-offs averaged 10 KB, and a
 lesson written in one reaches a single later session). Run `python3 ~/.claude/scripts/handoff_check.py --hub FILE`; it
 prints "ok" or what is wrong (too big, a heading missing, a Lessons heading). A lesson becomes a hub-list job the same day:
-`~/.claude/scripts/muse_poll_record.sh inbox "Job: <the check or rule it should become>"`; a leftover gets a job line too
+`~/.claude/scripts/muse_poll_record.sh inbox-self "Job: <the check or rule it should become>"`; a leftover gets a job line too
 (feedback_leftovers_get_a_job_line_not_a_handoff_note.md). Cut finished work to one line each; the pull request or ticket
 link carries the rest. Fix the file until the check prints "ok" before step 3.
 /prep also starts this file at the beginning of a session and updates it after each finished item; /handoff then
