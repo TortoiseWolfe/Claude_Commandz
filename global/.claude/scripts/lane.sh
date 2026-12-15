@@ -520,6 +520,23 @@ engine_signed_in() {  # <engine>
   [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qi 'not logged in' && return 1
   return 0
 }
+# A maintenance window (the hub's marker ~/.claude/state/maintenance-window.json, written ahead of a planned shutdown of WSL such as the 16 Dec 2026
+# disk compaction) means no lane starts or resumes until the marker is gone or its hard_end has passed. --recycle, --send, --status and the
+# other modes still work, so lanes can write hand-offs. A marker past hard_end is ignored, so a forgotten one cannot hold the fleet for ever.
+if { [ "$mode" = start ] || [ "$mode" = resume ]; } && [ "$dry" != 1 ] && [ -e "$HOME/.claude/state/maintenance-window.json" ]; then
+  mw_msg=$(python3 - "$HOME/.claude/state/maintenance-window.json" <<'PY' 2>/dev/null
+import json, sys, datetime
+d = json.load(open(sys.argv[1]))
+end = datetime.datetime.fromisoformat(d["hard_end"])
+if datetime.datetime.now(datetime.timezone.utc) < end:
+    print("%s, %s; hard end %s" % (d.get("kind", "maintenance"), d.get("reason", ""), d["hard_end"]))
+PY
+) || mw_msg="unreadable marker"
+  if [ -n "$mw_msg" ]; then
+    echo "refusing to start or resume a lane: a maintenance window is on ($mw_msg). The hub removes ~/.claude/state/maintenance-window.json when it is over" >&2
+    exit 75
+  fi
+fi
 engine_program="$engine"; [ "$engine" = local ] && engine_program=opencode  # a local lane is OpenCode pointed at Ollama
 launch_path_dir=
 if [ "$mode" = start ]; then
