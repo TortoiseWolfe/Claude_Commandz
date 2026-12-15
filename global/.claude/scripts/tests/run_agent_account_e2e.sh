@@ -25,13 +25,17 @@ if [ "${1:-}" = --rebuild ] || ! timeout 30 docker image inspect "$IMAGE" >/dev/
   echo "building $IMAGE (once; the Debian packages are downloaded)"
   heavy --light --timeout 2700 --tag "$NAME-build" -- docker build -t "$IMAGE" "$HERE/agent_account_e2e" || { echo "agent account e2e: the image did not build"; exit 1; }
 fi
+# the real Claude Code build of whoever runs this, when there is one, so the claude-login proof runs the real program up to the browser sign-in
+CLAUDE_MOUNT=()
+CLAUDE_REAL="$(readlink -f "$(command -v claude 2>/dev/null)" 2>/dev/null || true)"
+[ -n "$CLAUDE_REAL" ] && [ -f "$CLAUDE_REAL" ] && [ "${AFA_BED_NO_REAL_CLAUDE:-0}" != 1 ] && CLAUDE_MOUNT=(-v "$CLAUDE_REAL":/opt/claude-real:ro)
 cleanup() { timeout 60 docker rm -f "$NAME" >/dev/null 2>&1; }
 trap cleanup EXIT
 # systemd as process 1 needs the container's own control-group folder and the right to mount; the capabilities below are the narrowest that boot it and let rootless
 # podman make its user namespace
 timeout 120 docker run -d --cpus 4 --memory 6g --name "$NAME" --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
   --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-  --tmpfs /mnt/wsl:mode=1777 -v "$REPO":/w:ro "$IMAGE" >/dev/null || { echo "agent account e2e: the bed did not start"; exit 1; }
+  --tmpfs /mnt/wsl:mode=1777 "${CLAUDE_MOUNT[@]}" -v "$REPO":/w:ro "$IMAGE" >/dev/null || { echo "agent account e2e: the bed did not start"; exit 1; }
 timeout 1500 docker exec "$NAME" bash /w/global/.claude/scripts/tests/agent_account_e2e/inner.sh; rc1=$?
 # the WSL-start phase: restart the whole container (/run, /tmp and /mnt/wsl come back empty, systemd boots again) and prove, with no installer run, that the
 # door guard closes Docker Desktop's folder again

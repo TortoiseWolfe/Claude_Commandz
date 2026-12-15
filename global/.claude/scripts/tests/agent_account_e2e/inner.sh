@@ -229,5 +229,56 @@ tail -4 "$OUT/reown3.txt" | sed 's/^/  reown3: /'
 reown >"$OUT/reown4.txt" 2>&1
 grep -q "^== REOWN OK" "$OUT/reown4.txt" && ok "reown: the real run then clears it" || bad "reown: the real run did not clear the seeded work"
 
+# agent_claude_login.sh: the account has no claude program; the script gives it its own copy of the owner's, proves it, and runs the sign-in.
+# The owner's program is the real Claude Code build when the runner mounted one (/opt/claude-real), else a stand-in that prints a version.
+CL=/w/global/.claude/scripts/agent_claude_login.sh
+as_owner mkdir -p "$H/.local/share/claude/versions" "$H/.local/bin"
+if [ -x /opt/claude-real ]; then CLVER=$(/opt/claude-real --version | cut -d' ' -f1); cp /opt/claude-real "$H/.local/share/claude/versions/$CLVER"; REAL=1
+else
+  CLVER=2.1.347; REAL=0
+  printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "2.1.347 (Claude Code)"; exit 0; fi\nif [ "$1" = auth ] && [ "$2" = login ]; then echo "Open https://claude.ai/oauth/authorize?made-up"; exit 0; fi\nexit 1\n' > "$H/.local/share/claude/versions/$CLVER"
+fi
+chown owner:owner "$H/.local/share/claude/versions/$CLVER"; chmod 755 "$H/.local/share/claude/versions/$CLVER"; chmod 700 "$H/.local/share" "$H/.local/share/claude"
+ln -sfn "$H/.local/share/claude/versions/$CLVER" "$H/.local/bin/claude"; chown -h owner:owner "$H/.local/bin/claude"
+echo "claude login bed: owner's program is $([ "$REAL" = 1 ] && echo "the real build" || echo "a stand-in"), version $CLVER"
+AH=/home/$A
+getfacl -R -p "$H" 2>/dev/null > "$OUT/acl-before-claude.txt"
+runuser -l owner -c "bash $CL --check-only" >"$OUT/cl-check.txt" 2>&1; rc=$?
+{ [ "$rc" = 0 ] && grep -q "does not (visibly) have it" "$OUT/cl-check.txt" && [ ! -e "$AH/.local/bin/claude" ]; } && ok "claude login: --check-only finishes, names the plan, changes nothing" || { bad "claude login: --check-only (exit $rc)"; cat "$OUT/cl-check.txt"; }
+bash "$CL" >"$OUT/cl-root.txt" 2>&1; rc=$?
+{ [ "$rc" = 1 ] && grep -q "^== NOT DONE: run this as your own login" "$OUT/cl-root.txt"; } && ok "claude login: run as root it refuses" || { bad "claude login: as root (exit $rc)"; cat "$OUT/cl-root.txt"; }
+printf '#!/bin/sh\necho 2.1.347\n' > /tmp/cl-writable; chown owner:owner /tmp/cl-writable; chmod 777 /tmp/cl-writable
+runuser -l owner -c "AGENT_CLAUDE_SRC=/tmp/cl-writable bash $CL --no-login" >"$OUT/cl-writable.txt" 2>&1; rc=$?
+{ [ "$rc" = 1 ] && grep -q "^== NOT DONE" "$OUT/cl-writable.txt" && [ ! -e "$AH/.local/bin/claude" ]; } && ok "claude login: a program someone else can write, or does not own, is refused and nothing is installed" || { bad "claude login: writable source (exit $rc)"; cat "$OUT/cl-writable.txt"; }
+runuser -l owner -c "bash $CL --no-login" >"$OUT/cl-install.txt" 2>&1; rc=$?
+tail -4 "$OUT/cl-install.txt" | sed 's/^/  claude login: /'
+{ [ "$rc" = 0 ] && grep -q "^== CLAUDE READY" "$OUT/cl-install.txt"; } && ok "claude login: --no-login installs the account's own copy and ends == CLAUDE READY" || { bad "claude login: --no-login (exit $rc)"; cat "$OUT/cl-install.txt"; }
+( cd "$H/repos/proj" && runuser -u "$A" -- "$AH/.local/bin/claude" --version 2>/dev/null | head -1 | grep -q "^$CLVER" ) && ok "the account runs its own claude by full path from a folder it cannot enter ($CLVER)" || bad "the account's claude does not run by full path"
+runuser -l "$A" -c 'command -v claude' 2>/dev/null | grep -qx "$AH/.local/bin/claude" && ok "a login shell as the account finds claude on its path" || bad "a login shell as the account does not find claude on its path (a lane would start it by full path)"
+runuser -u "$A" -- test -r "$H/.local/share/claude/versions/$CLVER" && bad "the account can read the owner's copy" || ok "the account cannot read the owner's copy"
+[ "$(stat -c %U "$AH/.local/share/claude/versions/$CLVER")" = "$A" ] && cmp -s "$AH/.local/share/claude/versions/$CLVER" "$H/.local/share/claude/versions/$CLVER" && ok "the account's file is its own and byte for byte the owner's" || bad "the account's claude file differs or is not its own"
+getfacl -R -p "$H" 2>/dev/null | cmp -s - "$OUT/acl-before-claude.txt" && ok "the owner's home has the same ACLs after: no access was added" || bad "the owner's home ACLs changed during the claude login install"
+m1=$(stat -c %Y "$AH/.local/share/claude/versions/$CLVER")
+runuser -l owner -c "bash $CL --no-login" >"$OUT/cl-install2.txt" 2>&1; rc=$?
+{ [ "$rc" = 0 ] && grep -q "already has version" "$OUT/cl-install2.txt" && [ "$(stat -c %Y "$AH/.local/share/claude/versions/$CLVER")" = "$m1" ]; } && ok "claude login: a second run leaves the copy as it is" || { bad "claude login: second run (exit $rc)"; cat "$OUT/cl-install2.txt"; }
+# up to the browser sign-in: the account's own claude starts the login and prints the web address (nothing signs in here)
+timeout 30 runuser -u "$A" -- sh -c "cd / && HOME=$AH $AH/.local/bin/claude auth login </dev/null" >"$OUT/cl-login-start.txt" 2>&1
+grep -q "https://" "$OUT/cl-login-start.txt" && ok "the account's claude starts the sign-in and prints a web address: $(grep -o 'https://[^ ]*' "$OUT/cl-login-start.txt" | head -1 | cut -c1-60)..." || { bad "the account's claude did not print a sign-in address"; head -5 "$OUT/cl-login-start.txt"; }
+# the full run with stand-ins that sign in (or not): the script's last line must follow what `auth status` says, never the login's own exit code
+for kind in signs-in does-not; do
+  STUB=$H/cl-stub-$kind
+  if [ "$kind" = signs-in ]; then LOGIN='touch "$HOME/.stub-signed-in"; echo signed in'; else LOGIN='echo "closed the page"'; fi
+  printf '#!/bin/sh\ncase "$1 $2" in\n  "--version "*) echo "2.1.348 (Claude Code)" ;;\n  "auth login") %s ;;\n  "auth status") if [ -e "$HOME/.stub-signed-in" ]; then echo "Logged in as made-up"; else echo "Not logged in"; exit 1; fi ;;\n  *) exit 1 ;;\nesac\n' "$LOGIN" > "$STUB"
+  chown owner:owner "$STUB"; chmod 755 "$STUB"
+  rm -f "$AH/.stub-signed-in"
+  runuser -l owner -c "AGENT_CLAUDE_SRC=$STUB bash $CL" >"$OUT/cl-full-$kind.txt" 2>&1; rc=$?
+  if [ "$kind" = signs-in ]; then
+    { [ "$rc" = 0 ] && grep -q "^== CLAUDE LOGIN OK" "$OUT/cl-full-$kind.txt"; } && ok "claude login: the full run ends == CLAUDE LOGIN OK when auth status says signed in" || { bad "claude login: full run that signs in (exit $rc)"; tail -6 "$OUT/cl-full-$kind.txt"; }
+    runuser -u "$A" -- test -e "$AH/.stub-signed-in" && ok "claude login: the sign-in ran as the account (its own home holds the result)" || bad "claude login: the sign-in did not run as the account"
+  else
+    { [ "$rc" = 1 ] && grep -q "^== NOT DONE: claude auth status as $A says it is not signed in" "$OUT/cl-full-$kind.txt" && ! grep -q "CLAUDE LOGIN OK" "$OUT/cl-full-$kind.txt"; } && ok "claude login: a sign-in page closed without signing in ends == NOT DONE, never OK" || { bad "claude login: full run that does not sign in (exit $rc)"; tail -6 "$OUT/cl-full-$kind.txt"; }
+  fi
+done
+
 echo "agent account e2e: $pass passed, $failn failed"
 [ "$failn" = 0 ]
