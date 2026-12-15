@@ -80,13 +80,14 @@ class Watchdog(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.t = 1_000_000.0
 
-    def go(self, box, *argv, probe=True, dt=0, churn="", statvfs=None, display=True):
+    def go(self, box, *argv, probe=True, dt=0, churn="", statvfs=None, display=True, sleeps=None):
         self.t += dt
         out = io.StringIO()
         probes = probe if isinstance(probe, list) else [probe] * 5
         with redirect_stdout(out):
             rc = wd.run(list(argv), read=box.read, root=box.root, probe=lambda: probes.pop(0), now=lambda: self.t, churn_of=lambda: churn,
-                         statvfs=statvfs or self.statvfs, tmp_dir=self.tmp, display=lambda: display)
+                         statvfs=statvfs or self.statvfs, tmp_dir=self.tmp, display=lambda: display,
+                         sleep=(sleeps.append if sleeps is not None else (lambda s: None)))
         return rc, out.getvalue()
 
     def alert(self):
@@ -237,6 +238,45 @@ class Watchdog(unittest.TestCase):
         self.assertIn("echo 3 > /proc/sys/vm/drop_caches", heal_scripts[0])
         self.assertLess(heal_scripts[0].index("drop_caches"), heal_scripts[0].index("compact_memory"))
         self.assertIn("steps=drop_caches=3+compact route=docker", self.heal_log())
+
+    def test_slab_drop_that_frees_almost_nothing_is_tried_once_more_after_a_pause(self):
+        # the first echo 3 leaves the slab as it was (one real heal freed 0 of 8.3 GB); the second one frees it
+        box = Box(meminfo=SLAB_FREE, effects={"drop_caches": (PARTIAL, SLAB_FREE)})
+        sleeps = []
+        calls = []
+        real_root = box.root
+
+        def root(script):
+            calls.append(script)
+            if len(calls) == 2:
+                box.effects = {"drop_caches": (HEALED, SLAB_GONE)}
+            return real_root(script)
+
+        box.root = root
+        with redirect_stdout(io.StringIO()):
+            wd.run([], read=box.read, root=box.root, probe=lambda: True, now=lambda: self.t, churn_of=lambda: "",
+                   statvfs=self.statvfs, tmp_dir=self.tmp, display=lambda: True, sleep=sleeps.append)
+        heal_scripts = [s for s in calls if "compact_memory" in s]
+        self.assertEqual(len(heal_scripts), 2)
+        self.assertTrue(all("echo 3 > /proc/sys/vm/drop_caches" in s for s in heal_scripts))
+        self.assertEqual(sleeps, [wd.SLAB_RETRY_PAUSE_S])
+        self.assertIn("steps=drop_caches=3+compact,slab-retry route=docker", self.heal_log())
+        self.assertIn("sreclaimable_mb=7800->100", self.heal_log())
+
+    def test_slab_drop_that_worked_is_not_repeated(self):
+        box = Box(meminfo=SLAB_FREE, effects={"drop_caches": (HEALED, SLAB_GONE)})
+        sleeps = []
+        self.go(box, sleeps=sleeps)
+        self.assertEqual(len([s for s in box.scripts if "compact_memory" in s]), 1)
+        self.assertEqual(sleeps, [])
+        self.assertNotIn("slab-retry", self.heal_log())
+
+    def test_slab_retry_happens_at_most_once(self):
+        box = Box(meminfo=SLAB_FREE, effects={"drop_caches": (PARTIAL, SLAB_FREE)})  # the slab never moves
+        sleeps = []
+        self.go(box, sleeps=sleeps)
+        self.assertEqual(len([s for s in box.scripts if "compact_memory" in s]), 2)
+        self.assertEqual(sleeps, [wd.SLAB_RETRY_PAUSE_S])
 
     def test_small_slab_keeps_the_plain_page_cache_drop(self):
         box = Box(meminfo=LOW_FREE + "Slab:   900000 kB\nSReclaimable:   700000 kB\n", effects={"drop_caches": (HEALED, HIGH_FREE)})
