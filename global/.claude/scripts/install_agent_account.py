@@ -145,12 +145,13 @@ def all_packages(no_docker=False):
 
 
 LAST_ERR = ""   # the first line of standard error of the last command real_runner ran, so a failure can say why
+LAST_ERRS = []  # every line of it (the first 200), for a check that must tell "only Permission denied" from a real error
 
 
 def real_runner(argv, data=None):
     """-> (returncode, stdout). The data goes to standard input, so a token never sits in a command line. A program that is not installed is exit 127."""
-    global LAST_ERR
-    LAST_ERR = ""
+    global LAST_ERR, LAST_ERRS
+    LAST_ERR, LAST_ERRS = "", []
     try:
         # no terminal for the child (a program run as the agent must not reach root's tty): its own session, and standard input empty unless data is given
         # cwd is /: a program run as the agent starts where this script was started, and podman then stops with `cannot chdir to <folder>: Permission denied`
@@ -161,6 +162,7 @@ def real_runner(argv, data=None):
         return 127, ""
     err = r.stderr.decode("utf-8", "replace").strip().splitlines()
     LAST_ERR = err[0][:120] if err else ""
+    LAST_ERRS = err[:200]
     return r.returncode, r.stdout.decode("utf-8", "replace")
 
 
@@ -544,6 +546,13 @@ def acl_steps(ctx):
                 parts = parts[1:]
             if len(parts) >= 3 and parts[0] == "user" and parts[1] == who and set(parts[2].split()[0] if parts[2].split() else "") & set("rwx"):
                 return True
+        denied = re.compile(r"^getfacl: (.+): Permission denied$")
+        if rc != 0 and ctx.euid != 0 and LAST_ERRS and all((m := denied.match(e)) and (os.path.normpath(m.group(1)) + "/").startswith(old_repos.rstrip("/") + "/") for e in LAST_ERRS):
+            # the check-only run is the owner's, and getfacl exits 1 for every folder the owner may not enter (a root-owned mode 700 folder inside
+            # one repo: its own tool cache). Each error line must be exactly "getfacl: <path>: Permission denied" for a path under ~/repos; anything
+            # else stays "not proven". Everything it could read shows no grant, so this is clean for the preflight only: the apply runs as root, reads
+            # all of it and decides for itself. The 14 Dec bed found this: the step stayed "will be done" forever and the reown never reached OK.
+            return False
         return rc != 0
 
     def strip_repos_grants():

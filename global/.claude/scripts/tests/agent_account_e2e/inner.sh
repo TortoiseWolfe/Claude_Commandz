@@ -40,6 +40,10 @@ done
 chmod 700 "$H/.ssh" "$H/.config" "$H/.aws" "$H/backups"; chmod 600 "$H/.ssh/id_made_up" "$H/.claude/.credentials.json" "$H/.aws/credentials"
 ( cd "$H/repos/proj" && as_owner git init -q . && as_owner git -c user.email=a@b.c -c user.name=made-up add -A && as_owner git -c user.email=a@b.c -c user.name=made-up commit -q -m first )
 
+# a folder inside one repo that the owner cannot enter (a root-made tool cache, mode 700, as on the tower): the owner's getfacl -R exits 1 on it, and the
+# check-only run must still end "installed" after the install; without the fix the old-grant step stayed "will be done" and the 14 Dec reown never reached OK
+mkdir -p "$H/repos/proj/cache/.nv" && chown owner:owner "$H/repos/proj/cache" && chown root:root "$H/repos/proj/cache/.nv" && chmod 700 "$H/repos/proj/cache/.nv"
+
 # a stand-in for the Windows drive: a folder anyone can open (WSL's /mnt/c is mode 777), and a findmnt that lists it the way WSL does
 mkdir -p /mnt/c/Users/owner && chmod 777 /mnt/c /mnt/c/Users /mnt/c/Users/owner && echo made-up > /mnt/c/Users/owner/doc.txt && chmod 666 /mnt/c/Users/owner/doc.txt
 cat > /usr/local/bin/findmnt <<'EOF'

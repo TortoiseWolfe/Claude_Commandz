@@ -40,6 +40,8 @@ class FakeSystem:
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
+        self.scan_rc = None  # the exit code of the bounded getfacl scan of ~/repos (None: answer like a plain getfacl)
+        self.scan_err = []   # the lines it printed on standard error
         self.podman_owner = 0   # the exit code of `podman info` run for the owner in a throwaway home (the check-only look at rootless podman)
         self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
         self.winmounts = []  # where `findmnt -t 9p,drvfs` says a whole Windows drive is mounted
@@ -88,6 +90,9 @@ class FakeSystem:
         if c == "timeout" and argv[2] == "find":   # the walk for files that already carry the agent's numbers
             return self.carry_rc, "\0".join(self.carrying) + ("\0" if self.carrying else "")
         if c == "timeout" and argv[2] == "getfacl":   # the bounded scan of the owner's ~/repos: the same answer as the bare getfacl
+            if self.scan_rc is not None:   # a scan that ends non-zero, with the stderr lines real_runner would have kept
+                iaa.LAST_ERRS = list(self.scan_err)
+                return self.scan_rc, "# file: %s\n" % argv[-1] + "".join(e + "\n" for e in self.acls.get(argv[-1], []))
             return self(argv[2:], data)
         if c == "timeout" or (c == "runuser" and "timeout" in argv[:6] and "podman" in argv):   # podman_problem's throwaway-home look; never a change
             return self.podman_owner, ""
@@ -937,6 +942,48 @@ class Containers(Base):
         rc, lines = self.check()
         self.assertEqual(rc, 1)
         self.assertIn("gave no answer in %d seconds" % iaa.PODMAN_CHECK_SECONDS, lines[-1])
+
+    # the 14 Dec reown run: as the owner, getfacl -R over ~/repos exits 1 for one root-owned mode-700 folder it cannot enter, so the step stayed "will be done"
+    def leftover_step(self, euid):
+        self.sys.users["afa-agent"] = self.agent_home   # an account is there, so the scan runs
+        denied = "getfacl: %s: Permission denied" % os.path.join(self.home, "repos", "proj", "cache", ".nv")
+        self.sys.scan_rc, self.sys.scan_err = 1, [denied]
+        return self.check(euid)
+
+    def test_a_repos_folder_the_owner_cannot_enter_does_not_keep_the_old_grant_step_open(self):
+        rc, lines = self.leftover_step(1000)
+        self.assertTrue([l for l in lines if "earlier install anywhere" in l and l.endswith(": done")], "\n".join(lines))
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_root_reading_the_same_error_still_counts_it_as_not_clean(self):
+        _, lines = self.leftover_step(0)
+        self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(lines))
+
+    def test_a_real_grant_is_still_found_beside_an_unreadable_folder(self):
+        repos = os.path.join(self.home, "repos")
+        self.sys.acls[repos] = ["user::rwx", "user:afa-agent:rwx"]
+        _, lines = self.leftover_step(1000)
+        self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(lines))
+
+    def test_any_other_getfacl_error_is_not_clean_for_the_owner_either(self):
+        self.leftover_step(1000)
+        self.sys.scan_err = ["getfacl: Operation not supported"]
+        _, lines = self.check(1000)
+        self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(lines))
+
+    def test_a_denied_line_that_is_not_exactly_the_getfacl_form_or_names_a_path_outside_repos_is_not_clean(self):
+        self.leftover_step(1000)
+        for bad in (["something odd: Permission denied"], ["getfacl: /etc/shadow: Permission denied"],
+                    ["getfacl: %s: Permission denied" % os.path.join(self.home, "repos", "..", "..", "x")]):
+            self.sys.scan_err = bad
+            _, lines = self.check(1000)
+            self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(bad + lines))
+
+    def test_a_scan_that_timed_out_is_still_not_proven(self):
+        self.leftover_step(1000)
+        self.sys.scan_rc, self.sys.scan_err = 124, []
+        _, lines = self.check(1000)
+        self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(lines))
 
     def test_apply_stops_before_the_first_change_when_podman_does_not_start(self):
         self.sys.podman_owner = 1
