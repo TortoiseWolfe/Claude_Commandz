@@ -48,14 +48,24 @@ mkdir -p "$H/repos/proj/cache/.nv" && chown owner:owner "$H/repos/proj/cache" &&
 mkdir -p /mnt/c/Users/owner && chmod 777 /mnt/c /mnt/c/Users /mnt/c/Users/owner && echo made-up > /mnt/c/Users/owner/doc.txt && chmod 666 /mnt/c/Users/owner/doc.txt
 cat > /usr/local/bin/findmnt <<'EOF'
 #!/bin/sh
-# test bed only: the tower's /mnt/c line for the Windows-drive query, the real findmnt for everything else
+# test bed only: the tower's /mnt/c line for the Windows-drive query, plus Docker Desktop's second view of the drive while its folder holds one (as the tower
+# shows it), the real findmnt for everything else
+D=/mnt/wsl/docker-desktop-bind-mounts/Debian/4a14abc
 case "$*" in
-  *9p,drvfs,v9fs*) printf '%s\n' '/mnt/c rw,noatime,aname=drvfs;path=C:\x5c;uid=1000;gid=1000;symlinkroot=/mnt/,cache=5,access=client,msize=65536,trans=fd,rfd=7,wfd=7' ;;
+  *9p,drvfs,v9fs*)
+    printf '%s\n' '/mnt/c rw,noatime,aname=drvfs;path=C:\x5c;uid=1000;gid=1000;symlinkroot=/mnt/,cache=5,access=client,msize=65536,trans=fd,rfd=7,wfd=7'
+    if /usr/bin/findmnt -n "$D" >/dev/null 2>&1; then printf '%s\n' "$D"' rw,noatime,aname=drvfs;path=C:\x5c;uid=1000;gid=1000;umask=077;symlinkroot=/mnt/,cache=5,access=client,msize=65536'; fi ;;
   *) exec /usr/bin/findmnt "$@" ;;
 esac
 EOF
 chmod 755 /usr/local/bin/findmnt
-printf '[boot]\nsystemd=true\n' > /etc/wsl.conf   # the tower's file has no [automount] section
+# the tower's wsl.conf has the [boot] command line that Docker Desktop's host sockets need: the install must leave every [boot] line as it is (no [automount] yet)
+printf '[boot]\nsystemd=true\ncommand = mkdir -p /run/host-services && ln -sf /mnt/wsl/docker-desktop/shared-sockets/host-services/backend.sock /run/host-services/backend.sock\n' > /etc/wsl.conf
+cp /etc/wsl.conf "$OUT/wsl.conf.original"
+# Docker Desktop's folder under /mnt/wsl (a tmpfs, as on WSL), made by root with a second view of the drive inside it, mode 777 like the real one
+DOOR=/mnt/wsl/docker-desktop-bind-mounts
+make_door() { mkdir -p "$DOOR/Debian/4a14abc" && mount --bind /mnt/c "$DOOR/Debian/4a14abc"; }
+make_door || bad "could not make Docker Desktop's folder and its second view of the drive"
 
 # the tower's /etc/subuid: one line, the owner's
 grep -E '^owner:' /etc/subuid >/dev/null && ok "owner has the one subuid line" || bad "owner has no subuid line: $(cat /etc/subuid)"
@@ -67,6 +77,8 @@ snap() {  # snap <file>: everything the install touches, in a form that can be c
     echo "== owner groups"; id -nG owner
     echo "== wsl.conf"; cat /etc/wsl.conf
     echo "== tmpfiles.d"; ls /etc/tmpfiles.d 2>/dev/null
+    echo "== systemd units and the door folder's ACL"; ls /etc/systemd/system /etc/systemd/system/multi-user.target.wants 2>/dev/null
+    systemctl is-enabled afa-door-guard.path afa-door-guard.service 2>&1; getfacl -p "$DOOR" 2>&1
     echo "== /var/lib/afa"; ls -la /var/lib/afa 2>&1 | sed 's/ [A-Z][a-z][a-z] .*:[0-9][0-9] / /'
     echo "== owner tree modes and ACLs"
     find "$H" -mindepth 0 -not -path "$H/repos/proj/.git/*" -printf '%p %U:%G %m\n' | sort
@@ -116,6 +128,36 @@ runuser -l "$A" -c 'docker info >/dev/null 2>"'"$OUT"'/docker-info.err"' && ok "
 runuser -l "$A" -c 'sleep 40' & sleep 3
 ( cd "$H/repos/proj" && runuser -u "$A" -- /home/$A/.local/bin/docker info >/dev/null 2>"$OUT/docker-info2.err" ) && ok "agent's docker command answers with a login session open, from a folder it cannot enter" || { bad "agent's docker command fails with a login session open"; head -5 "$OUT/docker-info2.err"; }
 kill %1 2>/dev/null; wait 2>/dev/null
+# 15 Dec 2026: Docker Desktop's own view of the drive (under /mnt/wsl, wiped at every WSL start) must stay closed with no installer run after a restart.
+VIEW="$DOOR/Debian/4a14abc/Users/owner/doc.txt"
+cat "$VIEW" >/dev/null 2>&1 && ok "control: root reads the file through Docker Desktop's view of the drive" || bad "control failed: root cannot read $VIEW"
+door_closed() { ! can ls "$DOOR/Debian/4a14abc" && ! can cat "$VIEW" && ! can ls "$DOOR"; }
+door_closed && ok "agent cannot open Docker Desktop's copy of the Windows drive after the install" || bad "agent can open Docker Desktop's copy of the Windows drive"
+systemctl is-enabled afa-door-guard.path afa-door-guard.service >"$OUT/door-enabled.txt" 2>&1 && ok "the door guard's path unit and service are enabled" || { bad "the door guard units are not enabled"; cat "$OUT/door-enabled.txt"; }
+systemctl is-active afa-door-guard.path >/dev/null 2>&1 && ok "the door guard's path unit is watching" || bad "the door guard's path unit is not active"
+cmp -s <(head -3 /etc/wsl.conf) <(head -3 "$OUT/wsl.conf.original") && ok "wsl.conf's [boot] section, the command line included, is exactly as it was" || { bad "wsl.conf's [boot] section changed"; cat /etc/wsl.conf; }
+dd_restart() {   # what Docker Desktop does when it starts: the folder is made again with its view of the drive in it, and nothing else touched
+  umount -R "$DOOR/Debian/4a14abc" 2>/dev/null; rm -rf "$DOOR"; make_door
+}
+wait_deny() {   # up to 10 s for the deny entry to be back on the folder with no installer run; prints the seconds it took
+  local t0=$(date +%s.%N) n
+  for n in $(seq 1 100); do
+    getfacl -p "$DOOR" 2>/dev/null | grep -qx "user:$A:---" && { awk -v a="$(date +%s.%N)" -v b="$t0" 'BEGIN{printf "%.1f\n", a-b}'; return 0; }
+    sleep 0.1
+  done
+  return 1
+}
+guard_runs() { journalctl -u afa-door-guard.service -o cat --no-pager 2>/dev/null | grep -c '^Finished'; }
+runs0=$(guard_runs)
+dd_restart
+if took=$(wait_deny); then ok "Docker Desktop made its folder again: the deny was back in ${took}s with no installer run"; else bad "the deny was not back within 10 s after Docker Desktop made its folder again"; getfacl -p "$DOOR"; fi
+door_closed && ok "agent cannot open the folder Docker Desktop made again" || bad "agent can open the folder Docker Desktop made again"
+sleep 3; runs1=$(guard_runs); sleep 3; runs2=$(guard_runs)
+{ [ "$runs2" = "$runs1" ] && [ $((runs1 - runs0)) -le 40 ]; } && ok "the guard settled: $((runs1 - runs0)) runs for one folder restart, none in the 3 s after" || bad "the guard keeps running (runs $runs0, $runs1, $runs2)"
+# a stricter restart: the folder removed and made again three times in a row, quickly (Docker Desktop restarting)
+for _ in 1 2 3; do dd_restart; done
+wait_deny >/dev/null && door_closed && ok "three quick restarts of the folder: still closed" || bad "after three quick restarts the folder is open or has no deny"
+
 # the preflight must name a podman problem before anything is changed: take away the setuid bit on newuidmap, look, put it back
 chmod u-s /usr/bin/newuidmap
 snap "$OUT/before-break.txt"
