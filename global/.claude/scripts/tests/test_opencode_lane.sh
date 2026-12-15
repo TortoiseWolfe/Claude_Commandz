@@ -32,6 +32,7 @@ case "${action:-ok}" in
   day) printf 'Error: Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day\n'; exit 1 ;;
   nodelay) printf 'Error: 429 RESOURCE_EXHAUSTED\n'; exit 1 ;;
   crash) printf 'boom: not a quota problem\n'; exit 7 ;;
+  sig) printf 'Error: Function call is missing a thought_signature in functionCall parts. function call `default_api:todowrite`, position 4\n'; exit 1 ;;
   *) printf 'tests ran: this text says rate limit and quota but is not an Error line\n'; exit 0 ;;
 esac
 STUB
@@ -79,6 +80,16 @@ CASES=$((CASES + 1))
 [ "$(count "$STUB_CALLS" "$GEMINI")" = 1 ] || fail "no retry without a delay"
 [ "$(count "$STUB_CALLS" "$ROUTER")" = 1 ] || fail "falls through to OpenRouter"
 [ ! -e "$TMP/quota" ] || [ -z "$(ls -A "$TMP/quota")" ] || fail "a delay-less refusal is not stamped"
+
+# 3b. a thought_signature error (issue 73) goes to the next provider at once: no retry, no stamp, and the next provider's success exits 0.
+rm -rf "$TMP/quota"
+run "$GEMINI|sig" "$ROUTER|ok"
+CASES=$((CASES + 1))
+[ "$STATUS" = 0 ] || fail "a thought_signature error should fall through and succeed, got $STATUS: $OUT"
+[ "$(count "$STUB_CALLS" "$GEMINI")" = 1 ] || fail "no retry of the same model on a thought_signature error: $(cat "$STUB_CALLS")"
+[ "$(count "$STUB_CALLS" "$ROUTER")" = 1 ] || fail "falls through to OpenRouter"
+contains "$OUT" "thought_signature (issue 73); trying the next provider" "the fall-through line"
+[ ! -e "$TMP/quota" ] || [ -z "$(ls -A "$TMP/quota")" ] || fail "a thought_signature error is not a quota: no stamp"
 
 # 4. OpenRouter's per-day refusal: stamp written, exit 75; the next run skips OpenRouter without calling it.
 rm -rf "$TMP/quota"
