@@ -73,6 +73,21 @@ class Marks(unittest.TestCase):
         self.assertIn("    punch: none", lines)
         self.assertFalse(any("Do not print" in line or "not a list" in line for line in lines))
 
+    def test_punch_mode_adds_the_first_next_line_of_the_description(self):
+        for text, want in (("Intro\nNext: ask Greg by Fri 18 Dec\nNext: second", "ask Greg by Fri 18 Dec"), ("**Next:** do y", "do y"),
+                           ("- Next step: w", "w"), ("Nextcloud: not a plan", ""), ("Next:", ""), (None, "")):
+            self.assertEqual(db.next_line(text), want, text)
+        stacks = [{"title": "Next", "order": 0, "cards": [
+            {"id": 8, "title": "Fixture card", "order": 0, "assignedUsers": [], "description": "Next: ask Greg by 18 Dec"},
+            {"id": 9, "title": "No plan", "order": 1, "assignedUsers": [], "description": "Notes only"}]}]
+        answers = iter([(200, dict(BOARD)), (200, stacks)])
+        out = io.StringIO()
+        with mock.patch.object(db, "read_env", return_value={"URL": "https://deck.example", "USER": "u", "PASS": "p"}), \
+                mock.patch.object(db, "get", side_effect=lambda *a, **k: next(answers)), redirect_stdout(out):
+            db.main(["--env", "x", "--board", "2", "--punch"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual([l for l in lines if l.startswith("    next:")], ["    next: ask Greg by 18 Dec"])
+
 
 if __name__ == "__main__":
     unittest.main()
