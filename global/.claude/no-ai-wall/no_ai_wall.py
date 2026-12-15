@@ -127,7 +127,7 @@ def home_tamper_places():
     """The session-owned files W8 stands guard over until the kernel does: the wall's home folder, the list and the two home settings files."""
     h = home()
     return [os.path.join(h, ".claude", WALL_FOLDER), os.path.join(h, ".config", "afa", "no-ai-paths.txt"),
-            os.path.join(h, ".claude", "settings.json"), os.path.join(h, ".claude", "settings.local.json")]
+            os.path.join(h, ".config", "afa", "no-ai-counts-only.txt"), os.path.join(h, ".claude", "settings.json"), os.path.join(h, ".claude", "settings.local.json")]
 
 
 def kernel_locked():
@@ -673,13 +673,13 @@ class Shell:
 
     def counts_only(self, words, prog, args):
         """The positions in args of a vetted counts-only script's data-folder values, or an empty set. Only for one bare simple command:
-        python3 [-I|-B|-u] <registered script, same bytes> [--env V] <registered subcommand> then `--flag value` pairs only.
+        python3 -I <registered script, same bytes, standard library only> [--env V] <registered subcommand> then `--flag value` pairs only.
         Only the value of a flag the registry names for that subcommand is excused; every other word is still judged."""
-        if not re.fullmatch(r"python[\d.]*", prog) or any(_is_redirect(a) or ".." in a for a in words):
-            return set()
-        at = 0
-        while at < len(args) and args[at] in ("-I", "-B", "-u"):
-            at += 1
+        if words[0] not in ("python", "python3", "/usr/bin/python3", "/usr/local/bin/python3", "/bin/python3") or any(_is_redirect(a) or ".." in a for a in words):
+            return set()  # a bare interpreter name, or one in a root-owned folder; never ./python3 or a path a session could write
+        if args[:1] != ["-I"]:
+            return set()  # -I: no script folder, PYTHONPATH or user site on sys.path, so only the hashed file and the standard library run
+        at = 1
         script = self.path(args[at]) if at < len(args) else None
         row = next((r for r in load_counts() if script and r[0] == script), None)
         if not row or os.path.realpath(script) != script or _sha256(script) != row[1]:
@@ -813,7 +813,7 @@ class Shell:
 
 def guarded(p, above=False):
     """The wall's folder, the list or a home settings file that p is (or, with above, holds); else None."""
-    places = home_tamper_places() + [user_list(), LOCKED_DIR, os.path.dirname(MANAGED_SETTINGS)]
+    places = home_tamper_places() + [user_list(), counts_file(), LOCKED_DIR, os.path.dirname(MANAGED_SETTINGS)]
     for c in {p, os.path.realpath(p)}:
         for g in places:
             if c == g or c.startswith(g + "/") or (above and g.startswith(c.rstrip("/") + "/")):
