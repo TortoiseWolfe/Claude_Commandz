@@ -293,6 +293,8 @@ ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 DAY_MON = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + _MON + r"(?![a-z])", re.I)
 MON_DAY = re.compile(r"\b" + _MON + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b", re.I)
 CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*([AP])\.?M\b", re.I)
+CLOCK24 = re.compile(r"\b(\d{1,2}):(\d{2})\b(?!\s*[AP]\.?M\b)", re.I)
+CLOCKISH = re.compile(r"\d{1,2}:\d{2}|\d{1,2}\s*[AP]\.?M\b", re.I)   # something that looks like a clock, whether or not it reads
 DEFAULT_HOUR = 9
 
 
@@ -310,6 +312,12 @@ def parked_due(line1, now):
         m = PARK.search(line1)
         rest = m.group(1) if m else None
     return date_due(rest, now)
+
+
+def _unreadable_clock(text):
+    """A clock that follows the date but does not read is flagged, never turned into 9:00 AM (issue 271): the caller gets None, the same answer as a date that does not read."""
+    print("WARNING: the park time %r does not read as a clock; write it as 8:00 PM or 20:00" % text[:20].strip(), file=sys.stderr)
+    return None
 
 
 def date_due(rest, now):
@@ -333,9 +341,19 @@ def date_due(rest, now):
                 return None
             mo, d, end = _MONTHS[m[1].lower()], int(m[2]), m.end()
     hour, minute = DEFAULT_HOUR, 0
-    c = CLOCK.match(re.sub(r"^[\s,]*(?:at\s+)?", "", rest[end:end + 14]))   # a clock must follow the date directly
+    after = re.sub(r"^[\s,]*(?:at\s+)?", "", rest[end:end + 14])   # a clock must follow the date directly
+    c = CLOCK.match(after)
+    c24 = None if c else CLOCK24.match(after)
     if c:
         hour, minute = int(c[1]) % 12 + (12 if c[3].upper() == "P" else 0), int(c[2] or 0)
+        if not (1 <= int(c[1]) <= 12 and minute < 60):
+            return _unreadable_clock(after)
+    elif c24:
+        hour, minute = int(c24[1]), int(c24[2])
+        if hour > 23 or minute > 59:
+            return _unreadable_clock(after)
+    elif CLOCKISH.match(after):
+        return _unreadable_clock(after)
     try:
         due = datetime(y or now.year, mo, d, hour, minute, tzinfo=ET)
         if y is None and (now - due) > timedelta(days=183):
