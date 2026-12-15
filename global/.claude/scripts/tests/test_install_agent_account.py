@@ -45,6 +45,7 @@ class FakeSystem:
         self.podman_owner = 0   # the exit code of `podman info` run for the owner in a throwaway home (the check-only look at rootless podman)
         self.fstype = {}     # real path -> what `stat -f -c %T` says (default ext2/ext3)
         self.winmounts = []  # where `findmnt -t 9p,drvfs` says a whole Windows drive is mounted
+        self.enabled = set()   # the systemd units `systemctl enable` has switched on
         self.noise_mounts = ["/Docker/host rw,aname=drvfs;path=C:\\x5cProgram\\x20Files\\x5cDocker;uid=1000", "/usr/lib/wsl/drivers ro,aname=drivers;fmask=222;dmask=222"]
         if with_docker_group:
             self.groups["docker"].append("afa-agent")
@@ -131,6 +132,14 @@ class FakeSystem:
             return 0, ""
         if c == "find":
             return self.find_rc, "\0".join(self.agent_owned) + ("\0" if self.agent_owned else "")
+        if c == "systemctl":   # the door guard's two units: enable puts them in the set, disable takes them out, is-enabled reads it
+            if argv[1] == "is-enabled":
+                return (0 if argv[2] in self.enabled else 1), ""
+            if argv[1] == "enable":
+                self.enabled |= {x for x in argv[2:] if not x.startswith("-")}
+            elif argv[1] == "disable":
+                self.enabled -= set(argv[2:])
+            return 0, ""
         if c in ("chown", "loginctl", "systemd-tmpfiles", "groupdel", "userdel", "gpasswd", "rm", "rmdir"):
             return 0, ""
         if c == "grep":
@@ -188,7 +197,7 @@ class FakeSystem:
 
     def mutating(self):
         read = ("getent", "id", "getfacl", "grep", "stat", "find", "findmnt", "timeout")
-        return [c for c in self.log if c[0] not in read and c[-2:] != ["--log-level=error", "info"]]   # that last pair is a read: podman info in a throwaway home
+        return [c for c in self.log if c[0] not in read and c[-2:] != ["--log-level=error", "info"] and c[:2] != ["systemctl", "is-enabled"]]   # that last pair is a read: podman info in a throwaway home
 
 
 class Base(unittest.TestCase):
@@ -207,6 +216,15 @@ class Base(unittest.TestCase):
         for rel in ("repos", ".claude/state/lanes", ".claude/scripts", ".claude/hooks", ".claude/commands", ".claude/skills", ".claude/agents"):
             self.sys.acls[os.path.join(self.home, rel)] = ["user::rwx"]
         self.agent_home = os.path.join(self.tmp, "home", "afa-agent")
+        # The door folder and the systemd marker are made-up places under tmp: the machine running the tests may or may not be a WSL box with systemd.
+        self.door_root = os.path.join(self.tmp, "wsl")          # not created: a machine with no /mnt/wsl gets no door step
+        self.door_dir = os.path.join(self.door_root, "docker-desktop-bind-mounts")
+        self.systemd_run = os.path.join(self.tmp, "run-systemd-system")
+        os.makedirs(self.systemd_run)
+        for name, value in (("DOOR_ROOT", self.door_root), ("SYSTEMD_RUN", self.systemd_run)):
+            patch = mock.patch.object(iaa, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def tearDown(self):
         self._t.cleanup()
@@ -1315,7 +1333,9 @@ class WindowsDrive(Base):
         subprocess.run(["bash", "-c", line], check=True)
         self.assertEqual(self.read_conf(), keep)
 
-    DOOR = "/mnt/wsl/docker-desktop-bind-mounts/Debian/4a14abc"
+    @property
+    def DOOR(self):
+        return os.path.join(self.door_dir, "Debian", "4a14abc")
 
     def test_every_drive_mount_is_checked_except_program_files_windows_and_the_gpu_drivers_in_any_case(self):
         """Fail closed (automated review, 14 Dec): Windows paths ignore case and a home can be reached as Users, USERS or an odd folder."""
@@ -1340,8 +1360,8 @@ class WindowsDrive(Base):
         self.assertEqual([x for x in lines if x.startswith("WSL RESTART")], [])
 
     def test_a_mount_directly_under_mnt_wsl_is_a_door_too(self):
-        self.assertEqual(iaa.door_parent("/mnt/wsl/odd"), "/mnt/wsl/odd")
-        self.assertIsNone(iaa.door_parent("/mnt/wsl"))
+        self.assertEqual(iaa.door_parent(self.door_root + "/odd"), self.door_root + "/odd")
+        self.assertIsNone(iaa.door_parent(self.door_root))
 
     def test_review_14_dec_parser_cases(self):
         """Security review of this change: a BOM, a tab before =, a U+2028 inside a comment, CRLF, an options line to merge into, and look-alike masks."""
@@ -1394,38 +1414,206 @@ class WindowsDrive(Base):
         self.assertEqual(iaa.windows_mounts(ctx), ["/mnt/c", self.DOOR])
 
     def test_door_parent_is_the_folder_under_mnt_wsl_and_nothing_else(self):
-        self.assertEqual(iaa.door_parent(self.DOOR), "/mnt/wsl/docker-desktop-bind-mounts")
+        self.assertEqual(iaa.door_parent(self.DOOR), self.door_dir)
         self.assertIsNone(iaa.door_parent("/mnt/c"))
-        self.assertIsNone(iaa.door_parent("/mnt/wsl"))
+        self.assertIsNone(iaa.door_parent(self.door_root))
 
     def test_docker_desktops_own_copy_of_the_drive_is_denied_by_acl_and_proved(self):
         """14 Dec: /mnt/wsl/docker-desktop-bind-mounts/Debian/<hash> is a second mount of C: (a drive), mode 777, not touched by wsl.conf."""
         self.sys.winmounts = ["/mnt/c", self.DOOR]
         self.write_conf("[boot]\nsystemd=true\n")
-        self.sys.acls["/mnt/wsl/docker-desktop-bind-mounts"] = ["user::rwx"]
+        os.makedirs(self.door_dir)
+        self.sys.acls[self.door_dir] = ["user::rwx"]
         self.sys.agent_can[("-r", "/mnt/c")] = True
         self.sys.agent_can[("-r", self.DOOR)] = True   # open until the deny entry on the folder above it stops the agent
         rc, lines = self.apply()
         self.assertEqual(rc, 0, "\n".join(lines))
-        self.assertIn(["setfacl", "-m", "u:afa-agent:---", "/mnt/wsl/docker-desktop-bind-mounts"], self.sys.log)
+        self.assertIn(["setfacl", "-m", "u:afa-agent:---", self.door_dir], self.sys.log)
         self.assertEqual([x for x in lines if x.startswith("WSL RESTART")], [x for x in lines if x.startswith("WSL RESTART") and "/mnt/c" in x and self.DOOR not in x])
 
     def test_a_door_that_stays_open_is_a_failed_proof_even_with_wsl_conf_set(self):
         self.sys.winmounts = [self.DOOR]
-        self.sys.acls["/mnt/wsl/docker-desktop-bind-mounts"] = ["user::rwx"]
+        os.makedirs(self.door_dir)
+        self.sys.acls[self.door_dir] = ["user::rwx"]
         self.sys.agent_can[("-r", self.DOOR)] = True
-        self.sys.fail = ["setfacl", "-m", "u:afa-agent:---", "/mnt/wsl/docker-desktop-bind-mounts"]
+        self.sys.fail = ["setfacl", "-m", "u:afa-agent:---", self.door_dir]
         rc, lines = self.apply()
         self.assertEqual(rc, 1)
         self.assertIn("setfacl", lines[-1])
 
     def test_a_door_folder_that_cannot_hold_an_acl_is_a_problem_before_anything_changes(self):
         self.sys.winmounts = [self.DOOR]
-        self.sys.fstype["/mnt/wsl/docker-desktop-bind-mounts"] = "9p"
+        self.sys.fstype[os.path.realpath(self.door_dir)] = "9p"
         rc, lines = self.apply()
         self.assertEqual(rc, 1)
         self.assertIn("ACLs cannot be set there", lines[-1])
         self.assertEqual(self.sys.mutating(), [])
+
+
+class DoorGuard(Base):
+    """15 Dec 2026: WSL wipes /mnt/wsl at every start and Docker Desktop makes its folder again, so a deny set once was gone at the next start. Two systemd
+    units (a path unit that watches, a service that sets the entry when it is missing) put it back each time, with no installer run."""
+
+    def setUp(self):
+        super().setUp()
+        self.units = os.path.join(self.tmp, "etc", "systemd", "system")
+        self.svc, self.pth = (os.path.join(self.units, "afa-door-guard." + x) for x in ("service", "path"))
+
+    def apply(self):
+        self.allow_proof(True)
+        return self.main("--apply")
+
+    def step_rows(self, lines):
+        return [x for x in lines if "Docker Desktop's own copy" in x]
+
+    def test_the_step_is_built_when_the_folder_exists_even_with_no_drive_mounted(self):
+        """Docker Desktop may be stopped while the installer runs: the guard goes in anyway."""
+        os.makedirs(self.door_root)
+        self.assertEqual(self.sys.winmounts, [])
+        _, lines = self.main()
+        rows = self.step_rows(lines)
+        self.assertEqual(len(rows), 1, lines)
+        self.assertTrue(rows[0].endswith("will be done"))
+        self.assertIn("nothing needs running again after a restart", rows[0])
+        self.assertEqual(self.sys.mutating(), [])
+
+    def test_no_wsl_folder_and_no_windows_drive_means_no_step(self):
+        _, lines = self.main()
+        self.assertEqual(self.step_rows(lines), [])
+
+    def test_a_windows_drive_alone_builds_the_step(self):
+        self.sys.winmounts = ["/mnt/c"]
+        _, lines = self.main()
+        self.assertEqual(len(self.step_rows(lines)), 1)
+
+    def test_apply_writes_both_units_reloads_enables_then_sets_the_entry_on_a_folder_that_exists(self):
+        os.makedirs(self.door_dir)
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        mut = self.sys.mutating()
+        reload_at = mut.index(["systemctl", "daemon-reload"])
+        enable_at = mut.index(["systemctl", "enable", "--now", "afa-door-guard.path", "afa-door-guard.service"])
+        acl_at = mut.index(["setfacl", "-m", "u:afa-agent:---", self.door_dir])
+        self.assertLess(reload_at, enable_at)
+        self.assertLess(enable_at, acl_at)
+        for path in (self.svc, self.pth):
+            self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(self.sys.enabled, {"afa-door-guard.path", "afa-door-guard.service"})
+
+    def test_the_path_unit_watches_mnt_wsl_and_the_folder_and_starts_the_service(self):
+        os.makedirs(self.door_dir)
+        self.apply()
+        with open(self.pth, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("PathChanged=%s\n" % self.door_root, text)
+        self.assertIn("PathChanged=%s\n" % self.door_dir, text)
+        self.assertIn("Unit=afa-door-guard.service\n", text)
+        self.assertIn("WantedBy=multi-user.target", text)
+        self.assertNotIn("PathExists", text)   # that one would fire again and again while the folder stays
+
+    def test_the_service_sets_the_entry_only_when_it_is_missing_and_has_no_start_limit(self):
+        """Its own setfacl is a change the path unit sees: without the read-first test it would start itself for ever."""
+        os.makedirs(self.door_dir)
+        self.apply()
+        with open(self.svc, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("StartLimitIntervalSec=0", text)
+        self.assertIn("Type=oneshot", text)
+        self.assertIn('getfacl -p "$$d"', text)   # systemd reads a single $ as a variable: a shell variable is written $$
+        self.assertIn('grep -qx "user:afa-agent:---" || setfacl -m "u:afa-agent:---" "$$d"', text)
+        self.assertLess(text.index("getfacl"), text.index("setfacl"))
+        self.assertTrue(text.rstrip().endswith("WantedBy=multi-user.target"))
+        self.assertIn(" sh %s\n" % self.door_dir, text)
+
+    def test_the_service_text_really_sets_the_entry_when_run_by_sh(self):
+        """The shell line inside ExecStart, run with systemd's own $$ turned back into $ and a fake setfacl/getfacl on PATH: set once, left alone the second time."""
+        os.makedirs(self.door_dir)
+        self.apply()
+        with open(self.svc, encoding="utf-8") as fh:
+            exec_line = [x for x in fh.read().splitlines() if x.startswith("ExecStart=")][0]
+        script = exec_line[len("ExecStart=/bin/sh -c '"):exec_line.index("' sh ")].replace("$$", "$")
+        bin_dir = os.path.join(self.tmp, "fakebin")
+        os.makedirs(bin_dir)
+        state = os.path.join(self.tmp, "acl-state")
+        for name, body in (("getfacl", 'if [ -f "%s" ]; then echo "user:afa-agent:---"; fi\n' % state),
+                           ("setfacl", 'echo run >> "%s.log"; echo set > "%s"\n' % (state, state))):
+            path = os.path.join(bin_dir, name)
+            with open(path, "w") as fh:
+                fh.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+        env = dict(os.environ, PATH=bin_dir + ":" + os.environ["PATH"])
+        gone = os.path.join(self.tmp, "not-there")
+        for _ in range(2):
+            subprocess.run(["sh", "-c", script, "sh", gone, self.door_dir], check=True, env=env)
+        with open(state + ".log") as fh:
+            self.assertEqual(fh.read().split(), ["run"])   # one write: the folder that is not there is skipped, the second pass finds the entry
+
+    def test_done_needs_both_files_exact_both_units_enabled_and_the_entry_when_the_folder_exists(self):
+        os.makedirs(self.door_dir)
+        self.apply()
+        _, lines = self.main()
+        self.assertTrue(self.step_rows(lines)[0].endswith("done"), lines)
+        self.sys.enabled.discard("afa-door-guard.path")
+        self.assertTrue(self.step_rows(self.main()[1])[0].endswith("will be done"))
+        self.sys.enabled.add("afa-door-guard.path")
+        with open(self.pth, "a") as fh:
+            fh.write("# edited\n")
+        self.assertTrue(self.step_rows(self.main()[1])[0].endswith("will be done"))
+        self.apply()
+        self.sys.acls[self.door_dir] = ["user::rwx"]   # Docker Desktop made the folder again: no entry on it
+        self.assertTrue(self.step_rows(self.main()[1])[0].endswith("will be done"))
+        os.rmdir(self.door_dir)   # folder gone (WSL started, Docker Desktop not yet): nothing to put an entry on, the step stands
+        self.assertTrue(self.step_rows(self.main()[1])[0].endswith("done"))
+
+    def test_a_missing_unit_file_is_not_done(self):
+        os.makedirs(self.door_root)
+        self.apply()
+        os.unlink(self.svc)
+        self.assertTrue(self.step_rows(self.main()[1])[0].endswith("will be done"))
+
+    def test_without_systemd_as_process_1_the_check_names_the_problem_and_apply_changes_nothing(self):
+        os.makedirs(self.door_root)
+        os.rmdir(self.systemd_run)
+        rc, lines = self.main()
+        self.assertEqual(rc, 1, lines)
+        self.assertIn("systemd=true", lines[-1])
+        self.assertIn("[boot]", lines[-1])
+        rc, lines = self.apply()
+        self.assertEqual(rc, 1)
+        self.assertIn("systemd", lines[-1])
+        self.assertEqual([c for c in self.sys.mutating() if c[0] not in ("groupadd", "useradd", "usermod")], [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "etc", "wsl.conf")))   # never written
+
+    def test_undo_stops_the_units_removes_the_files_reloads_and_takes_the_entry_off(self):
+        os.makedirs(self.door_dir)
+        self.apply()
+        bk = os.path.join(self.tmp, "bk")
+        with open(os.path.join(bk, sorted(os.listdir(bk))[0], "undo.sh"), encoding="utf-8") as fh:
+            lines = [x for x in fh.read().splitlines() if "afa-door-guard" in x or self.door_dir in x]
+        text = "\n".join(lines)
+        self.assertIn("systemctl disable --now afa-door-guard.path afa-door-guard.service", text)
+        self.assertIn("rm -f %s %s" % (self.pth, self.svc), text)
+        self.assertIn("setfacl -x", text)   # the entry comes off, then the whole ACL if no other named entry is left (no stray mask line)
+        self.assertIn("setfacl -b", text)
+        self.assertIn("afa-agent %s" % self.door_dir, text)
+        self.assertLess(text.index("systemctl disable"), text.index("rm -f"))
+        self.assertLess(text.index("rm -f"), text.index("setfacl -x"))
+
+    def test_the_proof_fails_when_the_agent_can_still_open_the_folder(self):
+        os.makedirs(self.door_dir)
+        self.allow_proof(True)
+        self.sys.agent_can[("-r", self.door_dir)] = True
+        rc, lines = self.main("--apply")
+        self.assertEqual(rc, 1)
+        self.assertIn("the agent can open %s" % self.door_dir, lines[-1])
+
+    def test_a_second_apply_changes_nothing(self):
+        os.makedirs(self.door_dir)
+        self.apply()
+        self.sys.log.clear()
+        rc, lines = self.apply()
+        self.assertEqual(rc, 0, "\n".join(lines))
+        self.assertEqual([c for c in self.sys.mutating() if c[0] == "systemctl" or c[:2] == ["setfacl", "-m"] and self.door_dir in c], [])
 
 
 if __name__ == "__main__":

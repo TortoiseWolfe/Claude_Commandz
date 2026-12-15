@@ -90,7 +90,10 @@ WINDOWS_MOUNT_OPTIONS = "umask=077"
 # Docker mount shows as path=C:\Program and nothing after it). Anything else (an unknown folder, a Users folder in any spelling) is checked.
 HARMLESS_MOUNT = re.compile(r"aname=drivers(?:[;,]|$)|path=[a-z]:(?:\\x5c|\\)(?:program(?:(?:\\x20| )files(?:(?:\\x5c|\\)|(?:\\x20| )|[;,]|$)|$)|windows(?:(?:\\x5c|\\)|[;,]|$))", re.I)
 AUTOMOUNT_TARGET = re.compile(r"/mnt/[a-z]$")   # only a drive WSL itself automounts is governed by wsl.conf; an fstab or other mount that is open is a failed proof
-DOOR_ROOT = "/mnt/wsl"   # Docker Desktop bind-mounts the C: drive again here, mode 777, from its own side: wsl.conf does not apply to that mount
+DOOR_ROOT = "/mnt/wsl"   # Docker Desktop bind-mounts the C: drive again here from its own side (wsl.conf's umask is not always on that mount); WSL wipes this tmpfs at every start
+DOOR_NAME = "docker-desktop-bind-mounts"
+DOOR_GUARD = "afa-door-guard"   # the two systemd units (.service, .path) that set the deny again each time the folder appears
+SYSTEMD_RUN = "/run/systemd/system"   # exists only while systemd is process 1
 FORBIDDEN_GROUPS = ("sudo", "wheel", "admin", "docker", "root", "adm")
 # the programs this script runs, and the Debian package that holds each; the container ones only when rootless containers are on
 TOOLS = (("getfacl", "acl"), ("setfacl", "acl"), ("newuidmap", "uidmap"), ("newgidmap", "uidmap"))
@@ -306,8 +309,10 @@ def windows_mounts(ctx):
 
 def door_parent(mount):
     """-> the root-owned folder to deny the agent on for a drive that Docker Desktop mounts under /mnt/wsl (wsl.conf never reaches it), else None."""
-    parts = mount.split("/")
-    return "/".join(parts[:4]) if mount.startswith(DOOR_ROOT + "/") and len(parts) >= 4 and parts[3] else None
+    if not mount.startswith(DOOR_ROOT + "/"):
+        return None
+    first = mount[len(DOOR_ROOT) + 1:].split("/")[0]
+    return DOOR_ROOT + "/" + first if first else None
 
 
 def agent_can_open(ctx, path):
@@ -408,6 +413,71 @@ def restart_pending(ctx, ask=True):
                   if set_up and AUTOMOUNT_TARGET.match(m) and not live_has_umask(live) and (not ask or agent_can_open(ctx, m)))
 
 
+def door_folders(doors):
+    """-> the folders under /mnt/wsl the guard keeps the agent out of: Docker Desktop's own, always (it may be stopped while this runs), and any other found live."""
+    return sorted(set(doors) | {os.path.join(DOOR_ROOT, DOOR_NAME)})
+
+
+def door_guard_texts(folders, who):
+    """-> {unit file name: its text}. A path unit watches /mnt/wsl and each folder; its service sets the deny entry only when it is missing, so its own write
+    (which the watch sees as a change) ends the run at once and nothing loops. No start limit: a restart of Docker Desktop can fire it many times in a second."""
+    script = ('for d in "$$@"; do [ -d "$$d" ] || continue; getfacl -p "$$d" 2>/dev/null | grep -qx "user:%s:---" || setfacl -m "u:%s:---" "$$d"; done'
+              % (who, who))
+    service = ("[Unit]\nDescription=Keep the lane account out of Docker Desktop's copy of the Windows drive\nStartLimitIntervalSec=0\n\n"
+               "[Service]\nType=oneshot\nExecStart=/bin/sh -c '%s' sh %s\n\n[Install]\nWantedBy=multi-user.target\n" % (script, " ".join(folders)))
+    watch = "".join("PathChanged=%s\n" % p for p in [DOOR_ROOT] + folders)
+    path = ("[Unit]\nDescription=Watch for Docker Desktop making its copy of the Windows drive\n\n[Path]\n%sUnit=%s\n\n[Install]\nWantedBy=multi-user.target\n"
+            % (watch, DOOR_GUARD + ".service"))
+    return {DOOR_GUARD + ".service": service, DOOR_GUARD + ".path": path}
+
+
+# removing the entry leaves a mask line behind; with no other named entry on the folder, drop the whole ACL so the folder is as it was before the install
+DOOR_UNDO_ACL = 'setfacl -x "u:$1" "$2"; getfacl -p -c "$2" | grep -qE "^(user|group):[^:]+:" || setfacl -b "$2"'
+
+
+def door_guard_step(ctx, folders, cannot_hold):
+    """The deny on Docker Desktop's copy of the Windows drive. WSL wipes /mnt/wsl at every start and Docker Desktop makes the folder again, so an entry set
+    once is gone at the next start: two systemd units set it again each time the folder appears."""
+    who = ctx.a.user
+    unit_dir = os.path.join(ctx.a.etc_dir, "systemd", "system")
+    texts = door_guard_texts(folders, who)
+    names = sorted(texts)
+    files = {n: os.path.join(unit_dir, n) for n in names}
+
+    def read(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        except (OSError, ValueError):
+            return None
+
+    def done():
+        return (all(read(files[n]) == texts[n] for n in names)
+                and all(ctx.run(["systemctl", "is-enabled", n])[0] == 0 for n in names)
+                and all(ctx.has_entry(d, who, "") for d in folders if os.path.isdir(d)))
+
+    def needs():
+        if not os.path.isdir(SYSTEMD_RUN):
+            return ("systemd is not process 1 on this machine, so nothing can set the deny on %s again at each WSL start; add `systemd=true` under [boot] "
+                    "in /etc/wsl.conf by hand (a person's choice), restart WSL, then run this again" % ", ".join(folders))
+        return cannot_hold()
+
+    def do():
+        ctx.do(["install", "-d", "-m", "0755", unit_dir])
+        for n in names:
+            ctx.do(["install", "-m", "0644", "/dev/stdin", files[n]], texts[n].encode())
+        ctx.do(["systemctl", "daemon-reload"])
+        ctx.do(["systemctl", "enable", "--now"] + names)
+        for d in folders:   # the units set it too; this one makes the proof below independent of their timing
+            if os.path.isdir(d):
+                ctx.do(["setfacl", "-m", "u:%s:---" % who, d])
+
+    undo = ([["systemctl", "disable", "--now"] + names, ["rm", "-f"] + [files[n] for n in names], ["systemctl", "daemon-reload"]]
+            + [["sh", "-c", DOOR_UNDO_ACL, "sh", who, d] for d in folders])
+    return Step("the agent is denied Docker Desktop's own copy of the Windows drive (%s); two systemd units (%s) set that again each time WSL or Docker Desktop "
+                "makes the folder, so nothing needs running again after a restart" % (", ".join(folders), ", ".join(names)), done, do, undo, needs=needs)
+
+
 def windows_steps(ctx):
     """The steps that close the Windows drives to the agent. Nothing on a machine with no Windows mount."""
     allm = windows_mounts(ctx)
@@ -417,17 +487,14 @@ def windows_steps(ctx):
     who = ctx.a.user
 
     def door_cannot_hold():
-        for d in doors:
+        for d in door_folders(doors):
             rc, out = ctx.run(["stat", "-f", "-c", "%T", d])
             if rc == 0 and out.strip() in NO_ACL_FS:
                 return "%s is on a %s filesystem: ACLs cannot be set there, so the agent could read the Windows drive through it" % (d, out.strip())
         return None
 
-    if doors:
-        steps.append(Step("the agent is denied Docker Desktop's own copy of the Windows drive (%s); WSL recreates that folder at each start, so run this again after one"
-                          % ", ".join(doors), lambda: all(ctx.has_entry(d, who, "") for d in doors),
-                          lambda: [ctx.do(["setfacl", "-m", "u:%s:---" % who, d]) for d in doors], [["setfacl", "-x", "u:" + who, d] for d in doors],
-                          needs=door_cannot_hold))
+    if doors or allm or os.path.isdir(DOOR_ROOT):
+        steps.append(door_guard_step(ctx, door_folders(doors), door_cannot_hold))
     if not mounts:
         return steps
     conf = os.path.join(ctx.a.etc_dir, "wsl.conf")
@@ -893,6 +960,13 @@ def windows_proof(ctx):
             probs.append("the agent can read the Windows drive %s although it is mounted owner-only (an fstab entry or another mask is opening it)" % mount)
         else:
             probs.append("the agent can read the Windows drive %s (and all of the owner's Windows home)" % mount)
+    for folder in door_folders(sorted({door_parent(m) for m in windows_mount_options(ctx)} - {None})):
+        if os.path.isdir(folder):   # the folder itself, mounted over or not: the deny entry must stop the agent at its door
+            n += 1
+            if agent_can_open(ctx, folder):
+                probs.append("the agent can open %s (Docker Desktop's copy of the Windows drive)" % folder)
+            else:
+                ok += 1
     return ok, n, probs
 
 

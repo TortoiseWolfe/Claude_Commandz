@@ -4,7 +4,9 @@
 #   1. `sudo bash install_agent_account.sh` as an ordinary login ends `AGENT ACCOUNT OK n/n proved`,
 #   2. the backup's undo.sh puts the box back exactly as it was (accounts, subuid, wsl.conf, tmpfiles.d, the owner's tree and ACLs),
 #   3. the install runs again from there and ends the same way, and a third run says nothing is left to do,
-#   4. the check-only run (no sudo) finishes with a verdict in under 30 seconds and changes nothing.
+#   4. the check-only run (no sudo) finishes with a verdict in under 30 seconds and changes nothing,
+#   5. after the whole container is restarted (the nearest thing to a WSL start: /run, /tmp and /mnt/wsl come back empty), the door guard closes Docker Desktop's
+#      own view of the Windows drive again with no installer run (after_restart.sh; ends `agent account e2e (after a WSL start): N passed, 0 failed`).
 # Run it before any change to the installer reaches a person: unit tests with a fake runner did not catch what only a real machine shows.
 #
 # Usage:  bash run_agent_account_e2e.sh [--rebuild]       (from a checkout; the checkout is mounted read-only; needs Docker and about 10 minutes the first time)
@@ -29,5 +31,10 @@ trap cleanup EXIT
 # podman make its user namespace
 timeout 120 docker run -d --cpus 4 --memory 6g --name "$NAME" --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
   --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-  -v "$REPO":/w:ro "$IMAGE" >/dev/null || { echo "agent account e2e: the bed did not start"; exit 1; }
-timeout 1500 docker exec "$NAME" bash /w/global/.claude/scripts/tests/agent_account_e2e/inner.sh
+  --tmpfs /mnt/wsl:mode=1777 -v "$REPO":/w:ro "$IMAGE" >/dev/null || { echo "agent account e2e: the bed did not start"; exit 1; }
+timeout 1500 docker exec "$NAME" bash /w/global/.claude/scripts/tests/agent_account_e2e/inner.sh; rc1=$?
+# the WSL-start phase: restart the whole container (/run, /tmp and /mnt/wsl come back empty, systemd boots again) and prove, with no installer run, that the
+# door guard closes Docker Desktop's folder again
+timeout 120 docker restart "$NAME" >/dev/null || { echo "agent account e2e: the bed did not restart"; exit 1; }
+timeout 300 docker exec "$NAME" bash /w/global/.claude/scripts/tests/agent_account_e2e/after_restart.sh; rc2=$?
+[ "$rc1" = 0 ] && [ "$rc2" = 0 ]
