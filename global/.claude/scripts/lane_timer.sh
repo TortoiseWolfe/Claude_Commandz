@@ -105,7 +105,7 @@ fi
     done
     # Time reached, run command
     exec setsid "${cmd[@]}" >>"$log_path" 2>&1
-) &
+) </dev/null >/dev/null 2>&1 &   # the child must not hold the caller's stdout: "lane_timer.sh ... | tail" hung until the timer fired (issue 270)
 timer_pid=$!
 
 # Save pid
