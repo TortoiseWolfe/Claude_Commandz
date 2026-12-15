@@ -9133,6 +9133,12 @@ class RuleBNoteEditWithTheNameOnTheHeredocLine(Base):
     def test_the_own_line_assignment_is_still_allowed(self):
         self.allowed("n=%s\npython3 - \"$n\" <<'EOF'\n%sEOF\ngrep -c 'STEP HANDED' $n" % (self.NOTE, self.PROG))
 
+    def test_a_changed_word_splitter_withdraws_the_note_variable_exemption(self):
+        # security review of the commit (14 Dec 2026): with IFS set, an unquoted $n splits into several words, so it is no longer one plain note name
+        self.blocked(self.case(tail="IFS=/; grep -c 'STEP HANDED' $n"), "B")
+        self.blocked(self.case(tail="IFS=. grep -c 'STEP HANDED' $n"), "B")
+        self.blocked("IFS=/\n" + self.case(tail="grep -c 'STEP HANDED' $n"), "B")
+
     def test_a_program_that_prints_the_file_is_still_refused(self):
         prog = "import sys\np=sys.argv[1]\ns='see ~/.claude/settings.json for the deny'\nprint(open(p).read())\n"
         self.blocked(self.case(prog=prog), "B")

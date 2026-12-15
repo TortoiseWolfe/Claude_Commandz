@@ -7557,6 +7557,8 @@ def _outside_runs_nothing(outside, scripts_ok=False, note_vars=frozenset()):
     """True when every command of the text around a text-edit heredoc is a plain reader (cd, echo, grep, sed without -i, head, wc, ls ..) or a shell run only for a
     syntax check (bash -n FILE): nothing there can run the file the program just wrote (blind review of 4 Dec 2026, item 3: `bash lock-steps.sh` after the edit).
     A command word with a slash, a variable or anything not listed here keeps the old answer."""
+    if re.search(r"IFS", outside):
+        note_vars = frozenset()  # (security review of the commit, 14 Dec 2026: with IFS changed an unquoted $n splits into words, so the note variable is no longer one plain word)
     if scripts_ok:
         outside = re.sub(r"(?<=\s)\d?>&\d(?=\s|\||$)", " ", outside)  # (2>&1 only copies one output to the other; the segment split would read its & as a command end)
     for seg in split_segments(outside):
