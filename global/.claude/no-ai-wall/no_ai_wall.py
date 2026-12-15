@@ -38,6 +38,7 @@ Environment overrides (tests): NO_AI_PATHS_FILE (only when no root copy exists),
 """
 import datetime
 import glob as _glob
+import hashlib
 import json
 import os
 import re
@@ -53,6 +54,7 @@ _WALL_FILES = ("no-ai-wall-guard.py", "no_ai_wall.py", "no_ai_wall.sh", "secret_
 LOCKED_DIR = "/usr/local/lib/afa-wall"
 MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
 ROOT_LIST = "/etc/claude-code/afa-no-ai-paths.txt"
+ROOT_COUNTS = "/etc/claude-code/afa-no-ai-counts-only.txt"
 LOCK_OWNER_UID = 0
 LOCK_TRUST_ROOT = "/"
 _warned = set()
@@ -339,6 +341,59 @@ def wall_on():
     return load_paths().on
 
 
+# ---- vetted counts-only scripts ---------------------------------------------------------------------------------------
+# A script that moves member data between machines but prints only counts, yes/no results and exit codes may be given its data folder
+# (--out, --in) even when that folder is on the list: no model reads what the script writes there. The registry is private (it names the
+# script's folder) and a person installs it, like the list: with the root copy of the list present, only the root-owned
+# /etc/claude-code/afa-no-ai-counts-only.txt counts; otherwise ~/.config/afa/no-ai-counts-only.txt (NO_AI_COUNTS_FILE for tests).
+# One line per script:  <script path>  <sha256 of the file>  <subcommand>=<flag>[,<flag>] ...   (blank lines and # lines ignored).
+# No file, a bad file or a bad line means no exception at all. Nothing else is excused: the script's other operands, every other program
+# and every other way to the folder (cat, grep, cp, Read, a docker mount, a redirect, a pipe) stay refused.
+def counts_file():
+    if os.path.lexists(ROOT_LIST):
+        return ROOT_COUNTS
+    return os.environ.get("NO_AI_COUNTS_FILE") or os.path.join(home(), ".config", "afa", "no-ai-counts-only.txt")
+
+
+def load_counts():
+    """-> [(script path, sha256, {subcommand: (flag, ...)})], or [] when there is no usable registry."""
+    path = counts_file()
+    if path == ROOT_COUNTS:
+        try:
+            if not _owner_only(path, want_file=True):
+                return []
+        except OSError:
+            return []
+    text, st = _read(path)
+    if st != "ok":
+        return []
+    rows = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        cols = s.split()
+        if len(cols) < 3 or not re.fullmatch(r"[0-9a-f]{64}", cols[1]) or not (cols[0].startswith("/") or cols[0].startswith("~/")):
+            return []
+        subs = {}
+        for c in cols[2:]:
+            name, eq, flags = c.partition("=")
+            fl = tuple(f for f in flags.split(",") if f)
+            if not eq or not re.fullmatch(r"[a-z][a-z0-9-]*", name) or not fl or not all(re.fullmatch(r"--[a-z][a-z-]*", f) for f in fl):
+                return []
+            subs[name] = fl
+        rows.append((os.path.normpath(home() + cols[0][1:] if cols[0].startswith("~/") else cols[0]), cols[1], subs))
+    return rows
+
+
+def _sha256(path):
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
 # ---- paths named in free text (lane prompts, MCP arguments, inline code) ----------------------------------------------
 
 _PATH_IN_TEXT = re.compile(r"""(?<![\w.:-])(?:~|\$HOME|\$\{HOME\})?/[^\s'"`;|&<>()\[\]{},]+""")
@@ -522,6 +577,7 @@ class Shell:
         except ValueError:
             return None
         stack = []
+        self.alone = self.depth == 0 and len(parts) == 1 and not isinstance(parts[0], str)  # the whole text is one simple command: no ; && | ( ) around it
         for part in parts:
             if isinstance(part, str):
                 for ch in part:
@@ -546,6 +602,7 @@ class Shell:
                     self.vars[name] = self.word(val)
             i += 1
         words = words[i:]
+        bare = i == 0 and bool(words) and os.path.basename(words[0]) not in WRAPPERS  # no NAME=value or wrapper in front of the program
         while words and os.path.basename(words[0]) in WRAPPERS:
             words = words[1:]
             while words and (words[0].startswith("-") or _ASSIGN.match(words[0]) or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])):
@@ -601,11 +658,42 @@ class Shell:
                 return v
         if prog in NAMES_ONLY or (prog in ("find", "tree") and not FIND_RUNS & set(plain)):
             return None
-        for w in ([words[0]] if "/" in words[0] else []) + [a for a in args if not _is_redirect(a)]:
+        excused = self.counts_only(words, prog, args) if bare and getattr(self, "alone", False) else set()  # positions in args
+        for w in ([words[0]] if "/" in words[0] else []):
+            h = self.hit(w)
+            if h:
+                return ("W4", w, h)
+        for n, w in enumerate(args):
+            if n in excused or _is_redirect(w):
+                continue
             h = self.hit(w)
             if h:
                 return ("W4", w, h)
         return None
+
+    def counts_only(self, words, prog, args):
+        """The positions in args of a vetted counts-only script's data-folder values, or an empty set. Only for one bare simple command:
+        python3 [-I|-B|-u] <registered script, same bytes> [--env V] <registered subcommand> then `--flag value` pairs only.
+        Only the value of a flag the registry names for that subcommand is excused; every other word is still judged."""
+        if not re.fullmatch(r"python[\d.]*", prog) or any(_is_redirect(a) or ".." in a for a in words):
+            return set()
+        at = 0
+        while at < len(args) and args[at] in ("-I", "-B", "-u"):
+            at += 1
+        script = self.path(args[at]) if at < len(args) else None
+        row = next((r for r in load_counts() if script and r[0] == script), None)
+        if not row or os.path.realpath(script) != script or _sha256(script) != row[1]:
+            return set()
+        at += 1
+        if args[at:at + 1] == ["--env"] and at + 1 < len(args):
+            at += 2
+        if at >= len(args) or args[at] not in row[2]:
+            return set()
+        flags = row[2][args[at]]
+        tail = args[at + 1:]
+        if len(tail) % 2 or any(not t.startswith("--") or "=" in t for t in tail[0::2]) or any(v.startswith("-") for v in tail[1::2]):
+            return set()
+        return {at + 2 + k for k in range(0, len(tail), 2) if tail[k] in flags}
 
     def code_strings(self, prog, args):
         """A shell's -c text is read as a command; another language's -c/-e text is searched for quoted or absolute paths."""

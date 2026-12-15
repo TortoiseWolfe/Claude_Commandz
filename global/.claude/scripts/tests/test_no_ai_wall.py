@@ -5,6 +5,7 @@ Each case says what the hook does with the kernel lock off (today, before instal
 Bash sandbox on). With the lock on, the stand-in rules W7 (recursive search or pack) and W8 (tamper) step aside: the sandbox makes the
 listed folders unreadable and the wall's files unwritable, whatever the command looks like.
 """
+import hashlib
 import io
 import json
 import os
@@ -163,7 +164,7 @@ class Fixture(unittest.TestCase):
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
-        for name, value in (("ROOT_LIST", os.path.join(self.tmp, "etc", "afa-no-ai-paths.txt")), ("MANAGED_SETTINGS", os.path.join(self.tmp, "etc", "managed-settings.json")),
+        for name, value in (("ROOT_LIST", os.path.join(self.tmp, "etc", "afa-no-ai-paths.txt")), ("ROOT_COUNTS", os.path.join(self.tmp, "etc", "afa-no-ai-counts-only.txt")), ("MANAGED_SETTINGS", os.path.join(self.tmp, "etc", "managed-settings.json")),
                             ("LOCKED_DIR", os.path.join(self.tmp, "lib-wall")), ("LOCK_OWNER_UID", os.getuid()), ("LOCK_TRUST_ROOT", self.tmp)):
             p = mock.patch.object(w, name, value)
             p.start()
@@ -496,11 +497,111 @@ class CommandLine(Fixture):
         self.assertEqual(r.stdout.strip(), "listed")
 
 
+class CountsOnlyScripts(Fixture):
+    """A vetted script that prints only counts may be given a listed data folder (--out, --in); nothing else about the folder opens up."""
+    locked = False
+
+    def setUp(self):
+        super().setUp()
+        self.script = os.path.join(self.home, "repos", "tools", "moves.py")
+        os.makedirs(os.path.dirname(self.script))
+        with open(self.script, "w") as fh:
+            fh.write("print('counts only')\n")
+        with open(self.script, "rb") as fh:
+            self.sha = hashlib.sha256(fh.read()).hexdigest()
+        self.reg = os.path.join(self.home, ".config", "afa", "no-ai-counts-only.txt")
+        self.register("~/repos/tools/moves.py %s export=--out restore=--in rollback=--in counts=--report\n" % self.sha)
+        self.album = H + "/made-up-private-album/run1"
+        self.report = "/tmp/claude-1000/x/proof"
+
+    def register(self, text):
+        with open(self.reg, "w") as fh:
+            fh.write("# made-up registry\n" + text)
+        self.addCleanup(lambda: os.path.lexists(self.reg) and os.remove(self.reg))
+
+    def run_cmd(self, cmd):
+        return self.rule("Bash", H + "/repos", dict(command=cmd))
+
+    def ok(self, cmd):
+        self.assertIsNone(self.run_cmd(cmd), cmd)
+
+    def refused(self, cmd, rule="W4"):
+        self.assertEqual(self.run_cmd(cmd), rule, cmd)
+
+    base = "python3 ~/repos/tools/moves.py --env ~/repos/x/.env "
+
+    def test_export_with_listed_out_is_allowed(self):
+        self.ok(self.base + "export --out %s --report %s" % (self.album, self.report))
+        self.ok(self.base + "restore --in %s --report %s" % (self.album, self.report))
+        self.ok("python3 -I ~/repos/tools/moves.py rollback --in ~/made-up-private-album/run1")
+
+    def test_the_listed_folder_is_still_refused_to_everything_else(self):
+        album = "~/made-up-private-album/run1"
+        for cmd in ("cat %s/dump.sql" % album, "grep -r x %s" % album, "head -c 9 %s/dump.sql" % album, "cp -r %s /tmp/claude-1000/x" % album,
+                    "python3 ~/repos/other/moves.py export --out " + album, "python3 ~/repos/tools/moves.py export --out " + album + " --out2 " + album):
+            self.assertIsNotNone(self.run_cmd(cmd), cmd)
+
+    def test_an_unregistered_subcommand_or_flag_is_refused(self):
+        self.refused(self.base + "dump --out %s" % self.album)
+        self.refused(self.base + "counts --out %s" % self.album)  # --out is not excused for counts
+        self.refused(self.base + "export --report %s --out %s --label" % (self.report, self.album))  # an odd word count is not a plain pair list
+        self.refused(self.base + "export --out=%s" % self.album)
+
+    def test_the_report_folder_is_never_excused(self):
+        self.refused(self.base + "export --out %s --report %s" % (self.album, H + "/made-up-private-album/r"))
+        self.refused(self.base + "export --out %s --report %s" % (self.album, self.album))  # same word as --out, still judged as --report
+
+    def test_it_must_be_one_bare_command(self):
+        ex = self.base + "export --out %s --report %s" % (self.album, self.report)
+        for cmd in (ex + "; cat ~/made-up-private-album/run1/dump.sql", ex + " && echo done", ex + " | cat", "(" + ex + ")",
+                    ex + " < ~/made-up-private-album/run1/dump.sql", "FOO=1 " + ex, "timeout 60 " + ex, "bash -c '" + ex + "'",
+                    ex + " > ~/made-up-private-album/run1/log"):
+            self.assertIsNotNone(self.run_cmd(cmd), cmd)
+
+    def test_changed_script_or_missing_or_bad_registry_excuses_nothing(self):
+        cmd = self.base + "export --out %s" % self.album
+        self.ok(cmd)
+        with open(self.script, "a") as fh:
+            fh.write("print(open('x').read())\n")
+        self.refused(cmd)
+        with open(self.script, "w") as fh:
+            fh.write("print('counts only')\n")
+        self.ok(cmd)
+        self.register("~/repos/tools/moves.py not-a-hash export=--out\n")
+        self.refused(cmd)
+        os.remove(self.reg)
+        self.refused(cmd)
+        self.register("~/repos/tools/moves.py %s export=--out\n" % self.sha)
+        self.ok(cmd)
+
+    def test_a_symlink_or_dotdot_script_path_is_not_the_registered_script(self):
+        link = os.path.join(self.home, "repos", "tools", "alias.py")
+        os.symlink(self.script, link)
+        self.refused("python3 ~/repos/tools/alias.py export --out " + self.album)
+        self.refused("python3 ~/repos/tools/../tools/moves.py export --out " + self.album)
+
+    def test_under_the_lock_only_the_root_owned_registry_counts(self):
+        cmd = self.base + "export --out %s" % self.album
+        root_list = w.ROOT_LIST
+        os.makedirs(os.path.dirname(root_list), exist_ok=True)
+        with open(root_list, "w") as fh:
+            fh.write("\n".join(ENTRIES) + "\n")
+        os.chmod(root_list, 0o644)
+        self.refused(cmd)  # the user's registry is ignored once the root list exists
+        root_reg = w.ROOT_COUNTS
+        with open(root_reg, "w") as fh:
+            fh.write("~/repos/tools/moves.py %s export=--out\n" % self.sha)
+        os.chmod(root_reg, 0o644)
+        self.ok(cmd)
+        os.chmod(root_reg, 0o666)  # writable by others: not a root-only file
+        self.refused(cmd)
+
+
 class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 810)  # 800 until issue 112 (W5 refuses docker host-access options) took 8 lines
+        self.assertLess(len(code), 890)  # 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
