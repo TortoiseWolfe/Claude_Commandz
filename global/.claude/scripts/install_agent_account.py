@@ -421,8 +421,9 @@ def door_folders(doors):
 def door_guard_texts(folders, who):
     """-> {unit file name: its text}. A path unit watches /mnt/wsl and each folder; its service sets the deny entry only when it is missing, so its own write
     (which the watch sees as a change) ends the run at once and nothing loops. No start limit: a restart of Docker Desktop can fire it many times in a second."""
-    script = ('for d in "$$@"; do [ -d "$$d" ] || continue; getfacl -p "$$d" 2>/dev/null | grep -qx "user:%s:---" || setfacl -m "u:%s:---" "$$d"; done'
-              % (who, who))
+    # a folder made by someone else (the agent can write /mnt/wsl on some setups) is taken over by root first, and a link is never followed
+    script = ('for d in "$$@"; do [ -d "$$d" ] && [ ! -L "$$d" ] || continue; [ -O "$$d" ] || chown -h root:root "$$d"; '
+              'getfacl -P -p "$$d" 2>/dev/null | grep -qx "user:%s:---" || setfacl -P -m "u:%s:---" "$$d"; done' % (who, who))
     service = ("[Unit]\nDescription=Keep the lane account out of Docker Desktop's copy of the Windows drive\nStartLimitIntervalSec=0\n\n"
                "[Service]\nType=oneshot\nExecStart=/bin/sh -c '%s' sh %s\n\n[Install]\nWantedBy=multi-user.target\n" % (script, " ".join(folders)))
     watch = "".join("PathChanged=%s\n" % p for p in [DOOR_ROOT] + folders)
@@ -432,7 +433,7 @@ def door_guard_texts(folders, who):
 
 
 # removing the entry leaves a mask line behind; with no other named entry on the folder, drop the whole ACL so the folder is as it was before the install
-DOOR_UNDO_ACL = 'setfacl -x "u:$1" "$2"; getfacl -p -c "$2" | grep -qE "^(user|group):[^:]+:" || setfacl -b "$2"'
+DOOR_UNDO_ACL = ('[ -L "$2" ] && exit 0; setfacl -P -x "u:$1" "$2"; getfacl -P -p -c "$2" | grep -qE "^(user|group):[^:]+:" || setfacl -P -b "$2"')
 
 
 def door_guard_step(ctx, folders, cannot_hold):

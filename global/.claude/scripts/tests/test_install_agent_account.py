@@ -1519,8 +1519,11 @@ class DoorGuard(Base):
             text = fh.read()
         self.assertIn("StartLimitIntervalSec=0", text)
         self.assertIn("Type=oneshot", text)
-        self.assertIn('getfacl -p "$$d"', text)   # systemd reads a single $ as a variable: a shell variable is written $$
-        self.assertIn('grep -qx "user:afa-agent:---" || setfacl -m "u:afa-agent:---" "$$d"', text)
+        self.assertIn('getfacl -P -p "$$d"', text)   # systemd reads a single $ as a variable: a shell variable is written $$
+        self.assertIn('grep -qx "user:afa-agent:---" || setfacl -P -m "u:afa-agent:---" "$$d"', text)
+        self.assertIn('[ ! -L "$$d" ]', text)   # a link made by someone else is never followed
+        self.assertIn('chown -h root:root "$$d"', text)   # a folder someone else made is taken over by root first
+        self.assertNotIn("%u", text)   # systemd would expand a specifier
         self.assertLess(text.index("getfacl"), text.index("setfacl"))
         self.assertTrue(text.rstrip().endswith("WantedBy=multi-user.target"))
         self.assertIn(" sh %s\n" % self.door_dir, text)
@@ -1593,11 +1596,11 @@ class DoorGuard(Base):
         text = "\n".join(lines)
         self.assertIn("systemctl disable --now afa-door-guard.path afa-door-guard.service", text)
         self.assertIn("rm -f %s %s" % (self.pth, self.svc), text)
-        self.assertIn("setfacl -x", text)   # the entry comes off, then the whole ACL if no other named entry is left (no stray mask line)
-        self.assertIn("setfacl -b", text)
+        self.assertIn("setfacl -P -x", text)   # the entry comes off, then the whole ACL if no other named entry is left (no stray mask line)
+        self.assertIn("setfacl -P -b", text)
         self.assertIn("afa-agent %s" % self.door_dir, text)
         self.assertLess(text.index("systemctl disable"), text.index("rm -f"))
-        self.assertLess(text.index("rm -f"), text.index("setfacl -x"))
+        self.assertLess(text.index("rm -f"), text.index("setfacl -P -x"))
 
     def test_the_proof_fails_when_the_agent_can_still_open_the_folder(self):
         os.makedirs(self.door_dir)
