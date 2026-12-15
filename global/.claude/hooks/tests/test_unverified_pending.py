@@ -13,6 +13,41 @@ OCT18 = ("Your one step is still the Gail reply in your drafts. "
 NOTES_CALL = GMAIL + 'list_drafts {"query": "subject:\\"MUSE>CC\\""}'
 
 
+DEC15 = ("Your one open step is still Gail's reply: "
+         "[open the draft](https://mail.google.com/mail/u/0/#drafts?compose=r-9000000000000000003)")
+
+
+class GmailLinkTests(unittest.TestCase):
+    """15 Dec: two hub replies handed Jonathan Gail's reply with a Gmail compose link and no Gmail call ran that turn; he had already sent it."""
+
+    def test_the_15_dec_line_with_no_gmail_call_is_flagged(self):
+        self.assertTrue(up.scan(DEC15, []))
+
+    def test_the_15_dec_line_with_only_an_agent_notes_lookup_is_flagged(self):
+        self.assertTrue(up.scan(DEC15, [NOTES_CALL]))
+
+    def test_the_15_dec_line_after_a_real_sent_lookup_is_clear(self):
+        self.assertEqual(up.scan(DEC15, [GMAIL + 'search_threads {"query": "in:sent to:gail"}']), [])
+
+    def test_a_bare_compose_or_drafts_link_is_flagged_without_any_draft_words(self):
+        for line in ["Gail: https://mail.google.com/mail/u/0/?view=cm&fs=1&compose=r-9000000000000000003",
+                     "Next: https://mail.google.com/mail/u/0/#drafts"]:
+            with self.subTest(line=line):
+                self.assertTrue(up.scan(line, []))
+
+    def test_a_link_to_a_sent_message_report_or_an_ordinary_mail_link_is_clear(self):
+        for line in ["Gail's reply went out at 1:25 PM: https://mail.google.com/mail/u/0/#drafts?compose=r-9000000000000000003",
+                     "The thread is at https://mail.google.com/mail/u/0/#inbox/FMfcgzQ"]:
+            with self.subTest(line=line):
+                self.assertEqual(up.scan(line, []), [])
+
+    def test_the_wider_one_open_step_and_still_name_s_reply_phrasings_are_flagged(self):
+        for line in ["Your one open step is still Gail's reply.", "Still Gail's reply, then the card after.",
+                     "Your one remaining step is the Greg email."]:
+            with self.subTest(line=line):
+                self.assertTrue(up.scan(line, []))
+
+
 class CueTests(unittest.TestCase):
     def test_18_oct_line_with_only_an_agent_notes_lookup_is_flagged(self):
         self.assertTrue(up.scan(OCT18, [NOTES_CALL]))

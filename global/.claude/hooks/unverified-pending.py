@@ -19,8 +19,11 @@ SEND_ASK = re.compile(r"(^\s*(?:[-*]|\d+\.)?\s*(?:\*\*)?\s*Send\b.{0,80}\b(?:ema
 # Gail reply in your drafts" (18 Oct). These phrasings count as handing him a draft.
 DRAFT_POINT = re.compile(
     r"\b(?:in|from) (?:your|the) drafts\b|\bin drafts\b|\bwaiting in (?:your )?(?:drafts|gmail)\b|"
-    r"\byour one (?:step|thing|move)\b[^.\n]{0,60}\b(?:reply|draft|email|note)\b|"
-    r"\bread it,? then send it\b|\bstill the\b[^.\n]{0,40}\b(?:reply|draft|email)\b", re.I)
+    r"\byour one (?:(?:open|remaining|last|only) )?(?:step|thing|move)\b[^.\n]{0,60}\b(?:reply|draft|email|note)\b|"
+    r"\bread it,? then send it\b|\bstill (?:the|\w+['\u2019]s)\b[^.\n]{0,40}\b(?:reply|draft|email)\b", re.I)
+# A Gmail compose or drafts link is a draft handed to him even when the words never say "draft" (15 Dec: "Your one open step is still Gail's
+# reply" with a compose link, twice, after he had already sent it).
+GMAIL_LINK = re.compile(r"mail\.google\.com/[^\s)>\]\"']*(?:[?&#]compose=|#drafts\b|\bcompose=)", re.I)
 # A line that only reports a draft went out. "not sent" / "unsent" / "never sent" are not reports.
 NEGATED_SENT = re.compile(r"\b(?:not|never|isn't|wasn't|hasn't been|yet to be|un)\s?sent\b", re.I)
 SENT_REPORT = re.compile(r"\b(?:went out|was sent|were sent|is sent|are sent|has been sent|have been sent|"
@@ -104,7 +107,7 @@ def scan(last, calls):
     for ln in last.split("\n"):
         plain = NEGATED_SENT.sub(" ", ln)
         reports_sent = bool(SENT_REPORT.search(plain))
-        pointed = DRAFT_POINT.search(ln) and not reports_sent
+        pointed = (DRAFT_POINT.search(ln) or GMAIL_LINK.search(ln)) and not reports_sent
         if ((DRAFT_ID.search(ln) and SEND_CUE.search(ln)) or SEND_ASK.search(ln) or pointed) \
                 and not AGENT_NOTE.search(ln) and not gmail_checked:
             out.append("draft: " + ln.strip()[:120])
@@ -129,6 +132,8 @@ def self_test():
         ("18oct-notes-lookup-only", "fire", "Your one step is still the Gail reply in your drafts. After that, the next card.",
          ['mcp__claude_ai_Gmail__list_drafts {"query": "subject:\\"MUSE>CC\\""}']),
         ("18oct-real-lookup", "quiet", "Your one step is still the Gail reply in your drafts.", ['mcp__claude_ai_Gmail__search_threads {"query": "in:sent"}']),
+        ("15dec-open-step-compose-link", "fire", "Your one open step is still Gail's reply: https://mail.google.com/mail/u/0/#drafts?compose=r-9000000000000000003", []),
+        ("15dec-compose-link-checked", "quiet", "Your one open step is still Gail's reply: https://mail.google.com/mail/u/0/#drafts?compose=r-9000000000000000003", ['mcp__claude_ai_Gmail__search_threads {"query": "in:sent"}']),
         ("sent-went-out", "quiet", "Gail's reply went out at 1:25 PM.", []),
         ("hatch-note-id", "quiet", "Hatch's note r-9000000000000000002 is in your drafts, nothing for you to do.", []),
         ("narration", "quiet", "#436 merged as 1f54eec; the keep-alive run succeeded.", []),
