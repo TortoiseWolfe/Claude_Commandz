@@ -1586,7 +1586,7 @@ def card_states(boards, meta, dues, inbox_text, lane_status, lanes_dir, now_ts, 
                 what = {"jonathan": "Jonathan", "window": f"window ({detail or 'date not given'})"}.get(kind, "a blocker named on the lane's line 1")
                 out.append(("waits", _eastern_day(t), f"waits    {head} waits on {what} (lane {name}, report {_short_day(_eastern_day(t))}){flag}"))
             elif dated_next:
-                out.append(("waits", info.get("changed") or "", f'waits    {head} next step is dated: "{plain_title(nxt, 70)}"{flag}'))
+                out.append(("waits", info.get("changed") or "", f"waits    {head} has a dated Next line on the card{flag}"))
             elif named_wait:
                 day, who, _, _ = named_wait[-1]
                 out.append(("waits", day, f"waits    {head} waits on {who.capitalize()} since {_short_day(day)}{flag}"))

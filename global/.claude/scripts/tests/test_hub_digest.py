@@ -2137,7 +2137,8 @@ class DigestFixesTests(unittest.TestCase):
     def test_item2_a_dated_next_line_makes_a_waiting_stack_card_wait_and_a_past_one_does_not(self):
         got = self.waiting_card("", nxt="send the quote to Greg by Fri 18 Dec")
         self.assertEqual(got[0], "waits")
-        self.assertIn('next step is dated: "send the quote to Greg by Fri 18 Dec"', got[2])
+        self.assertIn("has a dated Next line on the card", got[2])
+        self.assertNotIn("Greg", got[2])   # member text from the card never reaches the page
         self.assertEqual(self.waiting_card("", nxt="send the quote by 30 Nov")[0], "stalled")
         self.assertEqual(self.waiting_card("", nxt="send the quote when Greg answers")[0], "stalled")   # no date, no cover
 
