@@ -36,6 +36,7 @@ class FakeSystem:
         self.home_pairs = []   # (uid, gid) of files under the owner's home, outside the lanes folder
         self.walk_rc = 0       # the exit code of that walk (124: it timed out)
         self.carrying = []     # files under the owner's home that already carry the agent's user or group number
+        self.carry_rc = 0      # the exit code of that walk (124: it ran out of time)
         self.own = {}  # path -> (owner, mode) of a folder `install -d` made
         self.agent_can = {}  # (verb, path) -> bool, what the "kernel" tells the agent
         self.fail = None     # a command prefix that returns 1
@@ -85,7 +86,7 @@ class FakeSystem:
         if c == "timeout" and argv[2] == "sh":   # the walk of the owner's home for every owner and group number in use: "uid gid" lines, no repeats
             return self.walk_rc, "".join("%d %d\n" % pair for pair in self.home_pairs)
         if c == "timeout" and argv[2] == "find":   # the walk for files that already carry the agent's numbers
-            return 0, "\0".join(self.carrying) + ("\0" if self.carrying else "")
+            return self.carry_rc, "\0".join(self.carrying) + ("\0" if self.carrying else "")
         if c == "timeout" and argv[2] == "getfacl":   # the bounded scan of the owner's ~/repos: the same answer as the bare getfacl
             return self(argv[2:], data)
         if c == "timeout" or (c == "runuser" and "timeout" in argv[:6] and "podman" in argv):   # podman_problem's throwaway-home look; never a change
@@ -1078,6 +1079,32 @@ class NumbersNoFileUses(Base):
         rc, lines = self.main()
         self.assertNotIn("already carry", "\n".join(lines))
         self.assertEqual(len([c for c in self.sys.log if c[0] == "timeout" and c[2] == "find"]), 1)
+
+    def existing_agent(self):
+        self.sys.users["afa-agent"] = self.agent_home
+        self.sys.groups["afa-work"] = ["afa-agent"]
+        self.sys.uids["afa-agent"], self.sys.gids["afa-work"] = 1001, 1002
+
+    def test_a_walk_cut_short_after_finding_files_says_at_least_and_not_a_flat_count(self):
+        self.existing_agent()
+        self.sys.carrying, self.sys.carry_rc = [os.path.join(self.home, "a"), os.path.join(self.home, "b")], 124
+        rc, lines = self.main()
+        self.assertEqual(rc, 1)
+        self.assertIn("at least 2 file(s) under", "\n".join(lines))
+
+    def test_a_walk_cut_short_that_found_nothing_is_a_problem_naming_the_option(self):
+        self.existing_agent()
+        self.sys.carry_rc = 124
+        rc, lines = self.main(euid=1000)
+        self.assertEqual(rc, 1)
+        self.assertIn("--scan-seconds N", "\n".join(lines))
+        self.assertIn("in 10 seconds", "\n".join(lines))
+
+    def test_scan_seconds_sets_the_time_both_walks_get(self):
+        self.existing_agent()
+        self.main("--scan-seconds", "300")
+        walks = [c for c in self.sys.log if c[0] == "timeout" and c[2] in ("find", "sh")]
+        self.assertTrue(walks and all(c[1] == "300" for c in walks), walks)
 
     def test_the_fix_never_names_the_lanes_folder_as_something_to_change(self):
         self.sys.users["afa-agent"] = self.agent_home
