@@ -143,6 +143,61 @@ class Section(Lanes):
         self.assertEqual(sorted(r["name"] for r in self.rows()), looped)
 
 
+class Dropped(Lanes):
+    """Hub job 5 (14 Dec 2026): a lane whose window closed while report line 1 is not DONE and names no holder is a dropped job."""
+
+    def drops(self, open_names=()):
+        return bl.dropped_rows(self.lanes, NOW.timestamp(), is_open=lambda n: n in open_names, over={})
+
+    def test_a_closed_lane_with_an_unfinished_line_1_is_dropped(self):
+        self.lane("2026-12-13-half", "WORKING 2:00 PM | building the thing", repo="r")
+        self.lane("2026-12-13-failed", "FAILED: the engine ran out", repo="r")
+        self.lane("2026-12-13-empty", "", repo="r")
+        self.assertEqual(sorted(r["name"] for r in self.drops()), ["empty", "failed", "half"])
+
+    def test_a_line_1_that_names_a_holder_or_an_end_is_not_dropped(self):
+        for i, line in enumerate(("DONE 3 items", "QUEUE EMPTY", "BLOCKED | Takes it: Jonathan", "PARKED until 20 Dec: waiting",
+                                  "STEP-FOR-JONATHAN https://x.test", "QUESTION which one")):
+            self.lane("2026-12-13-l%d" % i, line, repo="r")
+        self.assertEqual(self.drops(), [])
+
+    def test_an_open_window_is_not_dropped(self):
+        self.lane("2026-12-13-live", "WORKING 2:00 PM", repo="r")
+        self.assertEqual(self.drops(open_names=("live",)), [])
+
+    def test_a_lane_not_started_by_lane_sh_or_older_than_two_weeks_is_left_out(self):
+        self.lane("2026-12-13-noindex", "WORKING")   # no index row
+        self.lane("2026-11-20-old", "WORKING", age_hours=24 * 20, repo="r")
+        self.assertEqual(self.drops(), [])
+
+    def test_only_the_newest_folder_of_a_name_counts(self):
+        self.lane("2026-12-10-again", "WORKING", repo="r")
+        self.lane("2026-12-12-again", "DONE 1 item", repo="r")
+        self.assertEqual(self.drops(), [])
+
+    def test_a_lane_the_board_marked_ended_is_left_out(self):
+        rep = self.lane("2026-12-13-ended", "WORKING", repo="r")
+        over = {"ended": {"ended": True, "as_of": rep.stat().st_mtime}}
+        self.assertEqual(bl.dropped_rows(self.lanes, NOW.timestamp(), is_open=lambda n: False, over=over), [])
+
+    def test_the_lines_count_first_cap_the_list_and_say_how_many_more(self):
+        for i in range(5):
+            self.lane("2026-12-13-d%d" % i, "WORKING", age_hours=5 + i, repo="r")
+        lines = bl.dropped_lines(self.drops(), shown=3)
+        self.assertTrue(lines[0].startswith("Dropped lanes (window closed, report line 1 not DONE or held by anyone): 5"))
+        self.assertEqual(len(lines), 1 + 3 + 1)
+        self.assertEqual(lines[-1], "- and 2 more (blocked_lanes.py dropped)")
+        self.assertEqual(bl.dropped_lines([]), [])
+
+    def test_the_section_appends_the_dropped_lines_after_the_blocked_ones(self):
+        self.lane("2026-12-13-b", "BLOCKED | Takes it: Jonathan", repo="r")
+        self.lane("2026-12-13-half", "WORKING", repo="r")
+        lines = bl.blocked_section(self.lanes, NOW.timestamp(), is_open=lambda n: False)
+        self.assertTrue(lines[0].startswith("Blocked lanes: 1"))
+        self.assertTrue(any(l.startswith("Dropped lanes") for l in lines))
+        self.assertTrue(lines[-1].startswith("- half"))
+
+
 class Parked(unittest.TestCase):
     def due(self, line1, now=NOW):
         return bl.parked_due(line1, now)
