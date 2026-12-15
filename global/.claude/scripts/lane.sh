@@ -194,6 +194,9 @@
 # opt-in (Esc).
 set -euo pipefail
 SESSION=lanes
+# What a dialog on a lane's screen looks like, for --send, --recycle and lane_screen_state: Claude Code's own dialogs and the
+# Blast Radius "Run it?" dialog (issue 129: --send typed into it and the hub's words were recorded as Jonathan's refusal).
+LANE_DIALOG_RE='Enter to select|Do you want to proceed|Esc to cancel|Blast Radius stopped a command|Hold, ask me again'
 # When Codex is back comes from the one engine-blocks file (engine_blocks.py, next to this script; the dispatcher writes it, AFA_ENGINE_BLOCKS
 # moves it). The phrase is "until Codex returns on <date>" while Codex is blocked and empty when it is not.
 codex_back_phrase() {
@@ -2108,7 +2111,7 @@ PY
   # A permission dialog on the lane's screen would take these keystrokes as its answer (a digit picks an option, Enter accepts the default),
   # and a lane that is mid-turn can raise one at any moment. So look before typing and again before every Enter; tmux has no atomic
   # "type if no dialog", so this narrows the race to the gap between one look and the keys that follow it (a security review of c0baa36).
-  dialog_up() { tmux capture-pane -p -t "$target" 2>/dev/null | tail -15 | command grep -qE 'Enter to select|Do you want to proceed|Esc to cancel'; }
+  dialog_up() { tmux capture-pane -p -t "$target" 2>/dev/null | tail -15 | command grep -qE "$LANE_DIALOG_RE"; }
   if dialog_up; then echo "sent to $name: NOT SENT (a dialog is on its screen; typing would answer it)"; return 1; fi
   # LANE_SEND_PANE_RE: for a local command (/model) that never reaches the transcript. Delivered means a line matching the regex is on the
   # pane that was not there before the Enter (22 Oct: "Set model to Sonnet 5.5 and saved as your default for new sessions").
@@ -2519,14 +2522,14 @@ if [ "$mode" = recycle ]; then
   lane_idle() {  # no spinner and no dialog in the lane's pane
     local pane; pane="$(tmux capture-pane -p -t "$SESSION:$name" 2>/dev/null)" || return 1
     pane_spinner "$pane" && return 1
-    printf '%s\n' "$pane" | tail -15 | command grep -qE 'Enter to select|Do you want to proceed|Esc to cancel' && return 1
+    printf '%s\n' "$pane" | tail -15 | command grep -qE "$LANE_DIALOG_RE" && return 1
     return 0
   }
   wait_no_dialog() {  # <secs>: no dialog on screen (looked at least once); a working lane is fine, the request queues into its turn
     local end=$(( $(date +%s) + $1 )) pane
     while :; do
       pane="$(tmux capture-pane -p -t "$SESSION:$name" 2>/dev/null)" || return 1
-      printf '%s\n' "$pane" | tail -15 | command grep -qE 'Enter to select|Do you want to proceed|Esc to cancel' || return 0
+      printf '%s\n' "$pane" | tail -15 | command grep -qE "$LANE_DIALOG_RE" || return 0
       [ "$(date +%s)" -lt "$end" ] || return 1
       sleep 2
     done
@@ -2986,7 +2989,7 @@ proc_claude_version() {  # <pid>: the version its binary is, "" when the layout 
 }
 lane_screen_state() {  # <name>: idle, working or dialog
   local pane; pane="$(tmux capture-pane -p -t "$SESSION:$1" 2>/dev/null)" || { echo unknown; return; }
-  if printf '%s\n' "$pane" | tail -15 | command grep -qE 'Enter to select|Do you want to proceed|Esc to cancel'; then echo dialog
+  if printf '%s\n' "$pane" | tail -15 | command grep -qE "$LANE_DIALOG_RE"; then echo dialog
   elif pane_spinner "$pane"; then echo working
   else echo idle; fi
 }
