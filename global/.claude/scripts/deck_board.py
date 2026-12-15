@@ -95,6 +95,19 @@ def punch_steps(description):
     return steps if found else []
 
 
+NEXT_LINE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*|__)?Next(?:\s+step)?(?:\s*:\s*(?:\*\*|__)?|(?:\*\*|__)\s*:)\s*(.+?)\s*$", re.I)
+
+
+def next_line(description):
+    """The text of the first 'Next: ...' line of a card description (also '**Next:** ...' and '- Next: ...'), cut to 200 characters, else ''.
+    Lanes keep a card's plan there, with its date; the hub digest reads it to tell a card that waits on a date from one that stalled."""
+    for line in (description or "").splitlines():
+        m = NEXT_LINE.match(line)
+        if m:
+            return " ".join(m.group(1).replace("**", "").replace("__", "").split())[:200]
+    return ""
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", required=True)
@@ -134,6 +147,9 @@ def main(argv=None):
                         print(f"    punch: [{'x' if done else ' '}] {step_owner}: {text}")
                 else:
                     print("    punch: none")
+                nxt = next_line(description)
+                if nxt:
+                    print(f"    next: {nxt}")
             elif desc:
                 print(f"    {desc}")
     return 0
