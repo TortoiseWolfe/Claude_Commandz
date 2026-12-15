@@ -128,6 +128,11 @@ quota_lines() {  # <log file>: the matching Error lines, colour codes removed
 quota_hit() {  # <log file>
   quota_lines "$1" | grep -q .
 }
+# Issue 73: OpenCode on Gemini drops the thought signature of a tool call and Gemini then refuses the next request with an "Error:" line naming
+# thought_signature. Retrying the same model repeats it, so the lane goes on to the next provider at once (no stamp: it is not a quota).
+sig_hit() {  # <log file>
+  sed -E 's/\x1b\[[0-9;]*m//g' -- "$1" | grep -E '^Error: ' | grep -qi 'thought_signature'
+}
 
 # What kind of refusal is it? Prints "day" (give up on this provider for today), or "wait <seconds>" (a per-minute limit that said when to retry),
 # or "none" (a refusal that names neither: treated like a daily one for this run, but not stamped).
@@ -193,11 +198,18 @@ for m in "${models[@]}"; do
     while kill -0 "$pid" 2>/dev/null; do
       sleep "${OPENCODE_LANE_POLL:-10}"
       if quota_hit "$log"; then hit=1; kill "$pid" 2>/dev/null; break; fi
+      if sig_hit "$log"; then hit=2; kill "$pid" 2>/dev/null; break; fi
     done
     wait "$pid" 2>/dev/null; last=$?
     scrub_known "$log"  # the run is over: what it printed is cleaned before it is copied into the lane's out.log
     cat -- "$log"
     if [ "$hit" = 0 ] && quota_hit "$log"; then hit=1; fi
+    if [ "$hit" = 0 ] && sig_hit "$log"; then hit=2; fi
+    if [ "$hit" = 2 ]; then
+      echo "opencode: $m failed on a tool call's thought_signature (issue 73); trying the next provider"
+      last=75
+      break
+    fi
     if [ "$hit" != 1 ]; then
       [ "$last" = 0 ] || fail_report "$last" "the run ended on $m without writing a report"
       exit "$last"
