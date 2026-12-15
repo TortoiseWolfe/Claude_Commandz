@@ -195,7 +195,8 @@ class StartWake(unittest.TestCase):
         with TemporaryDirectory() as folder:
             state = Path(folder) / "filler.json"
             line = li.start_wake(self.block(), state, NOW, built_at=NOW)
-            self.assertTrue(line.startswith("filler: 4 lane slot(s) free (1 of 5 working) and 2 ready job(s) have no lane: P0 harmonic-egg #1 fixture outage; P2"))
+            self.assertTrue(line.startswith("filler: 4 lane slot(s) free (1 of 5 working) and 2 ready job(s) have no lane: P0 harmonic-egg x1, P2 harmonic-egg x1."))
+            self.assertNotIn("fixture outage", line)   # a title is outside text: counts only
             self.assertIsNone(li.start_wake(self.block(), state, NOW + 7200, built_at=NOW + 7200))   # the same list is named once
 
     def test_a_changed_list_waits_for_the_gap(self):
@@ -204,7 +205,7 @@ class StartWake(unittest.TestCase):
             li.start_wake(self.block(), state, NOW, built_at=NOW)
             other = self.block(issues=[issue(3, title="a different fixture job")])
             self.assertIsNone(li.start_wake(other, state, NOW + 600, built_at=NOW + 600))             # 10 minutes: too soon
-            self.assertIn("#3 a different fixture job", li.start_wake(other, state, NOW + 1900, built_at=NOW + 1900))
+            self.assertIn("1 ready job(s) have no lane: P2 harmonic-egg x1", li.start_wake(other, state, NOW + 1900, built_at=NOW + 1900))
 
     def test_no_free_slot_no_ready_job_or_a_stale_board_say_nothing(self):
         with TemporaryDirectory() as folder:

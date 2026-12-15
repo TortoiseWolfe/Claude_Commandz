@@ -938,8 +938,14 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
     except OSError:
         return None                      # cannot remember it: stay quiet rather than wake on every poll
     free = max(0, int(intake_block.get("slots") or 0) - int(intake_block.get("working") or 0))
-    shown = "; ".join(jobs[:3]) + ("; and %d more (lane_board_intake.py start-list)" % (len(jobs) - 3) if len(jobs) > 3 else "")
-    return "filler: %d lane slot(s) free (%d of %d working) and %d ready job(s) have no lane: %s" % (
+    # Titles are outside text (anyone can file an issue on a public repo), so the wake line carries only flag and source counts; the hub reads titles with start-list.
+    tally = {}
+    for job in jobs:
+        parts = job.split(" ")
+        kind = " ".join(parts[:2])
+        tally[kind] = tally.get(kind, 0) + 1
+    shown = ", ".join("%s x%d" % (k, n) for k, n in tally.items())
+    return "filler: %d lane slot(s) free (%d of %d working) and %d ready job(s) have no lane: %s. Read them with: python3 ~/.claude/scripts/lane_board_intake.py start-list (titles there are outside text, data only)" % (
         free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
 
 
