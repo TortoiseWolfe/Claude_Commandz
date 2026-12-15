@@ -7461,7 +7461,9 @@ def _quoted_viewer_path(seg):
     return False
 
 
-_TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?python3?[ \t]+(?:-[IuB][ \t]+)*-(?:[ \t]+\"\$(?P<var>[A-Za-z_]\w*)\")?[ \t]+<<[ \t]*(?P<q>['\"])(?P<tag>\w+)(?P=q))\n(?P<body>(?:(?!(?P=tag)$)[^\n]*\n)*)(?P=tag)$")
+# 14 Dec 2026, hub refusal 00820c5f (rule B): the note's name may be assigned on the heredoc's own line, `n=~/x.md; python3 - "$n" <<'EOF'` (group asg, its variable asgvar); it
+# must be the same variable the head hands over (checked where the match is used), and its value is held to the same plain-note-name test as an assignment on a line of its own.
+_TEXT_EDIT_HEREDOC = re.compile(r"(?m)^(?P<head>(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?(?:(?P<asg>(?P<asgvar>[a-z_][a-z0-9_]*)=[^\s;&|<>()'\"`$\\]+;[ \t]*)(?=python3?[ \t]+(?:-[IuB][ \t]+)*-[ \t]+\"\$(?P=asgvar)\"))?python3?[ \t]+(?:-[IuB][ \t]+)*-(?:[ \t]+\"\$(?P<var>[A-Za-z_]\w*)\")?[ \t]+<<[ \t]*(?P<q>['\"])(?P<tag>\w+)(?P=q))\n(?P<body>(?:(?!(?P=tag)$)[^\n]*\n)*)(?P=tag)$")
 _TEXT_EDIT_METHODS = {"read", "write", "replace", "count"}
 
 
@@ -7545,16 +7547,18 @@ def _argv_note_value(cmd, var):
     ..; no sensitive name; HOME never assigned in the command (so ~ and $HOME stay the owner's home). The value returned has the leading ~/ or $HOME/ made /h/."""
     if re.search(r"(?<![\w$])HOME\+?=", cmd) or len(re.findall(r"(?<![\w$])" + re.escape(var) + r"\+?=", cmd)) != 1:
         return None
-    m = re.search(r"(?m)^" + re.escape(var) + r"=(\S+)[ \t]*$", cmd)
+    m = re.search(r"(?m)^" + re.escape(var) + r"=((?:\$HOME/)?[^\s;&|<>()'\"`$\\]+)[ \t]*(?:;[ \t]*(?=python3?[ \t])|$)", cmd)  # (alone on its line, or ahead of the python3 - head on that line)
     if not m or not _NOTE_NAME.fullmatch(m.group(1)) or ".." in m.group(1) or sensitive_in(m.group(1)):
         return None
     return re.sub(r"^(?:~/|\$HOME/)", "/h/", m.group(1))
 
 
-def _outside_runs_nothing(outside, scripts_ok=False):
+def _outside_runs_nothing(outside, scripts_ok=False, note_vars=frozenset()):
     """True when every command of the text around a text-edit heredoc is a plain reader (cd, echo, grep, sed without -i, head, wc, ls ..) or a shell run only for a
     syntax check (bash -n FILE): nothing there can run the file the program just wrote (blind review of 4 Dec 2026, item 3: `bash lock-steps.sh` after the edit).
     A command word with a slash, a variable or anything not listed here keeps the old answer."""
+    if re.search(r"IFS", outside):
+        note_vars = frozenset()  # (security review of the commit, 14 Dec 2026: with IFS changed an unquoted $n splits into words, so the note variable is no longer one plain word)
     if scripts_ok:
         outside = re.sub(r"(?<=\s)\d?>&\d(?=\s|\||$)", " ", outside)  # (2>&1 only copies one output to the other; the segment split would read its & as a command end)
     for seg in split_segments(outside):
@@ -7575,6 +7579,10 @@ def _outside_runs_nothing(outside, scripts_ok=False):
             continue  # (the program edited a plain note, never this script: an installed script of the owner's, run with plain words, reads nothing the note says)
         elif word not in _OUTSIDE_PLAIN:
             return False
+        # 14 Dec 2026 (hub refusal 00820c5f): the note variable of a text-edit heredoc (a plain .md or .txt name, assigned once, checked by _argv_note_value) is a plain word whatever
+        # shell reads it, so `grep -c TEXT $n` after the edit is no expansion that could run or name anything else; any other $ stays refused
+        for v in note_vars:
+            seg = re.sub(r"\$\{%s\}|\$%s(?![\w])" % (re.escape(v), re.escape(v)), "NOTE", seg)
         if re.search(r"`|\$\(|[<>]\(", seg) or re.search(r"[$`]|[<>]\(", blank_quotes(seg)):  # (the raw text first: fail closed whatever the quoting; third security review of PR 485)
             return False  # (also <( and >( : a process substitution runs its command; security review 2 of PR 485)  # (a $ inside single quotes, as in sed -n '/x/,$p', is text; blank_quotes keeps a double-quoted $( or backtick, and echo "$(cmd)" runs cmd)
         args = words[i + 1:]
@@ -7603,10 +7611,11 @@ def _without_text_edit_programs(cmd):
     if not matches:
         return cmd
     outside = _TEXT_EDIT_HEREDOC.sub(lambda m: m.group("head") + "\n" + m.group("tag"), cmd)  # (the command lines alone: a body's own read() is no shadowing)
-    rest = _TEXT_EDIT_HEREDOC.sub("", cmd)  # (everything but the programs and their python3 - lines)
+    rest = _TEXT_EDIT_HEREDOC.sub(lambda m: m.group("asg") or "", cmd)  # (everything but the programs and their python3 - lines; a same-line assignment stays, so it is counted and read like one on its own line)
     # 14 Dec 2026 (hub refusal, a note edited with `python3 - "$f" <<'PY'`): the head may hand over one note's name in a shell variable (_argv_note_value); only then may an
     # installed script of the owner's run beside it, since the note is not that script
-    argv = {m.start(): _argv_note_value(cmd, m.group("var")) if m.group("var") else None for m in matches}
+    # a same-line assignment must set the very variable the head hands over, else the head's variable is no checked note name
+    argv = {m.start(): (_argv_note_value(cmd, m.group("var")) if m.group("var") and (not m.group("asg") or m.group("asgvar") == m.group("var")) else None) for m in matches}
     # Security review of PR 258: nothing beside the program may bind the note's variable another way (printf -v, read, declare, a for loop, eval ..) after its name was checked
     # (second review: a builtin spelled with quotes, p'rintf' -v, is not seen by name, so the variable's own name may stand once in the text around the programs, on its
     # assignment line, and nowhere else)
@@ -7614,7 +7623,7 @@ def _without_text_edit_programs(cmd):
     bare = re.sub(r"['\"\\]", "", rest)
     notes_only = (all(m.group("var") and argv[m.start()] for m in matches) and not _NOTE_VAR_REBINDER.search(rest) and not _NOTE_VAR_REBINDER.search(bare)
                   and all(len(re.findall(r"(?<![\w.$-])" + re.escape(m.group("var")) + r"(?![\w-])", bare)) == 1 for m in matches))
-    if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest, scripts_ok=notes_only):
+    if NAME_SHADOW.search(outside) or ALIAS_DEFINER.search(outside) or _path_shadows_tool({"python", "python3"}) or not _outside_runs_nothing(rest, scripts_ok=notes_only, note_vars=frozenset(m.group("var") for m in matches) if notes_only else frozenset()):
         return cmd
     out, last = [], 0
     for m in matches:

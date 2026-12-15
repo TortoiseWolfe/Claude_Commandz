@@ -9109,5 +9109,72 @@ class RuleGPythonProgramIsNoArithmetic(_TempHome):
                 self.assertIsNotNone(r, "should refuse " + cmd)
 
 
+class RuleBNoteEditWithTheNameOnTheHeredocLine(Base):
+    """14 Dec 2026, hub refusal 00820c5f (rule B, the tower hub's hand-off note): `n=~/.claude/state/NOTE.md; python3 - "$n" <<'EOF'` edited the note with a text-edit program
+    (open, replace, write) whose replacement text named ~/.claude/settings.json, then `grep -c 'TEXT' $n` checked it. The edit program was skipped only when the note's name was
+    assigned on a line of its own, and the later $n kept the old strict answer, so the sentence in the program was read as a print of the settings file. A program that only
+    stores text names no file it reads; a read of the file itself, or a note variable that could name it, is still refused. Made-up note and sentence only."""
+
+    NOTE = "~/.claude/state/made-up-note-0101.md"
+
+    def setUp(self):
+        # the exemption asks whether python3 could be shadowed on PATH, so a runner's own PATH (CI adds tool folders) must not decide these tests: pin it as RuleBNoteHandedToTextEdit does
+        patcher = mock.patch.dict(os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    SENTENCE ="3. STEP HANDED (this tab): `! gh repo delete x/y --yes`; the deny is in ~/.claude/settings.json, so the refusal goes to him. Bundle proven"
+    PROG = ("import sys\np=sys.argv[1]; s=open(p).read()\ns=s.replace(\"3. ANSWERED\",\"%s\",1)\nopen(p,\"w\").write(s)\n" % SENTENCE)
+
+    def case(self, head=None, tail="", prog=None):
+        head = head if head is not None else "n=%s; python3 - \"$n\" <<'EOF'" % self.NOTE
+        return head + "\n" + (prog if prog is not None else self.PROG) + "EOF\n" + tail
+
+    def test_the_hub_shape_with_the_name_on_the_heredoc_line_is_allowed(self):
+        self.allowed(self.case())
+
+    def test_the_check_after_the_edit_with_the_note_variable_is_allowed(self):
+        self.allowed(self.case(tail="grep -c 'STEP HANDED (this tab' $n"))
+        self.allowed(self.case(tail="grep -c 'STEP HANDED' \"$n\""))
+
+    def test_the_own_line_assignment_is_still_allowed(self):
+        self.allowed("n=%s\npython3 - \"$n\" <<'EOF'\n%sEOF\ngrep -c 'STEP HANDED' $n" % (self.NOTE, self.PROG))
+
+    def test_a_changed_word_splitter_withdraws_the_note_variable_exemption(self):
+        # security review of the commit (14 Dec 2026): with IFS set, an unquoted $n splits into several words, so it is no longer one plain note name
+        self.blocked(self.case(tail="IFS=/; grep -c 'STEP HANDED' $n"), "B")
+        self.blocked(self.case(tail="IFS=. grep -c 'STEP HANDED' $n"), "B")
+        self.blocked("IFS=/\n" + self.case(tail="grep -c 'STEP HANDED' $n"), "B")
+
+    def test_a_program_that_prints_the_file_is_still_refused(self):
+        prog = "import sys\np=sys.argv[1]\ns='see ~/.claude/settings.json for the deny'\nprint(open(p).read())\n"
+        self.blocked(self.case(prog=prog), "B")
+
+    def test_a_note_variable_that_names_the_settings_file_is_still_refused(self):
+        self.blocked(self.case(head="n=~/.claude/settings.json; python3 - \"$n\" <<'EOF'"), "B")
+
+    def test_a_note_variable_set_again_after_the_program_is_still_refused(self):
+        self.blocked(self.case(tail="n=~/.claude/settings.json; grep -c x $n"), "B")
+
+    def test_another_variable_after_the_edit_is_still_refused(self):
+        self.blocked(self.case(tail="grep -c 'STEP HANDED' $other"), "B")
+
+    def test_a_command_that_could_run_the_note_after_the_edit_is_still_refused(self):
+        self.blocked(self.case(tail="bash $n"), "B")
+        self.blocked(self.case(tail="cat $n; head -3 ~/.claude/settings.json"), "B")
+
+    def test_the_variable_on_the_line_must_be_the_one_the_program_is_handed(self):
+        self.blocked(self.case(head="m=%s; python3 - \"$n\" <<'EOF'" % self.NOTE), "B")
+
+    def test_an_upper_case_variable_on_the_line_is_not_read_as_a_note_name(self):
+        self.blocked(self.case(head="PATH=%s; python3 - \"$PATH\" <<'EOF'" % self.NOTE), "B")
+
+    def test_an_opening_of_the_settings_file_is_still_refused(self):
+        prog = "p='/home/x/.claude/settings.json'\nopen(p).read()\n"
+        self.blocked(self.case(prog=prog), "B")
+        self.blocked("cat ~/.claude/settings.json", "B")
+
+
 if __name__ == "__main__":
     unittest.main()
