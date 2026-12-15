@@ -71,4 +71,13 @@ sleep 10
 grep -q "custom log test" "$custom_log" || fail "custom log doesn't contain output"
 ok "custom log path works"
 
+# Test 6 (issue 270): piping the script into another command returns at once; the detached child must not hold the pipe open
+target5=$(date -d "+25 seconds" "+%Y-%m-%d %H:%M:%S")
+t0=$(date +%s)
+timeout 10 bash -c '"$0" test-timer4 "$1" -- touch "$2" | cat >/dev/null' "$SCRIPT" "$target5" "$TMP/timer4.txt" || fail "piping lane_timer.sh into another command hung until the timer fired"
+[ $(( $(date +%s) - t0 )) -lt 10 ] || fail "piped lane_timer.sh took too long"
+"$SCRIPT" --list | grep -q "test-timer4: running" || fail "the timer did not keep running after the pipe closed"
+ok "lane_timer.sh | cat returns at once and the timer keeps running"
+"$SCRIPT" --cancel test-timer4 >/dev/null
+
 echo "All tests passed"
