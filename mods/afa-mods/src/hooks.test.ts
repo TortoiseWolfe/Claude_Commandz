@@ -29,7 +29,9 @@ const setup = (on: any, vars: Record<string, string> = {}) => {
   mock.clock(on, { now: NOW })
   on('session.start', ($: any, e: any) => ({ cwd: e.cwd }))
   on('session.measure', ($: any, e: any) => ({ changed: e.changed }))
-  on('ui.render', ($: any, e: any) => h($.ui.resolve(e).Text, {}, 'ENGINE'))
+  // Scoped to the mod: the stub answers the mod's next(e) only. Unscoped, the harness draws it as a second band beside the mod's own, and the
+  // exact-text checks below read the mod's text plus "ENGINE".
+  on('ui.render', { plugin: 'afa-mods' }, ($: any, e: any) => h($.ui.resolve(e).Text, {}, 'ENGINE'))
   on('fs.exists', ($: any, e: any) => ({ value: e.path in FILES }))
   on('fs.read', ($: any, e: any) => {
     READS.push(e.path)
