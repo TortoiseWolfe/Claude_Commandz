@@ -50,5 +50,39 @@ if ! grep -q 'Traceback' "$TMP/dl-out3"; then echo "ok   a broken check's output
 ( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" HUB_DIGEST_PY="$TMP/not-there.py" LANE_WATCH_POLL=1 timeout 5 bash "$SCRIPT" --max-min 5 rl > "$TMP/dl-out4" 2>&1 ) || true
 if ! grep -q '^deadline' "$TMP/dl-out4"; then echo "ok   a missing digest script is skipped"; else echo "FAIL missing digest: $(cat "$TMP/dl-out4")"; failures=$((failures + 1)); fi
 
+# Issue 318: the REAL digest check, fixed clock, one row due in 44 minutes whose owner carries NX-01's tag and whose next step names Jonathan. The tower
+# (NCC-74656) is told of the tier once, as owned elsewhere, and never "NEEDS JONATHAN NOW"; NX-01, which holds the row, is told "NEEDS JONATHAN NOW".
+real_digest="$TMP/real-digest-wrapper.py"
+cat > "$real_digest" <<'PY'
+import os, runpy, sys
+here = os.environ["DIGEST_DIR"]
+sys.path.insert(0, here)
+import deadlines as dl
+work = os.environ["DIGEST_WORK"]
+row = dict(id="hack", due="2026-11-30T13:29-05:00", name="Thing hack", kind="client", owner="he-mail (NX-01)",
+           next_step="Jonathan sends it", source="test", state="open", check_by="")
+open(os.path.join(work, "deadlines.tsv"), "w").write("\t".join(dl.COLUMNS) + "\n" + "\t".join(row.get(c, "") for c in dl.COLUMNS) + "\n")
+for name in ("inbox.md", "lanes.txt"):
+    open(os.path.join(work, name), "a").close()
+sys.argv = [os.path.join(here, "hub_digest.py"), "--deadlines-check", "--deadlines-file", os.path.join(work, "deadlines.tsv"),
+            "--deadline-state", os.path.join(work, "wake-" + os.environ["AFA_MACHINE"] + ".tsv"), "--inbox", os.path.join(work, "inbox.md"),
+            "--lane-status-file", os.path.join(work, "lanes.txt"), "--now", "2026-11-30T12:45:00-05:00"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+PY
+mkdir -p "$TMP/real-work"
+dl_real() { # dl_real <machine> <out>
+  rm -f "$rl_dir"/.reportseen-*
+  ( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" HUB_DIGEST_PY="$real_digest" DIGEST_DIR="$(dirname "$SCRIPT")" DIGEST_WORK="$TMP/real-work" \
+      AFA_MACHINE="$1" LANE_WATCH_POLL=1 timeout 20 bash "$SCRIPT" --max-min 5 rl > "$2" 2>&1 ) || true
+}
+dl_real NCC-74656 "$TMP/dl-real-tower"
+if grep -q '^deadline: hack TODAY .*: owned: ' "$TMP/dl-real-tower" && ! grep -q 'NEEDS JONATHAN NOW' "$TMP/dl-real-tower"; then
+  echo "ok   a row held on the other machine does not raise NEEDS JONATHAN NOW here"
+else echo "FAIL other-machine row on the tower: $(head -4 "$TMP/dl-real-tower")"; failures=$((failures + 1)); fi
+dl_real NX-01 "$TMP/dl-real-nx"
+if grep -q '^deadline: hack TODAY .*: NEEDS JONATHAN NOW: ' "$TMP/dl-real-nx"; then
+  echo "ok   the machine that holds the row is still told NEEDS JONATHAN NOW"
+else echo "FAIL held row on NX-01: $(head -4 "$TMP/dl-real-nx")"; failures=$((failures + 1)); fi
+
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all lane_watch deadline tests passed"
