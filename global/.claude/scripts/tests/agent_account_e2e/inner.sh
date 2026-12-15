@@ -152,5 +152,36 @@ as_owner timeout 60 sudo bash -c "$FIX" >"$OUT/fix.txt" 2>&1
 as_owner timeout 60 python3 -I "$SRC/install_agent_account.py" >"$OUT/check-fixed.txt" 2>&1
 last_is "check-only after the fix" "AGENT ACCOUNT installed" "$OUT/check-fixed.txt"
 
+# reown_agent_files.sh: the one step that gives the files back AND finishes whatever the check still lists (here: an old grant under ~/repos)
+REOWN=/w/global/.claude/scripts/reown_agent_files.sh
+reown() { runuser -l owner -c "REOWN_SRC=/w bash $REOWN $*"; }
+seed() {
+  echo made-up > "$H/cache/node/stray2.txt"; chown "$A" "$H/cache/node/stray2.txt"
+  setfacl -m "u:$A:rwx" "$H/repos/proj/readme.txt"
+}
+seed
+as_owner timeout 120 python3 -I "$SRC/install_agent_account.py" >"$OUT/check-seeded.txt" 2>&1
+grep -q "already carry the number of $A" "$OUT/check-seeded.txt" && ok "check-only names the seeded stray file" || bad "check-only does not name the seeded stray file"
+reown --check-only >"$OUT/reown-check.txt" 2>&1; rc=$?
+{ ! grep -q "REOWN OK" "$OUT/reown-check.txt" && grep -q "NOT DONE\|steps left" "$OUT/reown-check.txt"; } && ok "reown --check-only says work is left and does not claim success" || { bad "--check-only did not say work is left with a stray file and a grant seeded"; tail -5 "$OUT/reown-check.txt"; }
+[ "$(stat -c %U "$H/cache/node/stray2.txt")" = "$A" ] && ok "reown --check-only changed nothing" || bad "reown --check-only changed the file"
+reown >"$OUT/reown1.txt" 2>&1; rc=$?
+tail -12 "$OUT/reown1.txt" | sed 's/^/  reown1: /'
+{ [ "$rc" = 0 ] && grep -q "^== REOWN OK" "$OUT/reown1.txt"; } && ok "reown: gave back the file, finished the install, ended == REOWN OK" || bad "reown did not end == REOWN OK (exit $rc)"
+[ "$(stat -c %U "$H/cache/node/stray2.txt")" = owner ] && ok "reown: the stray file is the owner's again" || bad "reown: the stray file is still the agent's"
+getfacl -p "$H/repos/proj/readme.txt" 2>/dev/null | grep -q "^user:$A:" && bad "reown: the agent's grant under ~/repos is still there" || ok "reown: the agent's grant under ~/repos is gone"
+reown >"$OUT/reown2.txt" 2>&1; rc=$?
+{ [ "$rc" = 0 ] && grep -q "^== REOWN OK" "$OUT/reown2.txt"; } && ok "reown: a second run also ends == REOWN OK" || { bad "reown second run (exit $rc)"; tail -6 "$OUT/reown2.txt"; }
+# work the install step cannot finish must end == NOT DONE with exit 1, never a quiet success: a copy of the installer whose install script does nothing
+FAKE=/tmp/fake-src; mkdir -p "$FAKE/global/.claude/scripts"
+cp /w/global/.claude/scripts/install_agent_account.py "$FAKE/global/.claude/scripts/"
+printf '#!/bin/sh\nexit 0\n' > "$FAKE/global/.claude/scripts/install_agent_account.sh"; chmod -R a+rX "$FAKE"
+seed
+runuser -l owner -c "REOWN_SRC=$FAKE bash $REOWN" >"$OUT/reown3.txt" 2>&1; rc=$?
+tail -4 "$OUT/reown3.txt" | sed 's/^/  reown3: /'
+{ [ "$rc" = 1 ] && grep -q "^== NOT DONE" "$OUT/reown3.txt" && ! grep -q "REOWN OK" "$OUT/reown3.txt"; } && ok "reown: work left after the install step ends == NOT DONE with exit 1, never REOWN OK" || { bad "reown with an install step that does nothing (exit $rc)"; tail -6 "$OUT/reown3.txt"; }
+reown >"$OUT/reown4.txt" 2>&1
+grep -q "^== REOWN OK" "$OUT/reown4.txt" && ok "reown: the real run then clears it" || bad "reown: the real run did not clear the seeded work"
+
 echo "agent account e2e: $pass passed, $failn failed"
 [ "$failn" = 0 ]
