@@ -170,6 +170,21 @@ class Ownership(Files):
     def test_an_unknown_machine_never_owns_by_tag(self):
         self.assertIn("UNOWNED", self._on("", "sh-1566 (NCC-74656)"))
 
+    SOON_JONATHAN = "2026-11-30T13:29-05:00"   # 44 minutes out, inside the soon window
+
+    def _soon(self, machine, owner):
+        with mock.patch.dict("os.environ", {"AFA_MACHINE": machine}):
+            return self.lines(row("a", self.SOON_JONATHAN, owner=owner, next_step="Jonathan sends it"), lanes=["he-mail"])[0]
+
+    def test_a_row_tagged_for_the_other_machine_does_not_need_jonathan_now_here(self):   # issue 318
+        self.assertNotIn("NEEDS JONATHAN NOW", self._soon("NCC-74656", "he-mail (NX-01)"))
+        self.assertNotIn("NEEDS JONATHAN NOW", self._soon("NX-01", "sh-1566 (NCC-74656)"))
+
+    def test_an_untagged_row_or_this_machines_own_still_needs_jonathan_now(self):
+        self.assertIn("NEEDS JONATHAN NOW", self._soon("NCC-74656", "Jonathan"))
+        self.assertIn("NEEDS JONATHAN NOW", self._soon("NCC-74656", "he-mail"))
+        self.assertIn("NEEDS JONATHAN NOW", self._soon("NX-01", "he-mail (NX-01)"))
+
     def test_a_lane_does_not_own_a_row_held_by_jonathan_or_hatch(self):
         got = self.lines(row("a", self.SOON, owner="Jonathan"), lanes=["jonathan-thing"])
         self.assertIn("UNOWNED", got[0])
@@ -473,6 +488,20 @@ class WakeCheck(Files):
         self.assertIn("NEEDS JONATHAN NOW", first[0])
         self.assertEqual(self.run_check(NOW + timedelta(minutes=10), r), [])
         again = self.run_check(NOW + timedelta(minutes=31), r)
+        self.assertEqual(len(again), 1)
+        self.assertIn("NEEDS JONATHAN NOW", again[0])
+
+    def test_a_jonathan_step_held_on_the_other_machine_wakes_that_machine_only(self):   # issue 318
+        r = row("hack", "2026-11-30T13:29-05:00", owner="he-mail (NX-01)", next_step="Jonathan sends it")
+        with mock.patch.dict("os.environ", {"AFA_MACHINE": "NCC-74656"}):
+            first = self.run_check(NOW, r, state=self.dir / "tower.tsv")
+            self.assertEqual(len(first), 1)                    # the tier crossing (TODAY) still tells this hub once, as owned elsewhere
+            self.assertIn(": owned: ", first[0])
+            self.assertNotIn("NEEDS JONATHAN NOW", first[0])
+            self.assertEqual(self.run_check(NOW + timedelta(minutes=31), r, state=self.dir / "tower.tsv"), [])   # no 30-minute chase of a step it does not hold
+        with mock.patch.dict("os.environ", {"AFA_MACHINE": "NX-01"}):
+            self.run_check(NOW, r, lanes="he-mail", state=self.dir / "nx.tsv")
+            again = self.run_check(NOW + timedelta(minutes=31), r, lanes="he-mail", state=self.dir / "nx.tsv")
         self.assertEqual(len(again), 1)
         self.assertIn("NEEDS JONATHAN NOW", again[0])
 

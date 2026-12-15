@@ -203,11 +203,17 @@ def _split_owner(owner):
     return owner, ""
 
 
+def on_other_machine(row, machine=None):
+    """True when the row's owner carries the other machine's tag ('he-mail (NX-01)' seen from the tower). A row with no tag, or this machine's, is not."""
+    _name, tag = _split_owner(row["owner"].strip().lower())
+    mine = this_machine() if machine is None else machine.strip().lower()
+    return bool(tag and mine and tag != mine)
+
+
 def is_owned(row, live_lanes, step_lines, machine=None):
     rid, owner = row["id"], row["owner"].strip().lower()
-    owner, tag = _split_owner(owner)
-    mine = this_machine() if machine is None else machine.strip().lower()
-    if tag and mine and tag != mine:
+    owner, _tag = _split_owner(owner)
+    if on_other_machine(row, machine):
         return True   # a lane on the other machine owns it; this machine cannot see that lane, so it must not wake the hub
     for line in step_lines:
         if _has_id(line, rid) and not re.match(r"(?i)job: DEADLINE " + re.escape(rid) + r"\b", line):   # the queued notice is not a step
@@ -313,7 +319,8 @@ def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None):
             flag = None
             if tier in WARN_TIERS:
                 flag = "" if owned else UNOWNED
-                if tier != "PASSED" and 0 <= minutes < SOON_MINUTES and _jonathan_step(row):
+                # Issue 318: a row the other machine's lane holds is that machine's to chase; only an untagged row or this machine's own raises NEEDS JONATHAN NOW.
+                if tier != "PASSED" and 0 <= minutes < SOON_MINUTES and _jonathan_step(row) and not on_other_machine(row):
                     flag = NEEDS_HIM
             when = when_text(due)
             extra = ""
