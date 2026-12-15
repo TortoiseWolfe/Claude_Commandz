@@ -2,6 +2,7 @@
 """blocked_lanes.py: every lane whose report.md line 1 starts BLOCKED, who takes it, how long it has waited; and the two line-1 checks lane_watch.sh runs on it.
 
     blocked_lanes.py section [--lanes-dir D] [--now ISO]   the digest's "Blocked lanes" lines (hub_digest.py imports blocked_section from here)
+    blocked_lanes.py dropped [--lanes-dir D] [--now ISO]   lanes whose window closed while report line 1 is not DONE and names no holder (or "none"); the digest adds the first 12 under the Blocked lanes section
     blocked_lanes.py hub-rows [--lanes-dir D] [--now ISO]  one line per BLOCKED lane the hub, NX-01 or the tower takes (or "none"): /prep works each one in its own turn (issue 196)
     blocked_lanes.py check REPORT.md                       exit 0 pass; exit 1 REFUSE (line 1 starts BLOCKED and holds no "Takes it: <who>"); exit 2 ERROR
     blocked_lanes.py recheck-due [--lanes-dir D] [--state-dir S] [--now ISO] [--no-mark]   one "blocked re-check: ..." line for BLOCKED lanes whose Re-check date has passed (or 2 days after the report when none is given), once per lane per date
@@ -117,6 +118,72 @@ def blocked_rows(lanes_dir=None, now_ts=None, over=None):
     return rows
 
 
+# ----- lanes that closed with the job not done (hub job 5, 14 Dec 2026) ---------------------------------------------------------------------
+# A job the hub approved becomes a lane. When its window closes and report.md line 1 is not DONE, the job is dropped unless line 1 names who holds
+# it (BLOCKED, PARKED, STEP-FOR-JONATHAN, QUESTION) or says the queue is empty. Nothing else looked at such a lane (memory: a blocked lane closed silently).
+
+STATED_WORDS = ("DONE", "QUEUE", "BLOCKED", "PARKED", "STEP-FOR-JONATHAN", "QUESTION")   # a line 1 that already says who holds it, or that the lane is finished
+DROPPED_SHOWN = 12
+
+
+def window_open(name):
+    """True when the lane's tmux window shows a running program or one this does not know (an unknown answer is never a drop); False when it is gone or at a shell."""
+    import lane_brief as lb  # late: tmux is only asked for by a caller that wants the live answer
+    return lb.pane_alive(lb.pane_command(name)) is not False
+
+
+def dropped_rows(lanes_dir=None, now_ts=None, is_open=None, days=SHOW_DAYS, over=None):
+    """[row] for every lane (newest folder per name, started by lane.sh so it is in the index, written within `days` days) whose window is closed and whose
+    report.md line 1 is missing or is not one of STATED_WORDS (a FAILED line, a half-written line, a report never started). Oldest first. A lane the board
+    marked ended (lane_board_next.py set --ended) while that report is the newest is left out."""
+    lanes_dir = Path(lanes_dir) if lanes_dir else LANES_DIR
+    now_ts = time.time() if now_ts is None else now_ts
+    is_open = window_open if is_open is None else is_open
+    repos = index_repos(lanes_dir)
+    ended = lbn.load_overrides(lanes_dir.parent.parent.parent) if over is None else over
+    rows = []
+    for name, d in newest_folders(lanes_dir).items():
+        if name not in repos:
+            continue
+        rep = d / "report.md"
+        try:
+            mtime = rep.stat().st_mtime
+        except OSError:
+            try:
+                mtime = d.stat().st_mtime
+            except OSError:
+                continue
+            text = ""
+        else:
+            text = lbn.read_report(str(rep))
+        if now_ts - mtime > days * 86400:
+            continue
+        line1 = text.splitlines()[0] if text else ""
+        if lbn.first_word(line1) in STATED_WORDS:
+            continue
+        o = ended.get(name)
+        if isinstance(o, dict) and o.get("ended") and abs(float(o.get("as_of") or 0) - mtime) < 2:
+            continue
+        if is_open(name):
+            continue
+        rows.append({"name": name, "folder": d.name, "age_hours": max((now_ts - mtime) / 3600.0, 0.0), "mtime": mtime, "line1": line1})
+    rows.sort(key=lambda r: (r["mtime"], r["name"]))
+    return rows
+
+
+def dropped_lines(rows, shown=DROPPED_SHOWN):
+    """[] when nothing was dropped; else a count line and one line per lane (the oldest `shown`), then a "more" line. Line 1 text is the lane's own words, cut short."""
+    if not rows:
+        return []
+    out = ["Dropped lanes (window closed, report line 1 not DONE or held by anyone): %d | restart each the same turn or close it with a reason" % len(rows)]
+    for r in rows[:shown]:
+        what = lbn.clean(r["line1"])[:NEXT_SHOWN] if r["line1"] else "no report line 1"
+        out.append("- %s | %s | line 1: %s" % (r["name"], age_text(r["age_hours"]), what))
+    if len(rows) > shown:
+        out.append("- and %d more (blocked_lanes.py dropped)" % (len(rows) - shown))
+    return out
+
+
 def age_text(hours):
     return "%.1f d" % (hours / 24) if hours >= 24 else "%.0f h" % hours
 
@@ -149,8 +216,9 @@ def section_lines(rows, days=SHOW_DAYS):
     return [head] + [row_line(r) for r in shown]
 
 
-def blocked_section(lanes_dir=None, now_ts=None, days=SHOW_DAYS):
-    return section_lines(blocked_rows(lanes_dir, now_ts), days)
+def blocked_section(lanes_dir=None, now_ts=None, days=SHOW_DAYS, is_open=None):
+    """The Blocked lanes lines, then (when any) the Dropped lanes lines: a closed window with a line 1 that is not DONE and names no holder."""
+    return section_lines(blocked_rows(lanes_dir, now_ts), days) + dropped_lines(dropped_rows(lanes_dir, now_ts, is_open))
 
 
 # ----- the rows the hub itself owns (issue 196, 13 Dec 2026) ---------------------------------------------------------------------------------
@@ -367,6 +435,9 @@ def main(argv=None):
     s.add_argument("--lanes-dir")
     s.add_argument("--now")
     s.add_argument("--all", action="store_true", help="every BLOCKED lane, however old")
+    dr = sub.add_parser("dropped")
+    dr.add_argument("--lanes-dir")
+    dr.add_argument("--now")
     h = sub.add_parser("hub-rows")
     h.add_argument("--lanes-dir")
     h.add_argument("--now")
@@ -386,6 +457,9 @@ def main(argv=None):
     try:
         if a.cmd == "section":
             print("\n".join(blocked_section(a.lanes_dir, now.timestamp(), None if a.all else SHOW_DAYS)))
+            return 0
+        if a.cmd == "dropped":
+            print("\n".join(dropped_lines(dropped_rows(a.lanes_dir, now.timestamp()), shown=10**6)) or "none")
             return 0
         if a.cmd == "hub-rows":
             print("\n".join(hub_rows(a.lanes_dir, now.timestamp())))
