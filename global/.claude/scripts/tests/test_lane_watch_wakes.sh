@@ -240,6 +240,18 @@ NT_TEXT='Job: lane line two | x'; nt_write
 out=$(nt_run)
 if [ "$(printf '%s\n' "$out" | grep -c '^note:')" = 1 ] && printf '%s\n' "$out" | grep -q '^note: .*lane line two'; then echo "ok   a hub line and a lane line together: only the lane line is named"
 else echo "FAIL mixed lines: $out"; failures=$((failures + 1)); fi
+# 15 Dec 2026: the hub-session instructions (prep.md, handoff.md, the agent-notes skill) say `muse_poll_record.sh inbox-self`, the one-word form of
+# HUB_INBOX_SELF=1 inbox, so the hub's own Job line does not wake it one turn later. The pair below runs exactly those two documented calls, each with
+# no variable set, through the real writer and the real watcher: inbox-self wakes nobody, plain inbox (a lane's or a poller's call) wakes the hub.
+nt_write_cmd() { env -u HUB_INBOX_SELF MUSE_STATE="$nt_home/.claude/state" HUB_INBOX="$nt_hub" bash "$nt_rec" "$1" "$NT_TEXT" >/dev/null; }
+NT_TEXT='Job: written by the hub with inbox-self | x'; nt_write_cmd inbox-self
+out=$(nt_run)
+if ! printf '%s\n' "$out" | grep -q '^note:' && ! printf '%s\n' "$out" | grep -q '^WAKE-REASON note'; then echo "ok   a Job line written with muse_poll_record.sh inbox-self does not wake lane_watch.sh"
+else echo "FAIL inbox-self line woke the hub: $out"; failures=$((failures + 1)); fi
+NT_TEXT='Job: written by a lane with plain inbox | x'; nt_write_cmd inbox
+out=$(nt_run)
+if printf '%s\n' "$out" | grep -q '^note: .*written by a lane with plain inbox' && printf '%s\n' "$out" | grep -q '^WAKE-REASON note'; then echo "ok   a Job line written with muse_poll_record.sh inbox does wake lane_watch.sh"
+else echo "FAIL plain inbox line did not wake the hub: $out"; failures=$((failures + 1)); fi
 
 # 6 Nov 2026: the hub started the watcher inside a lane worktree; the lane removed it after its merge and the watcher died with
 # "getcwd: cannot access parent directories". The watcher leaves its starting folder first thing, so a deleted one cannot kill it.
