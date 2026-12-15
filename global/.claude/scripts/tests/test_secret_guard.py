@@ -9116,7 +9116,15 @@ class RuleBNoteEditWithTheNameOnTheHeredocLine(Base):
     stores text names no file it reads; a read of the file itself, or a note variable that could name it, is still refused. Made-up note and sentence only."""
 
     NOTE = "~/.claude/state/made-up-note-0101.md"
-    SENTENCE = "3. STEP HANDED (this tab): `! gh repo delete x/y --yes`; the deny is in ~/.claude/settings.json, so the refusal goes to him. Bundle proven"
+
+    def setUp(self):
+        # the exemption asks whether python3 could be shadowed on PATH, so a runner's own PATH (CI adds tool folders) must not decide these tests: pin it as RuleBNoteHandedToTextEdit does
+        patcher = mock.patch.dict(os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    SENTENCE ="3. STEP HANDED (this tab): `! gh repo delete x/y --yes`; the deny is in ~/.claude/settings.json, so the refusal goes to him. Bundle proven"
     PROG = ("import sys\np=sys.argv[1]; s=open(p).read()\ns=s.replace(\"3. ANSWERED\",\"%s\",1)\nopen(p,\"w\").write(s)\n" % SENTENCE)
 
     def case(self, head=None, tail="", prog=None):
