@@ -55,6 +55,7 @@ from wsl_reserve import DESIRED, read_file, sysctl_drift, sysctl_path  # noqa: F
 ORDER = 7  # 2**7 pages = 512 KB, the vmbus ring allocation
 MIN_BLOCKS = int(os.environ.get("WSL_BRIDGE_MIN_BLOCKS", "200"))  # order-7 equivalents (100 MB). Healthy ~3500, failing 0.
 COMPACT_ONLY_MIN_FREE_KB = 2 * 1024 * 1024
+SLAB_DROP_MIN_KB = 2 * 1024 * 1024  # reclaimable slab at or above this: the heal drops slab too (drop_caches=3)
 HEAL_GAP_S = 300  # never heal twice inside five minutes ...
 BACKOFF_MAX_S = 3600  # ... and after each heal that does not bring the bridge back the gap doubles, up to an hour (1 Dec 2026, see the module docstring)
 EARLY_HEAL_S = 120  # a bridge that falls again this long after a heal that worked (streak 0) may be healed early, once ...
@@ -96,6 +97,23 @@ def big_blocks(text, order=ORDER):
 def mem_free_kb(meminfo):
     m = re.search(r"^MemFree:\s+(\d+)\s+kB", meminfo, re.M)
     return int(m.group(1)) if m else 0
+
+
+def meminfo_kb(meminfo, key):
+    """One /proc/meminfo field in kB, or None when the field is not there."""
+    m = re.search(r"^%s:\s+(\d+)\s+kB" % re.escape(key), meminfo, re.M)
+    return int(m.group(1)) if m else None
+
+
+def slab_note(before, after):
+    """'slab_mb=8700->300 sreclaimable_mb=8000->40' from two /proc/meminfo texts, or '' when either lacks the fields."""
+    parts = []
+    for key, label in (("Slab", "slab_mb"), ("SReclaimable", "sreclaimable_mb")):
+        b, a = meminfo_kb(before, key), meminfo_kb(after, key)
+        if b is None or a is None:
+            return ""
+        parts.append("%s=%d->%d" % (label, b // 1024, a // 1024))
+    return " ".join(parts)
 
 
 def sysctl_conf():
@@ -336,8 +354,13 @@ def heal(read, root, buddy_text):
         text = read("/proc/buddyinfo")
         if big_blocks(text) >= MIN_BLOCKS:
             return steps, route, text, True
-    ok, route2 = root("echo 1 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory")
-    steps.append("drop_caches+compact" if ok else "drop_caches+compact-failed")
+    # drop_caches=1 frees only the page cache. A big reclaimable kernel slab (directory and inode entries left by scans of large
+    # repositories) sits scattered across the free blocks and survives it; 3 frees the slab as well.
+    slab_kb = meminfo_kb(read("/proc/meminfo"), "SReclaimable") or 0
+    mode = 3 if slab_kb >= SLAB_DROP_MIN_KB else 1
+    ok, route2 = root("echo %d > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory" % mode)
+    label = "drop_caches+compact" if mode == 1 else "drop_caches=3+compact"
+    steps.append(label if ok else label + "-failed")
     text = read("/proc/buddyinfo")
     return steps, route2 if ok else route, text, big_blocks(text) >= MIN_BLOCKS
 
@@ -479,7 +502,8 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
     check_disk(sd, t, args.dry_run, statvfs, tmp_dir)
     buddy = read("/proc/buddyinfo")
     before = big_blocks(buddy)
-    free_before = mem_free_kb(read("/proc/meminfo")) // 1024
+    meminfo_before = read("/proc/meminfo")
+    free_before = mem_free_kb(meminfo_before) // 1024
     notes = []
 
     drift = sysctl_drift(read)
@@ -532,10 +556,12 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
 
     now_blocks = big_blocks(after)
     if not args.dry_run and (steps or notes):
-        line = "%s order%d+ blocks %d->%d (min %d) steps=%s route=%s free_mb %d->%d probe=%s%s%s" % (
+        meminfo_after = read("/proc/meminfo")
+        slab = slab_note(meminfo_before, meminfo_after) if steps else ""
+        line = "%s order%d+ blocks %d->%d (min %d) steps=%s route=%s free_mb %d->%d probe=%s%s%s%s" % (
             stamp(t), ORDER, before, now_blocks, MIN_BLOCKS, ",".join(steps) or "none", route, free_before,
-            mem_free_kb(read("/proc/meminfo")) // 1024, {True: "ok", False: "FAIL", None: "skipped"}[probe_ok],
-            (" " + " ".join(notes)) if notes else "", (" churn=" + churn) if churn else "")
+            mem_free_kb(meminfo_after) // 1024, {True: "ok", False: "FAIL", None: "skipped"}[probe_ok],
+            (" " + " ".join(notes)) if notes else "", (" " + slab) if slab else "", (" churn=" + churn) if churn else "")
         # the 15-minute task and lane_watch.sh can both skip in the same second: one line per state is enough
         if steps or not heal_log_tail(sd).endswith(line[len(stamp(t)):]):
             log_line(sd, line)

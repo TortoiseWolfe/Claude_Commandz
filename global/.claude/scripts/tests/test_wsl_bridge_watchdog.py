@@ -31,7 +31,10 @@ Node 0, zone   Normal  26444   9396   6932   3991   1547    317     60     60   
 """
 LOW_FREE = "MemFree:          917504 kB\nCached:         33554432 kB\n"
 HIGH_FREE = "MemFree:        27262976 kB\nCached:          7000000 kB\n"
-SYSCTL_OK = {wd.sysctl_path(k): "%d\n" % v for k, v in wd.DESIRED.items()}
+# Free memory pinned near the watermark with a large reclaimable slab (made-up numbers in the shape of a stuck state).
+SLAB_FREE = "MemFree:          917504 kB\nCached:          5000000 kB\nSlab:            8704000 kB\nSReclaimable:    7987200 kB\n"
+SLAB_GONE = "MemFree:        27262976 kB\nCached:          5000000 kB\nSlab:             614400 kB\nSReclaimable:     102400 kB\n"
+SYSCTL_OK ={wd.sysctl_path(k): "%d\n" % v for k, v in wd.DESIRED.items()}
 
 
 def vfs(inodes=10, space=10):
@@ -223,6 +226,42 @@ class Watchdog(unittest.TestCase):
         self.assertIn("steps=drop_caches+compact route=docker", self.heal_log())
         self.assertIn("probe=ok", self.heal_log())
         self.assertIsNone(self.alert())
+
+    def test_big_reclaimable_slab_makes_the_heal_drop_slab_too(self):
+        # 8 GB of directory and inode entries: drop_caches=1 leaves them, so the free blocks stay scattered.
+        box = Box(meminfo=SLAB_FREE, effects={"drop_caches": (HEALED, SLAB_GONE)})
+        rc, _ = self.go(box)
+        self.assertEqual(rc, 0)
+        heal_scripts = [s for s in box.scripts if "compact_memory" in s]
+        self.assertEqual(len(heal_scripts), 1)
+        self.assertIn("echo 3 > /proc/sys/vm/drop_caches", heal_scripts[0])
+        self.assertLess(heal_scripts[0].index("drop_caches"), heal_scripts[0].index("compact_memory"))
+        self.assertIn("steps=drop_caches=3+compact route=docker", self.heal_log())
+
+    def test_small_slab_keeps_the_plain_page_cache_drop(self):
+        box = Box(meminfo=LOW_FREE + "Slab:   900000 kB\nSReclaimable:   700000 kB\n", effects={"drop_caches": (HEALED, HIGH_FREE)})
+        self.go(box)
+        heal_scripts = [s for s in box.scripts if "compact_memory" in s]
+        self.assertIn("echo 1 > /proc/sys/vm/drop_caches", heal_scripts[0])
+        self.assertNotIn("echo 3", heal_scripts[0])
+        self.assertIn("steps=drop_caches+compact route=docker", self.heal_log())
+
+    def test_meminfo_without_slab_fields_keeps_the_plain_drop(self):
+        box = Box(effects={"drop_caches": (HEALED, HIGH_FREE)})  # LOW_FREE carries no Slab or SReclaimable line
+        self.go(box)
+        self.assertIn("echo 1 > /proc/sys/vm/drop_caches", [s for s in box.scripts if "compact_memory" in s][0])
+        self.assertNotIn("slab_mb", self.heal_log())
+
+    def test_heal_log_line_records_slab_before_and_after(self):
+        box = Box(meminfo=SLAB_FREE, effects={"drop_caches": (HEALED, SLAB_GONE)})
+        self.go(box)
+        self.assertIn("slab_mb=8500->600 sreclaimable_mb=7800->100", self.heal_log())
+
+    def test_slab_note_is_empty_when_a_field_is_missing(self):
+        self.assertEqual(wd.slab_note(SLAB_FREE, LOW_FREE), "")
+        self.assertEqual(wd.slab_note(LOW_FREE, LOW_FREE), "")
+        self.assertEqual(wd.meminfo_kb(SLAB_FREE, "SReclaimable"), 7987200)
+        self.assertIsNone(wd.meminfo_kb(SLAB_FREE, "SReclaim"))
 
     def test_healed_state_does_not_heal_log_or_alert(self):
         box = Box(buddy=HEALED, meminfo=HIGH_FREE)
