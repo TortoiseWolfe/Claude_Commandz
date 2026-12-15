@@ -56,6 +56,8 @@ ORDER = 7  # 2**7 pages = 512 KB, the vmbus ring allocation
 MIN_BLOCKS = int(os.environ.get("WSL_BRIDGE_MIN_BLOCKS", "200"))  # order-7 equivalents (100 MB). Healthy ~3500, failing 0.
 COMPACT_ONLY_MIN_FREE_KB = 2 * 1024 * 1024
 SLAB_DROP_MIN_KB = 2 * 1024 * 1024  # reclaimable slab at or above this: the heal drops slab too (drop_caches=3)
+SLAB_RETRY_FREED = 0.25  # a slab drop that frees less than this share of the reclaimable slab is tried once more ...
+SLAB_RETRY_PAUSE_S = 5  # ... after this pause (14 Dec 2026: four heals freed 1.8, 0.1, 4.2 and 0 GB of the slab; the empty one left 5.6 million directory entries untouched)
 HEAL_GAP_S = 300  # never heal twice inside five minutes ...
 BACKOFF_MAX_S = 3600  # ... and after each heal that does not bring the bridge back the gap doubles, up to an hour (1 Dec 2026, see the module docstring)
 EARLY_HEAL_S = 120  # a bridge that falls again this long after a heal that worked (streak 0) may be healed early, once ...
@@ -343,7 +345,7 @@ def sweep_old_test_dirs(now, tmp=TMP_DIR, dry_run=False, cap=SWEEP_CAP, scan_cap
     return [os.path.basename(h) for h in hits]
 
 
-def heal(read, root, buddy_text):
+def heal(read, root, buddy_text, sleep=time.sleep):
     """Returns (steps, route, buddy_text_after, ok). Re-reads /proc/buddyinfo after each step."""
     steps = []
     route = "none"
@@ -361,6 +363,14 @@ def heal(read, root, buddy_text):
     ok, route2 = root("echo %d > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory" % mode)
     label = "drop_caches+compact" if mode == 1 else "drop_caches=3+compact"
     steps.append(label if ok else label + "-failed")
+    if ok and mode == 3:
+        left_kb = meminfo_kb(read("/proc/meminfo"), "SReclaimable") or 0
+        if left_kb >= SLAB_DROP_MIN_KB and left_kb > slab_kb * (1 - SLAB_RETRY_FREED):
+            # The first drop left nearly all of the slab (a busy directory cache can make the kernel give up early): once more.
+            sleep(SLAB_RETRY_PAUSE_S)
+            ok2, route3 = root("echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory")
+            steps.append("slab-retry" if ok2 else "slab-retry-failed")
+            route2 = route3 if ok2 else route2
     text = read("/proc/buddyinfo")
     return steps, route2 if ok else route, text, big_blocks(text) >= MIN_BLOCKS
 
@@ -479,7 +489,7 @@ def check_disk(sd, t, dry_run, statvfs, tmp_dir):
         print(msg)
 
 
-def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.time, churn_of=None, statvfs=os.statvfs, tmp_dir=TMP_DIR, display=None):
+def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.time, churn_of=None, statvfs=os.statvfs, tmp_dir=TMP_DIR, display=None, sleep=time.sleep):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--probe", action="store_true", help="run the bridge probe even when nothing needed healing")
     ap.add_argument("--display", action="store_true", help="open a one-pixel test window and wake the hub when the WSLg display never draws it (off by default: the window may take keyboard focus for a moment)")
@@ -542,7 +552,7 @@ def run(argv=None, read=read_file, root=run_root, probe=probe_bridge, now=time.t
             else:
                 notes.append("heal-skipped(<%ds since the last, bridge DOWN: backing off after %d failed heal%s)" % (gap, streak, "" if streak == 1 else "s"))
         if not inside_gap:
-            steps, route, after, _ = heal(read, root, buddy)
+            steps, route, after, _ = heal(read, root, buddy, sleep)
             root_failed = any(x.endswith("-failed") for x in steps)
             write_stamped(os.path.join(sd, "last-heal"), stamp(t) + "\n", t)
             if early:
