@@ -1048,6 +1048,18 @@ TMUX_PANE_FILE="$TMP/pane-one-rule-box" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-
 assert_contains "$LAST_OUTPUT" 'note still waiting in the box' 'with one rule left, an arrow line right above it is still unsent input'
 assert_not_contains "$LAST_OUTPUT" 'Hub:' 'and the echo above that is not mixed in'
 
+# The one rule left can be the TOP of the box: the arrow line is then below it, and an echo just above the rule (inside the 8 lines) is still not the box.
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '  example reply line one' '' '✻ Worked for 2s · done 10:00 AM' 'Weather: clear' \
+  "$RULE" '❯ ' 'example broadcast fragment' >"$TMP/pane-top-rule-empty"
+printf '%s\n' "${ESC}[38;5;246m❯${NBSP}${ESC}[39mHub: example note that was already submitted" '  example reply line one' '' '✻ Worked for 2s · done 10:00 AM' 'Weather: clear' \
+  "$RULE" "${ESC}[38;5;246m❯${NBSP}${ESC}[39mnote still waiting in the box" 'example broadcast fragment' >"$TMP/pane-top-rule-typed"
+TMUX_PANE_FILE="$TMP/pane-top-rule-empty" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_exit 0 "$LAST_STATUS" '--unsent reads the top-rule garbled pane'
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'with one rule left as the top of the box, the empty box below it wins over an echo above it'
+TMUX_PANE_FILE="$TMP/pane-top-rule-typed" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --unsent default-lane
+assert_contains "$LAST_OUTPUT" 'note still waiting in the box' 'with one rule left as the top of the box, text in the box below it is unsent input'
+assert_not_contains "$LAST_OUTPUT" 'Hub:' 'and the echo above the rule is not mixed in'
+
 # Delivered is the words in the lane's transcript: a user turn there holding the text sent makes --send exit 0.
 SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"; mkdir -p "$HOME_TEST/.claude/projects/$SLUG"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
