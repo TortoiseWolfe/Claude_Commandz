@@ -131,6 +131,32 @@ class HookTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(os.listdir(box), [], r.stderr)
 
+    def test_a_hook_stopped_with_kill_9_leaves_nothing_in_the_temp_folder(self):
+        # kill -9 cannot run the EXIT trap: this is the file the CI leak job found (tmp.XXXXXXXXXX, 15 Dec 2026). It must not be in TMPDIR.
+        import signal
+        import time
+        box = fresh_dir(self)
+        home = Path(fresh_dir(self))
+        (home / "repos").mkdir()
+        (home / ".claude/state").mkdir(parents=True)
+        (home / ".claude/state/agent-notes-processed.txt").write_text("x\n")
+        env = dict(os.environ, HOME=str(home), CLAUDE_PROJECT_DIR=str(home / "repos"), NOTES_CHECK_CMD="sleep 20", TMPDIR=box,
+                   MUSE_POLL_LOCK=str(home / "muse-poll.lock"), BOARD_NOTES_CMD="sleep 20")
+        env.pop("MUSE_POLL", None)
+        p = subprocess.Popen(["bash", str(HOOKS / "muse-drafts.sh")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+        try:
+            p.stdin.write(b"{}")
+            p.stdin.close()
+            deadline = time.time() + 15
+            while not list((home / ".claude/state").glob("board-notes.*")) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(list((home / ".claude/state").glob("board-notes.*")), "the hook never made its scratch file")
+        finally:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=10)
+        self.assertEqual(os.listdir(box), [])
+
     def test_the_hook_adds_the_board_line_and_points_new_notes_at_the_board(self):
         r = self.run_hook("echo 'board notes for nx-01: 2 open (1 claimed), #153 #160'")
         self.assertEqual(r.returncode, 0)

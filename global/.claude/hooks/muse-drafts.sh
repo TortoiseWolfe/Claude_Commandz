@@ -104,7 +104,10 @@ FALLBACK="agent-notes ($WHEN) check the GitHub board for notes to this machine f
 # Open GitHub board notes for this machine (14 Dec 2026, Jonathan: "why are we still pinging email instead of the message board on github?").
 # Counted by board_notes.py (numbers only, never a title or body, for the same injection reason as above). It runs beside the notes check,
 # so it adds no time to the prompt hook's limit, and BOARD_NOTES_CMD replaces it in tests. A missing script or a failed call adds nothing.
-BOARD_TMP=$(mktemp 2>/dev/null) || BOARD_TMP=""
+# The scratch file lives in the state folder, not the temp folder: a hook stopped with kill -9 cannot run its EXIT trap, and the CI leak test
+# (a whole suite run leaves the temp folder empty) found one such file in /tmp on 15 Dec 2026. Files older than an hour are swept here.
+mkdir -p "$HOME/.claude/state" 2>/dev/null && find "$HOME/.claude/state" -maxdepth 1 -name 'board-notes.*' -mmin +60 -delete 2>/dev/null
+BOARD_TMP=$(mktemp "$HOME/.claude/state/board-notes.XXXXXX" 2>/dev/null) || BOARD_TMP=""
 BOARD_PID=""
 trap '[ -z "$BOARD_TMP" ] || rm -f "$BOARD_TMP"' EXIT   # every exit path below, not only the ones that reach add_board
 if [ -n "$BOARD_TMP" ]; then
