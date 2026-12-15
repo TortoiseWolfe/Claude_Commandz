@@ -213,6 +213,8 @@ def save(c, board, stack_id, cd, **changes):
     owner = cd["owner"]["uid"] if isinstance(cd.get("owner"), dict) else cd["owner"]
     body = {"title": cd["title"], "description": cd.get("description") or "", "type": cd.get("type", "plain"),
             "owner": owner, "order": cd.get("order", 0), "duedate": cd.get("duedate")}
+    # Deck's PUT treats a missing "done" or "startdate" as "clear it", so a card that has them sends them back unchanged.
+    body.update({k: cd[k] for k in ("done", "startdate") if cd.get(k)})
     body.update(changes)
     return call(c, "PUT", f"/boards/{board}/stacks/{stack_id}/cards/{cd['id']}", body)
 

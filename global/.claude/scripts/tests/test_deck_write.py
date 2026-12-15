@@ -90,6 +90,26 @@ class DeckTitleAndDue(IsolatedState):
         self.assertEqual((body["title"], body["duedate"], body["owner"]), ("Made up new title", self.CARD["duedate"], "someone"))
         self.assertIn("Made up old title -> Made up new title [In progress]", out)
 
+    def test_a_due_or_title_write_keeps_the_cards_done_mark_and_start_date(self):
+        # Deck's PUT reads a missing "done" or "startdate" as "clear it" (CardApiController::update, Deck 1.19.3), so save()
+        # must send what the card has, or a due-date write quietly un-completes a card and drops its start date.
+        marked = dict(self.CARD, done="2026-11-01T12:00:00+00:00", startdate="2026-10-20T04:00:00+00:00")
+        for action in (("due", "--card", "9", "--date", "2026-11-10T21:00"), ("title", "--card", "9", "--text", "Made up new title")):
+            with self.subTest(action=action[0]):
+                deck_write.last_write_path().unlink(missing_ok=True)   # one write per test run; the wait after a write is not under test
+                request, _ = self.run_action(*action, before=dict(marked), after=dict(marked, duedate="2026-11-11T02:00:00+00:00",
+                                                                                    title="Made up new title"))
+                body = request.call_args[0][3]
+                self.assertEqual(body["done"], "2026-11-01T12:00:00+00:00")
+                self.assertEqual(body["startdate"], "2026-10-20T04:00:00+00:00")
+
+    def test_a_card_with_no_done_mark_or_start_date_sends_neither_key(self):
+        request, _ = self.run_action("due", "--card", "9", "--date", "2026-11-10T21:00",
+                                     after=dict(self.CARD, duedate="2026-11-11T02:00:00+00:00"))
+        body = request.call_args[0][3]
+        self.assertNotIn("done", body)
+        self.assertNotIn("startdate", body)
+
     def test_due_reads_eastern_time_and_sends_the_same_moment_in_utc(self):
         request, out = self.run_action("due", "--card", "9", "--date", "2026-11-10T21:00",
                                        after=dict(self.CARD, duedate="2026-11-11T02:00:00+00:00"))
