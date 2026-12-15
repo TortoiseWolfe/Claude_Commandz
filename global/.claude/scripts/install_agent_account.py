@@ -546,10 +546,12 @@ def acl_steps(ctx):
                 parts = parts[1:]
             if len(parts) >= 3 and parts[0] == "user" and parts[1] == who and set(parts[2].split()[0] if parts[2].split() else "") & set("rwx"):
                 return True
-        if rc != 0 and ctx.euid != 0 and LAST_ERRS and all(e.endswith("Permission denied") for e in LAST_ERRS):
+        denied = re.compile(r"^getfacl: (.+): Permission denied$")
+        if rc != 0 and ctx.euid != 0 and LAST_ERRS and all((m := denied.match(e)) and (os.path.normpath(m.group(1)) + "/").startswith(old_repos.rstrip("/") + "/") for e in LAST_ERRS):
             # the check-only run is the owner's, and getfacl exits 1 for every folder the owner may not enter (a root-owned mode 700 folder inside
-            # one repo: its own tool cache). Everything it could read shows no grant, so this is clean for the preflight; root's apply reads it all
-            # and decides for itself. The 14 Dec bed found this: the step stayed "will be done" forever on the tower and the reown never reached OK.
+            # one repo: its own tool cache). Each error line must be exactly "getfacl: <path>: Permission denied" for a path under ~/repos; anything
+            # else stays "not proven". Everything it could read shows no grant, so this is clean for the preflight only: the apply runs as root, reads
+            # all of it and decides for itself. The 14 Dec bed found this: the step stayed "will be done" forever and the reown never reached OK.
             return False
         return rc != 0
 

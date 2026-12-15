@@ -971,6 +971,14 @@ class Containers(Base):
         _, lines = self.check(1000)
         self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(lines))
 
+    def test_a_denied_line_that_is_not_exactly_the_getfacl_form_or_names_a_path_outside_repos_is_not_clean(self):
+        self.leftover_step(1000)
+        for bad in (["something odd: Permission denied"], ["getfacl: /etc/shadow: Permission denied"],
+                    ["getfacl: %s: Permission denied" % os.path.join(self.home, "repos", "..", "..", "x")]):
+            self.sys.scan_err = bad
+            _, lines = self.check(1000)
+            self.assertTrue([l for l in lines if "earlier install anywhere" in l and "will be done" in l], "\n".join(bad + lines))
+
     def test_a_scan_that_timed_out_is_still_not_proven(self):
         self.leftover_step(1000)
         self.sys.scan_rc, self.sys.scan_err = 124, []
