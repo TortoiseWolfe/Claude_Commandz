@@ -41,8 +41,15 @@ esac
 exit 0
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN/sleep"
-# No real Ollama in a test: the reachability probe must fail fast and never call out.
-printf '#!/usr/bin/env bash\nexit 7\n' >"$BIN/curl"
+# No real Ollama in a test: a stand-in curl answers like Ollama's model list (CURL_MODE=ok), like a stranger's web page (other), or not at all (down).
+cat >"$BIN/curl" <<'STUB'
+#!/usr/bin/env bash
+case "${CURL_MODE:-ok}" in
+  ok) printf '{"models":[]}' ;;
+  other) printf '<html>hello</html>' ;;
+  *) exit 7 ;;
+esac
+STUB
 chmod +x "$BIN/tmux" "$BIN/sleep" "$BIN/curl"
 
 checks=0
@@ -55,7 +62,7 @@ assert_not_contains() { case "$1" in *"$2"*) fail "${3:-NOMSG} (unexpected: $2)"
 lane() {
   local wall="${1:-$NO_AI_EMPTY}"; shift
   set +e
-  LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" NO_AI_PATHS_FILE="$wall" TMUX_SENT="$TMP/sent" bash "$SCRIPT" "$@" 2>&1)"
+  LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" NO_AI_PATHS_FILE="$wall" TMUX_SENT="$TMP/sent" CURL_MODE="${CURL_MODE:-ok}" bash "$SCRIPT" "$@" 2>&1)"
   LAST_RC=$?
   set -e
 }
@@ -112,6 +119,24 @@ lane "$NO_AI_EMPTY" --dry-run --engine nope x "$OWN" sonnet "$PROMPT"
 assert_exit 1 "$LAST_RC" 'an unknown engine is still refused'
 assert_contains "$LAST_OUT" 'cc-local' 'the unknown-engine message lists cc-local'
 
+# 2b. Only this machine: a URL that is not loopback is refused, and so is a server that does not answer like Ollama (client repos are allowed on the
+#     promise that nothing leaves the machine). Nothing is made or typed when a start is refused.
+for bad in http://ollama.example.com:11434 http://10.0.0.5:11434 https://127.0.0.1:11434 http://127.0.0.1.evil.example:11434 'http://127.0.0.1:11434@evil.example'; do
+  AFA_CC_LOCAL_URL="$bad" lane "$NO_AI_EMPTY" --dry-run --engine cc-local cc-bad "$CLIENT" sonnet "$PROMPT"
+  assert_exit 1 "$LAST_RC" "a non-loopback URL ($bad) is refused, even in a dry run"
+  assert_contains "$LAST_OUT" 'not a loopback address' "the refusal for $bad says why"
+done
+lane "$NO_AI_EMPTY" --dry-run --engine cc-local cc-chk "$OWN" sonnet "$PROMPT"
+assert_contains "$LAST_OUT" 'would check that Ollama answers' 'a dry run says it would check the server'
+rm -f "$TMP/sent"
+CURL_MODE=down lane "$NO_AI_EMPTY" --engine cc-local cc-down "$CLIENT" sonnet "$PROMPT"
+assert_exit 1 "$LAST_RC" 'a real start is refused when nothing answers'
+assert_contains "$LAST_OUT" 'nothing that looks like Ollama answers' 'and says Ollama is not running'
+CURL_MODE=other lane "$NO_AI_EMPTY" --engine cc-local cc-other "$CLIENT" sonnet "$PROMPT"
+assert_exit 1 "$LAST_RC" 'a real start is refused when something else answers on the port'
+[ ! -e "$TMP/sent" ] || fail 'a refused start types nothing into a window'; ok
+[ ! -e "$TOKEN_FILE" ] || fail 'a refused start makes no token file'; ok
+
 # 3. cc-local is not stopped by the quota mark of the Claude it replaces.
 mkdir -p "$HOME_T/.claude/state/engine-out"
 printf '%s\n' "$(( $(date +%s) + 86400 ))" >"$HOME_T/.claude/state/engine-out/claude.until"
@@ -139,6 +164,20 @@ assert_contains "$row" "$(printf '\tqwen3.5:9b\tcc-local\t')" 'the index row has
 lane "$NO_AI_EMPTY" --dry-run --model cc-real sonnet
 assert_exit 1 "$LAST_RC" '--model on a cc-local lane is refused'
 assert_contains "$LAST_OUT" 'is a cc-local lane' 'and says so'
+
+# 5b. A resumed cc-local lane gets the same Ollama environment (never the Anthropic account), no effort setting, and the same server check.
+RH="$HOME_T/.claude/state/lanes/2026-12-15-cc-res"; mkdir -p "$RH"; printf 'x\n' >"$RH/prompt.md"
+printf '2026-12-15\tcc-res\t%s\tqwen3.5:9b\tcc-local\t%s\t%s\t11111111-2222-3333-4444-555555555555\t1\t-\toff\t100\t-\t-\t-\n' \
+  "$OWN" "$RH/prompt.md" "$RH/report.md" >>"$INDEX"
+lane "$NO_AI_EMPTY" --dry-run --resume cc-res
+assert_exit 0 "$LAST_RC" 'a cc-local lane resumes'
+assert_contains "$LAST_OUT" 'env\ -u\ ANTHROPIC_API_KEY' 'the resumed window clears a real Anthropic key'
+assert_contains "$LAST_OUT" 'ANTHROPIC_BASE_URL=http://127.0.0.1:11434' 'the resumed window points at Ollama'
+assert_contains "$LAST_OUT" 'claude\ --resume\ 11111111-2222-3333-4444-555555555555\ --model\ qwen3.5:9b' 'it resumes on the local model'
+assert_contains "$LAST_OUT" 'billing cc-local' 'the resume line names the billing word'
+assert_not_contains "$LAST_OUT" '--effort' 'a resumed local lane gets no effort setting'
+CURL_MODE=down lane "$NO_AI_EMPTY" --resume cc-res
+assert_exit 1 "$LAST_RC" 'a resume is refused when Ollama does not answer'
 
 # 6. Help and the header text.
 HELP_OUT="$(HOME="$HOME_T" bash "$SCRIPT" --help)"

@@ -1346,6 +1346,21 @@ cc_local_model() {
   esac
 }
 cc_local_url() { printf '%s' "${AFA_CC_LOCAL_URL:-http://127.0.0.1:11434}"; }
+# Only this machine: client repos are allowed on the promise that nothing leaves it, so a URL that is not loopback (or an answer that is not Ollama's
+# model list) refuses the start. Checked at start and at resume; a dry run only prints what it would check. A stranger's program on the same local
+# port is not detectable from here beyond the answer's shape.
+cc_local_check_server() {
+  local url; url="$(cc_local_url)"
+  [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]] \
+    || { echo "refusing cc-local: $url is not a loopback address (http://127.0.0.1:<port>); this engine runs only against Ollama on this machine" >&2; return 1; }
+  if [ "$dry" = 1 ]; then echo "# would check that Ollama answers at $url/api/tags with a model list"; return 0; fi
+  local body
+  body="$(curl -s --max-time 3 "$url/api/tags" 2>/dev/null)" || body=""
+  case "$body" in
+    *'"models"'*) return 0 ;;
+    *) echo "refusing cc-local: nothing that looks like Ollama answers at $url/api/tags; start Ollama on this machine first (ollama serve), then try again" >&2; return 1 ;;
+  esac
+}
 # Claude Code insists on an auth token even for a local server. Ollama ignores the value, so it is a PLACEHOLDER, not a secret. It lives in its own
 # folder, outside the private config folder the secret guard watches (Jonathan, 15 Dec 2026: "yes" to the separate folder), and is read at window
 # time, so it is not typed into the command.
@@ -3413,9 +3428,10 @@ if [ "$mode" = resume ]; then
   if [ "$dry" = 0 ] && is_high_model "$m" && [ -n "$allow_high_reason" ] && { [ -z "${ent:-}" ] || [ "${ent:-}" = - ]; }; then
     index_set "$name" 13 "$(one_line "$allow_high_reason")"
   fi
-  eff="$(lane_effort "$m" "${eff:-}")"
+  eff="$(lane_effort "$m" "${eff:-}")"; [ "$cc_local" != 1 ] || eff=""   # a local model takes no effort setting
   # Reuse the recorded connectors choice; a row from before the column was started with them on.
   if [ "$connectors_opt" = 1 ] || [ "${conn:--}" != off ]; then conn=on; else conn=off; fi
+  [ "$cc_local" != 1 ] || conn=off   # no claude.ai account behind a local server
   rk="${recycle_at_opt:-$(lane_recycle_k "${rk:-}" "${p:-}" "$dir" "${conn:--}")}"
   if [ "$conn" != on ] && [ "$rk" -gt 150 ]; then echo "--recycle-at above 150K is only for lanes with the connectors on ($name has them off), got: $rk" >&2; exit 1; fi
   pm="${project_mcp_opt:-${pm:--}}"
@@ -3432,6 +3448,7 @@ if [ "$mode" = resume ]; then
   flags="$(claude_lane_flags "$eff" "$conn" "$name" "$rk" "$dir" "$pm" "$(deny_rules "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" write)" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" "${p:-}" 1)"
   uenv="$(lane_env_prefix "$name" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")")"
   if [ "$cc_local" = 1 ]; then
+    cc_local_check_server || exit 1
     cc_local_ensure_token || exit 1
     uenv="${uenv}$(cc_local_env "$m")"   # a resumed cc-local lane gets the same Ollama environment, never the Anthropic account
   fi
@@ -3450,7 +3467,7 @@ if [ "$mode" = resume ]; then
   lock_lane_worktree "$dir" "$name"
   pane_ready_for_start "$SESSION:$name" || exit 1
   t send-keys -t "$SESSION:$name" "$cmd" Enter
-  echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$console" = 1 ] && echo console || echo subscription))"
+  echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$cc_local" = 1 ] && echo cc-local || { [ "$console" = 1 ] && echo console || echo subscription; }))"
   exit 0
 fi
 
@@ -3887,11 +3904,9 @@ else
   # --add-dir: same 28 Oct 2026 reason as on --resume (hand-off folder is outside the cwd).
   cc_env=""
   if [ "$cc_local" = 1 ]; then
+    cc_local_check_server || exit 1
     cc_local_ensure_token || exit 1
     cc_env="$(cc_local_env "$model")"
-    if [ "$dry" != 1 ] && command -v curl >/dev/null 2>&1 && ! curl -s -o /dev/null --max-time 3 "$(cc_local_url)/api/tags"; then
-      echo "warning: nothing answers at $(cc_local_url); the lane window will fail until Ollama is running on this machine" >&2
-    fi
   fi
   cmd="$(lane_env_prefix "$name" "$hand")${cc_env}claude --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 fi
