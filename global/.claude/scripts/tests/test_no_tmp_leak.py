@@ -67,7 +67,9 @@ class NothingLeftInTmp(unittest.TestCase):
             return
         box = tempfile.mkdtemp(prefix="leakcheck-")
         try:
-            env = dict(os.environ, TMPDIR=box, **{INNER: "1"})
+            # The inner run gets no runner paths: a test in it must never touch the runner's own temp folder or summary file.
+            env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_STEP_SUMMARY", "RUNNER_TEMP")}
+            env.update(TMPDIR=box, **{INNER: "1"})
             # With TMP_LEAK_PART="I/N" the inner run takes only that slice of the test files (the CI job pytest-leak runs one slice per
             # runner: the whole suite in one run took 10 to 15 minutes against this 900-second limit, issue 332). Without it: the whole folder.
             part = slice_of([str(f) for f in HERE.glob("test_*.py")], os.environ.get(PART))
@@ -77,8 +79,12 @@ class NothingLeftInTmp(unittest.TestCase):
             if summary:
                 # The slowest tests of this slice go on the run's summary page, so an uneven cut shows without a second run (issue 332).
                 slow = [x for x in r.stdout.splitlines() if " call " in x or " setup " in x][:12]
-                with open(summary, "a", encoding="utf-8") as fh:
-                    fh.write("Leak slice %s slowest tests:\n```\n%s\n```\n" % (os.environ.get(PART, "whole"), "\n".join(slow)))
+                text = "Leak slice %s slowest tests:\n```\n%s\n```\n" % (os.environ.get(PART, "whole"), "\n".join(slow))
+                try:
+                    with open(summary, "a", encoding="utf-8") as fh:
+                        fh.write(text)
+                except OSError:
+                    print(text)  # the summary page is a convenience: never fail the leak check over it
             self.assertIn(" passed", r.stdout, r.stdout[-2000:] + r.stderr[-2000:])
             left = sorted(os.listdir(box))
             shapes = ["%s: %s" % (n, ", ".join(sorted(os.listdir(os.path.join(box, n)))[:5]) if os.path.isdir(os.path.join(box, n)) else "file")
