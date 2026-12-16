@@ -503,6 +503,72 @@ if [ -z "$cu_out" ]; then echo "ok   recycle_due writes nothing to standard outp
 for cu_off in 0 off; do
   rm -f "$cu_dir"/.ctxunknown-*; cu_read '?' 12; cu_name "$cu_off"; cu_expect "LANE_WATCH_CTX_UNKNOWN=$cu_off turns the check off" 0
 done
+
+# A headless (console) lane that has exited (out.log shows "exit 0") must not be named by ctx_unknown_check,
+# even if its context reads as unknown. The fix reads billing from index.tsv and checks out.log for an exit code.
+cu_hl_dir="$TMP/cu-hl-state"; mkdir -p "$cu_hl_dir"
+cu_hl_home="$TMP/cu-hl-home"; mkdir -p "$cu_hl_home/.claude/state/lanes"
+# index.tsv: date name dir model billing prompt report session-id start-epoch effort connectors recycle-at high-tier-reason project-mcp add-dirs
+printf '2026-12-15\tcu-hl-lane\t/x\tsonnet\tconsole\tprompt.md\t%s/report.md\tsession1\t1000\thigh\ton\t100\t-\t-\t-\n' "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane" > "$cu_hl_home/.claude/state/lanes/index.tsv"
+mkdir -p "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane"
+echo "exit 0" > "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane/out.log"
+echo "WORKING" > "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane/report.md"
+cu_hl_ctx="$TMP/cu-hl-ctx"; echo '?' > "$cu_hl_ctx"
+cu_hl_lane_sh="$TMP/cu-hl-lane.sh"
+cat > "$cu_hl_lane_sh" <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  --ctx) cat "$CU_HL_CTX" ;;
+  --recycle-point) echo 1000 ;;
+esac
+SH
+chmod +x "$cu_hl_lane_sh"
+export CU_HL_CTX="$cu_hl_ctx"
+cu_save_lane_sh="$lane_sh"; cu_save_dir="$recycle_dir"; cu_save_home="$HOME"
+lane_sh="$cu_hl_lane_sh"; recycle_dir="$cu_hl_dir"; HOME="$cu_hl_home"
+rm -f "$cu_hl_dir"/.ctxunknown-*
+for i in $(seq 1 12); do recycle_due cu-hl-lane <<<"$idle_pane" || true; done
+hit=0; other=0
+ctx_unknown_check cu-hl-lane > "$TMP/cu-hl-said"
+cu_hl_said=$(cat "$TMP/cu-hl-said")
+if [ -z "$cu_hl_said" ] && [ "$hit" = 0 ] && [ "$other" = 0 ]; then
+  echo "ok   a finished console lane with exit 0 is not named by ctx_unknown_check"
+else
+  echo "FAIL finished console lane: said '$cu_hl_said' hit=$hit other=$other"; failures=$((failures + 1))
+fi
+# Also test codex, copilot, agy, opencode, local
+for hl_billing in codex copilot agy opencode local; do
+  rm -f "$cu_hl_home/.claude/state/lanes/index.tsv"
+  printf '2026-12-15\tcu-hl-lane\t/x\tsonnet\t%s\tprompt.md\t%s/report.md\tsession1\t1000\thigh\ton\t100\t-\t-\t-\n' "$hl_billing" "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane" > "$cu_hl_home/.claude/state/lanes/index.tsv"
+  echo "exit 1" > "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane/out.log"
+  echo "WORKING" > "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane/report.md"
+  rm -f "$cu_hl_dir"/.ctxunknown-*
+  for i in $(seq 1 12); do recycle_due cu-hl-lane <<<"$idle_pane" || true; done
+  hit=0; other=0
+  ctx_unknown_check cu-hl-lane > "$TMP/cu-hl-said"
+  cu_hl_said=$(cat "$TMP/cu-hl-said")
+  if [ -z "$cu_hl_said" ] && [ "$hit" = 0 ] && [ "$other" = 0 ]; then
+    echo "ok   a finished $hl_billing lane with exit 1 is not named by ctx_unknown_check"
+  else
+    echo "FAIL finished $hl_billing lane: said '$cu_hl_said' hit=$hit other=$other"; failures=$((failures + 1))
+  fi
+done
+# A headless lane still running (no exit code in out.log) should still be named
+# Use the last billing from the loop (local) which is headless
+echo "working" > "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane/out.log"
+echo "WORKING" > "$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane/report.md"
+rm -f "$cu_hl_dir"/.ctxunknown-*
+for i in $(seq 1 12); do recycle_due cu-hl-lane <<<"$idle_pane" || true; done
+hit=0; other=0
+ctx_unknown_check cu-hl-lane > "$TMP/cu-hl-said"
+cu_hl_said=$(cat "$TMP/cu-hl-said")
+if [ -n "$cu_hl_said" ] && [ "$hit" = 1 ] && [ "$other" = 1 ]; then
+  echo "ok   a running headless lane (no exit code) is still named by ctx_unknown_check"
+else
+  echo "FAIL running headless lane: said '$cu_hl_said' hit=$hit other=$other"; failures=$((failures + 1))
+fi
+lane_sh="$cu_save_lane_sh"; recycle_dir="$cu_save_dir"; HOME="$cu_save_home"
+
 # The same check wired into the poll loop: a short poll and a threshold of 2, so the real watcher names the lane once.
 rm -f "$cu_dir"/.ctxunknown-*; echo '?' > "$cu_ctx"
 mkdir -p "$TMP/cu-bin"
