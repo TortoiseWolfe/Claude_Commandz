@@ -7715,6 +7715,9 @@ def _inert_statement(stmt):
     words = segs[0].split()
     if not words or words[0] not in _INERT_FIRST or not all(_INERT_WORD.match(w) for w in words[1:]):
         return False
+    # Only short option letters: a long option can take a file as its input (`wc --files0-from FILE` prints each name in FILE, here the whole credential file, in its error).
+    if any(w.startswith("-") and not re.match(r"^-[A-Za-z0-9]+$", w) for w in words[1:]):
+        return False
     return all(_stdin_filter(seg.strip()) for seg in segs[1:])
 
 
@@ -7762,9 +7765,12 @@ def _without_grep_flags(segs):
     command read as `python3 -c` over a text that only named the settings file. Every other segment, a grep with a `$`, backtick, parenthesis or `<`, and every `<<`
     stay as written, so a real `python3 -c` or heredoc still counts."""
     out = []
+    # A line ending in a backslash continues into the next segment, so a "grep" that starts a segment may really be an argument of the command before it
+    # (`python3 -W \<newline>grep -c CODE`): then no flag is taken out anywhere.
+    continued = any(s.rstrip().endswith("\\") for s in segs)
     for seg in segs:
         words = seg.split()
-        if words and words[0] in NAME_GREPS and not re.search(r"[$`()<]", seg):
+        if not continued and words and words[0] in NAME_GREPS and not re.search(r"[$`()<]", seg):
             seg = INTERP_EVAL.sub("", seg)
         out.append(seg)
     return "\n".join(out)
