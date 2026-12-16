@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Tests for lane.sh --add-dir (28 Oct 2026: three Band Wagon lanes froze on "Read outside the working directories" because the stream folder
-# was not one of their working folders and lane.sh had no way to add one). The option repeats, goes to claude (and to codex, agy and copilot)
-# as --add-dir, is kept in index column 15 so --resume, --restart and the recycle keep it, and --status shows it.
-# A fake HOME and a fake tmux that logs what is typed hold everything: nothing here touches a live lane.
+# Tests for lane.sh --add-dir and local-only --read-dir. The options repeat, are kept in their index columns so restarts and resumes retain
+# them, and --status shows them. A fake HOME and a fake tmux that logs what is typed hold everything: nothing here touches a live lane.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 # The CI machine has no claude, agy or codex program; the engine check (test_lane_engine_check.sh) is tested on its own.
@@ -33,6 +31,7 @@ fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
 lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 ad_of() { awk -F'\t' -v n="$1" '$2==n{r=$15} END{print r}' "$LANES/index.tsv"; }
+rd_of() { awk -F'\t' -v n="$1" '$2==n{r=$16} END{print r}' "$LANES/index.tsv"; }
 last_cmd() { tail -n 1 "$KEYS"; }
 has() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1)" ;; esac; }
 hasnt() { case "$1" in *"$2"*) fail "$3 (unexpected: $2)" ;; *) ok ;; esac; }
@@ -76,6 +75,26 @@ for eng in codex copilot agy; do
   case "$LAST_OUT" in *"--add-dir $OTHER"*|*"--add-dir\\ $OTHER"*) ok ;; *) fail "$eng gets --add-dir: $LAST_OUT" ;; esac
 done
 
+# 5b. Local lanes get read-only folders through LOCAL_LANE_READ_DIRS, keep them on restart, and refuse them for other engines.
+lane --engine local --read-dir "$STREAM" --read-dir "$OTHER" loc "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "a local lane with read-only folders starts ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER") " "local receives the colon list as LOCAL_LANE_READ_DIRS"
+[ "$(rd_of loc)" = "$STREAM:$OTHER" ] || fail "column 16 holds local read folders, got $(rd_of loc)"; ok
+lane --restart --engine local loc "$WORK" sonnet "$TMP/p2.md"
+[ "$LAST_RC" = 0 ] || fail "a local restart works ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER") " "a local restart keeps the recorded read folders"
+[ "$(rd_of loc)" = "$STREAM:$OTHER" ] || fail "a local restart keeps column 16, got $(rd_of loc)"; ok
+mkdir -p "$TMP/read-later"
+lane --restart --engine local --read-dir "$TMP/read-later" loc "$WORK" sonnet "$TMP/p2.md"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER:$TMP/read-later") " "a local restart merges a new read folder"
+[ "$(rd_of loc)" = "$STREAM:$OTHER:$TMP/read-later" ] || fail "a local restart records the merged folders, got $(rd_of loc)"; ok
+LOCAL_LANE_READ_DIRS="$OTHER" lane --engine local ambient "$WORK" sonnet "$TMP/p1.md"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=''" "a local lane without --read-dir does not inherit an unrecorded ambient read grant"
+lane --dry-run --engine copilot --read-dir "$OTHER" no-read "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only for --engine local" "--read-dir is refused for another engine"
+lane --dry-run --engine local --add-dir "$OTHER" local-add "$WORK" sonnet "$TMP/p1.md"
+has "$LAST_OUT" "use --read-dir" "--add-dir with a local engine names --read-dir in its warning"
+
 # 6. --resume keeps the folders; a new --add-dir on the resume is added and recorded.
 printf '2026-10-28\tres\t%s\tsonnet\tsubscription\t%s\t%s\tsess-1\t1700000000\thigh\toff\t100\t-\t-\t%s\n' "$WORK" "$LANES/res/prompt.md" "$LANES/res/report.md" "$STREAM" >>"$LANES/index.tsv"
 lane --resume res
@@ -104,6 +123,8 @@ lane --status --add-dir "$STREAM"
 FAKE_WINDOWS="bw plain" lane --status
 has "$LAST_OUT" "add-dirs:$STREAM:$OTHER:$TMP/third" "--status shows the extra folders"
 [ "$(grep -c 'add-dirs:' <<<"$LAST_OUT")" = 1 ] || fail "only the lane with folders shows add-dirs"; ok
+has "$LAST_OUT" "read-dirs:$STREAM:$OTHER:$TMP/read-later" "--status shows local read-only folders"
+[ "$(rd_of loc)" = "$STREAM:$OTHER:$TMP/read-later" ] || fail "status preserves column 16, got $(rd_of loc)"; ok
 
 # 8. A recorded folder that is gone by the next start is dropped, not passed on: the engines refuse a missing --add-dir and the lane dies
 #    at start (1 Nov 2026, job-replies round 2 on round 1's removed worktree).
