@@ -371,9 +371,25 @@ recycle_due() {
 # Unreadable context. ctx_unknown_check <lane> (no subshell: it sets hit and other) names a lane whose context has read as unknown
 # LANE_WATCH_CTX_UNKNOWN (default 10) polls in a row, because recycle_due cannot test its recycle line then. 0 or "off" turns it off.
 # The mark .ctxunknown-<lane>.named stops a second naming; recycle_due clears both files when a number or n/a is read.
+# Skips headless lanes (console, codex, copilot, agy, opencode, local) that have exited (out.log shows "exit <code>").
 ctx_unknown_check() {
-  local l=$1 lim=${LANE_WATCH_CTX_UNKNOWN:-10} n mark="$recycle_dir/.ctxunknown-$1.named"
+  local l=$1 lim=${LANE_WATCH_CTX_UNKNOWN:-10} n mark="$recycle_dir/.ctxunknown-$1.named" billing report outlog code index_file
   [[ "$lim" =~ ^[0-9]+$ ]] && [ "$lim" -gt 0 ] || return 0
+  index_file="$HOME/.claude/state/lanes/index.tsv"
+  if [ -f "$index_file" ]; then
+    IFS=$'\t' read -r billing report < <(awk -F'\t' -v n="$l" '$2==n {print $5 "\t" $7; exit}' "$index_file" 2>/dev/null)
+  else
+    billing=; report=
+  fi
+  case "${billing:-subscription}" in
+    console|codex|copilot|agy|opencode|local)
+      [ -n "$report" ] && [ -e "$report" ] || return 0
+      outlog="$(dirname "$report")/out.log"
+      [ -e "$outlog" ] || return 0
+      code=$(tail -n 1 "$outlog" 2>/dev/null | sed -n 's/^exit \([0-9][0-9]*\)$/\1/p')
+      [ -n "$code" ] && return 0
+      ;;
+  esac
   n=$(cat "$recycle_dir/.ctxunknown-$l" 2>/dev/null) || n=0
   [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge "$lim" ] || return 0
   [ -e "$mark" ] && return 0
