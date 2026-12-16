@@ -193,9 +193,41 @@ class HomeTest(unittest.TestCase):
         info = self._gather_one("coop-mine", coop)
         self.assertEqual(info["blocker"], n.BLOCKERS[6])
 
+    def test_possessive_window_on_line1_files_as_waiting_on_a_window(self):
+        # "Hold on Jonathan's window" on line 1
+        text = ("BLOCKED 9:00 AM | Hold on Jonathan's window, not a fault. Takes it: the hub. "
+                "Moves it: give the go at 1 PM ET on Sun 20 Dec, then the lane runs steps 2 to 7\n")
+        info = self._gather_one("possessive-window", text)
+        self.assertEqual(info["blocker"], n.BLOCKERS[6])
+
+    def test_dated_window_with_part_of_day_in_next_files_as_waiting_on_a_window(self):
+        # next-step text has "the Sat 19 Dec morning window"
+        text = ("BLOCKED 6:00 PM | Superseded by main's script; the old PR closed as already in main\n\n"
+                "Next: Jonathan's go for the Sat 19 Dec morning window, then the hub runs the runbook\n")
+        info = self._gather_one("dated-window-next", text)
+        self.assertEqual(info["blocker"], n.BLOCKERS[6])
+
     def test_the_word_window_for_a_model_is_not_a_dated_window(self):
         info = self._gather_one("small", "BLOCKED | the prompt is too large for the model's context window\n")
         self.assertNotEqual(info["blocker"], n.BLOCKERS[6])
+
+    def test_hub_takes_it_on_line1_files_as_the_hub_takes_it(self):
+        # "Takes it: the hub" on line 1
+        text = ("BLOCKED 9:52 AM | on main's hosted E2E | Takes it: the hub | "
+                "Moves it: main's hosted E2E green, then merge PR 12\n")
+        info = self._gather_one("hub-e2e", text)
+        self.assertEqual(info["blocker"], n.BLOCKERS[7])
+
+    def test_needs_name_zero_does_not_make_who_that_person(self):
+        # "needs Jonathan 0" means zero things wait on Jonathan
+        text = ("BLOCKED 9:00 AM | exit 124 | was: WORKING 00:25 | done: 2 | skips 0 | needs Jonathan 0\n")
+        info = self._gather_one("needs-zero", text)
+        self.assertNotEqual(info["blocker"], n.BLOCKERS[2])
+
+    def test_person_takes_it_on_line1_files_as_waiting_on_a_person(self):
+        text = ("BLOCKED 12:59 PM | Takes it: William. Moves it: William reviews PR 27 and merges the approved PR 26\n")
+        info = self._gather_one("william-pr", text)
+        self.assertEqual(info["blocker"], n.BLOCKERS[2])
 
     def test_write_makes_next_json(self):
         mp = self.home / "model.json"
@@ -234,10 +266,10 @@ class HomeTest(unittest.TestCase):
         mp = self.home / "model.json"
         mp.write_text(json.dumps(self.model))
         entry = n.set_override(self.model, self.home, "lane-c", {"next": "Have the hub review the commit.", "who": "the hub",
-                                                                  "blocker": "Waiting on a person"})
+                                                                   "blocker": "The hub takes it"})
         self.assertEqual(entry["as_of"], 1000.0)
         got = n.gather(self.model, self.home)["lane-c"]
-        self.assertEqual((got["next"], got["who"], got["blocker"], got["by_hand"]), ("Have the hub review the commit.", "the hub", "Waiting on a person", True))
+        self.assertEqual((got["next"], got["who"], got["blocker"], got["by_hand"]), ("Have the hub review the commit.", "the hub", "The hub takes it", True))
         self.model["lanes"][2]["report_time"] = 5000.0  # a newer report: the patterns read it again
         got = n.gather(self.model, self.home)["lane-c"]
         self.assertTrue(got["next"].startswith("unknown"))
