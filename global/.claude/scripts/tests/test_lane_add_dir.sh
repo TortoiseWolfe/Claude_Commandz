@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Tests for lane.sh --add-dir (28 Oct 2026: three Band Wagon lanes froze on "Read outside the working directories" because the stream folder
-# was not one of their working folders and lane.sh had no way to add one). The option repeats, goes to claude (and to codex, agy and copilot)
-# as --add-dir, is kept in index column 15 so --resume, --restart and the recycle keep it, and --status shows it.
-# A fake HOME and a fake tmux that logs what is typed hold everything: nothing here touches a live lane.
+# Tests for lane.sh --add-dir and local-only --read-dir. The options repeat, are kept in their index columns so restarts and resumes retain
+# them, and --status shows them. A fake HOME and a fake tmux that logs what is typed hold everything: nothing here touches a live lane.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lane_read_dir_guard.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 # The CI machine has no claude, agy or codex program; the engine check (test_lane_engine_check.sh) is tested on its own.
 export AFA_ENGINES_AVAILABLE="*"
@@ -12,8 +11,10 @@ SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-adddir.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; LANES="$HOME_T/.claude/state/lanes"; WORK="$HOME_T/repos/proj"
-STREAM="$TMP/stream folder"; OTHER="$TMP/other"
-mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER"
+STREAM="$HOME_T/repos/stream folder"; OTHER="$HOME_T/repos/other"; SECRET_ROOT="$TMP/credential-root"
+mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER" "$SECRET_ROOT/.ssh" "$HOME_T/repos/readable-repo" "$HOME_T/Documents"
+mkdir -p "$HOME_T/.claude" "$HOME_T/.config" "$HOME_T/.gnupg" "$HOME_T/.aws" "$HOME_T/repos/readable-repo"
+ln -s "$SECRET_ROOT/.ssh" "$HOME_T/.ssh"
 cat >"$BIN/tmux" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -33,6 +34,7 @@ fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
 ok() { checks=$((checks + 1)); }
 lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_KEYS="$KEYS" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 ad_of() { awk -F'\t' -v n="$1" '$2==n{r=$15} END{print r}' "$LANES/index.tsv"; }
+rd_of() { awk -F'\t' -v n="$1" '$2==n{r=$16} END{print r}' "$LANES/index.tsv"; }
 last_cmd() { tail -n 1 "$KEYS"; }
 has() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1)" ;; esac; }
 hasnt() { case "$1" in *"$2"*) fail "$3 (unexpected: $2)" ;; *) ok ;; esac; }
@@ -76,6 +78,80 @@ for eng in codex copilot agy; do
   case "$LAST_OUT" in *"--add-dir $OTHER"*|*"--add-dir\\ $OTHER"*) ok ;; *) fail "$eng gets --add-dir: $LAST_OUT" ;; esac
 done
 
+# 5b. Local lanes get read-only folders through LOCAL_LANE_READ_DIRS, keep them on restart, and refuse them for other engines.
+lane --engine local --read-dir "$STREAM" --read-dir "$OTHER" loc "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "a local lane with read-only folders starts ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER") " "local receives the colon list as LOCAL_LANE_READ_DIRS"
+[ "$(rd_of loc)" = "$STREAM:$OTHER" ] || fail "column 16 holds local read folders, got $(rd_of loc)"; ok
+lane --restart --engine local loc "$WORK" sonnet "$TMP/p2.md"
+[ "$LAST_RC" = 0 ] || fail "a local restart works ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER") " "a local restart keeps the recorded read folders"
+[ "$(rd_of loc)" = "$STREAM:$OTHER" ] || fail "a local restart keeps column 16, got $(rd_of loc)"; ok
+READ_LATER="$HOME_T/repos/read-later"
+mkdir -p "$READ_LATER"
+lane --restart --engine local --read-dir "$READ_LATER" loc "$WORK" sonnet "$TMP/p2.md"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER:$READ_LATER") " "a local restart merges a new read folder"
+[ "$(rd_of loc)" = "$STREAM:$OTHER:$READ_LATER" ] || fail "a local restart records the merged folders, got $(rd_of loc)"; ok
+LOCAL_LANE_READ_DIRS="$OTHER" lane --engine local ambient "$WORK" sonnet "$TMP/p1.md"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS='\\'''\\''" "a local lane without --read-dir does not inherit an unrecorded ambient read grant"
+lane --dry-run --engine copilot --read-dir "$OTHER" no-read "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only for --engine local" "--read-dir is refused for another engine"
+lane --dry-run --engine local --add-dir "$OTHER" local-add "$WORK" sonnet "$TMP/p1.md"
+has "$LAST_OUT" "use --read-dir" "--add-dir with a local engine names --read-dir in its warning"
+
+# 5c. Read-only grants refuse system roots, the home and its ancestors, and credential folders even through symlinks.
+for protected in / /etc /root /mnt /usr /var; do
+  [ -d "$protected" ] || fail "expected protected system folder exists: $protected"
+  lane --dry-run --engine local --read-dir "$protected" deny-system "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses system root $protected"
+done
+for protected in "$HOME_T" "$TMP"; do
+  lane --dry-run --engine local --read-dir "$protected" "deny-home-${protected##*/}" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses home folder/ancestor $protected"
+done
+for credential in .ssh .claude .config .gnupg .aws .kube .docker .local .password-store .azure .terraform.d .mozilla; do
+  [ "$credential" = .ssh ] || mkdir -p "$HOME_T/$credential"
+  lane --dry-run --engine local --read-dir "$HOME_T/$credential" "deny-${credential#.}" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses protected home folder $credential"
+done
+lane --dry-run --engine local --read-dir "$SECRET_ROOT" deny-credential-parent "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses a folder containing a symlinked credential folder"
+ln -s "$HOME_T/.ssh" "$TMP/ssh-alias"
+lane --dry-run --engine local --read-dir "$TMP/ssh-alias" deny-credential-alias "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses a symlink to a protected credential folder"
+lane --engine local --read-dir "$HOME_T/repos/readable-repo" repo-read "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "a repository folder under ~/repos is allowed ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$HOME_T/repos/readable-repo " "a repository under ~/repos reaches the local lane"
+normalized="$(HOME="$HOME_T" TMPDIR="$TMP" lane_read_dir_normalize "$HOME_T/repos/readable-repo")"
+[ "$normalized" = "$HOME_T/repos/readable-repo" ] || fail "the read-dir guard accepts a repo under ~/repos, got $normalized"; ok
+if refused="$(HOME="$HOME_T" TMPDIR="$TMP" lane_read_dir_normalize "$HOME_T/Documents" 2>&1)"; then
+  fail "the read-dir guard refuses folders outside its allowed roots"
+fi
+has "$refused" "must be under ~/repos or the lane scratch folder" "the read-dir guard refuses ~/Documents"
+
+# A non-empty request that normalizes to no folders must still produce read-only OpenCode permissions.
+LOCAL_BIN="$TMP/local-bin"; LOCAL_HAND="$TMP/local-hand"; SCRATCH="$TMP/claude-$(id -u)"
+mkdir -p "$LOCAL_BIN" "$LOCAL_HAND" "$SCRATCH"; chmod 700 "$SCRATCH"
+cat >"$LOCAL_BIN/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '{"models":[{"name":"qwen3:8b-ctx16k"}]}'
+STUB
+cat >"$LOCAL_BIN/opencode" <<'STUB'
+#!/usr/bin/env bash
+cp "$OPENCODE_CONFIG" "$STUB_DIR/opencode.json"
+STUB
+chmod +x "$LOCAL_BIN/curl" "$LOCAL_BIN/opencode"
+LOCAL_LANE_READ_DIRS=: HOME="$HOME_T" TMPDIR="$TMP" STUB_DIR="$TMP" PATH="$LOCAL_BIN:/usr/bin:/bin" \
+  bash "$(dirname "$SCRIPT")/local_lane.sh" "$WORK" "$LOCAL_HAND" ollama/qwen3:8b-ctx16k "$TMP/p1.md" >"$TMP/local.out" 2>"$TMP/local.err" \
+  || fail "a non-empty read-dir request with no normalized folders must not fail open ($(cat "$TMP/local.err"))"
+has "$(cat "$TMP/local.out")" "read-only mode" "an empty normalized request still announces read-only mode"
+python3 - "$TMP/opencode.json" <<'PY' || fail "an empty normalized request must retain deny-by-default permissions"
+import json, sys
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+assert config["permission"]["*"] == "deny"
+PY
+
 # 6. --resume keeps the folders; a new --add-dir on the resume is added and recorded.
 printf '2026-10-28\tres\t%s\tsonnet\tsubscription\t%s\t%s\tsess-1\t1700000000\thigh\toff\t100\t-\t-\t%s\n' "$WORK" "$LANES/res/prompt.md" "$LANES/res/report.md" "$STREAM" >>"$LANES/index.tsv"
 lane --resume res
@@ -101,9 +177,11 @@ lane --status --add-dir "$STREAM"
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only applies when starting or resuming" "--add-dir with --status is refused"
 
 # 9. --status shows the folders of a live lane (and shows nothing for a lane without any).
-FAKE_WINDOWS="bw plain" lane --status
+FAKE_WINDOWS="bw plain loc" lane --status
 has "$LAST_OUT" "add-dirs:$STREAM:$OTHER:$TMP/third" "--status shows the extra folders"
 [ "$(grep -c 'add-dirs:' <<<"$LAST_OUT")" = 1 ] || fail "only the lane with folders shows add-dirs"; ok
+has "$LAST_OUT" "read-dirs:$STREAM:$OTHER:$READ_LATER" "--status shows local read-only folders"
+[ "$(rd_of loc)" = "$STREAM:$OTHER:$READ_LATER" ] || fail "status preserves column 16, got $(rd_of loc)"; ok
 
 # 8. A recorded folder that is gone by the next start is dropped, not passed on: the engines refuse a missing --add-dir and the lane dies
 #    at start (1 Nov 2026, job-replies round 2 on round 1's removed worktree).

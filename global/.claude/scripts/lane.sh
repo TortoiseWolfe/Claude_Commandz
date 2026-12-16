@@ -131,6 +131,8 @@
 #                                       index column 15 so --resume, --restart and fleet-up.sh restarts keep it, and shown by --status.
 #                                       Claude lanes also get ~/.claude/state, Claude's temp folder, ~/repos/.worktrees and (in a worktree) the repo's main checkout as --add-dir,
 #                                       computed at each start and resume, never recorded (see shared_read_flags).
+#   lane.sh --read-dir <absolute path> ... at start, --restart or --resume, repeatable and local only: a folder the local model may read but not write.
+#                                       Kept in index column 16 and passed as LOCAL_LANE_READ_DIRS; use --read-dir, not --add-dir, with --engine local.
 #   lane.sh --rules <list> ...          at start: which rule parts the lane loads: core (default: core.md only, plus mail when connectors are on; the keywords only warn), auto (the keyword picking, with the routes sections), all, none or part names
 #                                       from mail, browser, streams, coop, fleet, comma-separated (core always loads); an unknown name is refused before anything starts
 #   lane.sh --recycle-at <K> ...        at start or --resume: this lane's recycle line (40 to 150; up to 165 with connectors; default by kind and connectors: see default_recycle_k)
@@ -141,7 +143,7 @@
 #   lane.sh --turn <name>               what its last finished turn was: monitor (a Monitor progress event, or a finished own job answered by going back to waiting, that asked nothing; lane_watch.sh does
 #                                       not wake the hub for it), real, or ? (see lane_turn_kind.py)
 # Every start appends one row to ~/.claude/state/lanes/index.tsv (tab-separated, no header):
-#   date  name  dir  model  billing(console|subscription; codex|copilot|agy|opencode|local)  prompt  report  session-id  start-epoch  effort(- if none)  connectors(on|off|- )  recycle-at(K tokens; "-" = default for its kind)  high-tier reason("-" = none)  project-mcp(comma list of .mcp.json servers kept on; "-" = none)  add-dirs(colon list of extra folders from --add-dir; "-" = none)
+#   date  name  dir  model  billing(console|subscription; codex|copilot|agy|opencode|local)  prompt  report  session-id  start-epoch  effort(- if none)  connectors(on|off|- )  recycle-at(K tokens; "-" = default for its kind)  high-tier reason("-" = none)  project-mcp(comma list of .mcp.json servers kept on; "-" = none)  add-dirs(colon list of extra folders from --add-dir; "-" = none)  read-dirs(colon list of local-only read folders; "-" = none, optional for older rows)
 # Rows from before the connectors column have nothing in it; they were started with connectors loaded and count as on.
 # The session id is the one the lane's own SessionStart hook recorded (lane_session_hook.sh, ~/.claude/state/lanes/sessions/<name>), never
 # a guess from file age; if it is not there yet at start, the next --status fills it in.
@@ -320,7 +322,7 @@ usage() {
   local cb; cb="$(codex_back_phrase)"; [ -z "$cb" ] || cb=" $cb"
   cat <<'USAGE' | sed "s| @CODEX_BACK@|${cb//&/\\&}|g"
 Usage:
-  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
+  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
   lane.sh --status
   lane.sh --send <name> <text>
   lane.sh [--dry-run] --model <name> <model>
@@ -335,7 +337,7 @@ Usage:
   lane.sh --start-parts <name>
   lane.sh --recycle-point <name>
   (--recycle-at <K> --recycle <name> sets the line and lifts a stop: the third recycle in 30 minutes is the last until then)
-  (start and --resume also take --recycle-at <K>, --add-dir <path> (repeatable) and --project-mcp <name[,name]>: project .mcp.json servers a lane keeps on; the rest stay off)
+  (start and --resume also take --recycle-at <K>, --add-dir <path> (repeatable), --read-dir <absolute path> (local only; read-only), and --project-mcp <name[,name]>: project .mcp.json servers a lane keeps on; the rest stay off)
   (start and --resume also take --skills-keep <name[,name]>: skills this one lane keeps in its listing although lanes switch them off, such as artifact-design; recorded in ~/.claude/state/lanes/.skills/<lane folder name>.txt so --restart and --resume keep them; --skills-keep none clears the list)
 
 Claude is the default engine. Codex, Copilot, agy, opencode and local run headless and write to out.log.
@@ -380,7 +382,8 @@ NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose
 [ -r "$NO_AI_WALL_SH" ] || { echo "refusing: ~/.claude/no-ai-wall/no_ai_wall.sh is missing, so the no-AI wall cannot be checked" >&2; exit 1; }
 # shellcheck source=../no-ai-wall/no_ai_wall.sh
 . "$NO_AI_WALL_SH"
-add_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
+. "$SCRIPT_DIR/lane_read_dir_guard.sh"
+add_dirs_opt=(); read_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
@@ -406,6 +409,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "--add-dir requires a folder path" >&2; exit 1; }
       add_dirs_opt+=("$2"); shift 2 ;;
     --add-dir=*) add_dirs_opt+=("${1#*=}"); shift ;;
+    --read-dir)
+      [ $# -ge 2 ] || { echo "--read-dir requires an absolute folder path" >&2; exit 1; }
+      read_dirs_opt+=("$2"); shift 2 ;;
+    --read-dir=*) read_dirs_opt+=("${1#*=}"); shift ;;
     --project-mcp)
       [ $# -ge 2 ] || { echo "--project-mcp requires a server name, or a comma list of them" >&2; exit 1; }
       project_mcp_opt="$2"; shift 2 ;;
@@ -475,6 +482,10 @@ case "$engine" in
   claude|codex|copilot|agy|opencode|local) ;;
   *) echo "unknown engine: $engine (choose claude, codex, copilot, agy, opencode, or local)" >&2; exit 1 ;;
 esac
+if [ "${#read_dirs_opt[@]}" -gt 0 ] && [ "$engine" != local ]; then
+  echo "--read-dir is only for --engine local (read-only local-model access)" >&2
+  exit 1
+fi
 
 # An engine whose program this machine does not have is refused up front, with the machine named, instead of a window that opens and dies
 # on "command not found" (28 Oct 2026: the tower has no agy or OpenCode, so the dispatcher's agy-first order started lanes that died at once).
@@ -632,6 +643,17 @@ if [ "${#add_dirs_opt[@]}" -gt 0 ]; then
     add_dirs_new+=("$(cd "$_ad" && pwd -P)")
   done
 fi
+read_dirs_new=()
+if [ "${#read_dirs_opt[@]}" -gt 0 ]; then
+  case "$mode" in start|resume) ;; *) echo "--read-dir only applies when starting or resuming a lane" >&2; exit 1 ;; esac
+  for _rd in "${read_dirs_opt[@]}"; do
+    _rd_real="$(lane_read_dir_normalize "$_rd")" || exit 1
+    read_dirs_new+=("$_rd_real")
+  done
+fi
+if [ "$engine" = local ] && [ "${#add_dirs_opt[@]}" -gt 0 ]; then
+  echo "warning: --add-dir does not grant access to a local lane; use --read-dir for read-only access" >&2
+fi
 if [ -n "$project_mcp_opt" ]; then
   [[ "$project_mcp_opt" =~ ^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*$ ]] \
     || { echo "--project-mcp needs server names of letters, digits, _ . - separated by commas, got: $project_mcp_opt" >&2; exit 1; }
@@ -766,13 +788,17 @@ session_with_text() {  # <dir> <start-epoch> <text>
 
 # Fill blank session ids in the index (column 8) where a transcript can be found.
 fill_ids_locked() {
-  local tmp d n dir m b p r id st eff conn rk ent pm ad
+  local tmp d n dir m b p r id st eff conn rk ent pm ad rd
   tmp="$(index_tmp)"
-  while IFS="$TAB" read -r d n dir m b p r id st eff conn rk ent pm ad; do
+  while IFS="$TAB" read -r d n dir m b p r id st eff conn rk ent pm ad rd; do
     if { [ -z "$id" ] || [ "$id" = - ]; } && [ "${st:--}" != - ]; then
       id="$(proven_session "$n" "$st")"
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$n" "$dir" "$m" "$b" "$p" "$r" "${id:--}" "${st:--}" "${eff:-?}" "${conn:--}" "${rk:--}" "${ent:--}" "${pm:--}" "${ad:--}" >>"$tmp"
+    if [ -n "$rd" ]; then
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$n" "$dir" "$m" "$b" "$p" "$r" "${id:--}" "${st:--}" "${eff:-?}" "${conn:--}" "${rk:--}" "${ent:--}" "${pm:--}" "${ad:--}" "$rd" >>"$tmp"
+    else
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$n" "$dir" "$m" "$b" "$p" "$r" "${id:--}" "${st:--}" "${eff:-?}" "${conn:--}" "${rk:--}" "${ent:--}" "${pm:--}" "${ad:--}" >>"$tmp"
+    fi
   done <"$INDEX"
   # Nothing changed (the usual case for a status call): drop the copy and leave the index file alone.
   if cmp -s "$tmp" "$INDEX"; then rm -f "$tmp"; return 0; fi
@@ -781,9 +807,9 @@ fill_ids_locked() {
 fill_ids() {
   [ -s "$INDEX" ] || return 0
   # One lock-free read first: a row could change when it needs an id (column 8 empty or "-" with column 9 set and not "-"),
-  # when it has other than 15 columns, or when any of columns 8 to 15 is empty. If no row could, there is nothing to rewrite.
+  # when it has an unsupported number of columns, or when any of columns 8 to 15 is empty. If no row could, there is nothing to rewrite.
   awk -F'\t' '
-    NF != 15 { f = 1; exit }
+    NF < 15 || NF > 16 { f = 1; exit }
     { for (i = 8; i <= 15; i++) if ($i == "") { f = 1; exit } }
     ($8 == "-") && $9 != "" && $9 != "-" { f = 1; exit }
     END { exit !f }' "$INDEX" || return 0
@@ -816,6 +842,30 @@ ad_merge() {  # <recorded colon list or -> [new path...]: the union, recorded on
     ad_unlisted "$p" && { echo "lane.sh: dropping recorded folder that git does not list as a checkout: $p" >&2; continue; }
     dup=0; for q in "${all[@]}"; do [ "$q" = "$p" ] && dup=1; done
     [ "$dup" = 1 ] || all+=("$p")
+  done
+  for p in "${all[@]}"; do out="${out:+$out:}$p"; done
+  printf '%s' "${out:--}"
+}
+# Read-only folders for a local model are kept in column 16, separate from writable --add-dir roots.
+rd_merge() {  # <recorded colon list or -> [new path...]: the union, recorded ones first
+  local -a have=() all=()
+  local p q real home_real dup out=""
+  home_real="$(cd "$HOME" && pwd -P)"
+  IFS=: read -ra have <<<"${1:--}"; shift
+  for p in "${have[@]}" "$@"; do
+    { [ -z "$p" ] || [ "$p" = - ]; } && continue
+    [ -d "$p" ] || { echo "lane.sh: dropping read-only folder that no longer exists: $p" >&2; continue; }
+    real="$(cd "$p" && pwd -P)" || continue
+    if [ "$real" = / ] || [ "$real" = "$home_real" ]; then
+      echo "lane.sh: dropping invalid recorded read-only folder: $p" >&2
+      continue
+    fi
+    case "$real" in *:*|*"$TAB"*|*$'\n'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*)
+      echo "lane.sh: dropping invalid recorded read-only folder: $p" >&2
+      continue ;;
+    esac
+    dup=0; for q in "${all[@]}"; do [ "$q" = "$real" ] && dup=1; done
+    [ "$dup" = 1 ] || all+=("$real")
   done
   for p in "${all[@]}"; do out="${out:+$out:}$p"; done
   printf '%s' "${out:--}"
@@ -1928,7 +1978,7 @@ if [ "$mode" = status ]; then
       pane_e="$(tmux capture-pane -e -p -t "$SESSION:$w" 2>/dev/null || true)"
       pane="$(strip_ansi <<<"$pane_e")"
       row="$(index_row "$w")"
-      IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"${row:-}"
+      IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad rd <<<"${row:-}"
       if [ -z "$row" ]; then
         rep="$(ls -t "$HOME"/.claude/state/lanes/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-"$w"/report.md 2>/dev/null | head -1 || true)"
         dir="$(tmux display -p -t "$SESSION:$w" '#{pane_current_path}')"; m="?"; id="?"
@@ -1965,7 +2015,7 @@ if [ "$mode" = status ]; then
       case "${b:-subscription}" in codex|copilot|agy|opencode|local) ctx="n/a"; sload="n/a" ;; *) if [ -n "${id:-}" ] && [ "$id" != - ] && [ "$id" != "?" ]; then ctx="$(ctx_k "$dir" "$id")"; sload="$(start_k "$dir" "$id")"; fi ;; esac
       case "${b:-subscription}" in codex|copilot|agy|opencode|local) cn="n/a" ;; *) if [ -z "$row" ]; then cn="?"; else cn="${conn:--}"; [ "$cn" = - ] && cn=on; fi ;; esac
       [ -z "$why" ] || printf '    report stale: %s\n' "$([ "$why" = input ] && echo 'the lane got input after report.md was written; the report is not its last word' || echo 'a background job it started has not finished')"
-      printf '    dir:%s model:%s effort:%s connectors:%s%s%s context:%s start:%s engine/billing:%s session:%s %s\n' "${dir:-?}" "${m:-?}" "${eff:-?}" "$cn" "$([ "${pm:--}" = - ] || printf ' project-mcp:%s' "$pm")" "$([ "${ad:--}" = - ] || printf ' add-dirs:%s' "$ad")" "$ctx" "$sload" "${b:-subscription}" "$([ "${id:--}" = - ] && echo unknown || echo "$id")" "$extra"
+      printf '    dir:%s model:%s effort:%s connectors:%s%s%s%s context:%s start:%s engine/billing:%s session:%s %s\n' "${dir:-?}" "${m:-?}" "${eff:-?}" "$cn" "$([ "${pm:--}" = - ] || printf ' project-mcp:%s' "$pm")" "$([ "${ad:--}" = - ] || printf ' add-dirs:%s' "$ad")" "$([ "${rd:--}" = - ] || printf ' read-dirs:%s' "$rd")" "$ctx" "$sload" "${b:-subscription}" "$([ "${id:--}" = - ] && echo unknown || echo "$id")" "$extra"
       # A hand-off newer than the report (or with no report) is the lane's latest word: show its Done and Next first lines, read by the
       # same rules as hub_digest.py, so a recycled lane's state is visible here without opening its folder.
       if [ -n "${rep:-}" ] && [ -s "$(dirname "$rep")/handoff.md" ] && { [ ! -e "$rep" ] || [ "$(dirname "$rep")/handoff.md" -nt "$rep" ]; }; then
@@ -1979,11 +2029,11 @@ if [ "$mode" = status ]; then
   # Index lanes from the last 3 days with no window and no report.
   if [ -s "$INDEX" ]; then
     cutoff="$(date -d '3 days ago' +%F)"
-    while IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad; do
+    while IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad rd; do
       [[ "$d" < "$cutoff" ]] && continue
       case "$live" in *" $n "*) continue ;; esac
       [ -n "${rep:-}" ] && [ -s "$rep" ] && continue
-      printf '%-18s dead, resume with: lane.sh --resume %s   (%s, %s, engine/billing %s, session %s%s%s)\n' "$n" "$n" "$dir" "$m" "${b:-subscription}" "$([ "${id:--}" = - ] && echo unknown || echo "$id")" "$([ "${pm:--}" = - ] || printf ', project-mcp %s' "$pm")" "$([ "${ad:--}" = - ] || printf ', add-dirs %s' "$ad")"
+      printf '%-18s dead, resume with: lane.sh --resume %s   (%s, %s, engine/billing %s, session %s%s%s%s)\n' "$n" "$n" "$dir" "$m" "${b:-subscription}" "$([ "${id:--}" = - ] && echo unknown || echo "$id")" "$([ "${pm:--}" = - ] || printf ', project-mcp %s' "$pm")" "$([ "${ad:--}" = - ] || printf ', add-dirs %s' "$ad")" "$([ "${rd:--}" = - ] || printf ', read-dirs %s' "$rd")"
     done < <(awk -F'\t' '{r[$2]=$0; if(!($2 in o)){o[$2]=++c; k[c]=$2}} END{for(i=1;i<=c;i++)print r[k[i]]}' "$INDEX")
   fi
   exit 0
@@ -3285,7 +3335,7 @@ if [ "$mode" = resume ]; then
   fill_ids
   row="$(index_row "$name")"
   [ -n "$row" ] || { echo "no lane named $name in $INDEX" >&2; exit 1; }
-  IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
+  IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad rd <<<"$row"
   if is_headless_billing "${b:-}"; then
     echo "$name is a $b headless lane; start a new lane with a follow-up prompt instead of resuming it" >&2
     exit 1
@@ -3297,7 +3347,7 @@ if [ "$mode" = resume ]; then
   # The wall again on a resume: the list may have grown since the lane started. The recorded add-dirs are a colon list ("-" = none).
   IFS=: read -r -a _rad <<<"${ad:--}"
   _rad=("${_rad[@]/#-/}")
-  no_ai_wall_guard "$dir" "${p:-/nonexistent}" ${add_dirs_new[@]+"${add_dirs_new[@]}"} "${_rad[@]}" || exit 1
+  no_ai_wall_guard "$dir" "${p:-/nonexistent}" ${add_dirs_new[@]+"${add_dirs_new[@]}"} "${_rad[@]}" ${read_dirs_new[@]+"${read_dirs_new[@]}"} || exit 1
   if reads_outlog "${b:-}" "${rep:-}"; then
     echo "$name is a headless lane (out.log beside its report); there is no interactive session to resume. Read $(dirname "$rep")/out.log" >&2; exit 1
   fi
@@ -3465,9 +3515,9 @@ warn_opencode_items "$prompt"
 note_opencode_model "$model"
 
 if [ -n "$clean_room" ]; then
-  no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} || exit 1
+  no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${read_dirs_opt[@]+"${read_dirs_opt[@]}"} || exit 1
 else
-  no_ai_wall_guard "$dir" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} || exit 1
+  no_ai_wall_guard "$dir" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${read_dirs_opt[@]+"${read_dirs_opt[@]}"} || exit 1
 fi
 if [ "$engine" != claude ] && [ "$console" = 1 ]; then
   echo "--console applies only to the Claude engine" >&2
@@ -3489,14 +3539,22 @@ agy_worktree_ok "$name" "$dir" || exit 1
 # restart header. --restart is the explicit restart of the same lane: it reuses the previous row's folder (when that folder still exists), so
 # prompt.md, handoff.md and report.md stay together, and it keeps the lane's last recycle line (28 Oct 2026: a next-day restart split
 # bandwagon-live across two folders, and a restart reset 120K to 100K so the lane recycled two minutes later).
-prev_row="$(index_row "$name")"; prev_rk=; prev_ad=-; prev_pm=-; prev_dir=
+prev_row="$(index_row "$name")"; prev_rk=; prev_ad=-; prev_rd=-; prev_pm=-; prev_dir=
 hand="$HOME/.claude/state/lanes/$(date +%F)-$name"
 if [ -n "$prev_row" ]; then
   prev_rep="$(cut -f7 <<<"$prev_row")"
   [ -n "$prev_rep" ] && prev_dir="$(dirname "$prev_rep")"
   if [ "$restart_opt" = 1 ] && [ -n "$prev_dir" ] && [ -d "$prev_dir" ]; then hand="$prev_dir"; fi
   # The recycle line and project-mcp carry over only when this start lands in the previous row's folder (--restart, or a same-day start).
-  [ "$hand" = "$prev_dir" ] && { prev_rk="$(cut -f12 <<<"$prev_row")"; prev_ad="$(cut -f15 <<<"$prev_row")"; prev_pm="$(cut -f14 <<<"$prev_row")"; }
+  [ "$hand" = "$prev_dir" ] && { prev_rk="$(cut -f12 <<<"$prev_row")"; prev_ad="$(cut -f15 <<<"$prev_row")"; prev_rd="$(cut -f16 <<<"$prev_row")"; prev_pm="$(cut -f14 <<<"$prev_row")"; }
+fi
+rd_start=-
+if [ "$engine" = local ]; then
+  rd_start="$(rd_merge "${prev_rd:--}" ${read_dirs_new[@]+"${read_dirs_new[@]}"})"
+  if [ "$rd_start" != - ]; then
+    IFS=: read -r -a _rds <<<"$rd_start"
+    no_ai_wall_guard "$dir" "$prompt" "${_rds[@]}" || exit 1
+  fi
 fi
 hprompt="$hand/prompt.md"
 report="$hand/report.md"
@@ -3647,7 +3705,8 @@ if [ "$engine" != claude ]; then
     cmd="cd $(printf %q "$dir") && $(printf %q "$SCRIPT_DIR/opencode_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(opencode_model "$model")") $(printf %q "$lprompt")"
     cmd+=" >$out_cmd 2>&1"
   elif [ "$engine" = local ]; then
-    cmd="cd $(printf %q "$dir") && $(printf %q "$SCRIPT_DIR/local_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(local_model "$model")") $(printf %q "$lprompt")"
+    local_read_env="LOCAL_LANE_READ_DIRS=$(printf %q "${rd_start#-}") "
+    cmd="cd $(printf %q "$dir") && ${local_read_env}$(printf %q "$SCRIPT_DIR/local_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(local_model "$model")") $(printf %q "$lprompt")"
     cmd+=" >$out_cmd 2>&1"
   elif [ "$engine" = agy ]; then
     # The deny rules are written at every start and restart (agy_deny.py lists the secret files in the checkout at that moment); if they cannot be written, agy does not run.
@@ -3658,8 +3717,8 @@ if [ "$engine" != claude ]; then
     if ! is_claude_model "$model"; then cmd+=" --model $(printf %q "$model")"; fi
     cmd+=" >$out_cmd 2>&1"
   fi
-  # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), a local run that exits 0 with
-  # no report.md gets "DONE local exit 0, HEAD <sha> ..." (4 Dec 2026), the helper runs on every exit and never touches a report the engine wrote, and an engine that
+  # A failed run with no report.md gets "FAILED exit <code> | <last error line>" as line 1 (so lane_watch wakes the hub), a local run that exits 0 without
+  # a model-written report gets BLOCKED (not DONE), the helper runs on every exit and never touches a report the engine wrote, and an engine that
   # says it is out of quota with a reset time is refused at the next start until then (#234: agy sat dead for 70 minutes unnoticed).
   cmd+="; lane_rc=\$?; printf 'exit %s\\n' \"\$lane_rc\" >>$out_cmd; python3 -I $(printf %q "$SCRIPT_DIR/lane_fail_report.py") $(printf %q "$hand/report.md") $out_cmd \"\$lane_rc\" $engine $(printf %q "$HOME/.claude/state") $(printf %q "$dir"); lane_fr=\$?; [ \"\$lane_rc\" = 0 ] && [ \"\$lane_fr\" = 70 ] && lane_rc=70; exit \"\$lane_rc\""
   # Issue 540 (6 Dec 2026): the helper answers 70 when an engine that exited 0 shows the "setting up uid map" sandbox failure in out.log, or Codex
@@ -3836,8 +3895,10 @@ if [ "$dry" = 0 ]; then
   else lane_billing=subscription; fi
   lane_ent=-; [ "$engine" != claude ] || lane_ent="$(high_ent "$model" "$prompt")"
   clear_recycle_stop "$name"   # a new session starts clean: a restart (or a fresh start of the same name) lifts the stop
-  index_append "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date +%F)" "$name" "$dir" "$model" \
+  lane_row="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$(date +%F)" "$name" "$dir" "$model" \
     "$lane_billing" "$hprompt" "$report" "${sid:--}" "$start_epoch" "$eff" "$conn" "${rk:--}" "$lane_ent" "$pm_start" "$ad_start")"
+  [ "$rd_start" = - ] || lane_row+="$(printf '\t%s' "$rd_start")"
+  index_append "$lane_row"
 else
   echo "# would append a row to $INDEX"
 fi

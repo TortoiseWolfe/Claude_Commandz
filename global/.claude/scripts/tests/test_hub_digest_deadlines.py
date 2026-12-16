@@ -174,7 +174,7 @@ class Ownership(Files):
 
     def _soon(self, machine, owner):
         with mock.patch.dict("os.environ", {"AFA_MACHINE": machine}):
-            return self.lines(row("a", self.SOON_JONATHAN, owner=owner, next_step="Jonathan sends it"), lanes=["he-mail"])[0]
+            return self.lines(row("a", self.SOON_JONATHAN, owner=owner, next_step="[Jonathan] sends it"), lanes=["he-mail"])[0]
 
     def test_a_row_tagged_for_the_other_machine_does_not_need_jonathan_now_here(self):   # issue 318
         self.assertNotIn("NEEDS JONATHAN NOW", self._soon("NCC-74656", "he-mail (NX-01)"))
@@ -215,7 +215,7 @@ class Ownership(Files):
     def test_a_jonathan_step_under_three_hours_needs_him_now(self):
         got = self.lines(row("hack", "2026-11-30T13:29-05:00", owner="Jonathan"))
         self.assertTrue(got[0].endswith("| NEEDS JONATHAN NOW"), got[0])
-        got = self.lines(row("hack", "2026-11-30T13:29-05:00", owner="runit-demo", next_step="Lane films; Jonathan uploads"),
+        got = self.lines(row("hack", "2026-11-30T13:29-05:00", owner="runit-demo", next_step="Lane films; [Jonathan] uploads"),
                          lanes=["runit-demo"])
         self.assertTrue(got[0].endswith("| NEEDS JONATHAN NOW"), got[0])
         got = self.lines(row("later", "2026-11-30T20:00-05:00", owner="Jonathan"))   # 7 h 15 min: not yet
@@ -492,7 +492,7 @@ class WakeCheck(Files):
         self.assertIn("NEEDS JONATHAN NOW", again[0])
 
     def test_a_jonathan_step_held_on_the_other_machine_wakes_that_machine_only(self):   # issue 318
-        r = row("hack", "2026-11-30T13:29-05:00", owner="he-mail (NX-01)", next_step="Jonathan sends it")
+        r = row("hack", "2026-11-30T13:29-05:00", owner="he-mail (NX-01)", next_step="[Jonathan] sends it")
         with mock.patch.dict("os.environ", {"AFA_MACHINE": "NCC-74656"}):
             self.assertEqual(self.run_check(NOW, r, state=self.dir / "tower.tsv"), [])   # the other machine's row never wakes this hub, not even at a tier crossing
             self.assertEqual(self.run_check(NOW + timedelta(minutes=31), r, state=self.dir / "tower.tsv"), [])   # no 30-minute chase of a step it does not hold
@@ -530,7 +530,7 @@ class WakeCheck(Files):
                     self.assertEqual(len(self._wakes(due, "lane-x", machine)), 1)
 
     def test_the_thirty_minute_repeat_for_this_machines_own_jonathan_step_is_unchanged(self):
-        r = row("row-a", "2026-11-30T13:29-05:00", owner="lane-x (NX-01)", next_step="Jonathan sends it")
+        r = row("row-a", "2026-11-30T13:29-05:00", owner="lane-x (NX-01)", next_step="[Jonathan] sends it")
         rows = [dl.read_deadlines(self.write("d.tsv", tsv(r)))[0]]
         first = dl.wake_events(rows, NOW, ["lane-x"], "", set(), machine="nx-01")
         self.assertEqual(len(first), 1)
@@ -613,6 +613,58 @@ class Commands(Files):
         self.assertEqual(out.getvalue().count("|"), 2)
         self.assertEqual(out.getvalue().count("\n"), 1)
         self.assertEqual(len(dl.read_deadlines(self.dir / "deadlines.tsv")), 1)
+
+
+class JonathanStepMarker(Files):
+    """A row owned by someone other than Jonathan is his step only when its next step carries the marker [Jonathan]; his name in a quote or an order is not one."""
+
+    SOON_ROW = "2026-11-30T13:29-05:00"   # 44 minutes out, inside the soon window
+
+    def flagged(self, **kw):
+        return "NEEDS JONATHAN NOW" in self.lines(row("a", self.SOON_ROW, **kw), lanes=["lane-x", "hatch"])[0]
+
+    def test_his_name_in_an_order_or_a_quote_on_another_owners_row_is_not_his_step(self):
+        for step in ("Standing order (Jonathan 1 Dec): the lane files the form", "Jonathan approved the plan on 2 Dec; lane-x runs it",
+                     "needs Jonathan's word before the old copy is deleted", "Jonathan's account stays admin"):
+            with self.subTest(step=step):
+                self.assertFalse(self.flagged(owner="lane-x", next_step=step))
+                self.assertFalse(self.flagged(owner="Hatch", next_step=step))
+
+    def test_the_marker_makes_a_lane_owned_row_his_step(self):
+        for step in ("Lane films; [Jonathan] uploads", "[jonathan] approves the draft", "send it, then [ Jonathan ] clicks Send"):
+            with self.subTest(step=step):
+                self.assertTrue(self.flagged(owner="lane-x", next_step=step))
+                self.assertTrue(self.flagged(owner="Hatch", next_step=step))
+
+    def test_the_marker_is_the_bracketed_name_not_any_bracket_near_it(self):
+        for step in ("Jonathan sends it", "[Jonathan's word] is needed first", "[Jonathan Smith] sends it", "(Jonathan) sends it"):
+            with self.subTest(step=step):
+                self.assertFalse(self.flagged(owner="lane-x", next_step=step))
+
+    def test_a_row_owned_by_jonathan_needs_no_marker(self):
+        self.assertTrue(self.flagged(owner="Jonathan", next_step="decides whether to enter"))
+        self.assertTrue(self.flagged(owner="jonathan (NX-01)", next_step="decides whether to enter"))
+
+    def test_the_marker_survives_add_and_set(self):
+        f = self.dir / "deadlines.tsv"
+        f.write_text(tsv())
+        self.assertEqual(dl.main(["--file", str(f), "add", "m-1", self.SOON_ROW, "Marked", "contest", "lane-x", "Lane films; [Jonathan] uploads", "src"]), 0)
+        self.assertEqual(dl.main(["--file", str(f), "add", "m-2", self.SOON_ROW, "Plain", "contest", "lane-x", "Jonathan approved it; lane-x runs it", "src"]), 0)
+        got = {r["id"]: r for r in dl.read_deadlines(f)}
+        self.assertTrue(dl._jonathan_step(got["m-1"]))
+        self.assertFalse(dl._jonathan_step(got["m-2"]))
+        self.assertEqual(dl.main(["--file", str(f), "set", "m-2", "next_step", "[Jonathan] decides"]), 0)
+        self.assertTrue(dl._jonathan_step({r["id"]: r for r in dl.read_deadlines(f)}["m-2"]))
+
+    def test_an_unmarked_mention_never_wakes_the_hub_as_needing_him_every_thirty_minutes(self):
+        r = row("a", self.SOON_ROW, owner="Hatch", next_step="Standing order (Jonathan 1 Dec): the lane files the form")
+        rows = dl.read_deadlines(self.write("d.tsv", tsv(r)))
+        seen, text = set(), []
+        for minutes in (0, 31, 62):
+            got = dl.wake_events(rows, NOW + timedelta(minutes=minutes), ["hatch"], "", seen, machine="nx-01")
+            seen |= {k for _l, ks in got for k in ks}
+            text += [line for line, _k in got]
+        self.assertFalse([t for t in text if "NEEDS JONATHAN NOW" in t], text)
 
 
 class SeedFile(unittest.TestCase):

@@ -347,7 +347,7 @@ class LaneBoardTests(unittest.TestCase):
         model = {"schema": 1, "built_at": self.fx["now"], "checked_at": self.fx["now"], "machine": "fixture",
                  "summary": "fixture", "lanes": [], "gauges": gauges, "cards": [], "problems": []}
         page = lane_board.render_html(model)
-        self.assertIn('class="stale">Console check: FAIL STALE', page)
+        self.assertIn('class="stale">Console worker key: FAIL STALE · checked daily 7:45 AM', page)
         self.assertRegex(page, r'class="age"[^>]*data-t="\d+(?:\.\d+)?"')
         self.assertNotRegex(page, r'class="age"(?![^>]*data-t=)')
         script = re.search(r"<script>(.*?)</script>", page, re.S).group(1)

@@ -26,6 +26,21 @@ set -u
 
 [ $# -eq 4 ] || { echo "usage: local_lane.sh <dir> <hand-off-folder> <model> <prompt-file>" >&2; exit 2; }
 dir="$1"; hand="$2"; want="$3"; prompt_file="$4"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+. "$SCRIPT_DIR/lane_read_dir_guard.sh"
+read_only_requested=0
+read_dirs_input=()
+if [ -n "${LOCAL_LANE_READ_DIRS:-}" ]; then
+  read_only_requested=1
+  IFS=: read -r -a read_dirs_input <<<"$LOCAL_LANE_READ_DIRS"
+  read_dirs_normalized=()
+  for read_dir in "${read_dirs_input[@]}"; do
+    [ -n "$read_dir" ] || continue
+    normalized_read_dir="$(lane_read_dir_normalize "$read_dir")" || exit 2
+    read_dirs_normalized+=("$normalized_read_dir")
+  done
+  LOCAL_LANE_READ_DIRS="$(IFS=:; echo "${read_dirs_normalized[*]}")"
+fi
 
 LIMIT="${LOCAL_LANE_TIMEOUT:-7200}"
 URL="${LOCAL_LANE_URL:-http://127.0.0.1:11434}"
@@ -53,9 +68,9 @@ _common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/de
 [ "$(basename -- "$_common")" = .git ] && repo_name="$(basename -- "$(dirname -- "$_common")")"
 mkdir -p -- "$hand"
 conf="$hand/opencode.json"
-python3 -I - "$conf" "$hand" "$HOME" "$repo_name" "$URL" "$tag" "$dir" "${LOCAL_LANE_READ_DIRS:-}" <<'PY' || exit 2
+python3 -I - "$conf" "$hand" "$HOME" "$repo_name" "$URL" "$tag" "$dir" "$read_only_requested" "${LOCAL_LANE_READ_DIRS:-}" <<'PY' || exit 2
 import fnmatch, json, os, sys
-conf, hand, home, repo, url, tag, workdir, read_dirs = sys.argv[1:9]
+conf, hand, home, repo, url, tag, workdir, read_only_requested, read_dirs = sys.argv[1:10]
 cfg = {
     "$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
     "enabled_providers": ["ollama"],  # no hosted provider is even listed
@@ -65,17 +80,8 @@ cfg = {
         "*": "deny", f"{hand}/**": "allow", f"{workdir}/**": "allow",
         f"{home}/repos/.worktrees/{repo}--*/**": "allow", f"{home}/repos/.worktrees/{repo}-wf-*/**": "allow"}},
 }
-if read_dirs:
-    # Read-only mode. Each folder must be a real absolute folder with no glob characters, and never "/" or the home folder itself: a wide
-    # read grant is not what this mode is for.
-    folders = []
-    for rd in read_dirs.split(":"):
-        if not rd:
-            continue
-        real = os.path.realpath(rd)
-        if not os.path.isabs(rd) or not os.path.isdir(real) or any(c in real for c in "*?[]{}") or real in ("/", os.path.realpath(home)):
-            sys.stderr.write(f"local: refusing read folder {rd!r}: it must be an absolute, existing folder, not / or the home folder, with no wildcard characters\n"); sys.exit(1)
-        folders.append(real)
+if read_only_requested == "1":
+    folders = [rd for rd in read_dirs.split(":") if rd]
     # OpenCode matches the edit rule against the path relative to its project root: the working folder's git root, or "/" when the folder is
     # not a git repo (band-wagon-tower is not one, and the lane's report write was refused). The external-folder rule uses the absolute path.
     # The edit rule lists the absolute, the working-folder-relative and the root-relative spelling so every version of that check lands on the allow.
@@ -121,6 +127,6 @@ export OPENCODE_CONFIG="$conf"
 prompt="$(cat -- "$prompt_file")" || exit 2
 cd -- "$dir" || exit 2
 echo "local: model ollama/$tag on $URL"
-[ -z "${LOCAL_LANE_READ_DIRS:-}" ] || echo "local: read-only mode: may read ${LOCAL_LANE_READ_DIRS//:/, }; may write only in $hand"
+[ "$read_only_requested" = 0 ] || echo "local: read-only mode: may read ${LOCAL_LANE_READ_DIRS//:/, }; may write only in $hand"
 timeout "$LIMIT" opencode run --model "ollama/$tag" --auto --dir "$dir" "$prompt"
 exit $?
