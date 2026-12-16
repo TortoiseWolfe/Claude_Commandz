@@ -76,8 +76,8 @@ dl_real() { # dl_real <machine> <out>
       AFA_MACHINE="$1" LANE_WATCH_POLL=1 timeout 20 bash "$SCRIPT" --max-min 5 rl > "$2" 2>&1 ) || true
 }
 dl_real NCC-74656 "$TMP/dl-real-tower"
-if grep -q '^deadline: hack TODAY .*: owned: ' "$TMP/dl-real-tower" && ! grep -q 'NEEDS JONATHAN NOW' "$TMP/dl-real-tower"; then
-  echo "ok   a row held on the other machine does not raise NEEDS JONATHAN NOW here"
+if ! grep -q '^deadline: hack ' "$TMP/dl-real-tower" && ! grep -q 'NEEDS JONATHAN NOW' "$TMP/dl-real-tower"; then
+  echo "ok   a row held on the other machine wakes nobody here (no deadline line, no NEEDS JONATHAN NOW)"
 else echo "FAIL other-machine row on the tower: $(head -4 "$TMP/dl-real-tower")"; failures=$((failures + 1)); fi
 dl_real NX-01 "$TMP/dl-real-nx"
 if grep -q '^deadline: hack TODAY .*: NEEDS JONATHAN NOW: ' "$TMP/dl-real-nx"; then
