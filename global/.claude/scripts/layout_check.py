@@ -8,6 +8,10 @@ Usage: python3 layout_check.py <url> [--json] [--shot FILE.png]
   Opens the page at 1920x1080 in a headless Chromium inside the Playwright Docker image (host network, so a page on this machine's localhost
   answers), measures it, optionally keeps a screenshot, and judges it. Prints one line first: "PASS ..." or "FAIL ..." (with the measured
   numbers) or "ERROR ...". With --json the last line is one JSON object with the numbers and the verdict.
+  Docker Desktop on WSL: its "host network" is the Docker VM's, not WSL's, so the container cannot open a page served on WSL's localhost
+  (net::ERR_CONNECTION_REFUSED and the like). For a page on this machine only, the check then copies the page and what it loads from the
+  same address (stylesheets, scripts, images, fonts: never a link, never another address) into a folder, gives that folder to a container
+  with no network, and the browser answers every request from the copy. Requests the copy lacks are refused. The copy is removed after.
   Exit 0 = pass, 1 = one long column, 2 = could not measure (never a pass). The image is PLAYWRIGHT_IMAGE below (override with
   LAYOUT_CHECK_IMAGE; the matching playwright-core module is installed once into ~/.cache/layout-check by a throw-away container).
 
@@ -28,11 +32,13 @@ Also importable: judge(metrics), needs_check(url), this_host().
 """
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 HERE = Path(__file__).resolve().parent
 VIEWPORT_WIDTH = 1920
@@ -43,10 +49,19 @@ PLAYWRIGHT_VERSION = "1.57.0"
 PLAYWRIGHT_IMAGE = os.environ.get("LAYOUT_CHECK_IMAGE", "mcr.microsoft.com/playwright:v%s-noble" % PLAYWRIGHT_VERSION)
 CACHE = Path(os.environ.get("LAYOUT_CHECK_CACHE", str(Path.home() / ".cache" / "layout-check")))
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+# What the browser says when the container's network does not reach the page (Docker Desktop on WSL, issue 339).
+UNREACHABLE = ("ERR_CONNECTION_REFUSED", "ERR_ADDRESS_UNREACHABLE", "ERR_CONNECTION_TIMED_OUT", "ERR_NETWORK_ACCESS_DENIED", "ERR_NAME_NOT_RESOLVED")
+MIRROR_MAX_FILES = 300
+MIRROR_MAX_FILE_BYTES = 8 * 1024 * 1024
+MIRROR_MAX_BYTES = 40 * 1024 * 1024
 
 
 class LayoutError(Exception):
     """The page could not be measured, or had nothing to measure."""
+
+
+class Unreachable(LayoutError):
+    """The browser container could not open the address (its network does not reach this machine's localhost)."""
 
 
 def this_host():
@@ -121,29 +136,125 @@ def judge(m):
             "scroll_height": tall}
 
 
-def docker_cmd(url, shot=None):
-    """One throw-away container: installs playwright-core into the cache folder the first time, then measures the page."""
+def docker_cmd(url, shot=None, mirror=None):
+    """One throw-away container: installs playwright-core into the cache folder the first time, then measures the page. With `mirror` (a
+    folder made by mirror_page) the container gets that folder read-only and no network, and the browser answers from it."""
     uid, gid = os.getuid(), os.getgid()
     mods = "/lcmods/node_modules"
     script = ('[ -d %s/playwright-core ] || npm install --prefix /lcmods --silent --no-audit --no-fund playwright-core@%s >&2; '
-              'exec node /lc/layout_check_measure.cjs "$1" %d %d "$2"' % (mods, PLAYWRIGHT_VERSION, VIEWPORT_WIDTH, VIEWPORT_HEIGHT))
-    cmd = ["docker", "run", "--rm", "--network", "host", "--cpus", "2", "--memory", "2g", "--user", "%d:%d" % (uid, gid), "-e", "HOME=/tmp",
-           "-e", "NODE_PATH=" + mods, "-v", "%s:/lc:ro" % HERE, "-v", "%s:/lcmods" % CACHE]
+              'exec node /lc/layout_check_measure.cjs "$1" %d %d "$2" "$3"' % (mods, PLAYWRIGHT_VERSION, VIEWPORT_WIDTH, VIEWPORT_HEIGHT))
+    cmd = ["docker", "run", "--rm"] + (["--network", "none"] if mirror else ["--network", "host"])
+    cmd += ["--cpus", "2", "--memory", "2g", "--user", "%d:%d" % (uid, gid), "-e", "HOME=/tmp",
+            "-e", "NODE_PATH=" + mods, "-v", "%s:/lc:ro" % HERE, "-v", "%s:/lcmods" % CACHE]
+    if mirror:
+        cmd += ["-v", "%s:/mirror:ro" % Path(mirror).resolve()]
     if shot:
         cmd += ["-v", "%s:/out" % Path(shot).resolve().parent]
-    cmd += [PLAYWRIGHT_IMAGE, "bash", "-c", script, "layout_check", url, ("/out/" + Path(shot).name) if shot else ""]
+    cmd += [PLAYWRIGHT_IMAGE, "bash", "-c", script, "layout_check", url, ("/out/" + Path(shot).name) if shot else "",
+            "/mirror/manifest.json" if mirror else ""]
     return cmd
+
+
+def _refs(text, kind, base):
+    """The addresses a page loads (not the links it offers): src= and <link href=> in html; url(...) and @import in css. Absolute, no #."""
+    found = []
+    if kind == "text/html":
+        found += re.findall(r"""\b(?:src|poster|data-src)\s*=\s*["']([^"']+)["']""", text, re.I)
+        for tag in re.findall(r"<link\b[^>]*>", text, re.I):
+            m = re.search(r"""\bhref\s*=\s*["']([^"']+)["']""", tag, re.I)
+            if m:
+                found.append(m.group(1))
+        for srcset in re.findall(r"""\bsrcset\s*=\s*["']([^"']+)["']""", text, re.I):
+            found += [part.split()[0] for part in srcset.split(",") if part.strip()]
+        found += re.findall(r"""url\(\s*["']?([^)"']+)""", text, re.I)      # style="..." and <style>
+    elif kind == "text/css":
+        found += re.findall(r"""url\(\s*["']?([^)"']+)""", text, re.I)
+        found += re.findall(r"""@import\s+["']([^"']+)["']""", text, re.I)
+    out = []
+    for ref in found:
+        ref = ref.strip()
+        if not ref or ref.startswith(("data:", "javascript:", "mailto:", "#")):
+            continue
+        try:
+            out.append(urldefrag(urljoin(base, ref))[0])
+        except ValueError:
+            pass
+    return out
+
+
+def mirror_page(url, dest):
+    """Copy a page, and what it loads from the same address (scripts, stylesheets, images, fonts, frames), into the folder `dest`; writes
+    dest/manifest.json (address -> {file, status, type}) and returns that dict. Links are not followed and no other address is asked.
+    A file the page asks for that is missing stays in the copy as its 404, so the browser sees what it would have seen. Stops at the
+    MIRROR_MAX_* limits. A LayoutError when the page itself cannot be copied."""
+    import urllib.error
+    import urllib.request
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    origin = urlparse(url)[:2]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # no proxy: a local address must not leave this machine
+    manifest, queue, total = {}, [url], 0
+    while queue and len(manifest) < MIRROR_MAX_FILES:
+        cur = queue.pop(0)
+        if cur in manifest or urlparse(cur)[:2] != origin:
+            continue
+        try:
+            with opener.open(urllib.request.Request(cur, headers={"User-Agent": "layout-check"}), timeout=15) as r:
+                status, ctype, body = r.status, r.headers.get("Content-Type") or "application/octet-stream", r.read(MIRROR_MAX_FILE_BYTES + 1)
+                final = r.geturl()
+        except urllib.error.HTTPError as e:
+            status, ctype, body, final = e.code, e.headers.get("Content-Type") or "text/plain", b"", cur
+        except (OSError, ValueError) as e:
+            if cur == url:
+                raise LayoutError("could not copy the page %s to measure it: %s" % (url, e))
+            continue
+        if len(body) > MIRROR_MAX_FILE_BYTES or total + len(body) > MIRROR_MAX_BYTES:
+            continue
+        total += len(body)
+        name = "f%03d" % len(manifest)
+        (dest / name).write_bytes(body)
+        entry = {"file": name, "status": status, "type": ctype}
+        manifest[cur] = entry
+        if final != cur and urlparse(final)[:2] == origin:
+            manifest.setdefault(final, entry)
+        kind = ctype.split(";")[0].strip().lower()
+        if status == 200 and kind in ("text/html", "text/css"):
+            queue += _refs(body.decode("utf-8", "replace"), kind, final)
+    (dest / "manifest.json").write_text(json.dumps(manifest))
+    return {k: dict(v, type=v["type"].split(";")[0].strip().lower()) for k, v in manifest.items()}
+
+
+def _run_container(cmd):
+    try:
+        p = subprocess.run(["timeout", "240"] + cmd, capture_output=True, text=True, timeout=260)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise LayoutError("the browser container did not run: %s" % e)
+    if p.returncode != 0:
+        full = p.stderr or p.stdout or ""
+        tail = " ".join(full.split())[-200:]
+        msg = "the browser container failed (exit %d): %s" % (p.returncode, tail)
+        raise (Unreachable if any(m in full for m in UNREACHABLE) else LayoutError)(msg)
+    return p
 
 
 def measure(url, shot=None):
     CACHE.mkdir(parents=True, exist_ok=True)
     try:
-        p = subprocess.run(["timeout", "240"] + docker_cmd(url, shot), capture_output=True, text=True, timeout=260)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise LayoutError("the browser container did not run: %s" % e)
-    if p.returncode != 0:
-        tail = " ".join((p.stderr or p.stdout or "").split())[-200:]
-        raise LayoutError("the browser container failed (exit %d): %s" % (p.returncode, tail))
+        p = _run_container(docker_cmd(url, shot))
+    except Unreachable as first:
+        if not needs_check(url):
+            raise
+        # Docker Desktop on WSL: the container's host network is the Docker VM's. Measure a copy of the page instead (issue 339).
+        mirror = CACHE / ("mirror-%d" % os.getpid())
+        try:
+            try:
+                mirror_page(url, mirror)
+                p = _run_container(docker_cmd(url, shot, mirror=mirror))
+            except LayoutError as e:
+                raise LayoutError("Docker Desktop cannot see this machine's localhost and the copy of the page could not be measured either "
+                                  "(%s). First error: %s" % (e, first))
+        finally:
+            shutil.rmtree(mirror, ignore_errors=True)
     for line in reversed(p.stdout.splitlines()):
         line = line.strip()
         if line.startswith("{"):

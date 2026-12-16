@@ -1,4 +1,4 @@
-// usage: layout_check_measure.cjs <url> <width> <height> [screenshot path]
+// usage: layout_check_measure.cjs <url> <width> <height> [screenshot path] [manifest path of a copy of the page]
 // Runs inside the Playwright container that layout_check.py starts. Opens the page at width x height, optionally saves a screenshot, and prints
 // ONE json line: {viewport_width, viewport_height, span_width, wide_band_share, scroll_height}. The rule that judges the numbers lives in
 // layout_check.py. What counts as content: the lines of every visible text, and every image, canvas, video, svg and frame, clipped to the
@@ -17,13 +17,26 @@ function loadPlaywright() {
 }
 
 ;(async () => {
-  const [url, w, h, shot] = process.argv.slice(2)
+  const [url, w, h, shot, manifestPath] = process.argv.slice(2)
   const width = parseInt(w, 10)
   const height = parseInt(h, 10)
   const { chromium } = loadPlaywright()
   const browser = await chromium.launch()
   try {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 })
+    if (manifestPath) {
+      // The container cannot reach the page's address (Docker Desktop on WSL). layout_check.py copied the page and what it loads into the
+      // folder of this manifest: answer every request from that copy, and refuse any other (nothing leaves the container).
+      const fs = require('fs')
+      const path = require('path')
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+      const dir = path.dirname(manifestPath)
+      await page.route('**/*', (route) => {
+        const hit = manifest[route.request().url().split('#')[0]]
+        if (!hit) return route.abort('blockedbyclient')
+        return route.fulfill({ status: hit.status, contentType: hit.type, body: fs.readFileSync(path.join(dir, hit.file)) })
+      })
+    }
     await page.goto(url, { waitUntil: 'load', timeout: 45000 })
     await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {})
     await page.waitForTimeout(500)
