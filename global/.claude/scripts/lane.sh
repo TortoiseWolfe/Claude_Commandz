@@ -371,6 +371,7 @@ USAGE
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+. "$SCRIPT_DIR/lane_read_dir_guard.sh"
 # The no-AI wall's bash helper (reads the same private lists as the hook, the poller and the digest). It lives in the wall's own folder,
 # ~/.claude/no-ai-wall, by absolute path (a run from a repo checkout, which has no home copy, uses the checkout's mirror of that folder).
 # A lane launcher that cannot load it must not start lanes: with no helper the wall would silently be off.
@@ -646,23 +647,7 @@ read_dirs_new=()
 if [ "${#read_dirs_opt[@]}" -gt 0 ]; then
   case "$mode" in start|resume) ;; *) echo "--read-dir only applies when starting or resuming a lane" >&2; exit 1 ;; esac
   for _rd in "${read_dirs_opt[@]}"; do
-    case "$_rd" in
-      /*) ;;
-      *) echo "--read-dir requires an absolute folder path: $_rd" >&2; exit 1 ;;
-    esac
-    case "$_rd" in *:*|*"$TAB"*|*$'\n'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*)
-      echo "--read-dir path may not hold a colon, tab, newline or glob character: $_rd" >&2; exit 1 ;;
-    esac
-    [ -d "$_rd" ] || { echo "--read-dir: no such folder: $_rd" >&2; exit 1; }
-    _rd_real="$(cd "$_rd" && pwd -P)"
-    if [ "$_rd_real" = / ] || [ "$_rd_real" = "$(cd "$HOME" && pwd -P)" ]; then
-      echo "--read-dir refuses / and the home folder: $_rd" >&2
-      exit 1
-    fi
-    case "$_rd_real" in *:*|*"$TAB"*|*$'\n'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*)
-      echo "--read-dir path resolves to an unsupported folder name: $_rd" >&2
-      exit 1 ;;
-    esac
+    _rd_real="$(lane_read_dir_normalize "$_rd")" || exit 1
     read_dirs_new+=("$_rd_real")
   done
 fi

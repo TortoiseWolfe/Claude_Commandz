@@ -10,8 +10,10 @@ SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-adddir.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; LANES="$HOME_T/.claude/state/lanes"; WORK="$HOME_T/repos/proj"
-STREAM="$TMP/stream folder"; OTHER="$TMP/other"
-mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER"
+STREAM="$TMP/stream folder"; OTHER="$TMP/other"; SECRET_ROOT="$TMP/credential-root"
+mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER" "$SECRET_ROOT/.ssh"
+mkdir -p "$HOME_T/.claude" "$HOME_T/.config" "$HOME_T/.gnupg" "$HOME_T/.aws" "$HOME_T/repos/readable-repo"
+ln -s "$SECRET_ROOT/.ssh" "$HOME_T/.ssh"
 cat >"$BIN/tmux" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -94,6 +96,30 @@ lane --dry-run --engine copilot --read-dir "$OTHER" no-read "$WORK" sonnet "$TMP
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only for --engine local" "--read-dir is refused for another engine"
 lane --dry-run --engine local --add-dir "$OTHER" local-add "$WORK" sonnet "$TMP/p1.md"
 has "$LAST_OUT" "use --read-dir" "--add-dir with a local engine names --read-dir in its warning"
+
+# 5c. Read-only grants refuse system roots, the home and its ancestors, and credential folders even through symlinks.
+for protected in / /etc /root /mnt /usr /var; do
+  [ -d "$protected" ] || fail "expected protected system folder exists: $protected"
+  lane --dry-run --engine local --read-dir "$protected" deny-system "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "protected system folder" "--read-dir refuses system root $protected"
+done
+for protected in "$HOME_T" "$TMP"; do
+  lane --dry-run --engine local --read-dir "$protected" "deny-home-${protected##*/}" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "home folder or an ancestor" "--read-dir refuses home folder/ancestor $protected"
+done
+for credential in .ssh .claude .config .gnupg .aws; do
+  [ "$credential" = .ssh ] || mkdir -p "$HOME_T/$credential"
+  lane --dry-run --engine local --read-dir "$HOME_T/$credential" "deny-${credential#.}" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "credential folder" "--read-dir refuses credential folder $credential"
+done
+lane --dry-run --engine local --read-dir "$SECRET_ROOT" deny-credential-parent "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "containing a credential folder" "--read-dir refuses a folder containing a symlinked credential folder"
+ln -s "$HOME_T/.ssh" "$TMP/ssh-alias"
+lane --dry-run --engine local --read-dir "$TMP/ssh-alias" deny-credential-alias "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "credential folder" "--read-dir resolves a symlink to a credential folder before comparing"
+lane --engine local --read-dir "$HOME_T/repos/readable-repo" repo-read "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "a repository folder under ~/repos is allowed ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$HOME_T/repos/readable-repo " "a repository under ~/repos reaches the local lane"
 
 # 6. --resume keeps the folders; a new --add-dir on the resume is added and recorded.
 printf '2026-10-28\tres\t%s\tsonnet\tsubscription\t%s\t%s\tsess-1\t1700000000\thigh\toff\t100\t-\t-\t%s\n' "$WORK" "$LANES/res/prompt.md" "$LANES/res/report.md" "$STREAM" >>"$LANES/index.tsv"

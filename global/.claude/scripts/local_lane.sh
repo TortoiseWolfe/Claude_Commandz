@@ -26,6 +26,19 @@ set -u
 
 [ $# -eq 4 ] || { echo "usage: local_lane.sh <dir> <hand-off-folder> <model> <prompt-file>" >&2; exit 2; }
 dir="$1"; hand="$2"; want="$3"; prompt_file="$4"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+. "$SCRIPT_DIR/lane_read_dir_guard.sh"
+read_dirs_input=()
+if [ -n "${LOCAL_LANE_READ_DIRS:-}" ]; then
+  IFS=: read -r -a read_dirs_input <<<"$LOCAL_LANE_READ_DIRS"
+  read_dirs_normalized=()
+  for read_dir in "${read_dirs_input[@]}"; do
+    [ -n "$read_dir" ] || continue
+    normalized_read_dir="$(lane_read_dir_normalize "$read_dir")" || exit 2
+    read_dirs_normalized+=("$normalized_read_dir")
+  done
+  LOCAL_LANE_READ_DIRS="$(IFS=:; echo "${read_dirs_normalized[*]}")"
+fi
 
 LIMIT="${LOCAL_LANE_TIMEOUT:-7200}"
 URL="${LOCAL_LANE_URL:-http://127.0.0.1:11434}"
@@ -66,16 +79,7 @@ cfg = {
         f"{home}/repos/.worktrees/{repo}--*/**": "allow", f"{home}/repos/.worktrees/{repo}-wf-*/**": "allow"}},
 }
 if read_dirs:
-    # Read-only mode. Each folder must be a real absolute folder with no glob characters, and never "/" or the home folder itself: a wide
-    # read grant is not what this mode is for.
-    folders = []
-    for rd in read_dirs.split(":"):
-        if not rd:
-            continue
-        real = os.path.realpath(rd)
-        if not os.path.isabs(rd) or not os.path.isdir(real) or any(c in real for c in "*?[]{}") or real in ("/", os.path.realpath(home)):
-            sys.stderr.write(f"local: refusing read folder {rd!r}: it must be an absolute, existing folder, not / or the home folder, with no wildcard characters\n"); sys.exit(1)
-        folders.append(real)
+    folders = [rd for rd in read_dirs.split(":") if rd]
     # OpenCode matches the edit rule against the path relative to its project root: the working folder's git root, or "/" when the folder is
     # not a git repo (band-wagon-tower is not one, and the lane's report write was refused). The external-folder rule uses the absolute path.
     # The edit rule lists the absolute, the working-folder-relative and the root-relative spelling so every version of that check lands on the allow.
