@@ -16,10 +16,15 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(HERE, "..", "..", "hooks")
-os.environ.setdefault("KNOWN_SECRETS_REPOS", os.path.join(tempfile.gettempdir(), "sr-none-repos"))
-os.environ.setdefault("KNOWN_SECRETS_DIR", os.path.join(tempfile.gettempdir(), "sr-none-secrets"))
-os.environ.setdefault("KNOWN_SECRETS_IGNORE", os.path.join(tempfile.gettempdir(), "sr-none-ignore.txt"))
-os.environ.setdefault("KNOWN_SECRETS_CACHE", os.path.join(tempfile.gettempdir(), "sr-none-cache.json"))
+sys.path.insert(0, HERE)
+from tmpdirs import fresh_dir  # noqa: E402
+# The scrubber writes its cache file at the cache path. Under the temp folder itself it was left behind whenever this module's setdefault came
+# first (a slice of the suite without the modules that set the variable earlier, issue 332), so the four paths sit in one folder removed at exit.
+_NONE = fresh_dir(prefix="sr-none-")
+os.environ.setdefault("KNOWN_SECRETS_REPOS", os.path.join(_NONE, "repos"))
+os.environ.setdefault("KNOWN_SECRETS_DIR", os.path.join(_NONE, "secrets"))
+os.environ.setdefault("KNOWN_SECRETS_IGNORE", os.path.join(_NONE, "ignore.txt"))
+os.environ.setdefault("KNOWN_SECRETS_CACHE", os.path.join(_NONE, "cache.json"))
 
 
 def _load(name, filename):

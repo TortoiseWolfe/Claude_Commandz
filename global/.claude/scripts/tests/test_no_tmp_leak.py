@@ -71,8 +71,14 @@ class NothingLeftInTmp(unittest.TestCase):
             # With TMP_LEAK_PART="I/N" the inner run takes only that slice of the test files (the CI job pytest-leak runs one slice per
             # runner: the whole suite in one run took 10 to 15 minutes against this 900-second limit, issue 332). Without it: the whole folder.
             part = slice_of([str(f) for f in HERE.glob("test_*.py")], os.environ.get(PART))
-            r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + (part if part is not None else [str(HERE)]), cwd=HERE.parent,
+            r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--durations=12"] + (part if part is not None else [str(HERE)]), cwd=HERE.parent,
                                env=env, capture_output=True, text=True, timeout=900)
+            summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary:
+                # The slowest tests of this slice go on the run's summary page, so an uneven cut shows without a second run (issue 332).
+                slow = [x for x in r.stdout.splitlines() if " call " in x or " setup " in x][:12]
+                with open(summary, "a", encoding="utf-8") as fh:
+                    fh.write("Leak slice %s slowest tests:\n```\n%s\n```\n" % (os.environ.get(PART, "whole"), "\n".join(slow)))
             self.assertIn(" passed", r.stdout, r.stdout[-2000:] + r.stderr[-2000:])
             left = sorted(os.listdir(box))
             shapes = ["%s: %s" % (n, ", ".join(sorted(os.listdir(os.path.join(box, n)))[:5]) if os.path.isdir(os.path.join(box, n)) else "file")
