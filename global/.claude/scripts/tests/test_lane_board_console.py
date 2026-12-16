@@ -57,7 +57,7 @@ class Console(unittest.TestCase):
     def test_load_says_the_money_and_the_lane_count_and_the_tip_says_the_probe(self):
         run = Runner(REPORT)
         out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=self.script, runner=run)
-        self.assertEqual(out["text"], "OK · today $4.25 · this week $18.75 · 2 lanes on it now")
+        self.assertEqual(out["text"], "worker key OK · today $4.25 · this week $18.75 · 2 lanes on it now")
         self.assertEqual((out["today"], out["week"], out["lanes_now"]), (4.25, 18.75, 2))
         self.assertIn("Last probe: Fri 11 Dec, 11:59 AM ET", out["tip"])
         self.assertIn("Lanes billing it now: a, d", out["tip"])
@@ -66,9 +66,24 @@ class Console(unittest.TestCase):
 
     def test_a_refused_key_says_so_and_still_shows_the_lane_count(self):
         out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=self.script, runner=Runner("", "HTTP Error 401 invalid x-api-key", 1))
-        self.assertEqual(out["text"], "OK · spend unavailable · 2 lanes on it now")
-        self.assertIn("refused the key (HTTP 401)", out["tip"])
+        self.assertEqual(out["text"], "worker key OK · spend: cost key refused (HTTP 401) · 2 lanes on it now")
+        self.assertIn("Spend (cost key): cost key refused (HTTP 401)", out["tip"])
+        self.assertIn("Console worker key (the daily check): the last check passed", out["tip"])
         self.assertNotIn("x-api-key", out["tip"], "nothing the script printed is kept")
+
+    def test_a_403_is_the_cost_key_too_and_another_status_is_the_report(self):
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "HTTP 403: nope", 1))
+        self.assertEqual(out["text"], "worker key OK · spend: cost key refused (HTTP 403) · 0 lanes on it now")
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "HTTP 529: overloaded", 1))
+        self.assertEqual(out["text"], "worker key OK · spend: the cost report failed (HTTP 529) · 0 lanes on it now")
+
+    def test_no_cost_key_on_this_machine_says_so(self):
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "no cost key found: neither a file nor the env key", 2))
+        self.assertEqual(out["text"], "worker key OK · spend: no cost key on this machine · 0 lanes on it now")
+
+    def test_the_line_names_the_worker_key_even_when_its_check_failed_and_the_cost_key_refused(self):
+        out = lc.load(NOW, {}, [], {"ok": False, "status_word": "rejected", "as_of": NOW}, script=self.script, runner=Runner("", "HTTP 401: x", 1))
+        self.assertEqual(out["text"], "worker key REJECTED · spend: cost key refused (HTTP 401) · 0 lanes on it now")
 
     def test_the_answer_is_cached_for_an_hour_and_a_failure_keeps_the_last_good_numbers(self):
         cache, run = {}, Runner(REPORT)
@@ -79,15 +94,15 @@ class Console(unittest.TestCase):
         out = lc.load(NOW + 7200, cache, LANES, dict(CONSOLE), script=self.script, runner=bad)
         self.assertEqual(len(bad.calls), 1)
         self.assertEqual((out["today"], out["week"]), (4.25, 18.75))
-        self.assertIn("HTTP 503", out["spend_error"])
+        self.assertEqual(out["spend_error"], "the cost report failed (HTTP 503)")
 
     def test_a_missing_script_is_spend_unavailable_not_a_crash(self):
         out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=Path(self.tmp.name) / "none.py", runner=Runner(REPORT))
-        self.assertIn("spend unavailable", out["text"])
+        self.assertIn("spend: the cost report script is missing", out["text"])
 
     def test_a_failed_probe_leads_with_its_word_and_none_stays_none(self):
         out = lc.load(NOW, {}, [], {"ok": False, "status_word": "rejected", "as_of": NOW}, script=self.script, runner=Runner(REPORT))
-        self.assertTrue(out["text"].startswith("REJECTED · "))
+        self.assertTrue(out["text"].startswith("worker key REJECTED · "))
         self.assertIn("0 lanes on it now", out["text"])
         self.assertIsNone(lc.load(NOW, {}, [], None))
 

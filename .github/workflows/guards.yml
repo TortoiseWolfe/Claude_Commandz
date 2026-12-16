@@ -33,5 +33,22 @@ jobs:
         with:
           fetch-depth: 0
       - name: gitleaks over the full history
+        # The release binary comes from GitHub, not Docker Hub (Docker Hub refused anonymous
+        # pulls from the runner). It is checked against the release's own checksums file first.
+        # If the download or the checksum fails, the step says the scan did not run and fails,
+        # so that never reads as a leak.
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE":/repo -w /repo zricethezav/gitleaks:v8.24.3 detect --source . --no-banner --redact --verbose
+          set -u
+          VER=8.24.3
+          TARBALL="gitleaks_${VER}_linux_x64.tar.gz"
+          BASE="https://github.com/gitleaks/gitleaks/releases/download/v${VER}"
+          DIR="$(mktemp -d)"
+          did_not_run() {
+            echo "::error::GITLEAKS SCAN DID NOT RUN ($1). This is not a leak finding."
+            exit 2
+          }
+          curl -fsSL --retry 3 -o "$DIR/$TARBALL" "$BASE/$TARBALL" || did_not_run "download of $TARBALL failed"
+          curl -fsSL --retry 3 -o "$DIR/checksums.txt" "$BASE/gitleaks_${VER}_checksums.txt" || did_not_run "download of the checksums file failed"
+          (cd "$DIR" && grep -F " $TARBALL" checksums.txt | sha256sum -c -) || did_not_run "checksum of $TARBALL did not match the release checksums file"
+          tar -xzf "$DIR/$TARBALL" -C "$DIR" gitleaks || did_not_run "unpacking $TARBALL failed"
+          "$DIR/gitleaks" detect --source . --no-banner --redact --verbose
