@@ -92,7 +92,7 @@ lane --restart --engine local --read-dir "$READ_LATER" loc "$WORK" sonnet "$TMP/
 has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER:$READ_LATER") " "a local restart merges a new read folder"
 [ "$(rd_of loc)" = "$STREAM:$OTHER:$READ_LATER" ] || fail "a local restart records the merged folders, got $(rd_of loc)"; ok
 LOCAL_LANE_READ_DIRS="$OTHER" lane --engine local ambient "$WORK" sonnet "$TMP/p1.md"
-has "$(last_cmd)" "LOCAL_LANE_READ_DIRS='\\'''\\'''" "a local lane without --read-dir does not inherit an unrecorded ambient read grant"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS='\\'''\\''" "a local lane without --read-dir does not inherit an unrecorded ambient read grant"
 lane --dry-run --engine copilot --read-dir "$OTHER" no-read "$WORK" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only for --engine local" "--read-dir is refused for another engine"
 lane --dry-run --engine local --add-dir "$OTHER" local-add "$WORK" sonnet "$TMP/p1.md"
