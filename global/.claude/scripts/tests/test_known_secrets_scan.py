@@ -349,16 +349,16 @@ class TalkRoomCodes(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("talk-room-code", r.stdout)
 
-    def test_fake_room_literal_room_is_allowed(self):
-        """The literal room code 'room' should be allowed."""
-        self.put("note.md", "See talk:room:456 for details")
+    def test_fake_room_literal_roomroom_is_allowed(self):
+        """The fake room code 'roomroom' (8 chars) should be allowed."""
+        self.put("note.md", "See talk:roomroom:456 for details")
         r = self.run_cli(self.out)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("talk-room-code", r.stdout)
 
-    def test_fake_room_literal_fake_is_allowed(self):
-        """The literal room code 'fake' should be allowed."""
-        self.put("note.md", "See talk:fake:456 for details")
+    def test_fake_room_literal_fakefake_is_allowed(self):
+        """The fake room code 'fakefake' (8 chars) should be allowed."""
+        self.put("note.md", "See talk:fakefake:456 for details")
         r = self.run_cli(self.out)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("talk-room-code", r.stdout)
@@ -370,16 +370,16 @@ class TalkRoomCodes(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("talk-room-code", r.stdout)
 
-    def test_fake_call_room_literal_room_is_allowed(self):
-        """A /call/room link should be allowed."""
-        self.put("note.md", "Join /call/room")
+    def test_fake_call_room_literal_roomroom_is_allowed(self):
+        """A /call/roomroom link should be allowed."""
+        self.put("note.md", "Join /call/roomroom")
         r = self.run_cli(self.out)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("talk-room-code", r.stdout)
 
-    def test_fake_call_room_literal_fake_is_allowed(self):
-        """A /call/fake link should be allowed."""
-        self.put("note.md", "Join /call/fake")
+    def test_fake_call_room_literal_fakefake_is_allowed(self):
+        """A /call/fakefake link should be allowed."""
+        self.put("note.md", "Join /call/fakefake")
         r = self.run_cli(self.out)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("talk-room-code", r.stdout)
@@ -403,12 +403,44 @@ class TalkRoomCodes(unittest.TestCase):
         """Test the is_fake_room helper directly."""
         self.assertTrue(ks.is_fake_room("aaaaaaaa"))
         self.assertTrue(ks.is_fake_room("bbbbbbbb"))
-        self.assertTrue(ks.is_fake_room("room"))
-        self.assertTrue(ks.is_fake_room("fake"))
+        self.assertTrue(ks.is_fake_room("roomroom"))
+        self.assertTrue(ks.is_fake_room("fakefake"))
         self.assertFalse(ks.is_fake_room("abc123def"))
         self.assertFalse(ks.is_fake_room("room1"))
         self.assertFalse(ks.is_fake_room("fake1"))
         self.assertFalse(ks.is_fake_room("aaaaaaab"))
+        self.assertFalse(ks.is_fake_room("room"))    # 4 chars, not 8
+        self.assertFalse(ks.is_fake_room("fake"))   # 4 chars, not 8
+
+    def test_talk_rooms_flag_off_by_default_allows_real_room_codes(self):
+        """Without --talk-rooms flag, real room codes should pass (check is off)."""
+        real_room = "x" * 7 + "y"  # 8 chars, not all same - not a fake
+        self.put("note.md", f"See talk:{real_room}:456 for details")
+        # Run without --talk-rooms (default)
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_talk_rooms_flag_on_refuses_real_room_codes(self):
+        """With --talk-rooms flag, real room codes should be refused."""
+        real_room = "x" * 7 + "y"  # 8 chars, not all same - not a fake
+        self.put("note.md", f"See talk:{real_room}:456 for details")
+        # Run with --talk-rooms
+        r = subprocess.run([sys.executable, SCRIPT, "--repos", self.repos, "--secrets-dir", self.secrets,
+                           "--ignore", self.ignore, "--talk-rooms", self.out],
+                          capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("talk-room-code", r.stdout)
+
+    def test_talk_rooms_flag_on_allows_fake_room_codes(self):
+        """With --talk-rooms flag, fake room codes should still be allowed."""
+        self.put("note.md", "See talk:aaaaaaaa:456 and /call/fakefake for details")
+        # Run with --talk-rooms
+        r = subprocess.run([sys.executable, SCRIPT, "--repos", self.repos, "--secrets-dir", self.secrets,
+                           "--ignore", self.ignore, "--talk-rooms", self.out],
+                          capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
 
 
 if __name__ == "__main__":

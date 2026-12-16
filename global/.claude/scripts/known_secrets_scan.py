@@ -61,10 +61,10 @@ NON_SECRET_SHAPE = re.compile(
     r"^(?:https?://[^\s@?]*|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|~?/[^\s]*|\./[^\s]*|\.?[a-z0-9-]+(?:\.[a-z0-9-]+)+"
     r"|-?\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2}[T ]?[\d:.Z+-]*)$", re.I)
 # Talk room codes: talk:<8 lowercase letters/digits>:<number> and /call/<8 lowercase letters/digits>
-# Allow-list: room of one repeated letter, "room", "fake"
+# Allow-list: room of one repeated letter (aaaaaaaa), "roomroom", "fakefake"
 TALK_ROOM = re.compile(r"talk:([a-z0-9]{8}):\d+")
 TALK_CALL = re.compile(r"/call/([a-z0-9]{8})")
-FAKE_ROOM = re.compile(r"^(?:([a-z0-9])\1{7}|room|fake)$")
+FAKE_ROOM = re.compile(r"^(?:([a-z0-9])\1{7}|roomroom|fakefake)$")
 WALK_SKIP = {"node_modules", ".git", ".venv", "venv", "__pycache__"}
 LOCAL_ONLY_DIR = re.compile(r"/supabase/\.temp(?:/|$)")   # the Supabase CLI's per-machine local-stack keys
 SCAN_SKIP = WALK_SKIP | {"vendor", ".next", "dist", "build"}
@@ -405,6 +405,8 @@ def main(argv=None):
     ap.add_argument("--ignore", default=os.path.expanduser("~/.config/known-secrets/ignore.txt"))
     ap.add_argument("--strict", action="store_true",
                     help="for push checks: walk every folder, and treat an unreadable file as a finding")
+    ap.add_argument("--talk-rooms", action="store_true",
+                    help="check for Talk room codes (talk:<room>:<n> and /call/<room>); off by default, on for public-repo pushes")
     a = ap.parse_args(argv)
     secrets = collect(a.repos, load_ignore(a.ignore), secrets_dir=a.secrets_dir)
     if not secrets:
@@ -429,10 +431,11 @@ def main(argv=None):
             print("%s %s: %s" % (rel, key, f))
             hits += 1
         # Check for Talk room codes (public repo must not contain real room codes)
-        talk_rooms = scan_talk_rooms(f)
-        for room, pattern in talk_rooms:
-            print("talk-room-code %s: %s" % (pattern + room, f))
-            hits += 1
+        if a.talk_rooms:
+            talk_rooms = scan_talk_rooms(f)
+            for room, pattern in talk_rooms:
+                print("talk-room-code %s: %s" % (pattern + room, f))
+                hits += 1
     if hits:
         print("known-secrets: %d finding(s) (names above, values never printed)" % hits, file=sys.stderr)
         return 1
