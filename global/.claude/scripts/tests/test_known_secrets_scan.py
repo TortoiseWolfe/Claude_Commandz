@@ -267,5 +267,123 @@ class Scan(unittest.TestCase):
         self.assertNotIn(value, result.stdout + result.stderr)
 
 
+class TalkRoomCodes(unittest.TestCase):
+    """Tests for Talk room code detection (talk:<room>:<n> and /call/<room>)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repos = os.path.join(self.tmp.name, "repos")
+        self.secrets = os.path.join(self.tmp.name, "secrets")
+        os.makedirs(self.secrets)
+        self.old_secrets_dir = os.environ.get("KNOWN_SECRETS_DIR")
+        os.environ["KNOWN_SECRETS_DIR"] = self.secrets
+        self.addCleanup(self._restore_secrets_dir)
+        # Need at least one secret for the scanner to run
+        self.write("app/.env", "DUMMY_SECRET=Xx1Xx1Xx1Xx1Xx1Xx1Xx1Xx1\n")
+        self.ignore = self.write("ignore.txt", "")
+        self.out = os.path.join(self.tmp.name, "out")
+
+    def _restore_secrets_dir(self):
+        if self.old_secrets_dir is None:
+            os.environ.pop("KNOWN_SECRETS_DIR", None)
+        else:
+            os.environ["KNOWN_SECRETS_DIR"] = self.old_secrets_dir
+
+    def write(self, rel, text):
+        p = os.path.join(self.tmp.name, "repos", rel) if not rel.startswith("ignore") else os.path.join(self.tmp.name, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(text)
+        return p
+
+    def put(self, rel, text):
+        p = os.path.join(self.out, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(text)
+        return p
+
+    def run_cli(self, *paths):
+        return subprocess.run([sys.executable, SCRIPT, "--repos", self.repos, "--secrets-dir", self.secrets,
+                               "--ignore", self.ignore, *paths],
+                              capture_output=True, text=True)
+
+    def test_real_talk_room_code_is_refused(self):
+        """A real-looking talk:<room>:<n> code should be refused."""
+        self.put("note.md", "See talk:abc123de:456 for details")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("talk-room-code talk:abc123de:", r.stdout)
+
+    def test_real_talk_call_link_is_refused(self):
+        """A real-looking /call/<room> link should be refused."""
+        self.put("note.md", "Join the call at /call/abc123de")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("talk-room-code /call/abc123de:", r.stdout)
+
+    def test_fake_room_all_same_letter_is_allowed(self):
+        """A room code of one repeated letter (aaaaaaaa) should be allowed."""
+        self.put("note.md", "See talk:aaaaaaaa:456 for details")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_fake_room_literal_room_is_allowed(self):
+        """The literal room code 'room' should be allowed."""
+        self.put("note.md", "See talk:room:456 for details")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_fake_room_literal_fake_is_allowed(self):
+        """The literal room code 'fake' should be allowed."""
+        self.put("note.md", "See talk:fake:456 for details")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_fake_call_room_all_same_letter_is_allowed(self):
+        """A /call/ room code of one repeated letter should be allowed."""
+        self.put("note.md", "Join /call/bbbbbbbb")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_fake_call_room_literal_room_is_allowed(self):
+        """A /call/room link should be allowed."""
+        self.put("note.md", "Join /call/room")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_fake_call_room_literal_fake_is_allowed(self):
+        """A /call/fake link should be allowed."""
+        self.put("note.md", "Join /call/fake")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("talk-room-code", r.stdout)
+
+    def test_mixed_real_and_fake_only_real_is_reported(self):
+        """When both real and fake room codes appear, only the real one is reported."""
+        self.put("note.md", "Real: talk:abc123de:456\nFake: talk:aaaaaaaa:789")
+        r = self.run_cli(self.out)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("talk-room-code talk:abc123de:", r.stdout)
+        self.assertNotIn("talk-room-code talk:aaaaaaaa:", r.stdout)
+
+    def test_is_fake_room_function(self):
+        """Test the is_fake_room helper directly."""
+        self.assertTrue(ks.is_fake_room("aaaaaaaa"))
+        self.assertTrue(ks.is_fake_room("bbbbbbbb"))
+        self.assertTrue(ks.is_fake_room("room"))
+        self.assertTrue(ks.is_fake_room("fake"))
+        self.assertFalse(ks.is_fake_room("abc123def"))
+        self.assertFalse(ks.is_fake_room("room1"))
+        self.assertFalse(ks.is_fake_room("fake1"))
+        self.assertFalse(ks.is_fake_room("aaaaaaab"))
+
+
 if __name__ == "__main__":
     unittest.main()

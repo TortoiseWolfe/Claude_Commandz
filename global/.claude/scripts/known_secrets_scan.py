@@ -60,6 +60,11 @@ URL_IS_SECRET_KEY = re.compile(r"webhook|hook_url|callback|dsn", re.I)   # URLs 
 NON_SECRET_SHAPE = re.compile(
     r"^(?:https?://[^\s@?]*|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|~?/[^\s]*|\./[^\s]*|\.?[a-z0-9-]+(?:\.[a-z0-9-]+)+"
     r"|-?\d+(?:\.\d+)?|\d{4}-\d{2}-\d{2}[T ]?[\d:.Z+-]*)$", re.I)
+# Talk room codes: talk:<8 lowercase letters/digits>:<number> and /call/<8 lowercase letters/digits>
+# Allow-list: room of one repeated letter, "room", "fake"
+TALK_ROOM = re.compile(r"talk:([a-z0-9]{8}):\d+")
+TALK_CALL = re.compile(r"/call/([a-z0-9]{8})")
+FAKE_ROOM = re.compile(r"^(?:([a-z0-9])\1{7}|room|fake)$")
 WALK_SKIP = {"node_modules", ".git", ".venv", "venv", "__pycache__"}
 LOCAL_ONLY_DIR = re.compile(r"/supabase/\.temp(?:/|$)")   # the Supabase CLI's per-machine local-stack keys
 SCAN_SKIP = WALK_SKIP | {"vendor", ".next", "dist", "build"}
@@ -367,6 +372,30 @@ def load_ignore(path):
     return pairs
 
 
+def is_fake_room(room):
+    """True if the room code is an obvious fake allowed in tests."""
+    return bool(FAKE_ROOM.fullmatch(room))
+
+
+def scan_talk_rooms(path):
+    """Scan a file for Talk room codes. Returns list of (room, pattern_type) for real (non-fake) rooms found."""
+    try:
+        with open(path, "rb") as fh:
+            text = fh.read().decode("utf-8", "surrogateescape")
+    except OSError:
+        return []
+    found = []
+    for m in TALK_ROOM.finditer(text):
+        room = m.group(1)
+        if not is_fake_room(room):
+            found.append((room, "talk:"))
+    for m in TALK_CALL.finditer(text):
+        room = m.group(1)
+        if not is_fake_room(room):
+            found.append((room, "/call/"))
+    return found
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Fail if a collected secret appears under PATH.")
     ap.add_argument("paths", nargs="+")
@@ -398,6 +427,11 @@ def main(argv=None):
             continue
         for rel, key in metas:
             print("%s %s: %s" % (rel, key, f))
+            hits += 1
+        # Check for Talk room codes (public repo must not contain real room codes)
+        talk_rooms = scan_talk_rooms(f)
+        for room, pattern in talk_rooms:
+            print("talk-room-code %s: %s" % (pattern + room, f))
             hits += 1
     if hits:
         print("known-secrets: %d finding(s) (names above, values never printed)" % hits, file=sys.stderr)
