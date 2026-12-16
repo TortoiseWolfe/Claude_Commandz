@@ -99,6 +99,19 @@ class Flags(unittest.TestCase):
         self.assertEqual((t["#5"]["flag"], t["#5"]["ready"]), ("P4", True))
         self.assertEqual((t["#6"]["flag"], t["#6"]["ready"], t["#6"]["waiting_on"]), ("P4", False, "Jonathan"))
 
+    def test_session_prime_and_next_session_issues_are_excluded_from_tickets(self):
+        """session-prime: roadmap issues and next-session labeled issues are never lane work."""
+        issues = [
+            issue(1, title="session-prime: roadmap + orient-fast prompt for new sessions", labels=["documentation", "next-session", "housekeeping"]),
+            issue(2, title="session-prime: weekly review", labels=["documentation"]),
+            issue(3, title="Regular issue", labels=["next-session"]),
+            issue(4, title="Another regular issue"),
+        ]
+        t = {x["ref"]: x for x in self.one(issues=issues)}
+        self.assertEqual(set(t.keys()), {"#4"}, "only the plain issue without session-prime prefix or next-session label appears")
+        self.assertEqual(t["#4"]["title"], "Another regular issue")
+
+
     def test_dated_work_inside_14_days_comes_in_and_client_kind_is_p1_other_kinds_p4(self):
         rows = [{"id": "a", "due": "2026-12-14T09:00-05:00", "name": "client thing", "kind": "client", "state": "open", "_bad": ""},
                 {"id": "b", "due": "2026-12-14T09:00-05:00", "name": "contest thing", "kind": "contest", "state": "open", "_bad": ""},
