@@ -17,6 +17,11 @@ The link in the STEP-FOR-JONATHAN line is the URL line this prints, so the page 
 Why (7 Nov 2026, peer-inbox board): he asked "where am I supposed to hear it"; the hub had no script and built the page by hand,
 and when it landed he wrote "finally". Now one command does serve, open, bring forward and screenshot.
 
+A Windows step that WSL could not start (interop error "accept4 failed 110", about 3 tries in 4 under load) is tried again, 4 tries in all, SHOW_PAGE_RETRY_PAUSE
+seconds apart (default 1). Before the page is opened, Windows itself is asked for it (cmd.exe curl): when that runs and does not get a 200, the
+WSL server is swapped for nginx:alpine in Docker Desktop (docker run -d --rm --name show-page-PORT -p 127.0.0.1:PORT:80, the folder mounted read-only), which
+Docker publishes on Windows too, and the helper prints "SERVER docker nginx:alpine (container show-page-PORT)". If Docker cannot do it, it prints
+"FALLBACK FAILED (why)", puts the WSL server back and carries on. --stop removes the container. SHOW_PAGE_DOCKER names the docker program (tests set a fake).
 Windows steps look for cmd.exe and powershell.exe first in the folder named by SHOW_PAGE_WINDIR (tests put fakes there), then on PATH.
 The server is left running for him to use; --stop ends it. Stdlib only. Tests: tests/test_show_page.py.
 """
@@ -51,16 +56,79 @@ def win_exe(name):
     return shutil.which(name)
 
 
+INTEROP_TRIES = 4
+INTEROP_MARKS = ("accept4 failed", "UtilAcceptVsock", "Input/output error", "Exec format error")
+
+
+def is_interop_failure(returncode, stderr):
+    """WSL could not start the Windows program (accept4 error 110 and its kin under load): the program never ran, so trying again is safe."""
+    return returncode != 0 and any(m in (stderr or "") for m in INTEROP_MARKS)
+
+
 def win_run(args, timeout=30):
-    """Run one Windows program; return (exit code, stdout). A missing program is (127, '')."""
+    """Run one Windows program; return (exit code, stdout). A missing program is (127, '').
+    A WSL interop failure (the program never started; about 3 tries in 4 under load) is retried, up to INTEROP_TRIES in all."""
     exe = win_exe(args[0])
     if not exe:
         return 127, ""
+    pause = float(os.environ.get("SHOW_PAGE_RETRY_PAUSE", "1.0"))
+    r = None
+    for attempt in range(INTEROP_TRIES):
+        if attempt:
+            time.sleep(pause)
+        try:
+            r = subprocess.run([exe] + args[1:], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, ""
+        except OSError as err:   # the interop layer refused to exec it
+            if attempt == INTEROP_TRIES - 1:
+                return 126, ""
+            continue
+        if not is_interop_failure(r.returncode, r.stderr):
+            break
+    return (r.returncode, r.stdout) if r is not None else (126, "")
+
+
+def windows_reaches(url):
+    """Ask Windows itself (cmd.exe curl) for the page. True: it answered 200. False: it ran and the page did not answer. None: could not ask."""
+    code, out = win_run(["cmd.exe", "/c", "curl", "-s", "-o", "NUL", "-m", "5", "-w", "%{http_code}", url])
+    out = out.strip()
+    if re.fullmatch(r"\d{3}", out):
+        return out == "200"
+    return None
+
+
+def docker_bin():
+    return os.environ.get("SHOW_PAGE_DOCKER") or shutil.which("docker")
+
+
+def docker_name(port):
+    return f"show-page-{port}"
+
+
+def docker_serve(folder, port):
+    """Serve the folder with nginx:alpine on 127.0.0.1:port through Docker Desktop. Returns '' on success, else why not."""
+    docker = docker_bin()
+    if not docker:
+        return "docker is not installed"
+    cmd = ["timeout", "120", docker, "run", "-d", "--rm", "--name", docker_name(port), "-p", f"127.0.0.1:{port}:80",
+           "-v", f"{folder}:/usr/share/nginx/html:ro", "nginx:alpine"]
     try:
-        r = subprocess.run([exe] + args[1:], capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, ""
-    return r.returncode, r.stdout
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=130)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return f"docker did not run ({err})"
+    if r.returncode != 0:
+        return "docker run failed: " + " ".join((r.stderr or r.stdout or "").split())[-160:]
+    return ""
+
+
+def docker_remove(port):
+    docker = docker_bin()
+    if docker:
+        try:
+            subprocess.run(["timeout", "60", docker, "rm", "-f", docker_name(port)], capture_output=True, timeout=70)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 def start_server(folder, port):
@@ -136,7 +204,13 @@ def stop(port):
     if not pidfile.exists():
         print(f"NO SERVER recorded on port {port}")
         return 1
-    pid = int(pidfile.read_text().strip())
+    recorded = pidfile.read_text().strip()
+    if recorded.startswith("docker:"):
+        docker_remove(port)
+        pidfile.unlink()
+        print(f"STOPPED container {recorded[len('docker:'):]}")
+        return 0
+    pid = int(recorded)
     try:
         cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -191,9 +265,30 @@ def main(argv=None):
     if srv.poll() is not None:
         print(f"SERVER DID NOT START on port {port} (it exited {srv.returncode}); nothing was opened")
         return 1
-    record_pid(port, srv.pid)
+    note = ""
+    pid_word = str(srv.pid)
+    if html is not None and not a.no_open and windows_reaches(url) is False:
+        # Windows asked for the page and got nothing (the WSL relay to 127.0.0.1 is down): Docker Desktop publishes its port on Windows itself
+        srv.terminate()
+        srv.wait()
+        why = docker_serve(folder, port)
+        if not why and fetch(url, a.wait) is not None and windows_reaches(url) is not False:
+            pid_word = f"docker {docker_name(port)}"
+            note = f"SERVER docker nginx:alpine (container {docker_name(port)})"
+        else:
+            why = why or "Windows still cannot reach the page through the container"
+            docker_remove(port)
+            srv = start_server(folder, port)
+            fetch(url, a.wait)
+            note = f"FALLBACK FAILED ({why}); the WSL server is back"
+    if pid_word.startswith("docker"):
+        record_pid(port, f"docker:{docker_name(port)}")
+    else:
+        record_pid(port, srv.pid)
     print(f"URL {url}")
-    print(f"PID {srv.pid}")
+    print(f"PID {pid_word}")
+    if note:
+        print(note)
     if html is None:
         print(f"PAGE DID NOT ANSWER within {a.wait:g} seconds: {url}")
         stop(port)
