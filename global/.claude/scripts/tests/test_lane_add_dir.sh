@@ -2,8 +2,8 @@
 # Tests for lane.sh --add-dir and local-only --read-dir. The options repeat, are kept in their index columns so restarts and resumes retain
 # them, and --status shows them. A fake HOME and a fake tmux that logs what is typed hold everything: nothing here touches a live lane.
 set -euo pipefail
-. "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/../lane_read_dir_guard.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 # The CI machine has no claude, agy or codex program; the engine check (test_lane_engine_check.sh) is tested on its own.
 export AFA_ENGINES_AVAILABLE="*"
 

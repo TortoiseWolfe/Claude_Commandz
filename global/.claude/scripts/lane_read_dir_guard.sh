@@ -61,3 +61,4 @@ lane_read_dir_normalize() {
   esac
   printf '%s\n' "$real"
 }
+export -f lane_read_dir_normalize
