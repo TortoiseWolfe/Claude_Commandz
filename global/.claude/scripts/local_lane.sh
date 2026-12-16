@@ -28,8 +28,10 @@ set -u
 dir="$1"; hand="$2"; want="$3"; prompt_file="$4"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$SCRIPT_DIR/lane_read_dir_guard.sh"
+read_only_requested=0
 read_dirs_input=()
 if [ -n "${LOCAL_LANE_READ_DIRS:-}" ]; then
+  read_only_requested=1
   IFS=: read -r -a read_dirs_input <<<"$LOCAL_LANE_READ_DIRS"
   read_dirs_normalized=()
   for read_dir in "${read_dirs_input[@]}"; do
@@ -66,9 +68,9 @@ _common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/de
 [ "$(basename -- "$_common")" = .git ] && repo_name="$(basename -- "$(dirname -- "$_common")")"
 mkdir -p -- "$hand"
 conf="$hand/opencode.json"
-python3 -I - "$conf" "$hand" "$HOME" "$repo_name" "$URL" "$tag" "$dir" "${LOCAL_LANE_READ_DIRS:-}" <<'PY' || exit 2
+python3 -I - "$conf" "$hand" "$HOME" "$repo_name" "$URL" "$tag" "$dir" "$read_only_requested" "${LOCAL_LANE_READ_DIRS:-}" <<'PY' || exit 2
 import fnmatch, json, os, sys
-conf, hand, home, repo, url, tag, workdir, read_dirs = sys.argv[1:9]
+conf, hand, home, repo, url, tag, workdir, read_only_requested, read_dirs = sys.argv[1:10]
 cfg = {
     "$schema": "https://opencode.ai/config.json", "autoupdate": False, "share": "disabled",
     "enabled_providers": ["ollama"],  # no hosted provider is even listed
@@ -78,7 +80,7 @@ cfg = {
         "*": "deny", f"{hand}/**": "allow", f"{workdir}/**": "allow",
         f"{home}/repos/.worktrees/{repo}--*/**": "allow", f"{home}/repos/.worktrees/{repo}-wf-*/**": "allow"}},
 }
-if read_dirs:
+if read_only_requested == "1":
     folders = [rd for rd in read_dirs.split(":") if rd]
     # OpenCode matches the edit rule against the path relative to its project root: the working folder's git root, or "/" when the folder is
     # not a git repo (band-wagon-tower is not one, and the lane's report write was refused). The external-folder rule uses the absolute path.
@@ -125,6 +127,6 @@ export OPENCODE_CONFIG="$conf"
 prompt="$(cat -- "$prompt_file")" || exit 2
 cd -- "$dir" || exit 2
 echo "local: model ollama/$tag on $URL"
-[ -z "${LOCAL_LANE_READ_DIRS:-}" ] || echo "local: read-only mode: may read ${LOCAL_LANE_READ_DIRS//:/, }; may write only in $hand"
+[ "$read_only_requested" = 0 ] || echo "local: read-only mode: may read ${LOCAL_LANE_READ_DIRS//:/, }; may write only in $hand"
 timeout "$LIMIT" opencode run --model "ollama/$tag" --auto --dir "$dir" "$prompt"
 exit $?

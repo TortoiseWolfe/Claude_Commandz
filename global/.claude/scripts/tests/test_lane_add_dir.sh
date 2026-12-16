@@ -11,7 +11,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-adddir.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; LANES="$HOME_T/.claude/state/lanes"; WORK="$HOME_T/repos/proj"
 STREAM="$TMP/stream folder"; OTHER="$TMP/other"; SECRET_ROOT="$TMP/credential-root"
-mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER" "$SECRET_ROOT/.ssh"
+mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER" "$SECRET_ROOT/.ssh" "$HOME_T/repos/readable-repo" "$HOME_T/Documents"
 mkdir -p "$HOME_T/.claude" "$HOME_T/.config" "$HOME_T/.gnupg" "$HOME_T/.aws" "$HOME_T/repos/readable-repo"
 ln -s "$SECRET_ROOT/.ssh" "$HOME_T/.ssh"
 cat >"$BIN/tmux" <<'STUB'
@@ -101,25 +101,54 @@ has "$LAST_OUT" "use --read-dir" "--add-dir with a local engine names --read-dir
 for protected in / /etc /root /mnt /usr /var; do
   [ -d "$protected" ] || fail "expected protected system folder exists: $protected"
   lane --dry-run --engine local --read-dir "$protected" deny-system "$WORK" sonnet "$TMP/p1.md"
-  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "protected system folder" "--read-dir refuses system root $protected"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses system root $protected"
 done
 for protected in "$HOME_T" "$TMP"; do
   lane --dry-run --engine local --read-dir "$protected" "deny-home-${protected##*/}" "$WORK" sonnet "$TMP/p1.md"
-  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "home folder or an ancestor" "--read-dir refuses home folder/ancestor $protected"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses home folder/ancestor $protected"
 done
-for credential in .ssh .claude .config .gnupg .aws; do
+for credential in .ssh .claude .config .gnupg .aws .kube .docker .local .password-store .azure .terraform.d .mozilla; do
   [ "$credential" = .ssh ] || mkdir -p "$HOME_T/$credential"
   lane --dry-run --engine local --read-dir "$HOME_T/$credential" "deny-${credential#.}" "$WORK" sonnet "$TMP/p1.md"
-  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "credential folder" "--read-dir refuses credential folder $credential"
+  [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses protected home folder $credential"
 done
 lane --dry-run --engine local --read-dir "$SECRET_ROOT" deny-credential-parent "$WORK" sonnet "$TMP/p1.md"
-[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "containing a credential folder" "--read-dir refuses a folder containing a symlinked credential folder"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses a folder containing a symlinked credential folder"
 ln -s "$HOME_T/.ssh" "$TMP/ssh-alias"
 lane --dry-run --engine local --read-dir "$TMP/ssh-alias" deny-credential-alias "$WORK" sonnet "$TMP/p1.md"
-[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "credential folder" "--read-dir resolves a symlink to a credential folder before comparing"
+[ "$LAST_RC" = 1 ] && has "$LAST_OUT" "refusing read folder" "--read-dir refuses a symlink to a protected credential folder"
 lane --engine local --read-dir "$HOME_T/repos/readable-repo" repo-read "$WORK" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 0 ] || fail "a repository folder under ~/repos is allowed ($LAST_OUT)"; ok
 has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$HOME_T/repos/readable-repo " "a repository under ~/repos reaches the local lane"
+normalized="$(HOME="$HOME_T" TMPDIR="$TMP" lane_read_dir_normalize "$HOME_T/repos/readable-repo")"
+[ "$normalized" = "$HOME_T/repos/readable-repo" ] || fail "the read-dir guard accepts a repo under ~/repos, got $normalized"; ok
+if refused="$(HOME="$HOME_T" TMPDIR="$TMP" lane_read_dir_normalize "$HOME_T/Documents" 2>&1)"; then
+  fail "the read-dir guard refuses folders outside its allowed roots"
+fi
+has "$refused" "must be under ~/repos or the lane scratch folder" "the read-dir guard refuses ~/Documents"
+
+# A non-empty request that normalizes to no folders must still produce read-only OpenCode permissions.
+LOCAL_BIN="$TMP/local-bin"; LOCAL_HAND="$TMP/local-hand"; SCRATCH="$TMP/claude-$(id -u)"
+mkdir -p "$LOCAL_BIN" "$LOCAL_HAND" "$SCRATCH"; chmod 700 "$SCRATCH"
+cat >"$LOCAL_BIN/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '{"models":[{"name":"qwen3:8b-ctx16k"}]}'
+STUB
+cat >"$LOCAL_BIN/opencode" <<'STUB'
+#!/usr/bin/env bash
+cp "$OPENCODE_CONFIG" "$STUB_DIR/opencode.json"
+STUB
+chmod +x "$LOCAL_BIN/curl" "$LOCAL_BIN/opencode"
+LOCAL_LANE_READ_DIRS=: HOME="$HOME_T" TMPDIR="$TMP" STUB_DIR="$TMP" PATH="$LOCAL_BIN:/usr/bin:/bin" \
+  bash "$(dirname "$SCRIPT")/local_lane.sh" "$WORK" "$LOCAL_HAND" ollama/qwen3:8b-ctx16k "$TMP/p1.md" >"$TMP/local.out" 2>"$TMP/local.err" \
+  || fail "a non-empty read-dir request with no normalized folders must not fail open ($(cat "$TMP/local.err"))"
+has "$(cat "$TMP/local.out")" "read-only mode" "an empty normalized request still announces read-only mode"
+python3 - "$TMP/opencode.json" <<'PY' || fail "an empty normalized request must retain deny-by-default permissions"
+import json, sys
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+assert config["permission"]["*"] == "deny"
+PY
 
 # 6. --resume keeps the folders; a new --add-dir on the resume is added and recorded.
 printf '2026-10-28\tres\t%s\tsonnet\tsubscription\t%s\t%s\tsess-1\t1700000000\thigh\toff\t100\t-\t-\t%s\n' "$WORK" "$LANES/res/prompt.md" "$LANES/res/report.md" "$STREAM" >>"$LANES/index.tsv"

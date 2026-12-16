@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 lane_read_dir_normalize() {
-  local requested="$1" real home_real credential credential_real tab
+  local requested="$1" real home_real repos_real scratch_root scratch_real credential credential_real tab allowed allowed_root
   tab=$'\t'
   case "$requested" in
     /*) ;;
@@ -13,6 +13,24 @@ lane_read_dir_normalize() {
   [ -d "$requested" ] || { echo "--read-dir: refusing read folder $requested: no such folder" >&2; return 1; }
   real="$(cd -- "$requested" && pwd -P)" || { echo "--read-dir: refusing read folder $requested: cannot resolve it" >&2; return 1; }
   home_real="$(cd -- "$HOME" && pwd -P)" || { echo "--read-dir: refusing read folder $requested: cannot resolve the home folder" >&2; return 1; }
+  repos_real=""
+  [ -d "$home_real/repos" ] && repos_real="$(cd -- "$home_real/repos" && pwd -P)"
+  scratch_root="${TMPDIR:-/tmp}/claude-$(id -u)"
+  scratch_real=""
+  if [ -d "$scratch_root" ] && [ ! -L "$scratch_root" ] \
+      && [ "$(stat -c %u "$scratch_root" 2>/dev/null)" = "$(id -u)" ] \
+      && [ -z "$(find "$scratch_root" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
+    scratch_real="$(cd -- "$scratch_root" && pwd -P)" || return 1
+  fi
+  allowed=0
+  for allowed_root in "$repos_real" "$scratch_real"; do
+    [ -n "$allowed_root" ] || continue
+    case "$real/" in "$allowed_root/"*) allowed=1; break ;; esac
+  done
+  [ "$allowed" = 1 ] || {
+    echo "--read-dir: refusing read folder $requested: resolved folder must be under ~/repos or the lane scratch folder" >&2
+    return 1
+  }
   case "$real" in
     /|/etc|/etc/*|/root|/root/*|/mnt|/mnt/*|/usr|/usr/*|/var|/var/*)
       echo "--read-dir: refusing read folder $requested: protected system folder" >&2; return 1 ;;
@@ -20,7 +38,7 @@ lane_read_dir_normalize() {
   case "$home_real/" in "$real/"*)
     echo "--read-dir: refusing read folder $requested: home folder or an ancestor" >&2; return 1 ;;
   esac
-  for credential in .ssh .claude .config .gnupg .aws; do
+  for credential in .ssh .claude .config .gnupg .aws .kube .docker .local .password-store .azure .terraform.d .mozilla; do
     credential_real="$home_real/$credential"
     if [ -d "$credential_real" ]; then
       credential_real="$(cd -- "$credential_real" && pwd -P)" || return 1
@@ -31,6 +49,12 @@ lane_read_dir_normalize() {
     case "$credential_real" in "$real"/*)
       echo "--read-dir: refusing read folder $requested: folder containing a credential folder" >&2; return 1 ;;
     esac
+  done
+  for credential in .netrc .git-credentials; do
+    [ ! -e "$real/$credential" ] || {
+      echo "--read-dir: refusing read folder $requested: folder holds credential file $credential" >&2
+      return 1
+    }
   done
   case "$real" in *:*|*"$tab"*|*$'\n'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*)
     echo "--read-dir: refusing read folder $requested: resolved path has unsupported characters" >&2; return 1 ;;
