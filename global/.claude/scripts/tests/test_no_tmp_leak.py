@@ -6,6 +6,7 @@ per suite run, 16,633 files), multiplied by the mutant runners. This test runs t
 empty one and fails, naming what was left, if anything is still there afterwards. The inner run skips this test.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,24 @@ INNER = "TMP_LEAK_INNER"
 
 
 OWN_JOB = "TMP_LEAK_OWN_JOB"
+PART = "TMP_LEAK_PART"
 WORKFLOW = HERE.parents[3] / ".github" / "workflows" / "scripts-tests.yml"
+
+
+def slice_of(files, spec):
+    """Slice I of N ("I/N", I from 0) of a sorted list: every N-th file starting at I. None for no spec; a bad spec raises, so a typo
+    in the workflow stops the job and is never read as "no files"."""
+    if not spec:
+        return None
+    sys.path.insert(0, str(HERE.parents[3] / ".github" / "scripts"))
+    try:
+        import ci_test_coverage
+    finally:
+        sys.path.pop(0)
+    part = ci_test_coverage.part_of(sorted(files), spec)
+    if part is None:
+        raise ValueError("%s wants I/N with I from 0 to N-1, got %r" % (PART, spec))
+    return part
 
 
 def job_text(workflow, name):
@@ -50,7 +68,10 @@ class NothingLeftInTmp(unittest.TestCase):
         box = tempfile.mkdtemp(prefix="leakcheck-")
         try:
             env = dict(os.environ, TMPDIR=box, **{INNER: "1"})
-            r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(HERE)], cwd=HERE.parent,
+            # With TMP_LEAK_PART="I/N" the inner run takes only that slice of the test files (the CI job pytest-leak runs one slice per
+            # runner: the whole suite in one run took 10 to 15 minutes against this 900-second limit, issue 332). Without it: the whole folder.
+            part = slice_of([str(f) for f in HERE.glob("test_*.py")], os.environ.get(PART))
+            r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + (part if part is not None else [str(HERE)]), cwd=HERE.parent,
                                env=env, capture_output=True, text=True, timeout=900)
             self.assertIn(" passed", r.stdout, r.stdout[-2000:] + r.stderr[-2000:])
             left = sorted(os.listdir(box))
@@ -60,6 +81,40 @@ class NothingLeftInTmp(unittest.TestCase):
                              % (len(left), "\n".join(shapes)))
         finally:
             shutil.rmtree(box, ignore_errors=True)
+
+
+class LeakJobIsSliced(unittest.TestCase):
+    """The leak job cuts the suite into slices (issue 332: the whole suite in one run took 10 to 15 minutes against a 900-second limit)."""
+
+    def test_the_slices_together_are_the_whole_list_and_share_no_file(self):
+        files = ["f%02d.py" % i for i in range(23)]
+        for n in (1, 2, 4, 5):
+            flat = [f for i in range(n) for f in slice_of(files, "%d/%d" % (i, n))]
+            self.assertEqual(sorted(flat), files, n)
+        self.assertIsNone(slice_of(files, None))
+        self.assertIsNone(slice_of(files, ""))
+
+    def test_a_bad_slice_stops_the_run_rather_than_running_no_files(self):
+        for bad in ("4/4", "x", "1", "0/0", "-1/4"):
+            with self.assertRaises(ValueError, msg=bad):
+                slice_of(["a.py"], bad)
+
+    def test_the_real_slices_cover_every_test_file(self):
+        files = [str(f) for f in HERE.glob("test_*.py")]
+        flat = [f for i in range(4) for f in slice_of(files, "%d/4" % i)]
+        self.assertEqual(sorted(flat), sorted(files))
+
+    def test_the_workflow_runs_every_slice_it_cuts(self):
+        """The slice count sits in two places: the matrix list and the "/N" in the step. If only one changes, a slice never runs."""
+        if not WORKFLOW.exists():
+            self.skipTest("no workflow file in this checkout")
+        leak = job_text(WORKFLOW.read_text(encoding="utf-8"), "pytest-leak")
+        matrix = re.findall(r"^\s+leak_part: \[([0-9, ]+)\]\s*$", leak, re.M)
+        cut = re.findall(r'TMP_LEAK_PART="\$LEAK_PART/(\d+)"', leak)
+        self.assertEqual((len(matrix), len(cut)), (1, 1), (matrix, cut))
+        self.assertEqual(sorted(int(x) for x in matrix[0].split(",")), list(range(int(cut[0]))))
+        self.assertIn("LEAK_PART: ${{ matrix.leak_part }}", leak)
+        self.assertNotIn(OWN_JOB, leak)
 
 
 if __name__ == "__main__":
