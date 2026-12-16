@@ -140,8 +140,10 @@ being read. It backs up every file it replaces and writes an `undo.sh` beside th
 `~/.claude/state/scripts-install-backups/`; a failure part way puts every file back. A person types the one command:
 
 ```bash
-git -C ~/repos/Claude_Commandz fetch -q origin main && python3 -I <(git -C ~/repos/Claude_Commandz show origin/main:global/.claude/scripts/install_scripts.py) --no-fetch
+( set -e; export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; git -c core.hooksPath=/dev/null clone -q --no-checkout https://github.com/TortoiseWolfe/Claude_Commandz.git "$T/r"; python3 -I <(git -C "$T/r" show origin/main:global/.claude/scripts/install_scripts.py) --repo "$T/r" --no-fetch )
 ```
+
+The command makes a fresh clone of GitHub's repo in a temp folder, with no system or user git config, and runs the installer from that clone only. It never runs git against `~/repos/Claude_Commandz`: a model session can write that clone's config (`core.fsmonitor`, `core.sshCommand`, `include.path`) and its refs, and the command runs as you. The temp folder is removed when the command ends.
 
 Flags: `--dry-run` (summary only), `--yes` (skip the question), `--list-same`, `--strict`, `--repo`, `--home`, `--ref` (a branch or a commit), `--only FILE...` (install just the named files from the scripts folder, with the same backup, undo, drift and wall checks; a name not in the tree at the ref stops the run with exit 2 before anything changes). Last line is
 `INSTALL OK ...` or `INSTALL FAILED ... after undoing itself`. Exit codes: 0 for `INSTALL OK` even when a drifted file was left alone
