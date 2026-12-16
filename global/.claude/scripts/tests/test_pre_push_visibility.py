@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 # Extract just the is_public_github_repo function from pre-push
-PRE_PUSH_PATH = Path("/home/TurtleWolfe/repos/.worktrees/Claude_Commandz--lane-push-guard-talk/git-hooks/pre-push")
+PRE_PUSH_PATH = Path(__file__).resolve().parents[4] / "git-hooks" / "pre-push"
 PRE_PUSH_CONTENT = PRE_PUSH_PATH.read_text()
 
 # Extract the function (lines 34-73 in the original)
