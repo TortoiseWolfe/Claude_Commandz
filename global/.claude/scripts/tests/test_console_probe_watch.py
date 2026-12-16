@@ -25,6 +25,17 @@ n.write_text(str(int(n.read_text() or 0) + 1) if n.exists() else "1")
 print((d / "out").read_text().strip())
 sys.exit(int((d / "code").read_text()))
 """
+FAKE_COST = """import sys, pathlib
+d = pathlib.Path(sys.argv[0]).parent
+(d / "cost_args").write_text(" ".join(sys.argv[1:]))
+code = d / "cost_code"
+if code.exists():
+    print("2026-12-15  abcd1234  $1.00")   # an amount line: the watch must never keep or print it
+    sys.stderr.write((d / "cost_err").read_text() if (d / "cost_err").exists() else "")
+    sys.exit(int(code.read_text()))
+sys.stderr.write("no cost key found: neither a file nor the env key\\n")
+sys.exit(2)
+"""
 FAKE_RECORD = """#!/bin/bash
 d="$(dirname "$0")"
 printf '%s\\n' "$*" >> "$d/recorded"
@@ -75,13 +86,15 @@ class Classify(unittest.TestCase):
         self.assertNotIn(" | ", w.classify(1, "HTTP 502 a | b")[1].replace("a | b", ""))
 
 
-class Run(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.d = Path(fresh_dir(self))
         (self.d / "fake_probe.py").write_text(FAKE_PROBE)
         rec = self.d / "fake_record.sh"
         rec.write_text(FAKE_RECORD)
         rec.chmod(0o755)
+        (self.d / "fake_cost.py").write_text(FAKE_COST)
+        self.cost_state = self.d / "cost-state.json"
         self.state = self.d / "state.json"
         self.log = self.d / "watch.log"
 
@@ -92,13 +105,20 @@ class Run(unittest.TestCase):
     def go(self, *extra):
         return subprocess.run(
             [sys.executable, "-I", TOOL, "run", "--probe", str(self.d / "fake_probe.py"), "--record", str(self.d / "fake_record.sh"),
-             "--state", str(self.state), "--log", str(self.log), "--retry-wait", "0", *extra],
+             "--state", str(self.state), "--log", str(self.log), "--retry-wait", "0",
+             "--cost-script", str(self.d / "fake_cost.py"), "--cost-state", str(self.cost_state), *extra],
             capture_output=True, text=True)
+
+    def cost_answer(self, code, err=""):
+        (self.d / "cost_code").write_text(str(code))
+        (self.d / "cost_err").write_text(err)
 
     def recorded(self):
         p = self.d / "recorded"
         return p.read_text().splitlines() if p.exists() else []
 
+
+class Run(Base):
     def test_the_first_usage_limit_raises_exactly_one_line_and_exits_1(self):
         self.answer(1, LIMIT)
         r = self.go()
@@ -178,6 +198,96 @@ class Run(unittest.TestCase):
         self.answer(1, "HTTP 401 bad key [key] given")
         r = self.go()
         self.assertNotIn("invented", r.stdout + r.stderr)
+
+
+class CostKey(Base):
+    """The cost key's own check, run in the same daily pass. The worker key answers 200 throughout, so any line here is the cost key's."""
+
+    def setUp(self):
+        super().setUp()
+        self.answer(0, "HTTP 200 OK")
+
+    def test_classify_cost_reads_only_the_exit_code_and_the_http_word(self):
+        self.assertEqual(w.classify_cost(0, ""), ("ok", None))
+        self.assertEqual(w.classify_cost(2, "no cost key found"), ("skipped", None))
+        for status in (401, 403):
+            kind, line = w.classify_cost(1, "HTTP %d: refused" % status)
+            self.assertEqual(kind, "cost-key:%d" % status)
+            self.assertRegex(line, r"^Job: \[console-probe-cost\] Console cost key is rejected")
+            self.assertIn("--check cost", line)
+            self.assertNotIn("\n", line)
+        for code, err in ((1, "HTTP 429: slow down"), (1, "HTTP 503: x"), (3, ""), (1, "")):
+            self.assertEqual(w.classify_cost(code, err), ("unclear", None))
+
+    def test_the_tags_do_not_match_each_other_so_a_tick_never_closes_the_wrong_line(self):
+        self.assertNotIn(w.TAG, w.COST_TAG)
+        self.assertNotIn(w.COST_TAG, w.TAG)
+
+    def test_a_rejected_cost_key_raises_exactly_one_line_with_its_own_kind_and_exits_1(self):
+        self.cost_answer(1, "HTTP 401: refused")
+        r = self.go()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        rec = self.recorded()
+        self.assertEqual(len(rec), 1)
+        self.assertTrue(rec[0].startswith("inbox Job: [console-probe-cost] Console cost key is rejected (HTTP 401)"))
+        self.assertEqual(json.loads(self.cost_state.read_text())["kind"], "cost-key:401")
+        self.assertFalse(self.state.exists(), "the worker key's state is untouched")
+        self.assertNotIn("$1.00", r.stdout + r.stderr + self.log.read_text(), "no amount from the report is kept or printed")
+
+    def test_the_same_rejection_the_next_day_adds_nothing(self):
+        self.cost_answer(1, "HTTP 403: nope")
+        self.go()
+        r = self.go()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(self.recorded()), 1)
+        self.assertIn("cost-key:403 still failing", self.log.read_text())
+
+    def test_a_pass_ticks_only_the_cost_line_closed_and_clears_its_state(self):
+        self.cost_answer(1, "HTTP 401: refused")
+        self.go()
+        self.cost_answer(0)
+        r = self.go()
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(self.recorded()[-1].startswith("tick [console-probe-cost] "))
+        self.assertFalse(self.cost_state.exists())
+
+    def test_the_two_keys_raise_two_lines_and_tick_them_apart(self):
+        self.answer(1, "HTTP 401 refused")
+        self.cost_answer(1, "HTTP 401: refused")
+        self.go()
+        self.assertEqual([x.split(" ")[:3] for x in self.recorded()],
+                         [["inbox", "Job:", "[console-probe]"], ["inbox", "Job:", "[console-probe-cost]"]])
+        self.answer(0, "HTTP 200 OK")
+        r = self.go()
+        self.assertEqual(r.returncode, 1, "the cost key is still rejected")
+        self.assertTrue(self.recorded()[-1].startswith("tick [console-probe] "))
+        self.assertTrue(self.cost_state.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_no_cost_key_on_this_machine_is_skipped_quietly(self):
+        r = self.go()  # the fake cost script answers exit 2, as console_cost_all.py does with no key
+        self.assertEqual((r.returncode, self.recorded(), self.cost_state.exists()), (0, [], False))
+        self.assertIn("cost key: skipped", self.log.read_text())
+
+    def test_an_unclear_answer_raises_nothing_and_leaves_an_earlier_line_alone(self):
+        self.cost_answer(1, "HTTP 401: refused")
+        self.go()
+        self.cost_answer(1, "HTTP 503: down")
+        r = self.go()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(len(self.recorded()), 1)
+        self.assertTrue(self.cost_state.exists())
+
+    def test_the_cost_script_gets_one_date_and_never_a_key(self):
+        self.cost_answer(0)
+        self.go()
+        self.assertRegex((self.d / "cost_args").read_text(), r"^\d{4}-\d{2}-\d{2}$")
+
+    def test_a_dry_run_raises_nothing_for_the_cost_key_either(self):
+        self.cost_answer(1, "HTTP 401: refused")
+        r = self.go("--dry-run")
+        self.assertEqual((self.recorded(), self.cost_state.exists()), ([], False))
+        self.assertIn("would run: muse_poll_record.sh inbox Job: [console-probe-cost]", r.stdout)
 
 
 class Header(unittest.TestCase):
