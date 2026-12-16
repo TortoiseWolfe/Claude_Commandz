@@ -29,47 +29,54 @@ KSARGS=(--strict)
 [ -n "${KNOWN_SECRETS_REPOS:-}" ] && KSARGS+=(--repos "$KNOWN_SECRETS_REPOS")
 [ -n "${KNOWN_SECRETS_IGNORE:-}" ] && KSARGS+=(--ignore "$KNOWN_SECRETS_IGNORE")
 
-# Check if the remote is a public GitHub repo. Cache result per remote in $HOME/.cache/pre-push-visibility.
+# Check if the remote is a public GitHub repo. Cache result per owner/repo in $HOME/.cache/pre-push-visibility.
 # Fails closed: if gh is missing, auth fails, or repo not found, assume public and enable --talk-rooms.
 is_public_github_repo() {
     local remote="$1"
     local url
-    url="$("${G[@]}" remote get-url "$remote" 2>/dev/null)" || return 0  # assume public
+    url="$("${G[@]}" remote get-url "$remote" 2>/dev/null)" || { echo "public"; return; }  # fail closed: assume public
     # Only handle GitHub remotes (git@github.com: or https://github.com/)
     case "$url" in
         git@github.com:*|https://github.com/*) ;;
         *) return 1 ;;  # not GitHub, don't enable --talk-rooms
     esac
+    # Extract owner/repo from URL (strip trailing .git if present)
+    local repo_path
+    if [[ "$url" =~ git@github\.com:([^/]+/[^/]+)(\.git)?$ ]]; then
+        repo_path="${BASH_REMATCH[1]%.git}"
+    elif [[ "$url" =~ https://github\.com/([^/]+/[^/]+)(\.git)?$ ]]; then
+        repo_path="${BASH_REMATCH[1]%.git}"
+    else
+        echo "public"  # fail closed
+        return
+    fi
     local cache_dir="${HOME}/.cache/pre-push-visibility"
-    local cache_file="${cache_dir}/${remote//\//_}"
+    local cache_file="${cache_dir}/${repo_path//\//_}"
     mkdir -p "$cache_dir"
     if [ -f "$cache_file" ]; then
         cat "$cache_file"
         return
     fi
-    # Extract owner/repo from URL
-    local repo_path
-    if [[ "$url" =~ git@github\.com:([^/]+/[^/]+)(\.git)?$ ]]; then
-        repo_path="${BASH_REMATCH[1]}"
-    elif [[ "$url" =~ https://github\.com/([^/]+/[^/]+)(\.git)?$ ]]; then
-        repo_path="${BASH_REMATCH[1]}"
-    else
-        echo "public" > "$cache_file"  # fail closed
-        cat "$cache_file"
-        return
-    fi
     local visibility
+    local gh_ok=0
     if command -v gh >/dev/null 2>&1; then
-        visibility=$(gh repo view "$repo_path" --json visibility -q .visibility 2>/dev/null) || visibility="public"
+        visibility=$(gh repo view "$repo_path" --json visibility -q .visibility 2>/dev/null) && gh_ok=1 || visibility="public"
     else
         visibility="public"  # fail closed: gh not available
     fi
-    case "$visibility" in
-        public) echo "public" > "$cache_file" ;;
-        private) echo "private" > "$cache_file" ;;
-        *) echo "public" > "$cache_file" ;;  # fail closed
+    # gh prints PUBLIC/PRIVATE in caps; match case-insensitively (portable lowercase)
+    local vis_lower
+    vis_lower=$(printf '%s' "$visibility" | tr '[:upper:]' '[:lower:]')
+    case "$vis_lower" in
+        public) result="public" ;;
+        private) result="private" ;;
+        *) result="public" ;;  # fail closed
     esac
-    cat "$cache_file"
+    # Only cache on successful gh lookup; never cache a failure
+    if [ "$gh_ok" -eq 1 ]; then
+        echo "$result" > "$cache_file"
+    fi
+    printf '%s\n' "$result"
 }
 
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
