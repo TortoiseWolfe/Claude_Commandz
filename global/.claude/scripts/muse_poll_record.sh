@@ -205,7 +205,7 @@ case "${1:-}" in
     proof=()
     case "${3:-}" in
       --reply)
-        [[ "${4:-}" =~ ^[A-Za-z0-9_-]{6,40}$ ]] || { echo "client-seen: --reply wants a draft or message id" >&2; exit 1; }
+        [[ "${4:-}" =~ ^([A-Za-z0-9_-]{6,40}|talk:[A-Za-z0-9_-]+:[0-9]+)$ ]] || { echo "client-seen: --reply wants a draft or message id" >&2; exit 1; }
         [[ "${5:-}" == --promise && -n "${6:-}" && -z "${7:-}" ]] || { echo "client-seen: --reply requires --promise <deadline id>|none" >&2; exit 1; }
         if [[ "$6" != none ]]; then
           [[ "$6" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "client-seen: --promise wants a deadline id or none" >&2; exit 1; }
