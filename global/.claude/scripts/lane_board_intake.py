@@ -34,6 +34,12 @@ FLOW_KEEP = 9 * 86400          # how long the Deck and dated-work snapshots are 
 TICKET_CAP = 40                # tickets kept in the model per flag, so a long P2 list never crowds out P3 and P4; the counts always hold the full totals
 TITLE_KEPT = 90
 FLAGS = ("P0", "P1", "P2", "P3", "P4")
+
+# Dated hold: an issue is held until a date if (a) an open deadline row references it,
+# or (b) it carries a "hold" label or a "not before <date>" / "must not merge before <date>" line.
+# The hold labels are "latent" (a later trigger) and "banked" (a later date) from waiting_labels.
+DATE_HOLD_LABELS = ("latent", "banked")
+NOT_BEFORE_RX = re.compile(r"(?i)(?:not before|must not merge before)\s+(\d{4}-\d{2}-\d{2})")
 DEFAULT_RULES = {
     "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": ["P0", "P1", "P2"],
     "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
@@ -44,6 +50,50 @@ DEFAULT_RULES = {
     "sources": [],
     "out": {"github_owner": "", "mail": False},
 }
+
+
+def _deadline_issue_refs(rows):
+    """Extract issue references from open deadline rows' next_step field.
+    Returns a set of (owner, repo, number) tuples for open rows that name an issue."""
+    import deadlines as dl
+    refs = set()
+    if not isinstance(rows, list):
+        return refs
+    for r in rows:
+        if not isinstance(r, dict) or r.get("_bad") or str(r.get("state", "open")) != "open":
+            continue
+        step = str(r.get("next_step", ""))
+        for m in dl.ISSUE_REF_RX.finditer(step):
+            owner = m.group("owner") or "TortoiseWolfe"
+            repo = m.group("repo")
+            number = int(m.group("number"))
+            refs.add((owner.lower(), repo.lower(), number))
+    return refs
+
+
+def _issue_dated_hold(issue, rules, now_ts):
+    """Check if an issue carries a dated hold.
+    Returns (held, reason, hold_date) where hold_date is a date object or None."""
+    labels = [str(l).lower() for l in issue.get("labels", []) if isinstance(l, str)]
+    # Check for hold labels (latent, banked from waiting_labels)
+    for hl in DATE_HOLD_LABELS:
+        if hl in labels:
+            return True, f"label {hl}", None
+    # Check title and body for "not before YYYY-MM-DD" or "must not merge before YYYY-MM-DD"
+    title = str(issue.get("title", ""))
+    body = str(issue.get("body", ""))
+    for text in (title, body):
+        m = NOT_BEFORE_RX.search(text)
+        if m:
+            try:
+                hold_date = date.fromisoformat(m.group(1))
+                today = _today(now_ts)
+                if hold_date >= today:
+                    return True, f"not before {hold_date.isoformat()}", hold_date
+                # If the date has passed, the hold is lifted
+            except ValueError:
+                pass
+    return False, "", None
 
 
 def _hd():
@@ -70,9 +120,9 @@ def load_rules(path=None, problems=None):
 # ---------------------------------------------------------------- reading GitHub
 
 def run_issue_list(repo, runner=None):
-    """Open issues of a repo as [{number, title, labels, created_at, url}], pull requests left out, or None."""
+    """Open issues of a repo as [{number, title, labels, created_at, url, body}], pull requests left out, or None."""
     cmd = ["gh", "api", "-X", "GET", f"repos/{repo}/issues", "-f", "state=open", "-f", "per_page=100", "--paginate",
-           "--jq", '.[] | select(has("pull_request") | not) | {number, title, labels: [.labels[].name], created_at, url: .html_url}']
+           "--jq", '.[] | select(has("pull_request") | not) | {number, title, labels: [.labels[].name], created_at, url: .html_url, body}']
     try:
         result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
     except (OSError, subprocess.SubprocessError):
@@ -787,16 +837,48 @@ def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, n
     return t
 
 
-def issue_tickets(source, issues, now_ts, rules):
+def issue_tickets(source, issues, now_ts, rules, deadline_rows=None):
     hd = _hd()
+    # Build a set of issue refs from open deadline rows
+    deadline_refs = _deadline_issue_refs(deadline_rows) if deadline_rows is not None else set()
+    # Parse the source repo to match against deadline refs
+    repo = source.get("repo", "")
+    if repo:
+        owner_repo = repo.lower().split("/", 1)
+        source_owner = owner_repo[0] if len(owner_repo) > 1 else "tortoisewolfe"
+        source_repo = owner_repo[1] if len(owner_repo) > 1 else owner_repo[0]
+    else:
+        source_owner = "tortoisewolfe"
+        source_repo = ""
     out = []
     for it in issues:
         labels = [str(l) for l in it.get("labels", []) if isinstance(l, str)]
-        out.append(_ticket("%s-%d" % (source["key"], it["number"]), source["key"], "#%d" % it["number"],
+        number = it["number"]
+        # Check if any open deadline row references this issue
+        held_by_deadline = (source_owner, source_repo, number) in deadline_refs
+        deadline_reason = ""
+        if held_by_deadline:
+            deadline_reason = "referenced by an open dated work row"
+        # Check for dated hold on the issue itself
+        held_by_issue, issue_reason, hold_date = _issue_dated_hold(it, rules, now_ts)
+        held = held_by_deadline or held_by_issue
+        reason = deadline_reason or issue_reason
+        extra = {}
+        tip_extra = []
+        if held:
+            extra["held"] = True
+            extra["held_why"] = reason
+            if hold_date:
+                extra["hold_date"] = hold_date.isoformat()
+            tip_extra.append("Held: " + reason)
+        tip_lines = ["%s issue #%d" % (source.get("name", ""), number),
+                      ("Labels: " + ", ".join(labels[:8])) if labels else "", "Opens the issue on GitHub"] + tip_extra
+        out.append(_ticket("%s-%d" % (source["key"], number), source["key"], "#%d" % number,
                            hd.plain_title(str(it.get("title", "")), TITLE_KEPT), it.get("url", ""),
                            bool(source.get("client")), labels, "", _age_days(it.get("created_at"), now_ts), rules, now_ts,
-                           tip_lines=["%s issue #%d" % (source.get("name", ""), it["number"]),
-                                      ("Labels: " + ", ".join(labels[:8])) if labels else "", "Opens the issue on GitHub"]))
+                           waiting_extra="dated hold" if held else "",
+                           extra=extra,
+                           tip_lines=tip_lines))
     return out
 
 
@@ -991,7 +1073,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
         kind, key = src.get("kind"), src.get("key")
         if kind == "issues":
             issues, as_of = issue_lists.get(key, (None, None))
-            mine = issue_tickets(src, issues, now_ts, rules) if issues is not None else []
+            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows) if issues is not None else []
             repo = src.get("repo", "")
             sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
                             "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),
