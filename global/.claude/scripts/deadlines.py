@@ -5,6 +5,9 @@
   deadlines.py [--file F] set <id> state|owner|due|next_step|check_by "<value>"
   deadlines.py [--file F] list [--all]
 
+A step is Jonathan's own when the owner is Jonathan, or when the row's next step carries the marker [Jonathan] (any case, spaces inside the brackets allowed): "Lane films; [Jonathan] uploads".
+Only a Jonathan step under 3 hours out raises NEEDS JONATHAN NOW. His name anywhere else in a row someone else owns is not a marker.
+
 muse_poll_record.sh deadline runs these (add also queues the "Job: DEADLINE <id> due ..." line). hub_digest.py imports read_deadlines, deadline_lines and
 wake_events from here. No model. The only network call is a client row's `gh issue view` for each issue its next step names, at 2 days out or nearer (10 second timeout, once per issue per digest build); the clock is passed in, so tests use a fixed one. Every day count is in Eastern time (a UTC due time or a
 change of clock cannot shift the day). Spec: the lane folder 2026-11-30-contest-deadlines/spec.md.
@@ -36,6 +39,7 @@ SOON_MINUTES = 180          # a Jonathan step this close to its due time needs h
 REPEAT_SECONDS = 1800       # and wakes the hub every 30 minutes
 FAR_DAYS = 400              # add refuses a date farther out than this without --force
 CONTEST_CHECK_DAYS = 35
+JONATHAN_MARK = re.compile(r"\[\s*jonathan\s*\]", re.IGNORECASE)   # in a next step: the step after it is his, whoever owns the row
 HOLD_OWNERS = ("jonathan", "hatch", "hub")   # owned only through an open inbox line, never through a lane name
 UNOWNED, NEEDS_HIM = "UNOWNED", "NEEDS JONATHAN NOW"
 TITLE = "Deadlines (next 14 days; hub/deadlines.tsv; owner and next step for each)"
@@ -227,7 +231,10 @@ def is_owned(row, live_lanes, step_lines, machine=None):
 
 
 def _jonathan_step(row):
-    return row["owner"].strip().lower() == "jonathan" or re.search(r"\bJonathan\b", row["next_step"]) is not None
+    """True when the step is his own: the owner is Jonathan (a machine tag after the name is ignored), or the next step carries the marker [Jonathan].
+    His name anywhere else in a row owned by someone else (a quote, a standing order, "ask Jonathan for ...") is not his step."""
+    owner, _tag = _split_owner(row["owner"].strip().lower())   # the tag list is lower-case, as is_owned and on_other_machine read it
+    return owner.strip() == "jonathan" or JONATHAN_MARK.search(row["next_step"]) is not None
 
 
 # ----- the section --------------------------------------------------------------------------------------------------------------------
