@@ -7,7 +7,8 @@ The gauge used to say "ok" and nothing else. This reads two things and adds them
   - dollars today and this week, from the cost report the hub already has (console_cost_all.py, which holds the key itself; this file never
     reads, prints or passes a key, it only runs that script and parses the amounts in its output), cached an hour;
   - how many lanes that are working right now bill the Console key (the billing column of index.tsv, copied onto each lane record).
-A failed cost read leaves the lane count and says why in plain words; it never invents a number. No model reads anything here.
+A failed cost read leaves the lane count and puts the reason on the line itself (the worker key's answer and the cost key's answer are two
+different keys and the line names each); it never invents a number. No model reads anything here.
 Tests: tests/test_lane_board_console.py (a fake cost script, made-up lanes)."""
 import re
 import subprocess
@@ -44,6 +45,13 @@ def parse_costs(text, today, since):
     return (round(day_total, 2), round(week_total, 2)) if seen else (0.0, 0.0)
 
 
+def _reason(code):
+    """The short reason for an HTTP answer: 401 and 403 are the key itself, anything else is the report."""
+    if not code:
+        return "the cost report failed"
+    return ("cost key refused (HTTP %s)" if code.group(1) in ("401", "403") else "the cost report failed (HTTP %s)") % code.group(1)
+
+
 def run_costs(since, script=None, runner=None):
     """-> (stdout, None) or (None, short reason). The script's stderr is read only for an HTTP code; no text from it is kept."""
     script = Path(script) if script else SCRIPT
@@ -53,13 +61,13 @@ def run_costs(since, script=None, runner=None):
         r = (runner or subprocess.run)([sys.executable, "-I", str(script), since], capture_output=True, text=True, timeout=90, errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None, "the cost report did not answer"
+    if r.returncode == 2 and "no cost key" in (r.stderr or ""):
+        return None, "no cost key on this machine"
     if r.returncode:
         blob = (r.stdout or "") + (r.stderr or "")
-        code = re.search(r"\b(401|403|429|5\d\d)\b", blob)
-        return None, "the cost report refused the key (HTTP %s)" % code.group(1) if code else "the cost report failed"
+        return None, _reason(re.search(r"\b(401|403|429|5\d\d)\b", blob))
     if "HTTP Error" in (r.stdout or "") or "authentication_error" in (r.stdout or ""):
-        code = re.search(r"\b(401|403|429|5\d\d)\b", r.stdout)
-        return None, "the cost report refused the key (HTTP %s)" % code.group(1) if code else "the cost report failed"
+        return None, _reason(re.search(r"\b(401|403|429|5\d\d)\b", r.stdout))
     return r.stdout, None
 
 
@@ -106,17 +114,17 @@ def load(now_ts, cache, lanes, console, full=False, script=None, runner=None):
     names = lanes_on_key(lanes)
     n = len(names)
     lane_text = "%d lane%s on it now" % (n, "" if n == 1 else "s")
-    head = "OK" if console.get("ok") else str(console.get("status_word", "?")).upper()
+    head = "worker key " + ("OK" if console.get("ok") else str(console.get("status_word", "?")).upper())
     if isinstance(sp.get("today"), (int, float)):
         text = "%s · today %s · this week %s · %s" % (head, money(sp["today"]), money(sp["week"]), lane_text)
     else:
-        text = "%s · spend unavailable · %s" % (head, lane_text)
-    tip = ["Console key: " + ("the last check passed" if console.get("ok") else "the last check said " + str(console.get("status_word"))),
+        text = "%s · spend: %s · %s" % (head, sp.get("error") or "not read yet", lane_text)
+    tip = ["Console worker key (the daily check): " + ("the last check passed" if console.get("ok") else "the last check said " + str(console.get("status_word"))),
            "Last probe: %s%s" % (when(console.get("as_of")), " (old)" if console.get("stale") else "")]
     if isinstance(sp.get("today"), (int, float)):
         tip.append("Spent today %s, this week %s (cost report, UTC days, as of %s)" % (money(sp["today"]), money(sp["week"]), when(sp.get("as_of"))))
     else:
-        tip.append("Spend: " + (sp.get("error") or "not read yet"))
+        tip.append("Spend (cost key): " + (sp.get("error") or "not read yet"))
     tip.append("Lanes billing it now: " + (", ".join(names[:8]) + (" and %d more" % (n - 8) if n > 8 else "") if names else "none"))
     out = dict(console)
     out.update({"today": sp.get("today"), "week": sp.get("week"), "spend_error": sp.get("error") or "", "lanes_now": n,
