@@ -470,6 +470,20 @@ class Source(Base):
         self.assertIn("INSTALL OK", p.stdout)
         self.assertEqual(self.live("a.py"), "a1")
 
+    def test_the_documented_command_never_runs_git_against_the_local_clone(self):
+        """A security review of the install command (16 Dec 2026): a lane can write the local clone's config and refs, and the command runs as a person. The
+        documented command must make a fresh clone in a temp folder with no user git config, and name no path under ~/repos."""
+        readme = (SCRIPT.parents[3] / "README.md").read_text()
+        for name, text in (("README.md", readme), ("install_scripts.py", SCRIPT.read_text())):
+            lines = [x for x in text.splitlines() if "install_scripts.py) " in x and "--no-fetch" in x]
+            self.assertEqual(len(lines), 1, (name, lines))
+            cmd = lines[0]
+            self.assertIn("GIT_CONFIG_GLOBAL=/dev/null", cmd, name)
+            self.assertIn("GIT_CONFIG_NOSYSTEM=1", cmd, name)
+            self.assertIn("clone -q --no-checkout https://github.com/TortoiseWolfe/Claude_Commandz.git", cmd, name)
+            self.assertIn('--repo "$T/r"', cmd, name)
+            self.assertNotIn("~/repos", cmd, name)
+
 
 class Confirm(Base):
     def test_no_leaves_everything_alone(self):
@@ -791,7 +805,7 @@ class Docs(unittest.TestCase):
     def test_the_readme_gives_the_command(self):
         text = (HERE.parent.parent.parent.parent / "README.md").read_text()
         self.assertIn("install_scripts.py", text)
-        self.assertIn("fetch -q origin main", text)
+        self.assertIn("clone -q --no-checkout https://github.com/TortoiseWolfe/Claude_Commandz.git", text)
 
     def test_the_repo_instructions_name_the_installer(self):
         text = (HERE.parent.parent.parent.parent / "CLAUDE.md").read_text()

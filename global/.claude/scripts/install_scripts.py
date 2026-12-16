@@ -2,10 +2,11 @@
 """Install the merged fleet scripts from origin/main into ~/.claude/scripts (Claude_Commandz issue 265).
 
 A person runs this in their own terminal, never a model session: the files it replaces are the ones the fleet runs live, and a
-session may not copy over them. One command (it fetches first, then runs the copy of this script that is on origin/main, so the
-file you run is the file that was merged):
+session may not copy over them. One command (it makes a fresh clone of GitHub's repo in a temp folder with no system or user git config,
+then runs the copy of this script that is on origin/main in that clone, so the file you run is the file that was merged and a lane
+cannot steer git through the local clone's config or refs; the README has the same command, the one place to read about it):
 
-    git -C ~/repos/Claude_Commandz fetch -q origin main && python3 -I <(git -C ~/repos/Claude_Commandz show origin/main:global/.claude/scripts/install_scripts.py) --no-fetch
+    ( set -e; export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; git -c core.hooksPath=/dev/null clone -q --no-checkout https://github.com/TortoiseWolfe/Claude_Commandz.git "$T/r"; python3 -I <(git -C "$T/r" show origin/main:global/.claude/scripts/install_scripts.py) --repo "$T/r" --no-fetch )
 
 What it does, in order. Every file comes out of git (the commit), never the working tree.
   1. fetches origin main (unless --no-fetch) and reads the tree global/.claude/scripts at origin/main;
