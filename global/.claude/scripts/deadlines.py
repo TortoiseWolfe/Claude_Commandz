@@ -295,7 +295,7 @@ def _client_parts(row, cache):
     return parts
 
 
-def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None):
+def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None, machine=None):
     """-> (bad_lines, items). An item is a dict of one shown open row: id, kind ('dated' or 'check'), tier, owned, flag, when, next, line, sort."""
     bad, items = [], []
     now = _aware(now)
@@ -307,7 +307,8 @@ def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None):
             continue
         if row["state"] != "open":
             continue
-        owned = is_owned(row, live_lanes, steps)
+        owned = is_owned(row, live_lanes, steps, machine)
+        other = on_other_machine(row, machine)
         name, owner, nxt = _clean(row["name"]), _clean(row["owner"]) or "nobody", _clean(row["next_step"])
         due = row["_due"]
         if due is not None:
@@ -320,7 +321,7 @@ def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None):
             if tier in WARN_TIERS:
                 flag = "" if owned else UNOWNED
                 # Issue 318: a row the other machine's lane holds is that machine's to chase; only an untagged row or this machine's own raises NEEDS JONATHAN NOW.
-                if tier != "PASSED" and 0 <= minutes < SOON_MINUTES and _jonathan_step(row) and not on_other_machine(row):
+                if tier != "PASSED" and 0 <= minutes < SOON_MINUTES and _jonathan_step(row) and not other:
                     flag = NEEDS_HIM
             when = when_text(due)
             extra = ""
@@ -333,7 +334,7 @@ def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None):
             head = "- %s %s%s %s: " % (tier, when, extra, row["id"])
             parts = _client_parts(row, part_cache) if part_cache is not None and row["kind"] == "client" and tier in ("2 DAYS", "DAY BEFORE", "TODAY", "PASSED") else []
             render_flag = " | ".join(value for value in (flag or "", *parts) if value)
-            items.append({"id": row["id"], "kind": "dated", "tier": tier, "owned": owned, "flag": flag or "", "when": when, "next": nxt,
+            items.append({"id": row["id"], "kind": "dated", "tier": tier, "owned": owned, "other_machine": other, "flag": flag or "", "when": when, "next": nxt,
                           "minutes": minutes, "parts": parts, "line": _line(head, name, owner, nxt, render_flag),
                           "sort": (0 if tier == "PASSED" else 1, due.timestamp())})
         elif row["_check"] is not None and row["_check"] <= today:
@@ -401,18 +402,19 @@ def contest_check_line(texts, now):
 
 # ----- the wake check -----------------------------------------------------------------------------------------------------------------
 
-def wake_events(rows, now, live_lanes, open_inbox_text, woken):
+def wake_events(rows, now, live_lanes, open_inbox_text, woken, machine=None):
     """-> [(line, [(id, key), ...])]: one wake line per row that needs one, with the dedupe keys to record. woken: the set of (id, key) already sent.
     A new tier of 2 DAYS, DAY BEFORE, TODAY or PASSED wakes the hub; 7 DAYS only while nobody owns the step; an unowned row inside 48 hours wakes
-    once more under its own key; a Jonathan step under 3 hours wakes every 30 minutes."""
+    once more under its own key; a Jonathan step under 3 hours wakes every 30 minutes. A row whose owner carries the other machine's tag
+    never wakes this machine at any tier: that machine's hub chases it."""
     if not rows:
         return []
     now = _aware(now)
-    _bad, items = evaluate(rows, now, live_lanes, open_inbox_text)
+    _bad, items = evaluate(rows, now, live_lanes, open_inbox_text, machine=machine)
     out = []
     slot = int(now.timestamp() // REPEAT_SECONDS)
     for it in items:
-        if it["kind"] != "dated":
+        if it["kind"] != "dated" or it["other_machine"]:
             continue
         tier, keys = it["tier"], []
         if tier in ALWAYS_WAKE or (tier == "7 DAYS" and not it["owned"]):
