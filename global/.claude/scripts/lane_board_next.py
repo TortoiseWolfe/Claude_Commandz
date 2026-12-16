@@ -81,13 +81,14 @@ def cause_of(line1):
 
 
 BLOCKERS = ("A guard refusing work it should allow", "An engine is out of usage or a model is missing", "Waiting on a person", "Waiting on another lane or pull request",
-            "The report does not say", "The check can't run in a lane (hub work)", "Waiting on a window")
+            "The report does not say", "The check can't run in a lane (hub work)", "Waiting on a window", "The hub takes it")
 
 # A pre-push refusal that says the secret check had nothing to check against (or could not run) is the lane's setup, not a real secret and not Jonathan's job.
 CHECK_CANT_RUN = re.compile(r"pre-push|known-secrets", re.I)
 CHECK_CANT_RUN_WHY = re.compile(r"no secret values found|nothing to check against|check could not run|could not run", re.I)
 # Line 1 that names a production window or a dated window ("window Mon 14 Dec", "waits on the window"): the lane is waiting for a day, not for a person.
-WINDOW_WAIT = re.compile(r"\bwindow\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\b|\b(?:wait(?:s|ing)?\s+(?:on|for)\s+the|co-?op|production)\s+window\b", re.I)
+# Also matches possessive windows ("Jonathan's window") and dated windows with part of day ("the Sat 19 Dec morning window", "Sunday afternoon window").
+WINDOW_WAIT = re.compile(r"\bwindow\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\b|\b(?:wait(?:s|ing)?\s+(?:on|for)\s+the|co-?op|production)\s+window\b|\b(?:the\s+)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+\d{1,2}\s+(?:Dec|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov)[a-z]*\s+(?:morning|afternoon|evening|night)\s+window\b|\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+\d{1,2}\s+(?:Dec|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov)[a-z]*\s+(?:morning|afternoon|evening|night)\s+window\b|\b(?:the\s+)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\s+(?:morning|afternoon|evening|night)\s+window\b|\b\w+'s\s+window\b", re.I)
 
 
 def blocker_of(info, text=""):
@@ -95,7 +96,8 @@ def blocker_of(info, text=""):
     then who must act, then a pull request or lane. `text` is the lane's report (line 1 first)."""
     cause, who, nxt = info.get("cause", ""), info.get("who", "unknown"), info.get("next", "")
     line1 = (text or "").splitlines()[0] if text else ""
-    if first_word(line1) == "BLOCKED" and WINDOW_WAIT.search(line1):
+    # Window hold: check line 1 AND next-step text. A window hold files under "Waiting on a window" whoever holds it.
+    if (first_word(line1) == "BLOCKED" and WINDOW_WAIT.search(line1)) or WINDOW_WAIT.search(nxt):
         return BLOCKERS[6]
     if text and CHECK_CANT_RUN.search(text) and CHECK_CANT_RUN_WHY.search(text):
         return BLOCKERS[5]
@@ -103,7 +105,12 @@ def blocker_of(info, text=""):
         return BLOCKERS[1]
     if cause.startswith("A guard"):
         return BLOCKERS[0]
-    if who in ("Jonathan", "Hatch", "William", "Greg", "the hub"):
+    # "needs <name> 0" means zero things wait on that person: treat as unknown so it falls through to other rules
+    if re.search(r"\bneeds\s+(Jonathan|Hatch|Muse|William|Greg|the hub)\s+0\b", nxt, re.I):
+        who = "unknown"
+    if who == "the hub":
+        return BLOCKERS[7]
+    if who in ("Jonathan", "Hatch", "William", "Greg"):
         return BLOCKERS[2]
     if re.search(r"\b(?:pull request|PR|lane|merge[sd]?)\b", nxt, re.I):
         return BLOCKERS[3]
