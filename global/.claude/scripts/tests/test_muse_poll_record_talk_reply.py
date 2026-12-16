@@ -11,7 +11,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "muse_poll_record.sh"
 
 class TalkReplyTests(unittest.TestCase):
     def test_talk_id_is_accepted_as_reply_and_ticks_the_matching_line(self):
-        talk_id = "talk:konbsxrs:2908"
+        talk_id = "talk:room1234:2908"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root / "state"
