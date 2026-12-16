@@ -494,16 +494,51 @@ class WakeCheck(Files):
     def test_a_jonathan_step_held_on_the_other_machine_wakes_that_machine_only(self):   # issue 318
         r = row("hack", "2026-11-30T13:29-05:00", owner="he-mail (NX-01)", next_step="Jonathan sends it")
         with mock.patch.dict("os.environ", {"AFA_MACHINE": "NCC-74656"}):
-            first = self.run_check(NOW, r, state=self.dir / "tower.tsv")
-            self.assertEqual(len(first), 1)                    # the tier crossing (TODAY) still tells this hub once, as owned elsewhere
-            self.assertIn(": owned: ", first[0])
-            self.assertNotIn("NEEDS JONATHAN NOW", first[0])
+            self.assertEqual(self.run_check(NOW, r, state=self.dir / "tower.tsv"), [])   # the other machine's row never wakes this hub, not even at a tier crossing
             self.assertEqual(self.run_check(NOW + timedelta(minutes=31), r, state=self.dir / "tower.tsv"), [])   # no 30-minute chase of a step it does not hold
         with mock.patch.dict("os.environ", {"AFA_MACHINE": "NX-01"}):
             self.run_check(NOW, r, lanes="he-mail", state=self.dir / "nx.tsv")
             again = self.run_check(NOW + timedelta(minutes=31), r, lanes="he-mail", state=self.dir / "nx.tsv")
         self.assertEqual(len(again), 1)
         self.assertIn("NEEDS JONATHAN NOW", again[0])
+
+    # a row tagged for one machine must not wake the other, at any always-wake tier
+    TIER_ROWS = {"PASSED": "2026-11-30T12:00-05:00", "TODAY": "2026-11-30T20:00-05:00",
+                 "DAY BEFORE": "2026-12-01T13:29-05:00", "2 DAYS": "2026-12-02T17:00-05:00"}
+
+    def _wakes(self, due, owner, machine):
+        r = row("row-a", due, owner=owner, next_step="lane-x sends it")
+        return dl.wake_events([dl.read_deadlines(self.write("d.tsv", tsv(r)))[0]], NOW, ["lane-x"], "", set(), machine=machine)
+
+    def test_a_row_tagged_for_the_other_machine_wakes_nobody_here_at_every_always_wake_tier(self):
+        for tier, due in self.TIER_ROWS.items():
+            with self.subTest(tier=tier):
+                self.assertEqual(self._wakes(due, "lane-x (NX-01)", "ncc-74656"), [])
+                self.assertEqual(self._wakes(due, "lane-x (NCC-74656)", "nx-01"), [])
+
+    def test_a_row_tagged_for_this_machine_still_wakes_at_every_always_wake_tier(self):
+        for tier, due in self.TIER_ROWS.items():
+            with self.subTest(tier=tier):
+                got = self._wakes(due, "lane-x (NX-01)", "nx-01")
+                self.assertEqual(len(got), 1, got)
+                self.assertIn(" " + tier + " ", got[0][0])
+
+    def test_an_untagged_row_still_wakes_on_both_machines(self):
+        for tier, due in self.TIER_ROWS.items():
+            for machine in ("nx-01", "ncc-74656"):
+                with self.subTest(tier=tier, machine=machine):
+                    self.assertEqual(len(self._wakes(due, "lane-x", machine)), 1)
+
+    def test_the_thirty_minute_repeat_for_this_machines_own_jonathan_step_is_unchanged(self):
+        r = row("row-a", "2026-11-30T13:29-05:00", owner="lane-x (NX-01)", next_step="Jonathan sends it")
+        rows = [dl.read_deadlines(self.write("d.tsv", tsv(r)))[0]]
+        first = dl.wake_events(rows, NOW, ["lane-x"], "", set(), machine="nx-01")
+        self.assertEqual(len(first), 1)
+        self.assertIn("NEEDS JONATHAN NOW", first[0][0])
+        later = NOW + timedelta(minutes=31)
+        again = dl.wake_events(rows, later, ["lane-x"], "", {k for _l, ks in first for k in ks}, machine="nx-01")
+        self.assertEqual(len(again), 1)
+        self.assertIn("NEEDS JONATHAN NOW", again[0][0])
 
     def test_done_rows_and_a_missing_file_print_nothing(self):
         self.assertEqual(self.run_check(NOW, row("a", "2026-12-01T13:29-05:00", state="done")), [])
