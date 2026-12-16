@@ -10,7 +10,7 @@ SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-adddir.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/bin"; HOME_T="$TMP/home"; LANES="$HOME_T/.claude/state/lanes"; WORK="$HOME_T/repos/proj"
-STREAM="$TMP/stream folder"; OTHER="$TMP/other"; SECRET_ROOT="$TMP/credential-root"
+STREAM="$HOME_T/repos/stream folder"; OTHER="$HOME_T/repos/other"; SECRET_ROOT="$TMP/credential-root"
 mkdir -p "$BIN" "$WORK" "$LANES" "$STREAM" "$OTHER" "$SECRET_ROOT/.ssh" "$HOME_T/repos/readable-repo" "$HOME_T/Documents"
 mkdir -p "$HOME_T/.claude" "$HOME_T/.config" "$HOME_T/.gnupg" "$HOME_T/.aws" "$HOME_T/repos/readable-repo"
 ln -s "$SECRET_ROOT/.ssh" "$HOME_T/.ssh"
@@ -86,10 +86,11 @@ lane --restart --engine local loc "$WORK" sonnet "$TMP/p2.md"
 [ "$LAST_RC" = 0 ] || fail "a local restart works ($LAST_OUT)"; ok
 has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER") " "a local restart keeps the recorded read folders"
 [ "$(rd_of loc)" = "$STREAM:$OTHER" ] || fail "a local restart keeps column 16, got $(rd_of loc)"; ok
-mkdir -p "$TMP/read-later"
-lane --restart --engine local --read-dir "$TMP/read-later" loc "$WORK" sonnet "$TMP/p2.md"
-has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER:$TMP/read-later") " "a local restart merges a new read folder"
-[ "$(rd_of loc)" = "$STREAM:$OTHER:$TMP/read-later" ] || fail "a local restart records the merged folders, got $(rd_of loc)"; ok
+READ_LATER="$HOME_T/repos/read-later"
+mkdir -p "$READ_LATER"
+lane --restart --engine local --read-dir "$READ_LATER" loc "$WORK" sonnet "$TMP/p2.md"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$STREAM:$OTHER:$READ_LATER") " "a local restart merges a new read folder"
+[ "$(rd_of loc)" = "$STREAM:$OTHER:$READ_LATER" ] || fail "a local restart records the merged folders, got $(rd_of loc)"; ok
 LOCAL_LANE_READ_DIRS="$OTHER" lane --engine local ambient "$WORK" sonnet "$TMP/p1.md"
 has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=''" "a local lane without --read-dir does not inherit an unrecorded ambient read grant"
 lane --dry-run --engine copilot --read-dir "$OTHER" no-read "$WORK" sonnet "$TMP/p1.md"
@@ -178,8 +179,8 @@ lane --status --add-dir "$STREAM"
 FAKE_WINDOWS="bw plain" lane --status
 has "$LAST_OUT" "add-dirs:$STREAM:$OTHER:$TMP/third" "--status shows the extra folders"
 [ "$(grep -c 'add-dirs:' <<<"$LAST_OUT")" = 1 ] || fail "only the lane with folders shows add-dirs"; ok
-has "$LAST_OUT" "read-dirs:$STREAM:$OTHER:$TMP/read-later" "--status shows local read-only folders"
-[ "$(rd_of loc)" = "$STREAM:$OTHER:$TMP/read-later" ] || fail "status preserves column 16, got $(rd_of loc)"; ok
+has "$LAST_OUT" "read-dirs:$STREAM:$OTHER:$READ_LATER" "--status shows local read-only folders"
+[ "$(rd_of loc)" = "$STREAM:$OTHER:$READ_LATER" ] || fail "status preserves column 16, got $(rd_of loc)"; ok
 
 # 8. A recorded folder that is gone by the next start is dropped, not passed on: the engines refuse a missing --add-dir and the lane dies
 #    at start (1 Nov 2026, job-replies round 2 on round 1's removed worktree).
