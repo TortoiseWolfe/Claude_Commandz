@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -27,9 +27,9 @@ def rules():
     return li.load_rules()
 
 
-def issue(n, labels=(), age=3, title="made-up title"):
+def issue(n, labels=(), age=3, title="made-up title", body=""):
     created = datetime.fromtimestamp(NOW - age * DAY, ET).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"number": n, "title": title, "labels": list(labels), "created_at": created, "url": f"https://example.test/{n}"}
+    return {"number": n, "title": title, "labels": list(labels), "created_at": created, "url": f"https://example.test/{n}", "body": body}
 
 
 def card(cid, stack="Next", due="", changed="2026-12-01", lanes=(), waiting=False):
@@ -889,6 +889,124 @@ class HeldRows(unittest.TestCase):
     def test_a_person_owner_does_not_hold_a_row(self):
         out = self.build_with([dict(row("mine-1", days=2), owner="Jonathan", next_step="Decide")], [])
         self.assertTrue(out["tickets"][0]["ready"])
+
+
+# Dated holds on issues: an issue is not ready when (a) an open deadline row references it,
+# or (b) it carries a "latent"/"banked" label or a "not before <date>" line.
+class DatedHolds(unittest.TestCase):
+    def build_with(self, issues, deadline_rows=None):
+        lists = {"harmonic-egg": (issues, NOW - 60), "claude-commandz": ([], NOW - 60)}
+        return li.build_intake(NOW, rules(), lists, [], deadline_rows or [], [{"group": "working"}])
+
+    def deadline_row(self, rid, next_step, days=2):
+        due = (datetime.fromtimestamp(NOW + days * DAY, ET)).strftime("%Y-%m-%dT%H:%M:%S%z")
+        due = due[:-2] + ":" + due[-2:]
+        return {"id": rid, "due": due, "name": "dated work " + rid, "kind": "client", "owner": "hub",
+                "next_step": next_step, "source": "", "state": "open", "check_by": "", "_bad": "", "_due": datetime.fromtimestamp(NOW + days * DAY, ET)}
+
+    def test_issue_referenced_by_open_deadline_row_is_held(self):
+        rows = [self.deadline_row("dl-1", "Work on TortoiseWolfe/harmonic-egg#42 and then close")]
+        issues = [issue(42, title="referenced issue"), issue(43, title="free issue")]
+        out = self.build_with(issues, rows)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#42"]["ready"])
+        self.assertTrue(by["#42"]["held"])
+        self.assertIn("referenced by an open dated work row", by["#42"]["held_why"])
+        self.assertTrue(by["#43"]["ready"])
+        self.assertNotIn("held", by["#43"])
+
+    def test_issue_with_latent_label_is_held(self):
+        issues = [issue(10, ["latent"], title="latent issue"), issue(11, title="normal issue")]
+        out = self.build_with(issues)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#10"]["ready"])
+        self.assertTrue(by["#10"]["held"])
+        self.assertIn("label latent", by["#10"]["held_why"])
+        self.assertTrue(by["#11"]["ready"])
+
+    def test_issue_with_banked_label_is_held(self):
+        issues = [issue(20, ["banked"], title="banked issue"), issue(21, title="normal issue")]
+        out = self.build_with(issues)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#20"]["ready"])
+        self.assertTrue(by["#20"]["held"])
+        self.assertIn("label banked", by["#20"]["held_why"])
+        self.assertTrue(by["#21"]["ready"])
+
+    def test_issue_with_not_before_in_title_is_held_until_date(self):
+        future = (datetime.fromtimestamp(NOW, ET) + timedelta(days=5)).date().isoformat()
+        issues = [issue(30, title=f"not before {future}"), issue(31, title="normal issue")]
+        out = self.build_with(issues)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#30"]["ready"])
+        self.assertTrue(by["#30"]["held"])
+        self.assertIn(f"not before {future}", by["#30"]["held_why"])
+        self.assertTrue(by["#31"]["ready"])
+
+    def test_issue_with_not_before_in_body_is_held(self):
+        future = (datetime.fromtimestamp(NOW, ET) + timedelta(days=3)).date().isoformat()
+        issues = [issue(40, title="has body hold", body=f"must not merge before {future}"), issue(41, title="normal")]
+        out = self.build_with(issues)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#40"]["ready"])
+        self.assertTrue(by["#40"]["held"])
+        self.assertIn(f"not before {future}", by["#40"]["held_why"])
+        self.assertTrue(by["#41"]["ready"])
+
+    def test_not_before_date_in_past_lifts_hold(self):
+        past = (datetime.fromtimestamp(NOW, ET) - timedelta(days=2)).date().isoformat()
+        issues = [issue(50, title=f"not before {past}"), issue(51, title="normal")]
+        out = self.build_with(issues)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertTrue(by["#50"]["ready"])
+        self.assertNotIn("held", by["#50"])
+        self.assertTrue(by["#51"]["ready"])
+
+    def test_not_before_today_is_held(self):
+        today = datetime.fromtimestamp(NOW, ET).date().isoformat()
+        issues = [issue(60, title=f"not before {today}"), issue(61, title="normal")]
+        out = self.build_with(issues)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#60"]["ready"])
+        self.assertTrue(by["#60"]["held"])
+        self.assertTrue(by["#61"]["ready"])
+
+    def test_deadline_row_with_full_owner_repo_matches(self):
+        rows = [self.deadline_row("dl-2", "Check TortoiseWolfe/harmonic-egg#100 status")]
+        issues = [issue(100, title="full ref")]
+        out = self.build_with(issues, rows)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#100"]["ready"])
+        self.assertIn("referenced by an open dated work row", by["#100"]["held_why"])
+
+    def test_deadline_row_with_short_repo_matches(self):
+        rows = [self.deadline_row("dl-3", "See harmonic-egg#200 for details")]
+        issues = [issue(200, title="short ref")]
+        out = self.build_with(issues, rows)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertFalse(by["#200"]["ready"])
+        self.assertIn("referenced by an open dated work row", by["#200"]["held_why"])
+
+    def test_done_deadline_row_does_not_hold(self):
+        rows = [dict(self.deadline_row("dl-4", "Work on harmonic-egg#300"), state="done")]
+        issues = [issue(300, title="done row")]
+        out = self.build_with(issues, rows)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertTrue(by["#300"]["ready"])
+
+    def test_bad_deadline_row_does_not_hold(self):
+        rows = [dict(self.deadline_row("dl-5", "Work on harmonic-egg#400"), _bad="bad row")]
+        issues = [issue(400, title="bad row")]
+        out = self.build_with(issues, rows)
+        by = {t["ref"]: t for t in out["tickets"]}
+        self.assertTrue(by["#400"]["ready"])
+
+    def test_held_issue_shows_in_tip(self):
+        future = (datetime.fromtimestamp(NOW, ET) + timedelta(days=2)).date().isoformat()
+        issues = [issue(70, title=f"not before {future}")]
+        out = self.build_with(issues)
+        t = out["tickets"][0]
+        self.assertIn("Held: not before", t["tip"])
 
 
 if __name__ == "__main__":
