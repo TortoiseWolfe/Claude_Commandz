@@ -28,6 +28,57 @@ docker image inspect "$GL" >/dev/null 2>&1 || refuse "the gitleaks image is miss
 KSARGS=(--strict)
 [ -n "${KNOWN_SECRETS_REPOS:-}" ] && KSARGS+=(--repos "$KNOWN_SECRETS_REPOS")
 [ -n "${KNOWN_SECRETS_IGNORE:-}" ] && KSARGS+=(--ignore "$KNOWN_SECRETS_IGNORE")
+
+# Check if the remote is a public GitHub repo. Cache result per owner/repo in $HOME/.cache/pre-push-visibility.
+# Fails closed: if gh is missing, auth fails, or repo not found, assume public and enable --talk-rooms.
+is_public_github_repo() {
+    local remote="$1"
+    local url
+    url="$("${G[@]}" remote get-url "$remote" 2>/dev/null)" || { echo "public"; return; }  # fail closed: assume public
+    # Only handle GitHub remotes (git@github.com: or https://github.com/)
+    case "$url" in
+        git@github.com:*|https://github.com/*) ;;
+        *) return 1 ;;  # not GitHub, don't enable --talk-rooms
+    esac
+    # Extract owner/repo from URL (strip trailing .git if present)
+    local repo_path
+    if [[ "$url" =~ git@github\.com:([^/]+/[^/]+)(\.git)?$ ]]; then
+        repo_path="${BASH_REMATCH[1]%.git}"
+    elif [[ "$url" =~ https://github\.com/([^/]+/[^/]+)(\.git)?$ ]]; then
+        repo_path="${BASH_REMATCH[1]%.git}"
+    else
+        echo "public"  # fail closed
+        return
+    fi
+    local cache_dir="${HOME}/.cache/pre-push-visibility"
+    local cache_file="${cache_dir}/${repo_path//\//_}"
+    mkdir -p "$cache_dir"
+    if [ -f "$cache_file" ]; then
+        cat "$cache_file"
+        return
+    fi
+    local visibility
+    local gh_ok=0
+    if command -v gh >/dev/null 2>&1; then
+        visibility=$(gh repo view "$repo_path" --json visibility -q .visibility 2>/dev/null) && gh_ok=1 || visibility="public"
+    else
+        visibility="public"  # fail closed: gh not available
+    fi
+    # gh prints PUBLIC/PRIVATE in caps; match case-insensitively (portable lowercase)
+    local vis_lower
+    vis_lower=$(printf '%s' "$visibility" | tr '[:upper:]' '[:lower:]')
+    case "$vis_lower" in
+        public) result="public" ;;
+        private) result="private" ;;
+        *) result="public" ;;  # fail closed
+    esac
+    # Only cache on successful gh lookup; never cache a failure
+    if [ "$gh_ok" -eq 1 ]; then
+        echo "$result" > "$cache_file"
+    fi
+    printf '%s\n' "$result"
+}
+
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 gl() { docker run --rm --network none --read-only --cap-drop ALL --user "$(id -u):$(id -g)" "$@" >/dev/null 2>&1; }
 G=(git -C "$ROOT" -c color.ui=false -c core.quotepath=false -c diff.noprefix=false)
@@ -64,6 +115,15 @@ cat.stdin.close(); cat.wait()
 PY
 }
 
+# Determine if we should enable --talk-rooms for this remote
+TALK_ROOMS_FLAG=()
+if [ -n "$REMOTE" ]; then
+    visibility=$(is_public_github_repo "$REMOTE")
+    if [ "$visibility" = "public" ]; then
+        TALK_ROOMS_FLAG=(--talk-rooms)
+    fi
+fi
+
 n=0
 while read -r lref lsha rref rsha; do
   [ "$lsha" = "$ZERO" ] && continue    # a ref deletion pushes no content
@@ -96,7 +156,7 @@ while read -r lref lsha rref rsha; do
   fi
   gl -v "$ROOT":/repo:ro "$GL" git /repo --no-banner --redact --log-opts="${RANGE[*]}" \
     || refuse "gitleaks found something in the commits being pushed to $rref (or could not run)"
-  python3 -I "$KS" "${KSARGS[@]}" "$T" "$A" | sed "s|$W/||" >&2 \
+  python3 -I "$KS" "${KSARGS[@]}" "${TALK_ROOMS_FLAG[@]}" "$T" "$A" | sed "s|$W/||" >&2 \
     || refuse "a real secret value is in what's being pushed to $rref (names above), or the check could not run"
 done
 echo "pre-push: gitleaks clean"
