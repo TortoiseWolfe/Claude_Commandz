@@ -63,16 +63,21 @@ class ReadDirs(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.hand = self.tmp / "lane"
         self.work = self.tmp / "work"
-        self.rd = self.tmp / "outside-readme-folder"
-        for d in (self.home, self.bin, self.hand, self.work, self.rd):
-            d.mkdir()
+        self.repos = self.home / "repos"
+        self.rd = self.repos / "readable-repo"
+        self.tmpdir = self.tmp / "tmp"
+        self.scratch = self.tmpdir / f"claude-{os.getuid()}"
+        for d in (self.home, self.bin, self.hand, self.work, self.rd, self.scratch):
+            d.mkdir(parents=True)
+        self.scratch.chmod(0o700)
         for name, body in (("opencode", OPENCODE_STUB), ("curl", CURL_STUB)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         (self.tmp / "prompt.md").write_text("question\n")
 
     def run_lane(self, read_dirs=None):
-        env = {"PATH": f"{self.bin}:{Path(sys.executable).parent}:/usr/bin:/bin","HOME": str(self.home), "STUB_DIR": str(self.tmp)}
+        env = {"PATH": f"{self.bin}:{Path(sys.executable).parent}:/usr/bin:/bin","HOME": str(self.home),
+               "TMPDIR": str(self.tmpdir), "STUB_DIR": str(self.tmp)}
         if read_dirs is not None:
             env["LOCAL_LANE_READ_DIRS"] = read_dirs
         return subprocess.run(
@@ -97,6 +102,16 @@ class ReadDirs(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("read-only mode", r.stdout)
         self.assertIn(str(self.rd), r.stdout)
+
+    def test_nonempty_input_that_normalizes_to_nothing_stays_read_only(self):
+        r = self.run_lane(":")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("read-only mode", r.stdout)
+        perm = self.config()["permission"]
+        self.assertEqual(perm["*"], "deny")
+        ext = perm["external_directory"]
+        self.assertEqual(decide(ext, f"{self.work}/file.txt"), "allow")
+        self.assertEqual(decide(ext, f"{self.tmp}/outside/file.txt"), "deny")
 
     def test_may_read_the_read_dir_and_nothing_else_outside(self):
         self.run_lane(str(self.rd))
@@ -168,7 +183,7 @@ class ReadDirs(unittest.TestCase):
             self.assertEqual(perm[tool], "allow", tool)
 
     def test_several_folders(self):
-        second = self.tmp / "second"
+        second = self.repos / "second"
         second.mkdir()
         self.run_lane(f"{self.rd}:{second}")
         ext = self.config()["permission"]["external_directory"]
@@ -182,6 +197,12 @@ class ReadDirs(unittest.TestCase):
         ext = self.config()["permission"]["external_directory"]
         self.assertEqual(decide(ext, f"{self.rd}/a"), "allow")
 
+    def test_lane_scratch_folder_is_allowed(self):
+        r = self.run_lane(str(self.scratch))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ext = self.config()["permission"]["external_directory"]
+        self.assertEqual(decide(ext, f"{self.scratch}/file.txt"), "allow")
+
     # --- refusals ------------------------------------------------------------------------------------------------------------------
     def assert_refused(self, read_dirs):
         r = self.run_lane(read_dirs)
@@ -194,8 +215,18 @@ class ReadDirs(unittest.TestCase):
         self.assert_refused(str(self.tmp / "missing"))
         self.assert_refused("/")
         self.assert_refused(str(self.home))
+        documents = self.home / "Documents"
+        documents.mkdir()
+        self.assert_refused(str(documents))
+        self.assert_refused(str(self.tmp / "outside"))
         self.assert_refused(f"{self.rd}/*")
         self.assert_refused(f"{self.rd}/{{a,b}}")
+
+    def test_refuses_repo_folder_holding_credential_files(self):
+        for credential in (".netrc", ".git-credentials"):
+            (self.rd / credential).touch()
+            self.assert_refused(str(self.rd))
+            (self.rd / credential).unlink()
 
 
 if __name__ == "__main__":

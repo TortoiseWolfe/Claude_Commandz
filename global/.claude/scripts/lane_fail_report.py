@@ -8,10 +8,8 @@ lane.sh runs this after "exit <code>" is written to out.log, on every exit of ev
 1. If report.md is missing or empty and the code is not 0, line 1 becomes "FAILED exit <code> | <last error line>", so lane_watch wakes the hub.
    A report the lane wrote itself is never touched, with one exception (issue #260):
 1a. If the engine is "local", the code is 0 and report.md is missing or empty, line 1 becomes
-   "DONE local exit 0, HEAD <short sha> (branch <name>), items 1" and a "## Proof" section holds the full path of out.log, so lane_watch wakes the hub
-   on a local lane that finished (4 Dec 2026: lane local-proof exited 0 with commit 057c4e2 and left no line 1; found only in out.log). The sha and branch are
-   read from <work dir> (default: the current folder), never from the engine's words. It says only that the process ended cleanly and where its
-   HEAD is: the hub reads the commit before it counts the work. A report the engine wrote itself is never touched, whatever it says.
+   "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines".
+   A clean process exit is not proof the local model did the work.
 1b. If line 1 of the lane's report still starts with WORKING when the process has ended, line 1 becomes "ENDED WHILE WORKING exit <code> | was: <old line 1>"
    and the rest of the report is kept, so the hub is woken instead of a lane sitting silently dead (5 Nov 2026: two lanes ended on Claude Code's
    10-minute background wait with exit 0 and nobody knew for half an hour).
@@ -32,7 +30,6 @@ code was 0: a failed note must not mask the lane's own exit code, and a non-zero
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 
@@ -91,25 +88,6 @@ def fail_own_report(report, num, why):
     fd = os.open(report, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
     with os.fdopen(fd, "w") as f:
         f.write("FAILED exit %s | %s\n(the engine's own line 1 was: %s)\n%s" % (num, why, first[:300], rest))
-
-
-def head_of(workdir):
-    """(short sha, branch) of the checkout the engine worked in; ("unknown", "") when git cannot say."""
-    def git(*a):
-        try:
-            r = subprocess.run(["git", "-C", workdir] + list(a), capture_output=True, text=True, timeout=10)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            return ""
-    return git("rev-parse", "--short", "HEAD") or "unknown", git("branch", "--show-current")
-
-
-def done_note(outlog, workdir):
-    sha, branch = head_of(workdir)
-    where = " (branch %s)" % branch if branch else ""
-    return ("DONE local exit 0, HEAD %s%s, items 1\n\n## Proof\n- %s (the engine's own output, ends with exit 0; "
-            "written by lane_fail_report.py, not by the engine: read the commit before counting the work)\n"
-            % (sha, where, os.path.abspath(outlog)))
 
 
 NO_REPORT_RE = re.compile(r"^\s*NO REPORT\b", re.I | re.M)
@@ -176,10 +154,12 @@ def main(argv):
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         num = re.sub(r"\D", "", code) or "?"
         if writable and (num != "0" or engine == "local" or asked_none):
-            if why:
+            if engine == "local" and num == "0":
+                note = "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines\n"
+            elif why:
                 note = "FAILED exit %s | %s\n" % (num, why)
             else:
-                note = ("FAILED exit %s | %s\n" % (num, last_error_line(text))) if num != "0" else (done_note(outlog, workdir) if engine == "local" else one_shot_note(outlog))
+                note = ("FAILED exit %s | %s\n" % (num, last_error_line(text))) if num != "0" else one_shot_note(outlog)
             fd = os.open(report, flags, 0o644)
             with os.fdopen(fd, "w") as f:
                 f.write(note)

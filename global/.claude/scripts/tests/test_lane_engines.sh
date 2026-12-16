@@ -518,8 +518,8 @@ assert_not_contains "$LAST_COMMAND" 'touch injected' 'the local prompt is not in
 assert_not_contains "$LAST_COMMAND" 'API_KEY' 'no key variable is named in the local command'
 assert_contains "$(cat "$LO_HAND/out.log")" 'local: model ollama/qwen3.5:9b on http://127.0.0.1:11434' 'the wrapper says which model and server ran'
 assert_contains "$(cat "$LO_HAND/out.log")" 'exit 0' 'local exit code is recorded in out.log'
-# 4 Dec 2026: the engine wrote no report.md and exited 0, so lane_fail_report.py (now run on every exit) gives the watcher a line 1 to wake on.
-assert_contains "$(head -1 "$LO_HAND/report.md")" 'DONE local exit 0, HEAD ' 'a local lane that exits 0 with no report still leaves a DONE line 1'
+# A clean process exit without a model-written report is not proof of completed work.
+assert_contains "$(head -1 "$LO_HAND/report.md")" "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines" 'a local lane that exits 0 without a report is BLOCKED, not DONE'
 assert_contains "$(cat "$TMP/curl-calls")" 'http://127.0.0.1:11434/api/tags' 'the server is asked what it holds before OpenCode starts'
 assert_contains "$(cat "$TMP/opencode-calls")" "ollama/qwen3.5:9b $LO_HAND/opencode.json" 'opencode is called with the local model and the lane-folder config'
 LO_CONF="$(cat "$LO_HAND/opencode.json")"

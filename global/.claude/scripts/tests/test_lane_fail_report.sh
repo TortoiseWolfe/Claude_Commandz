@@ -80,24 +80,24 @@ lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@
 P="$TMP/p.md"; echo 'Fix the lint errors.' >"$P"
 
 # 4 Dec 2026: a local lane that exits 0 without writing report.md left no line 1 (lane local-proof, commit 057c4e2, found only in out.log), so the
-# watcher never woke the hub. For the local engine only, a clean exit with no report gets "DONE local exit 0, HEAD <sha> (branch <name>), items 1" and
-# a Proof section; a report the engine wrote itself is left alone; a non-zero exit still gets FAILED.
+# watcher never woke the hub. A clean process exit is not proof the local model did the work: the missing report gets BLOCKED, while an engine-written
+# report is left alone and a non-zero exit still gets FAILED.
 G="$TMP/git"; mkdir -p "$G"; git -C "$G" init -q -b feature-x; git -C "$G" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
-SHA="$(git -C "$G" rev-parse --short HEAD)"
 printf 'local: model ollama/qwen3.5:9b on http://127.0.0.1:11434\nexit 0\n' >"$H/out.log"
 rm -f "$H/report.md"
 python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
-assert_eq "$(head -1 "$H/report.md")" "DONE local exit 0, HEAD $SHA (branch feature-x), items 1" 'a local exit 0 with no report gets a DONE line 1 with the HEAD sha and branch'
-assert_contains "$(cat "$H/report.md")" "## Proof" 'the DONE report has a Proof section'
-assert_contains "$(cat "$H/report.md")" "- $H/out.log" 'the proof line is the full path of out.log'
+assert_eq "$(head -1 "$H/report.md")" "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines" 'a local exit 0 with no report is BLOCKED, not DONE'
 : >"$H/report.md"
 python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
-assert_eq "$(head -1 "$H/report.md")" "DONE local exit 0, HEAD $SHA (branch feature-x), items 1" 'an empty report counts as missing for a local exit 0'
+assert_eq "$(head -1 "$H/report.md")" "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines" 'an empty report counts as missing for a local exit 0'
 printf 'BLOCKED the engine wrote this\n' >"$H/report.md"
 python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
 assert_eq "$(cat "$H/report.md")" 'BLOCKED the engine wrote this' "a local engine's own report is left alone on exit 0"
 rm -f "$H/report.md"; python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$TMP/not-a-repo"
-assert_eq "$(head -1 "$H/report.md")" 'DONE local exit 0, HEAD unknown, items 1' 'a folder git cannot read says unknown, not a guess'
+assert_eq "$(head -1 "$H/report.md")" "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines" 'a folder git cannot read is still BLOCKED'
+rm -f "$H/report.md"; printf 'Question\nNO REPORT: answer in out.log\n' >"$H/prompt.md"
+python3 -I "$HELPER" "$H/report.md" "$H/out.log" 0 local "$STATE" "$G"
+assert_eq "$(head -1 "$H/report.md")" "BLOCKED engine exited 0 without writing report.md | takes it: the hub | next: read out.log's last lines" 'a local NO REPORT prompt still cannot claim DONE without a model-written report'
 
 # Issue 97, item 3: a one-shot run whose prompt says NO REPORT is not read as failed or lost. A clean exit with no report gets a DONE one-shot line 1 and a
 # Proof line naming out.log, for any engine, and a Codex run is not failed with 70 for leaving no report. Without that prompt line nothing changes.
