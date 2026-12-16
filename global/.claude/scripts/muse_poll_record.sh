@@ -38,6 +38,8 @@
 #   muse_poll_record.sh deadline add <id> "<due ISO or ->" "<name>" <kind> <owner> "<next step>" "<source>" [--check-by YYYY-MM-DD] [--force]
 #                                             -> one row in hub/deadlines.tsv AND the "Job: DEADLINE <id> due <when>: ..." line, in one call
 #                                                (refuses a duplicate id, a date that does not read, a date over 400 days out without --force)
+#                                                A step that is Jonathan's while the owner is someone else carries the marker [Jonathan] in the next step;
+#                                                only that marker (or owner Jonathan) raises NEEDS JONATHAN NOW, his name elsewhere in the text does not.
 #   muse_poll_record.sh deadline set <id> state|owner|due|next_step|check_by "<value>"
 #                                             -> changes one field; state done or dropped also ticks the row's Job line
 #   muse_poll_record.sh deadline list [--all] -> the open rows (--all: done and dropped too). DEADLINES_FILE overrides the list's path

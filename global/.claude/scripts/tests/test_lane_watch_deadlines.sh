@@ -50,7 +50,7 @@ if ! grep -q 'Traceback' "$TMP/dl-out3"; then echo "ok   a broken check's output
 ( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" HUB_DIGEST_PY="$TMP/not-there.py" LANE_WATCH_POLL=1 timeout 5 bash "$SCRIPT" --max-min 5 rl > "$TMP/dl-out4" 2>&1 ) || true
 if ! grep -q '^deadline' "$TMP/dl-out4"; then echo "ok   a missing digest script is skipped"; else echo "FAIL missing digest: $(cat "$TMP/dl-out4")"; failures=$((failures + 1)); fi
 
-# Issue 318: the REAL digest check, fixed clock, one row due in 44 minutes whose owner carries NX-01's tag and whose next step names Jonathan. The tower
+# Issue 318: the REAL digest check, fixed clock, one row due in 44 minutes whose owner carries NX-01's tag and whose next step carries the [Jonathan] marker. The tower
 # (NCC-74656) is told of the tier once, as owned elsewhere, and never "NEEDS JONATHAN NOW"; NX-01, which holds the row, is told "NEEDS JONATHAN NOW".
 real_digest="$TMP/real-digest-wrapper.py"
 cat > "$real_digest" <<'PY'
@@ -60,7 +60,7 @@ sys.path.insert(0, here)
 import deadlines as dl
 work = os.environ["DIGEST_WORK"]
 row = dict(id="hack", due="2026-11-30T13:29-05:00", name="Thing hack", kind="client", owner="he-mail (NX-01)",
-           next_step="Jonathan sends it", source="test", state="open", check_by="")
+           next_step="[Jonathan] sends it", source="test", state="open", check_by="")
 open(os.path.join(work, "deadlines.tsv"), "w").write("\t".join(dl.COLUMNS) + "\n" + "\t".join(row.get(c, "") for c in dl.COLUMNS) + "\n")
 for name in ("inbox.md", "lanes.txt"):
     open(os.path.join(work, name), "a").close()
