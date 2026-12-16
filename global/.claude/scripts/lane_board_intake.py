@@ -853,6 +853,10 @@ def issue_tickets(source, issues, now_ts, rules, deadline_rows=None):
     out = []
     for it in issues:
         labels = [str(l) for l in it.get("labels", []) if isinstance(l, str)]
+        title = str(it.get("title", ""))
+        # Skip session-prime roadmap issues and next-session labeled issues: they are never lane work
+        if title.lower().startswith("session-prime:") or "next-session" in (l.lower() for l in labels):
+            continue
         number = it["number"]
         # Check if any open deadline row references this issue
         held_by_deadline = (source_owner, source_repo, number) in deadline_refs
