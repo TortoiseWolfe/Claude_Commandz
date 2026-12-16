@@ -83,10 +83,15 @@ jobs:
           if [ -z "$summary" ]; then echo "::error::hook pytest summary missing"; exit 1; fi
           echo "Hook pytest summary: $summary; $skips skipped; 0 deselected"
 
+  # The slice count is written twice here (the matrix list and the "/4" in the step); a test in tests/test_no_tmp_leak.py fails if they disagree.
   pytest-leak:
-    name: pytest leak
+    name: pytest leak ${{ matrix.leak_part }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        leak_part: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -100,9 +105,13 @@ jobs:
           unshare -Urm true && echo "user namespaces work"
       - name: a whole suite run leaves the temp folder empty (skipped or deselected tests fail the job)
         working-directory: global/.claude/scripts
+        env:
+          LEAK_PART: ${{ matrix.leak_part }}
         run: |
           set -o pipefail
           export HOME="$(mktemp -d)"
+          export TMP_LEAK_PART="$LEAK_PART/4"
+          started="$(date +%s)"
           python3 -m pytest tests/test_no_tmp_leak.py -q -p no:cacheprovider -rs | tee "$RUNNER_TEMP/leak-pytest.out"
           skips="$(grep -c '^SKIPPED' "$RUNNER_TEMP/leak-pytest.out" || true)"
           if [ "$skips" != 0 ]; then echo "::error::the leak test was skipped: $skips"; exit 1; fi
@@ -110,6 +119,8 @@ jobs:
           summary="$(grep -E '^[0-9]+ passed' "$RUNNER_TEMP/leak-pytest.out" | tail -n 1)"
           if [ -z "$summary" ]; then echo "::error::the leak test did not pass"; exit 1; fi
           echo "Leak pytest summary: $summary; $skips skipped; 0 deselected"
+          # The time of the inner run goes on the run's summary page on every run (issue 332): the limit it must stay under is 900 seconds.
+          echo "Leak part $TMP_LEAK_PART: $(( $(date +%s) - started )) seconds of the 900 the inner run may use." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   pytest:
     needs: [pytest-suite, pytest-leak]
