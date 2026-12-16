@@ -177,7 +177,7 @@ lane --status --add-dir "$STREAM"
 [ "$LAST_RC" = 1 ] && has "$LAST_OUT" "only applies when starting or resuming" "--add-dir with --status is refused"
 
 # 9. --status shows the folders of a live lane (and shows nothing for a lane without any).
-FAKE_WINDOWS="bw plain" lane --status
+FAKE_WINDOWS="bw plain loc" lane --status
 has "$LAST_OUT" "add-dirs:$STREAM:$OTHER:$TMP/third" "--status shows the extra folders"
 [ "$(grep -c 'add-dirs:' <<<"$LAST_OUT")" = 1 ] || fail "only the lane with folders shows add-dirs"; ok
 has "$LAST_OUT" "read-dirs:$STREAM:$OTHER:$READ_LATER" "--status shows local read-only folders"
