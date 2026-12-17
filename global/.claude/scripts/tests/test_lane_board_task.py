@@ -153,6 +153,38 @@ class TaskTest(unittest.TestCase):
         build = [c for c in self.calls() if c.startswith("build ")][0]
         self.assertEqual(build.split()[-1], str(self.repo / "lane-board"))
 
+    def installed_page_hash(self):
+        """The fingerprint of commit A's page, built by hand in a temporary folder."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Dockerfile").write_text("FROM scratch\n")
+            (Path(tmp) / "index.html").write_text("<p>page</p>\n")
+            return t.folder_hash(Path(tmp))
+
+    def put_checkout_on_an_old_branch(self):
+        """Record the install at commit A, then change the checkout's own page: a main checkout left on another branch (16 Dec 2026)."""
+        a = self.make_repo(with_folder_at_head=True)
+        self.record_install(a)
+        (self.repo / "lane-board" / "index.html").write_text("<p>old branch page</p>\n")
+        self.git("commit", "-q", "-am", "old branch")
+        self.image.write_text("")
+        self.state.write_text("true\n")
+
+    def test_up_does_not_rebuild_from_a_checkout_on_another_branch_when_the_image_matches_the_installed_page(self):
+        self.put_checkout_on_an_old_branch()
+        (self.home / "label").write_text(self.installed_page_hash() + "\n")
+        self.assertEqual(t.up(), 0)
+        self.assertEqual([c for c in self.calls() if c.startswith(("build ", "rm ", "run "))], [],
+                         "the 5-minute task must not put the checkout's old page over the installed one")
+
+    def test_up_rebuilds_from_the_installed_commit_not_from_the_checkouts_working_files(self):
+        self.put_checkout_on_an_old_branch()
+        (self.home / "label").write_text("a-hash-of-the-old-page\n")
+        self.assertEqual(t.up(), 0)
+        build = next(c for c in self.calls() if c.startswith("build "))
+        self.assertIn("--label lane-board.src=" + self.installed_page_hash(), build)
+        self.assertNotIn(str(self.repo), build)
+
     def test_build_without_a_folder_or_an_install_record_stops_and_builds_nothing(self):
         self.make_repo(with_folder_at_head=False)
         self.assertEqual(t.build(), 2)
