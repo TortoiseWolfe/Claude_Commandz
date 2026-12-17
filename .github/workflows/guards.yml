@@ -34,12 +34,16 @@ jobs:
           fetch-depth: 0
       - name: gitleaks over the full history
         # The release binary comes from GitHub, not Docker Hub (Docker Hub refused anonymous
-        # pulls from the runner). It is checked against the release's own checksums file first.
+        # pulls from the runner). It is checked against the sha256 pinned below, not against a
+        # checksums file from the same release (anyone who can replace the release assets could
+        # replace both). To move to a new version, change VER and GITLEAKS_SHA256 together; the
+        # new value comes from the release's checksums file, read by a person.
         # If the download or the checksum fails, the step says the scan did not run and fails,
         # so that never reads as a leak.
         run: |
           set -u
           VER=8.24.3
+          GITLEAKS_SHA256=9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c
           TARBALL="gitleaks_${VER}_linux_x64.tar.gz"
           BASE="https://github.com/gitleaks/gitleaks/releases/download/v${VER}"
           DIR="$(mktemp -d)"
@@ -48,7 +52,6 @@ jobs:
             exit 2
           }
           curl -fsSL --retry 3 -o "$DIR/$TARBALL" "$BASE/$TARBALL" || did_not_run "download of $TARBALL failed"
-          curl -fsSL --retry 3 -o "$DIR/checksums.txt" "$BASE/gitleaks_${VER}_checksums.txt" || did_not_run "download of the checksums file failed"
-          (cd "$DIR" && grep -F " $TARBALL" checksums.txt | sha256sum -c -) || did_not_run "checksum of $TARBALL did not match the release checksums file"
+          echo "$GITLEAKS_SHA256  $DIR/$TARBALL" | sha256sum -c - || did_not_run "checksum of $TARBALL did not match the pinned sha256"
           tar -xzf "$DIR/$TARBALL" -C "$DIR" gitleaks || did_not_run "unpacking $TARBALL failed"
           "$DIR/gitleaks" detect --source . --no-banner --redact --verbose
