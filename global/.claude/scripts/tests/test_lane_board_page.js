@@ -545,7 +545,7 @@ test("15b. an ask named by a hand-off item and by a lane is one card, and an idl
 const reading = (source, percent, ageS, limit) => ({source, percent, as_of: NOW - ageS, age_limit_s: limit, stale: ageS > limit});
 const intakeBlock = (over) => Object.assign({
   rules_version: 1, flags: {P0: "outage, data loss or security", P1: "client work with a date inside 7 days", P2: "other client work, ready to start", P3: "client work waiting on a person", P4: "non-client work"},
-  slots: 5, working: 1, ready_client: 3, fills: ["P0", "P1", "P2"], opening: 1,
+  slots: 5, working: 1, ready_client: 3, fills: ["P0", "P1", "P2", "P4"], opening: 4,
   counts: {P0: {all: 1, ready: 1}, P1: {all: 1, ready: 0}, P2: {all: 8, ready: 2}, P3: {all: 2, ready: 0}, P4: {all: 3, ready: 3}},
   sources: [{key: "harmonic-egg", name: "Harmonic Egg", count: 23, as_of: NOW - 600, age_limit_s: 10800, what: "open issues"},
             {key: "deck", name: "Co-op Deck", count: 4, as_of: NOW - 600, age_limit_s: 10800, what: "cards"}],
@@ -795,13 +795,15 @@ test("27. each group is its own section, Keep low then Push high, so a wide wind
 test("28. the intake says how many openings there are, and how it got the number", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const box = p.doc.getElementById("opening");
-  assert(/1 opening for non-client work: 3 non-client jobs are ready to start/.test(box.textContent), box.textContent);
-  assert(/5 lane slots − 1 working − 3 ready client jobs \(P0 to P2\) = 1/.test(box.textContent), box.textContent);
+  assert(/4 openings: 6 ready jobs are waiting to fill them/.test(box.textContent), box.textContent);
+  assert(/5 lane slots − 1 working = 4 open/.test(box.textContent), box.textContent);
+  assert(!/− \d+ ready client jobs?/.test(box.textContent), "ready client jobs no longer reduce the openings: " + box.textContent);
   const full = await openPage([working("real-1")], {}, gaugeModel({}, {opening: 0, ready_client: 4}));
   assert(/^No opening/.test(full.doc.getElementById("opening").textContent), full.doc.getElementById("opening").textContent);
   assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
-  const narrow = await openPage([working("real-1")], {}, gaugeModel({}, {fills: ["P0", "P1"]}));
-  assert(/ready client jobs? \(P0 to P1\)/.test(narrow.doc.getElementById("opening").textContent), narrow.doc.getElementById("opening").textContent);
+  const many = await openPage([working("real-1")], {}, gaugeModel({}, {working: 0, opening: 5, ready_client: 126}));
+  assert(/5 openings/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
+  assert(/5 lane slots − 0 working = 5 open/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
 });
 
 test("28b. the In total is tallied on the page: the flags and the sources add up to it, and what finished and how it moved are beside it", async () => {
