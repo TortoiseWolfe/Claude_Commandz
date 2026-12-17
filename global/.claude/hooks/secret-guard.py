@@ -269,13 +269,24 @@ def record_guard_refusal(payload, rule):
 # command could change the file before it is read: a verb that makes, moves or replaces a file (ln, mv, cp, rm, unlink, install, rsync, mount, tee, dd, truncate), eval,
 # a backtick, or a sh/bash -c string. The check on the file is made when the command is looked at, so the command itself must not be able to change what it checked.
 _THROWAWAY_SETTINGS = re.compile(r"(?<![^ \t\n;|&<>(])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![^ \t\n;|&<>)])", re.ASCII)
-_CHANGES_FILES = re.compile(r"(?<![\w./-])(?:ln|mv|cp|rm|unlink|install|rsync|mount|tee|dd|truncate|eval|exec|source)(?![\w./-])|`|\b(?:ba|z|da|k)?sh\s+-\w*c\b", re.ASCII)
+# Third security review (17 Dec 2026): a list of verbs that change files can always be dodged (/bin/ln, l""n, python3 -c, find -exec, xargs), so the rule is the other way round:
+# the exemption is given only to a plain read-only command line. Every command word (the first word after start, | ; & or a newline) is on a short read-only list, and the
+# line holds no quote, backslash, backtick, $( or <( , redirection, glob character or brace list anywhere outside the path word itself.
+_READ_ONLY_COMMANDS = frozenset({"cat", "head", "tail", "diff", "cmp", "wc", "grep", "jq", "stat", "ls", "echo"})
+_NOT_PLAIN = re.compile(r"[`'\"\\<>*?\[\]{}]|\$\(")
 
 
 def _may_exempt_throwaway(text):
     if not text.isascii() or any(ord(c) < 32 and c not in "\t\n" for c in text):
         return False
-    return not _CHANGES_FILES.search(text)
+    bare = _THROWAWAY_SETTINGS.sub("PATH", text)
+    if _NOT_PLAIN.search(bare):
+        return False
+    for seg in re.split(r"[|;&\n]+", bare):
+        words = seg.split()
+        if words and words[0] not in _READ_ONLY_COMMANDS:
+            return False
+    return True
 
 
 def _throwaway_settings(word):

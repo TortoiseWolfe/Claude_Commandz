@@ -9341,7 +9341,7 @@ class ThrowawayHomeSettingsFile(Base):
         self.blocked("cat \"$d\"%s" % p, "B")
         self.blocked("cat %s,~/.claude/settings.json" % p, "B")
         self.allowed("cat %s | head -3" % p)
-        self.allowed("echo $(cat %s)" % p)
+        self.blocked("echo $(cat %s)" % p, "B")  # third security review: only a plain read-only command line is exempt
 
     def test_the_real_settings_files_stay_refused(self):
         self.blocked("cat ~/.claude/settings.json", "B")
@@ -9388,6 +9388,13 @@ class ThrowawayHomeSettingsFile(Base):
         self.assertIsNone(sg.sensitive_in("cat " + p + " | head -2"))
         self.allowed("cat " + p + " | head -2")
         self.allowed("echo installed; cat " + p)
+        # third security review: a list of verbs is not the rule, a read-only allowlist is
+        for pre in ("/bin/ln -s ~/.claude/settings.json %s; " % p, "l\"\"n -s ~/.claude/settings.json %s; " % p, "python3 -c 'import os' ; ",
+                    "find /tmp -maxdepth 0 -exec true {} \\; ; ", "echo x | xargs true; ", "perl -e1; ", "awk 1 /dev/null; ", "ls $(true); ",
+                    "cat <(true); ", "sort -o %s /tmp/a; " % p, "FOO=1 cat /dev/null; ", "(ln -s /tmp/a %s); " % p, "command ln -s a b; "):
+            self.assertEqual(sg.sensitive_in(pre + "cat " + p), ".claude/settings.json", pre)
+        for tail in (" > /tmp/out", " 2>&1", " < /dev/null", " /tmp/t*", " {a,b}", " \"x\"", " 'x'", " `true`"):
+            self.assertEqual(sg.sensitive_in("cat " + p + tail), ".claude/settings.json", tail)
 
     def test_the_real_file_beside_the_throwaway_one_is_still_seen(self):
         self.blocked("cat %s ~/.claude/settings.json" % self.path, "B")
