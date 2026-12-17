@@ -45,8 +45,9 @@ proves nothing (if it fails the rm runs elsewhere), a variable nothing set or se
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete
 inside its own folder, a worktree or its scratchpad, by a full path, runs and is logged as
 `allowed (lane folder)`; anything else held is refused with a plain reason the lane can act on.
-Every lane `lane.sh` starts sets `AFA_LANE=1` (the hub does not). In such a lane two holds whose fix can be named are not a dialog: a
-relative `rm -rf` (the refusal says to write the full absolute path, `cd /a/b && rm -rf c` becoming `rm -rf /a/b/c`) and a `docker run`
+Every lane `lane.sh` starts sets `AFA_LANE=1` (the hub does not). In such a lane three holds whose fix can be named are not a dialog: a
+relative `rm -rf` (the refusal says to write the full absolute path, `cd /a/b && rm -rf c` becoming `rm -rf /a/b/c`), an `rm -rf` of a path that goes through a
+variable (`rm -rf $S/build`: the refusal says to make a fresh scratch folder with `mktemp -d` each time and never clear and reuse one) and a `docker run`
 without limits (it names both fixes, `timeout <secs> docker run --cpus <n> --memory <m> ...` or `~/.claude/scripts/docker-heavy.sh -- docker ...`).
 The lane corrects the command and runs it again; the log shows `denied (fix named)`. Every other hold keeps the dialog, and the hub always does.
 The text of a python, node or `cat` heredoc is not shell, so its parentheses no longer hide a `cd` from the check above.

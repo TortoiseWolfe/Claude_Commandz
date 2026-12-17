@@ -7,6 +7,7 @@ import {
   explain,
   failureText,
   hasExitLine,
+  laneFix,
   ownScratchTargets,
   realPathVerdict,
   recentLanes,
@@ -345,5 +346,32 @@ describe('plain words and the unattended verdict', () => {
     expect(realPathVerdict([{ path: '/h/x', real: '/real/handy/x' }], roots).ok).toBe(false)
     expect(realPathVerdict([{ path: '/h/x', real: '' }], roots).ok).toBe(false)
     expect(realPathVerdict([{ path: '/h/x', real: '/real/hand/x' }], []).ok).toBe(false)
+  })
+})
+
+// Hub review of 415: the "variable can collapse, make a fresh mktemp -d" advice is for a variable the lane set itself. $HOME and $PWD are always set and
+// $(...) or a backtick path is a command's output, so for those no fix is named (the lane gets the dialog, as before 415). A mix names both fixes at once.
+describe('laneFix for an rm through a variable', () => {
+  const rm = (segment: string) => laneFix({ kind: 'rm -rf', hard: true, segment })
+  test('a scratch variable names the mktemp route', () => {
+    for (const s of ['rm -rf $S/gl', 'rm -rf "$S/gl"', 'rm -rf ${SCRATCH}/build', 'rm -rf $HOMEDIR/x', 'rm -rf ${PWDX}/x']) {
+      expect(rm(s) ?? '').toContain('mktemp -d')
+    }
+  })
+  test('$HOME, $PWD and a command substitution name no fix', () => {
+    for (const s of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf ${HOME:-/x}/y', 'rm -rf $PWD/x', 'rm -rf "$(pwd)/x"', 'rm -rf `pwd`/x', 'rm -rf $(mktemp -d)/x']) {
+      expect(rm(s)).toBeUndefined()
+    }
+  })
+  test('a relative path and a scratch variable together name both fixes in one message', () => {
+    const fix = rm('rm -rf build $S/x') ?? ''
+    expect(fix).toContain('mktemp -d')
+    expect(fix).toContain('use the full absolute path')
+    expect(fix.match(/Then run it again/g)?.length).toBe(1)
+  })
+  test('a relative path alone still gets only the full-path fix', () => {
+    const fix = rm('rm -rf build') ?? ''
+    expect(fix).toContain('use the full absolute path')
+    expect(fix).not.toContain('mktemp')
   })
 })
