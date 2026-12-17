@@ -1226,4 +1226,32 @@ assert_exit 0 "$LAST_STATUS" 'a fable site lane resumes'
 run_lane --dry-run --resume tier-res-plain
 assert_exit 0 "$LAST_STATUS" 'a sonnet lane without site words resumes'
 
+# A start line over the limit (an agy lane with 138 --add-dir folders made a 21 KB tmux line and tmux said "command too long") goes in a file the
+# window's shell sources; the line tmux gets stays short and the file holds every word of the real command.
+MANY_ARGS=(); for i in $(seq 1 150); do mkdir -p "$TMP/many-roots/root-$i-with-a-fairly-long-folder-name-to-pad-the-path-out"; MANY_ARGS+=(--add-dir "$TMP/many-roots/root-$i-with-a-fairly-long-folder-name-to-pad-the-path-out"); done
+run_lane --engine agy --allow-client "${MANY_ARGS[@]}" agy-many-roots "$REPO" sonnet "$PROMPT"
+[ "$LAST_STATUS" = 0 ] || printf '%s\n' "${LAST_OUTPUT:0:600}" >&2
+assert_exit 0 "$LAST_STATUS" 'an agy lane with 150 extra folders starts'
+MANY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-many-roots"
+MANY_START="$(dirname "$MANY_HAND")/.start-$(basename "$MANY_HAND").sh"
+[ "${#LAST_COMMAND}" -lt 8000 ] && checks=$((checks + 1)) || fail "the tmux line is ${#LAST_COMMAND} characters; it must stay under 8000"
+assert_contains "$LAST_COMMAND" "source $(printf %q "$MANY_START")" 'a long start line is sourced from a file'
+assert_not_contains "$LAST_COMMAND" 'root-77-with-a-fairly-long' 'no extra folder is named on the tmux line'
+[ -f "$MANY_START" ] || fail 'the start file is written'
+MANY_BODY="$(cat "$MANY_START")"
+assert_contains "$MANY_BODY" 'agy -p ' 'the start file holds the agy command'
+assert_contains "$MANY_BODY" "--add-dir $(printf %q "$TMP/many-roots/root-1-with-a-fairly-long-folder-name-to-pad-the-path-out")" 'the start file holds the first extra folder'
+assert_contains "$MANY_BODY" "--add-dir $(printf %q "$TMP/many-roots/root-150-with-a-fairly-long-folder-name-to-pad-the-path-out")" 'the start file holds the last extra folder'
+[ "$(stat -c %a "$MANY_START")" = 600 ] && checks=$((checks + 1)) || fail 'the start file is private to its owner'
+# A dry run prints the whole line and writes no file; a short line never uses a file.
+run_lane --dry-run --engine agy --allow-client "${MANY_ARGS[@]}" agy-many-dry "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a dry run with 150 extra folders works'
+assert_contains "$LAST_OUTPUT" 'root-77-with-a-fairly-long' 'a dry run prints the whole line'
+MANY_DRY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-many-dry"
+[ ! -e "$(dirname "$MANY_DRY_HAND")/.start-$(basename "$MANY_DRY_HAND").sh" ] && checks=$((checks + 1)) || fail 'a dry run writes no start file'
+run_lane --engine agy agy-short-line "$REPO" sonnet "$PROMPT"
+assert_not_contains "$LAST_COMMAND" 'source ' 'a short start line is sent as it is'
+SHORT_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-short-line"
+[ ! -e "$(dirname "$SHORT_HAND")/.start-$(basename "$SHORT_HAND").sh" ] && checks=$((checks + 1)) || fail 'a short line writes no start file'
+
 printf 'ok - %s checks passed\n' "$checks"
