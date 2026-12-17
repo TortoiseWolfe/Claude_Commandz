@@ -476,7 +476,8 @@ class Expire(Base):
         before = self.board.read_text()
         r = self.cli("expire", "--job-days", "10")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("1 routine line(s) older than 7 days would expire", r.stdout)
+        self.assertIn("1 old Job line(s) older than 10 days would expire", r.stdout)
+        self.assertNotIn("routine line(s) older than 7 days", r.stdout)
         self.assertIn("1 x old Job line, oldest 2026-10-20", r.stdout)
         self.assertEqual(self.board.read_text(), before)
 
@@ -496,6 +497,74 @@ class Expire(Base):
         self.assertNotIn("expired", self.board.read_text())
         self.cli("expire", "--close", HUB_JOB_EXPIRE_DAYS="10")
         self.assertIn("(expired 2026-11-07)", self.board.read_text())
+
+    def test_the_close_message_names_the_age_each_kind_of_line_was_taken_at(self):
+        self.board.write_text(self.JOBS + "- [ ] 2026-10-20 20:00 | Job: ScoutJob check-in 8:00 PM: 2 changed, 0 stalled | x | state.json\n")
+        r = self.cli("expire", "--job-days", "10", "--close")
+        self.assertIn("closed 1 routine line(s) older than 7 days and 1 old Job line(s) older than 10 days (expired 2026-11-07)", r.stdout)
+
+    LIVE_JOBS = ("Job: finish export, lane band-export", "Job: see 2026-10-01-band-export for the work", "Job: merge owner/repo#390",
+                 "Job: review https://github.com/owner/repo/pull/390", "Job: check owner/repo@abc1234 landed")
+    DATED_JOBS = ("Job: DEADLINE for the export", "Job: deadline 31 Dec", "Job: send by 2026-12-31", "Job: ship on Dec 31", "Job: ship 31 Dec",
+                  "Job: ship Dec. 31")
+
+    def test_a_job_line_naming_a_lane_a_pull_request_or_a_commit_is_never_expired(self):
+        for text in self.LIVE_JOBS:
+            with self.subTest(text=text):
+                self.board.write_text("- [ ] 2026-10-20 09:00 | %s | detail | e-0000020\n" % text)
+                r = self.cli("expire", "--job-days", "10", "--close")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(self.board.read_text().startswith("- [ ] "), text)
+
+    def test_a_job_line_with_a_deadline_or_any_date_in_it_is_never_expired(self):
+        for text in self.DATED_JOBS:
+            with self.subTest(text=text):
+                self.board.write_text("- [ ] 2026-10-20 09:00 | %s | detail | e-0000021\n" % text)
+                r = self.cli("expire", "--job-days", "10", "--close")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(self.board.read_text().startswith("- [ ] "), text)
+
+    def test_a_plain_job_line_that_names_no_lane_pull_request_or_date_still_expires(self):
+        # the same board with the live words taken out: the holds above are what keep the lines, not the age
+        self.board.write_text("- [ ] 2026-10-20 09:00 | Job: finish the export | detail | e-0000022\n")
+        self.cli("expire", "--job-days", "10", "--close")
+        self.assertTrue(self.board.read_text().startswith("- [x] "))
+
+    def test_a_negative_job_days_is_off(self):
+        self.board.write_text(self.JOBS)
+        before = self.board.read_text()
+        r = self.cli("expire", "--job-days", "-5", "--close")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.board.read_text(), before)
+        r = self.cli("expire", "--close", HUB_JOB_EXPIRE_DAYS="-5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.board.read_text(), before)
+
+    def test_a_word_in_an_age_variable_is_ignored_with_a_note_not_a_crash(self):
+        self.board.write_text(self.JOBS)
+        before = self.board.read_text()
+        for name in ("HUB_JOB_EXPIRE_DAYS", "HUB_EXPIRE_DAYS", "HUB_STALE_DAYS"):
+            with self.subTest(name=name):
+                r = self.cli("expire", "--close", **{name: "soon"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("%s='soon' is not a whole number" % name, r.stderr)
+                self.assertEqual(self.board.read_text(), before)
+        r = self.cli("counts", HUB_JOB_EXPIRE_DAYS="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+
+    def test_muse_poll_passes_the_job_age_on_only_when_it_is_a_whole_number(self):
+        text = (SCRIPTS / "muse_poll.sh").read_text(encoding="utf-8")
+        self.assertIn('[[ "${HUB_JOB_EXPIRE_DAYS:-}" =~ ^[0-9]+$ ]] && JOB_DAYS=$HUB_JOB_EXPIRE_DAYS', text)
+        self.assertIn('expire --close --close-done ${JOB_DAYS:+--job-days "$JOB_DAYS"}', text)
+        # the same line of shell, run: a number is passed on, a word, an empty value and an unset value are not
+        probe = 'JOB_DAYS=""; [[ "${HUB_JOB_EXPIRE_DAYS:-}" =~ ^[0-9]+$ ]] && JOB_DAYS=$HUB_JOB_EXPIRE_DAYS; echo "[${JOB_DAYS:+--job-days $JOB_DAYS}]"'
+        for value, want in (("10", "[--job-days 10]"), ("soon", "[]"), ("", "[]"), ("-5", "[]"), ("1 2", "[]")):
+            with self.subTest(value=value):
+                p = subprocess.run(["bash", "-c", probe], capture_output=True, text=True, env=dict(os.environ, HUB_JOB_EXPIRE_DAYS=value))
+                self.assertEqual(p.stdout.strip(), want)
+        p = subprocess.run(["bash", "-c", probe], capture_output=True, text=True, env={k: v for k, v in os.environ.items() if k != "HUB_JOB_EXPIRE_DAYS"})
+        self.assertEqual(p.stdout.strip(), "[]")
 
     def test_a_job_line_the_ledger_already_calls_routine_is_counted_once(self):
         self.board.write_text("- [ ] 2026-10-20 20:00 | Job: ScoutJob check-in 8:00 PM: 2 changed, 0 stalled | x | state.json\n")
