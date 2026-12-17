@@ -205,3 +205,37 @@ def test_the_workflow_runs_every_part_it_cuts():
     assert "PARTS_RESULT: ${{ needs.shell-part.result }}" in shell_job
     assert 'if [ "$PARTS_RESULT" != "success" ]; then' in shell_job
     assert "fail-fast: false" in wf
+
+
+# Issue 412: the hook tests are their own job, so the scripts suite keeps its 20 minutes and a slow runner cannot cancel it inside the hook tests.
+
+def _job(wf, key):
+    """The text of one job of scripts-tests.yml, from its two-space key to the next job key."""
+    m = re.search(r"^  %s:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)" % re.escape(key), wf, re.M | re.S)
+    assert m, "no job %s in the workflow" % key
+    return m.group(1)
+
+
+def test_the_hook_tests_run_in_their_own_job_with_the_same_skip_checks():
+    wf = open(os.path.join(REPO, ".github", "workflows", "scripts-tests.yml"), encoding="utf-8").read()
+    hooks, suite = _job(wf, "pytest-hooks"), _job(wf, "pytest-suite")
+    assert "name: pytest hooks" in hooks
+    assert re.search(r"^    timeout-minutes: 20$", hooks, re.M)
+    assert "working-directory: global/.claude/hooks" in hooks
+    assert "pytest-ran \"$RUNNER_TEMP/hooks-collected.out\" hooks" in hooks
+    assert "'^SKIPPED'" in hooks and "[0-9]+ deselected" in hooks and "set -o pipefail" in hooks
+    # the suite job no longer holds a hook step, so it cannot be cancelled inside one
+    assert "global/.claude/hooks" not in suite and "hooks-collected" not in suite
+    assert wf.count("hooks-collected.out") == hooks.count("hooks-collected.out") == 2   # written and read, both inside the hook job
+
+
+def test_the_required_pytest_job_needs_the_suite_the_hooks_and_the_leak_check():
+    wf = open(os.path.join(REPO, ".github", "workflows", "scripts-tests.yml"), encoding="utf-8").read()
+    gate = _job(wf, "pytest")
+    assert "needs: [pytest-suite, pytest-hooks, pytest-leak]" in gate
+    assert re.search(r"^    if: always\(\)$", gate, re.M)
+    for name in ("SUITE", "HOOKS", "LEAK"):
+        assert '"$%s_RESULT" != "success"' % name in gate, name
+    assert "HOOKS_RESULT: ${{ needs.pytest-hooks.result }}" in gate
+    # lane_merge.py reads the names of the jobs it must find a test summary for from this one line
+    assert 'echo "pytest suite: $SUITE_RESULT; pytest hooks: $HOOKS_RESULT; pytest leak: $LEAK_RESULT"' in gate

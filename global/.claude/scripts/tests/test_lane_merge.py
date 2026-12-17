@@ -446,6 +446,26 @@ class LogSkips(Base):
             else:
                 self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary", "not a known non-test job")
 
+    # Issue 412: the gate now names three jobs: "pytest suite: success; pytest hooks: success; pytest leak: success".
+    THREE_LOG = "2026-12-17T10:00:01.1234567Z pytest suite: success; pytest hooks: success; pytest leak: success\n"
+
+    def three_job_pr(self, hooks=True, hooks_log=None, gate_log=None):
+        jobs = [job("pytest", 103), job("pytest suite", 101), job("pytest leak 0", 200), job("pytest leak 1", 201)]
+        logs = {"103": gate_log or self.THREE_LOG, "101": PYTEST_OK, "200": PYTEST_OK, "201": PYTEST_OK}
+        if hooks:
+            jobs.append(job("pytest hooks", 102))
+            logs["102"] = hooks_log or PYTEST_OK
+        return scenario(pr=pr_json(jobs), logs=logs)
+
+    def test_the_three_job_gate_may_be_quiet_when_suite_hooks_and_leak_each_show_a_summary(self):
+        r = self.go(self.three_job_pr(), "--check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_the_three_job_gate_is_refused_when_the_hook_job_is_missing_quiet_or_not_success(self):
+        for sc in (self.three_job_pr(hooks=False), self.three_job_pr(hooks_log="all done\n"),
+                   self.three_job_pr(gate_log=self.THREE_LOG.replace("hooks: success", "hooks: cancelled"))):
+            self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary")
+
     # Issue 354: the gate names "pytest leak", the checks are the matrix legs "pytest leak 0" to "pytest leak 3".
     def matrix_pr(self, legs=("0", "1", "2", "3"), quiet=(), dup=()):
         jobs = [job("pytest", 103), job("pytest suite", 101)]
