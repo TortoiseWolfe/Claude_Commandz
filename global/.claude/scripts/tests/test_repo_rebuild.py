@@ -606,6 +606,25 @@ class EndToEnd(unittest.TestCase):
         git("push", "-q", str(self.git_base / f"{self.repo}.git"), "main:main", cwd=work)
         self.assertIn("moved since the export", self.swap(expect=1))
 
+    def test_a_branch_the_owner_left_out_may_stay_on_github_but_a_moved_one_stops_the_swap(self):
+        # leave-out.json (written by the lane that trimmed the export copy) names refs that stay in the old repo only
+        self.up_to_clean()
+        work = self.git_base / f"{self.repo}.git-work"
+        remote = str(self.git_base / f"{self.repo}.git")
+        git("checkout", "-q", "-b", "left-out", cwd=work)
+        (work / "extra.txt").write_text("x")
+        git("add", "-A", cwd=work)
+        git("commit", "-q", "-m", "left out", cwd=work)
+        git("push", "-q", remote, "left-out:left-out", cwd=work)
+        self.assertIn("moved since the export", self.swap("--dry-run", expect=1))
+        sha = git("rev-parse", "HEAD", cwd=work)
+        (self.dir / "leave-out.json").write_text(json.dumps({"refs": {"refs/heads/left-out": sha}}))
+        self.assertIn("swap plan: rename", self.swap("--dry-run"))
+        (work / "extra.txt").write_text("y")
+        git("commit", "-q", "-am", "moved after the owner left it out", cwd=work)
+        git("push", "-q", remote, "left-out:left-out", cwd=work)
+        self.assertIn("moved since the export", self.swap("--dry-run", expect=1))
+
     def test_swap_refuses_open_pull_requests_and_missing_secret_sources(self):
         self.gh.issue(self.repo, "open pr", number=6, pull={})
         self.export()
