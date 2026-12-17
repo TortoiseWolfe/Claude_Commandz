@@ -9317,7 +9317,8 @@ class ThrowawayHomeSettingsFile(Base):
     def test_reading_the_throwaway_file_back_is_allowed(self):
         p = self.path
         self.allowed("cat " + p)
-        self.allowed("diff %s /tmp/seed.json" % p)
+        self.allowed("grep -c sound %s" % p)
+        self.blocked("diff %s /tmp/seed.json" % p, "B")  # blind review: no comparing tool gets the allowance (diff FILE DIR reads DIR/<name of FILE>); cat, head, tail, grep do
         self.allowed("head -5 %s | grep sound" % p)
         # a path inside a program's quotes is not a whole shell word, so a python print of the file keeps its old refusal (use cat, diff or redact_view.py)
         self.blocked("python3 -c \"import json; print(json.load(open('%s'))['hooks'])\"" % p, "B")
@@ -9409,7 +9410,9 @@ class ThrowawayHomeSettingsFile(Base):
             self.assertEqual(sg.sensitive_in("cat %s; ls %s" % (p, folder)), ".claude/settings.json", folder)
         self.blocked("diff %s ~/.claude/" % p, "B")
         self.blocked("diff -u %s ~/.claude" % p, "B")
-        self.allowed("diff %s /tmp/seed.json" % p)  # a file against a file stays allowed
+        for tool in ("diff", "cmp", "sdiff", "diff3", "colordiff", "vimdiff", "meld", "/usr/bin/diff"):
+            # none of them gets the allowance, even beside a plain file (asked of the exemption itself: the guard's other rules treat cmp, which prints no text, their own way)
+            self.assertEqual(sg.sensitive_in("%s %s /tmp/seed.json" % (tool, p)), ".claude/settings.json", tool)
 
     def test_a_recursive_compare_with_the_real_claude_folder_is_refused(self):
         # the older case: `diff -r /tmp/x/.claude ~/.claude` printed the real settings file and was never refused
@@ -9430,8 +9433,11 @@ class ThrowawayHomeSettingsFile(Base):
         for folder in ("~/.claude/.", "~/.claude/../.claude", "$HOME/.claude//", home + "/.claude/./", ".claude", "./.claude", "/tmp", self.tmp.name, os.path.dirname(self.path),
                        ".", "..", "~", "$HOME", "$D", "${D}", "$HOME/$X"):
             self.assertEqual(sg.sensitive_in("diff %s %s" % (p, folder)), ".claude/settings.json", folder)
-        self.assertIsNone(sg.sensitive_in("diff %s /tmp/seed.json" % p))
         self.assertIsNone(sg.sensitive_in("cat %s | grep sound | head -3" % p))
+        # an option that carries its folder in the same word (--opt=value) is judged by its value
+        for opt in ("--file=~/.claude", "--file=$HOME/.claude/", "--include=$D", "--file=/tmp", "--x=."):
+            self.assertEqual(sg.sensitive_in("grep %s sound %s" % (opt, p)), ".claude/settings.json", opt)
+        self.assertIsNone(sg.sensitive_in("grep --color=never sound %s" % p))
 
     def test_a_recursive_compare_that_starts_above_the_real_claude_folder_is_refused(self):
         # a folder above ~/.claude, walked into by a recursive compare, reaches the real settings file; without the recursive flag it does not
@@ -9443,6 +9449,23 @@ class ThrowawayHomeSettingsFile(Base):
             self.assertIsNone(sg.sensitive_in("diff /tmp/x %s" % top), top)
         self.assertIsNone(sg.sensitive_in("diff -r /tmp/x /tmp/y"))
         self.assertIsNone(sg.sensitive_in("diff -r /tmp/x ~/repos"))
+
+    def test_a_recursive_compare_fails_closed_when_its_folder_cannot_be_placed(self):
+        # third automated review: abbreviated long options, variables, a folder moved into by cd, and the payload's own working folder
+        home = os.path.expanduser("~")
+        for flag in ("--r", "--re", "--rec", "--recurs", "--recursive"):
+            self.assertEqual(sg.sensitive_in("diff %s /tmp/x ~" % flag), ".claude/settings.json", flag)
+        self.assertIsNone(sg.sensitive_in("diff --report-identical-files /tmp/x ~"))  # not an abbreviation of --recursive
+        for cmd in ("diff -r /tmp/x $D", "diff -r /tmp/x ${D}/y", "diff -r /tmp/x ~someone", "diff -r /tmp/x `pwd`", "cd ~ && diff -r . /tmp/x", "cd ~; diff -r /tmp/x ."):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("diff /tmp/x $D"))  # no recursion: a variable is not followed
+        self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x y"))
+
+        def run(cmd, cwd):
+            return sg.evaluate({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": cmd}})
+        self.assertIsNotNone(run("diff -r . /tmp/x", home))  # the payload's folder is the home: the dot is a folder above ~/.claude
+        self.assertIsNotNone(run("diff -r .claude /tmp/x", home))
+        self.assertIsNone(run("diff -r . /tmp/x", "/tmp"))
 
     def _fake_home(self):
         # a made-up home outside /tmp, so the ~/.claude-tmp and ~/.claude/state/lanes branches are the ones asked (under /tmp the /tmp branch answers first)
@@ -9465,7 +9488,7 @@ class ThrowawayHomeSettingsFile(Base):
         with mock.patch.dict(os.environ, {"HOME": fake}):
             self.assertIsNone(sg.sensitive_in("cat " + path))
             self.assertIsNone(sg.sensitive_in("cat ~/.claude-tmp/s/1/scratchpad/th/.claude/settings.json"))
-            self.assertIsNone(sg.sensitive_in("diff $HOME/.claude-tmp/s/1/scratchpad/th/.claude/settings.json /tmp/seed.json"))
+            self.assertIsNone(sg.sensitive_in("grep -c sound $HOME/.claude-tmp/s/1/scratchpad/th/.claude/settings.json"))
             # the real home's own file and the ~/.claude-tmp folder's own .claude (no throwaway home in front of it) stay refused
             self._settings_under(fake)
             self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % fake), ".claude/settings.json")

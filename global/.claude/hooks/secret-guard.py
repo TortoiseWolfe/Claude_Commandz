@@ -272,7 +272,8 @@ _THROWAWAY_SETTINGS = re.compile(r"(?<![^ \t\n;|&<>(])((?:~|\$HOME|\$\{HOME\}|/)
 # Third security review (17 Dec 2026): a list of verbs that change files can always be dodged (/bin/ln, l""n, python3 -c, find -exec, xargs), so the rule is the other way round:
 # the exemption is given only to a plain read-only command line. Every command word (the first word after start, | ; & or a newline) is on a short read-only list, and the
 # line holds no quote, backslash, backtick, $( or <( , redirection, glob character or brace list anywhere outside the path word itself.
-_READ_ONLY_COMMANDS = frozenset({"cat", "head", "tail", "diff", "cmp", "wc", "grep", "jq", "stat", "ls", "echo"})
+_READ_ONLY_COMMANDS = frozenset({"cat", "head", "tail", "wc", "grep", "jq", "stat", "ls", "echo"})  # no comparing tool: `diff FILE DIR` reads DIR/<name of FILE> (blind review, 17 Dec 2026)
+_CWD = None  # the hook payload's own working folder, set by evaluate(); relative words are placed against it
 _NOT_PLAIN = re.compile(r"[`'\"\\<>*?\[\]{}]|\$\(")
 
 
@@ -294,10 +295,10 @@ def _resolved_word(word):
         if word == lead or word.startswith(lead + "/"):
             word = home + word[len(lead):]
             break
-    if not word or re.search(r"[$`*?\[\]{}]", word):
-        return None
+    if not word or word.startswith("~") or re.search(r"[$`*?\[\]{}]", word):
+        return None  # a ~user form is another account's home: not followed, so a caller that must fail closed does
     if not word.startswith("/"):
-        word = os.path.join(os.getcwd(), word)
+        word = os.path.join(_CWD or os.getcwd(), word)
     return os.path.normpath(word)
 
 
@@ -318,15 +319,26 @@ def _compares_the_real_claude_folder(text):
         for i, w in enumerate(words):
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS:
                 rest = words[i + 1:]
-                recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or a == "--recursive" for a in rest)
-                if any(not a.startswith("-") and _word_is_real_claude_folder(a, recursive) for a in rest):
+                # recursive: a short flag holding r or R, or any abbreviation of --recursive that GNU diff accepts (--r, --rec, ...)
+                recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or (a.startswith("--r") and "--recursive".startswith(a)) for a in rest)
+                paths = [a for a in rest if not a.startswith("-")]
+                if any(_word_is_real_claude_folder(a, recursive) for a in paths):
                     return True
+                if recursive:
+                    # fail closed for a recursive compare whose folder we cannot place: a word holding a variable, a glob or a ~user form, or a relative word after a `cd`
+                    after_cd = re.search(r"(^|[ \t;|&(])(cd|pushd)[ \t]", text) is not None
+                    if re.search(r"`|\$\(", text) or any(_resolved_word(a) is None or (after_cd and not a.startswith(("/", "~", "$HOME"))) for a in paths):
+                        return True
                 break
     return False
 
 
 def _could_be_a_folder(word):
-    if word.startswith("-") or word == "PATH":
+    if word.startswith("-"):
+        word = word.partition("=")[2]  # --opt=value: the value is a word of its own
+        if not word:
+            return False
+    if word == "PATH":
         return False
     path = _resolved_word(word)
     if path is None:
@@ -8452,6 +8464,8 @@ def evaluate(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_input", {}), dict):
         raise ValueError("unexpected payload shape")
     tool, ti = payload.get("tool_name"), payload.get("tool_input") or {}
+    global _CWD
+    _CWD = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd", "").startswith("/") else None
     if tool == "Bash" and isinstance(ti.get("command"), str):
         cmd = ti["command"]
         if process_listing_in(cmd):
