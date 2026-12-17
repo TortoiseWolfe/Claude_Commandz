@@ -1097,7 +1097,7 @@ emit_tx '{"type":"attachment","attachment":{"type":"queued_command","prompt":"%s
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 0 "$LAST_STATUS" '--send exits 0 once the queued message reaches the lane (queued_command record)'
 # Only an enqueue holds the words as input: a dequeue record with the same content is not delivery.
-printf '%s\n' '{"type":"queue-operation","operation":"dequeue","content":"'"$MID"'"}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"queue-operation","operation":"dequeue","content":"%s"}' "$MID" >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 1 "$LAST_STATUS" '--send still fails when no record holds the words as input'
 assert_contains "$LAST_OUTPUT" 'NOT IN ITS TRANSCRIPT' 'the real failure is still reported'
