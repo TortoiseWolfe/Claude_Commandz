@@ -2547,8 +2547,8 @@ case "$1 $2" in
   "repo list")
     cat "$FAKE_GH_REPOS" ;;
   "pr list")
-    # $4 is -R, $5 is repo
-    cat "$FAKE_GH_PRS_$5" 2>/dev/null || echo "[]" ;;
+    # $3 is -R, $4 is repo
+    cat "$FAKE_GH_PRS_$4" 2>/dev/null || echo "[]" ;;
   *)
     # merge_gate.py call
     cat "$FAKE_GH_MERGE_GATE" 2>/dev/null || echo "GREEN 2/2 skips 0" ;;
