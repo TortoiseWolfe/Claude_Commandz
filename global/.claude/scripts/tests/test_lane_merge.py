@@ -477,6 +477,34 @@ class LogSkips(Base):
         sc = scenario(pr=pr_json(jobs), logs={"103": self.ROLLUP_LOG, "101": PYTEST_OK, "201": PYTEST_OK})
         self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary")
 
+    # Issue 393: the real PR 401 check set (run 50053444678) and the real log of its "pytest" gate job (job 154328401411), saved byte for byte.
+    # The gate prints "pytest suite: success; pytest leak: success"; the checks are "pytest suite" and the matrix legs "pytest leak 0" to "pytest leak 3".
+    PR401_CHECKS = ["email-guard", "pytest suite", "gitleaks", "pytest leak 0", "pytest leak 1", "pytest leak 2", "pytest leak 3",
+                    "shell part 0", "shell part 1", "shell part 2", "shell part 3", "accessibility (axe-core WCAG 2.2 AA)", "pytest", "shell"]
+    PR401_GATE = (HERE / "fixtures" / "pr401_pytest_gate_log.txt").read_text(encoding="utf-8")
+
+    def pr401(self, gate_log=None, quiet_leg=None):
+        jobs, logs = [], {}
+        for i, name in enumerate(self.PR401_CHECKS):
+            jobs.append(job(name, 400 + i))
+            logs[str(400 + i)] = "all done\n" if name == quiet_leg else PYTEST_OK
+        logs[str(400 + self.PR401_CHECKS.index("pytest"))] = gate_log if gate_log is not None else self.PR401_GATE
+        return scenario(pr=pr_json(jobs), logs=logs)
+
+    def test_the_real_pr_401_gate_log_names_the_suite_and_the_leak_job(self):
+        self.assertEqual(lane_merge.rollup_names(self.PR401_GATE), ["pytest suite", "pytest leak"])
+
+    def test_pr_401_as_it_really_was_is_not_refused_for_its_pytest_gate(self):
+        r = self.go(self.pr401(), "--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_pr_401_is_refused_when_one_leak_leg_shows_no_summary(self):
+        self.refused(self.go(self.pr401(quiet_leg="pytest leak 3")), "job 'pytest leak 3' is green but its log shows no test summary")
+
+    def test_pr_401_is_refused_when_the_gate_log_reports_a_failed_job(self):
+        failed = self.PR401_GATE.replace("pytest leak: success", "pytest leak: failure")
+        self.refused(self.go(self.pr401(gate_log=failed)), "job 'pytest' is green but its log shows no test summary")
+
     # The gate's real log (issue 103): the shell source, then the `env:` block, then the line it prints. The env lines look like roll-up lines.
     @staticmethod
     def real_gate_log(suite="success", leak="success", printed=None):
