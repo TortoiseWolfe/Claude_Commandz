@@ -163,6 +163,7 @@ wake_code() {
     blocked-recheck) echo blocked-recheck ;;
     filler) echo filler ;;
     rootcheck) echo rootcheck ;;
+    green-pr-sweep) echo green-pr-sweep ;;
     *) echo other ;;
   esac
 }
@@ -211,6 +212,7 @@ wake_classify() {
     "blocked re-check: "*) kind=blocked-recheck ;;
     "filler: "*) kind=filler ;;
     "rootcheck: "*) kind=rootcheck ;;
+    "green-pr-sweep: "*) kind=green-pr-sweep; re='^green-pr-sweep: ' ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1979,6 +1981,109 @@ check_blocked_recheck() {
   printf '%s\n' "$d"
   wake_exit
 }
+# Green PR sweep: find open, non-draft PRs in merge repos that merge_gate.py calls GREEN (all checks pass, 0 skips)
+# and have been open more than 6 hours. Wake once per PR per 6 hours.
+# Uses the same repo list as lane_merge.py (merge-repos.txt minus own-review-repos.txt), excludes Emily Hill's orgs.
+green_pr_sweep_last=0
+green_pr_sweep_every=${LANE_WATCH_GREEN_PR_SWEEP_SEC:-21600}  # default 6 hours
+EMILY_HILL_ORGS="techjoysoftware elev8tek joy-of-coding scoutjob peermentor"
+MERGE_REPOS_FILE="${MERGE_REPOS_FILE:-$HOME/.config/afa/merge-repos.txt}"
+OWN_REVIEW_REPOS_FILE="${OWN_REVIEW_REPOS_FILE:-$HOME/.config/afa/own-review-repos.txt}"
+# Root-owned folder (issue 474) takes precedence when it exists
+[ -d /usr/local/lib/afa-merge ] && MERGE_REPOS_FILE=/usr/local/lib/afa-merge/merge-repos.txt && OWN_REVIEW_REPOS_FILE=/usr/local/lib/afa-merge/own-review-repos.txt
+
+check_green_pr_sweep() {
+  local now every=$green_pr_sweep_every
+  [[ "$every" =~ ^[0-9]+$ ]] || every=21600
+  now=$(date +%s)
+  [ $(( now - green_pr_sweep_last )) -ge "$every" ] || return 0
+  green_pr_sweep_last=$now
+
+  # Read repo patterns
+  local merge_patterns=() own_patterns=() line
+  [ -f "$MERGE_REPOS_FILE" ] || return 0
+  while IFS= read -r line; do
+    line=${line%%#*}; line=${line//[[:space:]]/}
+    [ -n "$line" ] && merge_patterns+=("$line")
+  done < "$MERGE_REPOS_FILE"
+  [ ${#merge_patterns[@]} -gt 0 ] || return 0
+  [ -f "$OWN_REVIEW_REPOS_FILE" ] && while IFS= read -r line; do
+    line=${line%%#*}; line=${line//[[:space:]]/}
+    [ -n "$line" ] && own_patterns+=("$line")
+  done < "$OWN_REVIEW_REPOS_FILE"
+
+  # Get list of repos we can access
+  local repos_json
+  repos_json=$(timeout 30 gh repo list --limit 200 --json nameWithOwner,isPrivate 2>/dev/null) || return 0
+  [ -n "$repos_json" ] || return 0
+
+  # Filter repos by patterns, exclude own-review and Emily Hill orgs
+  local candidate_repos=() repo owner low matched
+  while IFS= read -r repo; do
+    [ -n "$repo" ] || continue
+    low=${repo,,}
+    matched=0
+    for pat in "${merge_patterns[@]}"; do
+      case "$low" in
+        $pat) matched=1; break ;;
+      esac
+    done
+    [ "$matched" = 1 ] || continue
+    owner=${repo%%/*}
+    for eh in $EMILY_HILL_ORGS; do
+      [ "${owner,,}" = "$eh" ] && matched=0 && break
+    done
+    [ "$matched" = 1 ] || continue
+    for pat in "${own_patterns[@]}"; do
+      case "$low" in
+        $pat) matched=0; break ;;
+      esac
+    done
+    [ "$matched" = 1 ] || continue
+    candidate_repos+=("$repo")
+  done < <(printf '%s\n' "$repos_json" | python3 -c 'import sys,json; [print(r["nameWithOwner"]) for r in json.load(sys.stdin)]' 2>/dev/null)
+
+  [ ${#candidate_repos[@]} -gt 0 ] || return 0
+
+  # For each candidate repo, check open PRs
+  local repo prs_json pr number title created_at hours_open is_draft verdict merge_cmd mark
+  for repo in "${candidate_repos[@]}"; do
+    prs_json=$(timeout 30 gh pr list -R "$repo" --state open --limit 100 --json number,title,createdAt,isDraft 2>/dev/null) || continue
+    [ -n "$prs_json" ] || continue
+    while IFS= read -r pr; do
+      [ -n "$pr" ] || continue
+      number=$(printf '%s\n' "$pr" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("number",""))' 2>/dev/null)
+      title=$(printf '%s\n' "$pr" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("title",""))' 2>/dev/null)
+      created_at=$(printf '%s\n' "$pr" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("createdAt",""))' 2>/dev/null)
+      is_draft=$(printf '%s\n' "$pr" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("isDraft",False))' 2>/dev/null)
+      [ "$is_draft" = "True" ] && continue
+      [ -n "$number" ] || continue
+      # Hours open
+      hours_open=$(python3 -c "
+import sys,datetime
+try:
+    created=datetime.datetime.fromisoformat('$created_at'.replace('Z','+00:00'))
+    print((datetime.datetime.now(datetime.timezone.utc)-created).total_seconds()/3600)
+except: print(0)
+" 2>/dev/null)
+      # Only consider PRs open > 6 hours
+      awk -v h="$hours_open" 'BEGIN{exit !(h>6)}' || continue
+      # Check if merge_gate says GREEN
+      verdict=$(timeout 60 python3 /usr/local/lib/afa-merge/merge_gate.py "$number" -R "$repo" 2>/dev/null | head -1) || continue
+      [[ "$verdict" =~ ^GREEN\ ([0-9]+)/([0-9]+)\ skips\ 0 ]] || continue
+      # Check if we already warned about this PR in the last 6 hours
+      mark="$recycle_dir/.green-pr-sweep-${repo//\//-}-$number"
+      [ -f "$mark" ] && [ $(( now - $(stat -c %Y "$mark" 2>/dev/null || echo 0) )) -lt 21600 ] && continue
+      # Get merge command
+      merge_cmd=$(timeout 60 python3 /usr/local/lib/afa-merge/merge_gate.py "$number" -R "$repo" 2>/dev/null | grep '^gh pr merge') || merge_cmd="gh pr merge $number -R $repo --squash --delete-branch"
+      mkdir -p "$recycle_dir" 2>/dev/null
+      printf '%s\n' "$now" > "$mark"
+      printf 'green-pr-sweep: %s #%s has been GREEN for %.1f hours (open %.1f hours): %s\n' "$repo" "$number" "$hours_open" "$hours_open" "$merge_cmd"
+      hit=1; other=1
+    done < <(printf '%s\n' "$prs_json" | python3 -c 'import sys,json; [print(json.dumps(r)) for r in json.load(sys.stdin)]' 2>/dev/null)
+  done
+  return 0
+}
 check_bridge
 check_calibrate
 check_deadlines
@@ -2012,6 +2117,7 @@ while :; do
   check_rootcheck
   check_memory
   check_blocked_recheck
+  check_green_pr_sweep
   check_outbox
   check_undelivered
   check_open_questions

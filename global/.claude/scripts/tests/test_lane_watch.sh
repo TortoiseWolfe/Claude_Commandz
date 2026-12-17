@@ -680,5 +680,122 @@ LANE_WATCH_CAP_IDLE_MIN=20 cap_case "LANE_WATCH_CAP_IDLE_MIN raises the line (10
 rm -rf "$rl_hand"; rm -f "$rl_dir"/.capend-*; rl_reset
 echo "ok   (capture-end cases done)"
 
+# Green PR sweep check tests
+# Uses a fake gh that returns repos, PRs, and merge_gate verdicts
+green_pr_sweep_setup() {
+  export TMP="$1"
+  export SCRIPT="$2"
+  export _lw_dir="$(dirname "$SCRIPT")"
+  export HOME="$TMP/home"
+  export LANE_RECYCLE_DIR="$TMP/lanes"
+  export MERGE_REPOS_FILE="$HOME/.config/afa/merge-repos.txt"
+  export OWN_REVIEW_REPOS_FILE="$HOME/.config/afa/own-review-repos.txt"
+  mkdir -p "$HOME/.config/afa" "$LANE_RECYCLE_DIR"
+  echo "TurtleWolfe/*" > "$MERGE_REPOS_FILE"
+  echo "" > "$OWN_REVIEW_REPOS_FILE"
+  # Fake gh
+  cat > "$TMP/fake_gh" <<'GH'
+#!/bin/sh
+case "$1 $2" in
+  "repo list")
+    cat "$FAKE_GH_REPOS" ;;
+  "pr list")
+    repo=$(echo "$@" | sed -n 's/.*-R \([^ ]*\).*/\1/p')
+    cat "$FAKE_GH_PRS_${repo//\//_}" 2>/dev/null || echo "[]" ;;
+  *)
+    cat "$FAKE_GH_MERGE_GATE" 2>/dev/null || echo "GREEN 2/2 skips 0" ;;
+esac
+GH
+  chmod +x "$TMP/fake_gh"
+  export GH="$TMP/fake_gh"
+  export FAKE_GH_REPOS="$TMP/repos.json"
+  export FAKE_GH_MERGE_GATE="$TMP/merge_gate.txt"
+}
+
+green_pr_sweep_teardown() {
+  unset GH FAKE_GH_REPOS FAKE_GH_MERGE_GATE
+}
+
+# Test: green PR sweep wakes for a PR open > 6 hours that merge_gate says GREEN
+green_pr_sweep_setup "$TMP" "$SCRIPT"
+now=$(date +%s)
+# Repo list
+echo '[{"nameWithOwner": "TurtleWolfe/Claude_Commandz", "isPrivate": false}]' > "$FAKE_GH_REPOS"
+# PR list: PR #123 open 7 hours, not draft
+created=$(date -d "-7 hours" -Is | sed 's/+00:00/Z/')
+echo '[{"number": 123, "title": "Add new feature", "createdAt": "'$created'", "isDraft": false}]' > "$FAKE_GH_PRS_TurtleWolfe_Claude_Commandz"
+# merge_gate verdict: GREEN
+echo 'GREEN 2/2 skips 0
+1:05 PM | TurtleWolfe/Claude_Commandz | Add new feature (#123) | abcdef12 | 2 of 2 checks pass | skips 0
+gh pr merge 123 -R TurtleWolfe/Claude_Commandz --squash --delete-branch' > "$FAKE_GH_MERGE_GATE"
+# Run the check
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out"
+if grep -q '^green-pr-sweep: TurtleWolfe/Claude_Commandz #123 has been GREEN for' "$TMP/gps-out"; then
+  echo "ok   green PR sweep wakes for a GREEN PR open > 6 hours"
+else
+  echo "FAIL green PR sweep: $(cat "$TMP/gps-out")"; failures=$((failures + 1))
+fi
+# Second run should not wake (mark file exists)
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out2"
+if ! grep -q '^green-pr-sweep:' "$TMP/gps-out2"; then
+  echo "ok   green PR sweep does not wake twice for the same PR within 6 hours"
+else
+  echo "FAIL green PR sweep woke twice: $(cat "$TMP/gps-out2")"; failures=$((failures + 1))
+fi
+
+# Test: green PR sweep does not wake for draft PR
+echo '[{"number": 124, "title": "Draft PR", "createdAt": "'$created'", "isDraft": true}]' > "$FAKE_GH_PRS_TurtleWolfe_Claude_Commandz"
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out3"
+if ! grep -q '^green-pr-sweep:' "$TMP/gps-out3"; then
+  echo "ok   green PR sweep ignores draft PRs"
+else
+  echo "FAIL green PR sweep woke for draft: $(cat "$TMP/gps-out3")"; failures=$((failures + 1))
+fi
+
+# Test: green PR sweep does not wake for PR open < 6 hours
+recent=$(date -d "-3 hours" -Is | sed 's/+00:00/Z/')
+echo '[{"number": 125, "title": "Recent PR", "createdAt": "'$recent'", "isDraft": false}]' > "$FAKE_GH_PRS_TurtleWolfe_Claude_Commandz"
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out4"
+if ! grep -q '^green-pr-sweep:' "$TMP/gps-out4"; then
+  echo "ok   green PR sweep ignores PRs open < 6 hours"
+else
+  echo "FAIL green PR sweep woke for recent PR: $(cat "$TMP/gps-out4")"; failures=$((failures + 1))
+fi
+
+# Test: green PR sweep does not wake for non-GREEN PR
+echo '[{"number": 126, "title": "Pending PR", "createdAt": "'$created'", "isDraft": false}]' > "$FAKE_GH_PRS_TurtleWolfe_Claude_Commandz"
+echo 'PENDING 1/2 skips 0; waiting on: shell' > "$FAKE_GH_MERGE_GATE"
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out5"
+if ! grep -q '^green-pr-sweep:' "$TMP/gps-out5"; then
+  echo "ok   green PR sweep ignores non-GREEN PRs"
+else
+  echo "FAIL green PR sweep woke for non-GREEN: $(cat "$TMP/gps-out5")"; failures=$((failures + 1))
+fi
+
+# Test: green PR sweep excludes Emily Hill orgs
+echo '[{"nameWithOwner": "TechJoySoftware/repo", "isPrivate": false}]' > "$FAKE_GH_REPOS"
+echo '[{"number": 127, "title": "Emily PR", "createdAt": "'$created'", "isDraft": false}]' > "$FAKE_GH_PRS_TechJoySoftware_repo"
+echo 'GREEN 2/2 skips 0' > "$FAKE_GH_MERGE_GATE"
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out6"
+if ! grep -q '^green-pr-sweep:' "$TMP/gps-out6"; then
+  echo "ok   green PR sweep excludes Emily Hill orgs"
+else
+  echo "FAIL green PR sweep woke for Emily Hill org: $(cat "$TMP/gps-out6")"; failures=$((failures + 1))
+fi
+
+# Test: green PR sweep excludes own-review repos
+echo '[{"nameWithOwner": "TurtleWolfe/own-review", "isPrivate": false}]' > "$FAKE_GH_REPOS"
+echo 'TurtleWolfe/own-review' > "$OWN_REVIEW_REPOS_FILE"
+echo '[{"number": 128, "title": "Own review PR", "createdAt": "'$created'", "isDraft": false}]' > "$FAKE_GH_PRS_TurtleWolfe_own-review"
+echo 'GREEN 2/2 skips 0' > "$FAKE_GH_MERGE_GATE"
+LANE_WATCH_GREEN_PR_SWEEP_SEC=0 check_green_pr_sweep > "$TMP/gps-out7"
+if ! grep -q '^green-pr-sweep:' "$TMP/gps-out7"; then
+  echo "ok   green PR sweep excludes own-review repos"
+else
+  echo "FAIL green PR sweep woke for own-review repo: $(cat "$TMP/gps-out7")"; failures=$((failures + 1))
+fi
+
+green_pr_sweep_teardown
+
 [ "$failures" = 0 ] || { echo "$failures failed"; exit 1; }
 echo "all lane_watch tests passed"

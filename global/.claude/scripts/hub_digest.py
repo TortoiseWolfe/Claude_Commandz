@@ -31,6 +31,7 @@ token- and reset-link-shaped text is scrubbed from every line before it is writt
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -54,6 +55,18 @@ import board_notes as _bn  # noqa: E402  (open GitHub board notes for this machi
 import blocked_lanes as _bl  # noqa: E402  (every lane whose report.md line 1 starts BLOCKED; reads them through lane_board_next.py)
 from openclaw_status_digest import clock12, parse_lane_status, parse_roadmap  # noqa: E402
 
+# Load merge_gate.py by path the way lane_merge.py does, to reuse its verdict logic
+import importlib.util
+def _load_merge_gate():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
+    spec = importlib.util.spec_from_file_location("merge_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["merge_gate"] = module
+    spec.loader.exec_module(module)
+    return module
+
+merge_gate = _load_merge_gate()
+
 CAP_DEFAULT = 10000  # 7100 until 11 Dec 2026: the held "Blocked lanes" section (every blocked lane, never cut short, about 3 KB) needed its room. The page must stay under 10 KB (PAGE_HARD_CAP is the check). Before that: 5800 until 29 Oct 2026: the page already sat at 5774,
                     # so the hub's own-spend line would have pushed the "Waiting on Jonathan" items off the end. 6000 until later that day,
                     # when the "Incoming mail" section (counts plus the unhandled person, job and client-alert rows) needed its room. 6700 until
@@ -63,6 +76,184 @@ BUDGET_TTL = 3600
 REPORT_WORD = {"yes": "written", "stale": "stale (new input or a job still running; not done)"}
 GIT_DATE = "format:%a %-I:%M %p"  # git log --date value: 12-hour clock
 HUB_REPO = "TortoiseWolfe/workspace"
+
+# ---------------------------------------------------------------------------------------------
+# Green PRs waiting for a merge
+# ---------------------------------------------------------------------------------------------
+# The repos we merge in: merge-repos.txt minus own-review-repos.txt (same as lane_merge.py)
+# Dr. Emily Hill's organizations are never listed.
+MERGE_REPOS_PATH = os.path.expanduser("~/.config/afa/merge-repos.txt")
+OWN_REVIEW_REPOS_PATH = os.path.expanduser("~/.config/afa/own-review-repos.txt")
+# Root-owned folder (issue 474) takes precedence when it exists
+_LOCKED_MERGE_DIR = "/usr/local/lib/afa-merge"
+if os.path.isdir(_LOCKED_MERGE_DIR):
+    MERGE_REPOS_PATH = _LOCKED_MERGE_DIR + "/merge-repos.txt"
+    OWN_REVIEW_REPOS_PATH = _LOCKED_MERGE_DIR + "/own-review-repos.txt"
+
+# Emily Hill's orgs - never merge in these
+EMILY_HILL_ORGS = frozenset({"techjoysoftware", "elev8tek", "joy-of-coding", "scoutjob", "peermentor"})
+
+# Cache for gh PR list calls (repo -> (timestamp, PR list))
+_GREEN_PR_CACHE = {}
+_GREEN_PR_CACHE_TTL = 300  # 5 minutes
+
+GREEN_PR_MIN_HOURS_OPEN = 2  # only list PRs open more than this many hours
+GREEN_PR_WAKE_HOURS = 6      # wake the hub when a PR has been GREEN this long
+
+
+def _read_repo_patterns(path):
+    """Read patterns from a repo list file (one per line, # comments, blank lines skipped)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+
+
+def _merge_repos():
+    """The list of repos we merge in: merge-repos.txt patterns minus own-review-repos.txt patterns.
+    Excludes Emily Hill's organizations. Returns a list of 'owner/repo' strings."""
+    own_patterns = _read_repo_patterns(OWN_REVIEW_REPOS_PATH)
+    merge_patterns = _read_repo_patterns(MERGE_REPOS_PATH)
+    if not merge_patterns:
+        return []
+    allowed = set()
+    for pat in merge_patterns:
+        # Expand OWNER/* patterns by listing repos (we'll filter by gh later)
+        # For now, keep the pattern; we'll match against gh's list
+        pass
+    # We'll do the actual gh listing in green_prs_section
+    return merge_patterns, own_patterns
+
+
+def _is_own_review(repo, own_patterns):
+    """True if repo matches any own-review pattern."""
+    low = repo.lower()
+    for pat in own_patterns:
+        if fnmatch.fnmatchcase(low, pat.lower()):
+            return True
+    return False
+
+
+def _is_emily_hill_org(repo):
+    """True if repo's owner is one of Emily Hill's organizations."""
+    owner = repo.split("/")[0].lower()
+    return owner in EMILY_HILL_ORGS
+
+
+def _fetch_open_prs(repo, gh="gh"):
+    """Fetch open, non-draft PRs for a repo. Returns list of PR dicts or None on failure."""
+    now = time.time()
+    if repo in _GREEN_PR_CACHE:
+        cached_time, cached_data = _GREEN_PR_CACHE[repo]
+        if now - cached_time < _GREEN_PR_CACHE_TTL:
+            return cached_data
+    try:
+        cmd = [gh, "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
+               "--json", "number,title,createdAt,isDraft,url,headRefOid,baseRefName"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return None
+        data = json.loads(r.stdout) if r.stdout.strip() else []
+        _GREEN_PR_CACHE[repo] = (now, data)
+        return data
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+
+
+def _pr_hours_open(created_at):
+    """Hours since PR was created."""
+    try:
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - created).total_seconds() / 3600
+    except (ValueError, AttributeError):
+        return 0
+
+
+def _check_pr_green(repo, number, gh="gh"):
+    """Run merge_gate.py's verdict on a PR. Returns (is_green, verdict_line, rollup_line, merge_cmd)."""
+    try:
+        gate_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
+        cmd = [sys.executable, gate_path, str(number), "-R", repo]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return False, "", "", ""
+        lines = r.stdout.strip().splitlines()
+        if not lines:
+            return False, "", "", ""
+        verdict = lines[0]
+        rollup = lines[1] if len(lines) > 1 else ""
+        merge_cmd = lines[2] if len(lines) > 2 and "gh pr merge" in lines[2] else ""
+        is_green = verdict.startswith("GREEN")
+        return is_green, verdict, rollup, merge_cmd
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "", "", ""
+
+
+def green_prs_section(now):
+    """Build the 'Green PRs waiting for a merge' section lines.
+    Returns a list of lines, or ['- none'] when there are none."""
+    merge_patterns, own_patterns = _merge_repos()
+    if not merge_patterns:
+        return ["- none"]
+
+    all_lines = []
+    # We need to find which repos match the patterns by listing repos we have access to
+    # For each pattern, we'll use gh to search for matching repos
+    # But that's expensive. Instead, let's use gh api to list repos the user can access
+    # and filter by the patterns.
+    try:
+        # Get all repos the authenticated user can access (up to a reasonable limit)
+        cmd = [os.environ.get("GH", "gh"), "repo", "list", "--limit", "200", "--json", "nameWithOwner,isPrivate"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return ["- none (gh repo list failed)"]
+        repos = json.loads(r.stdout) if r.stdout.strip() else []
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return ["- none (gh repo list failed)"]
+
+    # Filter repos by merge patterns and exclude own-review and Emily Hill orgs
+    candidate_repos = []
+    for repo_info in repos:
+        repo = repo_info["nameWithOwner"]
+        low = repo.lower()
+        # Check if it matches any merge pattern
+        matched = False
+        for pat in merge_patterns:
+            if fnmatch.fnmatchcase(low, pat.lower()):
+                matched = True
+                break
+        if not matched:
+            continue
+        if _is_own_review(repo, own_patterns):
+            continue
+        if _is_emily_hill_org(repo):
+            continue
+        candidate_repos.append(repo)
+
+    # For each candidate repo, fetch open PRs and check which are GREEN
+    for repo in sorted(candidate_repos):
+        prs = _fetch_open_prs(repo)
+        if not prs:
+            continue
+        for pr in prs:
+            if pr.get("isDraft"):
+                continue
+            hours = _pr_hours_open(pr.get("createdAt", ""))
+            if hours < GREEN_PR_MIN_HOURS_OPEN:
+                continue
+            number = pr.get("number")
+            title = pr.get("title", "")
+            is_green, verdict, rollup, merge_cmd = _check_pr_green(repo, number)
+            if is_green:
+                # Format: repo | #number | title | Nh open | merge command
+                hrs = f"{hours:.1f}h" if hours < 24 else f"{hours/24:.1f}d"
+                line = f"- {repo} | #{number} | {one_line(title, 60)} | {hrs} open | {merge_cmd}"
+                all_lines.append(scrub(line))
+
+    return all_lines if all_lines else ["- none"]
+
 
 # ---------------------------------------------------------------------------------------------
 # Scrubbing: nothing key-, token- or reset-link-shaped goes onto the page
@@ -1833,7 +2024,7 @@ BLOCKED_TITLE = "Blocked lanes (report line 1 starts BLOCKED, window or none; ev
 
 def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log, tidy_text, budget, now,
                    report_hours=24, open_questions_text="", open_questions_error=None, spend=None, internship=None, hours=None,
-                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None):
+                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None, green_prs=None):
     sections = []
 
     if deadlines is not None:   # the first section on the page: a date must never sit under anything else (30 Nov 2026, Hack4Hack)
@@ -1841,6 +2032,10 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 
     if blocked is not None:   # right after the dates: a blocked lane has no window, so no other section lists it (11 Dec 2026, "piling up 23 as blocked")
         sections.append((BLOCKED_TITLE, [scrub(l) for l in blocked]))
+
+    # Green PRs waiting for a merge (after blocked lanes, before questions)
+    if green_prs is not None:
+        sections.append(("Green PRs waiting for a merge (open >2 h, all checks pass, 0 skips; merge_gate.py verdict)", green_prs))
 
     if open_questions_error:
         sections.append(("Open receptionist questions (unavailable)", [f"- {one_line(open_questions_error, 240)}"]))
@@ -2210,13 +2405,17 @@ def main(argv=None):
     blocked = None
     if not a.roadmap_file or a.lanes_dir != str(HOME / ".claude/state/lanes"):   # a test run with a fixture roadmap and no lanes folder of its own skips the live walk
         blocked = _bl.blocked_section(a.lanes_dir, now.timestamp())
+    green_prs = None
+    if not a.roadmap_file:
+        green_prs = green_prs_section(now)
     secs = build_sections(deadlines=deadlines, blocked=blocked, roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
                           git_log=git_log, tidy_text=tidy, budget=budget, now=now, report_hours=a.report_hours,
                           open_questions_text=open_questions_text, open_questions_error=open_questions_error, spend=spend, internship=internship, hours=hours, mail=mail, machine=machine, unanswered=unanswered,
                           drafts=None if a.roadmap_file else drafts_lines(now=now),
                           board=None if a.roadmap_file else board_notes_line(machine),
                           coop_cards=coop_cards, machines=machine_lines(now) + [l for l in [tower_alarm_line(inbox, now) if this_machine() in ("NX-01", "unknown") else None] if l],
-                          rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)])
+                          rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)],
+                          green_prs=green_prs)
     page = render(secs, now, machine, a.cap)
     # Only the default-cap build, the one that writes the live page, is checked and can file an alert. A run with any other cap, raised or
     # lowered, is a one-off look (the hub reading lines the live page cuts) and prints its page. 23 Nov: a raised cap filed a false size

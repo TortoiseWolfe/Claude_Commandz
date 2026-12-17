@@ -2530,5 +2530,127 @@ class TidyCacheTests(unittest.TestCase):
             self.assertEqual([p.name for p in self.d.iterdir() if ".tmp." in p.name], [])
 
 
+class GreenPRsSectionTests(unittest.TestCase):
+    """Tests for the green_prs_section function: uses fake gh and merge_gate.py output."""
+
+    def setUp(self):
+        self.d = Path(fresh_dir(self))
+        self.now = datetime(2026, 12, 17, 14, 0)
+        # Fake gh that returns a list of repos, then PRs, then merge_gate verdicts
+        self.gh = self.d / "gh"
+        self.gh.write_text("""#!/bin/sh
+# Arg patterns:
+# 1. "repo list" -> list repos
+# 2. "pr list -R <repo>" -> list PRs for repo
+# 3. anything else -> merge_gate verdict
+case "$1 $2" in
+  "repo list")
+    cat "$FAKE_GH_REPOS" ;;
+  "pr list")
+    # $4 is -R, $5 is repo
+    cat "$FAKE_GH_PRS_$5" 2>/dev/null || echo "[]" ;;
+  *)
+    # merge_gate.py call
+    cat "$FAKE_GH_MERGE_GATE" 2>/dev/null || echo "GREEN 2/2 skips 0" ;;
+esac
+""")
+        self.gh.chmod(self.gh.stat().st_mode | 0o100)
+        self.repos_file = self.d / "repos.json"
+        self.prs_base = self.d / "prs_"
+        self.merge_gate_file = self.d / "merge_gate.txt"
+        os.environ["GH"] = str(self.gh)
+        os.environ["FAKE_GH_REPOS"] = str(self.repos_file)
+        os.environ["FAKE_GH_MERGE_GATE"] = str(self.merge_gate_file)
+
+    def tearDown(self):
+        for k in ("GH", "FAKE_GH_REPOS", "FAKE_GH_MERGE_GATE"):
+            os.environ.pop(k, None)
+        # Clean up PR files
+        for f in self.d.glob("prs_*"):
+            f.unlink(missing_ok=True)
+
+    def _write_repos(self, repos):
+        self.repos_file.write_text(json.dumps(repos))
+
+    def _write_prs(self, repo, prs):
+        safe = repo.replace("/", "_")
+        (self.d / f"prs_{safe}").write_text(json.dumps(prs))
+
+    def _write_merge_gate(self, text):
+        self.merge_gate_file.write_text(text)
+
+    def test_green_prs_section_lists_green_prs_over_two_hours(self):
+        # Repo matches merge pattern, not own-review, not Emily Hill
+        self._write_repos([{"nameWithOwner": "TurtleWolfe/Claude_Commandz", "isPrivate": False}])
+        # PR open 3 hours, not draft
+        created = (self.now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+        self._write_prs("TurtleWolfe/Claude_Commandz", [
+            {"number": 123, "title": "Add new feature", "createdAt": created, "isDraft": False}
+        ])
+        self._write_merge_gate("GREEN 2/2 skips 0\n1:05 PM | TurtleWolfe/Claude_Commandz | Add new feature (#123) | abcdef12 | 2 of 2 checks pass | skips 0\ngh pr merge 123 -R TurtleWolfe/Claude_Commandz --squash --delete-branch")
+        lines = hd.green_prs_section(self.now)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("TurtleWolfe/Claude_Commandz", lines[0])
+        self.assertIn("#123", lines[0])
+        self.assertIn("Add new feature", lines[0])
+        self.assertIn("gh pr merge", lines[0])
+
+    def test_green_prs_section_excludes_draft_prs(self):
+        self._write_repos([{"nameWithOwner": "TurtleWolfe/Claude_Commandz", "isPrivate": False}])
+        created = (self.now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+        self._write_prs("TurtleWolfe/Claude_Commandz", [
+            {"number": 123, "title": "Draft PR", "createdAt": created, "isDraft": True}
+        ])
+        self._write_merge_gate("GREEN 2/2 skips 0\n...\ngh pr merge 123 -R TurtleWolfe/Claude_Commandz --squash --delete-branch")
+        lines = hd.green_prs_section(self.now)
+        self.assertEqual(lines, ["- none"])
+
+    def test_green_prs_section_excludes_prs_under_two_hours(self):
+        self._write_repos([{"nameWithOwner": "TurtleWolfe/Claude_Commandz", "isPrivate": False}])
+        created = (self.now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        self._write_prs("TurtleWolfe/Claude_Commandz", [
+            {"number": 123, "title": "Too new PR", "createdAt": created, "isDraft": False}
+        ])
+        self._write_merge_gate("GREEN 2/2 skips 0\n...\ngh pr merge 123 -R TurtleWolfe/Claude_Commandz --squash --delete-branch")
+        lines = hd.green_prs_section(self.now)
+        self.assertEqual(lines, ["- none"])
+
+    def test_green_prs_section_excludes_non_green_prs(self):
+        self._write_repos([{"nameWithOwner": "TurtleWolfe/Claude_Commandz", "isPrivate": False}])
+        created = (self.now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+        self._write_prs("TurtleWolfe/Claude_Commandz", [
+            {"number": 123, "title": "Pending PR", "createdAt": created, "isDraft": False}
+        ])
+        self._write_merge_gate("PENDING 1/2 skips 0; waiting on: shell\n...\n")
+        lines = hd.green_prs_section(self.now)
+        self.assertEqual(lines, ["- none"])
+
+    def test_green_prs_section_excludes_emily_hill_orgs(self):
+        self._write_repos([{"nameWithOwner": "TechJoySoftware/some-repo", "isPrivate": False}])
+        created = (self.now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+        self._write_prs("TechJoySoftware/some-repo", [
+            {"number": 123, "title": "Emily Hill PR", "createdAt": created, "isDraft": False}
+        ])
+        self._write_merge_gate("GREEN 2/2 skips 0\n...\ngh pr merge 123 -R TechJoySoftware/some-repo --squash --delete-branch")
+        lines = hd.green_prs_section(self.now)
+        self.assertEqual(lines, ["- none"])
+
+    def test_green_prs_section_excludes_own_review_repos(self):
+        self._write_repos([{"nameWithOwner": "TurtleWolfe/own-review-repo", "isPrivate": False}])
+        created = (self.now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+        self._write_prs("TurtleWolfe/own-review-repo", [
+            {"number": 123, "title": "Own review PR", "createdAt": created, "isDraft": False}
+        ])
+        self._write_merge_gate("GREEN 2/2 skips 0\n...\ngh pr merge 123 -R TurtleWolfe/own-review-repo --squash --delete-branch")
+        # Need to set up own-review list
+        hd.OWN_REVIEW_REPOS_PATH = str(self.d / "own-review.txt")
+        (self.d / "own-review.txt").write_text("TurtleWolfe/own-review-repo\n")
+        try:
+            lines = hd.green_prs_section(self.now)
+            self.assertEqual(lines, ["- none"])
+        finally:
+            hd.OWN_REVIEW_REPOS_PATH = os.path.expanduser("~/.config/afa/own-review-repos.txt")
+
+
 if __name__ == "__main__":
     unittest.main()
