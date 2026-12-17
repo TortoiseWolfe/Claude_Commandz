@@ -1700,19 +1700,26 @@ export function explain(hold: Hold): { what: string; why: string } {
 export type LaneEnv = { home: string; hand?: string; tmpdir?: string }
 
 // A lane (AFA_LANE=1) is not asked "Run it?" about a hold whose fix can be named: the refusal says the fix and the lane runs the
-// corrected command. A hold with no fix here keeps the dialog. Only a relative path in an rm and a docker run without limits have one.
+// corrected command. A hold with no fix here keeps the dialog. Three holds have one: a relative path in an rm, a scratch folder cleared through a
+// variable, and a docker run without limits.
 export function laneFix(hold: Hold): string | undefined {
   if (hold.kind === 'docker run without limits') return `Fix: ${UNLIMITED_FIX}. Then run it again.`
   // A PowerShell or cmd delete is not an rm: its segment is the whole shell line, so "run it as rm -rf" would be wrong. No fix is named; the hub is asked.
   if (hold.windows) return undefined
   // A scratch folder cleared through a variable (`rm -rf $S/build`): the variable may be empty, so the hold stays, and the way out is not to delete at all.
-  if (hold.kind === 'rm -rf' && !hold.container && targetsOf(hold.segment).map(unquote).some(x => x.startsWith('$'))) {
-    return 'Fix: a path that goes through a variable can collapse to nothing, so it is held. Do not clear a scratch folder to reuse it: make a fresh one each time with `mktemp -d` (nothing to delete) and never clear and reuse one. A folder that must go is deleted by its full absolute path, written out in full (it must be inside your own hand-off folder, a worktree or your scratchpad). Then run it again.'
+  // Only a plain variable the lane set itself ($S, ${SCRATCH}) gets this: $HOME and $PWD are always set, and a $(...) or backtick path is a command's output, so the advice would be wrong for them.
+  // They, like before, have no named fix here and keep the dialog.
+  if (hold.kind !== 'rm -rf' || hold.container) return undefined
+  const targets = targetsOf(hold.segment).map(unquote)
+  const fixes: string[] = []
+  if (targets.some(x => /^\$(?:\{(?!(?:HOME|PWD)[}:#%/])[A-Za-z_]\w*|(?!(?:HOME|PWD)(?!\w))[A-Za-z_])/.test(x))) {
+    fixes.push('a path that goes through a variable can collapse to nothing, so it is held. Do not clear a scratch folder to reuse it: make a fresh one each time with `mktemp -d` (nothing to delete) and never clear and reuse one. A folder that must go is deleted by its full absolute path, written out in full (it must be inside your own hand-off folder, a worktree or your scratchpad).')
   }
-  if (hold.kind === 'rm -rf' && !hold.container && targetsOf(hold.segment).map(unquote).some(x => x !== '' && !/^[/~$]/.test(x))) {
-    return 'Fix: use the full absolute path, written out in full (for "cd /a/b && rm -rf c" write "rm -rf /a/b/c"): a relative name depends on the folder the shell is in, which the guard cannot confirm. Then run it again.'
+  if (targets.some(x => x !== '' && !/^[/~$`]/.test(x))) {  // a backtick path is a command's output, not a relative name
+    fixes.push('use the full absolute path, written out in full (for "cd /a/b && rm -rf c" write "rm -rf /a/b/c"): a relative name depends on the folder the shell is in, which the guard cannot confirm.')
   }
-  return undefined
+  // A command that has both (`rm -rf build $S/x`) gets both fixes in one refusal, so the lane does not need two reruns.
+  return fixes.length ? `Fix: ${fixes.join(' Also: ')} Then run it again.` : undefined
 }
 
 // A lane nobody watches (AFA_LANE_UNATTENDED=1, set by lane.sh) may delete only inside: its own hand-off

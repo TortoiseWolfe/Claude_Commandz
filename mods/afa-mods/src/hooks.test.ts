@@ -850,6 +850,20 @@ describe('blast radius, lane denies what it can name the fix for', () => {
       expect(seen.log).toContain('denied (fix named) | rm -rf')
     })
   }
+  // Hub review of 415: $HOME is always set and $(...) is a command's output, so the "variable can collapse, use mktemp" advice is wrong for them: no fix is named, the dialog stays.
+  for (const command of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf $PWD/x']) {
+    test(`rm through $HOME or a command's output gets no mktemp advice (${command})`, async ($, on) => {
+      const { seen, r } = await go($, on, command, { AFA_LANE: '1' })
+      expect(seen.asked).toContain('Blast Radius stopped a command')
+      expect(r.deny ?? '').not.toContain('mktemp')
+    })
+  }
+  test('rm of a relative path and a scratch variable together names both fixes in one refusal', async ($, on) => {
+    const { seen, r } = await go($, on, 'rm -rf build $S/x', { AFA_LANE: '1' })
+    expect(seen.asked).toBe('')
+    expect(r.deny).toContain('mktemp -d')
+    expect(r.deny).toContain('use the full absolute path')
+  })
   test('rm of a scratch folder through a variable: the hub still gets the dialog', async ($, on) => {
     const { seen, r } = await go($, on, 'rm -rf $S/gl')
     expect(seen.asked).toContain('Blast Radius stopped a command')
