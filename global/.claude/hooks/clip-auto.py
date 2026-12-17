@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -64,9 +65,14 @@ def secret_guard():
 
 def looks_secret(text):
     """True when text holds a token, key, password assignment, credential path or a real value from the env files.
-    Fails closed: if the guard's matchers cannot be loaded or raise, the text counts as secret and nothing is copied."""
+    Fails closed: if the guard's matchers or the env-file scanner cannot be loaded, or raise, the text counts as secret and nothing is copied."""
     guard = secret_guard()
     if guard is None:
+        return True
+    # secret-guard.py quietly returns no env-file values when known_secrets_scan.py is missing (the folder it looks in is
+    # ../scripts beside the hooks folder); a copy that cannot check the real values counts as failed, so nothing is copied.
+    scanner = Path(guard.__file__).resolve().parent.parent / "scripts" / "known_secrets_scan.py"
+    if not scanner.is_file():
         return True
     try:
         if guard.find_secret(text) or guard.sensitive_in(text):
@@ -136,6 +142,25 @@ def log(home, line):
         pass
 
 
+def run_helper(args):
+    """Run the copy helper in its own process group and return (exit code, stdout). On the timeout the whole group is killed: a leftover
+    child (a `tr` in a pipeline, say) that kept the output pipes open would otherwise hold this hook until the Stop limit."""
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, _err = proc.communicate(timeout=CLIP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the group id is the helper's pid: start_new_session made it the leader
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)  # collect the dead helper; the pipes are closed now that the whole group is gone
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return proc.returncode, out
+
+
 def main():
     home = Path.home()
     try:
@@ -153,15 +178,15 @@ def main():
             return 0
         script = home / ".claude" / "scripts" / "clip_put.sh"
         try:
-            done = subprocess.run(["bash", str(script), command], capture_output=True, text=True, timeout=CLIP_TIMEOUT)
+            returncode, stdout = run_helper(["bash", str(script), command])
         except (OSError, subprocess.TimeoutExpired) as err:
             log(home, "CLIPBOARD FAILED %s" % type(err).__name__)
             return 0
-        out = done.stdout.strip().split("\n")[0] if done.stdout.strip() else ""
-        if done.returncode == 0 and out.startswith("CLIPBOARD OK"):
+        out = stdout.strip().split("\n")[0] if stdout.strip() else ""
+        if returncode == 0 and out.startswith("CLIPBOARD OK"):
             log(home, out)
         else:
-            log(home, "CLIPBOARD FAILED exit %d" % done.returncode)
+            log(home, "CLIPBOARD FAILED exit %d" % returncode)
     except Exception as err:  # a hook that fails must never stop the turn
         log(home, "CLIPBOARD FAILED %s" % type(err).__name__)
     return 0
