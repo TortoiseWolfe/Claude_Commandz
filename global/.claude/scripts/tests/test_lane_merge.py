@@ -42,6 +42,17 @@ elif args[:2] == ["pr", "diff"]:
         if sc.get("diff_fail"):
             sys.stderr.write("no diff\\n"); sys.exit(1)
         print(sc["diff"])
+elif args[:1] == ["api"] and any(a.startswith("repos/") and "/commits/" in a for a in args[1:3]):
+    # the base branch's tip: "<sha> <committer date>"
+    if sc.get("base_fail"):
+        sys.stderr.write("HTTP 502\\n"); sys.exit(1)
+    print(sc.get("base_tip", "b" * 40 + " 2026-11-11T09:00:00Z"))
+elif args[:1] == ["api"] and any(a.startswith("repos/") and "/pulls/" in a and a.endswith("/files") for a in args[1:4]):
+    print("\\n".join(sc.get("pr_files", [])))
+elif args[:1] == ["api"] and any(a.startswith("repos/") and "/compare/" in a for a in args[1:3]):
+    if sc.get("compare") is None:
+        sys.stderr.write("HTTP 404\\n"); sys.exit(1)
+    print("\\n".join(sc["compare"]))
 elif args[:1] == ["api"] and "/contents/" in args[-1]:
     wf = sc.get("workflows")
     if wf is None:
@@ -90,7 +101,7 @@ DIFF_OK = "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app
 
 
 def job(name, n, conclusion="SUCCESS"):
-    return {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion,
+    return {"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion, "startedAt": "2026-11-11T10:00:00Z",
             "detailsUrl": "https://github.com/%s/actions/runs/9/job/%d" % (REPO, n)}
 
 
@@ -188,13 +199,13 @@ class CleanMerge(Base):
         self.refused(r, "draft")
 
     def test_checks_that_are_not_actions_jobs_are_listed_as_not_readable(self):
-        status = {"__typename": "StatusContext", "context": "ci/old", "state": "SUCCESS"}
+        status = {"__typename": "StatusContext", "context": "ci/old", "state": "SUCCESS", "startedAt": "2026-11-11T10:00:00Z"}
         r = self.go(scenario(pr=pr_json([job("pytest", 101), status])), "--check")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("not readable: ci/old", r.stdout)
 
     def test_only_unreadable_checks_means_no_proof_and_a_refusal(self):
-        status = {"__typename": "StatusContext", "context": "ci/old", "state": "SUCCESS"}
+        status = {"__typename": "StatusContext", "context": "ci/old", "state": "SUCCESS", "startedAt": "2026-11-11T10:00:00Z"}
         r = self.go(scenario(pr=pr_json([status])))
         self.refused(r, "could not find a test summary")
 
@@ -695,14 +706,14 @@ class LogSkips(Base):
 
     def test_logs_are_fetched_with_the_api_path_for_the_job(self):
         self.go(None, "--check")
-        apis = [c for c in self.calls_made() if c[0] == "api"]
+        apis = [c for c in self.calls_made() if c[0] == "api" and "/actions/jobs/" in c[-1]]
         self.assertEqual(apis, [["api", "--allow-escape-sequences", "repos/%s/actions/jobs/101/logs" % REPO],
                                 ["api", "--allow-escape-sequences", "repos/%s/actions/jobs/102/logs" % REPO]])
 
     def test_an_older_gh_without_the_colour_code_flag_is_asked_again_without_it(self):
         r = self.go(scenario(old_gh=True), "--check")
         self.assertEqual(r.returncode, 0, r.stdout)
-        apis = [c for c in self.calls_made() if c[0] == "api"]
+        apis = [c for c in self.calls_made() if c[0] == "api" and "/actions/jobs/" in c[-1]]
         self.assertEqual(apis[:2], [["api", "--allow-escape-sequences", "repos/%s/actions/jobs/101/logs" % REPO],
                                     ["api", "repos/%s/actions/jobs/101/logs" % REPO]])
 
@@ -793,6 +804,63 @@ class Diff(Base):
         self.refused(self.go(scenario(diff_fail=True)), "could not read the patch")
         self.setUp()
         self.refused(self.go(scenario(diff="")), "could not read the patch")
+
+
+TIP = "c" * 40
+AFTER = TIP + " 2026-11-11T11:00:00Z"        # the base moved after the checks started (10:00)
+BEFORE = TIP + " 2026-11-11T09:00:00Z"       # the base has not moved since
+
+
+def compare(*paths):
+    """What the compare call prints: commits ahead, commit count, file count, then one C line per commit and one F line per file."""
+    return ["1", "1", str(len(paths)), "C " + "d" * 40 + " Invented base change"] + ["F " + p for p in paths]
+
+
+class StaleBase(Base):
+    """Job 317: a head whose checks started before the base branch moved is refused, by the same rule merge_gate.py uses."""
+
+    def test_checks_that_ran_before_the_base_changed_a_file_this_pull_request_changes_are_refused(self):
+        # the case of a pull request that merge_gate called STALE while this lock said it would merge
+        sc = scenario(base_tip=AFTER, pr_files=["src/app.py", "tests/test_app.py"], compare=compare("src/app.py"))
+        for extra in ((), ("--check",)):
+            with self.subTest(extra=extra):
+                self.refused(self.go(sc, *extra), "STALE", "checks started 2026-11-11T10:00:00Z", "src/app.py", "a file this pull request changes")
+
+    def test_a_base_change_to_a_test_the_pull_request_runs_is_refused(self):
+        sc = scenario(base_tip=AFTER, pr_files=["src/app.py"], compare=compare("tests/test_app.py"))
+        self.refused(self.go(sc), "STALE", "tests/test_app.py", "a test this pull request runs")
+
+    def test_a_base_change_to_the_test_harness_is_refused(self):
+        self.refused(self.go(scenario(base_tip=AFTER, pr_files=["src/app.py"], compare=compare("conftest.py"))), "STALE", "CI or test-harness files")
+
+    def test_a_base_change_that_touches_nothing_the_pull_request_depends_on_still_merges(self):
+        r = self.go(scenario(base_tip=AFTER, pr_files=["src/app.py"], compare=compare("docs/readme.md")))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_a_base_that_has_not_moved_since_the_checks_started_merges(self):
+        r = self.go(scenario(base_tip=BEFORE))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_what_cannot_be_told_stays_stale(self):
+        for name, sc in (("no compare", scenario(base_tip=AFTER, pr_files=["src/app.py"])),
+                         ("no file list", scenario(base_tip=AFTER, compare=compare("docs/readme.md"))),
+                         ("no start time", scenario(pr=pr_json(rollup=[{k: v for k, v in job("pytest", 101).items() if k != "startedAt"},
+                                                                                    {k: v for k, v in job("shell", 102).items() if k != "startedAt"}])))):
+            with self.subTest(name):
+                self.refused(self.go(sc), "STALE")
+
+    def test_an_unreadable_base_branch_refuses(self):
+        self.refused(self.go(scenario(base_fail=True)), "base branch")
+
+    def test_the_gh_named_in_the_environment_is_not_used_for_the_stale_check(self):
+        # merge_gate.py reads GH from the environment; the lock must not: a fake gh that says the base never moved would let a stale head through
+        fake = self.d / "other-gh"
+        fake.write_text("#!%s\nimport sys\nprint('%s 2026-11-11T09:00:00Z' if 'commits' in ' '.join(sys.argv) else '')\n" % (sys.executable, TIP))
+        fake.chmod(0o755)
+        sc = scenario(base_tip=AFTER, pr_files=["src/app.py"], compare=compare("src/app.py"))
+        self.refused(self.go(sc, env={"GH": str(fake)}), "STALE")
 
 
 class HeadMoved(Base):
