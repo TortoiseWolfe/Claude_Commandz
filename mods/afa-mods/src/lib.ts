@@ -332,27 +332,30 @@ const quotedPieces = (seg: string): string[] => Array.from(seg.matchAll(QUOTED),
 // find without an action that runs or changes something, git and gh with a read-only subcommand (gh api only as a plain GET). Anything else,
 // and any segment of a pipeline or a `;` list that runs a deploy script, is still judged on its words (the caller splits those into segments first).
 const FIND_ACTIONS = /^-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/
-const GIT_READ = new Set(['log', 'grep', 'show', 'diff', 'status', 'ls-files', 'ls-tree', 'blame', 'shortlog', 'rev-parse', 'rev-list', 'describe', 'cat-file', 'whence', 'reflog', 'branch', 'tag', 'remote', 'config'])
-const GH_READ_ACTIONS = new Set(['list', 'view', 'diff', 'checks', 'status', 'download'])
-const GH_READ_GROUPS = new Set(['issue', 'pr', 'run', 'release', 'repo', 'gist', 'label', 'workflow', 'project', 'cache', 'secret', 'variable', 'ruleset'])
-const GH_WRITE_FLAGS = /^(?:-X|--method(?:=.*)?|-f|-F|--field(?:=.*)?|--raw-field(?:=.*)?|--input(?:=.*)?|-f\S+|-F\S+)$/
+const GIT_READ = new Set(['log', 'grep', 'show', 'diff', 'status', 'ls-files', 'ls-tree', 'blame', 'shortlog', 'rev-parse', 'rev-list', 'describe', 'cat-file', 'reflog'])
+// options that make a read-only git subcommand start another program (a pager, an external diff, a remote helper)
+const GIT_RUNS_PROGRAM = /^(?:-O.*|--open-files-in-pager.*|--ext-diff|--textconv|--exec.*|--upload-pack.*|--receive-pack.*|--output.*|--config-env.*|-c.*)$/
+const GH_READ_ACTIONS = new Set(['list', 'view', 'diff', 'checks', 'status'])
+const GH_READ_GROUPS = new Set(['issue', 'pr', 'run', 'release', 'repo', 'gist', 'label', 'workflow', 'project', 'cache', 'variable'])
+// gh api is a GET unless a method, a field, an input file or a method-override header is given; any short flag cluster holding X, f or F counts
+const GH_WRITE_FLAGS = /^(?:-[A-Za-z]*[XfF].*|--method(?:=.*)?|--field(?:=.*)?|--raw-field(?:=.*)?|--input(?:=.*)?)$/
 function isReadOnlySearch(word: string, seg: string): boolean {
-  const t = strip(seg).split(/\s+/).slice(1)
-  if (word === 'find') return !t.some(x => FIND_ACTIONS.test(x.replace(/["'\\]/g, '')))
-  const plain = t.map(x => x.replace(/["'\\]/g, ''))
+  const body = strip(seg).split(/\s+/).slice(1).join(' ')
+  // a variable, a substitution or a backslash can hide what the shell really runs: judge such a command on its words as before
+  if (/[$`\\]/.test(body)) return false
+  const plain = body.split(/\s+/).filter(Boolean).map(x => x.replace(/["']/g, ''))
+  if (word === 'find') return !plain.some(x => FIND_ACTIONS.test(x))
   if (word === 'git') {
-    // global options before the subcommand: -C <dir>, -c <k=v>, --git-dir=..., --no-pager and the like
+    // the only global option read here is -C <folder>: -c sets any config (a pager, an external diff), so it keeps the old reading
     let i = 0
-    while (i < plain.length && plain[i]!.startsWith('-')) i += plain[i] === '-C' || plain[i] === '-c' ? 2 : 1
+    while (plain[i] === '-C') i += 2
     const sub = plain[i] ?? ''
-    // branch, tag, remote and config also create or delete: only their listing form is read-only
-    if (['branch', 'tag', 'remote', 'config'].includes(sub)) return plain.slice(i + 1).every(x => /^(?:-[avlr]+|--list|--show-current|--get|--get-all|--get-regexp|-l)$/.test(x))
-    return GIT_READ.has(sub)
+    return GIT_READ.has(sub) && !plain.slice(i + 1).some(x => GIT_RUNS_PROGRAM.test(x))
   }
   if (word === 'gh') {
-    const [group = '', action = ''] = plain.filter(x => !x.startsWith('-'))
+    const [group = '', action = ''] = plain
     if (group === 'search') return true
-    if (group === 'api') return !plain.some(x => GH_WRITE_FLAGS.test(x))
+    if (group === 'api') return !plain.some(x => GH_WRITE_FLAGS.test(x) || /override/i.test(x))
     return GH_READ_GROUPS.has(group) && GH_READ_ACTIONS.has(action)
   }
   return false
