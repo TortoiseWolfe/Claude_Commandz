@@ -276,8 +276,17 @@ MATCHER_LONGS = {"--regexp", "--ignore-case", "--no-ignore-case", "--line-number
 MATCHER_SHORTS = "eEFPwxsqoaIinvcLlHhrRmABCgtS0123456789"  # the digits are the short form of the context lines (-3)
 
 
+# A command that defines a function (`grep() { eval "$1"; }`) or an alias can make the word grep, rg or echo run anything, so nothing in it is blanked.
+REDEFINES = re.compile(r"(?:^|[\s;&|(){])(?:function\s+\S|[\w.:-]+\s*\(\s*\)|alias(?=\s))")
+
+
 def matcher_segment_ok(seg):
-    """True when seg (one command segment, quotes intact) is a search whose every dash word is on the allowlist above."""
+    """True when seg (one command segment, quotes intact) is a search whose every dash word is on the allowlist above, and which holds no `$` or backtick
+    outside single quotes (a variable could hold an option: `l=--pre=sh; rg $l x`)."""
+    if re.search(r"[$`]", re.sub(r"'[^']*'", "", seg)) or "\\" in seg:
+        return False  # a backslash can hide a quote from our pairing and not from the shell's
+    if re.search(r"['\"]", QUOTED.sub("", seg)):
+        return False  # a quote mark our pairing did not take as a string: the shell may pair it another way
     try:
         words = shlex.split(seg, posix=True)
     except ValueError:
@@ -298,7 +307,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if RUNNER.search(plain):
+    if RUNNER.search(plain) or REDEFINES.search(plain):
         return masked
 
     def keep_or_blank(m):
