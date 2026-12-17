@@ -275,6 +275,53 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
+    def test_a_message_behind_an_option_that_opens_the_editor_is_still_read_as_one_issue_420(self):
+        self.set_pr()  # sound, no yes: the merge shows only when the text is read, not blanked or cut
+        text = "gh pr merge 7 -R %s" % STAGE
+        cmds = []
+        # every shape, as an inline message and as a heredoc, with the option before the message, after it, and after the heredoc marker
+        for pre, opt in (("", "-e"), ("", "--edit"), ("", "-t made-up.txt"), ("", "--template made-up.txt"), ("", "-ae"), ("", "--templ made-up.txt"),
+                         ("GIT_EDITOR=made-up-editor ", ""), ("EDITOR=made-up-editor ", "")):
+            cmds += ["%sgit commit %s -m '%s'" % (pre, opt, text), "%sgit commit -m '%s' %s" % (pre, text, opt),
+                     "%sgit commit %s -F - <<'EOF'\n%s\nEOF" % (pre, opt, text), "%sgit commit -F - <<'EOF' %s\n%s\nEOF" % (pre, opt, text)]
+        for opt in ("--web", "-w"):
+            cmds += ["gh issue create %s --body '%s'" % (opt, text), "gh issue create --body '%s' %s" % (text, opt),
+                     "gh issue create %s -F - <<'EOF'\n%s\nEOF" % (opt, text), "gh issue create -F - <<'EOF' %s\n%s\nEOF" % (opt, text)]
+        cmds += [
+            # an option behind the message through a redirect, a continuation line, a variable or a glob, and a subshell or git -C around it
+            "git commit -m '%s' 2>&1 -e" % text, "git commit -m '%s' \\\n-e" % text, "git commit -m '%s' $made_up_opts" % text,
+            "git commit -m '%s' --ed*" % text, "git commit -m '%s' {-e,}" % text, "(git commit -m '%s' -e)" % text,
+            "git -C /made-up/dir commit -m '%s' -e" % text, "git -C /made-up/dir commit -F - <<'EOF' -e\n%s\nEOF" % text,
+            "git -c core.editor=made-up-editor commit -m '%s'" % text, "git -C \"$made_up_dir\" commit -m '%s'" % text,
+            # a -- right after an option is that option's value, not the end of the options; an option after a message substitution
+            "git commit -m -- -e -m '%s'" % text, "git commit -m >/dev/null -- -e -m '%s'" % text, "git commit -m '%s' 2>&1 -- -e" % text,
+            # the >| redirect is not a pipe; a quoted variable value with a space before git is still a variable
+            "git commit -m '%s' >|/dev/null -e" % text, "git commit -m '%s' 2>|/dev/null --edit" % text,
+            "GIT_EDITOR='bash -e' git commit -e -F - <<'EOF'\n%s\nEOF" % text, "GIT_EDITOR='made up editor' git commit -F - <<'EOF'\n%s\nEOF" % text,
+            "GIT_EDITOR='made up editor' git commit -m '%s'" % text, "git -C ~/made-up/dir commit -e -m '%s'" % text,
+            "git commit -m '%s' ~/made-up/file.txt" % text,
+            "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" -e" % text]
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+        note = "only mentions gh pr merge 7 -R %s" % STAGE
+        for cmd in ("git commit -m '%s'" % note, "git commit -a -m '%s'" % note, "git commit -s -m '%s'" % note, "git commit -m '%s' -s" % note,
+                    "git commit -m '%s' 2>&1" % note, "git commit -m '%s' && git status" % note,
+                    "git -C /made-up/dir commit -m '%s'" % note, "git -C made-up-dir commit -s -m '%s'" % note, "(git commit -m '%s')" % note,
+                    "GIT_AUTHOR_NAME=made-up git commit -m '%s'" % note,
+                    # gh's --comment (close, review) and the review flags, and a bare -- before paths
+                    "gh issue close 3 -R made-up/repo --comment '%s'" % note, "gh pr close 7 -R made-up/repo --comment '%s'" % note,
+                    "gh pr review 7 -R made-up/repo --comment --body '%s'" % note, "gh pr review 7 -R made-up/repo --approve --body '%s'" % note,
+                    "gh pr review 7 -R made-up/repo --request-changes --body '%s'" % note,
+                    "git commit -m '%s' -- file.txt" % note, "git commit -s -m '%s' -- made-up/a.txt made-up/b.txt" % note,
+                    "git commit -F - <<'EOF'\n%s\nEOF" % note, "git -C /made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
+                    # a tilde in the path of git -C is the home folder, not an option
+                    "git -C ~/made-up/dir commit -m '%s'" % note, "git -C ~ commit -s -m '%s'" % note,
+                    "git -C ~/made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
+                    "gh issue comment 3 -R made-up/repo --body-file - <<'EOF'\n%s\nEOF" % note):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
     def test_a_text_heredoc_that_only_mentions_the_merge_passes_and_one_that_can_run_it_does_not(self):
         self.set_pr()  # sound, no yes: a misread as a merge would block
         for cmd in ("cat > /tmp/made-up-note.md <<'EOF'\nrun gh pr merge 7 -R %s after the yes\nEOF" % STAGE,
@@ -364,7 +411,7 @@ class Merges(Base):
         body = "\"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE
         for before in ("git commit --edi -m", "git commit --ed -m", "git commit --e -m", "git commit -e -m", "git commit --edit -m", "git commit --editor -m",
                        "git commit --no-e -m", "git commit --template made-up-file -m", "git commit --templ=made-up-file -m", "git commit -t made-up-file -m",
-                       "git commit -F made-up-file -m", "git commit -S -m", "git commit --gpg-sign -m", "git commit --trailer made-up:x -m", "git commit -s -m",
+                       "git commit -F made-up-file -m", "git commit -S -m", "git commit --gpg-sign -m", "git commit --trailer made-up:x -m",
                        "git commit -c made-up-commit -m", "git commit -C made-up-commit -m",
                        "git -c core.editor=sh commit -m", "EDITOR=sh git commit -m", "GIT_EDITOR=sh git commit -m",
                        "git tag -s v1 -m", "git tag --edi v1 -m", "git tag -e v1 -m",
