@@ -343,6 +343,16 @@
         ]
       },
       {
+        "matcher": "mcp__claude_ai_Gmail__create_draft|mcp__claude_ai_Gmail__update_draft",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ~/.claude/hooks/draft-time-guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "AskUserQuestion",
         "hooks": [
           {

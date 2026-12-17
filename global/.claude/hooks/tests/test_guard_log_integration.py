@@ -52,6 +52,7 @@ class GuardLogIntegration(unittest.TestCase):
             "bare-reference.py": "bare-reference",
             "docker-first-guard.py": "docker-first-guard",
             "draft-recipient-guard.py": "draft-recipient-guard",
+            "draft-time-guard.py": "draft-time-guard",
             "hub-handoff-guard.py": "hub-handoff-guard",
             "identity-leak-guard.py": "identity-leak-guard",
             "lane-handoff-guard.py": "lane-handoff-guard",

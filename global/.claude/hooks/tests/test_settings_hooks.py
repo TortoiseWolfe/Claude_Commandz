@@ -112,6 +112,16 @@ class SettingsHookTests(unittest.TestCase):
         )
         self.assertTrue((HOOKS_DIR / "report-time-guard.py").exists())
 
+    def test_draft_time_guard_runs_before_a_gmail_draft_is_saved(self):
+        # issue 13: refuses a "<machine> hub, <time> Eastern" sign-off whose time is not the clock's; the file must be in
+        # this repo and installed (cp, file first) before this entry goes into the live settings
+        self.assertIn(
+            ("mcp__claude_ai_Gmail__create_draft|mcp__claude_ai_Gmail__update_draft",
+             "python3 -I ~/.claude/hooks/draft-time-guard.py"),
+            commands("PreToolUse"),
+        )
+        self.assertTrue((HOOKS_DIR / "draft-time-guard.py").exists())
+
     def test_the_four_scripts_are_in_this_repo(self):
         # Other hooks in the file (the private inbox watcher, for one) stay out of this
         # public repo on purpose, so only the four named here are checked.

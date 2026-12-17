@@ -6742,8 +6742,42 @@ class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
         self.assertIsNone(self.run_case(self.SIDEWAYS))
         self.assertIsNone(self.run_case(self.SIDEWAYS.replace("${p}", "${p##*:}").replace("p=a;", "p=a:b;")))
 
+    def breath_verdict_and_facts(self):
+        """The breath call's verdict, and what the hook saw while judging it: every glob word it expanded with how many files matched, the folders it treats as the mail
+        token's, the PATH and the working folder. Issue 414: this call was refused once on a CI runner (rule G) and never again in 400 local runs, so a repeat has to
+        say which part of the machine decided it."""
+        seen = []
+        real_glob = sg.bash_glob
+
+        def logged(pattern):
+            hits = []
+            for m in real_glob(pattern):
+                hits.append(m)
+                yield m
+            seen.append((pattern[:120], len(hits), [h for h in hits[:3]]))
+
+        with mock.patch.object(sg, "bash_glob", logged):
+            verdict = self.run_case(self.BREATH)
+        facts = ("globs tried (word, matches, first matches): %r; mail folders: %r; PATH: %r; cwd: %r; HOME: %r"
+                 % (seen, sg._mail_folder_candidates(), os.environ.get("PATH"), os.getcwd(), os.environ.get("HOME")))
+        return verdict, facts
+
     def test_the_hub_breath_overture_check_call_is_allowed(self):
-        self.assertIsNone(self.run_case(self.BREATH))
+        verdict, facts = self.breath_verdict_and_facts()
+        self.assertIsNone(verdict, facts)
+
+    def test_a_refusal_of_the_breath_call_says_what_the_hook_saw(self):
+        with mock.patch.object(sg, "evaluate", lambda event: ("G", "refused")):
+            verdict, facts = self.breath_verdict_and_facts()
+        self.assertEqual(verdict, ("G", "refused"))
+        for part in ("globs tried", "mail folders", "PATH", "cwd", "HOME"):
+            self.assertIn(part, facts)
+
+    def test_the_breath_call_reads_the_same_with_the_glob_walks_logged(self):
+        # the log wraps bash_glob only: the verdict must be the one an unwrapped run gives, and the log must hold the program text's glob words
+        verdict, facts = self.breath_verdict_and_facts()
+        self.assertEqual(verdict, self.run_case(self.BREATH))
+        self.assertIn("second-pass.json", facts)
 
     def test_a_real_option_setter_beside_a_here_string_is_still_refused(self):
         for cmd in ("k='shopt -s dotglob'; cat <<< x; echo \"$(a)\" \"$(b)\"; $k; cat ~/*/*/*/tok*",
