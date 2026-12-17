@@ -1062,7 +1062,12 @@ assert_not_contains "$LAST_OUTPUT" 'Hub:' 'and the echo above the rule is not mi
 
 # Delivered is the words in the lane's transcript: a user turn there holding the text sent makes --send exit 0.
 SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"; mkdir -p "$HOME_TEST/.claude/projects/$SLUG"
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+# --send adds " (hub, <date> <time> Eastern)" to what it types (issue 13), so the transcript holds the text with this minute's stamp and the next minute's.
+HOOK="$(dirname "$SCRIPT")/../hooks/draft-time-guard.py"
+STAMP_NOW="$(python3 -I "$HOOK" stamp)"; STAMP_NEXT="$(python3 -I "$HOOK" stamp --now "$(TZ=America/New_York date -d '+1 minute' '+%F %H:%M')")"
+{ printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}'
+  printf '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns (hub, %s Eastern)"}}\n' "$STAMP_NOW"
+  printf '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns (hub, %s Eastern)"}}\n' "$STAMP_NEXT"; } >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 # Delivered is looked for only in the lane's OWN transcript: point the lane's last index row at it.
 awk -F'\t' -v OFS='\t' '{r[NR]=$0; if ($2=="default-lane") last=NR} END{for (i=1;i<=NR;i++) { if (i==last) { split(r[i], f, "\t"); f[8]="live"; line=f[1]; for (j=2;j<=9;j++) line=line OFS f[j]; print line } else print r[i] }}' "$INDEX" >"$TMP/index.new" && mv "$TMP/index.new" "$INDEX"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'Jonathan says (from his OpenClaw chat): it does show the porch columns'
