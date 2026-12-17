@@ -66,7 +66,7 @@ case "$1" in
       printf '%s\n' "$4" >"$TMUX_SENT"
       if [ "${5:-}" = Enter ] && [ "${RUN_LANE_COMMANDS:-0}" = 1 ]; then
         case "$4" in
-          'codex exec '*|'GIT_SSH_COMMAND='*'codex exec '*|'cd '*|'export DOCKER_CONFIG='* ) (cd "$TEST_CWD" && bash -c "$4") ;;
+          'codex exec '*|'GIT_SSH_COMMAND='*'codex exec '*|'cd '*|'export DOCKER_CONFIG='*|'source '* ) (cd "$TEST_CWD" && bash -c "$4") ;;
         esac
       fi
     fi
@@ -1251,6 +1251,32 @@ MANY_DRY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-many-dry"
 [ ! -e "$(dirname "$MANY_DRY_HAND")/.start-$(basename "$MANY_DRY_HAND").sh" ] && checks=$((checks + 1)) || fail 'a dry run writes no start file'
 run_lane --engine agy agy-short-line "$REPO" sonnet "$PROMPT"
 assert_not_contains "$LAST_COMMAND" 'source ' 'a short start line is sent as it is'
+# The sourced file really runs: this prompt holds single quotes, a dollar sign, a "$(touch injected)", double quotes, backticks and a newline between
+# two lines. Sourcing the written file must hand the stub agy that text unchanged and must not run any of it.
+SRC_PROMPT="$TMP/src-prompt.md"
+printf '%s\n' "Don't trust 'this' or \$HOME safely." '$(touch injected); "quoted"; `backticks`' >"$SRC_PROMPT"
+: >"$TMP/agy-calls"; rm -f "$REPO/injected"
+run_lane --engine agy --allow-client "${MANY_ARGS[@]}" agy-many-run "$REPO" sonnet "$SRC_PROMPT"
+assert_exit 0 "$LAST_STATUS" 'an agy lane with 150 extra folders starts again, to run the sourced file'
+assert_contains "$LAST_COMMAND" 'source ' 'the second long start is also sourced from a file'
+SRC_CALLS="$(cat "$TMP/agy-calls")"
+assert_contains "$SRC_CALLS" "$(printf '%s\n%s' "Don't trust 'this' or \$HOME safely." '$(touch injected); "quoted"; `backticks`')" 'the sourced file hands agy the prompt unchanged, newline, dollar sign, quotes and backticks included'
+assert_contains "$SRC_CALLS" "--add-dir $TMP/many-roots/root-150-with-a-fairly-long-folder-name-to-pad-the-path-out" 'the sourced file hands agy the last extra folder'
+[ ! -e "$REPO/injected" ] && checks=$((checks + 1)) || fail 'sourcing the start file ran text from the prompt'
+# tmux's limit is in bytes. Folder names in another script have more bytes than characters, so a line can be under the limit in characters and over it
+# in bytes. LANE_CMD_MAX is set to the line's own character count: the file is used only if the line is counted in bytes.
+for i in 1 2 3 4 5 6 7 8; do mkdir -p "$TMP/utf-roots/$i-ééééééééééééééééééééééééééééééééééééééé"; done
+UTF_ARGS=(); for i in 1 2 3 4 5 6 7 8; do UTF_ARGS+=(--add-dir "$TMP/utf-roots/$i-ééééééééééééééééééééééééééééééééééééééé"); done
+export LC_ALL=C.UTF-8
+LANE_CMD_MAX=1000000 run_lane --engine agy --allow-client "${UTF_ARGS[@]}" agy-utf-a "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'an agy lane with non-ASCII folder names starts'
+UTF_CHARS="${#LAST_COMMAND}"; UTF_BYTES="$(printf %s "$LAST_COMMAND" | wc -c)"
+[ "$UTF_BYTES" -gt "$((UTF_CHARS + 100))" ] && checks=$((checks + 1)) || fail "the non-ASCII line should have far more bytes than characters ($UTF_BYTES bytes, $UTF_CHARS characters)"
+assert_not_contains "$LAST_COMMAND" 'source ' 'a line under the limit is sent as it is'
+LANE_CMD_MAX="$UTF_CHARS" run_lane --engine agy --allow-client "${UTF_ARGS[@]}" agy-utf-b "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'the same lane starts with the limit at its character count'
+assert_contains "$LAST_COMMAND" 'source ' 'a line under the limit in characters but over it in bytes is sourced from a file'
+unset LC_ALL
 SHORT_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-short-line"
 [ ! -e "$(dirname "$SHORT_HAND")/.start-$(basename "$SHORT_HAND").sh" ] && checks=$((checks + 1)) || fail 'a short line writes no start file'
 

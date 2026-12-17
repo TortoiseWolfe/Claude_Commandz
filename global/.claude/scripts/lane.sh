@@ -3928,10 +3928,13 @@ pane_ready_for_start "$target" || exit 1
 # A start line over about 8 KB made tmux refuse it ("command too long"; an agy lane in a repo with 138 checkouts got one --add-dir for each, twice
 # over, 21 KB). A long line is written to a file beside the lane folder (not inside it: the engine could replace a file there) and the window's own shell
 # sources it, so every word runs exactly as typed. A file that cannot be written ends the start. A dry run keeps printing the whole line.
-if [ "$dry" != 1 ] && [ "${#cmd}" -gt "${LANE_CMD_MAX:-6000}" ]; then
+# tmux's limit is in bytes, not characters: ${#cmd} counts characters in a UTF-8 shell, so a path or word in another script could pass under the limit
+# and still be refused. Count the bytes.
+cmd_bytes="$(printf %s "$cmd" | wc -c)"
+if [ "$dry" != 1 ] && [ "$cmd_bytes" -gt "${LANE_CMD_MAX:-6000}" ]; then
   startf="$(dirname "$hand")/.start-$(basename "$hand").sh"
   rm -rf -- "$startf"
-  { ( umask 077; printf '%s\n' "$cmd" >"$startf" ) 2>/dev/null && [ -s "$startf" ]; } || { echo "lane.sh: the start line is ${#cmd} characters and cannot be written to $startf; the lane is not started" >&2; exit 1; }
+  { ( umask 077; printf '%s\n' "$cmd" >"$startf" ) 2>/dev/null && [ -s "$startf" ]; } || { echo "lane.sh: the start line is $cmd_bytes bytes and cannot be written to $startf; the lane is not started" >&2; exit 1; }
   cmd="source $(printf %q "$startf")"
 fi
 t send-keys -t "$target" "$cmd" Enter
