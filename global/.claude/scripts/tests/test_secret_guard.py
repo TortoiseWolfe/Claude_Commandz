@@ -9399,6 +9399,73 @@ class ThrowawayHomeSettingsFile(Base):
     def test_the_real_file_beside_the_throwaway_one_is_still_seen(self):
         self.blocked("cat %s ~/.claude/settings.json" % self.path, "B")
 
+    def test_a_comparing_tool_given_a_claude_folder_gets_no_allowance(self):
+        # blind review: `diff FILE ~/.claude/` compares with the same-named file in the folder, so it prints the real settings file
+        p = self.path
+        for folder in ("~/.claude", "~/.claude/", "$HOME/.claude", "$HOME/.claude/", "${HOME}/.claude", os.path.expanduser("~/.claude"), os.path.expanduser("~/.claude") + "/",
+                       "/tmp/other/.claude", "/tmp/other/.claude/", "some/.claude"):
+            self.assertEqual(sg.sensitive_in("diff %s %s" % (p, folder)), ".claude/settings.json", folder)
+            self.assertEqual(sg.sensitive_in("diff %s %s" % (folder, p)), ".claude/settings.json", folder)
+            self.assertEqual(sg.sensitive_in("cat %s; ls %s" % (p, folder)), ".claude/settings.json", folder)
+        self.blocked("diff %s ~/.claude/" % p, "B")
+        self.blocked("diff -u %s ~/.claude" % p, "B")
+        self.allowed("diff %s /tmp/seed.json" % p)  # a file against a file stays allowed
+
+    def test_a_recursive_compare_with_the_real_claude_folder_is_refused(self):
+        # the older case: `diff -r /tmp/x/.claude ~/.claude` printed the real settings file and was never refused
+        home = os.path.expanduser("~")
+        for cmd in ("diff -r /tmp/x/.claude ~/.claude", "diff -r ~/.claude /tmp/x/.claude", "diff -rq ~/.claude/ /tmp/x", "diff -r /tmp/x $HOME/.claude",
+                    "diff -r /tmp/x \"$HOME/.claude\"", "diff -r /tmp/x %s/.claude" % home, "diff -r /tmp/x %s/.claude/." % home, "colordiff -r /tmp/x ~/.claude",
+                    "cmp /tmp/x ~/.claude", "sdiff /tmp/x ~/.claude", "echo go; diff -r /tmp/x ~/.claude | head", "/usr/bin/diff -r /tmp/x ~/.claude"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.blocked("diff -r /tmp/x/.claude ~/.claude", "B")
+        # a folder below it, or two throwaway folders, or a listing of the folder, is not a compare with the real one
+        for cmd in ("diff -r /tmp/x ~/.claude/scripts", "diff -r /tmp/x/.claude /tmp/y/.claude", "ls ~/.claude", "diff /tmp/a /tmp/b"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+
+    def _fake_home(self):
+        # a made-up home outside /tmp, so the ~/.claude-tmp and ~/.claude/state/lanes branches are the ones asked (under /tmp the /tmp branch answers first)
+        holder = tempfile.TemporaryDirectory(dir="/var/tmp")
+        self.addCleanup(holder.cleanup)
+        fake = os.path.join(holder.name, "fakehome")
+        os.makedirs(fake)
+        return fake
+
+    def _settings_under(self, folder):
+        os.makedirs(os.path.join(folder, ".claude"))
+        path = os.path.join(folder, ".claude", "settings.json")
+        with open(path, "w") as f:
+            f.write("{}\n")
+        return path
+
+    def test_a_throwaway_home_under_the_claude_tmp_folder_may_be_read_back(self):
+        fake = self._fake_home()
+        path = self._settings_under(os.path.join(fake, ".claude-tmp", "s", "1", "scratchpad", "th"))
+        with mock.patch.dict(os.environ, {"HOME": fake}):
+            self.assertIsNone(sg.sensitive_in("cat " + path))
+            self.assertIsNone(sg.sensitive_in("cat ~/.claude-tmp/s/1/scratchpad/th/.claude/settings.json"))
+            self.assertIsNone(sg.sensitive_in("diff $HOME/.claude-tmp/s/1/scratchpad/th/.claude/settings.json /tmp/seed.json"))
+            # the real home's own file and the ~/.claude-tmp folder's own .claude (no throwaway home in front of it) stay refused
+            self._settings_under(fake)
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % fake), ".claude/settings.json")
+            self._settings_under(os.path.join(fake, ".claude-tmp"))
+            self.assertEqual(sg.sensitive_in("cat %s/.claude-tmp/.claude/settings.json" % fake), ".claude/settings.json")
+            # a link out of the claude-tmp folder to the real file stays refused
+            link_home = os.path.join(fake, ".claude-tmp", "s", "2")
+            os.makedirs(os.path.join(link_home, ".claude"))
+            os.symlink(os.path.join(fake, ".claude", "settings.json"), os.path.join(link_home, ".claude", "settings.json"))
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % link_home), ".claude/settings.json")
+
+    def test_a_folder_under_the_real_claude_state_lanes_is_not_a_throwaway_home(self):
+        # blind review: nothing needs it, and it is a folder under the real ~/.claude
+        fake = self._fake_home()
+        for sub in ("2026-12-14-some-lane/th", "2026-12-14-some-lane/x/y", "2026-12-14-some-lane"):
+            path = self._settings_under(os.path.join(fake, ".claude", "state", "lanes", sub))
+            with mock.patch.dict(os.environ, {"HOME": fake}):
+                self.assertEqual(sg.sensitive_in("cat " + path), ".claude/settings.json", sub)
+                self.assertEqual(sg.sensitive_in("cat ~/.claude/state/lanes/%s/.claude/settings.json" % sub), ".claude/settings.json", sub)
+                self.assertFalse(sg._throwaway_settings(path), sub)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -257,7 +257,7 @@ def record_guard_refusal(payload, rule):
 # Hub job 313, 17 Dec 2026: a throwaway home made to prove an installer (install_sound_gate_guard.py needs a settings.json in the home it is given) holds a settings.json
 # that is ours and holds nothing. Reading it back (cat, diff, a python print) was refused because `.claude/settings.json` is a credential name wherever it sits.
 # Such a file is not credential-bearing when ALL of this holds: the word is a plain absolute path (or ~/ or $HOME/) with no `..`, no `//`, no other `$`, no glob,
-# no backslash and no space; it sits under /tmp/, ~/.claude-tmp/ or one lane's own folder under ~/.claude/state/lanes/; the folder in front of `.claude/` is not
+# no backslash and no space; it sits under /tmp/ or ~/.claude-tmp/ (never a folder under the real ~/.claude); the folder in front of `.claude/` is not
 # itself a dot folder and is not the real home; the real path (every link followed) stays under the same root; and the file exists now, as a plain file with no
 # second hard link (so it is not the real settings file under a second name). A link to the real file therefore never qualifies. The exemption never reaches
 # ~/.claude/settings.json, and every other credential name in the same command is still looked at.
@@ -276,12 +276,40 @@ _READ_ONLY_COMMANDS = frozenset({"cat", "head", "tail", "diff", "cmp", "wc", "gr
 _NOT_PLAIN = re.compile(r"[`'\"\\<>*?\[\]{}]|\$\(")
 
 
+# Blind review of the commit (17 Dec 2026): `diff /tmp/th/.claude/settings.json ~/.claude/` compares the file with the same-named file inside the folder, so it prints the real
+# one; `diff -r /tmp/x/.claude ~/.claude` does the same for every file below it (this one was never refused). A comparing tool that is given the real ~/.claude folder as a word is
+# refused, and the exemption is not given at all when any other word on the line is a .claude folder.
+_COMPARE_TOOLS = frozenset({"diff", "sdiff", "diff3", "colordiff", "vimdiff", "cmp", "meld"})
+
+
+def _word_is_real_claude_folder(word):
+    word = word.strip("'\"")
+    home = os.path.expanduser("~")
+    for lead in ("$HOME", "${HOME}", "~"):
+        if word == lead or word.startswith(lead + "/"):
+            word = home + word[len(lead):]
+            break
+    if not word.startswith("/"):
+        return False
+    target = os.path.join(home, ".claude")
+    return os.path.normpath(word) == target or os.path.realpath(word) == os.path.realpath(target)
+
+
+def _compares_the_real_claude_folder(text):
+    words = re.split(r"[ \t\n;|&()<>]+", text)
+    if not any(os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS for w in words):
+        return False
+    return any(_word_is_real_claude_folder(w) for w in words)
+
+
 def _may_exempt_throwaway(text):
     if not text.isascii() or any(ord(c) < 32 and c not in "\t\n" for c in text):
         return False
     bare = _THROWAWAY_SETTINGS.sub("PATH", text)
     if _NOT_PLAIN.search(bare):
         return False
+    if any(w.rstrip("/").endswith(".claude") for w in re.split(r"[ \t\n;|&()]+", bare)):
+        return False  # a comparing tool given a .claude folder reads the same-named file in it
     for seg in re.split(r"[|;&\n]+", bare):
         words = seg.split()
         if words and words[0] not in _READ_ONLY_COMMANDS:
@@ -300,8 +328,9 @@ def _throwaway_settings(word):
             break
     if "$" in path or "~" in path or "{" in path or not path.startswith("/"):
         return False
-    roots = (("/tmp", "/tmp/"), (os.path.join(home, ".claude-tmp"), os.path.join(home, ".claude-tmp") + "/"),
-             (os.path.join(home, ".claude", "state", "lanes"), os.path.join(home, ".claude", "state", "lanes") + "/"))
+    # The lanes folder under the real home's .claude is not a root: nothing here needs it (a lane's throwaway homes live in its scratchpad under ~/.claude-tmp), and a folder
+    # under the real ~/.claude is the one place a throwaway home must not be (blind review, 17 Dec 2026).
+    roots = (("/tmp", "/tmp/"), (os.path.join(home, ".claude-tmp"), os.path.join(home, ".claude-tmp") + "/"))
     for root, prefix in roots:
         if not path.startswith(prefix):
             continue
@@ -311,8 +340,6 @@ def _throwaway_settings(word):
             return False
         if os.path.realpath(os.path.join(prefix, before)) == os.path.realpath(home):
             return False  # the real home's own settings file, even where the home itself sits under /tmp (a test's made-up home)
-        if root.endswith("/lanes") and before.count("/") < 1:
-            return False  # a settings file straight inside a lane's folder name is not a throwaway home of its own
         try:
             real = os.path.realpath(path)
             if not real.startswith(os.path.realpath(root) + os.sep):
@@ -328,6 +355,8 @@ def _throwaway_settings(word):
 
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
+    if ".claude" in text and _compares_the_real_claude_folder(text):
+        return ".claude/settings.json"
     if "settings" in text and _may_exempt_throwaway(text):
         text = _THROWAWAY_SETTINGS.sub(lambda m: "<throwaway-settings>" if _throwaway_settings(m.group(1)) else m.group(0), text)
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
