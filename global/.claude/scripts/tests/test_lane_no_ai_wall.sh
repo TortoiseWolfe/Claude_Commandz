@@ -159,4 +159,33 @@ rm -rf "$LOCKED_T"
 lane --dry-run w10 "$WALL" sonnet "$TMP/p.md"; refused "the repo mirror still refuses a listed folder with no locked or home copy"
 SCRIPT="$OLD_SCRIPT"
 
+# 11. --read-dir (local only): a LOCAL lane may read a listed folder, or one under it, read-only; no hosted engine may, and nothing else changes.
+#     The folders are fixtures under the test's temp folder with the fake list above; no real call or meeting file is read or copied.
+mkdir -p "$WALL/calls/2026-12-15-sysadmin"
+lane --dry-run --engine local --read-dir "$WALL/calls/2026-12-15-sysadmin" r1 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 0 ] || fail "a local lane may read a folder under a listed one ($LAST_OUT)"; ok
+has "$LAST_OUT" "LOCAL_LANE_READ_DIRS=$WALL/calls/2026-12-15-sysadmin" "the local lane is handed the listed folder to read"
+lane --dry-run --engine local --read-dir "$WALL" r1 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" = 0 ] || fail "a local lane may read the listed folder itself ($LAST_OUT)"; ok
+lane --dry-run --engine local --read-dir "$WALL/calls" --read-dir "$OPEN" r1 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" != 0 ] || fail "an unlisted folder outside ~/repos is still refused for a local lane, even beside a listed one ($LAST_OUT)"; ok
+has "$LAST_OUT" "must be under ~/repos or the lane scratch folder" "the refusal for the unlisted folder says why"
+lane --dry-run --engine local --read-dir "$TMP/wall" r1 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" != 0 ] || fail "the folder ABOVE a listed one is not readable: only what the list names ($LAST_OUT)"; ok
+lane --dry-run --engine local r1 "$WALL/calls" sonnet "$TMP/p.md"; refused "a local lane may read a listed folder but not work in it"
+lane --dry-run --engine local --add-dir "$WALL/calls" r1 "$OPEN" sonnet "$TMP/p.md"; refused "--add-dir on a listed folder is still refused for local"
+LIST="$TMP/bad.txt" lane --dry-run --engine local --read-dir "$WALL/calls" r2 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" != 0 ] || fail "an unreadable list does not open a read folder ($LAST_OUT)"; ok
+LIST="$TMP/absent.txt" lane --dry-run --engine local --read-dir "$WALL/calls" r2 "$OPEN" sonnet "$TMP/p.md"
+[ "$LAST_RC" != 0 ] || fail "with no list at all the folder is just a folder outside ~/repos, and is refused ($LAST_OUT)"; ok
+for eng in claude codex copilot agy opencode; do
+  lane --dry-run --allow-client --engine "$eng" --read-dir "$WALL/calls" "r-$eng" "$OPEN" sonnet "$TMP/p.md"
+  [ "$LAST_RC" != 0 ] || fail "$eng must refuse --read-dir on a listed folder ($LAST_OUT)"; ok
+  has "$LAST_OUT" "only for --engine local" "$eng refuses --read-dir for a listed folder"
+  lane --dry-run --allow-client --engine "$eng" --read-dir "$TMP/wall" "r-above-$eng" "$OPEN" sonnet "$TMP/p.md"
+  [ "$LAST_RC" != 0 ] || fail "$eng must refuse --read-dir on the folder above a listed one ($LAST_OUT)"; ok
+  lane --dry-run --allow-client --engine "$eng" --add-dir "$WALL/calls" "r-add-$eng" "$OPEN" sonnet "$TMP/p.md"; refused "$eng with a listed --add-dir"
+  lane --dry-run --allow-client --engine "$eng" "r-dir-$eng" "$WALL/calls" sonnet "$TMP/p.md"; refused "$eng started in a listed folder"
+done
+
 echo "all $checks checks passed"

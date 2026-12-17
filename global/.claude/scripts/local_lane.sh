@@ -28,6 +28,13 @@ set -u
 dir="$1"; hand="$2"; want="$3"; prompt_file="$4"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$SCRIPT_DIR/lane_read_dir_guard.sh"
+# The no-AI list reader, found the way lane.sh finds it (the root-owned copy first). Without it a folder on the list is simply not accepted
+# (lane_read_dir_normalize then holds every read folder to ~/repos and the scratch folder), so a missing reader fails closed.
+NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"
+[ -r "$NO_AI_WALL_SH" ] || NO_AI_WALL_SH="${HOME:-/nonexistent}/.claude/no-ai-wall/no_ai_wall.sh"
+[ -r "$NO_AI_WALL_SH" ] || NO_AI_WALL_SH="$SCRIPT_DIR/../no-ai-wall/no_ai_wall.sh"
+# shellcheck source=../no-ai-wall/no_ai_wall.sh
+[ ! -r "$NO_AI_WALL_SH" ] || . "$NO_AI_WALL_SH"
 read_only_requested=0
 read_dirs_input=()
 if [ -n "${LOCAL_LANE_READ_DIRS:-}" ]; then
@@ -36,7 +43,7 @@ if [ -n "${LOCAL_LANE_READ_DIRS:-}" ]; then
   read_dirs_normalized=()
   for read_dir in "${read_dirs_input[@]}"; do
     [ -n "$read_dir" ] || continue
-    normalized_read_dir="$(lane_read_dir_normalize "$read_dir")" || exit 2
+    normalized_read_dir="$(lane_read_dir_normalize "$read_dir" local)" || exit 2
     read_dirs_normalized+=("$normalized_read_dir")
   done
   LOCAL_LANE_READ_DIRS="$(IFS=:; echo "${read_dirs_normalized[*]}")"

@@ -647,7 +647,7 @@ read_dirs_new=()
 if [ "${#read_dirs_opt[@]}" -gt 0 ]; then
   case "$mode" in start|resume) ;; *) echo "--read-dir only applies when starting or resuming a lane" >&2; exit 1 ;; esac
   for _rd in "${read_dirs_opt[@]}"; do
-    _rd_real="$(lane_read_dir_normalize "$_rd")" || exit 1
+    _rd_real="$(lane_read_dir_normalize "$_rd" "$engine")" || exit 1
     read_dirs_new+=("$_rd_real")
   done
 fi
@@ -3514,10 +3514,15 @@ warn_hub_search "$prompt"
 warn_opencode_items "$prompt"
 note_opencode_model "$model"
 
+# --read-dir is the one grant the wall lets through, and only for --engine local: the local model runs on this machine, so a listed folder it is
+# asked to read stays here (lane_read_dir_normalize decides, and takes a listed folder for no other engine). Every other folder, the lane's own
+# folder and its prompt file are still held to the list.
+wall_read_dirs=()
+[ "$engine" = local ] || wall_read_dirs=(${read_dirs_opt[@]+"${read_dirs_opt[@]}"})
 if [ -n "$clean_room" ]; then
-  no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${read_dirs_opt[@]+"${read_dirs_opt[@]}"} || exit 1
+  no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${wall_read_dirs[@]+"${wall_read_dirs[@]}"} || exit 1
 else
-  no_ai_wall_guard "$dir" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${read_dirs_opt[@]+"${read_dirs_opt[@]}"} || exit 1
+  no_ai_wall_guard "$dir" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${wall_read_dirs[@]+"${wall_read_dirs[@]}"} || exit 1
 fi
 if [ "$engine" != claude ] && [ "$console" = 1 ]; then
   echo "--console applies only to the Claude engine" >&2
@@ -3551,10 +3556,8 @@ fi
 rd_start=-
 if [ "$engine" = local ]; then
   rd_start="$(rd_merge "${prev_rd:--}" ${read_dirs_new[@]+"${read_dirs_new[@]}"})"
-  if [ "$rd_start" != - ]; then
-    IFS=: read -r -a _rds <<<"$rd_start"
-    no_ai_wall_guard "$dir" "$prompt" "${_rds[@]}" || exit 1
-  fi
+  # The read folders are not put to the wall again here: local_lane.sh checks each one again (lane_read_dir_normalize ... local) when the lane runs,
+  # and a folder that has left the list or never qualified is refused there.
 fi
 hprompt="$hand/prompt.md"
 report="$hand/report.md"

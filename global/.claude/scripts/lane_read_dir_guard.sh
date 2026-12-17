@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 
+# lane_read_dir_on_no_ai_list <resolved folder>: success only when the no-AI list is readable AND names this folder (or one above it on the
+# list). no_ai_wall_paths_hit also says "listed" when the list cannot be read, so a probe path nothing lists tells the two apart: if the probe
+# is "listed" too, the answer is the reader failing and this returns failure (the folder is not accepted).
+lane_read_dir_on_no_ai_list() {
+  declare -F no_ai_wall_paths_hit >/dev/null 2>&1 || return 1
+  no_ai_wall_paths_hit "$1" || return 1
+  ! no_ai_wall_paths_hit "/nonexistent-no-ai-probe"
+}
+
+# lane_read_dir_normalize <absolute folder> [engine]: prints the resolved folder, or refuses with one line on stderr.
+# Only the second argument "local" lets a folder that is on the no-AI list (or under a listed one) stand in for the ~/repos and scratch roots:
+# the local model runs on this machine and nothing it reads leaves it. Any other engine, or no engine named, keeps the roots rule as it was.
 lane_read_dir_normalize() {
-  local requested="$1" real home_real repos_real scratch_root scratch_real credential credential_real tab allowed allowed_root
+  local requested="$1" engine="${2:-}" real home_real repos_real scratch_root scratch_real credential credential_real tab allowed allowed_root
   tab=$'\t'
   case "$requested" in
     /*) ;;
@@ -27,6 +39,7 @@ lane_read_dir_normalize() {
     [ -n "$allowed_root" ] || continue
     case "$real/" in "$allowed_root/"*) allowed=1; break ;; esac
   done
+  if [ "$allowed" = 0 ] && [ "$engine" = local ] && lane_read_dir_on_no_ai_list "$real"; then allowed=1; fi
   [ "$allowed" = 1 ] || {
     echo "--read-dir: refusing read folder $requested: resolved folder must be under ~/repos or the lane scratch folder" >&2
     return 1
