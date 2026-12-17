@@ -153,6 +153,12 @@ describe('blast radius classifier', () => {
     expect(kinds('gh api -XPOST repos/TortoiseWolfe/x/dispatches redeploy prod')).toEqual(['production deploy'])
     expect(kinds('gh api repos/TortoiseWolfe/x/dispatches -fevent_type=redeploy prod')).toEqual(['production deploy'])
     expect(kinds('gh -R TortoiseWolfe/x workflow run redeploy prod')).toEqual(['production deploy'])
+    // second review round (16 Dec): short bundles holding O, abbreviated long options and an env prefix
+    expect(kinds('git log -pOscripts/portainer-deploy.sh redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('git grep -iOscripts/portainer-deploy.sh redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('git grep --open-files=scripts/portainer-deploy.sh redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('git log --ext redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('GIT_PAGER=scripts/portainer-deploy.sh git log redeploy prod')).toEqual(['production deploy'])
     expect(kinds('vercel --prod')).toEqual(['production deploy'])
     expect(kinds('timeout 120 scripts/portainer-deploy.sh redeploy --prod')).toEqual(['production deploy'])
   })

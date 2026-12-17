@@ -333,13 +333,16 @@ const quotedPieces = (seg: string): string[] => Array.from(seg.matchAll(QUOTED),
 // and any segment of a pipeline or a `;` list that runs a deploy script, is still judged on its words (the caller splits those into segments first).
 const FIND_ACTIONS = /^-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/
 const GIT_READ = new Set(['log', 'grep', 'show', 'diff', 'status', 'ls-files', 'ls-tree', 'blame', 'shortlog', 'rev-parse', 'rev-list', 'describe', 'cat-file', 'reflog'])
-// options that make a read-only git subcommand start another program (a pager, an external diff, a remote helper)
-const GIT_RUNS_PROGRAM = /^(?:-O.*|--open-files-in-pager.*|--ext-diff|--textconv|--exec.*|--upload-pack.*|--receive-pack.*|--output.*|--config-env.*|-c.*)$/
+// Only these dash words are read as harmless on a read-only git subcommand; any other dash word (a short bundle holding O, an abbreviated long option such as
+// --open-files, --ext, --exec, --out) may start a pager, an external diff or a remote helper, so it keeps the old reading. A word without a dash is a value.
+const GIT_HARMLESS = /^(?:--|-n|-\d+|-n\d+|-[SG].+|-[eilwFEprsvhHInz]|--(?:oneline|stat|name-only|name-status|graph|all|decorate|no-color|no-merges|merges|follow|cached|staged|no-pager|abbrev-commit|reverse|count|line-number|ignore-case|files-with-matches|fixed-strings|extended-regexp|word-regexp|invert-match|full-name|untracked|all-match)|--(?:max-count|grep|since|until|after|before|author|committer|format|pretty|date|abbrev|diff-filter|grep-reflog)=[^=]*)$/
 const GH_READ_ACTIONS = new Set(['list', 'view', 'diff', 'checks', 'status'])
 const GH_READ_GROUPS = new Set(['issue', 'pr', 'run', 'release', 'repo', 'gist', 'label', 'workflow', 'project', 'cache', 'variable'])
 // gh api is a GET unless a method, a field, an input file or a method-override header is given; any short flag cluster holding X, f or F counts
 const GH_WRITE_FLAGS = /^(?:-[A-Za-z]*[XfF].*|--method(?:=.*)?|--field(?:=.*)?|--raw-field(?:=.*)?|--input(?:=.*)?)$/
-function isReadOnlySearch(word: string, seg: string): boolean {
+function isReadOnlySearch(word: string, seg: string, raw = seg): boolean {
+  // NAME=value before the program (GIT_PAGER=... git log) can make a read-only command run a program; the caller strips it from seg, so read it in raw
+  if (/^\s*\w+=/.test(raw)) return false
   const body = strip(seg).split(/\s+/).slice(1).join(' ')
   // a variable, a substitution or a backslash can hide what the shell really runs: judge such a command on its words as before
   if (/[$`\\]/.test(body)) return false
@@ -350,7 +353,7 @@ function isReadOnlySearch(word: string, seg: string): boolean {
     let i = 0
     while (plain[i] === '-C') i += 2
     const sub = plain[i] ?? ''
-    return GIT_READ.has(sub) && !plain.slice(i + 1).some(x => GIT_RUNS_PROGRAM.test(x))
+    return GIT_READ.has(sub) && plain.slice(i + 1).every(x => !x.startsWith('-') || GIT_HARMLESS.test(x))
   }
   if (word === 'gh') {
     const [group = '', action = ''] = plain
@@ -365,9 +368,9 @@ function isReadOnlySearch(word: string, seg: string): boolean {
 // its arguments, and a word with a "/" is a path (a folder called App--prod-lock or /srv/redeploy/prod is not a flag).
 const PROD_FLAG = /^--prod(?:uction)?(?:=.*)?$/i
 const PROD_WORD = /^(?:--[\w-]+=)?(?:--)?prod(?:uction)?$/i
-function isProdDeploy(seg: string): boolean {
+function isProdDeploy(seg: string, raw = seg): boolean {
   const word = firstWord(seg)
-  if (!/^[A-Za-z0-9_.-]+$/.test(word) || TEXT_CARRIERS.has(word) || isReadOnlySearch(word, seg)) return false
+  if (!/^[A-Za-z0-9_.-]+$/.test(word) || TEXT_CARRIERS.has(word) || isReadOnlySearch(word, seg, raw)) return false
   const body = RUNS_ITS_ARGS.has(word) || /^(?:docker|kubectl)\s+(?:exec|run)\b/.test(seg) ? seg : withoutQuoted(seg)
   // the words as the shell would unquote them: no quotes, no backslashes. A "#" is not stripped as a comment: `vercel '#' --prod` runs.
   const words = body
@@ -1391,7 +1394,7 @@ function classifyWithEnv(command: string, depth: number, env: ScratchEnv, scope:
       if (!proved && after.some(x => x === '-f' || x.startsWith('--force') || /^\+\S/.test(x))) add('git push --force', true)
     }
     if (
-      isProdDeploy(seg) &&
+      isProdDeploy(seg, raw) &&
       !prodReadOnly(raw, fusedErr, prodLineShape(command, parts, index, fusedErr), depth, scope, env) &&
       !deployReadOnly(raw, fusedErr, prodLineShape(command, parts, index, fusedErr, 'more'), depth, scope, env, parts.slice(0, index).some(p => /^\s*cd\b/.test(p.text)) ? scope.cwd : env.cwd)
     ) {
