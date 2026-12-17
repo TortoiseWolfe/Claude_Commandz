@@ -124,7 +124,7 @@
 # never stops the wake. The code comes from the first output line, one per kind of wake, from the table in wake_code: report, window-gone, dialog,
 # turn-ended, idle-remind, job-idle, capture-ended, handoff-orphan, step-no-link, done-no-proof, stamp-ahead, pane-dead, stale-lock, context-unknown, start-load, recycle-thrash,
 # recycle-failed, update-failed, tier, green-pr, spend, hub-context, unanswered, bridge, outbox, undelivered, ask-open, ask-openclaw, budget-reading,
-# client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, unsent-input (other for a line the table does not know). A false wake is counted with
+# client-talk, note, check-passed, heartbeat, deadline, docker, memory, blocked-recheck, green-pr-sweep, unsent-input (other for a line the table does not know). A false wake is counted with
 # lane_watch.sh --wake-counts [DAYS] (default 7): the number of wakes per code in that window, most first.
 # Run it with the Bash tool's run_in_background; its exit re-invokes the hub, which reports and re-arms it.
 # A watcher parses what it reads: no child of it may send long output to a file (big_output.py reads this).
@@ -163,6 +163,7 @@ wake_code() {
     blocked-recheck) echo blocked-recheck ;;
     filler) echo filler ;;
     rootcheck) echo rootcheck ;;
+    green-pr-sweep) echo green-pr-sweep ;;
     *) echo other ;;
   esac
 }
@@ -211,6 +212,7 @@ wake_classify() {
     "blocked re-check: "*) kind=blocked-recheck ;;
     "filler: "*) kind=filler ;;
     "rootcheck: "*) kind=rootcheck ;;
+    "green-pr-sweep: "*) kind=green-pr-sweep ;;
   esac
   [ -z "${re:-}" ] || { [[ "$l" =~ $re ]] && lane=${BASH_REMATCH[1]}; }
   printf '%s %s\n' "$(wake_code "$kind")" "$lane"
@@ -1979,6 +1981,32 @@ check_blocked_recheck() {
   printf '%s\n' "$d"
   wake_exit
 }
+# A pull request that merge_gate.py calls GREEN and that has been open more than 6 hours wakes the hub (17 Dec 2026: harmonic-egg #674 and #679 sat green
+# from 15 to 17 Dec because their merge ask lived only in one aged-out lane report). hub_digest.py --green-prs 6 does the looking: the repos we merge in,
+# minus the own-review list and Dr. Emily Hill's organizations, the gate's own GREEN call, its cache; it prints repo, number, hours open and the merge command
+# per tab-separated line. Each pull request is named at most once per 6 hours (a mark file per PR, kept across re-armed watchers). The scan runs at most every
+# LANE_WATCH_GREEN_SWEEP_SEC seconds (default 1800); LANE_WATCH_GREEN_SWEEP_PY replaces the helper command (tests); a failing or missing helper is silent.
+green_sweep_last=0
+check_green_sweep() {
+  local now every=${LANE_WATCH_GREEN_SWEEP_SEC:-1800} again=${LANE_WATCH_GREEN_SWEEP_AGAIN_SEC:-21600} out="" rows repo n hours cmd mark
+  [[ "$every" =~ ^[0-9]+$ ]] || every=1800
+  [[ "$again" =~ ^[0-9]+$ ]] || again=21600
+  now=$(date +%s)
+  [ $(( now - green_sweep_last )) -ge "$every" ] || return 0
+  green_sweep_last=$now
+  if [ -n "${LANE_WATCH_GREEN_SWEEP_PY:-}" ]; then rows=$(timeout 300 "$LANE_WATCH_GREEN_SWEEP_PY" 2>/dev/null) || return 0
+  else rows=$(timeout 300 python3 -I "$_lw_dir/hub_digest.py" --green-prs 6 2>/dev/null) || return 0; fi
+  while IFS=$'\t' read -r repo n hours cmd; do
+    [[ "$n" =~ ^[0-9]+$ ]] && [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || continue
+    mark="$recycle_dir/.green-sweep-${repo//\//-}-$n"
+    [ -e "$mark" ] && [ $(( now - $(stat -c %Y "$mark" 2>/dev/null || echo 0) )) -lt "$again" ] && continue
+    mkdir -p "$recycle_dir" 2>/dev/null; : > "$mark" 2>/dev/null || true
+    out+="green-pr-sweep: $repo pull request $n has had every check passed (0 skipped) and has been open ${hours} hours with no merge; merge it with: $cmd"$'\n'
+  done <<<"$rows"
+  [ -n "$out" ] || return 0
+  printf '%s' "$out"
+  wake_exit
+}
 check_bridge
 check_calibrate
 check_deadlines
@@ -2012,6 +2040,7 @@ while :; do
   check_rootcheck
   check_memory
   check_blocked_recheck
+  check_green_sweep
   check_outbox
   check_undelivered
   check_open_questions

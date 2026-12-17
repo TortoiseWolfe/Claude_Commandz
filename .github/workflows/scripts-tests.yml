@@ -17,13 +17,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The job named "pytest" is the one branch protection requires. It is now the last job below and passes only when this suite and the temp-folder
-  # leak check (next job) both passed. The leak check starts a second, full run of tests/ inside the first and took 394 of the job's 1100 seconds
+  # The job named "pytest" is the one branch protection requires. It is the last of these jobs and passes only when this suite, the hook tests
+  # (issue 412) and the temp-folder leak check all passed. The leak check starts a second, full run of tests/ inside the first and took 394 of the job's 1100 seconds
   # (5 Dec 2026, PR 510: the job ran at 18 to 20 minutes against its 20-minute limit and was cancelled), so it now runs on its own runner beside this one.
   pytest-suite:
     name: pytest suite
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,7 +32,7 @@ jobs:
       - run: python3 -m pip install pytest
       - name: allow user namespaces (ticket 81)
         run: |
-          # Both pytest steps below start again inside closed_room.sh (tests/conftest.py and hooks/tests/conftest.py), which needs a user and mount
+          # The pytest step below starts again inside closed_room.sh (tests/conftest.py), which needs a user and mount
           # namespace. Ubuntu 24.04 runners block that by default through AppArmor. This step lifts the block; closed_room.sh exits 97 and
           # runs nothing if it is still off, so a blocked runner fails the job, never an unprotected run.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "sysctl not present; checking directly below"
@@ -58,10 +58,29 @@ jobs:
           summary="$(grep -E '^[0-9]+ (passed|failed|skipped)' "$RUNNER_TEMP/pytest.out" | tail -n 1)"
           if [ -z "$summary" ]; then echo "::error::pytest summary missing"; exit 1; fi
           echo "Pytest summary: $summary; $skips skipped; 0 deselected"
+
+  # Issue 412: the hook tests used to be the last step of the suite job. That job ran about 18 of its 20 minutes (the suite 14, the hook tests 3 to 4,
+  # setup), so a slow runner cancelled it partway through the hook tests and the gate failed with no test failed. They now run here, on their own runner
+  # beside the suite, with their own 20 minutes; the gate below needs the suite, the hooks and the leak check. The suite keeps 25 minutes: its pytest run alone takes about 14 and 20 left too little room on a slow runner. Same checks as the suite: nothing skipped, nothing deselected.
+  pytest-hooks:
+    name: pytest hooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python3 -m pip install pytest
+      - name: allow user namespaces (ticket 81)
+        run: |
+          # The pytest step below starts again inside closed_room.sh (hooks/tests/conftest.py), which needs a user and mount namespace. See the suite job.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || echo "sysctl not present; checking directly below"
+          unshare -Urm true && echo "user namespaces work"
       - name: hook tests (skipped or deselected tests fail the job)
         working-directory: global/.claude/hooks
         run: |
-          # Issue 224: the hooks' own tests live in global/.claude/hooks/tests and the step above never collected them.
+          # Issue 224: the hooks' own tests live in global/.claude/hooks/tests and the scripts suite never collects them.
           set -o pipefail
           export HOME="$(mktemp -d)"
           # LiveHook runs the hook installed at $HOME/.claude/hooks/block-outbound.sh. The tower's real one is private, so the job installs the
@@ -124,19 +143,20 @@ jobs:
           echo "Leak part $TMP_LEAK_PART: $(( $(date +%s) - started )) seconds of the 900 the inner run may use." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
   pytest:
-    needs: [pytest-suite, pytest-leak]
+    needs: [pytest-suite, pytest-hooks, pytest-leak]
     # always(): without it a failed or cancelled job above would leave this one "skipped", and GitHub counts a skipped required check as passed.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: the suite and the leak check both passed
+      - name: the suite, the hook tests and the leak check all passed
         env:
           SUITE_RESULT: ${{ needs.pytest-suite.result }}
+          HOOKS_RESULT: ${{ needs.pytest-hooks.result }}
           LEAK_RESULT: ${{ needs.pytest-leak.result }}
         run: |
-          echo "pytest suite: $SUITE_RESULT; pytest leak: $LEAK_RESULT"
-          if [ "$SUITE_RESULT" != "success" ] || [ "$LEAK_RESULT" != "success" ]; then echo "::error::pytest suite ended as $SUITE_RESULT and pytest leak as $LEAK_RESULT; both must be success"; exit 1; fi
+          echo "pytest suite: $SUITE_RESULT; pytest hooks: $HOOKS_RESULT; pytest leak: $LEAK_RESULT"
+          if [ "$SUITE_RESULT" != "success" ] || [ "$HOOKS_RESULT" != "success" ] || [ "$LEAK_RESULT" != "success" ]; then echo "::error::pytest suite ended as $SUITE_RESULT, pytest hooks as $HOOKS_RESULT and pytest leak as $LEAK_RESULT; all three must be success"; exit 1; fi
 
   # Issue 72: one job running every shell test in a row took 19 minutes 59 seconds of its 20-minute limit on main, so the next added test
   # cancelled the job. The shell tests now run as four slices side by side (cut by each file's run time, .github/ci_shell_seconds.tsv, issue 60), each on its own runner (so no two tests share a machine, the
