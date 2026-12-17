@@ -357,6 +357,28 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
+    def test_an_option_that_makes_git_or_gh_run_a_program_on_the_message_keeps_the_command_whole(self):
+        # Sixth blind review: git takes any unique prefix of a long option, so --edi means --edit and opens the editor on the message. The words before a cut
+        # message must be on a short list for that verb; anything else (a prefix, a template, a trailer, a message file, a signing option, a web page) keeps it whole.
+        self.set_pr()
+        body = "\"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE
+        for before in ("git commit --edi -m", "git commit --ed -m", "git commit --e -m", "git commit -e -m", "git commit --edit -m", "git commit --editor -m",
+                       "git commit --no-e -m", "git commit --template made-up-file -m", "git commit --templ=made-up-file -m", "git commit -t made-up-file -m",
+                       "git commit -F made-up-file -m", "git commit -S -m", "git commit --gpg-sign -m", "git commit --trailer made-up:x -m", "git commit -s -m",
+                       "git commit -c made-up-commit -m", "git commit -C made-up-commit -m",
+                       "git -c core.editor=sh commit -m", "EDITOR=sh git commit -m", "GIT_EDITOR=sh git commit -m",
+                       "git tag -s v1 -m", "git tag --edi v1 -m", "git tag -e v1 -m",
+                       "gh issue create --web --body", "gh issue create -w --body", "gh pr comment 7 -F made-up-file --body", "gh pr comment 7 --editor --body",
+                       "gh pr comment 7 -e --body", "gh issue create --body-file made-up-file --body"):
+            with self.subTest(before=before):
+                self.blocked(self.run_hook(before + " " + body))
+        # the plain messages still pass, with the options the verb is expected to take
+        calm = "\"$(cat <<'EOF'\nnote about gh pr merge 7 -R %s\nEOF\n)\"" % STAGE
+        for before in ("git commit -m", "git commit --allow-empty -m", "git commit -a --no-verify -m", "git commit --amend --no-edit -m",
+                       "git tag -a v1 -m", "gh issue create -R made-up/repo --title 'a note' --body", "gh pr comment 7 -R made-up/repo --body"):
+            with self.subTest(before=before):
+                self.allowed(self.run_hook(before + " " + calm))
+
     def test_a_merge_that_changes_its_host_through_the_environment_is_refused(self):
         self.set_pr(files=("README.md",), gate=None)
         self.blocked(self.run_hook("GH_HOST=example.test gh pr merge 7 -R a/b"))

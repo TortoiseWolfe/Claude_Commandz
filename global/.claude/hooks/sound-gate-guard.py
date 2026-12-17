@@ -278,6 +278,33 @@ TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|t
 PLAIN_MESSAGE_COMMAND = re.compile(r"[ \t]*(?:git[ \t]+(?:commit|tag)|gh[ \t]+(?:issue|pr|release)[ \t]+(?:comment|create|edit))(?:[ \t]+[^\s;|&<>(){}$`\\#]+)*[ \t]*")
 # A flag that opens the editor: --edit, --editor, or a short flag group holding e (-e, -ae).
 EDIT_FLAG = re.compile(r"(?:^|\s)(?:--edit|--editor|-[A-Za-z]*e[A-Za-z]*)(?=\s|=|$)")
+# The options a cut message may sit behind, per command (sixth blind review). A list of bad options can never be complete: git takes any unique prefix of a long option
+# (--edi is --edit), and several options hand the message to a program (an editor, a template, a trailer, a signing program, a web page). So every word that starts
+# with a dash must be on the command's list; a word that is not on it keeps the command whole. Long options are whole words (no prefix), short ones may be grouped
+# (-am) only from the letters listed.
+_GH_LONG = {"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--draft", "--project", "--reviewer", "--prerelease", "--latest"}
+MESSAGE_OPTIONS = {
+    ("git", "commit"): ({"--message", "--all", "--allow-empty", "--amend", "--no-edit", "--no-verify", "--quiet", "--verbose", "--author", "--date", "--cleanup"}, "amnqv"),
+    ("git", "tag"): ({"--annotate", "--message", "--force"}, "amf"),
+    ("gh", "issue"): (_GH_LONG, "RtblaBHdpr"),
+    ("gh", "pr"): (_GH_LONG, "RtblaBHdpr"),
+    ("gh", "release"): (_GH_LONG, "RtblaBHdpr"),
+}
+
+
+def message_options_ok(seen):
+    """True when every dash word before a cut message is on its command's list (MESSAGE_OPTIONS)."""
+    words = seen.split()
+    longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
+    for w in words[2:]:
+        if not w.startswith("-"):
+            continue
+        if w.startswith("--"):
+            if w.split("=", 1)[0] not in longs:
+                return False
+        elif not (len(w) > 1 and all(c in shorts for c in w[1:])):
+            return False
+    return True
 
 SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
 SUBST_END = re.compile(r"\n[ \t]*\)\"")
@@ -335,7 +362,7 @@ def without_message_heredocs(command):
         # because a variable's quoted value or an earlier line can hold the runner (security review of this branch).
         if (raw_unsafe or not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
                 or "'" in seen or '"' in seen or "\\" in seen or RUNNER.search(seen)
-                or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen)):
+                or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen) or not message_options_ok(seen)):
             # A refused substitution: the command stays whole. Going on from the end of its first line would resume inside a body bash may not
             # treat as a body, and a later substitution there could be cut while the lines around it run (third blind review).
             return command
