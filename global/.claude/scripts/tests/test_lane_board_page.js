@@ -796,14 +796,24 @@ test("28. the intake says how many openings there are, and how it got the number
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const box = p.doc.getElementById("opening");
   assert(/4 openings: 6 ready jobs are waiting to fill them/.test(box.textContent), box.textContent);
-  assert(/5 lane slots − 1 working = 4 open/.test(box.textContent), box.textContent);
+  assert(/5 slots − 1 working = 4 open; 6 ready jobs waiting \(3 client, 3 non-client\)/.test(box.textContent), box.textContent);
   assert(!/− \d+ ready client jobs?/.test(box.textContent), "ready client jobs no longer reduce the openings: " + box.textContent);
   const full = await openPage([working("real-1")], {}, gaugeModel({}, {opening: 0, ready_client: 4}));
   assert(/^No opening/.test(full.doc.getElementById("opening").textContent), full.doc.getElementById("opening").textContent);
   assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
   const many = await openPage([working("real-1")], {}, gaugeModel({}, {working: 0, opening: 5, ready_client: 126}));
   assert(/5 openings/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
-  assert(/5 lane slots − 0 working = 5 open/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
+  assert(/5 slots − 0 working = 5 open; 129 ready jobs waiting/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
+});
+
+test("28a. a board that only just started counting says the change since midnight is not known yet, not a 'first reading 1 min ago'", async () => {
+  const young = (extra) => gaugeModel({}, {movement: Object.assign({}, gaugeModel().intake.movement, {change: Object.assign({from: 141, to: 141, delta: 0, since: NOW - 60, midnight: false}, extra)})});
+  const p = await openPage([working("real-1")], {}, young());
+  const text = p.doc.getElementById("total").querySelector(".tot-change").textContent;
+  assert(/^Change since midnight: not known yet\. The board began counting 1 min ago at 141; no change so far$/.test(text), text);
+  assert(!/first reading/.test(text));
+  const moved = await openPage([working("real-1")], {}, young({to: 138, delta: -3}));
+  assert(/at 141; it is now 138 \(down 3\)$/.test(moved.doc.getElementById("total").querySelector(".tot-change").textContent), moved.doc.getElementById("total").querySelector(".tot-change").textContent);
 });
 
 test("28b. the In total is tallied on the page: the flags and the sources add up to it, and what finished and how it moved are beside it", async () => {

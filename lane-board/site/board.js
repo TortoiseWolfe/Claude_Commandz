@@ -876,7 +876,8 @@ function intakeNodes(intake, model) {
   const lead = open > 0
     ? plural(open, "opening", "openings") + (readyJobs ? ": " + plural(readyJobs, "ready job is", "ready jobs are") + " waiting to fill " + (open === 1 ? "it" : "them") : "")
     : "No opening: " + working + " of the " + slots + " lanes are working";
-  const sub = slots + " lane slots − " + working + " working = " + open + " open (" + plural(readyClient, "ready client job", "ready client jobs") + ", " + plural(readyNon, "ready non-client job", "ready non-client jobs") + ")";
+  // ready jobs wait for a slot; they never use one up, so they are not part of the subtraction
+  const sub = slots + " slots − " + working + " working = " + open + " open; " + plural(readyJobs, "ready job", "ready jobs") + " waiting (" + readyClient + " client, " + readyNon + " non-client)";
   const sources = (intake.sources || []).map(s => sourceNode(s, model));
   const columns = FLAG_ORDER.map(flag => {
     const mine = (intake.tickets || []).filter(t => t.flag === flag);
@@ -911,7 +912,9 @@ function partsText(group) {
 function changeText(c) {
   if (!c || typeof c.delta !== "number") return "Total since midnight: no reading yet";
   const move = c.delta < 0 ? "down " + (-c.delta) : c.delta > 0 ? "up " + c.delta : "unchanged";
-  return "Total since " + (c.midnight ? "midnight" : "the board's first reading, " + ageText(c.since)) + ": " + c.from + " → " + c.to + ", " + move;
+  // a board that has only just started counting has no midnight to compare with: say so, and say what it has seen since
+  if (!c.midnight) return "Change since midnight: not known yet. The board began counting " + ageText(c.since) + " at " + c.from + (c.delta ? "; it is now " + c.to + " (" + move + ")" : "; no change so far");
+  return "Total since midnight: " + c.from + " → " + c.to + ", " + move;
 }
 function renderTotal(intake) {
   const box = document.getElementById("total");
