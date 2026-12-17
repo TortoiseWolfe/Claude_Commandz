@@ -2,6 +2,9 @@
 """Commit, push and open a pull request when a free-engine lane ends cleanly (issue 131).
 
 Use when: a free-engine lane (agy, Codex, Copilot, OpenCode) has ended cleanly with a diff and a pull request must be opened without starting a Claude lane (issue 131).
+Hardening: fetches the base branch fresh into a private ref, checks repo-local git config
+for unsafe settings, scans changed paths and commit ranges with gitleaks, and pushes
+directly to the literal origin remote with an explicit refspec.
 
 Usage:
   lane_finish.py --engine E --dir WORKTREE --hand HANDOFF_DIR --name LANE_NAME --rc EXIT_CODE [--checks-timeout 1500]
@@ -32,8 +35,46 @@ UNSAFE_BASENAMES = (
     "*.pfx",
     "credentials*.json",
     "secrets*",
+    ".gitleaks*",
+    ".gitattributes",
+    ".gitmodules",
 )
 UNSAFE_DIRS = frozenset((".ssh", ".git", "node_modules"))
+UNSAFE_FIRST_DIRS = frozenset((".github", ".husky", ".githooks", "git-hooks"))
+UNSAFE_GIT_CONFIG_PATTERNS = (
+    "core.hookspath",
+    "core.fsmonitor",
+    "core.sshcommand",
+    "core.gitproxy",
+    "core.editor",
+    "core.pager",
+    "core.askpass",
+    "core.attributesfile",
+    "core.excludesfile",
+    "core.worktree",
+    "include.path",
+    "includeif.*",
+    "credential.*",
+    "alias.*",
+    "protocol.*",
+    "http.*",
+    "url.*",
+    "remote.*.pushurl",
+    "remote.*.proxy",
+    "remote.*.receivepack",
+    "remote.*.uploadpack",
+    "filter.*",
+    "diff.*.textconv",
+    "diff.*.command",
+    "merge.*.driver",
+    "gpg.*",
+    "commit.gpgsign",
+    "receive.*",
+    "uploadpack.*",
+    "transfer.*",
+    "init.templatedir",
+    "safe.*",
+)
 MAX_CHANGED_FILES = 400
 MAX_FILE_BYTES = 5 * 1024 * 1024
 
@@ -195,7 +236,37 @@ def _collect_changed_paths(real_dir, base_ref):
     return result, None
 
 
-def _check_safety(real_dir, base_ref, hand_dir):
+def _find_unsafe_git_config_key(stdout_text):
+    for line in (stdout_text or "").splitlines():
+        raw_key = line.split("=", 1)[0] if "=" in line else line
+        key = raw_key.strip().lower()
+        if not key:
+            continue
+        for pat in UNSAFE_GIT_CONFIG_PATTERNS:
+            if fnmatch.fnmatchcase(key, pat):
+                return key
+    return None
+
+
+def _check_repo_git_config(real_dir, git_dir, common_dir):
+    local_r = run(["git", "-C", str(real_dir), "config", "--local", "--list"])
+    if local_r.returncode != 0:
+        return f"could not read repo-local git config: {_last_line(local_r)}"
+    bad_key = _find_unsafe_git_config_key(local_r.stdout)
+    if bad_key:
+        return f"unsafe git setting in the repo's own config: {bad_key}"
+
+    wt_r = run(["git", "-C", str(real_dir), "config", "--worktree", "--list"])
+    if wt_r.returncode == 0:
+        bad_wt_key = _find_unsafe_git_config_key(wt_r.stdout)
+        if bad_wt_key:
+            return f"unsafe git setting in the repo's own config: {bad_wt_key}"
+    elif os.path.lexists(str(common_dir / "config.worktree")) or os.path.lexists(str(git_dir / "config.worktree")):
+        return "config.worktree exists but could not be read"
+    return None
+
+
+def _check_safety(real_dir, base_ref, hand_dir, ahead_count=0):
     paths, err = _collect_changed_paths(real_dir, base_ref)
     if err:
         return err
@@ -205,8 +276,14 @@ def _check_safety(real_dir, base_ref, hand_dir):
         dir_parts = parts if is_dir else parts[:-1]
         if any(p in UNSAFE_DIRS for p in dir_parts):
             return f"unsafe path under restricted directory: {rel}"
+        if parts and parts[0] in UNSAFE_FIRST_DIRS:
+            return f"unsafe path under restricted directory: {rel}"
         if len(parts) >= 2 and parts[0] == ".claude":
-            if parts[1] == "hooks" or (len(parts) == 2 and not is_dir and parts[1].startswith("settings")):
+            if (
+                parts[1] == "hooks"
+                or (len(parts) == 2 and not is_dir and parts[1].startswith("settings"))
+                or (not is_dir and parts[-1] == "director.json")
+            ):
                 return f"unsafe path under restricted directory: {rel}"
         if parts:
             base = parts[-1]
@@ -230,6 +307,21 @@ def _check_safety(real_dir, base_ref, hand_dir):
         gl_r = run(["gitleaks", "dir", str(real_dir), "--no-banner", "--redact", "--no-git"], timeout=120)
         if gl_r.returncode != 0:
             return "gitleaks found a possible secret"
+        if ahead_count > 0:
+            gl_git_r = run(
+                [
+                    "gitleaks",
+                    "git",
+                    str(real_dir),
+                    "--no-banner",
+                    "--redact",
+                    "--log-opts",
+                    f"{base_ref}..HEAD",
+                ],
+                timeout=120,
+            )
+            if gl_git_r.returncode != 0:
+                return "gitleaks found a possible secret"
     else:
         _log_append(hand_dir, "note", "gitleaks not installed")
     return None
@@ -250,8 +342,8 @@ def _write_checks_log(hand_dir, stdout_val, stderr_val):
         pass
 
 
-def _run_checks(real_dir, hand_dir, checks_timeout, default_branch):
-    show_r = run(["git", "-C", str(real_dir), "show", f"origin/{default_branch}:.claude/director.json"])
+def _run_checks(real_dir, hand_dir, checks_timeout, base_ref):
+    show_r = run(["git", "-C", str(real_dir), "show", f"{base_ref}:.claude/director.json"])
     if show_r.returncode != 0:
         _log_append(hand_dir, "note", "no local checks defined; CI decides")
         return None
@@ -336,7 +428,9 @@ def _execute(args):
     if gd_r.returncode != 0 or cd_r.returncode != 0 or not gd_r.stdout.strip() or not cd_r.stdout.strip():
         _log_append(hand_dir, "skip", "not a git repository")
         return 0
-    if Path(gd_r.stdout.strip()).resolve() == Path(cd_r.stdout.strip()).resolve():
+    git_dir = Path(gd_r.stdout.strip()).resolve()
+    common_dir = Path(cd_r.stdout.strip()).resolve()
+    if git_dir == common_dir:
         _log_append(hand_dir, "skip", "dir is the main checkout, not a linked worktree")
         return 0
 
@@ -385,12 +479,30 @@ def _execute(args):
         _log_append(hand_dir, "skip", f"report.md line 1 is {first_word}, not DONE")
         return 0
 
+    config_reason = _check_repo_git_config(real_dir, git_dir, common_dir)
+    if config_reason:
+        _refuse(hand_dir, report_path, config_reason)
+        return 0
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", args.name) or "_"
+    base_ref = f"refs/lane-finish/{safe_name}-base"
+    try:
+        fetch_r = run(
+            ["git", "-C", str(real_dir), "fetch", "--no-tags", "origin", f"+refs/heads/{default_branch}:{base_ref}"],
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _refuse(hand_dir, report_path, f"base fetch failed: {exc}")
+        return 0
+    if fetch_r.returncode != 0:
+        _refuse(hand_dir, report_path, f"base fetch failed: {_last_line(fetch_r)}")
+        return 0
+
     st_r = run(["git", "-C", str(real_dir), "status", "--porcelain"])
     if st_r.returncode != 0:
         _log_append(hand_dir, "skip", f"git status failed: {_last_line(st_r)}")
         return 0
     has_dirty = bool((st_r.stdout or "").strip())
-    base_ref = f"origin/{default_branch}"
     ahead_count = 0
     ahead_r = run(["git", "-C", str(real_dir), "rev-list", "--count", f"{base_ref}..HEAD"])
     if ahead_r.returncode == 0 and ahead_r.stdout.strip().isdigit():
@@ -400,13 +512,13 @@ def _execute(args):
         return 0
 
     # Step 2: REFUSE unsafe changes.
-    unsafe_reason = _check_safety(real_dir, base_ref, hand_dir)
+    unsafe_reason = _check_safety(real_dir, base_ref, hand_dir, ahead_count=ahead_count)
     if unsafe_reason:
         _refuse(hand_dir, report_path, unsafe_reason)
         return 0
 
     # Step 3: CHECKS.
-    check_reason = _run_checks(real_dir, hand_dir, args.checks_timeout, default_branch)
+    check_reason = _run_checks(real_dir, hand_dir, args.checks_timeout, base_ref)
     if check_reason:
         _refuse(hand_dir, report_path, check_reason)
         return 0
@@ -437,7 +549,7 @@ def _execute(args):
 
     # Step 5: PUSH.
     try:
-        push_r = run(["git", "-C", str(real_dir), "push", "-u", "origin", "HEAD"])
+        push_r = run(["git", "-C", str(real_dir), "push", "origin", f"HEAD:refs/heads/{branch}"])
     except OSError as exc:
         _refuse(hand_dir, report_path, f"push failed: {exc}")
         return 0

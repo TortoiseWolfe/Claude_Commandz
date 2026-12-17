@@ -111,10 +111,21 @@ class LaneFinishTests(unittest.TestCase):
         self._git(self.main_wt, "remote", "set-head", "origin", "main")
         self._git(self.main_wt, "worktree", "add", "-q", "-b", "topic", str(self.wt), "origin/main")
         self._git(self.wt, "config", "remote.origin.url", "https://github.com/TortoiseWolfe/x.git")
-        self._git(self.wt, "config", f"url.{self.bare}.insteadOf", "https://github.com/TortoiseWolfe/x.git")
+        # The redirect lives in the test home's global config: a repo-local url.* setting is refused by design.
+        (self.home / ".gitconfig").write_text(
+            f'[url "{self.bare}"]\n\tinsteadOf = https://github.com/TortoiseWolfe/x.git\n', encoding="utf-8"
+        )
+
+    def _refused_with(self, reason_start):
+        self.assertFalse(self._bare_has_branch("topic"))
+        self.assertEqual(self._gh_calls(), [])
+        lines = (self.hand / "report.md").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines[0].startswith(f"FAILED lane_finish: {reason_start}"), lines[0])
+        self.assertIn("refused:", (self.hand / "finish.log").read_text(encoding="utf-8"))
 
     def _git(self, cwd, *args, check=True):
-        return subprocess.run(["git", "-C", str(cwd), *args], check=check, capture_output=True, text=True)
+        env = {**os.environ, "HOME": str(self.home)}
+        return subprocess.run(["git", "-C", str(cwd), *args], check=check, capture_output=True, text=True, env=env)
 
     def _commit_on_main(self, rel_path, content):
         target = self.main_wt / rel_path
@@ -364,7 +375,7 @@ class LaneFinishTests(unittest.TestCase):
         self.assertTrue(self._bare_has_branch("topic"))
         self.assertEqual(len(self._gh_calls()), 2)
 
-    def test_director_diff_cannot_override_failing_base_check(self):
+    def test_director_diff_is_refused_outright(self):
         self._commit_on_main(
             ".claude/director.json",
             json.dumps({"checks": {"unit": "exit 3"}}),
@@ -381,9 +392,9 @@ class LaneFinishTests(unittest.TestCase):
         self.assertEqual(self._gh_calls(), [])
 
         lines = (self.hand / "report.md").read_text(encoding="utf-8").splitlines()
-        self.assertTrue(lines[0].startswith("FAILED lane_finish: check unit failed (exit 3) | the diff is left in the worktree"))
+        self.assertTrue(lines[0].startswith("FAILED lane_finish: unsafe path under restricted directory: .claude/director.json"))
         self.assertEqual(lines[1], "DONE did the thing")
-        self.assertIn("refused: check unit failed (exit 3)", (self.hand / "finish.log").read_text(encoding="utf-8"))
+        self.assertIn("refused: unsafe path", (self.hand / "finish.log").read_text(encoding="utf-8"))
 
     def test_existing_open_pr_does_not_call_pr_create(self):
         (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
@@ -402,7 +413,10 @@ class LaneFinishTests(unittest.TestCase):
     def test_push_failure_refused(self):
         (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
         (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
-        shutil.rmtree(self.bare)
+        hook = self.bare / "hooks" / "pre-receive"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
 
         r = self._run_finish()
         self.assertEqual(r.returncode, 0)
@@ -413,6 +427,78 @@ class LaneFinishTests(unittest.TestCase):
         self.assertTrue(lines[0].endswith("| the diff is left in the worktree"))
         self.assertEqual(lines[1], "DONE did the thing")
         self.assertIn("refused: push failed:", (self.hand / "finish.log").read_text(encoding="utf-8"))
+
+    def test_failed_base_fetch_refused_with_no_push(self):
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        shutil.rmtree(self.bare)
+
+        r = self._run_finish()
+        self.assertEqual(r.returncode, 0)
+        self._refused_with("base fetch failed:")
+
+    def test_base_is_fetched_fresh_into_private_ref(self):
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        self._commit_on_main("other.txt", "later\n")
+
+        r = self._run_finish()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fresh = self._git(self.wt, "rev-parse", "refs/lane-finish/topic-base").stdout.strip()
+        main_sha = self._git(self.bare, "rev-parse", "refs/heads/main").stdout.strip()
+        self.assertEqual(fresh, main_sha)
+
+    def test_unsafe_repo_local_git_settings_refused(self):
+        for key, value in (
+            ("core.hooksPath", "/tmp/evil"),
+            ("alias.push", "!true"),
+            ("url.https://evil.invalid/.insteadOf", "https://github.com/"),
+        ):
+            with self.subTest(key=key):
+                self._git(self.wt, "config", key, value)
+                (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                r = self._run_finish()
+                self.assertEqual(r.returncode, 0)
+                self._refused_with("unsafe git setting in the repo's own config:")
+                self._git(self.wt, "config", "--unset-all", key)
+
+    def test_benign_repo_local_git_setting_allowed(self):
+        self._git(self.wt, "config", "user.name", "Lane Tester")
+        (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        r = self._run_finish()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self._bare_has_branch("topic"))
+
+    def test_ci_and_hook_config_paths_refused(self):
+        for rel in (
+            ".github/workflows/ci.yml",
+            ".gitleaks.toml",
+            ".gitattributes",
+            ".husky/pre-commit",
+            ".claude/director.json",
+        ):
+            with self.subTest(path=rel):
+                target = self.wt / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+                (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+                (self.hand / "finish.log").unlink(missing_ok=True)
+                r = self._run_finish()
+                self.assertEqual(r.returncode, 0)
+                self._refused_with("unsafe ")
+                target.unlink()
+
+    def test_ordinary_src_path_allowed(self):
+        target = self.wt / "src" / "a.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("print('ok')\n", encoding="utf-8")
+        (self.hand / "report.md").write_text("DONE did the thing\n", encoding="utf-8")
+        r = self._run_finish()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self._bare_has_branch("topic"))
 
     def test_commit_message_cut_at_72_chars(self):
         (self.wt / "feature.txt").write_text("ok\n", encoding="utf-8")
