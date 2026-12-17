@@ -314,23 +314,31 @@ def _word_is_real_claude_folder(word, recursive=False):
 
 
 def _compares_the_real_claude_folder(text):
-    for seg in re.split(r"[;|&\n()<>`]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
-        words = seg.split()
+    for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
+        words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
-            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS:
+            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
                 # recursive: a short flag holding r or R, or any abbreviation of --recursive that GNU diff accepts (--r, --rec, ...)
                 recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or (a.startswith("--r") and "--recursive".startswith(a)) for a in rest)
-                paths = [a for a in rest if not a.startswith("-")]
+                # the words that name a path: plain words, and the value of an --opt=value word (--from-file=DIR, --to-file=DIR)
+                paths = [a.partition("=")[2] if a.startswith("-") else a for a in rest]
+                paths = [a for a in paths if a]
                 if any(_word_is_real_claude_folder(a, recursive) for a in paths):
                     return True
-                if recursive:
-                    # fail closed for a recursive compare whose folder we cannot place: a word holding a variable, a glob or a ~user form, or a relative word after a `cd`
-                    after_cd = re.search(r"(^|[ \t;|&(])(cd|pushd)[ \t]", text) is not None
-                    if re.search(r"`|\$\(", text) or any(_resolved_word(a) is None or (after_cd and not a.startswith(("/", "~", "$HOME"))) for a in paths):
-                        return True
+                # fail closed for any compare whose folder we cannot place: a word holding a variable, a glob or a ~user form, a command substitution,
+                # or a relative word after a cd, pushd or popd (a compare of FILE and DIR reads DIR/<name of FILE>, so this is not only for recursive ones)
+                after_cd = re.search(r"(^|[\s;|&(])(cd|pushd|popd)(?=[\s;|&)]|$)", text) is not None
+                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
+                    return True
                 break
     return False
+
+
+def _variable_then_a_file_name(word):
+    """`$S/f-main.txt`: a variable folder followed by a plain last name. That names a file under the folder, not the folder itself, so a compare reads exactly that file.
+    Not `$D`, `${D}/`, `$D/..`, or a last name that holds a variable or glob of its own."""
+    return re.fullmatch(r"\"?\$\{?\w+\}?(/[^/$`*?\[\]{}]+)*/[^/$`*?\[\]{}]+\"?", word) is not None and os.path.basename(word.strip('"')) not in (".", "..", ".claude")
 
 
 def _could_be_a_folder(word):

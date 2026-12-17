@@ -9458,8 +9458,19 @@ class ThrowawayHomeSettingsFile(Base):
         self.assertIsNone(sg.sensitive_in("diff --report-identical-files /tmp/x ~"))  # not an abbreviation of --recursive
         for cmd in ("diff -r /tmp/x $D", "diff -r /tmp/x ${D}/y", "diff -r /tmp/x ~someone", "diff -r /tmp/x `pwd`", "cd ~ && diff -r . /tmp/x", "cd ~; diff -r /tmp/x ."):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
-        self.assertIsNone(sg.sensitive_in("diff /tmp/x $D"))  # no recursion: a variable is not followed
-        self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x y"))
+        # fourth review round: the same fail-closed rule holds for a compare that is not recursive, because `diff FILE DIR` reads DIR/<name of FILE>
+        for cmd in ("diff /tmp/x $D", "diff /tmp/x `pwd`", "diff /tmp/x $(pwd)", "cd /tmp && diff /tmp/x y", "cd; diff /tmp/x .", "cd\ndiff /tmp/x .", "(cd ~) ; diff /tmp/x y",
+                    "pushd ~ >/dev/null; diff /tmp/x .", "popd; diff /tmp/x y", "cd ~ && diff /tmp/x .claude",
+                    "diff --from-file=~/.claude /tmp/x", "diff --to-file=$HOME/.claude /tmp/x", "diff --from-file=$D /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x /tmp/y"))  # absolute words after a cd are placed as they are
+        self.assertIsNone(sg.sensitive_in("diff --from-file=/tmp/x /tmp/y"))
+        # a variable folder followed by a plain last name names a file, not a folder (a real loop compares $S/f-main.txt with $S/f-br.txt); a bare variable, a trailing slash, .. and .claude do not
+        self.assertIsNone(sg.sensitive_in("diff $S/f-main.txt $S/f-br.txt"))
+        self.assertIsNone(sg.sensitive_in('diff "$S/f-main.txt" $S/sub/f-br.txt'))
+        for cmd in ("diff /tmp/x $S/", "diff /tmp/x $S/..", "diff /tmp/x $S/.claude", "diff /tmp/x ${S}", "diff /tmp/x $S/$T", "diff /tmp/x $S/*"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("echo cd is a word && diff /tmp/x /tmp/y"))  # `cd` as an argument, not a command, is not a directory change here either way
 
         def run(cmd, cwd):
             return sg.evaluate({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": cmd}})
