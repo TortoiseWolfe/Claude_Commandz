@@ -308,7 +308,13 @@ class Merges(Base):
                 "eval \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                 "bash -c -b \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                 "echo \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" | sh" % STAGE,
-                "gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE):
+                "gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
+                # <<- ends at a tab-indented terminator, so the lines after it are commands, not body
+                "git commit -m \"$(cat <<-'EOF'\nnote\n\tEOF\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # the opening quote sits inside a string, or is escaped, or a runner comes first
+                "echo 'x -m \"$(cat <<'EOF'\nnote\nEOF\n)\" gh pr merge 7 -R %s" % STAGE,
+                "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
+                "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 

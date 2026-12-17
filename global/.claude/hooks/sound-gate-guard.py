@@ -274,7 +274,7 @@ HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"
 TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
-SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<-?[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
+SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
 SUBST_END = re.compile(r"\n[ \t]*\)\"")
 
 
@@ -306,7 +306,10 @@ def without_message_heredocs(command):
                 break
             offset += len(ln) + 1
         close = SUBST_END.match(command, end + len(m.group(1))) if end is not None else None
+        # a quote mark or backslash left in the prefix once its quoted strings are blanked is an unclosed or escaped quote: the `"` we found may sit inside a
+        # string (security review of this function), so nothing is cut; the same for a runner anywhere before it
         if (not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
+                or "'" in seen or '"' in seen or "\\" in seen or RUNNER.search(seen)
                 or not TEXT_SINK.match(seen[a:])):
             out.append(command[pos:m.end()])
             pos = m.end()
