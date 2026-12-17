@@ -28,7 +28,7 @@ TOKENS = [
     ("Stripe key", r"sk_(?:live|test)_\w{10,}"),
     ("AWS key id", r"AKIA[0-9A-Z]{16}"), ("AWS key id", r"ASIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[\w-]{30,}"), ("Slack token", r"xox[abprs]-[\w-]{10,}"),
-    ("GitLab token", r"glpat-[\w-]{20,}"),
+    ("GitLab token", r"glpat-[\w-]{20,}"), ("Twitch stream key", r"live_\d{5,}_[A-Za-z0-9]{20,}"),
     ("JWT", r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}"), ("private key", PEM.pattern),
     # A webhook's secret is a path segment, so no key name or token prefix gives it away.
     # A long segment after /webhook(s)/ is the token; docs links stay allowed.

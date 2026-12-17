@@ -31,6 +31,7 @@ import lane_board_intake as intake  # noqa: E402
 import lane_board_machines as machines  # noqa: E402
 import lane_board_next as lbn  # noqa: E402
 import lane_brief as lb  # noqa: E402
+from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
 EASTERN = ZoneInfo("America/New_York")
 SCHEMA = 1
@@ -271,7 +272,7 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
     if state == "working":
         return "failed" if line1_word == "BLOCKED" else "working"
     if state == "stopped":
-        return "idle" if line1_word in ("DONE", "MERGED", "QUEUE EMPTY") else "failed"
+        return "idle" if line1_word in FINISHED else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):

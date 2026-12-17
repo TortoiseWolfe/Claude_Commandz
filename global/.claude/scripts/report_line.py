@@ -41,6 +41,9 @@ STATES = [
     "QUESTION", "PARKED",
 ]
 BY_LENGTH = sorted(STATES, key=len, reverse=True)
+# The states that say a lane's work is finished (nothing more for it to do). Every reader that asks "is this lane finished?" uses this one
+# list, so a state added here counts everywhere at once. Each is also in STATES.
+FINISHED = ("DONE", "MERGED", "QUEUE EMPTY", "EMPTY")
 MAX_WORDS = 150
 TIME_RE = re.compile(r"(1[0-2]|0?[1-9]):[0-5][0-9] ?[AaPp][Mm]")
 # Same reading as lane_watch.sh stamp_ahead_check: a time after by/until/till/deadline/due/before is a target, not the stamp.
