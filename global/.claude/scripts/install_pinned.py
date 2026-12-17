@@ -43,7 +43,8 @@ a hook that does not equal it prints MISMATCH and is put back from the backup an
     git -C ~/repos/Claude_Commandz fetch -q origin && python3 -I <(git -C ~/repos/Claude_Commandz show COMMIT:global/.claude/scripts/install_pinned.py) COMMIT --hooks-only --hooks secret-guard.py
 
 Options: --repo DIR (default ~/repos/Claude_Commandz), --home DIR (default ~/.claude), --dry-run, --yes (skip the question),
---terms FILE, --hooks NAME... (the hook files to install; a plain file name each, see below) and --scripts NAME... (tests only: replaces the built-in script list).
+--terms FILE, --hooks NAME... (the hook files to install; a plain file name each, see below) and --scripts NAME... (tests only: replaces the built-in script list;
+refused, exit 2, together with --hooks-only, which installs no scripts).
 A --hooks or --scripts name must be a plain file name: not absolute, no "/", no "..". The live hooks folder and each live hook file must not be a symlink.
 Every one of these is refused (exit 2, nothing changed, no backup) before git is asked for anything.
 Exit codes: 0 done, 1 a step failed, 2 could not run (nothing changed), 3 not confirmed (nothing changed).
@@ -127,12 +128,17 @@ def history_blobs(repo, sha, path):
     return ids
 
 
-def undo_words(done, undo, bk):
-    """What to tell the person after the undo script ran: 'put back' only when it exited 0."""
+def undo_words(done, undo, bk, what="hooks and scripts"):
+    """What to tell the person after the undo script ran: 'put back' only when it exited 0; otherwise the files it printed FAILED for, and the ones it did restore."""
     if done.returncode == 0:
-        return "the hooks and scripts were put back from %s" % bk
-    return ("the undo script exited %d, so they could NOT be put back: run bash %s by hand and look at the hooks and scripts"
-            % (done.returncode, undo))
+        return "the %s were put back from %s" % (what, bk)
+    out = (done.stdout or b"").decode("utf-8", "replace").splitlines()
+    failed = [l[len("FAILED "):] for l in out if l.startswith("FAILED ")]
+    fine = [l.split(" ", 1)[1] for l in out if l.startswith(("restored ", "removed "))]
+    tail = (done.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+    return ("the undo script exited %d: NOT put back: %s; restored: %s. Run bash %s by hand and look at them%s"
+            % (done.returncode, ", ".join(failed) or "(unknown, see the undo script)", ", ".join(fine) or "(none)", undo,
+               (" [" + " | ".join(tail) + "]") if tail else ""))
 
 
 def check_names_and_links(home, hooks, scripts):
@@ -228,9 +234,9 @@ def write_backup(bk, entries):
         if os.path.isfile(live):
             os.makedirs(os.path.dirname(keep), exist_ok=True)
             shutil.copy2(live, keep)
-            lines.append("cp -p %s %s || rc=1" % (q(keep), q(live)))
+            lines.append('if cp -p %s %s 2>/dev/null; then echo "restored "%s; else echo "FAILED "%s; rc=1; fi' % (q(keep), q(live), q(live), q(live)))
         else:
-            lines.append("rm -f %s || rc=1" % q(live))
+            lines.append('if rm -f %s 2>/dev/null; then echo "removed "%s; else echo "FAILED "%s; rc=1; fi' % (q(live), q(live), q(live)))
     lines.append('if [ "$rc" -ne 0 ]; then echo "undo FAILED: at least one file was not put back (see above)" >&2; exit 1; fi')
     lines.append('echo "put back from %s"' % bk.replace('"', ""))
     undo = os.path.join(bk, "undo.sh")
@@ -249,17 +255,19 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--hooks", nargs="+", default=HOOKS)
-    ap.add_argument("--scripts", nargs="+", default=SCRIPTS)
+    ap.add_argument("--scripts", nargs="+", default=None)
     ap.add_argument("--hooks-only", action="store_true", help="only the hook files: no wall step, no scripts; drift is refused (see the module text)")
     ap.add_argument("--accept-unmatched", action="store_true", help="with --hooks-only: back a drifted live hook up and replace it")
     a = ap.parse_args(argv)
-    if a.hooks_only:
-        a.scripts = []
+    if a.hooks_only and a.scripts is not None:
+        die("--scripts cannot be used with --hooks-only (that route installs no scripts); nothing was changed")
+    if a.accept_unmatched and not a.hooks_only:
+        die("--accept-unmatched only works with --hooks-only; nothing was changed")
+    a.scripts = [] if a.hooks_only else (a.scripts or SCRIPTS)
+    what = "hooks" if a.hooks_only else "hooks and scripts"
     repo, home = os.path.realpath(a.repo), os.path.realpath(a.home)
     user_home = os.path.dirname(home)
     terms_path = a.terms or os.path.join(user_home, ".config", "afa", "public-repo-terms.json")
-    if a.accept_unmatched and not a.hooks_only:
-        die("--accept-unmatched only works with --hooks-only; nothing was changed")
     check_names_and_links(home, a.hooks, a.scripts)
 
     # 1. the commit
@@ -395,7 +403,11 @@ def main(argv=None):
             if kind != "same":
                 live = os.path.join(home, "hooks", n)
                 mode = os.stat(live).st_mode & 0o777 if os.path.exists(live) else tree_mode(repo, sha, "%s/hooks/%s" % (TREE, n))
-                atomic_copy(hook_new[n], live, mode)
+                try:
+                    atomic_copy(hook_new[n], live, mode)
+                except OSError as e:
+                    u = subprocess.run(["bash", undo], capture_output=True)
+                    die("copying hooks/%s failed (%s); %s" % (n, type(e).__name__, undo_words(u, undo, bk, what)), code=1)
                 print("hook     installed %s%s" % (n, " (UNMATCHED running copy, backed up)" if kind == "UNMATCHED" else ""))
 
         # 7. the scripts, through the commit's own install_scripts.py (not in --hooks-only)
@@ -412,7 +424,7 @@ def main(argv=None):
         if s.returncode not in (0, 1):
             u = subprocess.run(["bash", undo], capture_output=True)
             print("scripts  install_scripts.py exited %d: %s" % (s.returncode, (s.stderr.strip().splitlines() or [""])[-1][:200]))
-            die("the scripts step failed; %s (the wall keeps its own undo.sh)" % undo_words(u, undo, bk), code=1)
+            die("the scripts step failed; %s (the wall keeps its own undo.sh)" % undo_words(u, undo, bk, what), code=1)
         held = s.returncode == 1
         # install_scripts.py leaves an unmatched live copy as DRIFT; here that is the expected case, so copy it from git ourselves
         for n, kind in plan_scripts:
@@ -424,7 +436,7 @@ def main(argv=None):
                 except OSError as e:
                     u = subprocess.run(["bash", undo], capture_output=True)
                     die("copying scripts/%s failed (%s); %s (the wall keeps its own undo.sh)"
-                        % (n, type(e).__name__, undo_words(u, undo, bk)), code=1)
+                        % (n, type(e).__name__, undo_words(u, undo, bk, what)), code=1)
                 print("scripts  installed %s (UNMATCHED running copy, backed up)" % n)
 
         # 8. proof: byte for byte against the commit
@@ -446,7 +458,7 @@ def main(argv=None):
                 print("MISMATCH scripts/%s (held: see the lines above)" % n)
         if miss and a.hooks_only:
             u = subprocess.run(["bash", undo], capture_output=True)
-            print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; %s" % (miss, short, undo_words(u, undo, bk)))
+            print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; %s" % (miss, short, undo_words(u, undo, bk, what)))
             return 1
         if miss or held:
             print("PINNED INSTALL FAILED %d file(s) do not match %s%s; undo: bash %s" % (miss, short, " (a script was held back)" if held else "", undo))
