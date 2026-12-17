@@ -1,0 +1,10 @@
+{
+  "lanes": {
+    "alpha": {"for": "Test lane alpha", "now": "Blocked on review", "started": 1734290000, "hands": "PR review", "line1": [["BLOCKED | alpha needs something"]], "report": "data/files/alpha/report.md", "files": [], "links": [{"kind": "pr", "label": "PR 1", "url": "https://github.com/demo/repo/pull/1"}]},
+    "beta": {"for": "Test lane beta", "now": "Waiting for Jonathan", "started": 1734286000, "hands": "PR review", "line1": [["BLOCKED | beta needs review"]], "report": "data/files/beta/report.md", "files": [], "links": [{"kind": "pr", "label": "PR 2", "url": "https://github.com/demo/repo/pull/2"}]},
+    "gamma": {"for": "Test lane gamma", "now": "Working on feature", "started": 1734290000, "hands": "Feature complete", "line1": [["WORKING | busy on feature"]], "report": "data/files/gamma/report.md", "files": [], "links": []},
+    "delta": {"for": "Test lane delta", "now": "Ready for Jonathan", "started": 1734280000, "hands": "Deploy", "line1": [["READY | waiting for Jonathan"]], "report": "data/files/delta/report.md", "files": [], "links": [{"kind": "page", "label": "deploy", "url": "https://example.test/deploy"}]},
+    "epsilon": {"for": "Test lane epsilon", "now": "Parked until Monday", "started": 1734270000, "hands": "Resume Monday", "line1": [["PARKED until Mon 16 Dec 10 AM | waiting"]], "report": "data/files/epsilon/report.md", "files": [], "links": []},
+    "zeta": {"for": "Test lane zeta", "now": "Done", "started": 1734260000, "hands": "Released", "line1": [["DONE | finished"]], "report": "data/files/zeta/report.md", "files": [], "links": []}
+  }
+}

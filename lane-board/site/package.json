@@ -1,0 +1,14 @@
+{
+  "name": "lane-board-site",
+  "version": "1.0.0",
+  "description": "Lane board accessibility tests",
+  "main": "test-a11y.js",
+  "scripts": {
+    "test": "node test-a11y.js && node test-contrast.js"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.9.0",
+    "axe-core": "^4.14.1",
+    "playwright": "^1.47.0"
+  }
+}
