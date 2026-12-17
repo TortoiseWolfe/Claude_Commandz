@@ -8,9 +8,15 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd -P)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/status-machine.XXXXXX")"
 PIDS="$TMP/children.pids"   # every background child a stub starts appends its pid here (checks 5 and 5b)
-: >"$PIDS"
-# Kill every recorded child by its exact pid (never by pattern). The file is read again each time: a second refresh run starts a second child.
-reap_children() { local p; while read -r p; do if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi; done <"$PIDS"; }
+REAPED="$TMP/children.reaped"   # the pids already killed: check 6 reads these; the live file above is emptied after each kill
+: >"$PIDS"; : >"$REAPED"
+# Kill every child still in the live file by its exact pid (never by pattern), then move its pid to the reaped file and empty the live one. A
+# pid is therefore killed once only: a dead child's pid can be reused by an unrelated process, which a second kill would hit. The live file is
+# read again each time: a second refresh run starts a second child.
+reap_children() {
+  local p todo; todo="$(cat "$PIDS")"; : >"$PIDS"
+  for p in $todo; do kill "$p" 2>/dev/null || true; printf '%s\n' "$p" >>"$REAPED"; done
+}
 trap 'reap_children; rm -rf "$TMP"' EXIT
 checks=0
 fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
@@ -44,7 +50,7 @@ run_refresh() { HOME="$H" PATH="$H/bin:$PATH" bash "$S/openclaw_status_refresh.s
 setup NCC-TEST
 run_refresh
 got="$(sort "$CALLS" | tr '\n' ' ')"
-[ "$got" = "fleet-up.sh he_runner_watch.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps and the runner watch (ran: $got)"; ok
+[ "$got" = "fleet-up.sh he_runner_watch.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps (ran: $got)"; ok
 
 # 1b. The runner watch runs on a keeper machine too (15 Dec 2026: the tower's runners sat offline after a WSL restart because this branch
 # exited before the watch). The watch decides per repo and per machine name what to start; here it is a stub and only its call is checked.
@@ -111,10 +117,12 @@ for m in NCC-TEST NX-01; do
 done
 
 # 6. The test leaves nothing running: every child the stubs started is gone (issue 384).
+reap_children   # anything a late stub added since the last kill
 sleep 1
+[ -s "$REAPED" ] || fail "no background child was recorded: the stubs did not leave one, so this check proves nothing"
 while read -r p; do
   [ -n "$p" ] || continue
   ! alive "$p" || fail "a background child the test started (pid $p) is still running"
-done <"$PIDS"; ok
+done <"$REAPED"; ok
 
 printf 'ok: %s checks\n' "$checks"
