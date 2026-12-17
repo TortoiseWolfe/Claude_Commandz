@@ -1,0 +1,133 @@
+"""draft-time-guard.py (issue 13): a Gmail draft signed "<machine> hub, <time> Eastern" must carry the real time.
+
+The clock is passed in (check(payload, now=...)) so no test reads the real time or needs the time-zone database.
+The hook is also run once as a real process for the cases that are decided before the clock is read.
+"""
+import importlib.util
+import json
+import subprocess
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOOKS = Path(__file__).resolve().parents[1]
+SRC = HOOKS / "draft-time-guard.py"
+spec = importlib.util.spec_from_file_location("draft_time_guard", SRC)
+dtg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dtg)
+
+CREATE = "mcp__claude_ai_Gmail__create_draft"
+UPDATE = "mcp__claude_ai_Gmail__update_draft"
+NOW = datetime(2026, 12, 17, 22, 35, tzinfo=timezone(timedelta(hours=-5)))  # 10:35 PM, a made-up clock
+
+
+def call(tool=CREATE, **args):
+    return {"tool_name": tool, "tool_input": args}
+
+
+def signed(text, machine="NX-01"):
+    return "Notes for the next run.\n\n%s hub, %s Eastern\n" % (machine, text)
+
+
+class Check(unittest.TestCase):
+    def test_the_exact_time_is_allowed(self):
+        self.assertIsNone(dtg.check(call(body=signed("10:35 PM")), now=NOW))
+
+    def test_one_minute_behind_is_allowed(self):
+        self.assertIsNone(dtg.check(call(body=signed("10:34 PM")), now=NOW))
+
+    def test_two_minutes_behind_is_refused_and_names_the_right_time(self):
+        reason = dtg.check(call(body=signed("10:33 PM")), now=NOW)
+        self.assertIn("10:35 PM", reason)
+        self.assertIn("10:33 PM", reason)
+
+    def test_the_four_wrong_stamps_from_7_november_are_refused(self):
+        # (stamp, real clock): the drafts that had to be written again
+        for stamp, real in (("9:22 PM", (21, 17)), ("10:06 PM", (22, 5)), ("10:36 PM", (22, 35))):
+            with self.subTest(stamp=stamp):
+                now = datetime(2026, 11, 7, real[0], real[1], tzinfo=timezone(timedelta(hours=-5)))
+                self.assertTrue(dtg.check(call(body=signed(stamp)), now=now))
+
+    def test_a_stamp_ahead_of_the_clock_is_refused(self):
+        self.assertTrue(dtg.check(call(body=signed("10:36 PM")), now=NOW))
+
+    def test_a_stamp_just_before_midnight_is_one_minute_behind_at_midnight(self):
+        now = datetime(2026, 12, 18, 0, 0, tzinfo=timezone(timedelta(hours=-5)))
+        self.assertIsNone(dtg.check(call(body=signed("11:59 PM")), now=now))
+        self.assertTrue(dtg.check(call(body=signed("12:01 AM")), now=now))
+
+    def test_noon_and_midnight_read_as_12_hour_times(self):
+        noon = datetime(2026, 12, 17, 12, 0, tzinfo=timezone(timedelta(hours=-5)))
+        self.assertIsNone(dtg.check(call(body=signed("12:00 PM")), now=noon))
+        self.assertTrue(dtg.check(call(body=signed("12:00 AM")), now=noon))
+
+    def test_the_word_TIME_left_in_place_is_refused_without_reading_the_clock(self):
+        reason = dtg.check(call(body=signed("TIME")), now=NOW)
+        self.assertIn("no time", reason)
+        self.assertIn("10:35 PM", reason)
+
+    def test_a_signoff_with_nothing_between_the_comma_and_Eastern_is_refused(self):
+        self.assertIn("no time", dtg.check(call(body="x\nNCC-74656 hub, Eastern\n"), now=NOW))
+
+    def test_the_second_machine_name_is_checked_too(self):
+        self.assertTrue(dtg.check(call(body=signed("9:00 PM", machine="NCC-74656")), now=NOW))
+        self.assertIsNone(dtg.check(call(body=signed("10:35 PM", machine="NCC-74656")), now=NOW))
+
+    def test_html_body_is_read_after_tags_and_entities_are_removed(self):
+        html = "<p>Notes</p><p>NX-01&nbsp;hub, <b>9:00 PM</b> Eastern</p>"
+        self.assertTrue(dtg.check(call(htmlBody=html), now=NOW))
+        html_ok = "<p>NX-01 hub, <b>10:35 PM</b> Eastern</p>"
+        self.assertIsNone(dtg.check(call(htmlBody=html_ok), now=NOW))
+
+    def test_every_signoff_in_the_body_is_checked(self):
+        body = signed("10:35 PM") + "\nearlier note\n" + signed("8:00 PM")
+        self.assertTrue(dtg.check(call(body=body), now=NOW))
+
+    def test_update_draft_is_checked_like_create_draft(self):
+        self.assertTrue(dtg.check(call(tool=UPDATE, body=signed("9:00 PM")), now=NOW))
+        self.assertIsNone(dtg.check(call(tool=UPDATE, body=signed("10:35 PM")), now=NOW))
+
+    def test_a_draft_with_no_signoff_is_allowed(self):
+        self.assertIsNone(dtg.check(call(body="Plain note, nothing signed."), now=NOW))
+        self.assertIsNone(dtg.check(call(body="NX-01 hub, please look at this"), now=NOW))
+        self.assertIsNone(dtg.check(call(subject="s"), now=NOW))  # an update with no body
+
+    def test_another_hub_name_is_not_a_signoff_this_check_reads(self):
+        self.assertIsNone(dtg.check(call(body=signed("9:00 PM", machine="LANE-X")), now=NOW))
+
+    def test_other_tools_are_not_looked_at(self):
+        self.assertIsNone(dtg.check({"tool_name": "Bash", "tool_input": {"command": signed("9:00 PM")}}, now=NOW))
+
+    def test_a_non_string_body_does_not_crash_the_check(self):
+        self.assertIsNone(dtg.check(call(body=None, htmlBody=5), now=NOW))
+
+
+class Process(unittest.TestCase):
+    def run_hook(self, payload):
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        return subprocess.run([sys.executable, "-I", str(SRC)], input=text, capture_output=True, text=True)
+
+    def test_a_clean_draft_exits_0(self):
+        r = self.run_hook(call(body="Plain note."))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_word_TIME_exits_2_with_BLOCKED_on_stderr(self):
+        r = self.run_hook(call(body=signed("TIME")))
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.startswith("BLOCKED: "), r.stderr)
+
+    def test_an_unreadable_payload_is_allowed(self):
+        # a slip guard, not a security boundary: it must never stop mail on its own bug
+        self.assertEqual(self.run_hook("not json").returncode, 0)
+        self.assertEqual(self.run_hook("[]").returncode, 0)
+
+
+class Clock(unittest.TestCase):
+    def test_the_message_time_is_12_hour_with_no_leading_zero(self):
+        self.assertEqual(dtg.clock(datetime(2026, 12, 17, 9, 5, tzinfo=timezone.utc)), "9:05 AM")
+        self.assertEqual(dtg.clock(datetime(2026, 12, 17, 0, 7, tzinfo=timezone.utc)), "12:07 AM")
+
+
+if __name__ == "__main__":
+    unittest.main()
