@@ -33,6 +33,13 @@ Pacing (a person does not post a dozen comments in one second, and the co-op wat
     - deck_write.py bump BOARD:CARD ...    move the queued writes for those cards to the front, in the order given, under the
       queue's lock (never hand-edit deck-write-queue.jsonl); pacing and the window are unchanged. Prints the new order.
     - deck_write.py queue-status    how many are queued, when the next is due, and when the last write was.
+    - deck_write.py reorder snapshot --board B --out FILE      record each column's card ids in their current order (GET only)
+      deck_write.py reorder sort-by-id --board B [--dry-run]   put every column's cards in card-number order, lowest first
+      deck_write.py reorder restore --board B --from FILE [--dry-run]   put a snapshot's order back
+      Only the order inside each column changes: the one request is PUT .../stacks/S/cards/C/reorder with the card's own stack S,
+      and the run refuses (exit 2, nothing sent) if any card would end up in another column. A real run saves a snapshot first
+      (printed), counts as one write for the wait, reads the board back and exits 4 if the order read back is not the one wanted.
+      It is the hub's to run, never a lane's. DECK_REORDER_PAUSE_S sets the pause between requests (default 1).
     - A lone + between actions makes one visit of them, e.g. comment --card 9 --text T + move --card 9 --stack S.
       All must name the same card; it counts as one write for the wait.
     - --dry-run (before the action) checks everything and the wait, and makes no request and no record.
@@ -52,6 +59,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -558,7 +566,217 @@ def cmd_bump(argv):
     return 0
 
 
-SUBCOMMANDS = {"queue": cmd_queue, "queue-status": cmd_queue_status, "drain": cmd_drain, "log": cmd_log, "bump": cmd_bump}
+# ---- reorder: card order inside each column, never a move between columns ----
+# Deck 1.19.3 lists a column's open cards by `order`, then `id` (CardMapper::findAllForStacks), and PUT .../reorder gives the card the
+# order asked for and renumbers the column's other open cards 0, 1, 2 ... around it, in the order they already had (CardService::reorderCards).
+
+REORDER_PAUSE_S = 1.0
+
+
+def read_columns(c, board):
+    """The board's columns as the server lists them: [{"id", "title", "cards": [{"id", "order"}]}], cards by order then id. GET only."""
+    out = []
+    for s in sorted(call(c, "GET", f"/boards/{board}/stacks"), key=lambda s: (s.get("order", 0), s["id"])):
+        cards = sorted(s.get("cards") or [], key=lambda cd: (cd.get("order", 0), cd["id"]))
+        out.append({"id": s["id"], "title": s["title"], "cards": [{"id": cd["id"], "order": cd.get("order", 0)} for cd in cards]})
+    return out
+
+
+def ids_text(ids):
+    return " ".join(f"#{i}" for i in ids) or "(empty)"
+
+
+def where_now(columns):
+    return {cd["id"]: col["id"] for col in columns for cd in col["cards"]}
+
+
+def moved_cards(columns, wanted):
+    """Refusal check. `wanted` is {column id: [card ids in the order wanted]}. Returns the cards the plan would put in a column other than
+    the one the board has them in now (empty list = the plan only reorders)."""
+    now = where_now(columns)
+    return sorted(cid for col_id, ids in wanted.items() for cid in ids if now.get(cid, col_id) != col_id)
+
+
+def sort_plan(columns):
+    return {col["id"]: sorted(cd["id"] for cd in col["cards"]) for col in columns}
+
+
+def restore_plan(columns, snap):
+    """The snapshot's order for each column. A card the snapshot has and the board no longer lists (archived, deleted) is left out; a card
+    the board has and the snapshot does not (new since) goes after the snapshot's cards, in the order it has now.
+    Returns (wanted, moved) where moved is the cards the snapshot has in a column other than the one they are in now."""
+    now = where_now(columns)
+    snap_ids = {scol["id"]: [cd["id"] for cd in scol["cards"]] for scol in snap["stacks"]}
+    moved = sorted(cid for sid, ids in snap_ids.items() for cid in ids if cid in now and now[cid] != sid)
+    wanted = {}
+    for col in columns:
+        have = [cid for cid in snap_ids.get(col["id"], []) if now.get(cid) == col["id"]]
+        wanted[col["id"]] = have + [cd["id"] for cd in col["cards"] if cd["id"] not in have]
+    return wanted, moved
+
+
+def simulate_reorder(state, card_id, order):
+    """What Deck does to a column's [(card id, order)] list, in the list's order, when `card_id` is asked to take `order`."""
+    out, i = [], 0
+    for cid, o in state:
+        if cid == card_id:
+            o = order
+        if i == order:
+            i += 1
+        if cid != card_id:
+            o = i
+            i += 1
+        out.append((cid, o))
+    return sorted(out, key=lambda x: (x[1], x[0]))
+
+
+def reorder_steps(col, target):
+    """The (card id, order) requests that bring the column to `target`, none for a card already in place with its number."""
+    state = [(cd["id"], cd["order"]) for cd in col["cards"]]
+    steps = []
+    for i, cid in enumerate(target):
+        if state[i] == (cid, i):
+            continue
+        steps.append((cid, i))
+        state = simulate_reorder(state, cid, i)
+    return steps
+
+
+def write_snapshot(path, board, columns, overwrite=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = {"board": board, "taken_at": now().isoformat(timespec="seconds"),
+            "stacks": [{"id": col["id"], "title": col["title"], "cards": col["cards"]} for col in columns]}
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | (0 if overwrite else os.O_EXCL) | os.O_TRUNC, 0o600)
+    except FileExistsError:
+        sys.exit(f"deck_write: {path} already exists; a snapshot is never overwritten (name a new file)")
+    with os.fdopen(fd, "w") as f:
+        json.dump(body, f, indent=1)
+        f.write("\n")
+
+
+def read_snapshot(path, board):
+    try:
+        snap = json.loads(Path(path).read_text())
+        assert isinstance(snap["stacks"], list) and all(isinstance(x["cards"], list) for x in snap["stacks"])
+        if int(snap["board"]) != board:
+            sys.exit(f"deck_write: the snapshot is of board {snap['board']}, not board {board}; nothing sent")
+    except (OSError, ValueError, KeyError, TypeError, AssertionError):
+        sys.exit(f"deck_write: {path} is not a snapshot made by reorder snapshot; nothing sent")
+    return snap
+
+
+def show_plan(columns, wanted, steps):
+    for col in columns:
+        old, new = [cd["id"] for cd in col["cards"]], wanted.get(col["id"], [])
+        n = len(steps.get(col["id"], []))
+        print(f"{col['title']} (column {col['id']}): " + ("already in order" if not n and old == new else f"{n} request(s)"))
+        print(f"    old: {ids_text(old)}")
+        print(f"    new: {ids_text(new)}")
+
+
+def cmd_reorder(argv):
+    ap = argparse.ArgumentParser(prog="deck_write.py reorder")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--env", default=str(DEFAULT_ENV))
+    common.add_argument("--prefix", default=DEFAULT_PREFIX)
+    common.add_argument("--board", type=int, required=True)
+    sub = ap.add_subparsers(dest="what", required=True)
+    p = sub.add_parser("snapshot", parents=[common], help="record each column's card ids in order (GET only)")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("sort-by-id", parents=[common], help="card number, lowest first, inside each column")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--snapshot-out", help="where the snapshot of the order before the run goes (default: the state folder)")
+    p = sub.add_parser("restore", parents=[common], help="put a snapshot's order back")
+    p.add_argument("--from", dest="source", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--snapshot-out")
+    a = ap.parse_args(argv)
+    board = a.board
+    c = read_env(a.env, a.prefix)
+    columns = read_columns(c, board)
+    if a.what == "snapshot":
+        write_snapshot(a.out, board, columns)
+        print(f"snapshot of board {board}: {len(columns)} column(s), {sum(len(col['cards']) for col in columns)} open card(s) -> {a.out}")
+        return 0
+    if a.what == "sort-by-id":
+        wanted, moved = sort_plan(columns), []
+    else:
+        wanted, moved = restore_plan(columns, read_snapshot(a.source, board))
+    moved = sorted(set(moved) | set(moved_cards(columns, wanted)))
+    if moved:
+        sys.exit(f"deck_write: refusing: card(s) {ids_text(moved)} would end up in another column; reorder never moves a card between "
+                 f"columns. Nothing was sent.")
+    steps = {col["id"]: reorder_steps(col, wanted[col["id"]]) for col in columns}
+    todo = sum(len(v) for v in steps.values())
+    show_plan(columns, wanted, steps)
+    if a.dry_run:
+        wait = gap_refusal()
+        print(("dry run: " + wait + "\n") if wait else "", end="")
+        print(f"dry run: {todo} reorder request(s) on board {board}; no request made, nothing recorded")
+        return 0
+    if not todo:
+        print(f"board {board}: every column is already in the order wanted; nothing sent")
+        return 0
+    return apply_reorder(c, board, columns, wanted, steps, a.snapshot_out)
+
+
+def apply_reorder(c, board, columns, wanted, steps, snapshot_out):
+    todo = sum(len(v) for v in steps.values())
+    with QueueLock():
+        wait = gap_refusal()
+        if wait:
+            print(wait, file=sys.stderr)
+            return EXIT_WAIT
+        snap_path = snapshot_out or str(state_dir() / "deck-reorder-snapshots" / f"board-{board}-{now().strftime('%Y%m%dT%H%M%S%fZ')}.json")
+        write_snapshot(snap_path, board, columns)
+        print(f"snapshot of the order before this run: {snap_path}")
+        _ctx.clear()
+        result, reason, code = "posted", "", 0
+        pause = float(os.environ.get("DECK_REORDER_PAUSE_S", REORDER_PAUSE_S))
+        try:
+            first = True
+            for col in columns:
+                for cid, order in steps.get(col["id"], []):
+                    if not first:
+                        time.sleep(pause)
+                    first = False
+                    change(lambda: call(c, "PUT", f"/boards/{board}/stacks/{col['id']}/cards/{cid}/reorder",
+                                        {"stackId": col["id"], "order": order}))
+            after = read_columns(c, board)
+            bad = [col["title"] for col in after if [cd["id"] for cd in col["cards"]] != wanted.get(col["id"], [])]
+            moved = moved_cards(after, {col["id"]: [cd["id"] for cd in col["cards"]] for col in columns})
+            if bad or moved:
+                result = "unproven"
+                reason = (f"read back: order differs in {', '.join(bad)}" if bad else "") + (f"; card(s) {ids_text(moved)} are in another column" if moved else "")
+                print(f"deck_write: reorder NOT PROVEN: {reason}. Snapshot to put the old order back: {snap_path}", file=sys.stderr)
+                code = EXIT_UNPROVEN
+            else:
+                print(f"read back: {sum(len(col['cards']) for col in after)} card(s) in {len(after)} column(s) in the order wanted ({todo} request(s))")
+        except SystemExit as stop:
+            result, reason = ("unproven", f"stopped part-way: {stop.code}") if _ctx.get("took") else ("failed", stop.code)
+            if _ctx.get("took"):
+                print(f"deck_write: reorder stopped part-way ({short(stop.code)}). NOT PROVEN: read the board; the snapshot to restore is {snap_path}",
+                      file=sys.stderr)
+                code = EXIT_UNPROVEN
+            else:
+                raise
+        except Exception as exc:
+            what = f"{type(exc).__name__}: {exc}"
+            result, reason = ("unproven", what) if _ctx.get("took") else ("failed", what)
+            if not _ctx.get("took"):
+                raise SystemExit(f"deck_write: {short(what)}") from None
+            print(f"deck_write: a reorder request left and the run stopped ({short(what)}). NOT PROVEN: the snapshot to restore is {snap_path}", file=sys.stderr)
+            code = EXIT_UNPROVEN
+        finally:
+            if _ctx.get("took"):
+                record_write()
+            log_write(result, board, "-", ["reorder"], "-", str(reason))
+    return code
+
+
+SUBCOMMANDS = {"queue": cmd_queue, "queue-status": cmd_queue_status, "drain": cmd_drain, "log": cmd_log, "bump": cmd_bump, "reorder": cmd_reorder}
 
 
 def build_parser():

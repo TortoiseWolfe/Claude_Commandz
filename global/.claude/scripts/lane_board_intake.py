@@ -47,7 +47,7 @@ FILLS_DEFAULT = ["P0", "P1", "P2", "P4"]   # flags whose ready jobs fill a free 
 DATE_HOLD_LABELS = ("latent", "banked")
 NOT_BEFORE_RX = re.compile(r"(?i)(?:not before|must not merge before)\s+(\d{4}-\d{2}-\d{2})")
 DEFAULT_RULES = {
-    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT),
+    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT), "source_first": {},
     "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
               "P2": "other client work, ready to start", "P3": "client work waiting on a person",
               "P4": "non-client work"},
@@ -835,7 +835,8 @@ def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, n
         why = why_extra or "ready to start"
     t = {"id": key, "source": source, "ref": ref, "title": title, "url": url, "flag": flag,
          "ready": not who, "waiting_on": who, "age_days": age, "due": due.isoformat() if due else "",
-         "due_in": due_in, "why": why}
+         "due_in": due_in, "why": why,
+         "rank": 0 if source in (rules.get("source_first") or {}).get(flag, []) else 1}
     if extra:
         t.update(extra)
     t["tip"] = make_tip(title, ["%s: %s" % (flag, rules.get("flags", {}).get(flag, "")) if rules.get("flags", {}).get(flag) else flag,
@@ -1021,9 +1022,10 @@ def deadline_tickets(source, rows, now_ts, rules):
 
 
 def sort_key(t):
-    """Flag first, then the soonest date, then the oldest."""
+    """Flag first, then a source the rules put first inside that flag (rank 0: the co-op Deck ahead of the rest in P1 and P2),
+    then the soonest date, then the oldest."""
     due = t["due_in"] if t.get("due_in") is not None else 10 ** 6
-    return (FLAGS.index(t["flag"]), due, -(t.get("age_days") or 0), t["id"])
+    return (FLAGS.index(t["flag"]), t.get("rank", 1), due, -(t.get("age_days") or 0), t["id"])
 
 
 def _job_line(ticket):

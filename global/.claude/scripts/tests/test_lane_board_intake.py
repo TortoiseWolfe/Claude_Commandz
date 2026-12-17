@@ -461,6 +461,34 @@ class StartList(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(stdout.getvalue().splitlines(), expected)
 
+    def test_co_op_deck_cards_take_p2_slots_ahead_of_older_harmonic_egg_issues(self):
+        # Jonathan, 16 Dec 2026: co-op cards take lane slots ahead of everything except a Harmonic Egg production problem.
+        out = build(issues=[issue(2, age=40, title="oldest fixture job"), issue(3, age=1, title="newer fixture job")],
+                    cards=[card(7), card(8)], lanes=[{"group": "working"}] * 3)
+        self.assertEqual(out["opening"], 2)
+        self.assertEqual([t["source"] for t in out["tickets"] if t["flag"] == "P2"], ["deck", "deck", "harmonic-egg", "harmonic-egg"])
+        self.assertEqual([line.split()[:2] for line in out["next_jobs"]], [["P2", "deck"], ["P2", "deck"]])
+
+    def test_a_harmonic_egg_production_problem_is_still_first(self):
+        out = build(issues=[issue(1, ["outage"], title="fixture outage")], cards=[card(7)], lanes=[{"group": "working"}] * 4)
+        self.assertEqual([t["flag"] + " " + t["source"] for t in out["tickets"]][:2], ["P0 harmonic-egg", "P2 deck"])
+        self.assertEqual(out["next_jobs"], ["P0 harmonic-egg #1 fixture outage"])
+
+    def test_in_p1_a_deck_card_comes_ahead_of_a_harmonic_egg_job_even_when_the_other_is_due_sooner(self):
+        r = rules()
+        he = li._ticket("he", "harmonic-egg", "#5", "fixture", "", True, [], "2026-12-11", 30, r, NOW)
+        deck = li._ticket("deck", "deck", "card 5", "fixture", "", True, [], "2026-12-14", 1, r, NOW)
+        self.assertEqual((he["flag"], deck["flag"]), ("P1", "P1"))
+        self.assertEqual([t["id"] for t in sorted([he, deck], key=li.sort_key)], ["deck", "he"])
+        self.assertEqual([t["id"] for t in sorted([deck, he], key=li.sort_key)], ["deck", "he"])
+
+    def test_the_first_rule_is_per_flag_and_p4_keeps_its_old_order(self):
+        r = rules()
+        self.assertEqual(r["source_first"], {"P1": ["deck"], "P2": ["deck"]})
+        r["source_first"] = {}
+        out = build(issues=[issue(2, age=40)], cards=[card(7)], rule=r)
+        self.assertEqual([t["source"] for t in out["tickets"]], ["harmonic-egg", "deck"])   # without the rule, the older job comes first
+
     def test_a_long_p2_list_never_crowds_out_the_p4_tickets(self):
         out = build(issues=[issue(i) for i in range(1, 201)], cards=[])
         out_p4 = li.build_intake(NOW, rules(), {"harmonic-egg": ([issue(i) for i in range(1, 201)], NOW), "claude-commandz": ([issue(i) for i in range(500, 503)], NOW)}, [], [], [])
