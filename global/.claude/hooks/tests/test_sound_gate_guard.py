@@ -294,7 +294,7 @@ class Merges(Base):
             "git -C /made-up/dir commit -m '%s' -e" % text, "git -C /made-up/dir commit -F - <<'EOF' -e\n%s\nEOF" % text,
             "git -c core.editor=made-up-editor commit -m '%s'" % text, "git -C \"$made_up_dir\" commit -m '%s'" % text,
             # a -- right after an option is that option's value, not the end of the options; an option after a message substitution
-            "git commit -m -- -e -m '%s'" % text,
+            "git commit -m -- -e -m '%s'" % text, "git commit -m 2>&1 -- -e -m '%s'" % text, "git commit -m '%s' 2>&1 -- -e" % text,
             "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" -e" % text]
         for cmd in cmds:
             with self.subTest(cmd=cmd):

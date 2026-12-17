@@ -365,10 +365,13 @@ def dash_words_listed(segment_text):
         return False
     longs, shorts = MESSAGE_OPTIONS.get((prog, words[i]), (set(), ""))
     prev = ""
+    # A redirect word (2>&1) is dropped by the shell before the program sees its words, so it must not count as the word before a --: with one anywhere outside
+    # quotes a bare -- is never read as the end of the options (fail closed: it then fails the list). From the automated security review.
+    has_redirect = bool(re.search(r"[<>]", seen_all(segment_text)))
     for w in words[i + 1:]:
         # A bare -- ends the options: what follows is paths (git commit -m 'note' -- file.txt). But right after an option it is that option's VALUE (git commit -m -- -e
         # reads the message "--" and -e is still an option), so it ends them only when the word before it is not a dash word.
-        if w == "--" and not prev.startswith("-"):
+        if w == "--" and not prev.startswith("-") and not has_redirect:
             break
         prev = w
         if not w.startswith("-"):
