@@ -308,6 +308,12 @@ def without_message_heredocs(command):
             if ln == m.group(1):
                 end = offset
                 break
+            # bash ends a here-document inside a command substitution at a line that is the end marker followed by a closing parenthesis (it warns and goes
+            # on), so a body line that starts with the marker but is not exactly it may end the body early: the lines after it run. Nothing is cut then
+            # (second blind review of this branch).
+            if ln.startswith(m.group(1)):
+                end = None
+                break
             offset += len(ln) + 1
         close = SUBST_END.match(command, end + len(m.group(1))) if end is not None else None
         # a quote mark or backslash left in the prefix once its quoted strings are blanked is an unclosed or escaped quote: the `"` we found may sit inside a

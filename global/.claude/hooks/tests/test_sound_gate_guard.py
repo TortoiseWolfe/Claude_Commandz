@@ -314,8 +314,12 @@ class Merges(Base):
                 "gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
                 # <<- ends at a tab-indented terminator, so the lines after it are commands, not body
                 "git commit -m \"$(cat <<-'EOF'\nnote\n\tEOF\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
-                # a closing parenthesis on the terminator line itself does not end the body: the line is not just the word
-                "git commit -m \"$(cat <<'EOF'\nnote\ngh pr merge 7 -R %s\nEOF)\"" % STAGE,
+                # bash ends a here-document inside a substitution at the end marker followed by a closing parenthesis (it warns and goes on), so the lines after
+                # such a line run. A body line that starts with the marker but is not exactly it: nothing is cut. The first has the closing quote on that line, a
+                # real merge on the next line, and a later bare marker line that only looks like the end; the second leaves the quote for the later line
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF)\"\ngh pr merge 7 -R %s; echo \"\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF)\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF )\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                 # the commit editor variable set to a quoted shell, with an edit flag and a here-document message that names the merge
                 "GIT_EDITOR='sh -c \"cat\"' git commit -e -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                 # a shell function named git, defined on an earlier line, that hands its third argument to a quoted shell
