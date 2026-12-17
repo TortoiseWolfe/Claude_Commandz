@@ -2530,5 +2530,123 @@ class TidyCacheTests(unittest.TestCase):
             self.assertEqual([p.name for p in self.d.iterdir() if ".tmp." in p.name], [])
 
 
+class TestGreenPRsSection(unittest.TestCase):
+    """green_prs_section / green_prs: fake gh answers and a fake merge_gate verdict; no network, no real repo lists, no real cache."""
+
+    NOW = datetime(2026, 12, 17, 14, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.d = Path(fresh_dir(self))
+        self.merge = self.d / "merge-repos.txt"
+        self.own = self.d / "own-review-repos.txt"
+        self.merge.write_text("# repos we merge in\nTortoiseWolfe/Claude_Commandz\nTortoiseWolfe/own-one\nTechJoySoftware/some-repo\nCoop/*\n")
+        self.own.write_text("# own review\nTortoiseWolfe/own-one\n")
+        self.prs = {}
+        self.green = set()
+        self.gates = []
+        self.listed = []
+        for patcher in (mock.patch.object(hd, "MERGE_REPOS_PATH", str(self.merge)), mock.patch.object(hd, "OWN_REVIEW_REPOS_PATH", str(self.own)),
+                        mock.patch.object(hd, "GREEN_PR_CACHE", self.d / "cache.json"),
+                        mock.patch.object(hd, "_gh_json", self.fake_gh), mock.patch.object(hd, "_pr_green", self.fake_gate)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.now_ts = self.NOW.timestamp()
+
+    def fake_gh(self, args, gh):
+        if args[:2] == ["repo", "list"]:
+            self.listed.append(args[2])
+            return [{"nameWithOwner": "Coop/site"}]
+        if args[:2] == ["pr", "list"]:
+            return self.prs.get(args[3], [])
+        return None
+
+    def fake_gate(self, repo, number, gh):
+        self.gates.append((repo, number))
+        return (repo, number) in self.green
+
+    def pr(self, repo, number, hours, title="A change", draft=False):
+        created = (self.NOW - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+        self.prs.setdefault(repo, []).append({"number": number, "title": title, "createdAt": created, "isDraft": draft})
+
+    def test_lists_a_green_pr_open_over_two_hours_with_its_merge_command(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 674, 50, "Harmonic Egg fix")
+        self.green.add(("TortoiseWolfe/Claude_Commandz", 674))
+        lines = hd.green_prs_section(self.NOW)
+        self.assertEqual(len(lines), 1)
+        for want in ("TortoiseWolfe/Claude_Commandz", "#674", "Harmonic Egg fix", "50 h open",
+                     "python3 -I /usr/local/lib/afa-merge/lane_merge.py 674 -R TortoiseWolfe/Claude_Commandz"):
+            self.assertIn(want, lines[0])
+
+    def test_none_when_there_are_none(self):
+        self.assertEqual(hd.green_prs_section(self.NOW), ["- none"])
+
+    def test_leaves_out_drafts_and_prs_open_two_hours_or_less_without_asking_the_gate(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 1, 30, draft=True)
+        self.pr("TortoiseWolfe/Claude_Commandz", 2, 1.5)
+        self.green.update({("TortoiseWolfe/Claude_Commandz", 1), ("TortoiseWolfe/Claude_Commandz", 2)})
+        self.assertEqual(hd.green_prs_section(self.NOW), ["- none"])
+        self.assertEqual(self.gates, [])
+
+    def test_leaves_out_a_pr_the_gate_does_not_call_green(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 3, 10)
+        self.assertEqual(hd.green_prs_section(self.NOW), ["- none"])
+        self.assertEqual(self.gates, [("TortoiseWolfe/Claude_Commandz", 3)])
+
+    def test_never_looks_at_emily_hill_organizations_or_own_review_repos(self):
+        for repo in ("TechJoySoftware/some-repo", "TortoiseWolfe/own-one"):
+            self.pr(repo, 4, 10)
+            self.green.add((repo, 4))
+        self.assertEqual(hd.green_prs_section(self.NOW), ["- none"])
+        self.assertEqual(self.gates, [])
+
+    def test_a_wildcard_line_is_expanded_by_gh(self):
+        self.pr("Coop/site", 5, 9)
+        self.green.add(("Coop/site", 5))
+        self.assertIn("Coop/site #5", hd.green_prs_section(self.NOW)[0])
+        self.assertEqual(self.listed, ["Coop"])
+
+    def test_a_missing_repo_list_gives_none_and_does_not_crash(self):
+        self.merge.unlink()
+        self.assertEqual(hd.green_prs_section(self.NOW), ["- none"])
+
+    def test_the_sweep_is_cached_so_a_second_build_asks_gh_nothing(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 6, 10)
+        self.green.add(("TortoiseWolfe/Claude_Commandz", 6))
+        hd.green_prs_section(self.NOW)
+        self.gates.clear()
+        self.prs.clear()
+        self.assertIn("#6", hd.green_prs_section(self.NOW + timedelta(minutes=5))[0])
+        self.assertEqual(self.gates, [])
+        self.assertEqual(hd.green_prs_section(self.NOW + timedelta(minutes=30)), ["- none"])   # the cache has aged out: gh is asked again
+
+    def test_min_hours_filters_the_cached_rows_and_oldest_comes_first(self):
+        self.pr("TortoiseWolfe/Claude_Commandz", 7, 4)
+        self.pr("TortoiseWolfe/Claude_Commandz", 8, 8)
+        self.green.update({("TortoiseWolfe/Claude_Commandz", 7), ("TortoiseWolfe/Claude_Commandz", 8)})
+        self.assertEqual([r[1] for r in hd.green_pr_rows(self.now_ts, min_hours=2)], [8, 7])
+        self.assertEqual([r[1] for r in hd.green_pr_rows(self.now_ts, min_hours=6)], [8])
+
+    def test_a_long_list_is_cut_and_counted(self):
+        for n in range(10, 10 + hd.GREEN_PR_LINES + 3):
+            self.pr("TortoiseWolfe/Claude_Commandz", n, 5 + n)
+            self.green.add(("TortoiseWolfe/Claude_Commandz", n))
+        lines = hd.green_prs_section(self.NOW)
+        self.assertEqual(len(lines), hd.GREEN_PR_LINES + 1)
+        self.assertIn("and 3 more", lines[-1])
+
+    def test_the_pr_green_check_reads_the_gates_own_verdict_line(self):
+        gate_dir = self.d / "bin"
+        gate_dir.mkdir()
+        # A fake gh can not satisfy the real merge_gate.py, so this checks the verdict parsing against a gate stand-in run as a program.
+        fake = self.d / "merge_gate.py"
+        fake.write_text("import sys\nprint('GREEN 3/3 skips 0' if sys.argv[1] == '1' else 'RED 2/3 skips 0')\nsys.exit(0 if sys.argv[1] == '1' else 1)\n")
+        real_join = hd.os.path.join
+        with mock.patch.object(hd, "_pr_green", self.real_pr_green), mock.patch.object(hd.os.path, "join", lambda *a: str(fake) if a[-1] == "merge_gate.py" else real_join(*a)):
+            self.assertTrue(hd._pr_green("o/r", 1, "gh"))
+            self.assertFalse(hd._pr_green("o/r", 2, "gh"))
+
+    real_pr_green = staticmethod(hd._pr_green)
+
+
 if __name__ == "__main__":
     unittest.main()
