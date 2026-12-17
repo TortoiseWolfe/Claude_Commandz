@@ -681,7 +681,7 @@ rm -rf "$rl_hand"; rm -f "$rl_dir"/.capend-*; rl_reset
 echo "ok   (capture-end cases done)"
 
 # Green PR sweep check tests
-# Uses a fake gh that returns repos, PRs, and merge_gate verdicts
+# Uses a fake gh that returns repos, PRs, and a fake merge_gate.py for verdicts
 green_pr_sweep_setup() {
   export TMP="$1"
   export SCRIPT="$2"
@@ -710,10 +710,23 @@ GH
   export GH="$TMP/fake_gh"
   export FAKE_GH_REPOS="$TMP/repos.json"
   export FAKE_GH_MERGE_GATE="$TMP/merge_gate.txt"
+  # Fake merge_gate.py - reads PR number and repo from args, outputs verdict from FAKE_GH_MERGE_GATE
+  cat > "$TMP/fake_merge_gate.py" <<'PY'
+#!/usr/bin/env python3
+import sys
+import os
+merge_gate_file = os.environ.get("FAKE_GH_MERGE_GATE", "/tmp/merge_gate.txt")
+with open(merge_gate_file, "r") as f:
+    print(f.read().strip())
+PY
+  chmod +x "$TMP/fake_merge_gate.py"
+  export LANE_WATCH_MERGE_GATE="$TMP/fake_merge_gate.py"
+  export FAKE_GH_REPOS="$TMP/repos.json"
+  export FAKE_GH_MERGE_GATE="$TMP/merge_gate.txt"
 }
 
 green_pr_sweep_teardown() {
-  unset GH FAKE_GH_REPOS FAKE_GH_MERGE_GATE
+  unset GH FAKE_GH_REPOS FAKE_GH_MERGE_GATE LANE_WATCH_MERGE_GATE
 }
 
 # Test: green PR sweep wakes for a PR open > 6 hours that merge_gate says GREEN
