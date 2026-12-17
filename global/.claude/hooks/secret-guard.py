@@ -7335,7 +7335,7 @@ def is_viewer_segment(seg):
 NAMES_PRODUCERS = {"ls", "find"}  # print file names and never a file's content (find only without an action that runs or writes)
 FIND_ACTIONS = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete)$")
 NAME_GREPS = {"grep", "egrep", "fgrep", "rg"}
-NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
+NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^-[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
 
 
 def _names_producer(seg):
@@ -7395,10 +7395,20 @@ VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>&1(?=[ \t]*\|)")  # 
 TMP_REDIRECT = re.compile(r"^(?P<head>.*?)\s+>>?\s*(?P<path>/tmp/[\w./-]+)(?:\s+2>&1)?$", re.S)
 
 
+# 16 Dec 2026, rule B refused the viewer piped through `sed 's/"command": *//'`: sed with one single-quoted substitution and no file operand reads the pipe and nothing else. The
+# script holds no `/` or `'` inside its parts (so the three `/` are the whole structure), no backslash (no escaped delimiter, no \n tricks) and only the g and i flags, so
+# there is no `e` (run) and no `w` (write a file) flag; the quote is a single one, so the shell reads nothing inside it.
+_PLAIN_SED = re.compile(r"^sed(?: -E)? 's/[^/'\\\n]+/[^/'\\\n]*/[gi]*'$")
+
+
+def _plain_sed(seg):
+    return bool(_PLAIN_SED.match(seg.strip()))
+
+
 def _stdin_filter(seg):
     """Issue 351: True for a pattern-only grep (see _names_pattern_grep) or a head, tail, wc, sort or uniq with only its short flags and
     plain numbers: no file operand, no shell syntax, so it reads the pipe and nothing else."""
-    if _names_pattern_grep(seg):
+    if _names_pattern_grep(seg) or _plain_sed(seg):
         return True
     if re.search(r"[$`<>(){}\\#*?\[\]~=;&|\n\"']", seg):
         return False
@@ -7691,10 +7701,85 @@ def _without_data_heredoc_bodies(cmd):
         return cmd
 
 
+_INERT_WORD = re.compile(r"^[\w./~*?@%+:,-]+$")
+_INERT_FIRST = {"ls", "wc", "pwd"}
+
+
+def _inert_statement(stmt):
+    """True for a statement that only changes folder, lists names or counts, then at most filters its own output: `cd DIR`, `ls ... | grep -c .`, `wc -c FILE`. Plain
+    words only (no quote, substitution, variable, redirect but a 2>/dev/null), and ls and wc cannot print a file's text, so a credential file's name beside them is a name."""
+    s = re.sub(r"[ \t]2>/dev/null(?=[ \t]|$)", "", stmt.strip())
+    segs, ops = split_segments_ops(s)
+    if not segs or any(op != "|" for op in ops[1:]):
+        return False
+    words = segs[0].split()
+    if not words or words[0] not in _INERT_FIRST or not all(_INERT_WORD.match(w) for w in words[1:]):
+        return False
+    # Only short option letters: a long option can take a file as its input (`wc --files0-from FILE` prints each name in FILE, here the whole credential file, in its error).
+    if any(w.startswith("-") and not re.match(r"^-[A-Za-z0-9]+$", w) for w in words[1:]):
+        return False
+    return all(_stdin_filter(seg.strip()) for seg in segs[1:])
+
+
+def _viewer_with_inert_statements(cmd):
+    """True when the command is statements joined by `;`, `&&` or a newline, where each is an inert statement (see above) or a viewer_output_only pipe, and at least one
+    is the viewer's. The viewer is named by its absolute path (is_viewer_segment), so a folder change before it cannot change which script runs, and nothing else here can
+    define an alias, function or PATH. 16 Dec 2026: `cd DIR; ls | grep -c .; wc -c f; viewer FILE | grep ...` was refused as mixed."""
+    segs, ops = split_segments_ops(cmd.strip())
+    stmts, cur, pending = [], [], False
+    for seg, op in zip(segs, ops):
+        if not cur and not stmts:
+            cur = [seg]
+        elif op == "|":
+            cur.append(seg)
+        elif op in (";", "\n"):
+            stmts.append(cur)
+            cur = [seg]
+        elif op == "&" and seg.strip() == "" and not pending:
+            pending = True  # the first & of &&
+        elif op == "&" and pending:
+            pending = False  # the second &: a new statement starts here
+            stmts.append(cur)
+            cur = [seg]
+        else:
+            return False
+    if pending:
+        return False
+    stmts.append(cur)
+    stmts = [" | ".join(x).strip() for x in stmts if " | ".join(x).strip()]
+    if len(stmts) < 2 or len(stmts) > 12:
+        return False
+    viewer = 0
+    for st in stmts:
+        if _inert_statement(st):
+            continue
+        if not viewer_output_only(st):
+            return False
+        viewer += 1
+    return viewer > 0
+
+
+def _without_grep_flags(segs):
+    """The command's segments joined as `rest` is, but a plain grep segment (grep, egrep, fgrep or rg first, no substitution, redirect or heredoc in it) has its option words
+    taken out: `grep -c TEXT FILE` counts lines and `-c` is not an interpreter's eval flag. 16 Dec 2026: such a grep ahead of a `python3 TOOL --help | head` made the whole
+    command read as `python3 -c` over a text that only named the settings file. Every other segment, a grep with a `$`, backtick, parenthesis or `<`, and every `<<`
+    stay as written, so a real `python3 -c` or heredoc still counts."""
+    out = []
+    # A line ending in a backslash continues into the next segment, so a "grep" that starts a segment may really be an argument of the command before it
+    # (`python3 -W \<newline>grep -c CODE`): then no flag is taken out anywhere.
+    continued = any(s.rstrip().endswith("\\") for s in segs)
+    for seg in segs:
+        words = seg.split()
+        if not continued and words and words[0] in NAME_GREPS and not re.search(r"[$`()<]", seg):
+            seg = INTERP_EVAL.sub("", seg)
+        out.append(seg)
+    return "\n".join(out)
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
-    if viewer_output_only(cmd):
+    if viewer_output_only(cmd) or _viewer_with_inert_statements(cmd):
         return None
     all_segs, all_ops = split_segments_ops(cmd)
     # The viewer's exemption holds only when EVERY part of the command is a run of the viewer: any other part (a cd, an
@@ -7705,7 +7790,7 @@ def prints_sensitive(cmd):
     whole = sensitive_in(rest)
     if not whole:
         return None
-    if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(rest):
+    if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
     for k, seg in enumerate(segs):
         label = sensitive_in(seg)
