@@ -3,6 +3,7 @@
 # runs again after 24 hours, no-op off NX-01, never calls anything but docker network ls
 # and docker network prune -f --filter until=24h. A stub docker stands in for the engine.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 
 SRC="$(cd "$(dirname "$0")/.." && pwd -P)/docker_network_prune.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/dnp.XXXXXX")"
