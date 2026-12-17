@@ -29,7 +29,9 @@ dir="$1"; hand="$2"; want="$3"; prompt_file="$4"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 . "$SCRIPT_DIR/lane_read_dir_guard.sh"
 # The no-AI list reader, found the way lane.sh finds it (the root-owned copy first). Without it a folder on the list is simply not accepted
-# (lane_read_dir_normalize then holds every read folder to ~/repos and the scratch folder), so a missing reader fails closed.
+# (lane_read_dir_normalize then holds every read folder to ~/repos and the scratch folder), so a missing reader fails closed. Inside the lane's wrapper
+# (a user namespace) the reader fails closed even when it is there, so a folder lane.sh already put to the list before the start comes in
+# LOCAL_LANE_READ_DIRS_CHECKED and skips only that list step (lane_read_dir_vouched); every other check still runs.
 NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"
 [ -r "$NO_AI_WALL_SH" ] || NO_AI_WALL_SH="${HOME:-/nonexistent}/.claude/no-ai-wall/no_ai_wall.sh"
 [ -r "$NO_AI_WALL_SH" ] || NO_AI_WALL_SH="$SCRIPT_DIR/../no-ai-wall/no_ai_wall.sh"
@@ -47,6 +49,7 @@ if [ -n "${LOCAL_LANE_READ_DIRS:-}" ]; then
     read_dirs_normalized+=("$normalized_read_dir")
   done
   LOCAL_LANE_READ_DIRS="$(IFS=:; echo "${read_dirs_normalized[*]}")"
+  unset LOCAL_LANE_READ_DIRS_CHECKED  # used above only; the model and its tools never see it
 fi
 
 LIMIT="${LOCAL_LANE_TIMEOUT:-7200}"
