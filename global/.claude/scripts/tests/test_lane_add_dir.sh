@@ -160,6 +160,20 @@ got="$(normalize_with_list "$TMP/bad-list.txt" "$LISTED" local)"; rc=$?
 [ "$rc" != 0 ] || fail "an unreadable list does not make a folder readable ($got)"; ok
 got="$(normalize_with_list "$TMP/absent-list.txt" "$LISTED" local)"; rc=$?
 [ "$rc" != 0 ] || fail "a missing list does not make a folder readable ($got)"; ok
+# The real list names call FILES by glob, never the call's folder. A folder that holds a listed file is readable by a local lane; a sibling
+# folder with no listed file in it is not; a hosted engine refuses both.
+FILE_LIST="$TMP/no-ai-files.txt"; printf '%s\n' "$CALLS/*/fixture-notes.txt" >"$FILE_LIST"
+printf 'fixture text, not a real call\n' >"$LISTED/fixture-notes.txt"
+mkdir -p "$CALLS/2026-12-16-other"; printf 'x\n' >"$CALLS/2026-12-16-other/plain.txt"
+got="$(normalize_with_list "$FILE_LIST" "$LISTED" local)"; rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$LISTED" ] || fail "a local lane may read a folder holding a listed file (rc $rc: $got)"; ok
+got="$(normalize_with_list "$FILE_LIST" "$CALLS/2026-12-16-other" local)"; rc=$?
+[ "$rc" != 0 ] || fail "a folder with no listed file in it is not readable for local ($got)"; ok
+for eng in "" claude codex copilot agy opencode; do
+  got="$(normalize_with_list "$FILE_LIST" "$LISTED" $eng)"; rc=$?
+  [ "$rc" != 0 ] || fail "a folder holding a listed file is refused for engine '${eng:-none named}'"
+  has "$got" "must be under ~/repos or the lane scratch folder" "a folder holding a listed file is refused for engine '${eng:-none named}'"
+done
 set -e
 # Through lane.sh: the local lane starts with the listed folder as a read folder; the same request is refused for each hosted engine.
 NOAI_LANE() { NO_AI_PATHS_FILE="$NOAI_LIST" lane "$@"; }

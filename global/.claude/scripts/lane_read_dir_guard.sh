@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 
-# lane_read_dir_on_no_ai_list <resolved folder>: success only when the no-AI list is readable AND names this folder (or one above it on the
-# list). no_ai_wall_paths_hit also says "listed" when the list cannot be read, so a probe path nothing lists tells the two apart: if the probe
-# is "listed" too, the answer is the reader failing and this returns failure (the folder is not accepted).
+# lane_read_dir_on_no_ai_list <resolved folder>: success only when the no-AI list is readable AND covers this folder: the folder (or one above
+# it) is listed, or a file directly inside it is. The real list names call files (a glob such as the one for a call's actions file), not the
+# call's folder, so a folder that holds listed files has to count. no_ai_wall_paths_hit also says "listed" when the list cannot be read, so a
+# probe path nothing lists tells the two apart: if the probe is "listed" too, the answer is the reader failing and this returns failure.
 lane_read_dir_on_no_ai_list() {
   declare -F no_ai_wall_paths_hit >/dev/null 2>&1 || return 1
   # The reader names the listed path on stderr when it matches; here that is the answer being asked for, not a refusal, so it is not shown.
-  no_ai_wall_paths_hit "$1" 2>/dev/null || return 1
-  ! no_ai_wall_paths_hit "/nonexistent-no-ai-probe" 2>/dev/null
+  ! no_ai_wall_paths_hit "/nonexistent-no-ai-probe" 2>/dev/null || return 1
+  no_ai_wall_paths_hit "$1" 2>/dev/null && return 0
+  local inside=() f
+  for f in "$1"/*; do [ -f "$f" ] && inside+=("$f"); done
+  [ "${#inside[@]}" -gt 0 ] || return 1
+  no_ai_wall_paths_hit "${inside[@]}" 2>/dev/null
 }
 
 # lane_read_dir_normalize <absolute folder> [engine]: prints the resolved folder, or refuses with one line on stderr.
