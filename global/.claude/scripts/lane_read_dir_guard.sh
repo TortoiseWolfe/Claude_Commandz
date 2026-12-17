@@ -15,6 +15,20 @@ lane_read_dir_on_no_ai_list() {
   no_ai_wall_paths_hit "${inside[@]}" 2>/dev/null
 }
 
+# lane_read_dir_vouched <resolved folder>: success when lane.sh already put this exact folder through the no-AI list, before the lane started,
+# and handed it on in LOCAL_LANE_READ_DIRS_CHECKED (a colon list of resolved folders, set only in the start command lane.sh builds for --engine local).
+# Inside the lane's wrapper (a user namespace, lane_hide_secrets.sh) the machine's real root is unmapped, so the wall reader sees its root-owned
+# list copy as owned by nobody and fails closed: the list cannot be asked again there. Only the list step is skipped on a vouch; every other check
+# in lane_read_dir_normalize (system folders, home, credential folders and files, characters) still runs. An exact match only: a folder that is
+# not named in the vouch goes to the list as before.
+lane_read_dir_vouched() {
+  local v
+  [ -n "${LOCAL_LANE_READ_DIRS_CHECKED:-}" ] || return 1
+  local IFS=:
+  for v in $LOCAL_LANE_READ_DIRS_CHECKED; do [ -n "$v" ] && [ "$v" = "$1" ] && return 0; done
+  return 1
+}
+
 # lane_read_dir_normalize <absolute folder> [engine]: prints the resolved folder, or refuses with one line on stderr.
 # Only the second argument "local" lets a folder that is on the no-AI list (or under a listed one) stand in for the ~/repos and scratch roots:
 # the local model runs on this machine and nothing it reads leaves it. Any other engine, or no engine named, keeps the roots rule as it was.
@@ -45,6 +59,7 @@ lane_read_dir_normalize() {
     [ -n "$allowed_root" ] || continue
     case "$real/" in "$allowed_root/"*) allowed=1; break ;; esac
   done
+  if [ "$allowed" = 0 ] && [ "$engine" = local ] && lane_read_dir_vouched "$real"; then allowed=1; fi
   if [ "$allowed" = 0 ] && [ "$engine" = local ] && lane_read_dir_on_no_ai_list "$real"; then allowed=1; fi
   [ "$allowed" = 1 ] || {
     echo "--read-dir: refusing read folder $requested: resolved folder must be under ~/repos or the lane scratch folder" >&2

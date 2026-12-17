@@ -393,6 +393,9 @@ NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose
 # shellcheck source=../no-ai-wall/no_ai_wall.sh
 . "$NO_AI_WALL_SH"
 . "$SCRIPT_DIR/lane_read_dir_guard.sh"
+# The vouch local_lane.sh accepts (see lane_read_dir_vouched) is written only into the start command below, never taken from the caller's environment:
+# an ambient value would let a folder skip the no-AI list check lane.sh itself makes just after this.
+unset LOCAL_LANE_READ_DIRS_CHECKED
 add_dirs_opt=(); read_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -3630,8 +3633,15 @@ fi
 rd_start=-
 if [ "$engine" = local ]; then
   rd_start="$(rd_merge "${prev_rd:--}" ${read_dirs_new[@]+"${read_dirs_new[@]}"})"
-  # The read folders are not put to the wall again here: local_lane.sh checks each one again (lane_read_dir_normalize ... local) when the lane runs,
-  # and a folder that has left the list or never qualified is refused there.
+  # Every read folder, new or carried over from the previous start, is put to the guard (and so to the no-AI list) again here, outside the lane's
+  # wrapper where the list can still be read. Only the ones that pass go into the vouch local_lane.sh accepts for its list step (lane_read_dir_vouched);
+  # a folder that has left the list since, or never qualified, is not vouched, and local_lane.sh refuses it when the lane runs.
+  rd_vouch=; _rd_old_ifs=$IFS; IFS=:
+  for _rd in ${rd_start#-}; do
+    [ -n "$_rd" ] || continue
+    _rd_ok="$(lane_read_dir_normalize "$_rd" local 2>/dev/null)" && [ "$_rd_ok" = "$_rd" ] && rd_vouch="${rd_vouch:+$rd_vouch:}$_rd"
+  done
+  IFS=$_rd_old_ifs
 fi
 hprompt="$hand/prompt.md"
 report="$hand/report.md"
@@ -3788,7 +3798,7 @@ if [ "$engine" != claude ]; then
     cmd="cd $(printf %q "$dir") && $(printf %q "$SCRIPT_DIR/opencode_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(opencode_model "$model")") $(printf %q "$lprompt")"
     cmd+=" >$out_cmd 2>&1"
   elif [ "$engine" = local ]; then
-    local_read_env="LOCAL_LANE_READ_DIRS=$(printf %q "${rd_start#-}") "
+    local_read_env="LOCAL_LANE_READ_DIRS=$(printf %q "${rd_start#-}") LOCAL_LANE_READ_DIRS_CHECKED=$(printf %q "$rd_vouch") "
     cmd="cd $(printf %q "$dir") && ${local_read_env}$(printf %q "$SCRIPT_DIR/local_lane.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$(local_model "$model")") $(printf %q "$lprompt")"
     cmd+=" >$out_cmd 2>&1"
   elif [ "$engine" = agy ]; then

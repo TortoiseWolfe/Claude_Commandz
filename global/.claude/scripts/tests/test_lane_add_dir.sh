@@ -174,6 +174,39 @@ for eng in "" claude codex copilot agy opencode; do
   [ "$rc" != 0 ] || fail "a folder holding a listed file is refused for engine '${eng:-none named}'"
   has "$got" "must be under ~/repos or the lane scratch folder" "a folder holding a listed file is refused for engine '${eng:-none named}'"
 done
+# The namespace case. Inside the lane's wrapper (unshare -Urm) the machine's real root is unmapped, so the wall reader calls its root-owned list copy
+# "not owned by root" and answers "listed" for every path, the probe included: the list cannot be asked. The stand-in below is that reader. A folder
+# lane.sh checked before the start arrives in LOCAL_LANE_READ_DIRS_CHECKED and passes the list step; nothing else does.
+normalize_in_namespace() {  # <vouch list or -> <folder> [engine]
+  ( export HOME="$HOME_T" TMPDIR="$TMP"; no_ai_wall_paths_hit() { return 0; }
+    [ "$1" = - ] || export LOCAL_LANE_READ_DIRS_CHECKED="$1"
+    . "$WALL_SH_GUARD"; lane_read_dir_normalize "$2" ${3:+"$3"} ) 2>&1
+}
+WALL_SH_GUARD="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/lane_read_dir_guard.sh"
+got="$(normalize_in_namespace - "$LISTED" local)"; rc=$?
+[ "$rc" != 0 ] || fail "in the wrapper, with a reader that fails closed and no vouch, the listed folder is refused ($got)"; ok
+got="$(normalize_in_namespace "$LISTED" "$LISTED" local)"; rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$LISTED" ] || fail "in the wrapper, a folder lane.sh vouched for passes the list step (rc $rc: $got)"; ok
+got="$(normalize_in_namespace "$LISTED:$OTHER" "$LISTED" local)"; rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$LISTED" ] || fail "a vouch list of several folders vouches for each (rc $rc: $got)"; ok
+got="$(normalize_in_namespace "$LISTED" "$LISTED/notes" local)"; rc=$?
+[ "$rc" != 0 ] || fail "a vouch is for the exact folder: a folder under it is not vouched ($got)"; ok
+got="$(normalize_in_namespace "$LISTED" "$CALLS" local)"; rc=$?
+[ "$rc" != 0 ] || fail "a vouch is for the exact folder: the folder above it is not vouched ($got)"; ok
+got="$(normalize_in_namespace "$LISTED" "$HOME_T/Documents" local)"; rc=$?
+[ "$rc" != 0 ] || fail "a vouch for one folder does not open ~/Documents ($got)"; has "$got" "must be under ~/repos or the lane scratch folder" "a vouch for one folder does not open ~/Documents"
+# Every other check still runs on a vouched folder: system folders, the home folder, credential folders.
+for protected in /etc /usr "$HOME_T" "$HOME_T/.ssh" "$HOME_T/.claude" "$HOME_T/.config"; do
+  [ -d "$protected" ] || continue
+  got="$(normalize_in_namespace "$protected" "$protected" local)"; rc=$?
+  [ "$rc" != 0 ] || fail "a vouch does not make $protected readable ($got)"; ok
+done
+# A hosted engine, or none named, ignores the vouch.
+for eng in "" claude codex copilot agy opencode; do
+  got="$(normalize_in_namespace "$LISTED" "$LISTED" $eng)"; rc=$?
+  [ "$rc" != 0 ] || fail "a vouch is ignored for engine '${eng:-none named}' ($got)"
+  has "$got" "must be under ~/repos or the lane scratch folder" "a vouch is ignored for engine '${eng:-none named}'"
+done
 set -e
 # Through lane.sh: the local lane starts with the listed folder as a read folder; the same request is refused for each hosted engine.
 NOAI_LANE() { NO_AI_PATHS_FILE="$NOAI_LIST" lane "$@"; }
@@ -184,6 +217,13 @@ has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$LISTED") " "the local lane
 NOAI_LANE --restart --engine local loc-noai "$WORK" sonnet "$TMP/p2.md"
 [ "$LAST_RC" = 0 ] || fail "a restart keeps reading the no-AI folder ($LAST_OUT)"; ok
 has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$LISTED") " "a restart keeps the recorded no-AI read folder"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS_CHECKED=$(printf %q "$LISTED") " "lane.sh vouches, in the start command, for the listed folder it checked"
+# The vouch comes only from lane.sh's own check: an ambient value is dropped, and a restart whose folder has left the list vouches for nothing.
+LOCAL_LANE_READ_DIRS_CHECKED="$HOME_T/Documents" NOAI_LANE --dry-run --engine local --read-dir "$HOME_T/Documents" loc-ambient "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] || fail "an ambient LOCAL_LANE_READ_DIRS_CHECKED does not open ~/Documents for lane.sh ($LAST_OUT)"; ok
+printf '%s\n' "$TMP/some-other-folder" >"$TMP/no-ai-moved.txt"
+NO_AI_PATHS_FILE="$TMP/no-ai-moved.txt" lane --restart --engine local loc-noai "$WORK" sonnet "$TMP/p2.md"
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS_CHECKED='\\'''\\''" "a restart whose folder has left the no-AI list vouches for nothing"
 NOAI_LANE --dry-run --engine local --read-dir "$CALLS" loc-noai-parent "$WORK" sonnet "$TMP/p1.md"
 [ "$LAST_RC" = 1 ] || fail "local refuses the folder above the listed one"; has "$LAST_OUT" "refusing read folder" "local refuses the folder above the listed one"
 NOAI_LANE --dry-run --engine local --read-dir "$HOME_T/Documents" loc-docs "$WORK" sonnet "$TMP/p1.md"
