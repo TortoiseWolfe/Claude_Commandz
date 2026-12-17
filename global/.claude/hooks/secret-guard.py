@@ -264,7 +264,18 @@ def record_guard_refusal(payload, rule):
 # Security review of the commit (17 Dec 2026): (1) the file must EXIST when the command is checked, as a plain file with one hard link, so a link or copy that the same command
 # makes first (ln -s ~/.claude/settings.json X; cat X) never gets the exemption; (2) the path must be a whole unquoted shell word: nothing glued to it in front (a quote that closes
 # an expansion, a variable, a prefix) or behind it (.bak, a quote, a slash), only start/end or a space or one of ; | & < > ( ) beside it.
-_THROWAWAY_SETTINGS = re.compile(r"(?<![^\s;|&<>(])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![^\s;|&<>)])")
+# Second security review (17 Dec 2026): (3) the word boundary is the ASCII space, tab and newline, which are what bash splits on, not Python's \s (a no-break space is a word
+# character to bash); the exemption is not given at all when the command holds any non-ASCII or control character other than tab and newline; (4) it is not given when the same
+# command could change the file before it is read: a verb that makes, moves or replaces a file (ln, mv, cp, rm, unlink, install, rsync, mount, tee, dd, truncate), eval,
+# a backtick, or a sh/bash -c string. The check on the file is made when the command is looked at, so the command itself must not be able to change what it checked.
+_THROWAWAY_SETTINGS = re.compile(r"(?<![^ \t\n;|&<>(])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![^ \t\n;|&<>)])", re.ASCII)
+_CHANGES_FILES = re.compile(r"(?<![\w./-])(?:ln|mv|cp|rm|unlink|install|rsync|mount|tee|dd|truncate|eval|exec|source)(?![\w./-])|`|\b(?:ba|z|da|k)?sh\s+-\w*c\b", re.ASCII)
+
+
+def _may_exempt_throwaway(text):
+    if not text.isascii() or any(ord(c) < 32 and c not in "\t\n" for c in text):
+        return False
+    return not _CHANGES_FILES.search(text)
 
 
 def _throwaway_settings(word):
@@ -306,7 +317,7 @@ def _throwaway_settings(word):
 
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
-    if "settings" in text:
+    if "settings" in text and _may_exempt_throwaway(text):
         text = _THROWAWAY_SETTINGS.sub(lambda m: "<throwaway-settings>" if _throwaway_settings(m.group(1)) else m.group(0), text)
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:

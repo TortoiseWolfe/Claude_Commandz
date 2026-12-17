@@ -9368,6 +9368,27 @@ class ThrowawayHomeSettingsFile(Base):
         os.link(self.path, other)
         self.blocked("cat " + self.path, "B")
 
+    def test_a_no_break_space_or_control_character_is_not_a_word_boundary(self):
+        # second security review: Python's \s counts a no-break space, bash does not
+        p = self.path
+        self.blocked("cat %s" % p, "B")
+        self.blocked("cat x %s" % p, "B")
+        self.blocked("cat %s " % p, "B")
+        self.blocked("cat %s\x0b" % p, "B")
+        self.blocked("cat %s  " % p, "B")
+
+    def test_a_command_that_could_change_the_file_first_gets_no_exemption(self):
+        # second security review: the file is checked before the command runs, so a command that can replace it must not borrow that check
+        p = self.path
+        for pre in ("rm %s; ln -s ~/.claude/settings.json %s; " % (p, p), "mv /tmp/a %s; " % p, "cp /tmp/a %s; " % p, "unlink %s; " % p,
+                    "eval 'x'; ", "`true`; ", "bash -c 'true'; ", "sh -lc true; ", "install /tmp/a %s; " % p, "rsync /tmp/a %s; " % p,
+                    "tee /tmp/b; ", "dd if=/tmp/a of=%s; " % p, "truncate -s0 /tmp/b; ", "mount x y; ", "exec true; ", "source /tmp/a; "):
+            # asked of the exemption itself: the guard's separate rule for a file the same command plants lets some of these through whatever the exemption says
+            self.assertEqual(sg.sensitive_in(pre + "cat " + p), ".claude/settings.json", pre)
+        self.assertIsNone(sg.sensitive_in("cat " + p + " | head -2"))
+        self.allowed("cat " + p + " | head -2")
+        self.allowed("echo installed; cat " + p)
+
     def test_the_real_file_beside_the_throwaway_one_is_still_seen(self):
         self.blocked("cat %s ~/.claude/settings.json" % self.path, "B")
 
