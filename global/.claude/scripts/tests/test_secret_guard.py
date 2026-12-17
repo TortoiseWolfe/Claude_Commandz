@@ -9301,5 +9301,57 @@ class RuleBNoteEditWithTheNameOnTheHeredocLine(Base):
         self.blocked("cat ~/.claude/settings.json", "B")
 
 
+class ThrowawayHomeSettingsFile(Base):
+    """Hub job 313 (17 Dec 2026): a settings.json in a throwaway home (made to prove an installer) may be read back; the real one, and anything that could be it, may not."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.home = os.path.join(self.tmp.name, "th")
+        os.makedirs(os.path.join(self.home, ".claude"))
+        self.path = os.path.join(self.home, ".claude", "settings.json")
+        with open(self.path, "w") as f:
+            f.write("{}\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_reading_the_throwaway_file_back_is_allowed(self):
+        p = self.path
+        self.allowed("cat " + p)
+        self.allowed("diff %s /tmp/seed.json" % p)
+        self.allowed("python3 -c \"import json; print(json.load(open('%s'))['hooks'])\"" % p)
+        self.allowed("head -5 %s | grep sound" % p)
+
+    def test_the_file_need_not_exist_yet(self):
+        self.allowed("cat %s/th2/.claude/settings.json" % self.tmp.name)
+
+    def test_the_real_settings_files_stay_refused(self):
+        self.blocked("cat ~/.claude/settings.json", "B")
+        self.blocked("cat $HOME/.claude/settings.json", "B")
+        self.blocked("cat ~/.claude/settings.local.json", "B")
+        self.blocked("cat %s/.claude/settings.json" % os.path.expanduser("~"), "B")
+
+    def test_a_path_that_climbs_or_hides_stays_refused(self):
+        self.blocked("cat /tmp/x/../../%s/.claude/settings.json" % os.path.expanduser("~").lstrip("/"), "B")
+        self.blocked("cat /tmp/.claude/settings.json", "B")
+        self.blocked("cat /tmp/.hidden/.claude/settings.json", "B")
+        self.blocked("cat /tmp//th/.claude/settings.json", "B")
+        self.blocked("cat /tmp/$USER/.claude/settings.json", "B")
+        self.blocked("cat /tmp/t*/.claude/settings.json", "B")
+        self.blocked("cat /var/lib/th/.claude/settings.json", "B")
+
+    def test_a_link_to_the_real_file_stays_refused(self):
+        os.remove(self.path)
+        os.symlink(os.path.expanduser("~/.claude/settings.json"), self.path)
+        self.blocked("cat " + self.path, "B")
+
+    def test_a_second_hard_link_stays_refused(self):
+        other = os.path.join(self.tmp.name, "other.json")
+        os.link(self.path, other)
+        self.blocked("cat " + self.path, "B")
+
+    def test_the_real_file_beside_the_throwaway_one_is_still_seen(self):
+        self.blocked("cat %s ~/.claude/settings.json" % self.path, "B")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -254,8 +254,58 @@ def record_guard_refusal(payload, rule):
         pass
 
 
+# Hub job 313, 17 Dec 2026: a throwaway home made to prove an installer (install_sound_gate_guard.py needs a settings.json in the home it is given) holds a settings.json
+# that is ours and holds nothing. Reading it back (cat, diff, a python print) was refused because `.claude/settings.json` is a credential name wherever it sits.
+# Such a file is not credential-bearing when ALL of this holds: the word is a plain absolute path (or ~/ or $HOME/) with no `..`, no `//`, no other `$`, no glob,
+# no backslash and no space; it sits under /tmp/, ~/.claude-tmp/ or one lane's own folder under ~/.claude/state/lanes/; the folder in front of `.claude/` is not
+# itself a dot folder and is not the real home; the real path (every link followed) stays under the same root; and, if the file exists, it is a plain file with no
+# second hard link (so it is not the real settings file under a second name). A link to the real file therefore never qualifies. The exemption never reaches
+# ~/.claude/settings.json, and every other credential name in the same command is still looked at.
+_THROWAWAY_SETTINGS = re.compile(r"(?<![\w./~$-])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![\w-])")
+
+
+def _throwaway_settings(word):
+    if not word.isascii() or ".." in word or "//" in word or re.search(r"[\\*?\[\]\s]", word):
+        return False
+    home = os.path.expanduser("~")
+    path = word
+    for lead in ("$HOME", "${HOME}", "~"):
+        if path.startswith(lead + "/"):
+            path = home + path[len(lead):]
+            break
+    if "$" in path or "~" in path or "{" in path or not path.startswith("/"):
+        return False
+    roots = (("/tmp", "/tmp/"), (os.path.join(home, ".claude-tmp"), os.path.join(home, ".claude-tmp") + "/"),
+             (os.path.join(home, ".claude", "state", "lanes"), os.path.join(home, ".claude", "state", "lanes") + "/"))
+    for root, prefix in roots:
+        if not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        before = rel.rsplit(".claude/", 1)[0].rstrip("/") if ".claude/" in rel else ""
+        if not before or any(p.startswith(".") for p in before.split("/")):
+            return False
+        if os.path.realpath(os.path.join(prefix, before)) == os.path.realpath(home):
+            return False  # the real home's own settings file, even where the home itself sits under /tmp (a test's made-up home)
+        if root.endswith("/lanes") and before.count("/") < 1:
+            return False  # a settings file straight inside a lane's folder name is not a throwaway home of its own
+        try:
+            real = os.path.realpath(path)
+            if not real.startswith(os.path.realpath(root) + os.sep):
+                return False
+            if os.path.lexists(path):
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                    return False
+        except OSError:
+            return False
+        return True
+    return False
+
+
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
+    if "settings" in text:
+        text = _THROWAWAY_SETTINGS.sub(lambda m: "<throwaway-settings>" if _throwaway_settings(m.group(1)) else m.group(0), text)
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:
             return ".env" + (m.group("suf") or "")
