@@ -292,17 +292,39 @@ MESSAGE_OPTIONS = {
 }
 
 
+# The options of those commands that take the next word as their value (the only place a quoted word may stand), per program.
+VALUE_OPTIONS = {
+    "git": ({"--message", "--author", "--date", "--cleanup"}, "m"),
+    "gh": ({"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--project", "--reviewer"}, "RtblaBHpr"),
+}
+# A word with no quote mark and no glob, tilde, brace or other expansion character: the shell passes it on exactly as written.
+LITERAL_WORD = re.compile(r"[A-Za-z0-9_./:@=,+-]+")
+
+
 def message_options_ok(seen):
-    """True when every dash word before a cut message is on its command's list (MESSAGE_OPTIONS)."""
+    """True when every word before a cut message is plain and every dash word is on its command's list (MESSAGE_OPTIONS).
+    `seen` has its quoted strings blanked to Q, so a quoted word is only the value of an option that takes one (`--title 'x'`, `--title='x'`): a quoted
+    `"--edit"` would otherwise read as QQQQQQQQ and pass. A word with a glob or other expansion character (`*`, `?`, `[`, `~`) is refused: it can expand to a
+    file name that is an option. Both from the automated security review of the sixth fix."""
     words = seen.split()
     longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
+    vlongs, vshorts = VALUE_OPTIONS[words[0]]
+    takes_value = False  # the word before is an option waiting for its value
     for w in words[2:]:
-        if not w.startswith("-"):
-            continue
+        was_waiting, takes_value = takes_value, False
         if w.startswith("--"):
-            if w.split("=", 1)[0] not in longs:
+            name, eq, value = w.partition("=")
+            if name not in longs or (value and not (LITERAL_WORD.fullmatch(value) or re.fullmatch(r"Q+", value))):
                 return False
-        elif not (len(w) > 1 and all(c in shorts for c in w[1:])):
+            takes_value = not eq and name in vlongs
+        elif w.startswith("-"):
+            if not (len(w) > 1 and all(c in shorts for c in w[1:])):
+                return False
+            takes_value = w[-1] in vshorts
+        elif was_waiting:
+            if not (LITERAL_WORD.fullmatch(w) or re.fullmatch(r"Q+", w)):
+                return False
+        elif not LITERAL_WORD.fullmatch(w) or "Q" in w:
             return False
     return True
 

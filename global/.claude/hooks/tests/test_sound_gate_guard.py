@@ -369,13 +369,19 @@ class Merges(Base):
                        "git -c core.editor=sh commit -m", "EDITOR=sh git commit -m", "GIT_EDITOR=sh git commit -m",
                        "git tag -s v1 -m", "git tag --edi v1 -m", "git tag -e v1 -m",
                        "gh issue create --web --body", "gh issue create -w --body", "gh pr comment 7 -F made-up-file --body", "gh pr comment 7 --editor --body",
-                       "gh pr comment 7 -e --body", "gh issue create --body-file made-up-file --body"):
+                       "gh pr comment 7 -e --body", "gh issue create --body-file made-up-file --body",
+                       # automated security review of the sixth fix: a quoted option reads as a run of Q once its quotes are blanked, and a glob can expand to an option
+                       "git commit \"--edit\" -m", "git commit '--edit' -m", "git commit --e\"dit\" -m", "git commit \"--e\"dit -m", "git commit -\"e\" -m",
+                       "git commit * -m", "git commit ? -m", "git commit ~ -m", "git commit [a-z]* -m", "git commit --author=* -m", "git tag \"v1\" -m",
+                       "gh issue create \"--web\" --body", "gh pr comment 7 --draft \"--editor\" --body", "gh pr comment 7 --title=* --body",
+                       "gh pr comment 7 -R * --body"):
             with self.subTest(before=before):
                 self.blocked(self.run_hook(before + " " + body))
         # the plain messages still pass, with the options the verb is expected to take
         calm = "\"$(cat <<'EOF'\nnote about gh pr merge 7 -R %s\nEOF\n)\"" % STAGE
         for before in ("git commit -m", "git commit --allow-empty -m", "git commit -a --no-verify -m", "git commit --amend --no-edit -m",
-                       "git tag -a v1 -m", "gh issue create -R made-up/repo --title 'a note' --body", "gh pr comment 7 -R made-up/repo --body"):
+                       "git tag -a v1 -m", "gh issue create -R made-up/repo --title 'a note' --body", "gh pr comment 7 -R made-up/repo --body",
+                       "gh issue create --title='a note' --label 'a label' --body", "git commit --author 'A Person <made-up@example.invalid>' -m"):
             with self.subTest(before=before):
                 self.allowed(self.run_hook(before + " " + calm))
 
