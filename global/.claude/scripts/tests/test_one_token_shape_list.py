@@ -24,9 +24,9 @@ MARKER = "github" + "_pat_"
 SHAPE_SPELLINGS = list(rv.TOKEN_ALTERNATIVES)
 SPELLED = re.compile("|".join(re.escape(s) for s in SHAPE_SPELLINGS))
 # Shapes the secret-guard hook does not hold yet (it keeps its own list, because a hook runs alone). Named here so the gap is on record.
-# The hook's missing Twitch stream key block is filed as its own issue: https://github.com/TortoiseWolfe/Claude_Commandz/issues/425
-HOOK_GAPS = ("twitch stream key",)
-HOOK_GAPS_CEILING = frozenset({"twitch stream key"})   # the most gaps allowed: HOOK_GAPS may drop names, never gain one
+# The hook now holds every shape (the Twitch stream key was the last gap, issue 425), so the list is empty.
+HOOK_GAPS = ()
+HOOK_GAPS_CEILING = frozenset()   # the most gaps allowed: HOOK_GAPS may drop names, never gain one
 
 _HOOK = SCRIPTS.parent / "hooks" / "secret-guard.py"
 _spec = importlib.util.spec_from_file_location("secret_guard_for_shapes", str(_HOOK))
@@ -103,10 +103,8 @@ class OneTokenShapeListTest(unittest.TestCase):
                    if name not in HOOK_GAPS and not any(re.search(rx, key) for _, rx in guard.TOKENS)]
         self.assertEqual(missing, [])
 
-    def test_a_named_hook_gap_is_still_a_gap(self):
-        # When the hook learns a gap named in HOOK_GAPS, delete the name there: the list may only shrink.
-        still = [name for name in HOOK_GAPS if not any(re.search(rx, samples()[name]) for _, rx in guard.TOKENS)]
-        self.assertEqual(sorted(still), sorted(HOOK_GAPS))
+    def test_the_hook_blocks_a_twitch_stream_key(self):
+        self.assertTrue(any(re.search(rx, samples()["twitch stream key"]) for _, rx in guard.TOKENS))
 
     def test_the_hook_gaps_can_only_shrink(self):
         self.assertTrue(set(HOOK_GAPS) <= HOOK_GAPS_CEILING, "a new name in HOOK_GAPS: fix the hook instead of listing the gap")
