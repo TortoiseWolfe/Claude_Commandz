@@ -193,6 +193,17 @@ if [ -n "$hand" ] && [ -d "$checkout" ]; then
   [ -f "$pin_ks" ] && [ ! -L "$pin_ks" ] && pin_ks_sha="$(sha256sum 2>/dev/null <"$pin_ks" | cut -d' ' -f1)"
   pin_remote="$(git -C "$checkout" config --get remote.origin.url 2>/dev/null || true)"
 fi
+# The other files the push reads outside the checkout: the known-secrets ignore list and the user-level and system git config (a changed one could
+# add a credential helper or an ssh command that runs outside the sandbox, or silence the scanner). One line each: the path, and its hash, or absent / link.
+pin_deps_sig() {
+  local f
+  for f in "${KNOWN_SECRETS_IGNORE:-$HOME/.config/known-secrets/ignore.txt}" "$HOME/.gitconfig" "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" /etc/gitconfig; do
+    if [ -L "$f" ]; then printf '%s link:%s\n' "$f" "$(readlink -- "$f")"
+    elif [ -f "$f" ]; then printf '%s %s\n' "$f" "$(sha256sum 2>/dev/null <"$f" | cut -d' ' -f1)"
+    else printf '%s absent\n' "$f"; fi
+  done
+}
+pin_deps="$(pin_deps_sig)"
 
 # 4. Run the command with the settings files hidden.
 started="$(mktemp)"; touch -d '1 second ago' "$started"
@@ -219,8 +230,10 @@ rc=$?
 #     that cannot be listed refuses it too;
 #   - the push goes to the remote address read BEFORE the lane started (step 3b), handed to git directly and to gh as -R, and it must be a GitHub
 #     address (LANE_PUSH_REMOTE_RE overrides the pattern, for the test): a lane cannot send its branch to another repository;
-#   - the hub's hook and the known-secrets scanner it runs are hashed before the lane starts and must hash the same at push time, so a lane that
-#     rewrote them (it runs as this user) gets a refusal, not a push through a weakened check;
+#   - the hub's hook, the known-secrets scanner it runs, the ignore list and the user and system git config are hashed before the lane starts and
+#     must hash the same at push time, so a lane that rewrote them (it runs as this user) gets a refusal, not a push through a weakened check.
+#     Not covered: a process the lane leaves running after its command ends could still race the checks (an engine with a write scope, issue 540,
+#     has its own process space that ends with the command; an opencode lane has none);
 #   - the pre-push hook must be a plain file whose sha256 equals the hub's own copy (hub/git-hooks/pre-push, LANE_TRUSTED_PREPUSH overrides the path);
 #     a private copy of that verified file is the ONLY hook the push runs (-c core.hooksPath=<private folder>), so a hook, or a reference-transaction
 #     hook, the lane planted in .git/hooks never runs;
@@ -245,6 +258,7 @@ push_for_lane() {
   [ -n "$pin_hook_sha" ] && [ -n "$pin_ks_sha" ] || { say "PUSH FOR HUB: could not read the hub's pre-push hook or its known-secrets scanner before the lane started; nothing pushed"; return; }
   [ -f "$pin_trusted" ] && [ ! -L "$pin_trusted" ] && [ "$(sha256sum 2>/dev/null <"$pin_trusted" | cut -d' ' -f1)" = "$pin_hook_sha" ] || { say "PUSH FOR HUB: the hub's pre-push hook changed or vanished while the lane ran; nothing pushed"; return; }
   [ -f "$pin_ks" ] && [ ! -L "$pin_ks" ] && [ "$(sha256sum 2>/dev/null <"$pin_ks" | cut -d' ' -f1)" = "$pin_ks_sha" ] || { say "PUSH FOR HUB: the known-secrets scanner changed or vanished while the lane ran; nothing pushed"; return; }
+  [ "$(pin_deps_sig)" = "$pin_deps" ] || { say "PUSH FOR HUB: the known-secrets ignore list or a git config file changed while the lane ran; nothing pushed"; return; }
   # The repo-local config may hold only the keys a clone has. (--name-only: the values are never read.) A config that cannot be listed is a refusal,
   # never a pass: a checkout always lists at least its core.repositoryformatversion, with a tab after the scope.
   cfg="$(git -C "$checkout" config --show-scope --list --name-only 2>/dev/null)" || cfg=""

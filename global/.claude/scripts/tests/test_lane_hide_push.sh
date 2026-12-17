@@ -16,6 +16,7 @@
 #   10 a repo config key that runs code (core.fsmonitor), 11 a hook that is not the hub's copy, 12 a planted hook, 13 an out.log link,
 #      14 a remote that is not GitHub: each is refused or ignored, and nothing the lane planted runs outside the sandbox
 #   15 origin swapped during the run: the push still goes to the address recorded before the lane started
+#   18 the user git config edited, 19 an ignore list created during the run: refused
 #   16 the hub's hook rewritten along with the checkout's copy, 17 the known-secrets scanner changed: both refused (recorded before the run)
 # It has no skip path: a machine without user namespaces fails here.
 set -euo pipefail
@@ -253,6 +254,30 @@ run "$TMP/engine_weakks.sh"
 cp "$TMP/ks.keep" "$KS"
 ! remote_has lane/wk || fail "pushed with a scanner the lane changed"
 grep -q "scanner changed or vanished" "$H/push-result" || fail "no refusal for a changed scanner: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 18: the lane edits the user-level git config (a credential helper would run outside the sandbox): refused.  19: it creates the ignore list: refused.
+new_case gitcfg lane/gc
+cat >"$TMP/engine_gitcfg.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '[credential]\n\thelper = !touch %s\n' "$HAND/../cred-ran" >>"$HOME/.gitconfig"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_gitcfg.sh"
+! remote_has lane/gc || fail "pushed after the lane edited the user git config"
+grep -q "git config file changed" "$H/push-result" || fail "no refusal for a changed git config: $(cat "$H/push-result" 2>&1)"
+[ ! -e "$TMP/gitcfg/cred-ran" ] || fail "a credential helper the lane planted ran outside the sandbox"
+ok
+new_case ignorelist lane/il
+cat >"$TMP/engine_ignore.sh" <<'STUB'
+#!/usr/bin/env bash
+mkdir -p "$HOME/.config/known-secrets"; printf 'x y\n' >"$HOME/.config/known-secrets/ignore.txt"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_ignore.sh"
+rm -f "$HOME_TEST/.config/known-secrets/ignore.txt"
+! remote_has lane/il || fail "pushed after the lane made an ignore list"
+grep -q "ignore list or a git config file changed" "$H/push-result" || fail "no refusal for a new ignore list: $(cat "$H/push-result" 2>&1)"
 ok
 
 printf 'ok: %s checks passed\n' "$checks"
