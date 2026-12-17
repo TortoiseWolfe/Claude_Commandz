@@ -300,3 +300,190 @@ def test_the_reference_pages_exist_for_the_smoke_run():
     d = SCRIPTS / "tests" / "fixtures" / "layout_check"
     assert (d / "grid.html").is_file() and (d / "one_column.html").is_file() and (d / "tall_grid.html").is_file()
     assert (SCRIPTS / "tests" / "run_layout_check_smoke.sh").is_file()
+
+
+# --- a browser container that cannot see this machine's localhost (Docker Desktop on WSL, issue 339) -------------------------------
+# There the container's "host network" is the Docker VM's, so a page served on the WSL side ends in ERR_CONNECTION_REFUSED. The check
+# then copies the page and what it loads from the same address, and measures the copy (the container is given the copy, no network).
+
+SITE = {
+    "/": ("text/html", '<html><head><link rel="stylesheet" href="/s/site.css"><script src="app.js"></script></head>'
+                       '<body><img src="/img/a.png"><a href="/other.html">other</a><a href="https://example.com/x.png">x</a></body></html>'),
+    "/s/site.css": ("text/css", "@import url('more.css'); body { background: url(\"../img/bg.png\") }"),
+    "/s/more.css": ("text/css", "p { color: red }"),
+    "/app.js": ("application/javascript", "console.log(1)"),
+    "/img/a.png": ("image/png", "PNGDATA"),
+    "/img/bg.png": ("image/png", "BGDATA"),
+    "/other.html": ("text/html", "<html>never copied: a link is not a thing the page loads</html>"),
+}
+
+
+def _serve_site(files):
+    """A throw-away local web server that answers GET for path -> (Content-Type, body). Returns (base url, stop function)."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hit = files.get(self.path.split("?")[0])
+            if not hit:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", hit[0])
+            self.end_headers()
+            self.wfile.write(hit[1].encode())
+
+        do_HEAD = do_GET
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return "http://127.0.0.1:%d" % srv.server_address[1], lambda: (srv.shutdown(), srv.server_close())
+
+
+def test_mirror_copies_the_page_and_what_it_loads_from_its_own_address(tmp_path):
+    base, stop = _serve_site(SITE)
+    try:
+        m = layout_check.mirror_page(base + "/", tmp_path / "mirror")
+    finally:
+        stop()
+    urls = set(m)
+    assert urls == {base + p for p in ("/", "/s/site.css", "/s/more.css", "/app.js", "/img/a.png", "/img/bg.png")}
+    assert m[base + "/"]["type"] == "text/html" and m[base + "/"]["status"] == 200
+    assert (tmp_path / "mirror" / m[base + "/img/a.png"]["file"]).read_bytes() == b"PNGDATA"
+    assert (tmp_path / "mirror" / "manifest.json").is_file()
+
+
+def test_mirror_never_follows_a_link_or_leaves_the_address(tmp_path):
+    base, stop = _serve_site(SITE)
+    try:
+        m = layout_check.mirror_page(base + "/", tmp_path / "mirror")
+    finally:
+        stop()
+    assert base + "/other.html" not in m
+    assert not any("example.com" in u for u in m)
+
+
+def test_mirror_keeps_a_missing_file_as_a_404_so_the_page_sees_what_a_browser_would(tmp_path):
+    files = dict(SITE, **{"/": ("text/html", '<html><body><img src="/gone.png">hi</body></html>')})
+    base, stop = _serve_site(files)
+    try:
+        m = layout_check.mirror_page(base + "/", tmp_path / "mirror")
+    finally:
+        stop()
+    assert m[base + "/gone.png"]["status"] == 404
+
+
+def test_mirror_stops_at_its_file_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(layout_check, "MIRROR_MAX_FILES", 3)
+    base, stop = _serve_site(SITE)
+    try:
+        m = layout_check.mirror_page(base + "/", tmp_path / "mirror")
+    finally:
+        stop()
+    assert len(m) == 3
+
+
+def test_mirror_of_a_page_that_does_not_answer_is_a_layout_error(tmp_path):
+    base, stop = _serve_site({})
+    stop()
+    try:
+        layout_check.mirror_page(base + "/", tmp_path / "mirror")
+    except layout_check.LayoutError as e:
+        assert "could not copy" in str(e)
+    else:
+        raise AssertionError("expected a LayoutError")
+
+
+def docker_that_cannot_see_localhost(tmp_path, refuse="net::ERR_CONNECTION_REFUSED", measured=None):
+    """A fake docker: a run on the host network cannot reach the page (the Docker Desktop case); a run given a /mirror folder measures it
+    (the folder is copied to tmp_path/seen first, because the check removes its copy when it is done)."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    d = bindir / "docker"
+    d.write_text(textwrap.dedent(f"""\
+        #!/usr/bin/env bash
+        printf '%s\\n' "$*" >> "{tmp_path}/docker-calls"
+        for a in "$@"; do
+          case "$a" in *:/mirror:ro) mkdir -p "{tmp_path}/seen"; cp -r "${{a%%:/mirror:ro}}/." "{tmp_path}/seen/";; esac
+        done
+        case "$*" in
+          *:/mirror:ro*)
+            cat <<'JSON'
+        {json.dumps(measured or metrics())}
+        JSON
+            exit 0;;
+        esac
+        echo "page.goto: {refuse} at http://127.0.0.1:1/" >&2
+        exit 1
+        """))
+    d.chmod(d.stat().st_mode | stat.S_IEXEC)
+    return bindir
+
+
+def test_cli_measures_a_copy_when_the_container_cannot_see_localhost(tmp_path):
+    base, stop = _serve_site(SITE)
+    try:
+        p = run(tmp_path, docker_that_cannot_see_localhost(tmp_path), base + "/")
+    finally:
+        stop()
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.splitlines()[0].startswith("PASS")
+    calls = (tmp_path / "docker-calls").read_text().splitlines()
+    assert len(calls) == 2
+    assert "--network host" in calls[0] and "/mirror" not in calls[0]
+    assert ":/mirror:ro" in calls[1] and "--network host" not in calls[1]     # the copy needs no network: nothing leaves the container
+    seen = json.loads((tmp_path / "seen" / "manifest.json").read_text())
+    assert base + "/img/a.png" in seen
+
+
+def test_cli_the_copy_is_removed_when_the_check_is_done(tmp_path):
+    base, stop = _serve_site(SITE)
+    try:
+        run(tmp_path, docker_that_cannot_see_localhost(tmp_path), base + "/")
+    finally:
+        stop()
+    left = list((tmp_path / ".cache" / "layout-check").glob("mirror*")) if (tmp_path / ".cache" / "layout-check").exists() else []
+    assert left == []
+
+
+def test_cli_a_copy_that_fails_the_rule_still_fails(tmp_path):
+    base, stop = _serve_site(SITE)
+    try:
+        p = run(tmp_path, docker_that_cannot_see_localhost(tmp_path, measured=metrics(span=720, wide=0.0, scroll=5200)), base + "/")
+    finally:
+        stop()
+    assert p.returncode == 1 and p.stdout.splitlines()[0].startswith("FAIL")
+
+
+def test_cli_another_container_failure_is_not_answered_with_a_copy(tmp_path):
+    base, stop = _serve_site(SITE)
+    try:
+        p = run(tmp_path, docker_that_cannot_see_localhost(tmp_path, refuse="browserType.launch: Target crashed"), base + "/")
+    finally:
+        stop()
+    assert p.returncode == 2
+    assert len((tmp_path / "docker-calls").read_text().splitlines()) == 1
+
+
+def test_cli_a_page_on_another_machine_is_not_copied(tmp_path):
+    p = run(tmp_path, docker_that_cannot_see_localhost(tmp_path), "https://example.com/")
+    assert p.returncode == 2
+    assert len((tmp_path / "docker-calls").read_text().splitlines()) == 1
+
+
+def test_cli_when_the_page_cannot_be_copied_either_the_error_names_docker_desktop(tmp_path):
+    base, stop = _serve_site({})
+    stop()
+    p = run(tmp_path, docker_that_cannot_see_localhost(tmp_path), base + "/")
+    assert p.returncode == 2
+    first = p.stdout.splitlines()[0]
+    assert first.startswith("ERROR") and "Docker Desktop" in first
+
+
+def test_the_measuring_script_answers_from_the_copy_and_nowhere_else():
+    js = (SCRIPTS / "layout_check_measure.cjs").read_text()
+    assert "manifest" in js and "page.route" in js and "route.abort" in js
