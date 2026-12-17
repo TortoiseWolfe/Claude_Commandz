@@ -274,6 +274,166 @@ HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"
 TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
+# The whole text before a message substitution, quoted strings already blanked: one git commit/tag or gh issue/pr/release command and its words, on one line.
+PLAIN_MESSAGE_COMMAND = re.compile(r"[ \t]*(?:git[ \t]+(?:commit|tag)|gh[ \t]+(?:issue|pr|release)[ \t]+(?:comment|create|edit))(?:[ \t]+[^\s;|&<>(){}$`\\#]+)*[ \t]*")
+# A flag that opens the editor: --edit, --editor, or a short flag group holding e (-e, -ae).
+EDIT_FLAG = re.compile(r"(?:^|\s)(?:--edit|--editor|-[A-Za-z]*e[A-Za-z]*)(?=\s|=|$)")
+# The options a cut message may sit behind, per command (sixth blind review). A list of bad options can never be complete: git takes any unique prefix of a long option
+# (--edi is --edit), and several options hand the message to a program (an editor, a template, a trailer, a signing program, a web page). So every word that starts
+# with a dash must be on the command's list; a word that is not on it keeps the command whole. Long options are whole words (no prefix), short ones may be grouped
+# (-am) only from the letters listed.
+_GH_LONG = {"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--draft", "--project", "--reviewer", "--prerelease", "--latest"}
+MESSAGE_OPTIONS = {
+    ("git", "commit"): ({"--message", "--all", "--allow-empty", "--amend", "--no-edit", "--no-verify", "--quiet", "--verbose", "--author", "--date", "--cleanup"}, "amnqv"),
+    ("git", "tag"): ({"--annotate", "--message", "--force"}, "amf"),
+    ("gh", "issue"): (_GH_LONG, "RtblaBHdpr"),
+    ("gh", "pr"): (_GH_LONG, "RtblaBHdpr"),
+    ("gh", "release"): (_GH_LONG, "RtblaBHdpr"),
+}
+
+
+# The options of those commands that take the next word as their value (the only place a quoted word may stand), per program.
+VALUE_OPTIONS = {
+    "git": ({"--message", "--author", "--date", "--cleanup"}, "m"),
+    "gh": ({"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--project", "--reviewer"}, "RtblaBHpr"),
+}
+# A word with no quote mark and no glob, tilde, brace or other expansion character: the shell passes it on exactly as written.
+LITERAL_WORD = re.compile(r"[A-Za-z0-9_./:@=,+-]+")
+
+
+# Ninth blind review (the same trick with gh's web flag: `--title --body "--web" --body ...`, `-t -b "-w"`): pairing options with their values cannot be made
+# complete (git reads `-m -m` as message "-m", gh and git differ on what a dash word after an option is), and a list of bad words can never be complete either. So
+# every word that starts with a dash, with its quotes removed and wherever it sits, whatever it seems to be the value of, must be on the verb's allowlist.
+def dash_words_listed(before):
+    """True when EVERY word of the raw text before the cut that starts with a dash is, with its quotes removed, an exact long option of the verb's list (an optional
+    =value after it) or a short group built only from the verb's listed letters. Text that cannot be split into words (an unclosed quote), or one with no verb
+    to look up, is False: the command stays whole."""
+    try:
+        words = shlex.split(before, posix=True)
+    except ValueError:
+        return False
+    if len(words) < 2:
+        return False
+    longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
+    for w in words[2:]:
+        if not w.startswith("-"):
+            continue
+        if w.startswith("--"):
+            if w.partition("=")[0] not in longs:
+                return False
+        elif len(w) < 2 or not all(c in shorts for c in w[1:]):
+            return False
+    return True
+
+
+def message_options_ok(seen):
+    """True when every word before a cut message is plain and every dash word is on its command's list (MESSAGE_OPTIONS).
+    `seen` has its quoted strings blanked to Q, so a quoted word is only the value of an option that takes one (`--title 'x'`, `--title='x'`): a quoted
+    `"--edit"` would otherwise read as QQQQQQQQ and pass. A word with a glob or other expansion character (`*`, `?`, `[`, `~`) is refused: it can expand to a
+    file name that is an option. Both from the automated security review of the sixth fix."""
+    words = seen.split()
+    longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
+    vlongs, vshorts = VALUE_OPTIONS[words[0]]
+    if (words[0], words[1]) == ("gh", "release"):
+        vshorts = vshorts.replace("p", "")  # in gh release, -p is --prerelease and takes no value
+    takes_value = False  # the word before is an option waiting for its value
+    for w in words[2:]:
+        was_waiting, takes_value = takes_value, False
+        if w.startswith("--"):
+            name, eq, value = w.partition("=")
+            if name not in longs or (value and not (LITERAL_WORD.fullmatch(value) or re.fullmatch(r"Q+", value))):
+                return False
+            takes_value = not eq and name in vlongs
+        elif w.startswith("-"):
+            if not (len(w) > 1 and all(c in shorts for c in w[1:])):
+                return False
+            # Walk the letters: at the first letter that takes a value, any letters after it ARE its value (-mm is message "m", -at is assignee "t"),
+            # so the next word is a value only when that letter ends the group.
+            for i, c in enumerate(w[1:], 1):
+                if c in vshorts:
+                    takes_value = i == len(w) - 1
+                    break
+        elif was_waiting:
+            if not (LITERAL_WORD.fullmatch(w) or re.fullmatch(r"Q+", w)):
+                return False
+        elif not LITERAL_WORD.fullmatch(w) or "Q" in w:
+            return False
+    return True
+
+SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
+SUBST_END = re.compile(r"\n[ \t]*\)\"")
+# What may follow a cut message: nothing, or `&&` / `;` and a plain git status, log, diff, show or add with plain words (no `=`, quote, `$`, `|`, `>`, `\`, `-c`).
+# Not push: `git push --receive-pack sh` runs a program.
+# A word is a path or revision (no leading dash) or one flag from a short list that takes no value: `--output FILE`, `--format X`, `-O`, `--ext-diff` and the like are refused (second security review).
+_TAIL_FLAG = r"(?:-[1-5Aaus]|--(?:stat|oneline|cached|staged|short|porcelain|name-only|name-status|shortstat|all)?)(?![\w=-])"
+_TAIL_WORD = r"(?:" + _TAIL_FLAG + r"|[A-Za-z0-9_./:@~^][A-Za-z0-9_./:@~^-]*)"
+CUT_TAIL_OK = re.compile(r"(?:[ \t]*(?:&&|;)[ \t]*git[ \t]+(?:status|log|diff|show|add)(?:[ \t]+" + _TAIL_WORD + r")*)*[ \t]*\n?")
+
+
+def without_message_heredocs(command):
+    """Cut a message written the usual way, git commit -m "$(cat <<'EOF' ... EOF )" or gh issue create --body "$(cat <<'EOF' ... EOF )": 16 Dec 2026, an issue body that
+    only quoted the merge command in such a message was refused as a merge. Allowlist, fail closed: the substitution is cut (replaced by "Q") only when it is the
+    value of a message flag (-m, --message, -b, --body, --title, --notes, --comment) of a git commit or tag or a gh issue, pr or release command (comment, create or edit),
+    the delimiter is one quoted word (so the body does not expand), the terminator is a line of just that word, the next thing is a line holding only the closing
+    )" , and the text before it on its line has no # and no other heredoc or substitution. Anything else (sh -c "$(cat <<'EOF'...), eval, echo, gh pr merge --body,
+    an unquoted delimiter, text after the terminator) stays whole and is read as before. What follows the message is still read."""
+    if "$(" not in command or "<<" not in command:
+        return command
+    out, pos = [], 0
+    while True:
+        m = SUBST_HEREDOC.search(command, pos)
+        if not m:
+            break
+        before = "".join(out) + command[pos:m.start()]
+        # the RAW text before the substitution has no newline, heredoc, substitution or backtick: blanking the quoted strings first would hide a
+        # heredoc start and its newline that sit inside a string whose quote spans lines ("$(tee <<'A' <newline> x"), which bash runs (third blind review)
+        # (and no `$` at all: a parameter default with nested quotes, "${x:-"'"}", reads as two balanced strings here but as one word to bash, so the
+        # quote after it pairs differently and the body line runs; fourth blind review)
+        raw_unsafe = bool(re.search(r"[\n`$]|<<", before))
+        seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
+        line = seen[seen.rfind("\n") + 1:]
+        body_start = m.end()
+        end = None
+        lines = command[body_start:].split("\n")
+        offset = body_start
+        for ln in lines:
+            if ln == m.group(1):
+                end = offset
+                break
+            # bash ends a here-document inside a command substitution at a line that is the end marker followed by a closing parenthesis (it warns and goes
+            # on), so a body line that starts with the marker but is not exactly it may end the body early: the lines after it run. Nothing is cut then
+            # (second blind review of this branch).
+            if ln.startswith(m.group(1)):
+                end = None
+                break
+            offset += len(ln) + 1
+        close = SUBST_END.match(command, end + len(m.group(1))) if end is not None else None
+        # a quote mark or backslash left in the prefix once its quoted strings are blanked is an unclosed or escaped quote: the `"` we found may sit inside a
+        # string (security review of this function), so nothing is cut; the same for a runner anywhere before it
+        # Everything before the substitution must be ONE plain command of the form git commit|tag or gh issue|pr|release comment|create|edit with its
+        # flags: no variable assignment (the commit editor variable set to a quoted shell), no edit flag (the editor would open), nothing on an earlier line
+        # (a shell function named git defined above), no separator, group or brace. A runner test run after the quoted strings are blanked is not enough,
+        # because a variable's quoted value or an earlier line can hold the runner (security review of this branch).
+        if (raw_unsafe or not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
+                or "'" in seen or '"' in seen or "\\" in seen or RUNNER.search(seen)
+                or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen) or not dash_words_listed(before) or not message_options_ok(seen)):
+            # A refused substitution: the command stays whole. Going on from the end of its first line would resume inside a body bash may not
+            # treat as a body, and a later substitution there could be cut while the lines around it run (third blind review).
+            return command
+        out.append(command[pos:m.start()] + '"Q"')
+        pos = close.end()
+    tail = command[pos:]
+    out.append(tail)
+    result = "".join(out)
+    # The text left after a cut message may be a runner that reads the message back: `git commit -m "$(cat <<'EOF' ... EOF )" && git log -1 --format=%B | sh`
+    # runs the merge the message holds (fifth blind review). A runner list can never be complete, so once a cut is made what follows the message must be nothing or
+    # a short chain of plain read-only git commands (CUT_TAIL_OK, an allowlist: no quote, `$`, redirect, pipe, backslash, path or option with a value);
+    # anything else keeps the command whole. The runner test stays as a second check.
+    if pos and (not CUT_TAIL_OK.fullmatch(tail) or RUNNER.search(QUOTED.sub(lambda q: "Q" * len(q.group(0)), result))):
+        return command
+    return result
+
+
 def without_data_heredocs(command):
     """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
     only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that quoted the merge command was read as a merge. Allowlist, fail closed:
@@ -282,6 +442,7 @@ def without_data_heredocs(command):
     quotes, the terminator line exists, a file the heredoc writes is not named again anywhere else in the command (cat > f <<'EOF' ... then bash f), and nothing
     outside the bodies is a runner (sh, bash, python, eval, xargs, a substitution...). Lines outside the bodies, the marker line and the terminator are kept, so
     a redirect on the marker line (cat > state/sound-yes/x <<'EOF') is still read. A script written now and run by a later call is the documented limit."""
+    command = without_message_heredocs(command)
     if "<<" not in command:
         return command
     lines = command.split("\n")
