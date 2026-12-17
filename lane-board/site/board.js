@@ -851,17 +851,24 @@ function sourceNode(s, model) {
     const bucket = c => /progress|active|process/i.test(c.stack || "") ? 0 : /next|pending/i.test(c.stack || "") ? 1 : /complet/i.test(c.stack || "") ? 3 : 2;
     const counts = [0, 0, 0, 0];
     for (const c of model.cards || []) counts[bucket(c)]++;
-    const names = ["in progress", "next", "backlog", "completed"];
+    const names = ["in progress", "next", "backlog", "in the Completed column now"];
     const states = names.map((n, i) => counts[i] ? counts[i] + " " + n : null).filter(Boolean).join(", ");
     if (states) { words += ", " + states; detail += " · " + states; }
   }
   // the pool's own movement: closed, opened and net over the week (the Done tile counts lanes, a different pool)
   const f = s.flow && typeof s.flow.closed === "number" && typeof s.flow.opened === "number" ? s.flow : null;
   const net = f ? f.opened - f.closed : 0;
-  const flowText = f ? (f.exact ? "week" : "last " + f.days + " d") + ": " + f.closed + " closed, " + f.opened + " opened, net " + (net > 0 ? "+" + net : net < 0 ? "−" + (-net) : "0") : "";
-  if (f) words += ", " + flowText;
+  const flowText = f ? (f.exact ? "week" : "last " + f.days + " d") + ": " + f.closed + " closed, " + f.opened + " opened, net " + (net > 0 ? "+" + net : net < 0 ? "−" + (-net) : "0")
+    : typeof s.closed_week === "number" ? "week: " + s.closed_week + " closed" : "";
+  if (flowText) words += ", " + flowText;
+  // the tile counts every open item at the source; the In list leaves some out, and the tile says which and why
+  if (typeof s.in_list === "number" && typeof s.count === "number" && s.in_list !== s.count) {
+    const out = s.count - s.in_list;
+    const why = s.in_list + " of these are in the In list; " + out + " left out: " + (s.left_out_why || "not lane work");
+    words += ", " + why; detail += " · " + why;
+  }
   box.setAttribute("aria-label", words);
-  const fl = el("span", "fl" + (net > 0 ? " grows" : ""), f ? flowText : "week: no reading");
+  const fl = el("span", "fl" + (net > 0 ? " grows" : ""), flowText || "week: no reading");
   box.append(el("b", "n", typeof s.count === "number" ? String(s.count) : "—"), el("span", "nm", s.name), el("span", "dt", detail), fl);
   setTip(box, s.tip || [s.name, words].join("\n"));
   return box;
