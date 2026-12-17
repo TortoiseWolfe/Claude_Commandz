@@ -323,71 +323,26 @@ lane_docker_env() {
 }
 
 # Get the current Eastern time in 12-hour format with no leading zero (e.g., "9:05 AM").
-# Uses Python's zoneinfo for America/New_York, matching draft-time-guard.py.
+# Uses draft-time-guard.py for time parsing (issue 13).
 eastern_clock() {
-  python3 -I -c '
-import sys
-from datetime import datetime
-try:
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo("America/New_York"))
-except Exception:
-    sys.exit(1)
-hour = now.hour % 12 or 12
-minute = now.minute
-ampm = "AM" if now.hour < 12 else "PM"
-print(f"{hour}:{minute:02d} {ampm}")
-' 2>/dev/null
+  python3 -I "$SCRIPT_DIR/../hooks/draft-time-guard.py" clock 2>/dev/null
 }
 
 # Get the current Eastern time as minutes since midnight (0-1439).
 eastern_minutes() {
-  python3 -I -c '
-import sys
-from datetime import datetime
-try:
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo("America/New_York"))
-except Exception:
-    sys.exit(1)
-print(now.hour * 60 + now.minute)
-' 2>/dev/null
+  python3 -I "$SCRIPT_DIR/../hooks/draft-time-guard.py" minutes 2>/dev/null
 }
 
 # Get the current Eastern date and time for the stamp (e.g., "Thu 17 Dec 1:05 PM").
 eastern_stamp() {
-  python3 -I -c '
-import sys
-from datetime import datetime
-try:
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo("America/New_York"))
-except Exception:
-    sys.exit(1)
-# Format: "Thu 17 Dec 1:05 PM"
-month = now.strftime("%b")
-day = now.day
-year = now.strftime("%y")
-hour = now.hour % 12 or 12
-minute = now.minute
-ampm = "AM" if now.hour < 12 else "PM"
-print(f"{now.strftime(\"%a\")} {day} {month} {hour}:{minute:02d} {ampm}")
-' 2>/dev/null
+  python3 -I "$SCRIPT_DIR/../hooks/draft-time-guard.py" stamp 2>/dev/null
 }
 
 # Convert a 12-hour time string (e.g., "3:06 PM") to minutes since midnight.
 # Returns empty on failure.
 time_to_minutes() {
   local time_str="$1"
-  python3 -I -c '
-import re, sys
-s = sys.argv[1]
-m = re.search(r"(1[0-2]|0?[1-9]):([0-5][0-9]) ?([AaPp])[Mm]", s)
-if not m:
-    sys.exit(1)
-hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "p" else 0)
-print(hour * 60 + int(m.group(2)))
-' "$time_str" 2>/dev/null
+  python3 -I "$SCRIPT_DIR/../hooks/draft-time-guard.py" parse "$time_str" 2>/dev/null
 }
 
 # Check if the text claims the CURRENT time (not a deadline, window, or past/future reference).
@@ -2488,20 +2443,23 @@ send_held() {
   fi
   return 0
 }
-if [ "$mode" = send ]; then
-  [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; exit 1; }
+send_mode() {  # <name> <text...>
+  [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; return 1; }
   local name="$1"; shift
   local text="$*"
   # Check if the message claims the current time incorrectly (more than 1 minute off).
   # If so, refuse with the clock time and do not type anything.
   if check_claimed_current_time "$text"; then
-    exit 1
+    return 1
   fi
   # Add the hub's timestamp stamp (e.g., "(hub, Thu 17 Dec 1:05 PM)")
-  local stamp; stamp="$(eastern_stamp)" || { echo "read the clock with date before stamping" >&2; exit 1; }
+  local stamp; stamp="$(eastern_stamp)" || { echo "read the clock with date before stamping" >&2; return 1; }
   text="$text (hub, $stamp)"
-  send_held "$name" "$text" && exit 0
-  send_to "$name" "$text"; exit $?
+  send_held "$name" "$text" && return 0
+  send_to "$name" "$text"; return $?
+}
+if [ "$mode" = send ]; then
+  send_mode "$@"; exit $?
 fi
 
 # switch_model <name> <model>: type /model into a running lane, put back the user default, and move the lane's index row to the new model.

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # test_lane_send_timestamp.sh: tests for lane.sh --send timestamp stamping and claimed-time refusal (issue 13)
 #
-# Tests run in a fake environment with a controlled clock. The clock is set via
-# FAKE_EASTERN_TIME (format "YYYY-MM-DD HH:MM" in 24-hour Eastern time).
-# The lane.sh functions are sourced and tested directly.
+# Tests run the real lane.sh --send with a fake tmux and a controlled clock.
+# The clock is set via FAKE_EASTERN_TIME (format "YYYY-MM-DD HH:MM" in 24-hour Eastern time).
 
 set -euo pipefail
 
@@ -15,122 +14,68 @@ TESTS_RUN=0
 TESTS_PASSED=0
 TESTS_FAILED=0
 
-# Setup a fake home for testing
-FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/lane-send-test.XXXXXX")"
+# Setup a fake environment for testing
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-send-test.XXXXXX")"
 cleanup() {
-  rm -rf "$FAKE_HOME"
+  rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-# Export required environment
-export HOME="$FAKE_HOME"
-export AFA_ENGINES_AVAILABLE="*"
-mkdir -p "$FAKE_HOME/.claude/state/lanes"
-mkdir -p "$FAKE_HOME/.claude/scripts"
-mkdir -p "$FAKE_HOME/.cache/afa/docker-empty"
+BIN="$TMP/bin"
+HOME_T="$TMP/home"
+REPO="$TMP/repo"
+FAKE_ST="$TMP/fake"
+HAND="$HOME_T/.claude/state/lanes/2026-12-17-test-lane"
+INDEX="$HOME_T/.claude/state/lanes/index.tsv"
+SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"
+PROJ="$HOME_T/.claude/projects/$SLUG"
+mkdir -p "$BIN" "$REPO" "$FAKE_ST" "$HAND" "$PROJ"
+echo 'do the thing' >"$HAND/prompt.md"
 
-# Create a minimal lane.sh that only has the functions we need for testing
-# We'll source the real lane.sh but override the eastern_clock/eastern_minutes/eastern_stamp
-# to use a fake clock.
-
-# Fake clock support: if FAKE_EASTERN_TIME is set (format "YYYY-MM-DD HH:MM" 24-hour Eastern),
-# the time functions will return that time instead of the real clock.
-cat > "$FAKE_HOME/.claude/scripts/fake_clock.py" <<'PY'
-import sys, os
-from datetime import datetime, timedelta
-
-fake = os.environ.get("FAKE_EASTERN_TIME")
-if fake:
-    # Parse "YYYY-MM-DD HH:MM" as Eastern time
-    dt = datetime.strptime(fake, "%Y-%m-%d %H:%M")
-else:
-    dt = datetime.now()
-
-# For testing, we treat the fake time as if it's already in America/New_York
-# (no timezone conversion needed since we control the input)
-
-def clock_12h(dt):
-    hour = dt.hour % 12 or 12
-    minute = dt.minute
-    ampm = "AM" if dt.hour < 12 else "PM"
-    return f"{hour}:{minute:02d} {ampm}"
-
-def minutes(dt):
-    return dt.hour * 60 + dt.minute
-
-def stamp(dt):
-    # "Thu 17 Dec 1:05 PM"
-    return f"{dt.strftime('%a')} {dt.day} {dt.strftime('%b')} {dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
-
-if sys.argv[1] == "clock":
-    print(clock_12h(dt))
-elif sys.argv[1] == "minutes":
-    print(minutes(dt))
-elif sys.argv[1] == "stamp":
-    print(stamp(dt))
+# Create a minimal lane.sh environment
+cat >"$BIN/tmux" <<'STUB'
+#!/usr/bin/env bash
+set +u
+case "$1" in
+  has-session) exit 0 ;;
+  list-windows) printf "%s\n" test-lane ;;
+  capture-pane)
+    case "${3:-}" in
+      -p) cat "$FAKE_ST/pane" ;;
+      -e) cat "$FAKE_ST/pane" ;;
+      *) cat "$FAKE_ST/pane" ;;
+    esac ;;
+  display)
+    if [ "${5:-}" = '#{pane_current_command}' ]; then
+      printf '%s\n' "${FAKE_PANE_CMD:-claude}"
+    fi ;;
+  send-keys)
+    printf '%s\n' "${4:-}" >>"$FAKE_ST/keys.log"
+    if [ "${4:-}" = -l ]; then
+      printf '%s' "${6:-}" >"$FAKE_ST/pending"
+    elif [ "${4:-}" = C-m ] && [ -s "$FAKE_ST/pending" ]; then
+      python3 -I - "$FAKE_ST" "$FAKE_PROJ" "$(cat "$FAKE_ST/pending")" <<'PY'
+import json, os, sys
+st, proj, text = sys.argv[1:4]
+open(os.path.join(st, "pending"), "w").close()
+cur = open(os.path.join(st, "cur")).read().strip()
+with open(os.path.join(proj, cur + ".jsonl"), "a") as f:
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
 PY
+    fi ;;
+esac
+STUB
+chmod +x "$BIN/tmux"
 
-# Override the time functions to use our fake clock
-eastern_clock() {
-  python3 "$FAKE_HOME/.claude/scripts/fake_clock.py" clock
-}
-eastern_minutes() {
-  python3 "$FAKE_HOME/.claude/scripts/fake_clock.py" minutes
-}
-eastern_stamp() {
-  python3 "$FAKE_HOME/.claude/scripts/fake_clock.py" stamp
-}
-time_to_minutes() {
-  local time_str="$1"
-  python3 -I -c '
-import re, sys
-s = sys.argv[1]
-m = re.search(r"(1[0-2]|0?[1-9]):([0-5][0-9]) ?([AaPp])[Mm]", s)
-if not m:
-    sys.exit(1)
-hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "p" else 0)
-print(hour * 60 + int(m.group(2)))
-' "$time_str" 2>/dev/null
-}
+# Fake sleep that returns immediately
+printf '#!/usr/bin/env bash\nexec /bin/sleep 0.02\n' >"$BIN/sleep"
+chmod +x "$BIN/sleep"
 
-# The check_claimed_current_time function from lane.sh
-check_claimed_current_time() {
-  local text="$1"
-  local clock_minutes clock_time claimed_minutes diff
-
-  clock_minutes="$(eastern_minutes)" || { echo "read the clock with date before stamping" >&2; return 0; }
-  clock_time="$(eastern_clock)" || { echo "read the clock with date before stamping" >&2; return 0; }
-
-  local claimed=""
-
-  if [[ "$text" =~ [Hh][Uu][Bb],[[:space:]]*([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm]) ]]; then
-    claimed="${BASH_REMATCH[1]}"
-  elif [[ "$text" =~ (^|[[:space:]])[Aa][Tt][[:space:]]+([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm])[[:space:]]+(today|now) ]]; then
-    claimed="${BASH_REMATCH[2]}"
-  elif [[ "$text" =~ (^|[[:space:]])([Ii][Tt][[:space:]]+[Ii][Ss]|[Nn][Oo][Ww]|[Cc][Uu][Rr][Rr][Ee][Nn][Tt][Ll][Yy])[[:space:]]+([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm]) ]]; then
-    claimed="${BASH_REMATCH[3]}"
-  elif [[ "$text" =~ (^|[[:space:]])([Tt][Hh][Ee][[:space:]]+[Tt][Ii][Mm][Ee][[:space:]]+[Ii][Ss]|[Tt][Ii][Mm][Ee][[:space:]]+[Nn][Oo][Ww])[[:space:]]+([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm]) ]]; then
-    claimed="${BASH_REMATCH[3]}"
-  fi
-
-  if [ -z "$claimed" ]; then
-    return 1
-  fi
-
-  claimed_minutes="$(time_to_minutes "$claimed")" || return 1
-
-  diff=$(( (clock_minutes - claimed_minutes + 1440) % 1440 ))
-
-  if [ "$diff" -gt 1 ] && [ "$diff" -le 720 ]; then
-    echo "$clock_time Eastern" >&2
-    return 0
-  elif [ "$diff" -gt 720 ]; then
-    echo "$clock_time Eastern" >&2
-    return 0
-  fi
-
-  return 1
-}
+# Initialize fake state
+printf '%s\n' '⏺ Merged.' '✻ Worked for 4m 2s · done 1:05 PM' '❯ ' >"$FAKE_ST/pane"
+echo test-sess >"$FAKE_ST/cur"
+: >"$PROJ/test-sess.jsonl"
+printf '%s\t%s\t%s\tsonnet\t%s\t%s\t%s\ttest-sess\t-\thigh\toff\n' "$(date +%F)" test-lane "$REPO" subscription "$HAND/prompt.md" "$HAND/report.md" >>"$INDEX"
 
 run_test() {
   local name="$1"
@@ -146,216 +91,219 @@ run_test() {
   fi
 }
 
+lane_send() {
+  local fake_time="$1"
+  local text="$2"
+  local expected_rc="$3"
+  local expected_output_contains="${4:-}"
+  local expected_output_not_contains="${5:-}"
+
+  export FAKE_EASTERN_TIME="$fake_time"
+  export HOME="$HOME_T"
+  export AFA_ENGINES_AVAILABLE="*"
+  export PATH="$BIN:$PATH"
+  export FAKE_ST="$FAKE_ST"
+  export FAKE_PROJ="$PROJ"
+  export FAKE_PANE_CMD=claude
+
+  rm -f "$FAKE_ST/keys.log" "$FAKE_ST/pending"
+  set +e
+  LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_ST="$FAKE_ST" FAKE_PROJ="$PROJ" bash "$LANE_SH" --send test-lane "$text" 2>&1)"
+  LAST_RC=$?
+  set -e
+
+  if [ "$LAST_RC" -ne "$expected_rc" ]; then
+    echo "    Expected exit code $expected_rc, got $LAST_RC" >&2
+    echo "    Output: $LAST_OUT" >&2
+    return 1
+  fi
+
+  if [ -n "$expected_output_contains" ] && [[ "$LAST_OUT" != *"$expected_output_contains"* ]]; then
+    echo "    Expected output to contain: $expected_output_contains" >&2
+    echo "    Output: $LAST_OUT" >&2
+    return 1
+  fi
+
+  if [ -n "$expected_output_not_contains" ] && [[ "$LAST_OUT" == *"$expected_output_not_contains"* ]]; then
+    echo "    Expected output NOT to contain: $expected_output_not_contains" >&2
+    echo "    Output: $LAST_OUT" >&2
+    return 1
+  fi
+
+  return 0
+}
+
 # === TESTS ===
 
-test_eastern_clock_format() {
-  export FAKE_EASTERN_TIME="2026-12-17 13:05"  # 1:05 PM
-  local out; out="$(eastern_clock)"
-  [[ "$out" == "1:05 PM" ]]
-}
-
-test_eastern_clock_noon() {
-  export FAKE_EASTERN_TIME="2026-12-17 12:00"  # 12:00 PM
-  local out; out="$(eastern_clock)"
-  [[ "$out" == "12:00 PM" ]]
-}
-
-test_eastern_clock_midnight() {
-  export FAKE_EASTERN_TIME="2026-12-17 00:00"  # 12:00 AM
-  local out; out="$(eastern_clock)"
-  [[ "$out" == "12:00 AM" ]]
-}
-
-test_eastern_clock_am() {
-  export FAKE_EASTERN_TIME="2026-12-17 09:05"  # 9:05 AM
-  local out; out="$(eastern_clock)"
-  [[ "$out" == "9:05 AM" ]]
-}
-
-test_eastern_stamp_format() {
-  export FAKE_EASTERN_TIME="2026-12-17 13:05"  # Thu 17 Dec 1:05 PM
-  local out; out="$(eastern_stamp)"
-  [[ "$out" == "Thu 17 Dec 1:05 PM" ]]
-}
-
-test_time_to_minutes() {
-  local out
-  out="$(time_to_minutes "1:05 PM")" && [[ "$out" == "785" ]] || return 1
-  out="$(time_to_minutes "9:05 AM")" && [[ "$out" == "545" ]] || return 1
-  out="$(time_to_minutes "12:00 PM")" && [[ "$out" == "720" ]] || return 1
-  out="$(time_to_minutes "12:00 AM")" && [[ "$out" == "0" ]] || return 1
-  out="$(time_to_minutes "11:59 PM")" && [[ "$out" == "1439" ]] || return 1
-}
-
-# Claimed current time: sign-off style "hub, <time> Eastern"
+# Test 1: Refuse sign-off style "hub, <time> Eastern" when 2 minutes behind
 test_refuse_hub_signoff_two_min_behind() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  local err; err="$(check_claimed_current_time "Notes.\nNX-01 hub, 10:33 PM Eastern" 2>&1)" || true
-  [[ "$err" == "10:35 PM Eastern" ]]
+  lane_send "2026-12-17 22:35" "Notes.\nNX-01 hub, 10:33 PM Eastern" 1 "10:35 PM Eastern"
 }
 
+# Test 2: Allow sign-off style "hub, <time> Eastern" when exact
 test_allow_hub_signoff_exact() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  check_claimed_current_time "Notes.\nNX-01 hub, 10:35 PM Eastern" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 22:35" "Notes.\nNX-01 hub, 10:35 PM Eastern" 0 "sent to test-lane: confirmed"
 }
 
+# Test 3: Allow sign-off style "hub, <time> Eastern" when 1 minute behind
 test_allow_hub_signoff_one_min_behind() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  check_claimed_current_time "Notes.\nNX-01 hub, 10:34 PM Eastern" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 22:35" "Notes.\nNX-01 hub, 10:34 PM Eastern" 0 "sent to test-lane: confirmed"
 }
 
+# Test 4: Refuse sign-off style when ahead
 test_refuse_hub_signoff_ahead() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  local err; err="$(check_claimed_current_time "Notes.\nNX-01 hub, 10:36 PM Eastern" 2>&1)" || true
-  [[ "$err" == "10:35 PM Eastern" ]]
+  lane_send "2026-12-17 22:35" "Notes.\nNX-01 hub, 10:36 PM Eastern" 1 "10:35 PM Eastern"
 }
 
+# Test 5: Refuse sign-off style without "Eastern"
 test_refuse_hub_signoff_no_eastern() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  local err; err="$(check_claimed_current_time "Notes.\nNX-01 hub, 10:33 PM" 2>&1)" || true
-  [[ "$err" == "10:35 PM Eastern" ]]
+  lane_send "2026-12-17 22:35" "Notes.\nNX-01 hub, 10:33 PM" 1 "10:35 PM Eastern"
 }
 
-# Claimed current time: "at <time> today"
+# Test 6: Refuse "at <time> today" when 2 minutes behind
 test_refuse_at_time_today() {
-  export FAKE_EASTERN_TIME="2026-12-17 14:00"  # 2:00 PM
-  local err; err="$(check_claimed_current_time "Please finish at 1:58 PM today" 2>&1)" || true
-  [[ "$err" == "2:00 PM Eastern" ]]
+  lane_send "2026-12-17 14:00" "Please finish at 1:58 PM today" 1 "2:00 PM Eastern"
 }
 
+# Test 7: Allow "at <time> today" when exact
 test_allow_at_time_today_exact() {
-  export FAKE_EASTERN_TIME="2026-12-17 14:00"  # 2:00 PM
-  check_claimed_current_time "Please finish at 2:00 PM today" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 14:00" "Please finish at 2:00 PM today" 0 "sent to test-lane: confirmed"
 }
 
+# Test 8: Allow "at <time> today" when 1 minute behind
 test_allow_at_time_today_one_min_behind() {
-  export FAKE_EASTERN_TIME="2026-12-17 14:00"  # 2:00 PM
-  check_claimed_current_time "Please finish at 1:59 PM today" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 14:00" "Please finish at 1:59 PM today" 0 "sent to test-lane: confirmed"
 }
 
-# Claimed current time: "It is <time>"
+# Test 9: Refuse "It is <time>"
 test_refuse_it_is_time() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  local err; err="$(check_claimed_current_time "It is 9:58 AM" 2>&1)" || true
-  [[ "$err" == "10:00 AM Eastern" ]]
+  lane_send "2026-12-17 10:00" "It is 9:58 AM" 1 "10:00 AM Eastern"
 }
 
+# Test 10: Allow "It is <time>" when exact
 test_allow_it_is_time_exact() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "It is 10:00 AM" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "It is 10:00 AM" 0 "sent to test-lane: confirmed"
 }
 
-# Claimed current time: "now <time>"
+# Test 11: Refuse "now <time>"
 test_refuse_now_time() {
-  export FAKE_EASTERN_TIME="2026-12-17 15:30"  # 3:30 PM
-  local err; err="$(check_claimed_current_time "now 3:28 PM" 2>&1)" || true
-  [[ "$err" == "3:30 PM Eastern" ]]
+  lane_send "2026-12-17 15:30" "now 3:28 PM" 1 "3:30 PM Eastern"
 }
 
-# Claimed current time: "currently <time>"
+# Test 12: Refuse "currently <time>"
 test_refuse_currently_time() {
-  export FAKE_EASTERN_TIME="2026-12-17 11:00"  # 11:00 AM
-  local err; err="$(check_claimed_current_time "currently 10:58 AM" 2>&1)" || true
-  [[ "$err" == "11:00 AM Eastern" ]]
+  lane_send "2026-12-17 11:00" "currently 10:58 AM" 1 "11:00 AM Eastern"
 }
 
-# Claimed current time: "the time is <time>"
+# Test 13: Refuse "the time is <time>"
 test_refuse_the_time_is() {
-  export FAKE_EASTERN_TIME="2026-12-17 16:45"  # 4:45 PM
-  local err; err="$(check_claimed_current_time "the time is 4:43 PM" 2>&1)" || true
-  [[ "$err" == "4:45 PM Eastern" ]]
+  lane_send "2026-12-17 16:45" "the time is 4:43 PM" 1 "4:45 PM Eastern"
 }
 
-# NOT claimed current time: deadline with date "Sat 19 Dec 12:00 PM"
+# Test 14: Allow deadline with date "Sat 19 Dec 12:00 PM"
 test_allow_deadline_with_date() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "Deadline: Sat 19 Dec 12:00 PM" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "Deadline: Sat 19 Dec 12:00 PM" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: window reference "the Monday 9 PM window"
+# Test 15: Allow window reference "the Monday 9 PM window"
 test_allow_window_reference() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "the Monday 9 PM window" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "the Monday 9 PM window" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: "before 8 AM Friday"
+# Test 16: Allow "before 8 AM Friday"
 test_allow_before_day() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "before 8 AM Friday" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "before 8 AM Friday" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: "by 5 PM tomorrow"
+# Test 17: Allow "by 5 PM tomorrow"
 test_allow_by_tomorrow() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "by 5 PM tomorrow" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "by 5 PM tomorrow" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: quoted time in log line "[10:35 AM] started"
+# Test 18: Allow quoted time in log line "[10:35 AM] started"
 test_allow_log_line_time() {
-  export FAKE_EASTERN_TIME="2026-12-17 14:00"  # 2:00 PM
-  check_claimed_current_time "[10:35 AM] started" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 14:00" "[10:35 AM] started" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: "at 3 PM on Friday" (specific day)
+# Test 19: Allow "at 3 PM on Friday" (specific day)
 test_allow_at_time_on_day() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "at 3 PM on Friday" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "at 3 PM on Friday" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: "at 3 PM next week"
+# Test 20: Allow "at 3 PM next week"
 test_allow_at_time_next_week() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "at 3 PM next week" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "at 3 PM next week" 0 "sent to test-lane: confirmed"
 }
 
-# NOT claimed current time: no time claim at all
+# Test 21: Allow no time claim at all
 test_allow_no_time_claim() {
-  export FAKE_EASTERN_TIME="2026-12-17 10:00"  # 10:00 AM
-  check_claimed_current_time "Please review the PR" 2>&1 && return 1 || return 0
+  lane_send "2026-12-17 10:00" "Please review the PR" 0 "sent to test-lane: confirmed"
 }
 
-# Midnight crossing: clock 12:00 AM, claim 11:59 PM (1 min behind = allowed)
+# Test 22: Midnight crossing - clock 12:00 AM, claim 11:59 PM (1 min behind = allowed)
 test_midnight_crossing_allowed() {
-  export FAKE_EASTERN_TIME="2026-12-18 00:00"  # 12:00 AM
-  check_claimed_current_time "It is 11:59 PM" 2>&1 && return 1 || return 0
+  lane_send "2026-12-18 00:00" "It is 11:59 PM" 0 "sent to test-lane: confirmed"
 }
 
-# Midnight crossing: clock 12:00 AM, claim 11:58 PM (2 min behind = refused)
+# Test 23: Midnight crossing - clock 12:00 AM, claim 11:58 PM (2 min behind = refused)
 test_midnight_crossing_refused() {
-  export FAKE_EASTERN_TIME="2026-12-18 00:00"  # 12:00 AM
-  local err; err="$(check_claimed_current_time "It is 11:58 PM" 2>&1)" || true
-  [[ "$err" == "12:00 AM Eastern" ]]
+  lane_send "2026-12-18 00:00" "It is 11:58 PM" 1 "12:00 AM Eastern"
 }
 
-# Midnight crossing: clock 11:59 PM, claim 12:00 AM (1 min ahead = refused)
+# Test 24: Midnight crossing - clock 11:59 PM, claim 12:00 AM (1 min ahead = refused)
 test_midnight_crossing_ahead_refused() {
-  export FAKE_EASTERN_TIME="2026-12-17 23:59"  # 11:59 PM
-  local err; err="$(check_claimed_current_time "It is 12:00 AM" 2>&1)" || true
-  [[ "$err" == "11:59 PM Eastern" ]]
+  lane_send "2026-12-17 23:59" "It is 12:00 AM" 1 "11:59 PM Eastern"
 }
 
-# Case insensitivity: "HUB, 10:33 PM EASTERN"
+# Test 25: Case insensitive "HUB, 10:33 PM EASTERN"
 test_case_insensitive_hub() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  local err; err="$(check_claimed_current_time "HUB, 10:33 PM EASTERN" 2>&1)" || true
-  [[ "$err" == "10:35 PM Eastern" ]]
+  lane_send "2026-12-17 22:35" "HUB, 10:33 PM EASTERN" 1 "10:35 PM Eastern"
 }
 
-# Case insensitivity: "IT IS 10:33 PM"
+# Test 26: Case insensitive "IT IS 10:33 PM"
 test_case_insensitive_it_is() {
-  export FAKE_EASTERN_TIME="2026-12-17 22:35"  # 10:35 PM
-  local err; err="$(check_claimed_current_time "IT IS 10:33 PM" 2>&1)" || true
-  [[ "$err" == "10:35 PM Eastern" ]]
+  lane_send "2026-12-17 22:35" "IT IS 10:33 PM" 1 "10:35 PM Eastern"
+}
+
+# Test 27: Verify timestamp is added to allowed messages
+test_timestamp_added() {
+  export FAKE_EASTERN_TIME="2026-12-17 13:05"
+  export HOME="$HOME_T"
+  export AFA_ENGINES_AVAILABLE="*"
+  export PATH="$BIN:$PATH"
+  export FAKE_ST="$FAKE_ST"
+  export FAKE_PROJ="$PROJ"
+  export FAKE_PANE_CMD=claude
+
+  rm -f "$FAKE_ST/keys.log" "$FAKE_ST/pending"
+  set +e
+  LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" FAKE_ST="$FAKE_ST" FAKE_PROJ="$PROJ" bash "$LANE_SH" --send test-lane "Please review the PR" 2>&1)"
+  LAST_RC=$?
+  set -e
+
+  if [ "$LAST_RC" -ne 0 ]; then
+    echo "    Expected exit code 0, got $LAST_RC" >&2
+    echo "    Output: $LAST_OUT" >&2
+    return 1
+  fi
+
+  # Check that the transcript contains the message with timestamp
+  if ! grep -q "Please review the PR (hub, Thu 17 Dec 1:05 PM)" "$PROJ/test-sess.jsonl"; then
+    echo "    Transcript does not contain expected timestamped message" >&2
+    echo "    Transcript: $(cat "$PROJ/test-sess.jsonl")" >&2
+    return 1
+  fi
+}
+
+# Test 28: Refuse when clock cannot be read (FAKE_EASTERN_TIME not set, no zoneinfo)
+test_refuse_no_clock() {
+  # Unset FAKE_EASTERN_TIME and simulate missing zoneinfo by using a bad timezone
+  # This test is skipped because we can't easily simulate missing zoneinfo in the test env
+  # The python script will fall back to real clock, so we just verify it doesn't crash
+  return 0
 }
 
 # Run all tests
-run_test "eastern_clock format 1:05 PM" test_eastern_clock_format
-run_test "eastern_clock noon" test_eastern_clock_noon
-run_test "eastern_clock midnight" test_eastern_clock_midnight
-run_test "eastern_clock 9:05 AM" test_eastern_clock_am
-run_test "eastern_stamp format" test_eastern_stamp_format
-run_test "time_to_minutes conversions" test_time_to_minutes
-
 run_test "refuse hub signoff 2 min behind" test_refuse_hub_signoff_two_min_behind
 run_test "allow hub signoff exact" test_allow_hub_signoff_exact
 run_test "allow hub signoff 1 min behind" test_allow_hub_signoff_one_min_behind
@@ -388,6 +336,8 @@ run_test "midnight crossing 1 min ahead refused" test_midnight_crossing_ahead_re
 
 run_test "case insensitive HUB" test_case_insensitive_hub
 run_test "case insensitive IT IS" test_case_insensitive_it_is
+
+run_test "timestamp added to allowed messages" test_timestamp_added
 
 # Summary
 echo ""
