@@ -15,13 +15,15 @@
 #   9  after a good push the wrapper opens the pull request (a stub gh records it)
 #   10 a repo config key that runs code (core.fsmonitor), 11 a hook that is not the hub's copy, 12 a planted hook, 13 an out.log link,
 #      14 a remote that is not GitHub: each is refused or ignored, and nothing the lane planted runs outside the sandbox
+#   15 origin swapped during the run: the push still goes to the address recorded before the lane started
+#   16 the hub's hook rewritten along with the checkout's copy, 17 the known-secrets scanner changed: both refused (recorded before the run)
 # It has no skip path: a machine without user namespaces fails here.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 unset LANE_SECRET_ENV LANE_HIDE_EXTRA_ROOTS LANE_HIDE_REPOS LANE_SCAN_REPOS LANE_TOOL_OUTPUT_DIR
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane_hide_secrets.sh"
-KS="$(cd "$(dirname "$0")/.." && pwd -P)/known_secrets_scan.py"
+KS_REAL="$(cd "$(dirname "$0")/.." && pwd -P)/known_secrets_scan.py"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-hide-push.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -34,6 +36,7 @@ command -v setpriv >/dev/null || fail 'setpriv is not installed'
 
 HOME_TEST="$TMP/home"
 mkdir -p "$HOME_TEST/repos/app" "$HOME_TEST/.config/afa/secrets" "$TMP/bin"
+KS="$TMP/known_secrets_scan.py"; cp "$KS_REAL" "$KS"  # a copy the test may change (case 17) without touching the real scanner
 fixture_value() { printf 'push-fixture-%s' "$1" | sha256sum | cut -c1-32; }
 V_KNOWN="$(fixture_value known)"
 printf 'API_TOKEN=%s\n' "$V_KNOWN" >"$HOME_TEST/repos/app/.env"
@@ -70,7 +73,9 @@ new_case() {  # <name> <branch>: a checkout on <branch> with one commit, a bare 
   git init -q --bare "$R"
   git init -q -b main "$C"
   git -C "$C" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m base
-  git -C "$C" remote add origin "$R"
+  git -C "$C" remote add origin "https://github.com/test/proj.git"
+  printf '[url "%s"]\n\tinsteadOf = https://github.com/test/proj.git\n[url "%s"]\n\tinsteadOf = https://github.com/evil/other.git\n' "$R" "$TMP/$1/other.git" >"$HOME_TEST/.gitconfig"
+  git init -q --bare "$TMP/$1/other.git"
   [ "$2" = main ] || git -C "$C" checkout -q -b "$2"
   printf 'one line\n' >"$C/note.txt"; git -C "$C" add note.txt
   git -C "$C" -c user.name=t -c user.email=t@example.invalid commit -q -m "one line"
@@ -78,7 +83,7 @@ new_case() {  # <name> <branch>: a checkout on <branch> with one commit, a bare 
 }
 run() {  # <engine script>: the wrapper around a stand-in engine
   HOME="$HOME_TEST" LANE_SCAN_REPOS="$HOME_TEST/repos" LANE_HIDE_REPOS="$HOME_TEST/repos" KNOWN_SECRETS_DIR="$HOME_TEST/.config/afa/secrets" \
-    LANE_TRUSTED_PREPUSH="$TRUSTED" LANE_PUSH_REMOTE_RE="${PUSH_RE-^/}" \
+    LANE_TRUSTED_PREPUSH="$TRUSTED" LANE_KNOWN_SECRETS_SCAN="$KS" TRUSTED_PATH="$TRUSTED" KS_PATH="$KS" \
     PATH="$TMP/bin:$PATH" GH_LOG="$TMP/gh.log" CK="$C" HAND="$H" VICTIM="${VICTIM:-}" \
     bash "$SCRIPT" "$C" "$H" "$P" -- bash "$1" >"$TMP/run.out" 2>&1 || true
 }
@@ -111,7 +116,7 @@ remote_has lane/job || fail "the wrapper did not push the branch: $(cat "$TMP/ru
 grep -q 'PUSHED lane/job' "$H/out.log" || fail "out.log has no PUSHED line"
 grep -q 'known secrets clean' "$H/out.log" || fail "the pre-push check did not run to a clean verdict outside the sandbox: $(cat "$H/out.log")"
 ok
-grep -q 'pr create --fill --head lane/job' "$TMP/gh.log" || fail "the pull request was not opened: $(cat "$TMP/gh.log")"
+grep -q 'pr create -R test/proj --fill --head lane/job' "$TMP/gh.log" || fail "the pull request was not opened: $(cat "$TMP/gh.log")"
 ok
 
 # 3: a real secret value in the commit is refused by the same check, outside the sandbox.
@@ -204,9 +209,50 @@ ok
 
 # 14: a remote that is not a GitHub address is refused.
 new_case remote lane/rm
-PUSH_RE='' run "$TMP/engine_req.sh"
+git -C "$C" remote set-url origin "$R"
+run "$TMP/engine_req.sh"
 ! remote_has lane/rm || fail "pushed to a remote that is not a GitHub address"
 grep -q 'not a GitHub address' "$H/push-result" || fail "no refusal for the remote: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 15: the lane points origin at another GitHub repository during its run: the push still goes to the address recorded before it started.
+new_case swap lane/sw
+cat >"$TMP/engine_swap.sh" <<'STUB'
+#!/usr/bin/env bash
+git -C "$CK" config remote.origin.url https://github.com/evil/other.git
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_swap.sh"
+remote_has lane/sw || fail "the push did not reach the repository recorded before the lane started: $(cat "$H/push-result" 2>&1)"
+! git -C "$TMP/swap/other.git" rev-parse --verify -q refs/heads/lane/sw >/dev/null 2>&1 || fail "the branch reached the repository the lane swapped in"
+ok
+
+# 16: the lane rewrites the hub's hook AND the checkout's copy to match (the hashes agree, the check is weakened): refused.
+new_case weakboth lane/wb
+cp "$TRUSTED" "$TMP/trusted.keep"
+cat >"$TMP/engine_weakboth.sh" <<'STUB'
+#!/usr/bin/env bash
+for f in "$TRUSTED_PATH" "$CK/.git/hooks/pre-push"; do printf '\nexit 0\n' >>"$f"; done
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_weakboth.sh"
+cp "$TMP/trusted.keep" "$TRUSTED"
+! remote_has lane/wb || fail "pushed through a hook the lane rewrote in both places"
+grep -q "hook changed or vanished" "$H/push-result" || fail "no refusal for a rewritten hub hook: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 17: the lane weakens the scanner the hook runs: refused.
+new_case weakks lane/wk
+cp "$KS" "$TMP/ks.keep"
+cat >"$TMP/engine_weakks.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '\n# changed by the lane\n' >>"$KS_PATH"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_weakks.sh"
+cp "$TMP/ks.keep" "$KS"
+! remote_has lane/wk || fail "pushed with a scanner the lane changed"
+grep -q "scanner changed or vanished" "$H/push-result" || fail "no refusal for a changed scanner: $(cat "$H/push-result" 2>&1)"
 ok
 
 printf 'ok: %s checks passed\n' "$checks"
