@@ -328,6 +328,9 @@ class Merges(Base):
                 "git commit -e -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                 # the opening quote sits inside a string, or is escaped, or a runner comes first
                 "echo 'x -m \"$(cat <<'EOF'\nnote\nEOF\n)\" gh pr merge 7 -R %s" % STAGE,
+                # fifth blind review: the text left after the cut message is a runner that reads the message back, so the merge in the message runs
+                "git commit --allow-empty -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -1 --format=%%B | sh" % STAGE,
+                "git commit --allow-empty -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" | sh" % STAGE,
                 "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
                 "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE,
                 # third blind review: an earlier substitution whose quote swallows the heredoc start and newline (so blanking hid them), then a second

@@ -336,7 +336,12 @@ def without_message_heredocs(command):
         out.append(command[pos:m.start()] + '"Q"')
         pos = close.end()
     out.append(command[pos:])
-    return "".join(out)
+    result = "".join(out)
+    # The text left after a cut message may be a runner that reads the message back: `git commit -m "$(cat <<'EOF' ... EOF )" && git log -1 --format=%B | sh`
+    # runs the merge the message holds. With a cut made, a runner anywhere in what is left (quoted strings blanked) keeps the command whole (fifth blind review).
+    if pos and RUNNER.search(QUOTED.sub(lambda q: "Q" * len(q.group(0)), result)):
+        return command
+    return result
 
 
 def without_data_heredocs(command):
