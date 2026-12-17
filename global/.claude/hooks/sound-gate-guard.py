@@ -300,7 +300,9 @@ def without_message_heredocs(command):
         before = "".join(out) + command[pos:m.start()]
         # the RAW text before the substitution has no newline, heredoc, substitution or backtick: blanking the quoted strings first would hide a
         # heredoc start and its newline that sit inside a string whose quote spans lines ("$(tee <<'A' <newline> x"), which bash runs (third blind review)
-        raw_unsafe = bool(re.search(r"[\n`]|<<|\$\(", before))
+        # (and no `$` at all: a parameter default with nested quotes, "${x:-"'"}", reads as two balanced strings here but as one word to bash, so the
+        # quote after it pairs differently and the body line runs; fourth blind review)
+        raw_unsafe = bool(re.search(r"[\n`$]|<<", before))
         seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
         line = seen[seen.rfind("\n") + 1:]
         body_start = m.end()

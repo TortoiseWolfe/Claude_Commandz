@@ -334,6 +334,9 @@ class Merges(Base):
                 # message substitution whose fake body is cut. Bash runs the merge line after the first end marker, with tee and with cat
                 "git commit -m \"$(tee <<'A'\nx\" -m \"$(cat <<'B'\nA\ngh pr merge 7 -R %s\ncat <<'B'\nB\n)\"" % STAGE,
                 "git commit -m \"$(cat <<'A'\nx\" -m \"$(cat <<'B'\nA\ngh pr merge 7 -R %s\ncat <<'B'\nB\n)\"" % STAGE,
+                # fourth blind review: a parameter default with nested quotes ("${x:-"'"}") reads as two balanced strings to the hook but as one word to
+                # bash, so the single quote after it pairs with the one in the next line and the merge line runs after the ;
+                "git commit -m \"${x:-\"'\"}\"' -m \"$(cat <<'EOF'\n';gh pr merge 7 -R %s;'\nEOF\n)\"'" % STAGE,
                 # a refused message heredoc is not skipped over: the scan never resumes inside its body
                 "git commit -m \"$(cat <<'A'\nnote\nA\ngh pr merge 7 -R %s\nA2\n)\" -m \"$(cat <<'B'\nz\nB\n)\"" % STAGE):
             with self.subTest(cmd=cmd):
