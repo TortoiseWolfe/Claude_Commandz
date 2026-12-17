@@ -221,6 +221,7 @@ def test_the_hook_tests_run_in_their_own_job_with_the_same_skip_checks():
     hooks, suite = _job(wf, "pytest-hooks"), _job(wf, "pytest-suite")
     assert "name: pytest hooks" in hooks
     assert re.search(r"^    timeout-minutes: 20$", hooks, re.M)
+    assert re.search(r"^    timeout-minutes: 25$", suite, re.M)
     assert "working-directory: global/.claude/hooks" in hooks
     assert "pytest-ran \"$RUNNER_TEMP/hooks-collected.out\" hooks" in hooks
     assert "'^SKIPPED'" in hooks and "[0-9]+ deselected" in hooks and "set -o pipefail" in hooks

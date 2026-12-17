@@ -23,7 +23,7 @@ jobs:
   pytest-suite:
     name: pytest suite
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,7 +61,7 @@ jobs:
 
   # Issue 412: the hook tests used to be the last step of the suite job. That job ran about 18 of its 20 minutes (the suite 14, the hook tests 3 to 4,
   # setup), so a slow runner cancelled it partway through the hook tests and the gate failed with no test failed. They now run here, on their own runner
-  # beside the suite, with their own 20 minutes; the gate below needs both. Same checks as the suite: nothing skipped, nothing deselected.
+  # beside the suite, with their own 20 minutes; the gate below needs the suite, the hooks and the leak check. The suite keeps 25 minutes: its pytest run alone takes about 14 and 20 left too little room on a slow runner. Same checks as the suite: nothing skipped, nothing deselected.
   pytest-hooks:
     name: pytest hooks
     runs-on: ubuntu-latest
