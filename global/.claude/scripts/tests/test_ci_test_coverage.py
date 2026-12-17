@@ -200,7 +200,7 @@ def test_the_workflow_runs_every_part_it_cuts():
     assert len(re.findall(r"list shell", wf)) == 1
     # The required check is the job named "shell": it must wait for the parts, run even when one failed, and fail unless all passed.
     shell_job = wf.split("\n  shell:\n", 1)[1]
-    assert "needs: shell-part" in shell_job
+    assert "shell-part" in shell_job and ("needs: shell-part" in shell_job or "needs: [shell-part" in shell_job)
     assert re.search(r"^    if: always\(\)$", shell_job, re.M)
     assert "PARTS_RESULT: ${{ needs.shell-part.result }}" in shell_job
     assert 'if [ "$PARTS_RESULT" != "success" ]; then' in shell_job

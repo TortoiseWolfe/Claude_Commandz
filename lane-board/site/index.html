@@ -20,11 +20,11 @@
 </svg>
 <header>
   <h1>Lane board <span id="machine"></span></h1>
-  <button id="engine" type="button" class="engine off" aria-label="Check engine light: nothing blocked"><i class="bulb" aria-hidden="true"></i><b id="engine-n">0</b><span id="engine-t">nothing blocked</span></button>
+  <button id="engine" type="button" class="engine off"><i class="bulb" aria-hidden="true"></i><b id="engine-n">0</b><span id="engine-t">nothing blocked</span></button>
   <div id="updated">loading…</div>
 </header>
 <div id="machines" class="machines" hidden aria-label="Machines the lanes run on"></div>
-<div id="stopped" hidden>The board data may be out of date.</div>
+<div id="stopped" hidden role="alert">The board data may be out of date.</div>
 <section id="search-wrap" aria-label="Search all incoming work">
   <input type="search" id="search" placeholder="Search every open card, issue, deadline, hub note and lane (rescue dogs, raised paws, base44…)" aria-label="Search all incoming work" autocomplete="off">
   <div id="search-results" aria-live="polite"></div>
@@ -33,12 +33,12 @@
   <h2 class="stage"><b>In</b><span>waiting work as job tickets, sorted by flag, then date, then age</span></h2>
   <div id="total" class="intake-total" role="status"></div>
   <div id="opening" class="opening" role="status"></div>
-  <div id="sources" aria-label="Where the waiting work comes from"></div>
-  <div id="flags" aria-label="Job tickets by priority flag"></div>
+  <section id="sources" aria-label="Where the waiting work comes from"></section>
+  <section id="flags" aria-label="Job tickets by priority flag"></section>
 </section>
 <section id="overview" aria-label="Overview">
   <h2 class="stage"><b>Making</b><span>lanes at work, and the dials</span></h2>
-  <div id="counts" aria-label="Lane counts by state"></div>
+  <section id="counts" aria-label="Lane counts by state"></section>
   <div id="gauges" role="group" aria-label="Gauges"></div>
 </section>
 <section id="details" aria-label="Details by state">
