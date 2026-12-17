@@ -258,10 +258,13 @@ def record_guard_refusal(payload, rule):
 # that is ours and holds nothing. Reading it back (cat, diff, a python print) was refused because `.claude/settings.json` is a credential name wherever it sits.
 # Such a file is not credential-bearing when ALL of this holds: the word is a plain absolute path (or ~/ or $HOME/) with no `..`, no `//`, no other `$`, no glob,
 # no backslash and no space; it sits under /tmp/, ~/.claude-tmp/ or one lane's own folder under ~/.claude/state/lanes/; the folder in front of `.claude/` is not
-# itself a dot folder and is not the real home; the real path (every link followed) stays under the same root; and, if the file exists, it is a plain file with no
+# itself a dot folder and is not the real home; the real path (every link followed) stays under the same root; and the file exists now, as a plain file with no
 # second hard link (so it is not the real settings file under a second name). A link to the real file therefore never qualifies. The exemption never reaches
 # ~/.claude/settings.json, and every other credential name in the same command is still looked at.
-_THROWAWAY_SETTINGS = re.compile(r"(?<![\w./~$-])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![\w-])")
+# Security review of the commit (17 Dec 2026): (1) the file must EXIST when the command is checked, as a plain file with one hard link, so a link or copy that the same command
+# makes first (ln -s ~/.claude/settings.json X; cat X) never gets the exemption; (2) the path must be a whole unquoted shell word: nothing glued to it in front (a quote that closes
+# an expansion, a variable, a prefix) or behind it (.bak, a quote, a slash), only start/end or a space or one of ; | & < > ( ) beside it.
+_THROWAWAY_SETTINGS = re.compile(r"(?<![^\s;|&<>(])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![^\s;|&<>)])")
 
 
 def _throwaway_settings(word):
@@ -292,10 +295,9 @@ def _throwaway_settings(word):
             real = os.path.realpath(path)
             if not real.startswith(os.path.realpath(root) + os.sep):
                 return False
-            if os.path.lexists(path):
-                st = os.lstat(path)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-                    return False
+            st = os.lstat(path)  # a file that is not there yet is not exempt: the command being checked might be the one that links it to the real file
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return False
         except OSError:
             return False
         return True

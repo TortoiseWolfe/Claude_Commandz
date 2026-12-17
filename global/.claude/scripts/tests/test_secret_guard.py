@@ -9318,11 +9318,30 @@ class ThrowawayHomeSettingsFile(Base):
         p = self.path
         self.allowed("cat " + p)
         self.allowed("diff %s /tmp/seed.json" % p)
-        self.allowed("python3 -c \"import json; print(json.load(open('%s'))['hooks'])\"" % p)
         self.allowed("head -5 %s | grep sound" % p)
+        # a path inside a program's quotes is not a whole shell word, so a python print of the file keeps its old refusal (use cat, diff or redact_view.py)
+        self.blocked("python3 -c \"import json; print(json.load(open('%s'))['hooks'])\"" % p, "B")
 
-    def test_the_file_need_not_exist_yet(self):
-        self.allowed("cat %s/th2/.claude/settings.json" % self.tmp.name)
+    def test_a_file_that_is_not_there_yet_stays_refused(self):
+        # security review of the commit: a command that makes the link itself must not get the exemption
+        self.blocked("cat %s/th2/.claude/settings.json" % self.tmp.name, "B")
+
+    def test_a_link_or_copy_the_same_command_makes_stays_refused(self):
+        new = "%s/th2/.claude/settings.json" % self.tmp.name
+        self.blocked("mkdir -p %s/th2/.claude; ln -s ~/.claude/settings.json %s; cat %s" % (self.tmp.name, new, new), "B")
+        self.blocked("mkdir -p %s/th2/.claude; cp ~/.claude/settings.json %s; cat %s" % (self.tmp.name, new, new), "B")
+
+    def test_the_path_must_be_a_whole_unquoted_word(self):
+        p = self.path
+        self.blocked("cat '%s'" % p, "B")
+        self.blocked("cat \"%s\"" % p, "B")
+        self.blocked("cat x%s" % p, "B")
+        self.blocked("cat %s.bak" % p, "B")
+        self.blocked("cat %s/../../../x" % p, "B")
+        self.blocked("cat \"$d\"%s" % p, "B")
+        self.blocked("cat %s,~/.claude/settings.json" % p, "B")
+        self.allowed("cat %s | head -3" % p)
+        self.allowed("echo $(cat %s)" % p)
 
     def test_the_real_settings_files_stay_refused(self):
         self.blocked("cat ~/.claude/settings.json", "B")
