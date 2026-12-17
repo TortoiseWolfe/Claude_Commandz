@@ -432,18 +432,42 @@ PROTECT = re.compile(
     r"|\$|\binvoice|\brefund|\bpay(?:ment|ments|ed|s)?\b|\bprice|\bbudget|\bdue:?\s|\bwindow\b", re.I)
 DATED_EVENT = re.compile(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.? \d{1,2} [A-Z][a-z]{2}", re.I)
 LIST_DAYS = 30
-JOB_DEADLINE = re.compile(r"deadline", re.I)
 _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
 _ORD = r"(?:st|nd|rd|th)?"
-JOB_DATE = re.compile(
-    r"\b\d{4}-\d\d-\d\d\b"
-    r"|\b" + _MONTH + r"\.? \d{1,2}" + _ORD + r"\b"          # Dec 31, Dec. 31, Dec 22nd
-    r"|\b\d{1,2}" + _ORD + r" " + _MONTH + r"\b"            # 31 Dec, 22nd Dec
-    r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", re.I)             # 12/22, 12/22/2026
-# A bare "#123", "PR 123", "PR #123", "issue 19", "workspace#12": any pull request or issue number says the work is live.
-JOB_NUMBER_REF = re.compile(r"#\d+|\b(?:PR|pull request|issue)\s*#?\d+", re.I)
-# Parked or waiting on someone, and a lane named with any name at all ("lane=x"); the shared LANE_REF wants three characters.
-JOB_WAITING = re.compile(r"\b(?:parked|waiting)\b|\blane[ :=]+\S", re.I)
+_FULL_MONTH = r"(?:January|February|March|April|June|July|August|September|Sept|October|November|December)"
+_DAY = r"(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?"
+# Every shape that says a "Job:" line is live work, searched in the line AND in the notes under it (issue 19, blind re-reviews of 405). Each is (label, pattern).
+# Anything not listed here and not marked [keep] still expires once it is old, so the list errs toward keeping. One test per label.
+JOB_LIVE = [
+    ("deadline", re.compile(r"deadline|\bdue\b|\bETA\b|\bASAP\b|\bEO[DW]\b|\bend of (?:the )?(?:day|week|month|year)\b", re.I)),
+    ("date", re.compile(
+        r"\b\d{4}-\d\d-\d\d\b"
+        r"|\b" + _MONTH + r"\.? \d{1,2}" + _ORD + r"\b"            # Dec 31, Dec. 31, Dec 22nd
+        r"|\b\d{1,2}" + _ORD + r" " + _MONTH + r"\b"              # 31 Dec, 22nd Dec
+        r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"                      # 12/22, 12/22/2026
+        r"|\b" + _FULL_MONTH + r"\b"                              # in December
+        r"|\b" + _DAY + r"s?\b"                                   # by Friday
+        r"|\b(?:today|tonight|tomorrow|yesterday|(?:next|this|last) (?:week|month|weekend|quarter|year))\b"
+        r"|\b\d{1,2}(?::\d\d)?\s?[ap]m\b", re.I)),                # at 5pm, 9:30 am
+    ("pull request or issue number", re.compile(r"#\d+|\b(?:PR|pull request|issue|ticket|card)s?\s*#?\d+|/(?:pull|issues)/\d+|\bcommit\s+[0-9a-f]{7,40}\b", re.I)),
+    ("waiting", re.compile(
+        r"\bwait(?:s|ed|ing)?\b|\bawait(?:s|ed|ing)?\b|\bpark(?:s|ed|ing)?\b|\bon hold\b|\bhold(?:s|ing)?\b|\bheld\b|\bblock(?:s|ed|ing|er|ers)?\b"
+        r"|\bpending\b|\bpaused?\b|\bstuck\b|\bdefer(?:s|red|ring)?\b|\bsnooze[ds]?\b|\buntil\b|\bonce\b|\bdepends?\b|\bdependen\w+\b|\bfollow[- ]?ups?\b"
+        r"|\bneeds? (?:an? |the |his |her |their )?(?:ok|approval|answer|reply|decision|review|yes|go-ahead|input)\b|\bin (?:progress|flight|review)\b", re.I)),
+    ("lane", re.compile(r"\blanes?\b", re.I)),
+    ("owner", re.compile(r"\bown(?:er|ers|ed|s)?\b|\bassign(?:ed|ee|s)?\b|\bnx-\d+|\bncc-\d+|(?<!\w)@\w+", re.I)),
+]
+NOTE_STAMP = re.compile(r"^\s*[-*]?\s*\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d)?\s*[:|-]?\s*")
+
+
+def live_work_label(item):
+    """The label of the first live-work shape in an open Job line or in the notes under it, else None. A note's own leading date stamp
+    ("- 2026-10-21 ...") is how a note is written, so it is cut off before the search: only the words after it count."""
+    texts = [item.text] + [NOTE_STAMP.sub("", n) for n in item.notes]
+    for label, rx in JOB_LIVE:
+        if any(rx.search(t) for t in texts):
+            return label
+    return None
 
 
 def env_days(name, default):
@@ -502,9 +526,9 @@ OLD_JOB_LABEL = "old Job line"
 def old_job(item, now, job_days):
     """Issue 19: any other open "Job:" line (nobody ever closes one) that nobody has touched for more than `job_days` days. Off when
     job_days is 0 or less. Held back by the same marks as a routine line: "[keep]" anywhere in its block, a person's words, a client, money
-    or a dated event, and also by anything that says the work is still live: a lane, a pull request or a commit it names, the word
-    "deadline", any date in the line's own text ("2026-12-31", "Dec 31", "22nd Dec", "12/22"), a bare or short pull request or issue
-    number ("#123", "PR 123", "issue 19"), or the words "parked" or "waiting". A line the ledger already calls routine is not counted twice."""
+    or a dated event, and also by anything that says the work is still live (the JOB_LIVE list: a deadline, a date, a pull request or issue
+    number, a wait, park, hold or block, a lane, an owner), read in the line and in every note under it. A line the ledger already calls
+    routine is not counted twice."""
     if job_days <= 0 or not item.ok or not item.open or not item.text.startswith("Job:"):
         return False
     full = item.full_text()
@@ -512,9 +536,7 @@ def old_job(item, now, job_days):
         return False
     if LANE_REF.search(full) or LANE_DIR_REF.search(full) or PR_REF.search(full) or COMMIT_REF.search(full):
         return False
-    if JOB_DEADLINE.search(full) or JOB_DATE.search(item.text):
-        return False
-    if JOB_NUMBER_REF.search(item.text) or JOB_WAITING.search(item.text):
+    if live_work_label(item) is not None:
         return False
     age = age_days(item, now)
     return age is not None and age > job_days and routine_kind(item) is None
