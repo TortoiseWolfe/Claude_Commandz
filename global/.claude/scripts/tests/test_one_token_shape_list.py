@@ -2,8 +2,10 @@
 
 A shape added to the owner reaches every masker that builds on it. The sample keys are put together here from pieces, so no whole key sits in this file.
 """
+import importlib.util
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,6 +19,31 @@ import redact_view as rv  # noqa: E402
 # Shapes that only the owner spells out at the start of its own pattern list; a script outside this set that spells one out is a second list.
 SPELLS_A_SHAPE = ("redact_view.py", "hub_digest.py")   # hub_digest keeps its own tuned list for public text (its tests pin it)
 MARKER = "github" + "_pat_"
+# How a regular expression spells each key shape, put together from pieces. A script outside SPELLS_A_SHAPE that holds one of these is a second list.
+SHAPE_SPELLINGS = [
+    MARKER + r"\w{20,}", "AK" + r"IA[0-9A-Z]{16}", "xo" + r"x[abprs]-[\w-]{10,}", "glp" + r"at-[\w-]{20,}", "gh" + r"[opsu]_\w{20,}",
+    "AI" + r"za[\w-]{30,}", "ey" + r"J[\w-]{10,}",
+]
+SPELLED = re.compile("|".join(re.escape(s) for s in SHAPE_SPELLINGS))
+# Shapes the secret-guard hook does not hold yet (it keeps its own list, because a hook runs alone). Named here so the gap is on record.
+HOOK_GAPS = ("twitch stream key",)
+
+_HOOK = SCRIPTS.parent / "hooks" / "secret-guard.py"
+_spec = importlib.util.spec_from_file_location("secret_guard_for_shapes", str(_HOOK))
+guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(guard)
+
+
+def scripts_that_spell_a_key_shape(folder, allowed=SPELLS_A_SHAPE):
+    """-> 'file:line' for each script outside `allowed` with a line that spells a key shape out as a pattern (comment lines are not counted)."""
+    found = []
+    for path in sorted(Path(folder).glob("*.py")):
+        if path.name in allowed:
+            continue
+        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if SPELLED.search(line) and not line.lstrip().startswith("#"):
+                found.append("%s:%d" % (path.name, number))
+    return found
 
 
 def samples():
@@ -59,14 +86,27 @@ class OneTokenShapeListTest(unittest.TestCase):
         self.assertTrue(ps.TOKEN_SHAPES.pattern.startswith(rv.TOKENS.pattern))
 
     def test_no_other_script_spells_out_a_key_shape(self):
-        found = []
-        for path in sorted(SCRIPTS.glob("*.py")):
-            if path.name in SPELLS_A_SHAPE:
-                continue
-            for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-                if re.search(re.escape(MARKER) + r"\\w|" + re.escape(MARKER) + r"\[", line):
-                    found.append("%s:%d" % (path.name, number))
-        self.assertEqual(found, [])
+        self.assertEqual(scripts_that_spell_a_key_shape(SCRIPTS), [])
+
+    def test_the_scan_does_catch_a_planted_list_of_any_shape(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for index, shape in enumerate(SHAPE_SPELLINGS):
+                (Path(folder) / ("copy_%d.py" % index)).write_text("RX = re.compile(r'" + shape + "')\n")
+            (Path(folder) / "prose.py").write_text("# AK" + "IA[0-9A-Z]{16} is how the owner spells an AWS id\nx = 1\n")
+            (Path(folder) / "owner.py").write_text("RX = re.compile(r'" + SHAPE_SPELLINGS[0] + "')\n")
+            found = scripts_that_spell_a_key_shape(folder, allowed=("owner.py",))
+            self.assertEqual(sorted(found), sorted("copy_%d.py:1" % i for i in range(len(SHAPE_SPELLINGS))))
+
+    def test_the_secret_guard_hook_blocks_every_shape_the_owner_masks(self):
+        # The hook runs on its own and keeps its own list, so it cannot import the owner; this holds the two together instead.
+        missing = [name for name, key in samples().items()
+                   if name not in HOOK_GAPS and not any(re.search(rx, key) for _, rx in guard.TOKENS)]
+        self.assertEqual(missing, [])
+
+    def test_a_named_hook_gap_is_still_a_gap(self):
+        # When the hook learns a gap named in HOOK_GAPS, delete the name there: the list may only shrink.
+        still = [name for name in HOOK_GAPS if not any(re.search(rx, samples()[name]) for _, rx in guard.TOKENS)]
+        self.assertEqual(sorted(still), sorted(HOOK_GAPS))
 
 
 if __name__ == "__main__":
