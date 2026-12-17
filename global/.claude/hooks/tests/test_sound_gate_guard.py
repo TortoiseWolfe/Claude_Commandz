@@ -374,7 +374,11 @@ class Merges(Base):
                        "git commit \"--edit\" -m", "git commit '--edit' -m", "git commit --e\"dit\" -m", "git commit \"--e\"dit -m", "git commit -\"e\" -m",
                        "git commit * -m", "git commit ? -m", "git commit ~ -m", "git commit [a-z]* -m", "git commit --author=* -m", "git tag \"v1\" -m",
                        "gh issue create \"--web\" --body", "gh pr comment 7 --draft \"--editor\" --body", "gh pr comment 7 --title=* --body",
-                       "gh pr comment 7 -R * --body"):
+                       "gh pr comment 7 -R * --body",
+                       # seventh blind review: a short group whose value letter is followed by more letters has the value attached (-mm is message "m"), so the NEXT
+                       # word is not a value and a quoted option there must keep the command whole
+                       "git commit -mm \"--edit\" -m", "gh issue create -at \"--editor\" --body",
+                       "gh release create v1 -tx \"--editor\" --notes", "gh release create v1 -p \"--editor\" --notes"):
             with self.subTest(before=before):
                 self.blocked(self.run_hook(before + " " + body))
         # the plain messages still pass, with the options the verb is expected to take

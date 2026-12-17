@@ -309,6 +309,8 @@ def message_options_ok(seen):
     words = seen.split()
     longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
     vlongs, vshorts = VALUE_OPTIONS[words[0]]
+    if (words[0], words[1]) == ("gh", "release"):
+        vshorts = vshorts.replace("p", "")  # in gh release, -p is --prerelease and takes no value
     takes_value = False  # the word before is an option waiting for its value
     for w in words[2:]:
         was_waiting, takes_value = takes_value, False
@@ -320,7 +322,12 @@ def message_options_ok(seen):
         elif w.startswith("-"):
             if not (len(w) > 1 and all(c in shorts for c in w[1:])):
                 return False
-            takes_value = w[-1] in vshorts
+            # Walk the letters: at the first letter that takes a value, any letters after it ARE its value (-mm is message "m", -at is assignee "t"),
+            # so the next word is a value only when that letter ends the group.
+            for i, c in enumerate(w[1:], 1):
+                if c in vshorts:
+                    takes_value = i == len(w) - 1
+                    break
         elif was_waiting:
             if not (LITERAL_WORD.fullmatch(w) or re.fullmatch(r"Q+", w)):
                 return False
@@ -395,7 +402,7 @@ def without_message_heredocs(command):
     result = "".join(out)
     # The text left after a cut message may be a runner that reads the message back: `git commit -m "$(cat <<'EOF' ... EOF )" && git log -1 --format=%B | sh`
     # runs the merge the message holds (fifth blind review). A runner list can never be complete, so once a cut is made what follows the message must be nothing or
-    # a short chain of plain read-only or push git commands (CUT_TAIL_OK, an allowlist: no quote, `$`, redirect, pipe, backslash, path or option with a value);
+    # a short chain of plain read-only git commands (CUT_TAIL_OK, an allowlist: no quote, `$`, redirect, pipe, backslash, path or option with a value);
     # anything else keeps the command whole. The runner test stays as a second check.
     if pos and (not CUT_TAIL_OK.fullmatch(tail) or RUNNER.search(QUOTED.sub(lambda q: "Q" * len(q.group(0)), result))):
         return command
