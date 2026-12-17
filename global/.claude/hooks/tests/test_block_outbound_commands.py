@@ -63,6 +63,12 @@ SENDS = [
     "rg --pre sendmail x .",
     "rg --pre=sendmail x .",
     "rg --hostname-bin=sendmail x .",
+    # bash builds the option after the check: brace, glob and variable expansion in rg arguments (security review of PR 378)
+    "rg {--pr,e=sendmail} x .",
+    "rg {--pre=sendmail,x} .",
+    "rg x --p?e=sendmail .",
+    "rg x [-]-pre=sendmail",
+    "rg 'foo.*sendmail' .",
     "/usr/bin/grep sendmail x",
     "FOO=1 grep sendmail x",
     "env grep sendmail x",
@@ -79,6 +85,11 @@ SENDS = [
 ]
 
 
+# Not read-only for the checker, but with no mail word in them the hook's word checks (unchanged by this PR) let them through: only the
+# checker's answer is tested for these.
+NOT_SURE = ["rg x --pre*", "rg $OPT x .", "rg ~/x y", "rg x [a-z]*.md", "rg --p?e x ."]
+
+
 def payload(cmd, tool="Bash"):
     return json.dumps({"tool_name": tool, "tool_input": {"command": cmd}})
 
@@ -93,7 +104,7 @@ class Checker(unittest.TestCase):
                 self.assertEqual(self.run_checker(cmd), 0)
 
     def test_sends_and_unsure_lines_do_not_pass(self):
-        for cmd in SENDS:
+        for cmd in SENDS + NOT_SURE:
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.run_checker(cmd), 1)
 

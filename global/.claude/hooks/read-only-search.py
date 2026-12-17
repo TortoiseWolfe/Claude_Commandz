@@ -14,7 +14,8 @@ A line is read-only only when ALL of these hold:
   - every part, split on the pipe sign (a pipe quoted inside a pattern does not split), starts with grep, egrep, fgrep, rg, head,
     tail or wc as a bare name (no path, no env prefix, no xargs, no sudo, no time);
   - there is no other shell operator outside quotes: no && || ; & < > ( ) (the one exception: a trailing 2>/dev/null or 2>&1);
-  - no part of rg is --pre or --hostname-bin (those run another program).
+  - no part of rg is --pre or --hostname-bin (those run another program), and no rg argument holds a character bash expands
+    ({ } * ? [ ] $ ~), so an option cannot be built after this check by brace, glob or variable expansion.
 
 So `grep -E 'sendmail|msmtp' file | head` passes, and `grep x | sendmail -t`, `grep x && sendmail`, `grep x; sendmail`,
 `grep x $(sendmail)` and `grep -l x | xargs sendmail` do not.
@@ -25,6 +26,7 @@ import sys
 
 READ_ONLY = {"grep", "egrep", "fgrep", "rg", "head", "tail", "wc"}
 # The two harmless stderr redirects that lane searches use; each must end at a space, a pipe or the end of the line.
+EXPANDS = "{}*?[]$~"
 STDERR = re.compile(r"(?<=\s)2>(?:/dev/null|&1)(?=\s|\||$)")
 
 
@@ -58,8 +60,13 @@ def read_only(cmd):
     for part in parts:
         if not part or part[0] not in READ_ONLY:
             return False
-        if part[0] == "rg" and any(a.startswith("--pre") or a.startswith("--hostname-bin") for a in part[1:]):
-            return False
+        if part[0] == "rg":
+            # rg is the one tool here with an option that runs another program (--pre, --hostname-bin). Bash expands braces, globs and
+            # variables AFTER this check, so `rg {--pr,e=x} .` or a glob that matches a file named --pre=x would build the option from
+            # pieces. Quoted or not, a token with any expansion character is "not sure" (the hook's word checks then apply as before).
+            for a in part[1:]:
+                if a.startswith("--pre") or a.startswith("--hostname-bin") or any(ch in a for ch in EXPANDS):
+                    return False
     return True
 
 
