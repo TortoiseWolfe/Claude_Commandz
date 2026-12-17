@@ -187,6 +187,10 @@ function tmuxInvocation(tokens: string[]): { command: string; index: number; pri
   return { command: '', index, privateSocket }
 }
 
+// Commands a heredoc-fed pipe may end in: they read text and never run it.
+const PIPE_SINK_STAGE = /^\s*[a-z]+(?:\s+(?:-[A-Za-z0-9]+|[\w.,:+@%/~][\w.,:+@%/~-]*|'[^'$`\\]*'|"[^"$`\\]*"))*\s*$/
+const PIPE_TEXT_SINKS = new Set(['head', 'tail', 'cut', 'grep', 'egrep', 'fgrep', 'wc', 'sort', 'uniq', 'tee', 'cat', 'less', 'more', 'column', 'nl'])
+
 // Heredoc bodies that only write a file (cat, tee, python ... <<EOF) are not commands: drop them. A body fed to a shell is kept.
 function withoutTextHeredocs(command: string): string {
   const lines = command.split('\n')
@@ -208,7 +212,14 @@ function withoutTextHeredocs(command: string): string {
     const quotedMessage = textSink && /\$\(\s*(?:cat|tee)\s*$/.test(lead) && ((lead.replace(/\\./g, '').match(/"/g) ?? []).length % 2 === 1)
     const leadRest = quotedMessage ? lead.replace(/\$\(\s*(?:cat|tee)\s*$/, '') : lead
     // fail closed: the body is dropped only when nothing around the marker could run it (no shell word, pipe, substitution or backtick)
-    if (shellIn(lead) || shellIn(after) || /[|;&`]|[$<>]\(/.test(after) || /[`]|[$<>]\(/.test(leadRest)) continue
+    // a plain pipe after the marker is let through when every command it feeds only shows, filters or counts text (`python3 - <<'EOF' | head -20`): the body is that text's input, not a command
+    const pipedText = (a: string) => {
+      if (/;|&|`|\|\||[$<>]\(/.test(a)) return false
+      const parts = a.split('|')
+      // each stage is the bare sink name, then only short flags (-n), plain words (20, a filename) or a simple quoted pattern: a long option (`sort --compress-program sh`), a redirect or anything else is not understood, so the body is kept
+      return parts.slice(1).every((p) => PIPE_SINK_STAGE.test(p) && PIPE_TEXT_SINKS.has(p.trim().split(/\s+/)[0]) && !shellIn(p))
+    }
+    if (shellIn(lead) || shellIn(after) || (/[|;&`]|[$<>]\(/.test(after) && !pipedText(after)) || /[`]|[$<>]\(/.test(leadRest)) continue
     i = end // skip the body and its delimiter line
   }
   return out.join('\n')
