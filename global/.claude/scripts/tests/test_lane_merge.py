@@ -446,6 +446,37 @@ class LogSkips(Base):
             else:
                 self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary", "not a known non-test job")
 
+    # Issue 354: the gate names "pytest leak", the checks are the matrix legs "pytest leak 0" to "pytest leak 3".
+    def matrix_pr(self, legs=("0", "1", "2", "3"), quiet=(), dup=()):
+        jobs = [job("pytest", 103), job("pytest suite", 101)]
+        logs = {"103": self.ROLLUP_LOG, "101": PYTEST_OK}
+        for i, leg in enumerate(legs):
+            jobs.append(job("pytest leak %s" % leg, 200 + i))
+            logs[str(200 + i)] = "all done\n" if leg in quiet else PYTEST_OK
+        for i, leg in enumerate(dup):
+            jobs.append(job("pytest leak %s" % leg, 300 + i))
+            logs[str(300 + i)] = PYTEST_OK
+        return scenario(pr=pr_json(jobs), logs=logs)
+
+    def test_a_roll_up_of_matrix_legs_may_be_quiet_when_every_leg_shows_a_summary(self):
+        r = self.go(self.matrix_pr(), "--check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_roll_up_of_matrix_legs_is_refused_when_one_leg_shows_no_summary(self):
+        self.refused(self.go(self.matrix_pr(quiet=("2",))), "job 'pytest' is green but its log shows no test summary")
+
+    def test_a_roll_up_naming_a_job_with_no_check_and_no_matrix_leg_is_refused(self):
+        self.refused(self.go(self.matrix_pr(legs=())), "job 'pytest' is green but its log shows no test summary")
+
+    def test_a_matrix_leg_name_that_two_checks_share_is_refused(self):
+        self.refused(self.go(self.matrix_pr(dup=("1",))), "job 'pytest' is green but its log shows no test summary")
+
+    def test_a_matrix_leg_is_one_word_after_the_job_name(self):
+        # "pytest leak extra thing" is not a leg of "pytest leak"; with no leg and no exact check the gate is refused
+        jobs = [job("pytest", 103), job("pytest suite", 101), job("pytest leak extra thing", 201)]
+        sc = scenario(pr=pr_json(jobs), logs={"103": self.ROLLUP_LOG, "101": PYTEST_OK, "201": PYTEST_OK})
+        self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary")
+
     # The gate's real log (issue 103): the shell source, then the `env:` block, then the line it prints. The env lines look like roll-up lines.
     @staticmethod
     def real_gate_log(suite="success", leak="success", printed=None):

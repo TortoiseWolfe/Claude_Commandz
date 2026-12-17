@@ -198,7 +198,8 @@ QUIET_JOBS = frozenset({"gitleaks", "email-guard", "shell"})
 
 # A roll-up (gate) job runs no tests: it only checks that the jobs it needs ended in success, and prints one line such as
 # "pytest suite: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
-# line, every result on it is success, and every job it names showed a test summary in this same pull request. A lone job
+# line, every result on it is success, and every job it names showed a test summary in this same pull request. A name with no
+# check of its own may be a matrix: the checks named "<name> <one word>" stand for it, at least one, each with a summary (issue 354). A lone job
 # that ran nothing, or one that names a job with no summary, is still refused. Any job name may roll up; the names come from the
 # log line, in lower case, never from a list here.
 ROLLUP_PAIR = r"[A-Za-z0-9][A-Za-z0-9 ._()/-]*: [a-z]+"
@@ -640,10 +641,17 @@ def check_logs(repo, pr):
     if not ran:
         refuse("could not find a test summary in the CI logs, so zero skips is not proven; the hub checks this one")
 
+    def part_proved(part):
+        # a check with exactly this name wins; only when there is none do its matrix legs ("<part> 0", "<part> 1"; one word after the
+        # name) stand for it, and then there must be at least one and every one must be the only check of its name with a summary (issue 354)
+        if name_count.get(part):
+            return part in summarized and name_count[part] == 1
+        legs = [n for n in name_count if n.startswith(part + " ") and " " not in n[len(part) + 1:].strip()]
+        return bool(legs) and all(n in summarized and name_count[n] == 1 for n in legs)
+
     def rolls_up(log, own_name):
         parts = rollup_names(log)
-        return (bool(parts) and own_name.strip().lower() not in parts
-                and all(part in summarized and name_count.get(part) == 1 for part in parts))
+        return bool(parts) and own_name.strip().lower() not in parts and all(part_proved(part) for part in parts)
 
     unknown = [name for name, log in quiet_logs
                if name.strip().lower() not in QUIET_JOBS and not rolls_up(log, name)]
