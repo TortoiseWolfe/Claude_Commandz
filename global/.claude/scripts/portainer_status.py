@@ -17,6 +17,9 @@ import sys
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import redact_view  # noqa: E402  (the one list of key shapes)
+
 
 def read_env(path, prefix):
     want = {f"{prefix}_{k}": k for k in ("URL", "USER", "PASSWORD", "ENDPOINT_ID")}
@@ -202,8 +205,7 @@ def main(argv=None):
 
 SECRET_KV = re.compile(r"(?i)\b([A-Z0-9_]*(?:PASS(?:WORD)?|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY)[A-Z0-9_]*)"
                        r"(\s*[=:]\s*)(['\"]?)[^\s'\"]+")
-TOKEN_SHAPES = re.compile(r"gh[opsu]_\w{20,}|github_pat_\w{20,}|sk[-_][\w-]{16,}|AKIA[0-9A-Z]{16}|"
-                          r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}|xox[abprs]-[\w-]{10,}")
+TOKEN_SHAPES = re.compile(redact_view.TOKENS.pattern + r"|sk[-_][\w-]{16,}")  # the shared key shapes, plus the wider sk prefix this script always masked
 URL_PW = re.compile(r"(://[^:/\s]+:)[^@\s]+@")
 
 
