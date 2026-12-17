@@ -378,7 +378,13 @@ class Merges(Base):
                        # seventh blind review: a short group whose value letter is followed by more letters has the value attached (-mm is message "m"), so the NEXT
                        # word is not a value and a quoted option there must keep the command whole
                        "git commit -mm \"--edit\" -m", "gh issue create -at \"--editor\" --body",
-                       "gh release create v1 -tx \"--editor\" --notes", "gh release create v1 -p \"--editor\" --notes"):
+                       "gh release create v1 -tx \"--editor\" --notes", "gh release create v1 -p \"--editor\" --notes",
+                       # eighth blind review: an option waiting for its value takes the next word whatever it looks like (git reads `-m -m` as the message "-m"),
+                       # so pairing words with options cannot be complete. Any word that could be an editor option, with its quotes removed, keeps the command whole
+                       "git commit -m -m \"--edit\" -m", "git commit -m --author \"--edit\" -m", "gh issue create --title --body \"--editor\" --body",
+                       "git commit --author --date \"--edit\" -m", "git commit -m -m \"--e\" -m", "git commit -m -m '-e' -m", "git commit -m -m \"-me\" -m",
+                       "git commit -m -m --ed\"it\" -m", "git commit -m \"--edit\" -m", "gh pr comment 7 --title \"--editor\" --body",
+                       "gh pr comment 7 --body -b \"-e\" --body"):
             with self.subTest(before=before):
                 self.blocked(self.run_hook(before + " " + body))
         # the plain messages still pass, with the options the verb is expected to take
