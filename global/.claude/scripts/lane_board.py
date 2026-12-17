@@ -1406,6 +1406,9 @@ def _publish_model(web, text):
         pass
 
 
+HISTORY_KEYS = ("intake_hist",)   # cache keys that are a record of the past, kept across a full tick
+
+
 def _read_cache(path):
     value = _load_json(path, {})
     return value if isinstance(value, dict) else {}
@@ -1428,7 +1431,10 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         except BlockingIOError:
             return 0
         cache_path, model_path, page_path = target / "cache.json", target / "model.json", target / "board.html"
-        cache = {} if full else _read_cache(cache_path)
+        cache = _read_cache(cache_path)
+        if full:
+            # --full refetches everything; it must not forget what the board has seen over time (the Deck and dated-work snapshots, the In total's first reading)
+            cache = {k: cache[k] for k in HISTORY_KEYS if k in cache}
         if not full and not lane and not force and now_ts - float(cache.get("last_tick", 0)) < TICK_INTERVAL:
             return 0
         problems = []
