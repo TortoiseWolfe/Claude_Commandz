@@ -282,9 +282,9 @@ REDEFINES = re.compile(r"(?:^|[\s;&|(){])(?:function\s+\S|[\w.:-]+\s*\(\s*\)|ali
 
 def matcher_segment_ok(seg):
     """True when seg (one command segment, quotes intact) is a search whose every dash word is on the allowlist above, and which holds no `$` or backtick
-    outside single quotes (a variable could hold an option: `l=--pre=sh; rg $l x`)."""
-    if re.search(r"[$`]", re.sub(r"'[^']*'", "", seg)) or "\\" in seg:
-        return False  # a backslash can hide a quote from our pairing and not from the shell's
+    at all (a variable could hold an option: `l=--pre=sh; rg $l x`)."""
+    if re.search(r"[$`\\]", seg):
+        return False  # a `$` or backtick anywhere (our quote pairing could hide one from us and not from the shell), and a backslash can hide a quote from our pairing and not from the shell's
     if re.search(r"['\"]", QUOTED.sub("", seg)):
         return False  # a quote mark our pairing did not take as a string: the shell may pair it another way
     try:
@@ -307,7 +307,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if RUNNER.search(plain) or REDEFINES.search(plain):
+    if RUNNER.search(plain) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked)):  # also with quote marks and backslashes gone: gr\ep() {...}
         return masked
 
     def keep_or_blank(m):

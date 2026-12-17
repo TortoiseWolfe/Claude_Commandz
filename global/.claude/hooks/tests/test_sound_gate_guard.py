@@ -297,7 +297,8 @@ class Merges(Base):
                     "grep() { gh pr \"$@\"; }; grep 'gh pr merge 7'", "echo() { cat; }; echo 'gh pr merge 7'", "function rg { cat; }; rg 'gh pr merge 7' x",
                     "alias grep=cat; grep 'gh pr merge 7' made-up-draft.md", "l=--pre=cat; rg $l 'gh pr merge 7' made-up-folder",
                     "grep \"$1\" 'gh pr merge 7' made-up-draft.md", "grep \\'x 'gh pr merge 7' made-up-draft.md", "grep x\\\" 'gh pr merge 7' \" made-up-draft.md",
-                    "grep 'a' 'gh pr merge 7' \"b made-up-draft.md",
+                    "grep 'a' 'gh pr merge 7' \"b made-up-draft.md", "grep \"it's $x\" 'gh pr merge 7' made-up-draft.md",
+                    "gr\\ep() { cat; }; grep 'gh pr merge 7'", "'grep'() { cat; }; grep 'gh pr merge 7'", "\"alias\" grep=cat; grep 'gh pr merge 7' made-up-draft.md",
                     # an inline message of several lines: anything unlisted before it, anything but a plain tail after it, or an expansion inside it keeps it whole
                     "gh issue create --web --body 'line one\ngh pr merge 7\nline three'", "git commit -e -m 'line one\ngh pr merge 7\nline three'",
                     "gh issue create --title -b 'line one\ngh pr merge 7\nline three'", "gh issue create --body 'line one\ngh pr merge 7\nline three' | sh",
