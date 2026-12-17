@@ -322,6 +322,138 @@ lane_docker_env() {
   printf 'DOCKER_CONFIG=%q ' "$d"
 }
 
+# Get the current Eastern time in 12-hour format with no leading zero (e.g., "9:05 AM").
+# Uses Python's zoneinfo for America/New_York, matching draft-time-guard.py.
+eastern_clock() {
+  python3 -I -c '
+import sys
+from datetime import datetime
+try:
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("America/New_York"))
+except Exception:
+    sys.exit(1)
+hour = now.hour % 12 or 12
+minute = now.minute
+ampm = "AM" if now.hour < 12 else "PM"
+print(f"{hour}:{minute:02d} {ampm}")
+' 2>/dev/null
+}
+
+# Get the current Eastern time as minutes since midnight (0-1439).
+eastern_minutes() {
+  python3 -I -c '
+import sys
+from datetime import datetime
+try:
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("America/New_York"))
+except Exception:
+    sys.exit(1)
+print(now.hour * 60 + now.minute)
+' 2>/dev/null
+}
+
+# Get the current Eastern date and time for the stamp (e.g., "Thu 17 Dec 1:05 PM").
+eastern_stamp() {
+  python3 -I -c '
+import sys
+from datetime import datetime
+try:
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("America/New_York"))
+except Exception:
+    sys.exit(1)
+# Format: "Thu 17 Dec 1:05 PM"
+month = now.strftime("%b")
+day = now.day
+year = now.strftime("%y")
+hour = now.hour % 12 or 12
+minute = now.minute
+ampm = "AM" if now.hour < 12 else "PM"
+print(f"{now.strftime(\"%a\")} {day} {month} {hour}:{minute:02d} {ampm}")
+' 2>/dev/null
+}
+
+# Convert a 12-hour time string (e.g., "3:06 PM") to minutes since midnight.
+# Returns empty on failure.
+time_to_minutes() {
+  local time_str="$1"
+  python3 -I -c '
+import re, sys
+s = sys.argv[1]
+m = re.search(r"(1[0-2]|0?[1-9]):([0-5][0-9]) ?([AaPp])[Mm]", s)
+if not m:
+    sys.exit(1)
+hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "p" else 0)
+print(hour * 60 + int(m.group(2)))
+' "$time_str" 2>/dev/null
+}
+
+# Check if the text claims the CURRENT time (not a deadline, window, or past/future reference).
+# Returns 0 if it claims a current time that is more than 1 minute off from the clock.
+# Returns 1 if no current-time claim found, or if the claim is within 1 minute.
+# Prints the clock time to stderr on refusal (so --send can exit with it).
+check_claimed_current_time() {
+  local text="$1"
+  local clock_minutes clock_time claimed_minutes diff
+
+  clock_minutes="$(eastern_minutes)" || { echo "read the clock with date before stamping" >&2; return 0; }
+  clock_time="$(eastern_clock)" || { echo "read the clock with date before stamping" >&2; return 0; }
+
+  # Patterns that indicate a claimed CURRENT time (not a deadline/window/future reference):
+  # 1. "hub, <time> Eastern" or "hub, <time>" (sign-off style)
+  # 2. "at <time> today" or "at <time> now"
+  # 3. "It is <time>" or "it is <time>" or "now <time>" or "currently <time>"
+  # 4. "the time is <time>" or "time now <time>"
+  #
+  # Patterns that are NOT current-time claims (must pass through):
+  # - "Sat 19 Dec 12:00 PM" (date with time = deadline/appointment)
+  # - "the Monday 9 PM window" (window reference)
+  # - "before 8 AM Friday" (deadline with day)
+  # - "by 5 PM tomorrow" (future deadline)
+  # - quoted times in log lines like "[10:35 AM] started"
+  # - "at 3 PM on Friday" (specific day)
+
+  local claimed=""
+
+  # Pattern 1: sign-off style "hub, <time> Eastern" or "hub, <time>"
+  # The draft-time-guard pattern: \b(NX-01|NCC-74656) hub,([^\n]{0,40}?)Eastern
+  # We generalize to any "hub, <time>" or "hub, <time> Eastern" (case-insensitive)
+  if [[ "$text" =~ [Hh][Uu][Bb],[[:space:]]*([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm]) ]]; then
+    claimed="${BASH_REMATCH[1]}"
+  # Pattern 2: "at <time> today" or "at <time> now" (case-insensitive "at")
+  elif [[ "$text" =~ (^|[[:space:]])[Aa][Tt][[:space:]]+([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm])[[:space:]]+(today|now) ]]; then
+    claimed="${BASH_REMATCH[2]}"
+  # Pattern 3: "It is <time>", "it is <time>", "now <time>", "currently <time>" (case-insensitive)
+  elif [[ "$text" =~ (^|[[:space:]])([Ii][Tt][[:space:]]+[Ii][Ss]|[Nn][Oo][Ww]|[Cc][Uu][Rr][Rr][Ee][Nn][Tt][Ll][Yy])[[:space:]]+([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm]) ]]; then
+    claimed="${BASH_REMATCH[3]}"
+  # Pattern 4: "the time is <time>" or "time now <time>" (case-insensitive)
+  elif [[ "$text" =~ (^|[[:space:]])([Tt][Hh][Ee][[:space:]]+[Tt][Ii][Mm][Ee][[:space:]]+[Ii][Ss]|[Tt][Ii][Mm][Ee][[:space:]]+[Nn][Oo][Ww])[[:space:]]+([0-9]{1,2}:[0-9]{2}[[:space:]]*[AaPp][Mm]) ]]; then
+    claimed="${BASH_REMATCH[3]}"
+  fi
+
+  if [ -z "$claimed" ]; then
+    return 1  # no current-time claim found
+  fi
+
+  claimed_minutes="$(time_to_minutes "$claimed")" || return 1
+
+  # Calculate difference (mod 1440 to handle midnight crossing)
+  diff=$(( (clock_minutes - claimed_minutes + 1440) % 1440 ))
+
+  # More than 1 minute behind, or any amount ahead (diff > 720 means ahead)
+  if [ "$diff" -gt 1 ] && [ "$diff" -le 720 ]; then
+    echo "$clock_time Eastern" >&2
+    return 0  # refuse: more than 1 minute behind
+  elif [ "$diff" -gt 720 ]; then
+    echo "$clock_time Eastern" >&2
+    return 0  # refuse: ahead of clock
+  fi
+
+  return 1  # within 1 minute, allow
+}
+
 usage() {
   local cb; cb="$(codex_back_phrase)"; [ -z "$cb" ] || cb=" $cb"
   cat <<'USAGE' | sed "s| @CODEX_BACK@|${cb//&/\\&}|g"
@@ -2358,8 +2490,18 @@ send_held() {
 }
 if [ "$mode" = send ]; then
   [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; exit 1; }
-  send_held "$@" && exit 0
-  send_to "$@"; exit $?
+  local name="$1"; shift
+  local text="$*"
+  # Check if the message claims the current time incorrectly (more than 1 minute off).
+  # If so, refuse with the clock time and do not type anything.
+  if check_claimed_current_time "$text"; then
+    exit 1
+  fi
+  # Add the hub's timestamp stamp (e.g., "(hub, Thu 17 Dec 1:05 PM)")
+  local stamp; stamp="$(eastern_stamp)" || { echo "read the clock with date before stamping" >&2; exit 1; }
+  text="$text (hub, $stamp)"
+  send_held "$name" "$text" && exit 0
+  send_to "$name" "$text"; exit $?
 fi
 
 # switch_model <name> <model>: type /model into a running lane, put back the user default, and move the lane's index row to the new model.
