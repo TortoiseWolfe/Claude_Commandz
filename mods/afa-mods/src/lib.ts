@@ -1705,6 +1705,10 @@ export function laneFix(hold: Hold): string | undefined {
   if (hold.kind === 'docker run without limits') return `Fix: ${UNLIMITED_FIX}. Then run it again.`
   // A PowerShell or cmd delete is not an rm: its segment is the whole shell line, so "run it as rm -rf" would be wrong. No fix is named; the hub is asked.
   if (hold.windows) return undefined
+  // A scratch folder cleared through a variable (`rm -rf $S/build`): the variable may be empty, so the hold stays, and the way out is not to delete at all.
+  if (hold.kind === 'rm -rf' && !hold.container && targetsOf(hold.segment).map(unquote).some(x => x.startsWith('$'))) {
+    return 'Fix: a path that goes through a variable can collapse to nothing, so it is held. Do not clear a scratch folder to reuse it: make a fresh one each time with `mktemp -d` (nothing to delete) and never clear and reuse one. A folder that must go is deleted by its full absolute path, written out in full (it must be inside your own hand-off folder, a worktree or your scratchpad). Then run it again.'
+  }
   if (hold.kind === 'rm -rf' && !hold.container && targetsOf(hold.segment).map(unquote).some(x => x !== '' && !/^[/~$]/.test(x))) {
     return 'Fix: use the full absolute path, written out in full (for "cd /a/b && rm -rf c" write "rm -rf /a/b/c"): a relative name depends on the folder the shell is in, which the guard cannot confirm. Then run it again.'
   }
