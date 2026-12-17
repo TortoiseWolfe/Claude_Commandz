@@ -45,6 +45,18 @@ class SettingsHookTests(unittest.TestCase):
                     missing.append(hook.get("command", ""))
         self.assertEqual(missing, [], "Stop hooks with no time limit of 30 seconds or less")
 
+    def test_the_hooks_that_start_on_every_prompt_and_tool_call_have_a_time_limit(self):
+        # context-warn.py and output-scrubber.py start after every tool call in every session and usually print nothing. Each takes
+        # well under a tenth of a second, but with no limit of its own a hung one would hold every call for Claude Code's default.
+        missing = []
+        for event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure"):
+            for group in json.loads(SETTINGS.read_text())["hooks"].get(event, []):
+                for hook in group.get("hooks", []):
+                    limit = hook.get("timeout")
+                    if not (isinstance(limit, int) and 1 <= limit <= 30):
+                        missing.append("%s: %s" % (event, hook.get("command", "")))
+        self.assertEqual(missing, [], "hooks that run on every prompt or tool call with no time limit of 30 seconds or less")
+
     def test_context_warn_runs_on_prompt_and_after_tools(self):
         want = "python3 ~/.claude/hooks/context-warn.py"
         self.assertIn(want, [c for _, c in commands("UserPromptSubmit")])

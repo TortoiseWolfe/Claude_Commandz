@@ -1,15 +1,15 @@
 ---
-description: Maintenance snapshot of spec-kit-extension-wireframe — issues, PRs, traffic, external mentions, support triage
+description: Maintenance snapshot of your spec-kit extensions (one or several, from a config file) — issues, PRs, traffic, external mentions, support triage
 ---
 
 # Extension Status
 
-Read-only maintenance check for the wireframe extension repo and its catalog presence in `github/spec-kit`. Surfaces inbound support needs, engagement trends, release/catalog drift, external mentions, and repo hygiene in one pass.
+Read-only maintenance check for each extension repo you maintain and its catalog presence in `github/spec-kit`. Surfaces inbound support needs, engagement trends, release/catalog drift, external mentions, and repo hygiene in one pass.
 
 ## Usage
 
 ```
-/extension-status                           # Full report
+/extension-status                           # Full report for every extension in ~/.claude/config/extensions.yml (the built-in default if there is no file)
 /extension-status --triage                  # Who needs help? (issues/PRs/mentions only)
 /extension-status --draft-replies           # Suggested replies for outside issues and PRs (prints only)
 /extension-status --traffic                 # Stars, clones, views, referrers only
@@ -32,17 +32,39 @@ ARGUMENTS: $ARGUMENTS
 - `--since <N><m|h|d|w>`: compare against the newest snapshot at least that old (e.g. `7d`, `12h`, `2w`); default is the newest snapshot saved before this run
 - `--no-diff`: absolute numbers only, no comparison (the snapshot is still saved)
 - `--install-schedule`: offer to register a recurring run through `/schedule`; nothing is registered without a yes (see "Scheduling")
-- `REPO`: `owner/name` override (default: `TortoiseWolfe/spec-kit-extension-wireframe`)
+- `REPO`: `owner/name` override; the config file is not read and only that repo is reported
+- With no `REPO`, every extension in `~/.claude/config/extensions.yml` is reported, one section per repo (see "1. Resolve target repos"). With no config file the built-in default, `TortoiseWolfe/spec-kit-extension-wireframe`, is the only target, as before the config existed
 
 ---
 
 ## Instructions
 
-### 1. Resolve target repo
+### 1. Resolve target repos
 
-Default: `TortoiseWolfe/spec-kit-extension-wireframe`.
+Ask the helper which repos to report on. Pass the `owner/name` token from `$ARGUMENTS` if there is one (it matches `/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/`), nothing otherwise:
 
-If `$ARGUMENTS` contains an `owner/name` token (matches `/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/`), use that as `REPO`. Extract the owner as `OWNER` — it's the author.login to filter out of triage (self-authored issues/PRs).
+```bash
+python3 ~/.claude/scripts/extension_status_config.py [owner/name]
+# → [{"repo": "owner/name", "catalog_entry": "key" or null}, ...]
+```
+
+- `owner/name` given: the config is not read and the list holds that one repo (an override).
+- Nothing given and `~/.claude/config/extensions.yml` exists: every extension in it, in file order.
+- Nothing given and no config file: the built-in default, `TortoiseWolfe/spec-kit-extension-wireframe` with catalog entry `wireframe`.
+
+The config is a plain list, nothing per extension beyond these two keys, and the command never looks for repos you did not list:
+
+```yaml
+extensions:
+  - repo: TortoiseWolfe/spec-kit-extension-wireframe
+    catalog_entry: wireframe   # key under "extensions" in github/spec-kit/extensions/catalog.community.json
+  - repo: TortoiseWolfe/<another-extension>
+    catalog_entry: <another>
+```
+
+If the helper exits with status 3 it printed one line saying what is wrong with the config: show that line and stop, do not guess a default. If it exits with status 4 the helper was called wrongly (a bad option on the command line): show its message and stop, since using the default would silently drop every configured extension. Any other failure (status 2 because `~/.claude/scripts/extension_status_config.py` is not there, as in a scheduled cloud run with no persistent storage, or no `python3`, or a crash) means there is no usable config: use the built-in default above, and say in the report that the helper was not available. A line on standard error from a run that still exited 0 (a config path that was not found) goes in the report too.
+
+Run sections 1 to 5 below once for each entry, with `REPO` set to its `repo`, `CATALOG_ENTRY` to its `catalog_entry`, and `OWNER` (the author.login to filter out of triage, so self-authored issues and PRs are skipped) to the part of `REPO` before the slash. Everything below that says `<REPO>` or `OWNER` means the entry being run. The catalog is fetched once and reused for every entry.
 
 Flags (`--triage`, `--traffic`, `--mentions`) control which sections to render. If no flags, render all five.
 
@@ -57,10 +79,10 @@ gh issue list --repo <REPO> --state open --limit 50 \
 gh pr list --repo <REPO> --state open --limit 50 \
   --json number,title,author,createdAt,updatedAt
 
-# Upstream catalog mentions (last 30 days). Broadened beyond "wireframe" to also catch
-# extension-system breaking changes ("community extension", "extensions catalog") that
-# would affect any extension, including this one.
-gh search issues 'wireframe OR "community extension" OR "extensions catalog"' \
+# Upstream catalog mentions (last 30 days). Broadened beyond this extension's name (CATALOG_ENTRY,
+# or the part of REPO after the slash when it has none) to also catch extension-system breaking
+# changes ("community extension", "extensions catalog") that would affect any extension, including this one.
+gh search issues '<CATALOG_ENTRY> OR "community extension" OR "extensions catalog"' \
   --repo github/spec-kit \
   --created ">=$(date -d '30 days ago' +%Y-%m-%d)" \
   --limit 20 --json number,title,state,author,updatedAt,url
@@ -113,7 +135,8 @@ CATALOG_JSON=$(curl -fsSL https://raw.githubusercontent.com/github/spec-kit/main
 CATALOG_HASH=$(printf '%s' "$CATALOG_JSON" | sha256sum | awk '{print $1}')
 
 # Version of THIS extension as advertised by the catalog (used for version-drift check).
-CATALOG_VERSION=$(printf '%s' "$CATALOG_JSON" | jq -r '.extensions.wireframe.version // empty')
+# Empty when the entry has no catalog_entry (an override repo): then there is nothing to compare.
+CATALOG_VERSION=$(printf '%s' "$CATALOG_JSON" | jq -r --arg k "<CATALOG_ENTRY>" 'if $k == "" then empty else .extensions[$k].version // empty end')
 
 # Most recent commits touching the catalog file (only rendered if hash drift detected).
 #
@@ -153,9 +176,9 @@ rm -f "$COMMITS_STDERR"
 
 (If the recent-commits fetch failed, the bullet list is replaced by the failure-mode message rendered by the bash block above — sandbox restriction or upstream error, distinguished so a real GitHub outage doesn't look like a sandbox block.)
 
-**Version drift check** (sub-check, only when `REPO == TortoiseWolfe/spec-kit-extension-wireframe`): compare `CATALOG_VERSION` (from the bash block above) against the local latest release tag. If different, flag as `⚠ catalog version drift: catalog=$CATALOG_VERSION, local=<latest-tag>`. Suggest: "File a catalog bump PR against github/spec-kit".
+**Version drift check** (sub-check, only when the entry has a `catalog_entry`): compare `CATALOG_VERSION` (from the bash block above) against the local latest release tag. If different, flag as `⚠ catalog version drift: catalog=$CATALOG_VERSION, local=<latest-tag>`. Suggest: "File a catalog bump PR against github/spec-kit".
 
-For override repos, skip both drift checks — we don't know their catalog relationship.
+For an entry with no `catalog_entry` (an override repo that is not the default, or a config entry that leaves it out), skip both drift checks — we don't know its catalog relationship.
 
 ### Persisting state across runs (last-seen catalog hash)
 
@@ -178,15 +201,15 @@ If no prior comment exists or the parse fails, treat as "no prior state" — ren
 ### 5. External mentions (section 4)
 
 ```bash
-# Phrase search (quoted) — without quotes GitHub tokenizes the hyphens and matches generic "wireframe"
-# Mentions anywhere on GitHub (last 30 days to keep noise low)
-gh search issues '"spec-kit-extension-wireframe"' \
+# Phrase search (quoted) — without quotes GitHub tokenizes the hyphens and matches generic words in the repo name
+# Mentions anywhere on GitHub (last 30 days to keep noise low). <NAME> is the part of REPO after the slash.
+gh search issues '"<NAME>"' \
   --created ">=$(date -d '30 days ago' +%Y-%m-%d)" \
   --limit 20 --json repository,title,number,author,state,createdAt,url
 
-# Phrase search (quoted) — without quotes GitHub tokenizes the hyphens and matches generic "wireframe"
+# Phrase search (quoted), same reason as above
 # Code that references the extension (indicates adoption)
-gh search code '"spec-kit-extension-wireframe"' \
+gh search code '"<NAME>"' \
   --limit 20 --json repository,path,url
 ```
 
@@ -259,6 +282,17 @@ TL;DR format:
 ```
 📬 {N} support items • 📈 {clones} clones ({uniques}u / 14d) • 🏷️ {latest_tag} live • 🔍 {N} external mentions
 ```
+
+**One extension (an override, the default with no config file, or a one-entry config):** the report is exactly as above, with the repo name in the title.
+
+**Several extensions:** one combined report. Open with one TL;DR line per repo (the format above, prefixed with `owner/name —`), then one block per repo in config order, each opening with a clear header and holding that repo's own sections 1 to 5, separated from the next block by `---`:
+
+```
+## 📦 owner/name  (catalog entry: key)
+<TL;DR line, then sections 1 to 5 for this repo>
+```
+
+A repo whose calls fail (for example a 403 on traffic) shows the failure inside its own block and never stops the other repos. Posting to a tracking issue, the catalog hash state line and the snapshot are per repo: each repo's block is saved and compared under its own name, and the catalog hash comes from the one catalog fetch.
 
 If `--triage` / `--traffic` / `--mentions` / `--draft-replies` was passed, only render that slice.
 

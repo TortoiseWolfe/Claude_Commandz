@@ -4079,11 +4079,102 @@ class HubItemC14Dec(Base):
 
     def test_a_stderr_merge_or_a_cut_that_could_leak_is_refused(self):
         v = self.VIEW + self.SET
-        for cmd in (v + " 2>&1 | head -3 " + self.SET, v + " 2>&1 | cut -c1-5 " + self.SET, v + " 2>&1 | cut -d, -f1", v + " 2>&1 | cut -f1", v + " | cut -c 1-5 5", v + " | cut -c1-5 -f2",
+        for cmd in (v + " 2>&1 | head -3 " + self.SET, v + " 2>&1 | cut -c1-5 " + self.SET, v + " 2>&1 | cut -d, -f1 " + self.SET, v + " 2>&1 | cut -f1 " + self.SET, v + " | cut -c 1-5 5", v + " | cut -c1-5 -f2 x",
                     v + " 2>&1 | bash", v + " 2>&1 > ~/out.txt", v + " 2>&1; cat " + self.SET, v + " 2>&1 && cat " + self.SET,
                     "cd /tmp; " + v + " 2>&1 | head", "cat " + self.SET + " 2>&1 | head -3 " + self.SET,
                     "python3 /tmp/redact_view.py " + self.SET + " 2>&1 | head"):
             self.blocked(cmd)
+
+
+class Job312ViewerPipelineAndRedirectForms(Base):
+    """Hub job 312, 17 Dec 2026: the guard refused two more forms of the one thing its own refusal text recommends, reading the user settings file through redact_view.py.
+    (a) the viewer's output piped through `grep -A 2` (the count as its own word), `grep -iA2` (a context flag after other letters), `cut -d: -f1` (a delimiter and a field
+    list) and `2>/dev/null` before the pipe; (b) the viewer's output redirected into the scratchpad folder or a lane's own folder, written with `~/`. Each filter still reads the
+    pipe and nothing else, and each redirect still lands in a plain file under a folder meant for notes. A file operand, tee, a second command, a path outside those folders,
+    a dot folder, `..` and a link that leads out stay refused."""
+    SET = "~/.claude/settings.json"
+    VIEW = "python3 ~/.claude/scripts/redact_view.py "
+    SCRATCH = "~/.claude-tmp/claude-1000/s/1/scratchpad"
+    LANE = "~/.claude/state/lanes/2026-12-16-some-lane"
+
+    def test_a_grep_context_count_as_its_own_word_or_after_other_letters_is_allowed(self):
+        v = self.VIEW + self.SET
+        for tail in ("grep -A 2 hooks", "grep -B 3 hooks", "grep -C 1 hooks", "grep -n -A 2 hooks", "grep -iA2 hooks", "grep -niA 2 hooks", "grep -A2 hooks",
+                     "grep -A 2 -B 1 hooks", "grep -iA 2 'hooks'"):
+            self.allowed(v + " 2>&1 | " + tail)
+            self.allowed(v + " 2>&1 | " + tail + " | head -20")
+
+    def test_a_grep_context_flag_that_could_take_a_file_or_a_word_is_refused(self):
+        v = self.VIEW + self.SET
+        for tail in ("grep -A hooks", "grep -A 2", "grep -A 2 hooks " + self.SET, "grep -A 2 hooks 5", "grep -A x hooks", "grep -iA hooks", "grep -A 2 -f " + self.SET + " hooks",
+                     "grep -A 99999 hooks", "grep -rA2 hooks", "grep -A 2 -e hooks", "grep -A 2 hooks -r"):
+            self.blocked(v + " 2>&1 | " + tail)
+
+    def test_cut_with_a_delimiter_and_a_field_list_reads_only_the_pipe(self):
+        v = self.VIEW + self.SET
+        for tail in ("cut -d: -f1", "cut -d, -f1", "cut -d: -f1,3", "cut -d: -f 2", "cut -d : -f1-3", "cut -f1", "cut -f 1", "cut -d/ -f2-"):
+            self.allowed(v + " 2>&1 | grep -A2 hooks | " + tail)
+            self.allowed(v + " 2>&1 | grep -A2 hooks | " + tail + " | head")
+
+    def test_cut_with_a_file_operand_or_an_odd_delimiter_is_refused(self):
+        v = self.VIEW + self.SET
+        for tail in ("cut -d: -f1 " + self.SET, "cut -d: -f1 5", "cut -d: -f 1 5", "cut -d: " + self.SET, "cut -d: -f1 x.txt", "cut -d'x y' -f1", "cut -d\"$X\" -f1", "cut -d$X -f1",
+                     "cut -dabc -f1", "cut -d: -f1 --output-delimiter=x", "cut -d: -f1 -s " + self.SET, "cut -d: -f $X", "cut -d: -f`x`", "cut -d: -f1;cat " + self.SET):
+            self.blocked(v + " 2>&1 | " + tail)
+
+    def test_the_viewer_error_stream_sent_to_dev_null_before_a_pipe_is_allowed(self):
+        v = self.VIEW + self.SET
+        self.allowed(v + " 2>/dev/null | head -20")
+        self.allowed(v + " 2>/dev/null | grep -A2 hooks | cut -d: -f1")
+        self.blocked(v + " 2>/dev/nullx | head")
+        self.blocked(v + " 2>/dev/null; cat " + self.SET)
+        self.blocked(v + " 2>/etc/passwd | head")
+        self.blocked(v + " 2>/dev/null | bash")
+
+    def test_the_viewer_redirected_into_the_scratchpad_or_a_lane_folder_is_allowed(self):
+        v = self.VIEW + self.SET
+        for dest in (self.SCRATCH + "/out.txt", self.SCRATCH + "/sub/out.txt", self.LANE + "/out.txt", self.LANE + "/sub/view.txt", "/tmp/out.txt"):
+            self.allowed(v + " > " + dest)
+            self.allowed(v + " >> " + dest)
+            self.allowed(v + " > " + dest + " 2>&1")
+            self.allowed(v + " 2>&1 > " + dest)
+            self.allowed(v + " --keys-only > " + dest)
+            self.allowed(v + " 2>/dev/null > " + dest)
+
+    def test_a_redirect_that_lands_anywhere_else_is_refused(self):
+        v = self.VIEW + self.SET
+        for dest in ("~/out.txt", "~/.claude/out.txt", "~/.claude/settings.json", "~/.claude/state/out.txt", "~/.claude/state/lanes/out.txt", "~/.claude/state/lanes/.deny/x",
+                     "~/.claude/state/lanes/x/.hidden/out.txt", "~/.claude/state/lanes/x/.env", "~/.claude/scripts/redact_view.py", "~/.claude/hooks/secret-guard.py",
+                     "~/.bashrc", "~/.ssh/authorized_keys", "~/.claude-tmp/../out.txt", "~/.claude-tmp/claude-1000/../../x", "~/.claude/state/lanes/../out.txt",
+                     "~/.claude-tmp/$X", "~/.claude-tmp/*", "~/.claude/state/lanes/x/*", "~/.claude-tmp/x y", "~/.claude-tmpx/out.txt", "~/.claude-tmp", "~/.claude/state/lanes",
+                     "~/.claude-tmp/claude-1000/.env", "/etc/cron.d/x", "/home/other/.claude-tmp/x", "~/.claude-tmp/x;cat", "~/repos/x/out.txt"):
+            self.blocked(v + " > " + dest)
+
+    def test_a_redirect_followed_by_another_command_or_a_tee_is_refused(self):
+        v = self.VIEW + self.SET
+        d = self.SCRATCH + "/out.txt"
+        self.blocked(v + " > " + d + "; cat " + self.SET)
+        self.blocked(v + " > " + d + " && cat " + self.SET)
+        self.blocked(v + " | tee " + d)
+        self.blocked(v + " 2>&1 | tee " + d + " | head")
+        self.blocked(v + " > " + d + " > ~/out.txt")
+        self.blocked(v + " > " + d + " | bash")
+        self.blocked(v + " > " + d + "\ncat " + self.SET)
+        self.blocked("cd /tmp; " + v + " > " + d)
+        self.blocked("python3 /tmp/redact_view.py " + self.SET + " > " + d)
+
+    def test_a_link_inside_the_scratchpad_that_leads_out_is_refused(self):
+        v = self.VIEW + self.SET
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude-tmp", "claude-1000", "s", "1", "scratchpad"))
+            os.makedirs(os.path.join(home, ".claude", "state", "lanes", "x"))
+            os.symlink("/usr", os.path.join(home, ".claude-tmp", "claude-1000", "s", "1", "scratchpad", "out"))
+            os.symlink(os.path.join(home, ".ssh"), os.path.join(home, ".claude", "state", "lanes", "x", "keys"))
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.blocked(v + " > " + self.SCRATCH + "/out/x.txt")
+                self.blocked(v + " > ~/.claude/state/lanes/x/keys/authorized_keys")
+                self.allowed(v + " > " + self.SCRATCH + "/ok.txt")
+                self.allowed(v + " > ~/.claude/state/lanes/x/ok.txt")
 
 
 class RuleGHubProseAndScriptVariable30Nov(Base):

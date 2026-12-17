@@ -210,6 +210,43 @@ GR_EVERY=off green_case "LANE_WATCH_GREEN_EVERY=off turns it off" no pass '- gh 
 rm -f "$rl_dir"/.green-* "$TMP/fakebin-rc/gh"; : > "$rl_hand/report.md"; rl_reset
 echo "ok   (green-PR cases done)"
 
+# Green PR sweep (17 Dec 2026, harmonic-egg #674 and #679 sat green for two days): the helper hub_digest.py --green-prs 6 lists the green pull requests open
+# over 6 hours (a fake prints them here); the watcher wakes the hub with "green-pr-sweep: ...", and names each pull request at most once per 6 hours.
+gs_rows="$TMP/gs-rows"; gs_calls="$TMP/gs-calls"; gs_dir="$TMP/gs-state"; mkdir -p "$gs_dir"
+cat > "$TMP/fake-green-sweep.sh" <<'SH'
+#!/usr/bin/env bash
+echo x >> "$GS_CALLS"; cat "$GS_ROWS"
+SH
+chmod +x "$TMP/fake-green-sweep.sh"
+gs_run() { # gs_run: one short run of the watcher (check_green_sweep is not defined when lane_watch.sh is only sourced); a wake ends it at once, no wake runs to the 6 s timeout; output in $gs_out
+  gs_out=$( HOME="$rc_home" PATH="$TMP/fakebin-rc:$PATH" OPENCLAW_DISPATCH="$fake_dispatch" LANE_RECYCLE_DIR="$gs_dir" GS_ROWS="$gs_rows" GS_CALLS="$gs_calls" \
+    LANE_WATCH_GREEN_SWEEP_PY="$TMP/fake-green-sweep.sh" LANE_WATCH_GREEN_SWEEP_SEC=0 LANE_WATCH_POLL=1 timeout 6 bash "$SCRIPT" --max-min 5 rl 2>&1 ) || true
+}
+gs_case() { # gs_case <label> <want yes|no>
+  local got=no; printf '%s\n' "$gs_out" | grep -q '^green-pr-sweep: TortoiseWolfe/harmonic-egg pull request 674 ' && got=yes
+  if [ "$got" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1: want $2, got $got: $gs_out"; failures=$((failures + 1)); fi
+}
+printf 'TortoiseWolfe/harmonic-egg\t674\t50.2\tpython3 -I /usr/local/lib/afa-merge/lane_merge.py 674 -R TortoiseWolfe/harmonic-egg\n' > "$gs_rows"
+rm -f "$gs_dir"/.green-sweep-*; : > "$gs_calls"
+gs_run
+gs_case "a green pull request open over 6 hours wakes the hub" yes
+printf '%s\n' "$gs_out" | head -1 | grep -q '^WAKE-REASON green-pr-sweep' && grep -q 'lane_merge.py 674 -R TortoiseWolfe/harmonic-egg' <<<"$gs_out" && grep -q '50.2 hours' <<<"$gs_out" \
+  && echo "ok   the wake has its own code and carries the merge command and the hours" || { echo "FAIL green sweep wake text: $gs_out"; failures=$((failures + 1)); }
+gs_run
+gs_case "the same pull request is not named again within 6 hours, across a re-armed watcher" no
+touch -d '7 hours ago' "$gs_dir"/.green-sweep-TortoiseWolfe-harmonic-egg-674
+gs_run
+gs_case "it is named again once 6 hours have passed" yes
+rm -f "$gs_dir"/.green-sweep-*; : > "$gs_rows"
+gs_run
+gs_case "no rows, no wake" no
+printf 'not a row\nTortoiseWolfe/x\tabc\t9\tcmd\n' > "$gs_rows"
+gs_run
+[ -z "$gs_out" ] && echo "ok   a row without a pull request number is ignored" || { echo "FAIL junk rows woke: $gs_out"; failures=$((failures + 1)); }
+gs_code=$(wake_classify 'green-pr-sweep: TortoiseWolfe/harmonic-egg pull request 674 has had')
+[ "$gs_code" = "green-pr-sweep -" ] && echo "ok   the wake line is classified green-pr-sweep" || { echo "FAIL classify: $gs_code"; failures=$((failures + 1)); }
+rm -rf "$gs_dir"
+
 # Spend alarm: a lane past the limit today wakes the hub once per lane per day; the ledger is asked no more than every few minutes.
 sp_home="$TMP/sp-home"; mkdir -p "$sp_home/.claude/state/lanes"
 sp_cmd="$TMP/fake-spend.sh"; sp_calls="$TMP/spend-calls"; sp_args="$TMP/spend-args"; : > "$sp_calls"

@@ -397,7 +397,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/context-warn.py"
+            "command": "python3 ~/.claude/hooks/context-warn.py",
+            "timeout": 10
           }
         ]
       },
@@ -417,7 +418,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/context-warn.py"
+            "command": "python3 ~/.claude/hooks/context-warn.py",
+            "timeout": 10
           }
         ]
       },
