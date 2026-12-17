@@ -43,7 +43,9 @@ a hook that does not equal the blob is put back from the backup and the run fail
     git -C ~/repos/Claude_Commandz fetch -q origin && python3 -I <(git -C ~/repos/Claude_Commandz show COMMIT:global/.claude/scripts/install_pinned.py) COMMIT --hooks-only --hooks secret-guard.py
 
 Options: --repo DIR (default ~/repos/Claude_Commandz), --home DIR (default ~/.claude), --dry-run, --yes (skip the question),
---terms FILE, --hooks NAME... and --scripts NAME... (tests only: replace the built-in file lists).
+--terms FILE, --hooks NAME... (the hook files to install; a plain file name each, see below) and --scripts NAME... (tests only: replaces the built-in script list).
+A --hooks or --scripts name must be a plain file name: not absolute, no "/", no "..". The live hooks folder and each live hook file must not be a symlink.
+Every one of these is refused (exit 2, nothing changed, no backup) before git is asked for anything.
 Exit codes: 0 done, 1 a step failed, 2 could not run (nothing changed), 3 not confirmed (nothing changed).
 """
 import argparse
@@ -123,6 +125,23 @@ def history_blobs(repo, sha, path):
         if r.returncode == 0:
             ids.add(r.stdout.decode().strip())
     return ids
+
+
+def check_names_and_links(home, hooks, scripts):
+    """Refuse (exit 2) a name that is not a plain file name, a symlinked hooks folder and a symlinked live hook file, before any git call or write."""
+    for kind, names in (("hooks", hooks), ("scripts", scripts)):
+        for n in names:
+            if not n or os.path.isabs(n) or "/" in n or "\\" in n or ".." in n or n in (".", "~") or n.startswith("-"):
+                die("--%s name %r is not a plain file name (no absolute path, no '/', no '..'); nothing was changed" % (kind, n))
+    folder = os.path.join(home, "hooks")
+    if hooks and os.path.islink(folder):
+        die("the live hooks folder %s is a symlink; nothing was changed. A person looks at it first" % folder)
+    for n in hooks:
+        live = os.path.join(folder, n)
+        if os.path.islink(live):
+            die("the live hook %s is a symlink; nothing was changed. A person looks at it first" % live)
+        if os.path.lexists(live) and os.path.dirname(os.path.realpath(live)) != os.path.realpath(folder):
+            die("the live hook %s does not resolve to a file directly inside %s; nothing was changed" % (live, folder))
 
 
 def read_live(path):
@@ -230,6 +249,7 @@ def main(argv=None):
     repo, home = os.path.realpath(a.repo), os.path.realpath(a.home)
     user_home = os.path.dirname(home)
     terms_path = a.terms or os.path.join(user_home, ".config", "afa", "public-repo-terms.json")
+    check_names_and_links(home, a.hooks, a.scripts)
 
     # 1. the commit
     r = git(repo, "rev-parse", "--verify", "--quiet", a.commit + "^{commit}", check=False)
@@ -414,8 +434,12 @@ def main(argv=None):
                 miss += 1
                 print("MISMATCH scripts/%s (held: see the lines above)" % n)
         if miss and a.hooks_only:
-            subprocess.run(["bash", undo], capture_output=True)
-            print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; they were put back from %s" % (miss, short, bk))
+            u = subprocess.run(["bash", undo], capture_output=True)
+            if u.returncode == 0:
+                print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; they were put back from %s" % (miss, short, bk))
+            else:
+                print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; the undo script exited %d, so they could NOT be put back: "
+                      "run bash %s by hand and look at the hooks" % (miss, short, u.returncode, undo))
             return 1
         if miss or held:
             print("PINNED INSTALL FAILED %d file(s) do not match %s%s; undo: bash %s" % (miss, short, " (a script was held back)" if held else "", undo))

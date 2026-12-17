@@ -288,6 +288,29 @@ class HooksOnly(Base):
         self.assertIn("PINNED INSTALL FAILED", out.getvalue())
         self.assertEqual(self.live("hooks", "h.py"), "h2")
 
+    def test_when_the_undo_script_fails_the_report_says_so_and_does_not_claim_put_back(self):
+        from unittest import mock
+        import subprocess as sp
+        self.publish(hooks={"h.py": "h2"})
+        c = self.publish(hooks={"h.py": "h3"})
+        self.live("hooks", "h.py", "h2")
+        real_copy, real_run = ip.atomic_copy, ip.subprocess.run
+
+        def fake_run(cmd, *args, **kw):
+            if isinstance(cmd, list) and cmd[:1] == ["bash"] and str(cmd[1]).endswith("undo.sh"):
+                return sp.CompletedProcess(cmd, 1, b"", b"undo broke")
+            return real_run(cmd, *args, **kw)
+        ip.atomic_copy = lambda data, dest, mode: real_copy(b"corrupted", dest, mode)
+        try:
+            with mock.patch.object(ip.subprocess, "run", fake_run), mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                rc = ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                              "--hooks", "h.py", "--hooks-only", "--yes"])
+        finally:
+            ip.atomic_copy = real_copy
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("could NOT be put back", out.getvalue())
+        self.assertNotIn("they were put back", out.getvalue())
+
     def test_a_failing_corpus_still_stops_before_any_change(self):
         c = self.publish(hooks={"h.py": "h2"}, corpus=CORPUS_BAD)
         p = self.run_ip(c, "--hooks-only", "--yes")
@@ -408,6 +431,74 @@ class TermsTest(unittest.TestCase):
     def test_values_are_never_in_the_output(self):
         out = ip.terms_test([("a", b"zorbulon", None)], self.TERMS)
         self.assertNotIn("zorbulon", " ".join(out))
+
+
+class HookPaths(Base):
+    """A --hooks name is a plain file name inside the hooks folder: no '/', no '..', not absolute; the hooks folder and the live hook file are
+    not symlinks. Each refusal is exit 2 before any backup or copy."""
+
+    def refused(self, p):
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_name_with_dot_dot_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        (self.user / "x").write_text("outside")
+        for extra in (("--hooks-only", "--yes"), ("--yes",)):
+            p = self.run_ip(c, *extra, hooks=("../x",))
+            self.refused(p)
+            self.assertIn("plain file name", p.stderr)
+        self.assertEqual((self.user / "x").read_text(), "outside")
+
+    def test_an_absolute_name_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        target = self.user / "abs.py"
+        target.write_text("outside")
+        p = self.run_ip(c, "--hooks-only", "--yes", hooks=(str(target),))
+        self.refused(p)
+        self.assertEqual(target.read_text(), "outside")
+
+    def test_a_name_with_a_slash_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        p = self.run_ip(c, "--hooks-only", "--yes", hooks=("sub/h.py",))
+        self.refused(p)
+
+    def test_a_script_name_with_dot_dot_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        p = self.run_ip(c, "--yes", scripts=("../s.py",))
+        self.refused(p)
+
+    def test_a_symlinked_hooks_folder_is_refused_and_the_target_is_untouched(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        real = self.user / "realhooks"
+        real.mkdir()
+        (real / "h.py").write_text("h1")
+        (self.home / "hooks").symlink_to(real)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.refused(p)
+        self.assertIn("symlink", p.stderr)
+        self.assertEqual((real / "h.py").read_text(), "h1")
+
+    def test_a_symlinked_hook_file_is_refused_and_the_target_is_untouched(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        elsewhere = self.user / "elsewhere.py"
+        elsewhere.write_text("h1")
+        (self.home / "hooks").mkdir()
+        (self.home / "hooks" / "h.py").symlink_to(elsewhere)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.refused(p)
+        self.assertIn("symlink", p.stderr)
+        self.assertEqual(elsewhere.read_text(), "h1")
+        self.assertTrue((self.home / "hooks" / "h.py").is_symlink())
+
+    def test_a_plain_file_in_a_plain_folder_still_installs(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
 if __name__ == "__main__":
