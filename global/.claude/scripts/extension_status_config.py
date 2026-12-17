@@ -42,6 +42,9 @@ NULL_WORDS = ("null", "~")
 # A config problem exits 3, never 2: Python itself exits 2 when this script is not there (a scheduled cloud run has no
 # ~/.claude/scripts) and argparse exits 2 for a bad option, and the command must tell those apart from "your config is wrong".
 EXIT_CONFIG = 3
+# A wrong command line (a bad option, a missing value) exits 4, never argparse's own 2: the command reads 2 as "the helper is not there" and would
+# fall back to the default repo, silently dropping every configured extension.
+EXIT_USAGE = 4
 
 
 class ConfigError(Exception):
@@ -142,14 +145,19 @@ def targets(repo=None, config=None):
                   file=sys.stderr)
         return [{"repo": DEFAULT_REPO, "catalog_entry": DEFAULT_ENTRY}]
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")  # a file saved with a byte-order mark (Windows editors) is accepted
     except UnicodeDecodeError:
         raise ConfigError(f"{path} is not UTF-8 text")
     return parse(text)
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            self.print_usage(sys.stderr)
+            self.exit(EXIT_USAGE, f"extension_status_config: {message}\n")
+
+    ap = Parser(description=__doc__.splitlines()[0])
     ap.add_argument("repo", nargs="?", help="OWNER/NAME override: the config is not read")
     ap.add_argument("--config", help="config file (default ~/.claude/config/extensions.yml)")
     args = ap.parse_args(argv)

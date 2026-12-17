@@ -141,6 +141,21 @@ class BadConfig(unittest.TestCase):
         self.assert_refused("extensions:\n  - repo: acme/a\n    repo: acme/b\n", "repeated")
         self.assert_refused("extensions:\n  - repo: acme/a\n    catalog_entry: x\n    catalog_entry: y\n", "repeated")
 
+    def test_a_list_item_must_come_under_a_key_that_starts_one(self):
+        # an indented "repo:" with no "- " before it: no list item has started
+        self.assert_refused("extensions:\n  repo: acme/a\n", "list item")
+
+    def test_a_line_that_is_not_a_key_value_pair_is_refused(self):
+        self.assert_refused("extensions:\n  - acme/a\n", "cannot read")
+
+    def test_a_config_saved_with_a_byte_order_mark_is_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "extensions.yml"
+            path.write_bytes(b"\xef\xbb\xbfextensions:\n  - repo: acme/a\n")
+            p = subprocess.run([sys.executable, str(SCRIPT), "--config", str(path)], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), [{"repo": "acme/a", "catalog_entry": None}])
+
     def test_a_config_that_is_not_utf8_is_a_config_error_not_a_crash(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "extensions.yml"
@@ -162,10 +177,15 @@ class ExitCodes(unittest.TestCase):
             self.assertEqual(run(text=text).returncode, cfg.EXIT_CONFIG)
         self.assertEqual(cfg.EXIT_CONFIG, 3)
 
-    def test_a_bad_option_is_not_exit_3(self):
-        # argparse's own exit is 2: the command treats everything but 3 as "the helper is not usable" and uses the default
-        p = subprocess.run([sys.executable, str(SCRIPT), "--nope"], capture_output=True, text=True)
-        self.assertEqual(p.returncode, 2)
+    def test_a_bad_option_exits_4_not_argparses_2_and_not_3(self):
+        # argparse's own exit is 2, which the command reads as "the helper is not there" and answers with the default repo: so a bad call exits 4
+        for args in (["--nope"], ["--config"], ["a/b", "c/d"]):
+            with self.subTest(args=args):
+                p = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True)
+                self.assertEqual(p.returncode, cfg.EXIT_USAGE)
+                self.assertEqual(p.stdout, "")
+                self.assertIn("extension_status_config:", p.stderr)
+        self.assertEqual(cfg.EXIT_USAGE, 4)
 
 
 class MistypedPath(unittest.TestCase):
