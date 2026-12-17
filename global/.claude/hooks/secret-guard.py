@@ -413,11 +413,13 @@ def _throwaway_settings(word):
     return False
 
 
-def sensitive_in(text):
-    """Return the label of the first credential-bearing path mentioned in text, else None."""
+def sensitive_in(text, allow_throwaway=True):
+    """Return the label of the first credential-bearing path mentioned in text, else None.
+    allow_throwaway=False is for a part of a longer command line: the throwaway-file allowance is judged on the WHOLE line (prints_sensitive), because another part of
+    the line (a mv, an ln, an rm, a cd) can change what that path is before the read happens (independent probe of c3fc5daa)."""
     if any(tool in text for tool in _COMPARE_TOOLS) and _compares_the_real_claude_folder(text):
         return ".claude/settings.json"
-    if "settings" in text and _may_exempt_throwaway(text):
+    if allow_throwaway and "settings" in text and _may_exempt_throwaway(text):
         text = _THROWAWAY_SETTINGS.sub(lambda m: "<throwaway-settings>" if _throwaway_settings(m.group(1)) else m.group(0), text)
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:
@@ -8000,7 +8002,7 @@ def prints_sensitive(cmd):
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
     for k, seg in enumerate(segs):
-        label = sensitive_in(seg)
+        label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
         if not label:
             continue
         # issue 267: a pattern-only grep fed by one plain ls or find over a single pipe searches names, it does not read the credential file

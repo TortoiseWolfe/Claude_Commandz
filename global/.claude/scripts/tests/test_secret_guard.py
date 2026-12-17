@@ -9495,6 +9495,39 @@ class ThrowawayHomeSettingsFile(Base):
             self.assertEqual(sg.sensitive_in("cat %s; %s" % (path, shape)), ".claude/settings.json", shape)
             self.assertEqual(sg.sensitive_in("%s && cat %s" % (shape, path)), ".claude/settings.json", shape)
 
+    def test_a_part_of_a_longer_line_never_gets_the_allowance_on_its_own(self):
+        # sixth round (hub review of c3fc5daa): the allowance is judged on the WHOLE line; a second look at one part of it (a read after a mv, an rm or an ln that swapped the
+        # path) must not hand it back. Asked through the full hook, with the real home as the target of the swap.
+        folder = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        home = os.path.join(folder, "th")
+        path = self._settings_under(home)
+        claude = os.path.join(home, ".claude")
+        read = "cat " + path
+        before = (
+            "mv %s %s/old; ln -s ~/.claude %s; " % (claude, home, claude),
+            "rm -r %s && ln -s ~/.claude %s && " % (claude, claude),
+            "cp -r ~/.claude %s2; " % claude,
+            "ln -sfn ~/.claude %s; " % claude,
+            "ln -s ~/.claude %s && " % claude,
+            "install -d %s/z; " % home,
+            "mkdir -p %s/q && " % home,
+            "cd %s && " % home,
+            "cd %s; " % home,
+            "pushd %s; " % home,
+            "echo x > %s/other; " % claude,
+            "ln -s ~ %s/h2; " % folder,
+            "\\cd ~; ",
+        )
+        for pre in before:
+            self.blocked(pre + read, "B")
+        self.blocked(read + "; rm -rf %s/zz" % home, "B")
+        self.blocked(read + "; echo x >> %s/f" % home, "B")
+        self.blocked(read + "; python3 -c pass", "B")
+        # the plain read, and a read piped into a read-only tool, keep the allowance
+        self.allowed(read)
+        self.allowed(read + " | head -3")
+
     def test_a_throwaway_home_whose_claude_folder_is_a_link_into_the_real_one_is_refused_even_under_tmp(self):
         # the real path must land outside the real ~/.claude, also where the home itself sits under the root (a made-up home in a test, a home under /tmp)
         fake = tempfile.mkdtemp(dir="/tmp")
