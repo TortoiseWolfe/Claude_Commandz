@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the machine switch in openclaw_status_refresh.sh and the per-machine runner name in he_runner_watch.sh (fleet review finding 3,
-# 28 Oct 2026): NX-01 runs every step; any other machine runs only the keeper steps. Stub scripts record what ran; nothing real is touched.
+# 28 Oct 2026): NX-01 runs every step; any other machine runs only the keeper steps and the runner watch. Stub scripts record what ran;
+# nothing real is touched.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 
@@ -36,7 +37,17 @@ run_refresh() { HOME="$H" PATH="$H/bin:$PATH" bash "$S/openclaw_status_refresh.s
 setup NCC-TEST
 run_refresh
 got="$(sort "$CALLS" | tr '\n' ' ')"
-[ "$got" = "fleet-up.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps (ran: $got)"; ok
+[ "$got" = "fleet-up.sh he_runner_watch.sh hub_digest.py hub_inbox_archive.py lane_board.py tick --full lane_watch.sh wsl_bridge_watchdog.py " ] || fail "a keeper machine runs only the keeper steps and the runner watch (ran: $got)"; ok
+
+# 1b. The runner watch runs on a keeper machine too (15 Dec 2026: the tower's runners sat offline after a WSL restart because this branch
+# exited before the watch). The watch decides per repo and per machine name what to start; here it is a stub and only its call is checked.
+grep -qx he_runner_watch.sh "$CALLS" || fail "a machine file that is not NX-01 reaches the runner watch (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
+
+# 1c. A runner watch that fails or hangs does not stop the keeper's own digest on the tower.
+setup NCC-TEST
+printf '#!/usr/bin/env bash\necho he_runner_watch.sh >>"%s"\nexit 1\n' "$CALLS" >"$S/he_runner_watch.sh"
+run_refresh
+grep -qx he_runner_watch.sh "$CALLS" && grep -qx hub_digest.py "$CALLS" || fail "a failing runner watch on the tower does not stop the digest (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
 
 # 2. NX-01 runs the rest too.
 setup NX-01

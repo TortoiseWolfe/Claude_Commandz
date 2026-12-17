@@ -73,3 +73,13 @@ def test_the_old_wrapper_order_did_not_queue():
     r = subprocess.run([sys.executable, str(REAL_PY), "--env", "x.env", "--prefix", "NEXTCLOUD_PROD", "--board", "4", "queue", "4", "title"],
                        capture_output=True, text=True, env=env, timeout=60)
     assert not (state / "deck-write-queue.jsonl").exists() and r.returncode != 3, (r.returncode, r.stdout)
+
+
+def test_reorder_puts_the_verb_first_then_env_prefix_then_the_callers_options():
+    py = Path(fresh_dir()) / "fake.py"
+    py.write_text(FAKE_PY)
+    r = run(py, fresh_dir(), "reorder", "sort-by-id", "--board", "2", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    argv = (py.with_name("argv.txt")).read_text().split("\n")
+    assert argv[:2] == ["reorder", "sort-by-id"] and argv[2] == "--env" and argv[4:6] == ["--prefix", "NEXTCLOUD_PROD"], argv
+    assert argv[6:] == ["--board", "2", "--dry-run"], argv
