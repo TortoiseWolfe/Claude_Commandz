@@ -275,6 +275,23 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
+    def test_a_message_behind_an_option_that_opens_the_editor_is_still_read_as_one_issue_420(self):
+        self.set_pr()  # sound, no yes: the merge shows only when the text is read, not blanked or cut
+        for cmd in ("git commit -e -m 'gh pr merge 7 -R %s'" % STAGE, "git commit --edit -m 'gh pr merge 7 -R %s'" % STAGE,
+                    "git commit --template made-up.txt -m 'gh pr merge 7 -R %s'" % STAGE, "git commit -ae -m 'gh pr merge 7 -R %s'" % STAGE,
+                    "gh issue create --web --body 'gh pr merge 7 -R %s'" % STAGE,
+                    "git commit -e -F - <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE, "git commit --edit -F - <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE,
+                    "git commit -t made-up.txt -F - <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE,
+                    "gh issue create --web -F - <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE,
+                    "GIT_EDITOR=sh git commit -F - <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+        for cmd in ("git commit -m 'only mentions gh pr merge 7 -R %s'" % STAGE, "git commit -a -m 'only mentions gh pr merge 7 -R %s'" % STAGE,
+                    "git commit -F - <<'EOF'\nonly mentions gh pr merge 7 -R %s\nEOF" % STAGE,
+                    "gh issue comment 3 -R made-up/repo --body-file - <<'EOF'\nonly mentions gh pr merge 7 -R %s\nEOF" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
     def test_a_text_heredoc_that_only_mentions_the_merge_passes_and_one_that_can_run_it_does_not(self):
         self.set_pr()  # sound, no yes: a misread as a merge would block
         for cmd in ("cat > /tmp/made-up-note.md <<'EOF'\nrun gh pr merge 7 -R %s after the yes\nEOF" % STAGE,

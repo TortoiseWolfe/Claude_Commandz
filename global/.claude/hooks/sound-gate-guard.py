@@ -230,7 +230,12 @@ def mask_messages(command):
         line = seen[seen.rfind("\n") + 1:]
         if re.search(r"(?:^|\s)#", line):
             return text
-        if not GIT_OR_GH_SEGMENT.match(seen[segment(seen, len(seen))[0]:]):
+        start = segment(seen, len(seen))[0]
+        if not GIT_OR_GH_SEGMENT.match(seen[start:]):
+            return text
+        # Issue 420: an option that opens the editor (git commit -e -m '...') or reads the message from elsewhere could run the text if an earlier call
+        # made the editor a shell, so every dash word before the string must be on the verb's list (the same allowlist the cut heredoc paths use).
+        if not dash_words_listed(command[start:m.start()]):
             return text
         return "Q" * len(text)
     return QUOTED.sub(blank, command)
@@ -434,6 +439,19 @@ def without_message_heredocs(command):
     return result
 
 
+# `git commit -F - <<'EOF'` and `gh issue comment 3 -F - <<'EOF'` read the heredoc as the message: that one use of -F (or --file, --body-file) is plain.
+HEREDOC_STDIN = re.compile(r"(?<=\s)(?:-F|--file|--body-file)[ \t]+-(?=\s|$)")
+GIT_OR_GH_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:git|gh)(?=\s)")
+
+
+def sink_options_ok(before):
+    """Issue 420: True when the text before a heredoc marker is not a git or gh message command, or every dash word of it is on the verb's list
+    (dash_words_listed), so `git commit -e -F - <<'EOF'` (the editor would open and could run the body) keeps the command whole."""
+    if not GIT_OR_GH_SINK.match(before):
+        return True
+    return dash_words_listed(HEREDOC_STDIN.sub("", before))
+
+
 def without_data_heredocs(command):
     """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
     only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that quoted the merge command was read as a merge. Allowlist, fail closed:
@@ -474,7 +492,7 @@ def without_data_heredocs(command):
             j = i
             while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
                 j += 1
-            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
+            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or not sink_options_ok(line[a:starts[n]]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
                 kept.extend(lines[i:j + 1])
             else:
                 kept.append(lines[j])
