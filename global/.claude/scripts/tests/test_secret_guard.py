@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9479,6 +9480,34 @@ class ThrowawayHomeSettingsFile(Base):
         self.assertIsNotNone(run("diff -r . /tmp/x", home))  # the payload's folder is the home: the dot is a folder above ~/.claude
         self.assertIsNotNone(run("diff -r .claude /tmp/x", home))
         self.assertIsNone(run("diff -r . /tmp/x", "/tmp"))
+
+    def test_the_allowance_is_never_given_beside_a_disguised_compare_or_folder_change(self):
+        # blind review of 17 Dec 2026: these shapes get past the compare check (main lets them through too: a separate, filed issue), so the one thing this change must hold is
+        # that the throwaway-file allowance is not given when any of them is in the same command, in either order
+        folder = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = self._settings_under(os.path.join(folder, "th"))
+        self.assertIsNone(sg.sensitive_in("cat " + path))
+        shapes = ("diff -r /tmp/x ~/.cl'aude'", 'diff -r /tmp/x ~/".claude"', "diff -r /tmp/x ~/.cl\\aude", "\\diff -r /tmp/x ~/.claude", "d''iff -r /tmp/x ~/.claude",
+                  "git diff --no-index /tmp/x ~/.claude", 'bash -c "cd ~; diff -r . /tmp/x"', "env -C ~ diff -r . /tmp/x", "\\cd ~; diff -r . /tmp/x",
+                  "ln -s ~ /tmp/h; diff -r /tmp/x /tmp/h", "ln -s ~ /tmp/h; cat /tmp/h/.claude/settings.json")
+        for shape in shapes:
+            self.assertEqual(sg.sensitive_in("cat %s; %s" % (path, shape)), ".claude/settings.json", shape)
+            self.assertEqual(sg.sensitive_in("%s && cat %s" % (shape, path)), ".claude/settings.json", shape)
+
+    def test_a_throwaway_home_whose_claude_folder_is_a_link_into_the_real_one_is_refused_even_under_tmp(self):
+        # the real path must land outside the real ~/.claude, also where the home itself sits under the root (a made-up home in a test, a home under /tmp)
+        fake = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, fake, True)
+        self._settings_under(fake)
+        other = os.path.join(fake, "..", os.path.basename(fake) + "-th")
+        other = os.path.normpath(other)
+        os.makedirs(other)
+        self.addCleanup(shutil.rmtree, other, True)
+        os.symlink(os.path.join(fake, ".claude"), os.path.join(other, ".claude"))
+        with mock.patch.dict(os.environ, {"HOME": fake}):
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % other), ".claude/settings.json")
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % fake), ".claude/settings.json")
 
     def _fake_home(self):
         # a made-up home outside /tmp, so the ~/.claude-tmp and ~/.claude/state/lanes branches are the ones asked (under /tmp the /tmp branch answers first)

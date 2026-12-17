@@ -401,6 +401,9 @@ def _throwaway_settings(word):
             real = os.path.realpath(path)
             if not real.startswith(os.path.realpath(root) + os.sep):
                 return False
+            real_claude = os.path.realpath(os.path.join(home, ".claude"))  # a throwaway home whose .claude is a link into the real folder, where the home itself sits under the root
+            if real == real_claude or real.startswith(real_claude + os.sep):
+                return False
             st = os.lstat(path)  # a file that is not there yet is not exempt: the command being checked might be the one that links it to the real file
             if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                 return False
