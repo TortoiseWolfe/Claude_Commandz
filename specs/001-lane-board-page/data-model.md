@@ -85,7 +85,7 @@ The factory's input, kept apart from the dials. Built by `lane_board_intake.py` 
 | Field | Type |
 |---|---|
 | `slots`, `working`, `ready_client`, `opening` | ints; `opening` = max(0, slots − working − ready tickets of the flags in `fills`) |
-| `fills` | flag names that fill a slot (rule file `fills_slots`, default P0, P1, P2) |
+| `fills` | flag names that fill a slot (rule file `fills_slots`, default P0, P1, P2, P4) |
 | `flags` | `{P0..P4: meaning}` from the rule file |
 | `counts` | `{P0..P4: {all, ready}}`, always the full totals |
 | `sources` | `[{key, name, count, as_of, age_limit_s, client, what}]`; `count` is null when the read failed |

@@ -34,6 +34,7 @@ FLOW_KEEP = 9 * 86400          # how long the Deck and dated-work snapshots are 
 TICKET_CAP = 40                # tickets kept in the model per flag, so a long P2 list never crowds out P3 and P4; the counts always hold the full totals
 TITLE_KEPT = 90
 FLAGS = ("P0", "P1", "P2", "P3", "P4")
+FILLS_DEFAULT = ["P0", "P1", "P2", "P4"]   # flags whose ready jobs fill a free slot, in board order: client work first, then P4 fills what is left
 
 # Dated hold: an issue is held until a date if (a) an open deadline row references it,
 # or (b) it carries a "hold" label or a "not before <date>" / "must not merge before <date>" line.
@@ -41,7 +42,7 @@ FLAGS = ("P0", "P1", "P2", "P3", "P4")
 DATE_HOLD_LABELS = ("latent", "banked")
 NOT_BEFORE_RX = re.compile(r"(?i)(?:not before|must not merge before)\s+(\d{4}-\d{2}-\d{2})")
 DEFAULT_RULES = {
-    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": ["P0", "P1", "P2"],
+    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT),
     "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
               "P2": "other client work, ready to start", "P3": "client work waiting on a person",
               "P4": "non-client work"},
@@ -976,8 +977,8 @@ def _job_line(ticket):
 def next_job_lines(tickets, slots, working):
     """Return up to the free lane slots' ready tickets, in the intake's priority order.
 
-    This includes ready client tickets: ``opening`` subtracts those because it counts
-    only extra capacity for non-client work, while each free lane can take a ready job.
+    The tickets come in board order: P0, P1, P2, then P4 (soonest due, then oldest), so ready
+    client work is offered first and P4 fills what is left.
     """
     limit = max(0, int(slots) - int(working))
     ready = [ticket for ticket in tickets if isinstance(ticket, dict) and ticket.get("ready")]
@@ -1030,7 +1031,7 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         return None
     if built_at is not None and now_ts - float(built_at) > max_age_min * 60:
         return None                      # a stale board says nothing about free slots now; keep the state
-    fills = [f for f in intake_block.get("fills") or ["P0", "P1", "P2"] if isinstance(f, str)]
+    fills = [f for f in intake_block.get("fills") or FILLS_DEFAULT if isinstance(f, str)]
     jobs = [line for line in start_list(intake_block, machine) if line.split(" ", 1)[0] in fills]
     try:
         prev = json.loads(state_path.read_text(encoding="utf-8"))
@@ -1117,9 +1118,9 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
         if per_flag[t["flag"]] <= TICKET_CAP:
             kept.append(t)
     slots = int(rules.get("lane_slots", 5))
-    fills = [f for f in rules.get("fills_slots", ["P0", "P1", "P2"]) if f in FLAGS] or ["P0", "P1", "P2"]
-    ready_client = sum(counts[f]["ready"] for f in fills)
-    opening = max(0, slots - working - ready_client)
+    fills = [f for f in rules.get("fills_slots", FILLS_DEFAULT) if f in FLAGS] or list(FILLS_DEFAULT)
+    ready_client = sum(counts[f]["ready"] for f in fills if f != "P4")    # a count the page may show; P4 is not client work
+    opening = max(0, slots - working)          # open slots are slots minus lanes actually working; ready jobs fill them, they do not use them up
     return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
             "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
             "source_machines": {s["key"]: str(s["machine"]).strip().lower() for s in rules.get("sources", []) if s.get("key") and str(s.get("machine") or "").strip()},
@@ -1161,7 +1162,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     start_parser = sub.add_parser("start-list", help="print the ready jobs for the currently free lane slots")
     start_parser.add_argument("--model", default=str(Path.home() / ".claude" / "state" / "lane-board" / "model.json"))
-    wake_parser = sub.add_parser("start-wake", help="print one filler line when a free slot has a ready P0 to P2 job with no lane")
+    wake_parser = sub.add_parser("start-wake", help="print one filler line when a free slot has a ready job (P0 to P2, then P4) with no lane")
     wake_parser.add_argument("--model", default=str(Path.home() / ".claude" / "state" / "lane-board" / "model.json"))
     wake_parser.add_argument("--state", default=str(Path.home() / ".claude" / "state" / "lane-board" / "filler-wake.json"))
     wake_parser.add_argument("--gap-min", type=int, default=30)

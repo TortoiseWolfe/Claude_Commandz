@@ -172,26 +172,56 @@ class Openings(unittest.TestCase):
     def lanes(self, n):
         return [{"group": "working"} for _ in range(n)] + [{"group": "idle"}]
 
-    def test_opening_is_slots_minus_working_minus_ready_p0_to_p2(self):
-        out = build(issues=[issue(1), issue(2), issue(3, ["blocked:client"])], lanes=self.lanes(2))
-        self.assertEqual((out["slots"], out["working"], out["ready_client"], out["opening"]), (5, 2, 2, 1))
+    def p4_block(self, n_client, n_p4, working=0):
+        """Made-up board: n_client ready client issues (P2), n_p4 ready non-client issues (P4, from the Claude_Commandz source)."""
+        lists = {"harmonic-egg": ([issue(i, title="client job %d" % i) for i in range(1, n_client + 1)], NOW - 60),
+                 "claude-commandz": ([issue(i, title="tool job %d" % i) for i in range(500, 500 + n_p4)], NOW - 60)}
+        return li.build_intake(NOW, rules(), lists, [], [], [{"group": "working"}] * working)
 
-    def test_waiting_tickets_and_non_client_tickets_do_not_use_a_slot(self):
+    def test_open_slots_are_slots_minus_working_and_ready_jobs_do_not_use_them_up(self):
+        out = build(issues=[issue(i) for i in range(1, 127)], lanes=[])        # 5 slots, 0 working, 126 ready client jobs
+        self.assertEqual((out["slots"], out["working"], out["ready_client"], out["opening"]), (5, 0, 126, 5))
+        out = build(issues=[issue(i) for i in range(1, 127)], lanes=[{"group": "working"}] * 2)
+        self.assertEqual((out["working"], out["ready_client"], out["opening"]), (2, 126, 3))
+        out = build(issues=[issue(i) for i in range(1, 127)], lanes=[{"group": "working"}] * 5)
+        self.assertEqual((out["working"], out["opening"]), (5, 0))
+
+    def test_idle_lanes_do_not_use_a_slot(self):
+        out = build(issues=[issue(1), issue(2), issue(3, ["blocked:client"])], lanes=self.lanes(2))
+        self.assertEqual((out["slots"], out["working"], out["ready_client"], out["opening"]), (5, 2, 2, 3))
+
+    def test_waiting_tickets_and_non_client_tickets_are_not_ready_client_jobs(self):
         out = build(issues=[issue(3, ["blocked:client"])], lanes=self.lanes(1))
         self.assertEqual((out["ready_client"], out["opening"]), (0, 4))
+        out = self.p4_block(2, 3)
+        self.assertEqual((out["ready_client"], out["counts"]["P4"]["ready"]), (2, 3))     # P4 is not counted as client work
 
     def test_the_opening_never_goes_below_zero(self):
-        out = build(issues=[issue(i) for i in range(1, 9)], lanes=self.lanes(3))
-        self.assertEqual((out["ready_client"], out["opening"]), (8, 0))
+        out = build(issues=[issue(i) for i in range(1, 9)], lanes=self.lanes(7))
+        self.assertEqual((out["working"], out["opening"]), (7, 0))
+
+    def test_p4_jobs_are_offered_only_after_p0_to_p2_jobs(self):
+        out = self.p4_block(2, 3)
+        jobs = out["next_jobs"]
+        self.assertEqual([j.split(" ", 1)[0] for j in jobs], ["P2", "P2", "P4", "P4", "P4"])
+        out = self.p4_block(2, 3, working=3)           # two free slots: both go to client work, P4 waits
+        self.assertEqual([j.split(" ", 1)[0] for j in out["next_jobs"]], ["P2", "P2"])
+
+    def test_p4_jobs_fill_the_slots_when_no_client_job_is_ready(self):
+        out = self.p4_block(0, 7, working=1)
+        self.assertEqual((out["opening"], out["ready_client"]), (4, 0))
+        self.assertEqual([j.split(" ", 1)[0] for j in out["next_jobs"]], ["P4"] * 4)
+        self.assertIn("P4", out["fills"])
 
     def test_the_rule_file_says_which_flags_fill_a_slot(self):
         r = rules()
+        self.assertEqual(r["fills_slots"], ["P0", "P1", "P2", "P4"])
         r["fills_slots"] = ["P0", "P1"]
-        out = build(issues=[issue(i) for i in range(1, 9)], lanes=self.lanes(1), rule=r)   # all P2: they no longer fill a slot
+        out = build(issues=[issue(i) for i in range(1, 9)], lanes=self.lanes(1), rule=r)   # all P2: they no longer count as ready client jobs
         self.assertEqual((out["fills"], out["ready_client"], out["opening"]), (["P0", "P1"], 0, 4))
-        self.assertEqual(build(issues=[issue(1)])["fills"], ["P0", "P1", "P2"])
+        self.assertEqual(build(issues=[issue(1)])["fills"], ["P0", "P1", "P2", "P4"])
         r["fills_slots"] = ["nonsense"]
-        self.assertEqual(build(rule=r)["fills"], ["P0", "P1", "P2"])
+        self.assertEqual(build(rule=r)["fills"], ["P0", "P1", "P2", "P4"])
 
     def test_counts_hold_the_full_totals_per_flag_and_the_model_is_capped(self):
         out = build(issues=[issue(i) for i in range(1, 201)])
@@ -283,9 +313,16 @@ class StartWake(unittest.TestCase):
 
     def test_only_the_flags_that_fill_slots_count(self):
         block = self.block()
-        block["next_jobs"] = ["P3 harmonic-egg #9 a low job", "P4 harmonic-egg #10 a lowest job"]
+        block["next_jobs"] = ["P3 harmonic-egg #9 a low job"]
         with TemporaryDirectory() as folder:
             self.assertIsNone(li.start_wake(block, Path(folder) / "filler.json", NOW, built_at=NOW))
+
+    def test_a_ready_p4_job_wakes_the_hub_when_no_client_job_is_ready(self):
+        block = self.block()
+        block["next_jobs"] = ["P4 harmonic-egg #10 a tooling job"]
+        with TemporaryDirectory() as folder:
+            line = li.start_wake(block, Path(folder) / "filler.json", NOW, built_at=NOW)
+        self.assertIn("1 ready job(s) have no lane: P4 harmonic-egg x1", line)
 
     def test_a_job_that_gets_a_lane_clears_the_memory_so_the_next_one_wakes(self):
         with TemporaryDirectory() as folder:
@@ -326,8 +363,8 @@ class StartList(unittest.TestCase):
             "P2 harmonic-egg #2 older fixture job",
             "P2 harmonic-egg #3 newer fixture job",
         ]
-        self.assertEqual(out["opening"], 0)  # ready client jobs still reduce the non-client opening count
-        self.assertEqual(out["next_jobs"], expected)  # but three lanes can run, so list slots minus working
+        self.assertEqual(out["opening"], 3)  # open slots are slots minus working: ready jobs fill them, they do not use them up
+        self.assertEqual(out["next_jobs"], expected)  # so the list is as long as the open slots, three here
         with TemporaryDirectory() as folder:
             model = Path(folder) / "model.json"
             model.write_text(json.dumps({"intake": out}))

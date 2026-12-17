@@ -813,10 +813,6 @@ const FLAG_ORDER = ["P0", "P1", "P2", "P3", "P4"];
 const FLAG_SHOWN = 5;             // tickets drawn per flag column until its "show all" is pressed
 const expandedFlags = new Set();
 
-function fillsText(f) {
-  const fl = (Array.isArray(f) && f.length ? f : ["P0", "P1", "P2"]).filter(x => FLAG_ORDER.includes(x));
-  return fl.length > 1 ? fl[0] + " to " + fl[fl.length - 1] : fl[0] || "P0 to P2";
-}
 function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
 
 function ticketNode(t) {
@@ -874,12 +870,13 @@ function sourceNode(s, model) {
 function intakeNodes(intake, model) {
   const counts = intake.counts || {};
   const readyNon = (counts.P4 || {}).ready || 0;
-  const slots = intake.slots, working = intake.working, readyClient = intake.ready_client;
+  const slots = intake.slots, working = intake.working, readyClient = intake.ready_client || 0;
   const open = intake.opening || 0;
+  const readyJobs = readyClient + readyNon;
   const lead = open > 0
-    ? plural(open, "opening", "openings") + " for non-client work" + (readyNon ? ": " + plural(readyNon, "non-client job is", "non-client jobs are") + " ready to start" : "")
-    : "No opening: the lanes and the ready client jobs fill the " + slots + " slots";
-  const sub = slots + " lane slots − " + working + " working − " + plural(readyClient, "ready client job", "ready client jobs") + " (" + fillsText(intake.fills) + ") = " + open;
+    ? plural(open, "opening", "openings") + (readyJobs ? ": " + plural(readyJobs, "ready job is", "ready jobs are") + " waiting to fill " + (open === 1 ? "it" : "them") : "")
+    : "No opening: " + working + " of the " + slots + " lanes are working";
+  const sub = slots + " lane slots − " + working + " working = " + open + " open (" + plural(readyClient, "ready client job", "ready client jobs") + ", " + plural(readyNon, "ready non-client job", "ready non-client jobs") + ")";
   const sources = (intake.sources || []).map(s => sourceNode(s, model));
   const columns = FLAG_ORDER.map(flag => {
     const mine = (intake.tickets || []).filter(t => t.flag === flag);
