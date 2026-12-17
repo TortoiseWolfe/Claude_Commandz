@@ -197,7 +197,7 @@ PA11Y_URL = re.compile(r"^\s*> \S+ - (\d+) errors?\s*$")
 QUIET_JOBS = frozenset({"gitleaks", "email-guard", "shell"})
 
 # A roll-up (gate) job runs no tests: it only checks that the jobs it needs ended in success, and prints one line such as
-# "pytest suite: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
+# "pytest suite: success; pytest hooks: success; pytest leak: success" (scripts-tests.yml's "pytest"). It may be quiet only when its log has that
 # line, every result on it is success, and every job it names showed a test summary in this same pull request. A name with no
 # check of its own may be a matrix: the checks named "<name> <one word>" stand for it, at least one, each with a summary (issue 354). A lone job
 # that ran nothing, or one that names a job with no summary, is still refused. Any job name may roll up; the names come from the
