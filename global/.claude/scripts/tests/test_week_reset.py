@@ -1,6 +1,8 @@
 """week_reset.py: the weekly reset and the week's start, held equal to the dispatcher's own copy."""
 import datetime
+import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -58,6 +60,35 @@ class WeekReset(unittest.TestCase):
                     self.assertEqual(r2.timestamp(), r.timestamp(), (now, reset))
                     self.assertEqual(s.timestamp(), (r - datetime.timedelta(days=7)).timestamp() if reset and reset > now
                                      else (r.astimezone(datetime.timezone.utc) - datetime.timedelta(days=7)).timestamp(), (now, reset))
+
+
+# The fixed weekly reset is written down in one place. A second copy of the figure is how the copies drift apart (issue 20), so a script
+# that spells the reset out again (the (weekday 2, hour 16, minute 0) tuple) is caught here. Prose that only describes it is fine.
+COPY_OF_THE_RESET = re.compile(r"\(\s*2\s*,\s*16\s*,\s*0\s*\)")
+
+
+def scripts_that_copy_the_reset(folder):
+    found = []
+    for path in sorted(Path(folder).glob("*.py")):
+        if path.name == "week_reset.py":
+            continue
+        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if COPY_OF_THE_RESET.search(line) and not line.lstrip().startswith(("#", '"""')) and "week_reset" not in line:
+                found.append("%s:%d" % (path.name, number))
+    return found
+
+
+class OneOwnerOfTheReset(unittest.TestCase):
+    def test_no_script_spells_the_reset_out_again(self):
+        self.assertEqual(scripts_that_copy_the_reset(Path(__file__).resolve().parent.parent), [])
+
+    def test_the_check_does_catch_a_planted_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "copy_one.py").write_text("RESET = (2, 16, 0)\n")
+            (Path(folder) / "copy_two.py").write_text("x = 1\nWHEN = ( 2,16 , 0 )\n")
+            (Path(folder) / "prose.py").write_text('"""The reset is Wednesday 16:00 UTC."""\n')
+            (Path(folder) / "fine.py").write_text("import week_reset\nRESET = week_reset.WEEK_RESET_UTC\n")
+            self.assertEqual(scripts_that_copy_the_reset(folder), ["copy_one.py:1", "copy_two.py:2"])
 
 
 if __name__ == "__main__":
