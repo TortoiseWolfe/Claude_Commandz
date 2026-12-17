@@ -287,6 +287,31 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
+    def test_a_message_given_as_a_text_heredoc_in_a_substitution_passes_and_one_that_can_run_it_does_not(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        for cmd in ("gh issue create -R made-up/repo --title 'a note' --body \"$(cat <<'EOF'\nthen run gh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                    "gh pr comment 7 -R made-up/repo --body \"$(cat <<'EOF'\nrun gh pr merge 7 -R %s after the yes\nEOF\n)\"" % STAGE,
+                    "git commit -m \"$(cat <<'EOF'\nnote: gh pr merge 7 -R %s waits\n\nmore\nEOF\n)\"" % STAGE,
+                    "git commit -m \"$(cat <<'EOF'\nnote about gh pr merge 7\nEOF\n)\" && git status"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        for cmd in (
+                # a real merge before, after or beside the message is still read
+                "gh pr merge 7 -R %s && git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\"; gh pr merge 7 -R %s" % STAGE,
+                # a substitution that is not a quoted-delimiter text heredoc, or is not a message of git or gh, can run the body
+                "git commit -m \"$(cat <<EOF\n$(gh pr merge 7 -R %s)\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n; gh pr merge 7 -R %s)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n) $(gh pr merge 7 -R %s)\"" % STAGE,
+                "sh -c \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "eval \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "bash -c -b \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "echo \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" | sh" % STAGE,
+                "gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
     def test_a_merge_that_changes_its_host_through_the_environment_is_refused(self):
         self.set_pr(files=("README.md",), gate=None)
         self.blocked(self.run_hook("GH_HOST=example.test gh pr merge 7 -R a/b"))

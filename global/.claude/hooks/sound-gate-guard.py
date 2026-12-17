@@ -274,6 +274,49 @@ HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"
 TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
+SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<-?[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
+SUBST_END = re.compile(r"\n[ \t]*\)\"")
+
+
+def without_message_heredocs(command):
+    """Cut a message written the usual way, git commit -m "$(cat <<'EOF' ... EOF )" or gh issue create --body "$(cat <<'EOF' ... EOF )": 16 Dec 2026, an issue body that
+    only quoted the merge command in such a message was refused as a merge. Allowlist, fail closed: the substitution is cut (replaced by "Q") only when it is the
+    value of a message flag (-m, --message, -b, --body, --title, --notes, --comment) of a git commit or tag or a gh issue, pr or release comment, create or edit,
+    the delimiter is one quoted word (so the body does not expand), the terminator is a line of just that word, the next thing is a line holding only the closing
+    )" , and the text before it on its line has no # and no other heredoc or substitution. Anything else (sh -c "$(cat <<'EOF'...), eval, echo, gh pr merge --body,
+    an unquoted delimiter, text after the terminator) stays whole and is read as before. What follows the message is still read."""
+    if "$(" not in command or "<<" not in command:
+        return command
+    out, pos = [], 0
+    while True:
+        m = SUBST_HEREDOC.search(command, pos)
+        if not m:
+            break
+        before = "".join(out) + command[pos:m.start()]
+        seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
+        line = seen[seen.rfind("\n") + 1:]
+        a = segment(seen, len(seen))[0]
+        body_start = m.end()
+        end = None
+        lines = command[body_start:].split("\n")
+        offset = body_start
+        for ln in lines:
+            if ln == m.group(1):
+                end = offset
+                break
+            offset += len(ln) + 1
+        close = SUBST_END.match(command, end + len(m.group(1))) if end is not None else None
+        if (not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
+                or not TEXT_SINK.match(seen[a:])):
+            out.append(command[pos:m.end()])
+            pos = m.end()
+            continue
+        out.append(command[pos:m.start()] + '"Q"')
+        pos = close.end()
+    out.append(command[pos:])
+    return "".join(out)
+
+
 def without_data_heredocs(command):
     """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
     only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that quoted the merge command was read as a merge. Allowlist, fail closed:
@@ -282,6 +325,7 @@ def without_data_heredocs(command):
     quotes, the terminator line exists, a file the heredoc writes is not named again anywhere else in the command (cat > f <<'EOF' ... then bash f), and nothing
     outside the bodies is a runner (sh, bash, python, eval, xargs, a substitution...). Lines outside the bodies, the marker line and the terminator are kept, so
     a redirect on the marker line (cat > state/sound-yes/x <<'EOF') is still read. A script written now and run by a later call is the documented limit."""
+    command = without_message_heredocs(command)
     if "<<" not in command:
         return command
     lines = command.split("\n")
