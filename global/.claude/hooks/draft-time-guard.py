@@ -15,11 +15,15 @@ Exit 2 with the reason on stderr refuses; exit 0 allows. This is a slip guard, n
 read is allowed, and so is a draft when the New York clock cannot be read (no time-zone database): it never stops mail on its
 own fault. check() takes the clock as an argument so a test never reads the real time.
 
-Also provides CLI functions for time parsing used by lane.sh --send:
-  python3 draft-time-guard.py clock        -> "9:05 AM"
-  python3 draft-time-guard.py minutes      -> 545
-  python3 draft-time-guard.py stamp        -> "Thu 17 Dec 9:05 AM"
-  python3 draft-time-guard.py parse "9:05 AM" -> 545
+lane.sh --send uses this same parser (issue 13, second half), through two commands, so there is one parser and no second copy in bash:
+  python3 -I draft-time-guard.py send-check [--now "YYYY-MM-DD HH:MM"] < text   exit 2 + reason on stderr, or exit 0
+  python3 -I draft-time-guard.py stamp [--now "YYYY-MM-DD HH:MM"]               "Thu 17 Dec 1:05 PM" (exit 1: clock unreadable)
+send-check refuses only what check() refuses: a "<machine> hub, <time> Eastern" sign-off that ENDS the message (nothing but space after
+it) with the wrong time. A sign-off that is quoted or followed by more text ("Your report said \"NCC-74656 hub, 1:10 PM Eastern\"") is
+somebody's old note, not the clock claim, so it passes; so does every deadline, window and plain "it is 3 PM" (a false refusal costs more
+than a missed stamp). --now exists for the tests only and is read from the command line alone: no environment variable ever sets the
+clock, so nothing a session can export steers the live Gmail hook (a guard that a plain variable can steer is a hole). "--now none"
+stands for a clock that cannot be read.
 """
 import html
 import importlib.util
@@ -32,24 +36,9 @@ from datetime import datetime
 DRAFT_TOOLS = ("mcp__claude_ai_Gmail__create_draft", "mcp__claude_ai_Gmail__update_draft")
 SIGNOFF_RE = re.compile(r"\b(NX-01|NCC-74656) hub,([^\n]{0,40}?)Eastern")
 TIME_RE = re.compile(r"(1[0-2]|0?[1-9]):([0-5][0-9]) ?([AaPp])[Mm]")
-BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br|li|ul|ol|tr|h[1-6]|blockquote)\b[^>]*>", re.I)
+BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br|li|ul|ol|tr|h[1-6]|blockquote)\b[^>]*>", re.I)  # a line break, so a sign-off starts a line
 TAG_RE = re.compile(r"<[^>]*>")
-MAX_BEHIND = 1
-
-
-def _get_now():
-    """Get the current Eastern time, or a fake time if FAKE_EASTERN_TIME is set."""
-    fake = os.environ.get("FAKE_EASTERN_TIME")
-    if fake:
-        try:
-            return datetime.strptime(fake, "%Y-%m-%d %H:%M")
-        except Exception:
-            pass
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo("America/New_York"))
-    except Exception:
-        return None
+MAX_BEHIND = 1  # minutes; a stamp ahead of the clock is never allowed
 
 
 def clock(now):
@@ -59,49 +48,21 @@ def clock(now):
 
 def eastern_now():
     """The New York clock, or None when the time-zone database is not there."""
-    return _get_now()
-
-
-def eastern_clock():
-    """Return current Eastern time in 12-hour format (e.g., "9:05 AM")."""
-    now = _get_now()
-    if now is None:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
         return None
-    return clock(now)
 
 
-def eastern_minutes():
-    """Return current Eastern time as minutes since midnight (0-1439)."""
-    now = _get_now()
-    if now is None:
-        return None
-    return now.hour * 60 + now.minute
-
-
-def eastern_stamp():
-    """Return current Eastern date and time for stamping (e.g., "Thu 17 Dec 9:05 AM")."""
-    now = _get_now()
-    if now is None:
-        return None
-    month = now.strftime("%b")
-    day = now.day
-    hour = now.hour % 12 or 12
-    minute = now.minute
-    ampm = "AM" if now.hour < 12 else "PM"
-    return f"{now.strftime('%a')} {day} {month} {hour}:{minute:02d} {ampm}"
+def eastern_stamp(now):
+    """The stamp lane.sh --send adds: "Thu 17 Dec 1:05 PM" (12-hour, Eastern, no leading zero)."""
+    return "%s %d %s %s" % (now.strftime("%a"), now.day, now.strftime("%b"), clock(now))
 
 
 def minutes_of(match):
     hour = int(match.group(1)) % 12 + (12 if match.group(3).lower() == "p" else 0)
     return hour * 60 + int(match.group(2))
-
-
-def time_to_minutes(time_str):
-    """Convert a 12-hour time string (e.g., "9:05 AM") to minutes since midnight."""
-    m = TIME_RE.search(time_str)
-    if not m:
-        return None
-    return minutes_of(m)
 
 
 def text_of(args):
@@ -120,7 +81,7 @@ def check(payload, now=None):
     args = payload.get("tool_input")
     if not isinstance(args, dict):
         return None
-    sign_offs = list(SIGNOFF_RE.finditer(text_of(args)))[-1:]
+    sign_offs = list(SIGNOFF_RE.finditer(text_of(args)))[-1:]  # only the last one is the real signature
     if not sign_offs:
         return None
     if now is None:
@@ -143,6 +104,48 @@ def check(payload, now=None):
     return None
 
 
+def send_check(text, now):
+    """lane.sh --send: a deny reason, or None. `now` is the New York clock (None: unreadable, so nothing is refused).
+    Only a sign-off that ends the message is a claim about the current time."""
+    body = text_of({"body": text})
+    sign_offs = list(SIGNOFF_RE.finditer(body))[-1:]
+    if not sign_offs or body[sign_offs[0].end():].strip():
+        return None
+    if now is None:
+        return None  # no clock to compare with: let it through
+    return check({"tool_name": DRAFT_TOOLS[0], "tool_input": {"body": text}}, now)
+
+
+def cli_now(argv):
+    """(ok, now) from the --now test argument: absent -> the real clock, "none" -> unreadable, else "YYYY-MM-DD HH:MM"."""
+    if "--now" not in argv:
+        return True, eastern_now()
+    given = argv[argv.index("--now") + 1] if argv.index("--now") + 1 < len(argv) else ""
+    if given == "none":
+        return True, None
+    try:
+        return True, datetime.strptime(given, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return False, None
+
+
+def cli(argv):
+    ok, now = cli_now(argv)
+    if not ok:
+        print("--now takes \"YYYY-MM-DD HH:MM\" or none", file=sys.stderr)
+        return 64
+    if argv[0] == "stamp":
+        if now is None:
+            return 1
+        print(eastern_stamp(now))
+        return 0
+    reason = send_check(sys.stdin.read(), now)
+    if reason:
+        print("refusing: this message's sign-off is wrong: " + reason, file=sys.stderr)
+        return 2
+    return 0
+
+
 def record_guard_refusal(payload, rule):
     try:
         path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
@@ -155,37 +158,8 @@ def record_guard_refusal(payload, rule):
 
 
 def main():
-    # CLI mode for time parsing (used by lane.sh --send)
-    if len(sys.argv) > 1 and sys.argv[1] in ("clock", "minutes", "stamp", "parse"):
-        cmd = sys.argv[1]
-        if cmd == "clock":
-            result = eastern_clock()
-            if result is None:
-                sys.exit(1)
-            print(result)
-            return 0
-        elif cmd == "minutes":
-            result = eastern_minutes()
-            if result is None:
-                sys.exit(1)
-            print(result)
-            return 0
-        elif cmd == "stamp":
-            result = eastern_stamp()
-            if result is None:
-                sys.exit(1)
-            print(result)
-            return 0
-        elif cmd == "parse":
-            if len(sys.argv) < 3:
-                sys.exit(1)
-            result = time_to_minutes(sys.argv[2])
-            if result is None:
-                sys.exit(1)
-            print(result)
-            return 0
-
-    # Hook mode (original behavior)
+    if len(sys.argv) > 1 and sys.argv[1] in ("send-check", "stamp"):
+        return cli(sys.argv[1:])
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
