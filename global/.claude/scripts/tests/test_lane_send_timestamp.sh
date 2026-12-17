@@ -25,6 +25,7 @@
 # No test here skips itself: the summary prints "Skipped: 0" and the file exits 1 when a test fails.
 
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 REAL_HOOK="$(cd "$SCRIPT_DIR/../hooks" && pwd -P)/draft-time-guard.py"
