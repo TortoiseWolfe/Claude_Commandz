@@ -31,6 +31,7 @@ token- and reset-link-shaped text is scrubbed from every line before it is writt
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import json
 import os
@@ -78,186 +79,120 @@ GIT_DATE = "format:%a %-I:%M %p"  # git log --date value: 12-hour clock
 HUB_REPO = "TortoiseWolfe/workspace"
 
 # ---------------------------------------------------------------------------------------------
-# Green PRs waiting for a merge
+# Green PRs waiting for a merge (17 Dec 2026: harmonic-egg #674 and #679 sat green for two days; their merge ask lived only in one aged-out lane report)
 # ---------------------------------------------------------------------------------------------
-# The repos we merge in: merge-repos.txt minus own-review-repos.txt (same as lane_merge.py)
-# Dr. Emily Hill's organizations are never listed.
+# The repos we merge in: merge-repos.txt minus own-review-repos.txt (the lists lane_merge.py reads). Dr. Emily Hill's organizations are never listed.
+# The GREEN call is merge_gate.py's own (run as a program, never a second copy of its counting). lane_watch.sh asks for the same rows with --green-prs.
 MERGE_REPOS_PATH = os.path.expanduser("~/.config/afa/merge-repos.txt")
 OWN_REVIEW_REPOS_PATH = os.path.expanduser("~/.config/afa/own-review-repos.txt")
-# Root-owned folder (issue 474) takes precedence when it exists
-_LOCKED_MERGE_DIR = "/usr/local/lib/afa-merge"
+_LOCKED_MERGE_DIR = "/usr/local/lib/afa-merge"   # the root-owned folder (issue 474) wins when it exists
 if os.path.isdir(_LOCKED_MERGE_DIR):
     MERGE_REPOS_PATH = _LOCKED_MERGE_DIR + "/merge-repos.txt"
     OWN_REVIEW_REPOS_PATH = _LOCKED_MERGE_DIR + "/own-review-repos.txt"
-
-# Emily Hill's orgs - never merge in these
 EMILY_HILL_ORGS = frozenset({"techjoysoftware", "elev8tek", "joy-of-coding", "scoutjob", "peermentor"})
-
-# Cache for gh PR list calls (repo -> (timestamp, PR list))
-_GREEN_PR_CACHE = {}
-_GREEN_PR_CACHE_TTL = 300  # 5 minutes
-
-GREEN_PR_MIN_HOURS_OPEN = 2  # only list PRs open more than this many hours
-GREEN_PR_WAKE_HOURS = 6      # wake the hub when a PR has been GREEN this long
+GREEN_PR_CACHE = HOME / ".claude/state/green-prs-cache.json"   # one gh sweep serves the 15-minute rebuild and lane_watch's checks
+GREEN_PR_CACHE_TTL = 1200
+GREEN_PR_MIN_HOURS_OPEN = 2   # the digest lists PRs open longer than this
+GREEN_PR_WAKE_HOURS = 6       # lane_watch wakes the hub for a PR open and green longer than this
+GREEN_PR_LINES = 6            # the page has a size budget: the section shows this many PRs and counts the rest
+LANE_MERGE_CMD = "python3 -I /usr/local/lib/afa-merge/lane_merge.py %d -R %s"
 
 
 def _read_repo_patterns(path):
-    """Read patterns from a repo list file (one per line, # comments, blank lines skipped)."""
+    """Patterns in a repo list file: one per line, whole-line # comments and blank lines left out. A missing file gives []."""
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return []
-    return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
 
 
-def _merge_repos():
-    """The list of repos we merge in: merge-repos.txt patterns minus own-review-repos.txt patterns.
-    Excludes Emily Hill's organizations. Returns a list of 'owner/repo' strings."""
-    own_patterns = _read_repo_patterns(OWN_REVIEW_REPOS_PATH)
-    merge_patterns = _read_repo_patterns(MERGE_REPOS_PATH)
-    if not merge_patterns:
-        return []
-    allowed = set()
-    for pat in merge_patterns:
-        # Expand OWNER/* patterns by listing repos (we'll filter by gh later)
-        # For now, keep the pattern; we'll match against gh's list
-        pass
-    # We'll do the actual gh listing in green_prs_section
-    return merge_patterns, own_patterns
-
-
-def _is_own_review(repo, own_patterns):
-    """True if repo matches any own-review pattern."""
-    low = repo.lower()
-    for pat in own_patterns:
-        if fnmatch.fnmatchcase(low, pat.lower()):
-            return True
-    return False
-
-
-def _is_emily_hill_org(repo):
-    """True if repo's owner is one of Emily Hill's organizations."""
-    owner = repo.split("/")[0].lower()
-    return owner in EMILY_HILL_ORGS
-
-
-def _fetch_open_prs(repo, gh=None):
-    """Fetch open, non-draft PRs for a repo. Returns list of PR dicts or None on failure."""
-    gh = gh or os.environ.get("GH", "gh")
-    now = time.time()
-    if repo in _GREEN_PR_CACHE:
-        cached_time, cached_data = _GREEN_PR_CACHE[repo]
-        if now - cached_time < _GREEN_PR_CACHE_TTL:
-            return cached_data
+def _gh_json(args, gh):
+    """gh <args> as parsed JSON, or None when gh fails or prints something else."""
     try:
-        cmd = [gh, "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
-               "--json", "number,title,createdAt,isDraft,url,headRefOid,baseRefName"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return None
-        data = json.loads(r.stdout) if r.stdout.strip() else []
-        _GREEN_PR_CACHE[repo] = (now, data)
-        return data
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        r = subprocess.run([gh] + args, capture_output=True, text=True, timeout=45)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
 
 
-def _pr_hours_open(created_at):
-    """Hours since PR was created."""
-    try:
-        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-        return (datetime.now(timezone.utc) - created).total_seconds() / 3600
-    except (ValueError, AttributeError):
-        return 0
-
-
-def _check_pr_green(repo, number, gh=None):
-    """Run merge_gate.py's verdict on a PR. Returns (is_green, verdict_line, rollup_line, merge_cmd)."""
-    gh = gh or os.environ.get("GH", "gh")
-    try:
-        gate_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
-        cmd = [sys.executable, gate_path, str(number), "-R", repo]
-        # merge_gate.py also uses GH env var
-        env = os.environ.copy()
-        env["GH"] = gh
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
-        if r.returncode != 0:
-            return False, "", "", ""
-        lines = r.stdout.strip().splitlines()
-        if not lines:
-            return False, "", "", ""
-        verdict = lines[0]
-        rollup = lines[1] if len(lines) > 1 else ""
-        merge_cmd = lines[2] if len(lines) > 2 and "gh pr merge" in lines[2] else ""
-        is_green = verdict.startswith("GREEN")
-        return is_green, verdict, rollup, merge_cmd
-    except (OSError, subprocess.TimeoutExpired):
-        return False, "", "", ""
-
-
-def green_prs_section(now):
-    """Build the 'Green PRs waiting for a merge' section lines.
-    Returns a list of lines, or ['- none'] when there are none."""
-    merge_patterns, own_patterns = _merge_repos()
-    if not merge_patterns:
-        return ["- none"]
-
-    all_lines = []
-    # We need to find which repos match the patterns by listing repos we have access to
-    # For each pattern, we'll use gh to search for matching repos
-    # But that's expensive. Instead, let's use gh api to list repos the user can access
-    # and filter by the patterns.
-    try:
-        # Get all repos the authenticated user can access (up to a reasonable limit)
-        cmd = [os.environ.get("GH", "gh"), "repo", "list", "--limit", "200", "--json", "nameWithOwner,isPrivate"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return ["- none (gh repo list failed)"]
-        repos = json.loads(r.stdout) if r.stdout.strip() else []
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return ["- none (gh repo list failed)"]
-
-    # Filter repos by merge patterns and exclude own-review and Emily Hill orgs
-    candidate_repos = []
-    for repo_info in repos:
-        repo = repo_info["nameWithOwner"]
+def merge_repos(gh="gh"):
+    """The repos we merge in: merge-repos.txt, with OWNER/* expanded by gh, minus own-review-repos.txt and Emily Hill's organizations."""
+    own = [p.lower() for p in _read_repo_patterns(OWN_REVIEW_REPOS_PATH)]
+    repos = []
+    for pat in _read_repo_patterns(MERGE_REPOS_PATH):
+        owner, _, name = pat.partition("/")
+        if not name or "*" in owner or "?" in owner:
+            continue   # a wildcard owner is refused by lane_merge.py too
+        if name == "*":
+            rows = _gh_json(["repo", "list", owner, "--limit", "200", "--json", "nameWithOwner"], gh) or []
+            repos += [r["nameWithOwner"] for r in rows if isinstance(r, dict) and "nameWithOwner" in r]
+        else:
+            repos.append(pat)
+    out = []
+    for repo in sorted(set(repos), key=str.lower):
         low = repo.lower()
-        # Check if it matches any merge pattern
-        matched = False
-        for pat in merge_patterns:
-            if fnmatch.fnmatchcase(low, pat.lower()):
-                matched = True
-                break
-        if not matched:
+        if low.split("/")[0] in EMILY_HILL_ORGS or any(fnmatch.fnmatchcase(low, o) for o in own):
             continue
-        if _is_own_review(repo, own_patterns):
-            continue
-        if _is_emily_hill_org(repo):
-            continue
-        candidate_repos.append(repo)
+        out.append(repo)
+    return out
 
-    # For each candidate repo, fetch open PRs and check which are GREEN
-    for repo in sorted(candidate_repos):
-        prs = _fetch_open_prs(repo)
-        if not prs:
-            continue
-        for pr in prs:
-            if pr.get("isDraft"):
-                continue
-            hours = _pr_hours_open(pr.get("createdAt", ""))
-            if hours < GREEN_PR_MIN_HOURS_OPEN:
-                continue
-            number = pr.get("number")
-            title = pr.get("title", "")
-            is_green, verdict, rollup, merge_cmd = _check_pr_green(repo, number)
-            if is_green:
-                # Format: repo | #number | title | Nh open | merge command
-                hrs = f"{hours:.1f}h" if hours < 24 else f"{hours/24:.1f}d"
-                line = f"- {repo} | #{number} | {one_line(title, 60)} | {hrs} open | {merge_cmd}"
-                all_lines.append(scrub(line))
 
-    return all_lines if all_lines else ["- none"]
+def _pr_green(repo, number, gh):
+    """True when merge_gate.py (run with this gh) calls the pull request GREEN: all checks pass, 0 skips."""
+    gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
+    try:
+        r = subprocess.run([sys.executable, gate, str(number), "-R", repo], capture_output=True, text=True, timeout=90, env=dict(os.environ, GH=gh))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    first = r.stdout.splitlines()[0] if r.stdout.strip() else ""
+    return r.returncode == 0 and re.match(r"GREEN \d+/\d+ skips 0", first) is not None
+
+
+def green_pr_rows(now_ts, min_hours=GREEN_PR_MIN_HOURS_OPEN, gh=None, cache=None, ttl=GREEN_PR_CACHE_TTL):
+    """Open, non-draft pull requests in the repos we merge in that merge_gate.py calls GREEN and that have been open more than min_hours.
+    Returns [(repo, number, title, hours_open)] oldest first. The sweep (gh calls and gate runs) is kept in a cache file for ttl seconds."""
+    gh = gh or os.environ.get("GH", "gh")
+    cache = Path(cache or os.environ.get("GREEN_PR_CACHE") or GREEN_PR_CACHE)
+    rows = None
+    try:
+        c = json.loads(cache.read_text())
+        if 0 <= now_ts - c["at"] < ttl:
+            rows = c["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if rows is None:
+        cands = []
+        for repo in merge_repos(gh):
+            for pr in _gh_json(["pr", "list", "-R", repo, "--state", "open", "--limit", "100", "--json", "number,title,createdAt,isDraft"], gh) or []:
+                try:
+                    created = datetime.fromisoformat(pr["createdAt"].replace("Z", "+00:00")).timestamp()
+                    if not pr.get("isDraft") and (now_ts - created) / 3600 > GREEN_PR_MIN_HOURS_OPEN:
+                        cands.append([repo, pr["number"], pr.get("title", ""), created])
+                except (KeyError, ValueError, AttributeError):
+                    continue
+        # one gate run takes several seconds (it reads every check); run them side by side so a rebuild stays short
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            verdicts = list(pool.map(lambda c: _pr_green(c[0], c[1], gh), cands))
+        rows = [c for c, green in zip(cands, verdicts) if green]
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"at": now_ts, "rows": rows}))
+        except OSError:
+            pass
+    out = [(r[0], r[1], r[2], (now_ts - r[3]) / 3600) for r in rows if (now_ts - r[3]) / 3600 > min_hours]
+    return sorted(out, key=lambda r: -r[3])
+
+
+def green_prs_section(now, **kw):
+    """The 'Green PRs waiting for a merge' lines: one per pull request (repo, number, title, hours open, the merge command), or '- none'."""
+    rows = green_pr_rows(now.timestamp(), **kw)
+    if not rows:
+        return ["- none"]
+    lines = [scrub("- %s #%d %s | %.0f h open | %s" % (repo, n, one_line(title, 50), hours, LANE_MERGE_CMD % (n, repo))) for repo, n, title, hours in rows[:GREEN_PR_LINES]]
+    if len(rows) > GREEN_PR_LINES:
+        lines.append("- and %d more (hub_digest.py --green-prs 2)" % (len(rows) - GREEN_PR_LINES))
+    return lines
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2344,12 +2279,17 @@ def main(argv=None):
     ap.add_argument("--deck-cache", help="deck cards cache file to use instead of ~/.claude/state/deck-cards-cache.json (tests)")
     ap.add_argument("--alert-state", help="dispatch state .json to file the alert in (tests); default the live one")
     ap.add_argument("--deadlines-file", help="deadlines.tsv to use instead of ~/repos/hub/deadlines.tsv (tests; a fixture run with --roadmap-file shows the section only when this is given)")
+    ap.add_argument("--green-prs", type=float, metavar="HOURS", help="print the green pull requests open longer than HOURS, one per line: repo, number, hours open, merge command (lane_watch.sh reads this)")
     ap.add_argument("--deadlines-check", action="store_true",
                     help="print only the Deadlines lines that need a wake (lane_watch.sh), once per row and tier; exit 0 always")
     ap.add_argument("--deadline-state", help="the file that remembers which tiers were woken for (default ~/.claude/state/deadline-wake.tsv)")
     a = ap.parse_args(argv)
 
     now = datetime.fromisoformat(a.now) if a.now else datetime.now()
+    if a.green_prs is not None:
+        for repo, n, _title, hours in green_pr_rows(now.timestamp(), min_hours=a.green_prs):
+            print("%s\t%d\t%.1f\t%s" % (repo, n, hours, LANE_MERGE_CMD % (n, repo)))
+        return 0
     if a.deadlines_check:
         deadlines_check(a, now)
         return 0
