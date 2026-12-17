@@ -192,7 +192,7 @@ jobs:
           exit "$failed"
 
   shell:
-    needs: shell-part
+    needs: [shell-part, a11y]
     # always(): without it a failed or cancelled slice would leave this job "skipped", and GitHub counts a skipped required check as passed.
     if: always()
     runs-on: ubuntu-latest
@@ -225,3 +225,25 @@ jobs:
           # node --test prints "# skipped N" / "# todo N" (older node) or "ℹ skipped N"; a skipped test is not a passing test.
           if grep -qE '^(#|ℹ) (skipped|todo|cancelled) [1-9]' "$RUNNER_TEMP/node.out"; then echo "::error::node tests skipped, todo or cancelled"; exit 1; fi
           grep -qE '^(#|ℹ) pass [1-9]' "$RUNNER_TEMP/node.out" || { echo "::error::node ran no passing test"; exit 1; }
+
+  # Accessibility test for lane board (WCAG 2.2 AA)
+  a11y:
+    name: accessibility (axe-core WCAG 2.2 AA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: install playwright and axe-core
+        working-directory: lane-board/site
+        run: |
+          npm ci
+          npx playwright install chromium
+      - name: run axe-core tests (dark + light)
+        working-directory: lane-board/site
+        run: node test-a11y.js
+      - name: run contrast unit tests
+        working-directory: lane-board/site
+        run: node test-contrast.js

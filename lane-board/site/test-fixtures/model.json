@@ -1,0 +1,105 @@
+{
+  "machine": "TEST",
+  "built_at": 1734300000,
+  "checked_at": 1734300000,
+  "lanes": [
+    {"name": "alpha", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "failed", "report_line1": "BLOCKED | alpha needs something", "report_time": 1734296400, "state": "idle"},
+    {"name": "beta", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "failed", "report_line1": "BLOCKED | beta needs review", "report_time": 1734292800, "state": "idle"},
+    {"name": "gamma", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "working", "report_line1": "WORKING | busy on feature", "report_time": 1734299400, "state": "working", "live": true},
+    {"name": "delta", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "waiting", "report_line1": "READY | waiting for Jonathan", "report_time": 1734295800, "state": "idle"},
+    {"name": "epsilon", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "idle", "report_line1": "PARKED until Mon 16 Dec 10 AM | waiting", "report_time": 1734292200, "state": "idle"},
+    {"name": "zeta", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "done", "report_line1": "DONE | finished", "report_time": 1734288600, "state": "idle"},
+    {"name": "eta", "repo": "demo", "model": "sonnet", "engine": "claude", "group": "idle", "report_line1": "", "report_time": 1734285000, "state": "idle", "idle_why": "no live window and no finished report"},
+    {"name": "theta", "repo": "demo", "model": "sonnet", "engine": "copilot", "group": "failed", "report_line1": "BLOCKED | needs key", "report_time": 1734211200, "state": "stopped", "stopped_since": 1734211200},
+    {"name": "iota", "repo": "demo", "model": "sonnet", "engine": "opencode", "group": "failed", "report_line1": "FAILED exit 1 | engine died", "report_time": 1734211200, "state": "stopped", "stopped_since": 1734211200},
+    {"name": "kappa", "repo": "demo", "model": "sonnet", "engine": "codex", "group": "past", "report_line1": "FAILED exit 1 | engine died", "report_time": 1731619200, "state": "stopped", "stopped_since": 1731619200}
+  ],
+  "cards": [],
+  "gauges": {
+    "week": {
+      "headline": {"source": "statusline", "percent": 12, "as_of": 1734299940, "age_limit_s": 1800, "stale": false},
+      "crosschecks": [{"source": "estimate", "percent": 11, "as_of": 1734299880, "age_limit_s": 5400, "stale": false}],
+      "disagree": false,
+      "reset_at": 1734556800,
+      "days_left": 3,
+      "burn_per_day": 4,
+      "projected": 40
+    },
+    "spend": {
+      "hub_usd": 3,
+      "lanes": [{"name": "lane-a", "usd": 3}, {"name": "lane-b", "usd": 1}],
+      "total_usd": 7,
+      "ingested_at": 1734299970,
+      "no_spend": false
+    },
+    "console": {
+      "ok": true,
+      "status_word": "ok",
+      "as_of": 1734296400,
+      "stale": false,
+      "text": "worker key OK",
+      "spend_checked_at": 1734299880
+    },
+    "engines": {
+      "window_days": 7,
+      "total": 10,
+      "as_of": 1734300000,
+      "rows": [
+        {"key": "claude-sonnet", "engine": "claude", "label": "Claude Sonnet", "lanes": 6, "working": 2, "share": 60, "free": false, "state": "used", "out_until": null, "resets_at": null},
+        {"key": "agy", "engine": "agy", "label": "Gemini (agy)", "lanes": 4, "working": 0, "share": 40, "free": true, "state": "used", "out_until": null, "resets_at": null},
+        {"key": "codex", "engine": "codex", "label": "Codex", "lanes": 0, "working": 0, "share": 0, "free": true, "state": "out", "out_until": 1734310800, "resets_at": null},
+        {"key": "opencode", "engine": "opencode", "label": "OpenCode", "lanes": 0, "working": 0, "share": 0, "free": true, "state": "up", "out_until": null, "resets_at": null}
+      ]
+    }
+  },
+  "intake": {
+    "rules_version": 1,
+    "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days", "P2": "other client work, ready to start", "P3": "client work waiting on a person", "P4": "non-client work"},
+    "slots": 5,
+    "working": 1,
+    "ready_client": 3,
+    "fills": ["P0", "P1", "P2", "P4"],
+    "opening": 4,
+    "counts": {
+      "P0": {"all": 1, "ready": 1},
+      "P1": {"all": 1, "ready": 0},
+      "P2": {"all": 8, "ready": 2},
+      "P3": {"all": 2, "ready": 0},
+      "P4": {"all": 3, "ready": 3}
+    },
+    "sources": [
+      {"key": "harmonic-egg", "name": "Harmonic Egg", "count": 23, "as_of": 1734299400, "age_limit_s": 10800, "what": "open issues"},
+      {"key": "deck", "name": "Co-op Deck", "count": 4, "as_of": 1734299400, "age_limit_s": 10800, "what": "cards"}
+    ],
+    "tickets": [
+      {"id": "he-1", "source": "harmonic-egg", "ref": "#1", "title": "made-up outage", "url": "https://example.test/1", "flag": "P0", "ready": true, "waiting_on": "", "age_days": 2, "due": "", "due_in": null, "why": "label outage"},
+      {"id": "deck-2-7", "source": "deck", "ref": "card 7", "title": "made-up dated card", "url": "", "flag": "P1", "ready": false, "waiting_on": "someone else (Waiting stack)", "age_days": 5, "due": "2026-12-12", "due_in": 2, "why": "due in 2 days"},
+      {"id": "he-10", "source": "harmonic-egg", "ref": "#10", "title": "made-up ready job 0", "url": "https://example.test/10", "flag": "P2", "ready": true, "waiting_on": "", "age_days": 30, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-11", "source": "harmonic-egg", "ref": "#11", "title": "made-up ready job 1", "url": "https://example.test/11", "flag": "P2", "ready": true, "waiting_on": "", "age_days": 29, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-12", "source": "harmonic-egg", "ref": "#12", "title": "made-up ready job 2", "url": "https://example.test/12", "flag": "P2", "ready": false, "waiting_on": "", "age_days": 28, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-13", "source": "harmonic-egg", "ref": "#13", "title": "made-up ready job 3", "url": "https://example.test/13", "flag": "P2", "ready": false, "waiting_on": "", "age_days": 27, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-14", "source": "harmonic-egg", "ref": "#14", "title": "made-up ready job 4", "url": "https://example.test/14", "flag": "P2", "ready": false, "waiting_on": "", "age_days": 26, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-15", "source": "harmonic-egg", "ref": "#15", "title": "made-up ready job 5", "url": "https://example.test/15", "flag": "P2", "ready": false, "waiting_on": "", "age_days": 25, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-16", "source": "harmonic-egg", "ref": "#16", "title": "made-up ready job 6", "url": "https://example.test/16", "flag": "P2", "ready": false, "waiting_on": "", "age_days": 24, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "he-17", "source": "harmonic-egg", "ref": "#17", "title": "made-up ready job 7", "url": "https://example.test/17", "flag": "P2", "ready": false, "waiting_on": "", "age_days": 23, "due": "", "due_in": null, "why": "ready to start"},
+      {"id": "deadlines-hack-teaser-18dec", "source": "deadlines", "ref": "#18", "title": "hack teaser", "url": "https://example.test/18", "flag": "P4", "ready": true, "waiting_on": "", "age_days": 1, "due": "2026-12-18", "due_in": 2, "why": "dated work"},
+      {"id": "deadlines-jrdev-scrum-21dec", "source": "deadlines", "ref": "#19", "title": "jrdev scrum", "url": "https://example.test/19", "flag": "P4", "ready": true, "waiting_on": "", "age_days": 1, "due": "2026-12-21", "due_in": 5, "why": "dated work"}
+    ],
+    "movement": {
+      "total": 12,
+      "by_flag": {"P0": 1, "P1": 1, "P2": 8, "P3": 2, "P4": 0},
+      "midnight": 1734296400,
+      "by_source": [
+        {"key": "harmonic-egg", "name": "Harmonic Egg", "what": "open issues", "n": 11},
+        {"key": "deck", "name": "Co-op Deck", "what": "Deck cards no lane is working", "n": 1}
+      ],
+      "closed": {
+        "week_days": 7,
+        "today": {"total": 3, "partial": false, "parts": [{"key": "harmonic-egg", "name": "Harmonic Egg", "what": "issues closed", "n": 2, "exact": true}, {"key": "deck", "name": "Co-op Deck", "what": "Deck cards completed", "n": 1, "exact": true}]},
+        "week": {"total": 9, "partial": false, "parts": [{"key": "harmonic-egg", "name": "Harmonic Egg", "what": "issues closed", "n": 7, "exact": true}, {"key": "deck", "name": "Co-op Deck", "what": "Deck cards completed", "n": 2, "exact": true}]}
+      },
+      "change": {"from": 16, "to": 12, "delta": -4, "since": 1734260000, "midnight": true}
+    },
+    "tickets_total": 12
+  }
+}

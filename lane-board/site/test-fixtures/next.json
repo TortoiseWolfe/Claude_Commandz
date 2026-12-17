@@ -1,0 +1,9 @@
+{
+  "lanes": {
+    "alpha": {"next": "Jonathan approves it", "who": "Jonathan", "link": "", "cause": "Other", "blocker": "Waiting on a person", "recheck": "in 2 days"},
+    "beta": {"next": "Jonathan reviews PR", "who": "Jonathan", "link": "https://github.com/demo/repo/pull/1", "cause": "Other", "blocker": "Waiting on a person", "recheck": "in 2 days"},
+    "theta": {"next": "Provide API key", "who": "Jonathan", "link": "", "cause": "Other", "blocker": "Waiting on a person", "recheck": "none named (the hub looks 2 days after the report)"},
+    "iota": {"next": "unknown (no next-action data)", "who": "unknown", "link": "", "cause": "Other", "blocker": "The report does not say", "recheck": "none named (the hub looks 2 days after the report)"},
+    "kappa": {"next": "unknown (no next-action data)", "who": "unknown", "link": "", "cause": "Other", "blocker": "The report does not say", "recheck": "none named (the hub looks 2 days after the report)"}
+  }
+}
