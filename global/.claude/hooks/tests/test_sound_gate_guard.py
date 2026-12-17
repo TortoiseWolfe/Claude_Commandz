@@ -295,7 +295,8 @@ class Merges(Base):
         for cmd in ("gh issue create -R made-up/repo --title 'a note' --body \"$(cat <<'EOF'\nthen run gh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                     "gh pr comment 7 -R made-up/repo --body \"$(cat <<'EOF'\nrun gh pr merge 7 -R %s after the yes\nEOF\n)\"" % STAGE,
                     "git commit -m \"$(cat <<'EOF'\nnote: gh pr merge 7 -R %s waits\n\nmore\nEOF\n)\"" % STAGE,
-                    "git commit -m \"$(cat <<'EOF'\nnote about gh pr merge 7\nEOF\n)\" && git status"):
+                    "git commit -m \"$(cat <<'EOF'\nnote about gh pr merge 7\nEOF\n)\" && git status",
+                    "git commit -m \"$(cat <<'EOF'\nnote about gh pr merge 7\nEOF\n)\" && git add -A && git log -1 --stat; git diff HEAD~1"):
             with self.subTest(cmd=cmd):
                 self.allowed(self.run_hook(cmd))
         for cmd in (
@@ -331,6 +332,12 @@ class Merges(Base):
                 # fifth blind review: the text left after the cut message is a runner that reads the message back, so the merge in the message runs
                 "git commit --allow-empty -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -1 --format=%%B | sh" % STAGE,
                 "git commit --allow-empty -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" | sh" % STAGE,
+                # the security review of the same fix: a runner list is never complete, so anything but a plain git status, log, diff, show or add after the message keeps it whole
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -1 --format=%%B > /tmp/made-up-run && . /tmp/made-up-run" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && ./made-up-runner" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git -c alias.l='!sh' l" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git push --receive-pack sh made-up-remote" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git show --output=/tmp/made-up-out" % STAGE,
                 "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
                 "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE,
                 # third blind review: an earlier substitution whose quote swallows the heredoc start and newline (so blanking hid them), then a second

@@ -281,6 +281,9 @@ EDIT_FLAG = re.compile(r"(?:^|\s)(?:--edit|--editor|-[A-Za-z]*e[A-Za-z]*)(?=\s|=
 
 SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
 SUBST_END = re.compile(r"\n[ \t]*\)\"")
+# What may follow a cut message: nothing, or `&&` / `;` and a plain git status, log, diff, show or add with plain words (no `=`, quote, `$`, `|`, `>`, `\`, `-c`).
+# Not push: `git push --receive-pack sh` runs a program.
+CUT_TAIL_OK = re.compile(r"(?:[ \t]*(?:&&|;)[ \t]*git[ \t]+(?:status|log|diff|show|add)(?:[ \t]+[A-Za-z0-9_./:@~^-]+)*)*[ \t]*\n?")
 
 
 def without_message_heredocs(command):
@@ -335,11 +338,14 @@ def without_message_heredocs(command):
             return command
         out.append(command[pos:m.start()] + '"Q"')
         pos = close.end()
-    out.append(command[pos:])
+    tail = command[pos:]
+    out.append(tail)
     result = "".join(out)
     # The text left after a cut message may be a runner that reads the message back: `git commit -m "$(cat <<'EOF' ... EOF )" && git log -1 --format=%B | sh`
-    # runs the merge the message holds. With a cut made, a runner anywhere in what is left (quoted strings blanked) keeps the command whole (fifth blind review).
-    if pos and RUNNER.search(QUOTED.sub(lambda q: "Q" * len(q.group(0)), result)):
+    # runs the merge the message holds (fifth blind review). A runner list can never be complete, so once a cut is made what follows the message must be nothing or
+    # a short chain of plain read-only or push git commands (CUT_TAIL_OK, an allowlist: no quote, `$`, redirect, pipe, backslash, path or option with a value);
+    # anything else keeps the command whole. The runner test stays as a second check.
+    if pos and (not CUT_TAIL_OK.fullmatch(tail) or RUNNER.search(QUOTED.sub(lambda q: "Q" * len(q.group(0)), result))):
         return command
     return result
 
