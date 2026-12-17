@@ -7335,7 +7335,9 @@ def is_viewer_segment(seg):
 NAMES_PRODUCERS = {"ls", "find"}  # print file names and never a file's content (find only without an action that runs or writes)
 FIND_ACTIONS = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete)$")
 NAME_GREPS = {"grep", "egrep", "fgrep", "rg"}
-NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^-[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
+# Hub job 312, 17 Dec 2026: a context flag may follow other letters (-iA2) and its count may be its own word (-A 2); NAME_GREP_CONTEXT is the bare form that takes the next word.
+NAME_GREP_CONTEXT = re.compile(r"^-[EFGivwxonhHsqc]*[ABC]$")
+NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^-[EFGivwxonhHsqc]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
 
 
 def _names_producer(seg):
@@ -7376,8 +7378,19 @@ def _names_pattern_grep(seg):
         return False
     if len(words) < 2 or words[0] not in NAME_GREPS:
         return False
-    flags = [w for w in words[1:] if w.startswith("-")]
-    rest = [w for w in words[1:] if not w.startswith("-")]
+    flags, rest = [], []
+    k = 1
+    while k < len(words):
+        w = words[k]
+        if NAME_GREP_CONTEXT.match(w):  # -A, -iA: the next word is the line count and nothing else (never a pattern or a file)
+            if k + 1 >= len(words) or not re.fullmatch(r"\d{1,4}", words[k + 1]):
+                return False
+            k += 1
+        elif w.startswith("-"):
+            flags.append(w)
+        else:
+            rest.append(w)
+        k += 1
     if len(rest) != 1 or rest[0] == "" or not all(NAME_GREP_FLAGS.match(w) for w in flags):
         return False
     return True
@@ -7389,10 +7402,39 @@ STDIN_FILTERS = {  # Claude_Commandz issue 351: filters that read standard input
     "wc": re.compile(r"^-[lwcm]$"),
     "sort": re.compile(r"^-[unrf]$"),
     "uniq": re.compile(r"^-[cdu]$"),
-    "cut": re.compile(r"^-c(?:\d+(?:-\d*)?|-\d+)?$"),  # hub item C, 14 Dec 2026: cut -c1-150 only (a character range of stdin); -f, -d and a file operand are not here
+    # hub item C, 14 Dec 2026: cut -c1-150 (a character range of stdin). Hub job 312, 17 Dec 2026: also a one-character delimiter (-d: -d, -d/ -d. -d@ -d-) and a field list (-f1, -f1,3, -f1-3,
+    # or the list as the next word); no file operand, which is still any other word.
+    "cut": re.compile(r"^-c(?:\d+(?:-\d*)?|-\d+)?$|^-d(?:[:,/.@-])?$|^-f(?:\d+(?:[,-]\d*)*)?$"),
 }
-VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>&1(?=[ \t]*\|)")  # the viewer's own errors into the same pipe, before the first | only
-TMP_REDIRECT = re.compile(r"^(?P<head>.*?)\s+>>?\s*(?P<path>/tmp/[\w./-]+)(?:\s+2>&1)?$", re.S)
+CUT_FIELD_LIST = re.compile(r"\d+(?:[,-]\d*)*")
+CUT_DELIMITER = re.compile(r"[:,/.@]")
+VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>(?:&1|/dev/null)(?=[ \t]*\|)")  # the viewer's own errors into the same pipe or nowhere, before the first | only
+# Hub job 312: where the viewer's masked output may be written. /tmp as before, the scratchpad folder and one lane's own folder (a plain file at least one folder
+# below the lane's name, no dot folder anywhere, no `..`, and the real path after links still inside the root: _view_out_ok).
+TMP_REDIRECT = re.compile(r"^(?P<head>.*?)(?:[ \t]+2>(?:&1|/dev/null))?[ \t]+>>?[ \t]*(?P<path>(?:/tmp/|~/\.claude-tmp/|~/\.claude/state/lanes/)[\w./-]+)(?:[ \t]+2>(?:&1|/dev/null))?$", re.S)
+
+
+def _view_out_ok(path):
+    """True when `path` (as the redirect names it) is a plain file in a folder meant for notes: under /tmp, under ~/.claude-tmp/, or under ~/.claude/state/lanes/<lane>/ with
+    no folder or file name that starts with a dot. The real path (links followed) must stay under the same root."""
+    if ".." in path or path.endswith("/") or "//" in path:
+        return False
+    home = os.path.expanduser("~")
+    if path.startswith("/tmp/"):
+        root, rel = "/tmp", path[len("/tmp/"):]
+        if sensitive_in(path):
+            return False
+    elif path.startswith("~/.claude-tmp/"):
+        root, rel = os.path.join(home, ".claude-tmp"), path[len("~/.claude-tmp/"):]
+    else:
+        root, rel = os.path.join(home, ".claude", "state", "lanes"), path[len("~/.claude/state/lanes/"):]
+        if rel.count("/") < 1:
+            return False  # a file straight in lanes/ (the index) is not a lane's own file
+    parts = rel.split("/")
+    if root != "/tmp" and (any(p.startswith(".") for p in parts) or sensitive_in(rel)):
+        return False
+    real = os.path.realpath(os.path.join(root, rel))
+    return real.startswith(os.path.realpath(root) + os.sep)
 
 
 # 16 Dec 2026, rule B refused the viewer piped through `sed 's/"command": *//'`: sed with one single-quoted substitution and no file operand reads the pipe and nothing else. The
@@ -7427,6 +7469,9 @@ def _stdin_filter(seg):
         # cut -c 1-150: the character range, straight after its -c (anywhere else a word would name a file)
         if words[0] == "cut" and re.fullmatch(r"\d+(?:-\d*)?|-\d+", w) and words[k - 1] == "-c":
             continue
+        # cut -f 1,3 and cut -d : : the field list or the one-character delimiter, straight after its -f or -d
+        if words[0] == "cut" and ((words[k - 1] == "-f" and CUT_FIELD_LIST.fullmatch(w)) or (words[k - 1] == "-d" and CUT_DELIMITER.fullmatch(w))):
+            continue
         return False
     return True
 
@@ -7438,8 +7483,7 @@ def viewer_output_only(cmd):
     s = cmd.strip()
     m = TMP_REDIRECT.match(s)
     if m:
-        path = m.group("path")
-        return (".." not in path and not sensitive_in(path) and is_viewer_segment(m.group("head"))
+        return (_view_out_ok(m.group("path")) and is_viewer_segment(m.group("head"))
                 and not re.search(r"[|&;\n]", m.group("head")))
     # hub item C, 14 Dec 2026: `redact_view.py FILE 2>&1 | head -40 | cut -c1-150` was refused: the viewer's `2>&1` is a redirect, so no segment was the viewer. The stderr
     # merge only sends the viewer's own (masked) messages down the same pipe, so it is dropped here, right after the viewer and straight before the first pipe.
