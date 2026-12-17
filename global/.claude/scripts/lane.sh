@@ -2,7 +2,7 @@
 # Start a lane in its own tmux window. Claude Code is the default engine; Codex,
 # GitHub Copilot, Google Antigravity (agy) and OpenCode (opencode, on free Gemini / OpenRouter keys) can be selected with --engine.
 #
-#   lane.sh [--dry-run] [--engine claude|codex|copilot|agy|opencode|local] [--effort <level>] [--connectors] [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <id>] <name> <dir> <model> <prompt-file>
+#   lane.sh [--dry-run] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors] [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <id>] <name> <dir> <model> <prompt-file>
 #   e.g. lane.sh prod-logs ~/repos/SpokeToWork sonnet ~/.claude/state/lanes/2026-10-11-prod-logs/prompt.md
 #
 # The hub (~/repos on NX-01) is the director of directors: it dispatches lanes and reads
@@ -55,6 +55,10 @@
 # any other model name (a Claude alias) becomes that default. It never falls back to a hosted API: with no server, or the model not pulled, it stops
 # with "local: ..." in out.log. Client-repo refusal and the ~/repos rule do not apply to local (nothing leaves this machine; the no-AI wall in ~/.config/afa/no-ai-paths.txt still applies). Not in the dispatcher's
 # engine order (it is chosen by hand). Pilot numbers: the PR that added it.
+# --engine cc-local (15 Dec 2026) is the interactive Claude Code window, not OpenCode, pointed at that same local Ollama (AFA_CC_LOCAL_URL): ANTHROPIC_BASE_URL,
+# every model slot set to the one Ollama tag (default qwen3.5:9b), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, and any real ANTHROPIC_API_KEY cleared. Claude Code
+# demands an auth token, so the window reads a PLACEHOLDER from ~/.config/cc-local/placeholder-token (its own folder, outside the private config folder the
+# secret guard watches; Ollama ignores the value, it is not a secret). Billing word cc-local; the same client-repo rules as local; the no-AI wall still applies.
 #
 # Settings files (issue 332): every engine that is not Claude (codex, copilot, agy, opencode, local) starts behind lane_hide_secrets.sh. It scans the
 # prompt and the hand-off folder for real secret values (exit 98 on a match), hides every settings file from the engine and its children with a
@@ -322,7 +326,7 @@ usage() {
   local cb; cb="$(codex_back_phrase)"; [ -z "$cb" ] || cb=" $cb"
   cat <<'USAGE' | sed "s| @CODEX_BACK@|${cb//&/\\&}|g"
 Usage:
-  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
+  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
   lane.sh --status
   lane.sh --send <name> <text>
   lane.sh [--dry-run] --model <name> <model>
@@ -342,6 +346,12 @@ Usage:
 
 Claude is the default engine. Codex, Copilot, agy, opencode and local run headless and write to out.log.
 Their model flag is used only when <model> is not a Claude name.
+--engine cc-local is the exception: the same interactive Claude Code window as the default engine (so --send, hooks and report.md work), pointed at the Ollama
+server on this machine (AFA_CC_LOCAL_URL, default http://127.0.0.1:11434), so a lane keeps working when the weekly Claude budget is spent. <model> is an Ollama tag
+(ollama/<tag> or a bare tag); a Claude name (opus, sonnet, haiku, fable) becomes qwen3.5:9b. The index row's billing word is cc-local. Claude Code insists on an
+auth token, so the window reads ~/.config/cc-local/placeholder-token (made on first start; AFA_CC_LOCAL_TOKEN_FILE moves it). Its value is a
+placeholder Ollama ignores, not a secret. Like local, it is allowed in client repos and ~/repos/CD (nothing leaves this machine); the no-AI wall still refuses it. --console, --headless
+and --model <name> <model> do not apply to it. A quota or sign-in check never blocks it: it runs because Claude is out.
 Codex, Copilot, agy and opencode refuse repositories listed in client-senders.tsv or client-repos.txt,
 and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free APIs train on input; local runs on this machine, so the client-repo refusal does not apply to it), except that opencode on a listed client
 repository run inside lane_container.sh (a container with only the worktree and the lane folder; build its image once with lane_container.sh --build). client-repos.txt has one path per line. Blank lines
@@ -390,7 +400,7 @@ while [ $# -gt 0 ]; do
     --restart) restart_opt=1; shift ;;
     --help|-h) usage; exit 0 ;;
     --engine)
-      [ $# -ge 2 ] || { echo "--engine requires claude, codex, copilot, agy, opencode, or local" >&2; exit 1; }
+      [ $# -ge 2 ] || { echo "--engine requires claude, codex, copilot, agy, opencode, local, or cc-local" >&2; exit 1; }
       engine="$2"; shift 2 ;;
     --engine=*) engine="${1#*=}"; shift ;;
     --effort)
@@ -479,13 +489,18 @@ while [ $# -gt 0 ]; do
 done
 
 case "$engine" in
-  claude|codex|copilot|agy|opencode|local) ;;
-  *) echo "unknown engine: $engine (choose claude, codex, copilot, agy, opencode, or local)" >&2; exit 1 ;;
+  claude|codex|copilot|agy|opencode|local|cc-local) ;;
+  *) echo "unknown engine: $engine (choose claude, codex, copilot, agy, opencode, local, or cc-local)" >&2; exit 1 ;;
 esac
 if [ "${#read_dirs_opt[@]}" -gt 0 ] && [ "$engine" != local ]; then
   echo "--read-dir is only for --engine local (read-only local-model access)" >&2
   exit 1
 fi
+# cc-local (15 Dec 2026): interactive Claude Code pointed at the Ollama server on this machine, so lanes keep working when the weekly Claude budget is
+# spent. It IS the Claude window (--send, hooks and report.md work as for any Claude lane), so from here on engine is "claude" and cc_local=1 marks the
+# few places that differ: no quota or sign-in check, its own billing word (cc-local), a local model, and the environment cc_local_env writes.
+cc_local=0
+if [ "$engine" = cc-local ]; then cc_local=1; engine=claude; fi
 
 # An engine whose program this machine does not have is refused up front, with the machine named, instead of a window that opens and dies
 # on "command not found" (28 Oct 2026: the tower has no agy or OpenCode, so the dispatcher's agy-first order started lanes that died at once).
@@ -564,7 +579,7 @@ if [ "$mode" = start ]; then
 fi
 
 # An engine that reported itself out of quota with a reset time (lane_fail_report.py wrote engine-out/<engine>.until) is refused until then.
-if [ "$mode" = start ] && [ -r "$HOME/.claude/state/engine-out/$engine.until" ]; then
+if [ "$mode" = start ] && [ "$cc_local" != 1 ] && [ -r "$HOME/.claude/state/engine-out/$engine.until" ]; then   # not for cc-local: it runs because Claude is out
   until_epoch="$(head -n 1 "$HOME/.claude/state/engine-out/$engine.until" 2>/dev/null || true)"
   if [[ "$until_epoch" =~ ^[0-9]+$ ]] && [ "$until_epoch" -gt "$(date +%s)" ]; then
     echo "refusing engine $engine: it said it is out of quota and resets at $(date -d "@$until_epoch" '+%a %-I:%M %p'); pick the next engine in the order (delete $HOME/.claude/state/engine-out/$engine.until if it has come back sooner)" >&2
@@ -1318,6 +1333,52 @@ local_model() {
     ollama/?*) printf '%s' "$1" ;;
     *) printf 'ollama/qwen3.5:9b' ;;
   esac
+}
+
+# --engine cc-local (15 Dec 2026): interactive Claude Code pointed at the Ollama server on this machine.
+# The model is an Ollama tag: a Claude name (opus, sonnet, haiku, fable, claude-...) becomes qwen3.5:9b, ollama/<tag> loses its prefix, any other
+# word is taken as the tag.
+cc_local_model() {
+  case "$1" in
+    ollama/?*) printf '%s' "${1#ollama/}" ;;
+    opus|sonnet|haiku|fable|claude-*) printf 'qwen3.5:9b' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+cc_local_url() { printf '%s' "${AFA_CC_LOCAL_URL:-http://127.0.0.1:11434}"; }
+# Only this machine: client repos are allowed on the promise that nothing leaves it, so a URL that is not loopback (or an answer that is not Ollama's
+# model list) refuses the start. Checked at start and at resume; a dry run only prints what it would check. A stranger's program on the same local
+# port is not detectable from here beyond the answer's shape.
+cc_local_check_server() {
+  local url; url="$(cc_local_url)"
+  [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]] \
+    || { echo "refusing cc-local: $url is not a loopback address (http://127.0.0.1:<port>); this engine runs only against Ollama on this machine" >&2; return 1; }
+  if [ "$dry" = 1 ]; then echo "# would check that Ollama answers at $url/api/tags with a model list"; return 0; fi
+  local body
+  body="$(curl -s --max-time 3 "$url/api/tags" 2>/dev/null)" || body=""
+  case "$body" in
+    *'"models"'*) return 0 ;;
+    *) echo "refusing cc-local: nothing that looks like Ollama answers at $url/api/tags; start Ollama on this machine first (ollama serve), then try again" >&2; return 1 ;;
+  esac
+}
+# Claude Code insists on an auth token even for a local server. Ollama ignores the value, so it is a PLACEHOLDER, not a secret. It lives in its own
+# folder, outside the private config folder the secret guard watches (Jonathan, 15 Dec 2026: "yes" to the separate folder), and is read at window
+# time, so it is not typed into the command.
+cc_local_token_file() { printf '%s' "${AFA_CC_LOCAL_TOKEN_FILE:-$HOME/.config/cc-local/placeholder-token}"; }
+# The command prefix for the window: env -u clears any real Anthropic key so nothing is sent to Anthropic; NONESSENTIAL_TRAFFIC=1 stops its
+# background calls; every model slot is the one local model so a subagent never asks for a Claude name Ollama does not have.
+cc_local_env() {  # <ollama tag>
+  local m="$1"
+  printf 'env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL=%q ANTHROPIC_AUTH_TOKEN="$(cat %q)" ' "$(cc_local_url)" "$(cc_local_token_file)"
+  printf 'ANTHROPIC_DEFAULT_OPUS_MODEL=%q ANTHROPIC_DEFAULT_SONNET_MODEL=%q ANTHROPIC_DEFAULT_HAIKU_MODEL=%q ANTHROPIC_SMALL_FAST_MODEL=%q ' "$m" "$m" "$m" "$m"
+  printf 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 '
+}
+# Makes the placeholder file when it is missing (a real start only; a dry run only says so).
+cc_local_ensure_token() {
+  local f; f="$(cc_local_token_file)"
+  [ -s "$f" ] && return 0
+  if [ "$dry" = 1 ]; then echo "# would create the placeholder token file $f (Ollama ignores its value)"; return 0; fi
+  mkdir -p "$(dirname "$f")" && printf 'ollama\n' >"$f" && chmod 600 "$f" || { echo "cannot write the placeholder token file $f" >&2; return 1; }
 }
 
 is_claude_model() {
@@ -2338,6 +2399,7 @@ if [ "$mode" = model ]; then
   row="$(index_row "$name")"
   [ -n "$row" ] || { echo "no lane named $name in $INDEX" >&2; exit 1; }
   IFS="$TAB" read -r d n dir m b p rep id st eff conn rk ent pm ad <<<"$row"
+  [ "$b" != cc-local ] || { echo "$name is a cc-local lane: it runs a local Ollama model and no Claude name exists there. Start a new lane on another engine to change it" >&2; exit 1; }
   site_tier_ok "$newm" "${p:-}" || exit 1
   mail_tier_ok "$newm" "$name" "${p:-}" || exit 1
   high_tier_ok "$newm" "$name" "${p:-}" "${ent:-}" || exit 1
@@ -3352,6 +3414,7 @@ if [ "$mode" = resume ]; then
     echo "$name is a headless lane (out.log beside its report); there is no interactive session to resume. Read $(dirname "$rep")/out.log" >&2; exit 1
   fi
   [ "$b" = console ] && console=1
+  [ "$b" = cc-local ] && cc_local=1
   site_tier_ok "$m" "${p:-}" || exit 1
   mail_tier_ok "$m" "$name" "${p:-}" || exit 1
   high_tier_ok "$m" "$name" "${p:-}" "${ent:-}" || exit 1
@@ -3365,9 +3428,10 @@ if [ "$mode" = resume ]; then
   if [ "$dry" = 0 ] && is_high_model "$m" && [ -n "$allow_high_reason" ] && { [ -z "${ent:-}" ] || [ "${ent:-}" = - ]; }; then
     index_set "$name" 13 "$(one_line "$allow_high_reason")"
   fi
-  eff="$(lane_effort "$m" "${eff:-}")"
+  eff="$(lane_effort "$m" "${eff:-}")"; [ "$cc_local" != 1 ] || eff=""   # a local model takes no effort setting
   # Reuse the recorded connectors choice; a row from before the column was started with them on.
   if [ "$connectors_opt" = 1 ] || [ "${conn:--}" != off ]; then conn=on; else conn=off; fi
+  [ "$cc_local" != 1 ] || conn=off   # no claude.ai account behind a local server
   rk="${recycle_at_opt:-$(lane_recycle_k "${rk:-}" "${p:-}" "$dir" "${conn:--}")}"
   if [ "$conn" != on ] && [ "$rk" -gt 150 ]; then echo "--recycle-at above 150K is only for lanes with the connectors on ($name has them off), got: $rk" >&2; exit 1; fi
   pm="${project_mcp_opt:-${pm:--}}"
@@ -3383,6 +3447,11 @@ if [ "$mode" = resume ]; then
   adf="$(ad_flags "${ad:--}")$(shared_read_flags "$dir" "${ad:--}")"
   flags="$(claude_lane_flags "$eff" "$conn" "$name" "$rk" "$dir" "$pm" "$(deny_rules "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" write)" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" "${p:-}" 1)"
   uenv="$(lane_env_prefix "$name" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")")"
+  if [ "$cc_local" = 1 ]; then
+    cc_local_check_server || exit 1
+    cc_local_ensure_token || exit 1
+    uenv="${uenv}$(cc_local_env "$m")"   # a resumed cc-local lane gets the same Ollama environment, never the Anthropic account
+  fi
   if [ "$console" = 1 ]; then
     cmd="${uenv}$HOME/.claude/scripts/console_worker.sh --inner $(printf %q "$dir") --resume $(printf %q "$id") --model $(printf %q "$m") $adf$flags"
   else
@@ -3398,7 +3467,7 @@ if [ "$mode" = resume ]; then
   lock_lane_worktree "$dir" "$name"
   pane_ready_for_start "$SESSION:$name" || exit 1
   t send-keys -t "$SESSION:$name" "$cmd" Enter
-  echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$console" = 1 ] && echo console || echo subscription))"
+  echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$cc_local" = 1 ] && echo cc-local || { [ "$console" = 1 ] && echo console || echo subscription; }))"
   exit 0
 fi
 
@@ -3409,7 +3478,7 @@ fi
 # guard stands aside (the external-engine guard is the one that fails closed). Only a start is checked; resume, recycle, send and the rest are other modes.
 agy_default_ok() {  # <name> <dir> <model> <prompt-file>
   local name="$1" d="$2" model="$3" pf="${4:-}" home_repos
-  [ "$engine" = claude ] || return 0
+  [ "$engine" = claude ] && [ "$cc_local" != 1 ] || return 0   # cc-local spends no Claude quota
   [ -r "$HOME/repos/hub/client-senders.tsv" ] && [ -f "$HOME/repos/hub/client-senders.tsv" ] \
     && [ -r "$HOME/repos/hub/client-repos.txt" ] && [ -f "$HOME/repos/hub/client-repos.txt" ] || return 0
   home_repos="$(canonical_dir "$HOME/repos" 2>/dev/null || true)"
@@ -3504,6 +3573,7 @@ agy_worktree_ok() {  # <name> <dir>
 
 [ $# -eq 4 ] || { usage >&2; exit 1; }
 name="$1"; dir="$2"; model="$3"; prompt="$4"
+[ "$cc_local" != 1 ] || model="$(cc_local_model "$model")"   # an Ollama tag from here on (qwen3.5:9b for a Claude name)
 
 [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "name must be letters, digits, . _ - only: $name" >&2; exit 1; }
 [ -d "$dir" ] || { echo "no such folder: $dir" >&2; exit 1; }
@@ -3523,6 +3593,10 @@ if [ -n "$clean_room" ]; then
   no_ai_clean_room "$clean_room" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${wall_read_dirs[@]+"${wall_read_dirs[@]}"} || exit 1
 else
   no_ai_wall_guard "$dir" "$prompt" ${add_dirs_opt[@]+"${add_dirs_opt[@]}"} ${wall_read_dirs[@]+"${wall_read_dirs[@]}"} || exit 1
+fi
+if [ "$cc_local" = 1 ] && { [ "$console" = 1 ] || [ "$headless" = 1 ]; }; then
+  echo "--console and --headless do not apply to --engine cc-local: it is the interactive Claude window on the local Ollama, with no Anthropic account" >&2
+  exit 1
 fi
 if [ "$engine" != claude ] && [ "$console" = 1 ]; then
   echo "--console applies only to the Claude engine" >&2
@@ -3671,9 +3745,11 @@ eff="-"; flags=""; conn="-"; rk=""
 lane_msg="Your task is in $lprompt. Read that whole file now and follow it. report.md line 1 changes only when the hub must act (done, blocked, a step for Jonathan); routine status goes to status.md in the same folder, or a line starting HOURLY or STATUS. $LANE_STANDING_RULE"
 if [ "$engine" = claude ]; then
   conn="$(lane_connectors "$name" "$prompt")"
+  [ "$cc_local" != 1 ] || conn=off   # no claude.ai account behind a local server: no connectors
   # A restart keeps the lane's last recycle line unless --recycle-at is given (28 Oct 2026: a restart reset 120K to 100K and the lane recycled two minutes later).
   rk="${recycle_at_opt:-$(lane_recycle_k "$prev_rk" "$prompt" "$dir" "$conn")}"
-  eff="$(lane_effort "$model")"; flags="$(claude_lane_flags "$eff" "$conn" "$name" "$rk" "$dir" "$pm_start" "$(deny_rules "$hand" write)" "$hand" "$prompt" 0)"; eff="${eff:--}"
+  eff="$(lane_effort "$model")"; [ "$cc_local" != 1 ] || eff=""   # a local model takes no effort setting
+  flags="$(claude_lane_flags "$eff" "$conn" "$name" "$rk" "$dir" "$pm_start" "$(deny_rules "$hand" write)" "$hand" "$prompt" 0)"; eff="${eff:--}"
 fi
 if [ "$engine" != claude ]; then
   out="$hand/out.log"
@@ -3826,7 +3902,13 @@ elif [ "$console" = 1 ]; then
   cmd="$(lane_env_prefix "$name" "$hand")$HOME/.claude/scripts/console_worker.sh --inner $(printf %q "$dir") --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 else
   # --add-dir: same 28 Oct 2026 reason as on --resume (hand-off folder is outside the cwd).
-  cmd="$(lane_env_prefix "$name" "$hand")claude --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
+  cc_env=""
+  if [ "$cc_local" = 1 ]; then
+    cc_local_check_server || exit 1
+    cc_local_ensure_token || exit 1
+    cc_env="$(cc_local_env "$model")"
+  fi
+  cmd="$(lane_env_prefix "$name" "$hand")${cc_env}claude --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 fi
 pane_ready_for_start "$target" || exit 1
 t send-keys -t "$target" "$cmd" Enter
@@ -3893,7 +3975,8 @@ if [ "$dry" = 0 ]; then
     sid="$(proven_session "$name" "$start_epoch")"
     [ -n "$sid" ] && break; sleep 1
   done
-  if [ "$engine" != claude ]; then lane_billing="$engine"
+  if [ "$cc_local" = 1 ]; then lane_billing=cc-local
+  elif [ "$engine" != claude ]; then lane_billing="$engine"
   elif [ "$console" = 1 ]; then lane_billing=console
   else lane_billing=subscription; fi
   lane_ent=-; [ "$engine" != claude ] || lane_ent="$(high_ent "$model" "$prompt")"
@@ -3918,6 +4001,7 @@ if [ -n "$ask_id" ]; then
 fi
 
 echo "lane:   $name  ($model, effort $eff, connectors $conn, $dir)"
+[ "$cc_local" != 1 ] || echo "cc-local: Claude Code on $(cc_local_url), model $model (billing word cc-local; no Anthropic quota used)"
 echo "prompt: $hprompt"
 echo "report: $report"
 if [ "$headless" = 1 ] || [ "$engine" != claude ]; then echo "log:    $hand/out.log"; fi

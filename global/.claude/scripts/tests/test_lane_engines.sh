@@ -604,7 +604,7 @@ assert_exit 1 "$LAST_STATUS" 'opencode: a missing client list fails closed'
 mv "$TMP/client-repos.txt" "$HOME_TEST/repos/hub/client-repos.txt"
 run_lane --dry-run --engine bogus oc-bad "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'an unknown engine is refused'
-assert_contains "$LAST_OUTPUT" 'opencode, or local' 'the unknown-engine message lists opencode and local'
+assert_contains "$LAST_OUTPUT" 'opencode, local, or cc-local' 'the unknown-engine message lists opencode, local and cc-local'
 run_lane --engine opencode --console oc-console "$REPO" sonnet "$PROMPT"
 assert_exit 1 "$LAST_STATUS" 'opencode: --console is refused'
 run_lane --send oc-lane 'echo should-not-be-sent'
