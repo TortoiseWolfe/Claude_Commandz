@@ -2530,7 +2530,7 @@ class TidyCacheTests(unittest.TestCase):
             self.assertEqual([p.name for p in self.d.iterdir() if ".tmp." in p.name], [])
 
 
-class GreenPRsSectionTests(unittest.TestCase):
+class TestGreenPRsSection(unittest.TestCase):
     """Tests for the green_prs_section function: uses fake gh and merge_gate.py output."""
 
     def setUp(self):
