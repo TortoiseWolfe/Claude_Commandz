@@ -3616,6 +3616,10 @@ else
     tools_sec="$(timeout 20 python3 -I "$SCRIPT_DIR/tools_catalog.py" match "$lprompt" 2>/dev/null)" || tools_sec=""
     [ -z "$tools_sec" ] || printf '\n%s\n' "$tools_sec" >>"$lprompt" 2>/dev/null || true
   fi
+  # Once only: the standing goal, named in one line (16 Dec 2026, Jonathan's goal: keep all five lane slots working). Never a reason for a lane not to start.
+  if ! grep -qxF -- '## Standing goal' "$lprompt" 2>/dev/null; then
+    printf '\n## Standing goal\nJonathan'"'"'s standing goal for the fleet (keep all five lane slots working, ready work in board order) is in ~/.claude/projects/-home-TurtleWolfe-repos/memory/project_standing_goal_five_lanes.md. Read it only if your job starts, fills or reports on lanes.\n' >>"$lprompt" 2>/dev/null || true
+  fi
   # Once only: a restarted lane's prompt already in the hand-off folder keeps its one header.
   if [ "$engine" = agy ] && ! head -n1 -- "$lprompt" | grep -q '^You can edit files but cannot run commands'; then
     { printf 'You can edit files but cannot run commands. Make the change, then write %s/report.md: files changed, what each change does, and the exact commands the hub must run to test and commit. Open only files in this checkout and in %s: any other read is refused and ends the run, so leave the live copies a task names under ~/.claude alone.\n\n' "$hand" "$hand"

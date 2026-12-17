@@ -62,6 +62,17 @@ grep -q "grep -qF -- '$HEAD' \"\$lprompt\"" "$SCRIPT" || fail "the real append c
 grep -q 'timeout 20 python3 -I "$SCRIPT_DIR/tools_catalog.py" match "$lprompt"' "$SCRIPT" || fail "the matcher runs under timeout 20"; ok
 grep -q 'tools_sec=""' "$SCRIPT" || fail "a matcher failure is ignored"; ok
 
+# 3b. The standing goal is named once in the lane's prompt.md (a second start and a restart add no second heading); a dry run and the source prompt get none.
+SG='## Standing goal'
+hasnt "$(cat -- "$P")" "$SG" "the source prompt is not edited by the standing goal line"
+D="$LANES/$DAY-tools-c"
+[ "$(grep -c "^$SG\$" "$D/prompt.md")" = 1 ] || fail "prompt.md holds the Standing goal heading once"; ok
+has "$(cat -- "$D/prompt.md")" "project_standing_goal_five_lanes.md" "the Standing goal section names the memory file"
+lane --restart tools-c "$WORK" sonnet "$P"
+[ "$(grep -c "^$SG\$" "$D/prompt.md")" -le 1 ] || fail "a restart adds no second Standing goal heading"; ok
+lane --dry-run tools-sg "$WORK" sonnet "$P"
+hasnt "$LAST_OUT" "$SG" "a dry run prints no Standing goal section"
+
 # 4. A repo with no graphify graph: a fresh start also puts a "## Graph" section in prompt.md, once; a dry run, a skipped repo and a repo with a graph get none.
 GH='## Graph'
 GREPO="$HOME_T/repos/widgets"; mkdir -p "$GREPO"; git -C "$GREPO" init -q
