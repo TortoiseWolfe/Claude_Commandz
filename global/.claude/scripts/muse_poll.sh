@@ -138,7 +138,7 @@ CLOSE_FLAG=$STATE/hub-inbox-autoclose-on
 CLOSE_LAST=$STATE/muse-poll-close-last.stamp
 if [[ -f "$CLOSE_FLAG" ]] && (($(age "$CLOSE_LAST") >= 86400 - 15)); then
   touch "$CLOSE_LAST"
-  timeout 300 python3 -I "$S/notes_ledger.py" expire --close --close-done >>"$LOG" 2>&1
+  timeout 300 python3 -I "$S/notes_ledger.py" expire --close --close-done ${HUB_JOB_EXPIRE_DAYS:+--job-days "$HUB_JOB_EXPIRE_DAYS"} >>"$LOG" 2>&1
   echo "$(ts) close: done" >>"$LOG"
 fi
 # Daily hub inbox archive (issue 29): move done blocks older than 7 days to monthly archive.

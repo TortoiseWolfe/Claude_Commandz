@@ -451,6 +451,59 @@ class Expire(Base):
         r = self.cli("expire", HUB_EXPIRE_DAYS="30")
         self.assertIn("no routine lines older than 30 days", r.stdout)
 
+    # Issue 19: --job-days N also expires any other open "Job:" line untouched for more than N days. Off by default.
+    JOBS = """- [ ] 2026-10-20 09:00 | Job: rebuild the index | plain job, 18 days old | e-0000010
+- [ ] 2026-10-20 09:00 | Job: keep this one [keep] | marked keep | e-0000011
+- [ ] 2026-10-20 09:00 | Job: wait for the quote | a price is named | e-0000012
+- [ ] 2026-10-20 09:00 | Job: ask about it | note below has a person's words | e-0000013
+  - 2026-10-21 Jonathan said hold this one
+- [ ] 2026-10-20 09:00 | Job: meet Sat 14 Nov | a dated event | e-0000014
+- [ ] 2026-11-05 09:00 | Job: fresh job, 2 days old | young | e-0000015
+- [ ] 2026-10-20 09:00 | Question: old question | not a Job line | e-0000016
+- [ ] 2026-10-20 09:00 | Job: touched lately | a note inside the window | e-0000017
+  - 2026-11-05 checked again
+"""
+
+    def test_job_days_is_off_unless_asked_for(self):
+        self.board.write_text(self.JOBS)
+        before = self.board.read_text()
+        r = self.cli("expire", "--close")
+        self.assertEqual(self.board.read_text(), before)
+        self.assertIn("closed 0 routine line(s)", r.stdout)
+
+    def test_job_days_dry_run_lists_the_old_job_lines_and_changes_nothing(self):
+        self.board.write_text(self.JOBS)
+        before = self.board.read_text()
+        r = self.cli("expire", "--job-days", "10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 routine line(s) older than 7 days would expire", r.stdout)
+        self.assertIn("1 x old Job line, oldest 2026-10-20", r.stdout)
+        self.assertEqual(self.board.read_text(), before)
+
+    def test_job_days_closes_only_the_plain_old_job_line_and_never_deletes(self):
+        self.board.write_text(self.JOBS)
+        self.cli("expire", "--job-days", "10", "--close")
+        lines = self.board.read_text().splitlines()
+        self.assertEqual(len(lines), len(self.JOBS.splitlines()))
+        self.assertTrue(lines[0].startswith("- [x] ") and lines[0].endswith("(expired 2026-11-07)"), lines[0])
+        for ln in lines[1:]:
+            self.assertNotIn("expired", ln)
+            self.assertFalse(ln.startswith("- [x] "), ln)
+
+    def test_job_days_takes_its_age_from_the_flag_or_the_env(self):
+        self.board.write_text(self.JOBS)
+        self.cli("expire", "--job-days", "30", "--close")
+        self.assertNotIn("expired", self.board.read_text())
+        self.cli("expire", "--close", HUB_JOB_EXPIRE_DAYS="10")
+        self.assertIn("(expired 2026-11-07)", self.board.read_text())
+
+    def test_a_job_line_the_ledger_already_calls_routine_is_counted_once(self):
+        self.board.write_text("- [ ] 2026-10-20 20:00 | Job: ScoutJob check-in 8:00 PM: 2 changed, 0 stalled | x | state.json\n")
+        r = self.cli("expire", "--job-days", "10")
+        self.assertIn("1 routine line(s) older than 7 days would expire", r.stdout)
+        self.assertIn("1 x ScoutJob check-in", r.stdout)
+        self.assertNotIn("old Job line", r.stdout)
+
     def test_a_routine_line_with_a_person_a_client_money_or_a_date_in_it_stays(self):
         head = "- [ ] 2026-10-20 08:00 | Job: ScoutJob check-in 8:00 AM: 1 changed, 0 stalled | move what read access allows | state.json\n"
         for words in ("Jonathan's order", "[MUSE>CC] note", "Gail asked", "Harmonic Egg", "co-op call", "invoice 12", "costs $40", "due: 2026-11-09",

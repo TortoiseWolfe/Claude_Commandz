@@ -8,7 +8,10 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
   notes_ledger.py order  [--match S] [--owner P] [--state S,S] [--include-stale] [--limit N]
                                                      ONE block per open item: state, the decision already made, the deadline, the evidence
   notes_ledger.py risk                               one escalation line per at-risk item (empty output = nothing at risk)
-  notes_ledger.py expire [--days 7] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
+  notes_ledger.py expire [--days 7] [--job-days N] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
+                                                     --job-days N (issue 19; env HUB_JOB_EXPIRE_DAYS; 0 = off, the default): any other open "Job:" line
+                                                     untouched for more than N days also expires, unless it is marked "[keep]" or carries the protected
+                                                     words below. The dry run is the page that lists what would close, counted as "old Job line".
                                                      routine machine lines (ScoutJob check-ins, new-job-mail lines, recovery and wake notes) with no
                                                      person's words, client, money or dated event in them, older than N days and not marked "[keep]".
                                                      A dry run counts them by kind; --close ticks them "[x]" and appends " (expired YYYY-MM-DD)".
@@ -456,6 +459,22 @@ def expirable(item, now, days):
     return routine_kind(item) is not None and age is not None and age > days
 
 
+OLD_JOB_LABEL = "old Job line"
+
+
+def old_job(item, now, job_days):
+    """Issue 19: any other open "Job:" line (nobody ever closes one) that nobody has touched for more than `job_days` days. Off when
+    job_days is 0. Held back by the same marks as a routine line: "[keep]" anywhere in its block, a person's words, a client, money or
+    a dated event, and a line the ledger already calls routine is not counted twice."""
+    if job_days <= 0 or not item.ok or not item.open or not item.text.startswith("Job:"):
+        return False
+    full = item.full_text()
+    if "[keep]" in full or PROTECT.search(full) or DATED_EVENT.search(full):
+        return False
+    age = age_days(item, now)
+    return age is not None and age > job_days and routine_kind(item) is None
+
+
 def lock_board(board_path):
     """Take hub-inbox.lock beside the board, the same lock the recorder and the archive take. -> the open file, or None when another
     writer still holds it after HUB_LOCK_WAIT seconds (default 60)."""
@@ -532,7 +551,7 @@ def cmd_expire(a):
             rewrite_board(p, pre, items, {hit[0]: " (closed %s: %s)" % (today, reason)})
             print("closed %s: %s" % (a.close_id, short(hit[0].text, 100)))
             return 0
-        hits = [i for i in items if expirable(i, now, a.days)]
+        hits = [i for i in items if expirable(i, now, a.days) or old_job(i, now, a.job_days)]
         done = done_hits(a, now, items, hits) if (a.close_done or a.show_done) else []
         if a.close_done and not a.close:
             marks = {i: " (closed %s: done, %s)" % (today, e["evidence"]) for i, e in done}
@@ -553,7 +572,7 @@ def cmd_expire(a):
         if hits:
             kinds = {}
             for i in hits:
-                k = kinds.setdefault(routine_kind(i), [0, i.created])
+                k = kinds.setdefault(routine_kind(i) or OLD_JOB_LABEL, [0, i.created])
                 k[0] += 1
                 k[1] = min(k[1], i.created)
             print("%d routine line(s) older than %d days would expire (dry run, nothing changed; close them with: expire --close):" % (len(hits), a.days))
@@ -661,6 +680,8 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--write")
     ap.add_argument("--days", type=int, default=int(os.environ.get("HUB_EXPIRE_DAYS", 7)), help="expire: age in days for a routine line (default 7)")
+    ap.add_argument("--job-days", type=int, default=int(os.environ.get("HUB_JOB_EXPIRE_DAYS", 0)),
+                    help="expire: also expire any other open \"Job:\" line untouched for more than this many days (0, the default, is off); [keep] and protected words still hold a line")
     ap.add_argument("--list-days", type=int, default=LIST_DAYS, help="expire: the dry run lists other open lines older than this (default 30)")
     ap.add_argument("--close", action="store_true", help="expire: tick the listed routine lines (the default is a dry run)")
     ap.add_argument("--close-done", action="store_true", help="expire: also tick the open lines the ledger calls DONE (checked facts only)")
