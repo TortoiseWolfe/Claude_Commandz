@@ -59,7 +59,7 @@ sed "s|^PS=.*|PS='$TMP/ps-good'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
 set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>/dev/null)"; LAST_RC=$?; set -e
 [ "$LAST_RC" = 0 ] && [ "$LAST_OUT" = "CLIPBOARD OK from the pipe" ] || fail "standard input text: rc $LAST_RC, $LAST_OUT"; ok
 
-# what the caller is told (job 306): a matched read-back is not proof he can paste. The note is on standard error (standard output is unchanged), is one line,
+# what the caller is told: a matched read-back is not proof he can paste. The note is on standard error (standard output is unchanged), is one line,
 # says the step goes in its own fenced block, and says no clipboard claim until he confirms a test paste worked.
 run "$TMP/ps-good" "some text"
 [ "$LAST_RC" = 0 ] || fail "the note case exits 0"; ok

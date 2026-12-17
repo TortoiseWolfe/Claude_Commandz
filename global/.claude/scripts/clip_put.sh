@@ -4,7 +4,7 @@
 #   clip_put.sh "step text"        prints  CLIPBOARD OK <first 40 characters>  and exits 0
 #   printf %s "text" | clip_put.sh  the same, with the text on standard input (no argument)
 #
-# What a caller may say (job 306): the step always goes in its own fenced block in the message. A matched read-back is a fact about this machine's clipboard,
+# What a caller may say: the step always goes in its own fenced block in the message. A matched read-back is a fact about this machine's clipboard,
 # not proof that Jonathan can paste it, so do not write "on his clipboard" until he confirms a test paste worked. When the copy fails, say so in one line.
 # Both outcomes print one line on standard error that says this (standard output is unchanged: the OK line, or nothing).
 # Exits 1 for no text, 2 when the clipboard does not hold exactly the text afterwards, 3 when PowerShell cannot be reached.
