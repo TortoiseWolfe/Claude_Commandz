@@ -64,26 +64,59 @@ class Console(unittest.TestCase):
         self.assertEqual(run.calls[0][-1], "2026-12-07", "the script gets a date, never a flag")
         self.assertIn("-I", run.calls[0])
 
-    def test_a_refused_key_says_so_and_still_shows_the_lane_count(self):
-        out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=self.script, runner=Runner("", "HTTP Error 401 invalid x-api-key", 1))
-        self.assertEqual(out["text"], "worker key OK · spend: cost key refused (HTTP 401) · 2 lanes on it now")
-        self.assertIn("Spend (cost key): cost key refused (HTTP 401)", out["tip"])
+    def test_an_admin_key_that_gets_a_401_says_revoked_expired_or_another_org(self):
+        err = "HTTP 401: authentication_error\nkey: source=admin-key file admin=yes\n"
+        out = lc.load(NOW, {}, LANES, dict(CONSOLE), script=self.script, runner=Runner("", err, 1))
+        self.assertEqual(out["text"], "worker key OK · spend: Admin key refused (HTTP 401): revoked, expired or another org · 2 lanes on it now")
+        self.assertIn("Spend (Admin key): Admin key refused (HTTP 401)", out["tip"])
+        self.assertIn("Key used for spend: admin-key file; an Admin key: yes (never the value)", out["tip"])
         self.assertIn("Console worker key (the daily check): the last check passed", out["tip"])
-        self.assertNotIn("x-api-key", out["tip"], "nothing the script printed is kept")
+        self.assertNotIn("authentication_error", out["tip"], "nothing the script printed is kept but the code and two key words")
 
-    def test_a_403_is_the_cost_key_too_and_another_status_is_the_report(self):
-        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "HTTP 403: nope", 1))
-        self.assertEqual(out["text"], "worker key OK · spend: cost key refused (HTTP 403) · 0 lanes on it now")
-        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "HTTP 529: overloaded", 1))
+    def test_a_403_says_the_admin_key_lacks_permission_and_another_status_is_the_report(self):
+        err = "HTTP 403: permission_error\nkey: source=admin-key file admin=yes\n"
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", err, 1))
+        self.assertEqual(out["text"], "worker key OK · spend: Admin key lacks permission (HTTP 403) · 0 lanes on it now")
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "HTTP 529: overloaded_error", 1))
         self.assertEqual(out["text"], "worker key OK · spend: the cost report failed (HTTP 529) · 0 lanes on it now")
 
-    def test_no_cost_key_on_this_machine_says_so(self):
-        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "no cost key found: neither a file nor the env key", 2))
-        self.assertEqual(out["text"], "worker key OK · spend: no cost key on this machine · 0 lanes on it now")
+    def test_a_dead_old_key_says_it_no_longer_works_and_a_new_admin_key_is_needed(self):
+        err = ("needs an Admin key: no cost report request made (source=.env fallback admin=no check=401)\n"
+               "key: source=.env fallback admin=no check=401\n")
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", err, 2))
+        self.assertEqual(out["text"], "worker key OK · spend: the old key no longer works (HTTP 401): a new Admin key is needed · 0 lanes on it now")
+        self.assertNotIn("none saved", out["text"], "a key did exist, so the row does not say none was saved")
+        self.assertEqual((out["key_source"], out["key_admin"], out["key_check"]), (".env fallback", "no", "401"))
+        self.assertIn("Key used for spend: .env fallback; an Admin key: no; plain check HTTP 401 (never the value)", out["tip"])
 
-    def test_the_line_names_the_worker_key_even_when_its_check_failed_and_the_cost_key_refused(self):
-        out = lc.load(NOW, {}, [], {"ok": False, "status_word": "rejected", "as_of": NOW}, script=self.script, runner=Runner("", "HTTP 401: x", 1))
-        self.assertEqual(out["text"], "worker key REJECTED · spend: cost key refused (HTTP 401) · 0 lanes on it now")
+    def test_a_working_key_that_is_not_an_admin_key_says_the_saved_key_is_not_one(self):
+        err = "needs an Admin key: x\nkey: source=admin-key file admin=no check=200\n"
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", err, 2))
+        self.assertEqual(out["text"], "worker key OK · spend: needs an Admin key (the saved key is not one) · 0 lanes on it now")
+
+    def test_no_key_at_all_reads_the_same_way(self):
+        out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", "no cost key found: neither a file nor the env key", 2))
+        self.assertEqual(out["text"], "worker key OK · spend: needs an Admin key (none saved) · 0 lanes on it now")
+        self.assertEqual((out["key_source"], out["key_admin"]), ("none", "no"))
+
+    def test_the_spend_check_has_its_own_checked_at_apart_from_the_worker_probe(self):
+        cache = {}
+        out = lc.load(NOW, cache, [], dict(CONSOLE), script=self.script, runner=Runner("", "needs an Admin key\nkey: source=none admin=no", 2))
+        self.assertEqual(out["spend_checked_at"], NOW)
+        self.assertEqual(cache["console_spend"]["checked_at"], NOW)
+        self.assertEqual(out["as_of"], NOW - 60, "the probe's own age is untouched")
+        self.assertIn("Spend last checked: Fri 11 Dec, 12:00 PM ET", out["tip"])
+        # an hour later the cached answer is reused and its checked_at stays; a forced check moves it
+        run = Runner("", "needs an Admin key\nkey: source=none admin=no", 2)
+        again = lc.load(NOW + 600, cache, [], dict(CONSOLE), script=self.script, runner=run)
+        self.assertEqual((again["spend_checked_at"], len(run.calls)), (NOW, 0))
+        forced = lc.load(NOW + 600, cache, [], dict(CONSOLE), full=True, script=self.script, runner=run)
+        self.assertEqual((forced["spend_checked_at"], len(run.calls)), (NOW + 600, 1))
+
+    def test_the_line_names_the_worker_key_even_when_its_check_failed_and_the_admin_key_refused(self):
+        err = "HTTP 401: authentication_error\nkey: source=admin-key file admin=yes"
+        out = lc.load(NOW, {}, [], {"ok": False, "status_word": "rejected", "as_of": NOW}, script=self.script, runner=Runner("", err, 1))
+        self.assertEqual(out["text"], "worker key REJECTED · spend: Admin key refused (HTTP 401): revoked, expired or another org · 0 lanes on it now")
 
     def test_the_answer_is_cached_for_an_hour_and_a_failure_keeps_the_last_good_numbers(self):
         cache, run = {}, Runner(REPORT)
