@@ -6,8 +6,9 @@ wrong again and again (a minute or more behind, and once the word TIME left in p
 written again. A rule to read the clock does not hold, so this reads it.
 
 PreToolUse hook on mcp__claude_ai_Gmail__create_draft and update_draft. It reads `body` and `htmlBody` (tags removed, entities
-decoded), finds every sign-off of the form "NX-01 hub, <text> Eastern" or "NCC-74656 hub, <text> Eastern", and refuses when the
-text is not a 12-hour time, or when the time is ahead of the New York clock or more than one minute behind it. The message says
+decoded), finds the sign-offs of the form "NX-01 hub, <text> Eastern" or "NCC-74656 hub, <text> Eastern", reads only the LAST one
+(the real signature: a note that quotes an earlier note, or an update that re-saves the old body, carries older stamps higher up),
+and refuses when the text holds no 12-hour time ("Thu 17 Dec 10:35 PM" is fine), or when the time is ahead of the New York clock or more than one minute behind it. The message says
 the correct time. A draft with no such sign-off is not touched ("NX-01 hub, please look" is prose: the word Eastern must follow).
 
 Exit 2 with the reason on stderr refuses; exit 0 allows. This is a slip guard, not a security boundary, so a payload it cannot
@@ -65,7 +66,7 @@ def check(payload, now=None):
     args = payload.get("tool_input")
     if not isinstance(args, dict):
         return None
-    sign_offs = [m for m in (SIGNOFF_RE.finditer(text_of(args)))]
+    sign_offs = list(SIGNOFF_RE.finditer(text_of(args)))[-1:]  # only the last one is the real signature
     if not sign_offs:
         return None
     if now is None:
@@ -75,7 +76,7 @@ def check(payload, now=None):
     here = now.hour * 60 + now.minute if now else None
     for m in sign_offs:
         typed = m.group(2).strip()
-        t = TIME_RE.fullmatch(typed)
+        t = TIME_RE.search(typed)
         if not t:
             return "the sign-off \"%s hub, %s Eastern\" has no time in it; %s. %s" % (m.group(1), typed, right, how)
         if here is None:

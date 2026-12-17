@@ -42,7 +42,7 @@ class Check(unittest.TestCase):
         self.assertIn("10:35 PM", reason)
         self.assertIn("10:33 PM", reason)
 
-    def test_the_four_wrong_stamps_from_7_november_are_refused(self):
+    def test_the_wrong_stamps_from_7_november_are_refused(self):
         # (stamp, real clock): the drafts that had to be written again
         for stamp, real in (("9:22 PM", (21, 17)), ("10:06 PM", (22, 5)), ("10:36 PM", (22, 35))):
             with self.subTest(stamp=stamp):
@@ -80,9 +80,17 @@ class Check(unittest.TestCase):
         html_ok = "<p>NX-01 hub, <b>10:35 PM</b> Eastern</p>"
         self.assertIsNone(dtg.check(call(htmlBody=html_ok), now=NOW))
 
-    def test_every_signoff_in_the_body_is_checked(self):
-        body = signed("10:35 PM") + "\nearlier note\n" + signed("8:00 PM")
-        self.assertTrue(dtg.check(call(body=body), now=NOW))
+    def test_only_the_last_signoff_is_checked(self):
+        old_then_new = signed("8:00 PM") + "\nnew note\n" + signed("10:35 PM")
+        self.assertIsNone(dtg.check(call(body=old_then_new), now=NOW))
+        self.assertIsNone(dtg.check(call(tool=UPDATE, body=old_then_new), now=NOW))
+        new_then_old = signed("10:35 PM") + "\nlast\n" + signed("8:00 PM")
+        self.assertIn("behind", dtg.check(call(body=new_then_old), now=NOW))
+
+    def test_a_signoff_with_a_date_in_it_is_read_for_its_time(self):
+        self.assertIsNone(dtg.check(call(body=signed("Thu 17 Dec 10:35 PM")), now=NOW))
+        self.assertIn("behind", dtg.check(call(body=signed("Thu 17 Dec 9:00 PM")), now=NOW))
+        self.assertIn("no time", dtg.check(call(body=signed("Thu 17 Dec")), now=NOW))
 
     def test_update_draft_is_checked_like_create_draft(self):
         self.assertTrue(dtg.check(call(tool=UPDATE, body=signed("9:00 PM")), now=NOW))
