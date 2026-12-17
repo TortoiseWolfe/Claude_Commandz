@@ -7,7 +7,7 @@
 #   openclaw_status_refresh.sh            build and deliver (what the scheduled task and lane_watch.sh call)
 #   openclaw_status_refresh.sh --build    build only, print the digest path
 #
-# On any machine other than NX-01 only the keeper steps run (bridge probe, lane recycle, inbox archive, hub digest); see "One machine switch".
+# On any machine other than NX-01 only the keeper steps run (bridge probe, lane recycle, inbox archive, runner watch, hub digest); see "One machine switch".
 #
 # Scheduling: this distro has no systemd (PID 1 is init), so the 15-minute timer is a Windows Task
 # Scheduler task, like \AFA\MuseNotesPoll: \AFA\OpenClawStatus runs
@@ -63,6 +63,13 @@ machine=$(cat "$HOME/.config/afa/machine" 2>/dev/null || echo unknown)
 if [ "$machine" != NX-01 ]; then
   # Merged fixes reach this machine unasked, the way NX-01 gets them from its own folder (tower_claude_refresh.sh runs at most hourly).
   timeout 600 "$here/tower_claude_refresh.sh" >/dev/null 2>&1 9>&- || echo "openclaw_status_refresh: tower refresh reports a problem (see ~/.claude/state/tower-refresh.log)" >&2
+  # This machine's own CI runners, named for it in he_runner_watch.sh: a WSL restart or sleep takes them down and nothing else brings them
+  # back (15 Dec 2026: this branch exited before the watch, and both tower runners sat offline until started by hand). The watch starts a
+  # runner only for a repo whose RUNNER_LABEL says workstation and only when that runner's folder exists here. With no machine file the
+  # machine is unknown, and doing less is the safe mistake.
+  if [ "$machine" != unknown ]; then
+    timeout 120 "$here/he_runner_watch.sh" >/dev/null 2>&1 9>&- || echo "openclaw_status_refresh: he runner watch reports a problem (see ~/.claude/state/he-runner/)" >&2
+  fi
   build_digest
   build_lane_board
   exit 0
