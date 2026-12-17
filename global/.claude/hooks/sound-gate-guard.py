@@ -298,6 +298,9 @@ def without_message_heredocs(command):
         if not m:
             break
         before = "".join(out) + command[pos:m.start()]
+        # the RAW text before the substitution has no newline, heredoc, substitution or backtick: blanking the quoted strings first would hide a
+        # heredoc start and its newline that sit inside a string whose quote spans lines ("$(tee <<'A' <newline> x"), which bash runs (third blind review)
+        raw_unsafe = bool(re.search(r"[\n`]|<<|\$\(", before))
         seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
         line = seen[seen.rfind("\n") + 1:]
         body_start = m.end()
@@ -322,12 +325,12 @@ def without_message_heredocs(command):
         # flags: no variable assignment (the commit editor variable set to a quoted shell), no edit flag (the editor would open), nothing on an earlier line
         # (a shell function named git defined above), no separator, group or brace. A runner test run after the quoted strings are blanked is not enough,
         # because a variable's quoted value or an earlier line can hold the runner (security review of this branch).
-        if (not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
+        if (raw_unsafe or not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
                 or "'" in seen or '"' in seen or "\\" in seen or RUNNER.search(seen)
                 or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen)):
-            out.append(command[pos:m.end()])
-            pos = m.end()
-            continue
+            # A refused substitution: the command stays whole. Going on from the end of its first line would resume inside a body bash may not
+            # treat as a body, and a later substitution there could be cut while the lines around it run (third blind review).
+            return command
         out.append(command[pos:m.start()] + '"Q"')
         pos = close.end()
     out.append(command[pos:])

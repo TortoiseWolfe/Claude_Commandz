@@ -329,7 +329,13 @@ class Merges(Base):
                 # the opening quote sits inside a string, or is escaped, or a runner comes first
                 "echo 'x -m \"$(cat <<'EOF'\nnote\nEOF\n)\" gh pr merge 7 -R %s" % STAGE,
                 "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
-                "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE):
+                "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE,
+                # third blind review: an earlier substitution whose quote swallows the heredoc start and newline (so blanking hid them), then a second
+                # message substitution whose fake body is cut. Bash runs the merge line after the first end marker, with tee and with cat
+                "git commit -m \"$(tee <<'A'\nx\" -m \"$(cat <<'B'\nA\ngh pr merge 7 -R %s\ncat <<'B'\nB\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'A'\nx\" -m \"$(cat <<'B'\nA\ngh pr merge 7 -R %s\ncat <<'B'\nB\n)\"" % STAGE,
+                # a refused message heredoc is not skipped over: the scan never resumes inside its body
+                "git commit -m \"$(cat <<'A'\nnote\nA\ngh pr merge 7 -R %s\nA2\n)\" -m \"$(cat <<'B'\nz\nB\n)\"" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
