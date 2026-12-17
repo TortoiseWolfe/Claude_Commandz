@@ -1,0 +1,40 @@
+﻿2026-12-17T13:11:13.0462442Z Current runner version: '2.338.2'
+2026-12-17T13:11:13.0487968Z ##[group]Runner Image Provisioner
+2026-12-17T13:11:13.0488899Z Hosted Compute Agent
+2026-12-17T13:11:13.0489531Z Version: 20261111.635
+2026-12-17T13:11:13.0490168Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-17T13:11:13.0490884Z Build Date: 2026-11-11T01:49:01Z
+2026-12-17T13:11:13.0491613Z Worker ID: {24947f05-77e1-4f2d-b535-2f4327c67345}
+2026-12-17T13:11:13.0492400Z Region: centralus
+2026-12-17T13:11:13.0492982Z Cloud: Azure
+2026-12-17T13:11:13.0493514Z ##[endgroup]
+2026-12-17T13:11:13.0495145Z ##[group]Operating System
+2026-12-17T13:11:13.0495962Z Ubuntu
+2026-12-17T13:11:13.0496897Z 26.04.1
+2026-12-17T13:11:13.0497563Z LTS
+2026-12-17T13:11:13.0498297Z ##[endgroup]
+2026-12-17T13:11:13.0499041Z ##[group]Runner Image
+2026-12-17T13:11:13.0500045Z Image: ubuntu-26.04
+2026-12-17T13:11:13.0500856Z Version: 20261129.15.1
+2026-12-17T13:11:13.0502642Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261129.15/images/ubuntu/Ubuntu2604-Readme.md
+2026-12-17T13:11:13.0504759Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261129.15
+2026-12-17T13:11:13.0506396Z ##[endgroup]
+2026-12-17T13:11:13.0508219Z ##[group]GITHUB_TOKEN Permissions
+2026-12-17T13:11:13.0511369Z Contents: read
+2026-12-17T13:11:13.0512212Z Metadata: read
+2026-12-17T13:11:13.0512974Z ##[endgroup]
+2026-12-17T13:11:13.0516126Z Secret source: Actions
+2026-12-17T13:11:13.0517568Z Cache mode: write
+2026-12-17T13:11:13.0518842Z Prepare workflow directory
+2026-12-17T13:11:13.0850379Z Prepare all required actions
+2026-12-17T13:11:13.0945867Z Complete job name: pytest
+2026-12-17T13:11:13.2106216Z ##[group]Run echo "pytest suite: $SUITE_RESULT; pytest leak: $LEAK_RESULT"
+2026-12-17T13:11:13.2107516Z [36;1mecho "pytest suite: $SUITE_RESULT; pytest leak: $LEAK_RESULT"[0m
+2026-12-17T13:11:13.2109024Z [36;1mif [ "$SUITE_RESULT" != "success" ] || [ "$LEAK_RESULT" != "success" ]; then echo "::error::pytest suite ended as $SUITE_RESULT and pytest leak as $LEAK_RESULT; both must be success"; exit 1; fi[0m
+2026-12-17T13:11:13.2382753Z shell: /usr/bin/bash -e {0}
+2026-12-17T13:11:13.2384004Z env:
+2026-12-17T13:11:13.2384703Z   SUITE_RESULT: success
+2026-12-17T13:11:13.2385619Z   LEAK_RESULT: success
+2026-12-17T13:11:13.2386373Z ##[endgroup]
+2026-12-17T13:11:13.2610651Z pytest suite: success; pytest leak: success
+2026-12-17T13:11:13.2819735Z Cleaning up orphan processes
