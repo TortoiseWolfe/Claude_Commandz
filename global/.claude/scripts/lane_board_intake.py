@@ -1066,6 +1066,14 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
 
 
+def _deck_left_out_why(cards):
+    """Why the Deck tile counts more cards than the In list holds: cards a lane is working, and cards already in Completed."""
+    done = sum(1 for c in cards if "complet" in str(c.get("stack", "")).lower())
+    held = sum(1 for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower())
+    bits = [b for b in ("%d a lane is already working" % held if held else "", "%d already in Completed" % done if done else "") if b]
+    return ", ".join(bits) or "cards no lane can take"
+
+
 def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
     hist: the cache's snapshot dict. -> the model's intake block."""
@@ -1082,6 +1090,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             repo = src.get("repo", "")
             sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
                             "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),
+                            "in_list": len(mine), "left_out_why": "the session-prime roadmap and next-session issues, which are never lane work",
                             "url": "https://github.com/%s/issues" % repo if repo else "",
                             "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, flow_words(flows.get(key)), "Click to open the issue list on GitHub"])})
         elif kind == "deck":
@@ -1093,6 +1102,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             top_board = max(boards, key=lambda b: (boards[b], -(b or 0))) if boards else None
             sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
                             "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
+                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or []),
                             "flow": snapshot_flow(key, ["%s-%s" % (c.get("board"), c.get("id")) for c in cards] if cards else None, now_ts, hist),
                             "url": deck_board_url(deck, top_board),
                             "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
@@ -1108,6 +1118,13 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
         tickets.extend(mine)
     tickets.sort(key=sort_key)
     movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist, (out_in or {}).get("deck", ...))
+    week_parts = {p["key"]: p for p in movement["closed"]["week"]["parts"]}
+    for src in sources:                    # one source of truth for the Deck's week: the same count the Finished line shows
+        part = week_parts.get(src["key"])
+        if src.get("what") == "cards" and part and isinstance(part["n"], int) and part.get("exact"):
+            src["closed_week"] = part["n"]
+            if isinstance(src.get("flow"), dict):
+                src["flow"] = dict(src["flow"], closed=part["n"], net=src["flow"]["opened"] - part["n"])
     counts = {f: {"all": 0, "ready": 0} for f in FLAGS}
     for t in tickets:
         counts[t["flag"]]["all"] += 1

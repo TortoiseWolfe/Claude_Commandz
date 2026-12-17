@@ -620,6 +620,22 @@ test("18. the Harmonic Egg count sits in the intake beside the Deck count, and s
   assert(/STALE/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').textContent) && /stale/.test(old.doc.querySelector('#sources [data-key="s:harmonic-egg"]').getAttribute("aria-label")));
 });
 
+test("18c. a tile says what each of its numbers counts: the Completed column now, the week from the Activity feed, and what the In list left out", async () => {
+  const model = gaugeModel({}, {sources: [
+    {key: "harmonic-egg", name: "Harmonic Egg", count: 141, in_list: 140, left_out_why: "the session-prime roadmap and next-session issues, which are never lane work",
+     as_of: NOW - 600, age_limit_s: 10800, what: "open issues"},
+    {key: "deck", name: "Co-op Deck", count: 29, in_list: 8, left_out_why: "20 a lane is already working, 1 already in Completed", closed_week: 8, flow: null,
+     as_of: NOW - 600, age_limit_s: 10800, what: "cards"}]});
+  model.cards = [{id: 1, stack: "Next"}, {id: 2, stack: "Completed"}];
+  const p = await openPage([working("real-1")], {}, model);
+  const tile = k => p.doc.querySelector('#sources [data-key="s:' + k + '"]');
+  const deck = tile("deck");
+  assert(/1 in the Completed column now/.test(deck.textContent) && !/ 1 completed/.test(deck.textContent), deck.textContent);
+  assert.strictEqual(deck.querySelector(".fl").textContent, "week: 8 closed", "the Deck's week comes from the Activity feed, not 'no reading'");
+  assert(/29 cards/.test(deck.getAttribute("aria-label")) && /8 of these are in the In list; 21 left out: 20 a lane is already working/.test(deck.getAttribute("aria-label")), deck.getAttribute("aria-label"));
+  assert(/140 of these are in the In list; 1 left out: the session-prime roadmap/.test(tile("harmonic-egg").textContent), tile("harmonic-egg").textContent);
+});
+
 test("18b. every backlog tile says its own week (closed, opened, net) and the Done tile says it counts lanes, not tickets", async () => {
   const src = (key, name, count, what, flow) => ({key, name, count, as_of: NOW - 600, age_limit_s: 10800, what, flow});
   const p = await openPage([working("real-1")], {}, gaugeModel({}, {sources: [

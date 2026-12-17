@@ -547,6 +547,25 @@ class Movement(unittest.TestCase):
         by = {s["key"]: s["n"] for s in m["by_source"]}
         self.assertEqual((by["harmonic-egg"], by["claude-commandz"], by["deck"], by["deadlines"]), (len(many), 0, 1, 1))
 
+    def test_a_tile_that_counts_more_than_the_in_list_says_how_many_it_left_out_and_why(self):
+        out = self.intake(issues=[issue(1), issue(2, title="session-prime: roadmap")],
+                          cards=[card(1), card(2, lanes=["a-lane"]), card(3, stack="Completed")])
+        by = {s["key"]: s for s in out["sources"]}
+        self.assertEqual((by["harmonic-egg"]["count"], by["harmonic-egg"]["in_list"]), (2, 1))
+        self.assertIn("session-prime", by["harmonic-egg"]["left_out_why"])
+        self.assertEqual((by["deck"]["count"], by["deck"]["in_list"]), (3, 1))
+        self.assertEqual(by["deck"]["left_out_why"], "1 a lane is already working, 1 already in Completed")
+        counts = {s["key"]: s["n"] for s in out["movement"]["by_source"]}
+        self.assertEqual((counts["harmonic-egg"], counts["deck"]), (by["harmonic-egg"]["in_list"], by["deck"]["in_list"]), "the In breakdown is the listed count")
+
+    def test_the_deck_tile_week_is_the_activity_feed_count_the_finished_line_shows(self):
+        feed = {"v": [{"at": NOW - 3600, "id": n, "board": 2, "title": "made-up card"} for n in range(8)]}
+        out = li.build_intake(NOW, rules(), {"harmonic-egg": ([], NOW - 60), "claude-commandz": ([], NOW - 60)}, [card(1)], [], [], hist={}, today={}, flows={},
+                              out_in={"deck": feed})
+        deck = next(s for s in out["sources"] if s["key"] == "deck")
+        week = {p["key"]: p["n"] for p in out["movement"]["closed"]["week"]["parts"]}
+        self.assertEqual((deck["closed_week"], week["deck"]), (8, 8), "no 'week: no reading' beside an 8-card week")
+
     def test_issues_closed_today_asks_github_since_eastern_midnight_once_an_hour(self):
         cache, run = {}, self.fake_one(4)
         self.assertEqual(li.closed_today_for("o/r", NOW, cache, runner=run), 4)
