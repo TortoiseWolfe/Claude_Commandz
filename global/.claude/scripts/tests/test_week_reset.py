@@ -64,7 +64,7 @@ class WeekReset(unittest.TestCase):
 
 # The fixed weekly reset is written down in one place. A second copy of the figure is how the copies drift apart (issue 20), so a script
 # that spells the reset out again (the (weekday 2, hour 16, minute 0) tuple) is caught here. Prose that only describes it is fine.
-COPY_OF_THE_RESET = re.compile(r"\(\s*2\s*,\s*16\s*,\s*0\s*\)")
+COPY_OF_THE_RESET = re.compile(r"\(\s*2\s*,\s*16\s*,\s*0\s*\)|weekday\(\)\s*-\s*2\s*\)\s*%\s*7")  # the tuple, or the "back to Wednesday" arithmetic (issue 20: route_log and learning_baseline had it)
 
 
 def scripts_that_copy_the_reset(folder):
@@ -88,7 +88,36 @@ class OneOwnerOfTheReset(unittest.TestCase):
             (Path(folder) / "copy_two.py").write_text("x = 1\nWHEN = ( 2,16 , 0 )\n")
             (Path(folder) / "prose.py").write_text('"""The reset is Wednesday 16:00 UTC."""\n')
             (Path(folder) / "fine.py").write_text("import week_reset\nRESET = week_reset.WEEK_RESET_UTC\n")
-            self.assertEqual(scripts_that_copy_the_reset(folder), ["copy_one.py:1", "copy_two.py:2"])
+            (Path(folder) / "copy_three.py").write_text("start = d - timedelta(days=(d.weekday() - 2) % 7)\n")
+            self.assertEqual(scripts_that_copy_the_reset(folder), ["copy_one.py:1", "copy_three.py:1", "copy_two.py:2"])
+
+
+class TheWindowUsersAgreeWithTheOwner(unittest.TestCase):
+    """route_log.window_start and learning_baseline.week_bounds read the week from week_reset.py: the same answer at every hour of a winter week, across a change of clocks and in summer."""
+    def test_route_log_and_learning_baseline_follow_week_reset(self):
+        import learning_baseline as lb
+        import route_log as rl
+        start = ts(2026, 10, 25, 0)  # a Sunday before the clocks go back on 1 Nov
+        for hour in range(0, 24 * 60, 5):
+            now = start + hour * 3600
+            s, r = wr.week_bounds(now)
+            self.assertEqual(rl.window_start(now), s.strftime("%Y-%m-%d"), hour)
+            self.assertEqual(lb.week_bounds(now), (s, r), hour)
+
+    def test_a_winter_week_opens_at_eleven(self):
+        import learning_baseline as lb
+        import route_log as rl
+        self.assertEqual(rl.window_start(ts(2026, 12, 9, 10, 59)), "2026-12-02")
+        self.assertEqual(rl.window_start(ts(2026, 12, 9, 11, 0)), "2026-12-09")
+        s, e = lb.week_bounds(ts(2026, 12, 9, 11, 0))
+        self.assertEqual((s.strftime("%a %Y-%m-%d %H:%M"), e.strftime("%a %Y-%m-%d %H:%M")), ("Wed 2026-12-09 11:00", "Wed 2026-12-16 11:00"))
+
+    def test_a_named_winter_week_is_that_wednesdays_own_week(self):
+        import learning_baseline as lb
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            rec = lb.observe(now_ts=ts(2026, 12, 20, 9), week="2026-12-09", db=str(Path(folder) / "none.db"), out=str(Path(folder) / "b.jsonl"), report="")
+        self.assertEqual((rec["week"], rec["end"]), ("2026-12-09", "2026-12-16"))
 
 
 if __name__ == "__main__":

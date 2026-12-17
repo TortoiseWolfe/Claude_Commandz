@@ -16,8 +16,6 @@ import re
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 LOG = os.environ.get("ROUTE_LOG") or os.path.expanduser("~/.claude/state/route-log.jsonl")
 TOKEN = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
@@ -68,13 +66,10 @@ def read(path=None):
 
 
 def window_start(ts):
-    """The Wednesday 12:00 ET that opened the subscription week containing `ts`."""
-    et = ZoneInfo("America/New_York")
-    d = datetime.fromtimestamp(ts, et)
-    start = (d - timedelta(days=(d.weekday() - 2) % 7)).replace(hour=12, minute=0, second=0, microsecond=0)
-    if start > d:
-        start -= timedelta(days=7)
-    return start.strftime("%Y-%m-%d")
+    """The date (Eastern) of the weekly reset that opened the subscription week containing `ts`. The reset itself (Wednesday 16:00 UTC: 12:00 PM Eastern in summer
+    time, 11:00 AM in winter) is owned by week_reset.py (issue 20)."""
+    import week_reset
+    return week_reset.week_bounds(ts)[0].strftime("%Y-%m-%d")
 
 
 def report(records, weeks=4):
