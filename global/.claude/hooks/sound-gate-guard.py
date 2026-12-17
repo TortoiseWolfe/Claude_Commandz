@@ -431,10 +431,22 @@ SUBST_END = re.compile(r"\n[ \t]*\)\"")
 # A word is a path or revision (no leading dash) or one flag from a short list that takes no value: `--output FILE`, `--format X`, `-O`, `--ext-diff` and the like are refused (second security review).
 _TAIL_FLAG = r"(?:-[1-5Aaus]|--(?:stat|oneline|cached|staged|short|porcelain|name-only|name-status|shortstat|all)?)(?![\w=-])"
 _TAIL_WORD = r"(?:" + _TAIL_FLAG + r"|[A-Za-z0-9_./:@~^][A-Za-z0-9_./:@~^-]*)"
-CUT_TAIL_OK = re.compile(r"(?:[ \t]*(?:&&|;)[ \t]*git[ \t]+(?:status|log|diff|show|add)(?:[ \t]+" + _TAIL_WORD + r")*)*[ \t]*\n?")
+# Job 304: the chain may end with an output trim, ` 2>&1` and one `| tail` or `| head` with a plain count (`-2`, `-n 3`), nothing after it: no second pipe, no file, no runner.
+_TAIL_TRIM = r"(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:tail|head)(?:[ \t]+-(?:n[ \t]*)?[0-9]+)?)?"
+CUT_TAIL_OK = re.compile(r"(?:[ \t]*(?:&&|;)[ \t]*git[ \t]+(?:status|log|diff|show|add)(?:[ \t]+" + _TAIL_WORD + r")*)*" + _TAIL_TRIM + r"[ \t]*\n?")
+# Job 304: one leading `cd <literal folder> &&` is stripped from the text the checks read (the cut output keeps it). The folder is one literal word, not an option, not quoted.
+LEADING_CD = re.compile(r"[ \t]*cd[ \t]+(?!-)" + LITERAL_PATH.pattern + r"(?<=[^ \t])[ \t]*&&[ \t]*")
 
 
 def without_message_heredocs(command):
+    """A leading `cd <folder> &&` is set aside (Job 304) and put back on the result; the message cut itself is `_cut_message_heredocs`."""
+    m = LEADING_CD.match(command)
+    if not m or m.end() == len(command):
+        return _cut_message_heredocs(command)
+    return command[:m.end()] + _cut_message_heredocs(command[m.end():])
+
+
+def _cut_message_heredocs(command):
     """Cut a message written the usual way, git commit -m "$(cat <<'EOF' ... EOF )" or gh issue create --body "$(cat <<'EOF' ... EOF )": 16 Dec 2026, an issue body that
     only quoted the merge command in such a message was refused as a merge. Allowlist, fail closed: the substitution is cut (replaced by "Q") only when it is the
     value of a message flag (-m, --message, -b, --body, --title, --notes, --comment) of a git commit or tag or a gh issue, pr or release command (comment, create or edit),
