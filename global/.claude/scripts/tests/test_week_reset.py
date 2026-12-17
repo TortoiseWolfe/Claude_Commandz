@@ -1,6 +1,9 @@
 """week_reset.py: the weekly reset and the week's start, held equal to the dispatcher's own copy."""
 import datetime
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -118,6 +121,40 @@ class TheWindowUsersAgreeWithTheOwner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             rec = lb.observe(now_ts=ts(2026, 12, 20, 9), week="2026-12-09", db=str(Path(folder) / "none.db"), out=str(Path(folder) / "b.jsonl"), report="")
         self.assertEqual((rec["week"], rec["end"]), ("2026-12-09", "2026-12-16"))
+
+    def test_the_finished_week_is_stepped_back_in_real_time_across_both_changes_of_clocks(self):
+        import learning_baseline as lb
+        for first in (ts(2026, 10, 28, 0), ts(2027, 3, 10, 0)):  # a fortnight around 1 Nov 2026 and around 14 Mar 2027
+            for step in range(0, 14 * 24 * 4):
+                now = first + step * 900
+                start, end = lb.last_finished_week(now)
+                self.assertEqual(end.timestamp(), wr.week_bounds(now)[0].timestamp(), step)  # the finished week ends where this one starts
+                self.assertEqual(end.timestamp() - start.timestamp(), 7 * 86400, step)  # seven real days, never six or eight
+                self.assertEqual(start.astimezone(datetime.timezone.utc).strftime("%a %H:%M"), "Wed 16:00", step)
+
+    def test_the_week_finished_just_after_the_november_change_began_at_noon_eastern(self):
+        import learning_baseline as lb
+        start, end = lb.last_finished_week(ts(2026, 11, 5, 9))
+        self.assertEqual(start.timestamp(), datetime.datetime(2026, 10, 28, 16, tzinfo=datetime.timezone.utc).timestamp())
+        self.assertEqual(start.strftime("%a %Y-%m-%d %I:%M %p"), "Wed 2026-10-28 12:00 PM")
+        self.assertEqual(end.strftime("%a %Y-%m-%d %I:%M %p"), "Wed 2026-11-04 11:00 AM")
+
+
+class TheScriptsRunUnderIsolatedMode(unittest.TestCase):
+    """python3 -I leaves the script's own folder off the path, so each script has to add it before it imports week_reset."""
+    def test_route_log_and_learning_baseline_import_week_reset_from_a_copy_folder(self):
+        here = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "bin").mkdir()
+            for name in ("route_log.py", "learning_baseline.py", "week_reset.py"):
+                shutil.copy(here / name, Path(folder) / "bin" / name)
+            (Path(folder) / "route.jsonl").write_text("")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": folder, "ROUTE_LOG": str(Path(folder) / "route.jsonl"),
+                   "LEARNING_BASELINES": str(Path(folder) / "baselines.jsonl")}
+            for script, arg in (("route_log.py", "report"), ("learning_baseline.py", "show")):
+                r = subprocess.run([sys.executable, "-I", str(Path(folder) / "bin" / script), arg], capture_output=True, text=True, env=env, cwd=folder, timeout=60)
+                self.assertEqual(r.returncode, 0, (script, r.stderr[-400:]))
+                self.assertNotIn("ModuleNotFoundError", r.stderr)
 
 
 if __name__ == "__main__":

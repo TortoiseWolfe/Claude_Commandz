@@ -20,10 +20,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
-ET = ZoneInfo("America/New_York")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I does not add the script's folder
+import week_reset  # noqa: E402  the one owner of the weekly reset (issue 20)
+
 OUT = os.environ.get("LEARNING_BASELINES") or os.path.expanduser("~/.claude/state/learning/baselines.jsonl")
 DB = os.environ.get("LEDGER_DB") or os.path.expanduser("~/.local/share/ledger/ledger.db")
 REPORT = os.environ.get("MODEL_QUALITY_REPORT") or os.path.expanduser("~/repos/hub/scripts/model_quality_report.py")
@@ -33,13 +34,12 @@ BIG = 200_000
 def week_bounds(ts):
     """(start, end) datetimes of the subscription week containing epoch `ts`. The weekly reset (Wednesday 16:00 UTC: 12:00 PM Eastern in summer time,
     11:00 AM in winter) is owned by week_reset.py (issue 20)."""
-    import week_reset
     return week_reset.week_bounds(ts)
 
 
 def last_finished_week(now_ts):
     start, _ = week_bounds(now_ts)
-    return start - timedelta(days=7), start
+    return week_bounds(start.timestamp() - 1)  # the week that ended at this reset: stepped back in real time, not on the Eastern wall clock
 
 
 def _pct(sorted_vals, p):

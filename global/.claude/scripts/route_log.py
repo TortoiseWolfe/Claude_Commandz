@@ -17,6 +17,9 @@ import sys
 import time
 from collections import defaultdict
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I does not add the script's folder
+import week_reset  # noqa: E402  the one owner of the weekly reset (issue 20)
+
 LOG = os.environ.get("ROUTE_LOG") or os.path.expanduser("~/.claude/state/route-log.jsonl")
 TOKEN = re.compile(r"^[A-Za-z0-9._:\-]{1,64}$")
 CLASSES = ("public", "own", "client")
@@ -68,7 +71,6 @@ def read(path=None):
 def window_start(ts):
     """The date (Eastern) of the weekly reset that opened the subscription week containing `ts`. The reset itself (Wednesday 16:00 UTC: 12:00 PM Eastern in summer
     time, 11:00 AM in winter) is owned by week_reset.py (issue 20)."""
-    import week_reset
     return week_reset.week_bounds(ts)[0].strftime("%Y-%m-%d")
 
 

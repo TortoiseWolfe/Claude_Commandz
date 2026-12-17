@@ -19,7 +19,8 @@ cp ~/.claude/workflows/director.js global/.claude/workflows/
 cp -a ~/.claude/agents/. global/.claude/agents/
 cp -a ~/.claude/skills/agent-notes/. global/.claude/skills/agent-notes/
 cp ~/.claude/scripts/jev_precheck.py ~/.claude/scripts/openclaw_tray.py global/.claude/scripts/
-cp ~/.claude/scripts/class_resolver.py ~/.claude/scripts/route_log.py ~/.claude/scripts/learning_baseline.py global/.claude/scripts/
+cp ~/.claude/scripts/class_resolver.py global/.claude/scripts/
+# route_log.py and learning_baseline.py are authored here (they read the weekly reset from week_reset.py, issue 20); tests in tests/test_route_log.py, tests/test_learning_baseline.py and tests/test_week_reset.py. Edit the repo copy, then install: python3 -I global/.claude/scripts/install_scripts.py --only route_log.py learning_baseline.py week_reset.py. Never copy the live files over them.
 cp ~/.claude/scripts/panel_review.py ~/.claude/scripts/panel_gate.py ~/.claude/scripts/panel_scoreboard.py global/.claude/scripts/  # tests in tests/test_panel_review.py, tests/test_panel_gate.py and tests/test_panel_scoreboard.py
 cp ~/.claude/scripts/muse_poll.sh global/.claude/scripts/
 cp ~/.claude/scripts/peer_poll.sh ~/.claude/scripts/peer_poll.check.prompt ~/.claude/scripts/peer_poll.handle.prompt ~/.claude/scripts/peer_poll_record.sh global/.claude/scripts/   # the second tower's notes poller; authored here, tests in tests/test_peer_poll.sh. Edit the repo copy, then install: cp global/.claude/scripts/peer_poll.sh global/.claude/scripts/peer_poll.check.prompt global/.claude/scripts/peer_poll.handle.prompt global/.claude/scripts/peer_poll_record.sh ~/.claude/scripts/. ~/.config/afa/show-windows.tsv (private) holds the show windows
