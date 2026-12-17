@@ -83,6 +83,10 @@ timeout 20 python3 -I "$here/machine_heartbeat.py" write "$state/heartbeats/nx-0
 # or sleep took it down. A no-op otherwise. See he_runner_watch.sh.
 timeout 120 "$here/he_runner_watch.sh" >/dev/null 2>&1 9>&- || echo "openclaw_status_refresh: he runner watch reports a problem (see ~/.claude/state/he-runner/)" >&2
 
+# Daily docker network prune on NX-01 (harmonic-egg#686 follow-up): removes networks older than 24h so a future leak
+# cannot fill the address pools again. Runs at most once per 24h via a stamp file; logs counts before/after.
+timeout 60 "$here/docker_network_prune.sh" >/dev/null 2>&1 || echo "openclaw_status_refresh: docker network prune reports a problem (see ~/.claude/state/docker-network-prune.log)" >&2
+
 
 # Handled fleet-note drafts leave the owner's Drafts folder (26 Oct: the real drafts were buried under Hatch and tower notes). notes_check.py --sweep
 # --apply deletes only drafts with a fleet tag in the subject once they are handled (rules at the top of its sweep section), saving each one's raw
