@@ -311,13 +311,13 @@ EDIT_FLAG = re.compile(r"(?:^|\s)(?:--edit|--editor|-[A-Za-z]*e[A-Za-z]*)(?=\s|=
 # (--edi is --edit), and several options hand the message to a program (an editor, a template, a trailer, a signing program, a web page). So every word that starts
 # with a dash must be on the command's list; a word that is not on it keeps the command whole. Long options are whole words (no prefix), short ones may be grouped
 # (-am) only from the letters listed.
-_GH_LONG = {"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--draft", "--project", "--reviewer", "--prerelease", "--latest"}
+_GH_LONG = {"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--draft", "--project", "--reviewer", "--prerelease", "--latest", "--comment", "--approve", "--request-changes"}
 MESSAGE_OPTIONS = {
     ("git", "commit"): ({"--message", "--all", "--allow-empty", "--amend", "--no-edit", "--no-verify", "--quiet", "--verbose", "--author", "--date", "--cleanup", "--signoff"}, "amnqsv"),
     ("git", "tag"): ({"--annotate", "--message", "--force"}, "amf"),
-    ("gh", "issue"): (_GH_LONG, "RtblaBHdpr"),
-    ("gh", "pr"): (_GH_LONG, "RtblaBHdpr"),
-    ("gh", "release"): (_GH_LONG, "RtblaBHdpr"),
+    ("gh", "issue"): (_GH_LONG, "RtblaBHdprc"),
+    ("gh", "pr"): (_GH_LONG, "RtblaBHdprc"),
+    ("gh", "release"): (_GH_LONG, "RtblaBHdprc"),
 }
 
 
@@ -343,7 +343,8 @@ def dash_words_listed(segment_text):
     """True when the WHOLE command segment (raw text, from its first word to the next separator, the message string and any heredoc marker's trailing words
     included) is a plain message command: only harmless variables before git or gh, only `-C <literal path>` before git's verb, and EVERY word that starts with a
     dash, with its quotes removed and wherever it sits, whatever it seems to be the value of, is an exact long option of the verb's list (an optional =value after
-    it) or a short group built only from the verb's listed letters. A leading ( or trailing ) of a subshell is ignored. Text that cannot be split into words (an
+    it) or a short group built only from the verb's listed letters. A leading ( or trailing ) of a subshell is ignored. A one-line message that itself starts with a dash
+    (-m '- fix') is a dash word too, so it keeps the command whole (fail closed; the text is then read as before). Text that cannot be split into words (an
     unclosed quote), or one with no verb to look up, is False: the command stays whole."""
     try:
         words = shlex.split(segment_text.strip(" \t()"), posix=True)
@@ -363,7 +364,13 @@ def dash_words_listed(segment_text):
     if i >= len(words):
         return False
     longs, shorts = MESSAGE_OPTIONS.get((prog, words[i]), (set(), ""))
+    prev = ""
     for w in words[i + 1:]:
+        # A bare -- ends the options: what follows is paths (git commit -m 'note' -- file.txt). But right after an option it is that option's VALUE (git commit -m -- -e
+        # reads the message "--" and -e is still an option), so it ends them only when the word before it is not a dash word.
+        if w == "--" and not prev.startswith("-"):
+            break
+        prev = w
         if not w.startswith("-"):
             continue
         if w.startswith("--"):

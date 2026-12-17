@@ -292,7 +292,10 @@ class Merges(Base):
             "git commit -m '%s' 2>&1 -e" % text, "git commit -m '%s' \\\n-e" % text, "git commit -m '%s' $made_up_opts" % text,
             "git commit -m '%s' --ed*" % text, "git commit -m '%s' {-e,}" % text, "(git commit -m '%s' -e)" % text,
             "git -C /made-up/dir commit -m '%s' -e" % text, "git -C /made-up/dir commit -F - <<'EOF' -e\n%s\nEOF" % text,
-            "git -c core.editor=made-up-editor commit -m '%s'" % text, "git -C \"$made_up_dir\" commit -m '%s'" % text]
+            "git -c core.editor=made-up-editor commit -m '%s'" % text, "git -C \"$made_up_dir\" commit -m '%s'" % text,
+            # a -- right after an option is that option's value, not the end of the options; an option after a message substitution
+            "git commit -m -- -e -m '%s'" % text,
+            "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" -e" % text]
         for cmd in cmds:
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
@@ -301,6 +304,11 @@ class Merges(Base):
                     "git commit -m '%s' 2>&1" % note, "git commit -m '%s' && git status" % note,
                     "git -C /made-up/dir commit -m '%s'" % note, "git -C made-up-dir commit -s -m '%s'" % note, "(git commit -m '%s')" % note,
                     "GIT_AUTHOR_NAME=made-up git commit -m '%s'" % note,
+                    # gh's --comment (close, review) and the review flags, and a bare -- before paths
+                    "gh issue close 3 -R made-up/repo --comment '%s'" % note, "gh pr close 7 -R made-up/repo --comment '%s'" % note,
+                    "gh pr review 7 -R made-up/repo --comment --body '%s'" % note, "gh pr review 7 -R made-up/repo --approve --body '%s'" % note,
+                    "gh pr review 7 -R made-up/repo --request-changes --body '%s'" % note,
+                    "git commit -m '%s' -- file.txt" % note, "git commit -s -m '%s' -- made-up/a.txt made-up/b.txt" % note,
                     "git commit -F - <<'EOF'\n%s\nEOF" % note, "git -C /made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
                     "gh issue comment 3 -R made-up/repo --body-file - <<'EOF'\n%s\nEOF" % note):
             with self.subTest(cmd=cmd):
