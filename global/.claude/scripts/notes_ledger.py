@@ -57,6 +57,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from hub_inbox_archive import split_blocks  # noqa: E402
+from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
 HOME = Path(os.environ.get("HOME", str(Path.home())))
 STALE_DAYS = 10
@@ -187,7 +188,7 @@ def lane_state(line1):
     if line1 is None:
         return "STARTED", "lane folder exists, no report yet"
     up = line1.upper().lstrip("# *`")
-    if up.startswith("DONE") or up.startswith("QUEUE EMPTY"):
+    if up.startswith(FINISHED):
         return "DONE", "report line 1: " + line1[:60]
     if up.startswith("BLOCKED") or up.startswith("STEP-FOR-JONATHAN"):
         return "BLOCKED", "report line 1: " + line1[:60]
