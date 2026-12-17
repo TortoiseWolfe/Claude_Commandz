@@ -384,7 +384,12 @@ class Merges(Base):
                        "git commit -m -m \"--edit\" -m", "git commit -m --author \"--edit\" -m", "gh issue create --title --body \"--editor\" --body",
                        "git commit --author --date \"--edit\" -m", "git commit -m -m \"--e\" -m", "git commit -m -m '-e' -m", "git commit -m -m \"-me\" -m",
                        "git commit -m -m --ed\"it\" -m", "git commit -m \"--edit\" -m", "gh pr comment 7 --title \"--editor\" --body",
-                       "gh pr comment 7 --body -b \"-e\" --body"):
+                       "gh pr comment 7 --body -b \"-e\" --body",
+                       # ninth blind review: the same trick with an option that is on no list (gh's web flag hands the body to a browser launcher); every dash word must be listed
+                       "gh issue create --title --body \"--web\" --body", "gh issue create -t -b \"-w\" -b", "gh issue create --title --body --web --body",
+                       "gh pr create --title --body \"-w\" --body", "git commit -m -m \"-S\" -m", "git commit -m -m \"--gpg-sign\" -m",
+                       "git commit -m -m '--template=made-up-file' -m", "gh issue create --title --body \"--web=1\" --body", "gh release create v1 --notes --notes \"--web\" --notes",
+                       "git commit -m -m \"-\" -m", "git commit -m -m \"--\" -m"):
             with self.subTest(before=before):
                 self.blocked(self.run_hook(before + " " + body))
         # the plain messages still pass, with the options the verb is expected to take

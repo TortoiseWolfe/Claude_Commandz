@@ -301,20 +301,29 @@ VALUE_OPTIONS = {
 LITERAL_WORD = re.compile(r"[A-Za-z0-9_./:@=,+-]+")
 
 
-# A word that could be an editor option once its quotes are removed: --edit or --editor or any prefix of them down to --e (git takes unique prefixes), -e, or a
-# short group that holds an e (-me, -ea). An optional =value is part of the word. Eighth blind review: pairing options with their values cannot be made
-# complete (git reads `-m -m` as message "-m", gh and git differ on what a dash word after an option is), so this is not tied to any option or position.
-EDITOR_WORD = re.compile(r"--e(?:d(?:i(?:t(?:or)?)?)?)?(?:=.*)?|-[A-Za-z]*e[A-Za-z]*(?:=.*)?", re.S)
-
-
-def editor_word_anywhere(before):
-    """True when ANY word of the text before the cut, with its quotes removed, could be an editor option for git or gh, wherever it sits and whatever it seems to
-    be the value of. Text that cannot be split into words (an unclosed quote) counts as true: the command stays whole."""
+# Ninth blind review (the same trick with gh's web flag: `--title --body "--web" --body ...`, `-t -b "-w"`): pairing options with their values cannot be made
+# complete (git reads `-m -m` as message "-m", gh and git differ on what a dash word after an option is), and a list of bad words can never be complete either. So
+# every word that starts with a dash, with its quotes removed and wherever it sits, whatever it seems to be the value of, must be on the verb's allowlist.
+def dash_words_listed(before):
+    """True when EVERY word of the raw text before the cut that starts with a dash is, with its quotes removed, an exact long option of the verb's list (an optional
+    =value after it) or a short group built only from the verb's listed letters. Text that cannot be split into words (an unclosed quote), or one with no verb
+    to look up, is False: the command stays whole."""
     try:
         words = shlex.split(before, posix=True)
     except ValueError:
-        return True
-    return any(EDITOR_WORD.fullmatch(w) for w in words)
+        return False
+    if len(words) < 2:
+        return False
+    longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
+    for w in words[2:]:
+        if not w.startswith("-"):
+            continue
+        if w.startswith("--"):
+            if w.partition("=")[0] not in longs:
+                return False
+        elif len(w) < 2 or not all(c in shorts for c in w[1:]):
+            return False
+    return True
 
 
 def message_options_ok(seen):
@@ -407,7 +416,7 @@ def without_message_heredocs(command):
         # because a variable's quoted value or an earlier line can hold the runner (security review of this branch).
         if (raw_unsafe or not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
                 or "'" in seen or '"' in seen or "\\" in seen or RUNNER.search(seen)
-                or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen) or editor_word_anywhere(before) or not message_options_ok(seen)):
+                or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen) or not dash_words_listed(before) or not message_options_ok(seen)):
             # A refused substitution: the command stays whole. Going on from the end of its first line would resume inside a body bash may not
             # treat as a body, and a later substitution there could be cut while the lines around it run (third blind review).
             return command
