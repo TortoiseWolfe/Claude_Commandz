@@ -45,7 +45,8 @@ class ClipAutoTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AFA_LANE", "CLIP_AUTO", "STAND_RC"))}
         env["HOME"] = str(self.home)
         env.update(env_extra or {})
-        payload.setdefault("transcript_path", str(self.transcript(reply, started_in)))
+        if "transcript_path" not in payload:
+            payload["transcript_path"] = str(self.transcript(reply, started_in))
         result = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "", "the hook must never block or speak")
@@ -89,6 +90,53 @@ class ClipAutoTests(unittest.TestCase):
     def test_a_block_that_never_closes_copies_nothing(self):
         self.run_hook("%s\nmade-up-tool\n" % FENCE)
         self.assertIsNone(self.copied())
+
+    def test_an_earlier_closed_block_is_not_copied_when_a_later_fence_never_closes(self):
+        self.run_hook("%s\nearlier-one-liner\n%s\n\nThen:\n%s\nmade-up-tool\n" % (FENCE, FENCE, FENCE))
+        self.assertIsNone(self.copied())
+
+    def test_a_secret_looking_line_copies_nothing(self):
+        made_up = (
+            "gh" + "p_" + "a1B2c3D4e5" * 4,                      # a GitHub token shape
+            "export SERVICE_PASSWORD=" + "hunter2-made-up-value",  # a literal secret assignment
+            "curl -H 'Authorization: Bearer " + "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12 + "' https://example.test",  # a JWT
+            "-----BEGIN " + "PRIVATE KEY-----",                    # a key header
+            "cat ~/.ssh/id_ed25519",                               # a credential path
+        )
+        for line in made_up:
+            with self.subTest(line=line[:20]):
+                self.run_hook("%s\n%s\n%s\n" % (FENCE, line, FENCE))
+                self.assertIsNone(self.copied())
+                self.assertEqual(self.log(), "")
+
+    def test_an_ordinary_command_with_a_flag_named_like_a_secret_word_is_still_copied(self):
+        self.run_hook("%s\nmade-up-tool --token-file ./notes.txt\n%s\n" % (FENCE, FENCE))
+        self.assertEqual(self.copied(), "made-up-tool --token-file ./notes.txt")
+
+    def test_a_missing_secret_guard_copies_nothing(self):
+        # A copy of the hook alone in a folder with no secret-guard.py: the filter cannot be loaded, so it fails closed.
+        lone = self.home / "lone"
+        lone.mkdir()
+        (lone / "clip-auto.py").write_text(HOOK.read_text())
+        (lone / "unverified-pending.py").write_text((HOOK.parent / "unverified-pending.py").read_text())
+        env = dict(os.environ, HOME=str(self.home))
+        env.pop("AFA_LANE", None)
+        env.pop("AFA_LANE_UNATTENDED", None)
+        payload = {"transcript_path": str(self.transcript("%s\nmade-up-tool\n%s\n" % (FENCE, FENCE)))}
+        result = subprocess.run([sys.executable, str(lone / "clip-auto.py")], input=json.dumps(payload), env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertIsNone(self.copied())
+
+    def test_a_very_long_transcript_is_read_from_its_tail_only(self):
+        path = self.transcript("%s\nmade-up-tool\n%s\n" % (FENCE, FENCE))
+        filler = json.dumps({"type": "user", "message": {"role": "user", "content": "x" * 5000}}) + "\n"
+        old_block = json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "%s\nold-command\n%s\n" % (FENCE, FENCE)}]}}) + "\n"
+        tail = path.read_text()
+        path.write_text(old_block + filler * 600 + tail, encoding="utf-8")  # about 3 MB before the last turn
+        self.assertGreater(path.stat().st_size, 2 * 1024 * 1024)
+        self.run_hook("unused", transcript_path=str(path))
+        self.assertEqual(self.copied(), "made-up-tool")
 
     def test_a_lane_session_copies_nothing(self):
         reply = "%s\nmade-up-tool\n%s\n" % (FENCE, FENCE)
