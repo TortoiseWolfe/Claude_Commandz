@@ -338,7 +338,10 @@ def _compares_the_real_claude_folder(text):
 def _variable_then_a_file_name(word):
     """`$S/f-main.txt`: a variable folder followed by a plain last name. That names a file under the folder, not the folder itself, so a compare reads exactly that file.
     Not `$D`, `${D}/`, `$D/..`, or a last name that holds a variable or glob of its own."""
-    return re.fullmatch(r"\"?\$\{?\w+\}?(/[^/$`*?\[\]{}]+)*/[^/$`*?\[\]{}]+\"?", word) is not None and os.path.basename(word.strip('"')) not in (".", "..", ".claude")
+    # Only one pair of double quotes around the whole word; no quote, backslash or other shell-special character inside a name, so the shell cannot join pieces into `.claude` or `..`.
+    plain = r"[^/$`*?\[\]{}\"'\\!~#&;|<>()\s]+"
+    m = re.fullmatch(r"(\"?)\$\{?\w+\}?((?:/" + plain + r")*)/(" + plain + r")(\"?)", word)
+    return m is not None and m.group(1) == m.group(4) and m.group(3) not in (".", "..", ".claude")
 
 
 def _could_be_a_folder(word):

@@ -9468,7 +9468,9 @@ class ThrowawayHomeSettingsFile(Base):
         # a variable folder followed by a plain last name names a file, not a folder (a real loop compares $S/f-main.txt with $S/f-br.txt); a bare variable, a trailing slash, .. and .claude do not
         self.assertIsNone(sg.sensitive_in("diff $S/f-main.txt $S/f-br.txt"))
         self.assertIsNone(sg.sensitive_in('diff "$S/f-main.txt" $S/sub/f-br.txt'))
-        for cmd in ("diff /tmp/x $S/", "diff /tmp/x $S/..", "diff /tmp/x $S/.claude", "diff /tmp/x ${S}", "diff /tmp/x $S/$T", "diff /tmp/x $S/*"):
+        for cmd in ("diff /tmp/x $S/", "diff /tmp/x $S/..", "diff /tmp/x $S/.claude", "diff /tmp/x ${S}", "diff /tmp/x $S/$T", "diff /tmp/x $S/*",
+                    # fifth round: quotes or escapes inside a name can join into `.claude` or `..`
+                    'diff /tmp/x $S/.cl"aude"', "diff /tmp/x $S/.cl'aude'", "diff /tmp/x $S/.cl\\aude", 'diff /tmp/x $S/"."".', "diff /tmp/x $S/.\\.", 'diff /tmp/x "$S/f-main.txt', 'diff /tmp/x $S/f-main.txt"'):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
         self.assertIsNone(sg.sensitive_in("echo cd is a word && diff /tmp/x /tmp/y"))  # `cd` as an argument, not a command, is not a directory change here either way
 
