@@ -369,6 +369,70 @@ class StartWake(unittest.TestCase):
         self.assertEqual(second.getvalue(), "")
 
 
+class LaneOwnsIssue(unittest.TestCase):
+    """16 Dec 2026: harmonic-egg #225 and #232 were listed as ready with no lane while lanes he-auth-225 and he-playback-232 worked them."""
+
+    def setUp(self):
+        patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.dir = TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def lane(self, name, repo="harmonic-egg", prompt=None, group="working"):
+        folder = "2026-12-16-" + name
+        if prompt is not None:
+            (Path(self.dir.name) / folder).mkdir(parents=True, exist_ok=True)
+            (Path(self.dir.name) / folder / "prompt.md").write_text(prompt, encoding="utf-8")
+        return {"name": name, "repo": repo, "folder": folder, "group": group}
+
+    def ready(self, lanes, numbers=(225, 232, 238)):
+        out = li.build_intake(NOW, rules(), {"harmonic-egg": ([issue(n) for n in numbers], NOW - 60), "claude-commandz": ([], NOW - 60)},
+                              [], [], lanes, lanes_dir=self.dir.name)
+        return [t["ref"] for t in out["tickets"] if t["ready"] and t["source"] == "harmonic-egg"], out
+
+    def test_a_working_lane_named_with_the_number_owns_the_issue(self):
+        refs, out = self.ready([self.lane("he-auth-225"), self.lane("he-playback-232")])
+        self.assertEqual(refs, ["#238"])
+        owned = {t["ref"]: t.get("lane") for t in out["tickets"]}
+        self.assertEqual(owned["#225"], "he-auth-225")
+        self.assertEqual(owned["#232"], "he-playback-232")
+        self.assertNotIn("#225", " ".join(out["next_jobs"]))
+        self.assertNotIn("#232", " ".join(out["next_jobs"]))
+
+    def test_the_prompt_names_the_issue_when_the_lane_name_does_not(self):
+        lanes = [self.lane("auth-fix", prompt="# Lane auth-fix: harmonic-egg #225\n\nSee https://github.com/TortoiseWolfe/harmonic-egg/issues/232 and issue 474.\n")]
+        refs, _ = self.ready(lanes, numbers=(225, 232, 238, 474))
+        self.assertEqual(refs, ["#238", "#474"])      # #225 by the title line, #232 by the link; "issue 474" in the middle of the prompt owns nothing
+
+    def test_a_number_inside_another_number_never_matches(self):
+        lanes = [self.lane("he-auth-2250", prompt="# Lane x\n\nhttps://github.com/TortoiseWolfe/harmonic-egg/issues/2320 and #2250 and p2-fix-1225\n"),
+                 self.lane("he-v2-fix")]
+        refs, _ = self.ready(lanes)
+        self.assertEqual(refs, ["#225", "#232", "#238"])
+        self.assertEqual(li.lane_issue_numbers(lanes[0], "TortoiseWolfe/harmonic-egg", self.dir.name), {2250, 2320})
+
+    def test_a_lane_in_another_repo_with_the_same_number_owns_nothing_here(self):
+        other = self.lane("cc-fix-225", repo="Claude_Commandz", prompt="# Lane cc-fix-225: Claude_Commandz #225\n\nhttps://github.com/TortoiseWolfe/Claude_Commandz/issues/232\n")
+        refs, _ = self.ready([other])
+        self.assertEqual(refs, ["#225", "#232", "#238"])
+        # but a lane in another folder that links this repo's issue does own it
+        linked = self.lane("hub-side", repo="workspace", prompt="Work https://github.com/TortoiseWolfe/harmonic-egg/issues/238\n")
+        refs, _ = self.ready([other, linked])
+        self.assertEqual(refs, ["#225", "#232"])
+
+    def test_only_a_working_lane_owns_an_issue(self):
+        refs, _ = self.ready([self.lane("he-auth-225", group="idle"), self.lane("he-playback-232", group="waiting")])
+        self.assertEqual(refs, ["#225", "#232", "#238"])
+
+    def test_start_wake_does_not_name_an_owned_issue(self):
+        _, out = self.ready([self.lane("he-auth-225"), self.lane("he-playback-232")])
+        with TemporaryDirectory() as folder:
+            line = li.start_wake(out, Path(folder) / "filler.json", NOW, built_at=NOW)
+        self.assertIsNotNone(line)
+        self.assertIn("1 ready job(s)", line)
+
+
 class StartList(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})     # these jobs are Harmonic Egg's: NX-01 takes them
