@@ -505,13 +505,35 @@ class Expire(Base):
 
     LIVE_JOBS = ("Job: finish export, lane band-export", "Job: see 2026-10-01-band-export for the work", "Job: merge owner/repo#390",
                  "Job: review https://github.com/owner/repo/pull/390", "Job: check owner/repo@abc1234 landed")
+    # Bare and short forms of a pull request or issue number (blind re-review of 405): no owner/repo in front of the number.
+    SHORT_REF_JOBS = ("Job: fix workspace#12", "Job: answer #123", "Job: merge PR 123", "Job: merge PR #123", "Job: close issue 19",
+                      "Job: close issue #19", "Job: close Issue19")
+    # Waiting or parked, and a one-letter lane name.
+    WAITING_JOBS = ("Job: parked, waiting on a reply", "Job: Waiting on the vendor", "Job: finish it (lane=x)", "Job: finish it, lane x")
     DATED_JOBS = ("Job: DEADLINE for the export", "Job: deadline 31 Dec", "Job: send by 2026-12-31", "Job: ship on Dec 31", "Job: ship 31 Dec",
-                  "Job: ship Dec. 31")
+                  "Job: ship Dec. 31", "Job: ship by Dec 22nd", "Job: ship 22nd Dec", "Job: ship 1st Jan", "Job: ship Dec 23rd, 2026",
+                  "Job: send 12/22", "Job: send 12/22/2026", "Job: send 22/12/26")
 
     def test_a_job_line_naming_a_lane_a_pull_request_or_a_commit_is_never_expired(self):
         for text in self.LIVE_JOBS:
             with self.subTest(text=text):
                 self.board.write_text("- [ ] 2026-10-20 09:00 | %s | detail | e-0000020\n" % text)
+                r = self.cli("expire", "--job-days", "10", "--close")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(self.board.read_text().startswith("- [ ] "), text)
+
+    def test_a_job_line_with_a_bare_or_short_pull_request_or_issue_number_is_never_expired(self):
+        for text in self.SHORT_REF_JOBS:
+            with self.subTest(text=text):
+                self.board.write_text("- [ ] 2026-10-20 09:00 | %s | detail | e-0000023\n" % text)
+                r = self.cli("expire", "--job-days", "10", "--close")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(self.board.read_text().startswith("- [ ] "), text)
+
+    def test_a_job_line_that_says_it_is_waiting_or_parked_or_names_a_short_lane_is_never_expired(self):
+        for text in self.WAITING_JOBS:
+            with self.subTest(text=text):
+                self.board.write_text("- [ ] 2026-10-20 09:00 | %s | detail | e-0000024\n" % text)
                 r = self.cli("expire", "--job-days", "10", "--close")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue(self.board.read_text().startswith("- [ ] "), text)

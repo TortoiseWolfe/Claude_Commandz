@@ -434,7 +434,16 @@ DATED_EVENT = re.compile(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.? \d{1,2} [A
 LIST_DAYS = 30
 JOB_DEADLINE = re.compile(r"deadline", re.I)
 _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
-JOB_DATE = re.compile(r"\b\d{4}-\d\d-\d\d\b|\b" + _MONTH + r"\.? \d{1,2}\b|\b\d{1,2} " + _MONTH + r"\b", re.I)
+_ORD = r"(?:st|nd|rd|th)?"
+JOB_DATE = re.compile(
+    r"\b\d{4}-\d\d-\d\d\b"
+    r"|\b" + _MONTH + r"\.? \d{1,2}" + _ORD + r"\b"          # Dec 31, Dec. 31, Dec 22nd
+    r"|\b\d{1,2}" + _ORD + r" " + _MONTH + r"\b"            # 31 Dec, 22nd Dec
+    r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", re.I)             # 12/22, 12/22/2026
+# A bare "#123", "PR 123", "PR #123", "issue 19", "workspace#12": any pull request or issue number says the work is live.
+JOB_NUMBER_REF = re.compile(r"#\d+|\b(?:PR|pull request|issue)\s*#?\d+", re.I)
+# Parked or waiting on someone, and a lane named with any name at all ("lane=x"); the shared LANE_REF wants three characters.
+JOB_WAITING = re.compile(r"\b(?:parked|waiting)\b|\blane[ :=]+\S", re.I)
 
 
 def env_days(name, default):
@@ -494,7 +503,8 @@ def old_job(item, now, job_days):
     """Issue 19: any other open "Job:" line (nobody ever closes one) that nobody has touched for more than `job_days` days. Off when
     job_days is 0 or less. Held back by the same marks as a routine line: "[keep]" anywhere in its block, a person's words, a client, money
     or a dated event, and also by anything that says the work is still live: a lane, a pull request or a commit it names, the word
-    "deadline", or any date in the line's own text (ISO or "Dec 31"). A line the ledger already calls routine is not counted twice."""
+    "deadline", any date in the line's own text ("2026-12-31", "Dec 31", "22nd Dec", "12/22"), a bare or short pull request or issue
+    number ("#123", "PR 123", "issue 19"), or the words "parked" or "waiting". A line the ledger already calls routine is not counted twice."""
     if job_days <= 0 or not item.ok or not item.open or not item.text.startswith("Job:"):
         return False
     full = item.full_text()
@@ -503,6 +513,8 @@ def old_job(item, now, job_days):
     if LANE_REF.search(full) or LANE_DIR_REF.search(full) or PR_REF.search(full) or COMMIT_REF.search(full):
         return False
     if JOB_DEADLINE.search(full) or JOB_DATE.search(item.text):
+        return False
+    if JOB_NUMBER_REF.search(item.text) or JOB_WAITING.search(item.text):
         return False
     age = age_days(item, now)
     return age is not None and age > job_days and routine_kind(item) is None
