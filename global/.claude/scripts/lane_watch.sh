@@ -47,6 +47,8 @@
 #     file's modification time (stamp_ahead_check; the lane is sent the correction). Only that fixed place counts; times deeper in the line do not.
 #   - a watched lane's tmux window is stuck on a dialog (see dialog_waiting), i.e. it is waiting on the hub. Named ONCE per dialog: a dialog
 #     the hub was already told about is skipped by every later poll and re-armed watcher until the pane shows no dialog (then the next is named).
+#   - a watched lane's screen has shown a dialog for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10; 0 = off), the Blast Radius "Run it?" dialog
+#     included (dialog_stuck_check): named once per dialog with the screen's last lines, the clock restarts with the next dialog.
 #   - a watched lane's tmux window disappears
 #   - a watched lane's window is still there but its pane is a bare shell (lane.sh --pane says "dead <cmd>"): the claude process is gone.
 #     Named once per death ("dead: <lane> (pane shows <cmd>); restart it fresh from its handoff.md"); the mark is cleared when the pane runs
@@ -280,6 +282,37 @@ wake_screen() {
 # and end with "Esc to cancel". The last 15 lines are checked, so a prompt with options below it still matches.
 dialog_waiting() {
   tail -15 | grep -qE 'Enter to select|Do you want to proceed|Esc to cancel'
+}
+
+# The dialog text lane.sh reads for `--status`, --send, --recycle and lane_screen_state (its LANE_DIALOG_RE): Claude Code's own dialogs plus the
+# Blast Radius "Run it?" dialog, which dialog_waiting does not match. tests/test_lane_watch_dialog_stuck.sh fails if the two strings differ.
+GUARD_DIALOG_RE='Enter to select|Do you want to proceed|Esc to cancel|Blast Radius stopped a command|Hold, ask me again'
+
+# dialog_stuck_check <lane> <pane>: a lane whose last 15 screen lines show one of those dialogs for LANE_WATCH_DIALOG_STUCK_MIN minutes (default 10;
+# 0 turns it off) wakes the hub once. 16 Dec 2026: a Blast Radius dialog sat on a lane's screen for about two hours and nobody was told.
+# .dialogsince-<lane> in $recycle_dir holds the epoch the dialog was first seen; .dialogstuck-<lane> marks that the hub has been told. Both are
+# removed when the pane shows no dialog, so the next dialog starts a new clock.
+dialog_stuck_check() {
+  local l=$1 pane=$2 limit=${LANE_WATCH_DIALOG_STUCK_MIN:-10} since_f="$recycle_dir/.dialogsince-$1" stuck_f="$recycle_dir/.dialogstuck-$1" first now mins
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=10
+  if ! printf '%s\n' "$pane" | tail -15 | grep -qE "$GUARD_DIALOG_RE"; then
+    rm -f "$since_f" "$stuck_f"; return 0
+  fi
+  [ "$limit" -gt 0 ] || return 0
+  now=$(date +%s)
+  first=$(cat "$since_f" 2>/dev/null)
+  if ! [[ "$first" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$recycle_dir" 2>/dev/null
+    printf '%s\n' "$now" > "$since_f" 2>/dev/null || true
+    return 0
+  fi
+  mins=$(( (now - first) / 60 ))
+  [ "$mins" -ge "$limit" ] || return 0
+  [ ! -e "$stuck_f" ] || return 0
+  : > "$stuck_f"
+  echo "stuck on a dialog: $l for ${mins} min (a guard or permission dialog is on its screen and nobody has answered it; look at its window)"
+  printf '%s\n' "$pane" | wake_screen | sed 's/^/  screen: /'
+  hit=1; other=1
 }
 
 # Claude Code's "Read outside the working directories" dialog: prints the path it asks about (or "a file outside its working directories" when
@@ -2037,6 +2070,7 @@ while :; do
       else
         rm -f "$recycle_dir/.dialog-$l"
       fi
+      dialog_stuck_check "$l" "$pane"
       dead_check "$l"
       high_check "$l"
       ctx_unknown_check "$l"
