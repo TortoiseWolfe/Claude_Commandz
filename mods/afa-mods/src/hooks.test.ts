@@ -851,7 +851,7 @@ describe('blast radius, lane denies what it can name the fix for', () => {
     })
   }
   // Hub review of 415: $HOME is always set and $(...) is a command's output, so the "variable can collapse, use mktemp" advice is wrong for them: no fix is named, the dialog stays.
-  for (const command of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf $PWD/x']) {
+  for (const command of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf $PWD/x', 'rm -rf `pwd`/x', 'rm -rf ${HOME-x}/y']) {
     test(`rm through $HOME or a command's output gets no mktemp advice (${command})`, async ($, on) => {
       const { seen, r } = await go($, on, command, { AFA_LANE: '1' })
       expect(seen.asked).toContain('Blast Radius stopped a command')
