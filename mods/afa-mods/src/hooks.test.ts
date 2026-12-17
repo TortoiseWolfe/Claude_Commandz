@@ -838,6 +838,42 @@ describe('blast radius, lane denies what it can name the fix for', () => {
     const { seen } = await go($, on, 'rm -rf /home/t/precious', { AFA_LANE: '1' })
     expect(seen.asked).toContain('Blast Radius stopped a command')
   })
+  // Hub job 310: a lane that cleared a scratch folder through a variable (`rm -rf $S/gl`) was held with nothing it could act on. The refusal now names the route:
+  // a fresh `mktemp -d` each time (nothing to delete), never clear and reuse one; and a path written out in full when the folder is the lane's own.
+  for (const command of ['rm -rf $S/gl', 'rm -rf "$S/gl" 2>/dev/null', 'cd /home/t/work; rm -rf ${SCRATCH}/build']) {
+    test(`rm of a scratch folder through a variable: the lane is denied with the mktemp route and not asked (${command})`, async ($, on) => {
+      const { seen, r } = await go($, on, command, { AFA_LANE: '1' })
+      expect(seen.asked).toBe('')
+      expect(r.deny).toContain('mktemp -d')
+      expect(r.deny).toContain('never clear and reuse')
+      expect(r.deny).toContain('Then run it again')
+      expect(seen.log).toContain('denied (fix named) | rm -rf')
+    })
+  }
+  // Hub review of 415: $HOME is always set and $(...) is a command's output, so the "variable can collapse, use mktemp" advice is wrong for them: no fix is named, the dialog stays.
+  for (const command of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf $PWD/x']) {
+    test(`rm through $HOME or a command's output gets no mktemp advice (${command})`, async ($, on) => {
+      const { seen, r } = await go($, on, command, { AFA_LANE: '1' })
+      expect(seen.asked).toContain('Blast Radius stopped a command')
+      expect(r.deny ?? '').not.toContain('mktemp')
+    })
+  }
+  test('rm of a relative path and a scratch variable together names both fixes in one refusal', async ($, on) => {
+    const { seen, r } = await go($, on, 'rm -rf build $S/x', { AFA_LANE: '1' })
+    expect(seen.asked).toBe('')
+    expect(r.deny).toContain('mktemp -d')
+    expect(r.deny).toContain('use the full absolute path')
+  })
+  test('rm of a scratch folder through a variable: the hub still gets the dialog', async ($, on) => {
+    const { seen, r } = await go($, on, 'rm -rf $S/gl')
+    expect(seen.asked).toContain('Blast Radius stopped a command')
+    expect(r.deny).toContain('refused at the prompt')
+  })
+  test('the relative-path fix is unchanged when the path has no variable', async ($, on) => {
+    const { r } = await go($, on, RELATIVE, { AFA_LANE: '1' })
+    expect(r.deny).toContain('use the full absolute path')
+    expect(r.deny ?? '').not.toContain('mktemp')
+  })
   const DOCKER = [
     'docker run --rm -v "$PWD":/repo -w /repo rhysd/actionlint:latest -color',
     "docker run --rm -v /home/t/repos/he:/app -w /app node:22 node --test test/*.test.js",
