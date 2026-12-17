@@ -81,7 +81,7 @@ class ReadDirs(unittest.TestCase):
         if read_dirs is not None:
             env["LOCAL_LANE_READ_DIRS"] = read_dirs
         return subprocess.run(
-            ["bash", str(LOCAL_LANE), str(self.work), str(self.hand), "ollama/qwen3:8b-ctx16k", str(self.tmp / "prompt.md")],
+            ["bash", str(getattr(self, "script", LOCAL_LANE)), str(self.work), str(self.hand), "ollama/qwen3:8b-ctx16k", str(self.tmp / "prompt.md")],
             env=env, capture_output=True, text=True, timeout=60)
 
     def config(self):
@@ -227,6 +227,67 @@ class ReadDirs(unittest.TestCase):
             (self.rd / credential).touch()
             self.assert_refused(str(self.rd))
             (self.rd / credential).unlink()
+
+    # --- a folder on the no-AI list (the call notes under ~/meetings) is readable here, and only here -----------------------------
+    def use_copy_without_the_locked_wall(self):
+        """local_lane.sh names the OS-locked wall folder by a fixed path, and a machine with the lock installed would read the real list
+        instead of the stand-in. Run a copy of the two scripts whose one such line names a folder that does not exist (the way
+        test_lane_no_ai_wall.sh does for lane.sh). The copy sits in a folder with no no-ai-wall beside it, so only the fake home is read."""
+        d = self.tmp / "copy" / "scripts"
+        d.mkdir(parents=True, exist_ok=True)
+        for name in ("local_lane.sh", "lane_read_dir_guard.sh"):
+            text = (LOCAL_LANE.parent / name).read_text()
+            text = text.replace("/usr/local/lib/afa-wall/no_ai_wall.sh", str(self.tmp / "no-locked-wall" / "no_ai_wall.sh"))
+            (d / name).write_text(text)
+        self.script = d / "local_lane.sh"
+
+    def put_list_stub(self, listed_root):
+        """The wall's bash helper as a stand-in in the fake home (local_lane.sh finds the root-owned copy first, then this one): a path
+        is 'listed' when it is the folder or under it. A path nothing lists (the probe) is not."""
+        self.use_copy_without_the_locked_wall()
+        wall = self.home / ".claude" / "no-ai-wall"
+        wall.mkdir(parents=True)
+        (wall / "no_ai_wall.sh").write_text(
+            'no_ai_wall_paths_hit() { case "$1" in "%s"|"%s"/*) return 0 ;; *) return 1 ;; esac; }\n'
+            "no_ai_wall_text_hit() { return 1; }\n" % (listed_root, listed_root))
+
+    def test_a_listed_folder_outside_repos_is_read_only_for_this_lane(self):
+        listed = self.tmp / "meetings" / "call-fixture"
+        (listed / "notes").mkdir(parents=True)
+        self.put_list_stub(listed)
+        r = self.run_lane(str(listed))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        perm = self.config()["permission"]
+        self.assertEqual(decide(perm["external_directory"], f"{listed}/notes/fixture.txt"), "allow")
+        self.assertEqual(decide(perm["edit"], f"{listed}/notes/fixture.txt"), "deny")
+        self.assertEqual(decide(perm["edit"], os.path.relpath(f"{listed}/notes/fixture.txt", self.work)), "deny")
+        self.assertEqual(decide(perm["external_directory"], f"{self.tmp}/meetings/other/x.txt"), "deny")
+        self.assertEqual(perm["bash"]["*"], "deny")
+
+    def test_the_folder_above_a_listed_one_and_other_outside_folders_stay_refused(self):
+        listed = self.tmp / "meetings" / "call-fixture"
+        listed.mkdir(parents=True)
+        self.put_list_stub(listed)
+        self.assert_refused(str(self.tmp / "meetings"))
+        documents = self.home / "Documents"
+        documents.mkdir()
+        self.assert_refused(str(documents))
+
+    def test_without_the_list_reader_a_listed_folder_is_just_an_outside_folder(self):
+        listed = self.tmp / "meetings" / "call-fixture"
+        listed.mkdir(parents=True)
+        self.use_copy_without_the_locked_wall()
+        self.assert_refused(str(listed))
+
+    def test_a_reader_that_says_listed_for_everything_opens_nothing(self):
+        # an unreadable list makes no_ai_wall_paths_hit say "listed" for every path, the probe included; that must not read as "readable"
+        outside = self.tmp / "meetings" / "call-fixture"
+        outside.mkdir(parents=True)
+        self.use_copy_without_the_locked_wall()
+        wall = self.home / ".claude" / "no-ai-wall"
+        wall.mkdir(parents=True)
+        (wall / "no_ai_wall.sh").write_text("no_ai_wall_paths_hit() { return 0; }\nno_ai_wall_text_hit() { return 0; }\n")
+        self.assert_refused(str(outside))
 
 
 if __name__ == "__main__":

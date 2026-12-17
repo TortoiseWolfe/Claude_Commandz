@@ -129,6 +129,62 @@ if refused="$(HOME="$HOME_T" TMPDIR="$TMP" lane_read_dir_normalize "$HOME_T/Docu
 fi
 has "$refused" "must be under ~/repos or the lane scratch folder" "the read-dir guard refuses ~/Documents"
 
+# 5d. A folder on the no-AI list (call notes, the kind kept under ~/meetings) is readable by a LOCAL lane only. The fixture is a temp folder, outside
+# ~/repos and the scratch folder, with a fake list; no real call file is read or copied. The reader is the wall's own (no_ai_wall.sh).
+CALLS="$TMP/meetings/chattanooga-digital"; LISTED="$CALLS/2026-12-15-sysadmin"
+mkdir -p "$LISTED/notes"
+printf 'fixture text, not a real call\n' >"$LISTED/notes/fixture.txt"
+NOAI_LIST="$TMP/no-ai-paths.txt"; printf '%s\n' "$LISTED" >"$NOAI_LIST"
+WALL_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../no-ai-wall" && pwd -P)/no_ai_wall.sh"
+normalize_with_list() {  # <list file> <folder> [engine]: the guard's answer with the wall's reader loaded and that list in force
+  ( export HOME="$HOME_T" TMPDIR="$TMP" NO_AI_PATHS_FILE="$1" NO_AI_QUIET=1; . "$WALL_SH"; lane_read_dir_normalize "$2" ${3:+"$3"} ) 2>&1
+}
+set +e
+got="$(normalize_with_list "$NOAI_LIST" "$LISTED" local)"; rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$LISTED" ] || fail "a local lane may read a folder on the no-AI list (rc $rc: $got)"; ok
+got="$(normalize_with_list "$NOAI_LIST" "$LISTED/notes" local)"; rc=$?
+[ "$rc" = 0 ] && [ "$got" = "$LISTED/notes" ] || fail "a local lane may read a folder under a listed one (rc $rc: $got)"; ok
+for eng in "" claude codex copilot agy opencode; do
+  got="$(normalize_with_list "$NOAI_LIST" "$LISTED" $eng)"; rc=$?
+  [ "$rc" != 0 ] || fail "the guard refuses a no-AI folder for engine '${eng:-none named}' (it accepted it)"
+  has "$got" "must be under ~/repos or the lane scratch folder" "the guard refuses a no-AI folder for engine '${eng:-none named}'"
+done
+got="$(normalize_with_list "$NOAI_LIST" "$TMP/meetings" claude)"; rc=$?
+[ "$rc" != 0 ] || fail "a hosted engine still refuses the meetings folder itself"; ok
+got="$(normalize_with_list "$NOAI_LIST" "$TMP/meetings" local)"; rc=$?
+[ "$rc" != 0 ] || fail "local does not read the folder above the listed one: only what the list names"; has "$got" "must be under ~/repos or the lane scratch folder" "local does not read the folder above the listed one: only what the list names"
+got="$(normalize_with_list "$NOAI_LIST" "$HOME_T/Documents" local)"; rc=$?
+[ "$rc" != 0 ] || fail "local still refuses ~/Documents, a folder outside every allowed root and off the list"; has "$got" "must be under ~/repos or the lane scratch folder" "local still refuses ~/Documents, a folder outside every allowed root and off the list"
+printf 'not a path\n' >"$TMP/bad-list.txt"
+got="$(normalize_with_list "$TMP/bad-list.txt" "$LISTED" local)"; rc=$?
+[ "$rc" != 0 ] || fail "an unreadable list does not make a folder readable ($got)"; ok
+got="$(normalize_with_list "$TMP/absent-list.txt" "$LISTED" local)"; rc=$?
+[ "$rc" != 0 ] || fail "a missing list does not make a folder readable ($got)"; ok
+set -e
+# Through lane.sh: the local lane starts with the listed folder as a read folder; the same request is refused for each hosted engine.
+NOAI_LANE() { NO_AI_PATHS_FILE="$NOAI_LIST" lane "$@"; }
+NOAI_LANE --engine local --read-dir "$LISTED" loc-noai "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 0 ] || fail "lane.sh starts a local lane that reads a folder on the no-AI list ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$LISTED") " "the local lane is handed the no-AI folder as a read folder"
+[ "$(rd_of loc-noai)" = "$LISTED" ] || fail "column 16 records the no-AI read folder, got $(rd_of loc-noai)"; ok
+NOAI_LANE --restart --engine local loc-noai "$WORK" sonnet "$TMP/p2.md"
+[ "$LAST_RC" = 0 ] || fail "a restart keeps reading the no-AI folder ($LAST_OUT)"; ok
+has "$(last_cmd)" "LOCAL_LANE_READ_DIRS=$(printf %q "$LISTED") " "a restart keeps the recorded no-AI read folder"
+NOAI_LANE --dry-run --engine local --read-dir "$CALLS" loc-noai-parent "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] || fail "local refuses the folder above the listed one"; has "$LAST_OUT" "refusing read folder" "local refuses the folder above the listed one"
+NOAI_LANE --dry-run --engine local --read-dir "$HOME_T/Documents" loc-docs "$WORK" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] || fail "lane.sh still refuses ~/Documents for a local lane"; has "$LAST_OUT" "must be under ~/repos or the lane scratch folder" "lane.sh still refuses ~/Documents for a local lane"
+NOAI_LANE --dry-run --engine local loc-noai-dir "$LISTED" sonnet "$TMP/p1.md"
+[ "$LAST_RC" = 1 ] || fail "a local lane may not WORK in a listed folder: only read it"; has "$LAST_OUT" "no-AI list" "a local lane may not WORK in a listed folder: only read it"
+for eng in claude codex copilot agy opencode; do
+  NOAI_LANE --dry-run --allow-client --engine "$eng" --read-dir "$LISTED" "noai-$eng" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] || fail "$eng refuses --read-dir on a no-AI folder ($LAST_OUT)"; has "$LAST_OUT" "only for --engine local" "$eng refuses --read-dir on a no-AI folder"
+  NOAI_LANE --dry-run --allow-client --engine "$eng" --add-dir "$LISTED" "noai-add-$eng" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] || fail "$eng refuses --add-dir on a no-AI folder ($LAST_OUT)"; has "$LAST_OUT" "no-AI list" "$eng refuses --add-dir on a no-AI folder"
+  NOAI_LANE --dry-run --allow-client --engine "$eng" --read-dir "$CALLS" "noai-parent-$eng" "$WORK" sonnet "$TMP/p1.md"
+  [ "$LAST_RC" = 1 ] || fail "$eng refuses the meetings folder itself ($LAST_OUT)"; has "$LAST_OUT" "only for --engine local" "$eng refuses the meetings folder itself"
+done
+
 # A non-empty request that normalizes to no folders must still produce read-only OpenCode permissions.
 LOCAL_BIN="$TMP/local-bin"; LOCAL_HAND="$TMP/local-hand"; SCRATCH="$TMP/claude-$(id -u)"
 mkdir -p "$LOCAL_BIN" "$LOCAL_HAND" "$SCRATCH"; chmod 700 "$SCRATCH"
