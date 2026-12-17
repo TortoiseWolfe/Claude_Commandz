@@ -884,9 +884,11 @@ function intakeNodes(intake, model) {
   const readyJobs = readyClient + readyNon;
   const lead = open > 0
     ? plural(open, "opening", "openings") + (readyJobs ? ": " + plural(readyJobs, "ready job is", "ready jobs are") + " waiting to fill " + (open === 1 ? "it" : "them") : "")
-    : "No opening: " + working + " of the " + slots + " lanes are working";
+    : working > slots
+      ? "No opening: " + working + " lanes are working, " + (working - slots) + " more than the " + slots + " slots"
+      : "No opening: all " + slots + " lane slots are in use";
   // ready jobs wait for a slot; they never use one up, so they are not part of the subtraction
-  const sub = slots + " slots − " + working + " working = " + open + " open; " + plural(readyJobs, "ready job", "ready jobs") + " waiting (" + readyClient + " client, " + readyNon + " non-client)";
+  const sub = slots + " slots − " + working + " working = " + open + " open" + (working > slots ? " (" + (working - slots) + " over)" : "") + "; " + plural(readyJobs, "ready job", "ready jobs") + " waiting (" + readyClient + " client, " + readyNon + " non-client)";
   const sources = (intake.sources || []).map(s => sourceNode(s, model));
   const columns = FLAG_ORDER.map(flag => {
     const mine = (intake.tickets || []).filter(t => t.flag === flag);
