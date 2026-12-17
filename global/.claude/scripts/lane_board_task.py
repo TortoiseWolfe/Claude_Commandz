@@ -4,7 +4,9 @@
     lane_board_task.py build [FOLDER]   build the image lane-board:latest from the repo's lane-board folder (default ~/repos/Claude_Commandz/lane-board;
                                         when that checkout has no such folder, the folder as it is at the commit the scripts were last installed from,
                                         archived out of git read-only into a temporary folder; the checkout itself is never touched)
-    lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only
+    lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only. When the
+                                        checkout's lane-board folder differs from the one the image was built from, it rebuilds the image and
+                                        replaces the container first, so a merged page change reaches the address
     lane_board_task.py refresh          run lane_board.py tick --full, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
     lane_board_task.py install          register \\AFA\\LaneBoard (idempotent, schtasks /F); xml prints the task, registers nothing
@@ -15,6 +17,7 @@ Use when: installing, re-registering or checking the lane board page that opens 
 The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json every minute. The container is bound to 127.0.0.1 only and sees one
 folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
 """
+import hashlib
 import io
 import os
 import shutil
@@ -28,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 TASK = "\\AFA\\LaneBoard"
 CONTAINER = "lane-board"
 IMAGE = "lane-board:latest"
+LABEL = "lane-board.src"      # the image carries the hash of the folder it was built from, so a merged change to the page is noticed
 PORT = 8421
 URL = "http://localhost:%d/" % PORT
 VBS_NAME = "lane_board.vbs"
@@ -114,12 +118,44 @@ def _build_from(folder):
     if not (folder / "Dockerfile").is_file():
         print("lane_board_task: no Dockerfile in %s" % folder, file=sys.stderr)
         return 2
-    r = docker("build", "-t", IMAGE, str(folder), timeout=300)
+    r = docker("build", "-t", IMAGE, "--label", "%s=%s" % (LABEL, folder_hash(folder)), str(folder), timeout=300)
     print((r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else "")
+    if r.returncode == 0:
+        # the running container still serves the old image's files: replace it, so the new page is what the address shows
+        docker("rm", "-f", CONTAINER)
+        return _start()
     return r.returncode
 
 
+def folder_hash(folder):
+    """A fingerprint of every file in the lane-board folder (names and bytes): what the image bakes in."""
+    h = hashlib.sha256()
+    root = Path(folder)
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.relative_to(root).parts):
+        h.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
+def image_is_stale():
+    """True when the checkout's lane-board folder differs from the one the image was built from (a merged change nobody built yet)."""
+    folder = default_folder()
+    if not (folder / "Dockerfile").is_file():
+        return False
+    got = docker("image", "inspect", "-f", '{{index .Config.Labels "%s"}}' % LABEL, IMAGE)
+    return got.returncode == 0 and got.stdout.strip() != folder_hash(folder)
+
+
 def up():
+    if image_is_stale():
+        print("lane_board_task: the page in %s changed since the image was built; rebuilding it" % default_folder())
+        rebuilt = build()
+        if rebuilt != 0:
+            return rebuilt
+        return 0                        # build replaced the container and started it
+    return _start()
+
+
+def _start():
     web = web_dir()
     web.mkdir(parents=True, exist_ok=True)
     os.chmod(web, 0o755)

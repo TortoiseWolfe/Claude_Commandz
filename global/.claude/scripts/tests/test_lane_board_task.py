@@ -16,8 +16,9 @@ FAKE_DOCKER = """#!/bin/sh
 echo "$@" >> "$FAKE_LOG"
 case "$1" in
   inspect) if [ -f "$FAKE_STATE" ]; then cat "$FAKE_STATE"; exit 0; else exit 1; fi ;;
-  image) [ -f "$FAKE_IMAGE" ] && exit 0 || exit 1 ;;
-  build) echo "built-from-listing: $(ls "$4" | tr '\\n' ' ')" >> "$FAKE_LOG"; exit 0 ;;
+  image) [ -f "$FAKE_IMAGE" ] || exit 1; [ -f "$FAKE_LABEL" ] && cat "$FAKE_LABEL"; exit 0 ;;
+  build) for last; do :; done; : > "$FAKE_IMAGE"; echo "built-from-listing: $(ls "$last" | tr '\\n' ' ')" >> "$FAKE_LOG"; exit 0 ;;
+  rm) rm -f "$FAKE_STATE"; exit 0 ;;
   *) exit 0 ;;
 esac
 """
@@ -37,7 +38,7 @@ class TaskTest(unittest.TestCase):
         self.image = self.home / "image"
         self.saved = dict(os.environ)
         os.environ.update(LANE_BOARD_HOME=str(self.home), LANE_BOARD_DOCKER=str(d), FAKE_LOG=str(self.log),
-                          FAKE_STATE=str(self.state), FAKE_IMAGE=str(self.image))
+                          FAKE_STATE=str(self.state), FAKE_IMAGE=str(self.image), FAKE_LABEL=str(self.home / "label"))
 
     def tearDown(self):
         os.environ.clear()
@@ -65,6 +66,43 @@ class TaskTest(unittest.TestCase):
         self.state.write_text("false\n")
         self.assertEqual(t.up(), 0)
         self.assertIn("start lane-board", self.calls())
+
+    def test_up_rebuilds_the_image_and_replaces_the_container_when_the_page_changed_since_it_was_built(self):
+        self.make_repo(with_folder_at_head=True)
+        self.image.write_text("")
+        self.state.write_text("true\n")
+        (self.home / "label").write_text("a-hash-of-the-old-page\n")
+        self.assertEqual(t.up(), 0)
+        calls = self.calls()
+        build = next(i for i, c in enumerate(calls) if c.startswith("build "))
+        self.assertIn("--label lane-board.src=" + t.folder_hash(self.repo / "lane-board"), calls[build])
+        remove = next(i for i, c in enumerate(calls) if c == "rm -f lane-board")
+        run = next(i for i, c in enumerate(calls) if c.startswith("run "))
+        self.assertLess(build, remove)
+        self.assertLess(remove, run, "the old container goes before the new one starts")
+
+    def test_up_leaves_a_running_container_alone_when_the_image_is_current(self):
+        self.make_repo(with_folder_at_head=True)
+        self.image.write_text("")
+        self.state.write_text("true\n")
+        (self.home / "label").write_text(t.folder_hash(self.repo / "lane-board") + "\n")
+        self.assertEqual(t.up(), 0)
+        self.assertEqual([c for c in self.calls() if c.startswith(("build ", "rm ", "run "))], [])
+
+    def test_the_hash_changes_when_the_page_changes(self):
+        self.make_repo(with_folder_at_head=True)
+        before = t.folder_hash(self.repo / "lane-board")
+        (self.repo / "lane-board" / "index.html").write_text("<p>changed</p>\n")
+        self.assertNotEqual(t.folder_hash(self.repo / "lane-board"), before)
+
+    def test_build_replaces_the_running_container_so_the_new_image_is_served(self):
+        self.make_repo(with_folder_at_head=True)
+        self.state.write_text("true\n")
+        self.image.write_text("")
+        self.assertEqual(t.build(), 0)
+        calls = self.calls()
+        self.assertIn("rm -f lane-board", calls)
+        self.assertTrue(any(c.startswith("run ") for c in calls))
 
     def test_up_refuses_without_an_image(self):
         self.assertEqual(t.up(), 2)
