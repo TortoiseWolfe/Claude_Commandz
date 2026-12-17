@@ -463,6 +463,24 @@ class Expire(Base):
 - [ ] 2026-10-20 09:00 | Job: touched lately | a note inside the window | e-0000017
   - 2026-11-05 checked again
 """
+    # Held only by PROTECT (a person, a client, money): none of these words is on the JOB_LIVE list, so deleting the PROTECT hold makes them expire (blind re-review 3).
+    PROTECT_ONLY_JOBS = ("Job: send Gail the logo", "Job: fix the Harmonic Egg page", "Job: invoice the co-op", "Job: ask Greg about the page",
+                         "Job: tell the client it shipped")
+
+    def test_a_job_line_held_only_by_a_person_a_client_or_money_stays_open(self):
+        for text in self.PROTECT_ONLY_JOBS:
+            with self.subTest(text=text):
+                self.assertFalse(any(rx.search(text) for _, rx in nl.JOB_LIVE), "%s is held by JOB_LIVE, so this test would not prove the PROTECT hold" % text)
+                self.assertTrue(nl.PROTECT.search(text), text)
+                for note in ("", "  - 2026-10-21 looked at it, nothing to report\n"):
+                    self.board.write_text("- [ ] 2026-10-20 09:00 | %s | detail | e-0000032\n%s" % (text, note))
+                    r = self.cli("expire", "--job-days", "10", "--close")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertTrue(self.board.read_text().startswith("- [ ] "), "%s expired" % text)
+        # and the same line without the person, client or money word does expire
+        self.board.write_text("- [ ] 2026-10-20 09:00 | Job: send the logo | detail | e-0000033\n")
+        self.cli("expire", "--job-days", "10", "--close")
+        self.assertTrue(self.board.read_text().startswith("- [x] "))
 
     def test_job_days_is_off_unless_asked_for(self):
         self.board.write_text(self.JOBS)
@@ -526,6 +544,8 @@ class Expire(Base):
                     "parking the export", "on hold", "put it on hold", "held for now", "blocked by the build", "a blocker", "paused", "stuck on the login",
                     "deferred", "depends on the export", "pending the quote", "a follow-up", "needs approval", "needs an answer", "in progress", "in flight",
                     "once the vendor answers"),
+        "money": ("buy the Meshy credits (money, his call)", "top up the OpenRouter credits", "top-up the account", "renew the domain, 12 dollars", "pay the fee",
+                  "purchase a licence", "a subscription", "it will cost more", "spend nothing", "bought it", "the billing page", "charge the card"),
         "lane": ("finish it in the band-export lane", "finish it (lane=x)", "finish it, lane x", "the x lane", "see lanes"),
         "owner": ("the owner is the hub", "assigned to the hub", "owned by the hub", "finish it, he-mail (NX-01)", "ping @someone", "NCC-74656 holds it"),
     }

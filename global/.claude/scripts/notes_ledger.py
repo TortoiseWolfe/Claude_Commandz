@@ -9,9 +9,6 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
                                                      ONE block per open item: state, the decision already made, the deadline, the evidence
   notes_ledger.py risk                               one escalation line per at-risk item (empty output = nothing at risk)
   notes_ledger.py expire [--days 7] [--job-days N] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
-                                                     --job-days N (issue 19; env HUB_JOB_EXPIRE_DAYS; 0 = off, the default): any other open "Job:" line
-                                                     untouched for more than N days also expires, unless it is marked "[keep]" or carries the protected
-                                                     words below. The dry run is the page that lists what would close, counted as "old Job line".
                                                      routine machine lines (ScoutJob check-ins, new-job-mail lines, recovery and wake notes) with no
                                                      person's words, client, money or dated event in them, older than N days and not marked "[keep]".
                                                      A dry run counts them by kind; --close ticks them "[x]" and appends " (expired YYYY-MM-DD)".
@@ -21,6 +18,11 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
                                                      checked facts (a lane whose report line 1 starts DONE or QUEUE EMPTY, a named pull request that
                                                      merged, a "done" note), appending " (closed YYYY-MM-DD: done, <the evidence>)"; a "[keep]" line stays.
                                                      Before this, nothing ever closed such a line: the ledger said "close it" and the board grew.
+                                                     --job-days N (issue 19; env HUB_JOB_EXPIRE_DAYS; 0 = off, the default): any other open "Job:" line
+                                                     untouched for more than N days also expires, unless it is marked "[keep]", names a person, a client,
+                                                     money or a dated event (the words the routine lines are also held by), or shows live work (a deadline,
+                                                     a date, a pull request or issue number, a wait or park, a lane, an owner, money words), in the line or
+                                                     in its notes. The dry run is the page that lists what would close, counted as "old Job line".
 
 Common flags: --inbox F  --lanes-dir D  --now "YYYY-MM-DD HH:MM" (tests)  --no-net
 
@@ -454,6 +456,10 @@ JOB_LIVE = [
         r"\bwait(?:s|ed|ing)?\b|\bawait(?:s|ed|ing)?\b|\bpark(?:s|ed|ing)?\b|\bon hold\b|\bhold(?:s|ing)?\b|\bheld\b|\bblock(?:s|ed|ing|er|ers)?\b"
         r"|\bpending\b|\bpaused?\b|\bstuck\b|\bdefer(?:s|red|ring)?\b|\bsnooze[ds]?\b|\buntil\b|\bonce\b|\bdepends?\b|\bdependen\w+\b|\bfollow[- ]?ups?\b"
         r"|\bneeds? (?:an? |the |his |her |their )?(?:ok|approval|answer|reply|decision|review|yes|go-ahead|input)\b|\bin (?:progress|flight|review)\b", re.I)),
+    # Money stays open (blind re-review 3 of 405): PROTECT holds only $, invoice, refund, pay, price and budget, so a purchase or a top-up had no hold of its own.
+    ("money", re.compile(
+        r"\bmoney\b|\bcosts?\b|\bbuy(?:s|ing)?\b|\bbought\b|\bpurchas\w*|\btop[- ]?ups?\b|\bcredits?\b|\bsubscri\w*|\bfees?\b|\bdollars?\b|\bspen[dt]\w*"
+        r"|\brenew\w*|\bpaid\b|\bcharg(?:e|es|ed|ing)\b|\bbilling\b|\bbill(?:s|ed)?\b|\bbucks\b|\bcash\b|\bfund(?:s|ed|ing)?\b", re.I)),
     ("lane", re.compile(r"\blanes?\b", re.I)),
     ("owner", re.compile(r"\bown(?:er|ers|ed|s)?\b|\bassign(?:ed|ee|s)?\b|\bnx-\d+|\bncc-\d+|(?<!\w)@\w+", re.I)),
 ]
