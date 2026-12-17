@@ -56,8 +56,30 @@ case "$LAST_OUT" in *$'\n'*) fail "the OK line is one line" ;; *) ok ;; esac
 
 # text on standard input
 sed "s|^PS=.*|PS='$TMP/ps-good'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
-set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>&1)"; LAST_RC=$?; set -e
+set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>/dev/null)"; LAST_RC=$?; set -e
 [ "$LAST_RC" = 0 ] && [ "$LAST_OUT" = "CLIPBOARD OK from the pipe" ] || fail "standard input text: rc $LAST_RC, $LAST_OUT"; ok
+
+# what the caller is told (Jonathan, 16 Dec 2026): everything he runs or pastes goes on his clipboard every time, as one line with wrapped lines joined; "on your
+# clipboard" is said only after the read-back matches; a question goes on its own line at the very bottom starting Question:. The note is on standard error
+# (standard output is unchanged) and is one line.
+run "$TMP/ps-good" "some text"
+[ "$LAST_RC" = 0 ] || fail "the note case exits 0"; ok
+[ "$(wc -l <"$TMP/err")" = 1 ] || fail "the note is one line: $(cat "$TMP/err")"; ok
+grep -q "on your clipboard" "$TMP/err" || fail "the note lets the caller say it after a match"; ok
+grep -q "every time, as one line with wrapped lines joined" "$TMP/err" || fail "the note says every time, one line, wrapped lines joined"; ok
+grep -q "Question:" "$TMP/err" || fail "the note says where a question goes"; ok
+# a failed copy says so in ONE line and still points at the fenced block
+for stand in ps-bad ps-dead; do
+    run "$TMP/$stand" "some text"
+    [ "$(wc -l <"$TMP/err")" = 1 ] || fail "$stand: the failure is one line: $(cat "$TMP/err")"; ok
+    grep -q "copy failed" "$TMP/err" || fail "$stand: the failure says the copy failed"; ok
+    grep -q "own fenced block" "$TMP/err" || fail "$stand: the failure names the fenced block"; ok
+    grep -q "one line (wrapped lines joined)" "$TMP/err" || fail "$stand: the failure says to give the text as one line"; ok
+    grep -q "do not say it is on your clipboard" "$TMP/err" || fail "$stand: the failure forbids the clipboard claim"; ok
+done
+# the header comment of the script carries the same rule
+grep -q "only after the read-back matches" <(grep '^#' "$SCRIPT") || fail "the script's own comment states the rule"; ok
+grep -q "Question:" <(grep '^#' "$SCRIPT") || fail "the script's own comment says where a question goes"; ok
 
 # a clipboard that does not match: exit 2, no OK line
 run "$TMP/ps-bad" "some text"
