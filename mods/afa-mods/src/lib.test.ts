@@ -130,6 +130,8 @@ describe('blast radius classifier', () => {
     expect(kinds('git log --oneline --grep=redeploy prod')).toEqual([])
     expect(kinds('git -C /home/u/repos/x grep -n redeploy prod')).toEqual([])
     expect(kinds('rg redeploy --prod docs')).toEqual([])
+    expect(kinds('cd /home/u/repos/x && git log --oneline --grep=redeploy prod | head -5')).toEqual([])
+    expect(kinds('git log --grep=redeploy prod 2>&1 | wc -l')).toEqual([])
     expect(kinds('grep -rn redeploy production deploy.md')).toEqual([])
   })
   test('a command that runs or changes something is still judged on its words', async () => {
@@ -162,6 +164,11 @@ describe('blast radius classifier', () => {
     expect(kinds('git grep -GOscripts/portainer-deploy.sh redeploy prod')).toEqual(['production deploy'])
     expect(kinds('export GIT_PAGER=scripts/portainer-deploy.sh; git log -p redeploy prod')).toEqual(['production deploy'])
     expect(kinds('git config core.pager scripts/portainer-deploy.sh && git log redeploy prod')).toEqual(['production deploy'])
+    // third review round: a denylist of setting words is never complete, so every other part of the line must be a known-inert command
+    expect(kinds('f() { export GIT_PAGER=scripts/portainer-deploy.sh; }; f; git log -p redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('eval "export GIT_PAGER=scripts/portainer-deploy.sh"; git log redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('source ./env.sh; git log redeploy prod')).toEqual(['production deploy'])
+    expect(kinds('echo x > .git/config; git log redeploy prod')).toEqual(['production deploy'])
     expect(kinds('vercel --prod')).toEqual(['production deploy'])
     expect(kinds('timeout 120 scripts/portainer-deploy.sh redeploy --prod')).toEqual(['production deploy'])
   })

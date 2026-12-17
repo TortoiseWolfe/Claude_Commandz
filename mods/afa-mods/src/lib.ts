@@ -340,11 +340,29 @@ const GH_READ_ACTIONS = new Set(['list', 'view', 'diff', 'checks', 'status'])
 const GH_READ_GROUPS = new Set(['issue', 'pr', 'run', 'release', 'repo', 'gist', 'label', 'workflow', 'project', 'cache', 'variable'])
 // gh api is a GET unless a method, a field, an input file or a method-override header is given; any short flag cluster holding X, f or F counts
 const GH_WRITE_FLAGS = /^(?:-[A-Za-z]*[XfF].*|--method(?:=.*)?|--field(?:=.*)?|--raw-field(?:=.*)?|--input(?:=.*)?)$/
-// An earlier part of the same command line that sets a variable or a config (export GIT_PAGER=...; git log ...) changes what a read-only git runs
-const SETS_ENVIRONMENT = /(?:^|[;&|(\n]\s*)(?:(?:export|declare|typeset|readonly|alias|set|unset|env)\b|\w+=)|\bgit\s+(?:\S+\s+)*config\b/
-function isReadOnlySearch(word: string, seg: string, raw = seg, whole = seg): boolean {
+// Fail closed on the rest of the line: a read-only search keeps its pass only when every OTHER part of the command line is a known-inert command
+// (a denylist of environment-changing words cannot be complete: functions, eval, source, a write into .git/config). Anything else keeps the old reading.
+const INERT_FIRST = new Set(['cd', 'ls', 'pwd', 'echo', 'printf', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'true', 'false', 'date', 'whoami'])
+function otherPartsInert(whole: string, seg: string): boolean {
+  if (/[`$<]/.test(whole.replace(/\$\{?\w+\}?/g, ''))) return false
+  const dup = (x: string) => x.replace(/\d?>&\d/g, ' ').replace(/\s+/g, ' ').trim()
+  for (const part of dup(whole.replace(/\n/g, ';')).split(/&&|\|\||;|\||&/)) {
+    const text = part.trim()
+    if (text === '' || strip(text) === dup(seg)) continue
+    if (/^\w+=/.test(text) || /\s--pre\b|--hostname-bin/.test(text)) return false
+    if (/>/.test(text.replace(/\d?>&\d|\d?>\s*\/dev\/null/g, ''))) return false
+    const first = firstWord(text)
+    if (INERT_FIRST.has(first)) continue
+    if (first === 'git' || first === 'gh' || first === 'find') {
+      if (isReadOnlySearch(first, strip(text), text, text, false)) continue
+    }
+    return false
+  }
+  return true
+}
+function isReadOnlySearch(word: string, seg: string, raw = seg, whole = seg, checkRest = true): boolean {
   // NAME=value before the program (GIT_PAGER=... git log) can make a read-only command run a program; the caller strips it from seg, so read it in raw
-  if (/^\s*\w+=/.test(raw) || SETS_ENVIRONMENT.test(whole)) return false
+  if (/^\s*\w+=/.test(raw) || (checkRest && !otherPartsInert(whole, seg))) return false
   const body = strip(seg).split(/\s+/).slice(1).join(' ')
   // a variable, a substitution or a backslash can hide what the shell really runs: judge such a command on its words as before
   if (/[$`\\]/.test(body)) return false
