@@ -65,9 +65,14 @@ def secret_guard():
 
 def looks_secret(text):
     """True when text holds a token, key, password assignment, credential path or a real value from the env files.
-    Fails closed: if the guard's matchers cannot be loaded or raise, the text counts as secret and nothing is copied."""
+    Fails closed: if the guard's matchers or the env-file scanner cannot be loaded, or raise, the text counts as secret and nothing is copied."""
     guard = secret_guard()
     if guard is None:
+        return True
+    # secret-guard.py quietly returns no env-file values when known_secrets_scan.py is missing (the folder it looks in is
+    # ../scripts beside the hooks folder); a copy that cannot check the real values counts as failed, so nothing is copied.
+    scanner = Path(guard.__file__).resolve().parent.parent / "scripts" / "known_secrets_scan.py"
+    if not scanner.is_file():
         return True
     try:
         if guard.find_secret(text) or guard.sensitive_in(text):
