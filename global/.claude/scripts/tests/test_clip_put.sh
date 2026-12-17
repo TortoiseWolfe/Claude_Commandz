@@ -56,8 +56,26 @@ case "$LAST_OUT" in *$'\n'*) fail "the OK line is one line" ;; *) ok ;; esac
 
 # text on standard input
 sed "s|^PS=.*|PS='$TMP/ps-good'|" "$SCRIPT" >"$TMP/clip_put.copy.sh"
-set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>&1)"; LAST_RC=$?; set -e
+set +e; LAST_OUT="$(printf '%s' "from the pipe" | CLIP_FILE="$TMP/clip" bash "$TMP/clip_put.copy.sh" 2>/dev/null)"; LAST_RC=$?; set -e
 [ "$LAST_RC" = 0 ] && [ "$LAST_OUT" = "CLIPBOARD OK from the pipe" ] || fail "standard input text: rc $LAST_RC, $LAST_OUT"; ok
+
+# what the caller is told (job 306): a matched read-back is not proof he can paste. The note is on standard error (standard output is unchanged), is one line,
+# says the step goes in its own fenced block, and says no clipboard claim until he confirms a test paste worked.
+run "$TMP/ps-good" "some text"
+[ "$LAST_RC" = 0 ] || fail "the note case exits 0"; ok
+[ "$(wc -l <"$TMP/err")" = 1 ] || fail "the note is one line: $(cat "$TMP/err")"; ok
+grep -q "own fenced block" "$TMP/err" || fail "the note names the fenced block"; ok
+grep -qi "test paste" "$TMP/err" || fail "the note says to wait for a confirmed test paste"; ok
+grep -qi "not on his clipboard\|do not say" "$TMP/err" || fail "the note forbids the clipboard claim"; ok
+# a failed copy says so in ONE line and still points at the fenced block
+for stand in ps-bad ps-dead; do
+    run "$TMP/$stand" "some text"
+    [ "$(wc -l <"$TMP/err")" = 1 ] || fail "$stand: the failure is one line: $(cat "$TMP/err")"; ok
+    grep -q "copy failed" "$TMP/err" || fail "$stand: the failure says the copy failed"; ok
+    grep -q "own fenced block" "$TMP/err" || fail "$stand: the failure names the fenced block"; ok
+done
+# the header comment of the script carries the same rule
+grep -q "own fenced block" <(grep '^#' "$SCRIPT") || fail "the script's own comment states the rule"; ok
 
 # a clipboard that does not match: exit 2, no OK line
 run "$TMP/ps-bad" "some text"
