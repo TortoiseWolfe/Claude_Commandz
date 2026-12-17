@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tests for the agy main-checkout refusal in lane.sh (peer-inbox Job 274: on 28 Nov 2026 the onboarding lane on agy wrote 7 files straight into the
-# scripthammer-stage-play main checkout, because agy runs no commands and so cannot make its own worktree). A start with an engine that cannot make
-# a worktree (agy) is refused when its folder is inside a repo's main checkout, and the message names the fix. A linked worktree, a folder that is not
-# in a git repo, and every engine that runs commands are never refused. Real git repos are made in a temporary folder; everything runs with --dry-run.
+# Tests for the agy worktree creation in lane.sh. A start for agy (or codex, opencode, copilot)
+# in a repo's main checkout now creates its own worktree under ~/repos/.worktrees/<repo>--<lane>
+# on branch lane/<lane> from origin's default branch (or local main). A linked worktree is reused.
+# The hub repo (~/repos) is left alone. Real git repos are made in a temporary folder.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
 
@@ -40,48 +40,67 @@ ok() { checks=$((checks + 1)); }
 assert_contains() { case "$1" in *"$2"*) ok ;; *) fail "$3 (missing: $2; got: $1)" ;; esac; }
 assert_not_contains() { case "$1" in *"$2"*) fail "$3 (unexpected: $2)" ;; *) ok ;; esac; }
 assert_exit() { [ "$2" = "$1" ] || fail "$3 (expected exit $1, got $2; output: $LAST_OUT)"; ok; }
-lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
+: >"$TMP/none.txt"   # an empty no-AI list: the wall is on and lists nothing
+lane() { set +e; LAST_OUT="$(HOME="$HOME_T" PATH="$BIN:$PATH" NO_AI_PATHS_FILE="$TMP/none.txt" bash "$SCRIPT" "$@" 2>&1)"; LAST_RC=$?; set -e; }
 
 P="$TMP/code.md"; printf 'Fix the lint errors in the header component.\n' >"$P"
 
-# ---- refused: agy in a main checkout, or any folder inside one ---------------------------------------------------------------------------
+# ---- dry-run: agy in a main checkout creates worktree plan ---------------------------------------------------
 lane --dry-run --engine agy onboard "$MAIN" gemini-3.8-flash-high "$P"
-assert_exit 1 "$LAST_RC" 'agy in a main checkout is refused'
-assert_contains "$LAST_OUT" 'refusing --engine agy for onboard' 'the refusal names the engine and the lane'
-assert_contains "$LAST_OUT" "main checkout of $MAIN" 'the refusal names the checkout'
-assert_contains "$LAST_OUT" 'runs no commands' 'the refusal says why'
-assert_contains "$LAST_OUT" "git -C $MAIN worktree add -b <branch>" 'the refusal names the worktree recipe'
-assert_contains "$LAST_OUT" '.worktrees/own-app--<topic>' 'the recipe uses the worktree folder naming'
-assert_contains "$LAST_OUT" '--claude-because' 'the refusal names the Claude override'
-assert_not_contains "$LAST_OUT" 'mkdir -p' 'a refused lane makes no hand-off folder'
-# Peer-inbox line 273: agy runs nothing, so live-site, Docker and gh work belongs elsewhere; the refusal says so before the starter tries agy again.
-assert_contains "$LAST_OUT" 'live-site, Docker or gh' 'the refusal names live-site, Docker and gh work as work agy cannot do'
-assert_contains "$LAST_OUT" '--claude-because "needs a live site"' 'the refusal offers the live-site reason'
-assert_contains "$LAST_OUT" '--claude-because "needs gh"' 'the refusal offers the gh reason'
-assert_contains "$LAST_OUT" '"needs Docker" only while opencode and codex are both out' 'the refusal keeps the Docker rule: opencode and codex run Docker'
-lane --help
-assert_contains "$LAST_OUT" 'live-site, Docker or gh' 'the usage names live-site, Docker and gh work up front'
-assert_contains "$LAST_OUT" '--claude-because "needs a live site"' 'the usage names the live-site reason'
-assert_contains "$LAST_OUT" 'needs gh' 'the usage lists the gh reason'
-lane --dry-run --engine agy onboard "$MAIN/src/deep" gemini-3.8-flash-high "$P"
-assert_exit 1 "$LAST_RC" 'agy in a folder inside a main checkout is refused'
-lane --engine agy onboard "$MAIN" gemini-3.8-flash-high "$P"
-assert_exit 1 "$LAST_RC" 'a real (not dry-run) agy start in a main checkout is refused'
-[ ! -e "$LANES/$(date +%F)-onboard" ] || fail 'a refused real start made a hand-off folder'; ok
+assert_exit 0 "$LAST_RC" 'agy in a main checkout (dry-run) succeeds'
+assert_contains "$LAST_OUT" 'own worktree: would run git -C '"$MAIN"' worktree add -b lane/onboard' 'dry-run shows the worktree add command'
+assert_contains "$LAST_OUT" '.worktrees/own-app--onboard' 'dry-run names the worktree folder'
+[ ! -e "$HOME_T/repos/.worktrees/own-app--onboard" ] || fail 'dry-run does not create the worktree'; ok
 
-# ---- allowed ------------------------------------------------------------------------------------------------------------------------------
+# folder inside the checkout maps to same worktree plus sub-path
+lane --dry-run --engine agy onboard "$MAIN/src/deep" gemini-3.8-flash-high "$P"
+assert_exit 0 "$LAST_RC" 'agy in a subfolder of main checkout (dry-run) succeeds'
+assert_contains "$LAST_OUT" 'own worktree: would run git -C '"$MAIN"' worktree add -b lane/onboard' 'dry-run shows the worktree add command for subfolder'
+assert_contains "$LAST_OUT" '.worktrees/own-app--onboard/src/deep' 'dry-run maps subfolder to worktree plus sub-path'
+[ ! -e "$HOME_T/repos/.worktrees/own-app--onboard" ] || fail 'dry-run does not create the worktree'; ok
+
+# ---- real start: creates worktree, branch, leaves main checkout clean ----------------------------------------
+lane --engine agy onboard "$MAIN" gemini-3.8-flash-high "$P"
+assert_exit 0 "$LAST_RC" 'agy real start in main checkout succeeds'
+assert_contains "$LAST_OUT" 'own worktree: '"$HOME_T"'/repos/.worktrees/own-app--onboard (branch lane/onboard from main); the main checkout '"$MAIN"' is not touched' 'real start creates worktree and prints message'
+[ -d "$HOME_T/repos/.worktrees/own-app--onboard" ] || fail 'worktree folder was created'; ok
+[ -d "$HOME_T/repos/.worktrees/own-app--onboard/.git" ] || [ -f "$HOME_T/repos/.worktrees/own-app--onboard/.git" ] || fail 'worktree has git dir'; ok
+# main checkout stays on original branch
+main_branch="$(git -C "$MAIN" rev-parse --abbrev-ref HEAD)"
+[ "$main_branch" = "main" ] || fail "main checkout stayed on main branch (got $main_branch)"; ok
+# main checkout has clean status
+git -C "$MAIN" status --porcelain | grep -q . && fail 'main checkout has unclean status' || ok
+
+# starting the same lane again reuses the worktree
+lane --engine agy onboard "$MAIN" gemini-3.8-flash-high "$P"
+assert_exit 0 "$LAST_RC" 'second start of same lane reuses worktree'
+assert_contains "$LAST_OUT" 'own worktree: '"$HOME_T"'/repos/.worktrees/own-app--onboard (branch lane/onboard from main, reused); the main checkout '"$MAIN"' is not touched' 'reuse prints reused message'
+# no second worktree add (the folder already existed)
+# we can't easily assert "no second add" but the reused message confirms it
+
+# ---- allowed: linked worktree and non-repo folder ------------------------------------------------------------
 lane --dry-run --engine agy onboard "$WT" gemini-3.8-flash-high "$P"
 assert_exit 0 "$LAST_RC" 'agy in a linked worktree is allowed'
-assert_not_contains "$LAST_OUT" 'refusing' 'and prints no refusal'
+assert_not_contains "$LAST_OUT" 'own worktree:' 'linked worktree prints no own worktree line'
+
 lane --dry-run --engine agy onboard "$WT/src" gemini-3.8-flash-high "$P"
 assert_exit 0 "$LAST_RC" 'agy in a folder inside a linked worktree is allowed'
+assert_not_contains "$LAST_OUT" 'own worktree:' 'folder in linked worktree prints no own worktree line'
+
 lane --dry-run --engine agy onboard "$PLAIN" gemini-3.8-flash-high "$P"
 assert_exit 0 "$LAST_RC" 'agy in a folder that is not in a git repo is allowed'
+assert_not_contains "$LAST_OUT" 'own worktree:' 'non-repo folder prints no own worktree line'
+
+# other engines that run commands are not refused for main checkout (they also get worktrees now)
 for e in codex copilot opencode; do
-  lane --dry-run --engine "$e" onboard "$MAIN" sonnet "$P"
-  assert_not_contains "$LAST_OUT" 'runs no commands' "--engine $e (it runs commands) is not refused for the main checkout"
+  lane --dry-run --engine "$e" "o-$e" "$MAIN" sonnet "$P"
+  assert_exit 0 "$LAST_RC" "--engine $e in main checkout (dry-run) succeeds"
+  assert_contains "$LAST_OUT" 'own worktree: would run git -C '"$MAIN"' worktree add -b lane/o-'"$e" "--engine $e dry-run shows worktree creation"
 done
+
+# Claude lanes are untouched
 lane --dry-run --claude-because "needs a live service" onboard "$MAIN" sonnet "$P"
-assert_exit 0 "$LAST_RC" 'a Claude start with a reason in a main checkout is not touched by the agy rule'
+assert_exit 0 "$LAST_RC" 'a Claude start with a reason in a main checkout is not touched by the worktree rule'
+assert_not_contains "$LAST_OUT" 'own worktree:' 'Claude lanes print no own worktree line'
 
 printf 'ok: %s checks\n' "$checks"
