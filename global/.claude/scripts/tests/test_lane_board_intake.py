@@ -369,6 +369,70 @@ class StartWake(unittest.TestCase):
         self.assertEqual(second.getvalue(), "")
 
 
+class LaneOwnsIssue(unittest.TestCase):
+    """16 Dec 2026: harmonic-egg #225 and #232 were listed as ready with no lane while lanes he-auth-225 and he-playback-232 worked them."""
+
+    def setUp(self):
+        patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.dir = TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def lane(self, name, repo="harmonic-egg", prompt=None, group="working"):
+        folder = "2026-12-16-" + name
+        if prompt is not None:
+            (Path(self.dir.name) / folder).mkdir(parents=True, exist_ok=True)
+            (Path(self.dir.name) / folder / "prompt.md").write_text(prompt, encoding="utf-8")
+        return {"name": name, "repo": repo, "folder": folder, "group": group}
+
+    def ready(self, lanes, numbers=(225, 232, 238)):
+        out = li.build_intake(NOW, rules(), {"harmonic-egg": ([issue(n) for n in numbers], NOW - 60), "claude-commandz": ([], NOW - 60)},
+                              [], [], lanes, lanes_dir=self.dir.name)
+        return [t["ref"] for t in out["tickets"] if t["ready"] and t["source"] == "harmonic-egg"], out
+
+    def test_a_working_lane_named_with_the_number_owns_the_issue(self):
+        refs, out = self.ready([self.lane("he-auth-225"), self.lane("he-playback-232")])
+        self.assertEqual(refs, ["#238"])
+        owned = {t["ref"]: t.get("lane") for t in out["tickets"]}
+        self.assertEqual(owned["#225"], "he-auth-225")
+        self.assertEqual(owned["#232"], "he-playback-232")
+        self.assertNotIn("#225", " ".join(out["next_jobs"]))
+        self.assertNotIn("#232", " ".join(out["next_jobs"]))
+
+    def test_the_prompt_names_the_issue_when_the_lane_name_does_not(self):
+        lanes = [self.lane("auth-fix", prompt="# Lane auth-fix: harmonic-egg #225\n\nSee https://github.com/TortoiseWolfe/harmonic-egg/issues/232 and issue 474.\n")]
+        refs, _ = self.ready(lanes, numbers=(225, 232, 238, 474))
+        self.assertEqual(refs, ["#238", "#474"])      # #225 by the title line, #232 by the link; "issue 474" in the middle of the prompt owns nothing
+
+    def test_a_number_inside_another_number_never_matches(self):
+        lanes = [self.lane("he-auth-2250", prompt="# Lane x\n\nhttps://github.com/TortoiseWolfe/harmonic-egg/issues/2320 and #2250 and p2-fix-1225\n"),
+                 self.lane("he-v2-fix")]
+        refs, _ = self.ready(lanes)
+        self.assertEqual(refs, ["#225", "#232", "#238"])
+        self.assertEqual(li.lane_issue_numbers(lanes[0], "TortoiseWolfe/harmonic-egg", self.dir.name), {2250, 2320})
+
+    def test_a_lane_in_another_repo_with_the_same_number_owns_nothing_here(self):
+        other = self.lane("cc-fix-225", repo="Claude_Commandz", prompt="# Lane cc-fix-225: Claude_Commandz #225\n\nhttps://github.com/TortoiseWolfe/Claude_Commandz/issues/232\n")
+        refs, _ = self.ready([other])
+        self.assertEqual(refs, ["#225", "#232", "#238"])
+        # but a lane in another folder that links this repo's issue does own it
+        linked = self.lane("hub-side", repo="workspace", prompt="Work https://github.com/TortoiseWolfe/harmonic-egg/issues/238\n")
+        refs, _ = self.ready([other, linked])
+        self.assertEqual(refs, ["#225", "#232"])
+
+    def test_only_a_working_lane_owns_an_issue(self):
+        refs, _ = self.ready([self.lane("he-auth-225", group="idle"), self.lane("he-playback-232", group="waiting")])
+        self.assertEqual(refs, ["#225", "#232", "#238"])
+
+    def test_start_wake_does_not_name_an_owned_issue(self):
+        _, out = self.ready([self.lane("he-auth-225"), self.lane("he-playback-232")])
+        with TemporaryDirectory() as folder:
+            line = li.start_wake(out, Path(folder) / "filler.json", NOW, built_at=NOW)
+        self.assertIsNotNone(line)
+        self.assertIn("1 ready job(s)", line)
+
+
 class StartList(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})     # these jobs are Harmonic Egg's: NX-01 takes them
@@ -396,6 +460,34 @@ class StartList(unittest.TestCase):
                 status = li.main(["start-list", "--model", str(model)])
         self.assertEqual(status, 0)
         self.assertEqual(stdout.getvalue().splitlines(), expected)
+
+    def test_co_op_deck_cards_take_p2_slots_ahead_of_older_harmonic_egg_issues(self):
+        # Jonathan, 16 Dec 2026: co-op cards take lane slots ahead of everything except a Harmonic Egg production problem.
+        out = build(issues=[issue(2, age=40, title="oldest fixture job"), issue(3, age=1, title="newer fixture job")],
+                    cards=[card(7), card(8)], lanes=[{"group": "working"}] * 3)
+        self.assertEqual(out["opening"], 2)
+        self.assertEqual([t["source"] for t in out["tickets"] if t["flag"] == "P2"], ["deck", "deck", "harmonic-egg", "harmonic-egg"])
+        self.assertEqual([line.split()[:2] for line in out["next_jobs"]], [["P2", "deck"], ["P2", "deck"]])
+
+    def test_a_harmonic_egg_production_problem_is_still_first(self):
+        out = build(issues=[issue(1, ["outage"], title="fixture outage")], cards=[card(7)], lanes=[{"group": "working"}] * 4)
+        self.assertEqual([t["flag"] + " " + t["source"] for t in out["tickets"]][:2], ["P0 harmonic-egg", "P2 deck"])
+        self.assertEqual(out["next_jobs"], ["P0 harmonic-egg #1 fixture outage"])
+
+    def test_in_p1_a_deck_card_comes_ahead_of_a_harmonic_egg_job_even_when_the_other_is_due_sooner(self):
+        r = rules()
+        he = li._ticket("he", "harmonic-egg", "#5", "fixture", "", True, [], "2026-12-11", 30, r, NOW)
+        deck = li._ticket("deck", "deck", "card 5", "fixture", "", True, [], "2026-12-14", 1, r, NOW)
+        self.assertEqual((he["flag"], deck["flag"]), ("P1", "P1"))
+        self.assertEqual([t["id"] for t in sorted([he, deck], key=li.sort_key)], ["deck", "he"])
+        self.assertEqual([t["id"] for t in sorted([deck, he], key=li.sort_key)], ["deck", "he"])
+
+    def test_the_first_rule_is_per_flag_and_p4_keeps_its_old_order(self):
+        r = rules()
+        self.assertEqual(r["source_first"], {"P1": ["deck"], "P2": ["deck"]})
+        r["source_first"] = {}
+        out = build(issues=[issue(2, age=40)], cards=[card(7)], rule=r)
+        self.assertEqual([t["source"] for t in out["tickets"]], ["harmonic-egg", "deck"])   # without the rule, the older job comes first
 
     def test_a_long_p2_list_never_crowds_out_the_p4_tickets(self):
         out = build(issues=[issue(i) for i in range(1, 201)], cards=[])

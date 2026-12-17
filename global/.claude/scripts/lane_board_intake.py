@@ -47,7 +47,7 @@ FILLS_DEFAULT = ["P0", "P1", "P2", "P4"]   # flags whose ready jobs fill a free 
 DATE_HOLD_LABELS = ("latent", "banked")
 NOT_BEFORE_RX = re.compile(r"(?i)(?:not before|must not merge before)\s+(\d{4}-\d{2}-\d{2})")
 DEFAULT_RULES = {
-    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT),
+    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT), "source_first": {},
     "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
               "P2": "other client work, ready to start", "P3": "client work waiting on a person",
               "P4": "non-client work"},
@@ -835,7 +835,8 @@ def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, n
         why = why_extra or "ready to start"
     t = {"id": key, "source": source, "ref": ref, "title": title, "url": url, "flag": flag,
          "ready": not who, "waiting_on": who, "age_days": age, "due": due.isoformat() if due else "",
-         "due_in": due_in, "why": why}
+         "due_in": due_in, "why": why,
+         "rank": 0 if source in (rules.get("source_first") or {}).get(flag, []) else 1}
     if extra:
         t.update(extra)
     t["tip"] = make_tip(title, ["%s: %s" % (flag, rules.get("flags", {}).get(flag, "")) if rules.get("flags", {}).get(flag) else flag,
@@ -843,8 +844,55 @@ def _ticket(key, source, ref, title, url, client, labels, due_day, age, rules, n
     return t
 
 
-def issue_tickets(source, issues, now_ts, rules, deadline_rows=None):
+# 16 Dec 2026: harmonic-egg #225 and #232 were listed as ready with no lane while lanes he-auth-225 and he-playback-232 worked them.
+# A working lane owns an issue when its NAME holds the number as a whole token (he-auth-225, not he-auth-2250 or p2-fix), or its PROMPT does: a link to
+# this repo's issue (https://github.com/<owner>/<repo>/issues/<n>) anywhere in the first 20 KB, or "#<n>" in its first line. A lane in another repo
+# matches only by a link to this repo's issue, so its own number 225 never hides ours. A number inside another number never matches.
+LANE_TOKEN_NUMBER = re.compile(r"(?<![A-Za-z0-9])(\d+)(?![A-Za-z0-9])")
+PROMPT_ISSUE_LINK = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/issues/(\d+)(?!\d)", re.I)
+PROMPT_TITLE_REF = re.compile(r"(?<![\w/&])#(\d+)(?!\d)")
+PROMPT_BYTES = 20000
+
+
+def lane_issue_numbers(lane, repo, lanes_dir):
+    """The issue numbers of GitHub repo "owner/name" that this lane works, read from its name and its prompt.md. Numbers only, never text."""
+    repo_l = str(repo or "").casefold()
+    short = repo_l.split("/")[-1]
+    same_repo = bool(short) and str(lane.get("repo") or "").casefold() == short
+    found = set()
+    if same_repo:
+        found.update(int(n) for n in LANE_TOKEN_NUMBER.findall(str(lane.get("name") or "")))
+    folder = str(lane.get("folder") or "")
+    if folder and "/" not in folder and folder not in (".", ".."):
+        try:
+            with open(Path(lanes_dir) / folder / "prompt.md", "rb") as f:
+                text = f.read(PROMPT_BYTES).decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        for owner, name, number in PROMPT_ISSUE_LINK.findall(text):
+            if ("%s/%s" % (owner, name)).casefold() == repo_l:
+                found.add(int(number))
+        if same_repo:
+            first = text.split("\n", 1)[0]
+            found.update(int(n) for n in PROMPT_TITLE_REF.findall(first))
+    return found
+
+
+def issue_owners(lanes, repo, lanes_dir=None):
+    """{issue number: lane name} for the lanes working issues of this repo (only a lane in the working group owns anything)."""
+    lanes_dir = Path.home() / ".claude" / "state" / "lanes" if lanes_dir is None else lanes_dir
+    owners = {}
+    for lane in lanes or []:
+        if not isinstance(lane, dict) or lane.get("group") != "working":
+            continue
+        for number in lane_issue_numbers(lane, repo, lanes_dir):
+            owners.setdefault(number, str(lane.get("name") or "a lane"))
+    return owners
+
+
+def issue_tickets(source, issues, now_ts, rules, deadline_rows=None, lanes=None, lanes_dir=None):
     hd = _hd()
+    owners = issue_owners(lanes, source.get("repo", ""), lanes_dir) if lanes else {}
     # Build a set of issue refs from open deadline rows
     deadline_refs = _deadline_issue_refs(deadline_rows) if deadline_rows is not None else set()
     # Parse the source repo to match against deadline refs
@@ -873,9 +921,15 @@ def issue_tickets(source, issues, now_ts, rules, deadline_rows=None):
         held_by_issue, issue_reason, hold_date = _issue_dated_hold(it, rules, now_ts)
         held = held_by_deadline or held_by_issue
         reason = deadline_reason or issue_reason
+        lane_name = owners.get(number, "")
         extra = {}
         tip_extra = []
-        if held:
+        if lane_name:
+            extra["held"] = True
+            extra["held_why"] = "worked by lane " + lane_name
+            extra["lane"] = lane_name
+            tip_extra.append("Worked by lane " + lane_name)
+        elif held:
             extra["held"] = True
             extra["held_why"] = reason
             if hold_date:
@@ -886,7 +940,7 @@ def issue_tickets(source, issues, now_ts, rules, deadline_rows=None):
         out.append(_ticket("%s-%d" % (source["key"], number), source["key"], "#%d" % number,
                            hd.plain_title(str(it.get("title", "")), TITLE_KEPT), it.get("url", ""),
                            bool(source.get("client")), labels, "", _age_days(it.get("created_at"), now_ts), rules, now_ts,
-                           waiting_extra="dated hold" if held else "",
+                           waiting_extra=("lane " + lane_name) if lane_name else ("dated hold" if held else ""),
                            extra=extra,
                            tip_lines=tip_lines))
     return out
@@ -968,9 +1022,10 @@ def deadline_tickets(source, rows, now_ts, rules):
 
 
 def sort_key(t):
-    """Flag first, then the soonest date, then the oldest."""
+    """Flag first, then a source the rules put first inside that flag (rank 0: the co-op Deck ahead of the rest in P1 and P2),
+    then the soonest date, then the oldest."""
     due = t["due_in"] if t.get("due_in") is not None else 10 ** 6
-    return (FLAGS.index(t["flag"]), due, -(t.get("age_days") or 0), t["id"])
+    return (FLAGS.index(t["flag"]), t.get("rank", 1), due, -(t.get("age_days") or 0), t["id"])
 
 
 def _job_line(ticket):
@@ -1098,7 +1153,7 @@ def _deck_left_out_why(cards):
     return ", ".join(bits) or "cards no lane can take"
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None):
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
     hist: the cache's snapshot dict. -> the model's intake block."""
     flows = flows or {}
@@ -1110,7 +1165,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
         kind, key = src.get("kind"), src.get("key")
         if kind == "issues":
             issues, as_of = issue_lists.get(key, (None, None))
-            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows) if issues is not None else []
+            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows, lanes, lanes_dir) if issues is not None else []
             repo = src.get("repo", "")
             sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
                             "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),

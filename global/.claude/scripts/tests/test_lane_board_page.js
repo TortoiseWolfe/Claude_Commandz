@@ -828,6 +828,12 @@ test("28. the intake says how many openings there are, and how it got the number
   const full = await openPage([working("real-1")], {}, gaugeModel({}, {opening: 0, ready_client: 4}));
   assert(/^No opening/.test(full.doc.getElementById("opening").textContent), full.doc.getElementById("opening").textContent);
   assert.strictEqual(full.doc.getElementById("opening").dataset.open, "0");
+  const over = await openPage([working("real-1")], {}, gaugeModel({}, {working: 6, opening: 0, ready_client: 4}));
+  assert(/No opening: 6 lanes are working, 1 more than the 5 slots/.test(over.doc.getElementById("opening").textContent), over.doc.getElementById("opening").textContent);
+  assert(/5 slots − 6 working = 0 open \(1 over\)/.test(over.doc.getElementById("opening").textContent), over.doc.getElementById("opening").textContent);
+  assert(!/6 of the 5/.test(over.doc.getElementById("opening").textContent), "never '6 of the 5'");
+  const exact = await openPage([working("real-1")], {}, gaugeModel({}, {working: 5, opening: 0, ready_client: 4}));
+  assert(/No opening: all 5 lane slots are in use/.test(exact.doc.getElementById("opening").textContent), exact.doc.getElementById("opening").textContent);
   const many = await openPage([working("real-1")], {}, gaugeModel({}, {working: 0, opening: 5, ready_client: 126}));
   assert(/5 openings/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
   assert(/5 slots − 0 working = 5 open; 129 ready jobs waiting/.test(many.doc.getElementById("opening").textContent), many.doc.getElementById("opening").textContent);
