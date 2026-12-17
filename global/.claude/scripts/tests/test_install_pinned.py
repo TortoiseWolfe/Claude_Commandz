@@ -226,6 +226,82 @@ class Install(Base):
         self.assertEqual(self.live("scripts", "s.py"), "s-local")
 
 
+class HooksOnly(Base):
+    """--hooks-only: the one-hook route (secret-guard.py from a pinned commit). No wall, no scripts; a live copy that matches no committed
+    version (drift) is refused unless --accept-unmatched; every installed hook is compared by sha256 with the commit's blob, and a mismatch puts it back."""
+
+    def test_installs_only_the_hook_without_the_wall_or_scripts_and_prints_its_sha256(self):
+        self.publish(hooks={"h.py": "h1"})  # the older committed version the live copy equals: not drift
+        c = self.publish(hooks={"h.py": "h2"}, wall=WALL_BAD)  # a wall installer that always fails: it must not run
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertFalse((self.user / "wall-ran").exists())
+        self.assertFalse((self.home / "scripts").exists())
+        self.assertIn("PINNED INSTALL OK", p.stdout)
+        import hashlib
+        self.assertIn("sha256 hooks/h.py " + hashlib.sha256(b"h2").hexdigest(), p.stdout)
+
+    def test_a_dry_run_changes_nothing(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--hooks-only", "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("DRY RUN", p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h1")
+        self.assertEqual(self.backups(), [])
+
+    def test_drift_a_live_copy_equal_to_no_committed_version_is_refused_and_nothing_changes(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "hand-edited")
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("DRIFT", p.stdout + p.stderr)
+        self.assertIn("--accept-unmatched", p.stdout + p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "hand-edited")
+        self.assertEqual(self.backups(), [])
+
+    def test_accept_unmatched_backs_the_drifted_copy_up_and_replaces_it(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "hand-edited")
+        p = self.run_ip(c, "--hooks-only", "--yes", "--accept-unmatched")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertEqual((self.backups()[0] / "files" / "hooks" / "h.py").read_text(), "hand-edited")
+
+    def test_a_copy_that_does_not_match_the_commits_blob_is_put_back_and_refused(self):
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"})  # h2 is an older committed version of the hook, so the live "h2" is not drift
+        c = self.publish(hooks={"h.py": "h3"})
+        self.live("hooks", "h.py", "h2")
+        real = ip.atomic_copy
+        ip.atomic_copy = lambda data, dest, mode: real(b"corrupted", dest, mode)  # the copy lands with other bytes than the blob
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                rc = ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                              "--hooks", "h.py", "--hooks-only", "--yes"])
+        finally:
+            ip.atomic_copy = real
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("PINNED INSTALL FAILED", out.getvalue())
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+
+    def test_a_failing_corpus_still_stops_before_any_change(self):
+        c = self.publish(hooks={"h.py": "h2"}, corpus=CORPUS_BAD)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(self.live("hooks", "h.py"))
+
+    def test_a_commit_not_on_origin_main_is_still_refused(self):
+        c = self.publish(hooks={"h.py": "h2"}, push=False)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not on origin/main", p.stdout + p.stderr)
+        self.assertIsNone(self.live("hooks", "h.py"))
+
+
 WALL_NAMES = ("no_ai_wall.py", "no_ai_wall.sh", "no-ai-wall-guard.py", "secret_resolve.py", "wall_cleanup.py")
 
 

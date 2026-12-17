@@ -36,6 +36,12 @@ The last line is one of:
   PINNED INSTALL FAILED <reason> (and what was put back)
 Undo: bash <the backup folder>/undo.sh   (the wall: bash ~/.claude/state/no-ai-wall-backups/<date>-<commit>/undo.sh)
 
+--hooks-only (issue 357): only the hook files (default secret_resolve.py and secret-guard.py), nothing else: no wall check or install, no scripts.
+Steps 1 to 4 and 6 run as above; step 6 is refused first when a live hook equals no version in the commit's history (DRIFT, a hand edit or a pre-swap copy):
+nothing is changed, unless --accept-unmatched is given (the copy is backed up, then replaced). Step 8 prints the sha256 of each live hook next to the commit's blob;
+a hook that does not equal the blob is put back from the backup and the run fails. One person-run line, for example the secret guard at a merged commit:
+    git -C ~/repos/Claude_Commandz fetch -q origin && python3 -I <(git -C ~/repos/Claude_Commandz show COMMIT:global/.claude/scripts/install_pinned.py) COMMIT --hooks-only --hooks secret-guard.py
+
 Options: --repo DIR (default ~/repos/Claude_Commandz), --home DIR (default ~/.claude), --dry-run, --yes (skip the question),
 --terms FILE, --hooks NAME... and --scripts NAME... (tests only: replace the built-in file lists).
 Exit codes: 0 done, 1 a step failed, 2 could not run (nothing changed), 3 not confirmed (nothing changed).
@@ -216,7 +222,11 @@ def main(argv=None):
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--hooks", nargs="+", default=HOOKS)
     ap.add_argument("--scripts", nargs="+", default=SCRIPTS)
+    ap.add_argument("--hooks-only", action="store_true", help="only the hook files: no wall step, no scripts; drift is refused (see the module text)")
+    ap.add_argument("--accept-unmatched", action="store_true", help="with --hooks-only: back a drifted live hook up and replace it")
     a = ap.parse_args(argv)
+    if a.hooks_only:
+        a.scripts = []
     repo, home = os.path.realpath(a.repo), os.path.realpath(a.home)
     user_home = os.path.dirname(home)
     terms_path = a.terms or os.path.join(user_home, ".config", "afa", "public-repo-terms.json")
@@ -244,12 +254,12 @@ def main(argv=None):
         script_new[n] = d
     wall_installer = blob(repo, sha, WALL_INSTALLER)
     scripts_installer = blob(repo, sha, TREE + "/scripts/install_scripts.py")
-    if wall_installer is None or scripts_installer is None:
+    if not a.hooks_only and (wall_installer is None or scripts_installer is None):
         die("the wall installer or install_scripts.py is not in commit %s; nothing was changed" % short)
 
     # the OS lock: a locked wall cannot be changed by this command (the wall's own installer refuses), so check it against the commit here, before any change
     lock_dir = os.environ.get("WALL_LOCKED_DIR") or LOCKED_WALL
-    lock_diff = locked_wall_diff(repo, sha, lock_dir)
+    lock_diff = None if a.hooks_only else locked_wall_diff(repo, sha, lock_dir)
     if lock_diff:
         die("the wall is under the OS lock (%s) and differs from commit %s in: %s; nothing was changed. Update the lock first, as a person, then run this again:\n"
             "  U=https://raw.githubusercontent.com/TortoiseWolfe/Claude_Commandz/%s/global/.claude/scripts/install_wall_lock.py\n"
@@ -273,15 +283,19 @@ def main(argv=None):
         print("hook     %-9s %s%s" % (kind, n, lost_note(kind, read_live(os.path.join(home, "hooks", n)), hook_new[n])))
     for n, kind in plan_scripts:
         print("script   %-9s %s%s" % (kind, n, lost_note(kind, read_live(os.path.join(home, "scripts", n)), script_new[n])))
-    if unmatched:
+    if unmatched and not (a.hooks_only and not a.accept_unmatched):
         print("UNMATCHED means the running copy equals no version in the commit's history (the 7 Dec 2026 history swap rewrote them).\n"
               "         Each is backed up first and replaced; the count is the running copy's lines the new copy no longer has.")
+
+    if a.hooks_only and unmatched and not a.accept_unmatched:
+        die("DRIFT: the live %s equals no version in the commit's history (a hand edit, or a copy from before the 7 Dec 2026 history swap); nothing was changed. "
+            "Read the line above, and if the running copy is meant to go, run again with --accept-unmatched (it is backed up first)" % ", ".join(unmatched))
 
     # 2. the by-key terms test
     terms = load_terms(terms_path)
     items = [("hooks/" + n, d, read_live(os.path.join(home, "hooks", n))) for n, d in hook_new.items()]
     items += [("scripts/" + n, d, read_live(os.path.join(home, "scripts", n))) for n, d in script_new.items()]
-    for repo_path, live_name in WALL_FILES:
+    for repo_path, live_name in ([] if a.hooks_only else WALL_FILES):
         d = blob(repo, sha, repo_path)
         if d is not None and lock_diff is None:  # under the lock the live copy is the locked folder, which equals the commit (checked above): nothing new to test
             items.append(("wall/" + live_name, d, read_live(os.path.join(home, "no-ai-wall", live_name))))
@@ -308,6 +322,10 @@ def main(argv=None):
             die("the guard corpus did not pass at %s; nothing was changed" % short)
 
         if a.dry_run:
+            if a.hooks_only:
+                print("DRY RUN: nothing changed, nothing backed up. Would copy %d hook file(s) (no wall step, no scripts; %d unmatched file(s) backed up and replaced)."
+                      % (len([h for h in plan_hooks if h[1] != "same"]), len(unmatched)))
+                return 0
             print("DRY RUN: nothing changed, nothing backed up. Would %s, copy %d hook file(s), then install_scripts --only %d file(s) (%d unmatched file(s) backed up and replaced)."
                   % ("leave the wall alone (the locked wall is the commit's)" if lock_diff is not None else "run the wall installer",
                      len([h for h in plan_hooks if h[1] != "same"]), len(a.scripts), len(unmatched)))
@@ -326,7 +344,9 @@ def main(argv=None):
         print("backup   %s (undo: bash %s)" % (bk, undo))
 
         # 5. the wall, from the commit's own installer
-        if lock_diff is not None:  # locked and the same as the commit (a difference stopped the run above): nothing for the wall's installer to do
+        if a.hooks_only:
+            pass  # the hook files only: the wall is not this route's business
+        elif lock_diff is not None:  # locked and the same as the commit (a difference stopped the run above): nothing for the wall's installer to do
             print("wall     WALL OK locked wall in %s is the commit's five files; the wall installer was not run" % lock_dir)
         else:
             wall_sh = os.path.join(scratch, "wall-install.sh")
@@ -347,12 +367,14 @@ def main(argv=None):
                 atomic_copy(hook_new[n], live, mode)
                 print("hook     installed %s%s" % (n, " (UNMATCHED running copy, backed up)" if kind == "UNMATCHED" else ""))
 
-        # 7. the scripts, through the commit's own install_scripts.py
+        # 7. the scripts, through the commit's own install_scripts.py (not in --hooks-only)
         ins = os.path.join(scratch, "install_scripts.py")
-        with open(ins, "wb") as fh:
-            fh.write(scripts_installer)
-        s = subprocess.run([sys.executable, "-I", ins, "--repo", repo, "--home", home, "--ref", sha, "--no-fetch", "--yes", "--only", *a.scripts],
-                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if not a.hooks_only:
+            with open(ins, "wb") as fh:
+                fh.write(scripts_installer)
+        s = subprocess.CompletedProcess([], 0, "", "") if a.hooks_only else subprocess.run(
+            [sys.executable, "-I", ins, "--repo", repo, "--home", home, "--ref", sha, "--no-fetch", "--yes", "--only", *a.scripts],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL)
         for line in s.stdout.splitlines():
             if re.match(r"^(new|changed|same|DRIFT|HELD|INSTALL|gate|wrapper|guard)\b", line):
                 print("scripts  " + line[:200])
@@ -379,6 +401,8 @@ def main(argv=None):
         for n, d in hook_new.items():
             if read_live(os.path.join(home, "hooks", n)) == d:
                 ok += 1
+                if a.hooks_only:
+                    print("sha256 hooks/%s %s equals the commit's blob" % (n, hashlib.sha256(d).hexdigest()))
             else:
                 miss += 1
                 print("MISMATCH hooks/%s" % n)
@@ -389,6 +413,10 @@ def main(argv=None):
             else:
                 miss += 1
                 print("MISMATCH scripts/%s (held: see the lines above)" % n)
+        if miss and a.hooks_only:
+            subprocess.run(["bash", undo], capture_output=True)
+            print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; they were put back from %s" % (miss, short, bk))
+            return 1
         if miss or held:
             print("PINNED INSTALL FAILED %d file(s) do not match %s%s; undo: bash %s" % (miss, short, " (a script was held back)" if held else "", undo))
             return 1
