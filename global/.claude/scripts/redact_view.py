@@ -30,13 +30,14 @@ KEYNAME = re.compile(r"(?:^|[^a-z0-9])(?:stream|licen[cs]e|signing|encryption|ma
 SAFE_KEY = re.compile(r"(?:(?:max|min)[_-]?\w*tokens|tokens?[_-](?:limit|count|used))$", re.I)
 
 PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S)
-TOKENS = re.compile("|".join([
+TOKEN_ALTERNATIVES = [  # one pattern per key shape; the tests build their checks from this list, so a shape cannot be dropped or added unseen
     r"gh[opsu]_\w{20,}", r"github_pat_\w{20,}", r"sk-[A-Za-z0-9_-]{20,}",
     r"sk_(?:live|test)_\w{10,}", r"AKIA[0-9A-Z]{16}", r"ASIA[0-9A-Z]{16}",
     r"AIza[\w-]{30,}", r"xox[abprs]-[\w-]{10,}", r"glpat-[\w-]{20,}",
     r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}",
     r"live_\d{5,}_[A-Za-z0-9]{20,}",  # Twitch stream key
-]))
+]
+TOKENS = re.compile("|".join(TOKEN_ALTERNATIVES))
 # Credentials carried inside a URL, whatever its key is called. A webhook's token is a path
 # segment, so neither the key name nor a token shape gives it away. The host and the path up to
 # the secret stay visible, so you can still tell what the URL is for.

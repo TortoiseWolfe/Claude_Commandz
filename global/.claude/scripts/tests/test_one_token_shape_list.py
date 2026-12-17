@@ -19,14 +19,14 @@ import redact_view as rv  # noqa: E402
 # Shapes that only the owner spells out at the start of its own pattern list; a script outside this set that spells one out is a second list.
 SPELLS_A_SHAPE = ("redact_view.py", "hub_digest.py")   # hub_digest keeps its own tuned list for public text (its tests pin it)
 MARKER = "github" + "_pat_"
-# How a regular expression spells each key shape, put together from pieces. A script outside SPELLS_A_SHAPE that holds one of these is a second list.
-SHAPE_SPELLINGS = [
-    MARKER + r"\w{20,}", "AK" + r"IA[0-9A-Z]{16}", "xo" + r"x[abprs]-[\w-]{10,}", "glp" + r"at-[\w-]{20,}", "gh" + r"[opsu]_\w{20,}",
-    "AI" + r"za[\w-]{30,}", "ey" + r"J[\w-]{10,}",
-]
+# How a regular expression spells each key shape: the owner's own list, so a shape the owner adds or drops changes this scan with it.
+# A script outside SPELLS_A_SHAPE that holds one of these is a second list.
+SHAPE_SPELLINGS = list(rv.TOKEN_ALTERNATIVES)
 SPELLED = re.compile("|".join(re.escape(s) for s in SHAPE_SPELLINGS))
 # Shapes the secret-guard hook does not hold yet (it keeps its own list, because a hook runs alone). Named here so the gap is on record.
+# The hook's missing Twitch stream key block is filed as its own issue: https://github.com/TortoiseWolfe/Claude_Commandz/issues/425
 HOOK_GAPS = ("twitch stream key",)
+HOOK_GAPS_CEILING = frozenset({"twitch stream key"})   # the most gaps allowed: HOOK_GAPS may drop names, never gain one
 
 _HOOK = SCRIPTS.parent / "hooks" / "secret-guard.py"
 _spec = importlib.util.spec_from_file_location("secret_guard_for_shapes", str(_HOOK))
@@ -107,6 +107,23 @@ class OneTokenShapeListTest(unittest.TestCase):
         # When the hook learns a gap named in HOOK_GAPS, delete the name there: the list may only shrink.
         still = [name for name in HOOK_GAPS if not any(re.search(rx, samples()[name]) for _, rx in guard.TOKENS)]
         self.assertEqual(sorted(still), sorted(HOOK_GAPS))
+
+    def test_the_hook_gaps_can_only_shrink(self):
+        self.assertTrue(set(HOOK_GAPS) <= HOOK_GAPS_CEILING, "a new name in HOOK_GAPS: fix the hook instead of listing the gap")
+
+    def test_every_owner_shape_has_a_sample_and_every_sample_has_an_owner_shape(self):
+        # owner -> samples: each alternative in redact_view.TOKEN_ALTERNATIVES must fully match at least one sample,
+        # so a shape the owner learns with no sample fails here, and so does a sample whose shape the owner dropped.
+        # With the hook test, that closes the chain owner -> samples -> hook.
+        keys = list(samples().values())
+        no_sample = [a for a in rv.TOKEN_ALTERNATIVES if not any(re.fullmatch(a, k) for k in keys)]
+        self.assertEqual(no_sample, [])
+        no_owner = [n for n, k in samples().items() if not any(re.fullmatch(a, k) for a in rv.TOKEN_ALTERNATIVES)]
+        self.assertEqual(no_owner, [])
+
+    def test_the_owner_list_is_what_the_owner_masks_with(self):
+        self.assertEqual(rv.TOKENS.pattern, "|".join(rv.TOKEN_ALTERNATIVES))
+        self.assertEqual(SHAPE_SPELLINGS, list(rv.TOKEN_ALTERNATIVES))
 
 
 if __name__ == "__main__":
