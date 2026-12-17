@@ -81,7 +81,7 @@ class Base(unittest.TestCase):
 
     def run_ip(self, commit, *args, stdin="", hooks=("h.py",), scripts=("s.py",), env=None):
         cmd = [sys.executable, "-I", str(SCRIPT), commit, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
-               "--hooks", *hooks, "--scripts", *scripts, *args]
+               "--hooks", *hooks, *(["--scripts", *scripts] if scripts and "--hooks-only" not in args else []), *args]
         return subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=dict(GIT_ENV, **(env or {})))
 
     def backups(self):
@@ -226,6 +226,255 @@ class Install(Base):
         self.assertEqual(self.live("scripts", "s.py"), "s-local")
 
 
+class HooksOnly(Base):
+    """--hooks-only: the one-hook route (secret-guard.py from a pinned commit). No wall, no scripts; a live copy that matches no committed
+    version (drift) is refused unless --accept-unmatched; every installed hook is compared by sha256 with the commit's blob, and a mismatch puts it back."""
+
+    def test_installs_only_the_hook_without_the_wall_or_scripts_and_prints_its_sha256(self):
+        self.publish(hooks={"h.py": "h1"})  # the older committed version the live copy equals: not drift
+        c = self.publish(hooks={"h.py": "h2"}, wall=WALL_BAD)  # a wall installer that always fails: it must not run
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertFalse((self.user / "wall-ran").exists())
+        self.assertFalse((self.home / "scripts").exists())
+        self.assertIn("PINNED INSTALL OK", p.stdout)
+        import hashlib
+        self.assertIn("sha256 hooks/h.py " + hashlib.sha256(b"h2").hexdigest(), p.stdout)
+
+    def test_a_dry_run_changes_nothing(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--hooks-only", "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("DRY RUN", p.stdout)
+        self.assertEqual(self.live("hooks", "h.py"), "h1")
+        self.assertEqual(self.backups(), [])
+
+    def test_drift_a_live_copy_equal_to_no_committed_version_is_refused_and_nothing_changes(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "hand-edited")
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("DRIFT", p.stdout + p.stderr)
+        self.assertIn("--accept-unmatched", p.stdout + p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "hand-edited")
+        self.assertEqual(self.backups(), [])
+
+    def test_accept_unmatched_backs_the_drifted_copy_up_and_replaces_it(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "hand-edited")
+        p = self.run_ip(c, "--hooks-only", "--yes", "--accept-unmatched")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertEqual((self.backups()[0] / "files" / "hooks" / "h.py").read_text(), "hand-edited")
+
+    def test_a_copy_that_does_not_match_the_commits_blob_is_put_back_and_refused(self):
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"})  # h2 is an older committed version of the hook, so the live "h2" is not drift
+        c = self.publish(hooks={"h.py": "h3"})
+        self.live("hooks", "h.py", "h2")
+        real = ip.atomic_copy
+        ip.atomic_copy = lambda data, dest, mode: real(b"corrupted", dest, mode)  # the copy lands with other bytes than the blob
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                rc = ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                              "--hooks", "h.py", "--hooks-only", "--yes"])
+        finally:
+            ip.atomic_copy = real
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("PINNED INSTALL FAILED", out.getvalue())
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+
+    def test_a_real_undo_script_that_fails_is_reported_and_never_called_put_back(self):
+        # the real undo.sh runs: its backup copy is moved away first, so its cp fails and it must exit non-zero
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"})
+        c = self.publish(hooks={"h.py": "h3"})
+        self.live("hooks", "h.py", "h2")
+        real_copy = ip.atomic_copy
+
+        def corrupt_and_lose_backup(data, dest, mode):
+            for f in (self.home / "state" / "pinned-install-backups").glob("*/files/hooks/h.py"):
+                os.rename(f, str(f) + ".moved")
+            real_copy(b"corrupted", dest, mode)
+        ip.atomic_copy = corrupt_and_lose_backup
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                rc = ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                              "--hooks", "h.py", "--hooks-only", "--yes"])
+        finally:
+            ip.atomic_copy = real_copy
+        self.assertEqual(rc, 1, out.getvalue())
+        self.assertIn("NOT put back: ", out.getvalue())
+        self.assertNotIn("were put back", out.getvalue())
+        self.assertNotIn("they were put back", out.getvalue())
+
+    def test_undo_sh_exits_non_zero_when_a_copy_fails_and_still_tries_the_rest(self):
+        bk = Path(tempfile.mkdtemp(dir=str(self.user))) / "bk"
+        live_a, live_b = self.user / "a", self.user / "b"
+        live_a.write_text("A-new")
+        live_b.write_text("B-new")
+        undo = ip.write_backup(str(bk), [(str(live_a), "a"), (str(live_b), "b")])
+        live_b.write_text("B-changed")  # after the backup was taken
+        os.rename(bk / "files" / "a", bk / "files" / "a.moved")
+        r = subprocess.run(["bash", undo], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("put back from", r.stdout)
+        self.assertEqual(live_b.read_text(), "B-new")  # a's failure did not stop b from being restored
+
+    def test_a_scripts_step_failure_with_a_failing_undo_is_reported_not_called_put_back(self):
+        from unittest import mock
+        import subprocess as sp
+        self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        c = self.publish(hooks={"h.py": "h3"}, scripts={"s.py": "s3"})
+        self.live("hooks", "h.py", "h2")
+        self.live("scripts", "s.py", "s2")
+        real_run = ip.subprocess.run
+
+        def fake_run(cmd, *args, **kw):
+            if isinstance(cmd, list) and any(str(x).endswith("install_scripts.py") for x in cmd[:3]):
+                for f in (self.home / "state" / "pinned-install-backups").glob("*/files/*/*.py"):
+                    os.rename(f, str(f) + ".moved")
+                return sp.CompletedProcess(cmd, 2, "", "boom")
+            return real_run(cmd, *args, **kw)
+        with mock.patch.object(ip.subprocess, "run", fake_run), mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            with self.assertRaises(SystemExit) as ex:  # die(..., code=1) exits
+                ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                         "--hooks", "h.py", "--scripts", "s.py", "--yes"])
+        self.assertEqual(ex.exception.code, 1, out.getvalue())
+        self.assertIn("NOT put back: ", out.getvalue())
+        self.assertNotIn("were put back", out.getvalue())
+
+    def test_a_script_copy_failure_with_a_working_undo_says_put_back_and_the_hook_is_restored(self):
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        c = self.publish(hooks={"h.py": "h3"}, scripts={"s.py": "s3"})
+        self.live("hooks", "h.py", "h2")
+        self.live("scripts", "s.py", "hand-edited-script")  # matches no committed version: UNMATCHED, copied by install_pinned itself
+        real_copy = ip.atomic_copy
+
+        def fail_for_scripts(data, dest, mode):
+            if "/scripts/" in dest:
+                raise OSError("disk full")
+            real_copy(data, dest, mode)
+        ip.atomic_copy = fail_for_scripts
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                with self.assertRaises(SystemExit) as ex:  # die(..., code=1) exits
+                    ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                             "--hooks", "h.py", "--scripts", "s.py", "--yes"])
+        finally:
+            ip.atomic_copy = real_copy
+        self.assertEqual(ex.exception.code, 1, out.getvalue())
+        self.assertIn("were put back", out.getvalue())
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertEqual(self.live("scripts", "s.py"), "hand-edited-script")
+
+    def test_undo_sh_prints_one_line_per_file_and_the_report_names_which_was_not_put_back(self):
+        bk = Path(tempfile.mkdtemp(dir=str(self.user))) / "bk"
+        live_a, live_b = self.user / "a.py", self.user / "b.py"
+        live_a.write_text("A-old")
+        live_b.write_text("B-old")
+        undo = ip.write_backup(str(bk), [(str(live_a), "a.py"), (str(live_b), "b.py")])
+        live_a.write_text("A-new")
+        live_b.write_text("B-new")
+        os.rename(bk / "files" / "a.py", bk / "files" / "a.py.moved")  # a.py cannot be restored
+        done = subprocess.run(["bash", undo], capture_output=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("FAILED %s" % live_a, done.stdout.decode())
+        self.assertIn("restored %s" % live_b, done.stdout.decode())
+        words = ip.undo_words(done, undo, str(bk), "hooks")
+        self.assertIn("NOT put back: %s" % live_a, words)
+        self.assertIn("restored: %s" % live_b, words)
+        self.assertNotIn(str(live_b), words.split("restored:")[0])  # b is not listed among the failures
+        self.assertEqual(live_b.read_text(), "B-old")
+        self.assertEqual(live_a.read_text(), "A-new")
+
+    def test_undo_words_says_put_back_only_for_a_clean_undo_and_names_what_it_was(self):
+        class Done:
+            returncode = 0
+            stdout = b"restored /x/h.py\nput back from /bk\n"
+            stderr = b""
+        self.assertEqual(ip.undo_words(Done, "/bk/undo.sh", "/bk", "hooks"), "the hooks were put back from /bk")
+
+    def test_hooks_only_with_a_scripts_list_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        p = subprocess.run([sys.executable, "-I", str(SCRIPT), c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                            "--hooks", "h.py", "--scripts", "s.py", "--hooks-only", "--yes"], capture_output=True, text=True, env=dict(GIT_ENV))
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("--scripts", p.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_hook_copy_that_fails_runs_the_undo_and_says_hooks_not_scripts(self):
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"})
+        c = self.publish(hooks={"h.py": "h3"})
+        self.live("hooks", "h.py", "h2")
+        real_copy = ip.atomic_copy
+
+        def boom(data, dest, mode):
+            raise OSError("disk full")
+        ip.atomic_copy = boom
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                with self.assertRaises(SystemExit) as ex:
+                    ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                             "--hooks", "h.py", "--hooks-only", "--yes"])
+        finally:
+            ip.atomic_copy = real_copy
+        self.assertEqual(ex.exception.code, 1, out.getvalue())
+        self.assertIn("copying hooks/h.py failed", out.getvalue())
+        self.assertIn("the hooks were put back", out.getvalue())
+        self.assertNotIn("scripts", out.getvalue().split("copying hooks/h.py failed")[1])
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+
+    def test_a_hook_copy_that_fails_with_a_failing_undo_names_the_file_not_put_back(self):
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"})
+        c = self.publish(hooks={"h.py": "h3"})
+        self.live("hooks", "h.py", "h2")
+        real_copy = ip.atomic_copy
+
+        def lose_backup_then_boom(data, dest, mode):
+            for f in (self.home / "state" / "pinned-install-backups").glob("*/files/hooks/h.py"):
+                os.rename(f, str(f) + ".moved")
+            raise OSError("disk full")
+        ip.atomic_copy = lose_backup_then_boom
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                with self.assertRaises(SystemExit) as ex:
+                    ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                             "--hooks", "h.py", "--hooks-only", "--yes"])
+        finally:
+            ip.atomic_copy = real_copy
+        self.assertEqual(ex.exception.code, 1, out.getvalue())
+        self.assertIn("NOT put back: %s" % (self.home / "hooks" / "h.py"), out.getvalue())
+        self.assertNotIn("were put back", out.getvalue())
+
+    def test_accept_unmatched_without_hooks_only_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        p = self.run_ip(c, "--yes", "--accept-unmatched")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("--hooks-only", p.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_failing_corpus_still_stops_before_any_change(self):
+        c = self.publish(hooks={"h.py": "h2"}, corpus=CORPUS_BAD)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIsNone(self.live("hooks", "h.py"))
+
+    def test_a_commit_not_on_origin_main_is_still_refused(self):
+        c = self.publish(hooks={"h.py": "h2"}, push=False)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not on origin/main", p.stdout + p.stderr)
+        self.assertIsNone(self.live("hooks", "h.py"))
+
+
 WALL_NAMES = ("no_ai_wall.py", "no_ai_wall.sh", "no-ai-wall-guard.py", "secret_resolve.py", "wall_cleanup.py")
 
 
@@ -332,6 +581,74 @@ class TermsTest(unittest.TestCase):
     def test_values_are_never_in_the_output(self):
         out = ip.terms_test([("a", b"zorbulon", None)], self.TERMS)
         self.assertNotIn("zorbulon", " ".join(out))
+
+
+class HookPaths(Base):
+    """A --hooks name is a plain file name inside the hooks folder: no '/', no '..', not absolute; the hooks folder and the live hook file are
+    not symlinks. Each refusal is exit 2 before any backup or copy."""
+
+    def refused(self, p):
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(self.backups(), [])
+
+    def test_a_name_with_dot_dot_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        (self.user / "x").write_text("outside")
+        for extra in (("--hooks-only", "--yes"), ("--yes",)):
+            p = self.run_ip(c, *extra, hooks=("../x",))
+            self.refused(p)
+            self.assertIn("plain file name", p.stderr)
+        self.assertEqual((self.user / "x").read_text(), "outside")
+
+    def test_an_absolute_name_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        target = self.user / "abs.py"
+        target.write_text("outside")
+        p = self.run_ip(c, "--hooks-only", "--yes", hooks=(str(target),))
+        self.refused(p)
+        self.assertEqual(target.read_text(), "outside")
+
+    def test_a_name_with_a_slash_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        p = self.run_ip(c, "--hooks-only", "--yes", hooks=("sub/h.py",))
+        self.refused(p)
+
+    def test_a_script_name_with_dot_dot_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        p = self.run_ip(c, "--yes", scripts=("../s.py",))
+        self.refused(p)
+
+    def test_a_symlinked_hooks_folder_is_refused_and_the_target_is_untouched(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        real = self.user / "realhooks"
+        real.mkdir()
+        (real / "h.py").write_text("h1")
+        (self.home / "hooks").symlink_to(real)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.refused(p)
+        self.assertIn("symlink", p.stderr)
+        self.assertEqual((real / "h.py").read_text(), "h1")
+
+    def test_a_symlinked_hook_file_is_refused_and_the_target_is_untouched(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        elsewhere = self.user / "elsewhere.py"
+        elsewhere.write_text("h1")
+        (self.home / "hooks").mkdir()
+        (self.home / "hooks" / "h.py").symlink_to(elsewhere)
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.refused(p)
+        self.assertIn("symlink", p.stderr)
+        self.assertEqual(elsewhere.read_text(), "h1")
+        self.assertTrue((self.home / "hooks" / "h.py").is_symlink())
+
+    def test_a_plain_file_in_a_plain_folder_still_installs(self):
+        self.publish(hooks={"h.py": "h1"})
+        c = self.publish(hooks={"h.py": "h2"})
+        self.live("hooks", "h.py", "h1")
+        p = self.run_ip(c, "--hooks-only", "--yes")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
 if __name__ == "__main__":
