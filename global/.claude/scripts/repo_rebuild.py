@@ -676,6 +676,10 @@ def preflight_fresh(repo, meta, d, allow_open_prs):
         if not ref.endswith("^{}"):
             remote[ref] = sha
     local = {r: s for r, s in heads.items()}
+    # refs the owner chose to leave out of the new repo (leave-out.json, written by the lane that trimmed this export copy):
+    # they stay in the old repo; GitHub still having them is expected, a new or moved one is not.
+    left_out = (load(d / "leave-out.json", {}) or {}).get("refs", {})
+    remote = {r: s for r, s in remote.items() if r not in left_out or s != left_out[r]}
     if remote != local:
         diff = sorted(set(remote.items()) ^ set(local.items()))[:6]
         raise Stop(f"GitHub's branches or tags moved since the export ({diff}); re-run export --refresh and prove-clean")

@@ -75,11 +75,13 @@ class ReadDirs(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         (self.tmp / "prompt.md").write_text("question\n")
 
-    def run_lane(self, read_dirs=None):
+    def run_lane(self, read_dirs=None, checked=None):
         env = {"PATH": f"{self.bin}:{Path(sys.executable).parent}:/usr/bin:/bin","HOME": str(self.home),
                "TMPDIR": str(self.tmpdir), "STUB_DIR": str(self.tmp)}
         if read_dirs is not None:
             env["LOCAL_LANE_READ_DIRS"] = read_dirs
+        if checked is not None:
+            env["LOCAL_LANE_READ_DIRS_CHECKED"] = checked
         return subprocess.run(
             ["bash", str(getattr(self, "script", LOCAL_LANE)), str(self.work), str(self.hand), "ollama/qwen3:8b-ctx16k", str(self.tmp / "prompt.md")],
             env=env, capture_output=True, text=True, timeout=60)
@@ -288,6 +290,53 @@ class ReadDirs(unittest.TestCase):
         wall.mkdir(parents=True)
         (wall / "no_ai_wall.sh").write_text("no_ai_wall_paths_hit() { return 0; }\nno_ai_wall_text_hit() { return 0; }\n")
         self.assert_refused(str(outside))
+
+
+    # --- the namespace case: inside the lane's wrapper the wall reader fails closed, so lane.sh's earlier check is vouched for -------
+    def put_failing_reader(self):
+        """The reader as it behaves inside the wrapper's user namespace (the machine's real root unmapped, so the list copy reads as
+        'not owned by root'): it says 'listed' for every path, the probe included."""
+        self.use_copy_without_the_locked_wall()
+        wall = self.home / ".claude" / "no-ai-wall"
+        wall.mkdir(parents=True)
+        (wall / "no_ai_wall.sh").write_text("no_ai_wall_paths_hit() { return 0; }\nno_ai_wall_text_hit() { return 0; }\n")
+
+    def test_a_folder_lane_sh_checked_is_read_only_even_when_the_reader_fails_closed(self):
+        listed = self.tmp / "meetings" / "call-fixture"
+        (listed / "notes").mkdir(parents=True)
+        self.put_failing_reader()
+        r = self.run_lane(str(listed), checked=str(listed))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        perm = self.config()["permission"]
+        self.assertEqual(decide(perm["external_directory"], f"{listed}/notes/fixture.txt"), "allow")
+        self.assertEqual(decide(perm["edit"], f"{listed}/notes/fixture.txt"), "deny")
+        self.assertEqual(perm["bash"]["*"], "deny")
+
+    def test_the_vouch_covers_only_the_exact_folder_and_keeps_the_other_checks(self):
+        listed = self.tmp / "meetings" / "call-fixture"
+        (listed / "notes").mkdir(parents=True)
+        self.put_failing_reader()
+        self.assert_refused_vouched(str(listed / "notes"), str(listed))
+        self.assert_refused_vouched(str(self.tmp / "meetings"), str(listed))
+        documents = self.home / "Documents"
+        documents.mkdir()
+        self.assert_refused_vouched(str(documents), str(listed))
+        # a vouch does not open the home folder, a system folder or a credential folder
+        for folder in (self.home, Path("/etc"), self.home / ".ssh"):
+            folder.mkdir(exist_ok=True)
+            self.assert_refused_vouched(str(folder), str(folder), "refusing read folder")
+
+    def assert_refused_vouched(self, read_dirs, checked, words="refusing read folder"):
+        r = self.run_lane(read_dirs, checked=checked)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(words, r.stderr)
+        self.assertFalse((self.tmp / "opencode-args").exists(), "opencode must not start")
+
+    def test_without_a_vouch_the_failing_reader_still_refuses(self):
+        listed = self.tmp / "meetings" / "call-fixture"
+        listed.mkdir(parents=True)
+        self.put_failing_reader()
+        self.assert_refused(str(listed))
 
 
 if __name__ == "__main__":

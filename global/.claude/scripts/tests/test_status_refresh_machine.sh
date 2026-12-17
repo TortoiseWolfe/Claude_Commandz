@@ -33,7 +33,8 @@ PY
 }
 run_refresh() { HOME="$H" PATH="$H/bin:$PATH" bash "$S/openclaw_status_refresh.sh" >/dev/null 2>&1 || true; }
 
-# 1. Another machine runs only the keeper steps: bridge probe, recovery check (fleet-up.sh), lane recycle, inbox archive, hub digest.
+# 1. Another machine runs only the keeper steps: bridge probe, recovery check (fleet-up.sh), lane recycle, inbox archive, the runner watch,
+# hub digest.
 setup NCC-TEST
 run_refresh
 got="$(sort "$CALLS" | tr '\n' ' ')"
@@ -43,7 +44,8 @@ got="$(sort "$CALLS" | tr '\n' ' ')"
 # exited before the watch). The watch decides per repo and per machine name what to start; here it is a stub and only its call is checked.
 grep -qx he_runner_watch.sh "$CALLS" || fail "a machine file that is not NX-01 reaches the runner watch (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
 
-# 1c. A runner watch that fails or hangs does not stop the keeper's own digest on the tower.
+# 1c. A runner watch that fails does not stop the keeper's own digest on the tower. (A watch that hangs is cut off by its `timeout 120` in the
+# script, too long for a test to wait out, so only the failure is run here.)
 setup NCC-TEST
 printf '#!/usr/bin/env bash\necho he_runner_watch.sh >>"%s"\nexit 1\n' "$CALLS" >"$S/he_runner_watch.sh"
 run_refresh
@@ -90,5 +92,18 @@ child=$(cat "$H/child.pid" 2>/dev/null || true)
 run_refresh
 [ -n "$child" ] && kill "$child" 2>/dev/null || true   # exact PID, never by pattern
 grep -qx hub_digest.py "$CALLS" || fail "a child of fleet-up.sh kept the refresh lock: the next run did nothing (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
+
+# 5b. The same holds for a runner the watch starts, on both branches: the watch starts long-lived runners, and one that kept the lock would turn
+# the next refresh away (issue 380). The stub watch leaves a background child behind, as a started runner does.
+for m in NCC-TEST NX-01; do
+  setup "$m"
+  printf '#!/usr/bin/env bash\necho he_runner_watch.sh >>"%s"\nsleep 40 </dev/null >/dev/null 2>&1 &\necho $! >"%s/child.pid"\n' "$CALLS" "$H" >"$S/he_runner_watch.sh"
+  run_refresh
+  child=$(cat "$H/child.pid" 2>/dev/null || true)
+  : >"$CALLS"
+  run_refresh
+  [ -n "$child" ] && kill "$child" 2>/dev/null || true   # exact PID, never by pattern
+  grep -qx hub_digest.py "$CALLS" || fail "$m: a runner started by the runner watch kept the refresh lock: the next run did nothing (ran: $(tr '\n' ' ' <"$CALLS"))"; ok
+done
 
 printf 'ok: %s checks\n' "$checks"

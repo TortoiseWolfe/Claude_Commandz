@@ -197,6 +197,11 @@ class SettingsHookTests(unittest.TestCase):
         self.assertIn("python3 ~/.claude/hooks/bare-reference.py", [c for _, c in commands("Stop")])
         self.assertTrue((HOOKS_DIR / "bare-reference.py").exists(), "no copy of bare-reference.py")
 
+    def test_clip_auto_runs_at_the_end_of_every_turn(self):
+        # The hub's last one-line command is put on the Windows clipboard when the turn ends (hub session only; the hook checks that itself).
+        self.assertIn("python3 ~/.claude/hooks/clip-auto.py", [c for _, c in commands("Stop")])
+        self.assertTrue((HOOKS_DIR / "clip-auto.py").exists(), "no copy of clip-auto.py")
+
     def test_moment_lines_runs_on_prompt_tool_and_turn_end(self):
         # moment-lines.py reads a private table and says one habit line at the moment it applies: when the owner's
         # message arrives, before a matching tool call, and when a reply ends. A new habit is a table row, never a
