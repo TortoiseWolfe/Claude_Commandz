@@ -8,7 +8,8 @@ key_from_clip.py --target ... --check cost). When that file is absent or empty i
 
 The cost report takes only an Admin key (prefix sk-ant-admin). Before any request the script notes where the key came from and whether it
 is an Admin key, and says both on its last stderr line, never the value: "key: source=<admin-key file|.env fallback|none> admin=<yes|no>".
-With no Admin key (no key at all, or a key that is not an Admin key) it makes no request.
+With no Admin key (no key at all, or a key that is not an Admin key) it sends nothing to the cost report. A key that is not an Admin key gets one
+cheap GET /v1/models, to learn whether it still works at all; only the HTTP code is kept, and the key line gains " check=<code>" (or "none").
 Exit 0 = report printed; 1 = the Console refused or failed (stderr starts "HTTP <code>: <error type>"); 2 = no Admin key to send
 (stderr starts "needs an Admin key")."""
 import collections
@@ -62,8 +63,19 @@ key, source = load_key()
 is_admin = bool(key) and key.startswith("sk-ant-admin")
 key_line = "key: source=%s admin=%s" % (source, "yes" if is_admin else "no")
 if not is_admin:
+    check = "none"
+    if key:
+        try:
+            hdrs = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+            check = str(urllib.request.urlopen(urllib.request.Request(getattr(backlog_api, "API", API_DEFAULT) + "/v1/models?limit=1", headers=hdrs),
+                                               timeout=30).status)
+        except urllib.error.HTTPError as e:
+            check = str(e.code)
+        except (urllib.error.URLError, OSError, ValueError):
+            check = "none"
     del key
-    print("needs an Admin key: no request made (%s)" % key_line[5:], file=sys.stderr)
+    key_line += " check=" + check
+    print("needs an Admin key: no cost report request made (%s)" % key_line[5:], file=sys.stderr)
     print(key_line, file=sys.stderr)
     sys.exit(2)
 api = getattr(backlog_api, "API", API_DEFAULT)

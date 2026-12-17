@@ -142,7 +142,7 @@ class CostAll(unittest.TestCase):
         self.assertEqual(lane_board_console.run_costs("2026-12-14", script=TOOL, runner=self._home_runner)[1],
                          "Admin key refused (HTTP 401): revoked, expired or another org")
         self.assertEqual(lane_board_console.run_costs("2026-12-14", script=TOOL, runner=self._home_runner)[2],
-                         {"source": "admin-key file", "admin": "yes"})
+                         {"source": "admin-key file", "admin": "yes", "check": ""})
 
     def _home_runner(self, cmd, **kw):
         return subprocess.run(cmd, env=self.env(), **kw)
@@ -154,25 +154,40 @@ class CostAll(unittest.TestCase):
         self.assertIn("needs an Admin key", r.stderr)
         self.assertIn("key: source=none admin=no", r.stderr)
         out, why, facts = lane_board_console.run_costs("2026-12-14", script=TOOL, runner=self._home_runner)
-        self.assertEqual((out, why, facts), (None, "needs an Admin key (none saved)", {"source": "none", "admin": "no"}))
+        self.assertEqual((out, why, facts), (None, "needs an Admin key (none saved)", {"source": "none", "admin": "no", "check": "none"}))
+        self.assertEqual(Api.paths, [], "no key at all: no request of any kind")
 
-    def test_no_admin_key_file_and_a_fallback_that_is_not_admin_makes_no_request(self):
-        self.fake_backlog_api(env_key=PLAIN_KEY)
+    def cost_report_calls(self):
+        return [p for p in Api.paths if "cost_report" in p]
+
+    def test_no_admin_key_file_and_a_fallback_that_is_refused_says_the_old_key_no_longer_works(self):
+        self.fake_backlog_api(env_key=PLAIN_KEY)          # the server's good key is another one, so this one gets a 401
         r = self.run_tool("2026-12-14")
-        self.assertEqual((r.returncode, Api.seen), (2, []), "no request reached the Console")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.cost_report_calls(), [], "nothing went to the cost report")
+        self.assertEqual(Api.paths, ["/v1/models?limit=1"], "one plain check, to learn whether the old key works at all")
         self.assertIn("needs an Admin key", r.stderr)
-        self.assertIn("key: source=.env fallback admin=no", r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "key: source=.env fallback admin=no check=401")
         self.assertNotIn(PLAIN_KEY, r.stdout + r.stderr)
         out, why, facts = lane_board_console.run_costs("2026-12-14", script=TOOL, runner=self._home_runner)
-        self.assertEqual((out, why, facts), (None, "needs an Admin key (none saved)", {"source": ".env fallback", "admin": "no"}))
-        self.assertEqual(Api.seen, [])
+        self.assertEqual((out, why), (None, "the old key no longer works (HTTP 401): a new Admin key is needed"))
+        self.assertEqual(facts, {"source": ".env fallback", "admin": "no", "check": "401"})
+        self.assertEqual(self.cost_report_calls(), [])
 
-    def test_a_key_file_that_is_not_an_admin_key_is_not_sent_either(self):
+    def test_a_key_that_still_works_but_is_not_an_admin_key_says_so(self):
+        self.fake_backlog_api(env_key=PLAIN_KEY)
+        Api.good = PLAIN_KEY
+        out, why, facts = lane_board_console.run_costs("2026-12-14", script=TOOL, runner=self._home_runner)
+        self.assertEqual((out, why), (None, "needs an Admin key (the saved key is not one)"))
+        self.assertEqual(facts["check"], "200")
+        self.assertEqual(self.cost_report_calls(), [])
+
+    def test_a_key_file_that_is_not_an_admin_key_is_not_sent_to_the_cost_report_either(self):
         self.fake_backlog_api()
         self.put_key(PLAIN_KEY)
         r = self.run_tool("2026-12-14")
-        self.assertEqual((r.returncode, Api.seen), (2, []))
-        self.assertIn("key: source=admin-key file admin=no", r.stderr)
+        self.assertEqual((r.returncode, self.cost_report_calls()), (2, []))
+        self.assertIn("key: source=admin-key file admin=no check=401", r.stderr)
         self.assertNotIn(PLAIN_KEY, r.stdout + r.stderr)
 
     def test_the_env_override_names_another_key_file(self):
@@ -198,7 +213,7 @@ class CostAll(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": str(self.home), "NO_PROXY": "127.0.0.1"}):
             status, rc = key_from_clip.test_call(self.key_file, "cost")
         self.assertEqual(status, "needs an Admin key: that key is not one (Admin keys start sk-ant-admin), nothing was sent")
-        self.assertEqual((rc, Api.seen), (2, []))
+        self.assertEqual((rc, self.cost_report_calls()), (2, []))
         self.assertNotIn(PLAIN_KEY, status)
 
     def test_key_from_clip_check_cost_exit_2_path_on_a_refusal_prints_no_key(self):

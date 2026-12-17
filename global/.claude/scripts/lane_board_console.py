@@ -9,7 +9,8 @@ The gauge used to say "ok" and nothing else. This reads two things and adds them
   - how many lanes that are working right now bill the Console key (the billing column of index.tsv, copied onto each lane record).
 A failed cost read leaves the lane count and puts the reason on the line itself (the worker key's answer and the Admin key's answer are two
 different keys and the line names each); it never invents a number. The cost report takes only an Admin key: with none saved the line says
-"needs an Admin key (none saved)", and a 401 or 403 on an Admin key gets its own wording. The spend check keeps its own checked_at, apart from
+"needs an Admin key (none saved)"; a saved key that is not an Admin key and that the Console now refuses (HTTP 401 on one plain check) says the old
+key no longer works and a new Admin key is needed; a 401 or 403 on an Admin key gets its own wording. The spend check keeps its own checked_at, apart from
 the worker probe's age. No model reads anything here.
 Tests: tests/test_lane_board_console.py (a fake cost script, made-up lanes)."""
 import re
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 EASTERN = ZoneInfo("America/New_York")
 INTERVAL = 3600
-SPEND_KEYS = ("today", "week", "as_of", "error", "checked_at", "key_source", "key_admin")
+SPEND_KEYS = ("today", "week", "as_of", "error", "checked_at", "key_source", "key_admin", "key_check")
 LINE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+\S+\s+\$([0-9][0-9,]*(?:\.[0-9]+)?)\s*$")
 SCRIPT = Path.home() / ".claude" / "scripts" / "console_cost_all.py"
 
@@ -49,14 +50,23 @@ def parse_costs(text, today, since):
 
 
 NEEDS_ADMIN = "needs an Admin key (none saved)"
-KEY_FACTS = re.compile(r"^key: source=(admin-key file|\.env fallback|none) admin=(yes|no)$", re.M)
+OLD_KEY_DEAD = "the old key no longer works (HTTP 401): a new Admin key is needed"
+NOT_ADMIN = "needs an Admin key (the saved key is not one)"
+KEY_FACTS = re.compile(r"^key: source=(admin-key file|\.env fallback|none) admin=(yes|no)(?: check=(\d{3}|none))?$", re.M)
 HTTP_CODE = re.compile(r"\b(401|403|429|5\d\d)\b")
 
 
 def key_facts(text):
     """-> {"source": ..., "admin": "yes"|"no"} from the cost script's own 'key:' line, or {} when it printed none. Only those two words are kept."""
     m = KEY_FACTS.search(text or "")
-    return {"source": m.group(1), "admin": m.group(2)} if m else {}
+    return {"source": m.group(1), "admin": m.group(2), "check": m.group(3) or ""} if m else {}
+
+
+def no_admin_reason(facts):
+    """Why there is no spend when no Admin key could be sent: no key at all, a key the Console now refuses (HTTP 401 on a plain check), or a key that is not an Admin key."""
+    if (facts or {}).get("source") in (None, "", "none"):
+        return NEEDS_ADMIN
+    return OLD_KEY_DEAD if facts.get("check") == "401" else NOT_ADMIN
 
 
 def _reason(code, facts=None):
@@ -65,7 +75,7 @@ def _reason(code, facts=None):
         return "the cost report failed"
     status = code.group(1)
     if (facts or {}).get("admin") == "no":
-        return NEEDS_ADMIN
+        return no_admin_reason(facts)
     if status == "401":
         return "Admin key refused (HTTP 401): revoked, expired or another org"
     if status == "403":
@@ -85,7 +95,8 @@ def run_costs(since, script=None, runner=None):
         return None, "the cost report did not answer", {}
     facts = key_facts(r.stderr)
     if r.returncode == 2 and ("needs an Admin key" in (r.stderr or "") or "no cost key" in (r.stderr or "")):
-        return None, NEEDS_ADMIN, facts or {"source": "none", "admin": "no"}
+        facts = facts or {"source": "none", "admin": "no", "check": ""}
+        return None, no_admin_reason(facts), facts
     if r.returncode:
         return None, _reason(HTTP_CODE.search((r.stdout or "") + (r.stderr or "")), facts), facts
     if "HTTP Error" in (r.stdout or "") or "authentication_error" in (r.stdout or ""):
@@ -104,7 +115,7 @@ def spend(now_ts, cache, full=False, script=None, runner=None):
         return {k: store.get(k) for k in SPEND_KEYS}
     today = datetime.fromtimestamp(now_ts, timezone.utc).date().isoformat()
     out, why, facts = run_costs(since, script, runner)
-    keyed = {"key_source": facts.get("source", ""), "key_admin": facts.get("admin", "")}
+    keyed = {"key_source": facts.get("source", ""), "key_admin": facts.get("admin", ""), "key_check": facts.get("check", "")}
     if out is not None:
         day, week = parse_costs(out, today, since)
         store.clear()
@@ -150,12 +161,13 @@ def load(now_ts, cache, lanes, console, full=False, script=None, runner=None):
     else:
         tip.append("Spend (Admin key): " + (sp.get("error") or "not read yet"))
     if sp.get("key_source"):
-        tip.append("Key used for spend: %s; an Admin key: %s (never the value)" % (sp["key_source"], sp.get("key_admin") or "?"))
+        tip.append("Key used for spend: %s; an Admin key: %s%s (never the value)" % (
+            sp["key_source"], sp.get("key_admin") or "?", "; plain check HTTP " + sp["key_check"] if str(sp.get("key_check") or "").isdigit() else ""))
     if isinstance(sp.get("checked_at"), (int, float)):
         tip.append("Spend last checked: " + when(sp["checked_at"]))
     tip.append("Lanes billing it now: " + (", ".join(names[:8]) + (" and %d more" % (n - 8) if n > 8 else "") if names else "none"))
     out = dict(console)
     out.update({"today": sp.get("today"), "week": sp.get("week"), "spend_error": sp.get("error") or "", "spend_checked_at": sp.get("checked_at"),
-                "key_source": sp.get("key_source") or "", "key_admin": sp.get("key_admin") or "", "lanes_now": n,
+                "key_source": sp.get("key_source") or "", "key_admin": sp.get("key_admin") or "", "key_check": sp.get("key_check") or "", "lanes_now": n,
                 "text": text, "tip": "\n".join(tip)})
     return out
