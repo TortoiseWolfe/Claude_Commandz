@@ -327,13 +327,44 @@ const runsQuoted = (seg: string) =>
   (RUNS_ITS_ARGS.has(firstWord(seg)) || WRAPPERS.has(firstWord(seg)) || /^(?:docker(?:\s+compose)?|docker-compose|podman|kubectl)\s+(?:exec|run)\b/.test(strip(seg)))
 const quotedPieces = (seg: string): string[] => Array.from(seg.matchAll(QUOTED), m => m[1] ?? m[2] ?? '').filter(s => s.trim() !== '')
 
+// 16 Dec 2026 (twice): `find`, `git log --grep` and `gh search` that only LOOK for the words "redeploy" and "prod" were held as a production deploy.
+// A program that cannot change anything is judged as what it is, not on the words it searches for. The test is on the program and its action word:
+// find without an action that runs or changes something, git and gh with a read-only subcommand (gh api only as a plain GET). Anything else,
+// and any segment of a pipeline or a `;` list that runs a deploy script, is still judged on its words (the caller splits those into segments first).
+const FIND_ACTIONS = /^-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/
+const GIT_READ = new Set(['log', 'grep', 'show', 'diff', 'status', 'ls-files', 'ls-tree', 'blame', 'shortlog', 'rev-parse', 'rev-list', 'describe', 'cat-file', 'whence', 'reflog', 'branch', 'tag', 'remote', 'config'])
+const GH_READ_ACTIONS = new Set(['list', 'view', 'diff', 'checks', 'status', 'download'])
+const GH_READ_GROUPS = new Set(['issue', 'pr', 'run', 'release', 'repo', 'gist', 'label', 'workflow', 'project', 'cache', 'secret', 'variable', 'ruleset'])
+const GH_WRITE_FLAGS = /^(?:-X|--method(?:=.*)?|-f|-F|--field(?:=.*)?|--raw-field(?:=.*)?|--input(?:=.*)?|-f\S+|-F\S+)$/
+function isReadOnlySearch(word: string, seg: string): boolean {
+  const t = strip(seg).split(/\s+/).slice(1)
+  if (word === 'find') return !t.some(x => FIND_ACTIONS.test(x.replace(/["'\\]/g, '')))
+  const plain = t.map(x => x.replace(/["'\\]/g, ''))
+  if (word === 'git') {
+    // global options before the subcommand: -C <dir>, -c <k=v>, --git-dir=..., --no-pager and the like
+    let i = 0
+    while (i < plain.length && plain[i]!.startsWith('-')) i += plain[i] === '-C' || plain[i] === '-c' ? 2 : 1
+    const sub = plain[i] ?? ''
+    // branch, tag, remote and config also create or delete: only their listing form is read-only
+    if (['branch', 'tag', 'remote', 'config'].includes(sub)) return plain.slice(i + 1).every(x => /^(?:-[avlr]+|--list|--show-current|--get|--get-all|--get-regexp|-l)$/.test(x))
+    return GIT_READ.has(sub)
+  }
+  if (word === 'gh') {
+    const [group = '', action = ''] = plain.filter(x => !x.startsWith('-'))
+    if (group === 'search') return true
+    if (group === 'api') return !plain.some(x => GH_WRITE_FLAGS.test(x))
+    return GH_READ_GROUPS.has(group) && GH_READ_ACTIONS.has(action)
+  }
+  return false
+}
+
 // Would this segment ship to production? Judged on what the command runs: its quoted text is data unless the command runs
 // its arguments, and a word with a "/" is a path (a folder called App--prod-lock or /srv/redeploy/prod is not a flag).
 const PROD_FLAG = /^--prod(?:uction)?(?:=.*)?$/i
 const PROD_WORD = /^(?:--[\w-]+=)?(?:--)?prod(?:uction)?$/i
 function isProdDeploy(seg: string): boolean {
   const word = firstWord(seg)
-  if (!/^[A-Za-z0-9_.-]+$/.test(word) || TEXT_CARRIERS.has(word)) return false
+  if (!/^[A-Za-z0-9_.-]+$/.test(word) || TEXT_CARRIERS.has(word) || isReadOnlySearch(word, seg)) return false
   const body = RUNS_ITS_ARGS.has(word) || /^(?:docker|kubectl)\s+(?:exec|run)\b/.test(seg) ? seg : withoutQuoted(seg)
   // the words as the shell would unquote them: no quotes, no backslashes. A "#" is not stripped as a comment: `vercel '#' --prod` runs.
   const words = body

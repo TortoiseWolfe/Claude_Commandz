@@ -36,6 +36,7 @@ commit and the pushed branch exist here, and every commit the push drops is stil
 If the guard itself fails (an exception, or the Run it? dialog breaking) the command is held, the refusal names the cause,
 and a `guard failed` line with the same cause is appended to that log. An unpinned or unreadable deploy script is an
 ordinary hold, never a failure.
+A read-only search is never a production deploy for the words it looks for: `find` without `-exec`, `-ok`, `-delete` or `-fprint`, `git` with a read-only subcommand (`log`, `grep`, `show`, `diff`, a listing `branch`), `gh search`, a `gh` list or view, and a plain `gh api` GET are judged as what they are, so `gh search code redeploy prod` passes. A deploy script run in the same line, in a pipe or in `$(...)` is still held.
 Regenerable caches and paths strictly inside `/tmp`, `$TMPDIR`, or an individual lane's scratch
 area are allowed without a prompt and logged as `allowed (own scratch)`.
 That includes a path built from variables the command sets itself (`S=/tmp/x; P=$S/prof; rm -rf $P`) and a relative one after a literal
