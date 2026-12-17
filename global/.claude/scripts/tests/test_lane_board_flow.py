@@ -152,6 +152,19 @@ class LaneBoardFlowTests(unittest.TestCase):
         self.assertEqual(lane_board.tick(disabled, full=True, now=now), 0)
         self.assertFalse(disabled.exists())
 
+    def test_full_tick_keeps_the_history_it_has_recorded(self):
+        # lane_board_task runs tick --full every 5 minutes; a full tick refetches but must not wipe the first reading of the In total
+        now = self.fx["now"]
+        with (mock.patch.object(lane_board, "run_spend", return_value=SPEND),
+              mock.patch.object(lane_board.lb, "recycle_point", return_value=120)):
+            lane_board.tick(self.out, full=True, now=now)
+            cache = json.loads((self.out / "cache.json").read_text())
+            cache.setdefault("intake_hist", {})["_total"] = [{"t": now - 3 * 3600, "n": 7}]
+            (self.out / "cache.json").write_text(json.dumps(cache))
+            lane_board.tick(self.out, full=True, now=now + 300)
+            kept = json.loads((self.out / "cache.json").read_text())["intake_hist"]["_total"]
+        self.assertEqual(kept[0], {"t": now - 3 * 3600, "n": 7})
+
     def test_failed_render_leaves_previous_page_whole_and_corrupt_cache_recovers(self):
         now = self.fx["now"]
         with (mock.patch.object(lane_board, "run_spend", return_value=SPEND),
