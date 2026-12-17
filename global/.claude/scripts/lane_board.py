@@ -29,6 +29,7 @@ import hub_digest as hd  # noqa: E402
 import lane_board_console as console_load  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
 import lane_board_machines as machines  # noqa: E402
+import lane_board_next as lbn  # noqa: E402
 import lane_brief as lb  # noqa: E402
 
 EASTERN = ZoneInfo("America/New_York")
@@ -153,12 +154,6 @@ def _row_folder(row, name, lanes_dir):
 
 def _line1_word(line):
     return lb.line1_reading(line or "")[0]
-
-
-def _page_word(line):
-    """The first capital word of line 1, the way board.js firstWord reads it. It knows PARKED, which lane_brief's state list does not."""
-    m = re.match(r"\s*([A-Z][A-Z-]*)", line or "")
-    return m.group(1) if m else ""
 
 
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
@@ -601,7 +596,7 @@ def headline_counts(lanes, now_ts, nxt=None):
     counts = dict.fromkeys(HISTORY_FIELDS, 0)
     nxt = nxt or {}
     for row in lanes:
-        word = _page_word(row.get("report_line1"))
+        word = lbn.first_word(row.get("report_line1"))  # the first capital word, the way board.js firstWord reads it; it knows PARKED, which lane_brief's state list does not
         age = _age_days(row, now_ts)
         if row.get("group") == "failed":
             counts["failed"] += 1
