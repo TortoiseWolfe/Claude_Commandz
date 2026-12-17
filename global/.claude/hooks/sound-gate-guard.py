@@ -283,7 +283,10 @@ SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<[ \t]*'([A-Za-z_]\w*)'[ \t]*
 SUBST_END = re.compile(r"\n[ \t]*\)\"")
 # What may follow a cut message: nothing, or `&&` / `;` and a plain git status, log, diff, show or add with plain words (no `=`, quote, `$`, `|`, `>`, `\`, `-c`).
 # Not push: `git push --receive-pack sh` runs a program.
-CUT_TAIL_OK = re.compile(r"(?:[ \t]*(?:&&|;)[ \t]*git[ \t]+(?:status|log|diff|show|add)(?:[ \t]+[A-Za-z0-9_./:@~^-]+)*)*[ \t]*\n?")
+# A word is a path or revision (no leading dash) or one flag from a short list that takes no value: `--output FILE`, `--format X`, `-O`, `--ext-diff` and the like are refused (second security review).
+_TAIL_FLAG = r"(?:-[1-5Aaus]|--(?:stat|oneline|cached|staged|short|porcelain|name-only|name-status|shortstat|all)?)(?![\w=-])"
+_TAIL_WORD = r"(?:" + _TAIL_FLAG + r"|[A-Za-z0-9_./:@~^][A-Za-z0-9_./:@~^-]*)"
+CUT_TAIL_OK = re.compile(r"(?:[ \t]*(?:&&|;)[ \t]*git[ \t]+(?:status|log|diff|show|add)(?:[ \t]+" + _TAIL_WORD + r")*)*[ \t]*\n?")
 
 
 def without_message_heredocs(command):

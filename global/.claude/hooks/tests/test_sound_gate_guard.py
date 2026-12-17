@@ -338,6 +338,11 @@ class Merges(Base):
                 "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git -c alias.l='!sh' l" % STAGE,
                 "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git push --receive-pack sh made-up-remote" % STAGE,
                 "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git show --output=/tmp/made-up-out" % STAGE,
+                # second security review: an option that takes its value as the next word
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git show --output /tmp/made-up-out" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git diff --ext-diff" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -O made-up-order-file" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log --pretty tformat:x" % STAGE,
                 "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
                 "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE,
                 # third blind review: an earlier substitution whose quote swallows the heredoc start and newline (so blanking hid them), then a second
