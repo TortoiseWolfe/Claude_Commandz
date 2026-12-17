@@ -24,6 +24,9 @@ class MailHost(FakeHost):
         super().__init__()
         self.argvs = []
 
+    def console_ready(self):
+        return False  # these tests are about the mail route, not the Console probe
+
     def _run(self, argv, timeout, cwd=None, stdin=None, env=None, timeout_result=False):
         self.argvs.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")

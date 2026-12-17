@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import state_guard  # noqa: E402,F401  first: no test of this suite (or of the mutation harness) may write the live ~/.claude/state
 import openclaw_dispatch as dp  # noqa: E402
 REAL_ENGINE_SIGNED_IN = dp.engine_signed_in  # Base.setUp replaces dp.engine_signed_in; the test of the real one calls this
+REAL_CONSOLE_READY = dp.LaneHost.console_ready  # Base.setUp replaces console_ready; the probe tests restore this
 import openclaw_gateway as gw  # noqa: E402
 import engine_blocks as eb  # noqa: E402
 import hub_digest as hd  # noqa: E402
@@ -152,6 +153,10 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         # Whether this machine's codex is signed in must not change a result (the tower's was not, 30 Nov 2026); the sign-in tests set their own.
         patcher = mock.patch.object(dp, "engine_signed_in", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Never hit the real console_probe.py from existing start_lane tests; console-routing tests override on the host instance.
+        patcher = mock.patch.object(dp.LaneHost, "console_ready", return_value=False)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.root = self.tmp / "repos"
@@ -1708,6 +1713,120 @@ class MainSessionOnly(Base):
             "R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         self.assertEqual(host.start_lane("oc-x", "/tmp", "claude", "sonnet", "/tmp/p"), (True, "started"))
         self.assertIn("--no-connectors", seen["argv"])
+
+    def _prompt_file(self, text="fix the failing unit test\n"):
+        p = self.tmp / "lane-prompt.md"
+        p.write_text(text)
+        return p
+
+    def _recording_host(self, ready=True):
+        seen = {}
+        host = dp.LaneHost()
+        host.console_ready = ready if callable(ready) else (lambda: ready)
+        host._run = lambda argv, timeout, cwd=None, stdin=None, env=None: seen.update(argv=argv, env=env) or type(
+            "R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        return host, seen
+
+    def test_start_lane_routes_clean_claude_to_console_headless_when_ready(self):
+        p = self._prompt_file()
+        host, seen = self._recording_host(ready=True)
+        host.force_connectors_off = True
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p), (True, "started"))
+        self.assertIn("--console", seen["argv"])
+        self.assertIn("--headless", seen["argv"])
+        self.assertIn("--no-connectors", seen["argv"])
+        self.assertIn("--claude-because", seen["argv"])
+
+    def test_start_lane_skips_console_when_probe_not_ready(self):
+        p = self._prompt_file()
+        host, seen = self._recording_host(ready=False)
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p), (True, "started"))
+        self.assertNotIn("--console", seen["argv"])
+        self.assertNotIn("--headless", seen["argv"])
+
+    def test_start_lane_skips_console_and_probe_when_connectors_forced_on(self):
+        p = self._prompt_file()
+
+        def boom():
+            raise AssertionError("console_ready should not be called")
+
+        host, seen = self._recording_host(ready=boom)
+        host.force_connectors_on = True
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p), (True, "started"))
+        self.assertNotIn("--console", seen["argv"])
+        self.assertNotIn("--headless", seen["argv"])
+
+    def test_start_lane_skips_console_for_mail_name_and_connector_prompt(self):
+        p = self._prompt_file()
+        host, seen = self._recording_host(ready=True)
+        self.assertEqual(host.start_lane("oc-x-mail", self.tmp, "claude", "sonnet", p), (True, "started"))
+        self.assertNotIn("--console", seen["argv"])
+        self.assertNotIn("--headless", seen["argv"])
+
+        p_gmail = self._prompt_file("read the Gmail thread\n")
+        host, seen = self._recording_host(ready=True)
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p_gmail), (True, "started"))
+        self.assertNotIn("--console", seen["argv"])
+        self.assertNotIn("--headless", seen["argv"])
+
+    def test_start_lane_never_adds_console_for_other_engines(self):
+        p = self._prompt_file()
+        for engine in ("agy", "codex"):
+            host, seen = self._recording_host(ready=True)
+            self.assertEqual(host.start_lane("oc-x", self.tmp, engine, "sonnet", p), (True, "started"))
+            self.assertNotIn("--console", seen["argv"], engine)
+            self.assertNotIn("--headless", seen["argv"], engine)
+
+    def test_start_lane_console_headless_keeps_positional_tail(self):
+        p = self._prompt_file()
+        host, seen = self._recording_host(ready=True)
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p), (True, "started"))
+        self.assertEqual(seen["argv"][-4:], ["oc-x", str(self.tmp), "sonnet", str(p)])
+        self.assertLess(seen["argv"].index("--headless"), len(seen["argv"]) - 4)
+
+        host, seen = self._recording_host(ready=True)
+        self.assertEqual(host.start_lane("oc-x", self.tmp, "claude", "sonnet", p, ask="oc-12345678"), (True, "started"))
+        self.assertEqual(seen["argv"][-6:], ["--ask", "oc-12345678", "oc-x", str(self.tmp), "sonnet", str(p)])
+        self.assertLess(seen["argv"].index("--headless"), len(seen["argv"]) - 6)
+
+    def test_console_ready_checks_probe_env_and_ttl_cache(self):
+        self.env(AFA_CONSOLE_ROUTE=None)
+        with mock.patch.object(dp.LaneHost, "console_ready", REAL_CONSOLE_READY):
+            for rc, want in ((0, True), (1, False)):
+                calls = []
+                host = dp.LaneHost()
+                host._run = lambda argv, timeout, cwd=None, stdin=None, env=None, rc=rc: calls.append((argv, timeout)) or type(
+                    "R", (), {"returncode": rc, "stdout": "200\n", "stderr": ""})()
+                with mock.patch.dict(dp._CONSOLE_CACHE, {"at": 0.0, "ok": False}), mock.patch.object(dp.time, "time", return_value=float(NOW)):
+                    self.assertIs(host.console_ready(), want)
+                    self.assertEqual(calls, [(["python3", "-I", str(dp.CONSOLE_PROBE)], 45)])
+                    self.assertIs(host.console_ready(), want)
+                    self.assertEqual(len(calls), 1)  # cached within TTL for both True and False
+
+            calls = []
+            host = dp.LaneHost()
+            host._run = lambda argv, timeout, cwd=None, stdin=None, env=None: calls.append((argv, timeout))
+            with mock.patch.dict(dp._CONSOLE_CACHE, {"at": 0.0, "ok": False}), mock.patch.object(dp.time, "time", return_value=float(NOW)):
+                self.assertFalse(host.console_ready())
+                self.assertEqual(len(calls), 1)
+
+            calls = []
+            host = dp.LaneHost()
+            host._run = lambda argv, timeout, cwd=None, stdin=None, env=None: calls.append((argv, timeout)) or type(
+                "R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            with mock.patch.dict(dp._CONSOLE_CACHE, {"at": 0.0, "ok": False}), mock.patch.object(
+                    dp.time, "time", side_effect=[float(NOW), float(NOW + dp.CONSOLE_PROBE_TTL)]):
+                self.assertTrue(host.console_ready())
+                self.assertTrue(host.console_ready())
+                self.assertEqual(len(calls), 2)
+
+            self.env(AFA_CONSOLE_ROUTE="off")
+            calls = []
+            host = dp.LaneHost()
+            host._run = lambda *a, **k: calls.append(a)
+            with mock.patch.dict(dp._CONSOLE_CACHE, {"at": 0.0, "ok": False}):
+                self.assertFalse(host.console_ready())
+            self.assertEqual(calls, [])
 
     def test_inject_retries_twice_then_succeeds_and_logs_both_failures(self):
         host = dp.LaneHost()
