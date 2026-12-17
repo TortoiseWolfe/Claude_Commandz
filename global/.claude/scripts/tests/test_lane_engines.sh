@@ -1065,6 +1065,8 @@ SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"; mkdir -p "$HOME_TEST/.claude/proj
 # --send adds " (hub, <date> <time> Eastern)" to what it types (issue 13), so the transcript holds the text with this minute's stamp and the next minute's.
 HOOK="$(dirname "$SCRIPT")/../hooks/draft-time-guard.py"
 STAMP_NOW="$(python3 -I "$HOOK" stamp)"; STAMP_NEXT="$(python3 -I "$HOOK" stamp --now "$(TZ=America/New_York date -d '+1 minute' '+%F %H:%M')")"
+# emit_tx FORMAT TEXT: one transcript line per stamp (this minute, the next), FORMAT holding one %s for the text with the stamp added.
+emit_tx() { local st; for st in "$STAMP_NOW" "$STAMP_NEXT"; do printf "$1\n" "$2 (hub, $st Eastern)"; done; }
 { printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}'
   printf '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns (hub, %s Eastern)"}}\n' "$STAMP_NOW"
   printf '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns (hub, %s Eastern)"}}\n' "$STAMP_NEXT"; } >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
@@ -1077,7 +1079,7 @@ rm -f "$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 
 # The transcript decides: a screen the checks cannot read (text still looks typed, no spinner) does not turn a delivered message into a
 # failure (28 Oct 2026: two recycles reported FAILED on the tower with the re-prime message already in the lane's transcript).
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Hub: the screen is unreadable but this landed"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"user","message":{"role":"user","content":"%s"}}' 'Hub: the screen is unreadable but this landed' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-typed" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'Hub: the screen is unreadable but this landed'
 assert_exit 0 "$LAST_STATUS" '--send exits 0 when the transcript holds the words even though the screen looks unchanged'
 assert_contains "$LAST_OUTPUT" 'confirmed in its transcript (the screen check could not tell)' 'the wording says the screen could not tell'
@@ -1087,11 +1089,11 @@ rm -f "$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 # queue-operation "enqueue", then an attachment "queued_command" (seen in real lane transcripts, 21 Oct). --send used to print
 # NOT IN ITS TRANSCRIPT for every message that landed on a working lane.
 MID='Hub: one correction to your prompt, write the report to the lane folder'
-printf '%s\n' '{"type":"queue-operation","operation":"enqueue","content":"Hub:  one correction to your prompt, write the report to the lane folder"}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"queue-operation","operation":"enqueue","content":"%s"}' 'Hub:  one correction to your prompt, write the report to the lane folder' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 0 "$LAST_STATUS" '--send exits 0 for a message queued on a working lane (enqueue record)'
 assert_contains "$LAST_OUTPUT" 'confirmed in its transcript' 'a queued message counts as delivered'
-printf '%s\n' '{"type":"attachment","attachment":{"type":"queued_command","prompt":"'"$MID"'"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"attachment","attachment":{"type":"queued_command","prompt":"%s"}}' "$MID" >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 0 "$LAST_STATUS" '--send exits 0 once the queued message reaches the lane (queued_command record)'
 # Only an enqueue holds the words as input: a dequeue record with the same content is not delivery.
@@ -1104,7 +1106,7 @@ rm -f "$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 # After /clear or a resume the lane writes a new transcript while the index row still names the old id: --send checks the recent ones too.
 printf '%s\tstale-id-lane\t%s\tsonnet\tsubscription\t%s\t%s\told-sess\t-\thigh\toff\n' "$(date +%F)" "$REPO" "$PROMPT" "$TMP/stale-id.md" >>"$HOME_TEST/.claude/state/lanes/index.tsv"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"You are a lane"}}' >"$HOME_TEST/.claude/projects/$SLUG/old-sess.jsonl"
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Hub: after the clear, carry on"}}' >"$HOME_TEST/.claude/projects/$SLUG/new-sess.jsonl"
+emit_tx '{"type":"user","message":{"role":"user","content":"%s"}}' 'Hub: after the clear, carry on' >"$HOME_TEST/.claude/projects/$SLUG/new-sess.jsonl"
 # The session hook records the lane's live session (new-sess); follow_session turns the row's old id into it.
 mkdir -p "$HOME_TEST/.claude/state/lanes/sessions"; printf 'new-sess\t%s\t-\n' "$(date +%s)" >"$HOME_TEST/.claude/state/lanes/sessions/stale-id-lane"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=stale-id-lane run_lane --send stale-id-lane 'Hub: after the clear, carry on'
