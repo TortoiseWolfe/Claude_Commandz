@@ -95,7 +95,7 @@ def blocker_of(info, text=""):
     """The one group a blocked lane belongs in, from what was read: a dated window or a pre-push check that cannot run first, then the cause,
     then who must act, then a pull request or lane. `text` is the lane's report (line 1 first)."""
     cause, who, nxt = info.get("cause", ""), info.get("who", "unknown"), info.get("next", "")
-    line1 = (text or "").splitlines()[0] if text else ""
+    line1 = line1_of(text)
     # Window hold: check line 1 AND next-step text. A window hold files under "Waiting on a window" whoever holds it.
     if (first_word(line1) == "BLOCKED" and WINDOW_WAIT.search(line1)) or WINDOW_WAIT.search(nxt):
         return BLOCKERS[6]
@@ -166,7 +166,7 @@ def ready_owner(line1):
 def parse(text):
     """The body reading (_parse_body), then line 1 settles who: a bracketed owner wins, and a line 1 that says "not Jonathan" never routes to him."""
     out = _parse_body(text)
-    line1 = text.splitlines()[0] if text else ""
+    line1 = line1_of(text)
     owner, excluded = line1_owner(line1)
     if owner:
         out["who"] = owner
@@ -238,6 +238,13 @@ def takes_it_sentence(line1):
     who, dot, rest = t.group(1).partition(". ")
     rest = rest.strip() if dot else ""
     return (who.strip() + ". " + rest) if rest else None
+
+
+def line1_of(text):
+    """Line 1 of a lane report's text, exactly as written; '' for empty text. The one place that cuts line 1 out of report text:
+    blocked_lanes.py and this file used to each do `text.splitlines()[0]` with their own empty-text guard."""
+    lines = (text or "").splitlines()
+    return lines[0] if lines else ""
 
 
 def first_word(line):
