@@ -4,8 +4,10 @@
 #   clip_put.sh "step text"        prints  CLIPBOARD OK <first 40 characters>  and exits 0
 #   printf %s "text" | clip_put.sh  the same, with the text on standard input (no argument)
 #
-# What a caller may say: the step always goes in its own fenced block in the message. A matched read-back is a fact about this machine's clipboard,
-# not proof that Jonathan can paste it, so do not write "on his clipboard" until he confirms a test paste worked. When the copy fails, say so in one line.
+# What a caller may do and say (Jonathan, 16 Dec 2026): any command, key, URL or text he needs to run or paste goes on his clipboard every time with this
+# script, as one line with wrapped lines joined and no line break inside a command; say "on your clipboard" only after the read-back matches; a failed copy
+# is said in one line and the text is still given as one line in its own fenced block; any question for him goes on its own line at the very bottom of the
+# reply, starting "Question:".
 # Both outcomes print one line on standard error that says this (standard output is unchanged: the OK line, or nothing).
 # Exits 1 for no text, 2 when the clipboard does not hold exactly the text afterwards, 3 when PowerShell cannot be reached.
 # Why a script: under the wall lock the sandbox closes the bridge to Windows (clip.exe fails with "UtilBindVsockAnyPort: socket failed"), so a hub
@@ -43,18 +45,18 @@ $r = Get-Clipboard -Raw
 if ($null -eq $r) { $r = "" }
 [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r))
 ' 2>/dev/null | tr -d '\r\n ')" || {
-    echo "clip_put.sh: copy failed, PowerShell could not be reached; say the copy failed in one line and give the step in its own fenced block" >&2
+    echo "clip_put.sh: copy failed, PowerShell could not be reached; say the copy failed in one line, do not say it is on your clipboard; give the text as one line (wrapped lines joined) in its own fenced block" >&2
     exit 3
 }
 if [ -z "$got" ] && [ -n "$want" ]; then
-    echo "clip_put.sh: copy failed, PowerShell gave no answer; say the copy failed in one line and give the step in its own fenced block" >&2
+    echo "clip_put.sh: copy failed, PowerShell gave no answer; say the copy failed in one line, do not say it is on your clipboard; give the text as one line (wrapped lines joined) in its own fenced block" >&2
     exit 3
 fi
 if [ "$got" != "$want" ]; then
-    echo "clip_put.sh: copy failed, the clipboard does not hold the text after setting it; say the copy failed in one line and give the step in its own fenced block" >&2
+    echo "clip_put.sh: copy failed, the clipboard does not hold the text after setting it; say the copy failed in one line, do not say it is on your clipboard; give the text as one line (wrapped lines joined) in its own fenced block" >&2
     exit 2
 fi
 head40="$(printf '%s' "$text" | tr '\r\n\t' '   ')"
 head40="${head40:0:40}"
-echo "clip_put.sh: the read-back matched, which is not proof he can paste: give the step in its own fenced block, and do not say it is on his clipboard until Jonathan confirms a test paste worked" >&2
+echo "clip_put.sh: the read-back matched, so you may say it is on your clipboard (only after a match like this); any command, key, URL or text he runs or pastes goes on his clipboard every time, as one line with wrapped lines joined, and any question goes on its own line at the very bottom starting Question:" >&2
 echo "CLIPBOARD OK $head40"
