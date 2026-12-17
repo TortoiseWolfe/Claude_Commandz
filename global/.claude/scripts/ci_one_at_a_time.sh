@@ -13,6 +13,10 @@ clean_stale_tmp() { rm -f "${TMPDIR:-/tmp}/gitleaks.tmp"; }
 holder_alive() { local p; p=$(cat "$lock" 2>/dev/null) || return 1; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 case "${1:-}" in
   start)
+    # The workspace runner's hub-tests jobs (three small python containers, about a minute each) never take the lock: behind a
+    # one-hour WordPress job on another runner they sat in "Set up runner" until their 10-15 minute timeouts cancelled them
+    # (runs 49113078817 and 49057504120, 13 Dec 2026). The hook runs in the job's work folder, so $PWD says which runner this is.
+    case "$PWD" in */actions-runner-workspace/*) exit 0 ;; esac
     # Wait up to 40 minutes for the other runner's job, then run anyway rather than hang the job for good.
     for _ in $(seq 1 480); do
       if ( set -o noclobber; echo "$me" > "$lock" ) 2>/dev/null; then clean_stale_tmp; exit 0; fi
