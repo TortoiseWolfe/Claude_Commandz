@@ -25,6 +25,11 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+try:
+    import fcntl                         # not on Windows: there the state file alone gates the gap
+except ImportError:
+    fcntl = None
+
 SCRIPTS = Path(__file__).resolve().parent
 RULES_PATH = SCRIPTS / "lane_board_priorities.json"
 ISSUE_INTERVAL = 3600          # GitHub is asked at most once an hour per repo
@@ -1025,7 +1030,8 @@ def start_list(intake_block, machine=None):
 
 def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_age_min=30, machine=None):
     """The one "filler: ..." line for the hub when a free lane slot has a ready P0 to P2 job with no lane on it; None when there is nothing new to say.
-    The jobs are start_list(), cut to the flags the rules say fill slots. The same list is named once; a changed list is named at most every gap_min minutes."""
+    The jobs are start_list(), cut to the flags the rules say fill slots. The same list is named once; a changed list is named at most every gap_min minutes.
+    An empty list keeps the time of the last line, so a list that flickers empty and back does not print again inside the gap."""
     state_path = Path(state_path)
     if not isinstance(intake_block, dict):
         return None
@@ -1033,27 +1039,45 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         return None                      # a stale board says nothing about free slots now; keep the state
     fills = [f for f in intake_block.get("fills") or FILLS_DEFAULT if isinstance(f, str)]
     jobs = [line for line in start_list(intake_block, machine) if line.split(" ", 1)[0] in fills]
-    try:
-        prev = json.loads(state_path.read_text(encoding="utf-8"))
-        if not isinstance(prev, dict):
-            prev = {}
-    except (OSError, ValueError):
-        prev = {}
-    if not jobs:
-        if prev:
-            try:
-                state_path.unlink()
-            except OSError:
-                pass
-        return None
-    key = "\n".join(jobs)
-    if prev.get("key") == key or now_ts - float(prev.get("at") or 0) < gap_min * 60:
-        return None
+    # Read, decide and write under one lock, so two polls at the same moment cannot both print (16 Dec 2026: the same line came twice in 4 minutes).
+    lock = None
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps({"key": key, "at": now_ts}), encoding="utf-8")
-    except OSError:
-        return None                      # cannot remember it: stay quiet rather than wake on every poll
+        lock = open(str(state_path) + ".lock", "a")
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    except (OSError, ValueError):
+        if lock is not None:
+            lock.close()
+        lock = None                      # no lock available: the file still gates the gap, only a same-instant double poll could slip through
+    try:
+        try:
+            prev = json.loads(state_path.read_text(encoding="utf-8"))
+            if not isinstance(prev, dict):
+                prev = {}
+        except (OSError, ValueError):
+            prev = {}
+        if not jobs:
+            # An empty list forgets WHICH list was named, never WHEN a line was last printed: the same list back a minute later is still inside the gap.
+            try:
+                if prev.get("at"):
+                    if prev.get("key"):
+                        state_path.write_text(json.dumps({"key": "", "at": prev["at"]}), encoding="utf-8")
+                elif prev:
+                    state_path.unlink()
+            except OSError:
+                pass
+            return None
+        key = "\n".join(jobs)
+        if prev.get("key") == key or now_ts - float(prev.get("at") or 0) < gap_min * 60:
+            return None
+        try:
+            state_path.write_text(json.dumps({"key": key, "at": now_ts}), encoding="utf-8")
+        except OSError:
+            return None                  # cannot remember it: stay quiet rather than wake on every poll
+    finally:
+        if lock is not None:
+            lock.close()                 # closing releases the lock
     free = max(0, int(intake_block.get("slots") or 0) - int(intake_block.get("working") or 0))
     # Titles are outside text (anyone can file an issue on a public repo), so the wake line carries only flag and source counts; the hub reads titles with start-list.
     tally = {}

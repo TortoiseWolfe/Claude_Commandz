@@ -324,13 +324,36 @@ class StartWake(unittest.TestCase):
             line = li.start_wake(block, Path(folder) / "filler.json", NOW, built_at=NOW)
         self.assertIn("1 ready job(s) have no lane: P4 harmonic-egg x1", line)
 
-    def test_a_job_that_gets_a_lane_clears_the_memory_so_the_next_one_wakes(self):
+    def test_a_job_that_gets_a_lane_clears_the_memory_but_not_the_gap(self):
+        # 16 Dec 2026: the list went empty for one poll and came back, and the same "P2 harmonic-egg x1" line printed twice in 4 minutes.
+        # Emptying the list forgets WHICH list was named (a later new one is news) but never when a line was last printed.
         with TemporaryDirectory() as folder:
             state = Path(folder) / "filler.json"
-            li.start_wake(self.block(), state, NOW, built_at=NOW)
+            self.assertIsNotNone(li.start_wake(self.block(), state, NOW, built_at=NOW))
             self.assertIsNone(li.start_wake(self.block(issues=[]), state, NOW + 60, built_at=NOW + 60))
-            self.assertFalse(state.exists())
-            self.assertIsNotNone(li.start_wake(self.block(), state, NOW + 120, built_at=NOW + 120))
+            self.assertIsNone(li.start_wake(self.block(), state, NOW + 120, built_at=NOW + 120))        # the same list back after a flicker: still inside the gap
+            self.assertIsNone(li.start_wake(self.block(issues=[]), state, NOW + 180, built_at=NOW + 180))
+            self.assertIsNone(li.start_wake(self.block(), state, NOW + 240, built_at=NOW + 240))        # 4 minutes after the first line: quiet
+            self.assertIsNotNone(li.start_wake(self.block(), state, NOW + 1900, built_at=NOW + 1900))   # a list that is still there after the gap is named again
+
+    def test_a_flickering_list_never_prints_twice_inside_the_gap(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            lines = []
+            for minute in range(0, 29):
+                block = self.block(issues=[] if minute % 2 else None)
+                got = li.start_wake(block, state, NOW + minute * 60, built_at=NOW + minute * 60)
+                lines.append(got)
+            self.assertEqual(1, len([x for x in lines if x]))
+
+    def test_two_polls_at_once_print_one_line(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            block = self.block()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                got = list(pool.map(lambda _: li.start_wake(block, state, NOW, built_at=NOW), range(8)))
+            self.assertEqual(1, len([x for x in got if x]))
 
     def test_the_command_prints_the_line_and_nothing_when_quiet(self):
         with TemporaryDirectory() as folder:
