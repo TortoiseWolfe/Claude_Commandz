@@ -11,7 +11,8 @@ It loads merge_gate.py from its own folder by path, never from the current folde
 It refuses (one line starting "REFUSED: ", exit 1), in this order, when:
   1. the repo is on the own-review list, or is not on the list of repos we merge in (a missing list refuses too, and so does
   a line there that does not name its owner in full), 2. the pull request is not open, is a draft or conflicts,
-  3. merge_gate.py does not say GREEN, 4. the CI (continuous integration, the automatic checks) logs show any skipped,
+  3. merge_gate.py does not say GREEN, or says STALE (the checks started before the base branch moved, unless what the base gained touches nothing this
+  pull request depends on; Job 317), 4. the CI (continuous integration, the automatic checks) logs show any skipped,
   deselected (unless another job of the run used the opposite pytest -m marker filter and passed exactly that many), expected-fail, rerun or todo test (or a shell test file's "N checks passed, M failed" with M above 0), or show no
   test summary at all (the shell parts' "shell tests run: N" with N of at least 1 and "N checks passed, 0 failed" count as one), or a log cannot be fetched, or a job whose
   log shows no test summary is not one of the known non-test jobs (gitleaks, email-guard, shell, a roll-up job whose log lists the jobs it needs as "<job>: success" and each of them shows a test summary, or a build-only job: the workflow file at the checked commit shows that job with only set-up steps and install, audit or compile commands, no test command),
@@ -813,6 +814,32 @@ def facts(repo, pr, c, jobs, unreadable, quiet):
     return text, detail, unseen
 
 
+def _gate_gh_lines(args):
+    """merge_gate.gh_lines through THIS file's fixed gh: merge_gate reads the GH environment variable, and nothing in the environment may point the lock at another gh."""
+    rc, out, err = gh(args, 120)
+    if rc != 0:
+        return None
+    return [ln for ln in out.splitlines() if ln.strip()]
+
+
+def check_fresh(pr, repo):
+    """Job 317, 17 Dec 2026: refuse a head whose checks started before its base branch moved, the rule merge_gate.py applies (STALE). A base that moved only in
+    files this pull request does not depend on is let through (merge_gate's relieve, the same one, through this file's gh); what cannot be told stays stale."""
+    base = pr.get("baseRefName") or "main"
+    rc, out, err = gh(["api", "repos/%s/commits/%s" % (repo, base), "--jq", '.sha + " " + .commit.committer.date'], 60)
+    tip = out.split()
+    if rc != 0 or len(tip) != 2:
+        refuse("could not read the base branch %s to see whether the checks are stale (%s)" % (base, (err.strip() or out.strip() or "no answer")[:200]))
+    stale = merge_gate.stale_line(pr, tip[0], tip[1])
+    if not stale:
+        return
+    merge_gate.gh_lines = _gate_gh_lines
+    note, why = merge_gate.relieve(repo, pr, tip[0])
+    if note:
+        return
+    refuse("%s%s" % (stale, "; " + why if why else ""))
+
+
 def run(number, repo, check_only):
     if not REPO_RX.match(repo):
         refuse("-R must look like OWNER/REPO")
@@ -824,6 +851,7 @@ def run(number, repo, check_only):
     word, line, c, _ = merge_gate.verdict(pr)
     if word != "GREEN":
         refuse("the checks are not green (%s); wait or fix, then try again" % line)
+    check_fresh(pr, repo)
     jobs, unreadable, quiet = check_logs(repo, pr)
     check_diff(number, repo)
     head = pr["headRefOid"]

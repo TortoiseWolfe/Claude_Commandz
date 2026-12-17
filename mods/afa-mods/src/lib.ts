@@ -1712,7 +1712,7 @@ export function laneFix(hold: Hold): string | undefined {
   if (hold.kind !== 'rm -rf' || hold.container) return undefined
   const targets = targetsOf(hold.segment).map(unquote)
   const fixes: string[] = []
-  if (targets.some(x => /^\$(?:\{(?!(?:HOME|PWD)[}:#%/])[A-Za-z_]\w*|(?!(?:HOME|PWD)(?!\w))[A-Za-z_])/.test(x))) {
+  if (targets.some(x => /^\$(?:\{(?!(?:HOME|PWD)(?!\w))[A-Za-z_]\w*|(?!(?:HOME|PWD)(?!\w))[A-Za-z_])/.test(x))) {
     fixes.push('a path that goes through a variable can collapse to nothing, so it is held. Do not clear a scratch folder to reuse it: make a fresh one each time with `mktemp -d` (nothing to delete) and never clear and reuse one. A folder that must go is deleted by its full absolute path, written out in full (it must be inside your own hand-off folder, a worktree or your scratchpad).')
   }
   if (targets.some(x => x !== '' && !/^[/~$`]/.test(x))) {  // a backtick path is a command's output, not a relative name

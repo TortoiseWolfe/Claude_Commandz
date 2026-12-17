@@ -451,7 +451,8 @@ def _cut_message_heredocs(command):
     only quoted the merge command in such a message was refused as a merge. Allowlist, fail closed: the substitution is cut (replaced by "Q") only when it is the
     value of a message flag (-m, --message, -b, --body, --title, --notes, --comment) of a git commit or tag or a gh issue, pr or release command (comment, create or edit),
     the delimiter is one quoted word (so the body does not expand), the terminator is a line of just that word, the next thing is a line holding only the closing
-    )" , and the text before it on its line has no # and no other heredoc or substitution. Anything else (sh -c "$(cat <<'EOF'...), eval, echo, gh pr merge --body,
+    )" , and the text before it on its line has no # and no other heredoc or substitution; every dash word before the message must be an exact listed long option
+    (--opt or --opt=value) or a short group of listed letters (dash_words_listed), else the command stays whole. Anything else (sh -c "$(cat <<'EOF'...), eval, echo, gh pr merge --body,
     an unquoted delimiter, text after the terminator) stays whole and is read as before. What follows the message is still read."""
     if "$(" not in command or "<<" not in command:
         return command

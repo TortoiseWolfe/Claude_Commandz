@@ -92,6 +92,19 @@ class Check(unittest.TestCase):
         self.assertIn("behind", dtg.check(call(body=signed("Thu 17 Dec 9:00 PM")), now=NOW))
         self.assertIn("no time", dtg.check(call(body=signed("Thu 17 Dec")), now=NOW))
 
+    def test_a_24_hour_stamp_is_no_time_not_its_last_digits(self):
+        # "22:35 PM" must not be read as "2:35 PM": it is not a 12-hour time, so it is refused as having no time.
+        self.assertIn("no time", dtg.check(call(body=signed("22:35 PM")), now=NOW))
+        self.assertIn("no time", dtg.check(call(body=signed("Thu 17 Dec 13:05 PM")), now=NOW))
+        self.assertIsNone(dtg.check(call(body=signed("10:35 PM")), now=NOW))
+
+    def test_both_body_and_html_body_signoffs_are_checked(self):
+        right = "<p>NX-01 hub, 10:35 PM Eastern</p>"
+        wrong = "<p>NX-01 hub, 9:00 PM Eastern</p>"
+        self.assertIn("behind", dtg.check(call(body=signed("9:00 PM"), htmlBody=right), now=NOW))
+        self.assertIn("behind", dtg.check(call(body=signed("10:35 PM"), htmlBody=wrong), now=NOW))
+        self.assertIsNone(dtg.check(call(body=signed("10:35 PM"), htmlBody=right), now=NOW))
+
     def test_update_draft_is_checked_like_create_draft(self):
         self.assertTrue(dtg.check(call(tool=UPDATE, body=signed("9:00 PM")), now=NOW))
         self.assertIsNone(dtg.check(call(tool=UPDATE, body=signed("10:35 PM")), now=NOW))
