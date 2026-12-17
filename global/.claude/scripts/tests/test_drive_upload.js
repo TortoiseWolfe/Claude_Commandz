@@ -12,7 +12,8 @@ const MB = 1024 * 1024;
 const SCRIPT = path.join(__dirname, '..', 'drive_upload.js');
 
 // A fake Playwright plus the fake deps. `files` maps a name to its size in bytes.
-function world({ held = true, port = '9333', signedIn = true, newButton = true, completes = true, files = { 'a.m4a': 1 * MB } } = {}) {
+function world({ held = true, port = '9333', signedIn = true, newButton = true, completes = true, files = { 'a.m4a': 1 * MB },
+  loadFails = false, connectFails = false, launchFails = false, newPageFails = false } = {}) {
   const calls = [];
   const logs = [];
   const page = {
@@ -31,11 +32,18 @@ function world({ held = true, port = '9333', signedIn = true, newButton = true, 
     getByText: (re) => ({ first: () => ({ waitFor: async () => { calls.push(['waitFor', re]); if (!completes) throw new Error('timed out'); } }) }),
     close: async () => { calls.push(['page.close']); },
   };
-  const ctx = { newPage: async () => { calls.push(['newPage']); return page; }, close: async () => { calls.push(['ctx.close']); } };
+  const ctx = {
+    newPage: async () => { calls.push(['newPage']); if (newPageFails) throw new Error('Target closed\n  - call log line that must not be printed'); return page; },
+    close: async () => { calls.push(['ctx.close']); },
+  };
   const browser = { contexts: () => [ctx], close: async () => { calls.push(['browser.close']); } };
   const chromium = {
-    connectOverCDP: async (u) => { calls.push(['connectOverCDP', u]); return browser; },
-    launchPersistentContext: async (p, o) => { calls.push(['launchPersistentContext', p, o.headless]); return ctx; },
+    connectOverCDP: async (u) => { calls.push(['connectOverCDP', u]); if (connectFails) throw new Error('connect ECONNREFUSED 127.0.0.1\n  - call log'); return browser; },
+    launchPersistentContext: async (p, o) => {
+      calls.push(['launchPersistentContext', p, o.headless]);
+      if (launchFails) throw new Error("Executable doesn't exist\n  - call log");
+      return ctx;
+    },
   };
   const deps = {
     log: (m) => logs.push(m),
@@ -46,7 +54,7 @@ function world({ held = true, port = '9333', signedIn = true, newButton = true, 
     },
     profile: '/fake/profile',
     busy: () => held,
-    loadChromium: () => ({ chromium }),
+    loadChromium: () => { if (loadFails) throw new Error("Cannot find module 'playwright'"); return { chromium }; },
     findPort: async () => port || null,
   };
   const opts = (extra = {}) => Object.assign({ files: Object.keys(files).map((n) => '/fake/' + n), folder: '', port: '', batchMb: 40, timeoutS: 5 }, extra);
@@ -126,6 +134,48 @@ test('the profile is held but no browser answers: exit 5, nothing started, nothi
   assert.strictEqual(code, 5);
   assert.strictEqual(w.calls.length, 0);
   assert.match(w.logs.join('\n'), /nothing was started/);
+});
+
+test('Playwright is not installed: exit 7 with one plain line, no browser touched', async () => {
+  for (const held of [true, false]) {
+    const w = world({ held, loadFails: true });
+    const code = await du.run(w.opts(), w.deps);
+    assert.strictEqual(code, 7);
+    assert.strictEqual(w.calls.length, 0);
+    assert.match(w.logs.join('\n'), /Playwright not found/);
+  }
+});
+
+test('a debugging port that answers but refuses the connection is exit 5, one line, nothing opened', async () => {
+  const w = world({ held: true, connectFails: true });
+  const code = await du.run(w.opts(), w.deps);
+  assert.strictEqual(code, 5);
+  assert.strictEqual(w.names('newPage').length, 0);
+  assert.strictEqual(w.logs.length, 1);
+  assert.match(w.logs[0], /refused the connection: connect ECONNREFUSED/);
+  assert.doesNotMatch(w.logs[0], /call log/);
+});
+
+test('the profile is taken or Chromium is missing at launch: exit 7, one line, nothing opened', async () => {
+  const w = world({ held: false, launchFails: true });
+  const code = await du.run(w.opts(), w.deps);
+  assert.strictEqual(code, 7);
+  assert.strictEqual(w.names('newPage').length, 0);
+  assert.strictEqual(w.logs.length, 1);
+  assert.match(w.logs[0], /could not start a browser on the profile: Executable doesn't exist/);
+  assert.doesNotMatch(w.logs[0], /call log/);
+});
+
+test('a tab that cannot be opened: exit 5 on a running browser (left running), exit 7 on one we launched (closed)', async () => {
+  const held = world({ held: true, newPageFails: true });
+  assert.strictEqual(await du.run(held.opts(), held.deps), 5);
+  assert.strictEqual(held.names('ctx.close').length, 0);
+  assert.strictEqual(held.names('browser.close').length, 0);
+  assert.match(held.logs.join('\n'), /could not open a tab: Target closed/);
+  assert.doesNotMatch(held.logs.join('\n'), /call log/);
+  const own = world({ held: false, newPageFails: true });
+  assert.strictEqual(await du.run(own.opts(), own.deps), 7);
+  assert.strictEqual(own.names('ctx.close').length, 1);
 });
 
 test('nothing holds the profile: the profile is driven headless and the window it opened is closed', async () => {

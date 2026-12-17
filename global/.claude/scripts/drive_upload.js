@@ -12,8 +12,10 @@
 // (default 40, never above 50); a file that is itself over 50 MB cannot go that way: it is skipped, named, and the exit code is 6.
 //
 // Exit codes: 0 every file uploaded | 2 bad arguments or a missing file (nothing touched) | 3 not signed in to Google in that browser
-//             4 no upload control, or an upload did not report complete | 5 the profile is held but no browser answers on a debugging port
-//             6 some file was too large to send over the debugging port (the others were uploaded)
+//             4 no upload control, or an upload did not report complete | 5 the profile is held but no browser answers on a debugging port,
+//             refuses the connection, or has no window to open a tab in | 6 some file was too large to send over the debugging port (the
+//             others were uploaded) | 7 no browser could be started: Playwright or its Chromium is missing, or the profile was taken a
+//             moment before launch | 8 anything else that went wrong (one plain line, never a stack trace)
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -71,6 +73,9 @@ function completeText(total) {
   return total === 1 ? /(^|\b)(1 uploads?|upload) complete/i : new RegExp('(^|\\b)' + total + ' uploads complete', 'i');
 }
 
+// An error's first line only: Playwright's messages carry long call logs that are not for a person reading one failed upload.
+function oneLine(e) { return String((e && e.message) || e).split('\n')[0]; }
+
 async function run(opts, deps) {
   const log = deps.log;
   const items = [];
@@ -85,16 +90,20 @@ async function run(opts, deps) {
 
   const held = deps.busy();
   let chromium;
-  try { chromium = deps.loadChromium().chromium; } catch (e) { log('Playwright not found: ' + e.message); return 5; }
+  try { chromium = deps.loadChromium().chromium; } catch (e) { log('Playwright not found: ' + e.message); return 7; }
   let ctx, launched = false;
   if (held) {
     const port = await deps.findPort(opts.port);
     if (!port) { log('the profile is held but no browser answers on a debugging port; nothing was started'); return 5; }
-    const browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
-    ctx = browser.contexts()[0];
+    try {
+      const browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
+      ctx = browser.contexts()[0];
+    } catch (e) { log('the browser on port ' + port + ' refused the connection: ' + oneLine(e)); return 5; }
     if (!ctx) { log('the browser on port ' + port + ' has no window to open a tab in'); return 5; }
   } else {
-    ctx = await chromium.launchPersistentContext(deps.profile, { headless: true });
+    try {
+      ctx = await chromium.launchPersistentContext(deps.profile, { headless: true });
+    } catch (e) { log('could not start a browser on the profile: ' + oneLine(e)); return 7; }
     launched = true;
   }
 
@@ -103,7 +112,12 @@ async function run(opts, deps) {
   for (const it of tooBig) log('too large to send over a debugging port (over 50 MB), skipped: ' + path.basename(it.file));
   const sendable = items.filter((it) => !tooBig.includes(it));
 
-  const page = await ctx.newPage(); // our own tab: the only one this script ever closes
+  let page; // our own tab: the only one this script ever closes
+  try { page = await ctx.newPage(); } catch (e) {
+    log('could not open a tab: ' + oneLine(e));
+    if (launched) await ctx.close().catch(() => {});
+    return held ? 5 : 7;
+  }
   let code = 0;
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -173,4 +187,9 @@ async function main(argv) {
 
 module.exports = { parseArgs, folderUrl, batchBySize, completeText, run, CDP_LIMIT };
 
-if (require.main === module) main(process.argv.slice(2)).then((code) => process.exit(code)); // exit detaches from a running browser; it keeps running
+if (require.main === module) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code), // exit detaches from a running browser; it keeps running
+    (e) => { console.error('drive_upload: unexpected error: ' + oneLine(e)); process.exit(8); },
+  );
+}
