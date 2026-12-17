@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Serve the lane board at http://localhost:8421 from a container, and keep it fresh with one Windows task, \\AFA\\LaneBoard.
 
-    lane_board_task.py build [FOLDER]   build the image lane-board:latest from the repo's lane-board folder (default ~/repos/Claude_Commandz/lane-board;
-                                        when that checkout has no such folder, the folder as it is at the commit the scripts were last installed from,
-                                        archived out of git read-only into a temporary folder; the checkout itself is never touched)
+    lane_board_task.py build [FOLDER]   build the image lane-board:latest from the lane-board folder as it is at the commit the scripts were last
+                                        installed from, archived out of git read-only into a temporary folder (the checkout and its branch are never
+                                        read or touched; with no install record, the checkout's own folder)
     lane_board_task.py up               start the container lane-board (create it if missing); it only sees the web folder, read-only. When the
-                                        checkout's lane-board folder differs from the one the image was built from, it rebuilds the image and
+                                        page at the installed commit differs from the one the image was built from, it rebuilds the image and
                                         replaces the container first, so a merged page change reaches the address
     lane_board_task.py refresh          run lane_board.py tick --full, then copy model.json into ~/.claude/state/lane-board/web/
     lane_board_task.py run              up, then refresh: what the Windows task runs, every 5 minutes (a repeating time trigger carries on after a reboot; a logon trigger needs administrator rights)
@@ -17,6 +17,7 @@ Use when: installing, re-registering or checking the lane board page that opens 
 The page itself (lane-board/ in the Claude_Commandz repo) reads data/model.json every minute. The container is bound to 127.0.0.1 only and sees one
 folder, ~/.claude/state/lane-board/web, which holds model.json and next.json and nothing else. Set LANE_BOARD_HOME to run against a made-up home.
 """
+import contextlib
 import hashlib
 import io
 import os
@@ -94,23 +95,33 @@ def archive_folder(dest, ref):
     return Path(dest) / "lane-board"
 
 
+@contextlib.contextmanager
+def page_folder():
+    """The lane-board folder the live page is built from, as a context manager yielding a Path (or None with a message printed).
+    It is the folder at the commit the scripts were last installed from (see installed_ref), archived out of git into a temporary folder
+    that is removed afterwards, so the page always matches the scripts: a main checkout left on an old branch (16 Dec 2026: it was on
+    lane/slot-math, and the 5-minute task rebuilt the image from it and put the old page back) can never overwrite a merged page.
+    With no install record, the checkout's own folder is used when it has one."""
+    ref = installed_ref()
+    local = default_folder()
+    if ref:
+        with tempfile.TemporaryDirectory(prefix="lane-board-build-") as tmp:
+            yield archive_folder(tmp, ref)
+        return
+    if (local / "Dockerfile").is_file():
+        yield local
+        return
+    print("lane_board_task: no install record and no Dockerfile in %s to take the page from" % local, file=sys.stderr)
+    yield None
+
+
 def build(folder=None):
-    """Build the image. With no FOLDER: the repo checkout's lane-board folder when it has one; otherwise the folder as it is at the commit the
-    scripts were installed from (see installed_ref), archived out of git into a temporary folder that is removed afterwards."""
+    """Build the image. With no FOLDER: the page as page_folder() gives it."""
     if folder:
         return _build_from(Path(folder))
-    local = default_folder()
-    if (local / "Dockerfile").is_file():
-        return _build_from(local)
-    ref = installed_ref()
-    if not ref:
-        print("lane_board_task: no Dockerfile in %s and no install record to take the folder from" % local, file=sys.stderr)
-        return 2
-    with tempfile.TemporaryDirectory(prefix="lane-board-build-") as tmp:
-        got = archive_folder(tmp, ref)
+    with page_folder() as got:
         if got is None:
             return 2
-        print("lane_board_task: no lane-board folder in %s; building from commit %s" % (repo_dir(), ref))
         return _build_from(got)
 
 
@@ -137,17 +148,19 @@ def folder_hash(folder):
 
 
 def image_is_stale():
-    """True when the checkout's lane-board folder differs from the one the image was built from (a merged change nobody built yet)."""
-    folder = default_folder()
-    if not (folder / "Dockerfile").is_file():
-        return False
+    """True when the page at the installed commit differs from the one the image was built from (a merged change nobody built yet)."""
     got = docker("image", "inspect", "-f", '{{index .Config.Labels "%s"}}' % LABEL, IMAGE)
-    return got.returncode == 0 and got.stdout.strip() != folder_hash(folder)
+    if got.returncode != 0:
+        return False
+    with page_folder() as folder:
+        if folder is None or not (folder / "Dockerfile").is_file():
+            return False
+        return got.stdout.strip() != folder_hash(folder)
 
 
 def up():
     if image_is_stale():
-        print("lane_board_task: the page in %s changed since the image was built; rebuilding it" % default_folder())
+        print("lane_board_task: the page at the installed commit changed since the image was built; rebuilding it")
         rebuilt = build()
         if rebuilt != 0:
             return rebuilt
