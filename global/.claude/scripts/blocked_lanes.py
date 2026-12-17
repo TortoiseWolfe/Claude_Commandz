@@ -41,7 +41,7 @@ NO_NAME = re.compile(r"^(?:(?:unknown|nobody|none|n/a|tbd)\b|\?+$|<[^>]*>$)", re
 
 def takes_it(text):
     """The words after "Takes it:" on line 1 (cut at the next | or ;), or '' when line 1 names no one. A placeholder ('unknown', '<who>') is no one."""
-    line1 = (text or "").splitlines()[0] if text else ""
+    line1 = lbn.line1_of(text)
     m = TAKES.search(line1)
     if not m:
         return ""
@@ -103,7 +103,7 @@ def blocked_rows(lanes_dir=None, now_ts=None, over=None):
         except OSError:
             continue
         text = lbn.read_report(str(rep))
-        line1 = text.splitlines()[0] if text else ""
+        line1 = lbn.line1_of(text)
         if not is_blocked(line1):
             continue
         o = ended.get(name)
@@ -158,7 +158,7 @@ def dropped_rows(lanes_dir=None, now_ts=None, is_open=None, days=SHOW_DAYS, over
             text = lbn.read_report(str(rep))
         if now_ts - mtime > days * 86400:
             continue
-        line1 = text.splitlines()[0] if text else ""
+        line1 = lbn.line1_of(text)
         if lbn.first_word(line1) in STATED_WORDS:
             continue
         o = ended.get(name)
@@ -274,7 +274,7 @@ def check(path):
     if not text:
         print("ERROR: cannot read %s" % path)
         return 2
-    line1 = text.splitlines()[0]
+    line1 = lbn.line1_of(text)
     if not is_blocked(line1):
         print("PASS: line 1 does not start BLOCKED")
         return 0
@@ -365,7 +365,7 @@ def date_due(rest, now):
 
 def parked(path, lane, now):
     text = lbn.read_report(path)
-    line1 = text.splitlines()[0] if text else ""
+    line1 = lbn.line1_of(text)
     if not re.match(r"\s*PARKED\b", line1, re.I) and not (is_blocked(line1) and PARK.search(line1)):
         return 1
     due = parked_due(line1, now)
