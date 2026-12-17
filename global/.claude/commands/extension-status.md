@@ -62,7 +62,7 @@ extensions:
     catalog_entry: <another>
 ```
 
-If the helper exits with status 2 it printed one line saying what is wrong with the config: show that line and stop, do not guess a default.
+If the helper exits with status 3 it printed one line saying what is wrong with the config: show that line and stop, do not guess a default. Any other failure (status 2 because `~/.claude/scripts/extension_status_config.py` is not there, as in a scheduled cloud run with no persistent storage, or no `python3`, or a crash) means there is no usable config: use the built-in default above, and say in the report that the helper was not available. A line on standard error from a run that still exited 0 (a config path that was not found) goes in the report too.
 
 Run sections 1 to 5 below once for each entry, with `REPO` set to its `repo`, `CATALOG_ENTRY` to its `catalog_entry`, and `OWNER` (the author.login to filter out of triage, so self-authored issues and PRs are skipped) to the part of `REPO` before the slash. Everything below that says `<REPO>` or `OWNER` means the entry being run. The catalog is fetched once and reused for every entry.
 

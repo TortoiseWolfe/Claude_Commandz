@@ -56,6 +56,12 @@ class ZeroArgs(unittest.TestCase):
         p = run(text="extensions:\n  - repo: acme/solo\n    catalog_entry: solo\n")
         self.assertEqual(out(p), [{"repo": "acme/solo", "catalog_entry": "solo"}])
 
+    def test_a_null_catalog_entry_means_none_not_the_key_null(self):
+        for word in ("null", "Null", "~", "NULL", ""):
+            with self.subTest(word=word):
+                p = run(text="extensions:\n  - repo: acme/n\n    catalog_entry: %s\n" % word)
+                self.assertEqual(out(p), [{"repo": "acme/n", "catalog_entry": None}])
+
     def test_catalog_entry_is_optional(self):
         p = run(text="extensions:\n  - repo: acme/no-entry\n")
         self.assertEqual(out(p), [{"repo": "acme/no-entry", "catalog_entry": None}])
@@ -89,7 +95,7 @@ class Override(unittest.TestCase):
 
     def test_a_malformed_repo_argument_is_refused(self):
         p = run(["not-a-repo"], text=TWO)
-        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.returncode, 3)
         self.assertEqual(p.stdout, "")
         self.assertIn("owner/name", p.stderr)
 
@@ -102,14 +108,14 @@ class MissingConfig(unittest.TestCase):
 
     def test_an_empty_file_is_an_error_not_a_fallback(self):
         p = run(text="")
-        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.returncode, 3)
         self.assertIn("extensions", p.stderr)
 
 
 class BadConfig(unittest.TestCase):
     def assert_refused(self, text, word):
         p = run(text=text)
-        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertEqual(p.returncode, 3, p.stdout)
         self.assertEqual(p.stdout, "")
         self.assertIn(word, p.stderr)
 
@@ -130,6 +136,58 @@ class BadConfig(unittest.TestCase):
 
     def test_catalog_entry_must_look_like_a_key(self):
         self.assert_refused("extensions:\n  - repo: acme/a\n    catalog_entry: has space\n", "catalog")
+
+    def test_a_repeated_key_in_one_extension_is_refused_not_overwritten(self):
+        self.assert_refused("extensions:\n  - repo: acme/a\n    repo: acme/b\n", "repeated")
+        self.assert_refused("extensions:\n  - repo: acme/a\n    catalog_entry: x\n    catalog_entry: y\n", "repeated")
+
+    def test_a_config_that_is_not_utf8_is_a_config_error_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "extensions.yml"
+            path.write_bytes(b"extensions:\n  - repo: acme/\xff\xfe\n")
+            p = subprocess.run([sys.executable, str(SCRIPT), "--config", str(path)], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("UTF-8", p.stderr)
+
+
+class ExitCodes(unittest.TestCase):
+    """A missing helper makes Python itself exit 2 (a cloud run has no ~/.claude/scripts), so a config problem must not use 2."""
+
+    def test_python_exits_2_for_a_missing_script_and_the_helper_never_does(self):
+        with tempfile.TemporaryDirectory() as d:
+            gone = subprocess.run([sys.executable, str(Path(d) / "extension_status_config.py")], capture_output=True, text=True)
+        self.assertEqual(gone.returncode, 2)
+        for text in ("", "extensions:\n", "extensions:\n  - repo: nope\n"):
+            self.assertEqual(run(text=text).returncode, cfg.EXIT_CONFIG)
+        self.assertEqual(cfg.EXIT_CONFIG, 3)
+
+    def test_a_bad_option_is_not_exit_3(self):
+        # argparse's own exit is 2: the command treats everything but 3 as "the helper is not usable" and uses the default
+        p = subprocess.run([sys.executable, str(SCRIPT), "--nope"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+
+
+class MistypedPath(unittest.TestCase):
+    def test_a_missing_config_named_with_the_option_says_so_and_uses_the_default(self):
+        p = run(text=None)  # --config names a path that does not exist
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(out(p), [DEFAULT])
+        self.assertIn("not found", p.stderr)
+        self.assertIn("built-in default", p.stderr)
+
+    def test_a_missing_config_named_by_the_environment_says_so_and_uses_the_default(self):
+        p = run(text=None, env_config=True)
+        self.assertEqual(out(p), [DEFAULT])
+        self.assertIn("EXTENSION_STATUS_CONFIG", p.stderr)
+
+    def test_no_config_in_the_default_place_is_silent(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = {k: v for k, v in os.environ.items() if k != "EXTENSION_STATUS_CONFIG"}
+            env["HOME"] = home
+            p = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env)
+        self.assertEqual(out(p), [DEFAULT])
+        self.assertEqual(p.stderr, "")
 
 
 class Parse(unittest.TestCase):

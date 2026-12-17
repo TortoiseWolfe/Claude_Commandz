@@ -20,7 +20,11 @@ repo and catalog_entry, nothing per extension beyond that, and no discovery of r
         catalog_entry: key-in-the-catalog      # optional; "#" starts a comment
 
 The file is read by this small reader, not a YAML library, so it takes only that shape. A config that has no extensions, an entry
-without a repo, or a repo that is not owner/name stops with one line on standard error and exit status 2: guessing would hide a typo.
+without a repo, a repeated key, a repo that is not owner/name or a file that is not UTF-8 stops with one line on standard error and
+exit status 3: guessing would hide a typo. (Not 2: Python exits 2 when this script is missing, as in a cloud run with no
+~/.claude/scripts, and the command falls back to the default then.) "catalog_entry: null" or "~" means no entry. A config path named
+with --config or $EXTENSION_STATUS_CONFIG that does not exist prints a line on standard error and uses the default; only the
+default place being empty is silent.
 """
 
 import argparse
@@ -34,6 +38,10 @@ DEFAULT_REPO = "TortoiseWolfe/spec-kit-extension-wireframe"
 DEFAULT_ENTRY = "wireframe"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ENTRY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+NULL_WORDS = ("null", "~")
+# A config problem exits 3, never 2: Python itself exits 2 when this script is not there (a scheduled cloud run has no
+# ~/.claude/scripts) and argparse exits 2 for a bad option, and the command must tell those apart from "your config is wrong".
+EXIT_CONFIG = 3
 
 
 class ConfigError(Exception):
@@ -42,6 +50,15 @@ class ConfigError(Exception):
 
 def default_path():
     return Path(os.environ.get("EXTENSION_STATUS_CONFIG") or Path.home() / ".claude" / "config" / "extensions.yml")
+
+
+def named_path(config):
+    """The config path the caller named with --config or $EXTENSION_STATUS_CONFIG, or None when it is the default place."""
+    if config:
+        return Path(config), "--config"
+    if os.environ.get("EXTENSION_STATUS_CONFIG"):
+        return Path(os.environ["EXTENSION_STATUS_CONFIG"]), "EXTENSION_STATUS_CONFIG"
+    return None
 
 
 def unquote(value):
@@ -91,6 +108,8 @@ def parse(text):
         key, value = kv.group(1), unquote(kv.group(2))
         if key not in ("repo", "catalog_entry"):
             raise ConfigError(f"line {number}: unknown key {key!r} (only repo and catalog_entry are read)")
+        if key in entries[-1]:
+            raise ConfigError(f"line {number}: {key!r} is repeated in one extension")
         entries[-1][key] = value
     if not seen_header:
         raise ConfigError("no 'extensions:' list")
@@ -102,6 +121,8 @@ def parse(text):
         if not REPO_RE.match(repo):
             raise ConfigError(f"extension {n}: repo {repo!r} is not owner/name")
         catalog = entry.get("catalog_entry") or None
+        if catalog is not None and catalog.lower() in NULL_WORDS:
+            catalog = None  # "catalog_entry: null" (or ~) means no entry, as in YAML, not a catalog key called null
         if catalog is not None and not ENTRY_RE.match(catalog):
             raise ConfigError(f"extension {n}: catalog_entry {catalog!r} is not a catalog key")
         out.append({"repo": repo, "catalog_entry": catalog})
@@ -113,10 +134,18 @@ def targets(repo=None, config=None):
         if not REPO_RE.match(repo):
             raise ConfigError(f"{repo!r} is not owner/name")
         return [{"repo": repo, "catalog_entry": DEFAULT_ENTRY if repo == DEFAULT_REPO else None}]
-    path = Path(config) if config else default_path()
+    named = named_path(config)
+    path = named[0] if named else default_path()
     if not path.is_file():
+        if named:  # a typo in a path somebody wrote must not look like "no config"
+            print(f"extension_status_config: {named[1]} names {path}, which was not found; using the built-in default",
+                  file=sys.stderr)
         return [{"repo": DEFAULT_REPO, "catalog_entry": DEFAULT_ENTRY}]
-    return parse(path.read_text(encoding="utf-8"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path} is not UTF-8 text")
+    return parse(text)
 
 
 def main(argv=None):
@@ -128,7 +157,7 @@ def main(argv=None):
         result = targets(args.repo, args.config)
     except (ConfigError, OSError) as err:
         print(f"extension_status_config: {err}", file=sys.stderr)
-        return 2
+        return EXIT_CONFIG
     print(json.dumps(result))
     return 0
 
