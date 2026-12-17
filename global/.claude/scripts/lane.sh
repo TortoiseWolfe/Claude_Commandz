@@ -3561,7 +3561,14 @@ own_worktree() {  # <name>
   cd_="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
   [ -n "$gd" ] && [ "${gd%/}" = "${cd_%/}" ] || return 0
   top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || return 0
-  case "$top" in "$HOME/repos"|"$HOME") return 0 ;; esac
+  case "$top" in "$HOME/repos"|"$HOME")  # the hub checkout: engines that run commands keep working there as before; agy cannot, and it must not edit it in place
+    [ "$engine" != agy ] || {
+      echo "refusing --engine agy for $name in $d: that folder is the hub checkout $top, and agy runs no commands, so it cannot make its own worktree and would edit the hub checkout in place." >&2
+      echo "Start the lane on codex or opencode, or in a worktree of a repo under ~/repos." >&2
+      return 1
+    }
+    return 0 ;;
+  esac
   repo="$(basename "$top")"
   sub="${d#"$top"}"; sub="${sub#/}"
   branch="lane/$name"

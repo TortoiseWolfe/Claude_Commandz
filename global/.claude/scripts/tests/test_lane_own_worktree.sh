@@ -127,4 +127,19 @@ for e in codex opencode copilot; do
   assert_not_contains "$LAST_OUT" 'own worktree:' "--engine $e non-repo prints no own worktree line"
 done
 
+# ---- the hub checkout (~/repos is itself a repo): agy is refused as before; engines that run commands keep working there -------
+HUBTOP="$HOME_T/repos"
+g -C "$HUBTOP" init -q
+printf 'x\n' >"$HUBTOP/hub/note.txt"
+g -C "$HUBTOP" add hub/note.txt
+g -C "$HUBTOP" commit -q -m hub
+lane --dry-run --engine agy onboard-hub "$HUBTOP/hub" sonnet "$P"
+assert_exit 1 "$LAST_RC" 'agy is refused in the hub checkout'
+assert_contains "$LAST_OUT" 'that folder is the hub checkout' 'agy hub refusal says why'
+for e in codex opencode; do
+  lane --dry-run --engine "$e" onboard-hub "$HUBTOP/hub" sonnet "$P"
+  assert_exit 0 "$LAST_RC" "--engine $e in the hub checkout still works"
+  assert_not_contains "$LAST_OUT" 'own worktree:' "--engine $e in the hub checkout makes no own worktree"
+done
+
 printf 'ok: %s checks\n' "$checks"
