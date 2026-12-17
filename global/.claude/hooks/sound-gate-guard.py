@@ -210,6 +210,26 @@ def api_merge(lib, part, cwd):
         judge_pr(lib, repo, pr, cwd)
 
 
+# The end of a command segment: a newline, ;, | or a bare & (not the & of a redirect such as 2>&1 or &>file, which sits inside one command).
+SEGMENT_END = re.compile(r"[\n;|]|(?<![<>])&(?!>)")
+
+
+def seen_all(command):
+    return QUOTED.sub(lambda q: "Q" * len(q.group(0)), command)
+
+
+def quoted_text_expands(seg, skip=None):
+    """True when a word of the command segment could expand into something else before the command runs: outside quotes any $, backtick, backslash (an escaped
+    option, or a line continuation that joins the next line), brace, glob character or tilde; inside double quotes any $, backtick or backslash. Single-quoted strings
+    never expand. The message string itself (at position `skip`) is exempt: its text is the thing being blanked. From the security review of the issue 420 fix."""
+    def keep(q):
+        t = q.group(0)
+        if q.start() == skip or t[0] == "'" or not re.search(r"[$`\\]", t):
+            return "Q" * len(t)
+        return t
+    return bool(re.search(r"[$`\\{}*?\[~]", QUOTED.sub(keep, seg)))
+
+
 def mask_messages(command):
     """Blank a quoted string that is only message text: the value of -m, --message, -b, --body, --title, --notes or --comment (a commit message,
     a comment, a pull request body), but only in a command that starts with git or gh. Never after echo, printf, bash -c, watch, xargs or any
@@ -234,8 +254,12 @@ def mask_messages(command):
         if not GIT_OR_GH_SEGMENT.match(seen[start:]):
             return text
         # Issue 420: an option that opens the editor (git commit -e -m '...') or reads the message from elsewhere could run the text if an earlier call
-        # made the editor a shell, so every dash word before the string must be on the verb's list (the same allowlist the cut heredoc paths use).
-        if not dash_words_listed(command[start:m.start()]):
+        # made the editor a shell. git takes its options in any order, so the WHOLE command segment (up to the next separator) is read, not only the words
+        # before the string: every dash word in it must be on the verb's list (the same allowlist the cut heredoc paths use), a variable before the verb must
+        # be a harmless one, and no word may expand (a $VAR or glob could become an option).
+        end = SEGMENT_END.search(seen_all(command), m.end())
+        seg = command[start:end.start() if end else len(command)]
+        if quoted_text_expands(seg, m.start() - start) or not dash_words_listed(seg):
             return text
         return "Q" * len(text)
     return QUOTED.sub(blank, command)
@@ -276,7 +300,7 @@ def blank_inert_text(masked):
 
 HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\([A-Za-z_]\w*)|([A-Za-z_]\w*))(?=[\s;|&<>()]|$)")
 # The commands whose heredoc is only text: cat and tee (a file written), git commit and tag (a message), gh issue, pr and release comment, create or edit, lane.sh --send.
-TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
+TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:-C\s+[A-Za-z0-9_./:@=,+-]+\s+)*(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
 # The whole text before a message substitution, quoted strings already blanked: one git commit/tag or gh issue/pr/release command and its words, on one line.
@@ -289,7 +313,7 @@ EDIT_FLAG = re.compile(r"(?:^|\s)(?:--edit|--editor|-[A-Za-z]*e[A-Za-z]*)(?=\s|=
 # (-am) only from the letters listed.
 _GH_LONG = {"--repo", "--title", "--body", "--notes", "--label", "--assignee", "--base", "--head", "--draft", "--project", "--reviewer", "--prerelease", "--latest"}
 MESSAGE_OPTIONS = {
-    ("git", "commit"): ({"--message", "--all", "--allow-empty", "--amend", "--no-edit", "--no-verify", "--quiet", "--verbose", "--author", "--date", "--cleanup"}, "amnqv"),
+    ("git", "commit"): ({"--message", "--all", "--allow-empty", "--amend", "--no-edit", "--no-verify", "--quiet", "--verbose", "--author", "--date", "--cleanup", "--signoff"}, "amnqsv"),
     ("git", "tag"): ({"--annotate", "--message", "--force"}, "amf"),
     ("gh", "issue"): (_GH_LONG, "RtblaBHdpr"),
     ("gh", "pr"): (_GH_LONG, "RtblaBHdpr"),
@@ -309,18 +333,37 @@ LITERAL_WORD = re.compile(r"[A-Za-z0-9_./:@=,+-]+")
 # Ninth blind review (the same trick with gh's web flag: `--title --body "--web" --body ...`, `-t -b "-w"`): pairing options with their values cannot be made
 # complete (git reads `-m -m` as message "-m", gh and git differ on what a dash word after an option is), and a list of bad words can never be complete either. So
 # every word that starts with a dash, with its quotes removed and wherever it sits, whatever it seems to be the value of, must be on the verb's allowlist.
-def dash_words_listed(before):
-    """True when EVERY word of the raw text before the cut that starts with a dash is, with its quotes removed, an exact long option of the verb's list (an optional
-    =value after it) or a short group built only from the verb's listed letters. Text that cannot be split into words (an unclosed quote), or one with no verb
-    to look up, is False: the command stays whole."""
+# Variables that may stand before git or gh in a message command: who wrote it and when, the language and the zone. Any other one (the commit editor, a
+# pager, a config path) keeps the command whole: a variable set in the same command can make the program that opens or reads the message a shell.
+HARMLESS_VARS = {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "LANG", "LC_ALL", "TZ"}
+VAR_ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+
+
+def dash_words_listed(segment_text):
+    """True when the WHOLE command segment (raw text, from its first word to the next separator, the message string and any heredoc marker's trailing words
+    included) is a plain message command: only harmless variables before git or gh, only `-C <literal path>` before git's verb, and EVERY word that starts with a
+    dash, with its quotes removed and wherever it sits, whatever it seems to be the value of, is an exact long option of the verb's list (an optional =value after
+    it) or a short group built only from the verb's listed letters. A leading ( or trailing ) of a subshell is ignored. Text that cannot be split into words (an
+    unclosed quote), or one with no verb to look up, is False: the command stays whole."""
     try:
-        words = shlex.split(before, posix=True)
+        words = shlex.split(segment_text.strip(" \t()"), posix=True)
     except ValueError:
         return False
-    if len(words) < 2:
+    i = 0
+    while i < len(words) and VAR_ASSIGN.match(words[i]):
+        if words[i].partition("=")[0] not in HARMLESS_VARS:
+            return False
+        i += 1
+    if i >= len(words) or words[i] not in ("git", "gh"):
         return False
-    longs, shorts = MESSAGE_OPTIONS.get((words[0], words[1]), (set(), ""))
-    for w in words[2:]:
+    prog = words[i]
+    i += 1
+    while prog == "git" and i + 1 < len(words) and words[i] == "-C" and LITERAL_WORD.fullmatch(words[i + 1]) and not words[i + 1].startswith("-"):
+        i += 2
+    if i >= len(words):
+        return False
+    longs, shorts = MESSAGE_OPTIONS.get((prog, words[i]), (set(), ""))
+    for w in words[i + 1:]:
         if not w.startswith("-"):
             continue
         if w.startswith("--"):
@@ -444,12 +487,14 @@ HEREDOC_STDIN = re.compile(r"(?<=\s)(?:-F|--file|--body-file)[ \t]+-(?=\s|$)")
 GIT_OR_GH_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:git|gh)(?=\s)")
 
 
-def sink_options_ok(before):
-    """Issue 420: True when the text before a heredoc marker is not a git or gh message command, or every dash word of it is on the verb's list
-    (dash_words_listed), so `git commit -e -F - <<'EOF'` (the editor would open and could run the body) keeps the command whole."""
+def sink_options_ok(before, after=""):
+    """Issue 420: True when the command is not a git or gh message command, or the WHOLE command segment, the words before the heredoc marker and the words after it
+    (`git commit -F - <<'EOF' -e`), with the one `-F -` removed, is a plain message command (dash_words_listed, no word that expands), so `git commit -e -F - <<'EOF'`
+    (the editor would open and could run the body) keeps the command whole."""
     if not GIT_OR_GH_SINK.match(before):
         return True
-    return dash_words_listed(HEREDOC_STDIN.sub("", before))
+    seg = HEREDOC_STDIN.sub("", before + " " + after)
+    return not quoted_text_expands(seg) and dash_words_listed(seg)
 
 
 def without_data_heredocs(command):
@@ -492,7 +537,7 @@ def without_data_heredocs(command):
             j = i
             while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
                 j += 1
-            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or not sink_options_ok(line[a:starts[n]]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
+            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or not sink_options_ok(line[a:starts[n]], line[m.end():b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
                 kept.extend(lines[i:j + 1])
             else:
                 kept.append(lines[j])
