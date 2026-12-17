@@ -23,6 +23,14 @@ MARKER = "github" + "_pat_"
 # A script outside SPELLS_A_SHAPE that holds one of these is a second list.
 SHAPE_SPELLINGS = list(rv.TOKEN_ALTERNATIVES)
 SPELLED = re.compile("|".join(re.escape(s) for s in SHAPE_SPELLINGS))
+# A near copy keeps a shape's literal start but changes the rest (another length, another character class): "AKIA[0-9A-Z]{16,}" is not the owner's
+# text, yet it is a second list. The start of each owner shape is the literal characters before its first pattern character; a line that follows one
+# with a character class, an escape or a group is a near copy. Short starts such as "gh" are safe because a bare "gh(" or "gh " does not count.
+SHAPE_STARTS = sorted({re.match(r"[A-Za-z0-9_-]+", s).group(0) for s in SHAPE_SPELLINGS})
+# A start inside a longer word ("frontdesk-\d" holds "sk-\") is not a key shape: the start must follow a non-word character or a "\b".
+NEAR_COPY = re.compile("(?:(?<![A-Za-z0-9_])|(?<=\\\\b))(?:" + "|".join(re.escape(start) for start in SHAPE_STARTS) + r")(?:\[|\\|\(\?)")
+# A line that names the owner's list builds on it (panel_review and portainer_status add their own extra shapes that way); it is not a second list.
+BUILDS_ON_OWNER = re.compile(r"TOKENS|TOKEN_ALTERNATIVES")
 # Shapes the secret-guard hook does not hold yet (it keeps its own list, because a hook runs alone). Named here so the gap is on record.
 # The hook now holds every shape (the Twitch stream key was the last gap, issue 425), so the list is empty.
 HOOK_GAPS = ()
@@ -35,13 +43,16 @@ _spec.loader.exec_module(guard)
 
 
 def scripts_that_spell_a_key_shape(folder, allowed=SPELLS_A_SHAPE):
-    """-> 'file:line' for each script outside `allowed` with a line that spells a key shape out as a pattern (comment lines are not counted)."""
+    """-> 'file:line' for each script outside `allowed` with a line that spells a key shape out as a pattern, exactly or as a near copy
+    (comment lines and lines that build on the owner's list are not counted)."""
     found = []
     for path in sorted(Path(folder).glob("*.py")):
         if path.name in allowed:
             continue
         for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-            if SPELLED.search(line) and not line.lstrip().startswith("#"):
+            if line.lstrip().startswith("#") or BUILDS_ON_OWNER.search(line):
+                continue
+            if SPELLED.search(line) or NEAR_COPY.search(line):
                 found.append("%s:%d" % (path.name, number))
     return found
 
@@ -97,6 +108,30 @@ class OneTokenShapeListTest(unittest.TestCase):
             found = scripts_that_spell_a_key_shape(folder, allowed=("owner.py",))
             self.assertEqual(sorted(found), sorted("copy_%d.py:1" % i for i in range(len(SHAPE_SPELLINGS))))
 
+    def test_the_scan_catches_a_near_copy_of_every_shape_but_not_a_line_that_builds_on_the_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for index, start in enumerate(SHAPE_STARTS):   # same start, another length and class: not the owner's text
+                (Path(folder) / ("near_%d.py" % index)).write_text("RX = re.compile(r'" + start + r"[A-Z0-9]{8,}')" + "\n")
+            (Path(folder) / "builds.py").write_text("RX = re.compile(rv.TOKENS.pattern + r'|" + SHAPE_STARTS[0] + r"[a-z]{6,}')" + "\n")
+            (Path(folder) / "plain.py").write_text("gh(1)\nghost = 'sk' + 'in'\nprint('live_' + name)\nprint(AK + 'IA')\n"
+                                                   "LANE = r'\\bfrontdesk-\\d{1,2}'\n")   # "frontdesk-\d" holds "sk-\" inside a longer word
+            (Path(folder) / "bounded.py").write_text("RX = re.compile(r'\\b" + "sk-" + "[a-z]{8,}')\n")   # a start after \b is still a near copy
+            found = scripts_that_spell_a_key_shape(folder, allowed=())
+            self.assertEqual(sorted(found), sorted(["bounded.py:1"] + ["near_%d.py:1" % i for i in range(len(SHAPE_STARTS))]))
+
+    def test_a_short_jwt_is_masked_by_the_owner_and_everything_built_on_it(self):
+        # secret_scrubber used to keep its own, looser JWT pattern (parts of 8 or more); the owner now holds that minimum, so one list serves all.
+        import secret_scrubber as ss
+        short = "ey" + "J" + "hbGciOiJI" + "." + "ey" + "J" + "zdWIiOiIx" + "." + "c2lnbmF0dXJl"
+        self.assertTrue(rv.TOKENS.search(short))
+        self.assertNotIn(short, pr.scrub("provider said " + short))
+        self.assertNotIn(short, ps.mask("log line " + short))
+        self.assertNotIn(short, ss.scrub_text("the reply said " + short, 1)[0])
+
+    def test_every_owner_shape_has_a_start_the_near_copy_scan_looks_for(self):
+        for shape in SHAPE_SPELLINGS:
+            self.assertTrue(NEAR_COPY.search(re.match(r"[A-Za-z0-9_-]+", shape).group(0) + "[x]"), shape)
+
     def test_the_secret_guard_hook_blocks_every_shape_the_owner_masks(self):
         # The hook runs on its own and keeps its own list, so it cannot import the owner; this holds the two together instead.
         missing = [name for name, key in samples().items()
@@ -121,7 +156,6 @@ class OneTokenShapeListTest(unittest.TestCase):
 
     def test_the_owner_list_is_what_the_owner_masks_with(self):
         self.assertEqual(rv.TOKENS.pattern, "|".join(rv.TOKEN_ALTERNATIVES))
-        self.assertEqual(SHAPE_SPELLINGS, list(rv.TOKEN_ALTERNATIVES))
 
 
 if __name__ == "__main__":

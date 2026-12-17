@@ -34,7 +34,7 @@ TOKEN_ALTERNATIVES = [  # one pattern per key shape; the tests build their check
     r"gh[opsu]_\w{20,}", r"github_pat_\w{20,}", r"sk-[A-Za-z0-9_-]{20,}",
     r"sk_(?:live|test)_\w{10,}", r"AKIA[0-9A-Z]{16}", r"ASIA[0-9A-Z]{16}",
     r"AIza[\w-]{30,}", r"xox[abprs]-[\w-]{10,}", r"glpat-[\w-]{20,}",
-    r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}",
+    r"eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}",  # a JWT: three dot-separated parts (secret_scrubber's own, looser copy of this is gone)
     r"live_\d{5,}_[A-Za-z0-9]{20,}",  # Twitch stream key
 ]
 TOKENS = re.compile("|".join(TOKEN_ALTERNATIVES))
