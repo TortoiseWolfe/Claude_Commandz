@@ -773,6 +773,18 @@ class Expire(Base):
         self.assertTrue(lines[4].startswith("- [ ] "))  # no evidence stays queued
         self.assertTrue(lines[5].startswith("- [ ] "))  # routine closes only with --close
 
+    def test_a_job_line_tagged_by_the_recorder_closes_when_its_lane_is_done(self):
+        # issue 19: muse_poll_record.sh writes "Job: [lane <full folder name>] ..." for a line a lane queues; the ledger reads that tag like a typed "lane x".
+        self.board.write_text("- [ ] 2026-11-04 10:00 | Job: [lane 2026-11-06-donework] rerun the made-up check | e-8888888\n"
+                              "- [ ] 2026-11-04 10:00 | Job: [lane 2026-11-06-stuckwork] rerun the other check | e-8888889\n")
+        write_lane(self.lanes, "2026-11-06-donework", "DONE items 1")
+        write_lane(self.lanes, "2026-11-06-stuckwork", "WORKING")
+        r = self.cli("expire", "--close-done")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [l for l in self.board.read_text().splitlines() if l.startswith("- [")]
+        self.assertTrue(lines[0].startswith("- [x] ") and "done, lane 2026-11-06-donework" in lines[0])
+        self.assertTrue(lines[1].startswith("- [ ] "))
+
     def test_close_with_close_done_takes_both_and_never_deletes_a_line(self):
         self.done_setup()
         before = len(self.board.read_text().splitlines())
