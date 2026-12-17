@@ -5,8 +5,9 @@
 # is "listed" too, the answer is the reader failing and this returns failure (the folder is not accepted).
 lane_read_dir_on_no_ai_list() {
   declare -F no_ai_wall_paths_hit >/dev/null 2>&1 || return 1
-  no_ai_wall_paths_hit "$1" || return 1
-  ! no_ai_wall_paths_hit "/nonexistent-no-ai-probe"
+  # The reader names the listed path on stderr when it matches; here that is the answer being asked for, not a refusal, so it is not shown.
+  no_ai_wall_paths_hit "$1" 2>/dev/null || return 1
+  ! no_ai_wall_paths_hit "/nonexistent-no-ai-probe" 2>/dev/null
 }
 
 # lane_read_dir_normalize <absolute folder> [engine]: prints the resolved folder, or refuses with one line on stderr.
