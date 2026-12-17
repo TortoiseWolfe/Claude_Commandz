@@ -195,6 +195,49 @@ fi
 rc=$?
 # A failure to set up shows as exit 97 or 98 from the inner step; the command's own exit code passes through.
 
+# 4b. A push the lane asked for (issue 395). Inside the namespace the settings files read empty, so the pre-push hook's known-secrets check
+# (known_secrets_scan.py --strict) has no values to compare against and refuses with "nothing to check against": the check cannot run there, and a
+# check that cannot run must never count as clean. So the lane does not push. It creates an empty file named push-request in its hand-off folder and
+# finishes; HERE, outside the namespace, the same repo hook runs with the real values visible. Nothing is skipped or loosened:
+#   - only the content-free existence of a plain file is read (never its text), and the branch pushed is the checkout's own current branch;
+#   - main, master, a detached HEAD, a changed core.hooksPath or a missing or non-executable pre-push hook are refused (the push is not made);
+#   - the push is a plain `git push` with no --no-verify, so a hook that refuses (a real secret, a scanner that cannot run) refuses the push;
+#   - the one-line outcome goes to $hand/push-result and the end of out.log: PUSHED, or "PUSH FOR HUB: ..." so the hub can tell "the check could not
+#     run" from "a secret was found".
+push_for_lane() {
+  local res="$hand/push-result" branch hook_rel hook hp pr_n push_out push_rc
+  rm -f -- "$res"
+  say() { printf '%s\n' "$1" >"$res"; printf '\nlane_hide_secrets: %s\n' "$1" >>"$hand/out.log"; echo "lane_hide_secrets: $1" >&2; }
+  [ -f "$hand/push-request" ] && [ ! -L "$hand/push-request" ] || { say "PUSH FOR HUB: push-request is not a plain file; nothing pushed"; return; }
+  branch="$(git -C "$checkout" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
+  case "$branch" in
+    "") say "PUSH FOR HUB: $checkout has no branch checked out; nothing pushed"; return ;;
+    main|master) say "PUSH FOR HUB: $checkout is on $branch and a lane never pushes there; nothing pushed"; return ;;
+  esac
+  hp="$(git -C "$checkout" config --get core.hooksPath 2>/dev/null || true)"
+  [ -z "$hp" ] || { say "PUSH FOR HUB: core.hooksPath is set in $checkout, so the pre-push hook is not the repo's; nothing pushed"; return; }
+  hook_rel="$(git -C "$checkout" rev-parse --git-path hooks/pre-push 2>/dev/null)" || hook_rel=""
+  case "$hook_rel" in /*) hook="$hook_rel" ;; *) hook="$checkout/$hook_rel" ;; esac
+  [ -n "$hook_rel" ] && [ -x "$hook" ] && [ ! -L "$hook" ] || { say "PUSH FOR HUB: $checkout has no executable pre-push hook; a push with no check is never made here"; return; }
+  push_out="$(timeout 900 git -C "$checkout" push -u origin "refs/heads/$branch:refs/heads/$branch" 2>&1)"; push_rc=$?
+  if [ "$push_rc" != 0 ]; then
+    say "PUSH FOR HUB: pushing $branch was refused or failed (exit $push_rc) with the check running outside the sandbox: $(printf '%s' "$push_out" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"
+    return
+  fi
+  printf '%s\n' "$push_out" >>"$hand/out.log"  # the hook's own verdict lines ("pre-push: known secrets clean ...") are the proof the check ran
+  say "PUSHED $branch (the pre-push check ran outside the sandbox, with the real secret values visible)"
+  if command -v gh >/dev/null 2>&1; then
+    pr_n="$(cd "$checkout" && gh pr list --head "$branch" --state open --json number -q '.[0].number' 2>/dev/null || true)"
+    if [ -z "$pr_n" ]; then
+      pr_n="$(cd "$checkout" && gh pr create --fill --head "$branch" 2>/dev/null | tail -n 1 || true)"
+      [ -z "$pr_n" ] || say "PUSHED $branch; pull request $pr_n"
+    fi
+  fi
+}
+if [ -n "$hand" ] && { [ -e "$hand/push-request" ] || [ -L "$hand/push-request" ]; }; then
+  push_for_lane
+fi
+
 # 5. Scrub the run's log.
 if [ -f "$hand/out.log" ]; then
   python3 -I "$SCRIPT_DIR/scrub_known_secrets.py" --min-age 0 --repos "${LANE_SCAN_REPOS:-$HOME/repos}" "$hand/out.log" >/dev/null 2>&1 || true

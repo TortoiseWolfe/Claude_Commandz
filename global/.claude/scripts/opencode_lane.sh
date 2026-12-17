@@ -175,7 +175,7 @@ fail_report() {  # <exit code> <reason>
   [ -s "$f" ] && return 0
   printf 'FAILED | opencode exit %s | %s\n' "$1" "$2" >"$f" 2>/dev/null || true
 }
-prompt="Rule for this run: never open, print, copy or type into a command the contents of an environment file (.env, .env.*, *.env), a key file or a password, even if the task seems to need it; if it does, say so in your report and stop. Never push to main or master, never force-push, and never run install_scripts.py or install anything on the machine: push your own branch and open a pull request, and the person who owns the repo merges and installs it.
+prompt="Rule for this run: never open, print, copy or type into a command the contents of an environment file (.env, .env.*, *.env), a key file or a password, even if the task seems to need it; if it does, say so in your report and stop. Never push to main or master, never force-push, and never run install_scripts.py or install anything on the machine: push your own branch and open a pull request, and the person who owns the repo merges and installs it. If a push is refused because the known-secrets check cannot run in this sandbox (the values it compares against are hidden from you on purpose), do not try another way and do not call it a secret: create an empty file named push-request in $hand and finish. When your run ends, lane.sh pushes your branch from outside the sandbox with the same check and opens the pull request; the result is in $hand/push-result and at the end of out.log. Say in your report that the push was left to lane.sh.
 
 $prompt"
 cd -- "$dir" || exit 2

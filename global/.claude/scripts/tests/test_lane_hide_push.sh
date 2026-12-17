@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Issue 395: a headless opencode lane could not push. lane_hide_secrets.sh hides every settings file from the lane, so inside its namespace the
+# pre-push hook's known-secrets check (known_secrets_scan.py --strict) finds no values to compare against and refuses ("nothing to check against"):
+# the check cannot run there, and a check that cannot run must never count as clean. The fix: the lane leaves a push-request file and finishes; the
+# wrapper then pushes the checkout's branch from OUTSIDE the namespace, through the same repo hook, with the real values visible.
+#
+# This test uses a stand-in engine and a repo hook that runs the real known_secrets_scan.py --strict (the real hook also needs Docker for gitleaks;
+# the part that matters here is the known-secrets half). Every secret is a made-up fixture built at run time; nothing on this machine is read.
+# It proves:
+#   1  inside the lane the push is refused (the problem), and nothing reaches the remote
+#   2  with a push-request, the wrapper pushes the branch and says PUSHED; the pre-push check ran (the hook's own log line is there)
+#   3  a commit that holds a real secret value is NOT pushed, even through the wrapper, and the line says PUSH FOR HUB
+#   4  no push-request: no push, no push-result
+#   5  a checkout on main: refused. 6 core.hooksPath set: refused. 7 no pre-push hook: refused. 8 push-request is a link: refused
+#   9  after a good push the wrapper opens the pull request (a stub gh records it)
+# It has no skip path: a machine without user namespaces fails here.
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
+unset LANE_SECRET_ENV LANE_HIDE_EXTRA_ROOTS LANE_HIDE_REPOS LANE_SCAN_REPOS LANE_TOOL_OUTPUT_DIR
+
+SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/lane_hide_secrets.sh"
+KS="$(cd "$(dirname "$0")/.." && pwd -P)/known_secrets_scan.py"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/lane-hide-push.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+checks=0
+fail() { printf 'not ok: %s\n' "$1" >&2; exit 1; }
+ok() { checks=$((checks + 1)); }
+
+unshare -Urm true 2>/dev/null || fail 'this machine cannot make a user and mount namespace (unshare -Urm); on Ubuntu 24.04 run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'
+command -v setpriv >/dev/null || fail 'setpriv is not installed'
+
+HOME_TEST="$TMP/home"
+mkdir -p "$HOME_TEST/repos/app" "$HOME_TEST/.config/afa/secrets" "$TMP/bin"
+fixture_value() { printf 'push-fixture-%s' "$1" | sha256sum | cut -c1-32; }
+V_KNOWN="$(fixture_value known)"
+printf 'API_TOKEN=%s\n' "$V_KNOWN" >"$HOME_TEST/repos/app/.env"
+
+# A stub gh: records what it was asked and answers like a repo with no open pull request.
+cat >"$TMP/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "gh $*" >>"$GH_LOG"
+case "$1 $2" in
+  "pr list") exit 0 ;;
+  "pr create") echo "https://example.invalid/pull/1" ;;
+esac
+STUB
+chmod +x "$TMP/bin/gh"
+
+# The repo hook: the real known-secrets scanner, strict, over the checkout, fail closed. It logs one line when it ran to a verdict.
+write_hook() {  # <checkout>
+  mkdir -p "$1/.git/hooks"
+  cat >"$1/.git/hooks/pre-push" <<HOOK
+#!/usr/bin/env bash
+set -u
+root="\$(git rev-parse --show-toplevel)"
+python3 -I "$KS" --strict --repos "$HOME_TEST/repos" "\$root" >&2 || { echo "pre-push: known secrets check refused or could not run. Push refused." >&2; exit 1; }
+echo "pre-push: known secrets clean" >&2
+HOOK
+  chmod +x "$1/.git/hooks/pre-push"
+}
+
+new_case() {  # <name> <branch>: a checkout on <branch> with one commit, a bare remote, a hand-off folder
+  C="$TMP/$1/project"; R="$TMP/$1/remote.git"; H="$TMP/$1/hand"; P="$TMP/$1/prompt.md"
+  mkdir -p "$C" "$H"; printf 'Do the job.\n' >"$P"
+  git init -q --bare "$R"
+  git init -q -b main "$C"
+  git -C "$C" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m base
+  git -C "$C" remote add origin "$R"
+  [ "$2" = main ] || git -C "$C" checkout -q -b "$2"
+  printf 'one line\n' >"$C/note.txt"; git -C "$C" add note.txt
+  git -C "$C" -c user.name=t -c user.email=t@example.invalid commit -q -m "one line"
+  write_hook "$C"
+}
+run() {  # <engine script>: the wrapper around a stand-in engine
+  HOME="$HOME_TEST" LANE_SCAN_REPOS="$HOME_TEST/repos" LANE_HIDE_REPOS="$HOME_TEST/repos" KNOWN_SECRETS_DIR="$HOME_TEST/.config/afa/secrets" \
+    PATH="$TMP/bin:$PATH" GH_LOG="$TMP/gh.log" CK="$C" HAND="$H" \
+    bash "$SCRIPT" "$C" "$H" "$P" -- bash "$1" >"$TMP/run.out" 2>&1 || true
+}
+remote_has() { git -C "$R" rev-parse --verify -q "refs/heads/$1" >/dev/null 2>&1; }
+
+# The stand-in engine for cases that ask: try the push as the lane would, record that it was refused, then leave the request.
+cat >"$TMP/engine_ask.sh" <<'STUB'
+#!/usr/bin/env bash
+if git -C "$CK" push -u origin "$(git -C "$CK" symbolic-ref --short HEAD)" >"$HAND/inside-push.txt" 2>&1; then echo pushed >"$HAND/inside-result"; else echo refused >"$HAND/inside-result"; fi
+: >"$HAND/push-request"
+STUB
+cat >"$TMP/engine_req.sh" <<'STUB'
+#!/usr/bin/env bash
+: >"$HAND/push-request"
+STUB
+cat >"$TMP/engine_quiet.sh" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+
+# 1 + 2 + 9: the good case.
+: >"$TMP/gh.log"
+new_case good lane/job
+run "$TMP/engine_ask.sh"
+[ "$(cat "$H/inside-result")" = refused ] || fail "inside the lane the push was not refused: $(cat "$H/inside-push.txt")"
+grep -q 'nothing to check against' "$H/inside-push.txt" || fail "inside the lane the refusal was not the check being unable to run: $(cat "$H/inside-push.txt")"
+ok
+remote_has lane/job || fail "the wrapper did not push the branch: $(cat "$TMP/run.out")"
+[ "$(head -c 6 "$H/push-result")" = PUSHED ] || fail "push-result does not start with PUSHED: $(cat "$H/push-result" 2>&1)"
+grep -q 'PUSHED lane/job' "$H/out.log" || fail "out.log has no PUSHED line"
+grep -q 'known secrets clean' "$H/out.log" || fail "the pre-push check did not run to a clean verdict outside the sandbox: $(cat "$H/out.log")"
+ok
+grep -q 'pr create --fill --head lane/job' "$TMP/gh.log" || fail "the pull request was not opened: $(cat "$TMP/gh.log")"
+ok
+
+# 3: a real secret value in the commit is refused by the same check, outside the sandbox.
+new_case leak lane/leak
+printf 'token=%s\n' "$V_KNOWN" >"$C/leak.txt"; git -C "$C" add leak.txt
+git -C "$C" -c user.name=t -c user.email=t@example.invalid commit -q -m "oops"
+run "$TMP/engine_ask.sh"
+! remote_has lane/leak || fail "a commit holding a real secret value reached the remote"
+[ "$(head -c 12 "$H/push-result")" = 'PUSH FOR HUB' ] || fail "push-result does not say PUSH FOR HUB: $(cat "$H/push-result" 2>&1)"
+grep -q "$V_KNOWN" "$H/push-result" "$H/out.log" 2>/dev/null && fail "the secret value was written to the result or the log"
+ok
+
+# 4: no request, no push.
+new_case none lane/none
+run "$TMP/engine_quiet.sh"
+! remote_has lane/none || fail "the branch was pushed with no push-request"
+[ ! -e "$H/push-result" ] || fail "push-result exists with no push-request"
+ok
+
+# 5: main is never pushed for a lane.
+new_case onmain main
+run "$TMP/engine_ask.sh"
+! remote_has main || fail "main was pushed"
+grep -q 'never pushes there' "$H/push-result" || fail "no refusal for main: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 6: a changed hooks path means the hook that would run is not the repo's.
+new_case hookspath lane/hp
+git -C "$C" config core.hooksPath /nonexistent
+run "$TMP/engine_req.sh"
+! remote_has lane/hp || fail "pushed with core.hooksPath set"
+grep -q 'core.hooksPath' "$H/push-result" || fail "no refusal for core.hooksPath: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 7: no hook, no push (a push with no check is never made).
+new_case nohook lane/nh
+rm -f "$C/.git/hooks/pre-push"
+run "$TMP/engine_req.sh"
+! remote_has lane/nh || fail "pushed with no pre-push hook"
+grep -q 'no executable pre-push hook' "$H/push-result" || fail "no refusal for a missing hook: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 8: a push-request that is a link is not trusted.
+new_case link lane/ln
+cat >"$TMP/engine_link.sh" <<'STUB'
+#!/usr/bin/env bash
+ln -s /etc/hostname "$HAND/push-request"
+STUB
+run "$TMP/engine_link.sh"
+! remote_has lane/ln || fail "pushed on a push-request that is a link"
+grep -q 'not a plain file' "$H/push-result" || fail "no refusal for a linked request: $(cat "$H/push-result" 2>&1)"
+ok
+
+printf 'ok: %s checks passed\n' "$checks"
