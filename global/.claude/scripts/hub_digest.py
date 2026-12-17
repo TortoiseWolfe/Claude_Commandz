@@ -142,8 +142,9 @@ def _is_emily_hill_org(repo):
     return owner in EMILY_HILL_ORGS
 
 
-def _fetch_open_prs(repo, gh="gh"):
+def _fetch_open_prs(repo, gh=None):
     """Fetch open, non-draft PRs for a repo. Returns list of PR dicts or None on failure."""
+    gh = gh or os.environ.get("GH", "gh")
     now = time.time()
     if repo in _GREEN_PR_CACHE:
         cached_time, cached_data = _GREEN_PR_CACHE[repo]
@@ -171,12 +172,16 @@ def _pr_hours_open(created_at):
         return 0
 
 
-def _check_pr_green(repo, number, gh="gh"):
+def _check_pr_green(repo, number, gh=None):
     """Run merge_gate.py's verdict on a PR. Returns (is_green, verdict_line, rollup_line, merge_cmd)."""
+    gh = gh or os.environ.get("GH", "gh")
     try:
         gate_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
         cmd = [sys.executable, gate_path, str(number), "-R", repo]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        # merge_gate.py also uses GH env var
+        env = os.environ.copy()
+        env["GH"] = gh
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
         if r.returncode != 0:
             return False, "", "", ""
         lines = r.stdout.strip().splitlines()
