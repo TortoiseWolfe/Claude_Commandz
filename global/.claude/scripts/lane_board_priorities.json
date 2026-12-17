@@ -4,6 +4,7 @@
   "lane_slots": 5,
   "soon_days": 7,
   "fills_slots": ["P0", "P1", "P2", "P4"],
+  "source_first": {"P1": ["deck"], "P2": ["deck"]},
   "flags": {
     "P0": "outage, data loss or security",
     "P1": "client work with a date inside 7 days",
