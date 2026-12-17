@@ -17,6 +17,7 @@
 #      14 a remote that is not GitHub: each is refused or ignored, and nothing the lane planted runs outside the sandbox
 #   15 origin swapped during the run: the push still goes to the address recorded before the lane started
 #   18 the user git config edited, 19 an ignore list created during the run: refused
+#   20 the user git config is a link and its target is edited: refused
 #   16 the hub's hook rewritten along with the checkout's copy, 17 the known-secrets scanner changed: both refused (recorded before the run)
 # It has no skip path: a machine without user namespaces fails here.
 set -euo pipefail
@@ -278,6 +279,21 @@ run "$TMP/engine_ignore.sh"
 rm -f "$HOME_TEST/.config/known-secrets/ignore.txt"
 ! remote_has lane/il || fail "pushed after the lane made an ignore list"
 grep -q "ignore list or a git config file changed" "$H/push-result" || fail "no refusal for a new ignore list: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 20: the user git config is a link and the lane edits what it points at: refused (the content is pinned, not only the link text).
+new_case linkcfg lane/lc
+printf '[user]\n\tname = t\n' >"$TMP/linkcfg/real-gitconfig"
+cat "$HOME_TEST/.gitconfig" >>"$TMP/linkcfg/real-gitconfig"; ln -sf "$TMP/linkcfg/real-gitconfig" "$HOME_TEST/.gitconfig"
+cat >"$TMP/engine_linkcfg.sh" <<'STUB'
+#!/usr/bin/env bash
+printf '[credential]\n\thelper = !touch %s\n' "$HAND/../cred-ran" >>"$CK/../real-gitconfig"
+: >"$HAND/push-request"
+STUB
+run "$TMP/engine_linkcfg.sh"
+rm -f "$HOME_TEST/.gitconfig"
+! remote_has lane/lc || fail "pushed after the lane edited the target of a linked git config"
+grep -q "git config file changed" "$H/push-result" || fail "no refusal for a changed linked git config: $(cat "$H/push-result" 2>&1)"
 ok
 
 printf 'ok: %s checks passed\n' "$checks"

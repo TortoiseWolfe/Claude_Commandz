@@ -193,12 +193,15 @@ if [ -n "$hand" ] && [ -d "$checkout" ]; then
   [ -f "$pin_ks" ] && [ ! -L "$pin_ks" ] && pin_ks_sha="$(sha256sum 2>/dev/null <"$pin_ks" | cut -d' ' -f1)"
   pin_remote="$(git -C "$checkout" config --get remote.origin.url 2>/dev/null || true)"
 fi
-# The other files the push reads outside the checkout: the known-secrets ignore list and the user-level and system git config (a changed one could
-# add a credential helper or an ssh command that runs outside the sandbox, or silence the scanner). One line each: the path, and its hash, or absent / link.
+# The other files the push reads outside the checkout: the known-secrets ignore list, the user-level and system git config and the ssh config (a changed
+# one could add a credential helper or an ssh command that runs outside the sandbox, or silence the scanner; files they include are not followed). One line each: the path, and its hash, or absent / link.
 pin_deps_sig() {
   local f
-  for f in "${KNOWN_SECRETS_IGNORE:-$HOME/.config/known-secrets/ignore.txt}" "$HOME/.gitconfig" "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" /etc/gitconfig; do
-    if [ -L "$f" ]; then printf '%s link:%s\n' "$f" "$(readlink -- "$f")"
+  for f in "${KNOWN_SECRETS_IGNORE:-$HOME/.config/known-secrets/ignore.txt}" "$HOME/.gitconfig" "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" /etc/gitconfig \
+           "$HOME/.ssh/config" /etc/ssh/ssh_config; do
+    # A link is recorded by where it points AND by the hash of what it points at (the hash follows the link); a file that exists but cannot be
+    # hashed records "unreadable", which the comparison treats like any other change from "readable".
+    if [ -L "$f" ]; then printf '%s link:%s %s\n' "$f" "$(readlink -- "$f")" "$(sha256sum 2>/dev/null <"$f" | cut -d' ' -f1)"
     elif [ -f "$f" ]; then printf '%s %s\n' "$f" "$(sha256sum 2>/dev/null <"$f" | cut -d' ' -f1)"
     else printf '%s absent\n' "$f"; fi
   done
