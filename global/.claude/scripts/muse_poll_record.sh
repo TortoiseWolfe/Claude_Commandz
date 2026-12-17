@@ -123,6 +123,12 @@ case "${1:-}" in
     fi
     # The whole line is stored. Only a line past 4000 characters is cut, and the cut is marked so nobody reads a half line as whole.
     stored=$line
+    # Issue 19: a Job line a lane queues carries the lane's name (lane.sh sets AFA_LANE_NAME), right after the prefix so the note-id check on the
+    # last field is untouched. notes_ledger.py reads "lane <name>" to close the line once that lane's report says it is finished. The hub sets no
+    # name, a line that already names a lane is left alone, and a name with anything but letters, digits, dash or underscore is never written.
+    if [[ "$stored" == Job:* && "${AFA_LANE_NAME:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{2,79}$ && ! "$stored" =~ [Ll]ane[\ :=]+[A-Za-z0-9] ]]; then
+      stored="Job: [lane $AFA_LANE_NAME]${stored#Job:}"
+    fi
     (( ${#stored} > 4000 )) && stored="${stored:0:4000} ... [cut]"
     board_line=$(printf -- '- [ ] %s | %s' "$(date '+%F %H:%M')" "$stored")
     printf -- '%s\n' "$board_line" >>"$INBOX"
