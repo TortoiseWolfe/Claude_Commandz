@@ -294,7 +294,12 @@ class Merges(Base):
             "git -C /made-up/dir commit -m '%s' -e" % text, "git -C /made-up/dir commit -F - <<'EOF' -e\n%s\nEOF" % text,
             "git -c core.editor=made-up-editor commit -m '%s'" % text, "git -C \"$made_up_dir\" commit -m '%s'" % text,
             # a -- right after an option is that option's value, not the end of the options; an option after a message substitution
-            "git commit -m -- -e -m '%s'" % text, "git commit -m 2>&1 -- -e -m '%s'" % text, "git commit -m '%s' 2>&1 -- -e" % text,
+            "git commit -m -- -e -m '%s'" % text, "git commit -m >/dev/null -- -e -m '%s'" % text, "git commit -m '%s' 2>&1 -- -e" % text,
+            # the >| redirect is not a pipe; a quoted variable value with a space before git is still a variable
+            "git commit -m '%s' >|/dev/null -e" % text, "git commit -m '%s' 2>|/dev/null --edit" % text,
+            "GIT_EDITOR='bash -e' git commit -e -F - <<'EOF'\n%s\nEOF" % text, "GIT_EDITOR='made up editor' git commit -F - <<'EOF'\n%s\nEOF" % text,
+            "GIT_EDITOR='made up editor' git commit -m '%s'" % text, "git -C ~/made-up/dir commit -e -m '%s'" % text,
+            "git commit -m '%s' ~/made-up/file.txt" % text,
             "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" -e" % text]
         for cmd in cmds:
             with self.subTest(cmd=cmd):
@@ -310,6 +315,9 @@ class Merges(Base):
                     "gh pr review 7 -R made-up/repo --request-changes --body '%s'" % note,
                     "git commit -m '%s' -- file.txt" % note, "git commit -s -m '%s' -- made-up/a.txt made-up/b.txt" % note,
                     "git commit -F - <<'EOF'\n%s\nEOF" % note, "git -C /made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
+                    # a tilde in the path of git -C is the home folder, not an option
+                    "git -C ~/made-up/dir commit -m '%s'" % note, "git -C ~ commit -s -m '%s'" % note,
+                    "git -C ~/made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
                     "gh issue comment 3 -R made-up/repo --body-file - <<'EOF'\n%s\nEOF" % note):
             with self.subTest(cmd=cmd):
                 self.allowed(self.run_hook(cmd))

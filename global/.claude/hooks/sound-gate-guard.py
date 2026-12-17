@@ -211,7 +211,8 @@ def api_merge(lib, part, cwd):
 
 
 # The end of a command segment: a newline, ;, | or a bare & (not the & of a redirect such as 2>&1 or &>file, which sits inside one command).
-SEGMENT_END = re.compile(r"[\n;|]|(?<![<>])&(?!>)")
+# A | right after > is the clobber redirect (>|file), not a pipe.
+SEGMENT_END = re.compile(r"[\n;]|(?<!>)\||(?<![<>])&(?!>)")
 
 
 def seen_all(command):
@@ -227,7 +228,10 @@ def quoted_text_expands(seg, skip=None):
         if q.start() == skip or t[0] == "'" or not re.search(r"[$`\\]", t):
             return "Q" * len(t)
         return t
-    return bool(re.search(r"[$`\\{}*?\[~]", QUOTED.sub(keep, seg)))
+    plain = QUOTED.sub(keep, seg)
+    # The one tilde that is plain: the start of the path of git -C (git -C ~/dir commit), the home folder, never an option.
+    plain = re.sub(r"(?<=\s)(-C\s+)~(?=[A-Za-z0-9_./-]*(?:\s|$))", r"\1", plain)
+    return bool(re.search(r"[$`\\{}*?\[~]", plain))
 
 
 def mask_messages(command):
@@ -300,7 +304,7 @@ def blank_inert_text(masked):
 
 HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\([A-Za-z_]\w*)|([A-Za-z_]\w*))(?=[\s;|&<>()]|$)")
 # The commands whose heredoc is only text: cat and tee (a file written), git commit and tag (a message), gh issue, pr and release comment, create or edit, lane.sh --send.
-TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:-C\s+[A-Za-z0-9_./:@=,+-]+\s+)*(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
+TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:-C\s+~?[A-Za-z0-9_./:@=,+-]+\s+)*(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
 # The whole text before a message substitution, quoted strings already blanked: one git commit/tag or gh issue/pr/release command and its words, on one line.
@@ -337,6 +341,8 @@ LITERAL_WORD = re.compile(r"[A-Za-z0-9_./:@=,+-]+")
 # pager, a config path) keeps the command whole: a variable set in the same command can make the program that opens or reads the message a shell.
 HARMLESS_VARS = {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "LANG", "LC_ALL", "TZ"}
 VAR_ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+# The path after git -C: a literal word, or one that starts with ~ (the home folder; quoted_text_expands allows that one tilde).
+LITERAL_PATH = re.compile(r"~?[A-Za-z0-9_./:@=,+-]*")
 
 
 def dash_words_listed(segment_text):
@@ -359,7 +365,7 @@ def dash_words_listed(segment_text):
         return False
     prog = words[i]
     i += 1
-    while prog == "git" and i + 1 < len(words) and words[i] == "-C" and LITERAL_WORD.fullmatch(words[i + 1]) and not words[i + 1].startswith("-"):
+    while prog == "git" and i + 1 < len(words) and words[i] == "-C" and LITERAL_PATH.fullmatch(words[i + 1]) and not words[i + 1].startswith("-"):
         i += 2
     if i >= len(words):
         return False
@@ -497,11 +503,12 @@ HEREDOC_STDIN = re.compile(r"(?<=\s)(?:-F|--file|--body-file)[ \t]+-(?=\s|$)")
 GIT_OR_GH_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:git|gh)(?=\s)")
 
 
-def sink_options_ok(before, after=""):
+def sink_options_ok(before, after="", plain_before=None):
     """Issue 420: True when the command is not a git or gh message command, or the WHOLE command segment, the words before the heredoc marker and the words after it
     (`git commit -F - <<'EOF' -e`), with the one `-F -` removed, is a plain message command (dash_words_listed, no word that expands), so `git commit -e -F - <<'EOF'`
-    (the editor would open and could run the body) keeps the command whole."""
-    if not GIT_OR_GH_SINK.match(before):
+    (the editor would open and could run the body) keeps the command whole. Whether it is a git or gh command is read from `plain_before` (the same text with its quoted
+    strings blanked), so a prefix such as GIT_EDITOR='bash -e' does not hide the command."""
+    if not GIT_OR_GH_SINK.match(before if plain_before is None else plain_before):
         return True
     seg = HEREDOC_STDIN.sub("", before + " " + after)
     return not quoted_text_expands(seg) and dash_words_listed(seg)
@@ -547,7 +554,7 @@ def without_data_heredocs(command):
             j = i
             while j < len(lines) and (lines[j].strip("\t") if m.group(1) else lines[j]) != delim:
                 j += 1
-            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or not sink_options_ok(line[a:starts[n]], line[m.end():b]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
+            if j >= len(lines) or not delim or not TEXT_SINK.match(blanked[a:b]) or not sink_options_ok(line[a:starts[n]], line[m.end():b], blanked[a:starts[n]]) or (not quoted and re.search(r"[$`\\]", "\n".join(lines[i:j]))):
                 kept.extend(lines[i:j + 1])
             else:
                 kept.append(lines[j])
