@@ -274,6 +274,11 @@ HEREDOC_MARK = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"
 TEXT_SINK = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:cat|tee|git\s+(?:commit|tag)|gh\s+(?:issue|pr|release)\s+(?:comment|create|edit)|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
 
 
+# The whole text before a message substitution, quoted strings already blanked: one git commit/tag or gh issue/pr/release command and its words, on one line.
+PLAIN_MESSAGE_COMMAND = re.compile(r"[ \t]*(?:git[ \t]+(?:commit|tag)|gh[ \t]+(?:issue|pr|release)[ \t]+(?:comment|create|edit))(?:[ \t]+[^\s;|&<>(){}$`\\#]+)*[ \t]*")
+# A flag that opens the editor: --edit, --editor, or a short flag group holding e (-e, -ae).
+EDIT_FLAG = re.compile(r"(?:^|\s)(?:--edit|--editor|-[A-Za-z]*e[A-Za-z]*)(?=\s|=|$)")
+
 SUBST_HEREDOC = re.compile(r"\"\$\([ \t]*cat[ \t]+<<[ \t]*'([A-Za-z_]\w*)'[ \t]*\n")
 SUBST_END = re.compile(r"\n[ \t]*\)\"")
 
@@ -281,7 +286,7 @@ SUBST_END = re.compile(r"\n[ \t]*\)\"")
 def without_message_heredocs(command):
     """Cut a message written the usual way, git commit -m "$(cat <<'EOF' ... EOF )" or gh issue create --body "$(cat <<'EOF' ... EOF )": 16 Dec 2026, an issue body that
     only quoted the merge command in such a message was refused as a merge. Allowlist, fail closed: the substitution is cut (replaced by "Q") only when it is the
-    value of a message flag (-m, --message, -b, --body, --title, --notes, --comment) of a git commit or tag or a gh issue, pr or release comment, create or edit,
+    value of a message flag (-m, --message, -b, --body, --title, --notes, --comment) of a git commit or tag or a gh issue, pr or release command (comment, create or edit),
     the delimiter is one quoted word (so the body does not expand), the terminator is a line of just that word, the next thing is a line holding only the closing
     )" , and the text before it on its line has no # and no other heredoc or substitution. Anything else (sh -c "$(cat <<'EOF'...), eval, echo, gh pr merge --body,
     an unquoted delimiter, text after the terminator) stays whole and is read as before. What follows the message is still read."""
@@ -295,7 +300,6 @@ def without_message_heredocs(command):
         before = "".join(out) + command[pos:m.start()]
         seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
         line = seen[seen.rfind("\n") + 1:]
-        a = segment(seen, len(seen))[0]
         body_start = m.end()
         end = None
         lines = command[body_start:].split("\n")
@@ -308,9 +312,13 @@ def without_message_heredocs(command):
         close = SUBST_END.match(command, end + len(m.group(1))) if end is not None else None
         # a quote mark or backslash left in the prefix once its quoted strings are blanked is an unclosed or escaped quote: the `"` we found may sit inside a
         # string (security review of this function), so nothing is cut; the same for a runner anywhere before it
+        # Everything before the substitution must be ONE plain command of the form git commit|tag or gh issue|pr|release comment|create|edit with its
+        # flags: no variable assignment (the commit editor variable set to a quoted shell), no edit flag (the editor would open), nothing on an earlier line
+        # (a shell function named git defined above), no separator, group or brace. A runner test run after the quoted strings are blanked is not enough,
+        # because a variable's quoted value or an earlier line can hold the runner (security review of this branch).
         if (not MESSAGE_FLAG.search(before) or "#" in line or "<<" in seen or "$(" in seen or "`" in seen or "(" in line or close is None
                 or "'" in seen or '"' in seen or "\\" in seen or RUNNER.search(seen)
-                or not TEXT_SINK.match(seen[a:])):
+                or not PLAIN_MESSAGE_COMMAND.fullmatch(seen) or EDIT_FLAG.search(seen)):
             out.append(command[pos:m.end()])
             pos = m.end()
             continue

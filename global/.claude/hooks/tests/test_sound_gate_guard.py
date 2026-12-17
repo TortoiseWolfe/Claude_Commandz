@@ -283,7 +283,10 @@ class Merges(Base):
                 self.allowed(self.run_hook(cmd))
         for cmd in ("bash <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE, "cat <<'EOF' | sh\ngh pr merge 7 -R %s\nEOF" % STAGE,
                     "cat <<EOF\n$(gh pr merge 7 -R %s)\nEOF" % STAGE, "cat <<'EOF' > /tmp/made-up-note.md\nnote\nEOF\ngh pr merge 7 -R %s" % STAGE,
-                    "cat <<'EOF'\ngh pr merge 7 -R %s" % STAGE):
+                    "cat <<'EOF'\ngh pr merge 7 -R %s" % STAGE,
+                    # each text sink on the list (cat, tee, lane.sh --send) whose text then reaches a shell is still read in full
+                    "tee /tmp/made-up-run.sh <<'EOF'\ngh pr merge 7 -R %s\nEOF\nbash /tmp/made-up-run.sh" % STAGE,
+                    "lane.sh --send made-up-lane <<'EOF' | bash\ngh pr merge 7 -R %s\nEOF" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
@@ -311,6 +314,14 @@ class Merges(Base):
                 "gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
                 # <<- ends at a tab-indented terminator, so the lines after it are commands, not body
                 "git commit -m \"$(cat <<-'EOF'\nnote\n\tEOF\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # a closing parenthesis on the terminator line itself does not end the body: the line is not just the word
+                "git commit -m \"$(cat <<'EOF'\nnote\ngh pr merge 7 -R %s\nEOF)\"" % STAGE,
+                # the commit editor variable set to a quoted shell, with an edit flag and a here-document message that names the merge
+                "GIT_EDITOR='sh -c \"cat\"' git commit -e -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # a shell function named git, defined on an earlier line, that hands its third argument to a quoted shell
+                "git() { sh -c \"$3\"; }\ngit commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # an edit flag on its own
+                "git commit -e -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
                 # the opening quote sits inside a string, or is escaped, or a runner comes first
                 "echo 'x -m \"$(cat <<'EOF'\nnote\nEOF\n)\" gh pr merge 7 -R %s" % STAGE,
                 "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
