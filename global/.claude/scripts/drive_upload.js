@@ -14,8 +14,9 @@
 // Exit codes: 0 every file uploaded | 2 bad arguments or a missing file (nothing touched) | 3 not signed in to Google in that browser
 //             4 no upload control, or an upload did not report complete | 5 the profile is held but no browser answers on a debugging port,
 //             refuses the connection, or has no window to open a tab in | 6 some file was too large to send over the debugging port (the
-//             others were uploaded) | 7 no browser could be started: Playwright or its Chromium is missing, or the profile was taken a
-//             moment before launch | 8 anything else that went wrong (one plain line, never a stack trace)
+//             others were uploaded) | 7 no browser of its own could be used: Playwright or its Chromium is missing, the profile was taken a
+//             moment before launch, or the browser it started would not open a tab | 8 anything else that went wrong (one plain line,
+//             never a stack trace). A bad --port or DRIVE_UPLOAD_PORT (not a whole number from 1 to 65535) is exit 2.
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -29,7 +30,8 @@ const DEFAULT_BATCH_MB = 40;
 const DRIVE_HOME = 'https://drive.google.com/drive/my-drive';
 const PROFILE = path.join(os.homedir(), '.config/afa/browser');
 
-function parseArgs(argv) {
+// `env` is the process environment: DRIVE_UPLOAD_PORT stands in for --port, and is checked the same way.
+function parseArgs(argv, env = {}) {
   const o = { files: [], folder: '', port: '', batchMb: DEFAULT_BATCH_MB, timeoutS: 300, error: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -40,6 +42,10 @@ function parseArgs(argv) {
     else if (a === '--timeout-s') o.timeoutS = Number(val());
     else if (a.startsWith('--')) o.error = 'unknown option ' + a;
     else o.files.push(a);
+  }
+  if (!o.port && env.DRIVE_UPLOAD_PORT) o.port = env.DRIVE_UPLOAD_PORT;
+  if (!o.error && o.port && !(/^\d{1,5}$/.test(o.port) && Number(o.port) >= 1 && Number(o.port) <= 65535)) {
+    o.error = 'the port (--port or DRIVE_UPLOAD_PORT) must be a whole number from 1 to 65535';
   }
   if (!o.error && !(o.batchMb > 0)) o.error = '--batch-mb must be a positive number';
   if (!o.error && !(o.timeoutS > 0)) o.error = '--timeout-s must be a positive number';
@@ -164,7 +170,7 @@ function realDeps() {
     busy: () => spawnSync('bash', [path.join(here, 'agent_browser.sh'), 'busy']).status === 0,
     loadChromium: () => require(pwPath),
     async findPort(wanted) {
-      const c = [wanted, process.env.DRIVE_UPLOAD_PORT];
+      const c = [wanted]; // already checked by parseArgs, which also folds in DRIVE_UPLOAD_PORT
       try {
         const pid = fs.readlinkSync(path.join(PROFILE, 'SingletonLock')).split('-').pop();
         for (const a of fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0')) if (a.startsWith('--remote-debugging-port=')) c.push(a.split('=')[1]);
@@ -177,7 +183,7 @@ function realDeps() {
 }
 
 async function main(argv) {
-  const opts = parseArgs(argv);
+  const opts = parseArgs(argv, process.env);
   if (opts.error) {
     console.error('drive_upload: ' + opts.error + '\nusage: node drive_upload.js [--folder <Drive folder URL or id>] [--port N] [--batch-mb N] [--timeout-s N] <file>...');
     return 2;

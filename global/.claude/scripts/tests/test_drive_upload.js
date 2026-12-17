@@ -238,6 +238,26 @@ test('a missing file is exit 2 before any browser is touched', async () => {
   assert.match(w.logs.join('\n'), /no such file: \/fake\/gone\.m4a/);
 });
 
+test('a port that is not a whole number from 1 to 65535 is refused by parseArgs, from --port or DRIVE_UPLOAD_PORT', () => {
+  for (const bad of ['abc', '0', '99999', '65536', '-1', '12.5', '9333x', '1e3', ' 9333']) {
+    assert.match(du.parseArgs(['--port', bad, 'x.m4a']).error, /port .* must be a whole number from 1 to 65535/, bad);
+    assert.match(du.parseArgs(['x.m4a'], { DRIVE_UPLOAD_PORT: bad }).error, /port .* must be a whole number/, 'env ' + bad);
+  }
+  for (const good of ['1', '9333', '65535']) assert.strictEqual(du.parseArgs(['--port', good, 'x.m4a']).error, '', good);
+  assert.strictEqual(du.parseArgs(['x.m4a'], { DRIVE_UPLOAD_PORT: '9444' }).port, '9444');
+  assert.strictEqual(du.parseArgs(['--port', '9555', 'x.m4a'], { DRIVE_UPLOAD_PORT: '9444' }).port, '9555');
+});
+
+test('the command line: a bad --port or DRIVE_UPLOAD_PORT is exit 2 with one line, never exit 8', () => {
+  const flag = spawnSync('node', [SCRIPT, '--port', 'abc', '/nonexistent/x.m4a'], { encoding: 'utf8' });
+  assert.strictEqual(flag.status, 2);
+  assert.match(flag.stderr, /must be a whole number from 1 to 65535/);
+  assert.doesNotMatch(flag.stderr, /unexpected error/);
+  const env = spawnSync('node', [SCRIPT, '/nonexistent/x.m4a'], { encoding: 'utf8', env: Object.assign({}, process.env, { DRIVE_UPLOAD_PORT: '99999' }) });
+  assert.strictEqual(env.status, 2);
+  assert.match(env.stderr, /must be a whole number from 1 to 65535/);
+});
+
 test('the command line: no file and a missing file both exit 2 without starting any browser', () => {
   const none = spawnSync('node', [SCRIPT], { encoding: 'utf8' });
   assert.strictEqual(none.status, 2);
