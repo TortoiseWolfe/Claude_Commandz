@@ -198,33 +198,64 @@ rc=$?
 # 4b. A push the lane asked for (issue 395). Inside the namespace the settings files read empty, so the pre-push hook's known-secrets check
 # (known_secrets_scan.py --strict) has no values to compare against and refuses with "nothing to check against": the check cannot run there, and a
 # check that cannot run must never count as clean. So the lane does not push. It creates an empty file named push-request in its hand-off folder and
-# finishes; HERE, outside the namespace, the same repo hook runs with the real values visible. Nothing is skipped or loosened:
-#   - only the content-free existence of a plain file is read (never its text), and the branch pushed is the checkout's own current branch;
-#   - main, master, a detached HEAD, a changed core.hooksPath or a missing or non-executable pre-push hook are refused (the push is not made);
+# finishes; HERE, outside the namespace, the same pre-push check runs with the real values visible. Nothing is skipped or loosened, and nothing the
+# lane could write is trusted, because the checkout's .git (config, hooks) is writable by the lane and this step runs outside its sandbox:
+#   - only the existence of a plain file is read (never its text); the branch pushed is the checkout's own current branch;
+#   - main, master and a detached HEAD are refused;
+#   - the repo-local git config (local and worktree scope) may hold only the plain keys a clone has (core.*, remote.origin.url/fetch, branch.*, user.*);
+#     any other key (core.fsmonitor, core.sshCommand, credential.helper, url.*.insteadOf, include.path, alias.*, ...) refuses the push, and
+#     remote.origin.url must be a GitHub address (LANE_PUSH_REMOTE_RE overrides the pattern, for the test);
+#   - the pre-push hook must be a plain file whose sha256 equals the hub's own copy (hub/git-hooks/pre-push, LANE_TRUSTED_PREPUSH overrides the path);
+#     a private copy of that verified file is the ONLY hook the push runs (-c core.hooksPath=<private folder>), so a hook, or a reference-transaction
+#     hook, the lane planted in .git/hooks never runs;
 #   - the push is a plain `git push` with no --no-verify, so a hook that refuses (a real secret, a scanner that cannot run) refuses the push;
-#   - the one-line outcome goes to $hand/push-result and the end of out.log: PUSHED, or "PUSH FOR HUB: ..." so the hub can tell "the check could not
-#     run" from "a secret was found".
+#   - the one-line outcome goes to $hand/push-result and the end of out.log (only when those are plain files, never through a link): PUSHED, or
+#     "PUSH FOR HUB: ..." so the hub can tell "the check could not run" from "a secret was found".
 push_for_lane() {
-  local res="$hand/push-result" branch hook_rel hook hp pr_n push_out push_rc
+  local res="$hand/push-result" branch hook_rel hook hp pr_n push_out push_rc trusted priv bad remote_url
   rm -f -- "$res"
-  say() { printf '%s\n' "$1" >"$res"; printf '\nlane_hide_secrets: %s\n' "$1" >>"$hand/out.log"; echo "lane_hide_secrets: $1" >&2; }
+  say() {
+    ( set -C; printf '%s\n' "$1" >"$res" ) 2>/dev/null || true  # noclobber: never written through a link someone put there after the rm
+    if [ -f "$hand/out.log" ] && [ ! -L "$hand/out.log" ]; then printf '\nlane_hide_secrets: %s\n' "$1" >>"$hand/out.log"; fi
+    echo "lane_hide_secrets: $1" >&2
+  }
   [ -f "$hand/push-request" ] && [ ! -L "$hand/push-request" ] || { say "PUSH FOR HUB: push-request is not a plain file; nothing pushed"; return; }
   branch="$(git -C "$checkout" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
   case "$branch" in
     "") say "PUSH FOR HUB: $checkout has no branch checked out; nothing pushed"; return ;;
     main|master) say "PUSH FOR HUB: $checkout is on $branch and a lane never pushes there; nothing pushed"; return ;;
   esac
-  hp="$(git -C "$checkout" config --get core.hooksPath 2>/dev/null || true)"
-  [ -z "$hp" ] || { say "PUSH FOR HUB: core.hooksPath is set in $checkout, so the pre-push hook is not the repo's; nothing pushed"; return; }
+  # The repo-local config may hold only the keys a clone has. (--name-only: the values are never read.)
+  bad="$(git -C "$checkout" config --show-scope --list --name-only 2>/dev/null | awk -F'\t' '
+    $1 == "local" || $1 == "worktree" {
+      k = tolower($2)
+      if (k ~ /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)$/) next
+      if (k ~ /^extensions\.worktreeconfig$/) next
+      if (k ~ /^remote\.origin\.(url|fetch)$/) next
+      if (k ~ /^branch\..+\.(remote|merge|rebase|vscode-merge-base)$/) next
+      if (k ~ /^user\.(name|email)$/) next
+      if (k ~ /^merge\.graphify\.(name|driver)$/) next
+      print $2
+    }' | head -n 3 | tr '\n' ' ')"
+  [ -z "$bad" ] || { say "PUSH FOR HUB: the repo config in $checkout holds key(s) a push from outside the sandbox does not trust ($bad); nothing pushed"; return; }
+  remote_url="$(git -C "$checkout" config --get remote.origin.url 2>/dev/null || true)"
+  [[ "$remote_url" =~ ${LANE_PUSH_REMOTE_RE:-^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)} ]] || { say "PUSH FOR HUB: remote origin of $checkout is not a GitHub address; nothing pushed"; return; }
+  trusted="${LANE_TRUSTED_PREPUSH:-$HOME/repos/hub/git-hooks/pre-push}"
   hook_rel="$(git -C "$checkout" rev-parse --git-path hooks/pre-push 2>/dev/null)" || hook_rel=""
   case "$hook_rel" in /*) hook="$hook_rel" ;; *) hook="$checkout/$hook_rel" ;; esac
-  [ -n "$hook_rel" ] && [ -x "$hook" ] && [ ! -L "$hook" ] || { say "PUSH FOR HUB: $checkout has no executable pre-push hook; a push with no check is never made here"; return; }
-  push_out="$(timeout 900 git -C "$checkout" push -u origin "refs/heads/$branch:refs/heads/$branch" 2>&1)"; push_rc=$?
+  [ -n "$hook_rel" ] && [ -f "$hook" ] && [ ! -L "$hook" ] || { say "PUSH FOR HUB: $checkout has no plain pre-push hook file; a push with no check is never made here"; return; }
+  [ -f "$trusted" ] && [ ! -L "$trusted" ] || { say "PUSH FOR HUB: the hub's own pre-push hook ($trusted) is missing, so the checkout's hook cannot be verified; nothing pushed"; return; }
+  [ "$(sha256sum <"$hook" | cut -d' ' -f1)" = "$(sha256sum <"$trusted" | cut -d' ' -f1)" ] || { say "PUSH FOR HUB: the pre-push hook in $checkout is not the hub's copy; nothing pushed"; return; }
+  priv="$(mktemp -d)" || { say "PUSH FOR HUB: could not make a private hook folder; nothing pushed"; return; }
+  install -m 700 -- "$trusted" "$priv/pre-push" || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not copy the pre-push hook; nothing pushed"; return; }
+  push_out="$(timeout 900 git -C "$checkout" -c "core.hooksPath=$priv" -c core.fsmonitor=false push -u origin "refs/heads/$branch:refs/heads/$branch" 2>&1)"; push_rc=$?
+  rm -rf -- "$priv"
   if [ "$push_rc" != 0 ]; then
     say "PUSH FOR HUB: pushing $branch was refused or failed (exit $push_rc) with the check running outside the sandbox: $(printf '%s' "$push_out" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"
     return
   fi
-  printf '%s\n' "$push_out" >>"$hand/out.log"  # the hook's own verdict lines ("pre-push: known secrets clean ...") are the proof the check ran
+  # The hook's own verdict lines ("pre-push: known secrets clean ...") are the proof the check ran.
+  if [ -f "$hand/out.log" ] && [ ! -L "$hand/out.log" ]; then printf '%s\n' "$push_out" >>"$hand/out.log"; fi
   say "PUSHED $branch (the pre-push check ran outside the sandbox, with the real secret values visible)"
   if command -v gh >/dev/null 2>&1; then
     pr_n="$(cd "$checkout" && gh pr list --head "$branch" --state open --json number -q '.[0].number' 2>/dev/null || true)"

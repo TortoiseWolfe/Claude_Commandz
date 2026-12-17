@@ -13,6 +13,8 @@
 #   4  no push-request: no push, no push-result
 #   5  a checkout on main: refused. 6 core.hooksPath set: refused. 7 no pre-push hook: refused. 8 push-request is a link: refused
 #   9  after a good push the wrapper opens the pull request (a stub gh records it)
+#   10 a repo config key that runs code (core.fsmonitor), 11 a hook that is not the hub's copy, 12 a planted hook, 13 an out.log link,
+#      14 a remote that is not GitHub: each is refused or ignored, and nothing the lane planted runs outside the sandbox
 # It has no skip path: a machine without user namespaces fails here.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/closed_room_guard.sh"
@@ -48,21 +50,23 @@ STUB
 chmod +x "$TMP/bin/gh"
 
 # The repo hook: the real known-secrets scanner, strict, over the checkout, fail closed. It logs one line when it ran to a verdict.
-write_hook() {  # <checkout>
-  mkdir -p "$1/.git/hooks"
-  cat >"$1/.git/hooks/pre-push" <<HOOK
+TRUSTED="$TMP/trusted-pre-push"  # stands in for hub/git-hooks/pre-push: the copy the wrapper compares the checkout's hook against
+cat >"$TRUSTED" <<HOOK
 #!/usr/bin/env bash
 set -u
 root="\$(git rev-parse --show-toplevel)"
 python3 -I "$KS" --strict --repos "$HOME_TEST/repos" "\$root" >&2 || { echo "pre-push: known secrets check refused or could not run. Push refused." >&2; exit 1; }
 echo "pre-push: known secrets clean" >&2
 HOOK
-  chmod +x "$1/.git/hooks/pre-push"
+chmod +x "$TRUSTED"
+write_hook() {  # <checkout>
+  mkdir -p "$1/.git/hooks"
+  install -m 755 "$TRUSTED" "$1/.git/hooks/pre-push"
 }
 
 new_case() {  # <name> <branch>: a checkout on <branch> with one commit, a bare remote, a hand-off folder
   C="$TMP/$1/project"; R="$TMP/$1/remote.git"; H="$TMP/$1/hand"; P="$TMP/$1/prompt.md"
-  mkdir -p "$C" "$H"; printf 'Do the job.\n' >"$P"
+  mkdir -p "$C" "$H"; printf 'Do the job.\n' >"$P"; : >"$H/out.log"
   git init -q --bare "$R"
   git init -q -b main "$C"
   git -C "$C" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m base
@@ -74,7 +78,8 @@ new_case() {  # <name> <branch>: a checkout on <branch> with one commit, a bare 
 }
 run() {  # <engine script>: the wrapper around a stand-in engine
   HOME="$HOME_TEST" LANE_SCAN_REPOS="$HOME_TEST/repos" LANE_HIDE_REPOS="$HOME_TEST/repos" KNOWN_SECRETS_DIR="$HOME_TEST/.config/afa/secrets" \
-    PATH="$TMP/bin:$PATH" GH_LOG="$TMP/gh.log" CK="$C" HAND="$H" \
+    LANE_TRUSTED_PREPUSH="$TRUSTED" LANE_PUSH_REMOTE_RE="${PUSH_RE-^/}" \
+    PATH="$TMP/bin:$PATH" GH_LOG="$TMP/gh.log" CK="$C" HAND="$H" VICTIM="${VICTIM:-}" \
     bash "$SCRIPT" "$C" "$H" "$P" -- bash "$1" >"$TMP/run.out" 2>&1 || true
 }
 remote_has() { git -C "$R" rev-parse --verify -q "refs/heads/$1" >/dev/null 2>&1; }
@@ -138,7 +143,7 @@ new_case hookspath lane/hp
 git -C "$C" config core.hooksPath /nonexistent
 run "$TMP/engine_req.sh"
 ! remote_has lane/hp || fail "pushed with core.hooksPath set"
-grep -q 'core.hooksPath' "$H/push-result" || fail "no refusal for core.hooksPath: $(cat "$H/push-result" 2>&1)"
+grep -qi 'core.hooksPath' "$H/push-result" || fail "no refusal for core.hooksPath: $(cat "$H/push-result" 2>&1)"
 ok
 
 # 7: no hook, no push (a push with no check is never made).
@@ -146,7 +151,7 @@ new_case nohook lane/nh
 rm -f "$C/.git/hooks/pre-push"
 run "$TMP/engine_req.sh"
 ! remote_has lane/nh || fail "pushed with no pre-push hook"
-grep -q 'no executable pre-push hook' "$H/push-result" || fail "no refusal for a missing hook: $(cat "$H/push-result" 2>&1)"
+grep -q 'no plain pre-push hook' "$H/push-result" || fail "no refusal for a missing hook: $(cat "$H/push-result" 2>&1)"
 ok
 
 # 8: a push-request that is a link is not trusted.
@@ -158,6 +163,50 @@ STUB
 run "$TMP/engine_link.sh"
 ! remote_has lane/ln || fail "pushed on a push-request that is a link"
 grep -q 'not a plain file' "$H/push-result" || fail "no refusal for a linked request: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 10: a config key that runs code outside the sandbox (core.fsmonitor, core.sshCommand, credential.helper, ...) is refused; nothing runs.
+new_case cfg lane/cfg
+git -C "$C" config core.fsmonitor "touch $TMP/fsmonitor-ran"
+run "$TMP/engine_req.sh"
+! remote_has lane/cfg || fail "pushed with core.fsmonitor set in the repo config"
+grep -q 'core.fsmonitor' "$H/push-result" || fail "no refusal naming core.fsmonitor: $(cat "$H/push-result" 2>&1)"
+[ ! -e "$TMP/fsmonitor-ran" ] || fail "the planted fsmonitor command ran outside the sandbox"
+ok
+
+# 11: a hook that is not the hub's copy (a weakened one) is refused.
+new_case weak lane/weak
+printf '\nexit 0\n' >>"$C/.git/hooks/pre-push"
+run "$TMP/engine_req.sh"
+! remote_has lane/weak || fail "pushed through a changed pre-push hook"
+grep -q "not the hub's copy" "$H/push-result" || fail "no refusal for a changed hook: $(cat "$H/push-result" 2>&1)"
+ok
+
+# 12: another hook the lane planted never runs during the wrapper's push.
+new_case planted lane/pl
+printf '#!/usr/bin/env bash\ntouch "%s"\n' "$TMP/planted-ran" >"$C/.git/hooks/reference-transaction"; chmod +x "$C/.git/hooks/reference-transaction"
+run "$TMP/engine_req.sh"
+remote_has lane/pl || fail "the good push did not happen in the planted-hook case: $(cat "$H/push-result" 2>&1)"
+[ ! -e "$TMP/planted-ran" ] || fail "a hook planted in .git/hooks ran outside the sandbox"
+ok
+
+# 13: out.log replaced by a link: the wrapper does not write through it.
+new_case linklog lane/ll
+: >"$TMP/victim"
+cat >"$TMP/engine_linklog.sh" <<'STUB'
+#!/usr/bin/env bash
+ln -s "$VICTIM" "$HAND/out.log"
+: >"$HAND/push-request"
+STUB
+VICTIM="$TMP/victim" run "$TMP/engine_linklog.sh"
+[ ! -s "$TMP/victim" ] || fail "the wrapper wrote through an out.log link: $(cat "$TMP/victim")"
+ok
+
+# 14: a remote that is not a GitHub address is refused.
+new_case remote lane/rm
+PUSH_RE='' run "$TMP/engine_req.sh"
+! remote_has lane/rm || fail "pushed to a remote that is not a GitHub address"
+grep -q 'not a GitHub address' "$H/push-result" || fail "no refusal for the remote: $(cat "$H/push-result" 2>&1)"
 ok
 
 printf 'ok: %s checks passed\n' "$checks"
