@@ -288,28 +288,97 @@ class HooksOnly(Base):
         self.assertIn("PINNED INSTALL FAILED", out.getvalue())
         self.assertEqual(self.live("hooks", "h.py"), "h2")
 
-    def test_when_the_undo_script_fails_the_report_says_so_and_does_not_claim_put_back(self):
+    def test_a_real_undo_script_that_fails_is_reported_and_never_called_put_back(self):
+        # the real undo.sh runs: its backup copy is moved away first, so its cp fails and it must exit non-zero
         from unittest import mock
-        import subprocess as sp
         self.publish(hooks={"h.py": "h2"})
         c = self.publish(hooks={"h.py": "h3"})
         self.live("hooks", "h.py", "h2")
-        real_copy, real_run = ip.atomic_copy, ip.subprocess.run
+        real_copy = ip.atomic_copy
 
-        def fake_run(cmd, *args, **kw):
-            if isinstance(cmd, list) and cmd[:1] == ["bash"] and str(cmd[1]).endswith("undo.sh"):
-                return sp.CompletedProcess(cmd, 1, b"", b"undo broke")
-            return real_run(cmd, *args, **kw)
-        ip.atomic_copy = lambda data, dest, mode: real_copy(b"corrupted", dest, mode)
+        def corrupt_and_lose_backup(data, dest, mode):
+            for f in (self.home / "state" / "pinned-install-backups").glob("*/files/hooks/h.py"):
+                os.rename(f, str(f) + ".moved")
+            real_copy(b"corrupted", dest, mode)
+        ip.atomic_copy = corrupt_and_lose_backup
         try:
-            with mock.patch.object(ip.subprocess, "run", fake_run), mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
                 rc = ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
                               "--hooks", "h.py", "--hooks-only", "--yes"])
         finally:
             ip.atomic_copy = real_copy
         self.assertEqual(rc, 1, out.getvalue())
         self.assertIn("could NOT be put back", out.getvalue())
+        self.assertNotIn("were put back", out.getvalue())
         self.assertNotIn("they were put back", out.getvalue())
+
+    def test_undo_sh_exits_non_zero_when_a_copy_fails_and_still_tries_the_rest(self):
+        bk = Path(tempfile.mkdtemp(dir=str(self.user))) / "bk"
+        live_a, live_b = self.user / "a", self.user / "b"
+        live_a.write_text("A-new")
+        live_b.write_text("B-new")
+        undo = ip.write_backup(str(bk), [(str(live_a), "a"), (str(live_b), "b")])
+        live_b.write_text("B-changed")  # after the backup was taken
+        os.rename(bk / "files" / "a", bk / "files" / "a.moved")
+        r = subprocess.run(["bash", undo], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("put back from", r.stdout)
+        self.assertEqual(live_b.read_text(), "B-new")  # a's failure did not stop b from being restored
+
+    def test_a_scripts_step_failure_with_a_failing_undo_is_reported_not_called_put_back(self):
+        from unittest import mock
+        import subprocess as sp
+        self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        c = self.publish(hooks={"h.py": "h3"}, scripts={"s.py": "s3"})
+        self.live("hooks", "h.py", "h2")
+        self.live("scripts", "s.py", "s2")
+        real_run = ip.subprocess.run
+
+        def fake_run(cmd, *args, **kw):
+            if isinstance(cmd, list) and any(str(x).endswith("install_scripts.py") for x in cmd[:3]):
+                for f in (self.home / "state" / "pinned-install-backups").glob("*/files/*/*.py"):
+                    os.rename(f, str(f) + ".moved")
+                return sp.CompletedProcess(cmd, 2, "", "boom")
+            return real_run(cmd, *args, **kw)
+        with mock.patch.object(ip.subprocess, "run", fake_run), mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            with self.assertRaises(SystemExit) as ex:  # die(..., code=1) exits
+                ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                         "--hooks", "h.py", "--scripts", "s.py", "--yes"])
+        self.assertEqual(ex.exception.code, 1, out.getvalue())
+        self.assertIn("could NOT be put back", out.getvalue())
+        self.assertNotIn("were put back", out.getvalue())
+
+    def test_a_script_copy_failure_with_a_working_undo_says_put_back_and_the_hook_is_restored(self):
+        from unittest import mock
+        self.publish(hooks={"h.py": "h2"}, scripts={"s.py": "s2"})
+        c = self.publish(hooks={"h.py": "h3"}, scripts={"s.py": "s3"})
+        self.live("hooks", "h.py", "h2")
+        self.live("scripts", "s.py", "hand-edited-script")  # matches no committed version: UNMATCHED, copied by install_pinned itself
+        real_copy = ip.atomic_copy
+
+        def fail_for_scripts(data, dest, mode):
+            if "/scripts/" in dest:
+                raise OSError("disk full")
+            real_copy(data, dest, mode)
+        ip.atomic_copy = fail_for_scripts
+        try:
+            with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                with self.assertRaises(SystemExit) as ex:  # die(..., code=1) exits
+                    ip.main([c, "--repo", str(self.work), "--home", str(self.home), "--terms", str(self.terms),
+                             "--hooks", "h.py", "--scripts", "s.py", "--yes"])
+        finally:
+            ip.atomic_copy = real_copy
+        self.assertEqual(ex.exception.code, 1, out.getvalue())
+        self.assertIn("were put back", out.getvalue())
+        self.assertEqual(self.live("hooks", "h.py"), "h2")
+        self.assertEqual(self.live("scripts", "s.py"), "hand-edited-script")
+
+    def test_accept_unmatched_without_hooks_only_is_refused(self):
+        c = self.publish(hooks={"h.py": "h2"})
+        p = self.run_ip(c, "--yes", "--accept-unmatched")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("--hooks-only", p.stderr)
+        self.assertEqual(self.backups(), [])
 
     def test_a_failing_corpus_still_stops_before_any_change(self):
         c = self.publish(hooks={"h.py": "h2"}, corpus=CORPUS_BAD)

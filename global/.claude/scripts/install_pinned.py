@@ -38,8 +38,8 @@ Undo: bash <the backup folder>/undo.sh   (the wall: bash ~/.claude/state/no-ai-w
 
 --hooks-only (issue 357): only the hook files (default secret_resolve.py and secret-guard.py), nothing else: no wall check or install, no scripts.
 Steps 1 to 4 and 6 run as above; step 6 is refused first when a live hook equals no version in the commit's history (DRIFT, a hand edit or a pre-swap copy):
-nothing is changed, unless --accept-unmatched is given (the copy is backed up, then replaced). Step 8 prints the sha256 of each live hook next to the commit's blob;
-a hook that does not equal the blob is put back from the backup and the run fails. One person-run line, for example the secret guard at a merged commit:
+nothing is changed, unless --accept-unmatched is given (the copy is backed up, then replaced). Step 8 prints the sha256 of each live hook that equals the commit's blob (the same value as the blob's);
+a hook that does not equal it prints MISMATCH and is put back from the backup and the run fails. One person-run line, for example the secret guard at a merged commit:
     git -C ~/repos/Claude_Commandz fetch -q origin && python3 -I <(git -C ~/repos/Claude_Commandz show COMMIT:global/.claude/scripts/install_pinned.py) COMMIT --hooks-only --hooks secret-guard.py
 
 Options: --repo DIR (default ~/repos/Claude_Commandz), --home DIR (default ~/.claude), --dry-run, --yes (skip the question),
@@ -125,6 +125,14 @@ def history_blobs(repo, sha, path):
         if r.returncode == 0:
             ids.add(r.stdout.decode().strip())
     return ids
+
+
+def undo_words(done, undo, bk):
+    """What to tell the person after the undo script ran: 'put back' only when it exited 0."""
+    if done.returncode == 0:
+        return "the hooks and scripts were put back from %s" % bk
+    return ("the undo script exited %d, so they could NOT be put back: run bash %s by hand and look at the hooks and scripts"
+            % (done.returncode, undo))
 
 
 def check_names_and_links(home, hooks, scripts):
@@ -213,16 +221,17 @@ def atomic_copy(data, dest, mode):
 def write_backup(bk, entries):
     """entries: (live path, relative name). Copies each existing file, then writes undo.sh (restore, or remove what was new)."""
     os.makedirs(os.path.join(bk, "files"), exist_ok=True)
-    lines = ["#!/usr/bin/env bash", "set -u"]
+    lines = ["#!/usr/bin/env bash", "set -u", "rc=0"]  # every step is tried; a failed one makes the script exit 1 at the end, never a false "put back"
     for live, rel in entries:
         keep = os.path.join(bk, "files", rel)
         q = lambda s: "'" + s.replace("'", "'\\''") + "'"
         if os.path.isfile(live):
             os.makedirs(os.path.dirname(keep), exist_ok=True)
             shutil.copy2(live, keep)
-            lines.append("cp -p %s %s" % (q(keep), q(live)))
+            lines.append("cp -p %s %s || rc=1" % (q(keep), q(live)))
         else:
-            lines.append("rm -f %s" % q(live))
+            lines.append("rm -f %s || rc=1" % q(live))
+    lines.append('if [ "$rc" -ne 0 ]; then echo "undo FAILED: at least one file was not put back (see above)" >&2; exit 1; fi')
     lines.append('echo "put back from %s"' % bk.replace('"', ""))
     undo = os.path.join(bk, "undo.sh")
     with open(undo, "w", encoding="utf-8") as fh:
@@ -249,6 +258,8 @@ def main(argv=None):
     repo, home = os.path.realpath(a.repo), os.path.realpath(a.home)
     user_home = os.path.dirname(home)
     terms_path = a.terms or os.path.join(user_home, ".config", "afa", "public-repo-terms.json")
+    if a.accept_unmatched and not a.hooks_only:
+        die("--accept-unmatched only works with --hooks-only; nothing was changed")
     check_names_and_links(home, a.hooks, a.scripts)
 
     # 1. the commit
@@ -399,9 +410,9 @@ def main(argv=None):
             if re.match(r"^(new|changed|same|DRIFT|HELD|INSTALL|gate|wrapper|guard)\b", line):
                 print("scripts  " + line[:200])
         if s.returncode not in (0, 1):
-            subprocess.run(["bash", undo], capture_output=True)
+            u = subprocess.run(["bash", undo], capture_output=True)
             print("scripts  install_scripts.py exited %d: %s" % (s.returncode, (s.stderr.strip().splitlines() or [""])[-1][:200]))
-            die("the scripts step failed; the hooks and scripts were put back from %s (the wall keeps its own undo.sh)" % bk, code=1)
+            die("the scripts step failed; %s (the wall keeps its own undo.sh)" % undo_words(u, undo, bk), code=1)
         held = s.returncode == 1
         # install_scripts.py leaves an unmatched live copy as DRIFT; here that is the expected case, so copy it from git ourselves
         for n, kind in plan_scripts:
@@ -411,9 +422,9 @@ def main(argv=None):
                 try:
                     atomic_copy(script_new[n], live, mode)
                 except OSError as e:
-                    subprocess.run(["bash", undo], capture_output=True)
-                    die("copying scripts/%s failed (%s); the hooks and scripts were put back from %s (the wall keeps its own undo.sh)"
-                        % (n, type(e).__name__, bk), code=1)
+                    u = subprocess.run(["bash", undo], capture_output=True)
+                    die("copying scripts/%s failed (%s); %s (the wall keeps its own undo.sh)"
+                        % (n, type(e).__name__, undo_words(u, undo, bk)), code=1)
                 print("scripts  installed %s (UNMATCHED running copy, backed up)" % n)
 
         # 8. proof: byte for byte against the commit
@@ -435,11 +446,7 @@ def main(argv=None):
                 print("MISMATCH scripts/%s (held: see the lines above)" % n)
         if miss and a.hooks_only:
             u = subprocess.run(["bash", undo], capture_output=True)
-            if u.returncode == 0:
-                print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; they were put back from %s" % (miss, short, bk))
-            else:
-                print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; the undo script exited %d, so they could NOT be put back: "
-                      "run bash %s by hand and look at the hooks" % (miss, short, u.returncode, undo))
+            print("PINNED INSTALL FAILED %d hook file(s) do not match the commit's blob %s; %s" % (miss, short, undo_words(u, undo, bk)))
             return 1
         if miss or held:
             print("PINNED INSTALL FAILED %d file(s) do not match %s%s; undo: bash %s" % (miss, short, " (a script was held back)" if held else "", undo))
