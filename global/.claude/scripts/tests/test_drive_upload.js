@@ -13,22 +13,27 @@ const SCRIPT = path.join(__dirname, '..', 'drive_upload.js');
 
 // A fake Playwright plus the fake deps. `files` maps a name to its size in bytes.
 function world({ held = true, port = '9333', signedIn = true, newButton = true, completes = true, files = { 'a.m4a': 1 * MB },
-  loadFails = false, connectFails = false, launchFails = false, newPageFails = false } = {}) {
+  loadFails = false, connectFails = false, launchFails = false, newPageFails = false,
+  gotoFails = false, setFilesFails = false, findPortFails = false, urlFails = false } = {}) {
   const calls = [];
   const logs = [];
   const page = {
     _url: '',
-    goto: async (u) => { calls.push(['goto', u]); page._url = signedIn ? u : 'https://accounts.google.com/v3/signin'; },
-    url: () => page._url,
+    goto: async (u) => {
+      calls.push(['goto', u]);
+      if (gotoFails) throw new Error('net::ERR_INTERNET_DISCONNECTED at https://drive.google.com\nCall log:\n  - navigating');
+      page._url = signedIn ? u : 'https://accounts.google.com/v3/signin';
+    },
+    url: () => { if (urlFails) throw new Error('Page crashed\nCall log:\n  - reading the address'); return page._url; },
     getByRole: (role, o) => ({
       first: () => ({
         click: async () => {
           calls.push(['click', role, String(o.name)]);
-          if (role === 'button' && !newButton) throw new Error('no such button');
+          if (role === 'button' && !newButton) throw new Error('no such button\nCall log:\n  - waiting for the New button');
         },
       }),
     }),
-    waitForEvent: async (ev) => { calls.push(['waitForEvent', ev]); return { setFiles: async (f) => { calls.push(['setFiles', f]); } }; },
+    waitForEvent: async (ev) => { calls.push(['waitForEvent', ev]); return { setFiles: async (f) => { calls.push(['setFiles', f]); if (setFilesFails) throw new Error('ENOENT: no such file\nCall log:\n  - setting files'); } }; },
     getByText: (re) => ({ first: () => ({ waitFor: async () => { calls.push(['waitFor', re]); if (!completes) throw new Error('timed out'); } }) }),
     close: async () => { calls.push(['page.close']); },
   };
@@ -54,8 +59,8 @@ function world({ held = true, port = '9333', signedIn = true, newButton = true, 
     },
     profile: '/fake/profile',
     busy: () => held,
-    loadChromium: () => { if (loadFails) throw new Error("Cannot find module 'playwright'"); return { chromium }; },
-    findPort: async () => port || null,
+    loadChromium: () => { if (loadFails) throw new Error("Cannot find module 'playwright'\nRequire stack:\n- /x/drive_upload.js"); return { chromium }; },
+    findPort: async () => { if (findPortFails) throw new Error('listen EACCES\n  - call log'); return port || null; },
   };
   const opts = (extra = {}) => Object.assign({ files: Object.keys(files).map((n) => '/fake/' + n), folder: '', port: '', batchMb: 40, timeoutS: 5 }, extra);
   const names = (kind) => calls.filter((c) => c[0] === kind);
@@ -237,6 +242,37 @@ test('a missing file is exit 2 before any browser is touched', async () => {
   assert.strictEqual(w.calls.length, 0);
   assert.match(w.logs.join('\n'), /no such file: \/fake\/gone\.m4a/);
 });
+
+// The sweep: every way the fake browser or page can fail, the exit code the header gives it, and no log line that carries Playwright's call log.
+const FAILURES = [
+  // [name, world options, exit code, text the one log line must hold, does the script own a tab to close]
+  ['Playwright missing', { loadFails: true }, 7, /Playwright not found: Cannot find module/, false],
+  ['port lookup throws', { findPortFails: true }, 5, /could not look for a debugging port: listen EACCES/, false],
+  ['no port answers', { port: null }, 5, /no browser answers on a debugging port/, false],
+  ['connection refused', { connectFails: true }, 5, /refused the connection: connect ECONNREFUSED/, false],
+  ['browser launch fails', { held: false, launchFails: true }, 7, /could not start a browser on the profile: Executable/, false],
+  ['tab will not open (running browser)', { newPageFails: true }, 5, /could not open a tab: Target closed/, false],
+  ['tab will not open (own browser)', { held: false, newPageFails: true }, 7, /could not open a tab: Target closed/, false],
+  ['Drive does not load', { gotoFails: true }, 4, /Drive did not load: net::ERR_INTERNET_DISCONNECTED/, true],
+  ['not signed in', { signedIn: false }, 3, /not signed in to Google/, true],
+  ['no New button', { newButton: false }, 4, /no upload control on the page: no such button/, true],
+  ['the page will not take the files', { setFilesFails: true }, 4, /the page would not take the files: ENOENT/, true],
+  ['the upload never reports complete', { completes: false }, 4, /did not report complete/, true],
+  ['an unexpected error in the page', { urlFails: true }, 8, /Page crashed/, true],
+];
+for (const [name, options, want, text, ownsTab] of FAILURES) {
+  test('sweep: ' + name + ' is exit ' + want + ' with one plain line and no call log', async () => {
+    const w = world(options);
+    const code = await du.run(w.opts(), w.deps);
+    assert.strictEqual(code, want);
+    assert.strictEqual(w.logs.length, 1, w.logs.join(' | '));
+    assert.match(w.logs[0], text);
+    for (const line of w.logs) assert.doesNotMatch(line, /call log|require stack|\n/i);
+    assert.strictEqual(w.names('page.close').length, ownsTab ? 1 : 0);
+    if (options.held === false) assert.strictEqual(w.names('ctx.close').length, w.names('launchPersistentContext').length && !options.launchFails ? 1 : 0);
+    assert.strictEqual(w.names('browser.close').length, 0);
+  });
+}
 
 test('a port that is not a whole number from 1 to 65535 is refused by parseArgs, from --port or DRIVE_UPLOAD_PORT', () => {
   for (const bad of ['abc', '0', '99999', '65536', '-1', '12.5', '9333x', '1e3', ' 9333']) {

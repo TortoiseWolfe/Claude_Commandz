@@ -12,8 +12,9 @@
 // (default 40, never above 50); a file that is itself over 50 MB cannot go that way: it is skipped, named, and the exit code is 6.
 //
 // Exit codes: 0 every file uploaded | 2 bad arguments or a missing file (nothing touched) | 3 not signed in to Google in that browser
-//             4 no upload control, or an upload did not report complete | 5 the profile is held but no browser answers on a debugging port,
-//             refuses the connection, or has no window to open a tab in | 6 some file was too large to send over the debugging port (the
+//             4 Drive did not load, there is no upload control, the page would not take the files, or an upload did not report complete
+//             5 the profile is held but no browser answers on a debugging port (or looking for one failed), the port refuses the connection,
+//             or the browser has no window to open a tab in | 6 some file was too large to send over the debugging port (the
 //             others were uploaded) | 7 no browser of its own could be used: Playwright or its Chromium is missing, the profile was taken a
 //             moment before launch, or the browser it started would not open a tab | 8 anything else that went wrong (one plain line,
 //             never a stack trace). A bad --port or DRIVE_UPLOAD_PORT (not a whole number from 1 to 65535) is exit 2.
@@ -96,10 +97,11 @@ async function run(opts, deps) {
 
   const held = deps.busy();
   let chromium;
-  try { chromium = deps.loadChromium().chromium; } catch (e) { log('Playwright not found: ' + e.message); return 7; }
+  try { chromium = deps.loadChromium().chromium; } catch (e) { log('Playwright not found: ' + oneLine(e)); return 7; }
   let ctx, launched = false;
   if (held) {
-    const port = await deps.findPort(opts.port);
+    let port;
+    try { port = await deps.findPort(opts.port); } catch (e) { log('could not look for a debugging port: ' + oneLine(e)); return 5; }
     if (!port) { log('the profile is held but no browser answers on a debugging port; nothing was started'); return 5; }
     try {
       const browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
@@ -126,7 +128,8 @@ async function run(opts, deps) {
   }
   let code = 0;
   try {
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }); }
+    catch (e) { code = 4; throw new Error('Drive did not load: ' + oneLine(e)); }
     if (/accounts\.google\.com/.test(page.url())) { code = 3; throw new Error('not signed in to Google in this browser'); }
     let total = 0;
     for (const batch of batchBySize(sendable, limit)) {
@@ -137,16 +140,17 @@ async function run(opts, deps) {
           page.waitForEvent('filechooser', { timeout: 15000 }),
           page.getByRole('menuitem', { name: /^file upload$/i }).first().click(),
         ]);
-      } catch (e) { code = 4; throw new Error('no upload control on the page: ' + e.message); }
-      await chooser.setFiles(batch.map((b) => b.file));
+      } catch (e) { code = 4; throw new Error('no upload control on the page: ' + oneLine(e)); }
+      try { await chooser.setFiles(batch.map((b) => b.file)); }
+      catch (e) { code = 4; throw new Error('the page would not take the files: ' + oneLine(e)); }
       total += batch.length;
       try { await page.getByText(completeText(total)).first().waitFor({ timeout: opts.timeoutS * 1000 }); }
       catch (e) { code = 4; throw new Error('the upload did not report complete in ' + opts.timeoutS + ' seconds'); }
       log('uploaded ' + batch.map((b) => path.basename(b.file)).join(', '));
     }
   } catch (e) {
-    if (!code) code = 4;
-    log(e.message);
+    if (!code) code = 8; // an error nobody expected: not one of the named upload failures above
+    log(oneLine(e));
   } finally {
     await page.close({ runBeforeUnload: false }).catch(() => {});
     if (launched) await ctx.close().catch(() => {});
