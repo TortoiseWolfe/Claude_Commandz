@@ -106,10 +106,10 @@ def check(payload, now=None):
 
 def send_check(text, now):
     """lane.sh --send: a deny reason, or None. `now` is the New York clock (None: unreadable, so nothing is refused).
-    Only a sign-off that ends the message is a claim about the current time."""
+    Only a sign-off that ends the message (a final period or "!" after it is still the end) is a claim about the current time."""
     body = text_of({"body": text})
     sign_offs = list(SIGNOFF_RE.finditer(body))[-1:]
-    if not sign_offs or body[sign_offs[0].end():].strip():
+    if not sign_offs or body[sign_offs[0].end():].strip(" \t\r\n.!"):
         return None
     if now is None:
         return None  # no clock to compare with: let it through

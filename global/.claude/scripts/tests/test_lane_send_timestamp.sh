@@ -182,6 +182,8 @@ test_signoff_with_date()   { must_refuse "2026-12-17 14:00" "Done.${NL}NX-01 hub
 test_signoff_no_time()     { must_refuse "2026-12-17 14:00" "Done.${NL}NX-01 hub, TIME Eastern" "2:00 PM Eastern"; }
 test_midnight_two_behind() { must_refuse "2026-12-18 00:00" "Done.${NL}NX-01 hub, 11:58 PM Eastern" "12:00 AM Eastern"; }
 test_midnight_ahead()      { must_refuse "2026-12-17 23:59" "Done.${NL}NX-01 hub, 12:00 AM Eastern" "11:59 PM Eastern"; }
+test_signoff_final_period() { must_refuse "2026-12-17 14:00" "Done.${NL}NX-01 hub, 1:10 PM Eastern." "2:00 PM Eastern"; }
+test_quoted_signoff_period() { must_go "2026-12-17 14:00" "Your report said \"NCC-74656 hub, 1:10 PM Eastern\"."; }
 
 # --- a sign-off that is right (exact or one minute behind): goes through ---
 test_signoff_exact()        { must_go "2026-12-17 22:35" "Notes.${NL}NX-01 hub, 10:35 PM Eastern"; }
@@ -191,15 +193,15 @@ test_midnight_one_behind()  { must_go "2026-12-18 00:00" "Done.${NL}NX-01 hub, 1
 # --- the stamp ---
 test_stamp_text() {
   must_go "2026-12-17 13:05" "Please review the PR" || return 1
-  [[ "$TYPED" == *"Please review the PR (hub, Thu 17 Dec 1:05 PM)"* ]] || { fail "the transcript lacks the stamped message"; return 1; }
+  [[ "$TYPED" == *"Please review the PR (hub, Thu 17 Dec 1:05 PM Eastern)"* ]] || { fail "the transcript lacks the stamped message"; return 1; }
 }
 test_stamp_morning_and_midnight() {
   must_go "2026-12-18 00:07" "ping" || return 1
-  [[ "$TYPED" == *"ping (hub, Fri 18 Dec 12:07 AM)"* ]] || { fail "midnight hour is not 12:07 AM"; return 1; }
+  [[ "$TYPED" == *"ping (hub, Fri 18 Dec 12:07 AM Eastern)"* ]] || { fail "midnight hour is not 12:07 AM"; return 1; }
 }
 test_stamp_beside_a_right_signoff() {
   must_go "2026-12-17 22:35" "Notes.${NL}NX-01 hub, 10:35 PM Eastern" || return 1
-  [[ "$TYPED" == *"(hub, Thu 17 Dec 10:35 PM)"* ]] || { fail "no stamp after a right sign-off"; return 1; }
+  [[ "$TYPED" == *"(hub, Thu 17 Dec 10:35 PM Eastern)"* ]] || { fail "no stamp after a right sign-off"; return 1; }
 }
 test_unreadable_clock_sends_without_stamp() {
   send_at "none" "Please review the PR"
@@ -261,6 +263,8 @@ run_test "sign-off with a date is read for its time" test_signoff_with_date
 run_test "sign-off with no time is refused" test_signoff_no_time
 run_test "midnight: 2 minutes behind refused" test_midnight_two_behind
 run_test "midnight: 1 minute ahead refused" test_midnight_ahead
+run_test "sign-off with a final period is checked" test_signoff_final_period
+run_test "quoted old sign-off with a final period goes through" test_quoted_signoff_period
 run_test "sign-off exact goes through" test_signoff_exact
 run_test "sign-off 1 minute behind goes through" test_signoff_one_behind
 run_test "midnight: 1 minute behind goes through" test_midnight_one_behind

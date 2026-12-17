@@ -139,6 +139,10 @@ class SendCheck(unittest.TestCase):
         reason = dtg.send_check("Notes.\nNX-01 hub, 10:33 PM Eastern", NOW)
         self.assertIn("10:35 PM Eastern", reason)
 
+    def test_a_final_period_does_not_hide_a_wrong_sign_off(self):
+        self.assertIn("10:35 PM Eastern", dtg.send_check("Notes.\nNX-01 hub, 10:33 PM Eastern.", NOW))
+        self.assertIsNone(dtg.send_check('Your report said "NCC-74656 hub, 1:10 PM Eastern".', NOW))
+
     def test_review_lines_that_must_go_through(self):
         for text in (
             "Stand-up is at 5:00 PM today",
