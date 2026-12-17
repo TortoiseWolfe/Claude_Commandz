@@ -337,6 +337,38 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
+    def test_a_message_cut_may_follow_a_cd_and_precede_an_output_trim_job_304(self):
+        # Job 304: an issue body that only quoted the merge command was refused when the call also began with `cd <folder> &&` or ended with `2>&1 | tail -2`.
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        body = "a lane ran `gh pr merge 340 -R made-up/repo --squash` and then gh pr merge 343, so it read these as merges"
+        issue = "gh issue create -R made-up/repo --title 'a note' --body \"$(cat <<'EOF'\n%s\nEOF\n)\"" % body
+        for cmd in (issue,
+                    issue + " 2>&1",
+                    issue + " 2>&1 | tail -2",
+                    issue + " | tail -n 3",
+                    issue + " 2>&1 | head -5",
+                    issue + " | tail",
+                    "cd /tmp/made-up && " + issue,
+                    "cd ~/made-up/sub-dir && " + issue + " 2>&1 | tail -2",
+                    "cd /tmp/made-up && git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" && git status 2>&1 | tail -3" % body):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        for cmd in (
+                # what follows the trim must stay a trim: a pipe into a runner, a second pipe, a chain, a redirect or a substitution is read as before
+                issue + " | sh", issue + " 2>&1 | tail -2 | sh", issue + " | tail -2 | bash", issue + " | tail -f made-up.txt",
+                issue + " | tail -2; gh pr merge 7 -R %s" % STAGE, issue + " | tail -2 && gh pr merge 7 -R %s" % STAGE,
+                issue + " 2>&1 | tail $(gh pr merge 7 -R %s)" % STAGE, issue + " | tail -2 > made-up.txt", issue + " | tee made-up.txt",
+                issue + " | xargs -n1 echo", issue + " | tail -2 &",
+                # the cd must be one literal folder and the only thing before the command
+                "cd /tmp/made-up; " + issue, "cd $(gh pr merge 7 -R %s) && %s" % (STAGE, issue), "cd /tmp/made-up && cd /tmp/other && " + issue,
+                "cd /tmp/made-up && gh pr merge 7 -R %s && %s" % (STAGE, issue), "cd /tmp/made-up || " + issue, "cd -P /tmp/made-up && " + issue,
+                "cd \"/tmp/made-up\" && " + issue, "cd /tmp/made-up && sh -c \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "cd /tmp/made-up && gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
+                # a real merge is still a merge, with or without the trim
+                "gh pr merge 7 -R %s 2>&1 | tail -2" % STAGE, "cd /tmp/made-up && gh pr merge 7 -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
     def test_a_message_given_as_a_text_heredoc_in_a_substitution_passes_and_one_that_can_run_it_does_not(self):
         self.set_pr()  # sound, no yes: a misread as a merge would block
         for cmd in ("gh issue create -R made-up/repo --title 'a note' --body \"$(cat <<'EOF'\nthen run gh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
