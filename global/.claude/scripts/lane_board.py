@@ -1336,7 +1336,9 @@ def render_html(model):
         console_cls = ' class="stale"' if console_stale else ""
         console_marker = " STALE" if console_stale else ""
         console_line = (f'<p{console_cls}>Console worker key: {_esc(console.get("status_word"))}{console_marker} · '
-                        f'checked daily 7:45 AM · {_age(console.get("as_of"))}</p>')
+                        f'checked daily 7:45 AM · {_age(console.get("as_of"))}'
+                        + (f' · spend {_age(console.get("spend_checked_at"), "checked")}' if isinstance(console.get("spend_checked_at"), (int, float)) else "")
+                        + '</p>')
     else:
         console_line = "<p>Console worker key: no reading</p>"
     gauges_body = (f'<p>Week reset: {_esc(reset)} · {days_left} day(s) left · burn/day {_esc(burn)} · '

@@ -606,6 +606,17 @@ test("17. every number the old gauges showed is still shown", async () => {
   assert.strictEqual(p.gaugeBig().length > 0, true, "the Working now bar is still there");
 });
 
+test("17b. the Console row names the worker probe's age and the spend check's own age, apart", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({console: {ok: true, status_word: "ok", as_of: NOW - 13 * 3600, stale: false,
+    text: "worker key OK \u00b7 spend: needs an Admin key (none saved) \u00b7 2 lanes on it now", spend_checked_at: NOW - 120}}));
+  const t = textOf(p, "console-key");
+  assert(/spend: needs an Admin key \(none saved\)/.test(t), t);
+  assert(/worker key checked 13 h ago/.test(t), "the probe's age is the probe's: " + t);
+  assert(/spend checked 2 min ago/.test(t), "the spend check has its own age: " + t);
+  const old = await openPage([working("real-1")], {}, gaugeModel());
+  assert(!/spend checked/.test(textOf(old, "console-key")), "no spend age when the model has none: " + textOf(old, "console-key"));
+});
+
 test("18. the Harmonic Egg count sits in the intake beside the Deck count, and says no reading or STALE when it should", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const keys = p.doc.querySelectorAll("#sources .source").map(g => g.dataset.key);

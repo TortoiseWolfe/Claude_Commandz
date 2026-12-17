@@ -734,10 +734,12 @@ function gauges(model, working, needs) {
   const cons = G.console || null;
   const ok = !!(cons && cons.ok && !cons.stale);
   const word = cons ? (cons.status_word || "check") : "";
-  const consAge = cons && cons.as_of ? "checked " + ageText(cons.as_of) : "";
+  // Two ages, two checks: the worker key's daily probe, and the spend check on the Admin key (its own checked_at).
+  const consAge = cons && cons.as_of ? "worker key checked " + ageText(cons.as_of) : "";
+  const spendAge = cons && cons.spend_checked_at ? "spend checked " + ageText(cons.spend_checked_at) : "";
   const consState = !cons ? "no reading" : cons.stale ? "stale, " + word : ok ? "ok" : "failed, " + word;
   const consLit = !!(cons && !cons.stale);
-  const consSub = !cons ? "no reading" : (cons.text ? cons.text + " · " : "") + consAge + (cons.stale ? " · STALE" : "");
+  const consSub = !cons ? "no reading" : (cons.text ? cons.text + " · " : "") + consAge + (cons.stale ? " · STALE" : "") + (spendAge ? " · " + spendAge : "");
   list.push(entry(gauge({label: "Console key", key: "console-key", sub: consSub, warn: !ok, tip: cons && cons.tip,
     dial: dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""),
                 value: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), small: consLit && !ok, lit: consLit, stale: !!cons, polarity: "low",

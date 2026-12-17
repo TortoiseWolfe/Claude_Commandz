@@ -114,6 +114,8 @@ def test_call(target, check="worker"):
         m = re.match(r"HTTP (\d{3})", r.stderr.strip())
         if m:
             return "HTTP %s the cost report refused the key" % m.group(1), r.returncode
+        if r.stderr.startswith("needs an Admin key"):
+            return "needs an Admin key: that key is not one (Admin keys start sk-ant-admin), nothing was sent", r.returncode
         return "no answer from the cost report", r.returncode
     env["CONSOLE_PROBE_KEY_FILE"] = str(target)
     r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "console_probe.py")],

@@ -5,7 +5,12 @@ Use when: the Console cost report is wanted (the lane board's Console key gauge 
 The cost key is the Console Admin API key: ~/.config/anthropic/cost-report-admin-key (mode 600, put there by
 key_from_clip.py --target ... --check cost). When that file is absent or empty it falls back to the key backlog_api loads from
 ~/repos/.env, as before. Prints amounts and workspace ids only, never the key; the key is never on a command line.
-Exit 0 = report printed; 1 = the Console refused or failed (stderr starts "HTTP <code>"); 2 = no cost key on this machine."""
+
+The cost report takes only an Admin key (prefix sk-ant-admin). Before any request the script notes where the key came from and whether it
+is an Admin key, and says both on its last stderr line, never the value: "key: source=<admin-key file|.env fallback|none> admin=<yes|no>".
+With no Admin key (no key at all, or a key that is not an Admin key) it makes no request.
+Exit 0 = report printed; 1 = the Console refused or failed (stderr starts "HTTP <code>: <error type>"); 2 = no Admin key to send
+(stderr starts "needs an Admin key")."""
 import collections
 import json
 import os
@@ -26,25 +31,40 @@ except ImportError:
 
 
 def load_key():
-    """The cost key from its own file when that exists and holds a value, else backlog_api's env key; None when neither is there."""
+    """-> (key or None, source): the cost key from its own file when that exists and holds a value, else backlog_api's env key.
+    source is "admin-key file", ".env fallback" or "none"."""
     try:
         text = KEY_FILE.read_text().strip()
     except OSError:
         text = ""
     if text:
-        return text
+        return text, "admin-key file"
     if backlog_api is None:
-        return None
+        return None, "none"
     try:
-        return backlog_api._env()[0] or None
+        env_key = backlog_api._env()[0] or None
     except (OSError, KeyError, ValueError):
-        return None
+        return None, "none"
+    return (env_key, ".env fallback") if env_key else (None, "none")
+
+
+def error_type(body):
+    """The Console's error type word (authentication_error, permission_error ...) from an error body; never its message text."""
+    try:
+        kind = json.loads(body).get("error", {}).get("type")
+    except (ValueError, AttributeError):
+        return "error"
+    return kind if isinstance(kind, str) and kind.replace("_", "").isalnum() else "error"
 
 
 since = sys.argv[1] if len(sys.argv) > 1 else "2026-10-28"
-key = load_key()
-if not key:
-    print("no cost key found: neither " + KEY_FILE.name + " nor the backlog env key", file=sys.stderr)
+key, source = load_key()
+is_admin = bool(key) and key.startswith("sk-ant-admin")
+key_line = "key: source=%s admin=%s" % (source, "yes" if is_admin else "no")
+if not is_admin:
+    del key
+    print("needs an Admin key: no request made (%s)" % key_line[5:], file=sys.stderr)
+    print(key_line, file=sys.stderr)
     sys.exit(2)
 api = getattr(backlog_api, "API", API_DEFAULT)
 url = (f"{api}/v1/organizations/cost_report?starting_at={since}T00:00:00Z"
@@ -54,7 +74,8 @@ del key
 try:
     data = json.loads(urllib.request.urlopen(req, timeout=60).read())
 except urllib.error.HTTPError as e:
-    sys.exit(f"HTTP {e.code}: {e.read().decode()[:300]}")
+    sys.exit(f"HTTP {e.code}: {error_type(e.read())}\n{key_line}")
+print(key_line, file=sys.stderr)
 by_ws = collections.defaultdict(float)
 for bucket in data.get("data", []):
     for r in bucket.get("results", []):
