@@ -9423,6 +9423,27 @@ class ThrowawayHomeSettingsFile(Base):
         for cmd in ("diff -r /tmp/x ~/.claude/scripts", "diff -r /tmp/x/.claude /tmp/y/.claude", "ls ~/.claude", "diff /tmp/a /tmp/b"):
             self.assertIsNone(sg.sensitive_in(cmd), cmd)
 
+    def test_a_word_that_is_or_could_be_a_folder_beside_the_throwaway_file_gets_no_allowance(self):
+        # second blind review round: `diff FILE DIR` reads DIR/<name of FILE>, however DIR is spelled
+        p = self.path
+        home = os.path.expanduser("~")
+        for folder in ("~/.claude/.", "~/.claude/../.claude", "$HOME/.claude//", home + "/.claude/./", ".claude", "./.claude", "/tmp", self.tmp.name, os.path.dirname(self.path),
+                       ".", "..", "~", "$HOME", "$D", "${D}", "$HOME/$X"):
+            self.assertEqual(sg.sensitive_in("diff %s %s" % (p, folder)), ".claude/settings.json", folder)
+        self.assertIsNone(sg.sensitive_in("diff %s /tmp/seed.json" % p))
+        self.assertIsNone(sg.sensitive_in("cat %s | grep sound | head -3" % p))
+
+    def test_a_recursive_compare_that_starts_above_the_real_claude_folder_is_refused(self):
+        # a folder above ~/.claude, walked into by a recursive compare, reaches the real settings file; without the recursive flag it does not
+        home = os.path.expanduser("~")
+        for top in ("~", "$HOME", "~/", home, home + "/", os.path.dirname(home), "/"):
+            for flag in ("-r", "-rq", "-ru", "-R", "-Nr", "--recursive"):
+                self.assertEqual(sg.sensitive_in("diff %s /tmp/x %s" % (flag, top)), ".claude/settings.json", (top, flag))
+                self.assertEqual(sg.sensitive_in("diff %s %s /tmp/x" % (flag, top)), ".claude/settings.json", (top, flag))
+            self.assertIsNone(sg.sensitive_in("diff /tmp/x %s" % top), top)
+        self.assertIsNone(sg.sensitive_in("diff -r /tmp/x /tmp/y"))
+        self.assertIsNone(sg.sensitive_in("diff -r /tmp/x ~/repos"))
+
     def _fake_home(self):
         # a made-up home outside /tmp, so the ~/.claude-tmp and ~/.claude/state/lanes branches are the ones asked (under /tmp the /tmp branch answers first)
         holder = tempfile.TemporaryDirectory(dir="/var/tmp")

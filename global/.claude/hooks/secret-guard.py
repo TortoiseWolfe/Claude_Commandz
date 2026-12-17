@@ -282,24 +282,56 @@ _NOT_PLAIN = re.compile(r"[`'\"\\<>*?\[\]{}]|\$\(")
 _COMPARE_TOOLS = frozenset({"diff", "sdiff", "diff3", "colordiff", "vimdiff", "cmp", "meld"})
 
 
-def _word_is_real_claude_folder(word):
+# Second blind review round: a folder above ~/.claude walked into by a recursive compare counts too (the home, /home, /), and the exemption is refused beside any word that is, or could
+# be, a folder (an existing directory, a .claude, `.` or `..`, or a word holding a variable), because `diff FILE DIR` reads DIR/<name of FILE>. Words are read with quotes stripped,
+# ~ and $HOME expanded, a relative word taken from the hook's own working folder, then normalised. A `cd` inside the same command is not followed: this hook reads command text,
+# and the lane account and the no-AI wall are the real barrier.
+def _resolved_word(word):
+    """The absolute, normalised path a shell word names, or None when it holds a variable or a glob we cannot resolve."""
     word = word.strip("'\"")
     home = os.path.expanduser("~")
     for lead in ("$HOME", "${HOME}", "~"):
         if word == lead or word.startswith(lead + "/"):
             word = home + word[len(lead):]
             break
+    if not word or re.search(r"[$`*?\[\]{}]", word):
+        return None
     if not word.startswith("/"):
+        word = os.path.join(os.getcwd(), word)
+    return os.path.normpath(word)
+
+
+def _word_is_real_claude_folder(word, recursive=False):
+    path = _resolved_word(word)
+    if path is None:
         return False
-    target = os.path.join(home, ".claude")
-    return os.path.normpath(word) == target or os.path.realpath(word) == os.path.realpath(target)
+    target = os.path.join(os.path.expanduser("~"), ".claude")
+    real, real_target = os.path.realpath(path), os.path.realpath(target)
+    if path == target or real == real_target:
+        return True
+    return recursive and (real_target + os.sep).startswith(real.rstrip(os.sep) + os.sep)  # a folder above it, walked into by a recursive compare
 
 
 def _compares_the_real_claude_folder(text):
-    words = re.split(r"[ \t\n;|&()<>]+", text)
-    if not any(os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS for w in words):
+    for seg in re.split(r"[;|&\n()<>`]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
+        words = seg.split()
+        for i, w in enumerate(words):
+            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS:
+                rest = words[i + 1:]
+                recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or a == "--recursive" for a in rest)
+                if any(not a.startswith("-") and _word_is_real_claude_folder(a, recursive) for a in rest):
+                    return True
+                break
+    return False
+
+
+def _could_be_a_folder(word):
+    if word.startswith("-") or word == "PATH":
         return False
-    return any(_word_is_real_claude_folder(w) for w in words)
+    path = _resolved_word(word)
+    if path is None:
+        return True
+    return os.path.basename(path) in (".claude", ".", "..") or os.path.isdir(path)
 
 
 def _may_exempt_throwaway(text):
@@ -308,8 +340,10 @@ def _may_exempt_throwaway(text):
     bare = _THROWAWAY_SETTINGS.sub("PATH", text)
     if _NOT_PLAIN.search(bare):
         return False
-    if any(w.rstrip("/").endswith(".claude") for w in re.split(r"[ \t\n;|&()]+", bare)):
-        return False  # a comparing tool given a .claude folder reads the same-named file in it
+    for seg in re.split(r"[|;&\n]+", bare):
+        for w in seg.replace("(", " ").replace(")", " ").split()[1:]:
+            if _could_be_a_folder(w):
+                return False
     for seg in re.split(r"[|;&\n]+", bare):
         words = seg.split()
         if words and words[0] not in _READ_ONLY_COMMANDS:
@@ -355,7 +389,7 @@ def _throwaway_settings(word):
 
 def sensitive_in(text):
     """Return the label of the first credential-bearing path mentioned in text, else None."""
-    if ".claude" in text and _compares_the_real_claude_folder(text):
+    if any(tool in text for tool in _COMPARE_TOOLS) and _compares_the_real_claude_folder(text):
         return ".claude/settings.json"
     if "settings" in text and _may_exempt_throwaway(text):
         text = _THROWAWAY_SETTINGS.sub(lambda m: "<throwaway-settings>" if _throwaway_settings(m.group(1)) else m.group(0), text)
