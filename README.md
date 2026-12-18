@@ -152,6 +152,23 @@ Flags: `--dry-run` (summary only), `--yes` (skip the question), `--list-same`, `
 (the last line still says `drift N`, so a `set -e` script that runs the wall installer next reaches it; issue 148), 1 when a file was held back
 until the wall is installed (or, with `--strict`, when a file drifted), 2 could not run, 3 not confirmed. Tests: `python3 -m pytest global/.claude/scripts/tests/test_install_scripts.py`.
 
+#### A live file the 7 Dec rebuild left as drift: the adoption tag
+
+The repo was rebuilt on 7 Dec 2026 to take private values out of its public history, so a live script from before that day
+matches no commit on `main` and the installer calls it DRIFT. `--only FILE... --adopt-old-history` replaces such a file, but only when
+some ref in the clone holds that exact file, and the fresh clone gets only what is on GitHub. The old history itself never goes back
+on GitHub. Instead the tag `install-adopt-old-history-2026-11-28` points at one parentless commit that holds just the two drifted
+files that mattered, `openclaw_dispatch.py` and `tests/test_openclaw_dispatch.py`, as they were live on 28 Nov 2026 (each
+checked by key against the private terms list before it was pushed: no hit). A person adds the flag and names the file:
+
+```bash
+( set -e; export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; git -c core.hooksPath=/dev/null clone -q --no-checkout https://github.com/TortoiseWolfe/Claude_Commandz.git "$T/r"; python3 -I <(git -C "$T/r" show origin/main:global/.claude/scripts/install_scripts.py) --repo "$T/r" --no-fetch --only openclaw_dispatch.py --adopt-old-history )
+```
+
+Add `--dry-run` first to see the one line `changed  openclaw_dispatch.py`. Add more files to `--only` for each script a merged pull
+request changed (`lane.sh`, `lane_board.py` and the like are plain "changed" and need no flag; only a file listed as DRIFT needs
+the tag). The backup and `undo.sh` work as for any install, so the 28 Nov copy can be put back.
+
 ### Turning the Docker-first guard on or off (a person runs this, never a session)
 
 Jonathan's rule (18 Nov 2026): "always Docker first! for all our projects". `install_docker_first_guard.py` is a small standalone
