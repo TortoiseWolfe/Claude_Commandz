@@ -62,6 +62,25 @@ export function failureText(err: unknown): string {
   }
 }
 
+// The cause of a guard failure, for the catch-all. The engine does not hand the Error over as a 4th argument (probed in `claude plugin test`, 17 Dec 2026:
+// it is undefined, and the docs do not promise it); it records the failure on the `next` it passes, as `next.error` ({ kind: 'throw' | 'timeout', ... }; the
+// docs promise `kind`, the test engine also gives a `message`). So: an Error given as the 4th argument wins, otherwise the kind and message of `next.error`.
+// Like failureText it never throws and never returns more than 300 characters on one line.
+export function guardCause(err: unknown, nextError: unknown): string {
+  try {
+    if (err !== undefined) return failureText(err)
+    if (nextError === undefined || nextError === null) return ''
+    if (typeof nextError === 'object') {
+      const o = nextError as { kind?: unknown; message?: unknown }
+      const text = [o.kind, o.message].filter((p): p is string => typeof p === 'string' && p !== '').join(': ')
+      return text.replace(/\s+/g, ' ').slice(0, 300)
+    }
+    return failureText(nextError)
+  } catch {
+    return 'something that could not be read as text was thrown'
+  }
+}
+
 export type Weather = { kind: 'clear' | 'showers' | 'storm'; text: string }
 
 // Clear under 40%, showers 40-60%, storm past 60%. The hub hands off past 60%;
