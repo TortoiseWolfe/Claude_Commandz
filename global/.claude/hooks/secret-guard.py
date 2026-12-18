@@ -357,6 +357,23 @@ def _could_be_a_folder(word):
     return os.path.basename(path) in (".claude", ".", "..") or os.path.isdir(path)
 
 
+def _tail_follows_by_name(words):
+    """True for a tail option that re-opens the file by NAME (-F, --follow=name, --retry, and every abbreviation GNU tail accepts): a link swapped in after the
+    guard's check would then be followed to the real file. tail -f and --follow=descriptor keep the file they opened and are not this."""
+    for w in words[1:]:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            opt, _, val = w[2:].partition("=")
+            if opt and "retry".startswith(opt):
+                return True
+            if opt and "follow".startswith(opt) and val[:1] in ("n", "N"):
+                return True
+        elif w.startswith("-") and "F" in w:
+            return True
+    return False
+
+
 def _may_exempt_throwaway(text):
     if not text.isascii() or any(ord(c) < 32 and c not in "\t\n" for c in text):
         return False
@@ -370,6 +387,8 @@ def _may_exempt_throwaway(text):
     for seg in re.split(r"[|;&\n]+", bare):
         words = seg.split()
         if words and words[0] not in _READ_ONLY_COMMANDS:
+            return False
+        if words and words[0] == "tail" and _tail_follows_by_name(words):
             return False
     return True
 

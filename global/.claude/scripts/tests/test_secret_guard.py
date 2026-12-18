@@ -9528,6 +9528,20 @@ class ThrowawayHomeSettingsFile(Base):
         self.allowed(read)
         self.allowed(read + " | head -3")
 
+    def test_tail_that_follows_the_file_by_name_gets_no_allowance(self):
+        # hub call on the last probe cases of 17 Dec 2026: tail -F, --follow=name and --retry open the file again by NAME, so a link swapped in after the guard's check would
+        # lead them to the real file. tail -f and --follow=descriptor keep the descriptor they opened and stay allowed.
+        folder = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = self._settings_under(os.path.join(folder, "th"))
+        for opts in ("-F", "-n 3 -F", "-nF3", "-Fn3", "-s1 -F", "--follow=name", "--follow=n", "--fol=name", "--foll=n", "--f=name", "--retry", "--ret", "--r",
+                     "--follow=name --retry", "-f --retry"):
+            self.blocked("tail %s %s" % (opts, path), "B")
+            self.blocked("tail %s %s | head -3" % (opts, path), "B")
+        for opts in ("-f", "-n 3", "-n3 -f", "--follow", "--follow=descriptor", "--follow=d", "--fol=desc", "-s1 -f"):
+            self.allowed("tail %s %s" % (opts, path))
+        self.allowed("head -3 %s | tail -2" % path)
+
     def test_a_throwaway_home_whose_claude_folder_is_a_link_into_the_real_one_is_refused_even_under_tmp(self):
         # the real path must land outside the real ~/.claude, also where the home itself sits under the root (a made-up home in a test, a home under /tmp)
         fake = tempfile.mkdtemp(dir="/tmp")
