@@ -2371,8 +2371,8 @@ send_held() {
 # send_mode <name> <text...>: lane.sh --send. The hub's own clock slips (issue 13), so the clock is read here, never typed:
 #  - a message whose "<machine> hub, <time> Eastern" sign-off ends it with the wrong time is refused (one line naming the clock's
 #    time, nothing typed), by draft-time-guard.py's send-check, the same parser as the Gmail hook; deadlines, windows and quoted times pass;
-#  - every message that goes through, except one that starts with a slash (a slash command), gets " (hub, Thu 17 Dec 1:05 PM Eastern)" added, read from the clock now. A clock that cannot be read
-#    sends the message as it is (a false refusal costs more than a missed stamp).
+#  - every message that goes through, except one that starts with a slash (a slash command), gets " (hub, Thu 17 Dec 1:05 PM Eastern)"
+#    added, read from the clock now. A clock that cannot be read sends the message as it is (a false refusal costs more than a missed stamp).
 send_mode() {
   [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; return 1; }
   local name="$1"; shift
@@ -4026,6 +4026,18 @@ else
   cmd="$(lane_env_prefix "$name" "$hand")${cc_env}claude --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 fi
 pane_ready_for_start "$target" || exit 1
+# A start line over about 8 KB made tmux refuse it ("command too long"; an agy lane in a repo with 138 checkouts got one --add-dir for each, twice
+# over, 21 KB). A long line is written to a file beside the lane folder (not inside it: the engine could replace a file there) and the window's own shell
+# sources it, so every word runs exactly as typed. A file that cannot be written ends the start. A dry run keeps printing the whole line.
+# tmux's limit is in bytes, not characters: ${#cmd} counts characters in a UTF-8 shell, so a path or word in another script could pass under the limit
+# and still be refused. Count the bytes.
+cmd_bytes="$(printf %s "$cmd" | wc -c)"
+if [ "$dry" != 1 ] && [ "$cmd_bytes" -gt "${LANE_CMD_MAX:-6000}" ]; then
+  startf="$(dirname "$hand")/.start-$(basename "$hand").sh"
+  rm -rf -- "$startf"
+  { ( umask 077; printf '%s\n' "$cmd" >"$startf" ) 2>/dev/null && [ -s "$startf" ]; } || { echo "lane.sh: the start line is $cmd_bytes bytes and cannot be written to $startf; the lane is not started" >&2; exit 1; }
+  cmd="source $(printf %q "$startf")"
+fi
 t send-keys -t "$target" "$cmd" Enter
 
 if [ "$engine" != claude ] || [ "$headless" = 1 ]; then
