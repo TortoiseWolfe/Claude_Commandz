@@ -156,6 +156,15 @@ class SendCheck(unittest.TestCase):
         self.assertIn("10:35 PM Eastern", dtg.send_check("Notes.\nNX-01 hub, 10:33 PM Eastern.", NOW))
         self.assertIsNone(dtg.send_check('Your report said "NCC-74656 hub, 1:10 PM Eastern".', NOW))
 
+    def test_a_wrong_sign_off_inside_brackets_is_still_refused(self):
+        for text in ("Notes. (NX-01 hub, 10:33 PM Eastern)", "Notes. [NCC-74656 hub, 10:33 PM Eastern].", "Notes.\n(NX-01 hub, 10:33 PM Eastern)"):
+            with self.subTest(text=text):
+                self.assertIn("10:35 PM Eastern", dtg.send_check(text, NOW))
+        self.assertIsNone(dtg.send_check("Notes. (NX-01 hub, 10:35 PM Eastern)", NOW))
+        # a bracketed remark ABOUT somebody's sign-off is not this message's signature
+        self.assertIsNone(dtg.send_check("Her note (she signed NX-01 hub, 1:10 PM Eastern) came late", NOW))
+        self.assertIsNone(dtg.send_check("See the note (it ends NX-01 hub, 1:10 PM Eastern).", NOW))
+
     def test_review_lines_that_must_go_through(self):
         for text in (
             "Stand-up is at 5:00 PM today",

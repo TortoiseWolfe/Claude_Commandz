@@ -204,6 +204,15 @@ test_stamp_beside_a_right_signoff() {
   must_go "2026-12-17 22:35" "Notes.${NL}NX-01 hub, 10:35 PM Eastern" || return 1
   [[ "$TYPED" == *"(hub, Thu 17 Dec 10:35 PM Eastern)"* ]] || { fail "no stamp after a right sign-off"; return 1; }
 }
+test_slash_command_gets_no_stamp() {
+  # "/model sonnet" with a stamp would type "/model sonnet (hub, ...)": the stamp would become the command's argument
+  send_at "2026-12-17 13:05" "/model sonnet"
+  [ "$LAST_RC" -eq 0 ] || { fail "a slash command must go through"; return 1; }
+  [[ "$TYPED" == *"/model sonnet"* ]] || { fail "the slash command was not typed"; return 1; }
+  [[ "$TYPED" != *"(hub, "* ]] || { fail "a stamp was added to a slash command"; return 1; }
+}
+test_signoff_in_brackets_is_refused() { must_refuse "2026-12-17 22:35" "Notes. (NX-01 hub, 10:33 PM Eastern)" "10:35 PM Eastern"; }
+test_signoff_in_brackets_right_goes() { must_go "2026-12-17 22:35" "Notes. (NX-01 hub, 10:35 PM Eastern)"; }
 test_unreadable_clock_sends_without_stamp() {
   send_at "none" "Please review the PR"
   [ "$LAST_RC" -eq 0 ] || { fail "an unreadable clock must not stop the message"; return 1; }
@@ -272,6 +281,9 @@ run_test "midnight: 1 minute behind goes through" test_midnight_one_behind
 run_test "stamp text" test_stamp_text
 run_test "stamp at 12:07 AM" test_stamp_morning_and_midnight
 run_test "stamp beside a right sign-off" test_stamp_beside_a_right_signoff
+run_test "a slash command gets no stamp" test_slash_command_gets_no_stamp
+run_test "a wrong sign-off in brackets is refused" test_signoff_in_brackets_is_refused
+run_test "a right sign-off in brackets goes through" test_signoff_in_brackets_right_goes
 run_test "unreadable clock: sent, no stamp" test_unreadable_clock_sends_without_stamp
 run_test "unreadable clock: nothing refused" test_unreadable_clock_refuses_nothing
 run_test "lane.sh ignores FAKE_EASTERN_TIME" test_lane_ignores_fake_eastern_time
