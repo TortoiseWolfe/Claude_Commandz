@@ -113,7 +113,6 @@ def known_needles():
 # ---------------------------------------------------------------------------------------------- tier 1 rules
 SHAPES = re.compile(_rv.TOKENS.pattern + "|" + "|".join([
     r"sbp_[A-Za-z0-9]{20,}", r"sb_secret_[A-Za-z0-9_-]{10,}",
-    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     # Resend API key: re_ then 20 or more letters, digits or underscores (real keys are about 36 long). It must hold a digit and a letter,
     # and must not sit inside a longer word (pre_, are_), so a code name like re_import_module_for_tests stays readable.
     r"(?<![A-Za-z0-9_])re_(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{20,}",

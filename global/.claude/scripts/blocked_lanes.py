@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lane_board_next as lbn  # noqa: E402
+from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
 ET = ZoneInfo("America/New_York")
 LANES_DIR = Path.home() / ".claude/state/lanes"
@@ -122,7 +123,10 @@ def blocked_rows(lanes_dir=None, now_ts=None, over=None):
 # A job the hub approved becomes a lane. When its window closes and report.md line 1 is not DONE, the job is dropped unless line 1 names who holds
 # it (BLOCKED, PARKED, STEP-FOR-JONATHAN, QUESTION) or says the queue is empty. Nothing else looked at such a lane (memory: a blocked lane closed silently).
 
-STATED_WORDS = ("DONE", "QUEUE", "BLOCKED", "PARKED", "STEP-FOR-JONATHAN", "QUESTION")   # a line 1 that already says who holds it, or that the lane is finished
+# A line 1 that already says who holds it, or that the lane is finished. Finished comes from report_line.FINISHED; first_word reads only the
+# first word, so "QUEUE EMPTY" is matched as "QUEUE".
+HELD_WORDS = ("BLOCKED", "PARKED", "STEP-FOR-JONATHAN", "QUESTION")
+STATED_WORDS = tuple(dict.fromkeys(w.split()[0] for w in FINISHED)) + HELD_WORDS
 DROPPED_SHOWN = 12
 
 

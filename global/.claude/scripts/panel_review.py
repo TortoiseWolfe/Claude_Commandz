@@ -44,6 +44,7 @@ from typing import Callable, Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ledger_log  # noqa: E402
 import panel_gate  # noqa: E402
+import redact_view as _rv  # noqa: E402  (the one list of key shapes; this file adds only the short provider prefixes below)
 
 DEFAULT_CONFIG_PATH = "~/.config/panel/config.json"
 EXAMPLE_CONFIG_PATH = "~/.config/panel/config.example.json"
@@ -544,7 +545,7 @@ class Pacer:
 
 _DUR_TOKEN = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
 _UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
-SECRET_LIKE = re.compile(r"\b(?:gsk_|sk-|sk_|AIza|cf_|ghp_|xox[a-z]-)[A-Za-z0-9_\-]{6,}")
+SECRET_LIKE = re.compile(_rv.TOKENS.pattern + r"|\b(?:gsk_|sk-|sk_|AIza|cf_|ghp_|xox[a-z]-)[A-Za-z0-9_\-]{6,}")  # a provider may quote a key cut short, so the short form stays
 
 
 def parse_wait(value):

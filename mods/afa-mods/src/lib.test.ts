@@ -358,6 +358,11 @@ describe('laneFix for an rm through a variable', () => {
       expect(rm(s) ?? '').toContain('mktemp -d')
     }
   })
+  test('$HOME and $PWD with a default, alternate or case operator name no fix either', () => {
+    for (const s of ['rm -rf ${HOME-x}/y', 'rm -rf ${HOME+x}/y', 'rm -rf ${HOME^^}/y', 'rm -rf ${PWD,,}/y', 'rm -rf ${HOME=x}/y', 'rm -rf ${HOME?x}/y', 'rm -rf ${PWD@Q}/y', 'rm -rf ${HOME~}/y']) {
+      expect(rm(s)).toBeUndefined()
+    }
+  })
   test('$HOME, $PWD and a command substitution name no fix', () => {
     for (const s of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf ${HOME:-/x}/y', 'rm -rf $PWD/x', 'rm -rf "$(pwd)/x"', 'rm -rf `pwd`/x', 'rm -rf $(mktemp -d)/x']) {
       expect(rm(s)).toBeUndefined()
