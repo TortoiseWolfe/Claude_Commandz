@@ -9,20 +9,24 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
                                                      ONE block per open item: state, the decision already made, the deadline, the evidence
   notes_ledger.py risk                               one escalation line per at-risk item (empty output = nothing at risk)
   notes_ledger.py expire [--days 7] [--job-days N] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
-                                                     routine machine lines (ScoutJob check-ins, new-job-mail lines, recovery and wake notes) with no
-                                                     person's words, client, money or dated event in them, older than N days and not marked "[keep]".
-                                                     A dry run counts them by kind; --close ticks them "[x]" and appends " (expired YYYY-MM-DD)".
-                                                     Every other open line stays; the dry run lists those older than 30 days, and --close-id ticks one
-                                                     of them with " (closed YYYY-MM-DD: WHY)". Never deletes text; --close and --close-id take hub-inbox.lock.
-                                                     --close-done (issue 29, 4 Dec 2026) also ticks the open lines this script already calls DONE from
-                                                     checked facts (a lane whose report line 1 starts DONE or QUEUE EMPTY, a named pull request that
-                                                     merged, a "done" note), appending " (closed YYYY-MM-DD: done, <the evidence>)"; a "[keep]" line stays.
-                                                     Before this, nothing ever closed such a line: the ledger said "close it" and the board grew.
-                                                     --job-days N (issue 19; env HUB_JOB_EXPIRE_DAYS; 0 = off, the default): any other open "Job:" line
-                                                     untouched for more than N days also expires, unless it is marked "[keep]", names a person, a client,
-                                                     money or a dated event (the words the routine lines are also held by), or shows live work (a deadline,
-                                                     a date, a pull request or issue number, a wait or park, a lane, an owner, money words), in the line or
-                                                     in its notes. The dry run is the page that lists what would close, counted as "old Job line".
+                                                      routine machine lines (ScoutJob check-ins, new-job-mail lines, recovery and wake notes) with no
+                                                      person's words, client, money or dated event in them, older than N days and not marked "[keep]".
+                                                      A dry run counts them by kind; --close ticks them "[x]" and appends " (expired YYYY-MM-DD)".
+                                                      Every other open line stays; the dry run lists those older than 30 days, and --close-id ticks one
+                                                      of them with " (closed YYYY-MM-DD: WHY)". Never deletes text; --close and --close-id take hub-inbox.lock.
+                                                      --close-done (issue 29, 4 Dec 2026) also ticks the open lines this script already calls DONE from
+                                                      checked facts (a lane whose report line 1 starts DONE or QUEUE EMPTY, a named pull request that
+                                                      merged, a "done" note), appending " (closed YYYY-MM-DD: done, <the evidence>)"; a "[keep]" line stays.
+                                                      --job-days N (issue 19; env HUB_JOB_EXPIRE_DAYS; 0 = off, the default): any other open "Job:" line
+                                                      untouched for more than N days also expires, unless it is marked "[keep]", names a person, a client,
+                                                      money or a dated event (the words the routine lines are also held by), or shows live work (a deadline,
+                                                      a date, a pull request or issue number, a wait or park, a lane, an owner, money words), in the line or
+                                                      in its notes. The dry run is the page that lists what would close, counted as "old Job line".
+  notes_ledger.py job-mail-sweep [--dry-run] [--mail-index PATH]
+                                                      checks each open "Job: N new job mail in ..." line against the mail index and ticks lines
+                                                      whose message IDs are all marked handled. --dry-run prints counts only (lines open, lines
+                                                      would be ticked). --mail-index overrides the mail_index.py path (default from MAIL_INDEX_PY
+                                                      env or ~/repos/hub/scripts/mail_index.py).
 
 Common flags: --inbox F  --lanes-dir D  --now "YYYY-MM-DD HH:MM" (tests)  --no-net
 
@@ -739,9 +743,109 @@ def cmd_risk(a):
     return 0
 
 
+def cmd_job_mail_sweep(a):
+    """Check open 'Job: N new job mail in ...' lines against the mail index and tick handled ones."""
+    now = datetime.strptime(a.now, "%Y-%m-%d %H:%M") if a.now else datetime.now().replace(second=0, microsecond=0)
+    p = Path(os.path.realpath(a.inbox))
+    if not p.exists():
+        print("no board at %s" % a.inbox)
+        return 0
+
+    # Read all open items
+    lines = p.read_text(errors="replace").splitlines(keepends=True)
+    pre, blocks = split_blocks(lines)
+    items = [Item(b) for b in blocks]
+
+    # Find open "Job: N new job mail in ..." lines
+    job_mail_items = []
+    for i in items:
+        if i.ok and i.open and i.text.startswith("Job:") and re.match(r"Job: \d+ new job mail in\b", i.text):
+            job_mail_items.append(i)
+
+    if not job_mail_items:
+        if a.dry_run:
+            print("job-mail-sweep: 0 open job-mail lines, 0 would be ticked")
+        else:
+            print("job-mail-sweep: no open job-mail lines")
+        return 0
+
+    # Build a set of handled message IDs from the mail index TSV
+    # The mail index is at ~/.claude/state/mail-index.tsv (or --mail-index path)
+    # But the --mail-index arg points to mail_index.py, so we need to find the TSV
+    mail_index_py = Path(a.mail_index)
+    mail_index_tsv = mail_index_py.parent.parent / "state" / "mail-index.tsv"
+    # If mail_index.py is at ~/repos/hub/scripts/mail_index.py, TSV is at ~/.claude/state/mail-index.tsv
+    # But it could also be at the same directory level
+    if not mail_index_tsv.exists():
+        mail_index_tsv = Path.home() / ".claude" / "state" / "mail-index.tsv"
+
+    if not mail_index_tsv.exists():
+        print("job-mail-sweep: mail index TSV not found at %s" % mail_index_tsv, file=sys.stderr)
+        return 1
+
+    handled_ids = set()
+    try:
+        raw = mail_index_tsv.read_text(encoding="utf-8", errors="replace").splitlines()
+        if raw:
+            # Skip header line
+            for line in raw[1:]:
+                cells = line.split("\t")
+                if len(cells) >= 8:
+                    msg_id = cells[0]
+                    handled = cells[7]  # handled column
+                    if handled and handled.strip():
+                        handled_ids.add(msg_id)
+    except OSError as e:
+        print("job-mail-sweep: failed to read mail index TSV: %s" % e, file=sys.stderr)
+        return 1
+
+    # For each job-mail line, extract message IDs and check if all are handled
+    to_tick = []
+    for i in job_mail_items:
+        # Extract IDs from the end of the line (after last "|")
+        parts = i.text.split("|")
+        if len(parts) >= 2:
+            ids_str = parts[-1].strip()
+            ids = ids_str.split()
+            # Check if all IDs are in handled_ids
+            if ids and all(id in handled_ids for id in ids):
+                to_tick.append(i)
+
+    if a.dry_run:
+        print("job-mail-sweep: %d open job-mail lines, %d would be ticked" % (len(job_mail_items), len(to_tick)))
+        return 0
+
+    if not to_tick:
+        print("job-mail-sweep: no lines to tick")
+        return 0
+
+    # Tick the lines
+    held = lock_board(p)
+    if held is None:
+        print("hub-inbox is locked by another writer", file=sys.stderr)
+        return 1
+    try:
+        # Re-read after lock
+        lines = p.read_text(errors="replace").splitlines(keepends=True)
+        pre, blocks = split_blocks(lines)
+        items = [Item(b) for b in blocks]
+        # Re-find the items to tick (by id)
+        to_tick_ids = {i.id for i in to_tick}
+        marks = {}
+        for i in items:
+            if i.id in to_tick_ids:
+                marks[i] = " (closed %s: job-mail handled)" % now.strftime("%Y-%m-%d")
+        if marks:
+            rewrite_board(p, pre, items, marks)
+            print("job-mail-sweep: ticked %d line(s)" % len(marks))
+        return 0
+    finally:
+        held.close()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
-    ap.add_argument("cmd", choices=["counts", "stale", "ledger", "order", "risk", "expire"])
+    ap.add_argument("cmd", choices=["counts", "stale", "ledger", "order", "risk", "expire", "job-mail-sweep"])
     ap.add_argument("--inbox", default=os.environ.get("HUB_INBOX") or os.environ.get("MUSE_INBOX") or str(HOME / ".claude/state/hub-inbox.md"))
     ap.add_argument("--lanes-dir", default=str(HOME / ".claude/state/lanes"))
     ap.add_argument("--stale-days", type=int, default=env_days("HUB_STALE_DAYS", STALE_DAYS))
@@ -762,8 +866,12 @@ def main(argv=None):
     ap.add_argument("--show-done", action="store_true", help="expire: the dry run also lists the open lines the ledger calls DONE (it may ask GitHub)")
     ap.add_argument("--close-id", help="expire: tick this one open line (its id from the dry run); needs --reason")
     ap.add_argument("--reason", help="expire: why --close-id closes the line")
+    # job-mail-sweep options
+    ap.add_argument("--dry-run", action="store_true", help="job-mail-sweep: print counts only, do not tick lines")
+    ap.add_argument("--mail-index", default=os.environ.get("MAIL_INDEX_PY") or str(HOME / "repos" / "hub" / "scripts" / "mail_index.py"),
+                    help="job-mail-sweep: path to mail_index.py")
     a = ap.parse_args(argv)
-    return {"counts": cmd_counts, "stale": cmd_stale, "ledger": cmd_ledger, "order": cmd_order, "risk": cmd_risk, "expire": cmd_expire}[a.cmd](a)
+    return {"counts": cmd_counts, "stale": cmd_stale, "ledger": cmd_ledger, "order": cmd_order, "risk": cmd_risk, "expire": cmd_expire, "job-mail-sweep": cmd_job_mail_sweep}[a.cmd](a)
 
 
 if __name__ == "__main__":

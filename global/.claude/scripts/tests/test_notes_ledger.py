@@ -804,5 +804,102 @@ class Expire(Base):
         self.assertEqual(self.board.read_text(), before)
 
 
+class JobMailSweep(Base):
+    """Tests for the job-mail-sweep command (issue 31)."""
+    NOW = "2026-11-07 09:00"
+    EXP = """- [ ] 2026-10-20 09:00 | Job: 3 new job mail in /x/lanes/scout/mail-jobs.md | for the director | msg1 msg2
+- [ ] 2026-10-25 09:00 | Job: 2 new job mail in /x/lanes/scout/mail-jobs.md | for the director | msg3 msg4
+- [ ] 2026-11-01 09:00 | Job: other job | not a job-mail line | msg5
+- [ ] 2026-11-05 09:00 | Job: 1 new job mail in /x/lanes/scout/mail-jobs.md | for the director | msg6
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.board.write_text(self.EXP)
+        # Create mail index TSV with some handled IDs
+        self.mail_index_tsv = self.d / "mail-index.tsv"
+        self.mail_index_tsv.write_text(
+            "id\tthread\tdate\tclass\twho\taddress\tsubject\thandled\treply\n"
+            "msg1\tthread1\t2026-10-20T09:00:00Z\tjob\tcompany\tcompany@example.com\tJob mail 1\thandled\t\n"
+            "msg2\tthread1\t2026-10-20T09:00:00Z\tjob\tcompany\tcompany@example.com\tJob mail 2\thandled\t\n"
+            "msg3\tthread2\t2026-10-25T09:00:00Z\tjob\tcompany\tcompany@example.com\tJob mail 3\thandled\t\n"
+            "msg4\tthread2\t2026-10-25T09:00:00Z\tjob\tcompany\tcompany@example.com\tJob mail 4\t\t\n"
+            "msg6\tthread3\t2026-11-05T09:00:00Z\tjob\tcompany\tcompany@example.com\tJob mail 6\thandled\t\n"
+        )
+
+    def run_sweep(self, *args, timeout=30):
+        e = dict(os.environ, HOME=str(self.d), MUSE_STATE=str(self.d))
+        # The mail-index.tsv is at ~/.claude/state/mail-index.tsv, which is self.d/mail-index.tsv with HOME=self.d
+        # But the code looks for it at mail_index_py.parent.parent / "state" / "mail-index.tsv"
+        # mail_index_py defaults to ~/repos/hub/scripts/mail_index.py, so TSV is at ~/repos/hub/state/mail-index.tsv
+        # With HOME=self.d, that's self.d/repos/hub/state/mail-index.tsv
+        # Let's create the expected directory structure
+        (self.d / "repos" / "hub" / "state").mkdir(parents=True, exist_ok=True)
+        (self.d / "repos" / "hub" / "state" / "mail-index.tsv").write_text(self.mail_index_tsv.read_text())
+        return subprocess.run(
+            ["python3", "-I", LEDGER, "job-mail-sweep", "--inbox", str(self.board), "--lanes-dir", str(self.lanes),
+             "--now", NOW, "--no-net", *args],
+            capture_output=True, text=True, env=e, timeout=timeout,
+        )
+
+    def test_dry_run_counts_open_lines_and_would_tick(self):
+        """Dry run prints counts of open job-mail lines and how many would be ticked."""
+        r = self.run_sweep("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # 3 job-mail lines (msg1+msg2 handled, msg3 handled but msg4 not, msg6 handled)
+        # First line: msg1, msg2 both handled -> would tick
+        # Second line: msg3 handled, msg4 not -> would NOT tick
+        # Third line: msg6 handled -> would tick
+        self.assertIn("3 open job-mail lines", r.stdout)
+        self.assertIn("2 would be ticked", r.stdout)
+
+    def test_sweep_ticks_handled_lines(self):
+        """Sweep ticks lines where all message IDs are handled."""
+        r = self.run_sweep()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ticked 2 line(s)", r.stdout)
+        lines = self.board.read_text().splitlines()
+        # First line should be ticked (msg1, msg2 handled)
+        self.assertTrue(lines[0].startswith("- [x] ") and "job-mail handled" in lines[0])
+        # Second line should NOT be ticked (msg4 not handled)
+        self.assertTrue(lines[1].startswith("- [ ] "))
+        # Third line is not a job-mail line
+        self.assertTrue(lines[2].startswith("- [ ] "))
+        # Fourth line should be ticked (msg6 handled)
+        self.assertTrue(lines[3].startswith("- [x] ") and "job-mail handled" in lines[3])
+
+    def test_sweep_no_changes_when_none_handled(self):
+        """Sweep does nothing when no lines have all IDs handled."""
+        # Create a board where no job-mail lines have all IDs handled
+        board = self.d / "inbox2.md"
+        board.write_text("- [ ] 2026-10-20 09:00 | Job: 1 new job mail in /x/lanes/scout/mail-jobs.md | for the director | msg99\n")
+        (self.d / "repos" / "hub" / "state").mkdir(parents=True, exist_ok=True)
+        (self.d / "repos" / "hub" / "state" / "mail-index.tsv").write_text(
+            "id\tthread\tdate\tclass\twho\taddress\tsubject\thandled\treply\n"
+            "msg1\tthread1\t2026-10-20T09:00:00Z\tjob\tcompany\tcompany@example.com\tJob mail 1\thandled\t\n"
+        )
+        e = dict(os.environ, HOME=str(self.d), MUSE_STATE=str(self.d))
+        r = subprocess.run(
+            ["python3", "-I", LEDGER, "job-mail-sweep", "--inbox", str(board), "--lanes-dir", str(self.lanes),
+             "--now", NOW, "--no-net"],
+            capture_output=True, text=True, env=e, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no lines to tick", r.stdout)
+        self.assertEqual(board.read_text().count("- [ ]"), 1)
+
+    def test_sweep_requires_mail_index_tsv(self):
+        """Sweep fails if mail index TSV is not found."""
+        # Don't create the mail-index.tsv
+        e = dict(os.environ, HOME=str(self.d), MUSE_STATE=str(self.d))
+        r = subprocess.run(
+            ["python3", "-I", LEDGER, "job-mail-sweep", "--inbox", str(self.board), "--lanes-dir", str(self.lanes),
+             "--now", NOW, "--no-net"],
+            capture_output=True, text=True, env=e, timeout=30,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("mail-index.tsv", r.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

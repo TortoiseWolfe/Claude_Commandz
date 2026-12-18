@@ -161,12 +161,18 @@ cd $HOME/repos || exit 1
 # without a model. It reads metadata, then the replies sweep reads each eligible job body once and discards it after plain-rule sorting;
 # no body is logged or stored. It never sends, labels or deletes. New job rows go to the ScoutJob day lane, and ACTION/REVIEW replies
 # get one hub-inbox line. A failure is logged and never stops the poll. Missing script (the hub repo not pulled yet) = skipped.
+# Job-mail poller (issue 31): uses job_mail_poller.py which follows the live job-mail lane (reuses lane_watch's live_lanes).
 MAILIDX=${MAIL_INDEX_PY:-$HOME/repos/hub/scripts/mail_index.py}
+JOB_MAIL_POLLER=$S/job_mail_poller.py
 MAILIDX_LAST=$STATE/muse-poll-mail-index-last.stamp
 if [[ -f "$MAILIDX" ]] && (($(age "$MAILIDX_LAST") >= ${MUSE_MAIL_INDEX_EVERY:-600} - 15)); then
   touch "$MAILIDX_LAST"
   mnew=$(timeout 200 python3 -I "$MAILIDX" update 2>>"$LOG") && [[ -n "$mnew" ]] && sed "s/^/$(ts) mail index: /" <<<"$mnew" >>"$LOG"
-  timeout 60 python3 -I "$MAILIDX" jobs-queue >>"$LOG" 2>&1
+  if [[ -f "$JOB_MAIL_POLLER" ]]; then
+    timeout 60 python3 -I "$JOB_MAIL_POLLER" >>"$LOG" 2>&1
+  else
+    timeout 60 python3 -I "$MAILIDX" jobs-queue >>"$LOG" 2>&1
+  fi
   timeout 120 python3 -I "$MAILIDX" replies >>"$LOG" 2>&1
 fi
 
