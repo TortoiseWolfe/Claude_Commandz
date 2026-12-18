@@ -6,6 +6,7 @@ import {
   countInbox,
   explain,
   failureText,
+  guardCause,
   hasExitLine,
   laneFix,
   ownScratchTargets,
@@ -49,6 +50,50 @@ describe('failureText never throws, whatever was thrown', () => {
   test('the unreadable case says so', () => {
     expect(failureText(Object.create(null))).toContain('could not be read')
   })
+})
+
+// The engine does not pass the Error as the catch-all's 4th argument (probed 17 Dec 2026 in `claude plugin test`); it records the failure on `next.error`.
+describe('guardCause reads the cause from where the engine puts it', () => {
+  test('an Error given as the 4th argument wins', () => {
+    expect(guardCause(new TypeError('boom'), { kind: 'throw', message: 'other' })).toContain('TypeError: boom')
+  })
+  test('next.error gives its kind and message when no Error was given', () => {
+    expect(guardCause(undefined, { kind: 'throw', message: 'no implementation for session.surfaces', budget: 15000 })).toBe(
+      'throw: no implementation for session.surfaces',
+    )
+  })
+  test('a kind with no message is still a cause (the docs promise only the kind)', () => {
+    expect(guardCause(undefined, { kind: 'timeout' })).toBe('timeout')
+  })
+  test('nothing at all is empty, and a long message is cut to 300 characters on one line', () => {
+    expect(guardCause(undefined, undefined)).toBe('')
+    expect(guardCause(undefined, null)).toBe('')
+    expect(guardCause(undefined, {})).toBe('')
+    const t = guardCause(undefined, { kind: 'throw', message: `a\n${'b'.repeat(900)}` })
+    expect(t.length).toBe(300)
+    expect(t).not.toContain('\n')
+  })
+  test('a string in next.error is used as it is', () => {
+    expect(guardCause(undefined, 'it broke')).toBe('it broke')
+  })
+  const getterThrows = {}
+  Object.defineProperty(getterThrows, 'kind', {
+    get: () => {
+      throw new Error('getter')
+    },
+  })
+  for (const [what, value] of [
+    ['a null-prototype object', Object.create(null)],
+    ['a kind getter that throws', getterThrows],
+    ['a toString that throws', { toString: () => { throw new Error('nope') }, kind: 7 }],
+    ['a symbol', Symbol('s')],
+  ] as [string, unknown][]) {
+    test(`${what} in next.error never throws`, () => {
+      const t = guardCause(undefined, value)
+      expect(typeof t).toBe('string')
+      expect(t.length).toBeLessThanOrEqual(300)
+    })
+  }
 })
 
 const INBOX = [
