@@ -1319,19 +1319,6 @@ def prompt_site_tier(prompt_path, engine, model, name="", mail=False):
     return engine, mail_tier(name, text, engine, model, mail), moved
 
 
-def is_main_checkout(path):
-    """True when path is inside a git repo's main checkout (its git directory is its common directory). A linked worktree, a folder that is not in
-    a repo, and a machine without git all answer False. lane.sh refuses an agy start in a main checkout (agy_worktree_ok) by the same test."""
-    def git(*a):
-        r = subprocess.run(["git", "-C", str(path)] + list(a), capture_output=True, text=True, timeout=10)
-        return r.stdout.strip() if r.returncode == 0 else None
-    try:
-        gd, cd = git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir")
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return bool(gd) and bool(cd) and gd.rstrip("/") == cd.rstrip("/")
-
-
 LOCAL_MODEL = "ollama/qwen3.5:9b"
 MECHANICAL_MAX_CHARS = 280
 MECHANICAL_RE = re.compile(r"\b(rename|typo|spelling|bump|replace\b.+\bwith|change\b.+\bto\b|swap\b.+\bfor|reword|fix (the )?(link|url|path|import)|add (a )?(line|comment)|remove (the )?(line|comment|trailing)|whitespace|sync (the )?docs?|update (the )?(version|date|year|count))\b", re.I)
@@ -1377,8 +1364,6 @@ def choose_engine(path, client, task, workspace=False, mail=False):
         return "claude", "sonnet", "own repo, needs Docker or wsl.exe"
     if MECHANICAL_RE.search(task or "") and len(task or "") <= MECHANICAL_MAX_CHARS and not COMPLEX_RE.search(task or "") and local_ready():
         return "local", LOCAL_MODEL, "own repo, small mechanical edit: local Ollama (no quota)"
-    if is_main_checkout(path):  # agy runs no commands, so it cannot make a worktree, and lane.sh refuses it in a main checkout (peer-inbox Job 274)
-        return "codex", "sonnet", "own repo, main checkout: agy cannot make a worktree"
     return "agy", "sonnet", "own repo"  # the model name only has to be a Claude one: lane.sh then maps it to each engine's own default
 
 

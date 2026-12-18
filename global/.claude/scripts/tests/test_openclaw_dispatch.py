@@ -782,9 +782,9 @@ class Engines(Base):
     def test_own_repos_get_agy_first(self):
         self.assertEqual(self.engine("own-app"), ("agy", "sonnet"))
 
-    def test_agy_is_not_chosen_for_a_main_checkout_but_is_for_a_linked_worktree(self):
-        # peer-inbox Job 274: agy runs no commands, so it cannot make a worktree and edits the folder it starts in; lane.sh refuses it in a
-        # main checkout, so the dispatcher must not choose it there (it would fail every own-repo start). A worktree or a non-repo folder is fine.
+    def test_agy_is_chosen_for_a_main_checkout_and_a_linked_worktree(self):
+        # lane.sh now makes a worktree for agy (and codex, opencode, copilot) in a main checkout,
+        # so the dispatcher chooses agy for own repos regardless of checkout type.
         def git(*a, cwd):
             subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main"] + list(a),
                            cwd=str(cwd), check=True, capture_output=True)
@@ -796,8 +796,8 @@ class Engines(Base):
         git("commit", "-q", "-m", "first", cwd=main)
         git("worktree", "add", "-q", "-b", "topic", str(wt), cwd=main)
         (main / "sub").mkdir()
-        self.assertEqual(dp.choose_engine(str(main), None, "list the files")[0], "codex")
-        self.assertEqual(dp.choose_engine(str(main / "sub"), None, "list the files")[0], "codex")
+        self.assertEqual(dp.choose_engine(str(main), None, "list the files")[0], "agy")
+        self.assertEqual(dp.choose_engine(str(main / "sub"), None, "list the files")[0], "agy")
         self.assertEqual(dp.choose_engine(str(wt), None, "list the files")[0], "agy")
         self.assertEqual(dp.choose_engine(str(plain), None, "list the files")[0], "agy")
 
