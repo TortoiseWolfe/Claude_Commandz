@@ -2371,8 +2371,8 @@ send_held() {
 # send_mode <name> <text...>: lane.sh --send. The hub's own clock slips (issue 13), so the clock is read here, never typed:
 #  - a message whose "<machine> hub, <time> Eastern" sign-off ends it with the wrong time is refused (one line naming the clock's
 #    time, nothing typed), by draft-time-guard.py's send-check, the same parser as the Gmail hook; deadlines, windows and quoted times pass;
-#  - every message that goes through, except one that starts with a slash (a slash command), gets " (hub, Thu 17 Dec 1:05 PM Eastern)" added, read from the clock now. A clock that cannot be read
-#    sends the message as it is (a false refusal costs more than a missed stamp).
+#  - every message that goes through, except one that starts with a slash (a slash command), gets " (hub, Thu 17 Dec 1:05 PM Eastern)"
+#    added, read from the clock now. A clock that cannot be read sends the message as it is (a false refusal costs more than a missed stamp).
 send_mode() {
   [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; return 1; }
   local name="$1"; shift

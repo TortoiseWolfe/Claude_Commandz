@@ -118,7 +118,7 @@ def send_check(text, now):
         return None
     tail = body[sign_offs[0].end():].strip(" \t\r\n.!")
     opener = body[:sign_offs[0].start()].rstrip(" \t")[-1:]
-    if tail and not (opener in OPEN_TO_CLOSE and tail.rstrip(" \t.!") == OPEN_TO_CLOSE[opener]):
+    if tail and not (opener in OPEN_TO_CLOSE and not tail.strip(" \t\r\n.!)]}")):  # one or more closing brackets, however many
         return None
     if now is None:
         return None  # no clock to compare with: let it through
