@@ -3519,7 +3519,7 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
         engine_up codex && cx_up=1
         if [ "$oc_up" = 1 ] || [ "$cx_up" = 1 ]; then
           {
-            echo "refusing --claude-because \"$claude_because\" for $name in $d: opencode and codex run commands and Docker; only agy cannot."
+            echo "refusing --claude-because \"$claude_because\" for $name in $d: opencode and codex run commands and Docker; agy cannot run commands."
             if [ "$oc_up" = 1 ]; then
               echo "Use: lane.sh --engine opencode $name $d sonnet $pf"
               [ "$cx_up" = 0 ] || echo "(or --engine codex when it has quota; agy is for edit-only work that cannot run commands.)"
@@ -3568,29 +3568,60 @@ agy_default_ok() {  # <name> <dir> <model> <prompt-file>
   return 1
 }
 
-# An engine that cannot run commands cannot make its own worktree, so it edits whatever folder it starts in. agy is the one today. On 28 Nov 2026 the
-# onboarding lane on agy wrote 7 files straight into the scripthammer-stage-play main checkout (peer-inbox Job 274). A start for such an engine is
-# refused when its folder is inside a repo's main checkout (the git directory is the common directory; any linked worktree has its own, so it passes);
-# a folder that is not in a git repo is not a checkout and passes. Only a start is checked.
-engine_cannot_worktree() { [ "$1" = agy ]; }
-agy_worktree_ok() {  # <name> <dir>
-  local name="$1" d="$2" gd cd_ top repo
-  engine_cannot_worktree "$engine" || return 0
+# Every lane (agy, codex, opencode, copilot) started in a repo's main checkout gets its own worktree under
+# ~/repos/.worktrees/<repo>--<name> on branch lane/<name> from origin's default branch (or local main). A linked
+# worktree is reused as-is. The hub repo (~/repos) is left alone. Only a start is checked; resume/recycle/update
+# keep the existing dir. Claude and local lanes are untouched.
+own_worktree() {  # <name>
+  local name="$1" d="$dir" gd cd_ top repo sub wt base_ref branch
+  case "$engine" in agy|codex|opencode|copilot) ;; *) return 0 ;; esac
   command -v git >/dev/null 2>&1 || return 0
   gd="$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
   cd_="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
   [ -n "$gd" ] && [ "${gd%/}" = "${cd_%/}" ] || return 0
-  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || top="$d"
+  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || return 0
+  case "$top" in "$HOME/repos"|"$HOME")  # the hub checkout: engines that run commands keep working there as before; agy cannot, and it must not edit it in place
+    [ "$engine" != agy ] || {
+      echo "refusing --engine agy for $name in $d: that folder is the hub checkout $top, and agy runs no commands, so it cannot make its own worktree and would edit the hub checkout in place." >&2
+      echo "Start the lane on codex or opencode, or in a worktree of a repo under ~/repos." >&2
+      return 1
+    }
+    return 0 ;;
+  esac
   repo="$(basename "$top")"
-  {
-    echo "refusing --engine $engine for $name in $d: that folder is the main checkout of $top, and $engine runs no commands, so it cannot make its own worktree and would edit the main checkout in place."
-    echo "Make a worktree first, with the recipe the other lanes use (one worktree per topic, under ~/repos/.worktrees, named <repo>--<topic>):"
-    echo "  git -C $top worktree add -b <branch> $HOME/repos/.worktrees/$repo--<topic> origin/main"
-    echo "then start the lane in that folder: lane.sh --engine $engine $name $HOME/repos/.worktrees/$repo--<topic> <model> <prompt-file>"
-    echo "(or use an engine that runs commands, or keep Claude with --claude-because \"<reason>\" in the worktree or the checkout.)"
-    echo "agy cannot do live-site, Docker or gh work at all (it runs nothing): start that work on opencode or codex, or on Claude with --claude-because \"needs a live site\", --claude-because \"needs gh\" or \"needs Docker\" (\"needs Docker\" only while opencode and codex are both out)."
-  } >&2
-  return 1
+  sub="${d#"$top"}"; sub="${sub#/}"
+  branch="lane/$name"
+  wt="$HOME/repos/.worktrees/$repo--$name"
+  base_ref="$(git -C "$top" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
+  [ -n "$base_ref" ] || base_ref="main"
+  if git -C "$top" rev-parse --verify --quiet "origin/$base_ref" >/dev/null 2>&1; then
+    base_ref="origin/$base_ref"
+  fi
+  if [ -d "$wt" ]; then
+    local wt_cd
+    wt_cd="$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || { echo "own worktree: $wt exists but is not a git worktree" >&2; return 1; }
+    [ "$wt_cd" = "$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ] || { echo "own worktree: $wt exists but is not a worktree of $top" >&2; return 1; }
+    dir="$wt${sub:+/$sub}"
+    if [ "$dry" = 1 ]; then
+      echo "own worktree: would reuse existing worktree $wt (branch $branch from $base_ref); the main checkout $top is not touched"
+    else
+      echo "own worktree: $wt (branch $branch from $base_ref, reused); the main checkout $top is not touched"
+    fi
+    return 0
+  fi
+  if [ "$dry" = 1 ]; then
+    echo "own worktree: would run git -C $top worktree add -b $branch $wt $base_ref"
+    dir="$wt${sub:+/$sub}"
+    return 0
+  fi
+  local wt_out
+  if git -C "$top" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+    wt_out="$(git -C "$top" worktree add "$wt" "$branch" 2>&1)"
+  else
+    wt_out="$(git -C "$top" worktree add -b "$branch" "$wt" "$base_ref" 2>&1)"
+  fi || { printf 'own worktree: git worktree add failed: %s\n' "$(printf '%s\n' "$wt_out" | tail -n1)" >&2; return 1; }
+  dir="$wt${sub:+/$sub}"
+  echo "own worktree: $wt (branch $branch from $base_ref); the main checkout $top is not touched"
 }
 
 [ $# -eq 4 ] || { usage >&2; exit 1; }
@@ -3633,7 +3664,7 @@ fi
 [ "$engine" != claude ] || high_tier_ok "$model" "$name" "$prompt" || exit 1
 guard_external_engine || exit 1
 agy_default_ok "$name" "$dir" "$model" "$prompt" || exit 1
-agy_worktree_ok "$name" "$dir" || exit 1
+own_worktree "$name" || exit 1
 
 # A start gets today's dated folder, and its prompt.md is write-once (see lprompt below). A lane name is reused for new work (a client's mail
 # batch starts "<client>-mail" again each time), so a later day without --restart is a new lane: a fresh folder with its own prompt.md and no
@@ -3825,7 +3856,10 @@ if [ "$engine" != claude ]; then
     cmd="cd $(printf %q "$dir") && python3 -I $(printf %q "$SCRIPT_DIR/agy_deny.py") $(printf %q "$dir") $(printf %q "$hand/agy-settings.json") && agy -p \"$prompt_cmd\" --mode accept-edits --sandbox --print-timeout 0 --settings $(printf %q "$hand/agy-settings.json") --add-dir $(printf %q "$hand") $adsf--model $(printf %q "$(agy_model "$model")")"
     cmd+=" >$out_cmd 2>&1"
   else
-    cmd="cd $(printf %q "$dir") && copilot -p \"$prompt_cmd\" --allow-all-tools --log-dir $(printf %q "$hand") --add-dir $(printf %q "$hand") ${adsf%% }"
+    # --add-dir ~/.cache/docker-heavy: the shared docker-heavy.sh lock lives there, so Copilot lanes
+    # take the same lock as Codex/Claude lanes.
+    mkdir -p "$HOME/.cache/docker-heavy"
+    cmd="cd $(printf %q "$dir") && copilot -p \"$prompt_cmd\" --allow-all-tools --log-dir $(printf %q "$hand") --add-dir $(printf %q "$hand") --add-dir $(printf %q "$HOME/.cache/docker-heavy") ${adsf%% }"
     if ! is_claude_model "$model"; then cmd+=" --model $(printf %q "$model")"; fi
     cmd+=" >$out_cmd 2>&1"
   fi
@@ -3923,6 +3957,10 @@ if [ "$engine" != claude ]; then
     cmd="bash -c '${cmd//\'/$sq}'"   # no lane_hide_secrets.sh: the container is the allowlist (its mounts hide every settings file outside the worktree)
   else
     cmd="${hide_prefix}$(printf %q "$SCRIPT_DIR/lane_hide_secrets.sh") $(printf %q "$dir") $(printf %q "$hand") $(printf %q "$lprompt") -- bash -c '${cmd//\'/$sq}'"
+    # Run lane_finish.py outside lane_hide_secrets.sh so it can use the user's git and gh sign-ins
+    # to commit, push and open the pull request when a free-engine lane ends cleanly (issue 131).
+    # Keep lane_wrc and exit with it so the finish step never changes the lane's own exit code.
+    case "$engine" in agy|codex|copilot|opencode) cmd+="; lane_wrc=\$?; python3 -I $(printf %q "$SCRIPT_DIR/lane_finish.py") --engine $engine --dir $(printf %q "$dir") --hand $(printf %q "$hand") --name $(printf %q "$name") --rc \"\$lane_wrc\" >/dev/null 2>&1; exit \"\$lane_wrc\"" ;; esac
   fi
   denv="$(lane_docker_env)"; [ -n "$denv" ] && cmd="export $denv; $cmd"
 elif [ "$headless" = 1 ]; then
