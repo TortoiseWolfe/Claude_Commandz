@@ -14,7 +14,7 @@ NOTES_CALL = GMAIL + 'list_drafts {"query": "subject:\\"MUSE>CC\\""}'
 
 
 DEC15 = ("Your one open step is still Gail's reply: "
-         "[open the draft](https://mail.google.com/mail/u/0/#drafts?compose=r-9000000000000000003)")
+          "run draft_link.sh r-9000000000000000003 and paste the link it prints")
 
 
 class GmailLinkTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class GmailLinkTests(unittest.TestCase):
                 self.assertTrue(up.scan(line, []))
 
     def test_a_link_to_a_sent_message_report_or_an_ordinary_mail_link_is_clear(self):
-        for line in ["Gail's reply went out at 1:25 PM: https://mail.google.com/mail/u/0/#drafts?compose=r-9000000000000000003",
+        for line in ["Gail's reply went out at 1:25 PM: run draft_link.sh r-9000000000000000003 and paste the link it prints",
                      "The thread is at https://mail.google.com/mail/u/0/#inbox/FMfcgzQ"]:
             with self.subTest(line=line):
                 self.assertEqual(up.scan(line, []), [])
