@@ -25,7 +25,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-GMAIL_API="$SCRIPT_DIR/gmail_api.py"
+# gmail_api.py is run with python3: the live copy is not marked executable (17 Dec 2026: a direct call died with "Permission denied" and the script reported "cannot read draft").
+GMAIL_RUN=(python3 "$SCRIPT_DIR/gmail_api.py")
 CLIP_PUT="$SCRIPT_DIR/clip_put.sh"
 
 if [ "$#" -ne 1 ]; then
@@ -37,7 +38,7 @@ DRAFT_ID="$1"
 
 # Read the draft; gmail_api.py draft-raw prints "messageId: ..." and "labels: ..."
 set +e
-RAW_OUT="$("$GMAIL_API" draft-raw "$DRAFT_ID" 2>&1)"
+RAW_OUT="$("${GMAIL_RUN[@]}" draft-raw "$DRAFT_ID" 2>&1)"
 RC=$?
 set -e
 if [ $RC -ne 0 ]; then
@@ -63,7 +64,7 @@ fi
 
 # Read the account
 set +e
-ACCOUNT="$("$GMAIL_API" whoami 2>&1 | head -1)"
+ACCOUNT="$("${GMAIL_RUN[@]}" whoami 2>&1 | head -1)"
 RC=$?
 set -e
 if [ $RC -ne 0 ] || [ -z "$ACCOUNT" ] || [ "${ACCOUNT#*@}" = "$ACCOUNT" ]; then
