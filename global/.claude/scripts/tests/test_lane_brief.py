@@ -466,5 +466,33 @@ class LaneBrief(unittest.TestCase):
         self.assertEqual(light["tail"], None)
 
 
+class FirstLine(unittest.TestCase):
+    """Issue 20: lane_brief.first_line is the one reader of a report.md's opening line; hub_digest.report_first_line is built on it, not a second copy."""
+
+    def put(self, text):
+        p = Path(fresh_dir(self)) / "report.md"
+        p.write_text(text)
+        return p
+
+    def test_as_written_keeps_the_heading_and_falls_past_a_blank_first_line(self):
+        self.assertEqual(lane_brief.first_line(self.put("# Report\n\nDONE all\n")), "# Report")
+        self.assertEqual(lane_brief.first_line(self.put("\n\nDONE all\nmore\n")), "DONE all")
+        self.assertEqual(lane_brief.first_line(self.put("")), "")
+        self.assertEqual(lane_brief.first_line(Path(fresh_dir(self)) / "missing.md"), "")
+
+    def test_say_skips_rules_and_headings_and_uses_a_heading_only_when_alone(self):
+        self.assertEqual(lane_brief.first_line(self.put("# Report\n---\n\n  **Built** the page.\n"), say=True), "**Built** the page.")
+        self.assertEqual(lane_brief.first_line(self.put("## Only a heading\n\n===\n"), say=True), "Only a heading")
+        self.assertEqual(lane_brief.first_line(self.put("\n \n"), say=True), "")
+        self.assertEqual(lane_brief.first_line(Path(fresh_dir(self)) / "missing.md", say=True), "")
+
+    def test_the_digest_reader_is_the_same_reader_with_its_own_cleaning(self):
+        import hub_digest
+        for text in ("# R\n---\nDONE | **x** [a](http://b) done\n", "# Only a heading\n", ""):
+            p = self.put(text)
+            self.assertEqual(hub_digest.report_first_line(p, 60), hub_digest.one_line(lane_brief.first_line(p, say=True), 60))
+        self.assertNotIn("set(s) <=", Path(hub_digest.__file__).read_text(), "hub_digest.py must not carry its own copy of the reading loop")
+
+
 if __name__ == "__main__":
     unittest.main()
