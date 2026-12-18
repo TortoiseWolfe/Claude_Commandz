@@ -157,7 +157,8 @@ class SendCheck(unittest.TestCase):
         self.assertIsNone(dtg.send_check('Your report said "NCC-74656 hub, 1:10 PM Eastern".', NOW))
 
     def test_a_wrong_sign_off_inside_brackets_is_still_refused(self):
-        for text in ("Notes. (NX-01 hub, 10:33 PM Eastern)", "Notes. [NCC-74656 hub, 10:33 PM Eastern].", "Notes.\n(NX-01 hub, 10:33 PM Eastern)"):
+        for text in ("Notes. (NX-01 hub, 10:33 PM Eastern)", "Notes. [NCC-74656 hub, 10:33 PM Eastern].", "Notes.\n(NX-01 hub, 10:33 PM Eastern)",
+                     "Notes. (NX-01 hub, 10:33 PM Eastern))", "Notes. ((NX-01 hub, 10:33 PM Eastern))."):
             with self.subTest(text=text):
                 self.assertIn("10:35 PM Eastern", dtg.send_check(text, NOW))
         self.assertIsNone(dtg.send_check("Notes. (NX-01 hub, 10:35 PM Eastern)", NOW))
