@@ -88,6 +88,10 @@ HOME = Path(os.path.expanduser("~"))
 STATE = HOME / ".claude/state"
 REPOS = HOME / "repos"
 LANE_SH = HOME / ".claude/scripts/lane.sh"
+CONSOLE_PROBE = HOME / ".claude/scripts/console_probe.py"
+CONSOLE_ROUTE_ENV = "AFA_CONSOLE_ROUTE"  # "off" or "0" never routes to the Console; anything else lets the probe decide
+CONSOLE_PROBE_TTL = 300  # reuse one probe answer across a burst of starts (5 minutes)
+_CONSOLE_CACHE = {"at": 0.0, "ok": False}
 def idle_cmd(argv):
     """Start a command at idle priority (nice 19, idle I/O class). model_quality_report.py reads gigabytes of transcripts;
     at normal priority it competed with the heartbeat (30 Nov 2026: 11-minute stall). A missing tool is left off."""
@@ -225,6 +229,8 @@ HIGH_TIER = ("opus", "fable")  # the models a mail lane never runs on (lane.sh r
 ABSORB_HEAD_RE = re.compile(r"^#\s*absorb lane:", re.I | re.M)
 MAIL_PROMPT_RE = re.compile(r"\b(?:draft|redraft|answer|reply|respond|proof-?\s?read|polish)[a-z]*\b[^.?!\n]{0,60}\be-?mails?\b"
                             r"|\be-?mails?\b[^.?!\n]{0,30}\b(?:draft|reply|replies|thread)\b", re.I)
+# lane.sh's own connector test: a prompt naming these stays on the subscription so connectors can load.
+CONSOLE_CONNECTOR_RE = re.compile(r"\b(gmail|calendar|drive)\b|get_thread|create_draft|list_drafts", re.I)
 DOCKER_RE = re.compile(r"docker|compose|container|wsl\.exe|powershell", re.I)
 # 3D fitting, photo matching and site-model work is judgment, never execution (his rule, 19 Oct; lane.sh refuses Sonnet and Haiku on it).
 # A superset of lane.sh's own test ('data/sites/|site-model' in the prompt file), so the dispatcher moves a lane up before lane.sh refuses.
@@ -771,26 +777,50 @@ class LaneHost:
         r = self._run(["tmux", "capture-pane", "-p", "-S", "-60", "-t", "lanes:" + name], 15)
         return r.stdout if r is not None and r.returncode == 0 else None
 
+    def console_ready(self):
+        """True when Console routing is enabled and console_probe.py exits 0 (cached for CONSOLE_PROBE_TTL)."""
+        if os.environ.get(CONSOLE_ROUTE_ENV, "").lower() in ("off", "0"):
+            return False
+        now = time.time()
+        if _CONSOLE_CACHE["at"] > 0 and 0 <= now - _CONSOLE_CACHE["at"] < CONSOLE_PROBE_TTL:
+            return _CONSOLE_CACHE["ok"]
+        r = self._run(["python3", "-I", str(CONSOLE_PROBE)], 45)
+        ok = bool(r is not None and r.returncode == 0)
+        _CONSOLE_CACHE["at"] = now
+        _CONSOLE_CACHE["ok"] = ok
+        return ok
+
     def start_lane(self, name, dirpath, engine, model, prompt_path, ask=None):
         argv = [str(LANE_SH)] + (["--engine", engine] if engine != "claude" else [])
+        connectors_on = bool(getattr(self, "force_connectors_on", False))
         if getattr(self, "force_connectors_off", False):
             argv.append("--no-connectors")
-        elif getattr(self, "force_connectors_on", False):
+        elif connectors_on:
             argv.append("--connectors")  # an email ask: lane.sh would also see "Gmail" in the prompt, but never leave it to a word match
-        if engine == "claude" and model in SITE_MODELS and SITE_RE.search(_read_text(prompt_path)):
-            argv += ["--effort", "high"]  # site-model work always runs at effort high, whatever lane.sh's default is
         if engine == "claude":
+            text = _read_text(prompt_path)
+            if model in SITE_MODELS and SITE_RE.search(text):
+                argv += ["--effort", "high"]  # site-model work always runs at effort high, whatever lane.sh's default is
             # lane.sh sends his own-repo code lanes to agy unless a reason is given; the router already chose Claude (agy out of usage, or
             # Docker / wsl.exe work agy cannot do), so say why. lane.sh logs it only when it mattered (an own repo); a client repo ignores it.
-            needs_docker = bool(DOCKER_RE.search(_read_text(prompt_path))) or any((Path(dirpath) / f).exists() for f in COMPOSE_FILES)
+            needs_docker = bool(DOCKER_RE.search(text)) or any((Path(dirpath) / f).exists() for f in COMPOSE_FILES)
             argv += ["--claude-because", "needs Docker or wsl.exe" if needs_docker
                      else "agy out of usage or a task only Claude can do (dispatcher routing)"]
-        if engine == "claude" and model in HIGH_TIER:
-            # lane.sh refuses opus and fable without a reason that it writes to the index (so a recycle and lane_watch can read it; 22 Oct).
-            # Site-model work and mail need none (a mail lane is held to sonnet), so the reason is only for the judgment work the router chose.
-            text = _read_text(prompt_path)
-            if not SITE_RE.search(text) and not mail_lane(name, text, bool(getattr(self, "force_connectors_on", False))):
-                argv += ["--allow-high-tier", "client-repo judgment (dispatcher routing)"]
+            if model in HIGH_TIER:
+                # lane.sh refuses opus and fable without a reason that it writes to the index (so a recycle and lane_watch can read it; 22 Oct).
+                # Site-model work and mail need none (a mail lane is held to sonnet), so the reason is only for the judgment work the router chose.
+                if not SITE_RE.search(text) and not mail_lane(name, text, connectors_on):
+                    argv += ["--allow-high-tier", "client-repo judgment (dispatcher routing)"]
+            # Headless, no-connector Claude lanes run on the Console key when the probe succeeds; check console_ready() last so mail lanes skip probing.
+            console_route = (
+                not connectors_on
+                and not str(name or "").endswith("-mail")
+                and not mail_lane(name, text, False)
+                and not CONSOLE_CONNECTOR_RE.search(text)
+                and self.console_ready()
+            )
+            if console_route:
+                argv += ["--console", "--headless"]
         argv += (["--ask", ask] if ask else []) + [name, str(dirpath), model, str(prompt_path)]
         # AFA_LANE_UNATTENDED: nobody is at this lane's window, so its Blast Radius guard must never wait for an answer (see lane.sh)
         r = self._run(argv, 180, cwd=str(dirpath), env=dict(os.environ, AFA_LANE_UNATTENDED="1"))
