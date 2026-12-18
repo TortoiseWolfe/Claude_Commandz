@@ -946,14 +946,80 @@ def issue_tickets(source, issues, now_ts, rules, deadline_rows=None, lanes=None,
     return out
 
 
-def card_tickets(source, cards, now_ts, rules, deck=None):
-    """Deck cards that no lane is working and that are not completed. A card in a Waiting stack waits on a person. Number, title, board and link only: never a description."""
+# People and machines that can act on a card by themselves: an inbox line that waits on one of them is not a wait for someone outside the fleet.
+ACTORS = {"hub", "claude", "nx-01", "tower"}
+CARD_WAITS_FILE = "card-waits.json"
+
+
+def card_waits_on(cards, inbox_text, hd=None):
+    """Sets card["waits_on"] = {"who", "day"} on each Deck card an open inbox line says waits on someone outside the fleet (the newest such line),
+    else removes it. hd.inbox_card_lines does the reading; a line that waits on nobody, or on the hub, Claude, NX-01 or the tower, is no wait."""
+    hd = hd or _hd()
+    try:
+        lines = hd.inbox_card_lines(inbox_text)
+    except Exception:
+        lines = {}
+    for c in cards or []:
+        found = [(day, who) for day, who, _gm, _line in lines.get(c.get("id"), []) if who and who not in ACTORS]
+        if found:
+            day, who = max(found)
+            c["waits_on"] = {"who": who, "day": day}
+        else:
+            c.pop("waits_on", None)
+    return cards
+
+
+def card_wait_marks(cards, snap_path):
+    """-> {(board, id): who} for each Deck card that waits on someone (card["waits_on"], see card_waits_on), and writes the snapshot (snap_path, JSON)
+    that tells when the wait ends. A card waits while an open inbox line names someone it waits on AND the Deck card has not changed since this
+    wait was first seen: a repeat lane wake on a card nobody has answered only asks the same question again (17 Dec 2026). A card's change lifts
+    the wait (the old snapshot stays, so it does not come back); a newer inbox line or a different person starts a fresh wait; a closed inbox line
+    removes the entry. The Deck gives the change as a day (YYYY-MM-DD), so a change on the day the wait began does not lift it until the next day."""
+    try:
+        snap = json.loads(Path(snap_path).read_text(encoding="utf-8")) if snap_path else {}
+        if not isinstance(snap, dict):
+            snap = {}
+    except (OSError, ValueError):
+        snap = {}
+    marks, fresh = {}, {}
+    for c in cards or []:
+        board, cid = c.get("board"), c.get("id")
+        w = c.get("waits_on")
+        if not isinstance(w, dict) or not w.get("who"):
+            continue
+        day, who = str(w.get("day") or ""), str(w["who"])
+        key = "%s/%s" % (board, cid)
+        changed = str(c.get("changed") or "")
+        old = snap.get(key) if isinstance(snap.get(key), dict) else None
+        if old and old.get("who") == who and str(old.get("line_day") or "") >= day:
+            entry = old
+        else:
+            entry = {"changed": changed, "who": who, "line_day": day}
+        fresh[key] = entry
+        if str(entry.get("changed") or "") == changed:
+            marks[(board, cid)] = who        # a card that moved keeps its old snapshot, so the wait stays lifted until a newer line or another person
+    if snap_path and fresh != snap:
+        try:
+            Path(snap_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(snap_path).write_text(json.dumps(fresh, sort_keys=True), encoding="utf-8")
+        except OSError:
+            pass
+    return marks
+
+
+def card_tickets(source, cards, now_ts, rules, deck=None, waits=None):
+    """Deck cards that no lane is working and that are not completed. A card in a Waiting stack waits on a person. Number, title, board and link only: never a description.
+    waits: {(board, id): who} from card_wait_marks(): a card whose open inbox line names someone it waits on, and whose Deck card has not changed since that wait was first seen."""
     deck = deck_template() if deck is None else deck
+    waits = waits or {}
     out = []
     for c in cards:
         if c.get("lanes") or "complet" in str(c.get("stack", "")).lower():
             continue
         waiting = "someone else (Waiting stack)" if c.get("waiting_stack") else ""
+        who = waits.get((c.get("board"), c.get("id")))
+        if who and not waiting:
+            waiting = "%s (open inbox line)" % who
         url = deck_url(deck, c.get("board"), c.get("id"))
         out.append(_ticket("%s-%s-%s" % (source["key"], c.get("board"), c.get("id")), source["key"], "card %s" % c.get("id"),
                            c.get("title", ""), url, bool(source.get("client")), [], c.get("due", ""),
@@ -1083,9 +1149,18 @@ def start_list(intake_block, machine=None):
                           intake_block.get("working", 0))
 
 
+def ready_set(intake_block, fills, machine=None):
+    """Every ready job line whose flag fills slots, sorted: the set, whatever the free slots cut. [] when the block holds no tickets."""
+    away = other_machine_sources(intake_block, machine)
+    tickets = [t for t in intake_block.get("tickets", []) if isinstance(t, dict) and t.get("ready") and t.get("flag") in fills
+               and t.get("source") not in away]
+    return sorted(_job_line(t) for t in tickets)
+
+
 def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_age_min=30, machine=None):
     """The one "filler: ..." line for the hub when a free lane slot has a ready P0 to P2 job with no lane on it; None when there is nothing new to say.
-    The jobs are start_list(), cut to the flags the rules say fill slots. The same list is named once; a changed list is named at most every gap_min minutes.
+    The jobs are start_list(), cut to the flags the rules say fill slots. The same set of ready jobs is named once (the key is the whole ready set, not the slot-cut list, so a card that a person is
+    answering no longer re-wakes the hub each time the cut shifts); a changed set is named at most every gap_min minutes.
     An empty list keeps the time of the last line, so a list that flickers empty and back does not print again inside the gap."""
     state_path = Path(state_path)
     if not isinstance(intake_block, dict):
@@ -1094,6 +1169,7 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         return None                      # a stale board says nothing about free slots now; keep the state
     fills = [f for f in intake_block.get("fills") or FILLS_DEFAULT if isinstance(f, str)]
     jobs = [line for line in start_list(intake_block, machine) if line.split(" ", 1)[0] in fills]
+    every = ready_set(intake_block, fills, machine) or jobs
     # Read, decide and write under one lock, so two polls at the same moment cannot both print (16 Dec 2026: the same line came twice in 4 minutes).
     lock = None
     try:
@@ -1123,7 +1199,7 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
             except OSError:
                 pass
             return None
-        key = "\n".join(jobs)
+        key = "\n".join(every)          # the set of ready jobs, not the list cut to the free slots: a job that moves in or out of the cut is no news
         if prev.get("key") == key or now_ts - float(prev.get("at") or 0) < gap_min * 60:
             return None
         try:
@@ -1153,9 +1229,9 @@ def _deck_left_out_why(cards):
     return ", ".join(bits) or "cards no lane can take"
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None):
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None, card_waits=None):
     """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
-    hist: the cache's snapshot dict. -> the model's intake block."""
+    hist: the cache's snapshot dict; card_waits: {(board, id): who} from card_wait_marks(). -> the model's intake block."""
     flows = flows or {}
     today = today or {}
     sources, tickets = [], []
@@ -1173,7 +1249,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
                             "url": "https://github.com/%s/issues" % repo if repo else "",
                             "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, flow_words(flows.get(key)), "Click to open the issue list on GitHub"])})
         elif kind == "deck":
-            mine = card_tickets(src, cards or [], now_ts, rules, deck)
+            mine = card_tickets(src, cards or [], now_ts, rules, deck, waits=card_waits)
             reads = [c["read_at"] for c in cards or [] if isinstance(c.get("read_at"), (int, float))]
             boards = {}
             for c in cards or []:
@@ -1224,7 +1300,7 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
 
 
-def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False):
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None):
     rules = rules or load_rules(problems=problems)
     issue_lists, flows, today = {}, {}, {}
     for src in rules.get("sources", []):
@@ -1249,7 +1325,8 @@ def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, dead
             problems.append("Out read failed: the Deck Activity feed is unavailable, so Deck cards completed shows no reading")
     if owner and not out_in["gh"]:
         problems.append("Out read failed: %s finished work unavailable" % owner)
-    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in,
+    card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
                         hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
 
 

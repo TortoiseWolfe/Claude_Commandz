@@ -1197,6 +1197,12 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
             names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
     for card in cards:
         card["lanes"] = sorted(set(names_by_card.get(card["id"], [])))
+    # After the cache, so a new or closed inbox line shows on the next build. The intake turns it into a wait (lane_board_intake.card_wait_marks).
+    try:
+        inbox_text = Path(hd.default_inbox()).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        inbox_text = ""
+    intake.card_waits_on(cards, inbox_text, hd)
     return cards, list(dict.fromkeys(card_problems))
 
 
@@ -1446,7 +1452,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
-                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
+                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
+                                           waits_path=target / intake.CARD_WAITS_FILE)
         old_model = _load_json(model_path, {})
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         history = record_history(target / "history.tsv", counts, now_ts)
