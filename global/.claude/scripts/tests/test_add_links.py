@@ -11,7 +11,9 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "add_links.py"
 sys.path.insert(0, str(SCRIPT.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import add_links  # noqa: E402
+import tmpdirs  # noqa: E402
 
 URL_A = "https://example.org/first"
 URL_B = "https://example.org/second"
@@ -57,6 +59,12 @@ def box_for_line(index):
     y_pdf = 700 - 100 * index
     top = H - (y_pdf + 16)
     return [72, top, 330, top + 20]
+
+
+@pytest.fixture
+def tmp_path():
+    """A folder removed at exit, made by the suite's own helper: pytest's tmp_path leaves a pytest-of-user folder, which the leak check fails."""
+    return Path(tmpdirs.fresh_dir())
 
 
 @pytest.fixture
