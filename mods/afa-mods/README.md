@@ -34,8 +34,11 @@ commit and the pushed branch exist here, and every commit the push drops is stil
 (that branch is as fresh as the last fetch). A plain `--force`, `-f`, `+refspec`, a lease with no commit, a foreign remote, a delete,
 `--mirror` and `--all` stay held. The dropped-commit check reads at most 200 commits.
 If the guard itself fails (an exception, or the Run it? dialog breaking) the command is held, the refusal names the cause,
-and a `guard failed` line with the same cause is appended to that log. An unpinned or unreadable deploy script is an
-ordinary hold, never a failure.
+and a `guard failed` line with the same cause is appended to that log. The cause is the failure's kind and message
+(`throw: <text>`) read from `next.error`, where the engine records it: the engine does not pass the Error to the catch-all as a
+4th argument (checked in `claude plugin test`, 17 Dec 2026; the plugin docs promise only `next.error.kind`). If the engine gives
+no message, the cause is just the kind; if it gives neither, the refusal and the log say "cause not given". An unpinned or
+unreadable deploy script is an ordinary hold, never a failure.
 A read-only search is never a production deploy for the words it looks for: `find` without `-exec`, `-ok`, `-delete` or `-fprint`, `git` with a read-only subcommand (`log`, `grep`, `show`, `diff`, a listing `branch`), `gh search`, a `gh` list or view, and a plain `gh api` GET are judged as what they are, so `gh search code redeploy prod` passes. A deploy script run in the same line, in a pipe or in `$(...)` is still held.
 Regenerable caches and paths strictly inside `/tmp`, `$TMPDIR`, or an individual lane's scratch
 area are allowed without a prompt and logged as `allowed (own scratch)`.
@@ -175,3 +178,13 @@ claude plugin uninstall afa-mods   # remove it
 claude plugin validate mods/afa-mods
 claude plugin test mods/afa-mods
 ```
+
+The same tests in a container (Docker first), with the same pass count as the host run:
+
+```
+mods/afa-mods/scripts/test-in-docker.sh
+```
+
+The tests need the `claude-code/testing` module, which only exists inside the Claude Code program, so the container borrows the
+host's `claude` program (mounted read-only, no sign-in needed) on a copy of this folder. A runner with no Claude Code program
+installed cannot run them, so CI still lists them in `.github/ci_not_run.tsv`.
