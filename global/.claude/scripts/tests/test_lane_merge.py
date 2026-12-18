@@ -477,6 +477,31 @@ class LogSkips(Base):
         sc = scenario(pr=pr_json(jobs), logs={"103": self.ROLLUP_LOG, "101": PYTEST_OK, "201": PYTEST_OK})
         self.refused(self.go(sc), "job 'pytest' is green but its log shows no test summary")
 
+    # Issue 450: roll-up with three parts where one is a matrix (pytest suite, pytest hooks, pytest leak 0-3)
+    THREE_PART_ROLLUP_LOG = "2026-12-09T10:00:01.1234567Z pytest suite: success; pytest hooks: success; pytest leak: success\n"
+
+    def three_part_matrix_pr(self, legs=("0", "1", "2", "3"), quiet=(), skip_leg=None):
+        """Roll-up with three parts: suite, hooks, and leak (matrix)."""
+        jobs = [job("pytest", 103), job("pytest suite", 101), job("pytest hooks", 102)]
+        logs = {"103": self.THREE_PART_ROLLUP_LOG, "101": PYTEST_OK, "102": PYTEST_OK}
+        for i, leg in enumerate(legs):
+            jobs.append(job("pytest leak %s" % leg, 200 + i))
+            if skip_leg == leg:
+                logs[str(200 + i)] = "=== 5 passed, 1 skipped in 1.0s ===\n"
+            else:
+                logs[str(200 + i)] = "all done\n" if leg in quiet else PYTEST_OK
+        return scenario(pr=pr_json(jobs), logs=logs)
+
+    def test_three_part_roll_up_with_matrix_legs_all_clean_is_accepted(self):
+        r = self.go(self.three_part_matrix_pr(), "--check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_three_part_roll_up_with_matrix_leg_skipped_is_refused(self):
+        self.refused(self.go(self.three_part_matrix_pr(skip_leg="2")), "skipped")
+
+    def test_three_part_roll_up_with_matrix_leg_no_summary_is_refused(self):
+        self.refused(self.go(self.three_part_matrix_pr(quiet=("1",))), "job 'pytest' is green but its log shows no test summary")
+
     # The gate's real log (issue 103): the shell source, then the `env:` block, then the line it prints. The env lines look like roll-up lines.
     @staticmethod
     def real_gate_log(suite="success", leak="success", printed=None):
