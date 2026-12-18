@@ -39,7 +39,8 @@ elif a[:2] == ["issue", "view"]:
 elif a[:2] == ["issue", "create"]:
     n = len(d["issues"]) + 1
     d["issues"].append({"number": n, "title": opt("--title"), "body": opt("--body"), "url": f"https://github.com/o/r/issues/{n}",
-                        "state": "open", "comments": [], "labels": [a[k + 1] for k, x in enumerate(a) if x == "--label"]})
+                        "state": "open", "comments": [], "labels": [a[k + 1] for k, x in enumerate(a) if x == "--label"],
+                        "author": {"login": "bot"}})
     save(); print(d["issues"][-1]["url"])
 elif a[:2] == ["issue", "comment"]:
     i = next(i for i in d["issues"] if i["number"] == int(a[2])); i["comments"].append(opt("--body")); save()
@@ -47,6 +48,8 @@ elif a[:2] == ["issue", "comment"]:
 elif a[:2] == ["issue", "edit"]:
     i = next(i for i in d["issues"] if i["number"] == int(a[2]))
     i["title"] = opt("--title"); i["body"] = opt("--body"); save()
+elif a[:2] == ["api", "user"]:
+    print(json.dumps({"login": "bot"}))
 elif a[:2] == ["label", "list"]:
     print(json.dumps([{"name": n} for n in d["labels"]]))
 elif a[:2] == ["label", "create"]:
@@ -397,6 +400,19 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(len(issues), 1)
         self.assertEqual(len(issues[0]["comments"]), 1)
         self.assertIn("user2@client-site.example: 120 failed attempts", issues[0]["comments"][0])
+
+    def test_weekly_logins_marker_in_someone_elses_issue_is_not_trusted(self):
+        # a stranger's issue that carries the marker line must not get account names; the script opens its own ticket
+        issues = [{"number": 7, "title": "hello", "body": "hi\n<!-- wf-logins -->", "url": "https://github.com/o/r/issues/7", "state": "open",
+                   "comments": [], "labels": [], "author": {"login": "stranger"}}]
+        self.write_state(issues=issues, labels=["bug"])
+        self.use_html("wordfence-weekly-2026-12-14.html")
+        code, out, _ = self.run_it(ID2)
+        self.assertEqual(code, 0, out)
+        state = self.gh_state()
+        self.assertEqual(state["issues"][0]["comments"], [])
+        self.assertEqual(len(state["issues"]), 2)
+        self.assertEqual(state["issues"][1]["author"], {"login": "bot"})
 
     def test_weekly_logins_below_the_threshold_open_nothing(self):
         self.use_html("wordfence-weekly-2026-12-14.html", lambda s: s.replace(">120<", ">49<"))

@@ -348,7 +348,7 @@ def gh_json(args):
 
 
 def open_issues(repo):
-    return gh_json(["issue", "list", "-R", repo, "--state", "open", "--limit", "1000", "--json", "number,title,body,url"]) or []
+    return gh_json(["issue", "list", "-R", repo, "--state", "open", "--limit", "1000", "--json", "number,title,body,url,author"]) or []
 
 
 def has_msg(repo, issue, msg_id):
@@ -465,7 +465,9 @@ def handle_weekly(repo, w, msg_id, issues, dry):
         out.append(f"failed logins: no existing account at {LOGIN_THRESHOLD} or more attempts")
         return out
     listing = "\n".join(f"- {n}: {c} failed attempts" for n, c in heavy)
-    ticket = next((i for i in issues if LOGINS_RE.search(i.get("body") or "")), None)
+    # Only a ticket this script's own GitHub account wrote counts: a marker line in someone else's issue must not draw account names into it.
+    me = (gh_json(["api", "user"]) or {}).get("login") or "" if any(LOGINS_RE.search(i.get("body") or "") for i in issues) else ""
+    ticket = next((i for i in issues if LOGINS_RE.search(i.get("body") or "") and me and (i.get("author") or {}).get("login") == me), None)
     if ticket:
         if marker.search(thread_text(repo, ticket)):
             out.append(f"failed logins: skipped (already recorded) {ticket['url']}")
