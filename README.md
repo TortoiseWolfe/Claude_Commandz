@@ -286,6 +286,10 @@ Claude lanes start lean, because a lane re-reads everything it starts with on ev
 
 3D fitting, photo matching and site-model work runs only on `fable` or `opus` (each at effort high). When a Claude lane's prompt file contains `data/sites/` or `site-model`, lane.sh refuses `sonnet`, `haiku` or any other model on start, `--console`, `--headless` and `--resume`, and names the rule in `~/repos/hub/lane-rules.md`. `--allow-low-tier` overrides it. Jonathan's rule of 19 Oct 2026: a cheap model on work it can't do is no saving.
 
+### Finishing a free-engine lane (lane_finish.py)
+
+When a non-container `agy`, `codex`, `copilot` or `opencode` lane exits 0 in a linked worktree under `~/repos/.worktrees/` with `DONE` on line 1 of `report.md` and a `TortoiseWolfe` GitHub origin, `lane.sh` runs `global/.claude/scripts/lane_finish.py` outside `lane_hide_secrets.sh` while keeping the lane's own exit code. Without starting a model, it refuses unsafe paths or files (`.env*`, keys, `.claude/`, >400 files, >5 MB, `gitleaks`), runs any `checks` in `.claude/director.json`, commits, pushes, opens (or finds) the pull request with a scrubbed report body, and appends `PR: <url>` to `report.md`; refused or failed steps prepend `FAILED lane_finish: ...` so `lane_watch.sh` wakes the hub, and every outcome logs to `finish.log`. Tests: `python3 -m pytest global/.claude/scripts/tests/test_lane_finish.py` and `bash global/.claude/scripts/tests/test_lane_finish_hook.sh`.
+
 ### Lanes never see settings files (issue 332)
 
 Every lane that is not Claude (codex, copilot, agy, opencode, local) starts behind `global/.claude/scripts/lane_hide_secrets.sh`, which `lane.sh` puts in front of the engine's command. It does four things, in order:
