@@ -596,6 +596,9 @@ is the thing most likely to be wrong:
   prompt template (scene still, dive, connector) with fill-in slots.
 - `references/pipeline.md` — copy-paste batch scripts for the whole run (generate →
   extract frames → connectors → encode → mobile encode), bash-3.2-safe.
+- `references/pipeline-free.md` — research document: free/local video generation
+  alternatives (LTX-Video, FramePack, Wan 2.2, cloud free tiers) for when Higgsfield
+  credits are not available. Not implemented; see file for status and open decisions.
 - `references/scrub-engine.js` — the portable, config-driven scrub engine (builds DOM +
   injects CSS; blob-seek, lazy load, seam crossfade, copy, route rail, reduced-motion, and
   phone hardening: mobile encodes, seek-coalescing, iOS priming, safe-area, no-jump resize).
