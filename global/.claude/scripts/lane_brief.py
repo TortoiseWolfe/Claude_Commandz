@@ -435,12 +435,26 @@ def line1_reading(report_text):
     return state, "blocker", ""
 
 
-def first_line(path):
+def first_line(path, say=False):
+    """The one reader of a lane report.md's opening line. say=False: line 1 as written (a blank line 1 falls to the next non-blank line); the lane board
+    and the lane brief read the status word from it. say=True: the first line that says something (blank lines, rules like '---' and heading
+    marks are skipped; a heading is the answer only when nothing else is there, without its '#'); hub_digest.py and the session-prime facts show that."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except OSError:
         return ""
+    if say:
+        fallback = ""
+        for ln in lines:
+            s = ln.strip()
+            if not s or set(s) <= set("-=* _"):
+                continue
+            if s.startswith("#"):
+                fallback = fallback or s.lstrip("# ").strip()
+                continue
+            return s
+        return fallback
     for ln in lines[:1] + [x for x in lines[1:] if x.strip()][:1]:
         if ln.strip():
             return ln.strip()
