@@ -4009,6 +4009,55 @@ class Issue351ViewerPipelineAndProse(Base):
         self.allowed(v + " | tail -c 100")
 
 
+class LanePromptThenLaneStart(Base):
+    """Hub case, 18 Dec 2026: a prose heredoc that writes a lane's prompt.md, then `lane.sh --engine opencode NAME` that starts the lane, was refused as "would print a
+    credential-bearing file (.claude/settings.json)" though the command reads no settings file: the prompt only NAMED it, next to the viewer's name. The cause was
+    _without_data_heredoc_bodies: a stored note is left out of rule B only while every other line is a plain store or an inert command, and a lane start was neither,
+    so the note was read line by line as commands. The installed lane.sh, started the plain way, prints nothing and hands the note to another session as its prompt
+    (as `lane.sh --send` does), so it may stand beside the stored note. A real read, a start of anything else and a note that could be the program stay refused."""
+    SET = "~/.claude/settings.json"
+    DIR = "~/.claude/state/lanes/2026-12-18-cc-31-jobmail"
+    LANE = "~/.claude/scripts/lane.sh"
+    PROSE = "Read the job mail and report. Never read " + SET + ". Use redact_view.py for any config file."
+
+    def note(self, prose=None, path=None):
+        return "cat > " + (path or self.DIR + "/prompt.md") + " <<'EOF'\n" + (prose or self.PROSE) + "\nEOF\n"
+
+    def test_the_prompt_note_then_the_lane_start_is_allowed(self):
+        self.allowed(self.note() + self.LANE + " --engine opencode cc-31-jobmail")
+        self.allowed("mkdir -p " + self.DIR + "\n" + self.note() + self.LANE + " --engine opencode cc-31-jobmail")
+        self.allowed(self.note() + self.LANE + " --dry-run --engine opencode cc-31-jobmail")
+        self.allowed(self.note() + self.LANE + " --engine opencode cc-31-jobmail " + self.DIR + "/prompt.md")
+        self.allowed(self.note(path=self.DIR + "/prompt.txt") + self.LANE + " cc-31-jobmail")
+        # the note alone was allowed before; it still is
+        self.allowed(self.note().rstrip("\n"))
+
+    def test_a_real_read_beside_the_note_or_the_start_is_still_refused(self):
+        self.blocked("cat " + self.SET, "B")
+        self.blocked(self.note() + "cat " + self.SET, "B")
+        self.blocked(self.note() + self.LANE + " --engine opencode cc-31-jobmail\ncat " + self.SET, "B")
+        self.blocked("cat " + self.SET + " <<'EOF'\nx\nEOF\n" + self.LANE + " --engine opencode cc-31-jobmail", "B")
+
+    def test_only_the_installed_lane_sh_started_the_plain_way_counts(self):
+        for start in ("~/other/lane.sh --engine opencode cc-31-jobmail",               # not the installed file
+                      self.LANE + " --engine opencode cc-31-jobmail; cat " + self.SET,
+                      self.LANE + " --engine nope cc-31-jobmail",                      # an engine outside the list
+                      self.LANE + " --add-dir /x cc-31-jobmail",                       # an option outside the list
+                      self.LANE + " --engine opencode $NAME",
+                      self.LANE + " --engine opencode 'cc-31-jobmail'",
+                      self.LANE + " --engine opencode cc-31-jobmail > /tmp/x",
+                      self.LANE + " --engine opencode a b c d e",
+                      "bash " + self.DIR + "/prompt.md",
+                      "HOME=/x " + self.LANE + " --engine opencode cc-31-jobmail"):
+            self.blocked(self.note() + start, "B")
+
+    def test_the_note_cannot_be_the_program_the_start_runs(self):
+        for path in ("~/.claude/scripts/lane.sh", "~/.claude/scripts/lane2.sh", "x", "~/.claude/hooks/secret-guard.py"):
+            self.blocked(self.note(prose="cat " + self.SET + " # " + self.SET, path=path) + self.LANE + " --engine opencode cc-31-jobmail", "B")
+        # an unquoted heredoc is expanded by the shell, so it is not a note
+        self.blocked("cat > " + self.DIR + "/prompt.md <<EOF\nview " + self.SET + " more\nEOF\n" + self.LANE + " --engine opencode cc-31-jobmail", "B")
+
+
 class HubItemC14Dec(Base):
     """Hub item C, 14 Dec 2026: two refusals of plain work. (1) A note appended with `cat >> hub-pending.md <<'EOF'` whose prose named the user settings file and held a
     word that is also a reader's name (view, more, sort) was refused as a print of that file: the body was read line by line as commands. (2) `redact_view.py FILE 2>&1 |

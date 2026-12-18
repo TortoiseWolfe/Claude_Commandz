@@ -706,7 +706,14 @@ def _is_lane_send(words, seg, whole=""):
     not the hook's, so neither is trusted; the command word must be written as ~/... or /... with no quote or backslash in it (bash does not expand a quoted ~)
     (security review of PR 321). A ~/ command word is trusted only when nothing in the full command (whole) could change HOME first (_home_may_change); a /... one
     does not depend on HOME."""
-    if len(words) < 3 or words[1] != "--send" or os.path.basename(words[0]) != "lane.sh":
+    if len(words) < 3 or words[1] != "--send":
+        return False
+    return _is_installed_lane_sh(words, seg, whole)
+
+
+def _is_installed_lane_sh(words, seg, whole=""):
+    """True when the command word of seg is the installed lane.sh (see _is_lane_send for why each condition)."""
+    if not words or os.path.basename(words[0]) != "lane.sh":
         return False
     if words[0].startswith("~") and _home_may_change(whole or seg):
         return False
@@ -717,6 +724,37 @@ def _is_lane_send(words, seg, whole=""):
         return os.path.realpath(os.path.expanduser(words[0])) == os.path.realpath(os.path.expanduser(LANE_SH))
     except (OSError, ValueError):
         return False
+
+
+# lane.sh options that start a lane and take no path: a closed list, so a start with an option that widens what the lane may read or write is not covered
+_LANE_START_FLAGS = {"--dry-run", "--connectors", "--no-connectors", "--console", "--headless", "--interactive"}
+_LANE_START_VALUE_FLAGS = {"--engine": {"claude", "codex", "copilot", "agy", "opencode", "local", "cc-local"}}
+_LANE_START_WORD = re.compile(r"[A-Za-z0-9~/][\w.@:=~/-]*")
+
+
+def _is_lane_start(words, seg, whole=""):
+    """True when words (split from seg) start a lane with the installed lane.sh: lane.sh [--engine NAME | --dry-run | ...] LANE [DIR MODEL PROMPT_FILE].
+    Like --send it hands a prompt to another session (that session's own guard reads whatever it then runs), so it never prints a file the prompt names
+    (hub case of 18 Dec 2026: a prose heredoc writing a lane's prompt.md, then lane.sh --engine opencode NAME, was refused for the settings file the prompt
+    mentioned). The command word is trusted exactly as _is_lane_send trusts it; the options are a closed list; every other word is one plain word with no
+    $, quote, backtick, redirect or glob, and at most four of them follow the options."""
+    if len(words) < 2 or not _is_installed_lane_sh(words, seg, whole):
+        return False
+    rest, i = [], 1
+    while i < len(words):
+        w = words[i]
+        if w in _LANE_START_FLAGS:
+            i += 1
+        elif w in _LANE_START_VALUE_FLAGS:
+            if i + 1 >= len(words) or words[i + 1] not in _LANE_START_VALUE_FLAGS[w]:
+                return False
+            i += 2
+        elif w.startswith("-"):
+            return False
+        else:
+            rest = words[i:]
+            break
+    return 1 <= len(rest) <= 4 and all(_LANE_START_WORD.fullmatch(w) for w in rest) and not re.search(r"[<>$`\\\"'*?\[\]{}()|&;]", seg)
 
 
 def gmail_segment_ok(seg, whole=""):
@@ -2573,9 +2611,11 @@ def _note_company_is_inert(whole, notes, opaque):
         # (lane.sh --send NAME "text" only types the text into another session's window: it opens no file the text names; hub case FA2c, 29 Nov 2026. The quoted text has no $, backtick
         # or backslash here (the check above would have refused the segment), so it is data; the other session's own guard reads whatever it then runs)
         sends_text = _is_lane_send(words, text, whole) and not re.search(r"[<>]", re.sub(r"\"[^\"]*\"|'[^']*'", "", text))
-        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text:
+        # (lane.sh LANE ... starts a lane that takes the note as its prompt: another session reads it, under its own guard, and nothing here prints it; hub case of 18 Dec 2026)
+        starts_lane = _is_lane_start(words, text, whole)
+        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text and not starts_lane:
             return False
-        if NOTE_FILE_WRITE.match(text) or sends_text or words in (["python3", "-"], ["python", "-"]):
+        if NOTE_FILE_WRITE.match(text) or sends_text or starts_lane or words in (["python3", "-"], ["python", "-"]):
             continue
         if not words or words[0] not in NOTE_INERT_WORDS:
             return False
@@ -7899,9 +7939,10 @@ def _without_data_heredoc_bodies(cmd):
         # shell; and gh is limited to the issue forms that only post text (gh alias, gh api and gh extension can run things, gh pr create can run a git hook).
         quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")(?=[ \t]|$)"
         feeder = r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))(?:[ \t]+(?:>>?[ \t]*)?[\w./~=:,@%+\-]+)*[ \t]*"
-        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
+        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd|mkdir)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
         lines = cmd.split("\n")
         kept = []
+        feeds, starts_lane = [], False
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -7910,6 +7951,7 @@ def _without_data_heredoc_bodies(cmd):
                 rest = re.sub(quoted, " ", line)
                 if not decls or "<<" in rest or not re.fullmatch(feeder, rest):
                     return cmd
+                feeds.append(rest)
                 kept.append(line)
                 for dash, t1, t2 in decls:
                     tag = t1 or t2
@@ -7921,9 +7963,23 @@ def _without_data_heredoc_bodies(cmd):
                 i += 1
                 continue
             if line.strip() and not re.fullmatch(inert, line):
-                return cmd
+                # Hub case, 18 Dec 2026: a prose note, then `lane.sh --engine opencode NAME` that starts the lane on it. The start hands the note to another session as its
+                # prompt (that session's own guard reads whatever it runs) and prints nothing, like `lane.sh --send`, so it may stand beside a stored note: only the installed
+                # lane.sh, started the plain way (_is_lane_start), and only while every file a feeder here writes is a prose file, so no note can be the lane.sh it starts
+                try:
+                    is_start = _is_lane_start(shlex.split(line, posix=True), line, "\n".join(kept + [line]))  # (the lines outside every body: a body line is prose, not a command that sets HOME)
+                except ValueError:
+                    is_start = False
+                if not is_start:
+                    return cmd
+                starts_lane = True
             kept.append(line)
             i += 1
+        if starts_lane:
+            for f in feeds:
+                for w in f.split()[1:]:
+                    if w not in (">", ">>") and not w.lower().endswith(NOTE_FILE_EXT):
+                        return cmd
         return "\n".join(kept)
     except Exception:
         return cmd
