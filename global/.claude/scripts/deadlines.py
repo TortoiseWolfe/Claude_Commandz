@@ -4,6 +4,13 @@
   deadlines.py [--file F] add <id> "<due ISO or ->" "<name>" <kind> <owner> "<next step>" "<source>" [--check-by YYYY-MM-DD] [--force]
   deadlines.py [--file F] set <id> state|owner|due|next_step|check_by "<value>"
   deadlines.py [--file F] list [--all]
+  deadlines.py [--file F] board [--repo OWNER/REPO] [--print]
+
+board renders every open contest, grant, hackathon, campaign and application row into the body of one pinned issue ("Deadlines: contests, grants, applications"
+on TortoiseWolfe/workspace; created once, found by title after that): name, closes, prep-by (closes minus 14 days), owner, state of prep, and the steps only Jonathan can take
+with the day each became ready. A row's prep is READY when its next step carries the marker [READY] (any case); inside 14 days without it the row is LATE PREP, in the digest and on the
+board. The day a step of his became ready is kept in ~/.claude/state/deadline-his-steps.tsv (the first day board saw that step on that row). Running board twice with no change leaves the
+issue alone (the body is compared first). add and set run it last; a failed GitHub call there prints a warning and never fails them. --print shows the body and makes no network call.
 
 A step is Jonathan's own when the owner is Jonathan, or when the row's next step carries the marker [Jonathan] (any case, spaces inside the brackets allowed): "Lane films; [Jonathan] uploads".
 Only a Jonathan step under 3 hours out raises NEEDS JONATHAN NOW. His name anywhere else in a row someone else owns is not a marker.
@@ -20,7 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -28,6 +35,7 @@ HOME = Path.home()
 ET = ZoneInfo("America/New_York")
 DEFAULT_PATH = HOME / "repos/hub/deadlines.tsv"
 DEFAULT_WAKE_STATE = HOME / ".claude/state/deadline-wake.tsv"
+DEFAULT_HIS_STATE = HOME / ".claude/state/deadline-his-steps.tsv"
 COLUMNS = ["id", "due", "name", "kind", "owner", "next_step", "source", "state", "check_by"]
 KINDS = ("grant", "contest", "hackathon", "pitch", "fellowship", "application", "campaign", "internal", "client")
 STATES = ("open", "done", "dropped")
@@ -39,6 +47,12 @@ SOON_MINUTES = 180          # a Jonathan step this close to its due time needs h
 REPEAT_SECONDS = 1800       # and wakes the hub every 30 minutes
 FAR_DAYS = 400              # add refuses a date farther out than this without --force
 CONTEST_CHECK_DAYS = 35
+READY_MARK = re.compile(r"\[\s*ready\s*\]", re.IGNORECASE)   # in a next step: the prep for the row is finished
+PREP_KINDS = ("contest", "grant", "hackathon", "campaign", "application")   # the kinds that have prep: the board lists them, LATE PREP is raised for them
+PREP_DAYS = 14               # prep is done this many days before a row closes
+LATE_PREP = "LATE PREP"
+BOARD_TITLE = "Deadlines: contests, grants, applications"
+BOARD_REPO = "TortoiseWolfe/workspace"
 JONATHAN_MARK = re.compile(r"\[\s*jonathan\s*\]", re.IGNORECASE)   # in a next step: the step after it is his, whoever owns the row
 HOLD_OWNERS = ("jonathan", "hatch", "hub")   # owned only through an open inbox line, never through a lane name
 UNOWNED, NEEDS_HIM = "UNOWNED", "NEEDS JONATHAN NOW"
@@ -237,6 +251,28 @@ def _jonathan_step(row):
     return owner.strip() == "jonathan" or JONATHAN_MARK.search(row["next_step"]) is not None
 
 
+def prep_ready(row):
+    """True when the row's next step carries the marker [READY] (any case): the prep is finished."""
+    return READY_MARK.search(row["next_step"]) is not None
+
+
+def late_prep(row, days):
+    """True for a prep kind, days from today to its due day (0 or more), inside PREP_DAYS and with no [READY] marker."""
+    return row["kind"] in PREP_KINDS and 0 <= days <= PREP_DAYS and not prep_ready(row)
+
+
+def his_step_text(row):
+    """The step only Jonathan can take, or ''. When he owns the row it is the whole next step; otherwise the words after the [Jonathan] marker."""
+    if not _jonathan_step(row):
+        return ""
+    owner, _tag = _split_owner(row["owner"].strip().lower())
+    step = row["next_step"]
+    mark = JONATHAN_MARK.search(step)
+    if owner.strip() != "jonathan" and mark:
+        step = step[mark.end():]
+    return _clean(step.strip(" :;-"))
+
+
 # ----- the section --------------------------------------------------------------------------------------------------------------------
 
 def _trim(text, width):
@@ -340,9 +376,10 @@ def evaluate(rows, now, live_lanes, open_inbox_text, part_cache=None, machine=No
                 extra = " (in %d days)" % days
             head = "- %s %s%s %s: " % (tier, when, extra, row["id"])
             parts = _client_parts(row, part_cache) if part_cache is not None and row["kind"] == "client" and tier in ("2 DAYS", "DAY BEFORE", "TODAY", "PASSED") else []
-            render_flag = " | ".join(value for value in (flag or "", *parts) if value)
+            late = tier != "PASSED" and late_prep(row, days)   # inside 14 days with the prep not READY: the same line that would say PASSED a few days later says LATE PREP now
+            render_flag = " | ".join(value for value in (LATE_PREP if late else "", flag or "", *parts) if value)
             items.append({"id": row["id"], "kind": "dated", "tier": tier, "owned": owned, "other_machine": other, "flag": flag or "", "when": when, "next": nxt,
-                          "minutes": minutes, "parts": parts, "line": _line(head, name, owner, nxt, render_flag),
+                          "minutes": minutes, "parts": parts, "late_prep": late, "line": _line(head, name, owner, nxt, render_flag),
                           "sort": (0 if tier == "PASSED" else 1, due.timestamp())})
         elif row["_check"] is not None and row["_check"] <= today:
             flag = "" if owned else UNOWNED
@@ -462,6 +499,199 @@ def write_wake_state(path, keys):
         pass
 
 
+# ----- the board ----------------------------------------------------------------------------------------------------------------------
+
+def _cell(text):
+    return _clean(text).replace("|", "/")
+
+
+def _norm_body(text):
+    return "\n".join(line.rstrip() for line in (text or "").replace("\r\n", "\n").strip().splitlines())
+
+
+def read_his_days(path):
+    """-> {(id, step text): 'YYYY-MM-DD'} from the his-step state file (missing or unreadable is empty)."""
+    got = {}
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and re.match(r"\d{4}-\d\d-\d\d$", parts[2]):
+                got[(parts[0], parts[1])] = parts[2]
+    except OSError:
+        pass
+    return got
+
+
+def write_his_days(path, days):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for (rid, step), day in sorted(days.items()):
+                f.write("%s\t%s\t%s\n" % (rid, step, day))
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def board_rows(rows):
+    """The open prep-kind rows that read clean, dated ones first by due time, then the undated ones by check_by."""
+    keep = [r for r in rows or [] if not r.get("_bad") and r["state"] == "open" and r["kind"] in PREP_KINDS]
+    keep.sort(key=lambda r: (r["_due"] is None, r["_due"].timestamp() if r["_due"] else 0, r["_check"] or date.max, r["id"]))
+    return keep
+
+
+def render_board(rows, now, his_days):
+    """-> (body, his): the issue body, and {(id, step): day} for every step of his on it. his_days: the days already recorded; a step not in it is ready as of today."""
+    now = _aware(now)
+    today = _et(now).date()
+    intro = ["Every open contest, grant, hackathon, campaign and application, from the one list (hub/deadlines.tsv). The `deadlines.py board` command rewrites this page: change the list, not the page.",
+             "Prep is finished %d days before a row closes. A row inside that window without [READY] in its next step is LATE PREP. A step only Jonathan can take is shown with the day it became ready." % PREP_DAYS,
+             ""]
+    table = ["| Name | Closes | Prep by | Owner | State of prep | His steps (day ready) |",
+             "|---|---|---|---|---|---|"]
+    his = {}
+    shown = board_rows(rows)
+    late = waiting = 0
+    for r in shown:
+        if r["_due"] is not None:
+            days = days_left(r["_due"], now)
+            closes = when_text(r["_due"])
+            prep_by = day_text(r["_due"].astimezone(ET).date() - timedelta(days=PREP_DAYS))
+            if r["_due"] <= now:
+                state = "PASSED (confirm it was handled or mark it dropped)"
+            elif prep_ready(r):
+                state = "READY"
+            elif late_prep(r, days):
+                state = LATE_PREP
+                late += 1
+            else:
+                state = "in prep"
+        else:
+            closes = "no date yet (look again %s)" % (day_text(r["_check"]) if r["_check"] else "-")
+            prep_by = "-"
+            state = "READY" if prep_ready(r) else "no date"
+        step = his_step_text(r)
+        cell = ""
+        if step:
+            day = his_days.get((r["id"], step)) or today.isoformat()
+            his[(r["id"], step)] = day
+            cell = "%s (ready %s)" % (_trim(step, 120), day)
+            waiting += 1
+        name = "%s (%s)" % (_cell(r["name"]), r["id"])
+        table.append("| %s | %s | %s | %s | %s | %s |" % (_trim(name, 140), closes, prep_by, _cell(r["owner"]) or "nobody", state, _cell(cell)))
+    if not shown:
+        table.append("| none open | | | | | |")
+    summary = "Open rows: %d (%d LATE PREP, %d waiting on Jonathan)" % (len(shown), late, waiting)
+    lines = intro + ["<details><summary>%s</summary>" % summary, ""] + table + ["", "</details>"]
+    unread = [r for r in rows or [] if r.get("_bad")]
+    if unread:
+        lines += ["", "%d row(s) of the list do not read and are left out; the digest names them." % len(unread)]
+    return "\n".join(lines) + "\n", his
+
+
+class GhIssues:
+    """The GitHub side of the board, by the gh command. runner(argv, stdin) -> (returncode, stdout, stderr); tests pass their own, or a whole fake in its place."""
+
+    def __init__(self, repo=BOARD_REPO, runner=None):
+        self.repo = repo
+        self.runner = runner or self._run
+
+    @staticmethod
+    def _run(argv, stdin=None):
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    def _gh(self, args, stdin=None):
+        rc, out, err = self.runner(["gh"] + args, stdin)
+        if rc != 0:
+            raise RuntimeError("gh %s %s failed: %s" % (args[0], args[1], _clean(err)[:200] or "exit %d" % rc))
+        return out
+
+    def find(self, title):
+        """-> (number, body) of the open issue with exactly this title, or None."""
+        import json
+        listing = json.loads(self._gh(["issue", "list", "--repo", self.repo, "--state", "open", "--limit", "1000", "--json", "number,title"]) or "[]")
+        for item in listing:
+            if item.get("title") == title:
+                body = self._gh(["issue", "view", str(item["number"]), "--repo", self.repo, "--json", "body", "--jq", ".body"])
+                return item["number"], body
+        return None
+
+    def create(self, title, body):
+        url = self._gh(["issue", "create", "--repo", self.repo, "--title", title, "--body-file", "-"], body).strip()
+        m = re.search(r"/issues/(\d+)\s*$", url)
+        if not m:
+            raise RuntimeError("gh issue create printed no issue number")
+        return int(m.group(1))
+
+    def edit(self, number, body):
+        self._gh(["issue", "edit", str(number), "--repo", self.repo, "--body-file", "-"], body)
+
+    def pin(self, number):
+        self._gh(["issue", "pin", str(number), "--repo", self.repo])
+
+
+def sync_board(path, issues, now=None, his_state=None):
+    """Render the board from the list and put it in the pinned issue. -> one line saying what happened. Raises when the list or GitHub cannot be read."""
+    rows = read_deadlines(path)
+    if rows is None:
+        raise RuntimeError("%s does not exist yet" % path)
+    now = now or datetime.now(ET)
+    state_path = his_state or DEFAULT_HIS_STATE
+    known = read_his_days(state_path)
+    body, his = render_board(rows, now, known)
+    if his != known:
+        try:
+            write_his_days(state_path, his)
+        except OSError as exc:
+            sys.stderr.write("deadlines: warning: the day a step of his became ready could not be saved (%s)\n" % exc)
+    found = issues.find(BOARD_TITLE)
+    if found is None:
+        number = issues.create(BOARD_TITLE, body)
+        try:
+            issues.pin(number)
+        except Exception as exc:   # pinning needs triage rights and at most 3 pins; the page is still there
+            sys.stderr.write("deadlines: warning: issue %d was created but not pinned (%s)\n" % (number, exc))
+        return "board: created issue %d" % number
+    number, old = found
+    if _norm_body(old) == _norm_body(body):
+        return "board: issue %d unchanged" % number
+    issues.edit(number, body)
+    return "board: updated issue %d" % number
+
+
+def cmd_board(path, a, issues=None, now=None):
+    if a.print_only:
+        rows = read_deadlines(path)
+        if rows is None:
+            return die("board: %s does not exist yet" % path)
+        sys.stdout.write(render_board(rows, now or datetime.now(ET), read_his_days(a.his_state))[0])
+        return 0
+    try:
+        print(sync_board(path, issues or GhIssues(a.repo), now, a.his_state))
+    except Exception as exc:
+        return die("board: %s" % exc)
+    return 0
+
+
+def board_after(path, issues=None, now=None):
+    """What add and set run last: keep the issue in step with the list. Only the real list (or an injected issues object) is synced, and nothing here ever fails the caller."""
+    if os.environ.get("DEADLINES_NO_BOARD"):
+        return
+    if issues is None and Path(path).resolve() != DEFAULT_PATH.resolve():
+        return
+    try:
+        sync_board(path, issues or GhIssues(), now, os.environ.get("DEADLINES_HIS_STATE"))
+    except Exception as exc:
+        sys.stderr.write("deadlines: warning: the board issue was not updated (%s)\n" % _clean(str(exc))[:200])
+
+
 # ----- writing ------------------------------------------------------------------------------------------------------------------------
 
 def _field(text):
@@ -504,7 +734,7 @@ def job_line(row):
     return "Job: DEADLINE %s due %s: %s | next: %s | owner: %s" % (row["id"], when, row["name"], row["next_step"], row["owner"])
 
 
-def cmd_add(path, a):
+def cmd_add(path, a, issues=None, now=None):
     rid = a.id.strip()
     if not ID_RX.match(rid):
         return die("add: the id %r must be a short slug (a-z, 0-9, dashes)" % rid)
@@ -537,10 +767,11 @@ def cmd_add(path, a):
            "check_by": a.check_by or ""}
     _write_rows(path, existing + [row])
     print(job_line(row))
+    board_after(path, issues, now)
     return 0
 
 
-def cmd_set(path, a):
+def cmd_set(path, a, issues=None, now=None):
     if a.field not in SETTABLE:
         return die("set: field must be one of " + ", ".join(SETTABLE))
     value = _field(a.value)
@@ -566,6 +797,7 @@ def cmd_set(path, a):
             r[a.field] = value
             _write_rows(path, rows)
             print("set %s %s" % (a.id, a.field))
+            board_after(path, issues, now)
             return 0
     return die("set: no row with the id %s" % a.id)
 
@@ -590,7 +822,7 @@ def die(message):
     return 1
 
 
-def main(argv=None):
+def main(argv=None, issues=None, now=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--file", default=os.environ.get("DEADLINES_FILE") or str(DEFAULT_PATH))
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -605,11 +837,17 @@ def main(argv=None):
     p.add_argument("value")
     p = sub.add_parser("list")
     p.add_argument("--all", action="store_true")
+    p = sub.add_parser("board")
+    p.add_argument("--repo", default=BOARD_REPO)
+    p.add_argument("--print", dest="print_only", action="store_true", help="print the issue body and make no network call")
+    p.add_argument("--his-state", default=os.environ.get("DEADLINES_HIS_STATE") or str(DEFAULT_HIS_STATE))
     try:
         a = ap.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
-    return {"add": cmd_add, "set": cmd_set, "list": cmd_list}[a.cmd](a.file, a)
+    if a.cmd == "list":
+        return cmd_list(a.file, a)
+    return {"add": cmd_add, "set": cmd_set, "board": cmd_board}[a.cmd](a.file, a, issues, now)
 
 
 if __name__ == "__main__":
