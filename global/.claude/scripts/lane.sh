@@ -2368,10 +2368,29 @@ send_held() {
   fi
   return 0
 }
+# send_mode <name> <text...>: lane.sh --send. The hub's own clock slips (issue 13), so the clock is read here, never typed:
+#  - a message whose "<machine> hub, <time> Eastern" sign-off ends it with the wrong time is refused (one line naming the clock's
+#    time, nothing typed), by draft-time-guard.py's send-check, the same parser as the Gmail hook; deadlines, windows and quoted times pass;
+#  - every message that goes through gets " (hub, Thu 17 Dec 1:05 PM Eastern)" added, read from the clock now. A clock that cannot be read
+#    sends the message as it is (a false refusal costs more than a missed stamp).
+send_mode() {
+  [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; return 1; }
+  local name="$1"; shift
+  local text="$*" guard="$SCRIPT_DIR/../hooks/draft-time-guard.py" reason stamp rc
+  rc=0
+  reason="$(printf '%s' "$text" | python3 -I "$guard" send-check 2>&1 >/dev/null)" || rc=$?  # "|| rc=$?": lane.sh runs under set -e
+  # Only the guard's own refusal (exit 2 with its "refusing:" line) stops a send; a missing or older hook or a crash lets the message through.
+  if [ "$rc" -eq 2 ] && [[ "$reason" == "refusing: "* ]]; then
+    echo "$reason" >&2
+    return 1
+  fi
+  stamp="$(python3 -I "$guard" stamp 2>/dev/null </dev/null)" || stamp=""
+  [ -z "$stamp" ] || text="$text (hub, $stamp Eastern)"
+  send_held "$name" "$text" && return 0
+  send_to "$name" "$text"; return $?
+}
 if [ "$mode" = send ]; then
-  [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; exit 1; }
-  send_held "$@" && exit 0
-  send_to "$@"; exit $?
+  send_mode "$@"; exit $?
 fi
 
 # switch_model <name> <model>: type /model into a running lane, put back the user default, and move the lane's index row to the new model.
