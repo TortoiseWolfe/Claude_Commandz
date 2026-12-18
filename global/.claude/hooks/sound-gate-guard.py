@@ -318,6 +318,8 @@ def matcher_segment_ok(seg):
     at all (a variable could hold an option: `l=--pre=sh; rg $l x`)."""
     if re.search(r"[$`\\]", seg):
         return False  # a `$` or backtick anywhere (our quote pairing could hide one from us and not from the shell), and a backslash can hide a quote from our pairing and not from the shell's
+    if "#" in seg or "\n" in seg:
+        return False  # a hash starts a shell comment whose quote mark is no quote, and a newline ends the command: the shell may pair the quotes another way and run a line we blanked
     if re.search(r"['\"]", QUOTED.sub("", seg)):
         return False  # a quote mark our pairing did not take as a string: the shell may pair it another way
     try:

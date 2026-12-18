@@ -299,6 +299,10 @@ class Merges(Base):
                     "grep \"$1\" 'gh pr merge 7' made-up-draft.md", "grep \\'x 'gh pr merge 7' made-up-draft.md", "grep x\\\" 'gh pr merge 7' \" made-up-draft.md",
                     "grep 'a' 'gh pr merge 7' \"b made-up-draft.md", "grep \"it's $x\" 'gh pr merge 7' made-up-draft.md",
                     "gr\\ep() { cat; }; grep 'gh pr merge 7'", "'grep'() { cat; }; grep 'gh pr merge 7'", "\"alias\" grep=cat; grep 'gh pr merge 7' made-up-draft.md",
+                    # a shell comment hides a quote from the shell but not from our pairing: bash reads the hash and the quote after it as a comment and runs
+                    # the middle line, while we pair the two quotes into one pattern (blind review of this change)
+                    "grep x #'\ngh pr merge 7 -R %s\ngrep y #'" % STAGE, "grep x #'\ngh pr merge 7\ngrep y #'", "rg x #\"\ngh pr merge 7 -R %s\nrg y #\"" % STAGE,
+                    "grep -n x # 'a\ngh pr merge 7 -R %s\ngrep y # b'" % STAGE,
                     # an inline message of several lines: anything unlisted before it, anything but a plain tail after it, or an expansion inside it keeps it whole
                     "gh issue create --web --body 'line one\ngh pr merge 7\nline three'", "git commit -e -m 'line one\ngh pr merge 7\nline three'",
                     "gh issue create --title -b 'line one\ngh pr merge 7\nline three'", "gh issue create --body 'line one\ngh pr merge 7\nline three' | sh",
