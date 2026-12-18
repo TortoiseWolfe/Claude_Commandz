@@ -124,10 +124,10 @@ STUB
 
 chmod +x "$TMP"/gmail_api.* "$TMP"/clip_put.*
 
-# the script has no override variables: each run uses a copy whose GMAIL_API and CLIP_PUT lines name the stand-ins
+# the script has no override variables: each run uses a copy whose GMAIL_RUN and CLIP_PUT lines name the stand-ins
 run() {
     set +e
-    sed -e "s|^GMAIL_API=.*|GMAIL_API='$1'|" -e "s|^CLIP_PUT=.*|CLIP_PUT='$2'|" "$SCRIPT" >"$TMP/draft_link.copy.sh"
+    sed -e "s|^GMAIL_RUN=.*|GMAIL_RUN=(bash '$1')|" -e "s|^CLIP_PUT=.*|CLIP_PUT='$2'|" "$SCRIPT" >"$TMP/draft_link.copy.sh"
     LAST_OUT="$(bash "$TMP/draft_link.copy.sh" "${@:3}" 2>"$TMP/err")"; LAST_RC=$?
     LAST_ERR="$(cat "$TMP/err")"
     set -e
@@ -186,5 +186,8 @@ chmod +x "$TMP/gmail_api.whoami_junk"
 run "$TMP/gmail_api.whoami_junk" "$TMP/clip_put.good" "r-6132775140525203382"
 [ "$LAST_RC" = 3 ] || fail "whoami that is not an address exits 3, got $LAST_RC"; ok
 [ -z "$LAST_OUT" ] || fail "no link printed when the account is unknown: $LAST_OUT"; ok
+
+# the real script runs gmail_api.py through python3 (the live copy is not executable), never as a bare command
+grep -q '^GMAIL_RUN=(python3 ' "$SCRIPT" || fail "draft_link.sh runs gmail_api.py with python3"; ok
 
 printf 'ok: %d checks\n' "$checks"
