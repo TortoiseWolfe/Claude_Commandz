@@ -14,6 +14,16 @@ the correct time. A draft with no such sign-off is not touched ("NX-01 hub, plea
 Exit 2 with the reason on stderr refuses; exit 0 allows. This is a slip guard, not a security boundary, so a payload it cannot
 read is allowed, and so is a draft when the New York clock cannot be read (no time-zone database): it never stops mail on its
 own fault. check() takes the clock as an argument so a test never reads the real time.
+
+lane.sh --send uses this same parser (issue 13, second half), through two commands, so there is one parser and no second copy in bash:
+  python3 -I draft-time-guard.py send-check [--now "YYYY-MM-DD HH:MM"] < text   exit 2 + reason on stderr, or exit 0
+  python3 -I draft-time-guard.py stamp [--now "YYYY-MM-DD HH:MM"]               "Thu 17 Dec 1:05 PM" (exit 1: clock unreadable)
+send-check refuses only what check() refuses: a "<machine> hub, <time> Eastern" sign-off that ENDS the message (nothing but space after
+it) with the wrong time. A sign-off that is quoted or followed by more text ("Your report said \"NCC-74656 hub, 1:10 PM Eastern\"") is
+somebody's old note, not the clock claim, so it passes; so does every deadline, window and plain "it is 3 PM" (a false refusal costs more
+than a missed stamp). --now exists for the tests only and is read from the command line alone: no environment variable ever sets the
+clock, so nothing a session can export steers the live Gmail hook (a guard that a plain variable can steer is a hole). "--now none"
+stands for a clock that cannot be read.
 """
 import html
 import importlib.util
@@ -43,6 +53,11 @@ def eastern_now():
         return datetime.now(ZoneInfo("America/New_York"))
     except Exception:
         return None
+
+
+def eastern_stamp(now):
+    """The stamp lane.sh --send adds: "Thu 17 Dec 1:05 PM" (12-hour, Eastern, no leading zero)."""
+    return "%s %d %s %s" % (now.strftime("%a"), now.day, now.strftime("%b"), clock(now))
 
 
 def minutes_of(match):
@@ -91,6 +106,48 @@ def check(payload, now=None):
     return None
 
 
+def send_check(text, now):
+    """lane.sh --send: a deny reason, or None. `now` is the New York clock (None: unreadable, so nothing is refused).
+    Only a sign-off that ends the message (a final period or "!" after it is still the end) is a claim about the current time."""
+    body = "\n".join(texts_of({"body": text}))
+    sign_offs = list(SIGNOFF_RE.finditer(body))[-1:]
+    if not sign_offs or body[sign_offs[0].end():].strip(" \t\r\n.!"):
+        return None
+    if now is None:
+        return None  # no clock to compare with: let it through
+    return check({"tool_name": DRAFT_TOOLS[0], "tool_input": {"body": text}}, now)
+
+
+def cli_now(argv):
+    """(ok, now) from the --now test argument: absent -> the real clock, "none" -> unreadable, else "YYYY-MM-DD HH:MM"."""
+    if "--now" not in argv:
+        return True, eastern_now()
+    given = argv[argv.index("--now") + 1] if argv.index("--now") + 1 < len(argv) else ""
+    if given == "none":
+        return True, None
+    try:
+        return True, datetime.strptime(given, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return False, None
+
+
+def cli(argv):
+    ok, now = cli_now(argv)
+    if not ok:
+        print("--now takes \"YYYY-MM-DD HH:MM\" or none", file=sys.stderr)
+        return 64
+    if argv[0] == "stamp":
+        if now is None:
+            return 1
+        print(eastern_stamp(now))
+        return 0
+    reason = send_check(sys.stdin.read(), now)
+    if reason:
+        print("refusing: this message's sign-off is wrong: " + reason, file=sys.stderr)
+        return 2
+    return 0
+
+
 def record_guard_refusal(payload, rule):
     try:
         path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "guard_log.py")
@@ -103,6 +160,8 @@ def record_guard_refusal(payload, rule):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("send-check", "stamp"):
+        return cli(sys.argv[1:])
     try:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):

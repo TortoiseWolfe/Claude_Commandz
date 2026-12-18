@@ -271,7 +271,46 @@ class Merges(Base):
                     "true # -m '\ngh pr merge 7 -R %s\ntrue # '" % STAGE, "git status # -m '\ngh pr merge 7 -R %s\n# '" % STAGE,
                     # a heredoc body, or a message that spans lines, is read in full
                     "cat <<EOF\ngit commit -m '\nEOF\ngh pr merge 7 -R %s\necho '" % STAGE,
-                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE):
+                    # (a message of several lines that is NOT one plain command with listed options and a plain tail is still read in full: see the 421 test below)
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three' | sh" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_a_search_or_an_inline_message_that_only_mentions_the_merge_passes_issue_421(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("grep -n 'gh pr merge 7' made-up-draft.md", "grep -c \"pr merge\" made-up-draft.md | head", "rg -i 'gh pr merge 7' made-up-folder",
+                    "egrep -E \"gh (pr|issue) merge\" made-up-draft.md", "grep -rn --include='*.md' 'gh pr merge' made-up-folder", "grep -A3 -e 'gh pr merge 7' made-up-draft.md",
+                    "gh issue create --title 'a note' --body \"line one\ngh pr merge 7 is refused when it names no repo\nline three\"",
+                    "gh pr comment 7 -R %s --body 'line one\ngh pr merge 7\nline three'" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7\nline three' && git status"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_search_or_an_inline_message_that_can_run_the_merge_is_still_read_as_one_issue_421(self):
+        self.set_pr()
+        for cmd in ("rg --pre 'gh pr merge 7' made-up-folder", "rg --pre='gh pr merge 7' x made-up-folder", "rg --hostname-bin 'gh pr merge 7' x",
+                    "grep -x --exec 'gh pr merge 7' made-up-draft.md", "grep 'gh pr merge 7' made-up-draft.md | sh", "grep 'x' made-up-draft.md; gh pr merge 7",
+                    "grep 'x' made-up-draft.md && bash -c 'gh pr merge 7'", "grep \"$(gh pr merge 7)\" made-up-draft.md",
+                    "grep 'x' made-up-draft.md | xargs -I{} sh -c 'gh pr merge 7'",
+                    # a function or an alias can make the word grep or echo run anything; an unquoted variable can hold an option (security review of this change)
+                    "grep() { gh pr \"$@\"; }; grep 'gh pr merge 7'", "echo() { cat; }; echo 'gh pr merge 7'", "function rg { cat; }; rg 'gh pr merge 7' x",
+                    "alias grep=cat; grep 'gh pr merge 7' made-up-draft.md", "l=--pre=cat; rg $l 'gh pr merge 7' made-up-folder",
+                    "grep \"$1\" 'gh pr merge 7' made-up-draft.md", "grep \\'x 'gh pr merge 7' made-up-draft.md", "grep x\\\" 'gh pr merge 7' \" made-up-draft.md",
+                    "grep 'a' 'gh pr merge 7' \"b made-up-draft.md", "grep \"it's $x\" 'gh pr merge 7' made-up-draft.md",
+                    "gr\\ep() { cat; }; grep 'gh pr merge 7'", "'grep'() { cat; }; grep 'gh pr merge 7'", "\"alias\" grep=cat; grep 'gh pr merge 7' made-up-draft.md",
+                    # a shell comment hides a quote from the shell but not from our pairing: bash reads the hash and the quote after it as a comment and runs
+                    # the middle line, while we pair the two quotes into one pattern (blind review of this change)
+                    "grep x #'\ngh pr merge 7 -R %s\ngrep y #'" % STAGE, "grep x #'\ngh pr merge 7\ngrep y #'", "rg x #\"\ngh pr merge 7 -R %s\nrg y #\"" % STAGE,
+                    "grep -n x # 'a\ngh pr merge 7 -R %s\ngrep y # b'" % STAGE,
+                    # an inline message of several lines: anything unlisted before it, anything but a plain tail after it, or an expansion inside it keeps it whole
+                    "gh issue create --web --body 'line one\ngh pr merge 7\nline three'", "git commit -e -m 'line one\ngh pr merge 7\nline three'",
+                    "gh issue create --title -b 'line one\ngh pr merge 7\nline three'", "gh issue create --body 'line one\ngh pr merge 7\nline three' | sh",
+                    "gh issue create --body 'line one\ngh pr merge 7\nline three' && gh pr merge 7",
+                    "gh issue create --body \"line one\n$(gh pr merge 7)\nline three\"", "gh issue create --body \"line one\n$HOME gh pr merge 7\nline three\"",
+                    "gh issue create --body \"line one\\\"\ngh pr merge 7\nline three\"", "gh issue create --body='line one\ngh pr merge 7\nline three'",
+                    "echo x; gh issue create --body 'line one\ngh pr merge 7\nline three'", "bash -c \"gh issue create --body 'line one\ngh pr merge 7\nline three'\"",
+                    "FOO=1 gh issue create --body 'line one\ngh pr merge 7\nline three'"):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
