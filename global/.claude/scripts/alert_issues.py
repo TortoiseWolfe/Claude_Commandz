@@ -59,6 +59,12 @@ WPORG_RE = re.compile(r"https://wordpress\.org/(plugins|themes)/([a-z0-9][a-z0-9
 TRACKED_LINK_RE = re.compile(r"[ \t]*(?:Vulnerability Information[ \t]*)?\(?https?://[^\s()]*sendgrid\.net/[^\s()]*\)?")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 KEY_RE = re.compile(r"(?:\A|\r?\n)<!-- wf-key: ([a-z0-9][a-z0-9._-]*)@(" + VER + r") -->\s*\Z")
+
+# Weekly summary patterns
+WEEKLY_SITE_RE = re.compile(r'Wordfence Weekly Activity Summary for "([^"\n]{1,80})"')
+WEEKLY_PLUGIN_RE = re.compile(r'A new version of the plugin "([^"\n]{1,80}) \(v([^)]+)\)" is available\.?(?:\s+includes security-related fixes)?', re.I)
+WEEKLY_FAILED_LOGIN_RE = re.compile(r'About (\d+) failed logins on user "([^"]+)"', re.I)
+WEEKLY_DATE_RE = re.compile(r"Week of (\w+ \d{1,2}, \d{4})")
 LABEL_COLORS = {"wordfence": ("5319E7", "A scan finding from the Wordfence plugin"), "security": ("B60205", "Security finding"),
                 "severity-high": ("B60205", "Critical or high severity"), "severity-medium": ("FBCA04", "Medium severity"),
                 "severity-low": ("C5DEF5", "Low severity")}
@@ -223,6 +229,51 @@ def parse_alert(text, header_date=""):
     return clean(site_m.group(1)), clean(date_text), findings
 
 
+def parse_weekly_summary(text, header_date=""):
+    """Parse Wordfence weekly activity summary. Returns (site, date_text, findings).
+    Findings have: kind, name, to (version), severity (Medium for security fixes, Low otherwise), slug, security_fix (bool).
+    Raises Unparsed if not a weekly summary format."""
+    site_m = WEEKLY_SITE_RE.search(text)
+    if not site_m:
+        raise Unparsed("not a weekly summary")
+    findings = []
+    site = clean(site_m.group(1))
+    
+    # Extract date from "Week of Month DD, YYYY" or use header date
+    date_m = WEEKLY_DATE_RE.search(text)
+    date_text = date_m.group(1) if date_m else header_date
+    
+    for line in text.splitlines():
+        line = line.strip()
+        # Plugin updates
+        pm = WEEKLY_PLUGIN_RE.match(line)
+        if pm:
+            name = clean(pm.group(1)).strip()
+            version = pm.group(2)
+            security_fix = "includes security-related fixes" in line.lower()
+            slug = slugify(name)
+            if not SLUG_RE.match(slug):
+                continue  # skip odd slugs
+            findings.append({
+                "kind": "Plugin",
+                "name": name,
+                "to": version,
+                "from": "unknown",  # weekly summary doesn't give from version
+                "severity": "Medium" if security_fix else "Low",
+                "slug": slug,
+                "security_fix": security_fix,
+                "advisory": "includes security-related fixes" if security_fix else "",
+                "link": "",
+                "block": f'A new version of the plugin "{name} (v{version})" is available.' + (' includes security-related fixes' if security_fix else ''),
+                "score": "",
+                "is_weekly": True,
+            })
+    
+    if not findings:
+        raise Unparsed("no plugin updates in weekly summary")
+    return site, date_text, findings
+
+
 def finish(item):
     block = clean(TRACKED_LINK_RE.sub("", "\n".join(item["lines"])))
     block = re.sub(r"\n{3,}", "\n\n", block).strip()
@@ -246,22 +297,31 @@ def label_list(sev):
 
 
 def title_for(f):
+    if f.get("is_weekly"):
+        return f"Wordfence (weekly): {f['name']} -> {f['to']} ({f['severity']})"
     return f"Wordfence: {f['name']} {f['from']} -> {f['to']} ({f['severity']})"
 
 
 def body_for(f, site, date_text, msg_id):
     kind = f["kind"].lower()
+    is_weekly = f.get("is_weekly", False)
     fixes = " The vendor's update includes security fixes." if re.search(r"security", f["advisory"], re.I) else ""
-    s1 = (f'Wordfence (the security plugin on the {site} WordPress site) found that the {kind} "{f["name"]}" is on version {f["from"]} '
-          f'and needs an upgrade to {f["to"]}; it rates the problem {f["severity"]}.{fixes}')
-    s2 = (f'Updating the {kind} to {f["to"]} in the WordPress dashboard fixes it, and this ticket can close once the site shows that version.')
-    block = f["block"].replace("```", "'''")
-    det = [f"Alert of {date_text}.", "", f"- Version now: {f['from']}", f"- Version to install: {f['to']}", f"- Severity: {f['severity']}"
-           + (f" (score {f['score']})" if f["score"] else "")]
+    if is_weekly:
+        s1 = (f'Wordfence (the security plugin on the {site} WordPress site) reported in its weekly activity summary '
+              f'that the {kind} "{f["name"]}" has a new version {f["to"]} available; it rates the problem {f["severity"]}.{fixes}')
+        s2 = f'Updating the {kind} to {f["to"]} in the WordPress dashboard fixes it, and this ticket can close once the site shows that version.'
+        det = [f"Weekly summary of {date_text}.", "", f"- Version to install: {f['to']}", f"- Severity: {f['severity']}"]
+    else:
+        s1 = (f'Wordfence (the security plugin on the {site} WordPress site) found that the {kind} "{f["name"]}" is on version {f["from"]} '
+              f'and needs an upgrade to {f["to"]}; it rates the problem {f["severity"]}.{fixes}')
+        s2 = (f'Updating the {kind} to {f["to"]} in the WordPress dashboard fixes it, and this ticket can close once the site shows that version.')
+        det = [f"Alert of {date_text}.", "", f"- Version now: {f['from']}", f"- Version to install: {f['to']}", f"- Severity: {f['severity']}"
+               + (f" (score {f['score']})" if f["score"] else "")]
     if f["advisory"]:
         det.append(f"- Advisory: {f['advisory']}")
     if f["link"]:
         det.append(f"- Changelog: {f['link']}")
+    block = f["block"].replace("```", "'''")
     det += ["", "Alert text:", "", "```", block, "```"]
     return (f"{s1} {s2}\n\n<details>\n<summary>Technical details</summary>\n\n" + "\n".join(det) +
             f"\n\n</details>\n\n<!-- wf-msg: {msg_id} -->\n<!-- wf-key: {f['slug']}@{f['to']} -->")
@@ -299,6 +359,8 @@ def ensure_labels(repo, wanted):
 
 def handle(repo, f, site, date_text, msg_id, issues, dry):
     key = f"{f['slug']}@{f['to']}"
+    is_weekly = f.get("is_weekly", False)
+    scan_word = "weekly summary" if is_weekly else "scan"
     same, older, older_to, newer = None, None, "", None
     for i in issues:
         for km in KEY_RE.finditer(i.get("body") or ""):
@@ -322,7 +384,7 @@ def handle(repo, f, site, date_text, msg_id, issues, dry):
         if dry:
             return f"{key}: would comment {same['url']}"
         run(["gh", "issue", "comment", str(same["number"]), "-R", repo, "--body",
-             f"Seen again in the {date_text} scan.\n\n<!-- wf-msg: {msg_id} -->"])
+             f"Seen again in the {date_text} {scan_word}.\n\n<!-- wf-msg: {msg_id} -->"])
         return f"{key}: commented {same['url']}"
     if older:
         if has_msg(repo, older, msg_id):
@@ -334,7 +396,7 @@ def handle(repo, f, site, date_text, msg_id, issues, dry):
         new_body = older["body"][:k] + new_line + older["body"][k + len(old_line):]
         run(["gh", "issue", "edit", str(older["number"]), "-R", repo, "--title", title_for(f), "--body", new_body])
         run(["gh", "issue", "comment", str(older["number"]), "-R", repo, "--body",
-             f"The target moved: the {date_text} scan wants {f['name']} at {f['to']} (this ticket named {older_to}).\n\n<!-- wf-msg: {msg_id} -->"])
+             f"The target moved: the {date_text} {scan_word} wants {f['name']} at {f['to']} (this ticket named {older_to}).\n\n<!-- wf-msg: {msg_id} -->"])
         return f"{key}: retitled {older['url']}"
     if newer:
         return f"{key}: skipped (a ticket already names a newer target) {newer['url']}"
@@ -375,8 +437,11 @@ def main(argv=None):
         try:
             site, date_text, findings = parse_alert(text, hdr_date)
         except Unparsed:
-            print(f"UNPARSED {a.message_id}")
-            return 2
+            try:
+                site, date_text, findings = parse_weekly_summary(text, hdr_date)
+            except Unparsed:
+                print(f"UNPARSED {a.message_id}")
+                return 2
         issues = open_issues(repo)
         for f in findings:
             print(handle(repo, f, site, date_text, a.message_id, issues, a.dry_run))

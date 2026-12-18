@@ -1,0 +1,36 @@
+Wordfence Weekly Activity Summary for "Example Site"
+
+Plugin Updates
+
+A new version of the plugin "LiteSpeed Cache (v7.9.4)" is available.
+A new version of the plugin "Easy Hide Admin Menu Items (v1.4.1)" is available. includes security-related fixes
+A new version of the plugin "User Role Editor (v4.67.1)" is available.
+A new version of the plugin "FS Poster (v8.3.1)" is available. includes security-related fixes
+A new version of the plugin "WooCommerce (v9.5.0)" is available.
+A new version of the plugin "Yoast SEO (v23.8)" is available.
+A new version of the plugin "Contact Form 7 (v5.9.8)" is available.
+A new version of the plugin "WP Rocket (v3.16.2)" is available.
+A new version of the plugin "Elementor (v3.24.0)" is available.
+A new version of the plugin "Akismet Anti-spam (v5.3.1)" is available.
+A new version of the plugin "Wordfence Security (v7.12.0)" is available. includes security-related fixes
+A new version of the plugin "All in One SEO (v4.6.3)" is available.
+A new version of the plugin "Smush (v3.17.2)" is available.
+A new version of the plugin "Redirection (v5.4.1)" is available.
+A new version of the plugin "TablePress (v2.3.1)" is available.
+A new version of the plugin "WPForms (v1.9.1)" is available.
+A new version of the plugin "Rank Math (v1.0.227)" is available.
+A new version of the plugin "BackupBuddy (v8.9.5)" is available.
+
+Failed Logins
+
+About 150 failed logins on user "admin"
+About 150 failed logins on user "editor"
+
+Blocked IPs
+
+Blocked 45 IP addresses
+
+Changed Files
+
+Changed: wp-content/plugins/litespeed-cache/css/lscwp-frontend.css
+Changed: wp-content/uploads/2026/11/image.jpg
