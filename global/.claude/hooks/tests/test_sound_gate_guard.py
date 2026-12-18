@@ -605,6 +605,9 @@ class LanePromptAndInboxLine(Base):
                     # review of the first version: a tee with a second operand writes a file the check never listed, the start must be the installed script, and a
                     # folder made beside the note is still a write to the sound-yes folder
                     "tee " + self.DIR + "/prompt.md ~/.claude/scripts/lane.sh <<'EOF'\ngh pr merge 7\nEOF\n" + self.start(),
+                    # second review: a tee operand after the marker or after --, and two heredocs on one line
+                    "cat <<'EOF' | tee " + self.DIR + "/prompt.md -- ~/.claude/scripts/lane.sh\ngh pr merge 7\nEOF\n" + self.start(),
+                    "cat <<'A' <<'B' > " + self.DIR + "/prompt.md\ngh pr merge 7\nA\nB\n" + self.start(),
                     self.note("gh pr merge 7") + "lane.sh --engine opencode made-up-lane",
                     self.note("gh pr merge 7") + "~/other/lane.sh --engine opencode made-up-lane",
                     "mkdir -p ~/.claude/state/sound-yes/made-up\n" + self.note("gh pr merge 7") + self.start(),
