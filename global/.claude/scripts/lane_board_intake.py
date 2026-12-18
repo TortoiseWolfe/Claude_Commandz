@@ -1280,10 +1280,12 @@ def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=N
             src["closed_week"] = part["n"]
             if isinstance(src.get("flow"), dict):
                 src["flow"] = dict(src["flow"], closed=part["n"], net=src["flow"]["opened"] - part["n"])
-    counts = {f: {"all": 0, "ready": 0} for f in FLAGS}
+    counts = {f: {"all": 0, "ready": 0, "held": 0} for f in FLAGS}
     for t in tickets:
         counts[t["flag"]]["all"] += 1
         counts[t["flag"]]["ready"] += 1 if t["ready"] else 0
+        # 18 Dec 2026: a row a lane owns or that waits for its window is "held"; it is not waiting on a person (P1 read "0 ready, 13 waiting on a person" with all 13 lane-held)
+        counts[t["flag"]]["held"] += 1 if (t.get("held") and not t["ready"]) else 0
     kept, per_flag = [], {f: 0 for f in FLAGS}
     for t in tickets:                      # already sorted: the first TICKET_CAP of each flag stay
         per_flag[t["flag"]] += 1
