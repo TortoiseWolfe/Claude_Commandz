@@ -35,6 +35,7 @@ from datetime import datetime
 
 DRAFT_TOOLS = ("mcp__claude_ai_Gmail__create_draft", "mcp__claude_ai_Gmail__update_draft")
 SIGNOFF_RE = re.compile(r"\b(NX-01|NCC-74656) hub,([^\n]{0,40}?)Eastern")
+OPEN_TO_CLOSE = {"(": ")", "[": "]", "{": "}"}
 TIME_RE = re.compile(r"(?<![\d:])(1[0-2]|0?[1-9]):([0-5][0-9]) ?([AaPp])[Mm]")
 BLOCK_TAG_RE = re.compile(r"</?(?:p|div|br|li|ul|ol|tr|h[1-6]|blockquote)\b[^>]*>", re.I)  # a line break, so a sign-off starts a line
 TAG_RE = re.compile(r"<[^>]*>")
@@ -108,10 +109,16 @@ def check(payload, now=None):
 
 def send_check(text, now):
     """lane.sh --send: a deny reason, or None. `now` is the New York clock (None: unreadable, so nothing is refused).
-    Only a sign-off that ends the message (a final period or "!" after it is still the end) is a claim about the current time."""
+    Only a sign-off that ends the message (a final period or "!" after it is still the end) is a claim about the current time.
+    A sign-off the hub put in brackets, "(NX-01 hub, 10:33 PM Eastern)", still ends the message: the closing bracket after it counts as the end
+    only when the sign-off itself opens with that bracket, so a bracketed remark about somebody else's sign-off stays quoted."""
     body = "\n".join(texts_of({"body": text}))
     sign_offs = list(SIGNOFF_RE.finditer(body))[-1:]
-    if not sign_offs or body[sign_offs[0].end():].strip(" \t\r\n.!"):
+    if not sign_offs:
+        return None
+    tail = body[sign_offs[0].end():].strip(" \t\r\n.!")
+    opener = body[:sign_offs[0].start()].rstrip(" \t")[-1:]
+    if tail and not (opener in OPEN_TO_CLOSE and tail.rstrip(" \t.!") == OPEN_TO_CLOSE[opener]):
         return None
     if now is None:
         return None  # no clock to compare with: let it through
