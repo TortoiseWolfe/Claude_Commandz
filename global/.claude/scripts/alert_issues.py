@@ -279,6 +279,8 @@ def parse_weekly(text):
         if tokens[:3] != ["Username", "Login Attempts", "Existing User"]:
             raise Unparsed("failed-logins table without its header")
         tokens = tokens[3:]
+        if tokens and tokens[0].lower().startswith("no failed logins"):
+            tokens = tokens[1:]  # a quiet week: Wordfence prints one "No failed logins yet." cell instead of rows
         while len(tokens) >= 3 and tokens[1].isdigit() and tokens[2] in ("Yes", "No"):
             logins.append((clean(tokens[0]), int(tokens[1]), tokens[2] == "Yes"))
             tokens = tokens[3:]

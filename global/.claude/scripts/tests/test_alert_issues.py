@@ -401,6 +401,21 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(len(issues[0]["comments"]), 1)
         self.assertIn("user2@client-site.example: 120 failed attempts", issues[0]["comments"][0])
 
+    def test_weekly_with_no_failed_logins_still_parses(self):
+        # a quiet week: the table holds one "No failed logins yet." cell. It is an empty table, not UNPARSED, and the
+        # "Seen again" comments on the update tickets still go in
+        self.tickets_from_daily()
+        self.use_html("wordfence-weekly-no-logins-2026-12-14.html")
+        self.assertIn("No failed logins yet.", self.body.read_text())
+        before = len(self.gh_state()["issues"])
+        code, out, err = self.run_it(ID2)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("UNPARSED", out)
+        issues = self.gh_state()["issues"]
+        self.assertEqual(len(issues), before)  # no failed-logins ticket for an empty table
+        self.assertTrue(any(i["comments"] and i["comments"][0].startswith("Seen again in the 14 December 2026 weekly summary.")
+                            for i in issues), out)
+
     def test_weekly_logins_marker_in_someone_elses_issue_is_not_trusted(self):
         # a stranger's issue that carries the marker line must not get account names; the script opens its own ticket
         issues = [{"number": 7, "title": "hello", "body": "hi\n<!-- wf-logins -->", "url": "https://github.com/o/r/issues/7", "state": "open",
