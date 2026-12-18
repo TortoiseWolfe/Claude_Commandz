@@ -159,10 +159,10 @@ matches no commit on `main` and the installer calls it DRIFT. `--only FILE... --
 some ref in the clone holds that exact file, and the fresh clone gets only what is on GitHub. The old history itself never goes back
 on GitHub. Instead the tag `install-adopt-old-history-2026-11-28` points at one parentless commit that holds just the two drifted
 files that mattered, `openclaw_dispatch.py` and `tests/test_openclaw_dispatch.py`, as they were live on 28 Nov 2026 (each
-checked by key against the private terms list before it was pushed: no hit). A person adds the flag and names the file:
+checked by key against the private terms list before it was pushed: no hit). A person takes the one-line command above and adds the two flags just before its closing parenthesis, ending it with:
 
 ```bash
-( set -e; export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; git -c core.hooksPath=/dev/null clone -q --no-checkout https://github.com/TortoiseWolfe/Claude_Commandz.git "$T/r"; python3 -I <(git -C "$T/r" show origin/main:global/.claude/scripts/install_scripts.py) --repo "$T/r" --no-fetch --only openclaw_dispatch.py --adopt-old-history )
+--only openclaw_dispatch.py --adopt-old-history )
 ```
 
 Add `--dry-run` first to see the one line `changed  openclaw_dispatch.py`. Add more files to `--only` for each script a merged pull
