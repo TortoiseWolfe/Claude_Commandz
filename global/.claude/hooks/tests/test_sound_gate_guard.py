@@ -602,6 +602,13 @@ class LanePromptAndInboxLine(Base):
                     self.note() + self.LANE + " --engine opencode made-up-lane > /tmp/made-up-out",
                     self.note() + self.LANE + " --engine opencode made-up-lane | sh",
                     self.note("gh pr merge 7 -R %s $X" % STAGE, quote="") + self.start(),
+                    # review of the first version: a tee with a second operand writes a file the check never listed, the start must be the installed script, and a
+                    # folder made beside the note is still a write to the sound-yes folder
+                    "tee " + self.DIR + "/prompt.md ~/.claude/scripts/lane.sh <<'EOF'\ngh pr merge 7\nEOF\n" + self.start(),
+                    self.note("gh pr merge 7") + "lane.sh --engine opencode made-up-lane",
+                    self.note("gh pr merge 7") + "~/other/lane.sh --engine opencode made-up-lane",
+                    "mkdir -p ~/.claude/state/sound-yes/made-up\n" + self.note("gh pr merge 7") + self.start(),
+                    'other/muse_poll_record.sh inbox-self "gh pr merge 7"',
                     'muse_poll_record.sh inbox-self "$(gh pr merge 7)"', 'muse_poll_record.sh inbox-self "`gh pr merge 7`"',
                     'muse_poll_record.sh inbox-self "x" && bash -c "gh pr merge 7"', 'muse_poll_record.sh made-up-other "gh pr merge 7"'):
             with self.subTest(cmd=cmd):

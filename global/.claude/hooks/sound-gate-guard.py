@@ -293,7 +293,7 @@ def mask_messages(command):
 
 # Text-only commands: echo and printf print their words, lane.sh --send types a message into a lane's window (a model reads it, no shell does), and
 # muse_poll_record.sh inbox-self appends its one line to the hub inbox (a printf into a file, 18 Dec 2026: a Job line that described a refused merge was itself refused).
-INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send|(?:\S*/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
+INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send|(?:(?:~|/[A-Za-z0-9_./-]*)/\.claude/scripts/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
 # Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
 RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
                     r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk|make|ninja|just|rake|npm|npx|deno|bun)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
@@ -592,16 +592,16 @@ def sink_options_ok(before, after="", plain_before=None):
 
 # Issue 20 (18 Dec 2026): a prose note written for a lane, then the lane started on it: `cat > prompt.md <<'EOF' ... EOF` and `lane.sh --engine opencode NAME WORKTREE MODEL prompt.md`.
 # lane.sh hands the note to a model as its prompt; no shell reads it, and that model's own guards read whatever it runs. So such a start line, and a plain `mkdir -p DIR`
-# that makes the note's folder, may stand beside the stored note. Closed shape: the installed script (a literal path ending in lane.sh), then only plain literal words and
+# that makes the note's folder, may stand beside the stored note. Closed shape: the installed script (~/.claude/scripts/lane.sh, or that path written out), then only plain literal words and
 # the listed options, no --send form needed (that one is already text), nothing that expands, chains or redirects.
 _LANE_WORD = r"[A-Za-z0-9_./:@=,+~-]+"
-LANE_START_LINE = re.compile(r"[ \t]*~?[A-Za-z0-9_./-]*(?<![\w.-])lane\.sh(?:[ \t]+(?:--(?:dry-run|connectors|no-connectors|console|headless|interactive)|--engine[ \t]+(?:claude|codex|copilot|agy|opencode|local|cc-local)|(?!-)" + _LANE_WORD + r"))*[ \t]*")
+LANE_START_LINE = re.compile(r"[ \t]*(?:~|/[A-Za-z0-9_./-]*)/\.claude/scripts/lane\.sh(?:[ \t]+(?:--(?:dry-run|connectors|no-connectors|console|headless|interactive)|--engine[ \t]+(?:claude|codex|copilot|agy|opencode|local|cc-local)|(?!-)" + _LANE_WORD + r"))*[ \t]*")
 MKDIR_LINE = re.compile(r"[ \t]*mkdir(?:[ \t]+-p)?(?:[ \t]+(?!-)" + _LANE_WORD + r")+[ \t]*")
 PROSE_FILE = (".md", ".txt", ".log")
 
 
 def _beside_note(line):
-    return "<<" not in line and bool(LANE_START_LINE.fullmatch(line) or MKDIR_LINE.fullmatch(line))
+    return "<<" not in line and not YES_FOLDER.search(line) and bool(LANE_START_LINE.fullmatch(line) or MKDIR_LINE.fullmatch(line))
 
 
 def without_data_heredocs(command):
@@ -657,12 +657,15 @@ def without_data_heredocs(command):
         return command
     # lines that may stand beside a stored prose note (a lane start, a mkdir): only when every file the heredocs write is a prose file, so none of them can be the script started
     files = [t for t in written if t != "/dev/null"]
-    if files and all(t.lower().endswith(PROSE_FILE) for t in files):
+    # every tee on a marker line has exactly one operand (a second one is a file the redirects above never listed)
+    one_target = all(len([w for w in re.split(r"<<", ml)[0].split("tee", 1)[1].split() if not w.startswith("-")]) == 1
+                     for ml in marker_text if re.search(r"(?<![\w-])tee(?=\s)", ml))
+    if files and one_target and all(t.lower().endswith(PROSE_FILE) for t in files):
         beside = {k for k in range(len(kept)) if k not in safe and _beside_note(kept[k])}
     else:
         beside = set()
-    kept_text = [kept[k] for k in range(len(kept)) if k not in beside]
-    rest = "\n".join(kept_text)
+    # the lines beside the note are left out of the two checks below (they name the note and may sit in a folder called like a program) but stay in the text that is returned
+    rest = "\n".join(kept[k] for k in range(len(kept)) if k not in beside)
     here = "\n".join(marker_text)
     if any(t != "/dev/null" and rest.count(t) > here.count(t) for t in written):
         return command
@@ -671,7 +674,7 @@ def without_data_heredocs(command):
         return command
     if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
         return command
-    return rest
+    return "\n".join(kept)
 
 
 def check_merges(command, cwd):
