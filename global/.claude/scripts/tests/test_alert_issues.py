@@ -298,5 +298,102 @@ class AlertIssuesTest(unittest.TestCase):
         self.assertEqual(code, 3)
 
 
+class WeeklySummaryTest(unittest.TestCase):
+    """Tests for the Wordfence weekly activity summary parser."""
+
+    def setUp(self):
+        self.tmp = Path(fresh_dir(self))
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        for name, src in (("gh", FAKE_GH), ("fakegmail", FAKE_GMAIL)):
+            p = self.bin / name
+            p.write_text(src)
+            p.chmod(0o755)
+        self.state = self.tmp / "gh.json"
+        self.write_state(issues=[], labels=["bug"])
+        repo = self.tmp / "client-repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:o/r.git"], check=True)
+        self.tsv = self.tmp / "senders.tsv"
+        self.tsv.write_text("client\trepo_dir\tkind\tgmail_from\n"
+                            f"Example\t{repo}\tmail\texample.test\n"
+                            f"Example\t{repo}\talerts\twp@example.test\n"
+                            f"Other\t{repo}\tmail\tonlymail.test\n")
+        self.body = self.tmp / "body.txt"
+        weekly_fixture = HERE / "fixtures" / "alert_issues" / "wordfence-weekly-2026-11-23.txt"
+        self.body.write_text(weekly_fixture.read_text())
+        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", FAKE_GH_STATE=str(self.state), ALERT_ISSUES_GMAIL=str(self.bin / "fakegmail"),
+                        ALERT_ISSUES_TSV=str(self.tsv), FAKE_BODY=str(self.body), FAKE_FROM="Example Site <wp@example.test>", HOME=str(self.tmp))
+
+    def write_state(self, **kw):
+        self.state.write_text(json.dumps(dict(issues=kw.get("issues", []), labels=kw.get("labels", []), calls=[])))
+
+    def gh_state(self):
+        return json.loads(self.state.read_text())
+
+    def run_it(self, msg_id=ID1, *flags):
+        p = subprocess.run([sys.executable, str(SCRIPT), msg_id, *flags], capture_output=True, text=True, env=self.env, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def writes(self):
+        return [c for c in self.gh_state()["calls"] if c[0] in ("issue", "label") and c[1] in ("create", "comment", "edit")]
+
+    def test_parses_weekly_summary(self):
+        """Weekly summary creates one ticket per plugin update."""
+        code, out, _ = self.run_it()
+        self.assertEqual(code, 0)
+        lines = out.strip().splitlines()
+        # 18 plugin updates in the fixture
+        self.assertEqual(len(lines), 18)
+        self.assertTrue(all("created https://github.com/o/r/issues/" in l for l in lines))
+        issues = self.gh_state()["issues"]
+        self.assertEqual(len(issues), 18)
+        # Check titles have "weekly" in them
+        self.assertTrue(all("(weekly)" in i["title"] for i in issues))
+        # Check security fixes get Medium severity, others Low
+        easyhide = next(i for i in issues if "Easy Hide Admin Menu" in i["title"])
+        self.assertIn("severity-medium", easyhide["labels"])
+        fsposter = next(i for i in issues if "FS Poster" in i["title"])
+        self.assertIn("severity-medium", fsposter["labels"])
+        wordfence_sec = next(i for i in issues if "Wordfence Security" in i["title"])
+        self.assertIn("severity-medium", wordfence_sec["labels"])
+        userrole = next(i for i in issues if "User Role Editor" in i["title"])
+        self.assertIn("severity-low", userrole["labels"])
+
+    def test_weekly_summary_idempotent(self):
+        """Running the same weekly summary twice comments 'seen again'."""
+        self.run_it(ID1)
+        code, out, _ = self.run_it(ID2)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("commented https://github.com/o/r/issues/"), 18)
+        issues = self.gh_state()["issues"]
+        self.assertEqual(len(issues), 18)
+        self.assertTrue(all("weekly summary" in c.lower() for i in issues for c in i["comments"]))
+
+    def test_weekly_summary_security_fix_note(self):
+        """Security fixes in weekly summary are noted in the issue body."""
+        self.run_it(ID1)
+        issues = self.gh_state()["issues"]
+        easyhide = next(i for i in issues if "Easy Hide Admin Menu" in i["title"])
+        self.assertIn("includes security-related fixes", easyhide["body"])
+        self.assertIn("includes security fixes", easyhide["body"])
+
+    def test_weekly_summary_dry_run(self):
+        """Dry run on weekly summary creates nothing."""
+        code, out, _ = self.run_it(ID1, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("would create"), 18)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.gh_state()["issues"], [])
+
+    def test_weekly_summary_unknown_format(self):
+        """Non-weekly text still returns UNPARSED."""
+        self.body.write_text("Hello, this is not a Wordfence mail at all.\n")
+        code, out, _ = self.run_it()
+        self.assertEqual(code, 2)
+        self.assertEqual(out.strip(), f"UNPARSED {ID1}")
+        self.assertEqual(self.gh_state()["issues"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
