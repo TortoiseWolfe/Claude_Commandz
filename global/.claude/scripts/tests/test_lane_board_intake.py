@@ -276,6 +276,60 @@ class MachineScope(unittest.TestCase):
                 self.assertEqual(out.getvalue() == "", quiet, machine)
 
 
+class CardWaits(unittest.TestCase):
+    """17 Dec 2026: a card whose open inbox line waits on someone, and that has not changed since, is a wait (P3), so it never fills a slot or wakes the hub."""
+    LINE = "- [ ] 2026-12-09 09:00 | Hub: Waiting on Greg: reply for card %d | detail | 18c2f0a1b2c3d4e5\n"
+
+    def run_marks(self, cards, inbox, snap):
+        li.card_waits_on(cards, inbox)
+        return li.card_wait_marks(cards, snap)
+
+    def test_a_card_that_waits_on_a_person_is_p3_until_the_card_changes(self):
+        with TemporaryDirectory() as folder:
+            snap = Path(folder) / "card-waits.json"
+            cards = [card(7, changed="2026-12-08")]
+            marks = self.run_marks(cards, self.LINE % 7, snap)
+            self.assertEqual(marks, {(2, 7): "greg"})
+            t = li.card_tickets({"key": "deck", "name": "Co-op Deck", "client": True}, cards, NOW, rules(), waits=marks)[0]
+            self.assertEqual((t["flag"], t["ready"]), ("P3", False))
+            self.assertIn("greg", t["waiting"] if isinstance(t.get("waiting"), str) else json.dumps(t))
+            # the Deck card moves: the wait is lifted, and stays lifted on the next build
+            moved = [card(7, changed="2026-12-11")]
+            self.assertEqual(self.run_marks(moved, self.LINE % 7, snap), {})
+            self.assertEqual(self.run_marks(moved, self.LINE % 7, snap), {})
+            t = li.card_tickets({"key": "deck", "name": "Co-op Deck", "client": True}, moved, NOW, rules(), waits={})[0]
+            self.assertTrue(t["ready"])
+
+    def test_a_newer_line_or_another_person_starts_a_fresh_wait_and_a_closed_line_forgets_it(self):
+        with TemporaryDirectory() as folder:
+            snap = Path(folder) / "card-waits.json"
+            self.run_marks([card(7, changed="2026-12-08")], self.LINE % 7, snap)
+            moved = [card(7, changed="2026-12-11")]
+            newer = "- [ ] 2026-12-12 09:00 | Hub: Waiting on Greg: reply for card 7 | detail\n"
+            self.assertEqual(self.run_marks(moved, newer, snap), {(2, 7): "greg"})
+            other = "- [ ] 2026-12-12 09:00 | Hub: Waiting on William: reply for card 7 | detail\n"
+            self.assertEqual(self.run_marks([card(7, changed="2026-12-13")], other, snap), {(2, 7): "william"})
+            self.assertEqual(self.run_marks([card(7, changed="2026-12-13")], "", snap), {})
+            self.assertEqual(json.loads(snap.read_text()), {})
+
+    def test_a_line_that_waits_on_nobody_or_on_the_fleet_is_no_wait(self):
+        with TemporaryDirectory() as folder:
+            snap = Path(folder) / "card-waits.json"
+            inbox = ("- [ ] 2026-12-09 09:00 | Job: card 7 fix | x\n"
+                     "- [ ] 2026-12-09 09:00 | Hub: waiting on hub: card 8 | x\n"
+                     "- [x] 2026-12-09 09:00 | Hub: waiting on Greg: card 9 | x\n")
+            self.assertEqual(self.run_marks([card(7), card(8), card(9)], inbox, snap), {})
+
+    def test_a_waiting_card_does_not_fill_a_slot_or_start_a_wake(self):
+        with TemporaryDirectory() as folder:
+            snap = Path(folder) / "card-waits.json"
+            cards = [card(7, changed="2026-12-08"), card(8, changed="2026-12-08")]
+            marks = self.run_marks(cards, self.LINE % 7, snap)
+            block = li.build_intake(NOW, rules(), {"harmonic-egg": ([], NOW), "claude-commandz": ([], NOW)}, cards, [], [], card_waits=marks)
+            self.assertEqual([j for j in li.start_list(block) if " card 7" in j], [])
+            self.assertTrue(any(" card 8" in j for j in li.start_list(block)))
+
+
 class StartWake(unittest.TestCase):
     """Issue 211: a free lane slot with a ready P0 to P2 job and no lane on it makes one "filler:" line for the hub."""
     def setUp(self):
@@ -302,6 +356,16 @@ class StartWake(unittest.TestCase):
             other = self.block(issues=[issue(3, title="a different fixture job")])
             self.assertIsNone(li.start_wake(other, state, NOW + 600, built_at=NOW + 600))             # 10 minutes: too soon
             self.assertIn("1 ready job(s) have no lane: P2 harmonic-egg x1", li.start_wake(other, state, NOW + 1900, built_at=NOW + 1900))
+
+    def test_the_same_ready_set_is_named_once_even_when_the_free_slots_cut_it_differently(self):
+        with TemporaryDirectory() as folder:
+            state = Path(folder) / "filler.json"
+            issues = [issue(n, age=10 + n, title="made-up job %d" % n) for n in (1, 2, 3)]
+            self.assertIsNotNone(li.start_wake(self.block(working=3, issues=issues), state, NOW, built_at=NOW))          # two free slots: the cut holds two jobs
+            self.assertIsNone(li.start_wake(self.block(working=2, issues=issues), state, NOW + 3600, built_at=NOW + 3600))  # three free: the cut moved, the set did not
+            self.assertIsNone(li.start_wake(self.block(working=4, issues=issues), state, NOW + 7200, built_at=NOW + 7200))
+            more = issues + [issue(4, age=50, title="made-up job 4")]
+            self.assertIsNotNone(li.start_wake(self.block(working=3, issues=more), state, NOW + 10800, built_at=NOW + 10800))   # a new job is news
 
     def test_no_free_slot_no_ready_job_or_a_stale_board_say_nothing(self):
         with TemporaryDirectory() as folder:
