@@ -77,6 +77,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1318,23 +1319,35 @@ def prompt_site_tier(prompt_path, engine, model, name="", mail=False):
     return engine, mail_tier(name, text, engine, model, mail), moved
 
 
-def is_main_checkout(path):
-    """True when path is inside a git repo's main checkout (its git directory is its common directory). A linked worktree, a folder that is not in
-    a repo, and a machine without git all answer False. lane.sh refuses an agy start in a main checkout (agy_worktree_ok) by the same test."""
-    def git(*a):
-        r = subprocess.run(["git", "-C", str(path)] + list(a), capture_output=True, text=True, timeout=10)
-        return r.stdout.strip() if r.returncode == 0 else None
-    try:
-        gd, cd = git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir")
-    except (OSError, subprocess.SubprocessError):
+LOCAL_MODEL = "ollama/qwen3.5:9b"
+MECHANICAL_MAX_CHARS = 280
+MECHANICAL_RE = re.compile(r"\b(rename|typo|spelling|bump|replace\b.+\bwith|change\b.+\bto\b|swap\b.+\bfor|reword|fix (the )?(link|url|path|import)|add (a )?(line|comment)|remove (the )?(line|comment|trailing)|whitespace|sync (the )?docs?|update (the )?(version|date|year|count))\b", re.I)
+COMPLEX_RE = re.compile(r"\b(design|architect|refactor|investigate|debug|diagnose|implement|build|feature|migrat\w+|why|figure out|research|security|test fail\w*)\b", re.I)
+LOCAL_URL = os.environ.get("LOCAL_LANE_URL", "http://127.0.0.1:11434")
+
+
+def local_ready():
+    """True when a local Ollama answers AND the default model is pulled.
+    Env AFA_LOCAL_ENGINE=off returns False at once (no network)."""
+    if os.environ.get("AFA_LOCAL_ENGINE", "").lower() == "off":
         return False
-    return bool(gd) and bool(cd) and gd.rstrip("/") == cd.rstrip("/")
+    try:
+        with urllib.request.urlopen(LOCAL_URL + "/api/tags", timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = data.get("models", [])
+        target = LOCAL_MODEL.split("/", 1)[1]  # "qwen3.5:9b"
+        return any(m.get("name") == target for m in models)
+    except Exception:
+        return False
 
 
 def choose_engine(path, client, task, workspace=False, mail=False):
     """-> (engine, model, why). Site-model work: Claude Opus (effort high). Client or foreign: Claude, Opus only for client judgment
     (invoice, quote, contract), never for email. Own: agy first (resolve_engine walks on to Codex, Copilot, OpenCode and then Claude Sonnet as each
-    is out of usage), or Claude Sonnet at once when the work needs Docker or wsl.exe. Email is always Claude (Gmail is a Claude connector) and always Sonnet."""
+    is out of usage), or Claude Sonnet at once when the work needs Docker or wsl.exe. Email is always Claude (Gmail is a Claude connector) and always Sonnet.
+    Own repo, small mechanical edit (rename, typo, bump, replace, reword, fix link/url/path/import, add/remove line/comment, whitespace, sync docs, update version/date/year/count)
+    under 280 chars with no complex words (design, refactor, investigate, debug, implement, build, feature, migrate, research, security, test fail)
+    and local Ollama ready: local Ollama (no quota)."""
     if SITE_RE.search(task or ""):
         return "claude", SITE_MODEL, "site-model work: Claude Opus, effort high"
     if client:
@@ -1349,8 +1362,8 @@ def choose_engine(path, client, task, workspace=False, mail=False):
         return "claude", "sonnet", "email: Claude with Gmail on"
     if DOCKER_RE.search(task) or any((Path(path) / f).exists() for f in COMPOSE_FILES):
         return "claude", "sonnet", "own repo, needs Docker or wsl.exe"
-    if is_main_checkout(path):  # agy runs no commands, so it cannot make a worktree, and lane.sh refuses it in a main checkout (peer-inbox Job 274)
-        return "codex", "sonnet", "own repo, main checkout: agy cannot make a worktree"
+    if MECHANICAL_RE.search(task or "") and len(task or "") <= MECHANICAL_MAX_CHARS and not COMPLEX_RE.search(task or "") and local_ready():
+        return "local", LOCAL_MODEL, "own repo, small mechanical edit: local Ollama (no quota)"
     return "agy", "sonnet", "own repo"  # the model name only has to be a Claude one: lane.sh then maps it to each engine's own default
 
 
