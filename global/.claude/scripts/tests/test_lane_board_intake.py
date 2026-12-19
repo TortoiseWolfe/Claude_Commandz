@@ -24,7 +24,11 @@ DAY = 86400
 
 
 def rules():
-    return li.load_rules()
+    # The slot math tests below count with 5 slots. The shipped file says 10 since the lane filler (PR 478), and that number is a setting,
+    # not what these tests are about; the one test of the shipped value (RuleFile) reads li.load_rules() itself.
+    r = li.load_rules()
+    r["lane_slots"] = 5
+    return r
 
 
 def issue(n, labels=(), age=3, title="made-up title", body=""):
@@ -45,10 +49,11 @@ def build(issues=None, cards=None, rows=None, lanes=None, rule=None):
 
 class RuleFile(unittest.TestCase):
     def test_the_shipped_rule_file_has_every_flag_and_every_source(self):
-        r = rules()
+        r = li.load_rules()
         self.assertEqual(set(r["flags"]), set(li.FLAGS))
         self.assertEqual([s["key"] for s in r["sources"]], ["harmonic-egg", "claude-commandz", "deck", "deadlines"])
-        self.assertEqual(r["lane_slots"], 5)
+        self.assertEqual(r["lane_slots"], 10)          # PR 478: the lane filler runs ten slots
+        self.assertEqual(r["console_day_ceiling_usd"], 100)
 
     def test_a_missing_rule_file_falls_back_and_says_so(self):
         problems = []

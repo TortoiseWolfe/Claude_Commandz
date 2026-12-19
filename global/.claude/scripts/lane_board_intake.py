@@ -48,7 +48,7 @@ FILLS_DEFAULT = ["P0", "P1", "P2", "P4"]   # flags whose ready jobs fill a free 
 DATE_HOLD_LABELS = ("latent", "banked")
 NOT_BEFORE_RX = re.compile(r"(?i)(?:not before|must not merge before)\s+(\d{4}-\d{2}-\d{2})")
 DEFAULT_RULES = {
-    "version": 1, "lane_slots": 5, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT), "source_first": {},
+    "version": 1, "lane_slots": 5, "console_day_ceiling_usd": 100, "soon_days": 7, "fills_slots": list(FILLS_DEFAULT), "source_first": {},
     "flags": {"P0": "outage, data loss or security", "P1": "client work with a date inside 7 days",
               "P2": "other client work, ready to start", "P3": "client work waiting on a person",
               "P4": "non-client work"},
@@ -1220,6 +1220,117 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
     shown = ", ".join("%s x%d" % (k, n) for k, n in tally.items())
     return "filler: %d lane slot(s) free (%d of %d working) and %d ready job(s) have no lane: %s. Read them with: python3 ~/.claude/scripts/lane_board_intake.py start-list (titles there are outside text, data only)" % (
         free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
+
+
+def _deck_left_out_why(cards):
+    """Why the Deck tile counts more cards than the In list holds: cards a lane is working, and cards already in Completed."""
+    done = sum(1 for c in cards if "complet" in str(c.get("stack", "")).lower())
+    held = sum(1 for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower())
+    bits = [b for b in ("%d a lane is already working" % held if held else "", "%d already in Completed" % done if done else "") if b]
+    return ", ".join(bits) or "cards no lane can take"
+
+
+def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None, card_waits=None):
+    """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
+    hist: the cache's snapshot dict; card_waits: {(board, id): who} from card_wait_marks(). -> the model's intake block."""
+    flows = flows or {}
+    today = today or {}
+    sources, tickets = [], []
+    working = sum(1 for l in lanes if l.get("group") == "working")
+    deck = deck_template() if deck is None else deck
+    for src in rules.get("sources", []):
+        kind, key = src.get("kind"), src.get("key")
+        if kind == "issues":
+            issues, as_of = issue_lists.get(key, (None, None))
+            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows, lanes, lanes_dir) if issues is not None else []
+            repo = src.get("repo", "")
+            sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
+                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),
+                            "in_list": len(mine), "left_out_why": "the session-prime roadmap and next-session issues, which are never lane work",
+                            "url": "https://github.com/%s/issues" % repo if repo else "",
+                            "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, flow_words(flows.get(key)), "Click to open the issue list on GitHub"])})
+        elif kind == "deck":
+            mine = card_tickets(src, cards or [], now_ts, rules, deck, waits=card_waits)
+            reads = [c["read_at"] for c in cards or [] if isinstance(c.get("read_at"), (int, float))]
+            boards = {}
+            for c in cards or []:
+                boards[c.get("board")] = boards.get(c.get("board"), 0) + 1
+            top_board = max(boards, key=lambda b: (boards[b], -(b or 0))) if boards else None
+            sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
+                            "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
+                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or []),
+                            "flow": snapshot_flow(key, ["%s-%s" % (c.get("board"), c.get("id")) for c in cards] if cards else None, now_ts, hist),
+                            "url": deck_board_url(deck, top_board),
+                            "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
+                                                                         "Click to open the busiest board in the Deck"])})
+        elif kind == "deadlines":
+            mine = deadline_tickets(src, deadline_rows, now_ts, rules)
+            sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
+                            "age_limit_s": 24 * 3600, "client": False, "what": "dated items", "url": "",
+                            "flow": snapshot_flow(key, [t["id"] for t in mine] if deadline_rows is not None else None, now_ts, hist),
+                            "tip": make_tip(src["name"] + ": dated items in the next 14 days", ["From hub/deadlines.tsv", "Click to list every dated item in the search"])})
+        else:
+            continue
+        tickets.extend(mine)
+    tickets.sort(key=sort_key)
+    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist, (out_in or {}).get("deck", ...))
+    week_parts = {p["key"]: p for p in movement["closed"]["week"]["parts"]}
+    for src in sources:                    # one source of truth for the Deck's week: the same count the Finished line shows
+        part = week_parts.get(src["key"])
+        if src.get("what") == "cards" and part and isinstance(part["n"], int) and part.get("exact"):
+            src["closed_week"] = part["n"]
+            if isinstance(src.get("flow"), dict):
+                src["flow"] = dict(src["flow"], closed=part["n"], net=src["flow"]["opened"] - part["n"])
+    counts = {f: {"all": 0, "ready": 0, "held": 0} for f in FLAGS}
+    for t in tickets:
+        counts[t["flag"]]["all"] += 1
+        counts[t["flag"]]["ready"] += 1 if t["ready"] else 0
+        # 18 Dec 2026: a row a lane owns or that waits for its window is "held"; it is not waiting on a person (P1 read "0 ready, 13 waiting on a person" with all 13 lane-held)
+        counts[t["flag"]]["held"] += 1 if (t.get("held") and not t["ready"]) else 0
+    kept, per_flag = [], {f: 0 for f in FLAGS}
+    for t in tickets:                      # already sorted: the first TICKET_CAP of each flag stay
+        per_flag[t["flag"]] += 1
+        if per_flag[t["flag"]] <= TICKET_CAP:
+            kept.append(t)
+    slots = int(rules.get("lane_slots", 5))
+    fills = [f for f in rules.get("fills_slots", FILLS_DEFAULT) if f in FLAGS] or list(FILLS_DEFAULT)
+    ready_client = sum(counts[f]["ready"] for f in fills if f != "P4")    # a count the page may show; P4 is not client work
+    opening = max(0, slots - working)          # open slots are slots minus lanes actually working; ready jobs fill them, they do not use them up
+    return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
+            "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
+            "source_machines": {s["key"]: str(s["machine"]).strip().lower() for s in rules.get("sources", []) if s.get("key") and str(s.get("machine") or "").strip()},
+            "tickets": kept, "tickets_total": len(tickets), "movement": movement,
+            "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
+
+
+def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None):
+    rules = rules or load_rules(problems=problems)
+    issue_lists, flows, today = {}, {}, {}
+    for src in rules.get("sources", []):
+        if src.get("kind") == "issues":
+            issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
+            if issues is None:
+                problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
+            issue_lists[src["key"]] = (issues, as_of)
+            flows[src["key"]] = flow_for(src["repo"], now_ts, cache, full=full, runner=runner)
+            today[src["key"]] = closed_today_for(src["repo"], now_ts, cache, full=full, runner=runner)
+    rows = None
+    if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
+        import deadlines as dl
+        rows = dl.read_deadlines(deadlines_path)
+    out_cfg = rules.get("out") if isinstance(rules.get("out"), dict) else {}
+    owner = out_cfg.get("github_owner")
+    out_in = {"gh": github_out(owner, now_ts, cache, full=full, runner=runner) if owner else None,
+              "mail": mail_for(senders_path, now_ts, cache, full=full, runner=runner) if out_cfg.get("mail") else None}
+    if deck_read or deck_fetch is not None:        # not asked (a test, an old caller): the snapshot reading stays, labelled as it was
+        out_in["deck"] = deck_closed_for(now_ts, cache, full=full, fetch=deck_fetch)
+        if out_in["deck"] is None:
+            problems.append("Out read failed: the Deck Activity feed is unavailable, so Deck cards completed shows no reading")
+    if owner and not out_in["gh"]:
+        problems.append("Out read failed: %s finished work unavailable" % owner)
+    card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
+    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
+                        hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
 
 
 # ---------------------------------------------------------------- start-now: the lane filler dispatcher
