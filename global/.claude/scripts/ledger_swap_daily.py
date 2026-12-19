@@ -48,6 +48,15 @@ READ_TOOLS = ("mcp__claude_ai_Gmail__list_drafts,mcp__claude_ai_Gmail__get_draft
 WRITE_TOOLS = "mcp__claude_ai_Gmail__create_draft,mcp__claude_ai_Gmail__update_draft"
 
 
+def note_stamp(c):
+    """When a note was written: the LEDGER-V1 header's date and time when the body is in hand, else the subject's date."""
+    m = re.search(r"^LEDGER-V1 \S+ (\d{4}-\d\d-\d\d \d\d:\d\d)[ \t]*$", c.get("body") or "", re.M)
+    if m:
+        return m.group(1)
+    m = re.search(r"\d{4}-\d\d-\d\d", c.get("subject", ""))
+    return (m.group(0) + " 00:00") if m else ""
+
+
 class MailError(Exception):
     """A mail read or write that did not work, with the reason that goes in the log."""
 
@@ -151,7 +160,6 @@ class ConnectorMail:
     def __init__(self, swap):
         self.swap = swap
         self.claude = str(swap.a.claude)
-        self.cache = {}
 
     def owner(self):
         o = (self.swap.a.owner or os.environ.get("LEDGER_OWNER") or "").strip().lower()
@@ -174,7 +182,7 @@ class ConnectorMail:
                "--disallowedTools", CONNECTOR_DENY, "--allowedTools", allow]
         try:
             with tempfile.TemporaryDirectory() as d:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env, cwd=str(lean if lean.is_dir() else d))
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=self.swap.a.timeout, env=env, cwd=str(lean if lean.is_dir() else d))
         except (OSError, subprocess.SubprocessError) as e:
             raise MailError("the connector run could not start: %s" % type(e).__name__)
         if r.returncode != 0:
@@ -185,7 +193,10 @@ class ConnectorMail:
     def parse(text):
         """The note blocks a fetch printed -> dicts. Anything outside the blocks is ignored; a bad block is skipped."""
         notes = []
-        for m in re.finditer(r"^NOTE-BEGIN[ \t]*\n(.*?)\nBODY-BEGIN[ \t]*\n(.*?)\nBODY-END[ \t]*\nNOTE-END[ \t]*$", text, re.S | re.M):
+        # cut at every NOTE-BEGIN first, so a block that never closes cannot swallow the good one after it
+        chunks = re.split(r"^NOTE-BEGIN[ \t]*\n", text, flags=re.M)[1:]
+        matches = [re.match(r"(.*?)\nBODY-BEGIN[ \t]*\n(.*?)\nBODY-END[ \t]*\nNOTE-END[ \t]*$", c, re.S | re.M) for c in chunks]
+        for m in filter(None, matches):
             head, body = m.group(1), m.group(2)
             f = {}
             for ln in head.splitlines():
@@ -202,11 +213,10 @@ class ConnectorMail:
 
     def fetch(self, tag, drafts_only=False):
         """Notes whose subject starts with tag. The search is narrowed to the owner's own address on both ends, so mail an
-        outsider sent never reaches the model; drafts_only reads list_drafts alone (the export's only write target)."""
-        owner = self.swap.owner or self.owner()
+        outsider sent never reaches the model (me is the signed-in account, so no address goes in the prompt); drafts_only reads list_drafts alone (the export's only write target)."""
         steps = ["1. list_drafts with query: subject:\"%s\"\n" % tag]
         if not drafts_only:
-            steps.append("2. search_threads with query: subject:\"%s\" from:%s to:%s in:anywhere -in:spam\n" % (tag, owner, owner))
+            steps.append("2. search_threads with query: subject:\"%s\" from:me to:me in:anywhere -in:spam\n" % tag)
         prompt = (
             "Read-only task: copy mail out, change nothing. Use only the Gmail tools list_drafts, get_draft, search_threads, get_message.\n"
             "Find up to 5 messages in this Gmail account whose subject starts with the exact text: %s\n"
@@ -220,10 +230,11 @@ class ConnectorMail:
             "If nothing matches print only the word NONE. Print nothing else." % (tag, "".join(steps)))
         out = self.ask(prompt)
         notes = self.parse(out)
+        dropped = len(re.findall(r"^NOTE-BEGIN[ \t]*$", out, re.M)) - len(notes)
+        if dropped > 0:
+            self.swap.log("connector read: skipped %d malformed note block(s)" % dropped)
         if not notes and not re.search(r"^NONE[ \t]*$", out, re.M):
             raise MailError("the connector run printed neither a note nor NONE")
-        for n in notes:
-            self.cache[n["id"]] = n
         return notes
 
     def candidates(self, tag):
@@ -340,6 +351,7 @@ class Swap:
         tag = "[%s>%s] ledger" % (self.peer, self.me)
         mail = self.mail()
         owner = self.owner
+        passed = []
         for c in mail.candidates(tag):
             if not c["subject"].startswith(tag):
                 continue
@@ -351,8 +363,10 @@ class Swap:
                 continue
             if mail.to_of(c) != [owner]:
                 continue
-            return c
-        return None
+            passed.append(c)
+        # the newest is chosen here, never by the order a mail route (or the model behind the connector) listed them in;
+        # max() keeps the first of equal stamps, so the API's own newest-first order still decides a tie
+        return max(passed, key=note_stamp) if passed else None
 
     def import_(self):
         try:
@@ -394,6 +408,7 @@ def main(argv=None):
     ap.add_argument("--peer")
     ap.add_argument("--route", choices=["auto", "api", "connector"], default="auto")
     ap.add_argument("--owner", help="the mailbox owner's address for the connector route (else $LEDGER_OWNER or ~/.claude/state/ledger-owner.txt)")
+    ap.add_argument("--timeout", type=int, default=300, help="connector route: seconds one claude run may take")
     ap.add_argument("--claude", default=os.environ.get("PEER_CLAUDE") or str(Path.home() / ".local/bin/claude"))
     ap.add_argument("--mirror", default=str(HERE / "ledger_mirror.py"))
     ap.add_argument("--gmail", default=str(HERE / "gmail_api.py"))
