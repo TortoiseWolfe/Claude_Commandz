@@ -12,13 +12,16 @@ sys.path.insert(0, str(HERE.parent))
 import lane_board_console as lc  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
-NOW = datetime(2026, 12, 11, 12, 0, tzinfo=ET).timestamp()      # a Friday; that week began Monday 7 Dec
+# Friday Dec 11 2026, 12:00 PM ET = 17:00 UTC; that week began Monday Dec 7 ET
+NOW = datetime(2026, 12, 11, 12, 0, tzinfo=ET).timestamp()
+# Hourly report lines: "YYYY-MM-DDTHH  workspace  $amount" (UTC hours)
+# Eastern Dec 11 00:00-23:59 = UTC Dec 11 05:00 - Dec 12 04:59
 REPORT = "\n".join([
-    "2026-12-06  abcd1234  $99.00",     # last week
-    "2026-12-07  abcd1234  $10.50",
-    "2026-12-08  abcd1234  $4.00",
-    "2026-12-11  abcd1234  $3.25",
-    "2026-12-11  efgh5678  $1.00",
+    "2026-12-06T10  abcd1234  $99.00",     # last week (Eastern Dec 6)
+    "2026-12-07T10  abcd1234  $10.50",     # week start (Eastern Dec 7)
+    "2026-12-08T10  abcd1234  $4.00",      # Eastern Dec 8
+    "2026-12-11T10  abcd1234  $3.25",      # Eastern Dec 11 05:00
+    "2026-12-11T15  efgh5678  $1.00",      # Eastern Dec 11 10:00
     "not a cost line",
 ]) + "\n"
 CONSOLE = {"ok": True, "status_word": "ok", "as_of": NOW - 60, "stale": False}
@@ -51,6 +54,25 @@ class Console(unittest.TestCase):
         self.assertEqual(lc.parse_costs(REPORT, "2026-12-11", "2026-12-07"), (4.25, 18.75))
         self.assertEqual(lc.parse_costs("nothing", "2026-12-11", "2026-12-07"), (0.0, 0.0))
 
+    def test_parse_costs_at_9pm_eastern_utc_next_day(self):
+        # 9 PM Eastern Dec 11 = 2 AM UTC Dec 12
+        # Hourly buckets UTC Dec 12 02:00 should map to Eastern Dec 11
+        report_9pm = "\n".join([
+            "2026-12-12T02  abcd1234  $5.00",   # UTC 02:00 = Eastern Dec 11 21:00 (9 PM)
+            "2026-12-12T03  abcd1234  $2.00",   # UTC 03:00 = Eastern Dec 11 22:00
+        ]) + "\n"
+        # today = Eastern Dec 11, since = Eastern Dec 7
+        self.assertEqual(lc.parse_costs(report_9pm, "2026-12-11", "2026-12-07"), (7.00, 7.00))
+
+    def test_parse_costs_midnight_eastern_edge(self):
+        # Midnight Eastern Dec 11/12 boundary = UTC Dec 11 05:00
+        report_midnight = "\n".join([
+            "2026-12-11T04  abcd1234  $1.00",   # UTC 04:00 = Eastern Dec 10 23:00 (yesterday, but in week)
+            "2026-12-11T05  abcd1234  $2.00",   # UTC 05:00 = Eastern Dec 11 00:00 (midnight, today)
+            "2026-12-11T06  abcd1234  $3.00",   # UTC 06:00 = Eastern Dec 11 01:00 (today)
+        ]) + "\n"
+        self.assertEqual(lc.parse_costs(report_midnight, "2026-12-11", "2026-12-07"), (5.00, 6.00))
+
     def test_lanes_on_key_counts_only_working_console_lanes(self):
         self.assertEqual(lc.lanes_on_key(LANES), ["a", "d"])
 
@@ -63,6 +85,7 @@ class Console(unittest.TestCase):
         self.assertIn("Lanes billing it now: a, d", out["tip"])
         self.assertEqual(run.calls[0][-1], "2026-12-07", "the script gets a date, never a flag")
         self.assertIn("-I", run.calls[0])
+        self.assertIn("hourly UTC buckets summed by Eastern date", out["tip"])
 
     def test_an_admin_key_that_gets_a_401_says_revoked_expired_or_another_org(self):
         err = "HTTP 401: authentication_error\nkey: source=admin-key file admin=yes\n"

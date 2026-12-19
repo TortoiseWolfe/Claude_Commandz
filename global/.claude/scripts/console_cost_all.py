@@ -71,7 +71,7 @@ if not is_admin:
     print(key_line, file=sys.stderr)
     sys.exit(2)
 url = (f"{API}/v1/organizations/cost_report?starting_at={since}T00:00:00Z"
-       "&group_by[]=workspace_id&bucket_width=1d&limit=31")
+       "&group_by[]=workspace_id&bucket_width=1h&limit=744")
 req = urllib.request.Request(url, headers={"x-api-key": key or "", "anthropic-version": "2023-06-01"})
 del key
 try:
@@ -86,7 +86,7 @@ for bucket in data.get("data", []):
         if cents:
             ws = r.get("workspace_id") or "default"
             by_ws[ws] += cents
-            print(f"{bucket['starting_at'][:10]}  {ws[-8:]}  ${cents / 100:.2f}")
+            print(f"{bucket['starting_at'][:13]}  {ws[-8:]}  ${cents / 100:.2f}")
 for ws, cents in by_ws.items():
     print(f"workspace ...{ws[-8:]}: ${cents / 100:.2f}")
 print(f"all workspaces since {since}: ${sum(by_ws.values()) / 100:.2f}")
