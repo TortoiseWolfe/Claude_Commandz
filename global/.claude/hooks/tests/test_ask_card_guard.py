@@ -379,6 +379,12 @@ class AnswerNote(Base):
         out = self.post([card()], {LONG_Q: "Hold, ask me again"})
         self.assertEqual(out["additionalContext"], self.NOTE)
 
+    def test_a_multi_select_answer_of_clicks_is_not_typed_text(self):
+        out = self.post([card()], {LONG_Q: "Apply it (Recommended), Skip it"})
+        self.assertEqual(out["additionalContext"], self.NOTE)
+        out = self.post([card()], {LONG_Q: "apply it  "})
+        self.assertEqual(out["additionalContext"], self.NOTE)
+
     def test_text_typed_into_other_counts_as_his_words(self):
         out = self.post([card()], {LONG_Q: "Apply it but only to the staging copy"})
         self.assertTrue(out["additionalContext"].startswith(self.NOTE))

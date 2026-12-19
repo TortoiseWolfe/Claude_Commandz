@@ -245,6 +245,12 @@ OTHER_NOTE = (" The answer text below was typed into Other, so it is his own wor
               "(DECISION (Jonathan, <date> <time>, <where>, session <id>): \"<his words>\") and act on it.")
 
 
+def _flat(text):
+    """Lower case, one space between words, "(Recommended)" dropped: how an answer is compared with an option label."""
+    text = re.sub(r"\(recommended\)", " ", text, flags=re.I)
+    return " ".join(text.lower().split())
+
+
 def typed_other(tool_response):
     """True when an answer in the card's result is text that is not one of the card's option labels (he typed it into Other)."""
     if not isinstance(tool_response, dict):
@@ -253,12 +259,16 @@ def typed_other(tool_response):
     for q in tool_response.get("questions") or []:
         for o in (q.get("options") if isinstance(q, dict) else None) or []:
             if isinstance(o, dict) and o.get("label"):
-                labels.add(str(o["label"]).strip())
+                labels.add(_flat(str(o["label"])))
     answers = tool_response.get("answers")
     for answer in answers.values() if isinstance(answers, dict) else []:
-        text = str(answer).strip()
-        if text and text not in labels and not text.startswith("Hold"):
-            return True
+        text = _flat(str(answer))
+        if not text or text.startswith("hold"):
+            continue
+        # a multi-select answer joins the clicked labels with commas: still clicks, not his words
+        if text in labels or all(_flat(part) in labels for part in str(answer).split(",")):
+            continue
+        return True
     return False
 
 

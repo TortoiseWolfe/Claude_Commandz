@@ -11,7 +11,8 @@ What it watches:
   - Write, Edit, MultiEdit on ~/.claude/state/hub-handoff-*.md, ~/.claude/state/lanes/*/decision*.md and prompt*.md, and a
     hub/deadlines.tsv. An Edit is judged on the lines it adds, so an old file with an old claim can still be edited elsewhere.
   - Bash: a gh issue or pr comment, create, edit or review, a gh api write, and a command that writes into one of those files
-    (a redirect, tee, sed -i, cp or mv) judged on the claim lines in the command text, heredoc bodies included.
+    (a redirect, tee, sed -i, cp, mv, or an interpreter such as python3) judged on the claim lines in the command text, heredoc
+    bodies included. A command that builds the line out of pieces the text does not show is out of reach of this check.
   - Stop: the same Bash commands of this turn, once more, in case the check before the call was off or missed it. The stop is blocked
     once (stop_hook_active ends the loop).
 
@@ -38,7 +39,7 @@ from pathlib import Path
 GH_WRITE = re.compile(r"\bgh\s+(?:issue|pr)\s+(?:comment|create|edit|review)\b"
                       r"|\bgh\s+api\b[^|;&\n]*(?:-X\s*(?:POST|PATCH|PUT)|--method[ =](?:POST|PATCH|PUT)|\s-[fF]\s|--(?:raw-)?field\b|--input\b)")
 SCOPE_IN_COMMAND = re.compile(r"hub-handoff-[\w.-]*\.md|/lanes/[^/\s\"']+/(?:decision|prompt)[\w.-]*\.md|\bhub/deadlines\.tsv")
-WRITE_WORDS = re.compile(r"(?:^|[^<>2&\d])>>?(?!&)|\btee\b|\bsed\s+(?:-[a-zA-Z]*i|--in-place)|\b(?:cp|mv|install)\b")
+WRITE_WORDS = re.compile(r"(?:^|[^<>2&\d])>>?(?!&)|\btee\b|\bsed\s+(?:-[a-zA-Z]*i|--in-place)|\b(?:cp|mv|install|dd|truncate|rsync)\b|\b(?:python3?|perl|ruby|node|php)\b|\b(?:write_text|write_bytes|writeFile\w*|File\.write)\b")
 
 
 def load_module():

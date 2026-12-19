@@ -185,6 +185,22 @@ class Judging(Base):
     def test_a_decision_with_no_quote_is_refused(self):
         self.assertEqual(self.codes("DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): keep them", [typed_user(TYPED)]), ["no-quote"])
 
+    def test_words_after_the_closing_quote_are_refused(self):
+        line = GOOD_NO_SESSION + " and he approved the migration as well."
+        self.assertEqual(self.codes(line, [typed_user(TYPED)]), ["no-quote"])
+        self.assertEqual(self.codes(GOOD_NO_SESSION + ".", [typed_user(TYPED)]), [])
+
+    def test_a_claim_in_front_of_the_decision_is_a_second_unquoted_claim(self):
+        line = "He approved the migration too. " + GOOD_NO_SESSION
+        self.assertEqual(self.codes(line, [typed_user(TYPED)]), ["no-quote"])
+        self.assertEqual(self.codes("Step 3: " + GOOD_NO_SESSION, [typed_user(TYPED)]), [])
+
+    def test_a_multi_select_answer_is_clicks_not_his_words(self):
+        two = "Keep them, Destroy them"
+        entries = [card_asked(), card_answered(two)]
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:31 PM, hub terminal): "Keep them, Destroy them"'
+        self.assertEqual(self.codes(line, entries), ["not-found"])
+
     def test_a_short_quote_must_be_a_whole_message(self):
         line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "yes"'
         self.assertEqual(self.codes(line, [typed_user("Yes")]), [])

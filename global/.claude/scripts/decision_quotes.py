@@ -149,6 +149,9 @@ def _note_card(d, ev):
         own = by_question.get(str(question), set())
         if answer.startswith("Hold") or norm(answer) in own or norm(answer) in ev.labels:
             continue  # a click on an option: not his words
+        parts = [norm(x) for x in answer.split(",")]
+        if len(parts) > 1 and all(x and (x in own or x in ev.labels) for x in parts):
+            continue  # a multi-select answer: every part is a clicked label
         if answer.strip():
             ev.typed.append(norm(answer))
     notes = result.get("annotations")
@@ -221,6 +224,22 @@ def parse_decision(line):
     return meta, quote
 
 
+def decision_extras(line):
+    """(words before the DECISION, words after its closing quote). Both must be empty for the line to stand on his quote alone."""
+    m = DECISION_RE.search(line)
+    if not m:
+        return "", ""
+    before = re.sub(LEAD, "", line[:m.start()]).strip()
+    rest = m.group(2).strip()
+    after = ""
+    if rest and rest[0] in QUOTE_OPEN:
+        inner = rest[1:]
+        end = max((inner.rfind(c) for c in QUOTE_CLOSE), default=-1)
+        if end > 0:
+            after = inner[end + 1:].strip(" \t.)]*_;'`")
+    return before, after
+
+
 def header_problem(meta):
     parts = [p.strip() for p in meta.split(",")]
     if not parts or parts[0].lower() != "jonathan":
@@ -237,6 +256,10 @@ def header_problem(meta):
 def claim_kind(line):
     """'decision', 'pick', 'claim' (a claim in no accepted form) or None (not about a decision of his)."""
     if DECISION_RE.search(line):
+        # words in front of the DECISION that themselves claim he decided something are a second, unquoted claim
+        before, _ = decision_extras(line)
+        if any(r.search(before) for r in CLAIM_RES):
+            return "claim"
         return "decision"
     if is_pick(line):
         return "pick"
@@ -336,6 +359,10 @@ def judge_decision(line, ctx):
         return "bad-header", "DECISION header: " + bad + ". " + NO_QUOTE_FIX
     if not quote or not quote.strip():
         return "no-quote", "DECISION has no quoted words. " + NO_QUOTE_FIX
+    _, after = decision_extras(line)
+    if after:
+        return "no-quote", ("there are words after the closing quote (\"%s\"), and they are not his. Put them on their own line "
+                            "as PICK (not approved), or take them out. " % after[:60] + NO_QUOTE_FIX)
     cited = SESSION_RE.search(meta)
     sources = [ctx.current()]
     if cited:

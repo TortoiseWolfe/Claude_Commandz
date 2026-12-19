@@ -194,6 +194,10 @@ class BashCalls(Base):
                     'python3 decision_quotes.py audit %s' % self.handoff):
             self.assertEqual(self.run_hook("Bash", {"command": cmd}).returncode, 0, cmd)
 
+    def test_an_interpreter_writing_a_watched_file_is_refused(self):
+        cmd = "python3 -c \"open('%s','a').write('%s')\"" % (self.handoff, OLD)
+        self.assertEqual(self.run_hook("Bash", {"command": cmd}).returncode, 2)
+
     def test_a_heredoc_into_another_file_is_fine(self):
         self.assertEqual(self.run_hook("Bash", {"command": "cat > /tmp/other.md <<'EOF'\n%s\nEOF" % OLD}).returncode, 0)
 
