@@ -331,7 +331,7 @@ def hub_context_warning():
         handoff_k = 150
     if size >= handoff_k * 1000:
         tokens_k = (size + 500) // 1000
-        return f"WARNING: the hub session is at {tokens_k}K context, past the {handoff_k}K hand-off line. Write the hand-off and ask for a fresh terminal and /prep."
+        return f"WARNING: the hub session is at {tokens_k}K context, past the {handoff_k}K hand-off line. Write the hand-off on workspace#234 and end at the first natural break."
     return None
 
 
