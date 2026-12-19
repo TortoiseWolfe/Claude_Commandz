@@ -123,12 +123,19 @@ def turn_bash_commands(transcript):
                 continue
             if isinstance(d, dict):
                 entries.append(d)
+    this_turn = entries[turn_start_index(entries):]
+    failed = set()  # a call that errored or was refused by a hook never ran, so there is nothing to sweep
+    for d in this_turn:
+        content = (d.get("message") or {}).get("content") if d.get("type") == "user" else None
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error"):
+                failed.add(b.get("tool_use_id"))
     out = []
-    for d in entries[turn_start_index(entries):]:
+    for d in this_turn:
         if d.get("type") != "assistant":
             continue
         for b in (d.get("message") or {}).get("content") or []:
-            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash":
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash" and b.get("id") not in failed:
                 out.append((b.get("input") or {}).get("command"))
     return out
 
@@ -148,7 +155,7 @@ def decide_tool(payload, dq):
         return None
     if not text:
         return None
-    problems = dq.check_text(text, ctx)
+    problems = dq.check_text(text, ctx, shell=(tool == "Bash"))
     return refusal(problems, where) if problems else None
 
 
@@ -162,7 +169,7 @@ def decide_stop(payload, dq):
     for command in turn_bash_commands(transcript):
         text = bash_text_to_judge(command)
         if text:
-            problems = dq.check_text(text, ctx)
+            problems = dq.check_text(text, ctx, shell=True)
             if problems:
                 return refusal(problems, "a command you ran this turn")
     return None

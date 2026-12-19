@@ -52,17 +52,21 @@ TIME_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AaPp]\.?[Mm]\.?)?")
 LEAD = r"^\s*(?:[-*>]\s+|\d+[.)]\s+)?(?:\*\*|__)?"
 DECISION_RE = re.compile(r"DECISION\s*\(([^()]*)\)\s*:\s*(?:\*\*|__)?\s*(.*)$")
 PICK_RE = re.compile(LEAD + r"PICK\s*\(not approved\)", re.I)
-UNCONFIRMED_RE = re.compile(r"\bUNCONFIRMED\b")
+UNCONFIRMED_RE = re.compile(LEAD + r"UNCONFIRMED\b")
+LOOSE_DECISION_RE = re.compile(r"\bdecision\s*[(:]", re.I)
+NEGATED_RE = re.compile(r"\b(?:not|never|no|nor|neither)\b|n['\u2019]t\b", re.I)
+# a shell word that ends the text of a quoted body: an operator, a flag, a redirect
+SHELL_BOUNDARY_RE = re.compile(r"['\"`]?\s*(?:>>?|\|\||\||;|&&|<<|--?[A-Za-z]|\d>|\\[tn])")
 QUOTE_OPEN = "\"\u201c\u201e"
 QUOTE_CLOSE = "\"\u201d\u201c"
 
 # What makes a line a claim that Jonathan decided something. Each is a phrase an agent used to launder a pick into his word.
 CLAIM_RES = [
     re.compile(r"\bcard[- ]answers?\b", re.I),
-    re.compile(r"\b(?:Jonathan|he)\b[^.\n]{0,40}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|"
-               r"said yes|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b", re.I),
-    re.compile(r"\b(?:Jonathan['\u2019]s|his)\s+(?:answer|approval|yes|ok|okay|decision|word|pick|choice|go-?ahead|call|sign-?off)\b", re.I),
-    re.compile(r"\bapproved by (?:Jonathan|him)\b", re.I),
+    re.compile(r"\b(?:Jonathan|he|the user)\b[^.\n]{0,60}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|accepted|"
+               r"said (?:yes|to)|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b", re.I),
+    re.compile(r"\b(?:Jonathan['\u2019]s|the user['\u2019]s|his)\s+(?:answer|approval|yes|ok|okay|decision|word|pick|choice|go-?ahead|call|sign-?off)\b", re.I),
+    re.compile(r"\bapproved by (?:Jonathan|him|the user)\b", re.I),
     re.compile(r"(?:^\s*(?:#+\s*|[-*]\s+)?(?:\*\*)?|\|\s*)Settled\b", re.I),
 ]
 
@@ -105,6 +109,8 @@ def _human_user_text(d):
     """The text of a user entry he typed, else ''."""
     if d.get("type") != "user" or d.get("isMeta") or d.get("rowSource") in ("harness", "local"):
         return ""
+    if d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly"):
+        return ""  # a summary the model wrote of the conversation is not what he typed
     content = (d.get("message") or {}).get("content")
     if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
         return ""
@@ -209,35 +215,55 @@ def is_pick(line):
     return bool(PICK_RE.search(line))
 
 
-def parse_decision(line):
+def _split_quote(rest, shell=False):
+    """(quote, words after it) for the text after "DECISION (...):". The quote is None when it is not opened by a quotation mark.
+
+    The quote ends at the last closing mark on the line. In a shell command it ends at the first closing mark that is followed
+    by nothing or by a shell word (a redirect, a flag, a pipe), so the rest of the command is not taken for his words.
+    A tab ends the text too (a tab-separated file keeps more columns after it)."""
+    rest = rest.strip().split("\t")[0]
+    if not rest or rest[0] not in QUOTE_OPEN:
+        return None, ""
+    inner = rest[1:]
+    end = -1
+    if shell:
+        for i, ch in enumerate(inner):
+            if ch in QUOTE_CLOSE and i > 0:
+                tail = inner[i + 1:]
+                if not tail.strip(" \t.)]*_;'`") or SHELL_BOUNDARY_RE.match(tail):
+                    end = i
+                    break
+    if end <= 0:
+        end = max((inner.rfind(c) for c in QUOTE_CLOSE), default=-1)
+    if end <= 0:
+        return None, ""
+    after = inner[end + 1:]
+    if shell:
+        m = SHELL_BOUNDARY_RE.search(after)
+        if m:
+            after = after[:m.start()]
+    return inner[:end], after.strip(" \t.)]*_;'`")
+
+
+def parse_decision(line, shell=False):
     """(meta, quote) for a DECISION line, quote None when it has no quoted text; None when the line is not a DECISION line."""
+    if shell:
+        line = line.replace('\\"', '"')
     m = DECISION_RE.search(line)
     if not m:
         return None
-    meta, rest = m.group(1), m.group(2).strip()
-    quote = None
-    if rest and rest[0] in QUOTE_OPEN:
-        inner = rest[1:]
-        end = max((inner.rfind(c) for c in QUOTE_CLOSE), default=-1)
-        if end > 0:
-            quote = inner[:end]
-    return meta, quote
+    return m.group(1), _split_quote(m.group(2), shell)[0]
 
 
-def decision_extras(line):
+def decision_extras(line, shell=False):
     """(words before the DECISION, words after its closing quote). Both must be empty for the line to stand on his quote alone."""
+    if shell:
+        line = line.replace('\\"', '"')
     m = DECISION_RE.search(line)
     if not m:
         return "", ""
     before = re.sub(LEAD, "", line[:m.start()]).strip()
-    rest = m.group(2).strip()
-    after = ""
-    if rest and rest[0] in QUOTE_OPEN:
-        inner = rest[1:]
-        end = max((inner.rfind(c) for c in QUOTE_CLOSE), default=-1)
-        if end > 0:
-            after = inner[end + 1:].strip(" \t.)]*_;'`")
-    return before, after
+    return before, _split_quote(m.group(2), shell)[1]
 
 
 def header_problem(meta):
@@ -253,19 +279,35 @@ def header_problem(meta):
     return None
 
 
+def _claim_words(text, in_pick=False):
+    """True when the text says he decided something. In a PICK only the plain claims count, and a negated sentence ("he has not
+    decided") is not a claim."""
+    for i, r in enumerate(CLAIM_RES):
+        if in_pick and i not in (1, 3):
+            continue  # in a PICK only a plain "he decided" or "approved by him" counts; "his answer" is how a PICK explains itself
+        for m in r.finditer(text):
+            if in_pick and NEGATED_RE.search(text[max(0, m.start() - 30):m.end()]):
+                continue
+            return True
+    return False
+
+
 def claim_kind(line):
     """'decision', 'pick', 'claim' (a claim in no accepted form) or None (not about a decision of his)."""
     if DECISION_RE.search(line):
         # words in front of the DECISION that themselves claim he decided something are a second, unquoted claim
         before, _ = decision_extras(line)
-        if any(r.search(before) for r in CLAIM_RES):
+        if _claim_words(before):
             return "claim"
         return "decision"
     if is_pick(line):
-        return "pick"
+        # a PICK line is only a pick: a claim in the words after the label is still a claim
+        return "claim" if _claim_words(PICK_RE.sub("", line, count=1), in_pick=True) else "pick"
     if UNCONFIRMED_RE.search(line):
         return None
-    return "claim" if any(r.search(line) for r in CLAIM_RES) else None
+    if LOOSE_DECISION_RE.search(line) and re.search(r"\bJonathan\b", line, re.I):
+        return "claim"  # shaped like a DECISION line but not well formed: it must not slip through unchecked
+    return "claim" if _claim_words(line) else None
 
 
 def claims_in(text):
@@ -334,6 +376,8 @@ class Context:
 
     def session(self, session_id):
         path = find_session_transcript(session_id)
+        if path and self.lane and self.transcript and os.path.realpath(path) == os.path.realpath(self.transcript):
+            return Evidence()  # a lane naming its own session would vouch for the prompt the hub wrote it
         return self._load(path) if path else Evidence()
 
     def everything(self):
@@ -348,9 +392,9 @@ class Context:
         return self._all
 
 
-def judge_decision(line, ctx):
+def judge_decision(line, ctx, shell=False):
     """('TRACED', '') or (code, message) for a DECISION line. Codes: bad-header, no-quote, card, not-found, no-source."""
-    parsed = parse_decision(line)
+    parsed = parse_decision(line, shell)
     if parsed is None:
         return "no-quote", "this is not a DECISION line. " + NO_QUOTE_FIX
     meta, quote = parsed
@@ -359,7 +403,7 @@ def judge_decision(line, ctx):
         return "bad-header", "DECISION header: " + bad + ". " + NO_QUOTE_FIX
     if not quote or not quote.strip():
         return "no-quote", "DECISION has no quoted words. " + NO_QUOTE_FIX
-    _, after = decision_extras(line)
+    _, after = decision_extras(line, shell)
     if after:
         return "no-quote", ("there are words after the closing quote (\"%s\"), and they are not his. Put them on their own line "
                             "as PICK (not approved), or take them out. " % after[:60] + NO_QUOTE_FIX)
@@ -385,7 +429,7 @@ def judge_decision(line, ctx):
                          "PICK (not approved)." % ("the current transcript or session " + cited.group(1) if cited else "the current transcript"))
 
 
-def check_text(text, ctx):
+def check_text(text, ctx, shell=False):
     """[(line number, line, code, message)] for every claim in the text that fails. Empty means the text is fine."""
     problems = []
     for n, line, kind in claims_in(text):
@@ -394,7 +438,7 @@ def check_text(text, ctx):
         if kind == "claim":
             problems.append((n, line, "no-quote", "this line says Jonathan decided something but gives no quote of his words. " + NO_QUOTE_FIX))
             continue
-        code, message = judge_decision(line, ctx)
+        code, message = judge_decision(line, ctx, shell)
         if code != "TRACED":
             problems.append((n, line, code, message))
     return problems

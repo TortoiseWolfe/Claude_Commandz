@@ -198,6 +198,11 @@ class BashCalls(Base):
         cmd = "python3 -c \"open('%s','a').write('%s')\"" % (self.handoff, OLD)
         self.assertEqual(self.run_hook("Bash", {"command": cmd}).returncode, 2)
 
+    def test_a_correct_decision_written_through_the_shell_passes(self):
+        for cmd in ["echo '%s' >> %s" % (DECISION, self.handoff),
+                    "gh issue comment 12 --body '%s' --repo o/r" % DECISION]:
+            self.assertEqual(self.run_hook("Bash", {"command": cmd}, [typed(TYPED)]).returncode, 0, cmd)
+
     def test_a_heredoc_into_another_file_is_fine(self):
         self.assertEqual(self.run_hook("Bash", {"command": "cat > /tmp/other.md <<'EOF'\n%s\nEOF" % OLD}).returncode, 0)
 
@@ -223,6 +228,13 @@ class StopSweep(Base):
 
     def test_a_command_from_an_earlier_turn_is_not_judged(self):
         r = self.stop([typed("first"), self.heredoc(), typed("second, nothing written")])
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_a_refused_command_is_not_swept_again(self):
+        asked = self.heredoc()
+        refused = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "b1", "is_error": True, "content": "refused by a hook"}]}}
+        r = self.stop([typed("write the hand-off"), asked, refused])
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_a_good_heredoc_stops_quietly(self):

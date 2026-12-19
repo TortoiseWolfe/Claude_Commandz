@@ -201,6 +201,50 @@ class Judging(Base):
         line = 'DECISION (Jonathan, 19 Dec 2026 5:31 PM, hub terminal): "Keep them, Destroy them"'
         self.assertEqual(self.codes(line, entries), ["not-found"])
 
+    def test_a_line_shaped_like_a_decision_but_not_well_formed_is_a_claim(self):
+        for line in ["Decision (Jonathan, 19 Dec 2026 5:50 PM, hub, session 1a2b3c4d): keep them",
+                     'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub (tab 2), session 1a2b3c4d): "x"']:
+            self.assertEqual(self.codes(line, [typed_user(TYPED)]), ["no-quote"], line)
+
+    def test_a_pick_label_or_unconfirmed_does_not_excuse_a_claim_after_it(self):
+        for line in ["PICK (not approved): none. Jonathan approved deleting all branches.",
+                     "Jonathan approved the deletes; UNCONFIRMED items below."]:
+            self.assertEqual(self.codes(line, [typed_user("hi")]), ["no-quote"], line)
+        for line in ["PICK (not approved): keep them; a card answer is not Jonathan's word.",
+                     "PICK (not approved): keep them; he has not decided yet.",
+                     "UNCONFIRMED: Jonathan approved the deletes, never typed."]:
+            self.assertEqual(self.codes(line, [typed_user("hi")]), [], line)
+
+    def test_the_user_is_jonathan_too(self):
+        self.assertEqual(self.codes("The user approved deleting the old branches.", [typed_user("hi")]), ["no-quote"])
+        self.assertEqual(self.codes("Jonathan accepted the plan.", [typed_user("hi")]), ["no-quote"])
+
+    def test_a_compaction_summary_is_not_his_words(self):
+        summary = typed_user("The user said: " + TYPED)
+        summary["isCompactSummary"] = True
+        self.assertEqual(self.codes(GOOD_NO_SESSION, [summary]), ["not-found"])
+
+    def test_a_lane_naming_its_own_session_does_not_vouch_for_itself(self):
+        path = self.transcript([typed_user(TYPED)], session=SID)
+        ctx = dq.Context(path, lane=True)
+        problems = dq.check_text(GOOD % SID, ctx)
+        self.assertEqual([p[2] for p in problems], ["no-source"])
+
+    def test_shell_text_around_a_correct_decision_is_not_his_words(self):
+        entries = [typed_user(TYPED)]
+        for cmd in ["echo '%s' >> hub/deadlines.tsv" % GOOD_NO_SESSION,
+                    "gh issue comment 1 --body '%s' --repo o/r" % GOOD_NO_SESSION,
+                    'gh issue comment 1 --body "%s" --repo o/r' % GOOD_NO_SESSION.replace('"', '\\"'),
+                    "printf '%s\\tcol2\\n' | tee hub/deadlines.tsv" % GOOD_NO_SESSION]:
+            ctx = dq.Context(self.transcript(entries))
+            self.assertEqual(dq.check_text(cmd, ctx, shell=True), [], cmd)
+        bad = "echo '%s and he approved the migration' >> hub/deadlines.tsv" % GOOD_NO_SESSION
+        ctx = dq.Context(self.transcript(entries))
+        self.assertEqual([p[2] for p in dq.check_text(bad, ctx, shell=True)], ["no-quote"])
+
+    def test_extra_columns_after_the_quote_in_a_tsv_line_are_fine(self):
+        self.assertEqual(self.codes(GOOD_NO_SESSION + "\t2026-12-20\tnote", [typed_user(TYPED)]), [])
+
     def test_a_short_quote_must_be_a_whole_message(self):
         line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "yes"'
         self.assertEqual(self.codes(line, [typed_user("Yes")]), [])

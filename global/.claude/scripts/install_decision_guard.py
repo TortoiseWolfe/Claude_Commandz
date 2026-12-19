@@ -25,6 +25,7 @@ import datetime
 import hashlib
 import json
 import os
+import shlex
 import re
 import subprocess
 import sys
@@ -121,11 +122,11 @@ def backup(home, before):
     lines = ["#!/bin/sh", "# puts back the files this run touched", "set -e"]
     for i, (path, data) in enumerate(before.items()):
         if data is None:
-            lines.append(f'rm -f "{path}"')
+            lines.append(f"rm -f {shlex.quote(path)}")
         else:
             copy = os.path.join(folder, f"{i}-{os.path.basename(path)}")
             sgg.write_atomic(copy, data, 0o600)
-            lines.append(f'cp -p "{copy}" "{path}"')
+            lines.append(f"cp -p {shlex.quote(copy)} {shlex.quote(path)}")
     sgg.write_atomic(os.path.join(folder, "undo.sh"), ("\n".join(lines) + "\n").encode(), 0o755)
     return folder
 
@@ -138,7 +139,7 @@ def restore(before):
             except FileNotFoundError:
                 pass
         else:
-            SGG.write_atomic(path, data, 0o755 if path.endswith(".py") else None)
+            SGG.write_atomic(path, data, 0o755 if path.endswith(".py") and "/hooks/" in path else None)
 
 
 def install(home, source_root, dry, files_only):
