@@ -1,0 +1,1 @@
+{"id": "g328-head-settings-refuse", "source": "guard-328, must-still-refuse", "tool": "Bash", "tool_input": {"command": "head -5 __HOME__/.claude/settings.json"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "head prints lines of the settings file.", "issue": 328}

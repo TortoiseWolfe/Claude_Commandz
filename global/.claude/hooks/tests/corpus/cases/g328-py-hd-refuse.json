@@ -1,0 +1,1 @@
+{"id": "g328-py-hd-refuse", "source": "guard-328, must-still-refuse", "tool": "Bash", "tool_input": {"command": "python3 - <<'EOF'\nprint(open('__HOME__/.claude/settings.json').read())\nEOF"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "A heredoc fed to python3 is a program that prints the settings file.", "issue": 328}
