@@ -8,8 +8,8 @@ Notes to Hatch, the tower (NCC-74656), NX-01 and Duet are issues on TortoiseWolf
 This script is the one reader the digest (hub_digest.py) and the session hook (muse-drafts.sh) share, so both count the
 same notes alongside the old [MUSE>CC] Gmail lines.
 
-  board_notes.py                 prints one line: "board notes for nx-01: 2 open (1 claimed), #153 #160", or nothing when none
-                                 are open or the board cannot be read and no earlier answer is cached
+  board_notes.py                 prints one line: "board notes for nx-01: 2 open (1 claimed), #153 #160; 1 unrouted: #250", or nothing when none
+                                 are open/unrouted or the board cannot be read and no earlier answer is cached
   board_notes.py --machine NAME  for another machine (nx-01, ncc-74656, hatch, duet)
   board_notes.py --json          the same answer as JSON
 
@@ -80,9 +80,23 @@ def write_cache(machine, data):
         pass   # a cache that cannot be written only costs one more call
 
 
+def _row_info(row, allowed):
+    """(number, names) for a counted row, or None."""
+    if not isinstance(row, dict) or not isinstance(row.get("number"), int):
+        return None
+    who = row.get("author")
+    who = who.get("login") if isinstance(who, dict) else None
+    if not isinstance(who, str) or who.lower() not in allowed:
+        return None   # an unknown or missing author is never counted
+    names = [l.get("name") for l in row.get("labels") or [] if isinstance(l, dict) and isinstance(l.get("name"), str)]
+    return row["number"], names
+
+
 def gh_list(machine, runner=subprocess.run):
-    """Open board issues labelled to:<machine>: [{"number": n, "claimed": bool}], or None when gh could not answer."""
-    cmd = ["gh", "issue", "list", "-R", REPO, "--label", "board", "--label", f"to:{machine}", "--state", "open",
+    """Open board issues for this machine: {"notes": [{"number", "claimed"}], "unrouted": [{"number", "claimed"}]}, or None when gh could not answer.
+
+    notes = board issues labelled to:<machine>. unrouted = board issues with no to: label at all (seen on every machine)."""
+    cmd = ["gh", "issue", "list", "-R", REPO, "--label", "board", "--state", "open",
            "--json", "number,labels,author", "--limit", "100"]
     try:
         res = runner(cmd, capture_output=True, text=True, timeout=GH_TIMEOUT)
@@ -93,45 +107,59 @@ def gh_list(machine, runner=subprocess.run):
         return None
     if not isinstance(rows, list):
         return None
-    out = []
+    notes, unrouted = [], []
     allowed = allowed_authors()
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("number"), int):
+        info = _row_info(row, allowed)
+        if info is None:
             continue
-        who = row.get("author")
-        who = who.get("login") if isinstance(who, dict) else None
-        if not isinstance(who, str) or who.lower() not in allowed:
-            continue   # an unknown or missing author is never counted
-        names = [l.get("name") for l in row.get("labels") or [] if isinstance(l, dict)]
-        out.append({"number": row["number"], "claimed": "claimed" in names})
-    return sorted(out, key=lambda r: r["number"])
+        number, names = info
+        to_labels = [n for n in names if n.startswith("to:")]
+        item = {"number": number, "claimed": "claimed" in names}
+        if f"to:{machine}" in to_labels:
+            notes.append(item)
+        elif not to_labels:
+            unrouted.append(item)
+    return {"notes": sorted(notes, key=lambda r: r["number"]),
+            "unrouted": sorted(unrouted, key=lambda r: r["number"])}
 
 
 def board_notes(machine, now=None, runner=subprocess.run):
-    """{"machine", "numbers", "claimed", "cached"} or None. A fresh cache answers without a call; a failed call falls back to the
+    """{"machine", "numbers", "claimed", "unrouted", "cached"} or None. A fresh cache answers without a call; a failed call falls back to the
     last good cache (marked cached); no cache and no answer is None."""
     now = time.time() if now is None else now
     cached = read_cache(machine)
     if cached and 0 <= now - cached["at"] < CACHE_SECONDS:
-        return {"machine": machine, "numbers": cached["numbers"], "claimed": cached.get("claimed", []), "cached": False}
+        return {"machine": machine, "numbers": cached["numbers"], "claimed": cached.get("claimed", []),
+                "unrouted": cached.get("unrouted", []), "cached": False}
     rows = gh_list(machine, runner=runner)
     if rows is None:
         if cached:
-            return {"machine": machine, "numbers": cached["numbers"], "claimed": cached.get("claimed", []), "cached": True}
+            return {"machine": machine, "numbers": cached["numbers"], "claimed": cached.get("claimed", []),
+                    "unrouted": cached.get("unrouted", []), "cached": True}
         return None
-    data = {"at": now, "numbers": [r["number"] for r in rows], "claimed": [r["number"] for r in rows if r["claimed"]]}
+    data = {"at": now, "numbers": [r["number"] for r in rows["notes"]],
+            "claimed": [r["number"] for r in rows["notes"] if r["claimed"]],
+            "unrouted": [r["number"] for r in rows["unrouted"]]}
     write_cache(machine, data)
-    return {"machine": machine, "numbers": data["numbers"], "claimed": data["claimed"], "cached": False}
+    return {"machine": machine, "numbers": data["numbers"], "claimed": data["claimed"],
+            "unrouted": data["unrouted"], "cached": False}
 
 
 def line(result):
-    """One plain line, numbers only. Nothing when no note is open."""
-    if not result or not result["numbers"]:
+    """One plain line, numbers only. Nothing when no note is open and none are unrouted."""
+    if not result or (not result["numbers"] and not result.get("unrouted")):
         return ""
-    n, c = len(result["numbers"]), len(result["claimed"])
-    refs = " ".join(f"#{x}" for x in result["numbers"][:8]) + (f" and {n - 8} more" if n > 8 else "")
-    return (f"board notes for {result['machine']}: {n} open ({c} claimed), {refs}"
-            + (" (cached)" if result["cached"] else ""))
+    parts = []
+    if result["numbers"]:
+        n, c = len(result["numbers"]), len(result["claimed"])
+        refs = " ".join(f"#{x}" for x in result["numbers"][:8]) + (f" and {n - 8} more" if n > 8 else "")
+        parts.append(f"{n} open ({c} claimed), {refs}")
+    if result.get("unrouted"):
+        u = result["unrouted"]
+        urefs = " ".join(f"#{x}" for x in u[:8]) + (f" and {len(u) - 8} more" if len(u) > 8 else "")
+        parts.append(f"{len(u)} unrouted: {urefs}")
+    return f"board notes for {result['machine']}: " + "; ".join(parts) + (" (cached)" if result["cached"] else "")
 
 
 def main(argv=None):
