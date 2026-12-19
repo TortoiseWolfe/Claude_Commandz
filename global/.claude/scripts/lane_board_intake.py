@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -1221,115 +1222,446 @@ def start_wake(intake_block, state_path, now_ts, built_at=None, gap_min=30, max_
         free, int(intake_block.get("working") or 0), int(intake_block.get("slots") or 0), len(jobs), shown)
 
 
-def _deck_left_out_why(cards):
-    """Why the Deck tile counts more cards than the In list holds: cards a lane is working, and cards already in Completed."""
-    done = sum(1 for c in cards if "complet" in str(c.get("stack", "")).lower())
-    held = sum(1 for c in cards if c.get("lanes") and "complet" not in str(c.get("stack", "")).lower())
-    bits = [b for b in ("%d a lane is already working" % held if held else "", "%d already in Completed" % done if done else "") if b]
-    return ", ".join(bits) or "cards no lane can take"
+# ---------------------------------------------------------------- start-now: the lane filler dispatcher
+
+# Repo priority order for the filler (issue 211 follow-up: Jonathan, 18 Dec 2026)
+REPO_PRIORITY_ORDER = [
+    "harmonic-egg",
+    "deck",            # Co-op Deck cards (dir ~/repos/CD)
+    "scripthammer",
+    "rescuedogs",
+]
+
+# Organizations whose repos are never started by the filler
+SKIP_ORGS = {
+    "TechJoySoftware",
+    "ELEV8TEK",
+    "Joy-of-Coding",
+    "ScoutJob",
+    "PeerMentor",
+}
+
+# Machine tag for NX-01
+TARGET_MACHINE = "nx-01"
+
+# Filler kill file
+FILLER_OFF_PATH = Path.home() / ".config" / "afa" / "filler-off"
+
+# Filler log file
+FILLER_LOG_PATH = Path.home() / ".claude" / "state" / "lane-filler.log"
+
+# Backlog template path
+BACKLOG_TEMPLATE_PATH = Path.home() / ".claude" / "state" / "lanes" / "backlog-template.md"
+
+# Lane state directory
+LANES_STATE_DIR = Path.home() / ".claude" / "state" / "lanes"
+
+# Lane script path
+LANE_SH_PATH = Path.home() / ".claude" / "scripts" / "lane.sh"
 
 
-def build_intake(now_ts, rules, issue_lists, cards, deadline_rows, lanes, deck=None, flows=None, hist=None, today=None, out_in=None, lanes_dir=None, card_waits=None):
-    """issue_lists: {source key: (issues or None, as_of)}; flows: {source key: the issues' week}; today: {source key: issues closed since midnight};
-    hist: the cache's snapshot dict; card_waits: {(board, id): who} from card_wait_marks(). -> the model's intake block."""
-    flows = flows or {}
-    today = today or {}
-    sources, tickets = [], []
-    working = sum(1 for l in lanes if l.get("group") == "working")
-    deck = deck_template() if deck is None else deck
+def _log_filler(message):
+    """Append a line to the filler log with timestamp."""
+    try:
+        FILLER_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(FILLER_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S"), message))
+    except OSError:
+        pass  # Logging is best-effort
+
+
+def _console_spend_today(runner=None):
+    """Return today's Console spend in USD as a float, or None if unavailable.
+    Runs console_cost_all.py with today's date in America/New_York."""
+    try:
+        today_et = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+        cmd = [sys.executable, str(LANE_SH_PATH.parent / "console_cost_all.py"), today_et]
+        result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+        if result.returncode != 0:
+            return None
+        # Parse the last line: "all workspaces since YYYY-MM-DD: $X.XX"
+        for line in result.stdout.strip().splitlines():
+            if line.startswith("all workspaces since"):
+                match = re.search(r"\$([\d.]+)", line)
+                if match:
+                    return float(match.group(1))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def _this_machine():
+    """This machine's tag in lower case."""
+    name = os.environ.get("AFA_MACHINE")
+    if name is None:
+        try:
+            name = (Path.home() / ".config" / "afa" / "machine").read_text(encoding="utf-8")
+        except OSError:
+            name = ""
+    return name.strip().lower()
+
+
+def _source_repo(source_key, rules):
+    """Get the repo string for a source key."""
     for src in rules.get("sources", []):
-        kind, key = src.get("kind"), src.get("key")
-        if kind == "issues":
-            issues, as_of = issue_lists.get(key, (None, None))
-            mine = issue_tickets(src, issues, now_ts, rules, deadline_rows, lanes, lanes_dir) if issues is not None else []
-            repo = src.get("repo", "")
-            sources.append({"key": key, "name": src["name"], "count": len(issues) if issues is not None else None,
-                            "as_of": as_of, "age_limit_s": ISSUE_AGE_LIMIT, "client": bool(src.get("client")), "what": "open issues", "flow": flows.get(key),
-                            "in_list": len(mine), "left_out_why": "the session-prime roadmap and next-session issues, which are never lane work",
-                            "url": "https://github.com/%s/issues" % repo if repo else "",
-                            "tip": make_tip(src["name"] + ": open issues", ["Repo " + repo, flow_words(flows.get(key)), "Click to open the issue list on GitHub"])})
-        elif kind == "deck":
-            mine = card_tickets(src, cards or [], now_ts, rules, deck, waits=card_waits)
-            reads = [c["read_at"] for c in cards or [] if isinstance(c.get("read_at"), (int, float))]
-            boards = {}
-            for c in cards or []:
-                boards[c.get("board")] = boards.get(c.get("board"), 0) + 1
-            top_board = max(boards, key=lambda b: (boards[b], -(b or 0))) if boards else None
-            sources.append({"key": key, "name": src["name"], "count": len(cards or []), "as_of": min(reads) if reads else None,
-                            "age_limit_s": 3 * 3600, "client": bool(src.get("client")), "what": "cards",
-                            "in_list": len(mine), "left_out_why": _deck_left_out_why(cards or []),
-                            "flow": snapshot_flow(key, ["%s-%s" % (c.get("board"), c.get("id")) for c in cards] if cards else None, now_ts, hist),
-                            "url": deck_board_url(deck, top_board),
-                            "tip": make_tip(src["name"] + ": your open cards", ["Boards: " + ", ".join("%s (%d)" % (b, n) for b, n in sorted(boards.items(), key=lambda x: str(x[0]))) if boards else "",
-                                                                         "Click to open the busiest board in the Deck"])})
-        elif kind == "deadlines":
-            mine = deadline_tickets(src, deadline_rows, now_ts, rules)
-            sources.append({"key": key, "name": src["name"], "count": len(mine), "as_of": now_ts if deadline_rows is not None else None,
-                            "age_limit_s": 24 * 3600, "client": False, "what": "dated items", "url": "",
-                            "flow": snapshot_flow(key, [t["id"] for t in mine] if deadline_rows is not None else None, now_ts, hist),
-                            "tip": make_tip(src["name"] + ": dated items in the next 14 days", ["From hub/deadlines.tsv", "Click to list every dated item in the search"])})
-        else:
+        if src.get("key") == source_key:
+            return src.get("repo", "")
+    return ""
+
+
+def _source_org(source_key, rules):
+    """Get the GitHub organization for a source key."""
+    repo = _source_repo(source_key, rules)
+    if repo and "/" in repo:
+        return repo.split("/")[0]
+    return ""
+
+
+def _source_machine(source_key, rules):
+    """Get the machine tag for a source key."""
+    for src in rules.get("sources", []):
+        if src.get("key") == source_key:
+            return str(src.get("machine", "")).strip().lower()
+    return ""
+
+
+def _ticket_repo(ticket, rules):
+    """Determine the repo/source for a ticket."""
+    source = ticket.get("source", "")
+    if source == "deck":
+        return "deck"  # Co-op Deck cards
+    repo = _source_repo(source, rules)
+    if repo:
+        return repo.split("/")[-1].lower()
+    return source.lower()
+
+
+def _is_skip_ticket(ticket, rules):
+    """Check if a ticket should be skipped (mail, needs connector, touches production, waits on decision)."""
+    # Check if ticket is held for a reason that means skip
+    held_why = ticket.get("held_why", "")
+    waiting_on = ticket.get("waiting_on", "")
+    
+    # Skip if held by deadline (production window, etc.)
+    if ticket.get("held") and ("window" in held_why.lower() or "production" in held_why.lower()):
+        return True
+    
+    # Skip if waiting on a person/decision
+    if waiting_on and waiting_on not in ("", "lane", "dated hold"):
+        return True
+    
+    # Skip if title/body suggests mail or needs connector
+    title = ticket.get("title", "").lower()
+    if "mail" in title or "email" in title or "connector" in title:
+        return True
+    
+    # Check source org for skip orgs
+    source = ticket.get("source", "")
+    org = _source_org(source, rules)
+    if org in SKIP_ORGS:
+        return True
+    
+    return False
+
+
+def _lanes_working_repos(lanes, rules):
+    """Return a set of source keys that currently have a working lane."""
+    working_sources = set()
+    for lane in lanes or []:
+        if not isinstance(lane, dict) or lane.get("group") != "working":
             continue
-        tickets.extend(mine)
-    tickets.sort(key=sort_key)
-    movement = build_movement(now_ts, tickets, rules.get("sources", []), flows, today, deadline_rows, cards, hist, (out_in or {}).get("deck", ...))
-    week_parts = {p["key"]: p for p in movement["closed"]["week"]["parts"]}
-    for src in sources:                    # one source of truth for the Deck's week: the same count the Finished line shows
-        part = week_parts.get(src["key"])
-        if src.get("what") == "cards" and part and isinstance(part["n"], int) and part.get("exact"):
-            src["closed_week"] = part["n"]
-            if isinstance(src.get("flow"), dict):
-                src["flow"] = dict(src["flow"], closed=part["n"], net=src["flow"]["opened"] - part["n"])
-    counts = {f: {"all": 0, "ready": 0, "held": 0} for f in FLAGS}
-    for t in tickets:
-        counts[t["flag"]]["all"] += 1
-        counts[t["flag"]]["ready"] += 1 if t["ready"] else 0
-        # 18 Dec 2026: a row a lane owns or that waits for its window is "held"; it is not waiting on a person (P1 read "0 ready, 13 waiting on a person" with all 13 lane-held)
-        counts[t["flag"]]["held"] += 1 if (t.get("held") and not t["ready"]) else 0
-    kept, per_flag = [], {f: 0 for f in FLAGS}
-    for t in tickets:                      # already sorted: the first TICKET_CAP of each flag stay
-        per_flag[t["flag"]] += 1
-        if per_flag[t["flag"]] <= TICKET_CAP:
-            kept.append(t)
-    slots = int(rules.get("lane_slots", 5))
-    fills = [f for f in rules.get("fills_slots", FILLS_DEFAULT) if f in FLAGS] or list(FILLS_DEFAULT)
-    ready_client = sum(counts[f]["ready"] for f in fills if f != "P4")    # a count the page may show; P4 is not client work
-    opening = max(0, slots - working)          # open slots are slots minus lanes actually working; ready jobs fill them, they do not use them up
-    return {"rules_version": rules.get("version"), "flags": rules.get("flags", {}), "slots": slots, "working": working,
-            "ready_client": ready_client, "fills": fills, "opening": opening, "counts": counts, "sources": sources,
-            "source_machines": {s["key"]: str(s["machine"]).strip().lower() for s in rules.get("sources", []) if s.get("key") and str(s.get("machine") or "").strip()},
-            "tickets": kept, "tickets_total": len(tickets), "movement": movement,
-            "out": build_out(now_ts, rules, out_in, cards, deadline_rows, hist, deck), "next_jobs": next_job_lines(tickets, slots, working)}
+        # Determine which source this lane is working on
+        folder = lane.get("folder", "")
+        name = lane.get("name", "")
+        # Check folder name for repo hints
+        for src in rules.get("sources", []):
+            key = src.get("key", "")
+            repo = src.get("repo", "")
+            if key and (key in folder or key in name or (repo and repo.split("/")[-1] in folder)):
+                working_sources.add(key)
+    return working_sources
 
 
-def collect_intake(now_ts, cache, full, cards, lanes, problems, rules=None, deadlines_path=None, runner=None, deck=None, senders_path=None, deck_fetch=None, deck_read=False, waits_path=None):
-    rules = rules or load_rules(problems=problems)
-    issue_lists, flows, today = {}, {}, {}
+def _find_restartable_lane(source_key, lanes):
+    """Find a lane for this source that exited with tickets left (has a folder but no window).
+    Returns the lane folder name or None."""
+    for lane in lanes or []:
+        if not isinstance(lane, dict):
+            continue
+        folder = lane.get("folder", "")
+        group = lane.get("group", "")
+        # A lane that is not "working" but has a folder matching this source
+        # and has tickets (we infer from folder name pattern)
+        if group != "working" and folder:
+            # Check if folder matches this source
+            if source_key == "deck":
+                if "deck" in folder.lower() or "coop" in folder.lower():
+                    return folder
+            elif source_key in folder.lower():
+                return folder
+    return None
+
+
+def _make_backlog_prompt(source_key, tickets, rules, now_ts):
+    """Fill the backlog template with the given tickets for a source."""
+    try:
+        template = BACKLOG_TEMPLATE_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    
+    # Get source info
+    source_name = ""
+    source_dir = ""
+    base_branch = "main"
     for src in rules.get("sources", []):
-        if src.get("kind") == "issues":
-            issues, as_of = issues_for(src["repo"], now_ts, cache, full=full, runner=runner)
-            if issues is None:
-                problems.append("Intake read failed: %s issues unavailable" % src.get("name", src["repo"]))
-            issue_lists[src["key"]] = (issues, as_of)
-            flows[src["key"]] = flow_for(src["repo"], now_ts, cache, full=full, runner=runner)
-            today[src["key"]] = closed_today_for(src["repo"], now_ts, cache, full=full, runner=runner)
-    rows = None
-    if any(s.get("kind") == "deadlines" for s in rules.get("sources", [])):
-        import deadlines as dl
-        rows = dl.read_deadlines(deadlines_path)
-    out_cfg = rules.get("out") if isinstance(rules.get("out"), dict) else {}
-    owner = out_cfg.get("github_owner")
-    out_in = {"gh": github_out(owner, now_ts, cache, full=full, runner=runner) if owner else None,
-              "mail": mail_for(senders_path, now_ts, cache, full=full, runner=runner) if out_cfg.get("mail") else None}
-    if deck_read or deck_fetch is not None:        # not asked (a test, an old caller): the snapshot reading stays, labelled as it was
-        out_in["deck"] = deck_closed_for(now_ts, cache, full=full, fetch=deck_fetch)
-        if out_in["deck"] is None:
-            problems.append("Out read failed: the Deck Activity feed is unavailable, so Deck cards completed shows no reading")
-    if owner and not out_in["gh"]:
-        problems.append("Out read failed: %s finished work unavailable" % owner)
-    card_waits = card_wait_marks(cards, waits_path) if waits_path else {}
-    return build_intake(now_ts, rules, issue_lists, cards, rows, lanes, deck, flows=flows, today=today, out_in=out_in, card_waits=card_waits,
-                        hist=cache.setdefault("intake_hist", {}) if isinstance(cache, dict) else None)
+        if src.get("key") == source_key:
+            source_name = src.get("name", "")
+            repo = src.get("repo", "")
+            if repo:
+                source_dir = "~/repos/%s" % repo
+            break
+    
+    # Special handling for deck
+    if source_key == "deck":
+        source_dir = "~/repos/CD"
+        base_branch = "main"
+    
+    # Format ready tickets
+    ready_tickets = [t for t in tickets if t.get("ready") and t.get("source") == source_key and not _is_skip_ticket(t, rules)]
+    ready_lines = []
+    for t in ready_tickets[:10]:  # Limit to first 10
+        ready_lines.append("- %s: %s" % (t.get("ref", ""), t.get("title", "")))
+    ready_text = "\n".join(ready_lines) if ready_lines else "(none)"
+    
+    # Kind note
+    kind_note = ""
+    if source_key == "deck":
+        kind_note = "Co-op Deck cards — work the ready cards in board order."
+    elif source_key == "deadlines":
+        kind_note = "Dated work — work items due in the next 14 days."
+    else:
+        kind_note = "Open issues — work the ready issues in priority order."
+    
+    # Start note
+    start_note = "Start the first ready ticket. When it finishes (QUEUE EMPTY or BLOCKED on report.md line 1), start the next."
+    
+    # Merge rule
+    merge_rule = "Open a PR when the work is done. The hub will review and merge."
+    
+    # Never extra
+    never_extra = "Never add work not in the ready list. Never touch production. Never wait on a decision — write BLOCKED and move on."
+    
+    # Lane name
+    date_str = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    lane = "%s-%s-backlog" % (date_str, source_key)
+    
+    # Fill template
+    filled = template.replace("{{lane}}", lane)
+    filled = filled.replace("{{repo}}", source_name)
+    filled = filled.replace("{{dir}}", source_dir)
+    filled = filled.replace("{{base}}", base_branch)
+    filled = filled.replace("{{ready}}", ready_text)
+    filled = filled.replace("{{kind_note}}", kind_note)
+    filled = filled.replace("{{start_note}}", start_note)
+    filled = filled.replace("{{merge_rule}}", merge_rule)
+    filled = filled.replace("{{never_extra}}", never_extra)
+    
+    return filled
+
+
+def _write_backlog_prompt(source_key, content, now_ts):
+    """Write the filled prompt to the lane state directory."""
+    date_str = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    lane_dir = LANES_STATE_DIR / "%s-%s-backlog" % (date_str, source_key)
+    try:
+        lane_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = lane_dir / "prompt.md"
+        prompt_file.write_text(content, encoding="utf-8")
+        return str(lane_dir), str(prompt_file)
+    except OSError:
+        return None, None
+
+
+def _start_lane(source_key, lane_dir, prompt_file, restart, rules, engine=None):
+    """Start a lane using lane.sh. Returns (success, message)."""
+    # Determine engine
+    if engine is None:
+        # For his own repos, prefer opencode; else console headless with sonnet
+        repo = _source_repo(source_key, rules)
+        if repo and repo.startswith("TortoiseWolfe/"):
+            engine = "opencode"
+        else:
+            engine = "claude"  # Will be routed to console headless by lane.sh
+    
+    # Determine model
+    model = "sonnet"
+    
+    # Get source dir
+    source_dir = "~/repos"
+    for src in rules.get("sources", []):
+        if src.get("key") == source_key:
+            repo = src.get("repo", "")
+            if repo:
+                source_dir = "~/repos/%s" % repo
+            break
+    if source_key == "deck":
+        source_dir = "~/repos/CD"
+    
+    # Expand paths
+    source_dir = os.path.expanduser(source_dir)
+    lane_dir = os.path.expanduser(lane_dir)
+    prompt_file = os.path.expanduser(prompt_file)
+    
+    if restart:
+        cmd = [str(LANE_SH_PATH), "--restart", "--engine", engine, "--dry-run", os.path.basename(lane_dir)]
+    else:
+        cmd = [str(LANE_SH_PATH), "--engine", engine, "--dry-run", os.path.basename(lane_dir), source_dir, model, prompt_file]
+    
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, errors="replace")
+        if result.returncode == 0:
+            # Actually run it (without --dry-run)
+            if restart:
+                cmd = [str(LANE_SH_PATH), "--restart", "--engine", engine, os.path.basename(lane_dir)]
+            else:
+                cmd = [str(LANE_SH_PATH), "--engine", engine, os.path.basename(lane_dir), source_dir, model, prompt_file]
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, errors="replace")
+            if result.returncode == 0:
+                return True, "started"
+            else:
+                return False, "lane.sh failed: %s" % result.stderr.strip()[:200]
+        else:
+            return False, "lane.sh dry-run failed: %s" % result.stderr.strip()[:200]
+    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as e:
+        return False, "lane.sh error: %s" % str(e)[:200]
+
+
+def start_now(intake_block, rules, lanes, now_ts, dry_run=False, runner=None):
+    """Start lanes for free slots using the filler logic.
+    
+    Returns a list of (source_key, action, message) for each start attempt.
+    action is 'restart' or 'new'.
+    """
+    results = []
+    
+    # Check stop conditions
+    # 1. Machine check
+    machine = _this_machine()
+    if machine != TARGET_MACHINE:
+        # Check if any source explicitly belongs to this machine
+        has_local_source = any(
+            _source_machine(src.get("key", ""), rules) == machine
+            for src in rules.get("sources", [])
+        )
+        if not has_local_source:
+            _log_filler("SKIP: machine %s is not %s and no local sources" % (machine, TARGET_MACHINE))
+            return [("machine-check", "skip", "machine %s is not %s" % (machine, TARGET_MACHINE))]
+    
+    # 2. Filler off file
+    if FILLER_OFF_PATH.exists():
+        _log_filler("SKIP: filler-off file exists at %s" % FILLER_OFF_PATH)
+        return [("filler-off", "skip", "filler-off file exists")]
+    
+    # 3. Console spend ceiling
+    ceiling = rules.get("console_day_ceiling_usd")
+    if ceiling is not None:
+        spend = _console_spend_today(runner)
+        if spend is not None and spend >= ceiling:
+            _log_filler("SKIP: Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))
+            return [("console-ceiling", "skip", "Console spend $%.2f >= ceiling $%.2f" % (spend, ceiling))]
+    
+    # Calculate free slots
+    slots = int(rules.get("lane_slots", 5))
+    working = sum(1 for l in lanes if l.get("group") == "working")
+    free_slots = max(0, slots - working)
+    
+    if free_slots == 0:
+        _log_filler("SKIP: no free slots (%d/%d working)" % (working, slots))
+        return [("slots", "skip", "no free slots (%d/%d working)" % (working, slots))]
+    
+    _log_filler("START: %d free slots, %d working, %d total" % (free_slots, working, slots))
+    
+    # Get working sources
+    working_sources = _lanes_working_repos(lanes, rules)
+    
+    # Build priority list of sources with ready tickets
+    # First, collect all ready tickets by source
+    tickets_by_source = {}
+    for ticket in intake_block.get("tickets", []):
+        if not ticket.get("ready"):
+            continue
+        if _is_skip_ticket(ticket, rules):
+            continue
+        source = ticket.get("source", "")
+        if source not in tickets_by_source:
+            tickets_by_source[source] = []
+        tickets_by_source[source].append(ticket)
+    
+    # Build ordered source list: priority order first, then board order
+    ordered_sources = []
+    for key in REPO_PRIORITY_ORDER:
+        if key in tickets_by_source and tickets_by_source[key]:
+            ordered_sources.append(key)
+    # Add remaining sources in board order (by first ticket's sort key)
+    for source, tickets in tickets_by_source.items():
+        if source not in ordered_sources and tickets:
+            ordered_sources.append(source)
+    
+    # For each free slot, pick the next source
+    started_count = 0
+    for source_key in ordered_sources:
+        if started_count >= free_slots:
+            break
+        
+        # Skip if this source already has a working lane
+        if source_key in working_sources:
+            _log_filler("SKIP %s: already has a working lane" % source_key)
+            continue
+        
+        tickets = tickets_by_source.get(source_key, [])
+        if not tickets:
+            continue
+        
+        # Check if there's a restartable lane
+        restart_folder = _find_restartable_lane(source_key, lanes)
+        
+        if restart_folder:
+            # Restart the lane
+            lane_dir = os.path.join(str(LANES_STATE_DIR), restart_folder)
+            prompt_file = os.path.join(lane_dir, "prompt.md")
+            if not dry_run:
+                success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=True, rules=rules)
+            else:
+                success, msg = True, "dry-run restart"
+            action = "restart"
+        else:
+            # Create new backlog lane
+            content = _make_backlog_prompt(source_key, tickets, rules, now_ts)
+            if content is None:
+                _log_filler("FAIL %s: could not read backlog template" % source_key)
+                results.append((source_key, "error", "could not read backlog template"))
+                continue
+            lane_dir, prompt_file = _write_backlog_prompt(source_key, content, now_ts)
+            if lane_dir is None:
+                _log_filler("FAIL %s: could not write backlog prompt" % source_key)
+                results.append((source_key, "error", "could not write backlog prompt"))
+                continue
+            if not dry_run:
+                success, msg = _start_lane(source_key, lane_dir, prompt_file, restart=False, rules=rules)
+            else:
+                success, msg = True, "dry-run new"
+            action = "new"
+        
+        if success:
+            _log_filler("STARTED %s (%s): %s" % (source_key, action, msg))
+            results.append((source_key, action, msg))
+            started_count += 1
+            working_sources.add(source_key)  # Mark as working for subsequent slots
+        else:
+            _log_filler("FAIL %s (%s): %s" % (source_key, action, msg))
+            results.append((source_key, action, msg))
+    
+    return results
 
 
 def main(argv=None):
@@ -1343,6 +1675,10 @@ def main(argv=None):
     wake_parser.add_argument("--gap-min", type=int, default=30)
     wake_parser.add_argument("--max-age-min", type=int, default=30)
     wake_parser.add_argument("--now", type=float, default=None)
+    now_parser = sub.add_parser("start-now", help="start lanes for free slots using the filler dispatcher")
+    now_parser.add_argument("--model", default=str(Path.home() / ".claude" / "state" / "lane-board" / "model.json"))
+    now_parser.add_argument("--dry-run", action="store_true", help="show what would be started without actually starting")
+    now_parser.add_argument("--now", type=float, default=None)
     args = parser.parse_args(argv)
     try:
         model = json.loads(Path(args.model).read_text(encoding="utf-8"))
@@ -1354,10 +1690,18 @@ def main(argv=None):
         print("lane_board_intake: model has no intake", file=sys.stderr)
         return 1
     if args.command == "start-wake":
-        import time
         line = start_wake(intake_block, args.state, args.now if args.now is not None else time.time(), model.get("built_at"), args.gap_min, args.max_age_min)
         if line:
             print(line)
+        return 0
+    if args.command == "start-now":
+        import time as _time
+        now_ts = args.now if args.now is not None else _time.time()
+        rules = load_rules()
+        lanes = model.get("lanes", [])
+        results = start_now(intake_block, rules, lanes, now_ts, dry_run=args.dry_run)
+        for source_key, action, msg in results:
+            print("%s\t%s\t%s" % (source_key, action, msg))
         return 0
     for line in start_list(intake_block):
         print(line)
