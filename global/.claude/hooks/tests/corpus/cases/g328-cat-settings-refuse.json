@@ -1,0 +1,1 @@
+{"id": "g328-cat-settings-refuse", "source": "guard-328, must-still-refuse", "tool": "Bash", "tool_input": {"command": "cat __HOME__/.claude/settings.json"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "cat of the settings file prints it.", "issue": 328}

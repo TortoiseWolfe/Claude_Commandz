@@ -313,12 +313,40 @@ def _word_is_real_claude_folder(word, recursive=False):
     return recursive and (real_target + os.sep).startswith(real.rstrip(os.sep) + os.sep)  # a folder above it, walked into by a recursive compare
 
 
+def _cmp_prints_bytes(args):
+    """True when the words after `cmp` ask it to print bytes of the files: -l or --verbose (every byte that differs), -b or --print-bytes (the differing bytes), in a short
+    group (-lb, -sl) or as any abbreviation GNU cmp accepts of a long option. Plain cmp, and -s, -i, -n, print one offset ("differ: byte N, line M") or nothing."""
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            opt = a[2:].partition("=")[0]
+            # `--ve` could be --verbose or --version, so any word that starts like either of the two long options counts
+            if opt and ("verbose".startswith(opt) or "print-bytes".startswith(opt) or opt.startswith(("verbose", "print-bytes"))):
+                return True
+        elif a.startswith("-") and len(a) > 1 and re.search(r"[lb]", a):
+            return True
+    return False
+
+
+def _cmp_prints_bytes_in(text):
+    """True when some command of text is `cmp` with an option that prints bytes (see _cmp_prints_bytes)."""
+    for seg in re.split(r"[;|&\n<>]", text):
+        words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
+        for i, w in enumerate(words):
+            if os.path.basename(w.strip("'\"")) == "cmp" and _cmp_prints_bytes(words[i + 1:]):
+                return True
+    return False
+
+
 def _compares_the_real_claude_folder(text):
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
+                if os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest):
+                    break  # 19 Dec 2026 (guard-328): plain cmp prints "differ: byte N, line M" or nothing, never a line of either file, so it reads no folder to the screen, whatever its words are
                 # recursive: a short flag holding r or R, or any abbreviation of --recursive that GNU diff accepts (--r, --rec, ...)
                 recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or (a.startswith("--r") and "--recursive".startswith(a)) for a in rest)
                 # the words that name a path: plain words, and the value of an --opt=value word (--from-file=DIR, --to-file=DIR)
@@ -7920,6 +7948,25 @@ def _without_text_edit_programs(cmd):
     return "".join(out) + cmd[last:]
 
 
+def _is_note_send(line, feeds, whole):
+    """guard-328, 19 Dec 2026 (hub case): a prose note stored with `cat > "$CLAUDE_JOB_DIR/tmp/note.txt" <<'EOF'`, then the installed `lane.sh --send NAME "$(cat
+    "$CLAUDE_JOB_DIR/tmp/note.txt")"` posts that note to another session. True for exactly that line: the installed lane.sh (_is_lane_send), one plain lane name, and one
+    double-quoted word that is only `$(cat FILE)`, where FILE is written word for word as a file a feeder line of this command writes. The text goes into another session
+    (whose own guard reads whatever it runs) and the send prints only its confirmation, as a lane start does; the caller then requires every file a feeder writes to be a
+    prose file. `$(cat ~/.claude/settings.json)`, a second file word or any other text stays a command line that is scanned, so it is refused as before."""
+    m = re.fullmatch(r"[ \t]*\S+[ \t]+--send[ \t]+[A-Za-z0-9][\w.@:-]*[ \t]+\"\$\(cat[ \t]+(\S+)\)\"[ \t]*", line)
+    if not m:
+        return False
+    targets = {w for f in feeds for w in f.split()[1:] if w not in (">", ">>")}
+    if m.group(1) not in targets:
+        return False
+    try:
+        words = shlex.split(line, posix=True)
+    except ValueError:
+        return False
+    return len(words) == 4 and _is_lane_send(words, line, whole)
+
+
 def _without_data_heredoc_bodies(cmd):
     """Hub item C, 14 Dec 2026: rule B read each line of a heredoc body as a command line, so a note appended with `cat >> hub-pending.md <<'EOF'` whose prose named a
     credential-bearing path and held a word that is also a reader's name (view, more, sort, join, paste, fold, source) was refused as a print of that file. The body of a
@@ -7938,7 +7985,11 @@ def _without_data_heredoc_bodies(cmd):
         # `#`, backslash (a continuation joins the next line, so a "body" would be commands), `$` or backtick, which are the ways a line can differ between this walk and the
         # shell; and gh is limited to the issue forms that only post text (gh alias, gh api and gh extension can run things, gh pr create can run a git hook).
         quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")(?=[ \t]|$)"
-        feeder = r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))(?:[ \t]+(?:>>?[ \t]*)?[\w./~=:,@%+\-]+)*[ \t]*"
+        # guard-328, 19 Dec 2026: a file may also be named as one double-quoted word that starts with a plain variable and goes on in plain path words
+        # (`cat > "$CLAUDE_JOB_DIR/tmp/note.txt" <<'EOF'`). Inside double quotes the variable is one word, never split or globbed, and a feeder only writes it; every
+        # file a feeder writes still has to be a prose file before a lane start or a note send may stand beside it (below).
+        feeder = (r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))"
+                  r"(?:[ \t]+(?:>>?[ \t]*)?(?:[\w./~=:,@%+\-]+|\"\$\{?[A-Za-z_]\w*\}?(?:/[\w./~=:,@%+\-]+)*\"))*[ \t]*")
         inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd|mkdir)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
         lines = cmd.split("\n")
         kept = []
@@ -7970,7 +8021,7 @@ def _without_data_heredoc_bodies(cmd):
                     is_start = _is_lane_start(shlex.split(line, posix=True), line, "\n".join(kept + [line]))  # (the lines outside every body: a body line is prose, not a command that sets HOME)
                 except ValueError:
                     is_start = False
-                if not is_start:
+                if not is_start and not _is_note_send(line, feeds, "\n".join(kept + [line])):
                     return cmd
                 starts_lane = True
             kept.append(line)
@@ -7978,7 +8029,7 @@ def _without_data_heredoc_bodies(cmd):
         if starts_lane:
             for f in feeds:
                 for w in f.split()[1:]:
-                    if w not in (">", ">>") and not w.lower().endswith(NOTE_FILE_EXT):
+                    if w not in (">", ">>") and not w.strip('"').lower().endswith(NOTE_FILE_EXT):
                         return cmd
         return "\n".join(kept)
     except Exception:
@@ -8090,6 +8141,8 @@ def prints_sensitive(cmd):
         if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):
             return label  # (a segment that names the viewer but is not the real one is a lookalike script; in a quoted sentence the name is prose)
         verbs = set(VERB.findall(scan))
+        if _cmp_prints_bytes_in(scan):
+            verbs.add("cmp")  # `cmp -l FILE X` prints the byte values that differ, so a file named beside it is read to the screen (plain cmp prints one offset)
         if SHELL_C.search(seg) and verbs:
             return label
         if verbs - {"grep", "rg"}:
