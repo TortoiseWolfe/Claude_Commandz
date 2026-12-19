@@ -16,13 +16,15 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import pytest
 
 import lane_board_intake as intake
+import tmpdirs
 
 
 @pytest.fixture(autouse=True)
-def _filler_log_in_a_temp_folder(tmp_path, monkeypatch):
+def _filler_log_in_a_temp_folder(monkeypatch):
     """start_now logs every decision; without this the log path is the real ~/.claude/state/lane-filler.log, which the closed room refuses
     (the state guard failed the whole pytest run with exit code 3 after 7234 passes)."""
-    monkeypatch.setattr(intake, "FILLER_LOG_PATH", tmp_path / "state" / "lane-filler.log")
+    log_dir = Path(tmpdirs.fresh_dir())          # removed at exit; pytest's own tmp_path leaves pytest-of-<user> behind and test_no_tmp_leak fails
+    monkeypatch.setattr(intake, "FILLER_LOG_PATH", log_dir / "state" / "lane-filler.log")
 
 
 def make_fake_model(intake_override=None, lanes_override=None):
