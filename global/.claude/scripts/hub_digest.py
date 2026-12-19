@@ -31,6 +31,8 @@ token- and reset-link-shaped text is scrubbed from every line before it is writt
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fnmatch
 import json
 import os
 import re
@@ -45,7 +47,7 @@ from zoneinfo import ZoneInfo
 HOME = Path.home()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lane_handoff_summary import handoff_summary  # noqa: E402
-from lane_brief import line1_reading  # noqa: E402
+from lane_brief import first_line, line1_reading  # noqa: E402
 from report_line import STATES  # noqa: E402  (the one list of the fleet's status words)
 from big_output import emit  # noqa: E402
 import deadlines as _dl  # noqa: E402  (hub/deadlines.tsv: the reader, the Deadlines section lines and the wake check)
@@ -53,6 +55,18 @@ from deadlines import contest_check_line, deadline_lines, read_deadlines  # noqa
 import board_notes as _bn  # noqa: E402  (open GitHub board notes for this machine: numbers and counts only)
 import blocked_lanes as _bl  # noqa: E402  (every lane whose report.md line 1 starts BLOCKED; reads them through lane_board_next.py)
 from openclaw_status_digest import clock12, parse_lane_status, parse_roadmap  # noqa: E402
+
+# Load merge_gate.py by path the way lane_merge.py does, to reuse its verdict logic
+import importlib.util
+def _load_merge_gate():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
+    spec = importlib.util.spec_from_file_location("merge_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["merge_gate"] = module
+    spec.loader.exec_module(module)
+    return module
+
+merge_gate = _load_merge_gate()
 
 CAP_DEFAULT = 10000  # 7100 until 11 Dec 2026: the held "Blocked lanes" section (every blocked lane, never cut short, about 3 KB) needed its room. The page must stay under 10 KB (PAGE_HARD_CAP is the check). Before that: 5800 until 29 Oct 2026: the page already sat at 5774,
                     # so the hub's own-spend line would have pushed the "Waiting on Jonathan" items off the end. 6000 until later that day,
@@ -63,6 +77,123 @@ BUDGET_TTL = 3600
 REPORT_WORD = {"yes": "written", "stale": "stale (new input or a job still running; not done)"}
 GIT_DATE = "format:%a %-I:%M %p"  # git log --date value: 12-hour clock
 HUB_REPO = "TortoiseWolfe/workspace"
+
+# ---------------------------------------------------------------------------------------------
+# Green PRs waiting for a merge (17 Dec 2026: harmonic-egg #674 and #679 sat green for two days; their merge ask lived only in one aged-out lane report)
+# ---------------------------------------------------------------------------------------------
+# The repos we merge in: merge-repos.txt minus own-review-repos.txt (the lists lane_merge.py reads). Dr. Emily Hill's organizations are never listed.
+# The GREEN call is merge_gate.py's own (run as a program, never a second copy of its counting). lane_watch.sh asks for the same rows with --green-prs.
+MERGE_REPOS_PATH = os.path.expanduser("~/.config/afa/merge-repos.txt")
+OWN_REVIEW_REPOS_PATH = os.path.expanduser("~/.config/afa/own-review-repos.txt")
+_LOCKED_MERGE_DIR = "/usr/local/lib/afa-merge"   # the root-owned folder (issue 474) wins when it exists
+if os.path.isdir(_LOCKED_MERGE_DIR):
+    MERGE_REPOS_PATH = _LOCKED_MERGE_DIR + "/merge-repos.txt"
+    OWN_REVIEW_REPOS_PATH = _LOCKED_MERGE_DIR + "/own-review-repos.txt"
+EMILY_HILL_ORGS = frozenset({"techjoysoftware", "elev8tek", "joy-of-coding", "scoutjob", "peermentor"})
+GREEN_PR_CACHE = HOME / ".claude/state/green-prs-cache.json"   # one gh sweep serves the 15-minute rebuild and lane_watch's checks
+GREEN_PR_CACHE_TTL = 1200
+GREEN_PR_MIN_HOURS_OPEN = 2   # the digest lists PRs open longer than this
+GREEN_PR_WAKE_HOURS = 6       # lane_watch wakes the hub for a PR open and green longer than this
+GREEN_PR_LINES = 6            # the page has a size budget: the section shows this many PRs and counts the rest
+LANE_MERGE_CMD = "python3 -I /usr/local/lib/afa-merge/lane_merge.py %d -R %s"
+
+
+def _read_repo_patterns(path):
+    """Patterns in a repo list file: one per line, whole-line # comments and blank lines left out. A missing file gives []."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+
+
+def _gh_json(args, gh):
+    """gh <args> as parsed JSON, or None when gh fails or prints something else."""
+    try:
+        r = subprocess.run([gh] + args, capture_output=True, text=True, timeout=45)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def merge_repos(gh="gh"):
+    """The repos we merge in: merge-repos.txt, with OWNER/* expanded by gh, minus own-review-repos.txt and Emily Hill's organizations."""
+    own = [p.lower() for p in _read_repo_patterns(OWN_REVIEW_REPOS_PATH)]
+    repos = []
+    for pat in _read_repo_patterns(MERGE_REPOS_PATH):
+        owner, _, name = pat.partition("/")
+        if not name or "*" in owner or "?" in owner:
+            continue   # a wildcard owner is refused by lane_merge.py too
+        if name == "*":
+            rows = _gh_json(["repo", "list", owner, "--limit", "200", "--json", "nameWithOwner"], gh) or []
+            repos += [r["nameWithOwner"] for r in rows if isinstance(r, dict) and "nameWithOwner" in r]
+        else:
+            repos.append(pat)
+    out = []
+    for repo in sorted(set(repos), key=str.lower):
+        low = repo.lower()
+        if low.split("/")[0] in EMILY_HILL_ORGS or any(fnmatch.fnmatchcase(low, o) for o in own):
+            continue
+        out.append(repo)
+    return out
+
+
+def _pr_green(repo, number, gh):
+    """True when merge_gate.py (run with this gh) calls the pull request GREEN: all checks pass, 0 skips."""
+    gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge_gate.py")
+    try:
+        r = subprocess.run([sys.executable, gate, str(number), "-R", repo], capture_output=True, text=True, timeout=90, env=dict(os.environ, GH=gh))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    first = r.stdout.splitlines()[0] if r.stdout.strip() else ""
+    return r.returncode == 0 and re.match(r"GREEN \d+/\d+ skips 0", first) is not None
+
+
+def green_pr_rows(now_ts, min_hours=GREEN_PR_MIN_HOURS_OPEN, gh=None, cache=None, ttl=GREEN_PR_CACHE_TTL):
+    """Open, non-draft pull requests in the repos we merge in that merge_gate.py calls GREEN and that have been open more than min_hours.
+    Returns [(repo, number, title, hours_open)] oldest first. The sweep (gh calls and gate runs) is kept in a cache file for ttl seconds."""
+    gh = gh or os.environ.get("GH", "gh")
+    cache = Path(cache or os.environ.get("GREEN_PR_CACHE") or GREEN_PR_CACHE)
+    rows = None
+    try:
+        c = json.loads(cache.read_text())
+        if 0 <= now_ts - c["at"] < ttl:
+            rows = c["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if rows is None:
+        cands = []
+        for repo in merge_repos(gh):
+            for pr in _gh_json(["pr", "list", "-R", repo, "--state", "open", "--limit", "100", "--json", "number,title,createdAt,isDraft"], gh) or []:
+                try:
+                    created = datetime.fromisoformat(pr["createdAt"].replace("Z", "+00:00")).timestamp()
+                    if not pr.get("isDraft") and (now_ts - created) / 3600 > GREEN_PR_MIN_HOURS_OPEN:
+                        cands.append([repo, pr["number"], pr.get("title", ""), created])
+                except (KeyError, ValueError, AttributeError):
+                    continue
+        # one gate run takes several seconds (it reads every check); run them side by side so a rebuild stays short
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            verdicts = list(pool.map(lambda c: _pr_green(c[0], c[1], gh), cands))
+        rows = [c for c, green in zip(cands, verdicts) if green]
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps({"at": now_ts, "rows": rows}))
+        except OSError:
+            pass
+    out = [(r[0], r[1], r[2], (now_ts - r[3]) / 3600) for r in rows if (now_ts - r[3]) / 3600 > min_hours]
+    return sorted(out, key=lambda r: -r[3])
+
+
+def green_prs_section(now, **kw):
+    """The 'Green PRs waiting for a merge' lines: one per pull request (repo, number, title, hours open, the merge command), or '- none'."""
+    rows = green_pr_rows(now.timestamp(), **kw)
+    if not rows:
+        return ["- none"]
+    lines = [scrub("- %s #%d %s | %.0f h open | %s" % (repo, n, one_line(title, 50), hours, LANE_MERGE_CMD % (n, repo))) for repo, n, title, hours in rows[:GREEN_PR_LINES]]
+    if len(rows) > GREEN_PR_LINES:
+        lines.append("- and %d more (hub_digest.py --green-prs 2)" % (len(rows) - GREEN_PR_LINES))
+    return lines
+
 
 # ---------------------------------------------------------------------------------------------
 # Scrubbing: nothing key-, token- or reset-link-shaped goes onto the page
@@ -336,21 +467,8 @@ def alert_hub(key, problems, source, now=None, state_path=None):
 
 
 def report_first_line(path, limit=140):
-    """First line of a lane report.md that says something: skips blanks and heading marks."""
-    try:
-        lines = Path(path).read_text(errors="replace").splitlines()
-    except OSError:
-        return ""
-    fallback = ""
-    for ln in lines:
-        s = ln.strip()
-        if not s or set(s) <= set("-=* _"):
-            continue
-        if s.startswith("#"):
-            fallback = fallback or s.lstrip("# ").strip()
-            continue
-        return one_line(s, limit)
-    return one_line(fallback, limit)
+    """First line of a lane report.md that says something: skips blanks and heading marks (lane_brief.first_line, the one reader of a report's opening line)."""
+    return one_line(first_line(path, say=True), limit)
 
 
 _MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
@@ -1833,7 +1951,7 @@ BLOCKED_TITLE = "Blocked lanes (report line 1 starts BLOCKED, window or none; ev
 
 def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log, tidy_text, budget, now,
                    report_hours=24, open_questions_text="", open_questions_error=None, spend=None, internship=None, hours=None,
-                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None):
+                   mail=None, machine="NX-01", drafts=None, coop_cards=None, rules_lines=None, unanswered=None, machines=None, deadlines=None, blocked=None, board=None, green_prs=None):
     sections = []
 
     if deadlines is not None:   # the first section on the page: a date must never sit under anything else (30 Nov 2026, Hack4Hack)
@@ -1841,6 +1959,10 @@ def build_sections(*, roadmap_body, lane_status, lanes_dir, inbox_text, git_log,
 
     if blocked is not None:   # right after the dates: a blocked lane has no window, so no other section lists it (11 Dec 2026, "piling up 23 as blocked")
         sections.append((BLOCKED_TITLE, [scrub(l) for l in blocked]))
+
+    # Green PRs waiting for a merge (after blocked lanes, before questions)
+    if green_prs is not None:
+        sections.append(("Green PRs waiting for a merge (open >2 h, all checks pass, 0 skips; merge_gate.py verdict)", green_prs))
 
     if open_questions_error:
         sections.append(("Open receptionist questions (unavailable)", [f"- {one_line(open_questions_error, 240)}"]))
@@ -2144,12 +2266,17 @@ def main(argv=None):
     ap.add_argument("--deck-cache", help="deck cards cache file to use instead of ~/.claude/state/deck-cards-cache.json (tests)")
     ap.add_argument("--alert-state", help="dispatch state .json to file the alert in (tests); default the live one")
     ap.add_argument("--deadlines-file", help="deadlines.tsv to use instead of ~/repos/hub/deadlines.tsv (tests; a fixture run with --roadmap-file shows the section only when this is given)")
+    ap.add_argument("--green-prs", type=float, metavar="HOURS", help="print the green pull requests open longer than HOURS, one per line: repo, number, hours open, merge command (lane_watch.sh reads this)")
     ap.add_argument("--deadlines-check", action="store_true",
                     help="print only the Deadlines lines that need a wake (lane_watch.sh), once per row and tier; exit 0 always")
     ap.add_argument("--deadline-state", help="the file that remembers which tiers were woken for (default ~/.claude/state/deadline-wake.tsv)")
     a = ap.parse_args(argv)
 
     now = datetime.fromisoformat(a.now) if a.now else datetime.now()
+    if a.green_prs is not None:
+        for repo, n, _title, hours in green_pr_rows(now.timestamp(), min_hours=a.green_prs):
+            print("%s\t%d\t%.1f\t%s" % (repo, n, hours, LANE_MERGE_CMD % (n, repo)))
+        return 0
     if a.deadlines_check:
         deadlines_check(a, now)
         return 0
@@ -2210,13 +2337,17 @@ def main(argv=None):
     blocked = None
     if not a.roadmap_file or a.lanes_dir != str(HOME / ".claude/state/lanes"):   # a test run with a fixture roadmap and no lanes folder of its own skips the live walk
         blocked = _bl.blocked_section(a.lanes_dir, now.timestamp())
+    green_prs = None
+    if not a.roadmap_file:
+        green_prs = green_prs_section(now)
     secs = build_sections(deadlines=deadlines, blocked=blocked, roadmap_body=body, lane_status=status, lanes_dir=a.lanes_dir, inbox_text=inbox,
                           git_log=git_log, tidy_text=tidy, budget=budget, now=now, report_hours=a.report_hours,
                           open_questions_text=open_questions_text, open_questions_error=open_questions_error, spend=spend, internship=internship, hours=hours, mail=mail, machine=machine, unanswered=unanswered,
                           drafts=None if a.roadmap_file else drafts_lines(now=now),
                           board=None if a.roadmap_file else board_notes_line(machine),
                           coop_cards=coop_cards, machines=machine_lines(now) + [l for l in [tower_alarm_line(inbox, now) if this_machine() in ("NX-01", "unknown") else None] if l],
-                          rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)])
+                          rules_lines=None if a.roadmap_file else rules_size_lines() + [rules_pass_line(now), no_header_tools_line(), drift_line(time.time()), peer_review_line(now, state_file=PEER_REVIEW_STATE)],
+                          green_prs=green_prs)
     page = render(secs, now, machine, a.cap)
     # Only the default-cap build, the one that writes the live page, is checked and can file an alert. A run with any other cap, raised or
     # lowered, is a one-off look (the hub reading lines the live page cuts) and prints its page. 23 Nov: a raised cap filed a false size

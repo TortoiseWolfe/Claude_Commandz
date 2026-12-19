@@ -23,6 +23,7 @@ import {
   unattendedRmVerdict,
   unattendedRoots,
   failureText,
+  guardCause,
   weather,
 } from './lib'
 import type { Hold, Mount } from './lib'
@@ -409,7 +410,7 @@ export const register: Register = on => {
     let cause = ''
     try {
       // Say why: the next crash has a cause in the log and in the refusal, not only the catch-all's guess.
-      cause = failureText(err)
+      cause = guardCause(err, (next as { error?: unknown }).error)
       const home = (await Promise.resolve($.env.get('HOME')).catch(() => '')) ?? ''
       await noteFailure($, home, cause)
     } catch {

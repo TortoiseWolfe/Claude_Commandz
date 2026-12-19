@@ -52,7 +52,7 @@ def parse_costs(text, today, since):
 NEEDS_ADMIN = "needs an Admin key (none saved)"
 OLD_KEY_DEAD = "the old key no longer works (HTTP 401): a new Admin key is needed"
 NOT_ADMIN = "needs an Admin key (the saved key is not one)"
-KEY_FACTS = re.compile(r"^key: source=(admin-key file|\.env fallback|none) admin=(yes|no)(?: check=(\d{3}|none))?$", re.M)
+KEY_FACTS = re.compile(r"^key: source=(admin-key file|none) admin=(yes|no)(?: check=(\d{3}|none))?$", re.M)
 HTTP_CODE = re.compile(r"\b(401|403|429|5\d\d)\b")
 
 

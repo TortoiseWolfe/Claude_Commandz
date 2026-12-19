@@ -367,6 +367,18 @@ class LaneBoardTests(unittest.TestCase):
         self.assertIn(2401, next(row for row in lanes if row["name"] == "dialog-fixture")["cards"])
         self.assertEqual(next(card for card in cards if card["id"] == 2402)["punch"], [])
 
+    def test_a_card_an_open_inbox_line_waits_on_carries_who_and_the_line_day(self):
+        inbox = self.fx["state"] / "fixture-inbox.md"
+        inbox.write_text("- [ ] 2026-12-09 09:00 | Hub: Waiting on Greg: reply for card 2401 | detail\n"
+                         "- [ ] 2026-12-09 09:00 | Job: card 2402 fix | detail\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HUB_INBOX": str(inbox)}):
+            cards, _ = lane_board.collect_cards(now_ts=self.fx["now"], lanes=[], cache={})
+            self.assertEqual(next(c for c in cards if c["id"] == 2401)["waits_on"], {"who": "greg", "day": "2026-12-09"})
+            self.assertNotIn("waits_on", next(c for c in cards if c["id"] == 2402))
+            inbox.write_text("", encoding="utf-8")            # the line closes: the next build drops it, even from a warm cache
+            cards, _ = lane_board.collect_cards(now_ts=self.fx["now"], lanes=[], cache={})
+            self.assertNotIn("waits_on", next(c for c in cards if c["id"] == 2401))
+
     def test_cache_missing_punch_is_never_claimed_to_be_empty(self):
         cache_path = self.fx["state"] / "deck-cards-cache.json"
         data = json.loads(cache_path.read_text())

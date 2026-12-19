@@ -8,7 +8,7 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
   notes_ledger.py order  [--match S] [--owner P] [--state S,S] [--include-stale] [--limit N]
                                                      ONE block per open item: state, the decision already made, the deadline, the evidence
   notes_ledger.py risk                               one escalation line per at-risk item (empty output = nothing at risk)
-  notes_ledger.py expire [--days 7] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
+  notes_ledger.py expire [--days 7] [--job-days N] [--close] [--show-done] [--close-done] [--close-id ID --reason WHY]
                                                      routine machine lines (ScoutJob check-ins, new-job-mail lines, recovery and wake notes) with no
                                                      person's words, client, money or dated event in them, older than N days and not marked "[keep]".
                                                      A dry run counts them by kind; --close ticks them "[x]" and appends " (expired YYYY-MM-DD)".
@@ -18,6 +18,11 @@ unless a line names a GitHub pull request or commit (and then only `gh`, with --
                                                      checked facts (a lane whose report line 1 starts DONE or QUEUE EMPTY, a named pull request that
                                                      merged, a "done" note), appending " (closed YYYY-MM-DD: done, <the evidence>)"; a "[keep]" line stays.
                                                      Before this, nothing ever closed such a line: the ledger said "close it" and the board grew.
+                                                     --job-days N (issue 19; env HUB_JOB_EXPIRE_DAYS; 0 = off, the default): any other open "Job:" line
+                                                     untouched for more than N days also expires, unless it is marked "[keep]", names a person, a client,
+                                                     money or a dated event (the words the routine lines are also held by), or shows live work (a deadline,
+                                                     a date, a pull request or issue number, a wait or park, a lane, an owner, money words), in the line or
+                                                     in its notes. The dry run is the page that lists what would close, counted as "old Job line".
 
 Common flags: --inbox F  --lanes-dir D  --now "YYYY-MM-DD HH:MM" (tests)  --no-net
 
@@ -52,6 +57,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from hub_inbox_archive import split_blocks  # noqa: E402
+from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
 HOME = Path(os.environ.get("HOME", str(Path.home())))
 STALE_DAYS = 10
@@ -182,7 +188,7 @@ def lane_state(line1):
     if line1 is None:
         return "STARTED", "lane folder exists, no report yet"
     up = line1.upper().lstrip("# *`")
-    if up.startswith("DONE") or up.startswith("QUEUE EMPTY"):
+    if up.startswith(FINISHED):
         return "DONE", "report line 1: " + line1[:60]
     if up.startswith("BLOCKED") or up.startswith("STEP-FOR-JONATHAN"):
         return "BLOCKED", "report line 1: " + line1[:60]
@@ -429,6 +435,71 @@ PROTECT = re.compile(
     r"|\$|\binvoice|\brefund|\bpay(?:ment|ments|ed|s)?\b|\bprice|\bbudget|\bdue:?\s|\bwindow\b", re.I)
 DATED_EVENT = re.compile(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.? \d{1,2} [A-Z][a-z]{2}", re.I)
 LIST_DAYS = 30
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
+_ORD = r"(?:st|nd|rd|th)?"
+_FULL_MONTH = r"(?:January|February|March|April|June|July|August|September|Sept|October|November|December)"
+_DAY = r"(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?"
+# Every shape that says a "Job:" line is live work, searched in the line AND in the notes under it (issue 19, blind re-reviews of 405). Each is (label, pattern).
+# Anything not listed here and not marked [keep] still expires once it is old, so the list errs toward keeping. One test per label.
+JOB_LIVE = [
+    ("deadline", re.compile(r"deadline|\bdue\b|\bETA\b|\bASAP\b|\bEO[DW]\b|\bend of (?:the )?(?:day|week|month|year)\b", re.I)),
+    ("date", re.compile(
+        r"\b\d{4}-\d\d-\d\d\b"
+        r"|\b" + _MONTH + r"\.? \d{1,2}" + _ORD + r"\b"            # Dec 31, Dec. 31, Dec 22nd
+        r"|\b\d{1,2}" + _ORD + r" " + _MONTH + r"\b"              # 31 Dec, 22nd Dec
+        r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"                      # 12/22, 12/22/2026
+        r"|\b" + _FULL_MONTH + r"\b"                              # in December
+        r"|\b" + _DAY + r"s?\b"                                   # by Friday
+        r"|\b(?:today|tonight|tomorrow|yesterday|(?:next|this|last) (?:week|month|weekend|quarter|year))\b"
+        r"|\b\d{1,2}(?::\d\d)?\s?[ap]m\b", re.I)),                # at 5pm, 9:30 am
+    ("pull request or issue number", re.compile(r"#\d+|\b(?:PR|pull request|issue|ticket|card)s?\s*#?\d+|/(?:pull|issues)/\d+|\bcommit\s+[0-9a-f]{7,40}\b", re.I)),
+    ("waiting", re.compile(
+        r"\bwait(?:s|ed|ing)?\b|\bawait(?:s|ed|ing)?\b|\bpark(?:s|ed|ing)?\b|\bon hold\b|\bhold(?:s|ing)?\b|\bheld\b|\bblock(?:s|ed|ing|er|ers)?\b"
+        r"|\bpending\b|\bpaused?\b|\bstuck\b|\bdefer(?:s|red|ring)?\b|\bsnooze[ds]?\b|\buntil\b|\bonce\b|\bdepends?\b|\bdependen\w+\b|\bfollow[- ]?ups?\b"
+        r"|\bneeds? (?:an? |the |his |her |their )?(?:ok|approval|answer|reply|decision|review|yes|go-ahead|input)\b|\bin (?:progress|flight|review)\b", re.I)),
+    # Money stays open (blind re-review 3 of 405): PROTECT holds only $, invoice, refund, pay, price and budget, so a purchase or a top-up had no hold of its own.
+    ("money", re.compile(
+        r"\bmoney\b|\bcosts?\b|\bbuy(?:s|ing)?\b|\bbought\b|\bpurchas\w*|\btop[- ]?ups?\b|\bcredits?\b|\bsubscri\w*|\bfees?\b|\bdollars?\b|\bspen[dt]\w*"
+        r"|\brenew\w*|\bpaid\b|\bcharg(?:e|es|ed|ing)\b|\bbilling\b|\bbill(?:s|ed)?\b|\bbucks\b|\bcash\b|\bfund(?:s|ed|ing)?\b", re.I)),
+    ("lane", re.compile(r"\blanes?\b", re.I)),
+    ("owner", re.compile(r"\bown(?:er|ers|ed|s)?\b|\bassign(?:ed|ee|s)?\b|\bnx-\d+|\bncc-\d+|(?<!\w)@\w+", re.I)),
+]
+NOTE_STAMP = re.compile(r"^\s*[-*]?\s*\d{4}-\d\d-\d\d(?:[ T]\d\d:\d\d)?\s*[:|-]?\s*")
+
+
+def live_work_label(item):
+    """The label of the first live-work shape in an open Job line or in the notes under it, else None. A note's own leading date stamp
+    ("- 2026-10-21 ...") is how a note is written, so it is cut off before the search: only the words after it count."""
+    texts = [item.text] + [NOTE_STAMP.sub("", n) for n in item.notes]
+    for label, rx in JOB_LIVE:
+        if any(rx.search(t) for t in texts):
+            return label
+    return None
+
+
+def env_days(name, default):
+    """The whole number in the environment variable `name`, else `default` (a word or an empty value is ignored with a note on standard
+    error, so one bad value does not stop every subcommand)."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        print("notes_ledger: %s=%r is not a whole number; using %s" % (name, raw, default), file=sys.stderr)
+        return default
+
+
+def hit_phrase(hits, days, job_days):
+    """What the close and the dry run say they took: routine lines by their age, and old Job lines by theirs."""
+    routine = sum(1 for i in hits if routine_kind(i) is not None)
+    jobs = len(hits) - routine
+    parts = []
+    if routine or not jobs:
+        parts.append("%d routine line(s) older than %d days" % (routine, days))
+    if jobs:
+        parts.append("%d old Job line(s) older than %d days" % (jobs, job_days))
+    return " and ".join(parts)
 
 
 def routine_kind(item):
@@ -454,6 +525,28 @@ def expirable(item, now, days):
     """A routine line nobody has touched for more than `days` days."""
     age = age_days(item, now)
     return routine_kind(item) is not None and age is not None and age > days
+
+
+OLD_JOB_LABEL = "old Job line"
+
+
+def old_job(item, now, job_days):
+    """Issue 19: any other open "Job:" line (nobody ever closes one) that nobody has touched for more than `job_days` days. Off when
+    job_days is 0 or less. Held back by the same marks as a routine line: "[keep]" anywhere in its block, a person's words, a client, money
+    or a dated event, and also by anything that says the work is still live (the JOB_LIVE list: a deadline, a date, a pull request or issue
+    number, a wait, park, hold or block, a lane, an owner), read in the line and in every note under it. A line the ledger already calls
+    routine is not counted twice."""
+    if job_days <= 0 or not item.ok or not item.open or not item.text.startswith("Job:"):
+        return False
+    full = item.full_text()
+    if "[keep]" in full or PROTECT.search(full) or DATED_EVENT.search(full):
+        return False
+    if LANE_REF.search(full) or LANE_DIR_REF.search(full) or PR_REF.search(full) or COMMIT_REF.search(full):
+        return False
+    if live_work_label(item) is not None:
+        return False
+    age = age_days(item, now)
+    return age is not None and age > job_days and routine_kind(item) is None
 
 
 def lock_board(board_path):
@@ -532,7 +625,7 @@ def cmd_expire(a):
             rewrite_board(p, pre, items, {hit[0]: " (closed %s: %s)" % (today, reason)})
             print("closed %s: %s" % (a.close_id, short(hit[0].text, 100)))
             return 0
-        hits = [i for i in items if expirable(i, now, a.days)]
+        hits = [i for i in items if expirable(i, now, a.days) or old_job(i, now, a.job_days)]
         done = done_hits(a, now, items, hits) if (a.close_done or a.show_done) else []
         if a.close_done and not a.close:
             marks = {i: " (closed %s: done, %s)" % (today, e["evidence"]) for i, e in done}
@@ -546,17 +639,17 @@ def cmd_expire(a):
                 marks.update({i: " (closed %s: done, %s)" % (today, e["evidence"]) for i, e in done})
             if marks:
                 rewrite_board(p, pre, items, marks)
-            print("closed %d routine line(s) older than %d days (expired %s)" % (len(hits), a.days, today))
+            print("closed %s (expired %s)" % (hit_phrase(hits, a.days, a.job_days), today))
             if a.close_done:
                 print("closed %d line(s) the ledger calls DONE (closed %s)" % (len(done), today))
             return 0
         if hits:
             kinds = {}
             for i in hits:
-                k = kinds.setdefault(routine_kind(i), [0, i.created])
+                k = kinds.setdefault(routine_kind(i) or OLD_JOB_LABEL, [0, i.created])
                 k[0] += 1
                 k[1] = min(k[1], i.created)
-            print("%d routine line(s) older than %d days would expire (dry run, nothing changed; close them with: expire --close):" % (len(hits), a.days))
+            print("%s would expire (dry run, nothing changed; close them with: expire --close):" % hit_phrase(hits, a.days, a.job_days))
             for label, (n, oldest) in sorted(kinds.items()):
                 print("  %d x %s, oldest %s" % (n, label, oldest.strftime("%Y-%m-%d")))
         else:
@@ -651,7 +744,7 @@ def main(argv=None):
     ap.add_argument("cmd", choices=["counts", "stale", "ledger", "order", "risk", "expire"])
     ap.add_argument("--inbox", default=os.environ.get("HUB_INBOX") or os.environ.get("MUSE_INBOX") or str(HOME / ".claude/state/hub-inbox.md"))
     ap.add_argument("--lanes-dir", default=str(HOME / ".claude/state/lanes"))
-    ap.add_argument("--stale-days", type=int, default=int(os.environ.get("HUB_STALE_DAYS", STALE_DAYS)))
+    ap.add_argument("--stale-days", type=int, default=env_days("HUB_STALE_DAYS", STALE_DAYS))
     ap.add_argument("--now", help="YYYY-MM-DD HH:MM (tests)")
     ap.add_argument("--no-net", action="store_true", help="do not ask GitHub about pull requests or commits")
     ap.add_argument("--owner")
@@ -660,7 +753,9 @@ def main(argv=None):
     ap.add_argument("--include-stale", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--write")
-    ap.add_argument("--days", type=int, default=int(os.environ.get("HUB_EXPIRE_DAYS", 7)), help="expire: age in days for a routine line (default 7)")
+    ap.add_argument("--days", type=int, default=env_days("HUB_EXPIRE_DAYS", 7), help="expire: age in days for a routine line (default 7)")
+    ap.add_argument("--job-days", type=int, default=env_days("HUB_JOB_EXPIRE_DAYS", 0),
+                    help="expire: also expire any other open \"Job:\" line untouched for more than this many days (0, the default, is off); [keep] and protected words still hold a line")
     ap.add_argument("--list-days", type=int, default=LIST_DAYS, help="expire: the dry run lists other open lines older than this (default 30)")
     ap.add_argument("--close", action="store_true", help="expire: tick the listed routine lines (the default is a dry run)")
     ap.add_argument("--close-done", action="store_true", help="expire: also tick the open lines the ledger calls DONE (checked facts only)")

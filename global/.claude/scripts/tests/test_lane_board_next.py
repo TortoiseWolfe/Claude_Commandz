@@ -1,5 +1,6 @@
 """Tests for lane_board_next.py: made-up reports and a made-up home only."""
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -292,6 +293,85 @@ class HomeTest(unittest.TestCase):
         self.addCleanup(os.environ.pop, "LANE_BOARD_HOME", None)
         self.assertEqual(n.main(["set", "lane-c", "--next", "x", "--blocker", "Bogus"]), 2)
         self.assertEqual(n.main(["set", "lane-c", "--next", "x", "--who", "Greg", "--blocker", "Waiting on a person"]), 0)
+
+
+COPY_OF_LINE1 = re.compile(r"\bsplitlines\(\)\s*\[\s*0\s*\]")
+
+
+def scripts_that_cut_line_1_themselves(folder):
+    """-> 'file:line' for each script that takes `.splitlines()[0]` of a report's text instead of calling line1_of."""
+    found = []
+    for path in sorted(Path(folder).glob("*.py")):
+        if path.name == "lane_board_next.py":
+            continue
+        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if COPY_OF_LINE1.search(line) and "line1" in line and not line.lstrip().startswith("#"):
+                found.append("%s:%d" % (path.name, number))
+    return found
+
+
+class OneLine1ReaderTest(unittest.TestCase):
+    CASES = ["", "\n", "BLOCKED | a\nNext: b\n", "DONE items 2\r\nline two", "\n\nDONE after blanks\n", "   padded  \nrest", "one line, no newline"]
+
+    def test_line1_of_is_the_first_line_exactly_as_written_and_empty_for_nothing(self):
+        self.assertEqual(n.line1_of("BLOCKED | a\nNext: b\n"), "BLOCKED | a")
+        self.assertEqual(n.line1_of("DONE items 2\r\nline two"), "DONE items 2")
+        self.assertEqual(n.line1_of("   padded  \nrest"), "   padded  ")
+        self.assertEqual(n.line1_of("\n\nDONE after blanks\n"), "")
+        for nothing in ("", "\n", None):
+            self.assertEqual(n.line1_of(nothing), "")
+
+    def test_it_matches_what_the_seven_old_spellings_returned_on_every_case(self):
+        for text in self.CASES:
+            old_guarded = (text or "").splitlines()[0] if text else ""
+            self.assertEqual(n.line1_of(text), old_guarded, repr(text))
+
+    def test_no_script_cuts_line_1_out_a_second_way(self):
+        self.assertEqual(scripts_that_cut_line_1_themselves(SCRIPTS), [])
+
+    def test_the_check_does_catch_a_planted_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "copy_one.py").write_text("line1 = text.splitlines()[0] if text else ''\n")
+            (Path(folder) / "prose.py").write_text("# line1 = text.splitlines()[0] is what the old code did\nx = 1\n")
+            self.assertEqual(scripts_that_cut_line_1_themselves(folder), ["copy_one.py:1"])
+
+
+COPY_OF_FIRST_WORD = re.compile(r"\(\[A-Z\]\[A-Z-\]\*\)")
+
+
+def scripts_that_read_the_first_word_themselves(folder):
+    """-> 'file:line' for each script that spells out the first-capital-word pattern instead of calling first_word."""
+    found = []
+    for path in sorted(Path(folder).glob("*.py")):
+        if path.name == "lane_board_next.py":
+            continue
+        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if COPY_OF_FIRST_WORD.search(line) and not line.lstrip().startswith("#"):
+                found.append("%s:%d" % (path.name, number))
+    return found
+
+
+class OneFirstWordReaderTest(unittest.TestCase):
+    def test_first_word_reads_the_first_capital_word_and_keeps_the_hyphen(self):
+        self.assertEqual(n.first_word("PARKED until 5 Jan"), "PARKED")
+        self.assertEqual(n.first_word("  STEP-FOR-JONATHAN 9:00 AM | x"), "STEP-FOR-JONATHAN")
+        self.assertEqual(n.first_word("QUEUE EMPTY"), "QUEUE")
+        for nothing in ("", None, "lower case first", "# heading"):
+            self.assertEqual(n.first_word(nothing), "")
+
+    def test_the_board_reads_line_1_with_that_one_reader(self):
+        import lane_board
+        self.assertFalse(hasattr(lane_board, "_page_word"))
+        self.assertIs(lane_board.lbn.first_word, n.first_word)
+
+    def test_no_script_reads_the_first_word_a_second_way(self):
+        self.assertEqual(scripts_that_read_the_first_word_themselves(SCRIPTS), [])
+
+    def test_the_check_does_catch_a_planted_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "copy_two.py").write_text('m = re.match(r"\\s*([A-Z][A-Z-]*)", line or "")\n')
+            (Path(folder) / "prose.py").write_text('# re.match(r"\\s*([A-Z][A-Z-]*)", line) is what the old code did\nx = 1\n')
+            self.assertEqual(scripts_that_read_the_first_word_themselves(folder), ["copy_two.py:1"])
 
 
 if __name__ == "__main__":

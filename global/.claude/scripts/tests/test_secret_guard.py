@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -4008,6 +4009,55 @@ class Issue351ViewerPipelineAndProse(Base):
         self.allowed(v + " | tail -c 100")
 
 
+class LanePromptThenLaneStart(Base):
+    """Hub case, 18 Dec 2026: a prose heredoc that writes a lane's prompt.md, then `lane.sh --engine opencode NAME` that starts the lane, was refused as "would print a
+    credential-bearing file (.claude/settings.json)" though the command reads no settings file: the prompt only NAMED it, next to the viewer's name. The cause was
+    _without_data_heredoc_bodies: a stored note is left out of rule B only while every other line is a plain store or an inert command, and a lane start was neither,
+    so the note was read line by line as commands. The installed lane.sh, started the plain way, prints nothing and hands the note to another session as its prompt
+    (as `lane.sh --send` does), so it may stand beside the stored note. A real read, a start of anything else and a note that could be the program stay refused."""
+    SET = "~/.claude/settings.json"
+    DIR = "~/.claude/state/lanes/2026-12-18-cc-31-jobmail"
+    LANE = "~/.claude/scripts/lane.sh"
+    PROSE = "Read the job mail and report. Never read " + SET + ". Use redact_view.py for any config file."
+
+    def note(self, prose=None, path=None):
+        return "cat > " + (path or self.DIR + "/prompt.md") + " <<'EOF'\n" + (prose or self.PROSE) + "\nEOF\n"
+
+    def test_the_prompt_note_then_the_lane_start_is_allowed(self):
+        self.allowed(self.note() + self.LANE + " --engine opencode cc-31-jobmail")
+        self.allowed("mkdir -p " + self.DIR + "\n" + self.note() + self.LANE + " --engine opencode cc-31-jobmail")
+        self.allowed(self.note() + self.LANE + " --dry-run --engine opencode cc-31-jobmail")
+        self.allowed(self.note() + self.LANE + " --engine opencode cc-31-jobmail " + self.DIR + "/prompt.md")
+        self.allowed(self.note(path=self.DIR + "/prompt.txt") + self.LANE + " cc-31-jobmail")
+        # the note alone was allowed before; it still is
+        self.allowed(self.note().rstrip("\n"))
+
+    def test_a_real_read_beside_the_note_or_the_start_is_still_refused(self):
+        self.blocked("cat " + self.SET, "B")
+        self.blocked(self.note() + "cat " + self.SET, "B")
+        self.blocked(self.note() + self.LANE + " --engine opencode cc-31-jobmail\ncat " + self.SET, "B")
+        self.blocked("cat " + self.SET + " <<'EOF'\nx\nEOF\n" + self.LANE + " --engine opencode cc-31-jobmail", "B")
+
+    def test_only_the_installed_lane_sh_started_the_plain_way_counts(self):
+        for start in ("~/other/lane.sh --engine opencode cc-31-jobmail",               # not the installed file
+                      self.LANE + " --engine opencode cc-31-jobmail; cat " + self.SET,
+                      self.LANE + " --engine nope cc-31-jobmail",                      # an engine outside the list
+                      self.LANE + " --add-dir /x cc-31-jobmail",                       # an option outside the list
+                      self.LANE + " --engine opencode $NAME",
+                      self.LANE + " --engine opencode 'cc-31-jobmail'",
+                      self.LANE + " --engine opencode cc-31-jobmail > /tmp/x",
+                      self.LANE + " --engine opencode a b c d e",
+                      "bash " + self.DIR + "/prompt.md",
+                      "HOME=/x " + self.LANE + " --engine opencode cc-31-jobmail"):
+            self.blocked(self.note() + start, "B")
+
+    def test_the_note_cannot_be_the_program_the_start_runs(self):
+        for path in ("~/.claude/scripts/lane.sh", "~/.claude/scripts/lane2.sh", "x", "~/.claude/hooks/secret-guard.py"):
+            self.blocked(self.note(prose="cat " + self.SET + " # " + self.SET, path=path) + self.LANE + " --engine opencode cc-31-jobmail", "B")
+        # an unquoted heredoc is expanded by the shell, so it is not a note
+        self.blocked("cat > " + self.DIR + "/prompt.md <<EOF\nview " + self.SET + " more\nEOF\n" + self.LANE + " --engine opencode cc-31-jobmail", "B")
+
+
 class HubItemC14Dec(Base):
     """Hub item C, 14 Dec 2026: two refusals of plain work. (1) A note appended with `cat >> hub-pending.md <<'EOF'` whose prose named the user settings file and held a
     word that is also a reader's name (view, more, sort) was refused as a print of that file: the body was read line by line as commands. (2) `redact_view.py FILE 2>&1 |
@@ -4079,11 +4129,102 @@ class HubItemC14Dec(Base):
 
     def test_a_stderr_merge_or_a_cut_that_could_leak_is_refused(self):
         v = self.VIEW + self.SET
-        for cmd in (v + " 2>&1 | head -3 " + self.SET, v + " 2>&1 | cut -c1-5 " + self.SET, v + " 2>&1 | cut -d, -f1", v + " 2>&1 | cut -f1", v + " | cut -c 1-5 5", v + " | cut -c1-5 -f2",
+        for cmd in (v + " 2>&1 | head -3 " + self.SET, v + " 2>&1 | cut -c1-5 " + self.SET, v + " 2>&1 | cut -d, -f1 " + self.SET, v + " 2>&1 | cut -f1 " + self.SET, v + " | cut -c 1-5 5", v + " | cut -c1-5 -f2 x",
                     v + " 2>&1 | bash", v + " 2>&1 > ~/out.txt", v + " 2>&1; cat " + self.SET, v + " 2>&1 && cat " + self.SET,
                     "cd /tmp; " + v + " 2>&1 | head", "cat " + self.SET + " 2>&1 | head -3 " + self.SET,
                     "python3 /tmp/redact_view.py " + self.SET + " 2>&1 | head"):
             self.blocked(cmd)
+
+
+class Job312ViewerPipelineAndRedirectForms(Base):
+    """Hub job 312, 17 Dec 2026: the guard refused two more forms of the one thing its own refusal text recommends, reading the user settings file through redact_view.py.
+    (a) the viewer's output piped through `grep -A 2` (the count as its own word), `grep -iA2` (a context flag after other letters), `cut -d: -f1` (a delimiter and a field
+    list) and `2>/dev/null` before the pipe; (b) the viewer's output redirected into the scratchpad folder or a lane's own folder, written with `~/`. Each filter still reads the
+    pipe and nothing else, and each redirect still lands in a plain file under a folder meant for notes. A file operand, tee, a second command, a path outside those folders,
+    a dot folder, `..` and a link that leads out stay refused."""
+    SET = "~/.claude/settings.json"
+    VIEW = "python3 ~/.claude/scripts/redact_view.py "
+    SCRATCH = "~/.claude-tmp/claude-1000/s/1/scratchpad"
+    LANE = "~/.claude/state/lanes/2026-12-16-some-lane"
+
+    def test_a_grep_context_count_as_its_own_word_or_after_other_letters_is_allowed(self):
+        v = self.VIEW + self.SET
+        for tail in ("grep -A 2 hooks", "grep -B 3 hooks", "grep -C 1 hooks", "grep -n -A 2 hooks", "grep -iA2 hooks", "grep -niA 2 hooks", "grep -A2 hooks",
+                     "grep -A 2 -B 1 hooks", "grep -iA 2 'hooks'"):
+            self.allowed(v + " 2>&1 | " + tail)
+            self.allowed(v + " 2>&1 | " + tail + " | head -20")
+
+    def test_a_grep_context_flag_that_could_take_a_file_or_a_word_is_refused(self):
+        v = self.VIEW + self.SET
+        for tail in ("grep -A hooks", "grep -A 2", "grep -A 2 hooks " + self.SET, "grep -A 2 hooks 5", "grep -A x hooks", "grep -iA hooks", "grep -A 2 -f " + self.SET + " hooks",
+                     "grep -A 99999 hooks", "grep -rA2 hooks", "grep -A 2 -e hooks", "grep -A 2 hooks -r"):
+            self.blocked(v + " 2>&1 | " + tail)
+
+    def test_cut_with_a_delimiter_and_a_field_list_reads_only_the_pipe(self):
+        v = self.VIEW + self.SET
+        for tail in ("cut -d: -f1", "cut -d, -f1", "cut -d: -f1,3", "cut -d: -f 2", "cut -d : -f1-3", "cut -f1", "cut -f 1", "cut -d/ -f2-"):
+            self.allowed(v + " 2>&1 | grep -A2 hooks | " + tail)
+            self.allowed(v + " 2>&1 | grep -A2 hooks | " + tail + " | head")
+
+    def test_cut_with_a_file_operand_or_an_odd_delimiter_is_refused(self):
+        v = self.VIEW + self.SET
+        for tail in ("cut -d: -f1 " + self.SET, "cut -d: -f1 5", "cut -d: -f 1 5", "cut -d: " + self.SET, "cut -d: -f1 x.txt", "cut -d'x y' -f1", "cut -d\"$X\" -f1", "cut -d$X -f1",
+                     "cut -dabc -f1", "cut -d: -f1 --output-delimiter=x", "cut -d: -f1 -s " + self.SET, "cut -d: -f $X", "cut -d: -f`x`", "cut -d: -f1;cat " + self.SET):
+            self.blocked(v + " 2>&1 | " + tail)
+
+    def test_the_viewer_error_stream_sent_to_dev_null_before_a_pipe_is_allowed(self):
+        v = self.VIEW + self.SET
+        self.allowed(v + " 2>/dev/null | head -20")
+        self.allowed(v + " 2>/dev/null | grep -A2 hooks | cut -d: -f1")
+        self.blocked(v + " 2>/dev/nullx | head")
+        self.blocked(v + " 2>/dev/null; cat " + self.SET)
+        self.blocked(v + " 2>/etc/passwd | head")
+        self.blocked(v + " 2>/dev/null | bash")
+
+    def test_the_viewer_redirected_into_the_scratchpad_or_a_lane_folder_is_allowed(self):
+        v = self.VIEW + self.SET
+        for dest in (self.SCRATCH + "/out.txt", self.SCRATCH + "/sub/out.txt", self.LANE + "/out.txt", self.LANE + "/sub/view.txt", "/tmp/out.txt"):
+            self.allowed(v + " > " + dest)
+            self.allowed(v + " >> " + dest)
+            self.allowed(v + " > " + dest + " 2>&1")
+            self.allowed(v + " 2>&1 > " + dest)
+            self.allowed(v + " --keys-only > " + dest)
+            self.allowed(v + " 2>/dev/null > " + dest)
+
+    def test_a_redirect_that_lands_anywhere_else_is_refused(self):
+        v = self.VIEW + self.SET
+        for dest in ("~/out.txt", "~/.claude/out.txt", "~/.claude/settings.json", "~/.claude/state/out.txt", "~/.claude/state/lanes/out.txt", "~/.claude/state/lanes/.deny/x",
+                     "~/.claude/state/lanes/x/.hidden/out.txt", "~/.claude/state/lanes/x/.env", "~/.claude/scripts/redact_view.py", "~/.claude/hooks/secret-guard.py",
+                     "~/.bashrc", "~/.ssh/authorized_keys", "~/.claude-tmp/../out.txt", "~/.claude-tmp/claude-1000/../../x", "~/.claude/state/lanes/../out.txt",
+                     "~/.claude-tmp/$X", "~/.claude-tmp/*", "~/.claude/state/lanes/x/*", "~/.claude-tmp/x y", "~/.claude-tmpx/out.txt", "~/.claude-tmp", "~/.claude/state/lanes",
+                     "~/.claude-tmp/claude-1000/.env", "/etc/cron.d/x", "/home/other/.claude-tmp/x", "~/.claude-tmp/x;cat", "~/repos/x/out.txt"):
+            self.blocked(v + " > " + dest)
+
+    def test_a_redirect_followed_by_another_command_or_a_tee_is_refused(self):
+        v = self.VIEW + self.SET
+        d = self.SCRATCH + "/out.txt"
+        self.blocked(v + " > " + d + "; cat " + self.SET)
+        self.blocked(v + " > " + d + " && cat " + self.SET)
+        self.blocked(v + " | tee " + d)
+        self.blocked(v + " 2>&1 | tee " + d + " | head")
+        self.blocked(v + " > " + d + " > ~/out.txt")
+        self.blocked(v + " > " + d + " | bash")
+        self.blocked(v + " > " + d + "\ncat " + self.SET)
+        self.blocked("cd /tmp; " + v + " > " + d)
+        self.blocked("python3 /tmp/redact_view.py " + self.SET + " > " + d)
+
+    def test_a_link_inside_the_scratchpad_that_leads_out_is_refused(self):
+        v = self.VIEW + self.SET
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude-tmp", "claude-1000", "s", "1", "scratchpad"))
+            os.makedirs(os.path.join(home, ".claude", "state", "lanes", "x"))
+            os.symlink("/usr", os.path.join(home, ".claude-tmp", "claude-1000", "s", "1", "scratchpad", "out"))
+            os.symlink(os.path.join(home, ".ssh"), os.path.join(home, ".claude", "state", "lanes", "x", "keys"))
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.blocked(v + " > " + self.SCRATCH + "/out/x.txt")
+                self.blocked(v + " > ~/.claude/state/lanes/x/keys/authorized_keys")
+                self.allowed(v + " > " + self.SCRATCH + "/ok.txt")
+                self.allowed(v + " > ~/.claude/state/lanes/x/ok.txt")
 
 
 class RuleGHubProseAndScriptVariable30Nov(Base):
@@ -6651,8 +6792,42 @@ class RuleGSpuriousSetterReadingTurnsTheWideCheckOn(unittest.TestCase):
         self.assertIsNone(self.run_case(self.SIDEWAYS))
         self.assertIsNone(self.run_case(self.SIDEWAYS.replace("${p}", "${p##*:}").replace("p=a;", "p=a:b;")))
 
+    def breath_verdict_and_facts(self):
+        """The breath call's verdict, and what the hook saw while judging it: every glob word it expanded with how many files matched, the folders it treats as the mail
+        token's, the PATH and the working folder. Issue 414: this call was refused once on a CI runner (rule G) and never again in 400 local runs, so a repeat has to
+        say which part of the machine decided it."""
+        seen = []
+        real_glob = sg.bash_glob
+
+        def logged(pattern):
+            hits = []
+            for m in real_glob(pattern):
+                hits.append(m)
+                yield m
+            seen.append((pattern[:120], len(hits), [h for h in hits[:3]]))
+
+        with mock.patch.object(sg, "bash_glob", logged):
+            verdict = self.run_case(self.BREATH)
+        facts = ("globs tried (word, matches, first matches): %r; mail folders: %r; PATH: %r; cwd: %r; HOME: %r"
+                 % (seen, sg._mail_folder_candidates(), os.environ.get("PATH"), os.getcwd(), os.environ.get("HOME")))
+        return verdict, facts
+
     def test_the_hub_breath_overture_check_call_is_allowed(self):
-        self.assertIsNone(self.run_case(self.BREATH))
+        verdict, facts = self.breath_verdict_and_facts()
+        self.assertIsNone(verdict, facts)
+
+    def test_a_refusal_of_the_breath_call_says_what_the_hook_saw(self):
+        with mock.patch.object(sg, "evaluate", lambda event: ("G", "refused")):
+            verdict, facts = self.breath_verdict_and_facts()
+        self.assertEqual(verdict, ("G", "refused"))
+        for part in ("globs tried", "mail folders", "PATH", "cwd", "HOME"):
+            self.assertIn(part, facts)
+
+    def test_the_breath_call_reads_the_same_with_the_glob_walks_logged(self):
+        # the log wraps bash_glob only: the verdict must be the one an unwrapped run gives, and the log must hold the program text's glob words
+        verdict, facts = self.breath_verdict_and_facts()
+        self.assertEqual(verdict, self.run_case(self.BREATH))
+        self.assertIn("second-pass.json", facts)
 
     def test_a_real_option_setter_beside_a_here_string_is_still_refused(self):
         for cmd in ("k='shopt -s dotglob'; cat <<< x; echo \"$(a)\" \"$(b)\"; $k; cat ~/*/*/*/tok*",
@@ -9174,6 +9349,304 @@ class RuleBNoteEditWithTheNameOnTheHeredocLine(Base):
         prog = "p='/home/x/.claude/settings.json'\nopen(p).read()\n"
         self.blocked(self.case(prog=prog), "B")
         self.blocked("cat ~/.claude/settings.json", "B")
+
+
+class ThrowawayHomeSettingsFile(Base):
+    """Hub job 313 (17 Dec 2026): a settings.json in a throwaway home (made to prove an installer) may be read back; the real one, and anything that could be it, may not."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.home = os.path.join(self.tmp.name, "th")
+        os.makedirs(os.path.join(self.home, ".claude"))
+        self.path = os.path.join(self.home, ".claude", "settings.json")
+        with open(self.path, "w") as f:
+            f.write("{}\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_reading_the_throwaway_file_back_is_allowed(self):
+        p = self.path
+        self.allowed("cat " + p)
+        self.allowed("grep -c sound %s" % p)
+        self.blocked("diff %s /tmp/seed.json" % p, "B")  # blind review: no comparing tool gets the allowance (diff FILE DIR reads DIR/<name of FILE>); cat, head, tail, grep do
+        self.allowed("head -5 %s | grep sound" % p)
+        # a path inside a program's quotes is not a whole shell word, so a python print of the file keeps its old refusal (use cat, diff or redact_view.py)
+        self.blocked("python3 -c \"import json; print(json.load(open('%s'))['hooks'])\"" % p, "B")
+
+    def test_a_file_that_is_not_there_yet_stays_refused(self):
+        # security review of the commit: a command that makes the link itself must not get the exemption
+        self.blocked("cat %s/th2/.claude/settings.json" % self.tmp.name, "B")
+
+    def test_a_link_or_copy_the_same_command_makes_stays_refused(self):
+        new = "%s/th2/.claude/settings.json" % self.tmp.name
+        self.blocked("mkdir -p %s/th2/.claude; ln -s ~/.claude/settings.json %s; cat %s" % (self.tmp.name, new, new), "B")
+        self.blocked("mkdir -p %s/th2/.claude; cp ~/.claude/settings.json %s; cat %s" % (self.tmp.name, new, new), "B")
+
+    def test_the_path_must_be_a_whole_unquoted_word(self):
+        p = self.path
+        self.blocked("cat '%s'" % p, "B")
+        self.blocked("cat \"%s\"" % p, "B")
+        self.blocked("cat x%s" % p, "B")
+        self.blocked("cat %s.bak" % p, "B")
+        self.blocked("cat %s/../../../x" % p, "B")
+        self.blocked("cat \"$d\"%s" % p, "B")
+        self.blocked("cat %s,~/.claude/settings.json" % p, "B")
+        self.allowed("cat %s | head -3" % p)
+        self.blocked("echo $(cat %s)" % p, "B")  # third security review: only a plain read-only command line is exempt
+
+    def test_the_real_settings_files_stay_refused(self):
+        self.blocked("cat ~/.claude/settings.json", "B")
+        self.blocked("cat $HOME/.claude/settings.json", "B")
+        self.blocked("cat ~/.claude/settings.local.json", "B")
+        self.blocked("cat %s/.claude/settings.json" % os.path.expanduser("~"), "B")
+
+    def test_a_path_that_climbs_or_hides_stays_refused(self):
+        self.blocked("cat /tmp/x/../../%s/.claude/settings.json" % os.path.expanduser("~").lstrip("/"), "B")
+        self.blocked("cat /tmp/.claude/settings.json", "B")
+        self.blocked("cat /tmp/.hidden/.claude/settings.json", "B")
+        self.blocked("cat /tmp//th/.claude/settings.json", "B")
+        self.blocked("cat /tmp/$USER/.claude/settings.json", "B")
+        self.blocked("cat /tmp/t*/.claude/settings.json", "B")
+        self.blocked("cat /var/lib/th/.claude/settings.json", "B")
+
+    def test_a_link_to_the_real_file_stays_refused(self):
+        os.remove(self.path)
+        os.symlink(os.path.expanduser("~/.claude/settings.json"), self.path)
+        self.blocked("cat " + self.path, "B")
+
+    def test_a_second_hard_link_stays_refused(self):
+        other = os.path.join(self.tmp.name, "other.json")
+        os.link(self.path, other)
+        self.blocked("cat " + self.path, "B")
+
+    def test_a_no_break_space_or_control_character_is_not_a_word_boundary(self):
+        # second security review: Python's \s counts a no-break space, bash does not
+        p = self.path
+        self.blocked("cat %s" % p, "B")
+        self.blocked("cat x %s" % p, "B")
+        self.blocked("cat %s " % p, "B")
+        self.blocked("cat %s\x0b" % p, "B")
+        self.blocked("cat %s  " % p, "B")
+
+    def test_a_command_that_could_change_the_file_first_gets_no_exemption(self):
+        # second security review: the file is checked before the command runs, so a command that can replace it must not borrow that check
+        p = self.path
+        for pre in ("rm %s; ln -s ~/.claude/settings.json %s; " % (p, p), "mv /tmp/a %s; " % p, "cp /tmp/a %s; " % p, "unlink %s; " % p,
+                    "eval 'x'; ", "`true`; ", "bash -c 'true'; ", "sh -lc true; ", "install /tmp/a %s; " % p, "rsync /tmp/a %s; " % p,
+                    "tee /tmp/b; ", "dd if=/tmp/a of=%s; " % p, "truncate -s0 /tmp/b; ", "mount x y; ", "exec true; ", "source /tmp/a; "):
+            # asked of the exemption itself: the guard's separate rule for a file the same command plants lets some of these through whatever the exemption says
+            self.assertEqual(sg.sensitive_in(pre + "cat " + p), ".claude/settings.json", pre)
+        self.assertIsNone(sg.sensitive_in("cat " + p + " | head -2"))
+        self.allowed("cat " + p + " | head -2")
+        self.allowed("echo installed; cat " + p)
+        # third security review: a list of verbs is not the rule, a read-only allowlist is
+        for pre in ("/bin/ln -s ~/.claude/settings.json %s; " % p, "l\"\"n -s ~/.claude/settings.json %s; " % p, "python3 -c 'import os' ; ",
+                    "find /tmp -maxdepth 0 -exec true {} \\; ; ", "echo x | xargs true; ", "perl -e1; ", "awk 1 /dev/null; ", "ls $(true); ",
+                    "cat <(true); ", "sort -o %s /tmp/a; " % p, "FOO=1 cat /dev/null; ", "(ln -s /tmp/a %s); " % p, "command ln -s a b; "):
+            self.assertEqual(sg.sensitive_in(pre + "cat " + p), ".claude/settings.json", pre)
+        for tail in (" > /tmp/out", " 2>&1", " < /dev/null", " /tmp/t*", " {a,b}", " \"x\"", " 'x'", " `true`"):
+            self.assertEqual(sg.sensitive_in("cat " + p + tail), ".claude/settings.json", tail)
+
+    def test_the_real_file_beside_the_throwaway_one_is_still_seen(self):
+        self.blocked("cat %s ~/.claude/settings.json" % self.path, "B")
+
+    def test_a_comparing_tool_given_a_claude_folder_gets_no_allowance(self):
+        # blind review: `diff FILE ~/.claude/` compares with the same-named file in the folder, so it prints the real settings file
+        p = self.path
+        for folder in ("~/.claude", "~/.claude/", "$HOME/.claude", "$HOME/.claude/", "${HOME}/.claude", os.path.expanduser("~/.claude"), os.path.expanduser("~/.claude") + "/",
+                       "/tmp/other/.claude", "/tmp/other/.claude/", "some/.claude"):
+            self.assertEqual(sg.sensitive_in("diff %s %s" % (p, folder)), ".claude/settings.json", folder)
+            self.assertEqual(sg.sensitive_in("diff %s %s" % (folder, p)), ".claude/settings.json", folder)
+            self.assertEqual(sg.sensitive_in("cat %s; ls %s" % (p, folder)), ".claude/settings.json", folder)
+        self.blocked("diff %s ~/.claude/" % p, "B")
+        self.blocked("diff -u %s ~/.claude" % p, "B")
+        for tool in ("diff", "cmp", "sdiff", "diff3", "colordiff", "vimdiff", "meld", "/usr/bin/diff"):
+            # none of them gets the allowance, even beside a plain file (asked of the exemption itself: the guard's other rules treat cmp, which prints no text, their own way)
+            self.assertEqual(sg.sensitive_in("%s %s /tmp/seed.json" % (tool, p)), ".claude/settings.json", tool)
+
+    def test_a_recursive_compare_with_the_real_claude_folder_is_refused(self):
+        # the older case: `diff -r /tmp/x/.claude ~/.claude` printed the real settings file and was never refused
+        home = os.path.expanduser("~")
+        for cmd in ("diff -r /tmp/x/.claude ~/.claude", "diff -r ~/.claude /tmp/x/.claude", "diff -rq ~/.claude/ /tmp/x", "diff -r /tmp/x $HOME/.claude",
+                    "diff -r /tmp/x \"$HOME/.claude\"", "diff -r /tmp/x %s/.claude" % home, "diff -r /tmp/x %s/.claude/." % home, "colordiff -r /tmp/x ~/.claude",
+                    "cmp /tmp/x ~/.claude", "sdiff /tmp/x ~/.claude", "echo go; diff -r /tmp/x ~/.claude | head", "/usr/bin/diff -r /tmp/x ~/.claude"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.blocked("diff -r /tmp/x/.claude ~/.claude", "B")
+        # a folder below it, or two throwaway folders, or a listing of the folder, is not a compare with the real one
+        for cmd in ("diff -r /tmp/x ~/.claude/scripts", "diff -r /tmp/x/.claude /tmp/y/.claude", "ls ~/.claude", "diff /tmp/a /tmp/b"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+
+    def test_a_word_that_is_or_could_be_a_folder_beside_the_throwaway_file_gets_no_allowance(self):
+        # second blind review round: `diff FILE DIR` reads DIR/<name of FILE>, however DIR is spelled
+        p = self.path
+        home = os.path.expanduser("~")
+        for folder in ("~/.claude/.", "~/.claude/../.claude", "$HOME/.claude//", home + "/.claude/./", ".claude", "./.claude", "/tmp", self.tmp.name, os.path.dirname(self.path),
+                       ".", "..", "~", "$HOME", "$D", "${D}", "$HOME/$X"):
+            self.assertEqual(sg.sensitive_in("diff %s %s" % (p, folder)), ".claude/settings.json", folder)
+        self.assertIsNone(sg.sensitive_in("cat %s | grep sound | head -3" % p))
+        # an option that carries its folder in the same word (--opt=value) is judged by its value
+        for opt in ("--file=~/.claude", "--file=$HOME/.claude/", "--include=$D", "--file=/tmp", "--x=."):
+            self.assertEqual(sg.sensitive_in("grep %s sound %s" % (opt, p)), ".claude/settings.json", opt)
+        self.assertIsNone(sg.sensitive_in("grep --color=never sound %s" % p))
+
+    def test_a_recursive_compare_that_starts_above_the_real_claude_folder_is_refused(self):
+        # a folder above ~/.claude, walked into by a recursive compare, reaches the real settings file; without the recursive flag it does not
+        home = os.path.expanduser("~")
+        for top in ("~", "$HOME", "~/", home, home + "/", os.path.dirname(home), "/"):
+            for flag in ("-r", "-rq", "-ru", "-R", "-Nr", "--recursive"):
+                self.assertEqual(sg.sensitive_in("diff %s /tmp/x %s" % (flag, top)), ".claude/settings.json", (top, flag))
+                self.assertEqual(sg.sensitive_in("diff %s %s /tmp/x" % (flag, top)), ".claude/settings.json", (top, flag))
+            self.assertIsNone(sg.sensitive_in("diff /tmp/x %s" % top), top)
+        self.assertIsNone(sg.sensitive_in("diff -r /tmp/x /tmp/y"))
+        self.assertIsNone(sg.sensitive_in("diff -r /tmp/x ~/repos"))
+
+    def test_a_recursive_compare_fails_closed_when_its_folder_cannot_be_placed(self):
+        # third automated review: abbreviated long options, variables, a folder moved into by cd, and the payload's own working folder
+        home = os.path.expanduser("~")
+        for flag in ("--r", "--re", "--rec", "--recurs", "--recursive"):
+            self.assertEqual(sg.sensitive_in("diff %s /tmp/x ~" % flag), ".claude/settings.json", flag)
+        self.assertIsNone(sg.sensitive_in("diff --report-identical-files /tmp/x ~"))  # not an abbreviation of --recursive
+        for cmd in ("diff -r /tmp/x $D", "diff -r /tmp/x ${D}/y", "diff -r /tmp/x ~someone", "diff -r /tmp/x `pwd`", "cd ~ && diff -r . /tmp/x", "cd ~; diff -r /tmp/x ."):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # fourth review round: the same fail-closed rule holds for a compare that is not recursive, because `diff FILE DIR` reads DIR/<name of FILE>
+        for cmd in ("diff /tmp/x $D", "diff /tmp/x `pwd`", "diff /tmp/x $(pwd)", "cd /tmp && diff /tmp/x y", "cd; diff /tmp/x .", "cd\ndiff /tmp/x .", "(cd ~) ; diff /tmp/x y",
+                    "pushd ~ >/dev/null; diff /tmp/x .", "popd; diff /tmp/x y", "cd ~ && diff /tmp/x .claude",
+                    "diff --from-file=~/.claude /tmp/x", "diff --to-file=$HOME/.claude /tmp/x", "diff --from-file=$D /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x /tmp/y"))  # absolute words after a cd are placed as they are
+        self.assertIsNone(sg.sensitive_in("diff --from-file=/tmp/x /tmp/y"))
+        # a variable folder followed by a plain last name names a file, not a folder (a real loop compares $S/f-main.txt with $S/f-br.txt); a bare variable, a trailing slash, .. and .claude do not
+        self.assertIsNone(sg.sensitive_in("diff $S/f-main.txt $S/f-br.txt"))
+        self.assertIsNone(sg.sensitive_in('diff "$S/f-main.txt" $S/sub/f-br.txt'))
+        for cmd in ("diff /tmp/x $S/", "diff /tmp/x $S/..", "diff /tmp/x $S/.claude", "diff /tmp/x ${S}", "diff /tmp/x $S/$T", "diff /tmp/x $S/*",
+                    # fifth round: quotes or escapes inside a name can join into `.claude` or `..`
+                    'diff /tmp/x $S/.cl"aude"', "diff /tmp/x $S/.cl'aude'", "diff /tmp/x $S/.cl\\aude", 'diff /tmp/x $S/"."".', "diff /tmp/x $S/.\\.", 'diff /tmp/x "$S/f-main.txt', 'diff /tmp/x $S/f-main.txt"'):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertIsNone(sg.sensitive_in("echo cd is a word && diff /tmp/x /tmp/y"))  # `cd` as an argument, not a command, is not a directory change here either way
+
+        def run(cmd, cwd):
+            return sg.evaluate({"tool_name": "Bash", "cwd": cwd, "tool_input": {"command": cmd}})
+        self.assertIsNotNone(run("diff -r . /tmp/x", home))  # the payload's folder is the home: the dot is a folder above ~/.claude
+        self.assertIsNotNone(run("diff -r .claude /tmp/x", home))
+        self.assertIsNone(run("diff -r . /tmp/x", "/tmp"))
+
+    def test_the_allowance_is_never_given_beside_a_disguised_compare_or_folder_change(self):
+        # blind review of 17 Dec 2026: these shapes get past the compare check (main lets them through too: a separate, filed issue), so the one thing this change must hold is
+        # that the throwaway-file allowance is not given when any of them is in the same command, in either order
+        folder = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = self._settings_under(os.path.join(folder, "th"))
+        self.assertIsNone(sg.sensitive_in("cat " + path))
+        shapes = ("diff -r /tmp/x ~/.cl'aude'", 'diff -r /tmp/x ~/".claude"', "diff -r /tmp/x ~/.cl\\aude", "\\diff -r /tmp/x ~/.claude", "d''iff -r /tmp/x ~/.claude",
+                  "git diff --no-index /tmp/x ~/.claude", 'bash -c "cd ~; diff -r . /tmp/x"', "env -C ~ diff -r . /tmp/x", "\\cd ~; diff -r . /tmp/x",
+                  "ln -s ~ /tmp/h; diff -r /tmp/x /tmp/h", "ln -s ~ /tmp/h; cat /tmp/h/.claude/settings.json")
+        for shape in shapes:
+            self.assertEqual(sg.sensitive_in("cat %s; %s" % (path, shape)), ".claude/settings.json", shape)
+            self.assertEqual(sg.sensitive_in("%s && cat %s" % (shape, path)), ".claude/settings.json", shape)
+
+    def test_a_part_of_a_longer_line_never_gets_the_allowance_on_its_own(self):
+        # sixth round (hub review of c3fc5daa): the allowance is judged on the WHOLE line; a second look at one part of it (a read after a mv, an rm or an ln that swapped the
+        # path) must not hand it back. Asked through the full hook, with the real home as the target of the swap.
+        folder = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        home = os.path.join(folder, "th")
+        path = self._settings_under(home)
+        claude = os.path.join(home, ".claude")
+        read = "cat " + path
+        before = (
+            "mv %s %s/old; ln -s ~/.claude %s; " % (claude, home, claude),
+            "rm -r %s && ln -s ~/.claude %s && " % (claude, claude),
+            "cp -r ~/.claude %s2; " % claude,
+            "ln -sfn ~/.claude %s; " % claude,
+            "ln -s ~/.claude %s && " % claude,
+            "install -d %s/z; " % home,
+            "mkdir -p %s/q && " % home,
+            "cd %s && " % home,
+            "cd %s; " % home,
+            "pushd %s; " % home,
+            "echo x > %s/other; " % claude,
+            "ln -s ~ %s/h2; " % folder,
+            "\\cd ~; ",
+        )
+        for pre in before:
+            self.blocked(pre + read, "B")
+        self.blocked(read + "; rm -rf %s/zz" % home, "B")
+        self.blocked(read + "; echo x >> %s/f" % home, "B")
+        self.blocked(read + "; python3 -c pass", "B")
+        # the plain read, and a read piped into a read-only tool, keep the allowance
+        self.allowed(read)
+        self.allowed(read + " | head -3")
+
+    def test_tail_that_follows_the_file_by_name_gets_no_allowance(self):
+        # hub call on the last probe cases of 17 Dec 2026: tail -F, --follow=name and --retry open the file again by NAME, so a link swapped in after the guard's check would
+        # lead them to the real file. tail -f and --follow=descriptor keep the descriptor they opened and stay allowed.
+        folder = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = self._settings_under(os.path.join(folder, "th"))
+        for opts in ("-F", "-n 3 -F", "-nF3", "-Fn3", "-s1 -F", "--follow=name", "--follow=n", "--fol=name", "--foll=n", "--f=name", "--retry", "--ret", "--r",
+                     "--follow=name --retry", "-f --retry"):
+            self.blocked("tail %s %s" % (opts, path), "B")
+            self.blocked("tail %s %s | head -3" % (opts, path), "B")
+        for opts in ("-f", "-n 3", "-n3 -f", "--follow", "--follow=descriptor", "--follow=d", "--fol=desc", "-s1 -f"):
+            self.allowed("tail %s %s" % (opts, path))
+        self.allowed("head -3 %s | tail -2" % path)
+
+    def test_a_throwaway_home_whose_claude_folder_is_a_link_into_the_real_one_is_refused_even_under_tmp(self):
+        # the real path must land outside the real ~/.claude, also where the home itself sits under the root (a made-up home in a test, a home under /tmp)
+        fake = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, fake, True)
+        self._settings_under(fake)
+        other = os.path.join(fake, "..", os.path.basename(fake) + "-th")
+        other = os.path.normpath(other)
+        os.makedirs(other)
+        self.addCleanup(shutil.rmtree, other, True)
+        os.symlink(os.path.join(fake, ".claude"), os.path.join(other, ".claude"))
+        with mock.patch.dict(os.environ, {"HOME": fake}):
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % other), ".claude/settings.json")
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % fake), ".claude/settings.json")
+
+    def _fake_home(self):
+        # a made-up home outside /tmp, so the ~/.claude-tmp and ~/.claude/state/lanes branches are the ones asked (under /tmp the /tmp branch answers first)
+        holder = tempfile.TemporaryDirectory(dir="/var/tmp")
+        self.addCleanup(holder.cleanup)
+        fake = os.path.join(holder.name, "fakehome")
+        os.makedirs(fake)
+        return fake
+
+    def _settings_under(self, folder):
+        os.makedirs(os.path.join(folder, ".claude"))
+        path = os.path.join(folder, ".claude", "settings.json")
+        with open(path, "w") as f:
+            f.write("{}\n")
+        return path
+
+    def test_a_throwaway_home_under_the_claude_tmp_folder_may_be_read_back(self):
+        fake = self._fake_home()
+        path = self._settings_under(os.path.join(fake, ".claude-tmp", "s", "1", "scratchpad", "th"))
+        with mock.patch.dict(os.environ, {"HOME": fake}):
+            self.assertIsNone(sg.sensitive_in("cat " + path))
+            self.assertIsNone(sg.sensitive_in("cat ~/.claude-tmp/s/1/scratchpad/th/.claude/settings.json"))
+            self.assertIsNone(sg.sensitive_in("grep -c sound $HOME/.claude-tmp/s/1/scratchpad/th/.claude/settings.json"))
+            # the real home's own file and the ~/.claude-tmp folder's own .claude (no throwaway home in front of it) stay refused
+            self._settings_under(fake)
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % fake), ".claude/settings.json")
+            self._settings_under(os.path.join(fake, ".claude-tmp"))
+            self.assertEqual(sg.sensitive_in("cat %s/.claude-tmp/.claude/settings.json" % fake), ".claude/settings.json")
+            # a link out of the claude-tmp folder to the real file stays refused
+            link_home = os.path.join(fake, ".claude-tmp", "s", "2")
+            os.makedirs(os.path.join(link_home, ".claude"))
+            os.symlink(os.path.join(fake, ".claude", "settings.json"), os.path.join(link_home, ".claude", "settings.json"))
+            self.assertEqual(sg.sensitive_in("cat %s/.claude/settings.json" % link_home), ".claude/settings.json")
+
+    def test_a_folder_under_the_real_claude_state_lanes_is_not_a_throwaway_home(self):
+        # blind review: nothing needs it, and it is a folder under the real ~/.claude
+        fake = self._fake_home()
+        for sub in ("2026-12-14-some-lane/th", "2026-12-14-some-lane/x/y", "2026-12-14-some-lane"):
+            path = self._settings_under(os.path.join(fake, ".claude", "state", "lanes", sub))
+            with mock.patch.dict(os.environ, {"HOME": fake}):
+                self.assertEqual(sg.sensitive_in("cat " + path), ".claude/settings.json", sub)
+                self.assertEqual(sg.sensitive_in("cat ~/.claude/state/lanes/%s/.claude/settings.json" % sub), ".claude/settings.json", sub)
+                self.assertFalse(sg._throwaway_settings(path), sub)
 
 
 if __name__ == "__main__":

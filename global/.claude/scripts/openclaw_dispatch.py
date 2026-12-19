@@ -77,6 +77,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -88,6 +89,10 @@ HOME = Path(os.path.expanduser("~"))
 STATE = HOME / ".claude/state"
 REPOS = HOME / "repos"
 LANE_SH = HOME / ".claude/scripts/lane.sh"
+CONSOLE_PROBE = HOME / ".claude/scripts/console_probe.py"
+CONSOLE_ROUTE_ENV = "AFA_CONSOLE_ROUTE"  # "off" or "0" never routes to the Console; anything else lets the probe decide
+CONSOLE_PROBE_TTL = 300  # reuse one probe answer across a burst of starts (5 minutes)
+_CONSOLE_CACHE = {"at": 0.0, "ok": False}
 def idle_cmd(argv):
     """Start a command at idle priority (nice 19, idle I/O class). model_quality_report.py reads gigabytes of transcripts;
     at normal priority it competed with the heartbeat (30 Nov 2026: 11-minute stall). A missing tool is left off."""
@@ -225,6 +230,8 @@ HIGH_TIER = ("opus", "fable")  # the models a mail lane never runs on (lane.sh r
 ABSORB_HEAD_RE = re.compile(r"^#\s*absorb lane:", re.I | re.M)
 MAIL_PROMPT_RE = re.compile(r"\b(?:draft|redraft|answer|reply|respond|proof-?\s?read|polish)[a-z]*\b[^.?!\n]{0,60}\be-?mails?\b"
                             r"|\be-?mails?\b[^.?!\n]{0,30}\b(?:draft|reply|replies|thread)\b", re.I)
+# lane.sh's own connector test: a prompt naming these stays on the subscription so connectors can load.
+CONSOLE_CONNECTOR_RE = re.compile(r"\b(gmail|calendar|drive)\b|get_thread|create_draft|list_drafts", re.I)
 DOCKER_RE = re.compile(r"docker|compose|container|wsl\.exe|powershell", re.I)
 # 3D fitting, photo matching and site-model work is judgment, never execution (his rule, 19 Oct; lane.sh refuses Sonnet and Haiku on it).
 # A superset of lane.sh's own test ('data/sites/|site-model' in the prompt file), so the dispatcher moves a lane up before lane.sh refuses.
@@ -771,26 +778,50 @@ class LaneHost:
         r = self._run(["tmux", "capture-pane", "-p", "-S", "-60", "-t", "lanes:" + name], 15)
         return r.stdout if r is not None and r.returncode == 0 else None
 
+    def console_ready(self):
+        """True when Console routing is enabled and console_probe.py exits 0 (cached for CONSOLE_PROBE_TTL)."""
+        if os.environ.get(CONSOLE_ROUTE_ENV, "").lower() in ("off", "0"):
+            return False
+        now = time.time()
+        if _CONSOLE_CACHE["at"] > 0 and 0 <= now - _CONSOLE_CACHE["at"] < CONSOLE_PROBE_TTL:
+            return _CONSOLE_CACHE["ok"]
+        r = self._run(["python3", "-I", str(CONSOLE_PROBE)], 45)
+        ok = bool(r is not None and r.returncode == 0)
+        _CONSOLE_CACHE["at"] = now
+        _CONSOLE_CACHE["ok"] = ok
+        return ok
+
     def start_lane(self, name, dirpath, engine, model, prompt_path, ask=None):
         argv = [str(LANE_SH)] + (["--engine", engine] if engine != "claude" else [])
+        connectors_on = bool(getattr(self, "force_connectors_on", False))
         if getattr(self, "force_connectors_off", False):
             argv.append("--no-connectors")
-        elif getattr(self, "force_connectors_on", False):
+        elif connectors_on:
             argv.append("--connectors")  # an email ask: lane.sh would also see "Gmail" in the prompt, but never leave it to a word match
-        if engine == "claude" and model in SITE_MODELS and SITE_RE.search(_read_text(prompt_path)):
-            argv += ["--effort", "high"]  # site-model work always runs at effort high, whatever lane.sh's default is
         if engine == "claude":
+            text = _read_text(prompt_path)
+            if model in SITE_MODELS and SITE_RE.search(text):
+                argv += ["--effort", "high"]  # site-model work always runs at effort high, whatever lane.sh's default is
             # lane.sh sends his own-repo code lanes to agy unless a reason is given; the router already chose Claude (agy out of usage, or
             # Docker / wsl.exe work agy cannot do), so say why. lane.sh logs it only when it mattered (an own repo); a client repo ignores it.
-            needs_docker = bool(DOCKER_RE.search(_read_text(prompt_path))) or any((Path(dirpath) / f).exists() for f in COMPOSE_FILES)
+            needs_docker = bool(DOCKER_RE.search(text)) or any((Path(dirpath) / f).exists() for f in COMPOSE_FILES)
             argv += ["--claude-because", "needs Docker or wsl.exe" if needs_docker
                      else "agy out of usage or a task only Claude can do (dispatcher routing)"]
-        if engine == "claude" and model in HIGH_TIER:
-            # lane.sh refuses opus and fable without a reason that it writes to the index (so a recycle and lane_watch can read it; 22 Oct).
-            # Site-model work and mail need none (a mail lane is held to sonnet), so the reason is only for the judgment work the router chose.
-            text = _read_text(prompt_path)
-            if not SITE_RE.search(text) and not mail_lane(name, text, bool(getattr(self, "force_connectors_on", False))):
-                argv += ["--allow-high-tier", "client-repo judgment (dispatcher routing)"]
+            if model in HIGH_TIER:
+                # lane.sh refuses opus and fable without a reason that it writes to the index (so a recycle and lane_watch can read it; 22 Oct).
+                # Site-model work and mail need none (a mail lane is held to sonnet), so the reason is only for the judgment work the router chose.
+                if not SITE_RE.search(text) and not mail_lane(name, text, connectors_on):
+                    argv += ["--allow-high-tier", "client-repo judgment (dispatcher routing)"]
+            # Headless, no-connector Claude lanes run on the Console key when the probe succeeds; check console_ready() last so mail lanes skip probing.
+            console_route = (
+                not connectors_on
+                and not str(name or "").endswith("-mail")
+                and not mail_lane(name, text, False)
+                and not CONSOLE_CONNECTOR_RE.search(text)
+                and self.console_ready()
+            )
+            if console_route:
+                argv += ["--console", "--headless"]
         argv += (["--ask", ask] if ask else []) + [name, str(dirpath), model, str(prompt_path)]
         # AFA_LANE_UNATTENDED: nobody is at this lane's window, so its Blast Radius guard must never wait for an answer (see lane.sh)
         r = self._run(argv, 180, cwd=str(dirpath), env=dict(os.environ, AFA_LANE_UNATTENDED="1"))
@@ -1288,23 +1319,35 @@ def prompt_site_tier(prompt_path, engine, model, name="", mail=False):
     return engine, mail_tier(name, text, engine, model, mail), moved
 
 
-def is_main_checkout(path):
-    """True when path is inside a git repo's main checkout (its git directory is its common directory). A linked worktree, a folder that is not in
-    a repo, and a machine without git all answer False. lane.sh refuses an agy start in a main checkout (agy_worktree_ok) by the same test."""
-    def git(*a):
-        r = subprocess.run(["git", "-C", str(path)] + list(a), capture_output=True, text=True, timeout=10)
-        return r.stdout.strip() if r.returncode == 0 else None
-    try:
-        gd, cd = git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir")
-    except (OSError, subprocess.SubprocessError):
+LOCAL_MODEL = "ollama/qwen3.5:9b"
+MECHANICAL_MAX_CHARS = 280
+MECHANICAL_RE = re.compile(r"\b(rename|typo|spelling|bump|replace\b.+\bwith|change\b.+\bto\b|swap\b.+\bfor|reword|fix (the )?(link|url|path|import)|add (a )?(line|comment)|remove (the )?(line|comment|trailing)|whitespace|sync (the )?docs?|update (the )?(version|date|year|count))\b", re.I)
+COMPLEX_RE = re.compile(r"\b(design|architect|refactor|investigate|debug|diagnose|implement|build|feature|migrat\w+|why|figure out|research|security|test fail\w*)\b", re.I)
+LOCAL_URL = os.environ.get("LOCAL_LANE_URL", "http://127.0.0.1:11434")
+
+
+def local_ready():
+    """True when a local Ollama answers AND the default model is pulled.
+    Env AFA_LOCAL_ENGINE=off returns False at once (no network)."""
+    if os.environ.get("AFA_LOCAL_ENGINE", "").lower() == "off":
         return False
-    return bool(gd) and bool(cd) and gd.rstrip("/") == cd.rstrip("/")
+    try:
+        with urllib.request.urlopen(LOCAL_URL + "/api/tags", timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = data.get("models", [])
+        target = LOCAL_MODEL.split("/", 1)[1]  # "qwen3.5:9b"
+        return any(m.get("name") == target for m in models)
+    except Exception:
+        return False
 
 
 def choose_engine(path, client, task, workspace=False, mail=False):
     """-> (engine, model, why). Site-model work: Claude Opus (effort high). Client or foreign: Claude, Opus only for client judgment
     (invoice, quote, contract), never for email. Own: agy first (resolve_engine walks on to Codex, Copilot, OpenCode and then Claude Sonnet as each
-    is out of usage), or Claude Sonnet at once when the work needs Docker or wsl.exe. Email is always Claude (Gmail is a Claude connector) and always Sonnet."""
+    is out of usage), or Claude Sonnet at once when the work needs Docker or wsl.exe. Email is always Claude (Gmail is a Claude connector) and always Sonnet.
+    Own repo, small mechanical edit (rename, typo, bump, replace, reword, fix link/url/path/import, add/remove line/comment, whitespace, sync docs, update version/date/year/count)
+    under 280 chars with no complex words (design, refactor, investigate, debug, implement, build, feature, migrate, research, security, test fail)
+    and local Ollama ready: local Ollama (no quota)."""
     if SITE_RE.search(task or ""):
         return "claude", SITE_MODEL, "site-model work: Claude Opus, effort high"
     if client:
@@ -1319,8 +1362,8 @@ def choose_engine(path, client, task, workspace=False, mail=False):
         return "claude", "sonnet", "email: Claude with Gmail on"
     if DOCKER_RE.search(task) or any((Path(path) / f).exists() for f in COMPOSE_FILES):
         return "claude", "sonnet", "own repo, needs Docker or wsl.exe"
-    if is_main_checkout(path):  # agy runs no commands, so it cannot make a worktree, and lane.sh refuses it in a main checkout (peer-inbox Job 274)
-        return "codex", "sonnet", "own repo, main checkout: agy cannot make a worktree"
+    if MECHANICAL_RE.search(task or "") and len(task or "") <= MECHANICAL_MAX_CHARS and not COMPLEX_RE.search(task or "") and local_ready():
+        return "local", LOCAL_MODEL, "own repo, small mechanical edit: local Ollama (no quota)"
     return "agy", "sonnet", "own repo"  # the model name only has to be a Claude one: lane.sh then maps it to each engine's own default
 
 

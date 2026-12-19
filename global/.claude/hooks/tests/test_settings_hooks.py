@@ -45,6 +45,18 @@ class SettingsHookTests(unittest.TestCase):
                     missing.append(hook.get("command", ""))
         self.assertEqual(missing, [], "Stop hooks with no time limit of 30 seconds or less")
 
+    def test_the_hooks_that_start_on_every_prompt_and_tool_call_have_a_time_limit(self):
+        # context-warn.py and output-scrubber.py start after every tool call in every session and usually print nothing. Each takes
+        # well under a tenth of a second, but with no limit of its own a hung one would hold every call for Claude Code's default.
+        missing = []
+        for event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure"):
+            for group in json.loads(SETTINGS.read_text())["hooks"].get(event, []):
+                for hook in group.get("hooks", []):
+                    limit = hook.get("timeout")
+                    if not (isinstance(limit, int) and 1 <= limit <= 30):
+                        missing.append("%s: %s" % (event, hook.get("command", "")))
+        self.assertEqual(missing, [], "hooks that run on every prompt or tool call with no time limit of 30 seconds or less")
+
     def test_context_warn_runs_on_prompt_and_after_tools(self):
         want = "python3 ~/.claude/hooks/context-warn.py"
         self.assertIn(want, [c for _, c in commands("UserPromptSubmit")])
@@ -99,6 +111,16 @@ class SettingsHookTests(unittest.TestCase):
             commands("PreToolUse"),
         )
         self.assertTrue((HOOKS_DIR / "report-time-guard.py").exists())
+
+    def test_draft_time_guard_runs_before_a_gmail_draft_is_saved(self):
+        # issue 13: refuses a "<machine> hub, <time> Eastern" sign-off whose time is not the clock's; the file must be in
+        # this repo and installed (cp, file first) before this entry goes into the live settings
+        self.assertIn(
+            ("mcp__claude_ai_Gmail__create_draft|mcp__claude_ai_Gmail__update_draft",
+             "python3 -I ~/.claude/hooks/draft-time-guard.py"),
+            commands("PreToolUse"),
+        )
+        self.assertTrue((HOOKS_DIR / "draft-time-guard.py").exists())
 
     def test_the_four_scripts_are_in_this_repo(self):
         # Other hooks in the file (the private inbox watcher, for one) stay out of this

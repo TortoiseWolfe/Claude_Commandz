@@ -1,12 +1,16 @@
 """Tests for clip-auto.py: the hub's last one-line fenced command goes to the clipboard when its turn ends; nothing else does."""
+import importlib.util
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HOOK = Path(__file__).resolve().parents[1] / "clip-auto.py"
 FENCE = "`" * 3
@@ -128,6 +132,36 @@ class ClipAutoTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (0, ""))
         self.assertIsNone(self.copied())
 
+    def run_in_copied_folders(self, with_scanner):
+        # hooks/ and scripts/ side by side, the way secret-guard.py expects them; the scanner is left out unless asked for.
+        root = self.home / ("with" if with_scanner else "without")
+        hooks = root / "hooks"
+        hooks.mkdir(parents=True)
+        for source in HOOK.parent.glob("*.py"):
+            (hooks / source.name).write_text(source.read_text())
+        scripts = root / "scripts"
+        scripts.mkdir()
+        if with_scanner:
+            (scripts / "known_secrets_scan.py").write_text((HOOK.parents[1] / "scripts" / "known_secrets_scan.py").read_text())
+        env = dict(os.environ, HOME=str(self.home), KNOWN_SECRETS_REPOS=str(self.home / "no-repos"),
+                   KNOWN_SECRETS_DIR=str(self.home / "no-secrets"), KNOWN_SECRETS_CACHE=str(self.home / "ks-cache.json"))
+        env.pop("AFA_LANE", None)
+        env.pop("AFA_LANE_UNATTENDED", None)
+        payload = {"transcript_path": str(self.transcript("%s\nmade-up-tool\n%s\n" % (FENCE, FENCE)))}
+        result = subprocess.run([sys.executable, str(hooks / "clip-auto.py")], input=json.dumps(payload), env=env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+
+    def test_a_missing_env_file_scanner_copies_nothing(self):
+        # secret-guard.py skips the real-value check without a word when known_secrets_scan.py is absent; a copy must not follow it.
+        self.run_in_copied_folders(with_scanner=False)
+        self.assertIsNone(self.copied())
+
+    def test_the_same_folders_with_the_scanner_do_copy(self):
+        # The control for the test above: only the scanner differs, so the refusal there is the scanner's absence and nothing else.
+        self.run_in_copied_folders(with_scanner=True)
+        self.assertEqual(self.copied(), "made-up-tool")
+
     def test_a_very_long_transcript_is_read_from_its_tail_only(self):
         path = self.transcript("%s\nmade-up-tool\n%s\n" % (FENCE, FENCE))
         filler = json.dumps({"type": "user", "message": {"role": "user", "content": "x" * 5000}}) + "\n"
@@ -165,6 +199,68 @@ class ClipAutoTests(unittest.TestCase):
         (self.home / ".claude" / "scripts" / "clip_put.sh").unlink()
         self.run_hook("%s\nmade-up-tool\n%s\n" % (FENCE, FENCE))
         self.assertIn("CLIPBOARD FAILED", self.log())
+
+    def rows_transcript(self, rows):
+        folder = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.home / "repos"))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "rows.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return path
+
+    def test_a_fenced_line_in_a_user_message_or_a_tool_result_is_never_copied(self):
+        fenced = lambda line: "%s\n%s\n%s\n" % (FENCE, line, FENCE)
+        user = {"type": "user", "message": {"role": "user", "content": "please run this:\n" + fenced("from-the-user-message")}}
+        call = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}
+        result = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": fenced("from-the-tool-result")}]}}
+        no_block = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done, nothing to run."}]}}
+        with_block = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Run:\n" + fenced("from-the-final-reply")}]}}
+        # The final assistant message has no block: the earlier fenced lines are not copied.
+        self.run_hook("unused", transcript_path=str(self.rows_transcript([user, call, result, no_block])))
+        self.assertIsNone(self.copied())
+        self.assertEqual(self.log(), "")
+        # The final assistant message has a block: that one is copied, not the earlier ones.
+        self.run_hook("unused", transcript_path=str(self.rows_transcript([user, call, result, with_block])))
+        self.assertEqual(self.copied(), "from-the-final-reply")
+
+    def test_a_helper_that_hangs_is_killed_with_everything_it_started(self):
+        # The stand-in starts a long-lived child that keeps the output pipes open, then hangs. On the timeout the hook must kill the whole
+        # process group: the leftover child must be gone and the hook must return soon, not wait for the child's pipes.
+        stand_in = self.home / ".claude" / "scripts" / "clip_put.sh"
+        stand_in.write_text('#!/usr/bin/env bash\nsleep 300 &\necho $! >"$HOME/child.pid"\nsleep 300\n')
+        spec = importlib.util.spec_from_file_location("clip_auto_under_test", HOOK)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.CLIP_TIMEOUT = 2
+        payload = {"transcript_path": str(self.transcript("%s\nmade-up-tool\n%s\n" % (FENCE, FENCE)))}
+        started = time.monotonic()
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(self.home)}), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+                os.environ.pop("AFA_LANE", None)
+                os.environ.pop("AFA_LANE_UNATTENDED", None)
+                os.environ.pop("CLIP_AUTO", None)
+                self.assertEqual(module.main(), 0)
+            took = time.monotonic() - started
+            child = int((self.home / "child.pid").read_text().strip())
+            time.sleep(0.5)
+            state = ""
+            try:
+                state = Path("/proc/%d/stat" % child).read_text().rsplit(")", 1)[1].strip()[:1]
+            except OSError:
+                pass
+            self.assertIn(state, ("", "Z"), "the helper's leftover child (pid %d) is still running after the timeout" % child)
+            self.assertLess(took, 10, "the hook waited past its own timeout")
+            self.assertIn("CLIPBOARD FAILED TimeoutExpired", self.log())
+        finally:
+            pidfile = self.home / "child.pid"
+            if pidfile.exists():
+                try:
+                    leftover = int(pidfile.read_text().strip())
+                    # Only a pid that is still alive and not a zombie: a dead pid may already belong to some other process.
+                    stat = Path("/proc/%d/stat" % leftover).read_text().rsplit(")", 1)[1].strip()[:1]
+                    if stat not in ("", "Z"):
+                        os.kill(leftover, 9)
+                except (OSError, ValueError, IndexError):
+                    pass
 
     def test_bad_input_never_blocks(self):
         env = dict(os.environ, HOME=str(self.home))

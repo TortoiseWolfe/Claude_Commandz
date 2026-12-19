@@ -182,6 +182,32 @@ if [ -n "${LANE_SECRET_ENV:-}" ]; then
   done
 fi
 
+# 3b. What a push made for the lane (step 4b) will trust, recorded NOW, before the lane's command runs. The lane runs as this same user (an opencode
+# lane has no write scope), so anything on disk it can write it could change during its run; only what was true before it started is trusted.
+# An empty value means "could not read it", and step 4b then refuses.
+pin_trusted="${LANE_TRUSTED_PREPUSH:-$HOME/repos/hub/git-hooks/pre-push}"
+pin_ks="${LANE_KNOWN_SECRETS_SCAN:-$HOME/.claude/scripts/known_secrets_scan.py}"
+pin_hook_sha=""; pin_ks_sha=""; pin_remote=""
+if [ -n "$hand" ] && [ -d "$checkout" ]; then
+  [ -f "$pin_trusted" ] && [ ! -L "$pin_trusted" ] && pin_hook_sha="$(sha256sum 2>/dev/null <"$pin_trusted" | cut -d' ' -f1)"
+  [ -f "$pin_ks" ] && [ ! -L "$pin_ks" ] && pin_ks_sha="$(sha256sum 2>/dev/null <"$pin_ks" | cut -d' ' -f1)"
+  pin_remote="$(git -C "$checkout" config --get remote.origin.url 2>/dev/null || true)"
+fi
+# The other files the push reads outside the checkout: the known-secrets ignore list, the user-level and system git config and the ssh config (a changed
+# one could add a credential helper or an ssh command that runs outside the sandbox, or silence the scanner; files they include are not followed). One line each: the path, and its hash, or absent / link.
+pin_deps_sig() {
+  local f
+  for f in "${KNOWN_SECRETS_IGNORE:-$HOME/.config/known-secrets/ignore.txt}" "$HOME/.gitconfig" "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" /etc/gitconfig \
+           "$HOME/.ssh/config" /etc/ssh/ssh_config; do
+    # A link is recorded by where it points AND by the hash of what it points at (the hash follows the link); a file that exists but cannot be
+    # hashed records "unreadable", which the comparison treats like any other change from "readable".
+    if [ -L "$f" ]; then printf '%s link:%s %s\n' "$f" "$(readlink -- "$f")" "$(sha256sum 2>/dev/null <"$f" | cut -d' ' -f1)"
+    elif [ -f "$f" ]; then printf '%s %s\n' "$f" "$(sha256sum 2>/dev/null <"$f" | cut -d' ' -f1)"
+    else printf '%s absent\n' "$f"; fi
+  done
+}
+pin_deps="$(pin_deps_sig)"
+
 # 4. Run the command with the settings files hidden.
 started="$(mktemp)"; touch -d '1 second ago' "$started"
 trap 'rm -f "$scan_err" "$scan_out" "$listfile" "$started"' EXIT
@@ -194,6 +220,99 @@ else
 fi
 rc=$?
 # A failure to set up shows as exit 97 or 98 from the inner step; the command's own exit code passes through.
+
+# 4b. A push the lane asked for (issue 395). Inside the namespace the settings files read empty, so the pre-push hook's known-secrets check
+# (known_secrets_scan.py --strict) has no values to compare against and refuses with "nothing to check against": the check cannot run there, and a
+# check that cannot run must never count as clean. So the lane does not push. It creates an empty file named push-request in its hand-off folder and
+# finishes; HERE, outside the namespace, the same pre-push check runs with the real values visible. Nothing is skipped or loosened, and nothing the
+# lane could write is trusted, because the checkout's .git (config, hooks) is writable by the lane and this step runs outside its sandbox:
+#   - only the existence of a plain file is read (never its text); the branch pushed is the checkout's own current branch;
+#   - main, master and a detached HEAD are refused;
+#   - the repo-local git config (local and worktree scope) may hold only the plain keys a clone has (core.*, remote.origin.url/fetch, branch.*, user.*);
+#     any other key (core.fsmonitor, core.sshCommand, credential.helper, url.*.insteadOf, include.path, alias.*, ...) refuses the push; a config
+#     that cannot be listed refuses it too;
+#   - the push goes to the remote address read BEFORE the lane started (step 3b), handed to git directly and to gh as -R, and it must be a GitHub
+#     address (LANE_PUSH_REMOTE_RE overrides the pattern, for the test): a lane cannot send its branch to another repository;
+#   - the hub's hook, the known-secrets scanner it runs, the ignore list and the user and system git config are hashed before the lane starts and
+#     must hash the same at push time, so a lane that rewrote them (it runs as this user) gets a refusal, not a push through a weakened check.
+#     Not covered: a process the lane leaves running after its command ends could still race the checks (an engine with a write scope, issue 540,
+#     has its own process space that ends with the command; an opencode lane has none);
+#   - the pre-push hook must be a plain file whose sha256 equals the hub's own copy (hub/git-hooks/pre-push, LANE_TRUSTED_PREPUSH overrides the path);
+#     a private copy of that verified file is the ONLY hook the push runs (-c core.hooksPath=<private folder>), so a hook, or a reference-transaction
+#     hook, the lane planted in .git/hooks never runs;
+#   - the push is a plain `git push` with no --no-verify, so a hook that refuses (a real secret, a scanner that cannot run) refuses the push;
+#   - the one-line outcome goes to $hand/push-result and the end of out.log (only when those are plain files, never through a link): PUSHED, or
+#     "PUSH FOR HUB: ..." so the hub can tell "the check could not run" from "a secret was found".
+push_for_lane() {
+  local res="$hand/push-result" branch hook_rel hook hp pr_n push_out push_rc trusted priv bad cfg slug remote_url
+  rm -f -- "$res"
+  say() {
+    ( set -C; printf '%s\n' "$1" >"$res" ) 2>/dev/null || true  # noclobber: never written through a link someone put there after the rm
+    if [ -f "$hand/out.log" ] && [ ! -L "$hand/out.log" ]; then printf '\nlane_hide_secrets: %s\n' "$1" >>"$hand/out.log"; fi
+    echo "lane_hide_secrets: $1" >&2
+  }
+  [ -f "$hand/push-request" ] && [ ! -L "$hand/push-request" ] || { say "PUSH FOR HUB: push-request is not a plain file; nothing pushed"; return; }
+  branch="$(git -C "$checkout" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
+  case "$branch" in
+    "") say "PUSH FOR HUB: $checkout has no branch checked out; nothing pushed"; return ;;
+    main|master) say "PUSH FOR HUB: $checkout is on $branch and a lane never pushes there; nothing pushed"; return ;;
+  esac
+  # The hook, the scanner it runs and the remote were recorded before the lane started (step 3b); a lane that changed any of them during its run is refused.
+  [ -n "$pin_hook_sha" ] && [ -n "$pin_ks_sha" ] || { say "PUSH FOR HUB: could not read the hub's pre-push hook or its known-secrets scanner before the lane started; nothing pushed"; return; }
+  [ -f "$pin_trusted" ] && [ ! -L "$pin_trusted" ] && [ "$(sha256sum 2>/dev/null <"$pin_trusted" | cut -d' ' -f1)" = "$pin_hook_sha" ] || { say "PUSH FOR HUB: the hub's pre-push hook changed or vanished while the lane ran; nothing pushed"; return; }
+  [ -f "$pin_ks" ] && [ ! -L "$pin_ks" ] && [ "$(sha256sum 2>/dev/null <"$pin_ks" | cut -d' ' -f1)" = "$pin_ks_sha" ] || { say "PUSH FOR HUB: the known-secrets scanner changed or vanished while the lane ran; nothing pushed"; return; }
+  [ "$(pin_deps_sig)" = "$pin_deps" ] || { say "PUSH FOR HUB: the known-secrets ignore list or a git config file changed while the lane ran; nothing pushed"; return; }
+  # The repo-local config may hold only the keys a clone has. (--name-only: the values are never read.) A config that cannot be listed is a refusal,
+  # never a pass: a checkout always lists at least its core.repositoryformatversion, with a tab after the scope.
+  cfg="$(git -C "$checkout" config --show-scope --list --name-only 2>/dev/null)" || cfg=""
+  case "$cfg" in *$'\t'*) ;; *) say "PUSH FOR HUB: could not list the repo config of $checkout; nothing pushed"; return ;; esac
+  bad="$(printf '%s\n' "$cfg" | awk -F'\t' '
+    $1 == "local" || $1 == "worktree" {
+      k = tolower($2)
+      if (k ~ /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)$/) next
+      if (k ~ /^extensions\.worktreeconfig$/) next
+      if (k ~ /^remote\.origin\.(url|fetch)$/) next
+      if (k ~ /^branch\..+\.(remote|merge|rebase|vscode-merge-base)$/) next
+      if (k ~ /^user\.(name|email)$/) next
+      if (k ~ /^merge\.graphify\.(name|driver)$/) next
+      print $2
+    }' | head -n 3 | tr '\n' ' ')"
+  [ -z "$bad" ] || { say "PUSH FOR HUB: the repo config in $checkout holds key(s) a push from outside the sandbox does not trust ($bad); nothing pushed"; return; }
+  # The push goes to the address recorded before the lane started, passed to git directly: what the lane may have put in remote.origin.url since
+  # is never used, so a lane cannot send its branch to another repository.
+  remote_url="$pin_remote"
+  [[ "$remote_url" =~ ${LANE_PUSH_REMOTE_RE:-^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)} ]] || { say "PUSH FOR HUB: remote origin of $checkout (as it was when the lane started) is not a GitHub address; nothing pushed"; return; }
+  slug="$(printf '%s' "$remote_url" | sed -E 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git$##; s#/$##')"
+  [[ "$slug" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || slug=""
+  trusted="$pin_trusted"
+  hook_rel="$(git -C "$checkout" rev-parse --git-path hooks/pre-push 2>/dev/null)" || hook_rel=""
+  case "$hook_rel" in /*) hook="$hook_rel" ;; *) hook="$checkout/$hook_rel" ;; esac
+  [ -n "$hook_rel" ] && [ -f "$hook" ] && [ ! -L "$hook" ] || { say "PUSH FOR HUB: $checkout has no plain pre-push hook file; a push with no check is never made here"; return; }
+  [ -f "$trusted" ] && [ ! -L "$trusted" ] || { say "PUSH FOR HUB: the hub's own pre-push hook ($trusted) is missing, so the checkout's hook cannot be verified; nothing pushed"; return; }
+  [ "$(sha256sum <"$hook" | cut -d' ' -f1)" = "$(sha256sum <"$trusted" | cut -d' ' -f1)" ] || { say "PUSH FOR HUB: the pre-push hook in $checkout is not the hub's copy; nothing pushed"; return; }
+  priv="$(mktemp -d)" || { say "PUSH FOR HUB: could not make a private hook folder; nothing pushed"; return; }
+  install -m 700 -- "$trusted" "$priv/pre-push" || { rm -rf -- "$priv"; say "PUSH FOR HUB: could not copy the pre-push hook; nothing pushed"; return; }
+  push_out="$(timeout 900 git -C "$checkout" -c "core.hooksPath=$priv" -c core.fsmonitor=false push "$remote_url" "refs/heads/$branch:refs/heads/$branch" 2>&1)"; push_rc=$?
+  rm -rf -- "$priv"
+  if [ "$push_rc" != 0 ]; then
+    say "PUSH FOR HUB: pushing $branch was refused or failed (exit $push_rc) with the check running outside the sandbox: $(printf '%s' "$push_out" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"
+    return
+  fi
+  # The hook's own verdict lines ("pre-push: known secrets clean ...") are the proof the check ran.
+  if [ -f "$hand/out.log" ] && [ ! -L "$hand/out.log" ]; then printf '%s\n' "$push_out" >>"$hand/out.log"; fi
+  say "PUSHED $branch (the pre-push check ran outside the sandbox, with the real secret values visible)"
+  # The pull request is opened on the repository the push went to (-R), never on whatever the checkout's remotes say now.
+  if [ -n "$slug" ] && command -v gh >/dev/null 2>&1; then
+    pr_n="$(cd "$checkout" && gh pr list -R "$slug" --head "$branch" --state open --json number -q '.[0].number' 2>/dev/null || true)"
+    if [ -z "$pr_n" ]; then
+      pr_n="$(cd "$checkout" && gh pr create -R "$slug" --fill --head "$branch" 2>/dev/null | tail -n 1 || true)"
+      [ -z "$pr_n" ] || say "PUSHED $branch; pull request $pr_n"
+    fi
+  fi
+}
+if [ -n "$hand" ] && { [ -e "$hand/push-request" ] || [ -L "$hand/push-request" ]; }; then
+  push_for_lane
+fi
 
 # 5. Scrub the run's log.
 if [ -f "$hand/out.log" ]; then

@@ -29,7 +29,9 @@ import hub_digest as hd  # noqa: E402
 import lane_board_console as console_load  # noqa: E402
 import lane_board_intake as intake  # noqa: E402
 import lane_board_machines as machines  # noqa: E402
+import lane_board_next as lbn  # noqa: E402
 import lane_brief as lb  # noqa: E402
+from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
 EASTERN = ZoneInfo("America/New_York")
 SCHEMA = 1
@@ -155,12 +157,6 @@ def _line1_word(line):
     return lb.line1_reading(line or "")[0]
 
 
-def _page_word(line):
-    """The first capital word of line 1, the way board.js firstWord reads it. It knows PARKED, which lane_brief's state list does not."""
-    m = re.match(r"\s*([A-Z][A-Z-]*)", line or "")
-    return m.group(1) if m else ""
-
-
 BLOCKED_DAYS = 7   # the page's own limit (board.js BLOCKED_DAYS): an older BLOCKED line 1 is history, not a request
 DEAD_RUN_DAYS = 7  # a headless run that died (exit code, error or a FAILED line 1) is a failure to look at for this long, then history
 
@@ -276,7 +272,7 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
     if state == "working":
         return "failed" if line1_word == "BLOCKED" else "working"
     if state == "stopped":
-        return "idle" if line1_word in ("DONE", "MERGED", "QUEUE EMPTY") else "failed"
+        return "idle" if line1_word in FINISHED else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):
@@ -601,7 +597,7 @@ def headline_counts(lanes, now_ts, nxt=None):
     counts = dict.fromkeys(HISTORY_FIELDS, 0)
     nxt = nxt or {}
     for row in lanes:
-        word = _page_word(row.get("report_line1"))
+        word = lbn.first_word(row.get("report_line1"))  # the first capital word, the way board.js firstWord reads it; it knows PARKED, which lane_brief's state list does not
         age = _age_days(row, now_ts)
         if row.get("group") == "failed":
             counts["failed"] += 1
@@ -1212,6 +1208,12 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
             names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
     for card in cards:
         card["lanes"] = sorted(set(names_by_card.get(card["id"], [])))
+    # After the cache, so a new or closed inbox line shows on the next build. The intake turns it into a wait (lane_board_intake.card_wait_marks).
+    try:
+        inbox_text = Path(hd.default_inbox()).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        inbox_text = ""
+    intake.card_waits_on(cards, inbox_text, hd)
     return cards, list(dict.fromkeys(card_problems))
 
 
@@ -1461,7 +1463,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
-                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
+                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
+                                           waits_path=target / intake.CARD_WAITS_FILE)
         old_model = _load_json(model_path, {})
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         history = record_history(target / "history.tsv", counts, now_ts)

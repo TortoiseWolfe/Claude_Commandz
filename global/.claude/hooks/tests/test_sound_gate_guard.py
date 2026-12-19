@@ -271,9 +271,95 @@ class Merges(Base):
                     "true # -m '\ngh pr merge 7 -R %s\ntrue # '" % STAGE, "git status # -m '\ngh pr merge 7 -R %s\n# '" % STAGE,
                     # a heredoc body, or a message that spans lines, is read in full
                     "cat <<EOF\ngit commit -m '\nEOF\ngh pr merge 7 -R %s\necho '" % STAGE,
-                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE):
+                    # (a message of several lines that is NOT one plain command with listed options and a plain tail is still read in full: see the 421 test below)
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three' | sh" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
+
+    def test_a_search_or_an_inline_message_that_only_mentions_the_merge_passes_issue_421(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("grep -n 'gh pr merge 7' made-up-draft.md", "grep -c \"pr merge\" made-up-draft.md | head", "rg -i 'gh pr merge 7' made-up-folder",
+                    "egrep -E \"gh (pr|issue) merge\" made-up-draft.md", "grep -rn --include='*.md' 'gh pr merge' made-up-folder", "grep -A3 -e 'gh pr merge 7' made-up-draft.md",
+                    "gh issue create --title 'a note' --body \"line one\ngh pr merge 7 is refused when it names no repo\nline three\"",
+                    "gh pr comment 7 -R %s --body 'line one\ngh pr merge 7\nline three'" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7\nline three' && git status"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_search_or_an_inline_message_that_can_run_the_merge_is_still_read_as_one_issue_421(self):
+        self.set_pr()
+        for cmd in ("rg --pre 'gh pr merge 7' made-up-folder", "rg --pre='gh pr merge 7' x made-up-folder", "rg --hostname-bin 'gh pr merge 7' x",
+                    "grep -x --exec 'gh pr merge 7' made-up-draft.md", "grep 'gh pr merge 7' made-up-draft.md | sh", "grep 'x' made-up-draft.md; gh pr merge 7",
+                    "grep 'x' made-up-draft.md && bash -c 'gh pr merge 7'", "grep \"$(gh pr merge 7)\" made-up-draft.md",
+                    "grep 'x' made-up-draft.md | xargs -I{} sh -c 'gh pr merge 7'",
+                    # a function or an alias can make the word grep or echo run anything; an unquoted variable can hold an option (security review of this change)
+                    "grep() { gh pr \"$@\"; }; grep 'gh pr merge 7'", "echo() { cat; }; echo 'gh pr merge 7'", "function rg { cat; }; rg 'gh pr merge 7' x",
+                    "alias grep=cat; grep 'gh pr merge 7' made-up-draft.md", "l=--pre=cat; rg $l 'gh pr merge 7' made-up-folder",
+                    "grep \"$1\" 'gh pr merge 7' made-up-draft.md", "grep \\'x 'gh pr merge 7' made-up-draft.md", "grep x\\\" 'gh pr merge 7' \" made-up-draft.md",
+                    "grep 'a' 'gh pr merge 7' \"b made-up-draft.md", "grep \"it's $x\" 'gh pr merge 7' made-up-draft.md",
+                    "gr\\ep() { cat; }; grep 'gh pr merge 7'", "'grep'() { cat; }; grep 'gh pr merge 7'", "\"alias\" grep=cat; grep 'gh pr merge 7' made-up-draft.md",
+                    # a shell comment hides a quote from the shell but not from our pairing: bash reads the hash and the quote after it as a comment and runs
+                    # the middle line, while we pair the two quotes into one pattern (blind review of this change)
+                    "grep x #'\ngh pr merge 7 -R %s\ngrep y #'" % STAGE, "grep x #'\ngh pr merge 7\ngrep y #'", "rg x #\"\ngh pr merge 7 -R %s\nrg y #\"" % STAGE,
+                    "grep -n x # 'a\ngh pr merge 7 -R %s\ngrep y # b'" % STAGE,
+                    # an inline message of several lines: anything unlisted before it, anything but a plain tail after it, or an expansion inside it keeps it whole
+                    "gh issue create --web --body 'line one\ngh pr merge 7\nline three'", "git commit -e -m 'line one\ngh pr merge 7\nline three'",
+                    "gh issue create --title -b 'line one\ngh pr merge 7\nline three'", "gh issue create --body 'line one\ngh pr merge 7\nline three' | sh",
+                    "gh issue create --body 'line one\ngh pr merge 7\nline three' && gh pr merge 7",
+                    "gh issue create --body \"line one\n$(gh pr merge 7)\nline three\"", "gh issue create --body \"line one\n$HOME gh pr merge 7\nline three\"",
+                    "gh issue create --body \"line one\\\"\ngh pr merge 7\nline three\"", "gh issue create --body='line one\ngh pr merge 7\nline three'",
+                    "echo x; gh issue create --body 'line one\ngh pr merge 7\nline three'", "bash -c \"gh issue create --body 'line one\ngh pr merge 7\nline three'\"",
+                    "FOO=1 gh issue create --body 'line one\ngh pr merge 7\nline three'"):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_a_message_behind_an_option_that_opens_the_editor_is_still_read_as_one_issue_420(self):
+        self.set_pr()  # sound, no yes: the merge shows only when the text is read, not blanked or cut
+        text = "gh pr merge 7 -R %s" % STAGE
+        cmds = []
+        # every shape, as an inline message and as a heredoc, with the option before the message, after it, and after the heredoc marker
+        for pre, opt in (("", "-e"), ("", "--edit"), ("", "-t made-up.txt"), ("", "--template made-up.txt"), ("", "-ae"), ("", "--templ made-up.txt"),
+                         ("GIT_EDITOR=made-up-editor ", ""), ("EDITOR=made-up-editor ", "")):
+            cmds += ["%sgit commit %s -m '%s'" % (pre, opt, text), "%sgit commit -m '%s' %s" % (pre, text, opt),
+                     "%sgit commit %s -F - <<'EOF'\n%s\nEOF" % (pre, opt, text), "%sgit commit -F - <<'EOF' %s\n%s\nEOF" % (pre, opt, text)]
+        for opt in ("--web", "-w"):
+            cmds += ["gh issue create %s --body '%s'" % (opt, text), "gh issue create --body '%s' %s" % (text, opt),
+                     "gh issue create %s -F - <<'EOF'\n%s\nEOF" % (opt, text), "gh issue create -F - <<'EOF' %s\n%s\nEOF" % (opt, text)]
+        cmds += [
+            # an option behind the message through a redirect, a continuation line, a variable or a glob, and a subshell or git -C around it
+            "git commit -m '%s' 2>&1 -e" % text, "git commit -m '%s' \\\n-e" % text, "git commit -m '%s' $made_up_opts" % text,
+            "git commit -m '%s' --ed*" % text, "git commit -m '%s' {-e,}" % text, "(git commit -m '%s' -e)" % text,
+            "git -C /made-up/dir commit -m '%s' -e" % text, "git -C /made-up/dir commit -F - <<'EOF' -e\n%s\nEOF" % text,
+            "git -c core.editor=made-up-editor commit -m '%s'" % text, "git -C \"$made_up_dir\" commit -m '%s'" % text,
+            # a -- right after an option is that option's value, not the end of the options; an option after a message substitution
+            "git commit -m -- -e -m '%s'" % text, "git commit -m >/dev/null -- -e -m '%s'" % text, "git commit -m '%s' 2>&1 -- -e" % text,
+            # the >| redirect is not a pipe; a quoted variable value with a space before git is still a variable
+            "git commit -m '%s' >|/dev/null -e" % text, "git commit -m '%s' 2>|/dev/null --edit" % text,
+            "GIT_EDITOR='bash -e' git commit -e -F - <<'EOF'\n%s\nEOF" % text, "GIT_EDITOR='made up editor' git commit -F - <<'EOF'\n%s\nEOF" % text,
+            "GIT_EDITOR='made up editor' git commit -m '%s'" % text, "git -C ~/made-up/dir commit -e -m '%s'" % text,
+            "git commit -m '%s' ~/made-up/file.txt" % text,
+            "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" -e" % text]
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+        note = "only mentions gh pr merge 7 -R %s" % STAGE
+        for cmd in ("git commit -m '%s'" % note, "git commit -a -m '%s'" % note, "git commit -s -m '%s'" % note, "git commit -m '%s' -s" % note,
+                    "git commit -m '%s' 2>&1" % note, "git commit -m '%s' && git status" % note,
+                    "git -C /made-up/dir commit -m '%s'" % note, "git -C made-up-dir commit -s -m '%s'" % note, "(git commit -m '%s')" % note,
+                    "GIT_AUTHOR_NAME=made-up git commit -m '%s'" % note,
+                    # gh's --comment (close, review) and the review flags, and a bare -- before paths
+                    "gh issue close 3 -R made-up/repo --comment '%s'" % note, "gh pr close 7 -R made-up/repo --comment '%s'" % note,
+                    "gh pr review 7 -R made-up/repo --comment --body '%s'" % note, "gh pr review 7 -R made-up/repo --approve --body '%s'" % note,
+                    "gh pr review 7 -R made-up/repo --request-changes --body '%s'" % note,
+                    "git commit -m '%s' -- file.txt" % note, "git commit -s -m '%s' -- made-up/a.txt made-up/b.txt" % note,
+                    "git commit -F - <<'EOF'\n%s\nEOF" % note, "git -C /made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
+                    # a tilde in the path of git -C is the home folder, not an option
+                    "git -C ~/made-up/dir commit -m '%s'" % note, "git -C ~ commit -s -m '%s'" % note,
+                    "git -C ~/made-up/dir commit -F - <<'EOF'\n%s\nEOF" % note,
+                    "gh issue comment 3 -R made-up/repo --body-file - <<'EOF'\n%s\nEOF" % note):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
 
     def test_a_text_heredoc_that_only_mentions_the_merge_passes_and_one_that_can_run_it_does_not(self):
         self.set_pr()  # sound, no yes: a misread as a merge would block
@@ -283,9 +369,154 @@ class Merges(Base):
                 self.allowed(self.run_hook(cmd))
         for cmd in ("bash <<'EOF'\ngh pr merge 7 -R %s\nEOF" % STAGE, "cat <<'EOF' | sh\ngh pr merge 7 -R %s\nEOF" % STAGE,
                     "cat <<EOF\n$(gh pr merge 7 -R %s)\nEOF" % STAGE, "cat <<'EOF' > /tmp/made-up-note.md\nnote\nEOF\ngh pr merge 7 -R %s" % STAGE,
-                    "cat <<'EOF'\ngh pr merge 7 -R %s" % STAGE):
+                    "cat <<'EOF'\ngh pr merge 7 -R %s" % STAGE,
+                    # each text sink on the list (cat, tee, lane.sh --send) whose text then reaches a shell is still read in full
+                    "tee /tmp/made-up-run.sh <<'EOF'\ngh pr merge 7 -R %s\nEOF\nbash /tmp/made-up-run.sh" % STAGE,
+                    "lane.sh --send made-up-lane <<'EOF' | bash\ngh pr merge 7 -R %s\nEOF" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
+
+    def test_a_message_cut_may_follow_a_cd_and_precede_an_output_trim_job_304(self):
+        # Job 304: an issue body that only quoted the merge command was refused when the call also began with `cd <folder> &&` or ended with `2>&1 | tail -2`.
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        body = "a lane ran `gh pr merge 340 -R made-up/repo --squash` and then gh pr merge 343, so it read these as merges"
+        issue = "gh issue create -R made-up/repo --title 'a note' --body \"$(cat <<'EOF'\n%s\nEOF\n)\"" % body
+        for cmd in (issue,
+                    issue + " 2>&1",
+                    issue + " 2>&1 | tail -2",
+                    issue + " | tail -n 3",
+                    issue + " 2>&1 | head -5",
+                    issue + " | tail",
+                    "cd /tmp/made-up && " + issue,
+                    "cd ~/made-up/sub-dir && " + issue + " 2>&1 | tail -2",
+                    "cd /tmp/made-up && git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\" && git status 2>&1 | tail -3" % body):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        for cmd in (
+                # what follows the trim must stay a trim: a pipe into a runner, a second pipe, a chain, a redirect or a substitution is read as before
+                issue + " | sh", issue + " 2>&1 | tail -2 | sh", issue + " | tail -2 | bash", issue + " | tail -f made-up.txt",
+                issue + " | tail -2; gh pr merge 7 -R %s" % STAGE, issue + " | tail -2 && gh pr merge 7 -R %s" % STAGE,
+                issue + " 2>&1 | tail $(gh pr merge 7 -R %s)" % STAGE, issue + " | tail -2 > made-up.txt", issue + " | tee made-up.txt",
+                issue + " | xargs -n1 echo", issue + " | tail -2 &",
+                # the cd must be one literal folder and the only thing before the command
+                "cd /tmp/made-up; " + issue, "cd $(gh pr merge 7 -R %s) && %s" % (STAGE, issue), "cd /tmp/made-up && cd /tmp/other && " + issue,
+                "cd /tmp/made-up && gh pr merge 7 -R %s && %s" % (STAGE, issue), "cd /tmp/made-up || " + issue, "cd -P /tmp/made-up && " + issue,
+                "cd \"/tmp/made-up\" && " + issue, "cd /tmp/made-up && sh -c \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "cd /tmp/made-up && gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
+                # a real merge is still a merge, with or without the trim
+                "gh pr merge 7 -R %s 2>&1 | tail -2" % STAGE, "cd /tmp/made-up && gh pr merge 7 -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_a_message_given_as_a_text_heredoc_in_a_substitution_passes_and_one_that_can_run_it_does_not(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        for cmd in ("gh issue create -R made-up/repo --title 'a note' --body \"$(cat <<'EOF'\nthen run gh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                    "gh pr comment 7 -R made-up/repo --body \"$(cat <<'EOF'\nrun gh pr merge 7 -R %s after the yes\nEOF\n)\"" % STAGE,
+                    "git commit -m \"$(cat <<'EOF'\nnote: gh pr merge 7 -R %s waits\n\nmore\nEOF\n)\"" % STAGE,
+                    "git commit -m \"$(cat <<'EOF'\nnote about gh pr merge 7\nEOF\n)\" && git status",
+                    "git commit -m \"$(cat <<'EOF'\nnote about gh pr merge 7\nEOF\n)\" && git add -A && git log -1 --stat; git diff HEAD~1"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+        for cmd in (
+                # a real merge before, after or beside the message is still read
+                "gh pr merge 7 -R %s && git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\"; gh pr merge 7 -R %s" % STAGE,
+                # a substitution that is not a quoted-delimiter text heredoc, or is not a message of git or gh, can run the body
+                "git commit -m \"$(cat <<EOF\n$(gh pr merge 7 -R %s)\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n; gh pr merge 7 -R %s)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF\n) $(gh pr merge 7 -R %s)\"" % STAGE,
+                "sh -c \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "eval \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "bash -c -b \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "echo \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" | sh" % STAGE,
+                "gh pr merge 7 -R %s --body \"$(cat <<'EOF'\nnote\nEOF\n)\"" % STAGE,
+                # <<- ends at a tab-indented terminator, so the lines after it are commands, not body
+                "git commit -m \"$(cat <<-'EOF'\nnote\n\tEOF\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # bash ends a here-document inside a substitution at the end marker followed by a closing parenthesis (it warns and goes on), so the lines after
+                # such a line run. A body line that starts with the marker but is not exactly it: nothing is cut. The first has the closing quote on that line, a
+                # real merge on the next line, and a later bare marker line that only looks like the end; the second leaves the quote for the later line
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF)\"\ngh pr merge 7 -R %s; echo \"\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF)\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\nnote\nEOF )\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # the commit editor variable set to a quoted shell, with an edit flag and a here-document message that names the merge
+                "GIT_EDITOR='sh -c \"cat\"' git commit -e -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # a shell function named git, defined on an earlier line, that hands its third argument to a quoted shell
+                "git() { sh -c \"$3\"; }\ngit commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # an edit flag on its own
+                "git commit -e -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE,
+                # the opening quote sits inside a string, or is escaped, or a runner comes first
+                "echo 'x -m \"$(cat <<'EOF'\nnote\nEOF\n)\" gh pr merge 7 -R %s" % STAGE,
+                # fifth blind review: the text left after the cut message is a runner that reads the message back, so the merge in the message runs
+                "git commit --allow-empty -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -1 --format=%%B | sh" % STAGE,
+                "git commit --allow-empty -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" | sh" % STAGE,
+                # the security review of the same fix: a runner list is never complete, so anything but a plain git status, log, diff, show or add after the message keeps it whole
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -1 --format=%%B > /tmp/made-up-run && . /tmp/made-up-run" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && ./made-up-runner" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git -c alias.l='!sh' l" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git push --receive-pack sh made-up-remote" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git show --output=/tmp/made-up-out" % STAGE,
+                # second security review: an option that takes its value as the next word
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git show --output /tmp/made-up-out" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git diff --ext-diff" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log -O made-up-order-file" % STAGE,
+                "git commit -m \"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\" && git log --pretty tformat:x" % STAGE,
+                "git commit -m \\\"$(cat <<'EOF'\nnote\nEOF\n)\" && gh pr merge 7 -R %s" % STAGE,
+                "bash -c 'git status' ; git commit -m \"$(cat <<'EOF'\nnote\nEOF\n)\" ; gh pr merge 7 -R %s" % STAGE,
+                # third blind review: an earlier substitution whose quote swallows the heredoc start and newline (so blanking hid them), then a second
+                # message substitution whose fake body is cut. Bash runs the merge line after the first end marker, with tee and with cat
+                "git commit -m \"$(tee <<'A'\nx\" -m \"$(cat <<'B'\nA\ngh pr merge 7 -R %s\ncat <<'B'\nB\n)\"" % STAGE,
+                "git commit -m \"$(cat <<'A'\nx\" -m \"$(cat <<'B'\nA\ngh pr merge 7 -R %s\ncat <<'B'\nB\n)\"" % STAGE,
+                # fourth blind review: a parameter default with nested quotes ("${x:-"'"}") reads as two balanced strings to the hook but as one word to
+                # bash, so the single quote after it pairs with the one in the next line and the merge line runs after the ;
+                "git commit -m \"${x:-\"'\"}\"' -m \"$(cat <<'EOF'\n';gh pr merge 7 -R %s;'\nEOF\n)\"'" % STAGE,
+                # a refused message heredoc is not skipped over: the scan never resumes inside its body
+                "git commit -m \"$(cat <<'A'\nnote\nA\ngh pr merge 7 -R %s\nA2\n)\" -m \"$(cat <<'B'\nz\nB\n)\"" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_an_option_that_makes_git_or_gh_run_a_program_on_the_message_keeps_the_command_whole(self):
+        # Sixth blind review: git takes any unique prefix of a long option, so --edi means --edit and opens the editor on the message. The words before a cut
+        # message must be on a short list for that verb; anything else (a prefix, a template, a trailer, a message file, a signing option, a web page) keeps it whole.
+        self.set_pr()
+        body = "\"$(cat <<'EOF'\ngh pr merge 7 -R %s\nEOF\n)\"" % STAGE
+        for before in ("git commit --edi -m", "git commit --ed -m", "git commit --e -m", "git commit -e -m", "git commit --edit -m", "git commit --editor -m",
+                       "git commit --no-e -m", "git commit --template made-up-file -m", "git commit --templ=made-up-file -m", "git commit -t made-up-file -m",
+                       "git commit -F made-up-file -m", "git commit -S -m", "git commit --gpg-sign -m", "git commit --trailer made-up:x -m",
+                       "git commit -c made-up-commit -m", "git commit -C made-up-commit -m",
+                       "git -c core.editor=sh commit -m", "EDITOR=sh git commit -m", "GIT_EDITOR=sh git commit -m",
+                       "git tag -s v1 -m", "git tag --edi v1 -m", "git tag -e v1 -m",
+                       "gh issue create --web --body", "gh issue create -w --body", "gh pr comment 7 -F made-up-file --body", "gh pr comment 7 --editor --body",
+                       "gh pr comment 7 -e --body", "gh issue create --body-file made-up-file --body",
+                       # automated security review of the sixth fix: a quoted option reads as a run of Q once its quotes are blanked, and a glob can expand to an option
+                       "git commit \"--edit\" -m", "git commit '--edit' -m", "git commit --e\"dit\" -m", "git commit \"--e\"dit -m", "git commit -\"e\" -m",
+                       "git commit * -m", "git commit ? -m", "git commit ~ -m", "git commit [a-z]* -m", "git commit --author=* -m", "git tag \"v1\" -m",
+                       "gh issue create \"--web\" --body", "gh pr comment 7 --draft \"--editor\" --body", "gh pr comment 7 --title=* --body",
+                       "gh pr comment 7 -R * --body",
+                       # seventh blind review: a short group whose value letter is followed by more letters has the value attached (-mm is message "m"), so the NEXT
+                       # word is not a value and a quoted option there must keep the command whole
+                       "git commit -mm \"--edit\" -m", "gh issue create -at \"--editor\" --body",
+                       "gh release create v1 -tx \"--editor\" --notes", "gh release create v1 -p \"--editor\" --notes",
+                       # eighth blind review: an option waiting for its value takes the next word whatever it looks like (git reads `-m -m` as the message "-m"),
+                       # so pairing words with options cannot be complete. Any word that could be an editor option, with its quotes removed, keeps the command whole
+                       "git commit -m -m \"--edit\" -m", "git commit -m --author \"--edit\" -m", "gh issue create --title --body \"--editor\" --body",
+                       "git commit --author --date \"--edit\" -m", "git commit -m -m \"--e\" -m", "git commit -m -m '-e' -m", "git commit -m -m \"-me\" -m",
+                       "git commit -m -m --ed\"it\" -m", "git commit -m \"--edit\" -m", "gh pr comment 7 --title \"--editor\" --body",
+                       "gh pr comment 7 --body -b \"-e\" --body",
+                       # ninth blind review: the same trick with an option that is on no list (gh's web flag hands the body to a browser launcher); every dash word must be listed
+                       "gh issue create --title --body \"--web\" --body", "gh issue create -t -b \"-w\" -b", "gh issue create --title --body --web --body",
+                       "gh pr create --title --body \"-w\" --body", "git commit -m -m \"-S\" -m", "git commit -m -m \"--gpg-sign\" -m",
+                       "git commit -m -m '--template=made-up-file' -m", "gh issue create --title --body \"--web=1\" --body", "gh release create v1 --notes --notes \"--web\" --notes",
+                       "git commit -m -m \"-\" -m", "git commit -m -m \"--\" -m"):
+            with self.subTest(before=before):
+                self.blocked(self.run_hook(before + " " + body))
+        # the plain messages still pass, with the options the verb is expected to take
+        calm = "\"$(cat <<'EOF'\nnote about gh pr merge 7 -R %s\nEOF\n)\"" % STAGE
+        for before in ("git commit -m", "git commit --allow-empty -m", "git commit -a --no-verify -m", "git commit --amend --no-edit -m",
+                       "git tag -a v1 -m", "gh issue create -R made-up/repo --title 'a note' --body", "gh pr comment 7 -R made-up/repo --body",
+                       "gh issue create --title='a note' --label 'a label' --body", "git commit --author 'A Person <made-up@example.invalid>' -m"):
+            with self.subTest(before=before):
+                self.allowed(self.run_hook(before + " " + calm))
 
     def test_a_merge_that_changes_its_host_through_the_environment_is_refused(self):
         self.set_pr(files=("README.md",), gate=None)
@@ -310,6 +541,81 @@ class Merges(Base):
         self.blocked(r)
         self.assertIn("sound_yes.py could not be loaded", r.stderr)
         self.allowed(self.run_hook("ls", hook=lone / "hooks" / "sound-gate-guard.py"))
+
+
+class LanePromptAndInboxLine(Base):
+    """Item 20, 18 Dec 2026: two Bash calls with no merge in them were refused as "this merge command could not be read" and "a merge must name its repo". (1) A prose
+    note written for a lane (it said the hub runs gh pr merge), then `lane.sh --engine opencode NAME WORKTREE MODEL prompt.md`: the start line was not a line that may
+    stand beside a stored note, so the note was read as commands. (2) `muse_poll_record.sh inbox-self "<a Job line that described case 1>"`: a line that only appends text
+    to the inbox was read as if it could run its words. A real merge, a note that can be run and a start that can reach a shell stay read in full."""
+    DIR = "~/.claude/state/lanes/2026-12-18-made-up-lane"
+    WT = "~/repos/.worktrees/Made-Up--topic"
+    LANE = "~/.claude/scripts/lane.sh"
+    NOTE = "Open your own pull request when done. Never run gh pr merge 7 yourself; the hub does. A bare gh pr merge 9 is refused."
+    JOB = "Job: the sound gate refused a lane start after a prompt that says the hub runs gh pr merge 7 and gh pr merge 9."
+
+    def note(self, text=None, path=None, quote="'"):
+        return "cat > " + (path or self.DIR + "/prompt.md") + " <<" + quote + "EOF" + quote + "\n" + (text or self.NOTE) + "\nEOF\n"
+
+    def start(self, tail=""):
+        return self.LANE + " --engine opencode made-up-lane " + self.WT + " opus " + self.DIR + "/prompt.md" + tail
+
+    def test_a_prose_note_then_the_lane_start_passes(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        for cmd in (self.note() + self.start(),
+                    self.note() + self.LANE + " --dry-run --engine opencode made-up-lane",
+                    "mkdir -p " + self.DIR + "\n" + self.note() + self.start(),
+                    self.note(path=self.DIR + "/prompt.txt") + self.start()):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_the_inbox_line_that_describes_a_merge_in_words_passes(self):
+        self.set_pr()
+        for cmd in ('muse_poll_record.sh inbox-self "%s"' % self.JOB,
+                    "~/.claude/scripts/muse_poll_record.sh inbox-self '%s'" % self.JOB):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_real_merge_is_still_read_exactly_as_before(self):
+        self.set_pr()
+        # the bare number is refused with its own reason, alone, after the note and after the start
+        for cmd in ("gh pr merge 7", self.note() + "gh pr merge 7", self.note() + self.start() + "\ngh pr merge 7",
+                    self.note() + self.start(" ; gh pr merge 7"), 'muse_poll_record.sh inbox-self "x" ; gh pr merge 7'):
+            with self.subTest(cmd=cmd):
+                r = self.run_hook(cmd)
+                self.blocked(r)
+                self.assertIn("must name its repo", r.stderr)
+        # a merge that names its repo is checked against GitHub: a sound pull request with no yes is refused
+        for cmd in ("gh pr merge 7 -R %s --squash" % STAGE, self.note("Open your own pull request.") + self.start() + "\ngh pr merge 7 -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                r = self.run_hook(cmd)
+                self.blocked(r)
+                self.assertIn("no yes of Jonathan's", r.stderr)
+
+    def test_a_note_or_a_start_that_can_reach_a_shell_is_still_read_as_a_merge(self):
+        self.set_pr()
+        for cmd in (self.note("gh pr merge 7") + "bash " + self.DIR + "/prompt.md",
+                    self.note("gh pr merge 7") + self.start() + "\nsh " + self.DIR + "/prompt.md",
+                    self.note("gh pr merge 7", path="lane.sh") + "bash lane.sh",
+                    self.note("gh pr merge 7", path=self.DIR + "/run.sh") + self.LANE + " --engine opencode made-up-lane " + self.DIR + "/run.sh",
+                    self.note() + self.LANE + " --engine opencode $(gh pr merge 7)",
+                    self.note() + self.LANE + " --engine opencode made-up-lane > /tmp/made-up-out",
+                    self.note() + self.LANE + " --engine opencode made-up-lane | sh",
+                    self.note("gh pr merge 7 -R %s $X" % STAGE, quote="") + self.start(),
+                    # review of the first version: a tee with a second operand writes a file the check never listed, the start must be the installed script, and a
+                    # folder made beside the note is still a write to the sound-yes folder
+                    "tee " + self.DIR + "/prompt.md ~/.claude/scripts/lane.sh <<'EOF'\ngh pr merge 7\nEOF\n" + self.start(),
+                    # second review: a tee operand after the marker or after --, and two heredocs on one line
+                    "cat <<'EOF' | tee " + self.DIR + "/prompt.md -- ~/.claude/scripts/lane.sh\ngh pr merge 7\nEOF\n" + self.start(),
+                    "cat <<'A' <<'B' > " + self.DIR + "/prompt.md\ngh pr merge 7\nA\nB\n" + self.start(),
+                    self.note("gh pr merge 7") + "lane.sh --engine opencode made-up-lane",
+                    self.note("gh pr merge 7") + "~/other/lane.sh --engine opencode made-up-lane",
+                    "mkdir -p ~/.claude/state/sound-yes/made-up\n" + self.note("gh pr merge 7") + self.start(),
+                    'other/muse_poll_record.sh inbox-self "gh pr merge 7"',
+                    'muse_poll_record.sh inbox-self "$(gh pr merge 7)"', 'muse_poll_record.sh inbox-self "`gh pr merge 7`"',
+                    'muse_poll_record.sh inbox-self "x" && bash -c "gh pr merge 7"', 'muse_poll_record.sh made-up-other "gh pr merge 7"'):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
 
 
 class Publishing(Base):

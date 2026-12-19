@@ -34,8 +34,11 @@ commit and the pushed branch exist here, and every commit the push drops is stil
 (that branch is as fresh as the last fetch). A plain `--force`, `-f`, `+refspec`, a lease with no commit, a foreign remote, a delete,
 `--mirror` and `--all` stay held. The dropped-commit check reads at most 200 commits.
 If the guard itself fails (an exception, or the Run it? dialog breaking) the command is held, the refusal names the cause,
-and a `guard failed` line with the same cause is appended to that log. An unpinned or unreadable deploy script is an
-ordinary hold, never a failure.
+and a `guard failed` line with the same cause is appended to that log. The cause is the failure's kind and message
+(`throw: <text>`) read from `next.error`, where the engine records it: the engine does not pass the Error to the catch-all as a
+4th argument (checked in `claude plugin test`, 17 Dec 2026; the plugin docs promise only `next.error.kind`). If the engine gives
+no message, the cause is just the kind; if it gives neither, the refusal and the log say "cause not given". An unpinned or
+unreadable deploy script is an ordinary hold, never a failure.
 A read-only search is never a production deploy for the words it looks for: `find` without `-exec`, `-ok`, `-delete` or `-fprint`, `git` with a read-only subcommand (`log`, `grep`, `show`, `diff`, a listing `branch`), `gh search`, a `gh` list or view, and a plain `gh api` GET are judged as what they are, so `gh search code redeploy prod` passes. A deploy script run in the same line, in a pipe or in `$(...)` is still held.
 Regenerable caches and paths strictly inside `/tmp`, `$TMPDIR`, or an individual lane's scratch
 area are allowed without a prompt and logged as `allowed (own scratch)`.
@@ -45,8 +48,9 @@ proves nothing (if it fails the rm runs elsewhere), a variable nothing set or se
 A lane the dispatcher started (`AFA_LANE_UNATTENDED=1`, set by `lane.sh`) never waits either: a delete
 inside its own folder, a worktree or its scratchpad, by a full path, runs and is logged as
 `allowed (lane folder)`; anything else held is refused with a plain reason the lane can act on.
-Every lane `lane.sh` starts sets `AFA_LANE=1` (the hub does not). In such a lane two holds whose fix can be named are not a dialog: a
-relative `rm -rf` (the refusal says to write the full absolute path, `cd /a/b && rm -rf c` becoming `rm -rf /a/b/c`) and a `docker run`
+Every lane `lane.sh` starts sets `AFA_LANE=1` (the hub does not). In such a lane three holds whose fix can be named are not a dialog: a
+relative `rm -rf` (the refusal says to write the full absolute path, `cd /a/b && rm -rf c` becoming `rm -rf /a/b/c`), an `rm -rf` of a path that goes through a
+variable (`rm -rf $S/build`: the refusal says to make a fresh scratch folder with `mktemp -d` each time and never clear and reuse one) and a `docker run`
 without limits (it names both fixes, `timeout <secs> docker run --cpus <n> --memory <m> ...` or `~/.claude/scripts/docker-heavy.sh -- docker ...`).
 The lane corrects the command and runs it again; the log shows `denied (fix named)`. Every other hold keeps the dialog, and the hub always does.
 The text of a python, node or `cat` heredoc is not shell, so its parentheses no longer hide a `cd` from the check above.
@@ -174,3 +178,13 @@ claude plugin uninstall afa-mods   # remove it
 claude plugin validate mods/afa-mods
 claude plugin test mods/afa-mods
 ```
+
+The same tests in a container (Docker first), with the same pass count as the host run:
+
+```
+mods/afa-mods/scripts/test-in-docker.sh
+```
+
+The tests need the `claude-code/testing` module, which only exists inside the Claude Code program, so the container borrows the
+host's `claude` program (mounted read-only, no sign-in needed) on a copy of this folder. A runner with no Claude Code program
+installed cannot run them, so CI still lists them in `.github/ci_not_run.tsv`.

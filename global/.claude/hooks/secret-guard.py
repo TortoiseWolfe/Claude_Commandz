@@ -28,7 +28,7 @@ TOKENS = [
     ("Stripe key", r"sk_(?:live|test)_\w{10,}"),
     ("AWS key id", r"AKIA[0-9A-Z]{16}"), ("AWS key id", r"ASIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[\w-]{30,}"), ("Slack token", r"xox[abprs]-[\w-]{10,}"),
-    ("GitLab token", r"glpat-[\w-]{20,}"),
+    ("GitLab token", r"glpat-[\w-]{20,}"), ("Twitch stream key", r"live_\d{5,}_[A-Za-z0-9]{20,}"),
     ("JWT", r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}"), ("private key", PEM.pattern),
     # A webhook's secret is a path segment, so no key name or token prefix gives it away.
     # A long segment after /webhook(s)/ is the token; docs links stay allowed.
@@ -254,8 +254,192 @@ def record_guard_refusal(payload, rule):
         pass
 
 
-def sensitive_in(text):
-    """Return the label of the first credential-bearing path mentioned in text, else None."""
+# Hub job 313, 17 Dec 2026: a throwaway home made to prove an installer (install_sound_gate_guard.py needs a settings.json in the home it is given) holds a settings.json
+# that is ours and holds nothing. Reading it back (cat, diff, a python print) was refused because `.claude/settings.json` is a credential name wherever it sits.
+# Such a file is not credential-bearing when ALL of this holds: the word is a plain absolute path (or ~/ or $HOME/) with no `..`, no `//`, no other `$`, no glob,
+# no backslash and no space; it sits under /tmp/ or ~/.claude-tmp/ (never a folder under the real ~/.claude); the folder in front of `.claude/` is not
+# itself a dot folder and is not the real home; the real path (every link followed) stays under the same root; and the file exists now, as a plain file with no
+# second hard link (so it is not the real settings file under a second name). A link to the real file therefore never qualifies. The exemption never reaches
+# ~/.claude/settings.json, and every other credential name in the same command is still looked at.
+# Security review of the commit (17 Dec 2026): (1) the file must EXIST when the command is checked, as a plain file with one hard link, so a link or copy that the same command
+# makes first (ln -s ~/.claude/settings.json X; cat X) never gets the exemption; (2) the path must be a whole unquoted shell word: nothing glued to it in front (a quote that closes
+# an expansion, a variable, a prefix) or behind it (.bak, a quote, a slash), only start/end or a space or one of ; | & < > ( ) beside it.
+# Second security review (17 Dec 2026): (3) the word boundary is the ASCII space, tab and newline, which are what bash splits on, not Python's \s (a no-break space is a word
+# character to bash); the exemption is not given at all when the command holds any non-ASCII or control character other than tab and newline; (4) it is not given when the same
+# command could change the file before it is read: a verb that makes, moves or replaces a file (ln, mv, cp, rm, unlink, install, rsync, mount, tee, dd, truncate), eval,
+# a backtick, or a sh/bash -c string. The check on the file is made when the command is looked at, so the command itself must not be able to change what it checked.
+_THROWAWAY_SETTINGS = re.compile(r"(?<![^ \t\n;|&<>(])((?:~|\$HOME|\$\{HOME\}|/)[\w./~${}-]*?\.claude/settings(?:\.local)?\.json)(?![^ \t\n;|&<>)])", re.ASCII)
+# Third security review (17 Dec 2026): a list of verbs that change files can always be dodged (/bin/ln, l""n, python3 -c, find -exec, xargs), so the rule is the other way round:
+# the exemption is given only to a plain read-only command line. Every command word (the first word after start, | ; & or a newline) is on a short read-only list, and the
+# line holds no quote, backslash, backtick, $( or <( , redirection, glob character or brace list anywhere outside the path word itself.
+_READ_ONLY_COMMANDS = frozenset({"cat", "head", "tail", "wc", "grep", "jq", "stat", "ls", "echo"})  # no comparing tool: `diff FILE DIR` reads DIR/<name of FILE> (blind review, 17 Dec 2026)
+_CWD = None  # the hook payload's own working folder, set by evaluate(); relative words are placed against it
+_NOT_PLAIN = re.compile(r"[`'\"\\<>*?\[\]{}]|\$\(")
+
+
+# Blind review of the commit (17 Dec 2026): `diff /tmp/th/.claude/settings.json ~/.claude/` compares the file with the same-named file inside the folder, so it prints the real
+# one; `diff -r /tmp/x/.claude ~/.claude` does the same for every file below it (this one was never refused). A comparing tool that is given the real ~/.claude folder as a word is
+# refused, and the exemption is not given at all when any other word on the line is a .claude folder.
+_COMPARE_TOOLS = frozenset({"diff", "sdiff", "diff3", "colordiff", "vimdiff", "cmp", "meld"})
+
+
+# Second blind review round: a folder above ~/.claude walked into by a recursive compare counts too (the home, /home, /), and the exemption is refused beside any word that is, or could
+# be, a folder (an existing directory, a .claude, `.` or `..`, or a word holding a variable), because `diff FILE DIR` reads DIR/<name of FILE>. Words are read with quotes stripped,
+# ~ and $HOME expanded, a relative word taken from the hook's own working folder, then normalised. A `cd` inside the same command is not followed: this hook reads command text,
+# and the lane account and the no-AI wall are the real barrier.
+def _resolved_word(word):
+    """The absolute, normalised path a shell word names, or None when it holds a variable or a glob we cannot resolve."""
+    word = word.strip("'\"")
+    home = os.path.expanduser("~")
+    for lead in ("$HOME", "${HOME}", "~"):
+        if word == lead or word.startswith(lead + "/"):
+            word = home + word[len(lead):]
+            break
+    if not word or word.startswith("~") or re.search(r"[$`*?\[\]{}]", word):
+        return None  # a ~user form is another account's home: not followed, so a caller that must fail closed does
+    if not word.startswith("/"):
+        word = os.path.join(_CWD or os.getcwd(), word)
+    return os.path.normpath(word)
+
+
+def _word_is_real_claude_folder(word, recursive=False):
+    path = _resolved_word(word)
+    if path is None:
+        return False
+    target = os.path.join(os.path.expanduser("~"), ".claude")
+    real, real_target = os.path.realpath(path), os.path.realpath(target)
+    if path == target or real == real_target:
+        return True
+    return recursive and (real_target + os.sep).startswith(real.rstrip(os.sep) + os.sep)  # a folder above it, walked into by a recursive compare
+
+
+def _compares_the_real_claude_folder(text):
+    for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
+        words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
+        for i, w in enumerate(words):
+            if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
+                rest = words[i + 1:]
+                # recursive: a short flag holding r or R, or any abbreviation of --recursive that GNU diff accepts (--r, --rec, ...)
+                recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or (a.startswith("--r") and "--recursive".startswith(a)) for a in rest)
+                # the words that name a path: plain words, and the value of an --opt=value word (--from-file=DIR, --to-file=DIR)
+                paths = [a.partition("=")[2] if a.startswith("-") else a for a in rest]
+                paths = [a for a in paths if a]
+                if any(_word_is_real_claude_folder(a, recursive) for a in paths):
+                    return True
+                # fail closed for any compare whose folder we cannot place: a word holding a variable, a glob or a ~user form, a command substitution,
+                # or a relative word after a cd, pushd or popd (a compare of FILE and DIR reads DIR/<name of FILE>, so this is not only for recursive ones)
+                after_cd = re.search(r"(^|[\s;|&(])(cd|pushd|popd)(?=[\s;|&)]|$)", text) is not None
+                if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
+                    return True
+                break
+    return False
+
+
+def _variable_then_a_file_name(word):
+    """`$S/f-main.txt`: a variable folder followed by a plain last name. That names a file under the folder, not the folder itself, so a compare reads exactly that file.
+    Not `$D`, `${D}/`, `$D/..`, or a last name that holds a variable or glob of its own."""
+    # Only one pair of double quotes around the whole word; no quote, backslash or other shell-special character inside a name, so the shell cannot join pieces into `.claude` or `..`.
+    plain = r"[^/$`*?\[\]{}\"'\\!~#&;|<>()\s]+"
+    m = re.fullmatch(r"(\"?)\$\{?\w+\}?((?:/" + plain + r")*)/(" + plain + r")(\"?)", word)
+    return m is not None and m.group(1) == m.group(4) and m.group(3) not in (".", "..", ".claude")
+
+
+def _could_be_a_folder(word):
+    if word.startswith("-"):
+        word = word.partition("=")[2]  # --opt=value: the value is a word of its own
+        if not word:
+            return False
+    if word == "PATH":
+        return False
+    path = _resolved_word(word)
+    if path is None:
+        return True
+    return os.path.basename(path) in (".claude", ".", "..") or os.path.isdir(path)
+
+
+def _tail_follows_by_name(words):
+    """True for a tail option that re-opens the file by NAME (-F, --follow=name, --retry, and every abbreviation GNU tail accepts): a link swapped in after the
+    guard's check would then be followed to the real file. tail -f and --follow=descriptor keep the file they opened and are not this."""
+    for w in words[1:]:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            opt, _, val = w[2:].partition("=")
+            if opt and "retry".startswith(opt):
+                return True
+            if opt and "follow".startswith(opt) and val[:1] in ("n", "N"):
+                return True
+        elif w.startswith("-") and "F" in w:
+            return True
+    return False
+
+
+def _may_exempt_throwaway(text):
+    if not text.isascii() or any(ord(c) < 32 and c not in "\t\n" for c in text):
+        return False
+    bare = _THROWAWAY_SETTINGS.sub("PATH", text)
+    if _NOT_PLAIN.search(bare):
+        return False
+    for seg in re.split(r"[|;&\n]+", bare):
+        for w in seg.replace("(", " ").replace(")", " ").split()[1:]:
+            if _could_be_a_folder(w):
+                return False
+    for seg in re.split(r"[|;&\n]+", bare):
+        words = seg.split()
+        if words and words[0] not in _READ_ONLY_COMMANDS:
+            return False
+        if words and words[0] == "tail" and _tail_follows_by_name(words):
+            return False
+    return True
+
+
+def _throwaway_settings(word):
+    if not word.isascii() or ".." in word or "//" in word or re.search(r"[\\*?\[\]\s]", word):
+        return False
+    home = os.path.expanduser("~")
+    path = word
+    for lead in ("$HOME", "${HOME}", "~"):
+        if path.startswith(lead + "/"):
+            path = home + path[len(lead):]
+            break
+    if "$" in path or "~" in path or "{" in path or not path.startswith("/"):
+        return False
+    # The lanes folder under the real home's .claude is not a root: nothing here needs it (a lane's throwaway homes live in its scratchpad under ~/.claude-tmp), and a folder
+    # under the real ~/.claude is the one place a throwaway home must not be (blind review, 17 Dec 2026).
+    roots = (("/tmp", "/tmp/"), (os.path.join(home, ".claude-tmp"), os.path.join(home, ".claude-tmp") + "/"))
+    for root, prefix in roots:
+        if not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        before = rel.rsplit(".claude/", 1)[0].rstrip("/") if ".claude/" in rel else ""
+        if not before or any(p.startswith(".") for p in before.split("/")):
+            return False
+        if os.path.realpath(os.path.join(prefix, before)) == os.path.realpath(home):
+            return False  # the real home's own settings file, even where the home itself sits under /tmp (a test's made-up home)
+        try:
+            real = os.path.realpath(path)
+            if not real.startswith(os.path.realpath(root) + os.sep):
+                return False
+            real_claude = os.path.realpath(os.path.join(home, ".claude"))  # a throwaway home whose .claude is a link into the real folder, where the home itself sits under the root
+            if real == real_claude or real.startswith(real_claude + os.sep):
+                return False
+            st = os.lstat(path)  # a file that is not there yet is not exempt: the command being checked might be the one that links it to the real file
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                return False
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def sensitive_in(text, allow_throwaway=True):
+    """Return the label of the first credential-bearing path mentioned in text, else None.
+    allow_throwaway=False is for a part of a longer command line: the throwaway-file allowance is judged on the WHOLE line (prints_sensitive), because another part of
+    the line (a mv, an ln, an rm, a cd) can change what that path is before the read happens (independent probe of c3fc5daa)."""
+    if any(tool in text for tool in _COMPARE_TOOLS) and _compares_the_real_claude_folder(text):
+        return ".claude/settings.json"
+    if allow_throwaway and "settings" in text and _may_exempt_throwaway(text):
+        text = _THROWAWAY_SETTINGS.sub(lambda m: "<throwaway-settings>" if _throwaway_settings(m.group(1)) else m.group(0), text)
     for m in (ENV_RE_WINDOWS if _windows_hint(text) else ENV_RE).finditer(text):
         if (m.group("suf") or "").lstrip(".") not in ENV_OK:
             return ".env" + (m.group("suf") or "")
@@ -522,7 +706,14 @@ def _is_lane_send(words, seg, whole=""):
     not the hook's, so neither is trusted; the command word must be written as ~/... or /... with no quote or backslash in it (bash does not expand a quoted ~)
     (security review of PR 321). A ~/ command word is trusted only when nothing in the full command (whole) could change HOME first (_home_may_change); a /... one
     does not depend on HOME."""
-    if len(words) < 3 or words[1] != "--send" or os.path.basename(words[0]) != "lane.sh":
+    if len(words) < 3 or words[1] != "--send":
+        return False
+    return _is_installed_lane_sh(words, seg, whole)
+
+
+def _is_installed_lane_sh(words, seg, whole=""):
+    """True when the command word of seg is the installed lane.sh (see _is_lane_send for why each condition)."""
+    if not words or os.path.basename(words[0]) != "lane.sh":
         return False
     if words[0].startswith("~") and _home_may_change(whole or seg):
         return False
@@ -533,6 +724,37 @@ def _is_lane_send(words, seg, whole=""):
         return os.path.realpath(os.path.expanduser(words[0])) == os.path.realpath(os.path.expanduser(LANE_SH))
     except (OSError, ValueError):
         return False
+
+
+# lane.sh options that start a lane and take no path: a closed list, so a start with an option that widens what the lane may read or write is not covered
+_LANE_START_FLAGS = {"--dry-run", "--connectors", "--no-connectors", "--console", "--headless", "--interactive"}
+_LANE_START_VALUE_FLAGS = {"--engine": {"claude", "codex", "copilot", "agy", "opencode", "local", "cc-local"}}
+_LANE_START_WORD = re.compile(r"[A-Za-z0-9~/][\w.@:=~/-]*")
+
+
+def _is_lane_start(words, seg, whole=""):
+    """True when words (split from seg) start a lane with the installed lane.sh: lane.sh [--engine NAME | --dry-run | ...] LANE [DIR MODEL PROMPT_FILE].
+    Like --send it hands a prompt to another session (that session's own guard reads whatever it then runs), so it never prints a file the prompt names
+    (hub case of 18 Dec 2026: a prose heredoc writing a lane's prompt.md, then lane.sh --engine opencode NAME, was refused for the settings file the prompt
+    mentioned). The command word is trusted exactly as _is_lane_send trusts it; the options are a closed list; every other word is one plain word with no
+    $, quote, backtick, redirect or glob, and at most four of them follow the options."""
+    if len(words) < 2 or not _is_installed_lane_sh(words, seg, whole):
+        return False
+    rest, i = [], 1
+    while i < len(words):
+        w = words[i]
+        if w in _LANE_START_FLAGS:
+            i += 1
+        elif w in _LANE_START_VALUE_FLAGS:
+            if i + 1 >= len(words) or words[i + 1] not in _LANE_START_VALUE_FLAGS[w]:
+                return False
+            i += 2
+        elif w.startswith("-"):
+            return False
+        else:
+            rest = words[i:]
+            break
+    return 1 <= len(rest) <= 4 and all(_LANE_START_WORD.fullmatch(w) for w in rest) and not re.search(r"[<>$`\\\"'*?\[\]{}()|&;]", seg)
 
 
 def gmail_segment_ok(seg, whole=""):
@@ -2389,9 +2611,11 @@ def _note_company_is_inert(whole, notes, opaque):
         # (lane.sh --send NAME "text" only types the text into another session's window: it opens no file the text names; hub case FA2c, 29 Nov 2026. The quoted text has no $, backtick
         # or backslash here (the check above would have refused the segment), so it is data; the other session's own guard reads whatever it then runs)
         sends_text = _is_lane_send(words, text, whole) and not re.search(r"[<>]", re.sub(r"\"[^\"]*\"|'[^']*'", "", text))
-        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text:
+        # (lane.sh LANE ... starts a lane that takes the note as its prompt: another session reads it, under its own guard, and nothing here prints it; hub case of 18 Dec 2026)
+        starts_lane = _is_lane_start(words, text, whole)
+        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text and not starts_lane:
             return False
-        if NOTE_FILE_WRITE.match(text) or sends_text or words in (["python3", "-"], ["python", "-"]):
+        if NOTE_FILE_WRITE.match(text) or sends_text or starts_lane or words in (["python3", "-"], ["python", "-"]):
             continue
         if not words or words[0] not in NOTE_INERT_WORDS:
             return False
@@ -7335,7 +7559,9 @@ def is_viewer_segment(seg):
 NAMES_PRODUCERS = {"ls", "find"}  # print file names and never a file's content (find only without an action that runs or writes)
 FIND_ACTIONS = re.compile(r"^-(?:exec|execdir|ok|okdir|fprint\w*|fls|delete)$")
 NAME_GREPS = {"grep", "egrep", "fgrep", "rg"}
-NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^-[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
+# Hub job 312, 17 Dec 2026: a context flag may follow other letters (-iA2) and its count may be its own word (-A 2); NAME_GREP_CONTEXT is the bare form that takes the next word.
+NAME_GREP_CONTEXT = re.compile(r"^-[EFGivwxonhHsqc]*[ABC]$")
+NAME_GREP_FLAGS = re.compile(r"^-[EFGivwxonhHsqc]+$|^-[EFGivwxonhHsqc]*[ABC]\d{1,4}$|^--(?:ignore-case|extended-regexp|fixed-strings|word-regexp|line-regexp|invert-match|only-matching|quiet|no-filename|with-filename)$")
 
 
 def _names_producer(seg):
@@ -7376,8 +7602,19 @@ def _names_pattern_grep(seg):
         return False
     if len(words) < 2 or words[0] not in NAME_GREPS:
         return False
-    flags = [w for w in words[1:] if w.startswith("-")]
-    rest = [w for w in words[1:] if not w.startswith("-")]
+    flags, rest = [], []
+    k = 1
+    while k < len(words):
+        w = words[k]
+        if NAME_GREP_CONTEXT.match(w):  # -A, -iA: the next word is the line count and nothing else (never a pattern or a file)
+            if k + 1 >= len(words) or not re.fullmatch(r"\d{1,4}", words[k + 1]):
+                return False
+            k += 1
+        elif w.startswith("-"):
+            flags.append(w)
+        else:
+            rest.append(w)
+        k += 1
     if len(rest) != 1 or rest[0] == "" or not all(NAME_GREP_FLAGS.match(w) for w in flags):
         return False
     return True
@@ -7389,10 +7626,39 @@ STDIN_FILTERS = {  # Claude_Commandz issue 351: filters that read standard input
     "wc": re.compile(r"^-[lwcm]$"),
     "sort": re.compile(r"^-[unrf]$"),
     "uniq": re.compile(r"^-[cdu]$"),
-    "cut": re.compile(r"^-c(?:\d+(?:-\d*)?|-\d+)?$"),  # hub item C, 14 Dec 2026: cut -c1-150 only (a character range of stdin); -f, -d and a file operand are not here
+    # hub item C, 14 Dec 2026: cut -c1-150 (a character range of stdin). Hub job 312, 17 Dec 2026: also a one-character delimiter (-d: -d, -d/ -d. -d@ -d-) and a field list (-f1, -f1,3, -f1-3,
+    # or the list as the next word); no file operand, which is still any other word.
+    "cut": re.compile(r"^-c(?:\d+(?:-\d*)?|-\d+)?$|^-d(?:[:,/.@-])?$|^-f(?:\d+(?:[,-]\d*)*)?$"),
 }
-VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>&1(?=[ \t]*\|)")  # the viewer's own errors into the same pipe, before the first | only
-TMP_REDIRECT = re.compile(r"^(?P<head>.*?)\s+>>?\s*(?P<path>/tmp/[\w./-]+)(?:\s+2>&1)?$", re.S)
+CUT_FIELD_LIST = re.compile(r"\d+(?:[,-]\d*)*")
+CUT_DELIMITER = re.compile(r"[:,/.@]")
+VIEWER_STDERR = re.compile(r"^([^|&;<>(){}$`\\\n]*?)[ \t]+2>(?:&1|/dev/null)(?=[ \t]*\|)")  # the viewer's own errors into the same pipe or nowhere, before the first | only
+# Hub job 312: where the viewer's masked output may be written. /tmp as before, the scratchpad folder and one lane's own folder (a plain file at least one folder
+# below the lane's name, no dot folder anywhere, no `..`, and the real path after links still inside the root: _view_out_ok).
+TMP_REDIRECT = re.compile(r"^(?P<head>.*?)(?:[ \t]+2>(?:&1|/dev/null))?[ \t]+>>?[ \t]*(?P<path>(?:/tmp/|~/\.claude-tmp/|~/\.claude/state/lanes/)[\w./-]+)(?:[ \t]+2>(?:&1|/dev/null))?$", re.S)
+
+
+def _view_out_ok(path):
+    """True when `path` (as the redirect names it) is a plain file in a folder meant for notes: under /tmp, under ~/.claude-tmp/, or under ~/.claude/state/lanes/<lane>/ with
+    no folder or file name that starts with a dot. The real path (links followed) must stay under the same root."""
+    if ".." in path or path.endswith("/") or "//" in path:
+        return False
+    home = os.path.expanduser("~")
+    if path.startswith("/tmp/"):
+        root, rel = "/tmp", path[len("/tmp/"):]
+        if sensitive_in(path):
+            return False
+    elif path.startswith("~/.claude-tmp/"):
+        root, rel = os.path.join(home, ".claude-tmp"), path[len("~/.claude-tmp/"):]
+    else:
+        root, rel = os.path.join(home, ".claude", "state", "lanes"), path[len("~/.claude/state/lanes/"):]
+        if rel.count("/") < 1:
+            return False  # a file straight in lanes/ (the index) is not a lane's own file
+    parts = rel.split("/")
+    if root != "/tmp" and (any(p.startswith(".") for p in parts) or sensitive_in(rel)):
+        return False
+    real = os.path.realpath(os.path.join(root, rel))
+    return real.startswith(os.path.realpath(root) + os.sep)
 
 
 # 16 Dec 2026, rule B refused the viewer piped through `sed 's/"command": *//'`: sed with one single-quoted substitution and no file operand reads the pipe and nothing else. The
@@ -7427,6 +7693,9 @@ def _stdin_filter(seg):
         # cut -c 1-150: the character range, straight after its -c (anywhere else a word would name a file)
         if words[0] == "cut" and re.fullmatch(r"\d+(?:-\d*)?|-\d+", w) and words[k - 1] == "-c":
             continue
+        # cut -f 1,3 and cut -d : : the field list or the one-character delimiter, straight after its -f or -d
+        if words[0] == "cut" and ((words[k - 1] == "-f" and CUT_FIELD_LIST.fullmatch(w)) or (words[k - 1] == "-d" and CUT_DELIMITER.fullmatch(w))):
+            continue
         return False
     return True
 
@@ -7438,8 +7707,7 @@ def viewer_output_only(cmd):
     s = cmd.strip()
     m = TMP_REDIRECT.match(s)
     if m:
-        path = m.group("path")
-        return (".." not in path and not sensitive_in(path) and is_viewer_segment(m.group("head"))
+        return (_view_out_ok(m.group("path")) and is_viewer_segment(m.group("head"))
                 and not re.search(r"[|&;\n]", m.group("head")))
     # hub item C, 14 Dec 2026: `redact_view.py FILE 2>&1 | head -40 | cut -c1-150` was refused: the viewer's `2>&1` is a redirect, so no segment was the viewer. The stderr
     # merge only sends the viewer's own (masked) messages down the same pipe, so it is dropped here, right after the viewer and straight before the first pipe.
@@ -7671,9 +7939,10 @@ def _without_data_heredoc_bodies(cmd):
         # shell; and gh is limited to the issue forms that only post text (gh alias, gh api and gh extension can run things, gh pr create can run a git hook).
         quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")(?=[ \t]|$)"
         feeder = r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))(?:[ \t]+(?:>>?[ \t]*)?[\w./~=:,@%+\-]+)*[ \t]*"
-        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
+        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd|mkdir)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
         lines = cmd.split("\n")
         kept = []
+        feeds, starts_lane = [], False
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -7682,6 +7951,7 @@ def _without_data_heredoc_bodies(cmd):
                 rest = re.sub(quoted, " ", line)
                 if not decls or "<<" in rest or not re.fullmatch(feeder, rest):
                     return cmd
+                feeds.append(rest)
                 kept.append(line)
                 for dash, t1, t2 in decls:
                     tag = t1 or t2
@@ -7693,9 +7963,23 @@ def _without_data_heredoc_bodies(cmd):
                 i += 1
                 continue
             if line.strip() and not re.fullmatch(inert, line):
-                return cmd
+                # Hub case, 18 Dec 2026: a prose note, then `lane.sh --engine opencode NAME` that starts the lane on it. The start hands the note to another session as its
+                # prompt (that session's own guard reads whatever it runs) and prints nothing, like `lane.sh --send`, so it may stand beside a stored note: only the installed
+                # lane.sh, started the plain way (_is_lane_start), and only while every file a feeder here writes is a prose file, so no note can be the lane.sh it starts
+                try:
+                    is_start = _is_lane_start(shlex.split(line, posix=True), line, "\n".join(kept + [line]))  # (the lines outside every body: a body line is prose, not a command that sets HOME)
+                except ValueError:
+                    is_start = False
+                if not is_start:
+                    return cmd
+                starts_lane = True
             kept.append(line)
             i += 1
+        if starts_lane:
+            for f in feeds:
+                for w in f.split()[1:]:
+                    if w not in (">", ">>") and not w.lower().endswith(NOTE_FILE_EXT):
+                        return cmd
         return "\n".join(kept)
     except Exception:
         return cmd
@@ -7793,7 +8077,7 @@ def prints_sensitive(cmd):
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
     for k, seg in enumerate(segs):
-        label = sensitive_in(seg)
+        label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
         if not label:
             continue
         # issue 267: a pattern-only grep fed by one plain ls or find over a single pipe searches names, it does not read the credential file
@@ -8271,6 +8555,8 @@ def evaluate(payload):
     if not isinstance(payload, dict) or not isinstance(payload.get("tool_input", {}), dict):
         raise ValueError("unexpected payload shape")
     tool, ti = payload.get("tool_name"), payload.get("tool_input") or {}
+    global _CWD
+    _CWD = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload.get("cwd", "").startswith("/") else None
     if tool == "Bash" and isinstance(ti.get("command"), str):
         cmd = ti["command"]
         if process_listing_in(cmd):

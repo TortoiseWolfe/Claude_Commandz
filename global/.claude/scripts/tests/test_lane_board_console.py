@@ -81,13 +81,13 @@ class Console(unittest.TestCase):
         self.assertEqual(out["text"], "worker key OK · spend: the cost report failed (HTTP 529) · 0 lanes on it now")
 
     def test_a_dead_old_key_says_it_no_longer_works_and_a_new_admin_key_is_needed(self):
-        err = ("needs an Admin key: no cost report request made (source=.env fallback admin=no check=401)\n"
-               "key: source=.env fallback admin=no check=401\n")
+        err = ("needs an Admin key: no cost report request made (source=admin-key file admin=no check=401)\n"
+               "key: source=admin-key file admin=no check=401\n")
         out = lc.load(NOW, {}, [], dict(CONSOLE), script=self.script, runner=Runner("", err, 2))
         self.assertEqual(out["text"], "worker key OK · spend: the old key no longer works (HTTP 401): a new Admin key is needed · 0 lanes on it now")
         self.assertNotIn("none saved", out["text"], "a key did exist, so the row does not say none was saved")
-        self.assertEqual((out["key_source"], out["key_admin"], out["key_check"]), (".env fallback", "no", "401"))
-        self.assertIn("Key used for spend: .env fallback; an Admin key: no; plain check HTTP 401 (never the value)", out["tip"])
+        self.assertEqual((out["key_source"], out["key_admin"], out["key_check"]), ("admin-key file", "no", "401"))
+        self.assertIn("Key used for spend: admin-key file; an Admin key: no; plain check HTTP 401 (never the value)", out["tip"])
 
     def test_a_working_key_that_is_not_an_admin_key_says_the_saved_key_is_not_one(self):
         err = "needs an Admin key: x\nkey: source=admin-key file admin=no check=200\n"

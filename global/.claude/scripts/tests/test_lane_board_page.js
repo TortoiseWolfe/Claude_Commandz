@@ -1041,6 +1041,14 @@ test("28a. the Working gauge names the next jobs that can fill its open slots", 
   assert.match(sub, /4 more could run: P2 harmonic-egg #12 made-up client job; P4 claude-commandz #20 made-up tooling job/);
 });
 
+test("29a. a flag whose rows a lane holds says held, not waiting on a person", async () => {
+  const m = gaugeModel();
+  m.intake.counts.P1 = {all: 13, ready: 0, held: 13};
+  const p = await openPage([working("real-1")], {}, m);
+  const col = p.doc.querySelectorAll("#flags .fcol")[1];
+  assert(/0 ready · 13 held by a lane or a window · 0 waiting on a person/.test(col.textContent), col.textContent);
+});
+
 test("29. every flag has its own column with its count, its ready count and its meaning; tickets sit in the column of their flag", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
   const cols = p.doc.querySelectorAll("#flags .fcol");

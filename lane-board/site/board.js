@@ -918,7 +918,7 @@ function intakeNodes(intake, model) {
     col.setAttribute("aria-label", flag + ": " + plural(c.all, "ticket", "tickets") + ", " + c.ready + " ready");
     const head = el("h3");
     head.append(el("b", "flag", flag), el("span", "n", String(c.all)), el("span", "w", (intake.flags || {})[flag] || ""));
-    const sums = el("p", "fsum", c.all ? c.ready + " ready · " + (c.all - c.ready) + " waiting on a person" : "none waiting");
+    const sums = el("p", "fsum", c.all ? c.ready + " ready" + (c.held ? " · " + c.held + " held by a lane or a window" : "") + " · " + (c.all - c.ready - (c.held || 0)) + " waiting on a person" : "none waiting");
     const open_ = expandedFlags.has(flag);
     const shown = open_ ? mine : mine.slice(0, FLAG_SHOWN);
     col.append(head, sums, ...shown.map(ticketNode));
