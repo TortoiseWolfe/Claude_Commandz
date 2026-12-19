@@ -1,0 +1,13 @@
+{
+  "id": "g483-ansi-refuse",
+  "source": "guard-328 follow-up, issue 483, fourth automated review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"$(X $'\\'' )\" <<'EOF'\n)\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "In a dollar-quote string a backslash escapes the single quote, so the quote walk reads the string differently from bash and loses track of what is open; a segment with one is not trusted to the walk and keeps the refusal.",
+  "issue": 483
+}

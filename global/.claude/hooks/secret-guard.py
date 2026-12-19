@@ -8145,7 +8145,11 @@ def _unclosed_expansion(seg):
     A small walk with a stack of what is open, the way bash reads it (reviews of the first two versions: a single quote inside double quotes is a letter, so
     stripping `'...'` pairs could remove the `${` itself, and a lone `)` or `}` written inside quotes balances a plain count while the expansion stays open).
     A quote opened inside an open `${` or `$(` is a quote again; a backslash skips the next character outside single quotes. Only an open expansion counts,
-    not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file."""
+    not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
+    Third review: the walk does not know three things, so a segment with one of them is not trusted to it and keeps the refusal: `$'...'` (a backslash
+    escapes the quote inside it), a `#` comment inside `$(` (its quote or closer is not read), and a `case` pattern `a)` inside `$(` (its `)` closes nothing)."""
+    if "$'" in seg or ("$(" in seg and ("#" in seg or re.search(r"\bcase\b", seg))):
+        return True
     stack, i, n = [], 0, len(seg)
     while i < n:
         c = seg[i]
