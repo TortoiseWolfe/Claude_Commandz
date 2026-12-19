@@ -8154,13 +8154,18 @@ def _unclosed_expansion(seg):
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
+        j = i + 1
+        if c == "$" and top != "'":
+            while seg[j:j + 2] == "\\\n":
+                j += 2  # bash removes a backslash-newline before it reads what follows a dollar sign (fourth blind review: `$\<newline>{` is `${`)
+        nxt = seg[j:j + 1]
         word_start = i == 0 or seg[i - 1] in " \t\n;&|()<>`"  # every shell metacharacter: a `#` after any of them starts a comment (`$#` and `${#` follow `$` and `{`)
         if top == "'":
             if c == "'":
                 stack.pop()
         elif c == "\\":
             i += 1
-        elif c == "$" and seg[i + 1:i + 2] == "'" and top != '"':
+        elif c == "$" and nxt == "'" and top != '"':
             return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
@@ -8174,9 +8179,9 @@ def _unclosed_expansion(seg):
                 stack.pop()
             else:
                 stack.append('"')
-        elif c == "$" and seg[i + 1:i + 2] in ("{", "(", "["):
-            stack.append(seg[i + 1])
-            i += 1
+        elif c == "$" and nxt in ("{", "(", "["):
+            stack.append(nxt)
+            i = j  # j is the opener's own place, past any backslash-newline
         elif c == "`":
             if top == "`":
                 stack.pop()
