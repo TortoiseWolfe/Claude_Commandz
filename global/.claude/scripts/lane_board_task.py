@@ -238,7 +238,26 @@ def add_next(web):
 def run():
     first = up()
     second = refresh()
+    if first == 0 and second == 0:
+        # After successful refresh, run the lane filler to start new lanes
+        _run_filler()
     return first or second
+
+
+def _run_filler():
+    """Run lane_board_intake.py start-now to fill free lane slots."""
+    try:
+        r = subprocess.run([
+            sys.executable, str(HERE / "lane_board_intake.py"), "start-now",
+            "--model", str(home() / ".claude" / "state" / "lane-board" / "model.json")
+        ], capture_output=True, text=True, timeout=60, errors="replace")
+        if r.returncode == 0 and r.stdout.strip():
+            for line in r.stdout.strip().splitlines():
+                print("lane_board_task: filler started: %s" % line.strip())
+        elif r.returncode != 0:
+            print("lane_board_task: filler failed: %s" % (r.stderr.strip().splitlines() or ["?"])[-1], file=sys.stderr)
+    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired) as e:
+        print("lane_board_task: filler error: %s" % str(e)[:200], file=sys.stderr)
 
 
 XML = """<?xml version="1.0" encoding="UTF-16"?>
