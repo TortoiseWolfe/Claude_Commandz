@@ -149,6 +149,7 @@ wake_code() {
     turn) echo turn-ended ;;         idle-remind) echo idle-remind ;; job-idle) echo job-idle ;;
     capture-end) echo capture-ended ;;
     handoff) echo handoff-orphan ;;  step-url) echo step-no-link ;;   done-proof) echo done-no-proof ;;
+    done-pr-url) echo done-bad-pr-url ;;
     stamp) echo stamp-ahead ;;       dead) echo pane-dead ;;          lock) echo stale-lock ;;
     ctx) echo context-unknown ;;     thrash) echo recycle-thrash ;;   recycle-failed) echo recycle-failed ;;
     start-load) echo start-load ;;
@@ -181,6 +182,7 @@ wake_classify() {
     "idle: "*) kind=idle-remind; re='^idle: ([^ ]+) ' ;;
     "handoff: lane "*) kind=handoff; re='^handoff: lane ([^ ]+) ' ;;
     "step without URL: "*) kind=step-url; re='^step without URL: ([^ ]+) ' ;;
+    "done without real PR URL: "*) kind=done-pr-url; re='^done without real PR URL: ([^ ]+) ' ;;
     "done without proof: "*) kind=done-proof; re='^done without proof: ([^ ]+) ' ;;
     "stamp ahead: "*) kind=stamp; re='^stamp ahead: ([^ ]+) ' ;;
     "dead: "*) kind=dead; re='^dead: ([^ ]+) ' ;;
@@ -557,11 +559,19 @@ line1_class() {
 # 26 Oct 11:52 AM, Jonathan, after a relayed lane step reached him with no link: "so you are asking me to do something with out givng me the
 # url to do it, again".
 step_url_check() {
-  local l=$1 rep first sum mark
+  local l=$1 rep first sum mark has_pull_new
   rep=$(report_of "$l"); [ -n "$rep" ] || return 0
   first=$(head -n 1 "$rep" 2>/dev/null)
   [ "$(line1_class "$first")" = step ] || return 0
-  case "$first" in *https://*) return 0 ;; esac
+  # Real PR URLs (https://github.com/owner/repo/pull/NUMBER) pass
+  case "$first" in *https://github.com/*/*/pull/[0-9]*) return 0 ;; esac
+  # /pull/new/ branch page URLs do NOT pass (fall through to wake logic below)
+  has_pull_new=0
+  case "$first" in *https://github.com/*/*/pull/new/*) has_pull_new=1 ;; esac
+  # Other https:// URLs pass (but not if we already detected /pull/new/)
+  if [ "$has_pull_new" = 0 ]; then
+    case "$first" in *https://*) return 0 ;; esac
+  fi
   # 28 Nov 2026: on the tower (NCC-74656) a page served on localhost and opened on its screen is the right link, so http://127.0.0.1 and
   # http://localhost pass there (the host word must end at a character that is not part of a host name: localhost.example.com does not).
   # NX-01, a missing machine file and any other name keep the https:// rule.
@@ -579,6 +589,26 @@ step_url_check() {
   printf '%s' "$sum" > "$mark"
   echo "step without URL: $l (line 1 of $rep starts STEP-FOR-JONATHAN and has no https:// link); asked the lane to rewrite it"
   "$lane_sh" --send "$l" "Hub: line 1 of your report.md is a STEP-FOR-JONATHAN with no link. Rewrite line 1 so it carries the full https:// URL of the exact page, says which browser (the fleet Chromium and its tab title, or his own) and how he will know it is done; bring the fleet tab to the front first. He cannot act on a step without the URL. A step he runs in a terminal has no page: for that one, line 1 names the command to run starting with ! and the verdict line he reads afterward (for example: run !bash ~/.claude/scripts/launch.sh, then read its last line, RESULT: PASS). Never invent a link for a step that has no page." >/dev/null 2>&1 || true
+  hit=1; other=1
+}
+
+# A DONE line whose only PR link is a /pull/new/ branch page is not a real PR. done_pr_url_check <lane> (no subshell: it sets hit and other)
+# flags it and asks the lane to rewrite line 1 with the real pull request link. Once per distinct line 1.
+done_pr_url_check() {
+  local l=$1 rep first sum mark has_pull_new
+  rep=$(report_of "$l"); [ -n "$rep" ] || return 0
+  first=$(head -n 1 "$rep" 2>/dev/null)
+  [ "$(line1_class "$first")" = done ] || return 0
+  case "$first" in *https://github.com/*/*/pull/[0-9]*) return 0 ;; esac
+  has_pull_new=0
+  case "$first" in *https://github.com/*/*/pull/new/*) has_pull_new=1 ;; esac
+  [ "$has_pull_new" = 1 ] || return 0
+  sum=$(printf '%s' "$first" | cksum | cut -d' ' -f1)
+  mark="$recycle_dir/.doneprurl-$l"
+  [ "$(cat "$mark" 2>/dev/null)" != "$sum" ] || return 0
+  printf '%s' "$sum" > "$mark"
+  echo "done without real PR URL: $l (line 1 of $rep has only a /pull/new/ branch page, not a pull request); asked the lane to rewrite it"
+  "$lane_sh" --send "$l" "Hub: line 1 of your report.md says DONE but the only PR link is a /pull/new/ branch page (https://github.com/<owner>/<repo>/pull/new/<branch>), which is not a pull request. Open the pull request and rewrite line 1 with the real PR link (https://github.com/<owner>/<repo>/pull/<number>). Do not claim DONE merged or installed until the real PR exists." >/dev/null 2>&1 || true
   hit=1; other=1
 }
 
@@ -2076,6 +2106,7 @@ while :; do
       parked_wake_check "$l"
       stamp_ahead_check "$l"
       done_proof_check "$l"
+      done_pr_url_check "$l"
       # a report changes what is in flight: refresh OpenClaw's status digest, detached so the exit is not held up
       setsid nohup timeout 90 "$HOME/.claude/scripts/openclaw_status_refresh.sh" >>"$HOME/.claude/state/status-refresh.log" 2>&1 3>&- 4<&- &
       # and put the report itself into Jonathan's chat, after a short settle so a report still being written is posted whole

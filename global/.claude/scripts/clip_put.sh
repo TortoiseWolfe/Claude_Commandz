@@ -21,6 +21,23 @@ PATH=/usr/bin:/bin
 LC_ALL=C.UTF-8
 export PATH LC_ALL
 PS=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe
+
+# Refuse to run from a lane: only the hub may put things on the clipboard.
+if [ -n "${AFA_LANE:-}" ] && [ "$AFA_LANE" = "1" ]; then
+    echo "clip_put.sh: only the hub puts things on the clipboard; lanes must not call clip_put.sh" >&2
+    exit 4
+fi
+case "$PWD" in
+    */.claude/state/lanes/*)
+        echo "clip_put.sh: only the hub puts things on the clipboard; lanes must not call clip_put.sh" >&2
+        exit 4
+        ;;
+    */.worktrees/*-lane-*|*/.worktrees/*-lane)
+        echo "clip_put.sh: only the hub puts things on the clipboard; lanes must not call clip_put.sh" >&2
+        exit 4
+        ;;
+esac
+
 if [ "$#" -gt 1 ]; then
     echo "clip_put.sh: give the text as ONE argument (quote it)" >&2
     exit 1
