@@ -339,14 +339,32 @@ def _cmp_prints_bytes_in(text):
     return False
 
 
+def _separators_are_bare(text):
+    """True when text holds no backslash and no command separator (; | & < > or a newline) inside a quote, and its quotes close: then the split below cuts the
+    text where bash does. A backslash-newline or a newline in a quote joins lines the split would cut (security review of 7128b998)."""
+    if "\\" in text:
+        return False
+    q = ""
+    for c in text:
+        if q:
+            if c == q:
+                q = ""
+            elif c in ";|&<>\n":
+                return False
+        elif c in "\"'":
+            q = c
+    return not q
+
+
 def _compares_the_real_claude_folder(text):
+    bare = _separators_are_bare(text)
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
                 if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
-                        and all(p in ("do", "then", "else", "!", "time", "{") for p in words[:i])  # cmp is the command, not an argument word (`cat cmp "$S"` reads $S; hub review of 74865b62)
+                        and bare and all(p in ("do", "then", "else", "!", "time", "{") for p in words[:i])  # cmp is the command, not an argument word (`cat cmp "$S"` reads $S; hub review of 74865b62)
                         and "$(" not in seg and "`" not in seg and "<(" not in text  # cmp names a missing operand in its error, so a substitution in an operand prints what it reads (hub review of PR 482)
                         and not any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in rest if not a.startswith("-"))):
                     # 19 Dec 2026 (guard-328): plain cmp prints "differ: byte N, line M" or nothing, never a line of either file, so a variable, a glob or a cd beside it reads no folder
