@@ -712,6 +712,23 @@ fi
 # Run a tmux command, or just print it under --dry-run.
 t() { if [ "$dry" = 1 ]; then printf 'tmux'; printf ' %q' "$@"; echo; else tmux "$@"; fi; }
 
+# Type a start line into a lane's window. A line over about 8 KB made tmux refuse it ("command too long"; an agy lane in a repo with 138 checkouts got one
+# --add-dir for each, twice over, 21 KB; real tmux 3.5 refuses a line over about 16 KB). A long line is written to a file beside the lane folder (not inside
+# it: the engine could replace a file there) and the window's own shell sources it, so every word runs exactly as typed. A file that cannot be written ends
+# the start. A dry run keeps printing the whole line. tmux's limit is in bytes, not characters: ${#cmd} counts characters in a UTF-8 shell, so a path or word
+# in another script could pass under the limit and still be refused. Count the bytes. Every engine's start and a --resume go through here.
+send_start_line() {  # <tmux target> <lane folder> <line>
+  local target="$1" hand="$2" cmd="$3" cmd_bytes startf
+  cmd_bytes="$(printf %s "$cmd" | wc -c)"
+  if [ "$dry" != 1 ] && [ "$cmd_bytes" -gt "${LANE_CMD_MAX:-6000}" ]; then
+    startf="$(dirname "$hand")/.start-$(basename "$hand").sh"
+    rm -rf -- "$startf"
+    { ( umask 077; printf '%s\n' "$cmd" >"$startf" ) 2>/dev/null && [ -s "$startf" ]; } || { echo "lane.sh: the start line is $cmd_bytes bytes and cannot be written to $startf; the lane is not started" >&2; exit 1; }
+    cmd="source $(printf %q "$startf")"
+  fi
+  t send-keys -t "$target" "$cmd" Enter
+}
+
 # A new lanes session starts at a fixed size and keeps it. A detached session otherwise sits at 80x24, and Claude Code's narrow-pane layout
 # hides the spinner and input line that send_to reads (28 Oct 2026: two recycles on the tower reported FAILED although the re-prime message
 # was in the lane's transcript). window-size manual keeps detached windows at default-size; windows in a session that already exists are
@@ -3503,7 +3520,7 @@ if [ "$mode" = resume ]; then
   fi
   lock_lane_worktree "$dir" "$name"
   pane_ready_for_start "$SESSION:$name" || exit 1
-  t send-keys -t "$SESSION:$name" "$cmd" Enter
+  send_start_line "$SESSION:$name" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" "$cmd"
   echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$cc_local" = 1 ] && echo cc-local || { [ "$console" = 1 ] && echo console || echo subscription; }))"
   exit 0
 fi
@@ -4026,19 +4043,7 @@ else
   cmd="$(lane_env_prefix "$name" "$hand")${cc_env}claude --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 fi
 pane_ready_for_start "$target" || exit 1
-# A start line over about 8 KB made tmux refuse it ("command too long"; an agy lane in a repo with 138 checkouts got one --add-dir for each, twice
-# over, 21 KB). A long line is written to a file beside the lane folder (not inside it: the engine could replace a file there) and the window's own shell
-# sources it, so every word runs exactly as typed. A file that cannot be written ends the start. A dry run keeps printing the whole line.
-# tmux's limit is in bytes, not characters: ${#cmd} counts characters in a UTF-8 shell, so a path or word in another script could pass under the limit
-# and still be refused. Count the bytes.
-cmd_bytes="$(printf %s "$cmd" | wc -c)"
-if [ "$dry" != 1 ] && [ "$cmd_bytes" -gt "${LANE_CMD_MAX:-6000}" ]; then
-  startf="$(dirname "$hand")/.start-$(basename "$hand").sh"
-  rm -rf -- "$startf"
-  { ( umask 077; printf '%s\n' "$cmd" >"$startf" ) 2>/dev/null && [ -s "$startf" ]; } || { echo "lane.sh: the start line is $cmd_bytes bytes and cannot be written to $startf; the lane is not started" >&2; exit 1; }
-  cmd="source $(printf %q "$startf")"
-fi
-t send-keys -t "$target" "$cmd" Enter
+send_start_line "$target" "$hand" "$cmd"
 
 if [ "$engine" != claude ] || [ "$headless" = 1 ]; then
   echo "# headless: no dialogs to answer; progress in $hand/out.log"

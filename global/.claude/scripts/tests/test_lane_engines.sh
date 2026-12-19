@@ -62,6 +62,9 @@ case "$1" in
       esac
     else printf 'ready\n'; fi ;;
   send-keys)
+    # Like real tmux: a command line over its limit is refused, and nothing is typed. Real tmux 3.5 took 16300 bytes and refused 20000 ("command too long",
+    # 17 Dec 2026), so this stub refuses at 16000: a start that puts a long prompt or a long folder list on the line fails here as it did on the tower.
+    if [ "$(printf %s "$*" | wc -c)" -gt 16000 ]; then echo "command too long" >&2; exit 1; fi
     if [ "${2:-}" = -t ] && [ -n "${4:-}" ]; then
       printf '%s\n' "$4" >"$TMUX_SENT"
       if [ "${5:-}" = Enter ] && [ "${RUN_LANE_COMMANDS:-0}" = 1 ]; then
@@ -1287,5 +1290,39 @@ assert_contains "$LAST_COMMAND" 'source ' 'a line under the limit in characters 
 unset LC_ALL
 SHORT_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-short-line"
 [ ! -e "$(dirname "$SHORT_HAND")/.start-$(basename "$SHORT_HAND").sh" ] && checks=$((checks + 1)) || fail 'a short line writes no start file'
+
+# 17 Dec 2026: `lane.sh --engine agy` opened a window with a bare shell and "command too long". The stub tmux above now refuses a line over 16000 bytes like
+# the real one. A prompt of 60 KB (far over tmux's limit) goes by file in every engine's start: the line stays short and the engine program gets all of it.
+LONG_PROMPT="$TMP/long-prompt.md"
+{ printf 'LONG-PROMPT-BEGIN\n'; for i in $(seq 1 600); do printf 'Line %s of a long prompt that must reach the engine whole, none of it on the tmux line.\n' "$i"; done; printf 'LONG-PROMPT-END\n'; } >"$LONG_PROMPT"
+[ "$(wc -c <"$LONG_PROMPT")" -gt 40000 ] && checks=$((checks + 1)) || fail 'the long prompt should be over 40 KB'
+: >"$TMP/agy-calls"; : >"$TMP/codex-calls"; : >"$TMP/copilot-calls"
+for eng in agy codex copilot opencode; do
+  run_lane --engine "$eng" --allow-client "long-prompt-$eng" "$REPO" sonnet "$LONG_PROMPT"
+  [ "$LAST_STATUS" = 0 ] || printf '%s\n' "${LAST_OUTPUT:0:600}" >&2
+  assert_exit 0 "$LAST_STATUS" "a $eng lane with a 60 KB prompt starts, tmux does not refuse its line"
+  [ "$(printf %s "$LAST_COMMAND" | wc -c)" -lt 8000 ] && checks=$((checks + 1)) || fail "the $eng tmux line is $(printf %s "$LAST_COMMAND" | wc -c) bytes; it must stay under 8000"
+  assert_not_contains "$LAST_COMMAND" 'LONG-PROMPT-BEGIN' "the $eng tmux line holds none of the prompt"
+done
+LONG_AGY="$(cat "$TMP/agy-calls")"
+assert_contains "$LONG_AGY" 'LONG-PROMPT-BEGIN' 'the agy program got the start of the long prompt'
+assert_contains "$LONG_AGY" 'Line 300 of a long prompt' 'the agy program got the middle of the long prompt'
+assert_contains "$LONG_AGY" 'LONG-PROMPT-END' 'the agy program got the end of the long prompt'
+assert_contains "$(cat "$TMP/codex-calls")" 'LONG-PROMPT-END' 'the codex program got the end of the long prompt'
+assert_contains "$(cat "$TMP/copilot-calls")" 'LONG-PROMPT-END' 'the copilot program got the end of the long prompt'
+# A resume types its line through the same door: a lane that was started with many extra folders resumes without "command too long".
+RES_DIRS=""; for i in $(seq 1 150); do RES_DIRS="${RES_DIRS:+$RES_DIRS:}$TMP/many-roots/root-$i-with-a-fairly-long-folder-name-to-pad-the-path-out"; done
+RES_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-resume-many-roots"; mkdir -p "$RES_HAND"
+printf '%s\tresume-many-roots\t%s\tsonnet\tsubscription\t%s\t%s\tsess-many-1\t-\thigh\toff\t-\t-\t-\t%s\n' "$(date +%F)" "$REPO" "$PROMPT" "$RES_HAND/report.md" "$RES_DIRS" >>"$INDEX"
+mkdir -p "$TMP/resbin"; printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/claude-calls"\n' "$TMP" >"$TMP/resbin/claude"; chmod +x "$TMP/resbin/claude"
+PATH="$TMP/resbin:$PATH" run_lane --resume resume-many-roots
+[ "$LAST_STATUS" = 0 ] || printf '%s\n' "${LAST_OUTPUT:0:600}" >&2
+assert_exit 0 "$LAST_STATUS" 'a resumed lane with 150 extra folders is typed without "command too long"'
+RES_START="$(dirname "$RES_HAND")/.start-$(basename "$RES_HAND").sh"
+assert_contains "$LAST_COMMAND" "source $(printf %q "$RES_START")" 'a long resume line is sourced from a file'
+assert_contains "$(cat "$RES_START")" 'claude --resume sess-many-1' 'the resume file holds the real resume command'
+assert_contains "$(cat "$RES_START")" "root-150-with-a-fairly-long-folder-name-to-pad-the-path-out" 'the resume file holds the last extra folder'
+assert_contains "$(cat "$TMP/claude-calls")" '--resume sess-many-1' 'the window ran the resume command from the file'
+assert_contains "$(cat "$TMP/claude-calls")" "root-150-with-a-fairly-long-folder-name-to-pad-the-path-out" 'the program got the last extra folder'
 
 printf 'ok - %s checks passed\n' "$checks"
