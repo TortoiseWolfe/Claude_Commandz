@@ -346,6 +346,7 @@ def _compares_the_real_claude_folder(text):
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
                 if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
+                        and "$(" not in seg and "`" not in seg and "<(" not in text  # cmp names a missing operand in its error, so a substitution in an operand prints what it reads (hub review of PR 482)
                         and not any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in rest if not a.startswith("-"))):
                     # 19 Dec 2026 (guard-328): plain cmp prints "differ: byte N, line M" or nothing, never a line of either file, so a variable, a glob or a cd beside it reads no folder
                     # to the screen. `continue`, not `break`: a later compare tool in the same segment (`cmp a b "$(diff -r x ~/.claude)"`) is still looked at. A word that IS the real
@@ -7992,8 +7993,10 @@ def _without_data_heredoc_bodies(cmd):
         # guard-328, 19 Dec 2026: a file may also be named as one double-quoted word that starts with a plain variable and goes on in plain path words
         # (`cat > "$CLAUDE_JOB_DIR/tmp/note.txt" <<'EOF'`). Inside double quotes the variable is one word, never split or globbed, and a feeder only writes it; every
         # file a feeder writes still has to be a prose file before a lane start or a note send may stand beside it (below).
+        # Braces both present or both absent (hub review of PR 482): an unbalanced `"${X/note.txt"` makes bash read on across lines for the closing brace, so the quoted
+        # heredoc after it is never seen and its "body" runs as commands.
         feeder = (r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))"
-                  r"(?:[ \t]+(?:>>?[ \t]*)?(?:[\w./~=:,@%+\-]+|\"\$\{?[A-Za-z_]\w*\}?(?:/[\w./~=:,@%+\-]+)*\"))*[ \t]*")
+                  r"(?:[ \t]+(?:>>?[ \t]*)?(?:[\w./~=:,@%+\-]+|\"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})(?:/[\w./~=:,@%+\-]+)*\"))*[ \t]*")
         inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd|mkdir)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
         lines = cmd.split("\n")
         kept = []
