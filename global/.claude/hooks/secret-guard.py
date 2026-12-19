@@ -345,8 +345,12 @@ def _compares_the_real_claude_folder(text):
         for i, w in enumerate(words):
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
-                if os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest):
-                    break  # 19 Dec 2026 (guard-328): plain cmp prints "differ: byte N, line M" or nothing, never a line of either file, so it reads no folder to the screen, whatever its words are
+                if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
+                        and not any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in rest if not a.startswith("-"))):
+                    # 19 Dec 2026 (guard-328): plain cmp prints "differ: byte N, line M" or nothing, never a line of either file, so a variable, a glob or a cd beside it reads no folder
+                    # to the screen. `continue`, not `break`: a later compare tool in the same segment (`cmp a b "$(diff -r x ~/.claude)"`) is still looked at. A word that IS the real
+                    # .claude folder, or names a credential file, keeps the old reading (security review of the commit, 19 Dec 2026).
+                    continue
                 # recursive: a short flag holding r or R, or any abbreviation of --recursive that GNU diff accepts (--r, --rec, ...)
                 recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or (a.startswith("--r") and "--recursive".startswith(a)) for a in rest)
                 # the words that name a path: plain words, and the value of an --opt=value word (--from-file=DIR, --to-file=DIR)
