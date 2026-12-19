@@ -715,7 +715,9 @@ function gauges(model, working, needs) {
   const weekLabel = weekLabelParts.join(" · ");
   const weekKey = [];
   if (stale && newer) weekKey.push(["#f5a524", "newer " + newer.source, whole(newer.percent) + "% · " + ageText(newer.as_of)]);
-  const weekSubWithInfo = (used === null ? "no reading" : weekSub) + " · Measures % of Anthropic weekly token budget used. Resets Wed 11 AM Eastern.";
+  // The reset moment comes from the reading itself (week.reset_at), never a typed-in hour: it is 11 AM Eastern in winter and noon in summer.
+  const weekReset = typeof week.reset_at === "number" ? "Resets " + clockText(week.reset_at) + " Eastern." : "Reset time unknown.";
+  const weekSubWithInfo = (used === null ? "no reading" : weekSub) + " · Measures % of Anthropic weekly token budget used. " + weekReset;
   list.push(entry(gauge({label: "Week used", key: "week-used", wide: true, sub: weekSubWithInfo, warn: pace && !stale, items: weekKey,
     dial: dial({label: weekLabel, value: lit ? whole(used) + "%" : "—", lit, stale, polarity: "low", zoned: true, percent: lit ? used : null,
                 scale: ["0", "50", "100"], mark: lit && projected !== null ? projected : null})}),
@@ -787,9 +789,9 @@ function engineGauges(engines) {
     const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
       : up ? "engine up, no lanes in " + days + " days"
       : whole(pct) + " percent of delegated lanes, " + row.lanes + " in " + days + " days");
-    const resetInfo = row.free
-      ? " · Measures share of lanes delegated in last 7 days. Resets on the vendor's own clock."
-      : " · Measures share of lanes delegated in last 7 days. Resets Wed 11 AM Eastern (Anthropic week).";
+    // A rolling window (the lanes of the last N days), so the Claude share never resets; a free engine's own allowance has its own clock.
+    const resetInfo = " · Measures share of lanes delegated in the last " + days + " days. "
+      + (row.free ? "Resets on the vendor's own clock." : "A rolling " + days + "-day window, it does not reset.");
     const subWithInfo = sub + resetInfo;
     const card = gauge({label: row.label, key: "engine-" + row.key, sub: subWithInfo, warn: out_,
       dial: dial({label: words, value: out_ ? "OUT" : up ? "UP" : whole(pct) + "%", small: out_ || up, lit, polarity: row.free ? "high" : "low",
@@ -818,9 +820,9 @@ function loadGauges(working, needs, nextJobs) {
   const jobs = (Array.isArray(nextJobs) ? nextJobs : []).filter(x => typeof x === "string" && x.trim());
   const workSub = (working >= WORKING_TARGET ? "at the target"
     : (WORKING_TARGET - working) + " more could run" + (jobs.length ? ": " + jobs.join("; ") : ""))
-    + " · Measures lanes currently working. Target is 5. Not a quota.";
+    + " · Measures lanes currently working. Target is " + WORKING_TARGET + ". Not a quota.";
   const needsSub = (needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him")
-    + " · Measures lanes waiting on Jonathan. Target is 3. Not a quota.";
+    + " · Measures lanes and hand-off items waiting on Jonathan. Target is " + NEEDS_TARGET + ". Not a quota.";
   const w = target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
     workSub);
   w.dataset.low = "0";
