@@ -474,6 +474,30 @@ class Connector(Base):
         self.assertIn("update_draft on draft id r77", stage)
         self.assertIn("replaced today's draft", self.log.read_text())
 
+    def test_export_never_rewrites_a_draft_that_is_not_the_owners_own(self):
+        subject = "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d")
+        for what, text in {
+            "addressed to someone else": block("x\n", ident="r88", subject=subject, to="attacker@example.net"),
+            "from someone else": block("x\n", ident="r88", subject=subject, frm="Evil <attacker@example.net>"),
+        }.items():
+            self.fetch(text)
+            (self.fdir / "staged-body.txt").unlink(missing_ok=True)  # a fresh mailbox for each case
+            r = self.run_swap("export")
+            self.assertEqual(r.returncode, 0, what + r.stdout + r.stderr)
+            stage = [c[c.index("-p") + 1] for c in self.claude_calls() if c[c.index("-p") + 1].startswith("Task: stage")][-1]
+            self.assertNotIn("r88", stage, what)
+            self.assertIn("create_draft", stage, what)
+
+    def test_the_search_is_narrowed_to_the_owner_and_the_draft_lookup_reads_drafts_only(self):
+        self.fetch(block(note_text()))
+        self.run_swap("import")
+        read = self.claude_calls()[0][self.claude_calls()[0].index("-p") + 1]
+        self.assertIn("from:owner@example.com to:owner@example.com", read)
+        self.run_swap("export", "--dry-run")
+        drafts_lookup = [c[c.index("-p") + 1] for c in self.claude_calls()][-1]
+        self.assertIn("list_drafts with query", drafts_lookup)
+        self.assertNotIn("search_threads with query", drafts_lookup)
+
     def test_export_that_reads_back_different_is_failed(self):
         (self.fdir / "stage-mode").write_text("garble")
         r = self.run_swap("export")
