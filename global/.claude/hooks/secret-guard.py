@@ -8137,6 +8137,17 @@ def _without_grep_flags(segs):
     return "\n".join(out)
 
 
+_UNCLOSED_EXPANSION = re.compile(r"\$\{[^}]*\Z")
+
+
+def _unclosed_expansion(seg):
+    """Issue 483: a segment that ends inside a `${` with no `}` after it. Bash keeps reading for the closing brace on the lines below, so a quoted heredoc
+    that follows is never opened and its "body" runs as commands: a `}"` line, a `cat` of a credential file, then a line with the other quote pairs the two
+    quotes for the splitter and for blank_quotes, which then read the `cat` as quoted prose. Text this walk cannot place is not blanked. A `${` inside a
+    single-quoted string is only text and does not count."""
+    return bool(_UNCLOSED_EXPANSION.search(re.sub(r"'[^']*'", "", seg)))
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
@@ -8153,6 +8164,8 @@ def prints_sensitive(cmd):
         return None
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
+    if any(_unclosed_expansion(s) for s in segs):
+        return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
         label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
         if not label:
