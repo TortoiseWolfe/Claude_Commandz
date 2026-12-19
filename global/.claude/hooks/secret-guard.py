@@ -8154,7 +8154,7 @@ def _unclosed_expansion(seg):
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
-        word_start = i == 0 or seg[i - 1] in " \t\n;&|("
+        word_start = i == 0 or seg[i - 1] in " \t\n;&|()<>`"  # every shell metacharacter: a `#` after any of them starts a comment (`$#` and `${#` follow `$` and `{`)
         if top == "'":
             if c == "'":
                 stack.pop()
