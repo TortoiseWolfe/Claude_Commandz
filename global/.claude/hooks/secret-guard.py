@@ -8146,14 +8146,15 @@ def _unclosed_expansion(seg):
     stripping `'...'` pairs could remove the `${` itself, and a lone `)` or `}` written inside quotes balances a plain count while the expansion stays open).
     A quote opened inside an open `${` or `$(` is a quote again; a backslash skips the next character outside single quotes. Only an open expansion counts,
     not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
-    Third review: the walk does not know three things, so a segment with one of them is not trusted to it and keeps the refusal: `$'...'` (a backslash
-    escapes the quote inside it), a `#` comment inside `$(` (its quote or closer is not read), and a `case` pattern `a)` inside `$(` (its `)` closes nothing)."""
-    if "$(" in seg and ("#" in seg or re.search(r"\bcase\b", seg)):
-        return True
+    The walk does not know three things, so the moment it meets one it stops trusting itself and keeps the refusal: `$'...'` (a backslash escapes the quote
+    inside it), a `#` that starts a word while a `$(` or backtick is open (a comment: its quote or closer is not read), and a `case` word there (its
+    pattern `a)` closes nothing). Only there: a `#` outside any substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version).
+    `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
     stack, i, n = [], 0, len(seg)
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
+        word_start = i == 0 or seg[i - 1] in " \t\n;&|("
         if top == "'":
             if c == "'":
                 stack.pop()
@@ -8161,6 +8162,8 @@ def _unclosed_expansion(seg):
             i += 1
         elif c == "$" and seg[i + 1:i + 2] == "'" and top != '"':
             return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
+        elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
+            return True  # a comment or a case pattern inside a substitution: the walk cannot read either
         elif c == "'" and top != '"':
             stack.append("'")
         elif c == '"':
@@ -8168,7 +8171,7 @@ def _unclosed_expansion(seg):
                 stack.pop()
             else:
                 stack.append('"')
-        elif c == "$" and seg[i + 1:i + 2] in ("{", "("):
+        elif c == "$" and seg[i + 1:i + 2] in ("{", "(", "["):
             stack.append(seg[i + 1])
             i += 1
         elif c == "`":
@@ -8176,14 +8179,14 @@ def _unclosed_expansion(seg):
                 stack.pop()
             else:
                 stack.append("`")
-        elif c == "}" and top == "{":
+        elif (c == "}" and top == "{") or (c == "]" and top == "["):
             stack.pop()
         elif c == "(" and top == "(":
             stack.append("(")
         elif c == ")" and top == "(":
             stack.pop()
         i += 1
-    return any(s in "{(`" for s in stack)
+    return any(s in "{[(`" for s in stack)
 
 
 def prints_sensitive(cmd):
