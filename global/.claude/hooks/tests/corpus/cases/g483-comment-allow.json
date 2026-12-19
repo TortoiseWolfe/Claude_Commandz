@@ -1,0 +1,13 @@
+{
+  "id": "g483-comment-allow",
+  "source": "guard-328 follow-up, issue 483, blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "echo \"$(date)\" # a note about the check\ngrep -q hooks __HOME__/.claude/settings.json"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "A closed command substitution followed by a trailing comment, then a quiet search of the settings file, was allowed before this fix and must stay allowed: the hash is outside the substitution, so the unclosed-expansion check does not read it as a comment inside one.",
+  "issue": 483
+}

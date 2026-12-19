@@ -8137,6 +8137,74 @@ def _without_grep_flags(segs):
     return "\n".join(out)
 
 
+def _unclosed_expansion(seg):
+    """Issue 483: True when a segment ends inside a `${`, a `$(` or a backtick that bash has not closed yet. Bash keeps reading for the closer on the lines
+    below, so a quoted heredoc that follows is never opened and its "body" runs as commands: a line with a closer, a `cat` of a credential file, then a line
+    with a lone quote pairs the two quotes for the splitter and for blank_quotes, which then read the `cat` as quoted prose. Text this walk cannot place is
+    not blanked: the caller keeps the refusal.
+    A small walk with a stack of what is open, the way bash reads it (reviews of the first two versions: a single quote inside double quotes is a letter, so
+    stripping `'...'` pairs could remove the `${` itself, and a lone `)` or `}` written inside quotes balances a plain count while the expansion stays open).
+    A quote opened inside an open `${` or `$(` is a quote again; a backslash skips the next character outside single quotes. Only an open expansion counts,
+    not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
+    The walk does not know three things, so the moment it meets one it stops trusting itself and keeps the refusal: `$'...'` (a backslash escapes the quote
+    inside it), a `#` that starts a word while a `$(` or backtick is open (a comment: its quote or closer is not read), and a `case` word there (its
+    pattern `a)` closes nothing). Only there: a `#` outside any substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version).
+    `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
+    stack, i, n = [], 0, len(seg)
+    while i < n:
+        c = seg[i]
+        top = stack[-1] if stack else None
+        word_start = i == 0 or seg[i - 1] in " \t\n;&|()<>`"  # every shell metacharacter: a `#` after any of them starts a comment (`$#` and `${#` follow `$` and `{`)
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            i += 1
+        elif c == "$" and seg[i + 1:i + 2] == "'" and top != '"':
+            return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
+        elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
+            return True  # a comment or a case pattern inside a substitution: the walk cannot read either
+        elif top is None and c == "#" and word_start and "\n" in seg[i:]:
+            return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
+            # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`); a comment that ends the segment is plain text
+        elif c == "'" and top != '"':
+            stack.append("'")
+        elif c == '"':
+            if top == '"':
+                stack.pop()
+            else:
+                stack.append('"')
+        elif c == "$" and seg[i + 1:i + 2] in ("{", "(", "["):
+            stack.append(seg[i + 1])
+            i += 1
+        elif c == "`":
+            if top == "`":
+                stack.pop()
+            else:
+                stack.append("`")
+        elif (c == "}" and top == "{") or (c == "]" and top == "["):
+            stack.pop()
+        elif c == "(" and top == "(":
+            stack.append("(")
+        elif c == ")" and top == "(":
+            stack.pop()
+        i += 1
+    return any(s in "{[(`" for s in stack)
+
+
+def _expansion_never_closes(segs, ops):
+    """Issue 483: True when an expansion opened in one segment is not closed by the end of the command. The splitter cuts at a pipe, a semicolon, an ampersand and
+    a newline even inside a `$(`, so `n=$(grep -c x f || echo 0)` is two segments and the first ends inside the open `$(`. The segments are joined again (each
+    with the separator that stood in front of it) until the walk finds the expansion closed, and only the joined text is judged; a run that never closes keeps
+    the refusal (review of the fifth version: a plain substitution with an or-or, a pipe, an and-and or a line break was refused, and main allowed it)."""
+    run = None
+    for seg, op in zip(segs, ops):
+        run = seg if run is None else run + op + seg
+        if not _unclosed_expansion(run):
+            run = None
+    return run is not None
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
@@ -8153,6 +8221,8 @@ def prints_sensitive(cmd):
         return None
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
+    if _expansion_never_closes(segs, all_ops):
+        return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
         label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
         if not label:

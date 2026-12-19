@@ -1,0 +1,13 @@
+{
+  "id": "g483-bracket-refuse",
+  "source": "guard-328 follow-up, issue 483, blind review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"$[X\" <<'EOF'\n]\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "The old arithmetic opener dollar and open square bracket keeps reading for its closing bracket like a command substitution does, so the heredoc is never opened and the cat runs; the unclosed-expansion walk counts it as an opener.",
+  "issue": 483
+}
