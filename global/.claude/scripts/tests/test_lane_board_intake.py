@@ -225,7 +225,7 @@ class Openings(unittest.TestCase):
 
     def test_counts_hold_the_full_totals_per_flag_and_the_model_is_capped(self):
         out = build(issues=[issue(i) for i in range(1, 201)])
-        self.assertEqual(out["counts"]["P2"], {"all": 200, "ready": 200})
+        self.assertEqual(out["counts"]["P2"], {"all": 200, "ready": 200, "held": 0})
         self.assertEqual(out["tickets_total"], 200)
         self.assertEqual(len(out["tickets"]), li.TICKET_CAP)
 
@@ -1126,6 +1126,12 @@ class HeldRows(unittest.TestCase):
         self.assertFalse(by["window-0"]["ready"])
         self.assertIn("Sunday afternoon window", by["window-0"]["held_why"])
         self.assertEqual(out["counts"]["P1"]["ready"], 0)
+
+    def test_held_rows_are_counted_as_held_not_as_waiting_on_a_person(self):
+        # 18 Dec 2026: P1 read "0 ready, 13 waiting on a person" with every row owned by a lane; the page needs the held count to tell them apart
+        out = self.build_with(self.held_rows() + [dict(row("person-1", days=2), owner="Jonathan", next_step="Say yes")], [])
+        p1 = out["counts"]["P1"]
+        self.assertEqual((p1["all"], p1["ready"], p1["held"]), (5, 1, 4))
 
     def test_a_row_with_no_owner_and_no_window_still_starts(self):
         out = self.build_with([dict(row("free-1", days=2), owner="", next_step="Write it up")], [])
