@@ -687,7 +687,8 @@ function gauges(model, working, needs) {
   const week = G.week || {};
   const head = week.headline || {};
   const used = typeof head.percent === "number" ? head.percent : null;
-  const projected = typeof week.projected === "number" ? week.projected : null;
+  const tooEarly = !!week.too_early_to_project;
+  const projected = tooEarly ? null : (typeof week.projected === "number" ? week.projected : null);
   const nowS = Date.now() / 1000;
   const aged = typeof head.as_of === "number" && (nowS < head.as_of || (typeof head.age_limit_s === "number" && nowS - head.as_of > head.age_limit_s));
   const stale = used !== null && (head.stale === true || aged);
@@ -696,16 +697,28 @@ function gauges(model, working, needs) {
   const newer = (week.crosschecks || []).filter(r => r && typeof r.percent === "number" && typeof r.as_of === "number" && !r.stale)
     .sort((a, b) => b.as_of - a.as_of)[0];
   const pace = projected !== null && projected >= 100;
-  const weekSub = [projected !== null && !stale ? "heading for " + whole(projected) + "%" : null,
-                   week.days_left != null ? week.days_left + " days left" : null,
-                   stale ? "STALE: " + whole(used) + "% " + readAge : readAge].filter(Boolean).join(" · ");
-  const weekLabel = used === null ? "Week used: no reading"
-    : "Week used: " + whole(used) + " percent" + (stale ? ", stale, the reading is old" : "") + ", " + readAge
-      + (projected !== null && !stale ? ", heading for " + whole(projected) + " percent" : "")
-      + (week.days_left != null ? ", " + week.days_left + " days left" : "");
+  const weekSubParts = [];
+  if (projected !== null && !stale) weekSubParts.push("heading for " + whole(projected) + "%");
+  else if (tooEarly) weekSubParts.push("too early to project");
+  if (week.days_left != null) weekSubParts.push(week.days_left + " days left");
+  weekSubParts.push(stale ? "STALE: " + whole(used) + "% " + readAge : readAge);
+  const weekSub = weekSubParts.join(" · ");
+  const weekLabelParts = [];
+  if (used === null) {
+    weekLabelParts.push("Week used: no reading");
+  } else {
+    weekLabelParts.push("Week used: " + whole(used) + " percent" + (stale ? ", stale, the reading is old" : "") + ", " + readAge);
+    if (projected !== null && !stale) weekLabelParts.push("heading for " + whole(projected) + " percent");
+    else if (tooEarly) weekLabelParts.push("too early to project");
+    if (week.days_left != null) weekLabelParts.push(week.days_left + " days left");
+  }
+  const weekLabel = weekLabelParts.join(" · ");
   const weekKey = [];
   if (stale && newer) weekKey.push(["#f5a524", "newer " + newer.source, whole(newer.percent) + "% · " + ageText(newer.as_of)]);
-  list.push(entry(gauge({label: "Week used", key: "week-used", wide: true, sub: used === null ? "no reading" : weekSub, warn: pace && !stale, items: weekKey,
+  // The reset moment comes from the reading itself (week.reset_at), never a typed-in hour: it is 11 AM Eastern in winter and noon in summer.
+  const weekReset = typeof week.reset_at === "number" ? "Resets " + clockText(week.reset_at) + " Eastern." : "Reset time unknown.";
+  const weekSubWithInfo = (used === null ? "no reading" : weekSub) + " · Measures % of Anthropic weekly token budget used. " + weekReset;
+  list.push(entry(gauge({label: "Week used", key: "week-used", wide: true, sub: weekSubWithInfo, warn: pace && !stale, items: weekKey,
     dial: dial({label: weekLabel, value: lit ? whole(used) + "%" : "—", lit, stale, polarity: "low", zoned: true, percent: lit ? used : null,
                 scale: ["0", "50", "100"], mark: lit && projected !== null ? projected : null})}),
     !lit || used >= 85 || pace));
@@ -725,7 +738,8 @@ function gauges(model, working, needs) {
   const spendLabel = none ? "Spent today: none yet"
     : "Spent today: " + dollars(all) + " in all, hub " + dollars(hub) + ", lanes " + dollars(all - hub)
       + (top.length ? ", top: " + top.slice(0, 3).map(t => t[0] + " " + dollars(t[1])).join(", ") : "");
-  list.push(entry(gauge({label: "Spent today", key: "spent-today", wide: true, sub: none ? "none yet today" : "of " + dollars(spendMax) + " on this dial",
+  const spendSubWithInfo = (none ? "none yet today" : "of " + dollars(spendMax) + " on this dial") + " · Measures $ spent today across all lanes. Resets at midnight daily.";
+  list.push(entry(gauge({label: "Spent today", key: "spent-today", wide: true, sub: spendSubWithInfo,
     dial: dial({label: spendLabel, value: none ? "—" : dollars(all), lit: !none, polarity: "low", percent: none ? null : 100 * all / spendMax,
                 scale: ["$0", dollars(spendMax / 2), dollars(spendMax)]}),
     items: [["#e5e7eb", "hub", dollars(hub)]].concat(top.map(t => [t[2], t[0], dollars(t[1])])).filter(r => r[2] !== "$0")}), false));
@@ -740,7 +754,8 @@ function gauges(model, working, needs) {
   const consState = !cons ? "no reading" : cons.stale ? "stale, " + word : ok ? "ok" : "failed, " + word;
   const consLit = !!(cons && !cons.stale);
   const consSub = !cons ? "no reading" : (cons.text ? cons.text + " · " : "") + consAge + (cons.stale ? " · STALE" : "") + (spendAge ? " · " + spendAge : "");
-  list.push(entry(gauge({label: "Console key", key: "console-key", sub: consSub, warn: !ok, tip: cons && cons.tip,
+  const consSubWithInfo = consSub + " · Measures console API key health. Checked periodically.";
+  list.push(entry(gauge({label: "Console key", key: "console-key", sub: consSubWithInfo, warn: !ok, tip: cons && cons.tip,
     dial: dial({label: "Console key: " + consState + (consAge ? ", " + consAge : ""),
                 value: !consLit ? "—" : ok ? "OK" : word.toUpperCase().slice(0, 6), small: consLit && !ok, lit: consLit, stale: !!cons, polarity: "low",
                 percent: !consLit ? null : ok ? 0 : 100, color: BAD})}), !ok));
@@ -774,7 +789,11 @@ function engineGauges(engines) {
     const words = row.label + ": " + (out_ ? "out of allowance until " + clockText(row.out_until)
       : up ? "engine up, no lanes in " + days + " days"
       : whole(pct) + " percent of delegated lanes, " + row.lanes + " in " + days + " days");
-    const card = gauge({label: row.label, key: "engine-" + row.key, sub, warn: out_,
+    // A rolling window (the lanes of the last N days), so the Claude share never resets; a free engine's own allowance has its own clock.
+    const resetInfo = " · Measures share of lanes delegated in the last " + days + " days. "
+      + (row.free ? "Resets on the vendor's own clock." : "A rolling " + days + "-day window, it does not reset.");
+    const subWithInfo = sub + resetInfo;
+    const card = gauge({label: row.label, key: "engine-" + row.key, sub: subWithInfo, warn: out_,
       dial: dial({label: words, value: out_ ? "OUT" : up ? "UP" : whole(pct) + "%", small: out_ || up, lit, polarity: row.free ? "high" : "low",
                   percent: lit ? pct : null, scale: ["0", "50", "100"]})});
     card.dataset.low = row.free ? "0" : "1";
@@ -799,13 +818,16 @@ function loadGauges(working, needs, nextJobs) {
   const wColor = working >= WORKING_TARGET ? COLORS.done : COLORS.working;
   const nColor = needs > NEEDS_TARGET ? COLORS.blocked : needs === NEEDS_TARGET ? COLORS.ready : COLORS.done;
   const jobs = (Array.isArray(nextJobs) ? nextJobs : []).filter(x => typeof x === "string" && x.trim());
-  const workSub = working >= WORKING_TARGET ? "at the target"
-    : (WORKING_TARGET - working) + " more could run" + (jobs.length ? ": " + jobs.join("; ") : "");
+  const workSub = (working >= WORKING_TARGET ? "at the target"
+    : (WORKING_TARGET - working) + " more could run" + (jobs.length ? ": " + jobs.join("; ") : ""))
+    + " · Measures lanes currently working. Target is " + WORKING_TARGET + ". Not a quota.";
+  const needsSub = (needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him")
+    + " · Measures lanes and hand-off items waiting on Jonathan. Target is " + NEEDS_TARGET + ". Not a quota.";
   const w = target("Working now", working, WORKING_TARGET, wColor, working + " of " + WORKING_TARGET,
     workSub);
   w.dataset.low = "0";
   const n = target("Needs you", needs, NEEDS_TARGET, nColor, needs + " of " + NEEDS_TARGET,
-    needs > NEEDS_TARGET ? (needs - NEEDS_TARGET) + " over the limit" : "ready for him, or blocked on him");
+    needsSub);
   return [entry(w, working < WORKING_TARGET), entry(n, needs >= NEEDS_TARGET)];
 }
 

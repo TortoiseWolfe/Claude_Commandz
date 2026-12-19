@@ -1087,6 +1087,16 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
         reset_at = hd.weekly_reset_ts("Week resets " + estimate["resets"] + ":")
     days_left = max(0, math.ceil((reset_at - now_ts) / 86400)) if reset_at is not None else None
 
+    # If the week just reset (less than 6 hours ago), the 24-hour burn rate spans the old week
+    # and is not reliable for projection. Suppress projection and show "too early to project".
+    week_start = hd.week_start_ts(estimate.get("resets") and "Week resets " + estimate["resets"] + ":" or "", now_ts) if estimate.get("resets") else None
+    too_early = week_start is not None and (now_ts - week_start) < 6 * 3600
+    if too_early:
+        estimate = dict(estimate)
+        estimate["burn_per_day"] = None
+        estimate["projected"] = None
+        estimate["too_early_to_project"] = True
+
     spend_cache = cache.get("spend") if isinstance(cache.get("spend"), dict) else {}
     spend_cache_at = _number(spend_cache.get("at"))
     if spend_data is UNSET:
@@ -1128,7 +1138,8 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     return {
         "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
                  "reset_at": reset_at, "days_left": days_left,
-                 "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected")},
+                 "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected"),
+                 "too_early_to_project": estimate.get("too_early_to_project", False)},
         "spend": spend, "console": console,
         "harmonic_egg": _harmonic_egg(now_ts, gauge_cache, full),
         "engines": engine_share(lane_rows, now_ts),
