@@ -1,0 +1,293 @@
+"""test_decision_quotes.py: decision_quotes.py finds lines that say Jonathan decided something and checks them against his typed words.
+
+Every transcript here is synthetic (written into a temporary folder); the repo is public, so no real text goes in. HOME is a
+temporary folder too, so the session lookup under ~/.claude/projects never sees a real transcript.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "decision_quotes.py"
+sys.path.insert(0, str(SCRIPT.parent))
+import decision_quotes as dq  # noqa: E402
+
+QUESTION = "Should the run keep the sealed copies of the old key or destroy them after a rollback?"
+CARD = {"question": QUESTION, "header": "Copies", "multiSelect": False, "options": [
+    {"label": "Hold, ask me again", "description": ""},
+    {"label": "Keep them (Recommended)", "description": "Keep the sealed copies."},
+    {"label": "Destroy them", "description": "Shred them."}]}
+OLD_LINE = "- Q2 (his card answer): Keep them, the sealed copies stay until a later try works."
+TYPED = "YES, keep the sealed copies and the old key until a later try succeeds; the new key stays live."
+GOOD = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal, session %s): "YES, keep the sealed copies and the old key until a later try succeeds."'
+GOOD_NO_SESSION = GOOD.replace(", session %s", "")
+SID = "1a2b3c4d"
+
+
+def typed_user(text, origin="human"):
+    d = {"type": "user", "message": {"role": "user", "content": text}, "timestamp": "2026-12-19T22:50:00Z"}
+    if origin:
+        d["origin"] = {"kind": origin}
+    return d
+
+
+def queued(text, kind="human"):
+    return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": text, "origin": {"kind": kind}}}
+
+
+def card_asked():
+    return {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "c1", "name": "AskUserQuestion", "input": {"questions": [CARD]}}]}}
+
+
+def card_answered(answer):
+    return {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "answered"}]},
+            "toolUseResult": {"questions": [CARD], "answers": {QUESTION: answer}, "annotations": {}}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        (self.home / ".claude" / "projects" / "proj").mkdir(parents=True)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        self.addCleanup(self._restore_home)
+
+    def _restore_home(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+
+    def transcript(self, entries, name="current.jsonl", session=None):
+        folder = self.home / ".claude" / "projects" / "proj" if session else Path(self.tmp.name)
+        path = folder / ((session + "-0000-4000-8000-000000000000.jsonl") if session else name)
+        path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        return str(path)
+
+    def check(self, text, entries=None, lane=False, **kw):
+        ctx = dq.Context(self.transcript(entries) if entries is not None else None, lane=lane, **kw)
+        return dq.check_text(text, ctx)
+
+    def codes(self, text, entries=None, **kw):
+        return [p[2] for p in self.check(text, entries, **kw)]
+
+
+class Evidence(Base):
+    def typed(self, entries):
+        return dq.load_evidence(self.transcript(entries)).typed
+
+    def test_his_typed_message_counts(self):
+        self.assertEqual(self.typed([typed_user("Yes, go ahead.")]), ["yes go ahead"])
+
+    def test_a_message_with_no_origin_counts_and_a_task_notification_does_not(self):
+        self.assertEqual(self.typed([typed_user("one", origin=None), typed_user("two", origin="task-notification")]), ["one"])
+
+    def test_a_pasted_message_counts_with_its_tags_dropped(self):
+        got = self.typed([queued('<pasted_content id="x">\n/goal do the thing now\n</pasted_content>')])
+        self.assertEqual(got, ["goal do the thing now"])
+
+    def test_a_queued_command_that_is_not_human_does_not_count(self):
+        self.assertEqual(self.typed([queued("a lane's note to the hub", kind="task-notification")]), [])
+
+    def test_tool_results_meta_and_harness_rows_do_not_count(self):
+        rows = [{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "yes"}]}},
+                dict(typed_user("injected skill text"), isMeta=True),
+                dict(typed_user("caveat"), rowSource="harness"),
+                typed_user("<system-reminder>hook text</system-reminder>")]
+        self.assertEqual(self.typed(rows), [])
+
+    def test_a_click_on_an_option_is_not_his_typed_word(self):
+        ev = dq.load_evidence(self.transcript([card_asked(), card_answered("Keep them (Recommended)")]))
+        self.assertEqual(ev.typed, [])
+        self.assertIn("keep them", ev.labels)
+
+    def test_text_typed_into_other_is_his_word(self):
+        ev = dq.load_evidence(self.transcript([card_asked(), card_answered("Keep them but only the newest copy")]))
+        self.assertEqual(ev.typed, ["keep them but only the newest copy"])
+
+    def test_a_missing_file_is_not_found(self):
+        self.assertFalse(dq.load_evidence(str(self.home / "nope.jsonl")).found)
+
+
+class Claims(Base):
+    def kinds(self, text):
+        return [k for _n, _l, k in dq.claims_in(text)]
+
+    def test_the_old_wording_is_a_claim(self):
+        self.assertEqual(self.kinds(OLD_LINE), ["claim"])
+
+    def test_phrases_that_launder_a_pick(self):
+        for line in ["Jonathan approved the swap.", "He chose to keep them.", "Jonathan's OK is on file.", "Per his answer, ship it.",
+                     "## Settled: Q2", "Approved by Jonathan on the card.", "The card answer was yes."]:
+            self.assertEqual(self.kinds(line), ["claim"], line)
+
+    def test_plain_lines_are_not_claims(self):
+        for line in ["Jonathan decides what gets built.", "The lane decided on a retry.", "Keep them in the vault.", "Run the tests."]:
+            self.assertEqual(self.kinds(line), [], line)
+
+    def test_pick_and_unconfirmed_lines_are_allowed(self):
+        self.assertEqual(self.kinds("PICK (not approved): keep the copies."), ["pick"])
+        self.assertEqual(self.kinds("- **PICK (not approved)**: his card answer was Keep them."), ["pick"])
+        self.assertEqual(self.kinds("UNCONFIRMED: his card answer was Keep them (not typed)."), [])
+
+    def test_a_decision_line_is_its_own_kind(self):
+        self.assertEqual(self.kinds(GOOD % SID), ["decision"])
+
+
+class Judging(Base):
+    def test_the_old_line_is_refused_as_no_quote(self):
+        got = self.check(OLD_LINE, [card_asked(), card_answered("Keep them (Recommended)")])
+        self.assertEqual([p[2] for p in got], ["no-quote"])
+        self.assertIn("PICK (not approved)", got[0][3])
+
+    def test_a_decision_traced_to_a_typed_message_passes(self):
+        self.assertEqual(self.codes(GOOD % SID, [typed_user(TYPED)]), [])
+
+    def test_a_pasted_goal_counts_as_his(self):
+        self.assertEqual(self.codes(GOOD % SID, [queued("<pasted_content id=\"a\">\n" + TYPED + "\n</pasted_content>")]), [])
+
+    def test_case_and_punctuation_do_not_matter(self):
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "yes keep the SEALED copies, and the old key"'
+        self.assertEqual(self.codes(line, [typed_user(TYPED)]), [])
+
+    def test_keep_them_from_a_card_is_refused_as_a_decision(self):
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:31 PM, hub terminal): "Keep them (Recommended)"'
+        got = self.check(line, [card_asked(), card_answered("Keep them (Recommended)")])
+        self.assertEqual([p[2] for p in got], ["card"])
+        self.assertIn("card option label", got[0][3])
+
+    def test_keep_them_from_a_card_is_allowed_as_a_pick(self):
+        line = "PICK (not approved): Keep them (Recommended), the card's own label."
+        self.assertEqual(self.codes(line, [card_asked(), card_answered("Keep them (Recommended)")]), [])
+
+    def test_a_quote_he_never_typed_is_refused(self):
+        self.assertEqual(self.codes(GOOD_NO_SESSION, [typed_user("Hello there, how is the build going today?")]), ["not-found"])
+
+    def test_a_quote_only_the_assistant_said_is_refused(self):
+        said = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": TYPED}]}}
+        self.assertEqual(self.codes(GOOD_NO_SESSION, [said]), ["not-found"])
+
+    def test_a_quote_from_a_task_notification_is_refused(self):
+        self.assertEqual(self.codes(GOOD_NO_SESSION, [queued(TYPED, kind="task-notification")]), ["not-found"])
+
+    def test_the_header_must_have_jonathan_date_time_and_place(self):
+        for header in ["a lane, 19 Dec 2026 5:50 PM, hub terminal", "Jonathan, 5:50 PM, hub terminal", "Jonathan, 19 Dec 2026, hub terminal",
+                       "Jonathan, 19 Dec 2026 5:50 PM"]:
+            line = 'DECISION (%s): "%s"' % (header, TYPED)
+            self.assertEqual(self.codes(line, [typed_user(TYPED)]), ["bad-header"], header)
+
+    def test_a_decision_with_no_quote_is_refused(self):
+        self.assertEqual(self.codes("DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): keep them", [typed_user(TYPED)]), ["no-quote"])
+
+    def test_a_short_quote_must_be_a_whole_message(self):
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "yes"'
+        self.assertEqual(self.codes(line, [typed_user("Yes")]), [])
+        self.assertEqual(self.codes(line, [typed_user("Yes, but wait for the report first")]), ["not-found"])
+
+    def test_an_ellipsis_skips_words_in_order(self):
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "YES, keep the sealed copies ... the new key stays live."'
+        self.assertEqual(self.codes(line, [typed_user(TYPED)]), [])
+        swapped = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "the new key stays live ... YES, keep the sealed copies"'
+        self.assertEqual(self.codes(swapped, [typed_user(TYPED)]), ["not-found"])
+
+    def test_text_typed_into_other_can_be_quoted(self):
+        entries = [card_asked(), card_answered("Keep them but only the newest copy of the old key")]
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:31 PM, hub terminal): "Keep them but only the newest copy of the old key"'
+        self.assertEqual(self.codes(line, entries), [])
+
+    def test_a_named_session_vouches_for_a_quote_in_a_lane(self):
+        self.transcript([typed_user(TYPED)], session=SID)
+        line = GOOD % SID
+        self.assertEqual(self.codes(line, [typed_user("the hub relayed this lane's prompt, quoting him")], lane=True), [])
+
+    def test_in_a_lane_its_own_prompt_does_not_count_as_his(self):
+        self.assertEqual(self.codes(GOOD % SID, [typed_user(TYPED)], lane=True), ["no-source"])
+
+    def test_a_named_session_with_no_kept_transcript_is_no_source(self):
+        self.assertEqual(self.codes(GOOD % "deadbeef", [typed_user("hello")]), ["no-source"])
+
+    def test_the_current_transcript_is_enough_when_the_named_one_is_gone(self):
+        self.assertEqual(self.codes(GOOD % "deadbeef", [typed_user(TYPED)]), [])
+
+    def test_a_quote_not_in_the_named_session_is_refused(self):
+        self.transcript([typed_user("Something else entirely, nothing about keys.")], session=SID)
+        self.assertEqual(self.codes(GOOD % SID, [typed_user("hi")]), ["not-found"])
+
+    def test_session_lookup_only_reads_the_projects_folder(self):
+        self.assertIsNone(dq.find_session_transcript("../../../etc"))
+        self.assertIsNone(dq.find_session_transcript("zz"))
+
+
+class Audit(Base):
+    def test_statuses(self):
+        self.transcript([typed_user(TYPED)], session=SID)
+        folder = Path(self.tmp.name) / "docs"
+        folder.mkdir()
+        (folder / "a.md").write_text("\n".join([
+            "plain line",
+            GOOD % SID,
+            OLD_LINE,
+            "He approved the swap.",
+            'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal, session %s): "a thing he never said at all"' % SID,
+            'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal, session deadbeef): "some words"',
+            "PICK (not approved): keep them.",
+        ]) + "\n", encoding="utf-8")
+        rows = dq.audit([str(folder)])
+        self.assertEqual([r[2] for r in rows], ["TRACED", "UNCONFIRMED-card", "UNCONFIRMED-no-quote", "UNCONFIRMED-not-found", "NO-SOURCE-KEPT"])
+        self.assertTrue(all(r[1].startswith(str(folder / "a.md") + ":") for r in rows))
+
+    def test_a_skip_list_is_honoured(self):
+        folder = Path(self.tmp.name) / "docs"
+        (folder / "private").mkdir(parents=True)
+        (folder / "private" / "x.md").write_text(OLD_LINE + "\n", encoding="utf-8")
+        (folder / "y.md").write_text(OLD_LINE + "\n", encoding="utf-8")
+        rows = dq.audit([str(folder)], skip_prefixes=[os.path.realpath(str(folder / "private"))])
+        self.assertEqual([r[1].split(":")[0] for r in rows], [str(folder / "y.md")])
+
+    def test_search_projects_finds_a_quote_with_no_named_session(self):
+        self.transcript([typed_user(TYPED)], session=SID)
+        line = 'DECISION (Jonathan, 19 Dec 2026 5:50 PM, hub terminal): "YES, keep the sealed copies and the old key until a later try succeeds."'
+        folder = Path(self.tmp.name) / "docs"
+        folder.mkdir()
+        (folder / "b.md").write_text(line + "\n", encoding="utf-8")
+        self.assertEqual([r[2] for r in dq.audit([str(folder)])], ["UNCONFIRMED-not-found"])
+        self.assertEqual([r[2] for r in dq.audit([str(folder)], search_projects=True)], ["TRACED"])
+
+
+class CommandLine(Base):
+    def run_cli(self, *args, stdin=None):
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "")}
+        return subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True, env=env, timeout=60)
+
+    def test_check_exits_1_with_one_line_per_refusal(self):
+        t = self.transcript([card_asked(), card_answered("Keep them (Recommended)")])
+        r = self.run_cli("check", "-", "--transcript", t, stdin=OLD_LINE + "\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("line 1 [no-quote]"), r.stdout)
+
+    def test_check_exits_0_when_the_text_is_clean(self):
+        t = self.transcript([typed_user(TYPED)])
+        r = self.run_cli("check", "-", "--transcript", t, stdin=(GOOD % SID) + "\nPICK (not approved): wait.\n")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_claims_lists_kinds(self):
+        r = self.run_cli("claims", "-", stdin="ok\n" + OLD_LINE + "\n")
+        self.assertEqual(r.stdout.split("\t")[:2], ["2", "claim"])
+
+    def test_audit_prints_a_header_and_rows(self):
+        f = Path(self.tmp.name) / "c.md"
+        f.write_text(OLD_LINE + "\n", encoding="utf-8")
+        r = self.run_cli("audit", str(f))
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "date\tfile:line\tstatus\tclaim")
+        self.assertEqual(lines[1].split("\t")[2], "UNCONFIRMED-card")
+
+
+if __name__ == "__main__":
+    unittest.main()
