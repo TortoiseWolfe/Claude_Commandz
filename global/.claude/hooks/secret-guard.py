@@ -8143,9 +8143,12 @@ _UNCLOSED_EXPANSION = re.compile(r"\$\{[^}]*\Z")
 def _unclosed_expansion(seg):
     """Issue 483: a segment that ends inside a `${` with no `}` after it. Bash keeps reading for the closing brace on the lines below, so a quoted heredoc
     that follows is never opened and its "body" runs as commands: a `}"` line, a `cat` of a credential file, then a line with the other quote pairs the two
-    quotes for the splitter and for blank_quotes, which then read the `cat` as quoted prose. Text this walk cannot place is not blanked. A `${` inside a
-    single-quoted string is only text and does not count."""
-    return bool(_UNCLOSED_EXPANSION.search(re.sub(r"'[^']*'", "", seg)))
+    quotes for the splitter and for blank_quotes, which then read the `cat` as quoted prose. Text this walk cannot place is not blanked.
+    Fail closed on the raw text, no quote is stripped first (automated review of the first version: a single quote inside double quotes is a letter in bash,
+    so stripping `'...'` pairs could remove the `${` itself, as in "'${X/note.txt" <<'EOF'). The same goes for the other two ways bash keeps reading past a
+    line end: an unclosed `$(` (more `$(` than `)` in the segment) and an odd number of backticks. It only decides when the command also names a credential
+    file, and costs a refusal only for prose that holds such an opener, a credential file name and nothing balancing it."""
+    return bool(_UNCLOSED_EXPANSION.search(seg)) or seg.count("$(") > seg.count(")") or seg.count("`") % 2 == 1
 
 
 def prints_sensitive(cmd):
