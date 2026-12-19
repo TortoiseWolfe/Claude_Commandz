@@ -342,7 +342,7 @@ def _cmp_prints_bytes_in(text):
 def _separators_are_bare(text):
     """True when text holds no backslash and no command separator (; | & < > or a newline) inside a quote, and its quotes close: then the split below cuts the
     text where bash does. A backslash-newline or a newline in a quote joins lines the split would cut (security review of 7128b998)."""
-    if "\\" in text:
+    if "\\" in text or any(s in text for s in ("$(", "`", "${", "#", "<<")):  # a substitution, expansion, comment or heredoc can span lines the split cuts (review of cb82346b)
         return False
     q = ""
     for c in text:
