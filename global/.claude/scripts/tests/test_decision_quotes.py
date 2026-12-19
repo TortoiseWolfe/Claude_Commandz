@@ -242,6 +242,13 @@ class Judging(Base):
         ctx = dq.Context(self.transcript(entries))
         self.assertEqual([p[2] for p in dq.check_text(bad, ctx, shell=True)], ["no-quote"])
 
+    def test_a_claim_hidden_behind_a_shell_word_or_a_column_is_refused(self):
+        entries = [typed_user(TYPED)]
+        ctx = dq.Context(self.transcript(entries))
+        cmd = "echo '%s' ; echo he approved the migration >> hub/deadlines.tsv" % GOOD_NO_SESSION
+        self.assertEqual([p[2] for p in dq.check_text(cmd, ctx, shell=True)], ["no-quote"])
+        self.assertEqual(self.codes(GOOD_NO_SESSION + "\the approved the migration", entries), ["no-quote"])
+
     def test_extra_columns_after_the_quote_in_a_tsv_line_are_fine(self):
         self.assertEqual(self.codes(GOOD_NO_SESSION + "\t2026-12-20\tnote", [typed_user(TYPED)]), [])
 

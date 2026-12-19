@@ -221,7 +221,8 @@ def _split_quote(rest, shell=False):
     The quote ends at the last closing mark on the line. In a shell command it ends at the first closing mark that is followed
     by nothing or by a shell word (a redirect, a flag, a pipe), so the rest of the command is not taken for his words.
     A tab ends the text too (a tab-separated file keeps more columns after it)."""
-    rest = rest.strip().split("\t")[0]
+    columns = rest.strip().split("\t")
+    rest, later_columns = columns[0], " ".join(columns[1:])
     if not rest or rest[0] not in QUOTE_OPEN:
         return None, ""
     inner = rest[1:]
@@ -238,11 +239,15 @@ def _split_quote(rest, shell=False):
     if end <= 0:
         return None, ""
     after = inner[end + 1:]
+    dropped = later_columns
     if shell:
         m = SHELL_BOUNDARY_RE.search(after)
         if m:
-            after = after[:m.start()]
-    return inner[:end], after.strip(" \t.)]*_;'`")
+            after, dropped = after[:m.start()], after[m.start():] + " " + later_columns
+    after = after.strip(" \t.)]*_;'`")
+    if not after and _claim_words(dropped):
+        after = dropped.strip()  # a claim hidden behind a shell word or a column is still a claim
+    return inner[:end], after
 
 
 def parse_decision(line, shell=False):
