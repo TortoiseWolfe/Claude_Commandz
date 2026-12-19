@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 # Add the scripts directory to the path
-SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "global" / ".claude" / "scripts"
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import lane_board_intake as intake
