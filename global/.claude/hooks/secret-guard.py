@@ -8164,6 +8164,9 @@ def _unclosed_expansion(seg):
             return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
+        elif top is None and c == "#" and word_start and "\n" in seg[i:]:
+            return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
+            # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`); a comment that ends the segment is plain text
         elif c == "'" and top != '"':
             stack.append("'")
         elif c == '"':
@@ -8189,6 +8192,19 @@ def _unclosed_expansion(seg):
     return any(s in "{[(`" for s in stack)
 
 
+def _expansion_never_closes(segs, ops):
+    """Issue 483: True when an expansion opened in one segment is not closed by the end of the command. The splitter cuts at a pipe, a semicolon, an ampersand and
+    a newline even inside a `$(`, so `n=$(grep -c x f || echo 0)` is two segments and the first ends inside the open `$(`. The segments are joined again (each
+    with the separator that stood in front of it) until the walk finds the expansion closed, and only the joined text is judged; a run that never closes keeps
+    the refusal (review of the fifth version: a plain substitution with an or-or, a pipe, an and-and or a line break was refused, and main allowed it)."""
+    run = None
+    for seg, op in zip(segs, ops):
+        run = seg if run is None else run + op + seg
+        if not _unclosed_expansion(run):
+            run = None
+    return run is not None
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
@@ -8205,7 +8221,7 @@ def prints_sensitive(cmd):
         return None
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
-    if any(_unclosed_expansion(s) for s in segs):
+    if _expansion_never_closes(segs, all_ops):
         return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
         label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
