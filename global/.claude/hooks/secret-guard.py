@@ -8148,7 +8148,7 @@ def _unclosed_expansion(seg):
     not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
     Third review: the walk does not know three things, so a segment with one of them is not trusted to it and keeps the refusal: `$'...'` (a backslash
     escapes the quote inside it), a `#` comment inside `$(` (its quote or closer is not read), and a `case` pattern `a)` inside `$(` (its `)` closes nothing)."""
-    if "$'" in seg or ("$(" in seg and ("#" in seg or re.search(r"\bcase\b", seg))):
+    if "$(" in seg and ("#" in seg or re.search(r"\bcase\b", seg)):
         return True
     stack, i, n = [], 0, len(seg)
     while i < n:
@@ -8159,6 +8159,8 @@ def _unclosed_expansion(seg):
                 stack.pop()
         elif c == "\\":
             i += 1
+        elif c == "$" and seg[i + 1:i + 2] == "'" and top != '"':
+            return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
         elif c == "'" and top != '"':
             stack.append("'")
         elif c == '"':
