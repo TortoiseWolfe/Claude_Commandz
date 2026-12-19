@@ -8184,8 +8184,8 @@ def _unclosed_expansion(seg):
                 stack.append("`")
         elif (c == "}" and top == "{") or (c == "]" and top == "["):
             stack.pop()
-        elif c == "(" and top == "(":
-            stack.append("(")
+        elif c in "([{" and top == c:
+            stack.append(c)  # bash reads these with a matched-pair count: `$[a[1]`, `${x:-{y}` and `$((1))` each need their inner opener closed too (third blind review)
         elif c == ")" and top == "(":
             stack.pop()
         i += 1
