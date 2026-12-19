@@ -60,6 +60,7 @@ def main(argv=None):
     ap.add_argument("--folder")
     ap.add_argument("--last", type=int, default=20)
     ap.add_argument("--since")
+    ap.add_argument("--max-median", type=int, help="Exit with error if median tokens exceed this threshold")
     a = ap.parse_args(argv)
     if a.folder:
         rows = folder_numbers(a.folder, a.last, a.since)
@@ -67,7 +68,11 @@ def main(argv=None):
             print("no sessions with an answer")
             return 1
         vals = [n for _, n in rows]
-        print("sessions %d  median %d  lowest %d  highest %d tokens at the first answer" % (len(vals), statistics.median(vals), min(vals), max(vals)))
+        median = statistics.median(vals)
+        print("sessions %d  median %d  lowest %d  highest %d tokens at the first answer" % (len(vals), median, min(vals), max(vals)))
+        if a.max_median is not None and median > a.max_median:
+            print("ERROR: median %d exceeds maximum %d" % (median, a.max_median), file=sys.stderr)
+            return 1
         return 0
     if a.file:
         n = first_prompt_tokens(a.file)

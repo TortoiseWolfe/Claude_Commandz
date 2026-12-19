@@ -49,6 +49,22 @@ class FirstPrompt(unittest.TestCase):
         rows = fp.folder_numbers(self.tmp, last=2)
         self.assertEqual([n for _, n in rows], [300, 200])
 
+    def test_max_median_exits_error_when_exceeded(self):
+        for i, n in enumerate((100, 200, 300)):
+            p = Path(self.tmp) / f"s{i}.jsonl"
+            write(p, [answer(n, 0, 0)])
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+        import subprocess
+        script = Path(__file__).resolve().parent.parent / "first_prompt_tokens.py"
+        env = dict(os.environ, PYTHONPATH=str(script.parent))
+        # median is 200, max-median 150 should fail
+        result = subprocess.run([sys.executable, str(script), "--folder", str(self.tmp), "--max-median", "150"], capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: median 200 exceeds maximum 150", result.stderr)
+        # max-median 250 should pass
+        result = subprocess.run([sys.executable, str(script), "--folder", str(self.tmp), "--max-median", "250"], capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
