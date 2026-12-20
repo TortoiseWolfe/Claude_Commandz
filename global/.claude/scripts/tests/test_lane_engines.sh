@@ -62,11 +62,14 @@ case "$1" in
       esac
     else printf 'ready\n'; fi ;;
   send-keys)
+    # Like real tmux: a command line over its limit is refused, and nothing is typed. Real tmux 3.5 took 16300 bytes and refused 20000 ("command too long",
+    # 17 Dec 2026), so this stub refuses at 16000: a start that puts a long prompt or a long folder list on the line fails here as it did on the tower.
+    if [ "$(printf %s "$*" | wc -c)" -gt 16000 ]; then echo "command too long" >&2; exit 1; fi
     if [ "${2:-}" = -t ] && [ -n "${4:-}" ]; then
       printf '%s\n' "$4" >"$TMUX_SENT"
       if [ "${5:-}" = Enter ] && [ "${RUN_LANE_COMMANDS:-0}" = 1 ]; then
         case "$4" in
-          'codex exec '*|'GIT_SSH_COMMAND='*'codex exec '*|'cd '*|'export DOCKER_CONFIG='* ) (cd "$TEST_CWD" && bash -c "$4") ;;
+          'codex exec '*|'GIT_SSH_COMMAND='*'codex exec '*|'cd '*|'export DOCKER_CONFIG='*|'source '* ) (cd "$TEST_CWD" && bash -c "$4") ;;
         esac
       fi
     fi
@@ -358,6 +361,7 @@ plain_start="$(printf '%s' "$LAST_OUTPUT" | tr -d '\\')"   # a dry run shell-quo
 assert_contains "$plain_start" 'Standing rule: when a step finishes, start the next item in your queue at once.' 'the start message carries the standing rule'
 assert_contains "$plain_start" 'never retry the same action another way' 'the start message says a refusal is BLOCKED, never retried another way (issue 136)'
 assert_contains "$plain_start" 'unless the refusal itself names a fix and says to run it again; then apply exactly that fix once' 'the exception: a refusal that names its own fix is applied once, as the refusal says (issue 136 review)'
+assert_contains "$plain_start" 'A scratch folder is a fresh mktemp -d every time' 'the start message says a scratch folder is a fresh mktemp -d, never an old folder cleared with rm -rf and reused (job 310)'
 assert_contains "$plain_start" 'items N' 'the start message asks for items N on a finished line 1'
 assert_contains "$plain_start" '## Proof' 'the start message asks for a ## Proof section'
 assert_contains "$plain_start" 'End a turn only with QUEUE EMPTY or BLOCKED (who/what) on report.md line 1.' 'the start message names QUEUE EMPTY and BLOCKED'
@@ -1062,7 +1066,14 @@ assert_not_contains "$LAST_OUTPUT" 'Hub:' 'and the echo above the rule is not mi
 
 # Delivered is the words in the lane's transcript: a user turn there holding the text sent makes --send exit 0.
 SLUG="$(sed 's/[^A-Za-z0-9]/-/g' <<<"$REPO")"; mkdir -p "$HOME_TEST/.claude/projects/$SLUG"
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+# --send adds " (hub, <date> <time> Eastern)" to what it types (issue 13), so the transcript holds the text with this minute's stamp and the next minute's.
+HOOK="$(dirname "$SCRIPT")/../hooks/draft-time-guard.py"
+STAMP_NOW="$(python3 -I "$HOOK" stamp)"; STAMP_NEXT="$(python3 -I "$HOOK" stamp --now "$(TZ=America/New_York date -d '+1 minute' '+%F %H:%M')")"
+# emit_tx FORMAT TEXT: one transcript line per stamp (this minute, the next), FORMAT holding one %s for the text with the stamp added.
+emit_tx() { local st; for st in "$STAMP_NOW" "$STAMP_NEXT"; do printf "$1\n" "$2 (hub, $st Eastern)"; done; }
+{ printf '%s\n' '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns"}}'
+  printf '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns (hub, %s Eastern)"}}\n' "$STAMP_NOW"
+  printf '{"type":"user","message":{"role":"user","content":"Jonathan says (from his OpenClaw chat): it does show the  porch columns (hub, %s Eastern)"}}\n' "$STAMP_NEXT"; } >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 # Delivered is looked for only in the lane's OWN transcript: point the lane's last index row at it.
 awk -F'\t' -v OFS='\t' '{r[NR]=$0; if ($2=="default-lane") last=NR} END{for (i=1;i<=NR;i++) { if (i==last) { split(r[i], f, "\t"); f[8]="live"; line=f[1]; for (j=2;j<=9;j++) line=line OFS f[j]; print line } else print r[i] }}' "$INDEX" >"$TMP/index.new" && mv "$TMP/index.new" "$INDEX"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'Jonathan says (from his OpenClaw chat): it does show the porch columns'
@@ -1072,7 +1083,7 @@ rm -f "$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 
 # The transcript decides: a screen the checks cannot read (text still looks typed, no spinner) does not turn a delivered message into a
 # failure (28 Oct 2026: two recycles reported FAILED on the tower with the re-prime message already in the lane's transcript).
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Hub: the screen is unreadable but this landed"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"user","message":{"role":"user","content":"%s"}}' 'Hub: the screen is unreadable but this landed' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-typed" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane 'Hub: the screen is unreadable but this landed'
 assert_exit 0 "$LAST_STATUS" '--send exits 0 when the transcript holds the words even though the screen looks unchanged'
 assert_contains "$LAST_OUTPUT" 'confirmed in its transcript (the screen check could not tell)' 'the wording says the screen could not tell'
@@ -1082,15 +1093,15 @@ rm -f "$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 # queue-operation "enqueue", then an attachment "queued_command" (seen in real lane transcripts, 21 Oct). --send used to print
 # NOT IN ITS TRANSCRIPT for every message that landed on a working lane.
 MID='Hub: one correction to your prompt, write the report to the lane folder'
-printf '%s\n' '{"type":"queue-operation","operation":"enqueue","content":"Hub:  one correction to your prompt, write the report to the lane folder"}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"queue-operation","operation":"enqueue","content":"%s"}' 'Hub:  one correction to your prompt, write the report to the lane folder' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 0 "$LAST_STATUS" '--send exits 0 for a message queued on a working lane (enqueue record)'
 assert_contains "$LAST_OUTPUT" 'confirmed in its transcript' 'a queued message counts as delivered'
-printf '%s\n' '{"type":"attachment","attachment":{"type":"queued_command","prompt":"'"$MID"'"}}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"attachment","attachment":{"type":"queued_command","prompt":"%s"}}' "$MID" >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 0 "$LAST_STATUS" '--send exits 0 once the queued message reaches the lane (queued_command record)'
 # Only an enqueue holds the words as input: a dequeue record with the same content is not delivery.
-printf '%s\n' '{"type":"queue-operation","operation":"dequeue","content":"'"$MID"'"}' >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
+emit_tx '{"type":"queue-operation","operation":"dequeue","content":"%s"}' "$MID" >"$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=default-lane run_lane --send default-lane "$MID"
 assert_exit 1 "$LAST_STATUS" '--send still fails when no record holds the words as input'
 assert_contains "$LAST_OUTPUT" 'NOT IN ITS TRANSCRIPT' 'the real failure is still reported'
@@ -1099,7 +1110,7 @@ rm -f "$HOME_TEST/.claude/projects/$SLUG/live.jsonl"
 # After /clear or a resume the lane writes a new transcript while the index row still names the old id: --send checks the recent ones too.
 printf '%s\tstale-id-lane\t%s\tsonnet\tsubscription\t%s\t%s\told-sess\t-\thigh\toff\n' "$(date +%F)" "$REPO" "$PROMPT" "$TMP/stale-id.md" >>"$HOME_TEST/.claude/state/lanes/index.tsv"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"You are a lane"}}' >"$HOME_TEST/.claude/projects/$SLUG/old-sess.jsonl"
-printf '%s\n' '{"type":"user","message":{"role":"user","content":"Hub: after the clear, carry on"}}' >"$HOME_TEST/.claude/projects/$SLUG/new-sess.jsonl"
+emit_tx '{"type":"user","message":{"role":"user","content":"%s"}}' 'Hub: after the clear, carry on' >"$HOME_TEST/.claude/projects/$SLUG/new-sess.jsonl"
 # The session hook records the lane's live session (new-sess); follow_session turns the row's old id into it.
 mkdir -p "$HOME_TEST/.claude/state/lanes/sessions"; printf 'new-sess\t%s\t-\n' "$(date +%s)" >"$HOME_TEST/.claude/state/lanes/sessions/stale-id-lane"
 LANE_SEND_CONFIRM_SECS=1 TMUX_PANE_FILE="$TMP/pane-dim" TMUX_HAS_SESSION=1 TMUX_WINDOWS=stale-id-lane run_lane --send stale-id-lane 'Hub: after the clear, carry on'
@@ -1225,5 +1236,93 @@ run_lane --dry-run --resume tier-res-fable
 assert_exit 0 "$LAST_STATUS" 'a fable site lane resumes'
 run_lane --dry-run --resume tier-res-plain
 assert_exit 0 "$LAST_STATUS" 'a sonnet lane without site words resumes'
+
+# A start line over the limit (an agy lane with 138 --add-dir folders made a 21 KB tmux line and tmux said "command too long") goes in a file the
+# window's shell sources; the line tmux gets stays short and the file holds every word of the real command.
+MANY_ARGS=(); for i in $(seq 1 150); do mkdir -p "$TMP/many-roots/root-$i-with-a-fairly-long-folder-name-to-pad-the-path-out"; MANY_ARGS+=(--add-dir "$TMP/many-roots/root-$i-with-a-fairly-long-folder-name-to-pad-the-path-out"); done
+run_lane --engine agy --allow-client "${MANY_ARGS[@]}" agy-many-roots "$REPO" sonnet "$PROMPT"
+[ "$LAST_STATUS" = 0 ] || printf '%s\n' "${LAST_OUTPUT:0:600}" >&2
+assert_exit 0 "$LAST_STATUS" 'an agy lane with 150 extra folders starts'
+MANY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-many-roots"
+MANY_START="$(dirname "$MANY_HAND")/.start-$(basename "$MANY_HAND").sh"
+[ "${#LAST_COMMAND}" -lt 8000 ] && checks=$((checks + 1)) || fail "the tmux line is ${#LAST_COMMAND} characters; it must stay under 8000"
+assert_contains "$LAST_COMMAND" "source $(printf %q "$MANY_START")" 'a long start line is sourced from a file'
+assert_not_contains "$LAST_COMMAND" 'root-77-with-a-fairly-long' 'no extra folder is named on the tmux line'
+[ -f "$MANY_START" ] || fail 'the start file is written'
+MANY_BODY="$(cat "$MANY_START")"
+assert_contains "$MANY_BODY" 'agy -p ' 'the start file holds the agy command'
+assert_contains "$MANY_BODY" "--add-dir $(printf %q "$TMP/many-roots/root-1-with-a-fairly-long-folder-name-to-pad-the-path-out")" 'the start file holds the first extra folder'
+assert_contains "$MANY_BODY" "--add-dir $(printf %q "$TMP/many-roots/root-150-with-a-fairly-long-folder-name-to-pad-the-path-out")" 'the start file holds the last extra folder'
+[ "$(stat -c %a "$MANY_START")" = 600 ] && checks=$((checks + 1)) || fail 'the start file is private to its owner'
+# A dry run prints the whole line and writes no file; a short line never uses a file.
+run_lane --dry-run --engine agy --allow-client "${MANY_ARGS[@]}" agy-many-dry "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'a dry run with 150 extra folders works'
+assert_contains "$LAST_OUTPUT" 'root-77-with-a-fairly-long' 'a dry run prints the whole line'
+MANY_DRY_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-many-dry"
+[ ! -e "$(dirname "$MANY_DRY_HAND")/.start-$(basename "$MANY_DRY_HAND").sh" ] && checks=$((checks + 1)) || fail 'a dry run writes no start file'
+run_lane --engine agy agy-short-line "$REPO" sonnet "$PROMPT"
+assert_not_contains "$LAST_COMMAND" 'source ' 'a short start line is sent as it is'
+# The sourced file really runs: this prompt holds single quotes, a dollar sign, a "$(touch injected)", double quotes, backticks and a newline between
+# two lines. Sourcing the written file must hand the stub agy that text unchanged and must not run any of it.
+SRC_PROMPT="$TMP/src-prompt.md"
+printf '%s\n' "Don't trust 'this' or \$HOME safely." '$(touch injected); "quoted"; `backticks`' >"$SRC_PROMPT"
+: >"$TMP/agy-calls"; rm -f "$REPO/injected"
+run_lane --engine agy --allow-client "${MANY_ARGS[@]}" agy-many-run "$REPO" sonnet "$SRC_PROMPT"
+assert_exit 0 "$LAST_STATUS" 'an agy lane with 150 extra folders starts again, to run the sourced file'
+assert_contains "$LAST_COMMAND" 'source ' 'the second long start is also sourced from a file'
+SRC_CALLS="$(cat "$TMP/agy-calls")"
+assert_contains "$SRC_CALLS" "$(printf '%s\n%s' "Don't trust 'this' or \$HOME safely." '$(touch injected); "quoted"; `backticks`')" 'the sourced file hands agy the prompt unchanged, newline, dollar sign, quotes and backticks included'
+assert_contains "$SRC_CALLS" "--add-dir $TMP/many-roots/root-150-with-a-fairly-long-folder-name-to-pad-the-path-out" 'the sourced file hands agy the last extra folder'
+[ ! -e "$REPO/injected" ] && checks=$((checks + 1)) || fail 'sourcing the start file ran text from the prompt'
+# tmux's limit is in bytes. Folder names in another script have more bytes than characters, so a line can be under the limit in characters and over it
+# in bytes. LANE_CMD_MAX is set to the line's own character count: the file is used only if the line is counted in bytes.
+for i in 1 2 3 4 5 6 7 8; do mkdir -p "$TMP/utf-roots/$i-ééééééééééééééééééééééééééééééééééééééé"; done
+UTF_ARGS=(); for i in 1 2 3 4 5 6 7 8; do UTF_ARGS+=(--add-dir "$TMP/utf-roots/$i-ééééééééééééééééééééééééééééééééééééééé"); done
+export LC_ALL=C.UTF-8
+LANE_CMD_MAX=1000000 run_lane --engine agy --allow-client "${UTF_ARGS[@]}" agy-utf-a "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'an agy lane with non-ASCII folder names starts'
+UTF_CHARS="${#LAST_COMMAND}"; UTF_BYTES="$(printf %s "$LAST_COMMAND" | wc -c)"
+[ "$UTF_BYTES" -gt "$((UTF_CHARS + 100))" ] && checks=$((checks + 1)) || fail "the non-ASCII line should have far more bytes than characters ($UTF_BYTES bytes, $UTF_CHARS characters)"
+assert_not_contains "$LAST_COMMAND" 'source ' 'a line under the limit is sent as it is'
+LANE_CMD_MAX="$UTF_CHARS" run_lane --engine agy --allow-client "${UTF_ARGS[@]}" agy-utf-b "$REPO" sonnet "$PROMPT"
+assert_exit 0 "$LAST_STATUS" 'the same lane starts with the limit at its character count'
+assert_contains "$LAST_COMMAND" 'source ' 'a line under the limit in characters but over it in bytes is sourced from a file'
+unset LC_ALL
+SHORT_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-agy-short-line"
+[ ! -e "$(dirname "$SHORT_HAND")/.start-$(basename "$SHORT_HAND").sh" ] && checks=$((checks + 1)) || fail 'a short line writes no start file'
+
+# 17 Dec 2026: `lane.sh --engine agy` opened a window with a bare shell and "command too long". The stub tmux above now refuses a line over 16000 bytes like
+# the real one. A prompt of 60 KB (far over tmux's limit) goes by file in every engine's start: the line stays short and the engine program gets all of it.
+LONG_PROMPT="$TMP/long-prompt.md"
+{ printf 'LONG-PROMPT-BEGIN\n'; for i in $(seq 1 600); do printf 'Line %s of a long prompt that must reach the engine whole, none of it on the tmux line.\n' "$i"; done; printf 'LONG-PROMPT-END\n'; } >"$LONG_PROMPT"
+[ "$(wc -c <"$LONG_PROMPT")" -gt 40000 ] && checks=$((checks + 1)) || fail 'the long prompt should be over 40 KB'
+: >"$TMP/agy-calls"; : >"$TMP/codex-calls"; : >"$TMP/copilot-calls"
+for eng in agy codex copilot opencode; do
+  run_lane --engine "$eng" --allow-client "long-prompt-$eng" "$REPO" sonnet "$LONG_PROMPT"
+  [ "$LAST_STATUS" = 0 ] || printf '%s\n' "${LAST_OUTPUT:0:600}" >&2
+  assert_exit 0 "$LAST_STATUS" "a $eng lane with a 60 KB prompt starts, tmux does not refuse its line"
+  [ "$(printf %s "$LAST_COMMAND" | wc -c)" -lt 8000 ] && checks=$((checks + 1)) || fail "the $eng tmux line is $(printf %s "$LAST_COMMAND" | wc -c) bytes; it must stay under 8000"
+  assert_not_contains "$LAST_COMMAND" 'LONG-PROMPT-BEGIN' "the $eng tmux line holds none of the prompt"
+done
+LONG_AGY="$(cat "$TMP/agy-calls")"
+assert_contains "$LONG_AGY" 'LONG-PROMPT-BEGIN' 'the agy program got the start of the long prompt'
+assert_contains "$LONG_AGY" 'Line 300 of a long prompt' 'the agy program got the middle of the long prompt'
+assert_contains "$LONG_AGY" 'LONG-PROMPT-END' 'the agy program got the end of the long prompt'
+assert_contains "$(cat "$TMP/codex-calls")" 'LONG-PROMPT-END' 'the codex program got the end of the long prompt'
+assert_contains "$(cat "$TMP/copilot-calls")" 'LONG-PROMPT-END' 'the copilot program got the end of the long prompt'
+# A resume types its line through the same door: a lane that was started with many extra folders resumes without "command too long".
+RES_DIRS=""; for i in $(seq 1 150); do RES_DIRS="${RES_DIRS:+$RES_DIRS:}$TMP/many-roots/root-$i-with-a-fairly-long-folder-name-to-pad-the-path-out"; done
+RES_HAND="$HOME_TEST/.claude/state/lanes/$(date +%F)-resume-many-roots"; mkdir -p "$RES_HAND"
+printf '%s\tresume-many-roots\t%s\tsonnet\tsubscription\t%s\t%s\tsess-many-1\t-\thigh\toff\t-\t-\t-\t%s\n' "$(date +%F)" "$REPO" "$PROMPT" "$RES_HAND/report.md" "$RES_DIRS" >>"$INDEX"
+mkdir -p "$TMP/resbin"; printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/claude-calls"\n' "$TMP" >"$TMP/resbin/claude"; chmod +x "$TMP/resbin/claude"
+PATH="$TMP/resbin:$PATH" run_lane --resume resume-many-roots
+[ "$LAST_STATUS" = 0 ] || printf '%s\n' "${LAST_OUTPUT:0:600}" >&2
+assert_exit 0 "$LAST_STATUS" 'a resumed lane with 150 extra folders is typed without "command too long"'
+RES_START="$(dirname "$RES_HAND")/.start-$(basename "$RES_HAND").sh"
+assert_contains "$LAST_COMMAND" "source $(printf %q "$RES_START")" 'a long resume line is sourced from a file'
+assert_contains "$(cat "$RES_START")" 'claude --resume sess-many-1' 'the resume file holds the real resume command'
+assert_contains "$(cat "$RES_START")" "root-150-with-a-fairly-long-folder-name-to-pad-the-path-out" 'the resume file holds the last extra folder'
+assert_contains "$(cat "$TMP/claude-calls")" '--resume sess-many-1' 'the window ran the resume command from the file'
+assert_contains "$(cat "$TMP/claude-calls")" "root-150-with-a-fairly-long-folder-name-to-pad-the-path-out" 'the program got the last extra folder'
 
 printf 'ok - %s checks passed\n' "$checks"

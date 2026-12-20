@@ -1,0 +1,1 @@
+{"id": "g328-less-settings-refuse", "source": "guard-328, must-still-refuse", "tool": "Bash", "tool_input": {"command": "less __HOME__/.claude/settings.json"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "less shows the settings file.", "issue": 328}

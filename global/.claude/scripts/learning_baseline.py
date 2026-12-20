@@ -4,7 +4,7 @@
   learning_baseline.py observe [--now ISO] [--week YYYY-MM-DD]   write the last finished week's record if it is missing
   learning_baseline.py show                                      print the records
 
-Weeks run Wednesday 12:00 ET to the next Wednesday 12:00 ET, the same windows route_log.py reports on.
+Weeks run from one weekly reset to the next (week_reset.py owns it: Wednesday 16:00 UTC), the same windows route_log.py reports on.
 Each record holds three numbers, so a later change can be judged against the week before it:
   m1  tokens in one main-thread turn (median, p90) and the count of turns over 200K, from the usage ledger
   m2  compactions (the ledger's context report, when the hub report script is present, else null)
@@ -20,10 +20,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
-ET = ZoneInfo("America/New_York")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # python3 -I does not add the script's folder
+import week_reset  # noqa: E402  the one owner of the weekly reset (issue 20)
+
 OUT = os.environ.get("LEARNING_BASELINES") or os.path.expanduser("~/.claude/state/learning/baselines.jsonl")
 DB = os.environ.get("LEDGER_DB") or os.path.expanduser("~/.local/share/ledger/ledger.db")
 REPORT = os.environ.get("MODEL_QUALITY_REPORT") or os.path.expanduser("~/repos/hub/scripts/model_quality_report.py")
@@ -31,17 +32,14 @@ BIG = 200_000
 
 
 def week_bounds(ts):
-    """(start, end) datetimes of the Wednesday-12:00-ET week containing epoch `ts`."""
-    d = datetime.fromtimestamp(ts, ET)
-    start = (d - timedelta(days=(d.weekday() - 2) % 7)).replace(hour=12, minute=0, second=0, microsecond=0)
-    if start > d:
-        start -= timedelta(days=7)
-    return start, start + timedelta(days=7)
+    """(start, end) datetimes of the subscription week containing epoch `ts`. The weekly reset (Wednesday 16:00 UTC: 12:00 PM Eastern in summer time,
+    11:00 AM in winter) is owned by week_reset.py (issue 20)."""
+    return week_reset.week_bounds(ts)
 
 
 def last_finished_week(now_ts):
     start, _ = week_bounds(now_ts)
-    return start - timedelta(days=7), start
+    return week_bounds(start.timestamp() - 1)  # the week that ended at this reset: stepped back in real time, not on the Eastern wall clock
 
 
 def _pct(sorted_vals, p):
@@ -137,8 +135,8 @@ def observe(now_ts=None, week=None, db=None, out=None, report=None):
     db, out = db or DB, out or OUT
     now_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
     if week:
-        start = datetime.strptime(week, "%Y-%m-%d").replace(hour=12, tzinfo=ET)
-        end = start + timedelta(days=7)
+        # the named Wednesday's own reset: an hour after 16:00 UTC that day is inside the week that reset opened
+        start, end = week_bounds(datetime.strptime(week, "%Y-%m-%d").replace(hour=17, tzinfo=timezone.utc).timestamp())
     else:
         start, end = last_finished_week(now_ts)
     label = start.strftime("%Y-%m-%d")

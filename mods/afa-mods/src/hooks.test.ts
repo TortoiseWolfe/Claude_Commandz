@@ -851,7 +851,7 @@ describe('blast radius, lane denies what it can name the fix for', () => {
     })
   }
   // Hub review of 415: $HOME is always set and $(...) is a command's output, so the "variable can collapse, use mktemp" advice is wrong for them: no fix is named, the dialog stays.
-  for (const command of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf $PWD/x']) {
+  for (const command of ['rm -rf $HOME/.cache/x', 'rm -rf "${HOME}/.cache/x"', 'rm -rf $PWD/x', 'rm -rf `pwd`/x', 'rm -rf ${HOME-x}/y']) {
     test(`rm through $HOME or a command's output gets no mktemp advice (${command})`, async ($, on) => {
       const { seen, r } = await go($, on, command, { AFA_LANE: '1' })
       expect(seen.asked).toContain('Blast Radius stopped a command')
@@ -1115,8 +1115,28 @@ describe('blast radius, the guard never crashes on a production deploy call', ()
       on('tool.call', { tool: 'Bash' }, () => ({ result: 'ok', text: 'ok' }))
       const r: any = await $.tool.call({ tool: 'Bash', command: 'git push --force origin main' })
       expect(r.deny).toContain('its guard failed, so the command is held')
-      // No 'Cause: ' check here: the test engine may not hand the thrown Error to the catch-all's 4th argument
-      // (the log then says "cause not given"); the dialog test above proves the Cause text.
+      // The engine does not hand the Error over as the 4th argument (probed 17 Dec 2026); the cause is read from `next.error`, which the engine fills in.
+      expect(r.deny).toContain('Cause: ')
+      expect(r.result).toBeUndefined()
+      expect(seen.log).toContain('| guard failed | ')
+    })
+  }
+  // The end-to-end case for a throw that cannot be turned into text: failureText is unit-tested against hostile values, but here the guard itself
+  // throws `Object.create(null)` (no toString, no message) and the catch-all must still return a deny and write the log line, never throw.
+  for (const [who, vars] of [['hub', {}], ['lane', { AFA_LANE: '1' }]] as const) {
+    test(`a thrown null-prototype object cannot break the catch-all: still a deny, and logged (${who})`, async ($, on) => {
+      setup(on, vars)
+      const seen = { log: '' }
+      on('session.surfaces', () => {
+        throw Object.create(null)
+      })
+      on('fs.write', ($: any, e: any) => {
+        seen.log += e.text
+        return { value: undefined }
+      })
+      on('tool.call', { tool: 'Bash' }, () => ({ result: 'ok', text: 'ok' }))
+      const r: any = await $.tool.call({ tool: 'Bash', command: 'git push --force origin main' })
+      expect(r.deny).toContain('its guard failed, so the command is held')
       expect(r.result).toBeUndefined()
       expect(seen.log).toContain('| guard failed | ')
     })

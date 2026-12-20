@@ -31,6 +31,7 @@ import lane_board_intake as intake  # noqa: E402
 import lane_board_machines as machines  # noqa: E402
 import lane_board_next as lbn  # noqa: E402
 import lane_brief as lb  # noqa: E402
+from report_line import FINISHED  # noqa: E402  (the one list of the states that say a lane is finished)
 
 EASTERN = ZoneInfo("America/New_York")
 SCHEMA = 1
@@ -271,7 +272,7 @@ def _group(state, line1_word, waits_on, report_verdict, asks=None):
     if state == "working":
         return "failed" if line1_word == "BLOCKED" else "working"
     if state == "stopped":
-        return "idle" if line1_word in ("DONE", "MERGED", "QUEUE EMPTY") else "failed"
+        return "idle" if line1_word in FINISHED else "failed"
     if (state == "error" or (re.fullmatch(r"exit\d+", state or "") and state != "exit0")
             or (state == "no window" and report_verdict == "not yet")
             or line1_word in ("BLOCKED", "FAILED")):
@@ -1086,6 +1087,16 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
         reset_at = hd.weekly_reset_ts("Week resets " + estimate["resets"] + ":")
     days_left = max(0, math.ceil((reset_at - now_ts) / 86400)) if reset_at is not None else None
 
+    # If the week just reset (less than 6 hours ago), the 24-hour burn rate spans the old week
+    # and is not reliable for projection. Suppress projection and show "too early to project".
+    week_start = hd.week_start_ts(estimate.get("resets") and "Week resets " + estimate["resets"] + ":" or "", now_ts) if estimate.get("resets") else None
+    too_early = week_start is not None and (now_ts - week_start) < 6 * 3600
+    if too_early:
+        estimate = dict(estimate)
+        estimate["burn_per_day"] = None
+        estimate["projected"] = None
+        estimate["too_early_to_project"] = True
+
     spend_cache = cache.get("spend") if isinstance(cache.get("spend"), dict) else {}
     spend_cache_at = _number(spend_cache.get("at"))
     if spend_data is UNSET:
@@ -1127,7 +1138,8 @@ def collect_gauges(now_ts=None, cache=None, full=False, spend_data=UNSET, proble
     return {
         "week": {"headline": statusline, "crosschecks": [calibration, estimate], "disagree": disagree,
                  "reset_at": reset_at, "days_left": days_left,
-                 "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected")},
+                 "burn_per_day": estimate.get("burn_per_day"), "projected": estimate.get("projected"),
+                 "too_early_to_project": estimate.get("too_early_to_project", False)},
         "spend": spend, "console": console,
         "harmonic_egg": _harmonic_egg(now_ts, gauge_cache, full),
         "engines": engine_share(lane_rows, now_ts),
@@ -1196,6 +1208,12 @@ def collect_cards(now_ts=None, lanes=None, cache=None, full=False, problems=None
             names_by_card.setdefault(card_id, []).append(row.get("name", "unknown"))
     for card in cards:
         card["lanes"] = sorted(set(names_by_card.get(card["id"], [])))
+    # After the cache, so a new or closed inbox line shows on the next build. The intake turns it into a wait (lane_board_intake.card_wait_marks).
+    try:
+        inbox_text = Path(hd.default_inbox()).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        inbox_text = ""
+    intake.card_waits_on(cards, inbox_text, hd)
     return cards, list(dict.fromkeys(card_problems))
 
 
@@ -1445,7 +1463,8 @@ def tick(out_dir=None, full=False, lane=None, now=None, force=False, read_remote
         summary = lane_summary(lanes)
         intake_block = intake.collect_intake(now_ts, cache, full, cards, lanes, problems,
                                            deadlines_path=home_dir() / "repos" / "hub" / "deadlines.tsv",
-                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True)
+                                           senders_path=home_dir() / "repos" / "hub" / "client-senders.tsv", deck_read=True,
+                                           waits_path=target / intake.CARD_WAITS_FILE)
         old_model = _load_json(model_path, {})
         counts = headline_counts(lanes, now_ts, _next_data(target / "web" / "next.json"))
         history = record_history(target / "history.tsv", counts, now_ts)

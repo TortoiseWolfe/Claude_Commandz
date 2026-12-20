@@ -44,10 +44,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))  # python3 -I leaves the script folder off the path
 import lane_brief  # noqa: E402
+from report_line import FINISHED as FINISHED_WORDS  # noqa: E402  (the one list of the states that say a lane is finished)
 
 READ_BYTES = 200_000
 LANE_FILES = ("prompt.md", "handoff.md", "status.md", "report.md")
-FINISHED_WORDS = ("DONE", "QUEUE EMPTY", "EMPTY")  # the leading status word of report.md line 1 (report_line.py's list)
 # Lanes call the studio container "ACE-Step" and never by its name; the spellings are regexes (case does not matter).
 ALIASES = {"jingle-audio-acestep-1": (r"ace[- ]?step",)}
 # Containers of the hub's own front desk and tools belong to no lane: never FREE, always the hub's call.
