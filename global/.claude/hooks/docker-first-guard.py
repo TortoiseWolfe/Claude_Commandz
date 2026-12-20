@@ -891,9 +891,10 @@ def check_process_substitution(command, cwd, exemptions):
     that matches by depth, across lines, as check_dollar_paren does for $( ). The text inside quotes is not run, so only the view with
     quoted text and comments blanked is searched (a <( inside double quotes is a word, and reading it too would only refuse more, never less)."""
     view = substitution_view(command)
+    covered = 0  # the check of an inside reads every <( ) nested in it, so a match that starts inside one already checked is skipped (else the work doubles per level)
     for m in re.finditer(r"[<>]\(", view):
         p = m.start()
-        if command[p - 1:p] == "\\":
+        if p < covered or command[p - 1:p] == "\\":
             continue
         rest = command[p + 2:]
         depth = 0
@@ -909,6 +910,7 @@ def check_process_substitution(command, cwd, exemptions):
         if CASE_WORD.search(mask(rest[:close])):
             close = len(rest)
         inner = rest[:close]
+        covered = p + 2 + close
         if inner.strip():
             reason = check_command_text(inner, cwd, exemptions)
             if reason:

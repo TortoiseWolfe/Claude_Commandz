@@ -1443,6 +1443,18 @@ class RedirectionsBetweenWords(Base):
             with self.subTest(command=command):
                 self.refused(command)
 
+    def test_deeply_nested_process_substitutions_are_read_once_each(self):
+        # security review of PR 517: a nested <( was read by the outer loop and again by the check of its inside, so the work doubled per level
+        import time
+        for inside, refused in (("npm ci", True), ("ls", False)):
+            command = "cat <(" * 60 + inside + ")" * 60
+            started = time.monotonic()
+            if refused:
+                self.refused(command)
+            else:
+                self.allowed(command)
+            self.assertLess(time.monotonic() - started, 5, "nested process substitutions took too long")
+
 
 if __name__ == "__main__":
     unittest.main()
