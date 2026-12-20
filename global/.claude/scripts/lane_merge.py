@@ -224,6 +224,15 @@ BUILD_RUN = [re.compile(p + r"$") for p in (
     r"go build(?: [\w./-]+)*",
     r"cargo (?:build|check|fetch)(?: --[a-z-]+)*",
 )]
+# The workspace heal step (harmonic-egg, 14 Dec 2026, in every job of its ci.yml): hands root-owned files in the runner's workspace back
+# from an alpine container. It runs no test and builds nothing, but it holds `$`, quotes and a pipe, so BUILD_RUN can never match it, and
+# it kept "infrastructure - compile" (PR 714, 20 Dec 2026) refused as an unknown job. It is recognised by its exact text, never by the
+# step's name: the whole `run:` block must be these three lines, so a test command added to the block, or a changed container command,
+# is not this step.
+HEAL_STEP = re.compile(
+    r'if \[ -d "\$GITHUB_WORKSPACE" \] && find "\$GITHUB_WORKSPACE" -not -user "\$\(id -u\)" -print -quit \| grep -q \.; then\n'
+    r'docker run --rm -v "\$GITHUB_WORKSPACE:/w" alpine:[0-9.]+ chown -R "\$\(id -u\):\$\(id -g\)" /w\n'
+    r'fi')
 WORKFLOW_FILES_MAX = 40
 WORKFLOW_BYTES_MAX = 300000
 
@@ -393,6 +402,12 @@ def build_commands_only(run_lines):
     return bool(parts) and all(any(rx.match(part) for rx in BUILD_RUN) for part in parts)
 
 
+def is_workspace_heal(run_lines):
+    """True when the whole `run:` block is the workspace heal step (HEAL_STEP), comment lines aside."""
+    text = "\n".join(l.strip() for l in run_lines if l.strip() and not l.strip().startswith("#"))
+    return HEAL_STEP.fullmatch(text) is not None
+
+
 def job_is_build_only(facts):
     if facts["uses_job"] or facts["odd"] or not facts["steps"]:
         return False
@@ -401,6 +416,8 @@ def job_is_build_only(facts):
         if step["uses"] is not None:
             if step["run"] or not step["uses"].split("@")[0] in SETUP_ACTIONS:
                 return False
+            continue
+        if step["run"] and is_workspace_heal(step["run"]):
             continue
         if not step["run"] or not build_commands_only(step["run"]):
             return False
