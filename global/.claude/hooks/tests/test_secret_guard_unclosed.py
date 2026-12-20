@@ -28,6 +28,8 @@ _spec.loader.exec_module(sg)
     "printf $'a\\\\' x",  # an escaped backslash, then the real closing quote
     "grep -q hooks f # a lone ` in a comment that ends the segment",  # issue 499
     "grep -q hooks f # a lone ${ in a comment that ends the segment",
+    "# a lone ${ here",  # hub review of PR 502: a comment at the very start of a segment (index 0) stops the walk too
+    "# a lone ` here",
     "echo '$\\\n{'",  # a backslash-newline inside single quotes is two letters
     "echo $\\\\\n{x",  # an escaped backslash before the line break is no continuation
 ])

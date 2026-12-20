@@ -8195,7 +8195,7 @@ def _unclosed_expansion(seg):
             if "\n" in seg[i:]:
                 return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
                 # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`)
-            if escaped != i - 1:
+            if i == 0 or escaped != i - 1:  # hub review of PR 502: escaped starts at -1, so at i == 0 the test alone was False and a comment at the very start did not stop the walk
                 break  # issue 499: a comment that ends the segment is plain text to the end, so a lone backtick or `${` in it opens nothing; the walk stops here
             # (security review of PR 502: a `#` right after an escaped metacharacter, `a\ #`, is a letter in a word, not a comment; the walk goes on reading)
         elif c == "'" and top != '"':
