@@ -210,6 +210,27 @@ def api_merge(lib, part, cwd):
         judge_pr(lib, repo, pr, cwd)
 
 
+def multiline_message_ok(command, m):
+    """Issue 421: True when the quoted string m, which spans lines, is the value of a message flag in ONE plain git commit/tag or gh issue/pr/release
+    comment/create/edit command whose every word before it is on the verb's list, and nothing follows it but a short chain of plain read-only git commands.
+    Allowlist, fail closed (the same reading as without_message_heredocs, for a message written inline): the raw text before the string has no newline, `$`,
+    backtick, backslash, `#` or heredoc and is split into words by the shell's own rules; the string is exactly one more word; it holds no `$` and no backslash,
+    so nothing in it expands or hides a quote; and what follows it is CUT_TAIL_OK (so it cannot be piped to a shell or read back and run)."""
+    text, before, tail = m.group(0), command[:m.start()], command[m.end():]
+    if before[-1:] not in (" ", "\t") or re.search(r"[\n`$\\#]|<<", before) or re.search(r"[$\\]", text):
+        return False
+    seen = QUOTED.sub(lambda q: "Q" * len(q.group(0)), before)
+    if ("'" in seen or '"' in seen or RUNNER.search(seen) or not PLAIN_MESSAGE_COMMAND.fullmatch(seen)
+            or not dash_words_listed(before) or not message_options_ok(seen)):
+        return False
+    try:
+        if len(shlex.split(command[:m.end()], posix=True)) != len(shlex.split(before, posix=True)) + 1:
+            return False
+    except ValueError:
+        return False
+    return bool(CUT_TAIL_OK.fullmatch(tail))
+
+
 # The end of a command segment: a newline, ;, | or a bare & (not the & of a redirect such as 2>&1 or &>file, which sits inside one command).
 # A | right after > is the clobber redirect (>|file), not a pipe.
 SEGMENT_END = re.compile(r"[\n;]|(?<!>)\||(?<![<>])&(?!>)")
@@ -244,8 +265,9 @@ def mask_messages(command):
         before = command[:m.start()]
         if not MESSAGE_FLAG.search(before) or (text[0] == '"' and ("$(" in text or "`" in text)):
             return text
-        # A heredoc body or a string that spans lines is where our quote pairing and the shell's can differ; read those in full.
-        if "<<" in command or "\n" in text:
+        # A heredoc body or a string that spans lines is where our quote pairing and the shell's can differ; read those in full, except a message that
+        # passes the allowlist of multiline_message_ok (issue 421: an inline issue or comment body of several lines that only mentions the merge command).
+        if "<<" in command or ("\n" in text and not multiline_message_ok(command, m)):
             return text
         # The flag must belong to a git or gh command (not bash -c -b '...', watch -b '...'): the command segment this string sits in starts with
         # git or gh. Earlier quoted text is blanked first so a ; or | inside it does not cut the segment. A # earlier on the line makes the rest
@@ -269,11 +291,49 @@ def mask_messages(command):
     return QUOTED.sub(blank, command)
 
 
-# Text-only commands: echo and printf print their words, and lane.sh --send types a message into a lane's window (a model reads it, no shell does).
-INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send)(?=\s|$)")
+# Text-only commands: echo and printf print their words, lane.sh --send types a message into a lane's window (a model reads it, no shell does), and
+# muse_poll_record.sh inbox-self appends its one line to the hub inbox (a printf into a file, 18 Dec 2026: a Job line that described a refused merge was itself refused).
+INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send|(?:(?:~|" + re.escape(os.path.expanduser("~")) + r")/\.claude/scripts/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
 # Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
 RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
                     r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk|make|ninja|just|rake|npm|npx|deno|bun)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
+
+
+# Issue 421: a search (grep, egrep, fgrep, rg) only reads: its quoted words are a pattern, a path or a number. Not when an option could make it run a program
+# (rg --pre COMMAND, --hostname-bin), so, as for gh and git above, EVERY dash word of the segment must be on this list (an exact long option with an optional
+# =value, or a short group of listed letters), else the segment keeps its quoted text readable.
+MATCHER_START = re.compile(r"\s*(?:grep|egrep|fgrep|rg)(?=\s)")
+MATCHER_LONGS = {"--regexp", "--ignore-case", "--no-ignore-case", "--line-number", "--count", "--files-with-matches", "--files-without-match", "--no-messages",
+                 "--with-filename", "--no-filename", "--recursive", "--extended-regexp", "--fixed-strings", "--word-regexp", "--line-regexp", "--invert-match",
+                 "--only-matching", "--quiet", "--max-count", "--after-context", "--before-context", "--context", "--color", "--colour", "--include", "--exclude",
+                 "--null", "--text", "--smart-case", "--hidden", "--glob", "--type", "--fixed-strings"}
+MATCHER_SHORTS = "eEFPwxsqoaIinvcLlHhrRmABCgtS0123456789"  # the digits are the short form of the context lines (-3)
+
+
+# A command that defines a function (`grep() { eval "$1"; }`) or an alias can make the word grep, rg or echo run anything, so nothing in it is blanked.
+REDEFINES = re.compile(r"(?:^|[\s;&|(){])(?:function\s+\S|[\w.:-]+\s*\(\s*\)|alias(?=\s))")
+
+
+def matcher_segment_ok(seg):
+    """True when seg (one command segment, quotes intact) is a search whose every dash word is on the allowlist above, and which holds no `$` or backtick
+    at all (a variable could hold an option: `l=--pre=sh; rg $l x`)."""
+    if re.search(r"[$`\\]", seg):
+        return False  # a `$` or backtick anywhere (our quote pairing could hide one from us and not from the shell), and a backslash can hide a quote from our pairing and not from the shell's
+    if "#" in seg or "\n" in seg:
+        return False  # a hash starts a shell comment whose quote mark is no quote, and a newline ends the command: the shell may pair the quotes another way and run a line we blanked
+    if re.search(r"['\"]", QUOTED.sub("", seg)):
+        return False  # a quote mark our pairing did not take as a string: the shell may pair it another way
+    try:
+        words = shlex.split(seg, posix=True)
+    except ValueError:
+        return False
+    for w in words[1:]:
+        if w.startswith("--"):
+            if w.partition("=")[0] not in MATCHER_LONGS:
+                return False
+        elif w.startswith("-") and (len(w) < 2 or not all(c in MATCHER_SHORTS for c in w[1:])):
+            return False
+    return True
 
 
 def blank_inert_text(masked):
@@ -283,7 +343,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if RUNNER.search(plain):
+    if RUNNER.search(plain) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked)):  # also with quote marks and backslashes gone: gr\ep() {...}
         return masked
 
     def keep_or_blank(m):
@@ -295,7 +355,8 @@ def blank_inert_text(masked):
     for sep in list(SEPARATOR.finditer(plain)) + [None]:
         end = sep.start() if sep else len(plain)
         seg = masked[last:end]
-        out.append(QUOTED.sub(keep_or_blank, seg) if INERT_START.match(plain[last:end]) else seg)
+        inert = INERT_START.match(plain[last:end]) or (MATCHER_START.match(plain[last:end]) and matcher_segment_ok(seg))
+        out.append(QUOTED.sub(keep_or_blank, seg) if inert else seg)
         if sep:
             out.append(masked[end:sep.end()])
         last = sep.end() if sep else end
@@ -403,6 +464,8 @@ def message_options_ok(seen):
     takes_value = False  # the word before is an option waiting for its value
     for w in words[2:]:
         was_waiting, takes_value = takes_value, False
+        if was_waiting and w.startswith("-"):
+            return False  # `--title -b 'text'`: the dash word is the value of the option before it, so the quoted text after it is not a message flag's value
         if w.startswith("--"):
             name, eq, value = w.partition("=")
             if name not in longs or (value and not (LITERAL_WORD.fullmatch(value) or re.fullmatch(r"Q+", value))):
@@ -527,6 +590,20 @@ def sink_options_ok(before, after="", plain_before=None):
     return not quoted_text_expands(seg) and dash_words_listed(seg)
 
 
+# Issue 20 (18 Dec 2026): a prose note written for a lane, then the lane started on it: `cat > prompt.md <<'EOF' ... EOF` and `lane.sh --engine opencode NAME WORKTREE MODEL prompt.md`.
+# lane.sh hands the note to a model as its prompt; no shell reads it, and that model's own guards read whatever it runs. So such a start line, and a plain `mkdir -p DIR`
+# that makes the note's folder, may stand beside the stored note. Closed shape: the installed script (~/.claude/scripts/lane.sh, or that path written out), then only plain literal words and
+# the listed options, no --send form needed (that one is already text), nothing that expands, chains or redirects.
+_LANE_WORD = r"[A-Za-z0-9_./:@=,+~-]+"
+LANE_START_LINE = re.compile(r"[ \t]*(?:~|" + re.escape(os.path.expanduser("~")) + r")/\.claude/scripts/lane\.sh(?:[ \t]+(?:--(?:dry-run|connectors|no-connectors|console|headless|interactive)|--engine[ \t]+(?:claude|codex|copilot|agy|opencode|local|cc-local)|(?!-)" + _LANE_WORD + r"))*[ \t]*")
+MKDIR_LINE = re.compile(r"[ \t]*mkdir(?:[ \t]+-p)?(?:[ \t]+(?!-)" + _LANE_WORD + r")+[ \t]*")
+PROSE_FILE = (".md", ".txt", ".log")
+
+
+def _beside_note(line):
+    return "<<" not in line and not YES_FOLDER.search(line) and bool(LANE_START_LINE.fullmatch(line) or MKDIR_LINE.fullmatch(line))
+
+
 def without_data_heredocs(command):
     """Cut out the body of a heredoc that is only text (a hand-off note, a commit message, a file written with cat > f <<'EOF'): 13 Dec 2026, a body that
     only NAMED the sound-yes folder was refused as a write to it, and on 12 Dec a body that quoted the merge command was read as a merge. Allowlist, fail closed:
@@ -578,16 +655,26 @@ def without_data_heredocs(command):
             i = j + 1
     if not cut:
         return command
-    rest = "\n".join(kept)
+    # lines that may stand beside a stored prose note (a lane start, a mkdir): only when every file the heredocs write is a prose file, so none of them can be the script started
+    files = [t for t in written if t != "/dev/null"]
+    # the exemption is for the plain `cat > FILE <<'EOF'` write only: a tee (its operands can follow the marker, sit after `--` or repeat on an && part) or a line with
+    # two heredocs may write files the redirect list above never held (security review of the first and second versions)
+    one_target = all(not re.search(r"(?<![\w-])tee(?=\s)", ml) and len(re.findall(r"(?<!<)<<(?!<)", ml)) == 1 for ml in marker_text)
+    if files and one_target and all(t.lower().endswith(PROSE_FILE) for t in files):
+        beside = {k for k in range(len(kept)) if k not in safe and _beside_note(kept[k])}
+    else:
+        beside = set()
+    # the lines beside the note are left out of the two checks below (they name the note and may sit in a folder called like a program) but stay in the text that is returned
+    rest = "\n".join(kept[k] for k in range(len(kept)) if k not in beside)
     here = "\n".join(marker_text)
     if any(t != "/dev/null" and rest.count(t) > here.count(t) for t in written):
         return command
     # a command that writes a file with a heredoc is cut only when it is nothing else: any other line (a later command, a body that stayed) could run the file
-    if any(t != "/dev/null" for t in written) and any(k not in safe for k in range(len(kept))):
+    if files and any(k not in safe and k not in beside for k in range(len(kept))):
         return command
     if RUNNER.search(QUOTED.sub(lambda m: "Q" * len(m.group(0)), rest)):
         return command
-    return rest
+    return "\n".join(kept)
 
 
 def check_merges(command, cwd):

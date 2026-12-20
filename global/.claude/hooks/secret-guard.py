@@ -313,12 +313,64 @@ def _word_is_real_claude_folder(word, recursive=False):
     return recursive and (real_target + os.sep).startswith(real.rstrip(os.sep) + os.sep)  # a folder above it, walked into by a recursive compare
 
 
+def _cmp_prints_bytes(args):
+    """True when the words after `cmp` ask it to print bytes of the files: -l or --verbose (every byte that differs), -b or --print-bytes (the differing bytes), in a short
+    group (-lb, -sl) or as any abbreviation GNU cmp accepts of a long option. Plain cmp, and -s, -i, -n, print one offset ("differ: byte N, line M") or nothing."""
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            opt = a[2:].partition("=")[0]
+            # `--ve` could be --verbose or --version, so any word that starts like either of the two long options counts
+            if opt and ("verbose".startswith(opt) or "print-bytes".startswith(opt) or opt.startswith(("verbose", "print-bytes"))):
+                return True
+        elif a.startswith("-") and len(a) > 1 and re.search(r"[lb]", a):
+            return True
+    return False
+
+
+def _cmp_prints_bytes_in(text):
+    """True when some command of text is `cmp` with an option that prints bytes (see _cmp_prints_bytes)."""
+    for seg in re.split(r"[;|&\n<>]", text):
+        words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
+        for i, w in enumerate(words):
+            if os.path.basename(w.strip("'\"")) == "cmp" and _cmp_prints_bytes(words[i + 1:]):
+                return True
+    return False
+
+
+def _separators_are_bare(text):
+    """True when text holds no backslash and no command separator (; | & < > or a newline) inside a quote, and its quotes close: then the split below cuts the
+    text where bash does. A backslash-newline or a newline in a quote joins lines the split would cut (security review of 7128b998)."""
+    if "\\" in text or any(s in text for s in ("$(", "`", "${", "#", "<<")):  # a substitution, expansion, comment or heredoc can span lines the split cuts (review of cb82346b)
+        return False
+    q = ""
+    for c in text:
+        if q:
+            if c == q:
+                q = ""
+            elif c in ";|&<>\n":
+                return False
+        elif c in "\"'":
+            q = c
+    return not q
+
+
 def _compares_the_real_claude_folder(text):
+    bare = _separators_are_bare(text)
     for seg in re.split(r"[;|&\n<>]", text):  # one command at a time: the words and flags that count are the ones after the comparing tool in its own command
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not (i and words[i - 1] == "git"):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
+                if (os.path.basename(w.strip("'\"")) == "cmp" and not _cmp_prints_bytes(rest)
+                        and bare and all(p in ("do", "then", "else", "!", "time", "{") for p in words[:i])  # cmp is the command, not an argument word (`cat cmp "$S"` reads $S; hub review of 74865b62)
+                        and "$(" not in seg and "`" not in seg and "<(" not in text  # cmp names a missing operand in its error, so a substitution in an operand prints what it reads (hub review of PR 482)
+                        and not any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in rest if not a.startswith("-"))):
+                    # 19 Dec 2026 (guard-328): plain cmp prints "differ: byte N, line M" or nothing, never a line of either file, so a variable, a glob or a cd beside it reads no folder
+                    # to the screen. `continue`, not `break`: a later compare tool in the same segment (`cmp a b "$(diff -r x ~/.claude)"`) is still looked at. A word that IS the real
+                    # .claude folder, or names a credential file, keeps the old reading (security review of the commit, 19 Dec 2026).
+                    continue
                 # recursive: a short flag holding r or R, or any abbreviation of --recursive that GNU diff accepts (--r, --rec, ...)
                 recursive = any((a.startswith("-") and not a.startswith("--") and re.search(r"[rR]", a)) or (a.startswith("--r") and "--recursive".startswith(a)) for a in rest)
                 # the words that name a path: plain words, and the value of an --opt=value word (--from-file=DIR, --to-file=DIR)
@@ -706,7 +758,14 @@ def _is_lane_send(words, seg, whole=""):
     not the hook's, so neither is trusted; the command word must be written as ~/... or /... with no quote or backslash in it (bash does not expand a quoted ~)
     (security review of PR 321). A ~/ command word is trusted only when nothing in the full command (whole) could change HOME first (_home_may_change); a /... one
     does not depend on HOME."""
-    if len(words) < 3 or words[1] != "--send" or os.path.basename(words[0]) != "lane.sh":
+    if len(words) < 3 or words[1] != "--send":
+        return False
+    return _is_installed_lane_sh(words, seg, whole)
+
+
+def _is_installed_lane_sh(words, seg, whole=""):
+    """True when the command word of seg is the installed lane.sh (see _is_lane_send for why each condition)."""
+    if not words or os.path.basename(words[0]) != "lane.sh":
         return False
     if words[0].startswith("~") and _home_may_change(whole or seg):
         return False
@@ -717,6 +776,37 @@ def _is_lane_send(words, seg, whole=""):
         return os.path.realpath(os.path.expanduser(words[0])) == os.path.realpath(os.path.expanduser(LANE_SH))
     except (OSError, ValueError):
         return False
+
+
+# lane.sh options that start a lane and take no path: a closed list, so a start with an option that widens what the lane may read or write is not covered
+_LANE_START_FLAGS = {"--dry-run", "--connectors", "--no-connectors", "--console", "--headless", "--interactive"}
+_LANE_START_VALUE_FLAGS = {"--engine": {"claude", "codex", "copilot", "agy", "opencode", "local", "cc-local"}}
+_LANE_START_WORD = re.compile(r"[A-Za-z0-9~/][\w.@:=~/-]*")
+
+
+def _is_lane_start(words, seg, whole=""):
+    """True when words (split from seg) start a lane with the installed lane.sh: lane.sh [--engine NAME | --dry-run | ...] LANE [DIR MODEL PROMPT_FILE].
+    Like --send it hands a prompt to another session (that session's own guard reads whatever it then runs), so it never prints a file the prompt names
+    (hub case of 18 Dec 2026: a prose heredoc writing a lane's prompt.md, then lane.sh --engine opencode NAME, was refused for the settings file the prompt
+    mentioned). The command word is trusted exactly as _is_lane_send trusts it; the options are a closed list; every other word is one plain word with no
+    $, quote, backtick, redirect or glob, and at most four of them follow the options."""
+    if len(words) < 2 or not _is_installed_lane_sh(words, seg, whole):
+        return False
+    rest, i = [], 1
+    while i < len(words):
+        w = words[i]
+        if w in _LANE_START_FLAGS:
+            i += 1
+        elif w in _LANE_START_VALUE_FLAGS:
+            if i + 1 >= len(words) or words[i + 1] not in _LANE_START_VALUE_FLAGS[w]:
+                return False
+            i += 2
+        elif w.startswith("-"):
+            return False
+        else:
+            rest = words[i:]
+            break
+    return 1 <= len(rest) <= 4 and all(_LANE_START_WORD.fullmatch(w) for w in rest) and not re.search(r"[<>$`\\\"'*?\[\]{}()|&;]", seg)
 
 
 def gmail_segment_ok(seg, whole=""):
@@ -2573,9 +2663,11 @@ def _note_company_is_inert(whole, notes, opaque):
         # (lane.sh --send NAME "text" only types the text into another session's window: it opens no file the text names; hub case FA2c, 29 Nov 2026. The quoted text has no $, backtick
         # or backslash here (the check above would have refused the segment), so it is data; the other session's own guard reads whatever it then runs)
         sends_text = _is_lane_send(words, text, whole) and not re.search(r"[<>]", re.sub(r"\"[^\"]*\"|'[^']*'", "", text))
-        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text:
+        # (lane.sh LANE ... starts a lane that takes the note as its prompt: another session reads it, under its own guard, and nothing here prints it; hub case of 18 Dec 2026)
+        starts_lane = _is_lane_start(words, text, whole)
+        if any(n in os.path.basename(w).lower() or n in w.lower() for w in words for n in names) and not NOTE_FILE_WRITE.match(text) and not shows_back and not sends_text and not starts_lane:
             return False
-        if NOTE_FILE_WRITE.match(text) or sends_text or words in (["python3", "-"], ["python", "-"]):
+        if NOTE_FILE_WRITE.match(text) or sends_text or starts_lane or words in (["python3", "-"], ["python", "-"]):
             continue
         if not words or words[0] not in NOTE_INERT_WORDS:
             return False
@@ -7880,6 +7972,25 @@ def _without_text_edit_programs(cmd):
     return "".join(out) + cmd[last:]
 
 
+def _is_note_send(line, feeds, whole):
+    """guard-328, 19 Dec 2026 (hub case): a prose note stored with `cat > "$CLAUDE_JOB_DIR/tmp/note.txt" <<'EOF'`, then the installed `lane.sh --send NAME "$(cat
+    "$CLAUDE_JOB_DIR/tmp/note.txt")"` posts that note to another session. True for exactly that line: the installed lane.sh (_is_lane_send), one plain lane name, and one
+    double-quoted word that is only `$(cat FILE)`, where FILE is written word for word as a file a feeder line of this command writes. The text goes into another session
+    (whose own guard reads whatever it runs) and the send prints only its confirmation, as a lane start does; the caller then requires every file a feeder writes to be a
+    prose file. `$(cat ~/.claude/settings.json)`, a second file word or any other text stays a command line that is scanned, so it is refused as before."""
+    m = re.fullmatch(r"[ \t]*\S+[ \t]+--send[ \t]+[A-Za-z0-9][\w.@:-]*[ \t]+\"\$\(cat[ \t]+(\S+)\)\"[ \t]*", line)
+    if not m:
+        return False
+    targets = {w for f in feeds for w in f.split()[1:] if w not in (">", ">>")}
+    if m.group(1) not in targets:
+        return False
+    try:
+        words = shlex.split(line, posix=True)
+    except ValueError:
+        return False
+    return len(words) == 4 and _is_lane_send(words, line, whole)
+
+
 def _without_data_heredoc_bodies(cmd):
     """Hub item C, 14 Dec 2026: rule B read each line of a heredoc body as a command line, so a note appended with `cat >> hub-pending.md <<'EOF'` whose prose named a
     credential-bearing path and held a word that is also a reader's name (view, more, sort, join, paste, fold, source) was refused as a print of that file. The body of a
@@ -7898,10 +8009,17 @@ def _without_data_heredoc_bodies(cmd):
         # `#`, backslash (a continuation joins the next line, so a "body" would be commands), `$` or backtick, which are the ways a line can differ between this walk and the
         # shell; and gh is limited to the issue forms that only post text (gh alias, gh api and gh extension can run things, gh pr create can run a git hook).
         quoted = r"(?<!<)<<(-?)[ \t]*(?:'(\w+)'|\"(\w+)\")(?=[ \t]|$)"
-        feeder = r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))(?:[ \t]+(?:>>?[ \t]*)?[\w./~=:,@%+\-]+)*[ \t]*"
-        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
+        # guard-328, 19 Dec 2026: a file may also be named as one double-quoted word that starts with a plain variable and goes on in plain path words
+        # (`cat > "$CLAUDE_JOB_DIR/tmp/note.txt" <<'EOF'`). Inside double quotes the variable is one word, never split or globbed, and a feeder only writes it; every
+        # file a feeder writes still has to be a prose file before a lane start or a note send may stand beside it (below).
+        # Braces both present or both absent (hub review of PR 482): an unbalanced `"${X/note.txt"` makes bash read on across lines for the closing brace, so the quoted
+        # heredoc after it is never seen and its "body" runs as commands.
+        feeder = (r"[ \t]*(?:cat|tee|gh[ \t]+issue[ \t]+(?:create|comment|edit))"
+                  r"(?:[ \t]+(?:>>?[ \t]*)?(?:[\w./~=:,@%+\-]+|\"\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})(?:/[\w./~=:,@%+\-]+)*\"))*[ \t]*")
+        inert = r"[ \t]*(?:ls|echo|pwd|date|true|wc|head|tail|stat|test|cd|mkdir)(?:[ \t]+[\w./~=:,@%+\-]+)*[ \t]*"
         lines = cmd.split("\n")
         kept = []
+        feeds, starts_lane = [], False
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -7910,6 +8028,7 @@ def _without_data_heredoc_bodies(cmd):
                 rest = re.sub(quoted, " ", line)
                 if not decls or "<<" in rest or not re.fullmatch(feeder, rest):
                     return cmd
+                feeds.append(rest)
                 kept.append(line)
                 for dash, t1, t2 in decls:
                     tag = t1 or t2
@@ -7921,9 +8040,23 @@ def _without_data_heredoc_bodies(cmd):
                 i += 1
                 continue
             if line.strip() and not re.fullmatch(inert, line):
-                return cmd
+                # Hub case, 18 Dec 2026: a prose note, then `lane.sh --engine opencode NAME` that starts the lane on it. The start hands the note to another session as its
+                # prompt (that session's own guard reads whatever it runs) and prints nothing, like `lane.sh --send`, so it may stand beside a stored note: only the installed
+                # lane.sh, started the plain way (_is_lane_start), and only while every file a feeder here writes is a prose file, so no note can be the lane.sh it starts
+                try:
+                    is_start = _is_lane_start(shlex.split(line, posix=True), line, "\n".join(kept + [line]))  # (the lines outside every body: a body line is prose, not a command that sets HOME)
+                except ValueError:
+                    is_start = False
+                if not is_start and not _is_note_send(line, feeds, "\n".join(kept + [line])):
+                    return cmd
+                starts_lane = True
             kept.append(line)
             i += 1
+        if starts_lane:
+            for f in feeds:
+                for w in f.split()[1:]:
+                    if w not in (">", ">>") and not w.strip('"').lower().endswith(NOTE_FILE_EXT):
+                        return cmd
         return "\n".join(kept)
     except Exception:
         return cmd
@@ -8004,6 +8137,105 @@ def _without_grep_flags(segs):
     return "\n".join(out)
 
 
+def _unclosed_expansion(seg):
+    """Issue 483: True when a segment ends inside a `${`, a `$(` or a backtick that bash has not closed yet. Bash keeps reading for the closer on the lines
+    below, so a quoted heredoc that follows is never opened and its "body" runs as commands: a line with a closer, a `cat` of a credential file, then a line
+    with a lone quote pairs the two quotes for the splitter and for blank_quotes, which then read the `cat` as quoted prose. Text this walk cannot place is
+    not blanked: the caller keeps the refusal.
+    A small walk with a stack of what is open, the way bash reads it (reviews of the first two versions: a single quote inside double quotes is a letter, so
+    stripping `'...'` pairs could remove the `${` itself, and a lone `)` or `}` written inside quotes balances a plain count while the expansion stays open).
+    A quote opened inside an open `${` or `$(` is a quote again; a backslash skips the next character outside single quotes. Only an open expansion counts,
+    not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
+    The walk does not know three things, so the moment it meets one it stops trusting itself and keeps the refusal: `$'...'` (a backslash escapes the quote
+    inside it), a `#` that starts a word while a `$(` or backtick is open (a comment: its quote or closer is not read), and a `case` word there (its
+    pattern `a)` closes nothing). Only there: a `#` outside any substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version).
+    `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
+    stack, i, n = [], 0, len(seg)
+    while i < n:
+        c = seg[i]
+        top = stack[-1] if stack else None
+        j = i + 1
+        if c == "$" and top != "'":
+            while seg[j:j + 2] == "\\\n":
+                j += 2  # bash removes a backslash-newline before it reads what follows a dollar sign (fourth blind review: `$\<newline>{` is `${`)
+        nxt = seg[j:j + 1]
+        word_start = i == 0 or seg[i - 1] in " \t\n;&|()<>`"  # every shell metacharacter: a `#` after any of them starts a comment (`$#` and `${#` follow `$` and `{`)
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            i += 1
+        elif c == "$" and nxt == "'" and top != '"':
+            return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
+        elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
+            return True  # a comment or a case pattern inside a substitution: the walk cannot read either
+        elif top is None and c == "#" and word_start and "\n" in seg[i:]:
+            return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
+            # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`); a comment that ends the segment is plain text
+        elif c == "'" and top != '"':
+            stack.append("'")
+        elif c == '"':
+            if top == '"':
+                stack.pop()
+            else:
+                stack.append('"')
+        elif c == "$" and nxt in ("{", "(", "["):
+            stack.append(nxt)
+            i = j  # j is the opener's own place, past any backslash-newline
+        elif c == "`":
+            if top == "`":
+                stack.pop()
+            else:
+                stack.append("`")
+        elif (c == "}" and top == "{") or (c == "]" and top == "["):
+            stack.pop()
+        elif c in "([{" and top == c:
+            stack.append(c)  # bash reads these with a matched-pair count: `$[a[1]`, `${x:-{y}` and `$((1))` each need their inner opener closed too (third blind review)
+        elif c == ")" and top == "(":
+            stack.pop()
+        i += 1
+    return any(s in "{[(`" for s in stack)
+
+
+def _without_continuations(cmd):
+    """The command with every backslash-newline taken out except inside single quotes (bash joins the two lines before it reads anything, in or out of double
+    quotes; inside single quotes the pair is two letters). An escaped backslash before a newline (`\\\\` then a line break) is not a continuation. Only the
+    unclosed-expansion check reads this text, never the splitter that decides the segments."""
+    out, i, n, q = [], 0, len(cmd), None
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            if cmd[i + 1:i + 2] == "\n":
+                i += 2
+                continue
+            out.append(c + cmd[i + 1:i + 2])
+            i += 2
+            continue
+        elif c == '"':
+            q = None if q == '"' else (q or '"')
+        elif c == "'" and q is None:
+            q = "'"
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _expansion_never_closes(segs, ops):
+    """Issue 483: True when an expansion opened in one segment is not closed by the end of the command. The splitter cuts at a pipe, a semicolon, an ampersand and
+    a newline even inside a `$(`, so `n=$(grep -c x f || echo 0)` is two segments and the first ends inside the open `$(`. The segments are joined again (each
+    with the separator that stood in front of it) until the walk finds the expansion closed, and only the joined text is judged; a run that never closes keeps
+    the refusal (review of the fifth version: a plain substitution with an or-or, a pipe, an and-and or a line break was refused, and main allowed it)."""
+    run = None
+    for seg, op in zip(segs, ops):
+        run = seg if run is None else run + op + seg
+        if not _unclosed_expansion(run):
+            run = None
+    return run is not None
+
+
 def prints_sensitive(cmd):
     cmd = _without_text_edit_programs(cmd)
     cmd = _without_data_heredoc_bodies(cmd)
@@ -8020,6 +8252,15 @@ def prints_sensitive(cmd):
         return None
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
+    if "\\\n" in cmd:
+        # Fifth blind review of PR 485: the splitter ends a segment at a backslash-newline, so an unquoted `$`, backslash-newline, `{` was cut between the dollar
+        # sign and its opener and the walk lost it. Bash joins the lines first, so for this one check the text is joined first too.
+        j_segs, j_ops = split_segments_ops(_without_continuations(cmd))
+        j_segs = [] if all(is_viewer_segment(seg) for seg in j_segs) else j_segs
+        if _expansion_never_closes(j_segs, j_ops):
+            return whole
+    if _expansion_never_closes(segs, all_ops):
+        return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
         label = sensitive_in(seg, allow_throwaway=False)  # the whole line was refused the allowance above: no part of it gets the allowance on its own
         if not label:
@@ -8034,6 +8275,8 @@ def prints_sensitive(cmd):
         if GIT_PRINT.search(scan) or REDIR_IN.search(scan) or "redact_view.py" in scan or ("redact_view.py" in seg and _quoted_viewer_path(seg)):
             return label  # (a segment that names the viewer but is not the real one is a lookalike script; in a quoted sentence the name is prose)
         verbs = set(VERB.findall(scan))
+        if _cmp_prints_bytes_in(scan):
+            verbs.add("cmp")  # `cmp -l FILE X` prints the byte values that differ, so a file named beside it is read to the screen (plain cmp prints one offset)
         if SHELL_C.search(seg) and verbs:
             return label
         if verbs - {"grep", "rg"}:

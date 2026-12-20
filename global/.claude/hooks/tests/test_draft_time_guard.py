@@ -144,6 +144,97 @@ class Process(unittest.TestCase):
         self.assertEqual(self.run_hook("[]").returncode, 0)
 
 
+class SendCheck(unittest.TestCase):
+    """lane.sh --send (issue 13, second half): the same parser, asked only about a sign-off that ends the message."""
+
+    def test_a_sign_off_that_ends_the_message_is_checked_like_a_draft(self):
+        self.assertIsNone(dtg.send_check("Notes.\nNX-01 hub, 10:35 PM Eastern", NOW))
+        reason = dtg.send_check("Notes.\nNX-01 hub, 10:33 PM Eastern", NOW)
+        self.assertIn("10:35 PM Eastern", reason)
+
+    def test_a_final_period_does_not_hide_a_wrong_sign_off(self):
+        self.assertIn("10:35 PM Eastern", dtg.send_check("Notes.\nNX-01 hub, 10:33 PM Eastern.", NOW))
+        self.assertIsNone(dtg.send_check('Your report said "NCC-74656 hub, 1:10 PM Eastern".', NOW))
+
+    def test_a_wrong_sign_off_inside_brackets_is_still_refused(self):
+        for text in ("Notes. (NX-01 hub, 10:33 PM Eastern)", "Notes. [NCC-74656 hub, 10:33 PM Eastern].", "Notes.\n(NX-01 hub, 10:33 PM Eastern)",
+                     "Notes. (NX-01 hub, 10:33 PM Eastern))", "Notes. ((NX-01 hub, 10:33 PM Eastern))."):
+            with self.subTest(text=text):
+                self.assertIn("10:35 PM Eastern", dtg.send_check(text, NOW))
+        self.assertIsNone(dtg.send_check("Notes. (NX-01 hub, 10:35 PM Eastern)", NOW))
+        # a bracketed remark ABOUT somebody's sign-off is not this message's signature
+        self.assertIsNone(dtg.send_check("Her note (she signed NX-01 hub, 1:10 PM Eastern) came late", NOW))
+        self.assertIsNone(dtg.send_check("See the note (it ends NX-01 hub, 1:10 PM Eastern).", NOW))
+
+    def test_review_lines_that_must_go_through(self):
+        for text in (
+            "Stand-up is at 5:00 PM today",
+            'Your report said "NCC-74656 hub, 1:10 PM Eastern"',
+            "Tell the hub, 9:00 AM Saturday works",
+            "Window is now 9:00 PM Monday",
+            "The deadline? It is 12:00 PM Sat 19 Dec",
+            "Please finish at 1:58 PM today",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(dtg.send_check(text, NOW))
+
+    def test_an_older_sign_off_followed_by_more_text_is_not_this_messages_signature(self):
+        self.assertIsNone(dtg.send_check("NX-01 hub, 9:00 PM Eastern\nP.S. thanks", NOW))
+
+    def test_an_unreadable_clock_refuses_nothing(self):
+        self.assertIsNone(dtg.send_check("Notes.\nNX-01 hub, 3:33 AM Eastern", None))
+
+    def test_the_stamp_is_12_hour_with_day_and_date(self):
+        self.assertEqual(dtg.eastern_stamp(datetime(2026, 12, 17, 13, 5)), "Thu 17 Dec 1:05 PM")
+        self.assertEqual(dtg.eastern_stamp(datetime(2026, 12, 18, 0, 7)), "Fri 18 Dec 12:07 AM")
+
+
+class SendCli(unittest.TestCase):
+    def run_cli(self, *args, text="", env=None):
+        return subprocess.run([sys.executable, "-I", str(SRC), *args], input=text, capture_output=True, text=True, env=env)
+
+    def test_stamp_takes_the_clock_from_the_now_argument(self):
+        r = self.run_cli("stamp", "--now", "2026-12-17 13:05")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "Thu 17 Dec 1:05 PM"))
+
+    def test_stamp_with_an_unreadable_clock_exits_1_and_prints_nothing(self):
+        r = self.run_cli("stamp", "--now", "none")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+
+    def test_send_check_refuses_with_exit_2_and_a_refusing_line(self):
+        r = self.run_cli("send-check", "--now", "2026-12-17 22:35", text="Notes.\nNX-01 hub, 10:33 PM Eastern")
+        self.assertEqual(r.returncode, 2)
+        self.assertTrue(r.stderr.startswith("refusing: "), r.stderr)
+        self.assertIn("10:35 PM Eastern", r.stderr)
+
+    def test_send_check_allows_a_deadline(self):
+        r = self.run_cli("send-check", "--now", "2026-12-17 14:00", text="Stand-up is at 5:00 PM today")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_a_bad_now_argument_is_a_usage_error_not_a_refusal(self):
+        self.assertEqual(self.run_cli("stamp", "--now", "soon").returncode, 64)
+
+
+class LiveHookClock(unittest.TestCase):
+    """A guard that a plain environment variable can steer is a hole: no variable sets the live hook's clock."""
+
+    def test_FAKE_EASTERN_TIME_does_not_set_the_clock(self):
+        import os
+        old = os.environ.get("FAKE_EASTERN_TIME")
+        os.environ["FAKE_EASTERN_TIME"] = "2001-01-02 03:04"
+        try:
+            now = dtg.eastern_now()
+        finally:
+            if old is None:
+                del os.environ["FAKE_EASTERN_TIME"]
+            else:
+                os.environ["FAKE_EASTERN_TIME"] = old
+        self.assertTrue(now is None or now.year != 2001, now)
+
+    def test_the_hook_source_does_not_read_the_variable(self):
+        self.assertNotIn("FAKE_EASTERN_TIME", SRC.read_text())
+
+
 class Clock(unittest.TestCase):
     def test_the_message_time_is_12_hour_with_no_leading_zero(self):
         self.assertEqual(dtg.clock(datetime(2026, 12, 17, 9, 5, tzinfo=timezone.utc)), "9:05 AM")

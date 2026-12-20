@@ -140,6 +140,28 @@ class EggGaugeTests(unittest.TestCase):
         self.assertNotIn("raised_from", week["headline"])
         self.assertEqual(week["crosschecks"][1]["percent"], 55.0)
 
+    def write_budget_reset(self, week_began_ago):
+        """A model-free estimate whose own reset puts the start of the week `week_began_ago` seconds back."""
+        from zoneinfo import ZoneInfo
+        reset = datetime.fromtimestamp(self.now - week_began_ago + 7 * 86400, ZoneInfo("America/New_York"))
+        (self.fx["state"] / "hub-digest-budget.txt").write_text(
+            "Week resets %s: used 30.0%%, burn 15.2%% per day, projected 61.6%% (24 h rate)\n"
+            % reset.strftime("%a %Y-%m-%d %-I:%M %p %Z"))
+
+    def test_a_week_that_began_under_six_hours_ago_is_too_early_to_project(self):
+        self.write_budget_reset(week_began_ago=2 * 3600 + 120)
+        week = self.gauges()["week"]
+        self.assertTrue(week["too_early_to_project"])
+        self.assertIsNone(week["projected"])
+        self.assertIsNone(week["burn_per_day"])
+
+    def test_a_week_that_began_over_six_hours_ago_keeps_its_projection(self):
+        self.write_budget_reset(week_began_ago=7 * 3600)
+        week = self.gauges()["week"]
+        self.assertFalse(week["too_early_to_project"])
+        self.assertAlmostEqual(week["projected"], 61.6)
+        self.assertAlmostEqual(week["burn_per_day"], 15.2)
+
     def test_a_higher_gauge_is_never_lowered_to_the_calibration(self):
         self.write_week(statusline=73.0, estimate=73.0, calibration={"pct": 72.0, "resets_at": self.now + 2 * 86400})
         week = self.gauges()["week"]

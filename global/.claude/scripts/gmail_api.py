@@ -340,15 +340,18 @@ class _Strip(html.parser.HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag == "a":
             self.href = dict(attrs).get("href")
-        elif tag in ("br", "p", "div", "li", "tr", "h1", "h2", "h3"):
+        elif tag in ("br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"):
             self.out.append("\n")
 
     def handle_endtag(self, tag):
         if tag == "a" and self.href:
             self.out.append(f" ({self.href})")
             self.href = None
-        elif tag in ("p", "div", "li", "tr"):
+        elif tag in ("p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"):
             self.out.append("\n")
+        elif tag in ("td", "th"):
+            # A table cell ends with a tab, so "user1" and "7" in two cells never run together as "user17".
+            self.out.append("\t")
 
     def handle_data(self, data):
         self.out.append(data)

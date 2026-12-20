@@ -818,6 +818,105 @@ test("27. each group is its own section, Keep low then Push high, so a wide wind
   assert.strictEqual(mutations.length, 0, "an unchanged refresh rebuilt " + mutations.length + " nodes");
 });
 
+// ---------------------------------------------------------------- new tests for gauge labels and fresh reset
+
+test("228. a fresh-reset week shows 'too early to project' instead of a projection", async () => {
+  const p = await openPage([working("real-1")], {}, gaugeModel({
+    week: {headline: reading("statusline", 5, 60, 1800), crosschecks: [], days_left: 6, projected: 80, too_early_to_project: true},
+  }));
+  const week = dialOf(p, "week-used");
+  const label = week.getAttribute("aria-label");
+  assert(/5 percent/.test(label), label);
+  assert(!/heading for/.test(label), "no projection when too early: " + label);
+  assert(/too early to project/.test(label), "says too early to project: " + label);
+  assert(!week.querySelector(".mark"), "no projection mark drawn when too early");
+  const txt = textOf(p, "week-used");
+  assert(/too early to project/.test(txt), "sub text says too early to project: " + txt);
+});
+
+test("229. each dial's sub text explains what it measures and when it resets", async () => {
+  // 23 Dec 2026 16:00 UTC is 11:00 AM Eastern (winter time); the text comes from week.reset_at, not a typed-in hour
+  const winter = {headline: reading("statusline", 12, 60, 1800), crosschecks: [], reset_at: 1798041600, days_left: 3, projected: 40};
+  const p = await openPage([working("real-1")], {}, gaugeModel({engines: engineRows(), week: winter}));
+  // Week used
+  const weekSub = p.doc.querySelector('#gauges [data-key="week-used"] .sub').textContent;
+  assert(/Measures % of Anthropic weekly token budget used/.test(weekSub), weekSub);
+  assert(/Resets Wed,? 11:00 AM Eastern/.test(weekSub), weekSub);
+  // Spent today
+  const spendSub = p.doc.querySelector('#gauges [data-key="spent-today"] .sub').textContent;
+  assert(/Measures \$ spent today across all lanes/.test(spendSub), spendSub);
+  assert(/Resets at midnight daily/.test(spendSub), spendSub);
+  // Console key
+  const consoleSub = p.doc.querySelector('#gauges [data-key="console-key"] .sub').textContent;
+  assert(/Measures console API key health/.test(consoleSub), consoleSub);
+  assert(/Checked periodically/.test(consoleSub), consoleSub);
+  // Engine dials - Claude model (keep low)
+  const sonnetSub = p.doc.querySelector('#gauges [data-key="engine-claude-sonnet"] .sub').textContent;
+  assert(/Measures share of lanes delegated in the last 7 days/.test(sonnetSub), sonnetSub);
+  assert(/rolling 7-day window, it does not reset/i.test(sonnetSub), sonnetSub);
+  assert(!/Resets Wed/.test(sonnetSub), "a rolling share has no weekly reset: " + sonnetSub);
+  // Engine dials - free engines (push high)
+  const agySub = p.doc.querySelector('#gauges [data-key="engine-agy"] .sub').textContent;
+  assert(/Measures share of lanes delegated in the last 7 days/.test(agySub), agySub);
+  assert(/Resets on the vendor's own clock/.test(agySub), agySub);
+  const codexSub = p.doc.querySelector('#gauges [data-key="engine-codex"] .sub').textContent;
+  assert(/Resets on the vendor's own clock/.test(codexSub), codexSub);
+  const opencodeSub = p.doc.querySelector('#gauges [data-key="engine-opencode"] .sub').textContent;
+  assert(/Resets on the vendor's own clock/.test(opencodeSub), opencodeSub);
+  // Working now
+  const workSub = p.doc.querySelector('#gauges [data-key="Working now"] .sub').textContent;
+  assert(/Measures lanes currently working/.test(workSub), workSub);
+  assert(/Target is 5\./.test(workSub), workSub);
+  assert(/Not a quota/.test(workSub), workSub);
+  // Needs you
+  const needsSub = p.doc.querySelector('#gauges [data-key="Needs you"] .sub').textContent;
+  assert(/Measures lanes and hand-off items waiting on Jonathan/.test(needsSub), needsSub);
+  assert(/Target is 3\./.test(needsSub), needsSub);
+  assert(/Not a quota/.test(needsSub), needsSub);
+});
+
+test("231. the week's reset text follows week.reset_at into summer time, and says so when there is none", async () => {
+  // 1 Jul 2026 16:00 UTC is noon Eastern (summer time): the same rule, a different clock hour
+  const summer = {headline: reading("statusline", 12, 60, 1800), crosschecks: [], reset_at: 1782921600, days_left: 3, projected: 40};
+  const p = await openPage([working("real-1")], {}, gaugeModel({week: summer}));
+  const sub = p.doc.querySelector('#gauges [data-key="week-used"] .sub').textContent;
+  assert(/Resets Wed,? 12:00 PM Eastern/.test(sub), sub);
+  assert(!/11/.test(sub.replace(/[0-9]+ days left/, "")), "no typed-in 11 AM: " + sub);
+  const none = {headline: reading("statusline", 12, 60, 1800), crosschecks: [], reset_at: null, days_left: null, projected: null};
+  const q = await openPage([working("real-1")], {}, gaugeModel({week: none}));
+  const subNone = q.doc.querySelector('#gauges [data-key="week-used"] .sub').textContent;
+  assert(/Reset time unknown/.test(subNone), subNone);
+});
+
+test("230. the Needs you gauge counts its lanes and the hub hand-off items together", async () => {
+  // A guard on behaviour main already had (the count is the number of Needs you cards); it does not prove a change.
+  // Create a model with 2 ready lanes and 1 hub hand-off item = 3 needs cards
+  const readyLane = (name) => Object.assign(lane(name, "waiting", "READY | waiting on Jonathan", 60), {state: "idle", asks: "question"});
+  const blockedLane = (name) => Object.assign(blocked(name, 60), {state: "idle"});
+  const toJonathan = {next: "Jonathan approves", who: "Jonathan", link: "", cause: "Other", blocker: "Waiting on a person"};
+
+  const p = await openPage(
+    [readyLane("ready-1"), readyLane("ready-2"), working("real-1")],
+    {"ready-1": toJonathan, "ready-2": toJonathan},
+    gaugeModel({})
+  );
+  const needsBig = p.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent;
+  assert.strictEqual(needsBig, "2 of 3", "shows current count of target: " + needsBig);
+
+  // Add a hub hand-off item (passed as top-level model.needs)
+  const p2 = await openPage(
+    [readyLane("ready-1"), readyLane("ready-2"), working("real-1")],
+    {"ready-1": toJonathan, "ready-2": toJonathan},
+    Object.assign({}, gaugeModel({}), {needs: [{n: 1, text: "Hub hand-off item", url: "https://example.test/1"}]})
+  );
+  const needsBig2 = p2.doc.querySelector('#gauges [data-key="Needs you"] .big').textContent;
+  assert.strictEqual(needsBig2, "3 of 3", "numerator includes hub hand-off items: " + needsBig2);
+
+  // Verify the sub text doesn't show them as a fraction of different sets
+  const needsSub = p2.doc.querySelector('#gauges [data-key="Needs you"] .sub').textContent;
+  assert(/ready for him, or blocked on him/.test(needsSub) || /over the limit/.test(needsSub), needsSub);
+});
+
 // ---------------------------------------------------------------- the intake: the factory's input, apart from the dials
 test("28. the intake says how many openings there are, and how it got the number", async () => {
   const p = await openPage([working("real-1")], {}, gaugeModel());
@@ -955,6 +1054,14 @@ test("28a. the Working gauge names the next jobs that can fill its open slots", 
   const p = await openPage([working("real-1")], {}, gaugeModel({}, {next_jobs: jobs}));
   const sub = p.doc.querySelector('#gauges [data-key="Working now"] .sub').textContent;
   assert.match(sub, /4 more could run: P2 harmonic-egg #12 made-up client job; P4 claude-commandz #20 made-up tooling job/);
+});
+
+test("29a. a flag whose rows a lane holds says held, not waiting on a person", async () => {
+  const m = gaugeModel();
+  m.intake.counts.P1 = {all: 13, ready: 0, held: 13};
+  const p = await openPage([working("real-1")], {}, m);
+  const col = p.doc.querySelectorAll("#flags .fcol")[1];
+  assert(/0 ready · 13 held by a lane or a window · 0 waiting on a person/.test(col.textContent), col.textContent);
 });
 
 test("29. every flag has its own column with its count, its ready count and its meaning; tickets sit in the column of their flag", async () => {

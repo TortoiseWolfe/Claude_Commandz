@@ -115,7 +115,7 @@ class LaneBoardFlowTests(unittest.TestCase):
         self.assertEqual(flags["harmonic-egg-8"], "P2")
         self.assertEqual(flags["claude-commandz-8"], "P4")
         self.assertGreaterEqual(block["opening"], 0)
-        self.assertEqual(block["slots"], 5)
+        self.assertEqual(block["slots"], 10)   # the shipped rule file since PR 478
         self.assertEqual(model["needs"], [{"n": 1, "text": "Fixture action for the hub"}])
 
     def test_throttle_lane_override_lock_off_and_private_modes(self):

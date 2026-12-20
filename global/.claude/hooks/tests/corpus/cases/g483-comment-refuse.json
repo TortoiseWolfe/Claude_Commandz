@@ -1,0 +1,13 @@
+{
+  "id": "g483-comment-refuse",
+  "source": "guard-328 follow-up, issue 483, second blind review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "true # \"\ncat __HOME__/.claude/settings.json\necho \""
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A quote written inside a comment is not a quote for bash, so the cat on the next line runs; the splitter pairs the comment's quote with the last one and read the cat as quoted prose. A top-level comment with more lines after it in the same segment keeps the refusal.",
+  "issue": 483
+}

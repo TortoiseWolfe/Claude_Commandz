@@ -2,7 +2,7 @@
 # Start a lane in its own tmux window. Claude Code is the default engine; Codex,
 # GitHub Copilot, Google Antigravity (agy) and OpenCode (opencode, on free Gemini / OpenRouter keys) can be selected with --engine.
 #
-#   lane.sh [--dry-run] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors] [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <id>] <name> <dir> <model> <prompt-file>
+#   lane.sh [--dry-run] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors] [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--interactive] [--ask <id>] <name> <dir> <model> <prompt-file>
 #   e.g. lane.sh prod-logs ~/repos/SpokeToWork sonnet ~/.claude/state/lanes/2026-10-11-prod-logs/prompt.md
 #
 # The hub (~/repos on NX-01) is the director of directors: it dispatches lanes and reads
@@ -17,6 +17,13 @@
 # environment (CONSOLE_WORKER=1 is set there too). Without --console nothing changes.
 # claude.ai connectors (Gmail, Calendar) may not load under API-key auth, so email lanes
 # stay on the subscription.
+#
+# Console routing (17 Dec 2026): a Claude lane that needs no connector goes to --console --headless by itself, when the Console probe
+# (console_probe.py, answer cached 5 minutes in ~/.claude/state/console-probe-cache) says the key has credit. "No connector" is the same test
+# lane_connectors applies: not named *-mail, no Gmail, Calendar or Drive words in the prompt, no --connectors. Not routed: --console or --headless
+# given, --interactive (a lane the hub will type into), --engine other than claude, cc-local, a --restart of a lane whose last row was
+# subscription. AFA_CONSOLE_ROUTE=off (or 0) turns it off. Nothing in lane.sh paces subscription starts: that rule is the hub's, so a
+# Console lane is outside it by running on the Console key.
 #
 # --headless (only with --console): no interactive session; interactive Claude Code on Console
 # credits gets a 400, but claude -p works. The window runs
@@ -326,7 +333,7 @@ usage() {
   local cb; cb="$(codex_back_phrase)"; [ -z "$cb" ] || cb=" $cb"
   cat <<'USAGE' | sed "s| @CODEX_BACK@|${cb//&/\\&}|g"
 Usage:
-  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
+  lane.sh [--dry-run] [--restart] [--engine claude|codex|copilot|agy|opencode|local|cc-local] [--effort <level>] [--connectors|--no-connectors] [--recycle-at <K>] [--rules <core|auto|all|none|part[,part]>] [--project-mcp <name[,name]>] [--skills-keep <name[,name]|none>] [--add-dir <path>]... [--read-dir <absolute path>]... [--deny <rule>]... [--allow-client] [--allow-low-tier] [--allow-high-tier "<reason>"] [--claude-because "<reason>"] [--console [--headless]] [--interactive] [--ask <oc-id>] <name> <dir> <model> <prompt-file>
   lane.sh --status
   lane.sh --send <name> <text>
   lane.sh [--dry-run] --model <name> <model>
@@ -357,6 +364,9 @@ and folders under ~/repos/CD (opencode also refuses ~/repos itself: its free API
 repository run inside lane_container.sh (a container with only the worktree and the lane folder; build its image once with lane_container.sh --build). client-repos.txt has one path per line. Blank lines
 and lines starting with # are ignored. Both list files must be regular readable files; pass --allow-client to continue.
 --headless is only for Claude with --console.
+--interactive keeps a Claude lane in a window on the subscription, for a lane the hub will type into. Without it, a Claude lane that needs no connector (not named
+*-mail, no Gmail, Calendar or Drive in the prompt, no --connectors) is started as --console --headless when the Console key answers (console_probe.py, cached 5 minutes);
+AFA_CONSOLE_ROUTE=off turns that off. A --restart of a lane whose last row was on the subscription stays there.
 No-AI wall (issue 228): every engine, claude and --console included, is refused when the folder, any --add-dir or the prompt file sits under a path in
 ~/.config/afa/no-ai-paths.txt (private list; a missing list means the wall is off, an unreadable one refuses everything). --allow-client does not
 override it. --clean-room <scratch-dir> starts the lane in that scratch folder instead of <dir>, and only when the scratch folder and the prompt file
@@ -396,7 +406,7 @@ NO_AI_WALL_SH="/usr/local/lib/afa-wall/no_ai_wall.sh"  # a fixed path on purpose
 # The vouch local_lane.sh accepts (see lane_read_dir_vouched) is written only into the start command below, never taken from the caller's environment:
 # an ambient value would let a folder skip the no-AI list check lane.sh itself makes just after this.
 unset LOCAL_LANE_READ_DIRS_CHECKED
-add_dirs_opt=(); read_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
+add_dirs_opt=(); read_dirs_opt=(); clean_room=; full_out=0; dry=0; console=0; headless=0; interactive=0; allow_client=0; container_run=0; engine=claude; mode=start; effort_opt=; connectors_opt=0; no_connectors=0; ask_id=; allow_low_tier=0; allow_high_reason=; tier_reset=0; claude_because=; recycle_at_opt=; recycle_at_set=0; rules_opt=; project_mcp_opt=; restart_opt=0; deny_opt=(); skills_keep_opt=
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
@@ -465,6 +475,7 @@ while [ $# -gt 0 ]; do
     --no-connectors) no_connectors=1; connectors_opt=0; shift ;;
     --console) console=1; shift ;;
     --headless) headless=1; shift ;;
+    --interactive) interactive=1; shift ;;
     --status) mode=status; shift ;;
     --full) full_out=1; shift ;;
     # --send ends the options: everything after it is the lane's name and the text. install_wall_lock.py lets "lane.sh --send *" run outside the sandbox, and a later
@@ -696,9 +707,27 @@ fi
 [ -z "$clean_room" ] || [ "$mode" = start ] || { echo "--clean-room only applies when starting a lane" >&2; exit 1; }
 [ "$headless" = 0 ] || [ "$console" = 1 ] || { echo "--headless is only valid with --console" >&2; exit 1; }
 [ "$headless" = 0 ] || [ "$mode" = start ] || { echo "--headless only applies when starting a lane" >&2; exit 1; }
+[ "$interactive" = 0 ] || [ "$headless" = 0 ] || { echo "--interactive and --headless contradict: a headless lane has no window to type into" >&2; exit 1; }
 
 # Run a tmux command, or just print it under --dry-run.
 t() { if [ "$dry" = 1 ]; then printf 'tmux'; printf ' %q' "$@"; echo; else tmux "$@"; fi; }
+
+# Type a start line into a lane's window. A line over about 8 KB made tmux refuse it ("command too long"; an agy lane in a repo with 138 checkouts got one
+# --add-dir for each, twice over, 21 KB; real tmux 3.5 refuses a line over about 16 KB). A long line is written to a file beside the lane folder (not inside
+# it: the engine could replace a file there) and the window's own shell sources it, so every word runs exactly as typed. A file that cannot be written ends
+# the start. A dry run keeps printing the whole line. tmux's limit is in bytes, not characters: ${#cmd} counts characters in a UTF-8 shell, so a path or word
+# in another script could pass under the limit and still be refused. Count the bytes. Every engine's start and a --resume go through here.
+send_start_line() {  # <tmux target> <lane folder> <line>
+  local target="$1" hand="$2" cmd="$3" cmd_bytes startf
+  cmd_bytes="$(printf %s "$cmd" | wc -c)"
+  if [ "$dry" != 1 ] && [ "$cmd_bytes" -gt "${LANE_CMD_MAX:-6000}" ]; then
+    startf="$(dirname "$hand")/.start-$(basename "$hand").sh"
+    rm -rf -- "$startf"
+    { ( umask 077; printf '%s\n' "$cmd" >"$startf" ) 2>/dev/null && [ -s "$startf" ]; } || { echo "lane.sh: the start line is $cmd_bytes bytes and cannot be written to $startf; the lane is not started" >&2; exit 1; }
+    cmd="source $(printf %q "$startf")"
+  fi
+  t send-keys -t "$target" "$cmd" Enter
+}
 
 # A new lanes session starts at a fixed size and keeps it. A detached session otherwise sits at 80x24, and Claude Code's narrow-pane layout
 # hides the spinner and input line that send_to reads (28 Oct 2026: two recycles on the tower reported FAILED although the re-prime message
@@ -2356,10 +2385,32 @@ send_held() {
   fi
   return 0
 }
+# send_mode <name> <text...>: lane.sh --send. The hub's own clock slips (issue 13), so the clock is read here, never typed:
+#  - a message whose "<machine> hub, <time> Eastern" sign-off ends it with the wrong time is refused (one line naming the clock's
+#    time, nothing typed), by draft-time-guard.py's send-check, the same parser as the Gmail hook; deadlines, windows and quoted times pass;
+#  - every message that goes through, except one that starts with a slash (a slash command), gets " (hub, Thu 17 Dec 1:05 PM Eastern)"
+#    added, read from the clock now. A clock that cannot be read sends the message as it is (a false refusal costs more than a missed stamp).
+send_mode() {
+  [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; return 1; }
+  local name="$1"; shift
+  local text="$*" guard="$SCRIPT_DIR/../hooks/draft-time-guard.py" reason stamp rc
+  rc=0
+  reason="$(printf '%s' "$text" | python3 -I "$guard" send-check 2>&1 >/dev/null)" || rc=$?  # "|| rc=$?": lane.sh runs under set -e
+  # Only the guard's own refusal (exit 2 with its "refusing:" line) stops a send; a missing or older hook or a crash lets the message through.
+  if [ "$rc" -eq 2 ] && [[ "$reason" == "refusing: "* ]]; then
+    echo "$reason" >&2
+    return 1
+  fi
+  # A slash command ("/model sonnet", "/compact") gets no stamp: the words after it would become its argument.
+  if [[ "$text" != /* ]]; then
+    stamp="$(python3 -I "$guard" stamp 2>/dev/null </dev/null)" || stamp=""
+    [ -z "$stamp" ] || text="$text (hub, $stamp Eastern)"
+  fi
+  send_held "$name" "$text" && return 0
+  send_to "$name" "$text"; return $?
+}
 if [ "$mode" = send ]; then
-  [ $# -ge 2 ] || { echo "usage: lane.sh --send <name> <text>" >&2; exit 1; }
-  send_held "$@" && exit 0
-  send_to "$@"; exit $?
+  send_mode "$@"; exit $?
 fi
 
 # switch_model <name> <model>: type /model into a running lane, put back the user default, and move the lane's index row to the new model.
@@ -3469,7 +3520,7 @@ if [ "$mode" = resume ]; then
   fi
   lock_lane_worktree "$dir" "$name"
   pane_ready_for_start "$SESSION:$name" || exit 1
-  t send-keys -t "$SESSION:$name" "$cmd" Enter
+  send_start_line "$SESSION:$name" "$(dirname "${rep:-$HOME/.claude/state/lanes/$d-$name/report.md}")" "$cmd"
   echo "resumed: $name  ($m, effort ${eff:--}, connectors $conn, $dir, session $id, billing $([ "$cc_local" = 1 ] && echo cc-local || { [ "$console" = 1 ] && echo console || echo subscription; }))"
   exit 0
 fi
@@ -3605,6 +3656,34 @@ own_worktree() {  # <name>
   echo "own worktree: $wt (branch $branch from $base_ref); the main checkout $top is not touched"
 }
 
+# Console routing (17 Dec 2026). The Console key was idle while the hub started every lane by hand on the subscription, so a Claude lane that needs
+# no connector now goes to --console --headless by itself. The probe is console_probe.py (one 1-token call; no model reads it), its answer is kept
+# 5 minutes in a file so a burst of starts probes once, the same TTL openclaw_dispatch.py uses in memory.
+CONSOLE_PROBE_TTL=300
+console_probe_ok() {
+  local cache="$HOME/.claude/state/console-probe-cache" now at ok rc
+  now="$(date +%s)"
+  if [ -r "$cache" ] && read -r at ok <"$cache" 2>/dev/null && [[ "$at" =~ ^[0-9]+$ ]] && [ "$at" -le "$now" ] && [ $((now - at)) -lt "$CONSOLE_PROBE_TTL" ]; then
+    [ "$ok" = 1 ]; return
+  fi
+  timeout 50 python3 -I "$SCRIPT_DIR/console_probe.py" >/dev/null 2>&1; rc=$?
+  [ "$rc" = 0 ] && ok=1 || ok=0
+  if [ "$dry" != 1 ]; then mkdir -p "$(dirname "$cache")" 2>/dev/null && printf '%s %s\n' "$now" "$ok" >"$cache" 2>/dev/null; fi
+  [ "$ok" = 1 ]
+}
+# console_autoroute <name> <prompt-file> <previous index row or empty>: sets console=1 headless=1 when this start qualifies.
+console_autoroute() {
+  [ "$engine" = claude ] && [ "$cc_local" != 1 ] && [ "$mode" = start ] || return 0
+  [ "$console" = 0 ] && [ "$headless" = 0 ] && [ "$interactive" = 0 ] || return 0
+  case "$(printf %s "${AFA_CONSOLE_ROUTE:-}" | tr '[:upper:]' '[:lower:]')" in off|0) return 0 ;; esac
+  [ "$(lane_connectors "$1" "$2")" = off ] || return 0
+  # A restart of a lane that was a subscription window keeps its window: the hub may be typing into it.
+  if [ "$restart_opt" = 1 ] && [ -n "${3:-}" ] && [ "$(cut -f5 <<<"$3")" = subscription ]; then return 0; fi
+  console_probe_ok || return 0
+  console=1; headless=1
+  echo "# routed to the Console key, headless: $1 needs no connector and the Console answered. --interactive keeps the subscription window; AFA_CONSOLE_ROUTE=off turns this off."
+}
+
 [ $# -eq 4 ] || { usage >&2; exit 1; }
 name="$1"; dir="$2"; model="$3"; prompt="$4"
 [ "$cc_local" != 1 ] || model="$(cc_local_model "$model")"   # an Ollama tag from here on (qwen3.5:9b for a Claude name)
@@ -3661,6 +3740,7 @@ if [ -n "$prev_row" ]; then
   # The recycle line and project-mcp carry over only when this start lands in the previous row's folder (--restart, or a same-day start).
   [ "$hand" = "$prev_dir" ] && { prev_rk="$(cut -f12 <<<"$prev_row")"; prev_ad="$(cut -f15 <<<"$prev_row")"; prev_rd="$(cut -f16 <<<"$prev_row")"; prev_pm="$(cut -f14 <<<"$prev_row")"; }
 fi
+console_autoroute "$name" "$prompt" "$prev_row"
 rd_start=-
 if [ "$engine" = local ]; then
   rd_start="$(rd_merge "${prev_rd:--}" ${read_dirs_new[@]+"${read_dirs_new[@]}"})"
@@ -3963,7 +4043,7 @@ else
   cmd="$(lane_env_prefix "$name" "$hand")${cc_env}claude --model $(printf %q "$model") --add-dir $(printf %q "$hand") $adsf_claude$flags $(printf %q "$lane_msg")"
 fi
 pane_ready_for_start "$target" || exit 1
-t send-keys -t "$target" "$cmd" Enter
+send_start_line "$target" "$hand" "$cmd"
 
 if [ "$engine" != claude ] || [ "$headless" = 1 ]; then
   echo "# headless: no dialogs to answer; progress in $hand/out.log"

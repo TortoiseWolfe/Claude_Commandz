@@ -271,7 +271,46 @@ class Merges(Base):
                     "true # -m '\ngh pr merge 7 -R %s\ntrue # '" % STAGE, "git status # -m '\ngh pr merge 7 -R %s\n# '" % STAGE,
                     # a heredoc body, or a message that spans lines, is read in full
                     "cat <<EOF\ngit commit -m '\nEOF\ngh pr merge 7 -R %s\necho '" % STAGE,
-                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE):
+                    # (a message of several lines that is NOT one plain command with listed options and a plain tail is still read in full: see the 421 test below)
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three' | sh" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
+    def test_a_search_or_an_inline_message_that_only_mentions_the_merge_passes_issue_421(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("grep -n 'gh pr merge 7' made-up-draft.md", "grep -c \"pr merge\" made-up-draft.md | head", "rg -i 'gh pr merge 7' made-up-folder",
+                    "egrep -E \"gh (pr|issue) merge\" made-up-draft.md", "grep -rn --include='*.md' 'gh pr merge' made-up-folder", "grep -A3 -e 'gh pr merge 7' made-up-draft.md",
+                    "gh issue create --title 'a note' --body \"line one\ngh pr merge 7 is refused when it names no repo\nline three\"",
+                    "gh pr comment 7 -R %s --body 'line one\ngh pr merge 7\nline three'" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7 -R %s\nline three'" % STAGE,
+                    "git commit -m 'line one\ngh pr merge 7\nline three' && git status"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_search_or_an_inline_message_that_can_run_the_merge_is_still_read_as_one_issue_421(self):
+        self.set_pr()
+        for cmd in ("rg --pre 'gh pr merge 7' made-up-folder", "rg --pre='gh pr merge 7' x made-up-folder", "rg --hostname-bin 'gh pr merge 7' x",
+                    "grep -x --exec 'gh pr merge 7' made-up-draft.md", "grep 'gh pr merge 7' made-up-draft.md | sh", "grep 'x' made-up-draft.md; gh pr merge 7",
+                    "grep 'x' made-up-draft.md && bash -c 'gh pr merge 7'", "grep \"$(gh pr merge 7)\" made-up-draft.md",
+                    "grep 'x' made-up-draft.md | xargs -I{} sh -c 'gh pr merge 7'",
+                    # a function or an alias can make the word grep or echo run anything; an unquoted variable can hold an option (security review of this change)
+                    "grep() { gh pr \"$@\"; }; grep 'gh pr merge 7'", "echo() { cat; }; echo 'gh pr merge 7'", "function rg { cat; }; rg 'gh pr merge 7' x",
+                    "alias grep=cat; grep 'gh pr merge 7' made-up-draft.md", "l=--pre=cat; rg $l 'gh pr merge 7' made-up-folder",
+                    "grep \"$1\" 'gh pr merge 7' made-up-draft.md", "grep \\'x 'gh pr merge 7' made-up-draft.md", "grep x\\\" 'gh pr merge 7' \" made-up-draft.md",
+                    "grep 'a' 'gh pr merge 7' \"b made-up-draft.md", "grep \"it's $x\" 'gh pr merge 7' made-up-draft.md",
+                    "gr\\ep() { cat; }; grep 'gh pr merge 7'", "'grep'() { cat; }; grep 'gh pr merge 7'", "\"alias\" grep=cat; grep 'gh pr merge 7' made-up-draft.md",
+                    # a shell comment hides a quote from the shell but not from our pairing: bash reads the hash and the quote after it as a comment and runs
+                    # the middle line, while we pair the two quotes into one pattern (blind review of this change)
+                    "grep x #'\ngh pr merge 7 -R %s\ngrep y #'" % STAGE, "grep x #'\ngh pr merge 7\ngrep y #'", "rg x #\"\ngh pr merge 7 -R %s\nrg y #\"" % STAGE,
+                    "grep -n x # 'a\ngh pr merge 7 -R %s\ngrep y # b'" % STAGE,
+                    # an inline message of several lines: anything unlisted before it, anything but a plain tail after it, or an expansion inside it keeps it whole
+                    "gh issue create --web --body 'line one\ngh pr merge 7\nline three'", "git commit -e -m 'line one\ngh pr merge 7\nline three'",
+                    "gh issue create --title -b 'line one\ngh pr merge 7\nline three'", "gh issue create --body 'line one\ngh pr merge 7\nline three' | sh",
+                    "gh issue create --body 'line one\ngh pr merge 7\nline three' && gh pr merge 7",
+                    "gh issue create --body \"line one\n$(gh pr merge 7)\nline three\"", "gh issue create --body \"line one\n$HOME gh pr merge 7\nline three\"",
+                    "gh issue create --body \"line one\\\"\ngh pr merge 7\nline three\"", "gh issue create --body='line one\ngh pr merge 7\nline three'",
+                    "echo x; gh issue create --body 'line one\ngh pr merge 7\nline three'", "bash -c \"gh issue create --body 'line one\ngh pr merge 7\nline three'\"",
+                    "FOO=1 gh issue create --body 'line one\ngh pr merge 7\nline three'"):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
@@ -502,6 +541,81 @@ class Merges(Base):
         self.blocked(r)
         self.assertIn("sound_yes.py could not be loaded", r.stderr)
         self.allowed(self.run_hook("ls", hook=lone / "hooks" / "sound-gate-guard.py"))
+
+
+class LanePromptAndInboxLine(Base):
+    """Item 20, 18 Dec 2026: two Bash calls with no merge in them were refused as "this merge command could not be read" and "a merge must name its repo". (1) A prose
+    note written for a lane (it said the hub runs gh pr merge), then `lane.sh --engine opencode NAME WORKTREE MODEL prompt.md`: the start line was not a line that may
+    stand beside a stored note, so the note was read as commands. (2) `muse_poll_record.sh inbox-self "<a Job line that described case 1>"`: a line that only appends text
+    to the inbox was read as if it could run its words. A real merge, a note that can be run and a start that can reach a shell stay read in full."""
+    DIR = "~/.claude/state/lanes/2026-12-18-made-up-lane"
+    WT = "~/repos/.worktrees/Made-Up--topic"
+    LANE = "~/.claude/scripts/lane.sh"
+    NOTE = "Open your own pull request when done. Never run gh pr merge 7 yourself; the hub does. A bare gh pr merge 9 is refused."
+    JOB = "Job: the sound gate refused a lane start after a prompt that says the hub runs gh pr merge 7 and gh pr merge 9."
+
+    def note(self, text=None, path=None, quote="'"):
+        return "cat > " + (path or self.DIR + "/prompt.md") + " <<" + quote + "EOF" + quote + "\n" + (text or self.NOTE) + "\nEOF\n"
+
+    def start(self, tail=""):
+        return self.LANE + " --engine opencode made-up-lane " + self.WT + " opus " + self.DIR + "/prompt.md" + tail
+
+    def test_a_prose_note_then_the_lane_start_passes(self):
+        self.set_pr()  # sound, no yes: a misread as a merge would block
+        for cmd in (self.note() + self.start(),
+                    self.note() + self.LANE + " --dry-run --engine opencode made-up-lane",
+                    "mkdir -p " + self.DIR + "\n" + self.note() + self.start(),
+                    self.note(path=self.DIR + "/prompt.txt") + self.start()):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_the_inbox_line_that_describes_a_merge_in_words_passes(self):
+        self.set_pr()
+        for cmd in ('muse_poll_record.sh inbox-self "%s"' % self.JOB,
+                    "~/.claude/scripts/muse_poll_record.sh inbox-self '%s'" % self.JOB):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_real_merge_is_still_read_exactly_as_before(self):
+        self.set_pr()
+        # the bare number is refused with its own reason, alone, after the note and after the start
+        for cmd in ("gh pr merge 7", self.note() + "gh pr merge 7", self.note() + self.start() + "\ngh pr merge 7",
+                    self.note() + self.start(" ; gh pr merge 7"), 'muse_poll_record.sh inbox-self "x" ; gh pr merge 7'):
+            with self.subTest(cmd=cmd):
+                r = self.run_hook(cmd)
+                self.blocked(r)
+                self.assertIn("must name its repo", r.stderr)
+        # a merge that names its repo is checked against GitHub: a sound pull request with no yes is refused
+        for cmd in ("gh pr merge 7 -R %s --squash" % STAGE, self.note("Open your own pull request.") + self.start() + "\ngh pr merge 7 -R %s" % STAGE):
+            with self.subTest(cmd=cmd):
+                r = self.run_hook(cmd)
+                self.blocked(r)
+                self.assertIn("no yes of Jonathan's", r.stderr)
+
+    def test_a_note_or_a_start_that_can_reach_a_shell_is_still_read_as_a_merge(self):
+        self.set_pr()
+        for cmd in (self.note("gh pr merge 7") + "bash " + self.DIR + "/prompt.md",
+                    self.note("gh pr merge 7") + self.start() + "\nsh " + self.DIR + "/prompt.md",
+                    self.note("gh pr merge 7", path="lane.sh") + "bash lane.sh",
+                    self.note("gh pr merge 7", path=self.DIR + "/run.sh") + self.LANE + " --engine opencode made-up-lane " + self.DIR + "/run.sh",
+                    self.note() + self.LANE + " --engine opencode $(gh pr merge 7)",
+                    self.note() + self.LANE + " --engine opencode made-up-lane > /tmp/made-up-out",
+                    self.note() + self.LANE + " --engine opencode made-up-lane | sh",
+                    self.note("gh pr merge 7 -R %s $X" % STAGE, quote="") + self.start(),
+                    # review of the first version: a tee with a second operand writes a file the check never listed, the start must be the installed script, and a
+                    # folder made beside the note is still a write to the sound-yes folder
+                    "tee " + self.DIR + "/prompt.md ~/.claude/scripts/lane.sh <<'EOF'\ngh pr merge 7\nEOF\n" + self.start(),
+                    # second review: a tee operand after the marker or after --, and two heredocs on one line
+                    "cat <<'EOF' | tee " + self.DIR + "/prompt.md -- ~/.claude/scripts/lane.sh\ngh pr merge 7\nEOF\n" + self.start(),
+                    "cat <<'A' <<'B' > " + self.DIR + "/prompt.md\ngh pr merge 7\nA\nB\n" + self.start(),
+                    self.note("gh pr merge 7") + "lane.sh --engine opencode made-up-lane",
+                    self.note("gh pr merge 7") + "~/other/lane.sh --engine opencode made-up-lane",
+                    "mkdir -p ~/.claude/state/sound-yes/made-up\n" + self.note("gh pr merge 7") + self.start(),
+                    'other/muse_poll_record.sh inbox-self "gh pr merge 7"',
+                    'muse_poll_record.sh inbox-self "$(gh pr merge 7)"', 'muse_poll_record.sh inbox-self "`gh pr merge 7`"',
+                    'muse_poll_record.sh inbox-self "x" && bash -c "gh pr merge 7"', 'muse_poll_record.sh made-up-other "gh pr merge 7"'):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
 
 
 class Publishing(Base):

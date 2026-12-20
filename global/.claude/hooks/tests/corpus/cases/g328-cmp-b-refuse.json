@@ -1,0 +1,1 @@
+{"id": "g328-cmp-b-refuse", "source": "guard-328, hub blind review of PR 482", "tool": "Bash", "tool_input": {"command": "cmp -b /tmp/claude-1000/__SCRATCH__/scratchpad/a __HOME__/.claude/settings.json"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "cmp -b prints the differing bytes, so a settings file beside it is read to the screen.", "issue": 328}
