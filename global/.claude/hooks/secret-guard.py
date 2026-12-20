@@ -8155,6 +8155,7 @@ def _unclosed_expansion(seg):
     `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
     stack, i, n, escaped = [], 0, len(seg), -1  # escaped: the place of the last character a backslash escaped
     last_close = -1  # the place where a `)` or backtick last closed a substitution (a `#` right after it is a letter of the same word)
+    pending = None  # issue 488: (delimiter word, strip leading tabs) of a quoted heredoc opened inside a `$(` or backtick, whose body starts at the next line break
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
@@ -8167,6 +8168,24 @@ def _unclosed_expansion(seg):
         if top == "'":
             if c == "'":
                 stack.pop()
+        elif c == "\n" and pending is not None:
+            if top not in (None, "(") or "`" in stack:
+                return True  # a line break inside a quote, a brace or a backtick while a heredoc waits: the walk cannot place the body
+            word, tabs = pending
+            pending = None
+            k = i + 1
+            while k <= n:
+                e = seg.find("\n", k)
+                e = n if e < 0 else e
+                line = seg[k:e].lstrip("\t") if tabs else seg[k:e]
+                if line == word:
+                    break
+                if e >= n:
+                    return True  # no delimiter line in this text: the walk cannot place the body
+                k = e + 1
+            else:
+                return True
+            i = e - 1 if e < n else n  # the line break after the delimiter line is read next (or the text ends)
         elif c == "\\":
             escaped = i + 1
             i += 1
@@ -8184,6 +8203,21 @@ def _unclosed_expansion(seg):
             if k >= n:
                 return True
             i = k
+        elif top in ("(", "`") and c == "<" and seg[i:i + 3] == "<<<":
+            i += 2  # a here-string reads one word, not a body
+        elif top in ("(", "`") and c == "<" and re.match(r"<<-?[ \t]*[\"'\\A-Za-z_]", seg[i:i + 40]):
+            # Issue 488: a heredoc inside an open `$(` or backtick. Bash reads its body as text up to the delimiter line, so a `)` in the body closes nothing; a walk that
+            # read the body as command text would close the expansion early. A quoted delimiter (`'EOF'`, `"EOF"`, `\EOF`) is read as bash does: the body is skipped at the
+            # next line break, up to the line that is only the delimiter. An unquoted delimiter (the body expands `$(` and backticks), one with no delimiter line in this
+            # text, or an odd shape keeps the refusal. (`$((1<<2))` has a digit after the `<<` and is plain arithmetic.)
+            m = re.match(r"<<(-?)[ \t]*(?:'([A-Za-z0-9_]+)'|\"([A-Za-z0-9_]+)\"|\\([A-Za-z0-9_]+))(?=[ \t\n;&|<>)`]|$)", seg[i:])
+            # (security review of PR 506: the word must end there. `<<'EOF'x` is the delimiter `EOFx` for bash, and a quoted part joined to another part is one word, so
+            # any such form keeps the refusal.)
+            if not m or pending is not None or "`" in stack:
+                return True  # (hub blind review of PR 506: bash ends a backtick substitution at the first unescaped backtick and tracks no heredocs or quotes there, so a backtick
+                # inside the body closes it and the lines after it run; a heredoc met while a backtick is anywhere in the stack keeps the refusal)
+            pending = (m.group(2) or m.group(3) or m.group(4), m.group(1) == "-")
+            i += m.end() - 1
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
         elif top is None and c == "#" and seg[i - 1:i] == ")" and last_close != i - 1:
