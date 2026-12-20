@@ -1,0 +1,13 @@
+{
+  "id": "g488-heredocsubst-allow",
+  "source": "guard-328, issue 488, third blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "x=$(cat <<'EOF'\nplain note\nEOF\n)\ngrep -q hooks __HOME__/.claude/settings.json"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "An ordinary substitution that holds a quoted heredoc naming no credential file, then a quiet grep of the settings file, prints nothing from the file; it is the shape the issue asks to keep allowed.",
+  "issue": 488
+}

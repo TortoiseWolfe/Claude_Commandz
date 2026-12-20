@@ -8192,12 +8192,16 @@ def _unclosed_expansion(seg):
     `$'...'` is read to its own closing quote, a backslash inside it escaping the next character (issue 499); one that never closes, or that holds an escaped
     quote (`\'`, where the splitter pairs quotes differently from bash), keeps the refusal.
     The walk does not know two things, so the moment it meets one it stops trusting itself and keeps the refusal: a `#` that starts a word while a `$(` or
-    backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing). Only there: a `#` outside any
-    substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version). A top-level comment that ends the segment stops the
-    walk (issue 499); one with lines after it in the same segment keeps the refusal.
+    backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing).
+    Outside any substitution a `#` is read by where it stands. Plain letters: `$#`, `${#x}`, a `#` inside quotes, and a `#` inside a word (after a letter, an
+    escaped character or the closer of a substitution: `a#`, `a\\ #`, `$(true)#`). A `#` that starts a word (the start of the text, or after a blank or one of
+    ; & | < > ( ) is a comment: when it ends the segment the walk stops there (issue 499); with lines after it in the same segment the refusal is kept; and a `#`
+    after a `)` that closed no substitution (a subshell, a case pattern, an array) keeps the refusal, because the walk cannot tell comment from letter there.
+    (`((` is not read here at all: the splitter gives up at it earlier, so such a command is refused before this walk, case r502-arith-hash-refuse.)
     `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
     stack, i, n, escaped = [], 0, len(seg), -1  # escaped: the place of the last character a backslash escaped
     last_close = -1  # the place where a `)` or backtick last closed a substitution (a `#` right after it is a letter of the same word)
+    pending = None  # issue 488: (delimiter word, strip leading tabs) of a quoted heredoc opened inside a `$(` or backtick, whose body starts at the next line break
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
@@ -8210,6 +8214,28 @@ def _unclosed_expansion(seg):
         if top == "'":
             if c == "'":
                 stack.pop()
+        elif c == "\n" and pending is not None:
+            if top not in (None, "(") or "`" in stack:
+                return True  # a line break inside a quote, a brace or a backtick while a heredoc waits: the walk cannot place the body
+            word, tabs = pending
+            pending = None
+            k = i + 1
+            while k <= n:
+                e = seg.find("\n", k)
+                e = n if e < 0 else e
+                line = seg[k:e].lstrip("\t") if tabs else seg[k:e]
+                if line == word:
+                    break
+                if e >= n:
+                    return True  # no delimiter line in this text: the walk cannot place the body
+                k = e + 1
+            else:
+                return True
+            if re.search(r"[\"']", seg[i + 1:k]):
+                # (security review of PR 506, finding a: bash skips the body, but the splitter and blank_quotes pair a quote in it with a later quote, so a lone `"` in the
+                # body and an `echo "` further down hid a `cat` of the credential file between them as quoted prose. A body that holds a quote keeps the refusal.)
+                return True
+            i = e - 1 if e < n else n  # the line break after the delimiter line is read next (or the text ends)
         elif c == "\\":
             escaped = i + 1
             i += 1
@@ -8227,6 +8253,21 @@ def _unclosed_expansion(seg):
             if k >= n:
                 return True
             i = k
+        elif top in ("(", "`") and c == "<" and seg[i:i + 3] == "<<<":
+            i += 2  # a here-string reads one word, not a body
+        elif top in ("(", "`") and c == "<" and re.match(r"<<-?[ \t]*[\"'\\A-Za-z_]", seg[i:i + 40]):
+            # Issue 488: a heredoc inside an open `$(` or backtick. Bash reads its body as text up to the delimiter line, so a `)` in the body closes nothing; a walk that
+            # read the body as command text would close the expansion early. A quoted delimiter (`'EOF'`, `"EOF"`, `\EOF`) is read as bash does: the body is skipped at the
+            # next line break, up to the line that is only the delimiter. An unquoted delimiter (the body expands `$(` and backticks), one with no delimiter line in this
+            # text, or an odd shape keeps the refusal. (`$((1<<2))` has a digit after the `<<` and is plain arithmetic.)
+            m = re.match(r"<<(-?)[ \t]*(?:'([A-Za-z0-9_]+)'|\"([A-Za-z0-9_]+)\"|\\([A-Za-z0-9_]+))(?=[ \t\n;&|<>)`]|$)", seg[i:])
+            # (security review of PR 506: the word must end there. `<<'EOF'x` is the delimiter `EOFx` for bash, and a quoted part joined to another part is one word, so
+            # any such form keeps the refusal.)
+            if not m or pending is not None or "`" in stack:
+                return True  # (hub blind review of PR 506: bash ends a backtick substitution at the first unescaped backtick and tracks no heredocs or quotes there, so a backtick
+                # inside the body closes it and the lines after it run; a heredoc met while a backtick is anywhere in the stack keeps the refusal)
+            pending = (m.group(2) or m.group(3) or m.group(4), m.group(1) == "-")
+            i += m.end() - 1
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
         elif top is None and c == "#" and seg[i - 1:i] == ")" and last_close != i - 1:

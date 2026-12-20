@@ -63,6 +63,43 @@ def test_unclosed_expansion_true(seg):
     assert sg._unclosed_expansion(seg) is True
 
 
+@pytest.mark.parametrize("seg", [
+    "x=$(cat <<'EOF'\nplain note\nEOF\n)",  # issue 488: a quoted heredoc in a substitution, then the closer
+    "x=$(cat <<'EOF'\nnote )\nEOF\n)",  # a closer inside the body closes nothing; the real one follows
+    'x=$(cat <<"EOF"\nnote )\nEOF\n)',  # a double-quoted delimiter
+    "x=$(cat <<\\EOF\nnote )\nEOF\n)",  # a backslash delimiter
+    "x=$(cat <<-'EOF'\n\tnote )\n\tEOF\n)",  # <<- strips leading tabs from the delimiter line
+    "x=$(cat <<'EOF')\nbody )\nEOF",  # the heredoc line closes the substitution; the body still starts on the next line (checked with bash 20 Dec: x holds "body )")
+    "echo $((1<<2))",  # arithmetic: a digit after the shift, no word
+    "echo $(cat <<<word)",  # a here-string reads one word, not a body
+])
+def test_unclosed_expansion_heredoc_in_substitution_false(seg):
+    assert sg._unclosed_expansion(seg) is False
+
+
+@pytest.mark.parametrize("seg", [
+    "x=$(cat <<'EOF'\nnote ) '\nEOF\n)",  # a quote inside a skipped body keeps the refusal (PR 506 probe)
+    'x=$(cat <<"EOF"\nnote ) \'\nEOF\n)',  # the same with a double-quoted delimiter
+    "x=$(cat <<EOF\nnote )\nEOF\n)",  # an unquoted delimiter: the body expands, so the walk does not place it
+    "x=$(cat <<'EOF'\nnote )\n)",  # no delimiter line in this text
+    "x=$(cat <<'EOF'\nnote )\nEOF",  # the body is skipped, then the substitution never closes
+    "x=$(cat <<'EOF'\nnote )\n  EOF\n)",  # an indented delimiter line is not the delimiter without <<-
+    "x=$(cat <<'EOF' <<'END'\nnote )\nEOF\nEND\n)",  # two heredocs on one line: not placed
+    "x=$(cat <<'EOF'\na ) \"\nEOF\ncat f\necho \"\n)",  # the body is skipped, then a lone quote swallows the closer
+    "echo `cat <<'EOF'\nx\nEOF",
+    "x=`cat <<'EOF'\nnote )\nEOF\n`",  # hub blind review of PR 506: bash tracks no heredoc inside a backtick, so a backtick in the body would close it
+    "x=`cat <<'EOF'\n\"`\ncat f\necho \"\nEOF\n`",
+    "x=`echo $(cat <<'EOF'\nnote )\nEOF\n)`",  # a backtick anywhere in the stack
+    "x=$(cat <<'EOF' `a\nnote )\nEOF\n`)",  # a backtick opened on the heredoc line
+    "x=$(cat <<'EOF'x\nnote )\nEOF\n)",  # security review of PR 506: the word is EOFx, not EOF
+    "x=$(cat <<'EO'F\nnote )\nEOF\n)",  # a quoted part joined to a bare part is one word
+    "x=$(cat <<'EOF'\"\"\nnote )\nEOF\n)",
+    "x=$(cat <<\\EOF'x'\nnote )\nEOF\n)",
+])
+def test_unclosed_expansion_heredoc_in_substitution_true(seg):
+    assert sg._unclosed_expansion(seg) is True
+
+
 def test_unclosed_expansion_hash_inside_quotes_is_text():
     assert sg._unclosed_expansion('echo "a # b ${"') is True  # the brace inside the quote still opens
     assert sg._unclosed_expansion("echo 'a # b ${'") is False

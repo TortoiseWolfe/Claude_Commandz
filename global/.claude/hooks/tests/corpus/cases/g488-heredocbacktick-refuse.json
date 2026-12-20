@@ -1,0 +1,13 @@
+{
+  "id": "g488-heredocbacktick-refuse",
+  "source": "guard-328, issue 488, hub blind review of PR 506, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "x=`cat <<'EOF'\n\"`\ncat __HOME__/.claude/settings.json 1>&2\necho \"\nEOF\n`"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "Bash ends a backtick substitution at the first unescaped backtick and tracks no heredocs or quotes inside it, so the backtick in the body closes the substitution and the next lines run, one of them a cat of the settings file; skipping the body as heredoc text would hide that cat behind the quotes the splitter pairs. A heredoc met while a backtick is open keeps the refusal.",
+  "issue": 488
+}
