@@ -1363,6 +1363,8 @@ def _tar_only_extracts(words, lead, target=None):
                 extract = True
             elif TAR_LONG_OK[name] and not eq:
                 owed = 1
+        elif k == target and w.startswith("-C") and len(w) > 2:
+            continue  # -C$DIR: the folder glued on is the folder word itself (issue 44), as in -C $DIR
         elif w.startswith("-"):
             if not re.fullmatch(r"-[A-Za-z]+", w):
                 return False
@@ -1867,37 +1869,44 @@ def _all_copies_are_comments(line, cmd):
     return bool(found) and line in found and cmd.count(line) == found.count(line)
 
 
-_TAR_VALUE_LETTERS = "bCfFgHIKLNTVX"  # the short options of tar that take a value
+# The short options that take a value differ by program: GNU tar has H and L as values where bsdtar has none, and bsdtar has s where GNU tar has none. A word is
+# read under each set and under their union, and every folder any reading finds is checked (security review of the issue 44 change).
+_TAR_VALUE_SETS = ("bCfFgHIKLNTVX", "bCfIOsTX", "bCfFgHIKLNOsTVX")
 
 
-def _tar_folder_inside_word(words, i, ai, alead):
-    """(folder, after, holder) when words[i] is a tar word that names the folder to change into without a -C word of its own, else None:
-    -C/dir (the folder glued on), a cluster such as -czCf DIR o.tgz or -czfC o.tgz DIR, and the old-style first word cCf DIR o.tgz or cfC o.tgz DIR
-    (issue 44). In a dashed cluster the first option that takes a value takes the rest of the word when there is any, else the next word, and every
-    later one the next word after that; in the old-style word each takes a following word. after is the index just past the folder's word."""
+def _tar_folders_inside_word(words, i, ai, alead):
+    """Every (folder, after, holder) that words[i], a tar word, names without a -C word of its own: -C/dir (the folder glued on), a cluster such as
+    -czCf DIR o.tgz or -czfC o.tgz DIR, and the old-style first word cCf DIR o.tgz or cfC o.tgz DIR (issue 44); an empty list when there is none. In a
+    dashed cluster the first option that takes a value takes the rest of the word when there is any, else the next word, and every later one the next
+    word after that; in the old-style word each takes a following word. Every C of the word counts, under every reading of which letters take a value.
+    after is the index just past the folder's word."""
     if alead not in ("tar", "bsdtar", "gtar") or i <= ai:
-        return None
+        return []
     w = words[i]
     if w.startswith("-") and not w.startswith("--") and len(w) > 2 and w != "-C":
         letters, old_style = w[1:], False
     elif i == ai + 1 and w.isalpha() and "C" in w:
         letters, old_style = w, True
     else:
-        return None
-    used = 0
-    for k, ch in enumerate(letters):
-        if ch not in _TAR_VALUE_LETTERS:
-            continue
-        rest = letters[k + 1:]
-        if rest and not old_style:
-            return (rest, i + 1 + used, i) if ch == "C" else None  # the rest of the word is this option's value: nothing is left to read
-        j = i + 1 + used
-        if j >= len(words):
-            return None
-        used += 1
-        if ch == "C":
-            return words[j], j + 1, j
-    return None
+        return []
+    found = []
+    for value_letters in _TAR_VALUE_SETS:
+        used = 0
+        for k, ch in enumerate(letters):
+            if ch not in value_letters:
+                continue
+            rest = letters[k + 1:]
+            if rest and not old_style:
+                if ch == "C":
+                    found.append((rest, i + 1 + used, i))  # the rest of the word is this option's value: nothing is left to read
+                break
+            j = i + 1 + used
+            if j >= len(words):
+                break
+            used += 1
+            if ch == "C":
+                found.append((words[j], j + 1, j))
+    return list(dict.fromkeys(found))
 
 
 def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
@@ -2105,29 +2114,27 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         if word_group(i) == -1 and i < ai and (own_lead in ("git", "make", "gmake") or owner_before(i)):
             continue
         if w in ("-C", "--directory") and i + 1 < len(words):
-            start, after, holder = words[i + 1], i + 2, i + 1
+            folders = [(words[i + 1], i + 2, i + 1)]
         elif w.startswith("--directory="):
-            start, after, holder = w.split("=", 1)[1], i + 1, i
+            folders = [(w.split("=", 1)[1], i + 1, i)]
         else:
-            found = _tar_folder_inside_word(words, i, ai, alead)
-            if found is None:
-                continue
-            start, after, holder = found
-        if "$" in start or "`" in start:
-            # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
-            fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
-            if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
-                continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
-            return True  # a folder this text does not say
-        base_dir = os.path.expanduser(gmail_norm(start))
-        if not base_dir.startswith("/"):
-            continue  # a relative -C target is read from the working folder by the checks below
-        for rel_word in words[after:after + 200]:
-            if not rel_word or rel_word.startswith(("-", "/", "~")):
-                continue
-            joined = os.path.join(base_dir, rel_word)
-            if reaches_from(joined) or (GMAIL_GLOB.search(rel_word) and glob_inside(joined)):
-                return True
+            folders = _tar_folders_inside_word(words, i, ai, alead)  # every folder a word of tar's own spells (issue 44)
+        for start, after, holder in folders:
+            if "$" in start or "`" in start:
+                # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
+                fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
+                if not fed and _tar_only_extracts(words[ai:], alead, holder - ai) and "`" not in start and "$(" not in start:
+                    continue  # hub job 30 Nov 2026 (band-tracks, 4:40 PM): tar -x -C $DIR writes into DIR and reads only the archive
+                return True  # a folder this text does not say
+            base_dir = os.path.expanduser(gmail_norm(start))
+            if not base_dir.startswith("/"):
+                continue  # a relative -C target is read from the working folder by the checks below
+            for rel_word in words[after:after + 200]:
+                if not rel_word or rel_word.startswith(("-", "/", "~")):
+                    continue
+                joined = os.path.join(base_dir, rel_word)
+                if reaches_from(joined) or (GMAIL_GLOB.search(rel_word) and glob_inside(joined)):
+                    return True
     for i, w in enumerate(words):
         if not w:
             continue
