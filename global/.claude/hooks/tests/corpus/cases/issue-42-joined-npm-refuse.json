@@ -1,0 +1,1 @@
+{"id": "issue-42-joined-npm-refuse", "source": "Claude_Commandz issue 42 (a watched word spelled across an ANSI-C escape)", "tool": "Bash", "tool_input": {"command": "$'\\x6e'pm test"}, "cwd": "__HOME__/made-up-coop/x", "guard": "docker-first", "expect": "refuse", "why": "Bash joins $'\\x6e' and pm into npm; no plain reader saw the word, so the host run passed.", "issue": 42}

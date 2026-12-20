@@ -1274,6 +1274,124 @@ def _first_watched_word(command):
     return "?"
 
 
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+                "\\": "\\", "'": "'", '"': '"', "?": "?"}
+_ANSI_ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})|c(.)|(.))", re.S)
+
+
+def _ansi_c_decode(body):
+    """The text of an ANSI-C string $'...' as bash reads it: \\xHH, \\NNN (octal), \\uHHHH, \\UHHHHHHHH and the one-letter escapes. A NUL ends the string."""
+    def one(m):
+        try:
+            if m.group(1) is not None:
+                return chr(int(m.group(1), 16))
+            if m.group(2) is not None:
+                return chr(int(m.group(2), 16))
+            if m.group(3) is not None:
+                return chr(int(m.group(3), 16))
+            if m.group(4) is not None:
+                return chr(int(m.group(4), 8) & 0xFF)
+        except (ValueError, OverflowError):
+            return "_"
+        if m.group(5) is not None:
+            return "_"  # \cX is a control character, never a letter of a command word
+        return _ANSI_SIMPLE.get(m.group(6), "\\" + m.group(6))
+    out = _ANSI_ESCAPE.sub(one, body)
+    return out.split("\x00", 1)[0] if "\x00" in out else out
+
+
+def _skip_group(text, i, opener, closer):
+    """Index just past the closer that matches the opener at text[i] (nesting counted), or len(text) when it never closes."""
+    depth = 0
+    while i < len(text):
+        if text[i] == opener:
+            depth += 1
+        elif text[i] == closer:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def joined_reading(text):
+    """(joined, balanced): the text with every quote and backslash taken out, every $'...' string decoded, and every expansion (${...}, $name,
+    $(...), a backtick pair) dropped, so the letters on either side of it touch, as they would if the expansion came out empty: n$''pm,
+    $'\\x6e'pm, n${E}pm are all npm. Inside double quotes a ' is a letter and $' is two letters, as in the shell. balanced is False when a
+    quote never closes. Only for finding a watched word that something is hiding; never for deciding what a command does (issue 42)."""
+    out, i, n = [], 0, len(text)
+    single = double = False
+    while i < n:
+        c = text[i]
+        if single:
+            if c == "'":
+                single = False
+            else:
+                out.append(c)
+            i += 1
+        elif c == "\\":
+            if i + 1 < n and text[i + 1] != "\n":
+                out.append(text[i + 1])
+            i += 2
+        elif c == '"':
+            double = not double
+            i += 1
+        elif c == "'" and not double:
+            single = True
+            i += 1
+        elif c == "$" and not double and text.startswith("$'", i):
+            j = i + 2
+            while j < n and text[j] != "'":
+                j += 2 if text[j] == "\\" else 1
+            out.append(_ansi_c_decode(text[i + 2:j]))
+            i = j + 1
+        elif c == "$" and text.startswith("${", i):
+            i = _skip_group(text, i + 1, "{", "}")
+        elif c == "$" and text.startswith("$((", i):
+            i = _skip_group(text, i + 1, "(", ")")
+        elif c == "$" and text.startswith("$(", i):
+            i = _skip_group(text, i + 1, "(", ")")
+        elif c == "$" and i + 1 < n and (text[i + 1].isalnum() or text[i + 1] in "_@*#?$!-"):
+            i += 2
+            if text[i - 1].isalpha() or text[i - 1] == "_":
+                while i < n and (text[i].isalnum() or text[i] == "_"):
+                    i += 1
+        elif c == "`":
+            j = text.find("`", i + 1)
+            i = n if j < 0 else j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), not (single or double)
+
+
+def joined_view(text):
+    """The joined reading of the text (see joined_reading), without the balance flag."""
+    return joined_reading(text)[0]
+
+
+def _watched_counts(text):
+    counts = {}
+    for w in re.findall(r"[a-z_]\w*", text.lower()):
+        if w in WATCHED_WORDS:
+            counts[w] = counts.get(w, 0) + 1
+    return counts
+
+
+def hides_watched_word(command):
+    """True when a watched word shows only after the letters of the command are joined across quotes, decoded ANSI-C strings and
+    expansions (n$''pm, $'\\x6e'pm, $'\\156pm', n${E}pm), and not in the plain reading the rest of the guard uses. Such a spelling is
+    irregular: the guard cannot tell what the expansion holds, so the command is refused (issue 42). The words are counted, so a word
+    that also stands plainly in the command (echo npm; n$''pm test) does not cover for a hidden one. A watched word next to a quote that
+    never closes is refused too: the shell would read on, and the reading here cannot say where the word ends."""
+    plain = _watched_counts(re.sub(r"['\"\\]", "", command))
+    joined_text, balanced = joined_reading(command)
+    joined = _watched_counts(joined_text)
+    if not balanced and (plain or joined):
+        return True
+    return any(count > plain.get(w, 0) for w, count in joined.items())
+
+
 def check_command_text(command, cwd, exemptions):
     """Check a command line for host runs. Returns a refusal reason or None."""
     if not command or not isinstance(command, str):
@@ -1285,6 +1403,8 @@ def check_command_text(command, cwd, exemptions):
 
     # A heredoc body is text, not commands. Check it only where the shell would act on it.
     command, heredocs = strip_heredocs(command)
+    if hides_watched_word(command):
+        return REFUSAL_MESSAGE  # n$''pm, $'\x6e'pm, n${E}pm: a watched word spelled so that no reader here sees it (issue 42)
     for body, quoted, line, head in heredocs:
         body_cwd = cwd_after(head, cwd)  # the folder in effect where the shell reads the body
         if fed_to_shell(line):
