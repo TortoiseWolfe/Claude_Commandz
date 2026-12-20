@@ -103,8 +103,11 @@ class Export(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         create = [c for c in self.calls() if c[0] == "draft-create"]
         self.assertEqual(len(create), 1)
-        self.assertEqual(create[0][create[0].index("--to") + 1], "owner@example.com")
-        subject = create[0][create[0].index("--subject") + 1]
+        # the address is never in argv (a process listing shows it): To comes from gmail_api.py's own whoami via --to-self
+        self.assertIn("--to-self", create[0])
+        self.assertNotIn("--to", create[0])
+        self.assertFalse([x for x in create[0] if "owner@example.com" in x], create[0])
+        subject =create[0][create[0].index("--subject") + 1]
         self.assertEqual(subject, "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d"))
         self.assertNotIn("--replace", create[0])
         self.assertIn("staged", self.log.read_text())
@@ -116,6 +119,14 @@ class Export(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         create = [c for c in self.calls() if c[0] == "draft-create"][0]
         self.assertEqual(create[create.index("--replace") + 1], "r77")
+
+    def test_a_same_day_draft_to_someone_else_is_never_rewritten(self):
+        subject = "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d")
+        (self.fdir / "drafts.txt").write_text("r77\tm9\tstranger@example.net\t%s\n" % subject)
+        r = self.run_swap("export")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        create = [c for c in self.calls() if c[0] == "draft-create"][0]
+        self.assertNotIn("--replace", create)
 
     def test_a_dry_run_stages_nothing_and_writes_no_log(self):
         r = self.run_swap("export", "--dry-run")
@@ -690,6 +701,10 @@ class Connector(Base):
         # a one-letter machine is a header the mirror refuses, so the stamp falls back to the subject's date
         bad = {"body": "LEDGER-V1 X 2026-12-19 16:20\n", "subject": "s 2026-12-01"}
         self.assertEqual(lsd.note_stamp(bad), "2026-12-01 00:00")
+        # and it really is the mirror's pattern: a mirror whose pattern accepts the one-letter machine makes the stamp follow it
+        alt = Path(self.fdir) / "alt_mirror.py"
+        alt.write_text("import re\nHEADER = re.compile(r'^LEDGER-V1 (?P<m>\\w+) (?P<d>\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d)$')\n")
+        self.assertEqual(lsd.note_stamp(bad, str(alt)), "2026-12-19 16:20")
 
     def test_export_dry_run_stages_nothing(self):
         r = self.run_swap("export", "--dry-run")

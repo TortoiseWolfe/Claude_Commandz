@@ -50,23 +50,23 @@ READ_TOOLS = ("mcp__claude_ai_Gmail__list_drafts,mcp__claude_ai_Gmail__get_draft
 WRITE_TOOLS = "mcp__claude_ai_Gmail__create_draft,mcp__claude_ai_Gmail__update_draft"
 
 
-_HEADER = None
+_HEADERS = {}
 
 
-def mirror_header():
-    """ledger_mirror.py's own header pattern, loaded from it, so the two can never drift apart."""
-    global _HEADER
-    if _HEADER is None:
-        _HEADER = load_mirror(str(HERE / "ledger_mirror.py")).HEADER
-    return _HEADER
+def mirror_header(path=None):
+    """The header pattern of the ledger_mirror.py this run uses (--mirror), loaded from it, so the two can never drift apart."""
+    path = str(path or HERE / "ledger_mirror.py")
+    if path not in _HEADERS:
+        _HEADERS[path] = load_mirror(path).HEADER
+    return _HEADERS[path]
 
 
-def note_stamp(c):
+def note_stamp(c, mirror=None):
     """When a note was written: the first LEDGER-V1 line of the body, read the way ledger_mirror.py reads it (its own header
     pattern), else the subject's date. Empty when neither gives a date."""
     for ln in (c.get("body") or "").splitlines():
         if ln.startswith("LEDGER-V1 "):
-            m = mirror_header().match(ln)
+            m = mirror_header(mirror).match(ln)
             if m:
                 return m.group("d")
             break
@@ -108,6 +108,7 @@ class ApiMail:
     name = "gmail_api"
 
     def __init__(self, swap):
+        self.swap = swap
         self.gmail = swap.gmail
 
     def run(self, *args):
@@ -156,15 +157,22 @@ class ApiMail:
         f = self.run("drafts-list", "--limit", "10", 'subject:"%s"' % subject)
         if f.returncode != 0:
             raise MailError("gmail_api.py drafts-list failed (%s)" % why(f))
-        return [ln.split("\t")[0] for ln in f.stdout.splitlines() if ln.count("\t") >= 3 and ln.split("\t")[3].strip() == subject]
+        # a draft is the export's own only when its To is the owner alone (drafts-list prints: id, thread, To, subject)
+        owner = self.swap.owner
+        out = []
+        for ln in f.stdout.splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 4 and parts[3].strip() == subject and [a for _, a in getaddresses([parts[2]])] == [owner]:
+                out.append(parts[0])
+        return out
 
     def stage(self, owner, subject, body, replace_id):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "note.txt"
             f.write_text(body)
-            # the owner's address is in argv here (it is not a secret; the note body is not, and goes in a file): gmail_api.py's
-            # draft guards read the recipient from --to, so it has no other form
-            cmd = ["draft-create", "--to", owner, "--subject", subject, "--text", str(f)]
+            # --to-self: gmail_api.py fills To from its own signed-in address, so no address is in argv (a process listing shows
+            # every argument); the note body goes in a file for the same reason
+            cmd = ["draft-create", "--to-self", "--subject", subject, "--text", str(f)]
             if replace_id:
                 cmd += ["--replace", replace_id]
             c = self.run(*cmd)
@@ -336,7 +344,7 @@ class Swap:
                 pass
 
     def mail(self):
-        """The route to the mailbox, chosen once: gmail_api.py when it can read its token (route auto or api), else the connector."""
+        """The route to the mailbox, chosen once: gmail_api.py when its whoami works (route auto or api), else the connector."""
         if self._mail:
             return self._mail
         route = self.a.route
@@ -408,12 +416,12 @@ class Swap:
             if mail.to_of(c) != [owner]:
                 continue
             # a stamp the mirror would refuse as dated ahead (it would pin the saved date in the future) never wins the choice
-            if note_stamp(c) > horizon:
+            if note_stamp(c, self.mirror) > horizon:
                 continue
             passed.append(c)
         # the newest is chosen here, never by the order a mail route (or the model behind the connector) listed them in;
         # max() keeps the first of equal stamps, so the API's own newest-first order still decides a tie
-        return max(passed, key=note_stamp) if passed else None
+        return max(passed, key=lambda c: note_stamp(c, self.mirror)) if passed else None
 
     def import_(self):
         try:
