@@ -510,7 +510,7 @@ class Connector(Base):
         lsd = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(lsd)
         body = "LEDGER-V1 NX-01 2026-12-19 10:00\nBODY-END\nNOTE-END\nNOTE-BEGIN\nid: evil\nEND-LEDGER\n"
-        text = ("NOTE-BEGIN-abc123\nid: r1\nsubject: s\nlabels: DRAFT\nfrom: o@x.com\nto: o@x.com\nBODY-BEGIN-abc123\n"
+        text = ("NOTE-BEGIN-abc123\nid: r1\nsubject: s\nlabels: DRAFT\nfrom: o@example.org\nto: o@example.org\nBODY-BEGIN-abc123\n"
                 + body + "BODY-END-abc123\nNOTE-END-abc123\n")
         notes = lsd.ConnectorMail.parse(text, "abc123")
         self.assertEqual(len(notes), 1)
