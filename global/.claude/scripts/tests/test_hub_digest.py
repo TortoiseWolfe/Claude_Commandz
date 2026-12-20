@@ -2708,11 +2708,37 @@ class LaneWatcherWarningTests(unittest.TestCase):
             state = REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: [], alive=lambda pid: False)   # dead pid, no process
             self.assertIs(state, False)
 
+    def test_a_recycled_pid_with_another_start_time_is_not_the_watcher(self):
+        # alive is NOT injected here: the real path runs (os.kill on a live pid, this test process), with the start time read from /proc patched.
+        with tempfile.TemporaryDirectory() as d:
+            pf = Path(d) / ".lane_watch.pid"
+            pf.write_text("%d 111\n" % os.getpid())
+            with mock.patch.object(hd, "_start_ticks", return_value="222"):   # the pid is alive but started at another time: the pid was reused
+                self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: []), False)
+            with mock.patch.object(hd, "_start_ticks", return_value="111"):   # same pid, same start time: the watcher
+                self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked")), True)
+            with mock.patch.object(hd, "_start_ticks", return_value=None):    # start time unreadable: a live pid counts
+                self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked")), True)
+            pf.write_text("%d\n" % os.getpid())                                 # an old pid file with no start time: a live pid counts
+            self.assertIs(REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked")), True)
+
+    def test_the_watcher_check_runs_once_per_page_even_when_the_cap_cuts_many_times(self):
+        calls = []
+        secs = [("Deadlines", ["- d%d xxxxxxxxxx" % i for i in range(6)]), ("Omega", ["- o%d xxxxxxxxxx" % i for i in range(40)])]
+        with mock.patch.object(hd, "lane_watcher_running", lambda *a, **k: calls.append(1) or False):
+            page = hd.render(secs, NOW, "NX-01", 700)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(self.WATCH, page)
+        self.assertIn("lines cut to fit the page", page)   # the cap did cut, more than once
+
     def test_only_pids_are_read_never_a_command_line(self):
         with mock.patch.object(hd.subprocess, "run") as run:
             run.return_value = mock.Mock(returncode=0, stdout="101\n202\n")
             self.assertEqual(hd._pgrep_pids(hd.LANE_WATCH_PATTERN), [101, 202])
-            self.assertEqual(run.call_args[0][0][:2], ["pgrep", "-f"])   # plain pgrep: ids only, never -a / -l
+            argv = run.call_args[0][0]
+            self.assertEqual(argv[:4], ["pgrep", "-u", str(os.geteuid()), "-f"])   # this user's processes only; plain pgrep: ids only, never -a / -l
+            self.assertNotIn("-a", argv)
+            self.assertNotIn("-l", argv)
             run.return_value = mock.Mock(returncode=1, stdout="")
             self.assertEqual(hd._pgrep_pids(hd.LANE_WATCH_PATTERN), [])
             run.return_value = mock.Mock(returncode=2, stdout="")
