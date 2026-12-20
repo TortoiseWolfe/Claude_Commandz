@@ -8197,6 +8197,32 @@ def _unclosed_expansion(seg):
     return any(s in "{[(`" for s in stack)
 
 
+def _without_continuations(cmd):
+    """The command with every backslash-newline taken out except inside single quotes (bash joins the two lines before it reads anything, in or out of double
+    quotes; inside single quotes the pair is two letters). An escaped backslash before a newline (`\\\\` then a line break) is not a continuation. Only the
+    unclosed-expansion check reads this text, never the splitter that decides the segments."""
+    out, i, n, q = [], 0, len(cmd), None
+    while i < n:
+        c = cmd[i]
+        if q == "'":
+            if c == "'":
+                q = None
+        elif c == "\\":
+            if cmd[i + 1:i + 2] == "\n":
+                i += 2
+                continue
+            out.append(c + cmd[i + 1:i + 2])
+            i += 2
+            continue
+        elif c == '"':
+            q = None if q == '"' else (q or '"')
+        elif c == "'" and q is None:
+            q = "'"
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _expansion_never_closes(segs, ops):
     """Issue 483: True when an expansion opened in one segment is not closed by the end of the command. The splitter cuts at a pipe, a semicolon, an ampersand and
     a newline even inside a `$(`, so `n=$(grep -c x f || echo 0)` is two segments and the first ends inside the open `$(`. The segments are joined again (each
@@ -8226,6 +8252,13 @@ def prints_sensitive(cmd):
         return None
     if INTERP.search(blank_quotes(rest)) and INTERP_EVAL.search(_without_grep_flags(segs)):
         return whole
+    if "\\\n" in cmd:
+        # Fifth blind review of PR 485: the splitter ends a segment at a backslash-newline, so an unquoted `$`, backslash-newline, `{` was cut between the dollar
+        # sign and its opener and the walk lost it. Bash joins the lines first, so for this one check the text is joined first too.
+        j_segs, j_ops = split_segments_ops(_without_continuations(cmd))
+        j_segs = [] if all(is_viewer_segment(seg) for seg in j_segs) else j_segs
+        if _expansion_never_closes(j_segs, j_ops):
+            return whole
     if _expansion_never_closes(segs, all_ops):
         return whole  # issue 483: the segments below were cut where a quote pair hides the real commands
     for k, seg in enumerate(segs):
