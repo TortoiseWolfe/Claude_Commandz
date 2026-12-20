@@ -74,11 +74,19 @@ CLAIM_RES = [
 # a UI sentence ("closes the modal after the user confirmed") as Jonathan.
 CLAIM_NAMED_RE = re.compile(r"\bJonathan\b[^.\n]{0,60}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|accepted|"
                             r"said (?:yes|to)|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b", re.I)
-# Words just before a match that make it a request or a pending wait, not a claim that he decided: "Waiting on his word", "Needs his OK",
-# "do not merge without Jonathan's OK", "send on his word".
-PENDING_RE = re.compile(r"\b(?:needs?|needed|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|before|if|when|"
-                        r"requires?|required|whether)\b"
-                        r"|\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\w*\s+(?:on|upon)\s+(?:Jonathan['\u2019]s|his)\b", re.I)
+# Words that make a claim a request or a pending wait, not a claim that he decided: "Waiting on his word", "Needs his OK", "do not merge
+# without Jonathan's OK", "send on his word". They count only when they stand directly in front of the claim phrase (with at most a few
+# small joining words between), so "Merged when Jonathan approved it" is still a claim: "when", "if" and "before" no longer exempt anything.
+PENDING_TAIL_RE = re.compile(r"(?:\b(?:needs?|needed|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|requires?|required|whether)"
+                             r"|\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\w*\s+(?:on|upon))"
+                             r"(?:\s+(?:on|for|upon|a|an|the|his|him|of|to|from))*\s*$", re.I)
+
+# The pronoun form of the claim, used on a shell command only when the sentence is about doing something that needs his yes: "he approved the
+# merge" in a gh comment is refused, "the user confirmed the dialog" in a UI pull request body is not.
+CLAIM_PRONOUN_ACTION_RE = re.compile(r"\b(?:he|the user)\b[^.\n]{0,60}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|accepted|"
+                                     r"said (?:yes|to)|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b[^.\n]{0,60}"
+                                     r"\b(?:merg\w*|deploy\w*|releas\w*|ship\w*|publish\w*|send|sent|delet\w*|production|rotat\w*|purchas\w*|"
+                                     r"spend|spent|go-?ahead|go live|launch\w*)\b", re.I)
 
 NO_QUOTE_FIX = ("Write it as a quote of his own typed words: DECISION (Jonathan, <date> <time>, <where he said it>, session <8-character id>): "
                 "\"<his exact words>\". If it is only your pick, or a card option he clicked, write it as PICK (not approved): <the pick>; "
@@ -300,14 +308,13 @@ def _claim_words(text, in_pick=False, named_only=False):
     for i, r in enumerate(CLAIM_RES):
         if in_pick and i not in (1, 3):
             continue  # in a PICK only a plain "he decided" or "approved by him" counts; "his answer" is how a PICK explains itself
-        if named_only and i == 1:
-            r = CLAIM_NAMED_RE
-        for m in r.finditer(text):
-            lead = re.split(r"[.!?;]\s", text[max(0, m.start() - 30):m.start()])[-1]  # only the same sentence counts
-            before = lead + text[m.start():m.end()]
-            if NEGATED_RE.search(before) or PENDING_RE.search(before):
-                continue
-            return True
+        rs = [CLAIM_NAMED_RE, CLAIM_PRONOUN_ACTION_RE] if (named_only and i == 1) else [r]
+        for r in rs:
+            for m in r.finditer(text):
+                lead = re.split(r"[.!?;]\s", text[max(0, m.start() - 30):m.start()])[-1]  # only the same sentence counts
+                if NEGATED_RE.search(lead + text[m.start():m.end()]) or PENDING_TAIL_RE.search(lead):
+                    continue
+                return True
     return False
 
 

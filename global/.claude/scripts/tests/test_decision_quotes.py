@@ -138,11 +138,18 @@ class Claims(Base):
         self.assertEqual(self.kinds("Waiting on the build. Jonathan approved the swap."), ["claim"])
         self.assertEqual(self.kinds("Acted on his word: merged."), ["claim"])
 
-    def test_a_shell_command_counts_only_jonathan_by_name(self):
+    def test_a_pending_word_must_sit_right_before_the_claim(self):
+        for line in ["Merged when Jonathan approved it.", "Shipped if Jonathan approved the swap.", "Done before Jonathan decided otherwise.",
+                     "Merged when he approved it.", "Ran it when Jonathan's OK came in."]:
+            self.assertEqual(self.kinds(line), ["claim"], line)
+
+    def test_a_shell_command_counts_only_jonathan_by_name_or_an_action_he_would_approve(self):
         ui = "Closes the modal after the user confirmed the dialog."
         self.assertEqual([k for _n, _l, k in dq.claims_in(ui, named_only=True)], [])
         self.assertEqual([k for _n, _l, k in dq.claims_in(ui)], ["claim"])
         self.assertEqual([k for _n, _l, k in dq.claims_in("Jonathan approved the swap.", named_only=True)], ["claim"])
+        for line in ["he approved the merge", "The user confirmed the deploy to production.", "he said yes to the release"]:
+            self.assertEqual([k for _n, _l, k in dq.claims_in(line, named_only=True)], ["claim"], line)
 
     def test_pick_and_unconfirmed_lines_are_allowed(self):
         self.assertEqual(self.kinds("PICK (not approved): keep the copies."), ["pick"])
