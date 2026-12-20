@@ -1409,6 +1409,53 @@ class QuotesAreReadTheWayBashReadsThem(Base):
         self.assertEqual(misses[:5], [], f"bash ran npm, the guard allowed it ({len(misses)} of {ran})")
 
 
+class RedirectionsBetweenWords(Base):
+    """Issue 43: a redirection among a wrapper's words, or glued to a command, hides nothing."""
+
+    def test_redirection_between_wrapper_words_refused(self):
+        for command in (
+            "sudo >log -u root npm ci",
+            "nice -n >x 5 npm ci",
+            "timeout >x 10 npm ci",
+            "bash -c >x 'npm ci'",
+            "npm ci&</dev/null",
+            "pnpm <(echo x)",
+            "bun <(./gen)",
+        ):
+            self.refused(command)
+
+    def test_process_substitution_stays_allowed(self):
+        for command in ("echo hi >(cat)", "diff <(ls) <(ls)", "ls &>/dev/null", "ls 2>&1",
+                        "cat <(docker run x npm ci)", "echo '<(npm ci)'", "x=$((1<(2)))"):
+            self.allowed(command)
+
+    def test_the_text_inside_a_process_substitution_is_read(self):
+        # security review of PR 517: <( ) and >( ) run their text, so a host package command inside is a host run
+        for command in (
+            "diff <(npm ci) x",
+            "cat <(npm test)",
+            "echo >(npm ci)",
+            "tee >(npm ci) </dev/null",
+            "diff <(ls\nnpm ci\n) x",
+            "cat <(cat <(npm ci))",
+            "a<(npm i)",
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_deeply_nested_process_substitutions_are_read_once_each(self):
+        # security review of PR 517: a nested <( was read by the outer loop and again by the check of its inside, so the work doubled per level
+        import time
+        for inside, refused in (("npm ci", True), ("ls", False)):
+            command = "cat <(" * 60 + inside + ")" * 60
+            started = time.monotonic()
+            if refused:
+                self.refused(command)
+            else:
+                self.allowed(command)
+            self.assertLess(time.monotonic() - started, 5, "nested process substitutions took too long")
+
+
 class WatchedWordHiddenByQuotingOrExpansion(Base):
     """Issue 42: a watched word spelled so that bash joins it (an empty $'' or "", an ANSI-C escape, an unset ${E}) is still that word."""
 
