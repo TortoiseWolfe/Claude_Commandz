@@ -28,6 +28,7 @@ _spec.loader.exec_module(sg)
     "printf $'a\\\\' x",  # an escaped backslash, then the real closing quote
     "grep -q hooks f # a lone ` in a comment that ends the segment",  # issue 499
     "grep -q hooks f # a lone ${ in a comment that ends the segment",
+    "(true)# a lone ` in a comment after a subshell",  # the comment ends the segment, so it is plain text to the end
     "echo '$\\\n{'",  # a backslash-newline inside single quotes is two letters
     "echo $\\\\\n{x",  # an escaped backslash before the line break is no continuation
 ])
@@ -44,6 +45,8 @@ def test_unclosed_expansion_false(seg):
     "echo a\\;#`x",  # likewise after an escaped semicolon
     "echo $(true)# ${x",  # hub blind review of PR 502: a hash after the closer of a substitution is a letter, not a comment
     "echo `true`# ${x",  # likewise after a closing backtick
+    "(true)# '\ncat f\necho '",  # automated review of the fix: a `)` that closed no substitution (a subshell) leaves a real comment, so its lines after it keep the refusal
+    "echo $((1))# ${x",  # both closers belong to the arithmetic; the hash is a letter
     "echo ${x:-{y}",  # an inner brace needs its own closer
     'echo "${x"',  # the double quote does not close the brace
     "echo $\\\n{x",  # bash joins the lines first: this is ${

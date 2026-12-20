@@ -8154,6 +8154,7 @@ def _unclosed_expansion(seg):
     walk (issue 499); one with lines after it in the same segment keeps the refusal.
     `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
     stack, i, n, escaped = [], 0, len(seg), -1  # escaped: the place of the last character a backslash escaped
+    last_close = -1  # the place where a `)` or backtick last closed a substitution (a `#` right after it is a letter of the same word)
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
@@ -8185,10 +8186,11 @@ def _unclosed_expansion(seg):
             i = k
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
-        elif top is None and c == "#" and (i == 0 or seg[i - 1] in " \t\n;&|<>("):
-            # Hub blind review of PR 502: a `#` after the closer of a `$(` or backtick (`$(true)#`) is still inside the same word for bash, so it is a letter, not a comment;
-            # only a blank or one of ; & | < > ( before it starts a comment at the top level (the wider `word_start` set stays for the check inside a substitution, where a
-            # `#` that is not a comment only makes the walk refuse).
+        elif top is None and c == "#" and (i == 0 or seg[i - 1] in " \t\n;&|<>(" or (seg[i - 1] == ")" and last_close != i - 1)):
+            # Hub blind review of PR 502: a `#` right after the closer of a `$(` or backtick (`$(true)#`) is still inside the same word for bash, so it is a letter, not a
+            # comment. A comment starts at index 0, after a blank or one of ; & | < > (, or after a `)` that did NOT close a substitution here (a subshell's `(true)# x` is a
+            # comment: automated review of the fix, a quote in it must not be read as a quote). The wider `word_start` set stays for the check inside a substitution, where a
+            # `#` that is not a comment only makes the walk refuse.
             if "\n" in seg[i:]:
                 return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
                 # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`)
@@ -8208,6 +8210,7 @@ def _unclosed_expansion(seg):
         elif c == "`":
             if top == "`":
                 stack.pop()
+                last_close = i
             else:
                 stack.append("`")
         elif (c == "}" and top == "{") or (c == "]" and top == "["):
@@ -8216,6 +8219,7 @@ def _unclosed_expansion(seg):
             stack.append(c)  # bash reads these with a matched-pair count: `$[a[1]`, `${x:-{y}` and `$((1))` each need their inner opener closed too (third blind review)
         elif c == ")" and top == "(":
             stack.pop()
+            last_close = i
         i += 1
     return any(s in "{[(`" for s in stack)
 
