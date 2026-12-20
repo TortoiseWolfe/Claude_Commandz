@@ -319,6 +319,31 @@ class Paste(Base):
         self.hub(stated="21 Dec, 9:00 AM, via Duet")
         self.assertIn("differs", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
 
+    def test_the_stamp_stops_before_a_colon_and_quote_marks(self):
+        self.assertEqual(approved_text.stated_in('(20 Dec, 8:39 AM, via Duet: "words here")'), "20 Dec, 8:39 AM, via Duet")
+        self.assertEqual(approved_text.stated_in('20 Dec, 8:39 AM, via Duet "words"'), "20 Dec, 8:39 AM, via Duet")
+
+    def test_a_typed_message_holding_the_text_is_not_replaced_by_a_later_paste(self):
+        fx.write_transcript(self.root, [fx.line("typed", uuid="u-typed"), fx.line("paste", fx.paste_body(), uuid="u-paste")], project=fx.HUB)
+        rec = self.add()[0]
+        self.assertEqual(rec["message_uuid"], "u-typed")
+        self.assertNotIn("kind", rec)
+
+    def test_mixed_straight_and_curly_quote_marks_count(self):
+        self.hub(quotes="\"\u201d")
+        self.assertEqual(self.add()[1], "")
+
+    def test_a_paste_whose_transcript_moved_out_of_the_hub_folder_fails(self):
+        rec = self.approve_paste()
+        import shutil
+        shutil.move(str(Path(self.root) / "projects" / fx.HUB), str(Path(self.root) / "projects" / "-elsewhere"))
+        self.assertIn("no paste", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_a_paste_session_found_in_two_folders_is_not_trusted(self):
+        self.hub()
+        fx.write_transcript(self.root, [fx.line("paste", fx.paste_body())], project="-proj-b")
+        self.assertIsNone(self.add()[0])
+
     def test_a_paste_removed_after_add_fails(self):
         rec = self.approve_paste()
         self.hub(body="Hub: nothing pasted here.")   # the same message, now plain text: no longer a paste

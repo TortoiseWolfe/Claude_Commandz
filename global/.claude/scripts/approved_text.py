@@ -143,7 +143,7 @@ def paste_text(obj):
 MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
 STATED_RE = re.compile(
     r"(?<![0-9])(?P<day>[0-3]?[0-9])\s+(?P<month>(?:%s)[a-z]*)\.?(?:\s+[0-9]{4})?,?\s+(?P<time>(?:1[0-2]|0?[1-9]):[0-5][0-9]\s?[AaPp]\.?[Mm]\.?),?\s+"
-    r"(?P<source>(?:via|in|on|from|at|through)\s+[^\s)\n][^)\n]{0,60})" % MONTHS)
+    r"(?P<source>(?:via|in|on|from|at|through)\s+[^\s)\n:\"\u201c\u201d][^)\n:\"\u201c\u201d]{0,60})" % MONTHS)
 
 
 def stated_in(body):
@@ -215,8 +215,11 @@ def find_typed_message(session, text):
     want = normalize(text)
     found = None
     for uuid, stamp, body, kind in typed_messages(session):
-        if want and want in body and (kind == "typed" or quoted_in(want, body)):
-            found = (uuid, stamp, body, kind)
+        if not (want and want in body and (kind == "typed" or quoted_in(want, body))):
+            continue
+        if kind == "paste" and found is not None and found[3] == "typed":
+            continue   # a typed message that holds the text is found as it is today; a paste never replaces it
+        found = (uuid, stamp, body, kind)
     return found
 
 
@@ -389,7 +392,7 @@ def check(rec_id, text, dest):
             if got_kind != kind:
                 return rec, "the transcript's message is not the kind the record names"
             if body != quote or normalize(text) not in body:
-                return rec, "the transcript's typed message differs from the recorded quote"
+                return rec, "the transcript's message differs from the recorded quote"
             if kind == "paste":
                 stated = rec.get("stated")
                 if not (isinstance(stated, str) and stated.strip() and stated == stated_in(body)):
