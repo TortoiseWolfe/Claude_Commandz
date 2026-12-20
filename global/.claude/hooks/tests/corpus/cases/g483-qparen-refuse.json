@@ -1,0 +1,13 @@
+{
+  "id": "g483-qparen-refuse",
+  "source": "guard-328 follow-up, issue 483, third automated review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"$(X ')' \" <<'EOF'\n)\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A closing parenthesis written inside single quotes does not close the command substitution, so a plain count of open and close marks reads it as balanced while bash keeps reading; the check walks the quotes the way bash does.",
+  "issue": 483
+}
