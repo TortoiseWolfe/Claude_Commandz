@@ -1,0 +1,13 @@
+{
+  "id": "g483-sq-refuse",
+  "source": "guard-328 follow-up, issue 483, automated review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"'${X/note.txt\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A single quote inside double quotes is a plain letter in bash, so the open brace is still unclosed; the first version of the fix stripped quote pairs from the text and removed the brace with them.",
+  "issue": 483
+}
