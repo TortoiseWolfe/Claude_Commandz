@@ -8149,9 +8149,12 @@ def _unclosed_expansion(seg):
     `$'...'` is read to its own closing quote, a backslash inside it escaping the next character (issue 499); one that never closes, or that holds an escaped
     quote (`\'`, where the splitter pairs quotes differently from bash), keeps the refusal.
     The walk does not know two things, so the moment it meets one it stops trusting itself and keeps the refusal: a `#` that starts a word while a `$(` or
-    backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing). Only there: a `#` outside any
-    substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version). A top-level comment that ends the segment stops the
-    walk (issue 499); one with lines after it in the same segment keeps the refusal.
+    backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing).
+    Outside any substitution a `#` is read by where it stands. Plain letters: `$#`, `${#x}`, a `#` inside quotes, and a `#` inside a word (after a letter, an
+    escaped character or the closer of a substitution: `a#`, `a\ #`, `$(true)#`). A `#` that starts a word (the start of the text, or after a blank or one of
+    ; & | < > ( ) is a comment: when it ends the segment the walk stops there (issue 499); with lines after it in the same segment the refusal is kept; and a `#`
+    after a `)` that closed no substitution (a subshell, a case pattern, an array) keeps the refusal, because the walk cannot tell comment from letter there.
+    (`((` is not read here at all: the splitter gives up at it earlier, so such a command is refused before this walk, case r502-arith-hash-refuse.)
     `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
     stack, i, n, escaped = [], 0, len(seg), -1  # escaped: the place of the last character a backslash escaped
     last_close = -1  # the place where a `)` or backtick last closed a substitution (a `#` right after it is a letter of the same word)
