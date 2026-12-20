@@ -385,10 +385,36 @@ recycle_line() {
   [[ "$k" =~ ^[0-9]+$ ]] || k=100
   echo "$k"
 }
+# headless_out_state <lane>: the one test for "has this headless lane already exited", read from index.tsv and the lane's out.log. Prints
+#   interactive  the lane's billing is not console, codex, copilot, agy, opencode or local (an interactive window; out.log says nothing about it)
+#   exited       headless, and the last line of out.log is "exit <code>"
+#   running      headless, out.log has no exit line yet
+#   unknown      headless, but the index row has no report or the lane has no out.log
+# ctx_unknown_check and recycle_due both use it (19 Dec 2026: a finished console lane over its line was recycled every 12 minutes, each try a FAILED
+# row in the recycle log and a hub wake).
+headless_out_state() {
+  local l=$1 billing report outlog code index_file="$HOME/.claude/state/lanes/index.tsv"
+  if [ -f "$index_file" ]; then
+    IFS=$'\t' read -r billing report < <(awk -F'\t' -v n="$l" '$2==n {print $5 "\t" $7; exit}' "$index_file" 2>/dev/null)
+  else
+    billing=; report=
+  fi
+  case "${billing:-subscription}" in
+    console|codex|copilot|agy|opencode|local)
+      [ -n "$report" ] && [ -e "$report" ] || { echo unknown; return 0; }
+      outlog="$(dirname "$report")/out.log"
+      [ -e "$outlog" ] || { echo unknown; return 0; }
+      code=$(tail -n 1 "$outlog" 2>/dev/null | sed -n 's/^exit \([0-9][0-9]*\)$/\1/p')
+      if [ -n "$code" ]; then echo exited; else echo running; fi ;;
+    *) echo interactive ;;
+  esac
+}
 # recycle_due <lane>, the lane's pane on stdin: 0 when its context is at or over its line, a working lane included.
+# A headless lane that has exited is never due: there is no window to recycle, and lane.sh --resume refuses it too.
 recycle_due() {
   local l=$1 pane c n; pane=$(cat)
   recycle_locked "$l" && return 1
+  [ "$(headless_out_state "$l")" = exited ] && return 1
   printf '%s\n' "$pane" | dialog_waiting && return 1
   c=$("$lane_sh" --ctx "$l" 2>/dev/null)
   # Count the readings that came back as exactly a question mark (ctx_unknown_check names the lane); a number or n/a ends the run.
@@ -408,23 +434,9 @@ recycle_due() {
 # The mark .ctxunknown-<lane>.named stops a second naming; recycle_due clears both files when a number or n/a is read.
 # Skips headless lanes (console, codex, copilot, agy, opencode, local) that have exited (out.log shows "exit <code>").
 ctx_unknown_check() {
-  local l=$1 lim=${LANE_WATCH_CTX_UNKNOWN:-10} n mark="$recycle_dir/.ctxunknown-$1.named" billing report outlog code index_file
+  local l=$1 lim=${LANE_WATCH_CTX_UNKNOWN:-10} n mark="$recycle_dir/.ctxunknown-$1.named"
   [[ "$lim" =~ ^[0-9]+$ ]] && [ "$lim" -gt 0 ] || return 0
-  index_file="$HOME/.claude/state/lanes/index.tsv"
-  if [ -f "$index_file" ]; then
-    IFS=$'\t' read -r billing report < <(awk -F'\t' -v n="$l" '$2==n {print $5 "\t" $7; exit}' "$index_file" 2>/dev/null)
-  else
-    billing=; report=
-  fi
-  case "${billing:-subscription}" in
-    console|codex|copilot|agy|opencode|local)
-      [ -n "$report" ] && [ -e "$report" ] || return 0
-      outlog="$(dirname "$report")/out.log"
-      [ -e "$outlog" ] || return 0
-      code=$(tail -n 1 "$outlog" 2>/dev/null | sed -n 's/^exit \([0-9][0-9]*\)$/\1/p')
-      [ -n "$code" ] && return 0
-      ;;
-  esac
+  case "$(headless_out_state "$l")" in exited|unknown) return 0 ;; esac
   n=$(cat "$recycle_dir/.ctxunknown-$l" 2>/dev/null) || n=0
   [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge "$lim" ] || return 0
   [ -e "$mark" ] && return 0
