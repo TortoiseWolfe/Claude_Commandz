@@ -8185,7 +8185,10 @@ def _unclosed_expansion(seg):
             i = k
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
-        elif top is None and c == "#" and word_start:
+        elif top is None and c == "#" and (i == 0 or seg[i - 1] in " \t\n;&|<>("):
+            # Hub blind review of PR 502: a `#` after the closer of a `$(` or backtick (`$(true)#`) is still inside the same word for bash, so it is a letter, not a comment;
+            # only a blank or one of ; & | < > ( before it starts a comment at the top level (the wider `word_start` set stays for the check inside a substitution, where a
+            # `#` that is not a comment only makes the walk refuse).
             if "\n" in seg[i:]:
                 return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
                 # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`)

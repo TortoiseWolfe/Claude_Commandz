@@ -42,6 +42,8 @@ def test_unclosed_expansion_false(seg):
     "echo $[1",
     "echo a\\ # ${x",  # a hash after an escaped space is a letter, not a comment (security review of PR 502)
     "echo a\\;#`x",  # likewise after an escaped semicolon
+    "echo $(true)# ${x",  # hub blind review of PR 502: a hash after the closer of a substitution is a letter, not a comment
+    "echo `true`# ${x",  # likewise after a closing backtick
     "echo ${x:-{y}",  # an inner brace needs its own closer
     'echo "${x"',  # the double quote does not close the brace
     "echo $\\\n{x",  # bash joins the lines first: this is ${
