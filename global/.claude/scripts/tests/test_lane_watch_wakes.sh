@@ -591,15 +591,17 @@ rc_hl_row() { # rc_hl_row <billing> <out.log text, empty for none>: the lane's i
   echo READY > "$rc_hl_folder/report.md"; rm -f "$cu_hl_dir"/.recycle-cu-hl-lane.tried
 }
 rc_hl_expect() { # rc_hl_expect <what> <billing> <out.log text> <due: 0|1>: recycle_due and recycle_pass agree
-  local what=$1 want=$4 due=0 pass=0
+  local what=$1 want=$4 due=0 pass=0 called
   rc_hl_row "$2" "$3"
   recycle_due cu-hl-lane <<<"$idle_pane" || due=1
   : > "$rc_hl_calls"
   recycle_pass cu-hl-lane "$idle_pane" quiet || pass=1
-  sleep 0.5
-  if [ "$due" = "$want" ] && [ "$pass" = "$want" ] && { [ "$want" = 1 ] && [ ! -s "$rc_hl_calls" ] || [ "$want" = 0 ] && [ -s "$rc_hl_calls" ]; }; then
+  # a due lane makes recycle_pass start lane.sh --recycle in the background: give it up to 3 seconds to write its line
+  for _ in 1 2 3 4 5 6; do [ -s "$rc_hl_calls" ] && break; sleep 0.5; done
+  called=0; [ ! -s "$rc_hl_calls" ] || called=1
+  if [ "$due" = "$want" ] && [ "$pass" = "$want" ] && [ "$called" = "$((1 - want))" ]; then
     echo "ok   $what"
-  else echo "FAIL $what: recycle_due=$due recycle_pass=$pass calls=$(cat "$rc_hl_calls")"; failures=$((failures + 1)); fi
+  else echo "FAIL $what: recycle_due=$due recycle_pass=$pass recycle_started=$called"; failures=$((failures + 1)); fi
 }
 rc_hl_expect "an exited console lane over its recycle line is not due" console "exit 0" 1
 for hl_billing in codex copilot agy opencode local; do
