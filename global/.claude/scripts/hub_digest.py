@@ -1646,7 +1646,7 @@ def lane_cards(lane_dir):
             continue
         text.append(body)
         if name == "report.md":
-            line1 = body.split("\n", 1)[0]
+            line1 = first_line(root / name)  # lane_brief.first_line, the one reader of a report's opening line (issue 20)
     # numbers listed bare on the report's line 1 count too ('173 production updates')
     return card_numbers("".join(text)) | line1_cards(line1, re.sub(r"^\d{4}-\d{2}-\d{2}-", "", root.name))
 
