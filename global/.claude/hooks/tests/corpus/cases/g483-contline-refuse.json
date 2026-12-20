@@ -1,0 +1,13 @@
+{
+  "id": "g483-contline-refuse",
+  "source": "guard-328 follow-up, issue 483, fourth blind review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"$\\\n{X/note.txt\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "Bash removes a backslash and newline before it reads what follows a dollar sign, so a dollar, a backslash-newline and an open brace is a parameter expansion that keeps reading; the heredoc is never opened and the cat runs. The walk now looks past the continuation when it checks for an opener.",
+  "issue": 483
+}

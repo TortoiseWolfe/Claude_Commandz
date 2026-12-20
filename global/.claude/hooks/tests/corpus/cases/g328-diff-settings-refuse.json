@@ -1,0 +1,1 @@
+{"id": "g328-diff-settings-refuse", "source": "guard-328, must-still-refuse", "tool": "Bash", "tool_input": {"command": "diff __HOME__/.claude/settings.json /tmp/claude-1000/__SCRATCH__/scratchpad/a"}, "cwd": "__HOME__", "guard": "secret-guard", "expect": "refuse", "why": "diff prints the lines of the settings file that differ.", "issue": 328}

@@ -1,0 +1,13 @@
+{
+  "id": "g483-contline-allow",
+  "source": "guard-328 follow-up, issue 483, fifth blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "grep -q hooks \\\n  __HOME__/.claude/settings.json && echo \"$(date)\" \\\n  && echo done"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "A quiet search of the settings file written over three lines with plain backslash-newline continuations, one closed substitution and no opener hidden by a continuation, was allowed before and must stay allowed: joining the lines opens nothing.",
+  "issue": 483
+}

@@ -47,7 +47,7 @@ from zoneinfo import ZoneInfo
 HOME = Path.home()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lane_handoff_summary import handoff_summary  # noqa: E402
-from lane_brief import line1_reading  # noqa: E402
+from lane_brief import first_line, line1_reading  # noqa: E402
 from report_line import STATES  # noqa: E402  (the one list of the fleet's status words)
 from big_output import emit  # noqa: E402
 import deadlines as _dl  # noqa: E402  (hub/deadlines.tsv: the reader, the Deadlines section lines and the wake check)
@@ -467,21 +467,8 @@ def alert_hub(key, problems, source, now=None, state_path=None):
 
 
 def report_first_line(path, limit=140):
-    """First line of a lane report.md that says something: skips blanks and heading marks."""
-    try:
-        lines = Path(path).read_text(errors="replace").splitlines()
-    except OSError:
-        return ""
-    fallback = ""
-    for ln in lines:
-        s = ln.strip()
-        if not s or set(s) <= set("-=* _"):
-            continue
-        if s.startswith("#"):
-            fallback = fallback or s.lstrip("# ").strip()
-            continue
-        return one_line(s, limit)
-    return one_line(fallback, limit)
+    """First line of a lane report.md that says something: skips blanks and heading marks (lane_brief.first_line, the one reader of a report's opening line)."""
+    return one_line(first_line(path, say=True), limit)
 
 
 _MONTHS = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}

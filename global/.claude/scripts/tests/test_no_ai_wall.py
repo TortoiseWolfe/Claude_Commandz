@@ -313,6 +313,23 @@ class Rules(Fixture):
     def test_grep_pattern_is_not_a_root(self):
         self.assertIsNone(self.rule("Bash", H + "/repos/Claude_Commandz", dict(command="grep -rn hub global")))
 
+    # Fable review K19 (12 Nov 2026): the old word splitter split a word again on any character str.isspace() accepts while shlex splits only on
+    # blank, tab, CR and LF, so a pasted no-break space made it call itself until RecursionError, and the hook turned the crash into a refusal.
+    # The wall is a doorman that must not faint on a word he cannot pronounce: an odd space neither crashes the check (rule W9) nor hides a listed path.
+    ODD_SPACES = ("\u00a0", "\u2003", "\u202f", "\u3000", "\u0085", "\u000b", "\u000c", "\u2009", "\u200b")
+
+    def test_odd_space_in_a_harmless_command_is_not_refused(self):
+        for ch in self.ODD_SPACES:
+            for c in ("echo 'a%sb' > /tmp/claude-1000/x", "echo a%sb", "ls ~/Downloads/band-clips%s", "grep 'one%stwo' ~/repos/Claude_Commandz/README.md"):
+                with self.subTest(char=repr(ch), command=c):
+                    self.assertIsNone(self.rule("Bash", H, dict(command=c % ch)))
+
+    def test_odd_space_does_not_hide_a_listed_path(self):
+        for ch in self.ODD_SPACES:
+            for c in ("echo 'a%sb'; cat ~/repos/hub/coop/meetings/2026-12-01.txt", "cat ~/repos/hub/coop/meetings/2026-12-01.txt # a%sb"):
+                with self.subTest(char=repr(ch), command=c):
+                    self.assertEqual(self.rule("Bash", H, dict(command=c % ch)), "W4")
+
     def test_writes_elsewhere_pass(self):
         for c in ("echo x > /tmp/a", "cp a ~/.claude/scripts/b.py", "sed -i s/a/b/ ~/.claude/scripts/b.py", "rm -rf /tmp/claude-1000/x"):
             with self.subTest(c):

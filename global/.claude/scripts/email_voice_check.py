@@ -2281,6 +2281,18 @@ def main():
             else:
                 print('ERROR: --access-proof needs text naming the access record and the live check.')
                 sys.exit(2)
+    approved_id = None
+    approved_dest = None
+    for i, a in enumerate(args):
+        if a in ('--approved', '--dest'):
+            if i + 1 < len(args) and not args[i + 1].startswith('--'):
+                if a == '--approved':
+                    approved_id = args[i + 1]
+                else:
+                    approved_dest = args[i + 1]
+            else:
+                print(f"ERROR: {a} needs a value (--approved <id> --dest <destination>).")
+                sys.exit(2)
     facts_path = None
     for i, a in enumerate(args):
         if a == '--keep-facts-from':
@@ -2298,6 +2310,9 @@ def main():
         facts_original = fp.read_text()
     skip = {"--strict", "--chat", "--post", "--reply", "--reader-elsewhere", "--only-they-know", "--recipient", recipient, "--html",
             "--keep-facts-from", "--access-proof"}
+    if approved_id is not None or approved_dest is not None:
+        skip.update(("--approved", "--dest"))
+        skip.update(v for v in (approved_id, approved_dest) if v is not None)
     for start, reason in waivers:
         skip.add(f'{start}::{reason}')
     if access_proof is not None:
@@ -2396,6 +2411,9 @@ def main():
             print("  grant/share access, sign-in/login for, admin access, add me to, send me the password. Warns by")
             print("  default; under --strict a hard FAIL naming each sentence unless --access-proof \"<the access")
             print("  record and the live check that show we lack it>\" is given (20+ characters).")
+            print("\n--approved <id> --dest <destination>: text Jonathan approved word for word (approved_text.py) passes once, for that")
+            print("  destination only. No record, another text, another destination, a used record or a quote no person typed: the full check runs.")
+            print("  This check only reads the record; the caller spends it afterwards (approved_text.py mark-used).")
             print("\nExit codes: 0 = PASS. Non-zero for FLAG, MAJOR FLAG and FAIL alike,")
             print("so `check && post` is safe. Previously a FLAG exited 0.")
             sys.exit(1)
@@ -2420,13 +2438,35 @@ def main():
     if dropped:
         result['verdict'] = "FAIL"
 
+    # --approved: the exemption decides nothing by itself. approved_text.check must say the record is whole, unused, for this text and
+    # this destination, and still backed by a message a person typed; any other answer leaves the verdict exactly as the full check gave it.
+    approval_line = None
+    approval_noted = None
+    if approved_id is not None:
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import approved_text
+            rec, why = approved_text.check(approved_id, text, approved_dest or "")
+        except Exception as e:   # a missing or broken approved_text.py is "no approval", never a pass
+            rec, why = None, f"approval check unavailable ({type(e).__name__})"
+        if rec is not None and not why and not dropped:
+            approval_line = approved_text.banner(rec)
+            approval_noted = result['verdict']
+            result['verdict'] = "PASS"
+        else:
+            approval_line = f"APPROVAL NOT USED {approved_id}: {why or 'facts were dropped'}; the full check applies"
+
     print("\n=== Email Voice Check ===")
+    if approval_line:
+        print(approval_line)
     if strict:
         print("Mode: STRICT (zero-tolerance self-gate)")
     if chat:
         print("Profile: CHAT")
     print(f"Signal count: {result['signal_count']} ({result['structural_count']} structural)")
     print(f"Verdict: {result['verdict']}")
+    if approval_noted is not None and approval_noted != "PASS":
+        print(f"(the full check alone said {approval_noted}; every finding below is noted, not blocking)")
     if result.get('skipped_note'):
         print(result['skipped_note'])
     if result.get('access_note'):
@@ -2440,6 +2480,8 @@ def main():
     if result['house']:
         heading = "\nHARD FAILURES:" if chat else \
             "\nHOUSE RULE FAILURES (these are why the recipient complained):"
+        if approval_noted is not None:
+            heading = "\nNOTED, NOT BLOCKING (approved text):"
         print(heading)
         for category, message in result['house']:
             print(f"  [{category}] {message}")
@@ -2455,7 +2497,7 @@ def main():
             print(f"  [{category}] {message}")
 
     if result['matches']:
-        print("\nMatches:")
+        print("\nMatches (noted, not blocking: approved text):" if approval_noted is not None else "\nMatches:")
         for category, match in result['matches']:
             print(f"  [{category}] \"{match}\"")
     else:

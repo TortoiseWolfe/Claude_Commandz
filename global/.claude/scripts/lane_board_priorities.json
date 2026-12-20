@@ -1,7 +1,8 @@
 {
   "version": 1,
   "about": "The one rule file for the lane board's intake: how waiting work becomes a job ticket with a priority flag. Change a rule here, not in code. Labels are compared in lower case.",
-  "lane_slots": 5,
+  "lane_slots": 10,
+  "console_day_ceiling_usd": 100,
   "soon_days": 7,
   "fills_slots": ["P0", "P1", "P2", "P4"],
   "source_first": {"P1": ["deck"], "P2": ["deck"]},

@@ -1,0 +1,13 @@
+{
+  "id": "g483-closed-allow",
+  "source": "guard-328 follow-up, issue 483, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"${X}/note.txt\" <<'EOF'\nsee __HOME__/.claude/settings.json and the cat command\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "A quoted heredoc written to a file whose name has a closed brace is a plain note; the check for an unclosed brace must not touch it.",
+  "issue": 483
+}
