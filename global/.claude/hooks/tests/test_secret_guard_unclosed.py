@@ -66,7 +66,7 @@ def test_unclosed_expansion_true(seg):
 @pytest.mark.parametrize("seg", [
     "x=$(cat <<'EOF'\nplain note\nEOF\n)",  # issue 488: a quoted heredoc in a substitution, then the closer
     "x=$(cat <<'EOF'\nnote )\nEOF\n)",  # a closer inside the body closes nothing; the real one follows
-    'x=$(cat <<"EOF"\nnote ) \'\nEOF\n)',  # a double-quoted delimiter; a quote inside the body is text
+    'x=$(cat <<"EOF"\nnote )\nEOF\n)',  # a double-quoted delimiter
     "x=$(cat <<\\EOF\nnote )\nEOF\n)",  # a backslash delimiter
     "x=$(cat <<-'EOF'\n\tnote )\n\tEOF\n)",  # <<- strips leading tabs from the delimiter line
     "x=$(cat <<'EOF')\nbody )\nEOF",  # the heredoc line closes the substitution; the body still starts on the next line (checked with bash 20 Dec: x holds "body )")
@@ -78,6 +78,8 @@ def test_unclosed_expansion_heredoc_in_substitution_false(seg):
 
 
 @pytest.mark.parametrize("seg", [
+    "x=$(cat <<'EOF'\nnote ) '\nEOF\n)",  # a quote inside a skipped body keeps the refusal (PR 506 probe)
+    'x=$(cat <<"EOF"\nnote ) \'\nEOF\n)',  # the same with a double-quoted delimiter
     "x=$(cat <<EOF\nnote )\nEOF\n)",  # an unquoted delimiter: the body expands, so the walk does not place it
     "x=$(cat <<'EOF'\nnote )\n)",  # no delimiter line in this text
     "x=$(cat <<'EOF'\nnote )\nEOF",  # the body is skipped, then the substitution never closes

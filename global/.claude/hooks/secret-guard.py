@@ -8188,6 +8188,10 @@ def _unclosed_expansion(seg):
                 k = e + 1
             else:
                 return True
+            if re.search(r"[\"']", seg[i + 1:k]):
+                # (security review of PR 506, finding a: bash skips the body, but the splitter and blank_quotes pair a quote in it with a later quote, so a lone `"` in the
+                # body and an `echo "` further down hid a `cat` of the credential file between them as quoted prose. A body that holds a quote keeps the refusal.)
+                return True
             i = e - 1 if e < n else n  # the line break after the delimiter line is read next (or the text ends)
         elif c == "\\":
             escaped = i + 1
