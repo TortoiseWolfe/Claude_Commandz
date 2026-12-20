@@ -70,6 +70,16 @@ CLAIM_RES = [
     re.compile(r"(?:^\s*(?:#+\s*|[-*]\s+)?(?:\*\*)?|\|\s*)Settled\b", re.I),
 ]
 
+# The same claim, but only when Jonathan is named: used on a shell command (a gh post), where "he" and "the user" are as often a person in
+# a UI sentence ("closes the modal after the user confirmed") as Jonathan.
+CLAIM_NAMED_RE = re.compile(r"\bJonathan\b[^.\n]{0,60}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|accepted|"
+                            r"said (?:yes|to)|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b", re.I)
+# Words just before a match that make it a request or a pending wait, not a claim that he decided: "Waiting on his word", "Needs his OK",
+# "do not merge without Jonathan's OK", "send on his word".
+PENDING_RE = re.compile(r"\b(?:needs?|needed|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|before|if|when|"
+                        r"requires?|required|whether)\b"
+                        r"|\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\w*\s+(?:on|upon)\s+(?:Jonathan['\u2019]s|his)\b", re.I)
+
 NO_QUOTE_FIX = ("Write it as a quote of his own typed words: DECISION (Jonathan, <date> <time>, <where he said it>, session <8-character id>): "
                 "\"<his exact words>\". If it is only your pick, or a card option he clicked, write it as PICK (not approved): <the pick>; "
                 "nothing that needs his yes runs on a PICK.")
@@ -284,20 +294,24 @@ def header_problem(meta):
     return None
 
 
-def _claim_words(text, in_pick=False):
-    """True when the text says he decided something. In a PICK only the plain claims count, and a negated sentence ("he has not
-    decided") is not a claim."""
+def _claim_words(text, in_pick=False, named_only=False):
+    """True when the text says he decided something. A sentence that negates it ("he has not decided") or only waits for it ("Waiting on his
+    word", "needs his OK") is not a claim, in a PICK or out of one. In a PICK only the plain claims count. named_only drops "he" and "the user"."""
     for i, r in enumerate(CLAIM_RES):
         if in_pick and i not in (1, 3):
             continue  # in a PICK only a plain "he decided" or "approved by him" counts; "his answer" is how a PICK explains itself
+        if named_only and i == 1:
+            r = CLAIM_NAMED_RE
         for m in r.finditer(text):
-            if in_pick and NEGATED_RE.search(text[max(0, m.start() - 30):m.end()]):
+            lead = re.split(r"[.!?;]\s", text[max(0, m.start() - 30):m.start()])[-1]  # only the same sentence counts
+            before = lead + text[m.start():m.end()]
+            if NEGATED_RE.search(before) or PENDING_RE.search(before):
                 continue
             return True
     return False
 
 
-def claim_kind(line):
+def claim_kind(line, named_only=False):
     """'decision', 'pick', 'claim' (a claim in no accepted form) or None (not about a decision of his)."""
     if DECISION_RE.search(line):
         # words in front of the DECISION that themselves claim he decided something are a second, unquoted claim
@@ -312,14 +326,14 @@ def claim_kind(line):
         return None
     if LOOSE_DECISION_RE.search(line) and re.search(r"\bJonathan\b", line, re.I):
         return "claim"  # shaped like a DECISION line but not well formed: it must not slip through unchecked
-    return "claim" if _claim_words(line) else None
+    return "claim" if _claim_words(line, named_only=named_only) else None
 
 
-def claims_in(text):
+def claims_in(text, named_only=False):
     """[(line number, line, kind)] for every line about a decision of his."""
     out = []
     for n, line in enumerate(text.splitlines(), 1):
-        kind = claim_kind(line)
+        kind = claim_kind(line, named_only)
         if kind:
             out.append((n, line, kind))
     return out
@@ -437,7 +451,7 @@ def judge_decision(line, ctx, shell=False):
 def check_text(text, ctx, shell=False):
     """[(line number, line, code, message)] for every claim in the text that fails. Empty means the text is fine."""
     problems = []
-    for n, line, kind in claims_in(text):
+    for n, line, kind in claims_in(text, named_only=shell):
         if kind == "pick":
             continue
         if kind == "claim":

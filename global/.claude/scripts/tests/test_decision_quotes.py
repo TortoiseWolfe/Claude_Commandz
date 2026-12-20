@@ -128,8 +128,21 @@ class Claims(Base):
             self.assertEqual(self.kinds(line), ["claim"], line)
 
     def test_plain_lines_are_not_claims(self):
-        for line in ["Jonathan decides what gets built.", "The lane decided on a retry.", "Keep them in the vault.", "Run the tests."]:
+        for line in ["Jonathan decides what gets built.", "The lane decided on a retry.", "Keep them in the vault.", "Run the tests.",
+                     "Waiting on his word: cd-nextcloud PR 45 merge", "Needs his word on where it runs.",
+                     "send on his word via fleet browser", "Do not merge without Jonathan's OK.",
+                     "Nothing that needs his yes runs on it until he types it."]:
             self.assertEqual(self.kinds(line), [], line)
+
+    def test_a_pending_wait_does_not_hide_a_claim_elsewhere(self):
+        self.assertEqual(self.kinds("Waiting on the build. Jonathan approved the swap."), ["claim"])
+        self.assertEqual(self.kinds("Acted on his word: merged."), ["claim"])
+
+    def test_a_shell_command_counts_only_jonathan_by_name(self):
+        ui = "Closes the modal after the user confirmed the dialog."
+        self.assertEqual([k for _n, _l, k in dq.claims_in(ui, named_only=True)], [])
+        self.assertEqual([k for _n, _l, k in dq.claims_in(ui)], ["claim"])
+        self.assertEqual([k for _n, _l, k in dq.claims_in("Jonathan approved the swap.", named_only=True)], ["claim"])
 
     def test_pick_and_unconfirmed_lines_are_allowed(self):
         self.assertEqual(self.kinds("PICK (not approved): keep the copies."), ["pick"])
