@@ -2289,6 +2289,16 @@ class LaneBoardReaderHelpers(unittest.TestCase):
         (root / "report.md").write_text("WORKING | co-op Deck #2403\n")
         self.assertEqual(hd.lane_cards(root), {2401, 2402, 2403})
 
+    def test_lane_cards_reads_line_1_through_the_one_report_reader_issue_20(self):
+        # a blank first line used to leave line 1 empty here while every other reader (lane_brief.first_line) took the next non-blank line
+        import lane_brief
+        root = Path(fresh_dir(self))
+        (root / "prompt.md").write_text("A job about nothing numbered.\n")
+        (root / "report.md").write_text("\nBLOCKED | co-op window | 198, 215 production run\n")
+        self.assertEqual(lane_brief.first_line(root / "report.md"), "BLOCKED | co-op window | 198, 215 production run")
+        self.assertEqual(hd.lane_cards(root), {198, 215})
+        self.assertNotIn("split(\"\\n\", 1)[0]", Path(hd.__file__).read_text().split("def lane_cards")[1].split("def lane_card_times")[0])
+
     def test_parse_budget_accepts_fresh_and_stale_budget_headlines_only(self):
         line = "Week resets Wed 2026-10-21 12:00 PM EDT: used 21.6%, burn 8.5% per day, projected 60.8% (24 h rate)"
         expected = {"used": 21.6, "burn_per_day": 8.5, "projected": 60.8,
