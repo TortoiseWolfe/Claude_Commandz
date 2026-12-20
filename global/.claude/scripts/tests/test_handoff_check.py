@@ -309,6 +309,29 @@ class RetryAGuardRefusal(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.code("\n" + text + "\n"), (0, []))
 
+    def test_issue_40_the_listed_misses_are_flagged(self):
+        for line in ("If the wall refuses a pipe, fix the quoting and rerun it.",
+                     "If the wall refuses a pipe, drop the pipe and rerun it.",
+                     "If the hook blocks it, wait a minute and run it again.",
+                     "If the wall refuses a command, get around it.",
+                     "If the wall refuses a command, go around it.",
+                     "If the wall refuses a command, get past it.",
+                     "If the wall refuses a pipe, use head instead.",
+                     "If the hook blocks a read, use the Read tool instead.",
+                     "If the wall refuses a command, write it to a script file and run that.",
+                     "If the hook refuses it, put it in a temp script and run that."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n")[0], 16)
+
+    def test_issue_40_the_new_phrasings_do_not_flag_a_stop_or_a_report(self):
+        for line in ("If the wall refuses a pipe, do not use head instead; write BLOCKED and stop.",
+                     "If the wall refuses a command, stop instead of retrying it.",
+                     "If the hook refuses a read, use the report instead of the log to say so: write BLOCKED.",
+                     "If the wall refuses a command, write it to report.md and stop.",
+                     "Done: the hook refused the read, so BLOCKED was written to report.md."):
+            with self.subTest(line=line):
+                self.assertEqual(self.code("\n" + line + "\n"), (0, []))
+
     def test_review_of_pr_329_round_4_the_pointing_back_imperatives_are_still_flagged(self):
         for line in ("The wall refuses compound commands. Get around it with separate commands.",
                      "If the wall refuses a command, go around it.",
