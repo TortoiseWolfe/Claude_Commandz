@@ -9,13 +9,23 @@ DEST = f"talk:{ROOM}"
 # A text the chat voice check refuses on its own ("I'll" is a promise of future work) and passes in no other way.
 APPROVED = "Hey Sam, I'll send the files over on Tuesday evening. Thanks."
 STAMP = "2026-12-20T01:06:47.000Z"   # 19 Dec 2026, 8:06 PM Eastern
+STATED = "20 Dec, 8:31 AM, via Duet"
+HUB = "-synthetic-hub-repos"   # the hub folder name the tests give through APPROVED_TEXT_HUB_FOLDER
+
+
+def paste_body(text=APPROVED, stated=STATED, quotes='""'):
+    """A pasted message the way Claude Code records it: his own words around a pasted block. stated '' leaves the stamp out, quotes ''
+    leaves the text unquoted."""
+    inner = (quotes[0] + text + quotes[1]) if quotes else text
+    tail = f" ({stated})" if stated else ""
+    return f'Hub: please post this.\n<pasted_content id="p1">Jonathan said: {inner}{tail}</pasted_content>'
 
 
 def line(kind="typed", text=APPROVED, uuid="u-1", stamp=STAMP):
-    """One transcript line. kind: typed | tool_result | card | slash | meta | blocks | tool_blocks | assistant | sidechain | noorigin."""
+    """One transcript line. kind: paste (text is the whole message body; build it with paste_body) | typed | tool_result | card | slash | meta | blocks | tool_blocks | assistant | sidechain | noorigin."""
     base = {"type": "user", "uuid": uuid, "timestamp": stamp, "sessionId": SESSION, "isSidechain": False,
             "message": {"role": "user", "content": text}}
-    if kind == "typed":
+    if kind in ("typed", "paste"):
         base["origin"] = {"kind": "human"}
     elif kind == "noorigin":
         pass
@@ -65,7 +75,12 @@ def write_transcript(root, lines, session=SESSION, project="-proj"):
 
 
 def env_for(root):
-    return {"APPROVED_TEXT_STATE_DIR": str(Path(root) / "state"), "APPROVED_TEXT_PROJECTS": str(Path(root) / "projects")}
+    """Folders for one test. The machine file says NX-01 and the hub folder is HUB; tests of a paste put the transcript in HUB."""
+    machine = Path(root) / "machine"
+    if not machine.exists():
+        machine.write_text("NX-01\n")
+    return {"APPROVED_TEXT_STATE_DIR": str(Path(root) / "state"), "APPROVED_TEXT_PROJECTS": str(Path(root) / "projects"),
+            "APPROVED_TEXT_HUB_FOLDER": HUB, "APPROVED_TEXT_MACHINE_FILE": str(machine)}
 
 
 def set_env(root):

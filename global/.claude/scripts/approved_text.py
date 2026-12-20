@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """approved_text.py: record text Jonathan approved word for word, and check that record later. | Use when: a message Jonathan typed
-himself, word for word, has to pass email_voice_check.py once for one destination (a Talk reply he dictated, for example).
+himself (or pasted into his own hub session, with his date, time and source), word for word, has to pass email_voice_check.py once for one destination (a Talk reply he dictated, for example).
 
     approved_text.py add --text-file F --dest talk:<room> --session <transcript id> [--where "<label>"] [--also "<note>"]
     approved_text.py verify <id> --text-file F --dest D      prints OK <id> or "NOT OK <id>: <the failing reason>" (exit 0 or 1)
@@ -8,12 +8,21 @@ himself, word for word, has to pass email_voice_check.py once for one destinatio
     approved_text.py show <id>
     approved_text.py list
 
-What "approved" means here: the whole text sits inside one message that a PERSON typed in a Claude Code transcript
-(~/.claude/projects/*/<session>.jsonl). A person-typed message is a user line with origin kind "human", that is not isMeta, that holds
-no tool result, and that is not a slash-command expansion, pasted text or an answer to a multiple-choice card. Nothing else counts, and a
-card's option label is never his typed word. Transcripts in lane folders and worktrees never count either: the hub types prompts into lanes
-with tmux and Claude Code records those as "human" too. Residual limit: a script that types into one of HIS OWN sessions (a relayed
-message in the hub window, say) is still recorded as "human"; this check cannot tell that from his keyboard.
+What "approved" means here: the whole text sits inside one message of Jonathan's in a Claude Code transcript
+(~/.claude/projects/*/<session>.jsonl). Two kinds of message count.
+  TYPED: a user line with origin kind "human", that is not isMeta, not a sidechain, holds no tool result, and is not a slash-command
+  expansion, pasted text or an answer to a multiple-choice card.
+  PASTE (Jonathan, 20 Dec, 8:39 AM, via Duet: "A paste in my own hub session on NX-01 counts as my words, the same as typed, when it carries
+  my quoted words, date, time and source"): the same user line (origin human, not meta, not sidechain, no tool result, no slash-command
+  marker, no card answer, no system-reminder; only the pasted-content marker is let through) when ALL of these also hold:
+    a. the transcript is in his hub folder, the Claude Code projects folder of ~/repos (APPROVED_TEXT_HUB_FOLDER moves it for tests);
+    b. the machine is NX-01: ~/.config/afa/machine, stripped, says NX-01 (APPROVED_TEXT_MACHINE_FILE moves it for tests), at add and at verify;
+    c. the message holds the whole text inside quote marks, straight " " or curly;
+    d. the message carries a date, a time and a source in his usual form, anywhere in it: "(20 Dec, 8:31 AM, via Duet)".
+Nothing else counts, and a card's option label is never his word. Transcripts in lane folders and worktrees never count either: the hub
+types prompts into lanes with tmux and Claude Code records those as "human" too. Residual limit: a script that types or pastes into one of
+HIS OWN sessions (a relayed message in the hub window, say) is still recorded as "human"; this check cannot tell that from his keyboard or
+his paste.
 The caller spends a record (mark-used) once the text is out; email_voice_check.py --approved only reads it, so a caller that does not
 spend it leaves it good for the next check.
 
@@ -25,8 +34,9 @@ today's full check on the text:
     4. the record has not been used;
     5. the record holds a quote, a date and a source;
     6. the quote holds the whole text;
-    7. the transcript named by the record still holds that quote in a person-typed message (same uuid), so a hand-written line in the
-       records file, with no typed message behind it, is refused.
+    7. the transcript named by the record still holds that quote in a message of his (same uuid), so a hand-written line in the
+       records file, with no message behind it, is refused. For a record of kind "paste" the paste rules a to d are run again on that line,
+       so a paste edited or removed afterwards fails.
 
 Records are one JSON object per line, file mode 600. Standard library only.
 APPROVED_TEXT_STATE_DIR (default ~/.claude/state) and APPROVED_TEXT_PROJECTS (default ~/.claude/projects) move the two folders; tests use them.
@@ -49,8 +59,9 @@ ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
 DEST_RE = re.compile(r"^[a-z]+:[A-Za-z0-9._-]{1,64}$")
 # What a slash command or the harness puts into a user line that no person typed.
 NOT_TYPED_MARKERS = ("<command-name>", "<command-message>", "<command-args>", "<local-command-", "<system-reminder>",
-                     "<task-notification>", "User has answered your questions",
-                     "<pasted_content")   # pasted text is a relay or a draft, never words he typed himself
+                     "<task-notification>", "User has answered your questions")
+PASTE_MARKER = "<pasted_content"   # lifted for a paste in his hub session on NX-01 (see the docstring), refused everywhere else
+MACHINE = "NX-01"
 # Sessions of the fleet's lanes (lane folders and worktrees): the hub types prompts into them with tmux and Claude Code records those as
 # "human" too, so a transcript in one of these folders never proves Jonathan typed anything. He approves in his own sessions.
 LANE_FOLDER_MARKERS = ("-claude-state-lanes-", "--worktrees-")
@@ -62,6 +73,19 @@ def state_dir():
 
 def projects_dir():
     return Path(os.environ.get("APPROVED_TEXT_PROJECTS") or Path.home() / ".claude" / "projects")
+
+
+def hub_folder_name():
+    """The Claude Code projects folder of ~/repos: every character that is not a letter or digit becomes a dash."""
+    return os.environ.get("APPROVED_TEXT_HUB_FOLDER") or re.sub(r"[^A-Za-z0-9]", "-", str(Path.home() / "repos"))
+
+
+def machine_is_nx01():
+    path = Path(os.environ.get("APPROVED_TEXT_MACHINE_FILE") or Path.home() / ".config" / "afa" / "machine")
+    try:
+        return path.read_text(encoding="utf-8").strip() == MACHINE
+    except OSError:
+        return False
 
 
 def records_path():
@@ -78,8 +102,8 @@ def sha_of(text):
 
 # ---- the transcript -------------------------------------------------------------------------------------------------------------
 
-def typed_text(obj):
-    """The text of a person-typed user line, or None when this line is anything else."""
+def person_text(obj):
+    """The text of a user line a person could have typed or pasted (origin human, not meta, no tool result), or None. Markers not checked."""
     if not isinstance(obj, dict) or obj.get("type") != "user":
         return None
     origin = obj.get("origin")
@@ -89,19 +113,54 @@ def typed_text(obj):
         return None
     content = (obj.get("message") or {}).get("content")
     if isinstance(content, str):
-        text = content
-    elif isinstance(content, list):
+        return content
+    if isinstance(content, list):
         parts = []
         for block in content:
             if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str):
                 return None   # a tool_result, an image or anything else in the line: not a plain typed message
             parts.append(block["text"])
-        text = "\n".join(parts)
-    else:
-        return None
-    if any(marker in text for marker in NOT_TYPED_MARKERS):
+        return "\n".join(parts)
+    return None
+
+
+def typed_text(obj):
+    """The text of a person-typed user line, or None when this line is anything else (a paste is not this)."""
+    text = person_text(obj)
+    if text is None or PASTE_MARKER in text or any(marker in text for marker in NOT_TYPED_MARKERS):
         return None
     return text
+
+
+def paste_text(obj):
+    """The text of a pasted user line (only the pasted-content marker is let through), or None. Folder and machine are not checked here."""
+    text = person_text(obj)
+    if text is None or PASTE_MARKER not in text or any(marker in text for marker in NOT_TYPED_MARKERS):
+        return None
+    return text
+
+
+MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+STATED_RE = re.compile(
+    r"(?<![0-9])(?P<day>[0-3]?[0-9])\s+(?P<month>(?:%s)[a-z]*)\.?(?:\s+[0-9]{4})?,?\s+(?P<time>(?:1[0-2]|0?[1-9]):[0-5][0-9]\s?[AaPp]\.?[Mm]\.?),?\s+"
+    r"(?P<source>(?:via|in|on|from|at|through)\s+[^\s)\n][^)\n]{0,60})" % MONTHS)
+
+
+def stated_in(body):
+    """The date, time and source as written ('20 Dec, 8:31 AM, via Duet'), or ''."""
+    m = STATED_RE.search(body or "")
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", m.group(0)).strip(" ,")
+
+
+def quoted_in(text, body):
+    """True when the whole text sits inside quote marks (straight or curly) in the body."""
+    want = normalize(text)
+    if not want:
+        return False
+    pattern = r"[\"\u201c]\s*" + re.escape(want) + r"\s*[\"\u201d]"
+    return re.search(pattern, body) is not None
 
 
 def find_transcript(session):
@@ -120,29 +179,44 @@ def find_transcript(session):
     return found[0] if len(found) == 1 else None   # two folders holding the same session id: nothing is trusted
 
 
+def hub_paste_allowed(session):
+    """True when the session's transcript sits in his hub folder and this machine is NX-01."""
+    path = find_transcript(session)
+    return path is not None and path.parent.name == hub_folder_name() and machine_is_nx01()
+
+
 def typed_messages(session):
-    """Yield (uuid, timestamp, text) for every person-typed message of the session's transcript. No transcript yields nothing."""
+    """Yield (uuid, timestamp, text, kind) for every message of the session that may count: kind 'typed', or 'paste' when it is a paste
+    in his hub folder on NX-01 that carries a date, time and source. No transcript yields nothing."""
     path = find_transcript(session)
     if path is None:
         return
+    paste_ok = path.parent.name == hub_folder_name() and machine_is_nx01()
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
+            uuid, stamp = str(obj.get("uuid") or "") if isinstance(obj, dict) else "", str(obj.get("timestamp") or "") if isinstance(obj, dict) else ""
             text = typed_text(obj)
             if text is not None:
-                yield str(obj.get("uuid") or ""), str(obj.get("timestamp") or ""), text
+                yield uuid, stamp, text, "typed"
+                continue
+            if paste_ok:
+                text = paste_text(obj)
+                if text is not None and stated_in(text):
+                    yield uuid, stamp, text, "paste"
 
 
 def find_typed_message(session, text):
-    """The last person-typed message of the session that holds the whole text, as (uuid, timestamp, full text), or None."""
+    """The last message of the session that holds the whole text, as (uuid, timestamp, full text, kind), or None. A typed message holds
+    it anywhere; a paste must hold it inside quote marks."""
     want = normalize(text)
     found = None
-    for uuid, stamp, body in typed_messages(session):
-        if want and want in body:
-            found = (uuid, stamp, body)
+    for uuid, stamp, body, kind in typed_messages(session):
+        if want and want in body and (kind == "typed" or quoted_in(want, body)):
+            found = (uuid, stamp, body, kind)
     return found
 
 
@@ -249,8 +323,9 @@ def add(text, dest, session, where="", also=""):
         return None, "no transcript found for that session"
     hit = find_typed_message(session, text)
     if hit is None:
-        return None, "no message a person typed in that session holds this whole text"
-    uuid, stamp, quote = hit
+        return None, ("no message a person typed in that session holds this whole text, and no paste in his hub session on NX-01 "
+                      "quotes it with a date, time and source")
+    uuid, stamp, quote, kind = hit
     rec = {
         "id": secrets.token_hex(4),
         "sha256": sha_of(text),
@@ -265,6 +340,9 @@ def add(text, dest, session, where="", also=""):
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "used": None,
     }
+    if kind == "paste":
+        rec["kind"] = "paste"
+        rec["stated"] = stated_in(quote)
 
     def write(path):
         records = read_records()
@@ -302,16 +380,34 @@ def check(rec_id, text, dest):
         return rec, "the record names no transcript message"
     if find_transcript(session) is None:
         return rec, "the transcript of the session is not there to check"
-    for got_uuid, _, body in typed_messages(session):
+    rec_kind = rec.get("kind")
+    if rec_kind not in (None, "paste"):
+        return rec, "the record names a kind of approval this check does not know"
+    kind = rec_kind or "typed"
+    for got_uuid, _, body, got_kind in typed_messages(session):
         if got_uuid == uuid:
-            if body == quote and normalize(text) in body:
-                return rec, ""
-            return rec, "the transcript's typed message differs from the recorded quote"
+            if got_kind != kind:
+                return rec, "the transcript's message is not the kind the record names"
+            if body != quote or normalize(text) not in body:
+                return rec, "the transcript's typed message differs from the recorded quote"
+            if kind == "paste":
+                stated = rec.get("stated")
+                if not (isinstance(stated, str) and stated.strip() and stated == stated_in(body)):
+                    return rec, "the paste's date, time and source differ from the record"
+                if not quoted_in(text, body):
+                    return rec, "the paste does not hold the text inside quote marks"
+                if not hub_paste_allowed(session):
+                    return rec, "the paste is not in his hub session on NX-01"
+            return rec, ""
+    if kind == "paste":
+        return rec, "no paste of his in the hub session on NX-01 carries that id"
     return rec, "no message a person typed in the session carries that id"
 
 
 def banner(rec):
     """The one line the checker prints above its findings."""
+    if rec.get("kind") == "paste":
+        return f"APPROVED TEXT {rec['id']}: Jonathan's words, {rec.get('stated')} (pasted into the hub, {MACHINE})"
     return f"APPROVED TEXT {rec['id']}: Jonathan's words, {rec.get('said_at_eastern') or rec.get('said_at')}, {rec.get('source')}"
 
 
@@ -370,7 +466,8 @@ def main(argv=None):
         if rec is None:
             print(f"approved_text: nothing recorded: {why}", file=sys.stderr)
             return 1
-        print(f"RECORDED {rec['id']} for {rec['dest']}; quote said {rec['said_at_eastern']}; {rec['source']}")
+        pasted = f"; pasted into the hub on {MACHINE}, stated {rec['stated']}" if rec.get("kind") == "paste" else ""
+        print(f"RECORDED {rec['id']} for {rec['dest']}; quote said {rec['said_at_eastern']}; {rec['source']}{pasted}")
         return 0
     if a.cmd == "verify":
         rec, why = check(a.id, text, a.dest)
