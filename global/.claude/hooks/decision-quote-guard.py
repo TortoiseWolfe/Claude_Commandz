@@ -93,6 +93,11 @@ def bash_text_to_judge(command):
     return None
 
 
+def is_gh_post(command):
+    """True for a plain gh post (a comment or a pull request body). A command that also names a watched file is judged strictly."""
+    return bool(GH_WRITE.search(command)) and not SCOPE_IN_COMMAND.search(command)
+
+
 def refusal(problems, where):
     shown = "\n".join("- line %d: %s\n  %s" % (n, " ".join(line.split())[:140], message) for n, line, _code, message in problems[:4])
     return ("decision-quote-guard: %s says Jonathan decided something without his own words behind it.\n%s\n"
@@ -155,7 +160,7 @@ def decide_tool(payload, dq):
         return None
     if not text:
         return None
-    problems = dq.check_text(text, ctx, shell=(tool == "Bash"))
+    problems = dq.check_text(text, ctx, shell=(tool == "Bash"), gh_post=(tool == "Bash" and is_gh_post(text)))
     return refusal(problems, where) if problems else None
 
 
@@ -169,7 +174,7 @@ def decide_stop(payload, dq):
     for command in turn_bash_commands(transcript):
         text = bash_text_to_judge(command)
         if text:
-            problems = dq.check_text(text, ctx, shell=True)
+            problems = dq.check_text(text, ctx, shell=True, gh_post=is_gh_post(text))
             if problems:
                 return refusal(problems, "a command you ran this turn")
     return None

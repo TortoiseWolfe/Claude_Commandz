@@ -143,13 +143,35 @@ class Claims(Base):
                      "Merged when he approved it.", "Ran it when Jonathan's OK came in."]:
             self.assertEqual(self.kinds(line), ["claim"], line)
 
-    def test_a_shell_command_counts_only_jonathan_by_name_or_an_action_he_would_approve(self):
+    def test_a_gh_post_counts_a_pronoun_only_next_to_an_action_he_would_approve(self):
         ui = "Closes the modal after the user confirmed the dialog."
-        self.assertEqual([k for _n, _l, k in dq.claims_in(ui, named_only=True)], [])
+        self.assertEqual([k for _n, _l, k in dq.claims_in(ui, gh_post=True)], [])
         self.assertEqual([k for _n, _l, k in dq.claims_in(ui)], ["claim"])
-        self.assertEqual([k for _n, _l, k in dq.claims_in("Jonathan approved the swap.", named_only=True)], ["claim"])
+        self.assertEqual([k for _n, _l, k in dq.claims_in("Jonathan approved the swap.", gh_post=True)], ["claim"])
         for line in ["he approved the merge", "The user confirmed the deploy to production.", "he said yes to the release"]:
-            self.assertEqual([k for _n, _l, k in dq.claims_in(line, named_only=True)], ["claim"], line)
+            self.assertEqual([k for _n, _l, k in dq.claims_in(line, gh_post=True)], ["claim"], line)
+
+    def test_a_gh_post_with_a_pronoun_and_an_action_anywhere_on_the_line_is_a_claim(self):
+        for line in ["Merging now: he approved it.", "he approved closing #12", "Shipped; the user confirmed.", "he approved. Merging."]:
+            kinds = [k for _n, _l, k in dq.claims_in(line, gh_post=True)]
+            # the last two have the action in another sentence or no pronoun claim in the same sentence as the action: only the line counts
+            self.assertEqual(kinds, ["claim"], line)
+
+    def test_only_a_gh_post_is_loosened_a_heredoc_into_a_file_is_not(self):
+        for line in ["He chose to keep them.", "The user approved the swap."]:
+            self.assertEqual([k for _n, _l, k in dq.claims_in(line)], ["claim"], line)
+
+    def test_a_past_tense_on_his_word_is_a_claim(self):
+        for line in ["Merged on his OK.", "Shipped on his word.", "Deployed upon his approval.", "Needed his OK and got it."]:
+            self.assertEqual(self.kinds(line), ["claim"], line)
+
+    def test_a_no_or_not_far_from_the_verb_does_not_cancel_a_claim(self):
+        for line in ["No blockers, Jonathan approved the merge.", "Not a close call: he decided to keep them.",
+                     "Jonathan, not the lane, approved the swap.", "He didn't object; Jonathan approved it.",
+                     "He hasn't decided; Jonathan approved it."]:
+            self.assertEqual(self.kinds(line), ["claim"], line)
+        for line in ["He has not decided yet.", "Jonathan never approved it."]:
+            self.assertEqual(self.kinds(line), [], line)
 
     def test_pick_and_unconfirmed_lines_are_allowed(self):
         self.assertEqual(self.kinds("PICK (not approved): keep the copies."), ["pick"])

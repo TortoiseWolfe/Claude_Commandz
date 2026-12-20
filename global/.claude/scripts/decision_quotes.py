@@ -77,16 +77,17 @@ CLAIM_NAMED_RE = re.compile(r"\bJonathan\b[^.\n]{0,60}\b(?:answered|approved|dec
 # Words that make a claim a request or a pending wait, not a claim that he decided: "Waiting on his word", "Needs his OK", "do not merge
 # without Jonathan's OK", "send on his word". They count only when they stand directly in front of the claim phrase (with at most a few
 # small joining words between), so "Merged when Jonathan approved it" is still a claim: "when", "if" and "before" no longer exempt anything.
-PENDING_TAIL_RE = re.compile(r"(?:\b(?:needs?|needed|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|requires?|required|whether)"
-                             r"|\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\w*\s+(?:on|upon))"
+PENDING_TAIL_RE = re.compile(r"(?:\b(?:needs?|waiting|waits?|awaiting|await|pending|ask(?:s|ing)?|without|until|unless|requires?|whether)"
+                             r"|\b(?:send|merge|run|publish|post|deploy|proceed|ship|delete)\s+(?:on|upon))"
                              r"(?:\s+(?:on|for|upon|a|an|the|his|him|of|to|from))*\s*$", re.I)
 
-# The pronoun form of the claim, used on a shell command only when the sentence is about doing something that needs his yes: "he approved the
-# merge" in a gh comment is refused, "the user confirmed the dialog" in a UI pull request body is not.
-CLAIM_PRONOUN_ACTION_RE = re.compile(r"\b(?:he|the user)\b[^.\n]{0,60}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|accepted|"
-                                     r"said (?:yes|to)|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b[^.\n]{0,60}"
-                                     r"\b(?:merg\w*|deploy\w*|releas\w*|ship\w*|publish\w*|send|sent|delet\w*|production|rotat\w*|purchas\w*|"
-                                     r"spend|spent|go-?ahead|go live|launch\w*)\b", re.I)
+# The pronoun form of the claim ("he approved", "the user confirmed") for a gh post, where the same words are as often a person in a UI
+# sentence ("closes the modal after the user confirmed") as Jonathan. There it counts only when the line also names something that needs his
+# yes (a merge, a deploy, a delete, a close, production, a plan), anywhere on the line.
+CLAIM_PRONOUN_RE = re.compile(r"\b(?:he|the user)\b[^.\n]{0,60}\b(?:answered|approved|decided|chose|picked|confirmed|agreed|accepted|"
+                              r"said (?:yes|to)|signed off|okay(?:'?d|ed)|ok['\u2019]?d|ruled|settled)\b", re.I)
+ACTION_RE = re.compile(r"\b(?:merg\w*|deploy\w*|releas\w*|ship\w*|publish\w*|send|sent|delet\w*|remov\w*|clos(?:e|es|ed|ing)\s+(?:the\s+)?(?:#\d+|issue|ticket|PR|pull request)|production|rotat\w*|purchas\w*|"
+                       r"spend|spent|go-?ahead|go live|launch\w*|plan|pull request|PR|migrat\w*|push\w*|revok\w*|destroy\w*)\b", re.I)
 
 NO_QUOTE_FIX = ("Write it as a quote of his own typed words: DECISION (Jonathan, <date> <time>, <where he said it>, session <8-character id>): "
                 "\"<his exact words>\". If it is only your pick, or a card option he clicked, write it as PICK (not approved): <the pick>; "
@@ -302,23 +303,46 @@ def header_problem(meta):
     return None
 
 
-def _claim_words(text, in_pick=False, named_only=False):
-    """True when the text says he decided something. A sentence that negates it ("he has not decided") or only waits for it ("Waiting on his
-    word", "needs his OK") is not a claim, in a PICK or out of one. In a PICK only the plain claims count. named_only drops "he" and "the user"."""
+def _claim_hits(r, text):
+    """Every match of r in text, including ones that overlap an earlier match (a negated 'he ... decided' must not hide a later 'Jonathan approved')."""
+    pos = 0
+    while pos <= len(text):
+        m = r.search(text, pos)
+        if not m:
+            return
+        yield m
+        pos = m.start() + 1
+
+
+def _claim_words(text, in_pick=False, gh_post=False):
+    """True when the text says he decided something. A claim whose verb is negated in the two words before it ("he has not decided") or
+    only waits for his word ("Waiting on his word", "needs his OK") is not a claim. In a PICK only the plain claims count. gh_post: in a gh
+    post "he" and "the user" count only when the line also names something that needs his yes."""
     for i, r in enumerate(CLAIM_RES):
         if in_pick and i not in (1, 3):
             continue  # in a PICK only a plain "he decided" or "approved by him" counts; "his answer" is how a PICK explains itself
-        rs = [CLAIM_NAMED_RE, CLAIM_PRONOUN_ACTION_RE] if (named_only and i == 1) else [r]
+        rs = [CLAIM_NAMED_RE] if (gh_post and i == 1) else [r]
         for r in rs:
-            for m in r.finditer(text):
-                lead = re.split(r"[.!?;]\s", text[max(0, m.start() - 30):m.start()])[-1]  # only the same sentence counts
-                if NEGATED_RE.search(lead + text[m.start():m.end()]) or PENDING_TAIL_RE.search(lead):
+            for m in _claim_hits(r, text):
+                if _hit_cancelled(text, m):
                     continue
                 return True
+        if gh_post and i == 1 and ACTION_RE.search(text):
+            for m in _claim_hits(CLAIM_PRONOUN_RE, text):
+                if not _hit_cancelled(text, m):
+                    return True
     return False
 
 
-def claim_kind(line, named_only=False):
+def _hit_cancelled(text, m):
+    """True when the match is negated right before its verb or is only a pending wait."""
+    words = re.findall(r"[\w'\u2019]+", m.group())
+    near = " ".join(words[-3:-1])  # the two words before the verb
+    lead = re.split(r"[.!?;]\s", text[max(0, m.start() - 30):m.start()])[-1]  # only the same sentence counts
+    return bool(NEGATED_RE.search(near) or PENDING_TAIL_RE.search(lead))
+
+
+def claim_kind(line, gh_post=False):
     """'decision', 'pick', 'claim' (a claim in no accepted form) or None (not about a decision of his)."""
     if DECISION_RE.search(line):
         # words in front of the DECISION that themselves claim he decided something are a second, unquoted claim
@@ -333,14 +357,14 @@ def claim_kind(line, named_only=False):
         return None
     if LOOSE_DECISION_RE.search(line) and re.search(r"\bJonathan\b", line, re.I):
         return "claim"  # shaped like a DECISION line but not well formed: it must not slip through unchecked
-    return "claim" if _claim_words(line, named_only=named_only) else None
+    return "claim" if _claim_words(line, gh_post=gh_post) else None
 
 
-def claims_in(text, named_only=False):
+def claims_in(text, gh_post=False):
     """[(line number, line, kind)] for every line about a decision of his."""
     out = []
     for n, line in enumerate(text.splitlines(), 1):
-        kind = claim_kind(line, named_only)
+        kind = claim_kind(line, gh_post)
         if kind:
             out.append((n, line, kind))
     return out
@@ -455,10 +479,10 @@ def judge_decision(line, ctx, shell=False):
                          "PICK (not approved)." % ("the current transcript or session " + cited.group(1) if cited else "the current transcript"))
 
 
-def check_text(text, ctx, shell=False):
+def check_text(text, ctx, shell=False, gh_post=False):
     """[(line number, line, code, message)] for every claim in the text that fails. Empty means the text is fine."""
     problems = []
-    for n, line, kind in claims_in(text, named_only=shell):
+    for n, line, kind in claims_in(text, gh_post=gh_post):
         if kind == "pick":
             continue
         if kind == "claim":

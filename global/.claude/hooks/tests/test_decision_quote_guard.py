@@ -203,6 +203,14 @@ class BashCalls(Base):
                     "gh issue comment 12 --body '%s' --repo o/r" % DECISION]:
             self.assertEqual(self.run_hook("Bash", {"command": cmd}, [typed(TYPED)]).returncode, 0, cmd)
 
+    def test_a_pronoun_claim_is_refused_in_a_heredoc_to_a_file_but_not_in_a_ui_sentence_of_a_gh_post(self):
+        heredoc = "cat >> %s <<'EOF'\nHe chose to keep them.\nEOF" % self.handoff
+        self.assertEqual(self.run_hook("Bash", {"command": heredoc}).returncode, 2)
+        ui = self.gh("Closes the modal after the user confirmed the dialog.")
+        self.assertEqual(self.run_hook("Bash", {"command": ui}).returncode, 0)
+        act = self.gh("Merging now: he approved it.")
+        self.assertEqual(self.run_hook("Bash", {"command": act}).returncode, 2)
+
     def test_a_heredoc_into_another_file_is_fine(self):
         self.assertEqual(self.run_hook("Bash", {"command": "cat > /tmp/other.md <<'EOF'\n%s\nEOF" % OLD}).returncode, 0)
 
