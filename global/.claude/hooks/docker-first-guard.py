@@ -886,6 +886,36 @@ def check_dollar_paren(command, cwd, exemptions):
     return None
 
 
+def check_process_substitution(command, cwd, exemptions):
+    """Check the text inside every <( ) and >( ) the shell would run (diff <(npm ci) x runs npm ci on the host), closing each at the )
+    that matches by depth, across lines, as check_dollar_paren does for $( ). The text inside quotes is not run, so only the view with
+    quoted text and comments blanked is searched (a <( inside double quotes is a word, and reading it too would only refuse more, never less)."""
+    view = substitution_view(command)
+    for m in re.finditer(r"[<>]\(", view):
+        p = m.start()
+        if command[p - 1:p] == "\\":
+            continue
+        rest = command[p + 2:]
+        depth = 0
+        close = len(rest)  # no closing ): read everything that follows
+        for i, c in enumerate(mask(rest)):
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    close = i
+                    break
+                depth -= 1
+        if CASE_WORD.search(mask(rest[:close])):
+            close = len(rest)
+        inner = rest[:close]
+        if inner.strip():
+            reason = check_command_text(inner, cwd, exemptions)
+            if reason:
+                return reason
+    return None
+
+
 # A whole line that is only `echo` with plain words and complete plain quoted strings and at most one > or >> to a plain path (the hub appends a
 # memory-index line `- [Title](file.md) - ...` this way). 3 Dec 2026: the [ in that quoted text counted as an array subscript for a later <<'PY', and
 # the word next in the prose then refused a hub call that ran no project code. Only LEADING lines of that shape are blanked in shift_ambiguous: bash
@@ -1271,6 +1301,9 @@ def check_command_text(command, cwd, exemptions):
     if reason:
         return reason
     reason = check_dollar_paren(command, cwd, exemptions)
+    if reason:
+        return reason
+    reason = check_process_substitution(command, cwd, exemptions)
     if reason:
         return reason
 

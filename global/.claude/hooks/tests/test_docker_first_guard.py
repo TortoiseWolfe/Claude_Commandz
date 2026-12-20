@@ -1425,8 +1425,23 @@ class RedirectionsBetweenWords(Base):
             self.refused(command)
 
     def test_process_substitution_stays_allowed(self):
-        for command in ("echo hi >(cat)", "diff <(ls) <(ls)", "ls &>/dev/null", "ls 2>&1"):
+        for command in ("echo hi >(cat)", "diff <(ls) <(ls)", "ls &>/dev/null", "ls 2>&1",
+                        "cat <(docker run x npm ci)", "echo '<(npm ci)'", "x=$((1<(2)))"):
             self.allowed(command)
+
+    def test_the_text_inside_a_process_substitution_is_read(self):
+        # security review of PR 517: <( ) and >( ) run their text, so a host package command inside is a host run
+        for command in (
+            "diff <(npm ci) x",
+            "cat <(npm test)",
+            "echo >(npm ci)",
+            "tee >(npm ci) </dev/null",
+            "diff <(ls\nnpm ci\n) x",
+            "cat <(cat <(npm ci))",
+            "a<(npm i)",
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
 
 
 if __name__ == "__main__":
