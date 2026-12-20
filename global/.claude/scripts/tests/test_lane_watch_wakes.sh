@@ -567,6 +567,47 @@ if [ -n "$cu_hl_said" ] && [ "$hit" = 1 ] && [ "$other" = 1 ]; then
 else
   echo "FAIL running headless lane: said '$cu_hl_said' hit=$hit other=$other"; failures=$((failures + 1))
 fi
+
+# 19 Dec 2026: a headless lane that has exited is never due for a recycle, however far over its line its context reads (lane.sh --recycle can only fail
+# on it, and each FAILED row in the recycle log woke the hub). An interactive lane over its line is still due, and so is a headless lane still running.
+# The same test as ctx_unknown_check (headless_out_state); the context here is 139K against a 100K line.
+rc_hl_calls="$TMP/rc-hl-calls"; rc_hl_ctx="$TMP/rc-hl-ctx"; echo 139 > "$rc_hl_ctx"
+rc_hl_lane_sh="$TMP/rc-hl-lane.sh"
+cat > "$rc_hl_lane_sh" <<'SH'
+#!/usr/bin/env bash
+case "$1" in
+  --ctx) cat "$RC_HL_CTX" ;;
+  --recycle-point) echo 100 ;;
+  --recycle) printf '%s\n' "$*" >> "$RC_HL_CALLS" ;;
+esac
+SH
+chmod +x "$rc_hl_lane_sh"
+export RC_HL_CTX="$rc_hl_ctx" RC_HL_CALLS="$rc_hl_calls"
+lane_sh="$rc_hl_lane_sh"
+rc_hl_folder="$cu_hl_home/.claude/state/lanes/2026-12-15-cu-hl-lane"
+rc_hl_row() { # rc_hl_row <billing> <out.log text, empty for none>: the lane's index row and out.log
+  printf '2026-12-15\tcu-hl-lane\t/x\tsonnet\t%s\tprompt.md\t%s/report.md\tsession1\t1000\thigh\ton\t100\t-\t-\t-\n' "$1" "$rc_hl_folder" > "$cu_hl_home/.claude/state/lanes/index.tsv"
+  rm -f "$rc_hl_folder/out.log"; [ -z "${2:-}" ] || echo "$2" > "$rc_hl_folder/out.log"
+  echo READY > "$rc_hl_folder/report.md"; rm -f "$cu_hl_dir"/.recycle-cu-hl-lane.tried
+}
+rc_hl_expect() { # rc_hl_expect <what> <billing> <out.log text> <due: 0|1>: recycle_due and recycle_pass agree
+  local what=$1 want=$4 due=0 pass=0
+  rc_hl_row "$2" "$3"
+  recycle_due cu-hl-lane <<<"$idle_pane" || due=1
+  : > "$rc_hl_calls"
+  recycle_pass cu-hl-lane "$idle_pane" quiet || pass=1
+  sleep 0.5
+  if [ "$due" = "$want" ] && [ "$pass" = "$want" ] && { [ "$want" = 1 ] && [ ! -s "$rc_hl_calls" ] || [ "$want" = 0 ] && [ -s "$rc_hl_calls" ]; }; then
+    echo "ok   $what"
+  else echo "FAIL $what: recycle_due=$due recycle_pass=$pass calls=$(cat "$rc_hl_calls")"; failures=$((failures + 1)); fi
+}
+rc_hl_expect "an exited console lane over its recycle line is not due" console "exit 0" 1
+for hl_billing in codex copilot agy opencode local; do
+  rc_hl_expect "an exited $hl_billing lane (exit 1) over its recycle line is not due" "$hl_billing" "exit 1" 1
+done
+rc_hl_expect "an interactive lane over its recycle line is still due" subscription "" 0
+rc_hl_expect "a console lane still running (no exit line) over its recycle line is still due" console "working" 0
+rc_hl_expect "a headless lane with no out.log over its recycle line is still due" console "" 0
 lane_sh="$cu_save_lane_sh"; recycle_dir="$cu_save_dir"; HOME="$cu_save_home"
 
 # The same check wired into the poll loop: a short poll and a threshold of 2, so the real watcher names the lane once.
