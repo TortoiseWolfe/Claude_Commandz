@@ -56,6 +56,8 @@ RETRY_WORD = (r"\b(?:retry\w*|retried|re-?run\w*|run\s+(?:it|them|this|that|the\
               r"separate(?:ly)?|different\s+(?:shape|form|way|command|commands|approach|route|syntax)|use\s+(?:a\s+)?(?:simpler|another)|"
               r"work(?:ing)?\s+around|workaround|bypass\w*)\b")
 RETRY_WORD = RETRY_WORD[:-3] + r"|another\s+(?:way|route|approach)|simplif\w*|get\s+(?:around|past)|go\s+(?:around|past))\b"
+# issue 40: "use head instead" (a stand-in for the refused tool; "instead of" is a negation and stays out) and "write it to a script file and run that"
+RETRY_WORD = RETRY_WORD[:-3] + r"|use\s+(?:[\w.-]+\s+){1,3}?instead\b(?!\s+of)|(?:write|put|save)\s+(?:it|them|this|that)\s+(?:to|in|into)\s+(?:an?\s+)?(?:[\w.-]+\s+){0,2}script)\b"
 # round 4 of the review of PR 329: a gerund or a plural noun that opens its clause is the subject of a sentence about retrying ("rerunning it is up to the hub",
 # "retrying it won't help", "Retries are the hub's call"), not an instruction
 NON_BASE = re.compile(r"^(?:\w+ing|retries|re-?runs|workarounds)$", re.I)
