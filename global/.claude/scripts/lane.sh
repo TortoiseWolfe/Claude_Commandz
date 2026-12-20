@@ -209,7 +209,7 @@ set -euo pipefail
 SESSION=lanes
 # What a dialog on a lane's screen looks like, for --send, --recycle and lane_screen_state: Claude Code's own dialogs and the
 # Blast Radius "Run it?" dialog (issue 129: --send typed into it and the hub's words were recorded as Jonathan's refusal).
-LANE_DIALOG_RE='Enter to select|Do you want to proceed|Esc to cancel|Blast Radius stopped a command|Hold, ask me again'
+LANE_DIALOG_RE='Enter to select|enter to select|Do you want to proceed|Esc to cancel|esc to cancel|Type something else|Blast Radius stopped a command|Hold, ask me again'
 # When Codex is back comes from the one engine-blocks file (engine_blocks.py, next to this script; the dispatcher writes it, AFA_ENGINE_BLOCKS
 # moves it). The phrase is "until Codex returns on <date>" while Codex is blocked and empty when it is not.
 codex_back_phrase() {

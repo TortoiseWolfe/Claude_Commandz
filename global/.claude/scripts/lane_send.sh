@@ -9,6 +9,10 @@
 #   - the text is one line, at most 1500 characters, with no control characters, and starts with a letter or digit (so it cannot open with
 #     "/" a slash command, "!" a shell escape, "#", "@", "&", "?" or "-", or a hidden leading space).
 # lane.sh --send then refuses a lane that has no window or is not running claude, and confirms the words in the lane's own transcript.
+# One more check, before lane.sh is called (19 Dec 2026, card-guards): the target window is read first, and if it shows a question card
+# (AskUserQuestion: numbered options, "enter to select", "Type something else") this prints REFUSED and sends nothing. A card takes a lone
+# digit key as its answer with no Enter, so a typed order that starts with a digit would answer it (lane card-click-test, 23 runs), and
+# Enter alone picks option 1. A card answer is not Jonathan's word. lane.sh --send has the same look as a second layer (LANE_DIALOG_RE).
 set -uo pipefail
 [ $# -eq 2 ] || { echo "usage: lane_send.sh <lane-name> <order text>   (two arguments; quote the text)" >&2; exit 2; }
 name=$1; text=$2
@@ -20,5 +24,17 @@ name=$1; text=$2
 # An allowlist, not a denylist: the first character must be a letter or digit, so no input-mode prefix (/ ! # & @ ? - and the rest), no
 # leading space of any kind (ASCII or Unicode) and no quote or bracket can open the line. An order is a sentence; it starts with a word.
 [[ "$text" =~ ^[A-Za-z0-9] ]] || { echo "refused: an order must start with a letter or digit" >&2; exit 2; }
+# The window is lanes:<name> (lane.sh's SESSION). No tmux, no such session or no such window: nothing to read, and lane.sh --send says so.
+pane="$(tmux capture-pane -p -t "lanes:$name" 2>/dev/null | tail -30)" || pane=""
+options="$(printf '%s\n' "$pane" | command grep -cE '^[[:space:]]*(❯|>)?[[:space:]]*[0-9]+\.[[:space:]]+[^[:space:]]' || true)"
+card=0
+if printf '%s\n' "$pane" | command grep -qiE 'Type something else'; then card=1
+elif printf '%s\n' "$pane" | command grep -qiE 'enter to select' && printf '%s\n' "$pane" | command grep -qiE 'to navigate|esc to cancel'; then card=1
+elif [ "${options:-0}" -ge 2 ] && printf '%s\n' "$pane" | command grep -qiE 'esc to cancel|Hold, ask me again'; then card=1
+fi
+if [ "$card" = 1 ]; then
+  echo "REFUSED: $name shows a question card (numbered options). A typed key answers a card with no Enter, and a card answer is not Jonathan's word. Nothing was sent; wait until the card is closed." >&2
+  exit 3
+fi
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 exec "$here/lane.sh" --send "$name" "$text"
