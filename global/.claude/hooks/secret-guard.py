@@ -1867,6 +1867,39 @@ def _all_copies_are_comments(line, cmd):
     return bool(found) and line in found and cmd.count(line) == found.count(line)
 
 
+_TAR_VALUE_LETTERS = "bCfFgHIKLNTVX"  # the short options of tar that take a value
+
+
+def _tar_folder_inside_word(words, i, ai, alead):
+    """(folder, after, holder) when words[i] is a tar word that names the folder to change into without a -C word of its own, else None:
+    -C/dir (the folder glued on), a cluster such as -czCf DIR o.tgz or -czfC o.tgz DIR, and the old-style first word cCf DIR o.tgz or cfC o.tgz DIR
+    (issue 44). In a dashed cluster the first option that takes a value takes the rest of the word when there is any, else the next word, and every
+    later one the next word after that; in the old-style word each takes a following word. after is the index just past the folder's word."""
+    if alead not in ("tar", "bsdtar", "gtar") or i <= ai:
+        return None
+    w = words[i]
+    if w.startswith("-") and not w.startswith("--") and len(w) > 2 and w != "-C":
+        letters, old_style = w[1:], False
+    elif i == ai + 1 and w.isalpha() and "C" in w:
+        letters, old_style = w, True
+    else:
+        return None
+    used = 0
+    for k, ch in enumerate(letters):
+        if ch not in _TAR_VALUE_LETTERS:
+            continue
+        rest = letters[k + 1:]
+        if rest and not old_style:
+            return (rest, i + 1 + used, i) if ch == "C" else None  # the rest of the word is this option's value: nothing is left to read
+        j = i + 1 + used
+        if j >= len(words):
+            return None
+        used += 1
+        if ch == "C":
+            return words[j], j + 1, j
+    return None
+
+
 def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, level=0, strict=False, grep_ok=False, _cmt=0):
     """True when a word of the segment, once globs are expanded and symlinks followed, is the token folder or lands inside it,
     or the segment is a cd/pushd into the folder or one of its parents (~/.config/afa, ~/.config). This looks at the real
@@ -2076,7 +2109,10 @@ def gmail_resolves_into_folder(seg, tolerant=False, rel=False, prose_ok=True, le
         elif w.startswith("--directory="):
             start, after, holder = w.split("=", 1)[1], i + 1, i
         else:
-            continue
+            found = _tar_folder_inside_word(words, i, ai, alead)
+            if found is None:
+                continue
+            start, after, holder = found
         if "$" in start or "`" in start:
             # (a tar run for xargs, parallel or find -exec has arguments of its own that this reading never sees: no exemption)
             fed = any(os.path.basename(x) in ("xargs", "parallel") or x in ("-exec", "-execdir", "-ok", "-okdir") for x in words[:ai])
