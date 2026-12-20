@@ -8146,9 +8146,12 @@ def _unclosed_expansion(seg):
     stripping `'...'` pairs could remove the `${` itself, and a lone `)` or `}` written inside quotes balances a plain count while the expansion stays open).
     A quote opened inside an open `${` or `$(` is a quote again; a backslash skips the next character outside single quotes. Only an open expansion counts,
     not a quote left open (a stray apostrophe in prose is not a reason). It decides only when the command also names a credential file.
-    The walk does not know three things, so the moment it meets one it stops trusting itself and keeps the refusal: `$'...'` (a backslash escapes the quote
-    inside it), a `#` that starts a word while a `$(` or backtick is open (a comment: its quote or closer is not read), and a `case` word there (its
-    pattern `a)` closes nothing). Only there: a `#` outside any substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version).
+    `$'...'` is read to its own closing quote, a backslash inside it escaping the next character (issue 499); one that never closes, or that holds an escaped
+    quote (`\'`, where the splitter pairs quotes differently from bash), keeps the refusal.
+    The walk does not know two things, so the moment it meets one it stops trusting itself and keeps the refusal: a `#` that starts a word while a `$(` or
+    backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing). Only there: a `#` outside any
+    substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version). A top-level comment that ends the segment stops the
+    walk (issue 499); one with lines after it in the same segment keeps the refusal.
     `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
     stack, i, n = [], 0, len(seg)
     while i < n:
@@ -8166,12 +8169,26 @@ def _unclosed_expansion(seg):
         elif c == "\\":
             i += 1
         elif c == "$" and nxt == "'" and top != '"':
-            return True  # a `$'` outside quotes opens an ANSI string; (inside quotes, `$'` is two letters, and `'^x$'` ends a quote, which the branch above handles)
+            # A `$'` outside quotes opens an ANSI string, where a backslash escapes the next character. Issue 499: the walk reads the string to its real closing quote
+            # and goes on after it, so `printf $'ok\n'` no longer refuses. Two shapes keep the refusal: a string that never closes in this text, and one that holds an
+            # escaped quote (`\'`): the splitter and blank_quotes end a quote at that quote, bash does not, so they pair the later quotes wrongly and can hide a real
+            # command as prose (`echo $'\''`, a line with a cat of the file, a line with a lone quote). (Inside double quotes `$'` is two letters, and `'^x$'` ends a quote,
+            # which the branch above handles.)
+            k = j + 1
+            while k < n and seg[k] != "'":
+                if seg[k] == "\\" and seg[k + 1:k + 2] == "'":
+                    return True
+                k += 2 if seg[k] == "\\" else 1
+            if k >= n:
+                return True
+            i = k
         elif top in ("(", "`") and word_start and (c == "#" or re.match(r"case\b", seg[i:i + 5])):
             return True  # a comment or a case pattern inside a substitution: the walk cannot read either
-        elif top is None and c == "#" and word_start and "\n" in seg[i:]:
-            return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
-            # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`); a comment that ends the segment is plain text
+        elif top is None and c == "#" and word_start:
+            if "\n" in seg[i:]:
+                return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
+                # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`)
+            break  # issue 499: a comment that ends the segment is plain text to the end, so a lone backtick or `${` in it opens nothing; the walk stops here
         elif c == "'" and top != '"':
             stack.append("'")
         elif c == '"':

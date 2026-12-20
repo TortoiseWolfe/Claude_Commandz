@@ -1,0 +1,13 @@
+{
+  "id": "g499-sqcontinuation-allow",
+  "source": "guard-328, issue 499, sixth blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "grep -q hooks __HOME__/.claude/settings.json && echo '$\\\n{'"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "Inside single quotes a dollar sign, a backslash, a line break and an open brace are five plain letters: bash joins no lines and opens no expansion. A quiet search of the settings file with that text in an echo must stay allowed.",
+  "issue": 499
+}
