@@ -295,6 +295,8 @@ class FakeGmail:
         if method == "GET" and path == "/drafts":
             return 200, json.dumps({"drafts": [{"id": i, "message": {"id": d["message"]["id"], "threadId": d["message"]["threadId"]}}
                                                for i, d in self.drafts.items()]}).encode()
+        if path == "/profile":
+            return 200, json.dumps({"emailAddress": "owner@example.org"}).encode()
         if path == "/labels":
             return 200, json.dumps({"labels": [{"id": i, "name": n} for i, n in self.labels.items()]}).encode()
         m = re.fullmatch(r"/messages/(\w+)/modify", path)
@@ -517,6 +519,22 @@ class Commands(Creds):
     def test_cli_replace_and_allow_second_cannot_be_combined(self):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             g.main(["draft-create", "--to", "a@b.co", "--subject", "S", "--text", __file__, "--replace", "r1", "--allow-second"])
+
+    def test_cli_to_self_addresses_the_draft_to_the_signed_in_mailbox(self):
+        body = self.dir / "body.txt"
+        body.write_text("hello\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(g.main(["draft-create", "--to-self", "--subject", "S", "--text", str(body)]), 0)
+        (did,) = self.fake.drafts
+        m = email.message_from_bytes(g.b64u_decode(self.fake.drafts[did]["message"]["raw"]), policy=email.policy.default)
+        self.assertEqual(m["To"], "owner@example.org")
+        self.assertIn(("GET", "/profile"), self.fake.log)
+
+    def test_cli_to_and_to_self_cannot_be_combined_and_one_is_required(self):
+        for argv in (["--to", "a@b.co", "--to-self"], []):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                g.main(["draft-create", *argv, "--subject", "S", "--text", __file__])
+        self.assertEqual(self.fake.drafts, {})
 
     def test_label_unlabel_by_name_and_id(self):
         did = self.fake.add(b"Subject: s\r\nTo: a@b.co\r\n\r\nhi\r\n")

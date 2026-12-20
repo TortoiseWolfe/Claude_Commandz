@@ -22,7 +22,8 @@ Mail is reached by one of two routes (--route auto|api|connector, default auto):
              here, in code, on what it printed, and ledger_mirror.py still checks every line of the body. The export is read back
              and compared with what was meant to be staged. The owner address comes from --owner, $LEDGER_OWNER or
              ~/.claude/state/ledger-owner.txt (an address, not a secret).
-auto tries api first and falls to connector when gmail_api.py cannot read its token. A mail read that fails on either route is a
+auto tries api first and falls to connector when gmail_api.py whoami fails for any reason (a token it cannot read, a refused
+token, no network), and says which in the log line. A mail read that fails on either route is a
 FAILED line with its reason and exit 1; "no note found yet" is printed only when the search really ran and matched nothing.
 """
 import argparse
@@ -49,14 +50,25 @@ READ_TOOLS = ("mcp__claude_ai_Gmail__list_drafts,mcp__claude_ai_Gmail__get_draft
 WRITE_TOOLS = "mcp__claude_ai_Gmail__create_draft,mcp__claude_ai_Gmail__update_draft"
 
 
-def note_stamp(c):
+_HEADERS = {}
+
+
+def mirror_header(path=None):
+    """The header pattern of the ledger_mirror.py this run uses (--mirror), loaded from it, so the two can never drift apart."""
+    path = str(path or HERE / "ledger_mirror.py")
+    if path not in _HEADERS:
+        _HEADERS[path] = load_mirror(path).HEADER
+    return _HEADERS[path]
+
+
+def note_stamp(c, mirror=None):
     """When a note was written: the first LEDGER-V1 line of the body, read the way ledger_mirror.py reads it (its own header
     pattern), else the subject's date. Empty when neither gives a date."""
     for ln in (c.get("body") or "").splitlines():
         if ln.startswith("LEDGER-V1 "):
-            m = re.fullmatch(r"LEDGER-V1 [A-Za-z0-9-]{2,20} (\d{4}-\d\d-\d\d \d\d:\d\d)", ln)
+            m = mirror_header(mirror).match(ln)
             if m:
-                return m.group(1)
+                return m.group("d")
             break
     m = re.search(r"\d{4}-\d\d-\d\d", c.get("subject", ""))
     return (m.group(0) + " 00:00") if m else ""
@@ -96,6 +108,7 @@ class ApiMail:
     name = "gmail_api"
 
     def __init__(self, swap):
+        self.swap = swap
         self.gmail = swap.gmail
 
     def run(self, *args):
@@ -113,7 +126,7 @@ class ApiMail:
 
     def candidates(self, tag):
         # in:anywhere because the notes poller files a read note away (Trash included); spam stays out
-        r = self.run("messages-list", "--limit", "10", 'subject:"%s" in:anywhere -in:spam' % tag)
+        r = self.run("messages-list", "--limit", "10", 'subject:"%s" from:me to:me in:anywhere -in:spam' % tag)
         if r.returncode != 0:
             raise MailError("gmail_api.py messages-list failed (%s)" % why(r))
         out = []
@@ -144,13 +157,22 @@ class ApiMail:
         f = self.run("drafts-list", "--limit", "10", 'subject:"%s"' % subject)
         if f.returncode != 0:
             raise MailError("gmail_api.py drafts-list failed (%s)" % why(f))
-        return [ln.split("\t")[0] for ln in f.stdout.splitlines() if ln.count("\t") >= 3 and ln.split("\t")[3].strip() == subject]
+        # a draft is the export's own only when its To is the owner alone (drafts-list prints: id, thread, To, subject)
+        owner = self.swap.owner
+        out = []
+        for ln in f.stdout.splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 4 and parts[3].strip() == subject and [a for _, a in getaddresses([parts[2]])] == [owner]:
+                out.append(parts[0])
+        return out
 
     def stage(self, owner, subject, body, replace_id):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "note.txt"
             f.write_text(body)
-            cmd = ["draft-create", "--to", owner, "--subject", subject, "--text", str(f)]
+            # --to-self: gmail_api.py fills To from its own signed-in address, so no address is in argv (a process listing shows
+            # every argument); the note body goes in a file for the same reason
+            cmd = ["draft-create", "--to-self", "--subject", subject, "--text", str(f)]
             if replace_id:
                 cmd += ["--replace", replace_id]
             c = self.run(*cmd)
@@ -280,13 +302,21 @@ class ConnectorMail:
             "Do not send anything and do not touch any other draft. Print only: STAGED <draft id>\n"
             "==========\n%s==========\n" % (what, owner, subject, body if body.endswith("\n") else body + "\n"))
         out = self.ask(prompt, write=True)
-        if not re.search(r"^STAGED[ \t]+\S+", out, re.M):
+        m = re.search(r"^STAGED[ \t]+(\S+)", out, re.M)
+        if not m:
             raise MailError("the connector run did not report a staged draft")
-        # read it back: the draft must be to the owner alone, carry DRAFT, and hold the body we meant, byte for byte
+        staged = m.group(1)
+        # read it back: the draft the run named must be to the owner alone, carry DRAFT, and hold the body we meant, byte for byte;
+        # an update must have kept the draft it was asked to update (a new draft made instead is a failure)
         mine = self.own_drafts(subject)
         want = body.replace("\r\n", "\n").strip()
-        if not any(n["to"] == [owner] and n["body"].replace("\r\n", "\n").strip() == want for n in mine):
+        found = [n for n in mine if n["id"] == staged]
+        if not found:
+            raise MailError("the draft the connector run named (%s) was not found in the owner's drafts" % staged)
+        if not any(n["to"] == [owner] and n["body"].replace("\r\n", "\n").strip() == want for n in found):
             raise MailError("the staged draft read back different from the note meant (to, subject or body)")
+        if replace_id and staged != replace_id:
+            raise MailError("the connector run made a new draft (%s) instead of updating %s" % (staged, replace_id))
 
 
 class Swap:
@@ -314,7 +344,7 @@ class Swap:
                 pass
 
     def mail(self):
-        """The route to the mailbox, chosen once: gmail_api.py when it can read its token (route auto or api), else the connector."""
+        """The route to the mailbox, chosen once: gmail_api.py when its whoami works (route auto or api), else the connector."""
         if self._mail:
             return self._mail
         route = self.a.route
@@ -386,12 +416,12 @@ class Swap:
             if mail.to_of(c) != [owner]:
                 continue
             # a stamp the mirror would refuse as dated ahead (it would pin the saved date in the future) never wins the choice
-            if note_stamp(c) > horizon:
+            if note_stamp(c, self.mirror) > horizon:
                 continue
             passed.append(c)
         # the newest is chosen here, never by the order a mail route (or the model behind the connector) listed them in;
         # max() keeps the first of equal stamps, so the API's own newest-first order still decides a tie
-        return max(passed, key=note_stamp) if passed else None
+        return max(passed, key=lambda c: note_stamp(c, self.mirror)) if passed else None
 
     def import_(self):
         try:
@@ -419,8 +449,9 @@ class Swap:
         said = (r.stdout.strip() or r.stderr.strip()).splitlines()
         said = said[-1] if said else ""
         if r.returncode != 0:
-            # an older-than-saved note is the normal case on a second run in a day; any other refusal is a real failure
-            if "older" in said:
+            # an older-than-saved note is the normal case on a second run in a day; any other refusal is a real failure. The
+            # whole phrase, because other refusals name the header's machine or a path, and either can hold the letters "older"
+            if "is older than the one saved" in said:
                 self.log("import: %r is not newer than the one already saved" % subject)
                 return 0
             self.log("import FAILED: %s" % said[:200])
