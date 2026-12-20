@@ -2,7 +2,7 @@
 """Post one reply in a Nextcloud Talk room on Jonathan's typed word, then read it back, without ever showing credentials. | Use when: a Talk reply Jonathan approved has to go into a co-op room (the Talk side of deck_write.py comment); never without his typed word.
 
     talk_post.py --env <env file> --prefix NEXTCLOUD_PROD --room <token> [--reply-to <message id>] \\
-                 --text-file <path> --on-word "<Jonathan's typed words, quoted>" [--dry-run]
+                 --text-file <path> --on-word "<Jonathan's typed words, quoted>" [--approval <id>] [--dry-run]
 
 Steps, in this order:
     1. No --on-word, or an empty one: refuse, make no request. Posting in Talk happens only on Jonathan's typed word, and the
@@ -15,6 +15,10 @@ Steps, in this order:
        with that text (and the parent id when --reply-to was given). All of it true prints one line:
            POSTED <id> https://<host>/call/<token>#message_<id>
        Anything else prints NOT PROVEN, exits 4 and must be checked in the room by hand, never posted again.
+    --approval <id>: the text is words Jonathan approved word for word (approved_text.py add). Step 2 then runs
+       email_voice_check.py with --approved <id> --dest talk:<room>: a record that holds for this exact text, this room, once, and is backed by
+       a message a person typed, passes; anything else gets the full check. The id goes in the log row (8th column). After POSTED the record is
+       spent (mark-used); when the post left but the read-back failed it is spent too (the message may be out, so it must not go twice).
     5. --dry-run does steps 1 and 2, prints the request it would send (no credential, no host) and makes no request and no log.
 
 Exit codes: 0 posted and read back; 1 refused or failed before anything left (voice FAIL, no --on-word, HTTP 4xx or 503);
@@ -67,18 +71,23 @@ def state_dir():
     return Path(os.environ.get("TALK_STATE_DIR") or Path.home() / ".claude" / "state")
 
 
-def write_log(result, room, reply_to, message_id, on_word, reason=""):
+def write_log(result, room, reply_to, message_id, on_word, reason="", approval=None):
     path = state_dir() / "talk-post-log.tsv"
     path.parent.mkdir(parents=True, exist_ok=True)
     row = [datetime.now(timezone.utc).isoformat(timespec="seconds"), result, room or "-", reply_to or "-",
            message_id or "-", short(on_word or ""), short(reason, 120)]
+    if approval:
+        row.append("approval=" + short(approval, 40))
     with open(path, "a", encoding="utf-8") as fh:
         fh.write("\t".join(str(x) for x in row) + "\n")
 
 
-def require_chat_voice(text):
+def require_chat_voice(text, approval=None, room=None):
     checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "email_voice_check.py")
-    result = subprocess.run([sys.executable, checker, "--stdin", "--chat", "--strict"],
+    cmd = [sys.executable, checker, "--stdin", "--chat", "--strict"]
+    if approval:
+        cmd += ["--approved", approval, "--dest", f"talk:{room}"]
+    result = subprocess.run(cmd,
                             input=text, capture_output=True, text=True, check=False)
     if result.stdout:
         sys.stdout.write(result.stdout)
@@ -86,6 +95,21 @@ def require_chat_voice(text):
         sys.stderr.write(result.stderr)
     if result.returncode:
         raise SystemExit("talk_post: the text failed the chat voice check; no request was made")
+
+
+def spend_approval(approval, message_id):
+    """Spend the approval record once the message is out (or may be). A failure here never undoes the post; it is said on stderr."""
+    if not approval:
+        return
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import approved_text
+        why = approved_text.mark_used(approval, message_id)
+    except Exception as e:
+        why = f"{type(e).__name__}: {e}"
+    if why:
+        print(f"talk_post: the approval {approval} could not be marked used ({short(why)}); mark it by hand: "
+              f"approved_text.py mark-used {approval} {message_id}", file=sys.stderr)
 
 
 def call(c, method, path, body=None):
@@ -145,6 +169,7 @@ def build_parser():
     ap.add_argument("--reply-to", type=int, default=None, help="the id of the message this answers")
     ap.add_argument("--text-file", required=True)
     ap.add_argument("--on-word", default="", help="Jonathan's typed words that approve this post, quoted")
+    ap.add_argument("--approval", default=None, help="the id of an approved_text.py record for exactly this text and this room")
     ap.add_argument("--dry-run", action="store_true", help="steps 1 and 2 only; print the request, send nothing, log nothing")
     return ap
 
@@ -154,7 +179,7 @@ def main(argv=None):
     if not TOKEN_RE.match(a.room):
         raise SystemExit("talk_post: --room must be the room token (letters and digits only)")
     if not a.on_word.strip():
-        write_log("refused", a.room, a.reply_to, None, "", "no --on-word")
+        write_log("refused", a.room, a.reply_to, None, "", "no --on-word", approval=a.approval)
         raise SystemExit("talk_post: --on-word is required: posting in Talk happens only on Jonathan's typed word; no request was made")
     try:
         text = Path(a.text_file).read_text(encoding="utf-8").strip()
@@ -163,10 +188,10 @@ def main(argv=None):
     if not text:
         raise SystemExit("talk_post: the text file is empty; no request was made")
     try:
-        require_chat_voice(text)
+        require_chat_voice(text, a.approval, a.room)
     except SystemExit:
         if not a.dry_run:
-            write_log("refused", a.room, a.reply_to, None, a.on_word, "chat voice check failed")
+            write_log("refused", a.room, a.reply_to, None, a.on_word, "chat voice check failed", approval=a.approval)
         raise
     body = {"message": text}
     if a.reply_to is not None:
@@ -187,31 +212,35 @@ def main(argv=None):
         took = True
         mid = check_posted(c, a.room, text, a.reply_to, answer)
     except Mismatch as e:
-        write_log("unproven", a.room, a.reply_to, None, a.on_word, str(e))
+        write_log("unproven", a.room, a.reply_to, None, a.on_word, str(e), approval=a.approval)
+        spend_approval(a.approval, "unproven")
         print(f"talk_post: NOT PROVEN: {short(e)}. Check the room by hand and do not post it again.", file=sys.stderr)
         print("NOT PROVEN")
         return EXIT_UNPROVEN
     except SystemExit as stop:
         reason = stop.code if isinstance(stop.code, str) else f"exit {stop.code}"
         if took:   # the POST went out, then the read-back stopped
-            write_log("unproven", a.room, a.reply_to, None, a.on_word, reason)
+            write_log("unproven", a.room, a.reply_to, None, a.on_word, reason, approval=a.approval)
+            spend_approval(a.approval, "unproven")
             print(f"talk_post: NOT PROVEN: the message was sent, then: {short(reason)}. Check the room by hand and do not post it again.",
                   file=sys.stderr)
             print("NOT PROVEN")
             return EXIT_UNPROVEN
-        write_log("failed", a.room, a.reply_to, None, a.on_word, reason)
+        write_log("failed", a.room, a.reply_to, None, a.on_word, reason, approval=a.approval)
         raise
     except Exception as e:   # a timeout, a dropped connection, a bad answer
         what = f"{type(e).__name__}: {e}"
         if took:
-            write_log("unproven", a.room, a.reply_to, None, a.on_word, what)
+            write_log("unproven", a.room, a.reply_to, None, a.on_word, what, approval=a.approval)
+            spend_approval(a.approval, "unproven")
             print(f"talk_post: NOT PROVEN: a request left and the answer never said how it ended ({short(what)}). "
                   f"Check the room by hand and do not post it again.", file=sys.stderr)
             print("NOT PROVEN")
             return EXIT_UNPROVEN
-        write_log("failed", a.room, a.reply_to, None, a.on_word, what)
+        write_log("failed", a.room, a.reply_to, None, a.on_word, what, approval=a.approval)
         raise SystemExit(f"talk_post: failed before anything was sent: {short(what)}") from None
-    write_log("posted", a.room, a.reply_to, mid, a.on_word)
+    write_log("posted", a.room, a.reply_to, mid, a.on_word, approval=a.approval)
+    spend_approval(a.approval, mid)
     host = urllib.parse.urlparse(c["URL"]).netloc
     print(f"POSTED {mid} https://{host}/call/{a.room}#message_{mid}")
     return 0
