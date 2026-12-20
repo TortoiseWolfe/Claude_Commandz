@@ -182,12 +182,17 @@ class ConnectorMail:
         lean = Path(os.environ.get("AFA_LEAN_DIR") or Path.home() / ".claude/state/lean")
         env = dict(os.environ, MUSE_POLL="1")  # our own claude runs do not count as Jonathan typing
         allow = READ_TOOLS + ("," + WRITE_TOOLS if write else "")
-        cmd = [self.claude, "-p", prompt, "--name", "ledger-swap-mail", "--model", "haiku", "--max-turns", "12",
+        # the prompt goes in on stdin, never in argv: it holds the owner's address (export) and the whole ledger body, and a
+        # process listing shows every argument
+        cmd = [self.claude, "-p", "--name", "ledger-swap-mail", "--model", "haiku", "--max-turns", "12",
                "--disable-slash-commands", "--permission-mode", "default",
                "--disallowedTools", CONNECTOR_DENY, "--allowedTools", allow]
         try:
             with tempfile.TemporaryDirectory() as d:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=self.swap.a.timeout, env=env, cwd=str(lean if lean.is_dir() else d))
+                r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=self.swap.a.timeout, env=env,
+                                   cwd=str(lean if lean.is_dir() else d))
+        except subprocess.TimeoutExpired:
+            raise MailError("the connector run timed out after %d s" % self.swap.a.timeout)
         except (OSError, subprocess.SubprocessError) as e:
             raise MailError("the connector run could not start: %s" % type(e).__name__)
         if r.returncode != 0:
@@ -245,7 +250,7 @@ class ConnectorMail:
         dropped = len(re.findall(r"^NOTE-BEGIN-%s[ \t]*$" % re.escape(nonce), out, re.M)) - len(notes)
         if dropped > 0:
             self.swap.log("connector read: skipped %d malformed note block(s)" % dropped)
-        if not notes and not re.search(r"^NONE[ \t]*$", out, re.M):
+        if not notes and out.strip() != "NONE":
             raise MailError("the connector run printed neither a note nor NONE")
         return notes
 
@@ -335,7 +340,11 @@ class Swap:
         return conn
 
     def export(self):
-        r = sh([sys.executable, "-I", self.mirror, "export", "--peer", self.peer] + (["--all"] if self.a.all else []))
+        try:
+            r = sh([sys.executable, "-I", self.mirror, "export", "--peer", self.peer] + (["--all"] if self.a.all else []))
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log("export FAILED: ledger_mirror.py could not run (%s)" % type(e).__name__)
+            return 1
         if r.returncode != 0 or not r.stdout.startswith("Subject: "):
             self.log("export FAILED: ledger_mirror.py export gave exit %d" % r.returncode)
             return 1
@@ -402,7 +411,11 @@ class Swap:
         with tempfile.TemporaryDirectory() as d:
             if self.a.dry_run:
                 cmd += ["--peer-file", str(Path(d) / "dry-run.md")]
-            r = sh(cmd, text_in=text)
+            try:
+                r = sh(cmd, text_in=text)
+            except (OSError, subprocess.SubprocessError) as e:
+                self.log("import FAILED: ledger_mirror.py could not run (%s)" % type(e).__name__)
+                return 1
         said = (r.stdout.strip() or r.stderr.strip()).splitlines()
         said = said[-1] if said else ""
         if r.returncode != 0:
