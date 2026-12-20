@@ -1776,6 +1776,24 @@ fi
 mkdir -p "$recycle_dir" 2>/dev/null || true
 printf '%s %s\n' "$$" "$(process_start_time $$)" > "$recycle_dir/.lane_watch.pid" 2>/dev/null || true
 rm -f "$recycle_dir/.no-watcher" "$recycle_dir/.no-watcher-named" 2>/dev/null || true
+# The watcher's own log (issue 510): one row when a watcher starts and one when it ends because its hub session handed off, so "why was no watcher
+# running" is answered from this file and not rebuilt from the wake log and the hand-off files. Never fails the watcher.
+watcher_log_file="${LANE_WATCH_LOG:-$recycle_dir/watcher.log}"
+watcher_log() { printf '%s\t%s\t%s\n' "$(date -Is)" "$1" "$2" >> "$watcher_log_file" 2>/dev/null || true; }
+watcher_log armed "pid $$"
+# A hub that has run /handoff touches hub-handed-off.<session id> and answers no more wakes. A watcher that is still running after that spends events
+# nobody reads: it marks notes as seen and names a deadline once (19 Dec 4:59 PM and 20 Dec 8:20 AM: the watcher outlived the hand-off by 13 and 21
+# minutes). A marker newer than this watcher's start means its session has handed off: end quietly, before any check runs, so every event is still
+# unreported for the next session's watcher. An older marker belongs to an earlier session and is ignored.
+hub_handed_off_since_start() {
+  local f m
+  for f in "${AFA_STATE_DIR:-$HOME/.claude/state}"/hub-handed-off.*; do
+    [ -e "$f" ] || continue
+    m=$(stat -c %Y "$f" 2>/dev/null) || continue
+    [ "$m" -gt "$start_ts" ] && return 0
+  done
+  return 1
+}
 if [ "$auto" = 1 ]; then
   lanes=()
   while read -r n; do [ -n "$n" ] && { lanes+=("$n"); watch_lane "$n"; }; done < <(live_lanes)
@@ -2044,6 +2062,7 @@ all_idle() {
   return 0
 }
 while :; do
+  if hub_handed_off_since_start; then watcher_log handed-off "its hub session handed off; ended before checking anything"; exit 0; fi
   check_bridge
   check_calibrate
   check_deadlines
