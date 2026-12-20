@@ -1,0 +1,13 @@
+{
+  "id": "g483-substpipe-allow",
+  "source": "guard-328 follow-up, issue 483, second blind review of PR 485, must-allow",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "n=$(grep -c hooks __HOME__/.claude/settings.json || echo 0)\nm=$(grep -c hooks __HOME__/.claude/settings.json | tr -d ' ')"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "allow",
+  "why": "A count of a word in the settings file taken in a command substitution, with an or-or or a pipe inside it, prints only a number and was allowed before this fix. The splitter cuts at the or-or and the pipe, so the unclosed-expansion check joins the pieces again and judges the whole substitution.",
+  "issue": 483
+}

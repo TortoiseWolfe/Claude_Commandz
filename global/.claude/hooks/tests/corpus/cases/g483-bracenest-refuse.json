@@ -1,0 +1,13 @@
+{
+  "id": "g483-bracenest-refuse",
+  "source": "guard-328 follow-up, issue 483, third blind review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > \"${X:-{y}\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "Bash reads a parameter expansion with a matched-pair count, so a brace inside it nests and the first closing brace closes only the inner one; the heredoc is never opened and the cat runs. The walk now nests a plain open brace under an open one.",
+  "issue": 483
+}
