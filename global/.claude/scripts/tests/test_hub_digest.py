@@ -18,6 +18,8 @@ sys.path.insert(0, str(HERE.parent))
 import hub_digest as hd  # noqa: E402
 hd.PARKED_FILE = Path("/nonexistent/parked-cards.txt")   # no test reads the real private list
 hd.ROUTINE_CARDS = {}   # no test reads the real routine schedule logs
+REAL_LANE_WATCHER_RUNNING = hd.lane_watcher_running
+hd.lane_watcher_running = lambda *a, **k: None   # no test reads this machine's process table; None = unknown = no warning line (the tests below inject their own)
 from tmpdirs import fresh_dir  # noqa: E402
 
 NOW = datetime(2026, 10, 16, 21, 0)
@@ -2646,6 +2648,97 @@ class TestGreenPRsSection(unittest.TestCase):
             self.assertFalse(hd._pr_green("o/r", 2, "gh"))
 
     real_pr_green = staticmethod(hd._pr_green)
+
+
+class LaneWatcherWarningTests(unittest.TestCase):
+    """20 Dec 2026: the page's first lines carry a WARNING when no lane_watch.sh watcher is alive (not running at /prep three sessions in a row).
+    The process list is injected; no test runs a real pgrep or reads this machine's process table."""
+
+    WATCH = ("WARNING: lane_watch.sh is not running: arm it before anything else "
+             "(~/.claude/scripts/lane_watch.sh --max-min 60, run in the background)")
+
+    def secs(self):
+        return [("Deadlines", ["- d%d xxxxxxxxxx" % i for i in range(6)]), ("Omega", ["- o%d xxxxxxxxxx" % i for i in range(10)])]
+
+    def page(self, running, cap=10**6, secs=None):
+        with mock.patch.object(hd, "lane_watcher_running", lambda *a, **k: running):
+            return hd.render(secs or self.secs(), NOW, "NX-01", cap)
+
+    def running(self, found, recycled=(), pid_file="/nonexistent/.lane_watch.pid"):
+        calls = []
+
+        def pgrep(pattern):
+            calls.append(pattern)
+            return list(recycled if "--recycle-once" in pattern else found)
+        return REAL_LANE_WATCHER_RUNNING(pid_file=pid_file, pgrep=pgrep, alive=lambda pid: False), calls
+
+    def test_warning_present_when_no_process_is_found(self):
+        state, _ = self.running(found=[])
+        self.assertIs(state, False)
+        page = self.page(state)
+        self.assertIn(self.WATCH, page)
+        lines = page.split("\n")
+        self.assertLess(lines.index(self.WATCH), lines.index("## Deadlines"))   # above Deadlines, in the header
+        self.assertLess(lines.index(self.WATCH), lines.index(""))               # before the first blank line
+
+    def test_warning_absent_when_a_process_is_found(self):
+        state, _ = self.running(found=[4242])
+        self.assertIs(state, True)
+        self.assertNotIn("lane_watch.sh is not running", self.page(state))
+
+    def test_a_recycle_once_pass_is_not_a_watcher(self):
+        state, _ = self.running(found=[4242, 4243], recycled=[4242, 4243])
+        self.assertIs(state, False)
+        state, _ = self.running(found=[4242, 4243], recycled=[4242])
+        self.assertIs(state, True)
+
+    def test_an_unknown_answer_is_no_warning(self):
+        self.assertNotIn("lane_watch.sh is not running", self.page(None))
+        self.assertIsNone(REAL_LANE_WATCHER_RUNNING(pid_file="/nonexistent/x", pgrep=lambda p: None, alive=lambda p: False))
+        with mock.patch.object(hd, "lane_watcher_running", side_effect=OSError("boom")):
+            self.assertIsNone(hd.lane_watcher_warning())   # a failed check never fails the page
+
+    def test_a_live_pid_file_counts_without_any_listing(self):
+        with tempfile.TemporaryDirectory() as d:
+            pf = Path(d) / ".lane_watch.pid"
+            pf.write_text("555 12345\n")
+            state = REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: self.fail("pgrep asked although the pid file names a live watcher"),
+                                              alive=lambda pid: pid == 555)
+            self.assertIs(state, True)
+            state = REAL_LANE_WATCHER_RUNNING(pid_file=pf, pgrep=lambda p: [], alive=lambda pid: False)   # dead pid, no process
+            self.assertIs(state, False)
+
+    def test_only_pids_are_read_never_a_command_line(self):
+        with mock.patch.object(hd.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="101\n202\n")
+            self.assertEqual(hd._pgrep_pids(hd.LANE_WATCH_PATTERN), [101, 202])
+            self.assertEqual(run.call_args[0][0][:2], ["pgrep", "-f"])   # plain pgrep: ids only, never -a / -l
+            run.return_value = mock.Mock(returncode=1, stdout="")
+            self.assertEqual(hd._pgrep_pids(hd.LANE_WATCH_PATTERN), [])
+            run.return_value = mock.Mock(returncode=2, stdout="")
+            self.assertIsNone(hd._pgrep_pids(hd.LANE_WATCH_PATTERN))
+            run.side_effect = OSError("no pgrep")
+            self.assertIsNone(hd._pgrep_pids(hd.LANE_WATCH_PATTERN))
+
+    def test_the_watcher_pattern_matches_a_watcher_and_nothing_else(self):
+        pat = re.compile(hd.LANE_WATCH_PATTERN)
+        rec = re.compile(hd.LANE_WATCH_RECYCLE_PATTERN)
+        for ok in ("bash /home/u/.claude/scripts/lane_watch.sh --max-min 60", "/usr/bin/bash /home/u/.claude/scripts/lane_watch.sh", "bash /x/.claude/scripts/lane_watch.sh --recycle-once"):
+            self.assertTrue(pat.match(ok), ok)
+        for no in ("vim /home/u/.claude/scripts/lane_watch.sh", "bash /tmp/test_lane_watch.sh", "claude -p read lane_watch.sh", "bash /home/u/.claude/scripts/lane_watch.sh.bak"):
+            self.assertFalse(pat.match(no), no)
+        self.assertTrue(rec.match("bash /x/.claude/scripts/lane_watch.sh --recycle-once"))
+        self.assertFalse(rec.match("bash /x/.claude/scripts/lane_watch.sh --max-min 60"))
+
+    def test_the_page_cap_never_cuts_the_warning(self):
+        secs = self.secs()
+        full = len(self.page(False, secs=secs).encode())
+        floor = len(self.page(False, secs=[(t, ls[:1]) for t, ls in secs]).encode())   # every section at its one-line floor
+        self.assertLess(floor, full)
+        for cap in (full - 60, (full + floor) // 2, floor):
+            page = self.page(False, cap=cap, secs=[(t, list(ls)) for t, ls in secs])
+            self.assertIn(self.WATCH, page, "cap %d" % cap)
+            self.assertLessEqual(len(page.encode()), cap)
 
 
 if __name__ == "__main__":

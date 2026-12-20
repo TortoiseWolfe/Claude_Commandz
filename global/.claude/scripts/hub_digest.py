@@ -335,6 +335,82 @@ def hub_context_warning():
     return None
 
 
+# The lane watcher check (20 Dec 2026). lane_watch.sh was not running at /prep three sessions in a row (19 Dec 5:37 PM and 8:36 PM, 20 Dec 7:43 AM) and nothing
+# on the page said so. Same match as lane_watch.sh's watcher_running (and hooks/lane-watch-guard.py): a bash running .claude/scripts/lane_watch.sh that is not the
+# 15-minute --recycle-once pass. pgrep -f prints process ids only, so no command line is read into the page, let alone printed.
+LANE_WATCH_PATTERN = r'^(/usr/bin/|/bin/)?bash [^ ]*/\.claude/scripts/lane_watch\.sh( |$)'
+LANE_WATCH_RECYCLE_PATTERN = r'^(/usr/bin/|/bin/)?bash [^ ]*/\.claude/scripts/lane_watch\.sh --recycle-once( |$)'
+LANE_WATCH_WARNING = ("WARNING: lane_watch.sh is not running: arm it before anything else "
+                      "(~/.claude/scripts/lane_watch.sh --max-min 60, run in the background)")
+
+
+def _pgrep_pids(pattern):
+    """The process ids whose command line matches pattern (pgrep -f: ids only, nothing else is read back), or None when pgrep could not answer."""
+    try:
+        r = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode == 1:
+        return []
+    if r.returncode != 0:
+        return None
+    return [int(w) for w in r.stdout.split() if w.isdigit()]
+
+
+def _start_ticks(pid):
+    """Field 22 of /proc/<pid>/stat (the clock tick the process started at), or None."""
+    try:
+        rest = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return rest[19] if len(rest) >= 20 else None
+
+
+def lane_watcher_running(pid_file=None, pgrep=None, alive=None):
+    """True when a hub lane watcher is alive, False when none is, None when the answer is unknown (pgrep failed: no warning on a guess).
+    The pid file the watcher writes at start (pid and start time; the same file lane_watch.sh's own dead-watcher alarm reads) is tried first, then
+    pgrep. pgrep(pattern) -> list of ids or None and alive(pid) -> bool are the injectable parts (tests); the real ones read the process table."""
+    pgrep = pgrep or _pgrep_pids
+    if pid_file is None:
+        pid_file = Path(os.environ.get("LANE_RECYCLE_DIR") or HOME / ".claude/state/lanes") / ".lane_watch.pid"
+    try:
+        parts = Path(pid_file).read_text().split()
+    except OSError:
+        parts = []
+    if parts and parts[0].isdigit():
+        pid = int(parts[0])
+        if alive is None:
+            try:
+                os.kill(pid, 0)
+                up = True
+            except ProcessLookupError:
+                up = False
+            except OSError:
+                up = True   # exists, not ours to signal
+            now = _start_ticks(pid) if up else None
+            up = up and (len(parts) < 2 or now is None or parts[1] == now)   # a recycled pid has another start time
+        else:
+            up = alive(pid)
+        if up:
+            return True
+    found = pgrep(LANE_WATCH_PATTERN)
+    if found is None:
+        return None
+    recycled = pgrep(LANE_WATCH_RECYCLE_PATTERN)
+    if recycled is None:
+        return None
+    return any(p not in recycled for p in found)
+
+
+def lane_watcher_warning(running=None):
+    """The one WARNING line when no lane watcher is alive, else None. A running check that could not answer is not a sighting of "no watcher"."""
+    try:
+        state = lane_watcher_running() if running is None else running
+    except Exception:  # noqa: BLE001  (a status page: a failed check is a missing line, never a failed page)
+        return None
+    return LANE_WATCH_WARNING if state is False else None
+
+
 # ---------------------------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------------------------
@@ -2128,6 +2204,11 @@ def render(sections, now, machine, cap):
                "lane.sh, lane reports, the muse inbox, the roadmap issue, git, tidy-report and the budget report. "
                "Read this instead of the roadmap body; open a source only for the item you are working on. "
                "A lane report does not end its lane: lanes stay open until their context is full."]
+        # The lane watcher warning goes first, above every section and above the context warning: /prep arms it before anything else. It sits in the
+        # header, which the cut loop below never touches (it only cuts section lines), and the page cap is counted with it.
+        watch = lane_watcher_warning()
+        if watch:
+            out.append(watch)
         # Hub context warning (Change 4): if the newest hub session is at/over the hand-off line (150K by default), add a line under the title.
         warn = hub_context_warning()
         if warn:
