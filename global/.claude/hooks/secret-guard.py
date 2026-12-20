@@ -8153,7 +8153,7 @@ def _unclosed_expansion(seg):
     substitution, `$#`, `${#x}` and a `#` inside quotes are plain text (review of the fourth version). A top-level comment that ends the segment stops the
     walk (issue 499); one with lines after it in the same segment keeps the refusal.
     `$[` is the old arithmetic opener and keeps reading for its `]` like the others."""
-    stack, i, n = [], 0, len(seg)
+    stack, i, n, escaped = [], 0, len(seg), -1  # escaped: the place of the last character a backslash escaped
     while i < n:
         c = seg[i]
         top = stack[-1] if stack else None
@@ -8167,6 +8167,7 @@ def _unclosed_expansion(seg):
             if c == "'":
                 stack.pop()
         elif c == "\\":
+            escaped = i + 1
             i += 1
         elif c == "$" and nxt == "'" and top != '"':
             # A `$'` outside quotes opens an ANSI string, where a backslash escapes the next character. Issue 499: the walk reads the string to its real closing quote
@@ -8188,7 +8189,9 @@ def _unclosed_expansion(seg):
             if "\n" in seg[i:]:
                 return True  # a top-level comment with more lines after it in the same segment: a quote inside the comment is not a quote for bash, but the splitter
                 # paired it with a later one and swallowed the lines between (a `true # "`, a cat of the file, an `echo "`)
-            break  # issue 499: a comment that ends the segment is plain text to the end, so a lone backtick or `${` in it opens nothing; the walk stops here
+            if escaped != i - 1:
+                break  # issue 499: a comment that ends the segment is plain text to the end, so a lone backtick or `${` in it opens nothing; the walk stops here
+            # (security review of PR 502: a `#` right after an escaped metacharacter, `a\ #`, is a letter in a word, not a comment; the walk goes on reading)
         elif c == "'" and top != '"':
             stack.append("'")
         elif c == '"':
