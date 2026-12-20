@@ -15,6 +15,7 @@ stdin: {"tool_name": "AskUserQuestion", "cwd": "...", ...}
 block: the reason on stderr, exit 2.  allow: exit 0.
 
 One exception: the Blast Radius "Run it?" dialog for a held command is a safety stop, not a question to him; it passes.
+The hub is found by the session's working folder (the payload cwd) or its project folder (env CLAUDE_PROJECT_DIR, which a cd does not change).
 Kill switch: NO_CARDS_GUARD=off. NO_CARDS_HUB_DIR names the hub folder (default ~/repos; tests use it).
 Other tools, unreadable stdin and any unexpected error: allow, so a bug here cannot stop every session.
 Tests: cd global/.claude/hooks && python3 -m pytest tests/test_no_cards_guard.py -q -p no:cacheprovider
@@ -59,7 +60,9 @@ def main():
             return 0
         if os.environ.get("AFA_LANE") == "1":
             return 0
-        if not is_hub(payload.get("cwd") or ""):
+        # The cwd moves with a Bash cd inside the project; CLAUDE_PROJECT_DIR (set by Claude Code for hooks) does not. Either one at the hub folder
+        # is the hub.
+        if not (is_hub(payload.get("cwd") or "") or is_hub(os.environ.get("CLAUDE_PROJECT_DIR") or "")):
             return 0
         if is_blast_card(payload.get("tool_input")):
             return 0

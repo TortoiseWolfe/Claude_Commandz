@@ -25,12 +25,14 @@ name=$1; text=$2
 # leading space of any kind (ASCII or Unicode) and no quote or bracket can open the line. An order is a sentence; it starts with a word.
 [[ "$text" =~ ^[A-Za-z0-9] ]] || { echo "refused: an order must start with a letter or digit" >&2; exit 2; }
 # The window is lanes:<name> (lane.sh's SESSION). No tmux, no such session or no such window: nothing to read, and lane.sh --send says so.
-pane="$(tmux capture-pane -p -t "lanes:$name" 2>/dev/null | tail -30)" || pane=""
-options="$(printf '%s\n' "$pane" | command grep -cE '^[[:space:]]*(❯|>)?[[:space:]]*[0-9]+\.[[:space:]]+[^[:space:]]' || true)"
+pane="$(tmux capture-pane -p -t "lanes:$name" 2>/dev/null)" || pane=""
+# tmux prints every row of the pane, blank ones included, and $( ) strips only the last newlines, so take the tail of the variable, not of the stream.
+pane="$(tail -30 <<<"$pane")"
+options="$(command grep -cE '^[[:space:]]*(❯|>)?[[:space:]]*[0-9]+\.[[:space:]]+[^[:space:]]' <<<"$pane" || true)"
 card=0
-if printf '%s\n' "$pane" | command grep -qiE 'Type something else'; then card=1
-elif printf '%s\n' "$pane" | command grep -qiE 'enter to select' && printf '%s\n' "$pane" | command grep -qiE 'to navigate|esc to cancel'; then card=1
-elif [ "${options:-0}" -ge 2 ] && printf '%s\n' "$pane" | command grep -qiE 'esc to cancel|Hold, ask me again'; then card=1
+if command grep -qiE 'Type something else' <<<"$pane"; then card=1
+elif command grep -qiE 'enter to select' <<<"$pane" && command grep -qiE 'to navigate|esc to cancel' <<<"$pane"; then card=1
+elif [ "${options:-0}" -ge 2 ] && command grep -qiE 'esc to cancel|Hold, ask me again' <<<"$pane"; then card=1
 fi
 if [ "$card" = 1 ]; then
   echo "REFUSED: $name shows a question card (numbered options). A typed key answers a card with no Enter, and a card answer is not Jonathan's word. Nothing was sent; wait until the card is closed." >&2

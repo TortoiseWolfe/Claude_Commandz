@@ -14,7 +14,7 @@ BLAST = "Blast Radius stopped a command before it ran: rm -rf /tmp/x"
 
 
 def run(payload, hub, env_extra=None):
-    env = {k: v for k, v in os.environ.items() if k not in ("AFA_LANE", "NO_CARDS_GUARD", "NO_CARDS_HUB_DIR")}
+    env = {k: v for k, v in os.environ.items() if k not in ("AFA_LANE", "NO_CARDS_GUARD", "NO_CARDS_HUB_DIR", "CLAUDE_PROJECT_DIR")}
     env["NO_CARDS_HUB_DIR"] = str(hub)
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(HOOK)], input=payload if isinstance(payload, str) else json.dumps(payload),
@@ -52,6 +52,16 @@ class NoCardsGuard(unittest.TestCase):
         link.symlink_to(self.hub)
         self.assertEqual(run(ask(str(self.hub) + "/"), self.hub).returncode, 2)
         self.assertEqual(run(ask(link), self.hub).returncode, 2)
+
+    def test_hub_that_changed_folder_is_still_refused_by_its_project_dir(self):
+        sub = ask(self.hub / "app")
+        self.assertEqual(run(sub, self.hub, {"CLAUDE_PROJECT_DIR": str(self.hub)}).returncode, 2)
+        gone = ask(self.hub)
+        del gone["cwd"]
+        self.assertEqual(run(gone, self.hub, {"CLAUDE_PROJECT_DIR": str(self.hub)}).returncode, 2)
+
+    def test_a_lane_whose_project_dir_is_its_folder_is_not_affected(self):
+        self.assertEqual(run(ask(self.lane), self.hub, {"CLAUDE_PROJECT_DIR": str(self.lane)}).returncode, 0)
 
     def test_lane_folder_is_not_affected(self):
         self.assertEqual(run(ask(self.lane), self.hub).returncode, 0)

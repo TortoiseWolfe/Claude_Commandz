@@ -81,7 +81,7 @@ class Base(unittest.TestCase):
         _write(self.tree / "lane.sh", '#!/usr/bin/env bash\nprintf "%s|%s\\n" "$1" "$2" >>"$FAKE_STATE/lane_called"\n')
         _write(self.bin / "tmux", '#!/usr/bin/env bash\n'
                                   'case "$1" in\n'
-                                  '  capture-pane) [ -f "$FAKE_STATE/pane" ] || exit 1; printf "%s\\n" "$(cat "$FAKE_STATE/pane")"; echo "$*" >>"$FAKE_STATE/captured" ;;\n'
+                                  '  capture-pane) [ -f "$FAKE_STATE/pane" ] || exit 1; cat "$FAKE_STATE/pane"; echo "$*" >>"$FAKE_STATE/captured" ;;\n'
                                   '  send-keys) echo "$*" >>"$FAKE_STATE/keys" ;;\n'
                                   'esac\n')
 
@@ -110,6 +110,13 @@ class Refuses(Base):
         self.assertIn("question card", r.stderr)
         self.assertEqual(self.called(), "")
         self.assertEqual(self.keys(), "")
+
+    def test_a_card_followed_by_blank_rows_is_still_seen(self):
+        # a pane cleared by a recycle: the card sits above 40 blank rows, and tmux prints every row
+        self.pane(CARD + "\n" * 40)
+        r = self.send()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(self.called(), "")
 
     def test_the_window_read_is_the_named_lane(self):
         self.pane(CARD)
