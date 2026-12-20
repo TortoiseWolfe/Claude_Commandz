@@ -1,0 +1,1 @@
+{"id": "g44-tar-glued-extract-allow", "source": "guard-328 lane, issue 44", "tool": "Bash", "tool_input": {"command": "tar xzf a.tgz -C$DIR"}, "cwd": "__HOME__/made-up-coop/x", "guard": "secret-guard", "expect": "allow", "why": "An extraction into a folder named by a variable, with the folder glued to -C, only writes files; it prints nothing.", "issue": 44}
