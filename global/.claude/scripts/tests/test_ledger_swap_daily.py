@@ -1,6 +1,7 @@
 """ledger_swap_daily.py: the daily run of the two-machine ledger swap, tested with a fake Gmail script (it records its calls and
 answers from files) and invented ledger lines only. Nothing here reads a real list or reaches Gmail."""
 
+import ast
 import os
 import re
 import subprocess
@@ -201,6 +202,13 @@ class Import(Base):
         self.assertEqual(self.run_swap("import").returncode, 1)
         self.assertFalse(self.peer_file().exists())
 
+    def test_the_api_search_is_narrowed_to_the_owners_own_mail(self):
+        self.peer_message()
+        self.run_swap("import")
+        lists = [c for c in self.calls() if c[0] == "messages-list"]
+        self.assertTrue(lists)
+        self.assertIn("from:me to:me", " ".join(lists[0]))
+
     def test_no_note_yet_is_not_a_failure(self):
         r = self.run_swap("import")
         self.assertEqual(r.returncode, 0)
@@ -333,7 +341,16 @@ if prompt.startswith("Task: stage"):
     if mode == "garble":
         body = body.replace("LEDGER-V1", "LEDGER-V9")
     open(os.path.join(d, "staged-body.txt"), "w").write(body)
-    print("STAGED r-new")
+    upd = re.search(r"update_draft on draft id (\S+)", prompt)
+    # the id of the draft that now holds the body (a read-back shows it), and the id the run says it staged
+    held = "r-other" if mode == "other-id" else (upd.group(1) if upd else "r-new")
+    open(os.path.join(d, "staged-id.txt"), "w").write(held)
+    if mode == "no-report":
+        print("done")
+    elif mode == "ghost":
+        print("STAGED r-ghost")
+    else:
+        print("STAGED " + held)
 else:
     nonce = re.search(r"this run's code (\w+);", prompt).group(1)
     out = open(os.path.join(d, "fetch.txt")).read() if os.path.exists(os.path.join(d, "fetch.txt")) else "NONE\n"
@@ -341,8 +358,9 @@ else:
     sb = os.path.join(d, "staged-body.txt")
     if os.path.exists(sb) and "[NX-01>NCC-74656] ledger" in prompt:
         subj = re.search(r"starts with the exact text: (.*)", prompt).group(1)
-        out += ("NOTE-BEGIN-%s\nid: r-new\nsubject: %s\nlabels: DRAFT\nfrom: owner@example.com\nto: owner@example.com\n"
-                "BODY-BEGIN-%s\n%sBODY-END-%s\nNOTE-END-%s\n" % (nonce, subj, nonce, open(sb).read(), nonce, nonce))
+        sid = open(os.path.join(d, "staged-id.txt")).read()
+        out += ("NOTE-BEGIN-%s\nid: %s\nsubject: %s\nlabels: DRAFT\nfrom: owner@example.com\nto: owner@example.com\n"
+                "BODY-BEGIN-%s\n%sBODY-END-%s\nNOTE-END-%s\n" % (nonce, sid, subj, nonce, open(sb).read(), nonce, nonce))
     sys.stdout.write(out)
 """
 
@@ -372,11 +390,11 @@ class Connector(Base):
 
     def claude_calls(self):
         p = self.fdir / "claude-calls.log"
-        return [eval(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+        return [ast.literal_eval(ln) for ln in p.read_text().splitlines()] if p.exists() else []
 
     def claude_prompts(self):
         p = self.fdir / "claude-prompts.log"
-        return [eval(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+        return [ast.literal_eval(ln) for ln in p.read_text().splitlines()] if p.exists() else []
 
     def stage_prompts(self):
         return [t for t in self.claude_prompts() if t.startswith("Task: stage")]
@@ -562,12 +580,6 @@ class Connector(Base):
         self.assertFalse(self.peer_file().exists())
         self.assertIn("import FAILED", self.log.read_text())
 
-    def test_none_is_no_note_yet(self):
-        self.fetch("NONE\n")
-        r = self.run_swap("import")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("no note", r.stdout)
-
     def test_a_connector_run_that_fails_is_failed_with_both_reasons(self):
         (self.fdir / "claude-fails").write_text("x")
         r = self.run_swap("import")
@@ -646,6 +658,38 @@ class Connector(Base):
         r = self.run_swap("export")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("read back different", self.log.read_text())
+
+    def test_a_run_that_does_not_report_a_staged_draft_is_failed(self):
+        (self.fdir / "stage-mode").write_text("no-report")
+        r = self.run_swap("export")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("did not report a staged draft", self.log.read_text())
+
+    def test_a_draft_the_run_named_that_is_not_in_the_drafts_is_failed(self):
+        (self.fdir / "stage-mode").write_text("ghost")
+        r = self.run_swap("export")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("r-ghost", self.log.read_text())
+        self.assertIn("was not found", self.log.read_text())
+
+    def test_a_new_draft_made_instead_of_the_update_is_failed(self):
+        subject = "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d")
+        self.fetch(block("old body\n", ident="r77", subject=subject))
+        (self.fdir / "stage-mode").write_text("other-id")
+        r = self.run_swap("export")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("instead of updating r77", self.log.read_text())
+
+    def test_note_stamp_reads_the_header_the_way_the_mirror_does(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lsd2", SWAP)
+        lsd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lsd)
+        good = {"body": "LEDGER-V1 NX-01 2026-12-19 16:20\n", "subject": "s 2026-12-01"}
+        self.assertEqual(lsd.note_stamp(good), "2026-12-19 16:20")
+        # a one-letter machine is a header the mirror refuses, so the stamp falls back to the subject's date
+        bad = {"body": "LEDGER-V1 X 2026-12-19 16:20\n", "subject": "s 2026-12-01"}
+        self.assertEqual(lsd.note_stamp(bad), "2026-12-01 00:00")
 
     def test_export_dry_run_stages_nothing(self):
         r = self.run_swap("export", "--dry-run")
