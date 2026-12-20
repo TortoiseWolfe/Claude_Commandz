@@ -1459,6 +1459,29 @@ class WatchedWordHiddenByQuotingOrExpansion(Base):
         self.allowed("echo \"${HOME}/node\"")
         self.refused("npm test")
 
+    def test_a_hidden_word_next_to_the_same_word_in_plain_text_is_refused(self):
+        # the words are counted, not compared as a set: a plain npm does not cover for the hidden one
+        for command in (
+            "echo npm; n$''pm test",
+            "echo 'npm'; n${E}pm test",
+            "echo node; no${E}de app.js",
+        ):
+            with self.subTest(command=command):
+                self.refused(command)
+
+    def test_a_lone_apostrophe_inside_double_quotes_is_a_letter(self):
+        # "it's" does not open a single-quoted string, so the n$''pm after it is still read as joined
+        self.refused("echo \"it's\"; n$''pm test")
+        self.refused("echo \"it's $HOME\" && n${E}pm test")
+        # $' inside double quotes is two letters, not an ANSI-C string
+        self.allowed("echo \"cost: $'5\" and more")
+
+    def test_an_unclosed_quote_beside_a_watched_word_is_refused(self):
+        self.refused("echo \"it's npm")
+        self.refused("n$''pm test 'unfinished")
+        # no watched word: an unclosed quote alone is not this rule's business
+        self.allowed("echo 'unfinished")
+
 
 if __name__ == "__main__":
     unittest.main()
