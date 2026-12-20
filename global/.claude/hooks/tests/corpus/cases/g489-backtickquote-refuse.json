@@ -1,0 +1,13 @@
+{
+  "id": "g489-backtickquote-refuse",
+  "source": "guard-328, issue 489, found by the fourth and fifth blind reviews of PR 485, pinned",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "echo `echo '` ; cat > \"${X/note.txt\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "Inside backticks bash ignores quotes until the next backtick, so the single quote after the echo is a plain letter and the backtick closes the substitution; the open brace after it keeps reading and the cat on a later line runs. Pinned, not fixed: main's walk already keeps the refusal (it counts that quote as open, so it never sees the substitution close and refuses). The case guards against a later change that reads quotes as plain text inside backticks without also carrying an open quote forward, which would let this through.",
+  "issue": 489
+}
