@@ -162,7 +162,7 @@ class ApiMail:
         out = []
         for ln in f.stdout.splitlines():
             parts = ln.split("\t")
-            if len(parts) >= 4 and parts[3].strip() == subject and [a for _, a in getaddresses([parts[2]])] == [owner]:
+            if len(parts) >= 4 and parts[3].strip() == subject and [a.lower() for _, a in getaddresses([parts[2]])] == [owner.lower()]:
                 out.append(parts[0])
         return out
 

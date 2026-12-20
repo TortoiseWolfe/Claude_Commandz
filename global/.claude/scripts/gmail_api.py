@@ -23,7 +23,7 @@ Stdlib only (urllib, http.server, hashlib): no pip installs on the host.
                              [--inline CID=FILE ...] [--attach FILE ...] [--replace DRAFT_ID | --allow-second]
                              [--allow-duplicate]
       --to/--cc/--bcc take one comma-separated string. --to-self fills To from the signed-in mailbox (the address is not in the command line).
---reply-to sets threadId, In-Reply-To and References.
+      --reply-to sets threadId, In-Reply-To and References.
       --reply-to is refused when To, Cc or Bcc holds anyone on the private ~/.config/afa/new-email-only.txt (people who always get a new email, never a reply).
       --replace DRAFT_ID rewrites that draft in place (same id, same thread): the way to change a draft.
       A new draft on a thread that already holds one is refused (two copies of one reply sitting in Drafts is how

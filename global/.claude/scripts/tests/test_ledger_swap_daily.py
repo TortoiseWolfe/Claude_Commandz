@@ -107,7 +107,7 @@ class Export(Base):
         self.assertIn("--to-self", create[0])
         self.assertNotIn("--to", create[0])
         self.assertFalse([x for x in create[0] if "owner@example.com" in x], create[0])
-        subject =create[0][create[0].index("--subject") + 1]
+        subject = create[0][create[0].index("--subject") + 1]
         self.assertEqual(subject, "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d"))
         self.assertNotIn("--replace", create[0])
         self.assertIn("staged", self.log.read_text())
@@ -115,6 +115,14 @@ class Export(Base):
     def test_the_second_run_of_a_day_rewrites_the_draft_in_place(self):
         subject = "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d")
         (self.fdir / "drafts.txt").write_text("r77\tm9\towner@example.com\t%s\n" % subject)
+        r = self.run_swap("export")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        create = [c for c in self.calls() if c[0] == "draft-create"][0]
+        self.assertEqual(create[create.index("--replace") + 1], "r77")
+
+    def test_a_same_day_draft_whose_to_differs_only_in_case_is_still_rewritten(self):
+        subject = "[NX-01>NCC-74656] ledger " + datetime.now().strftime("%Y-%m-%d")
+        (self.fdir / "drafts.txt").write_text("r77\tm9\tOwner@Example.COM\t%s\n" % subject)
         r = self.run_swap("export")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         create = [c for c in self.calls() if c[0] == "draft-create"][0]
