@@ -1,0 +1,1 @@
+{"id": "issue-42-unset-var-refuse", "source": "Claude_Commandz issue 42 (a watched word split by an unset variable)", "tool": "Bash", "tool_input": {"command": "n${E}pm test"}, "cwd": "__HOME__/made-up-coop/x", "guard": "docker-first", "expect": "refuse", "why": "With E unset, n${E}pm is npm; an expansion touching the letters of a watched word is refused.", "issue": 42}
