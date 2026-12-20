@@ -19,10 +19,11 @@ Stdlib only (urllib, http.server, hashlib): no pip installs on the host.
   gmail_api.py auth [--no-browser]       one-time OAuth consent (loopback + PKCE); writes token.json
   gmail_api.py whoami                    the signed-in address (proves the token works)
   gmail_api.py labels                    label names and ids
-  gmail_api.py draft-create --to A [--cc B] [--bcc C] --subject S (--html FILE | --text FILE) [--reply-to MESSAGE_ID]
+  gmail_api.py draft-create (--to A | --to-self) [--cc B] [--bcc C] --subject S (--html FILE | --text FILE) [--reply-to MESSAGE_ID]
                              [--inline CID=FILE ...] [--attach FILE ...] [--replace DRAFT_ID | --allow-second]
                              [--allow-duplicate]
-      --to/--cc/--bcc take one comma-separated string. --reply-to sets threadId, In-Reply-To and References.
+      --to/--cc/--bcc take one comma-separated string. --to-self fills To from the signed-in mailbox (the address is not in the command line).
+      --reply-to sets threadId, In-Reply-To and References.
       --reply-to is refused when To, Cc or Bcc holds anyone on the private ~/.config/afa/new-email-only.txt (people who always get a new email, never a reply).
       --replace DRAFT_ID rewrites that draft in place (same id, same thread): the way to change a draft.
       A new draft on a thread that already holds one is refused (two copies of one reply sitting in Drafts is how
@@ -756,7 +757,10 @@ def main(argv=None):
     sub.add_parser("whoami")
     sub.add_parser("labels")
     p = sub.add_parser("draft-create")
-    p.add_argument("--to", required=True); p.add_argument("--cc"); p.add_argument("--bcc"); p.add_argument("--subject", default="")
+    grp_to = p.add_mutually_exclusive_group(required=True)
+    grp_to.add_argument("--to"); grp_to.add_argument("--to-self", action="store_true",
+                                                      help="address the draft to the signed-in mailbox itself (the address is read here, never typed)")
+    p.add_argument("--cc"); p.add_argument("--bcc"); p.add_argument("--subject", default="")
     p.add_argument("--html"); p.add_argument("--text"); p.add_argument("--reply-to")
     grp = p.add_mutually_exclusive_group()
     grp.add_argument("--replace", metavar="DRAFT_ID"); grp.add_argument("--allow-second", action="store_true")
@@ -793,7 +797,8 @@ def main(argv=None):
                 if not sep or not cid or not path:
                     raise GmailError(f"--inline wants CID=FILE, got {item!r}")
                 inline[cid] = path
-            d = draft_create(a.to, a.subject, _read_file(a.html) if a.html else None,
+            to = api("GET", "/profile")["emailAddress"] if a.to_self else a.to
+            d = draft_create(to, a.subject, _read_file(a.html) if a.html else None,
                              _read_file(a.text) if a.text else None, a.cc, a.reply_to, a.bcc, inline, a.attach,
                              a.replace, a.allow_second, a.allow_duplicate)
             print(f"draftId: {d['id']}\nmessageId: {d['message']['id']}\nthreadId: {d['message'].get('threadId')}")
