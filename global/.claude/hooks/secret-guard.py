@@ -8151,7 +8151,7 @@ def _unclosed_expansion(seg):
     The walk does not know two things, so the moment it meets one it stops trusting itself and keeps the refusal: a `#` that starts a word while a `$(` or
     backtick is open (a comment: its quote or closer is not read), and a `case` word there (its pattern `a)` closes nothing).
     Outside any substitution a `#` is read by where it stands. Plain letters: `$#`, `${#x}`, a `#` inside quotes, and a `#` inside a word (after a letter, an
-    escaped character or the closer of a substitution: `a#`, `a\ #`, `$(true)#`). A `#` that starts a word (the start of the text, or after a blank or one of
+    escaped character or the closer of a substitution: `a#`, `a\\ #`, `$(true)#`). A `#` that starts a word (the start of the text, or after a blank or one of
     ; & | < > ( ) is a comment: when it ends the segment the walk stops there (issue 499); with lines after it in the same segment the refusal is kept; and a `#`
     after a `)` that closed no substitution (a subshell, a case pattern, an array) keeps the refusal, because the walk cannot tell comment from letter there.
     (`((` is not read here at all: the splitter gives up at it earlier, so such a command is refused before this walk, case r502-arith-hash-refuse.)
