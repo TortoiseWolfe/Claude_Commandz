@@ -148,8 +148,9 @@ class Swap:
         said = (r.stdout.strip() or r.stderr.strip()).splitlines()
         said = said[-1] if said else ""
         if r.returncode != 0:
-            # an older-than-saved note is the normal case on a second run in a day; any other refusal is a real failure
-            if "older" in said:
+            # an older-than-saved note is the normal case on a second run in a day; any other refusal is a real failure. The
+            # whole phrase, because other refusals name the header's machine or a path, and either can hold the letters "older"
+            if "is older than the one saved" in said:
                 self.log("import: %r is not newer than the one already saved" % subject)
                 return 0
             self.log("import FAILED: %s" % said[:200])

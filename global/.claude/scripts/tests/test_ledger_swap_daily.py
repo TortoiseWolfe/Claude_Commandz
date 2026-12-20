@@ -215,6 +215,15 @@ class Import(Base):
         self.assertIn("not newer", r.stdout)
         self.assertEqual(self.peer_file().read_text(), saved)
 
+    def test_a_refusal_that_only_contains_the_letters_older_is_a_failure(self):
+        # the mirror's refusal names the machine in the header; "older-box" holds "older" but is not an age refusal
+        self.peer_message(body=note_text(machine="older-box"))
+        r = self.run_swap("import")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED", r.stdout)
+        self.assertNotIn("not newer", r.stdout)
+        self.assertFalse(self.peer_file().exists())
+
     def test_a_dry_run_checks_the_note_but_saves_nothing(self):
         self.peer_message()
         r = self.run_swap("import", "--dry-run")
