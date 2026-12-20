@@ -1,0 +1,13 @@
+{
+  "id": "g489-openquote-refuse",
+  "source": "guard-328, issue 489, found by the fourth and fifth blind reviews of PR 485, pinned",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "echo '\n' ; cat > \"${X/note.txt\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "The first line leaves a single quote open and the second line closes it, so for bash the open brace after it is real and keeps reading across the lines: the quoted heredoc is never opened and the cat runs. Pinned, not fixed: main already refuses this, because the splitter keeps a quoted line break inside one segment, so a segment never ends inside an open plain quote. The case guards that against a walk that starts again at each line.",
+  "issue": 489
+}
