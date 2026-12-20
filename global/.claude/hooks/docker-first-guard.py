@@ -110,7 +110,7 @@ SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 SINGLE_QUOTED = re.compile(r"'[^']*'")
-SEPARATOR = re.compile(r"&&|\|\||\|&|\||;|(?<![><])&(?![><&])|\n")
+SEPARATOR = re.compile(r"&&|\|\||\|&|\||;|(?<![><])&(?![>&])|\n")  # npm ci&</dev/null is npm ci & then a redirection: only &> is no separator
 SUBSTITUTION = re.compile(r"\$\((.*?)\)|`([^`]*)`")
 # In an unquoted-delimiter heredoc body the shell runs $( ) and backticks, but a backslash shields them.
 HEREDOC_SUBSTITUTION = re.compile(r"(?<!\\)\$\((.*?)\)|(?<!\\)`([^`]*)`")
@@ -217,7 +217,7 @@ class _Redirection(str):
 
 
 _REDIR_MARK = "\ue000"  # put before an unquoted redirection word so that it survives shlex, which takes quotes off
-_OPERATOR_START = re.compile(r"^(?:\d*|&|\{\w+\})(?:>&|<&|<>|>\||>>?|<<?<?)")
+_OPERATOR_START = re.compile(r"^(?:\d*|&|\{\w+\})(?:>&|<&|<>|>\||>>?|<<?<?)(?!\()")  # <( and >( start a process substitution, an argument, not a redirection
 
 
 def _space_redirections(segment):
@@ -274,6 +274,14 @@ def update_cwd(tokens, current_cwd):
     return current_cwd
 
 
+def _past_redirections(tokens, i):
+    """The index of the first word at or after i that is not a redirection (an operator outside quotes, with its target when it stands alone)."""
+    while i < len(tokens) and isinstance(tokens[i], _Redirection):
+        m = _REDIRECTION_WORD.match(tokens[i])
+        i += 2 if m and not m.group(1) else 1
+    return i
+
+
 def command_start(tokens):
     """Index of the real command: past VAR=value, shell keywords, and wrappers with their flags."""
     i = 0
@@ -295,11 +303,14 @@ def command_start(tokens):
             continue
         if t in WRAPPERS:
             valued = WRAPPERS[t]
-            i += 1
-            while i < len(tokens) and tokens[i].startswith("-"):
-                i += 2 if tokens[i] in valued else 1
+            i = _past_redirections(tokens, i + 1)
+            while i < len(tokens) and tokens[i].startswith("-") and not isinstance(tokens[i], _Redirection):
+                took_value = tokens[i] in valued
+                i = _past_redirections(tokens, i + 1)  # sudo >log -u root npm ci: a redirection between the words is not one of them
+                if took_value and i < len(tokens):
+                    i = _past_redirections(tokens, i + 1)
             if t == "timeout" and i < len(tokens):
-                i += 1  # the duration
+                i = _past_redirections(tokens, i + 1)  # the duration
             continue
         break
     return i
@@ -316,7 +327,8 @@ def is_docker_command(tokens):
 
 
 def shell_inner_command(args):
-    """The string a shell is told to run with -c, -lc, -ec and the like, or None."""
+    """The string a shell is told to run with -c, -lc, -ec and the like, or None. A redirection among the words (bash -c >x 'npm ci') is not one."""
+    args = _without_redirections(args)
     for idx, a in enumerate(args):
         if a == "--":
             break

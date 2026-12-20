@@ -1409,5 +1409,25 @@ class QuotesAreReadTheWayBashReadsThem(Base):
         self.assertEqual(misses[:5], [], f"bash ran npm, the guard allowed it ({len(misses)} of {ran})")
 
 
+class RedirectionsBetweenWords(Base):
+    """Issue 43: a redirection among a wrapper's words, or glued to a command, hides nothing."""
+
+    def test_redirection_between_wrapper_words_refused(self):
+        for command in (
+            "sudo >log -u root npm ci",
+            "nice -n >x 5 npm ci",
+            "timeout >x 10 npm ci",
+            "bash -c >x 'npm ci'",
+            "npm ci&</dev/null",
+            "pnpm <(echo x)",
+            "bun <(./gen)",
+        ):
+            self.refused(command)
+
+    def test_process_substitution_stays_allowed(self):
+        for command in ("echo hi >(cat)", "diff <(ls) <(ls)", "ls &>/dev/null", "ls 2>&1"):
+            self.allowed(command)
+
+
 if __name__ == "__main__":
     unittest.main()
