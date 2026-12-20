@@ -345,9 +345,10 @@ LANE_WATCH_WARNING = ("WARNING: lane_watch.sh is not running: arm it before anyt
 
 
 def _pgrep_pids(pattern):
-    """The process ids whose command line matches pattern (pgrep -f: ids only, nothing else is read back), or None when pgrep could not answer."""
+    """The process ids whose command line matches pattern (pgrep -f: ids only, nothing else is read back), or None when pgrep could not answer.
+    -u: only this user's processes, so another user's watcher is never counted as the hub's (a watcher wakes only its own user's session)."""
     try:
-        r = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["pgrep", "-u", str(os.geteuid()), "-f", pattern], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode == 1:
@@ -2198,6 +2199,9 @@ def render(sections, now, machine, cap):
     def held(t):  # the size cap does not cut these sections' lines: it narrows them, and only as the last step before the byte cut folds the last line into "(N more: <file>)"
         return t.startswith("Deadlines") or t.startswith("Co-op cards") or t.startswith("Lanes running") or t.startswith("Blocked lanes")
 
+    # The watcher check (pid file plus two pgrep calls) runs once per page, here, and not inside text(), which reruns on every cut pass.
+    watch = lane_watcher_warning()
+
     def text():
         out = [f"# Hub status, built {_stamp(now)} on {machine}",
                "Private: stays on this machine, never sent to OpenClaw. A script built it with no model; the sources are "
@@ -2206,7 +2210,6 @@ def render(sections, now, machine, cap):
                "A lane report does not end its lane: lanes stay open until their context is full."]
         # The lane watcher warning goes first, above every section and above the context warning: /prep arms it before anything else. It sits in the
         # header, which the cut loop below never touches (it only cuts section lines), and the page cap is counted with it.
-        watch = lane_watcher_warning()
         if watch:
             out.append(watch)
         # Hub context warning (Change 4): if the newest hub session is at/over the hand-off line (150K by default), add a line under the title.
