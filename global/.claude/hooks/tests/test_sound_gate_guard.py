@@ -242,6 +242,37 @@ class Merges(Base):
             with self.subTest(cmd=cmd):
                 self.allowed(self.run_hook(cmd))
 
+    def test_a_message_held_in_a_variable_and_sent_to_a_lane_is_text(self):
+        # issue 521: the hub's own send, `msg="...never gh pr merge..."; lane.sh --send NAME "$msg Order: ..."`, was refused as a merge
+        self.set_pr()  # sound, no yes: a misread as a merge would block these
+        for cmd in ("msg=\"Do the merges yourself: gh pr update-branch 5 -R %s, then gh pr merge 5 -R %s. Never --auto.\"; "
+                    "~/.claude/scripts/lane.sh --send made-up-lane \"$msg Order: 5, then 6.\" 2>&1 | tail -1" % (STAGE, STAGE),
+                    "msg='gh pr merge 7 -R %s later'\n~/.claude/scripts/lane.sh --send made-up-lane \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7'; a='gh pr merge 8'; lane.sh --send one \"$msg\"; lane.sh --send two \"$a $msg\"",
+                    "note=\"run gh pr merge 7\"; echo \"$note\" >> /tmp/made-up-notes.md",
+                    "note='gh pr merge 7'; printf '%%s\\n' \"${note}\" >> /tmp/made-up-notes.md"):
+            with self.subTest(cmd=cmd):
+                self.allowed(self.run_hook(cmd))
+
+    def test_a_variable_holding_merge_text_that_can_run_is_still_read_as_a_merge(self):
+        self.set_pr()
+        for cmd in ("msg='gh pr merge 7 -R %s'; $msg" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; ${msg}" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; echo ok; $msg --auto" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; eval \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; bash -c \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; echo \"$msg\" | sh" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; $msg" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; export msg; ./made-up-script.sh" % STAGE,
+                    "msg='$(gh pr merge 7 -R %s)'; echo \"${msg@P}\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; n=msg; echo \"${!n}\"; ${!n}" % STAGE,
+                    "msg=\"$(gh pr merge 7 -R %s)\"; lane.sh --send made-up-lane \"$msg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s' gh pr merge 7 -R %s" % (STAGE, STAGE),
+                    "msg='x'; gh pr merge 7 -R %s; lane.sh --send made-up-lane \"$msg\"" % STAGE):
+            with self.subTest(cmd=cmd):
+                self.blocked(self.run_hook(cmd))
+
     def test_a_text_only_command_that_can_reach_a_shell_is_still_read_as_a_merge(self):
         self.set_pr()
         for cmd in ("echo 'gh pr merge 7 -R %s' | sh" % STAGE, "echo 'gh pr merge 7 -R %s' | bash -s" % STAGE,

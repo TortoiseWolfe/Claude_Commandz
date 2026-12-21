@@ -336,6 +336,15 @@ def matcher_segment_ok(seg):
     return True
 
 
+# Issue 521: a command segment that is only `name="text"` (one or more, each value one quoted string) sets a shell variable and runs nothing.
+ASSIGN_ONLY = re.compile(r"\s*(?:[A-Za-z_]\w*=(?:'[^']*'|\"(?:\\.|[^\"\\])*\")[ \t]*)+")
+# Anything that could carry a variable's text somewhere the check below cannot follow: export, declare and the like (the value reaches a child program), an
+# indirect expansion ${!x}, or a name reference.
+VARIABLE_ESCAPES = re.compile(r"(?<![\w.-])(?:export|declare|typeset|readonly|local|set|setenv|env)(?![\w.-])")
+# Read on the text with its quotes (`echo "${msg@P}"` expands a prompt string, which runs a $( ) in the value).
+VARIABLE_EXPANSIONS = re.compile(r"\$\{!|\$\{[\w@*#]*@")
+
+
 def blank_inert_text(masked):
     """Blank the quoted strings of a command segment that only prints or sends text (echo, printf, lane.sh --send), so a memory note or a lane message that
     merely MENTIONS the merge command is not read as a merge. Nothing is blanked when the command holds a heredoc or anything that could run text (a pipe
@@ -351,15 +360,24 @@ def blank_inert_text(masked):
         if text[0] == '"' and ("$(" in text or "`" in text):
             return text
         return "Q" * len(text)
-    out, last = [], 0
+    out, last, assigns = [], 0, []
     for sep in list(SEPARATOR.finditer(plain)) + [None]:
         end = sep.start() if sep else len(plain)
         seg = masked[last:end]
         inert = INERT_START.match(plain[last:end]) or (MATCHER_START.match(plain[last:end]) and matcher_segment_ok(seg))
+        if not inert and ASSIGN_ONLY.fullmatch(seg) and not VARIABLE_ESCAPES.search(plain) and not VARIABLE_EXPANSIONS.search(masked):
+            assigns.append(len(out))  # issue 521: `msg="text"` on its own is text, if the variable only ever lands in blanked text (checked below)
         out.append(QUOTED.sub(keep_or_blank, seg) if inert else seg)
         if sep:
             out.append(masked[end:sep.end()])
         last = sep.end() if sep else end
+    for i in assigns:
+        names = re.findall(r"([A-Za-z_]\w*)=", QUOTED.sub(lambda m: "Q" * len(m.group(0)), out[i]))
+        rest = "".join(p for j, p in enumerate(out) if j not in assigns)
+        # every other use of the variable must already be blanked (inside a lane.sh --send, echo or printf string): a bare $msg, ${msg}, "$msg" as a
+        # command word or inside a segment that runs something stays in the text, and then the assignment stays readable
+        if not any(re.search(r"\$\{?" + re.escape(n) + r"(?![\w])", rest) for n in names):
+            out[i] = QUOTED.sub(keep_or_blank, out[i])
     return "".join(out)
 
 
