@@ -1269,8 +1269,8 @@ class DatedHolds(unittest.TestCase):
 
 
 
-def pr(n, title="made-up change", body="", branch="made-up-branch"):
-    return {"number": n, "title": title, "body": body, "headRefName": branch}
+def pr(n, title="made-up change", body="", branch="made-up-branch", fork=False):
+    return {"number": n, "title": title, "body": body, "headRefName": branch, "isCrossRepository": fork}
 
 
 class AlreadyHandled(unittest.TestCase):
@@ -1307,6 +1307,16 @@ class AlreadyHandled(unittest.TestCase):
         prs = [pr(535, title="made-up (issue 47)", body="Follows #530; fixed in 2026", branch="lane/x-1218c")]
         block = self.block([issue(47), issue(48), issue(530), issue(1218)], prs)
         self.assertEqual([j.split()[2] for j in self.listed(block)], ["#48", "#530", "#1218"])
+
+    def test_a_pull_request_from_a_fork_or_without_the_field_holds_nothing(self):
+        prs = [pr(603, body="Closes #49", fork=True), {"number": 604, "title": "x", "body": "Closes #50", "headRefName": "b"}, pr(605, body="Closes #51")]
+        block = self.block([issue(n) for n in range(49, 52)], prs)
+        self.assertEqual([j.split()[2] for j in self.listed(block)], ["#49", "#50"])
+
+    def test_one_pull_request_holds_at_most_twenty_issues(self):
+        body = "Closes " + ", ".join("#%d" % n for n in range(100, 140))
+        owners = li.pr_owners([pr(700, body=body)], "TortoiseWolfe/Claude_Commandz")
+        self.assertEqual(sorted(owners), list(range(100, 120)))
 
     def test_a_pull_request_never_holds_an_issue_by_its_own_number(self):
         block = self.block([issue(540)], [pr(540, title="made-up (#540)")])
@@ -1367,7 +1377,7 @@ class PullRequestRead(unittest.TestCase):
         self.assertEqual([p["number"] for p in got], [5, 6])
         self.assertEqual(len(run.calls), 1)
         self.assertEqual(run.calls[0][:3], ["gh", "pr", "list"])
-        self.assertIn("number,title,body,headRefName", run.calls[0])
+        self.assertIn("number,title,body,headRefName,isCrossRepository", run.calls[0])
 
     def test_a_failed_read_is_unknown(self):
         self.assertIsNone(li.run_pr_list("a/b", self.runner(code=1)))

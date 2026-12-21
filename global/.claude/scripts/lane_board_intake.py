@@ -14,7 +14,7 @@ CLI: lane_board_intake.py start-wake [--model FILE] [--state FILE] [--gap-min N]
      Machine scope (issue 309): a source in lane_board_priorities.json may carry "machine": "nx-01"; its jobs belong to that machine's lanes. Both commands read this
      machine from $AFA_MACHINE or ~/.config/afa/machine and leave out every job of a source that belongs to the other machine (or, when this machine is unknown,
      to any machine): a peer machine's job is asked about, never taken, so it must not wake this hub as filler.
-     Already handled (issue 539): a job is held, never ready, when an open pull request links its issue (closing word, "issue N", a bare #N in the title or the
+     Already handled (issue 539): a job is held, never ready, when an open pull request links its issue (its branch is in this repo, not a fork; closing word, "issue N", a bare #N in the title or the
      number in the branch name; ONE `gh pr list` per repo, cached 5 minutes), when a working lane's report line 1 names it, or when it carries a waiting label
      or is on an open line of Jonathan's list (workspace#234). A failed gh read is "unknown": the job is listed as before.
 """
@@ -184,7 +184,7 @@ LIST_INTERVAL = 600
 
 def run_pr_list(repo, runner=None):
     """Open pull requests of a repo as [{number, title, body, headRefName}] from ONE gh call, or None when gh fails (unknown, never an error)."""
-    cmd = ["gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,body,headRefName"]
+    cmd = ["gh", "pr", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,body,headRefName,isCrossRepository"]
     try:
         result = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=60, errors="replace")
         if result.returncode:
@@ -963,6 +963,15 @@ def _ref_numbers(text, repo, plain=True):
     return found
 
 
+PR_ISSUE_CAP = 20              # one pull request holds at most this many issues
+
+
+def pr_trusted(pr):
+    """A pull request counts only when its branch lives in this repo: that takes push rights. Public repos accept a pull request from anyone's fork, and its
+    text is outside text: a stranger's "Closes #47" must not hide issue 47. A pull request without the field is not trusted."""
+    return pr.get("isCrossRepository") is False
+
+
 def pr_issue_numbers(pr, repo):
     """The issue numbers an open pull request links: its title and body by _ref_numbers, a bare #n in the title, and a number in its branch name."""
     own = pr.get("number")
@@ -977,8 +986,8 @@ def pr_issue_numbers(pr, repo):
 def pr_owners(prs, repo):
     """{issue number: pull request number} for the open pull requests of this repo (the lowest pull request number wins)."""
     owners = {}
-    for pr in sorted((p for p in prs or [] if isinstance(p, dict) and isinstance(p.get("number"), int)), key=lambda p: p["number"]):
-        for number in pr_issue_numbers(pr, repo):
+    for pr in sorted((p for p in prs or [] if isinstance(p, dict) and isinstance(p.get("number"), int) and pr_trusted(p)), key=lambda p: p["number"]):
+        for number in sorted(pr_issue_numbers(pr, repo))[:PR_ISSUE_CAP]:
             owners.setdefault(number, pr["number"])
     return owners
 
