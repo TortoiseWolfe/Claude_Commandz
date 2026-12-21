@@ -241,20 +241,18 @@ function selftest(css, html) {
   const row = (res, id) => res.results.find(r => r.id === id);
   if (base.sheet.tokens.light["--bg"] === base.sheet.tokens.dark["--bg"]) fails.push("the light :root block was not read (light --bg equals dark --bg)");
   // 1. a gauge colour changed in board.css must change a gauge row
-  const badInk = css.replace(".g .ink{fill:#e8d8c0}", ".g .ink{fill:#4a4338}");
-  if (badInk === css) fails.push("selftest cannot find '.g .ink{fill:#e8d8c0}' in board.css");
-  else if (row(evaluate(badInk, html), "dark | Gauge ink dark").ok) fails.push("a dark gauge ink matching its face still passed: gauge colours are not read from board.css");
-  // 2. the light link colour changed in board.css must change a light link row
-  const goodLink = css.replace(/(\.tile \.line a,\.tile \.act a,\.tile \.links a,\.chip-lane a\{color:)#9cc7ff/, "$1#1d4ed8");
-  if (goodLink === css) fails.push("selftest cannot find the link rule in board.css");
-  else {
-    const before = row(base, "light | Link .tile .line a on panel"), after = row(evaluate(goodLink, html), "light | Link .tile .line a on panel");
-    if (!(after.ratio > before.ratio)) fails.push("changing the link colour in board.css did not change the light link row");
-  }
-  // 3. a rule inside the light block must reach the light rows
-  const lightOnly = css.replace("  .lamp-lit{color:#fca5a5}", "  .lamp-lit{color:#7f1d1d}");
-  if (lightOnly === css) fails.push("selftest cannot find the light '.lamp-lit' rule in board.css");
-  else if (row(evaluate(lightOnly, html), "light | Lamp text lit").fg !== "#7f1d1d" || row(evaluate(lightOnly, html), "dark | Lamp text lit").fg === "#7f1d1d") fails.push("a rule in the light block does not reach only the light rows");
+  // The three checks add a rule to the end of the real stylesheet, so they hold whatever colours board.css has today.
+  // 1. a dial ink drawn in the dark face's own colour must fail its gauge row
+  const badInk = evaluate(css + "\n.g .ink{fill:#4a4337}", html);
+  if (row(badInk, "dark | Gauge ink dark").ok) fails.push("a dark gauge ink matching its face still passed: gauge colours are not read from board.css");
+  // 2. a link colour set inside the light block must change the light link row and leave the dark one alone
+  const link = evaluate(css + "\n@media (prefers-color-scheme: light){.tile .line a{color:#000000}}", html);
+  const lk = "Link .tile .line a on panel";
+  if (!(row(link, "light | " + lk).ratio > 15)) fails.push("a black link set in the light block did not reach the light link row");
+  if (row(link, "dark | " + lk).ratio !== row(base, "dark | " + lk).ratio) fails.push("a rule in the light block changed the dark link row");
+  // 3. a lamp colour set inside the light block must reach only the light row
+  const lamp = evaluate(css + "\n@media (prefers-color-scheme: light){.lamp-lit{color:#7f1d1d}}", html);
+  if (row(lamp, "light | Lamp text lit").fg !== "#7f1d1d" || row(lamp, "dark | Lamp text lit").fg === "#7f1d1d") fails.push("a rule in the light block does not reach only the light rows");
   return fails;
 }
 
