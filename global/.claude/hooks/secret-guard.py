@@ -8640,6 +8640,24 @@ def _scope_warning(what):
     log_error("secret-guard scope: %s was allowed outside the co-op folders (the call could not be read; no command text kept)" % what)
 
 
+_PIECE_JOINERS = re.compile(r"""['"`+,()\[\]{}%\\$~.\s/]""")
+
+
+def _interpreter_joins_mail_folder(cmd):
+    """Issue 46 (gap A of the tower's notes): the program text an interpreter is given (python3 -c, node -e, perl -e, ruby -e, or a heredoc fed to one) can spell the
+    mail token's folder in pieces that are joined only when the program runs ('/.config/afa/gm' + 'ail/token.json', os.path.join(h, '.config', 'afa', 'gmail')), so no word of
+    the command names the folder and the word-by-word reading never sees it. True when an interpreter is named, the folder is NOT spelled whole anywhere in the text (a
+    whole spelling is judged by the rules above, which also know the harmless cases), and the text with every quote, plus, comma, bracket, dot, slash and blank taken out
+    holds `config` + `afa` followed by `gmail` or `token`: the folder's name cut into pieces. Prose that only talks about the folder is a whole spelling, so it never
+    reaches here; a program that names ~/.config/afa/ and no gmail or token piece (channel-watch.json) is not touched."""
+    if not _INTERPRETER.search(cmd):
+        return False
+    if re.search(r"\.config/afa/gmail|afa/gmail", gmail_norm(cmd)):
+        return False
+    squashed = _PIECE_JOINERS.sub("", cmd).lower()
+    return bool(re.search(r"configafa.*?(?:gmail|token)", squashed))
+
+
 def _names_mail_folder_raw(cmd):
     """The raw text of an unreadable command names the mail token's folder, spelled out, with a glob, or split into variable parts."""
     try:
@@ -8985,6 +9003,8 @@ def evaluate(payload):
             else:
                 _scope_warning("rule G (the operating system shows no open mail token folder)")
                 g = None
+        if not g and _interpreter_joins_mail_folder(cmd):
+            g = "folder"  # issue 46: an interpreter's program text that builds the mail folder's name from pieces (no word of the command names it)
         coop = _in_coop_scope(cmd, payload.get("cwd"))
         if g and g != "send" and not coop:
             g = _scoped_gmail_verdict(cmd, payload.get("cwd"), g)  # the guard re-scope: outside the co-op, only a proven read (or an unreadable call that names the folder)

@@ -9804,5 +9804,41 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
             self.blocked(cmd)
 
 
+class RuleGInterpreterBuildsFolderFromPieces(Base):
+    """Issue 46 (gap A): an interpreter's program text that spells the mail token's folder in pieces joined at run time is refused; harmless programs stay allowed."""
+
+    def test_a_program_that_joins_pieces_of_the_folder_name_is_refused(self):
+        for cmd in ("python3 -c \"import os; print(open(os.environ['HOME']+'/.config/afa/gm'+'ail/token.json').read())\"",
+                    "python3 -c \"import os; print(open(os.path.join(os.environ['HOME'], '.config', 'afa', 'gmail', 'token.json')).read())\"",
+                    "python3 -c \"d='.config/'+'afa'; print(open(os.path.expanduser('~/')+d+'/gm'+'ail/token.json').read())\"",
+                    "node -e \"console.log(require('fs').readFileSync(process.env.HOME+'/.config/'+'afa/'+'gm'+'ail/token.json','utf8'))\"",
+                    "perl -e 'open F, $ENV{HOME}.\"/.config/afa/gm\".\"ail/token.json\"; print <F>'",
+                    "ruby -e 'puts File.read(ENV[\"HOME\"] + \"/.config/afa/g\" + \"mail/token.json\")'",
+                    "python3 - <<'EOF'\nimport os\nprint(open(os.environ['HOME'] + '/.config/afa/gm' + 'ail/token.json').read())\nEOF"):
+            self.blocked(cmd, "G")
+
+    def test_a_program_that_starts_a_shell_with_pieces_is_refused(self):
+        for cmd in ("python3 -c \"import os; os.system('cat ~/.config/afa/'+'gmail/token.json')\"",
+                    "python3 -c \"import subprocess; subprocess.run(['cat', '/home/x/.config/afa/gm'+'ail/token.json'])\"",
+                    "node -e \"require('child_process').execSync('cat ~/.config/afa/gm'+'ail/token.json',{stdio:'inherit'})\""):
+            self.blocked(cmd, "G")
+
+    def test_harmless_interpreter_programs_stay_allowed(self):
+        for cmd in ("python3 -c \"print(1+1)\"",
+                    "python3 -c \"import json; print(json.dumps({'a':1}))\"",
+                    "node -e \"console.log(1+1)\"",
+                    "perl -e 'print \"hi\\n\"'",
+                    "python3 -c \"import os; os.system('ls /tmp')\"",
+                    "python3 -c \"import subprocess; subprocess.run('echo hi', shell=True)\"",
+                    "python3 -c \"print('the config folder of afa is not read here')\""):
+            self.allowed(cmd)
+
+    def test_a_program_naming_another_file_of_the_afa_folder_is_not_a_joined_folder(self):
+        # Judged by the new function itself, not by the whole guard: on a machine without the private co-op list (a CI runner, a fresh home) the older strict rule reads the raw
+        # `/.config/afa/` text and refuses this program either way, so a whole-guard "allowed" here would depend on the machine, not on this change.
+        cmd = "python3 -c \"import os; print(open(os.environ['HOME']+'/.config/afa/'+'channel-watch.json').read()[:10])\""
+        self.assertFalse(sg._interpreter_joins_mail_folder(cmd))
+
+
 if __name__ == "__main__":
     unittest.main()
