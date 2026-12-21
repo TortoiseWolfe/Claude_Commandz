@@ -1268,5 +1268,144 @@ class DatedHolds(unittest.TestCase):
         self.assertIn("Held: not before", t["tip"])
 
 
+
+def pr(n, title="made-up change", body="", branch="made-up-branch", fork=False):
+    return {"number": n, "title": title, "body": body, "headRefName": branch, "isCrossRepository": fork}
+
+
+class AlreadyHandled(unittest.TestCase):
+    """Issue 539 (also 418 first half): start-list and the filler wake must not offer an issue that an open pull request, a running lane or a
+    waiting label already holds. gh is a fake; a failed gh read means "unknown" and lists the job as before."""
+
+    def setUp(self):
+        patch = mock.patch.dict(os.environ, {"AFA_MACHINE": "NX-01"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def block(self, issues, prs=None, lanes=None, jonathan=None, working=0):
+        lists = {"harmonic-egg": ([], NOW - 60), "claude-commandz": (issues, NOW - 60)}
+        lanes = (lanes if lanes is not None else []) + [{"group": "working"}] * working
+        return li.build_intake(NOW, rules(), lists, [], [], lanes, open_prs={"claude-commandz": prs}, jonathan_list=jonathan)
+
+    def listed(self, block):
+        return sorted((j for j in li.start_list(block) if "claude-commandz" in j), key=lambda j: int(j.split()[2][1:]))
+
+    def test_an_open_pull_request_that_links_the_issue_holds_it(self):
+        issues = [issue(n) for n in (47, 48, 49, 50, 51, 60, 61)]
+        prs = [pr(535, title="secret-guard corpus (issue 47)", body="Closes #48"),
+               pr(537, body="Part of issue 49 and fixes #50, #51.\n"),
+               pr(540, branch="cc-60-fix"),
+               pr(541, title="made-up (#541)", body="see https://github.com/TortoiseWolfe/Claude_Commandz/issues/61")]
+        block = self.block(issues, prs)
+        self.assertEqual(self.listed(block), [])
+        held = {t["ref"]: t for t in block["tickets"]}
+        self.assertTrue(all(not t["ready"] for t in held.values()))
+        self.assertEqual(held["#47"]["held_why"], "open pull request 535")
+        self.assertEqual(held["#60"]["held_why"], "open pull request 540")
+
+    def test_an_issue_no_pull_request_names_is_still_listed(self):
+        prs = [pr(535, title="made-up (issue 47)", body="Follows #530; fixed in 2026", branch="lane/x-1218c")]
+        block = self.block([issue(47), issue(48), issue(530), issue(1218)], prs)
+        self.assertEqual([j.split()[2] for j in self.listed(block)], ["#48", "#530", "#1218"])
+
+    def test_a_pull_request_from_a_fork_or_without_the_field_holds_nothing(self):
+        prs = [pr(603, body="Closes #49", fork=True), {"number": 604, "title": "x", "body": "Closes #50", "headRefName": "b"}, pr(605, body="Closes #51")]
+        block = self.block([issue(n) for n in range(49, 52)], prs)
+        self.assertEqual([j.split()[2] for j in self.listed(block)], ["#49", "#50"])
+
+    def test_one_pull_request_holds_at_most_twenty_issues(self):
+        body = "Closes " + ", ".join("#%d" % n for n in range(100, 140))
+        owners = li.pr_owners([pr(700, body=body)], "TortoiseWolfe/Claude_Commandz")
+        self.assertEqual(sorted(owners), list(range(100, 120)))
+
+    def test_a_pull_request_never_holds_an_issue_by_its_own_number(self):
+        block = self.block([issue(540)], [pr(540, title="made-up (#540)")])
+        self.assertIn("#540", " ".join(self.listed(block)))
+
+    def test_a_failed_pull_request_read_lists_the_job_as_before(self):
+        self.assertIn("#47", " ".join(self.listed(self.block([issue(47)], prs=None))))
+
+    def test_a_lane_whose_report_line_names_the_issue_holds_it(self):
+        lane = {"name": "cc-20-40@NCC-74656", "repo": "Claude_Commandz--cc-52", "group": "working",
+                "report_line1": "WORKING | PRs 534-537 and 538 (issue 52) open; issues 47, 49 and 50 queued"}
+        block = self.block([issue(n) for n in (20, 40, 47, 49, 50, 52, 53)], lanes=[lane])
+        self.assertEqual([j.split()[2] for j in self.listed(block)], ["#20", "#40", "#53"])
+        held = {t["ref"]: t for t in block["tickets"]}
+        self.assertEqual(held["#47"]["lane"], "cc-20-40@NCC-74656")
+
+    def test_a_lane_in_another_repo_or_a_stopped_lane_holds_nothing_here(self):
+        other = {"name": "he-x", "repo": "harmonic-egg", "group": "working", "report_line1": "WORKING | issue 47 and #48"}
+        link = {"name": "ws", "repo": "workspace", "group": "working", "report_line1": "WORKING | https://github.com/TortoiseWolfe/Claude_Commandz/issues/49"}
+        idle = {"name": "cc", "repo": "Claude_Commandz", "group": "idle", "report_line1": "DONE | issue 50 merged"}
+        block = self.block([issue(n) for n in (47, 48, 49, 50)], lanes=[other, link, idle])
+        self.assertEqual([j.split()[2] for j in self.listed(block)], ["#47", "#48", "#50"])
+
+    def test_a_waiting_label_or_jonathans_list_holds_the_issue(self):
+        issues = [issue(2, ["question"]), issue(3, ["needs-decision"]), issue(4), issue(5)]
+        block = self.block(issues, jonathan={("tortoisewolfe/claude_commandz", 4)})
+        self.assertEqual([j.split()[2] for j in self.listed(block)], ["#5"])
+        held = {t["ref"]: t for t in block["tickets"]}
+        self.assertEqual(held["#4"]["waiting_on"], "Jonathan")
+
+    def test_the_filler_wake_stays_quiet_when_every_candidate_is_handled(self):
+        issues = [issue(47), issue(48), issue(2, ["question"])]
+        lane = {"name": "cc", "repo": "Claude_Commandz--cc", "group": "working", "report_line1": "WORKING | issue 48"}
+        block = self.block(issues, [pr(535, body="Closes #47")], lanes=[lane])
+        with TemporaryDirectory() as folder:
+            self.assertIsNone(li.start_wake(block, Path(folder) / "filler.json", NOW, built_at=NOW))
+            more = self.block(issues + [issue(99)], [pr(535, body="Closes #47")], lanes=[lane])
+            self.assertIn("1 ready job(s)", li.start_wake(more, Path(folder) / "filler.json", NOW, built_at=NOW))
+
+
+class PullRequestRead(unittest.TestCase):
+    """One gh pr list per repo per run; a failed read is unknown, never a crash."""
+
+    def runner(self, code=0, out="[]", raises=None):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            if raises:
+                raise raises
+            return SimpleNamespace(returncode=code, stdout=out)
+        run.calls = calls
+        return run
+
+    def test_one_call_reads_every_open_pull_request(self):
+        run = self.runner(out=json.dumps([pr(5, body="Closes #1"), pr(6)]))
+        got = li.run_pr_list("TortoiseWolfe/Claude_Commandz", run)
+        self.assertEqual([p["number"] for p in got], [5, 6])
+        self.assertEqual(len(run.calls), 1)
+        self.assertEqual(run.calls[0][:3], ["gh", "pr", "list"])
+        self.assertIn("number,title,body,headRefName,isCrossRepository", run.calls[0])
+
+    def test_a_failed_read_is_unknown(self):
+        self.assertIsNone(li.run_pr_list("a/b", self.runner(code=1)))
+        self.assertIsNone(li.run_pr_list("a/b", self.runner(out="not json")))
+        self.assertIsNone(li.run_pr_list("a/b", self.runner(raises=OSError("no gh"))))
+
+    def test_the_list_is_cached_and_a_failed_refresh_keeps_the_last_good_one(self):
+        cache, good = {}, self.runner(out=json.dumps([pr(5)]))
+        self.assertEqual(len(li.prs_for("a/b", NOW, cache, runner=good)), 1)
+        li.prs_for("a/b", NOW + 60, cache, runner=good)
+        self.assertEqual(len(good.calls), 1)                                  # inside the interval: no second call
+        bad = self.runner(code=1)
+        self.assertEqual(len(li.prs_for("a/b", NOW + 3000, cache, runner=bad)), 1)   # failed refresh: last good list
+        self.assertIsNone(li.prs_for("a/b", NOW + 10 * 3600, {}, runner=bad))      # nothing known: None
+
+    def test_collect_intake_survives_a_failing_gh(self):
+        block = li.collect_intake(NOW, {}, False, [], [], [], rules=rules(), runner=self.runner(code=1))
+        self.assertIsInstance(block, dict)
+
+
+class JonathansList(unittest.TestCase):
+    def test_open_lines_that_name_a_repo_issue_are_his(self):
+        body = ("- [ ] **Decide** https://github.com/TortoiseWolfe/Claude_Commandz/issues/2 by Friday\n"
+                "- [x] done https://github.com/TortoiseWolfe/Claude_Commandz/issues/3\n"
+                "- [ ] other repo https://github.com/TortoiseWolfe/harmonic-egg/issues/4 and Claude_Commandz#5\n")
+        got = li.jonathan_list_issues(body)
+        self.assertEqual(got, {("tortoisewolfe/claude_commandz", 2), ("tortoisewolfe/harmonic-egg", 4), ("tortoisewolfe/claude_commandz", 5)})
+
+
 if __name__ == "__main__":
     unittest.main()
