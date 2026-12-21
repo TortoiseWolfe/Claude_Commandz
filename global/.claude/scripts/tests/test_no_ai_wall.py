@@ -149,6 +149,8 @@ CASES = [
     ("X32-subshell-cd-then-background-write", "Bash", H + "/.claude/no-ai-wall", dict(command="(cd /tmp; true) & echo x > a"), "W8", None),
     ("X33-cd-extra-operand-holds-protected", "Bash", H + "/repos", dict(command="cd " + H + "/.claude $X; echo x > no-ai-wall/a"), "W8", None),
     ("X34-cd-extra-operand-from-protected", "Bash", H + "/.claude/no-ai-wall", dict(command="cd " + H + "/.claude $X; echo x > a"), "W8", None),
+    ("X35-group-cd-then-background-write", "Bash", H + "/.claude/no-ai-wall", dict(command="{ cd " + H + "/.claude; } & echo x > a"), "W8", None),
+    ("X36-cd-extra-operand-start-holds-protected", "Bash", H + "/.claude", dict(command="cd " + H + "/.config $X; echo x > no-ai-wall/a"), "W8", None),
 ]
 
 
