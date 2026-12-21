@@ -295,7 +295,10 @@ class Merges(Base):
                     "echo 'gh pr merge 7 -R %s'; declare -r -n r=_; $r" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; declare '-n' r=_; $r" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; typeset -g -n r=_; $r" % STAGE,
-                    "echo 'gh pr merge 7 -R %s'; local -i -n r=_; $r" % STAGE):
+                    "echo 'gh pr merge 7 -R %s'; local -i -n r=_; $r" % STAGE,
+                    # fifth review: the option built at run time, so any declare, typeset or local counts
+                    "echo 'gh pr merge 7 -R %s'; o=-n; declare $o r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; declare $(echo -n) r=_; $r" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
