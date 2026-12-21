@@ -21,6 +21,7 @@ const path = require('path');
 const SITE_DIR = __dirname;
 const FIXTURE_DIR = process.env.A11Y_FIXTURE_DIR || path.join(__dirname, 'test-fixtures');
 const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
+const COUNT_IF_INCOMPLETE = ['aria-prohibited-attr'];
 const KNOWN_FILE = process.env.A11Y_KNOWN_FILE || path.join(__dirname, 'test-a11y-known.txt');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json' };
 
@@ -74,7 +75,9 @@ async function scanAllPanels(page) {
   const scan = async (first) => {
     const r = await new AxeBuilder({ page }).withTags(TAGS).analyze();
     if (first) { passes = r.passes.length; incomplete = r.incomplete.length; inapplicable = r.inapplicable.length; }
-    for (const v of r.violations) {
+    // axe files an aria-label on a generic element that has text inside it under "incomplete" (needs review), not under
+    // violations, though a screen reader never announces it. Count that rule as a violation (issue 556).
+    for (const v of [...r.violations, ...r.incomplete.filter((i) => COUNT_IF_INCOMPLETE.includes(i.id))]) {
       const entry = found.get(v.id) || { id: v.id, impact: v.impact, description: v.description, nodes: new Map() };
       for (const n of v.nodes) entry.nodes.set(n.target.join(' '), n);
       found.set(v.id, entry);
