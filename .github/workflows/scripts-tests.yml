@@ -265,6 +265,9 @@ jobs:
       - name: run axe-core tests (dark + light)
         working-directory: lane-board/site
         run: node test-a11y.js
+      - name: an empty page must fail the axe test (issue 552)
+        working-directory: lane-board/site
+        run: node test-a11y.js --selftest-empty-page
       - name: run contrast unit tests
         working-directory: lane-board/site
         run: |
