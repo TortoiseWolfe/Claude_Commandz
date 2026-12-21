@@ -25,6 +25,14 @@ _spec.loader.exec_module(sg)
     "$HOME/.config/$a/gmail",
     "${HOME}/.config/$a/gmail",
     os.path.expanduser("~") + "/.config/$a/gmail",
+    "~/.config//$a/gmail",  # a doubled slash, a . part and a .. part must not hide the config folder (security review of the first version)
+    "~/.config//afa/$g",
+    "~/./.config/$a/gmail",
+    "~//.config/$a",
+    "~/.config/./afa/$g",
+    "~/x/../.config/$a/gmail",
+    "~/.config/afa/../$a",
+    "$HOME/./.config/$a",
 ])
 def test_a_variable_that_can_name_the_token_folder_is_read(target):
     assert sg._cd_target_var_under_config(target) is True
@@ -34,6 +42,9 @@ def test_a_variable_that_can_name_the_token_folder_is_read(target):
     "~/.config/afa/gmail",  # no variable: the written-out pattern's own case
     "~/.config/other/$x",  # the literal part cannot start afa
     "~/.config/z$a",
+    "~/.config/afa/zz$x",  # cannot complete gmail
+    "~/.config/afa/other/$x",
+    "~/.cache/$a/gmail",
     "~/repos/$p",  # not under the config folder
     "$d",
     "$d/gmail",

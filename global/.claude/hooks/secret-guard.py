@@ -5207,11 +5207,22 @@ def _cd_target_var_under_config(target):
     if "$" not in target:
         return False
     home = os.path.expanduser("~").rstrip("/")
-    for start in ("~/.config/", "$HOME/.config/", "${HOME}/.config/", home + "/.config/"):
-        if target.startswith(start):
-            head = target[len(start):].split("$")[0]  # the literal part after the config folder, up to the first $
-            if "afa/".startswith(head) or head.startswith("afa/"):
-                return True
+    # the literal part up to the first $, with the home spellings written out (a security review of this change: a doubled slash, a . part or a .. part in front of the
+    # config folder must not hide it, so the part is normalized first and a .. part under home is read as possibly naming it)
+    literal = target.split("$")[0] if not target.startswith(("$HOME", "${HOME}")) else re.sub(r"^\$(?:HOME|\{HOME\})", home, target).split("$")[0]
+    if literal == "~" or literal.startswith("~/"):
+        literal = home + literal[1:]
+    if not literal.startswith(home + "/") and literal != home:
+        return False
+    if ".." in literal.split("/"):
+        return True
+    config = os.path.realpath(home + "/.config")
+    directory, partial = (literal, "") if literal.endswith("/") else os.path.split(literal)
+    directory = os.path.realpath(directory)
+    if directory == config:
+        return "afa".startswith(partial)  # ~/.config/$a, ~/.config/a$b: the variable can complete afa
+    if directory == os.path.join(config, "afa"):
+        return "gmail".startswith(partial)  # ~/.config/afa/$g, ~/.config/afa/g$x
     return False
 
 
