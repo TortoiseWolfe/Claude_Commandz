@@ -279,7 +279,12 @@ class Merges(Base):
                     "msg='a[$(gh pr merge 7 -R %s)]'; lane.sh --send made-up-lane 'x'; (( msg ))" % STAGE,
                     "GIT_PAGER='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; git log" % STAGE,
                     "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; declare -n r=msg; $r" % STAGE,
-                    "printf -v x '%%s' 'gh pr merge 7 -R %s'; $x" % STAGE):
+                    "printf -v x '%%s' 'gh pr merge 7 -R %s'; $x" % STAGE,
+                    # second review: strings side by side or a quoted command word spell eval and a name; $_ is the last argument of the line before
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; \"eval\" '$m'\"sg\"" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; $'eval' '$m'sg" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; $_" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; ${_}" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 

@@ -347,8 +347,11 @@ VARIABLE_EXPANSIONS = re.compile(r"\$\{!|\$\{[\w@*#]*@")
 # and these two are lower-case shell variables bash itself reads.
 MESSAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 SHELL_READS_LOWER = frozenset({"auto_resume", "histchars"})
-# A quote glued to a word (e'v'al, "$m"s'g') or a backslash outside a string can spell a command name or a variable name we cannot read; the marker is NUL.
-GLUED_QUOTE = re.compile(r"[\w.\\-]\x00|\x00[\w.\\-]|\\")
+# Each quoted string is written as \x00 then \x01 for the rest of its length. A quote glued to a word (e'v'al), two strings side by side ('$m'"sg"), a string that
+# opens a command segment ("eval" "$x") or follows a $ ($'eval'), or a backslash outside a string, can spell a command name or a variable name we cannot read.
+GLUED_QUOTE = re.compile(r"[\w.\\-]\x00|[\x01][\w.\\-]|\x01\x00|\$\x00|(?:^|[;&|(){\n])[ \t]*\x00|\\")
+# The shell's `$_` is the last argument of the previous command (echo 'gh pr merge 7'; $_ runs the echoed text), so a command that uses it reads every string.
+LAST_ARGUMENT = re.compile(r"\$\{?_(?![\w])")
 
 
 def blank_inert_text(masked):
@@ -358,7 +361,7 @@ def blank_inert_text(masked):
     if "<<" in masked:
         return masked
     plain = QUOTED.sub(lambda m: "Q" * len(m.group(0)), masked)
-    if RUNNER.search(plain) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked)):  # also with quote marks and backslashes gone: gr\ep() {...}
+    if RUNNER.search(plain) or LAST_ARGUMENT.search(plain) or REDEFINES.search(plain) or REDEFINES.search(re.sub(r"[\\'\"]", "", masked)):  # also with quote marks and backslashes gone: gr\ep() {...}
         return masked
 
     def keep_or_blank(m):
@@ -366,7 +369,7 @@ def blank_inert_text(masked):
         if text[0] == '"' and ("$(" in text or "`" in text):
             return text
         return "Q" * len(text)
-    glued = GLUED_QUOTE.search(QUOTED.sub(lambda m: "\x00" * len(m.group(0)), masked))
+    glued = GLUED_QUOTE.search(QUOTED.sub(lambda m: "\x00" + "\x01" * (len(m.group(0)) - 1), masked))
     out, last, assigns = [], 0, []
     for sep in list(SEPARATOR.finditer(plain)) + [None]:
         end = sep.start() if sep else len(plain)
