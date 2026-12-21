@@ -9780,6 +9780,12 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
         # git diff of the real .claude folder as two plain paths is an implicit --no-index
         for cmd in ("git diff -r ~/.claude /tmp/x", "git -C /tmp diff ~/.claude /tmp/x"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # security review of 39b57953: a link made after the cd by a shell text, eval, xargs, find or a quoted command word; git diff of a credential name; the unresolved name
+        for cmd in ("cd /tmp && sh -c 'ln -s ~/.claude l' && diff -r l x", "cd /tmp && bash -c 'ln -s ~/.claude l'; diff -r l x", "cd /tmp && eval 'ln -s ~/.claude l'; diff -r l x",
+                    "cd /tmp && echo ~/.claude | xargs -I{} ln -s {} l; diff -r l x", "cd /tmp && python3 -c \"import subprocess; subprocess.run(['ln','-s','/h/.claude','l'])\"; diff -r l x",
+                    "cd /tmp && python3 -c \"import os; os.system('ln -s ~/.claude l')\"; diff -r l x", "cd /tmp && find . -exec ln -s ~/.claude l \\; ; diff -r l x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        self.assertEqual(sg.sensitive_in("git diff ~/.claude/settings.json /tmp/x"), ".claude/settings.json")
         # a function, alias or trap beside the loop keeps the loop from being expanded
         for pre in ("diff() { command diff -r ~/.claude \"$@\"; }; ", "alias diff='diff -r'; ", "trap 'f=..' DEBUG; "):
             cmd = pre + "for f in a.py b.sh; do diff ~/.claude/hooks/$f /tmp/x; done"

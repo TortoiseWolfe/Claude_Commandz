@@ -403,7 +403,11 @@ def _single_cd_target(text):
     # cannot see), and a hard link or `os.link` call is a link too. The target is resolved physically (realpath) so a folder that is itself a link is followed.
     if text[:found[0].start(2)].strip() or re.search(r"os\.link|\.symlink|\blink\(", text):
         return None
-    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+)*(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`]|$)", text):
+    # Security review of 39b57953: a shell, eval, xargs, find or env anywhere can run a link-making text the words below cannot see, and a quoted file-making word (a python
+    # subprocess list, an os.system text) counts as a command word.
+    if re.search(r"(^|[\s;|&(`])(sh|bash|zsh|dash|ksh|busybox|eval|xargs|find|env)(?=[\s;|&)`]|$)", text):
+        return None
+    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+)*(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
         return None
     m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
     resolved = _resolved_word(m.group(1)) if m else None
@@ -449,7 +453,7 @@ def _compares_the_real_claude_folder_once(text):
         words = seg.replace("(", " ").replace(")", " ").replace("`", " ").split()
         for i, w in enumerate(words):
             if (os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and _is_gits_own_diff(words, i)
-                    and any(_word_is_real_claude_folder(a, True) for a in words[i + 1:] if not a.startswith("-"))):
+                    and any(_word_is_real_claude_folder(a, True) or sensitive_in(a, allow_throwaway=False) for a in words[i + 1:] if not a.startswith("-"))):
                 return True  # security review of 1b3d38df: git diff of two paths outside a repository compares them as plain files (an implicit --no-index), so a word that IS the real .claude folder still counts
             if os.path.basename(w.strip("'\"")) in _COMPARE_TOOLS and not _is_gits_own_diff(words, i):  # `git diff` is git's own, not the comparing tool
                 rest = words[i + 1:]
@@ -475,8 +479,8 @@ def _compares_the_real_claude_folder_once(text):
                 # shell will put it, not refused for being relative. Any other cd (a variable, `cd -`, a second cd, pushd, popd) cannot be placed and keeps failing closed.
                 base = _single_cd_target(text) if after_cd else None
                 # (joined and resolved physically, security review of 1b3d38df: `..` after a folder that is a link goes where the link's target goes, not where the words go)
-                if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and (_word_is_real_claude_folder(os.path.realpath(os.path.join(base, a.strip("'\""))), recursive)
-                                                                                or sensitive_in(os.path.realpath(os.path.join(base, a.strip("'\""))), allow_throwaway=False)) for a in paths):
+                if base and any(not a.startswith(("/", "~", "$", '"$', "-")) and any(_word_is_real_claude_folder(j, recursive) or sensitive_in(j, allow_throwaway=False)
+                                                                                    for j in (os.path.normpath(os.path.join(base, a.strip("'\""))), os.path.realpath(os.path.join(base, a.strip("'\""))))) for a in paths):
                     return True
                 if "`" in seg or "$(" in seg or any((_resolved_word(a.replace("\\$", "_")) is None and not (_variable_then_a_file_name(a) and not recursive)) or (after_cd and not base and not a.startswith(("/", "~", "$", '"$'))) for a in paths):  # a \$ is a literal dollar
                     return True
