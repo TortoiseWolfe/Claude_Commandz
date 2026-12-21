@@ -9785,6 +9785,10 @@ class RuleBPlainCompareWordsFalseRefusals(Base):
                     "cd /tmp && echo ~/.claude | xargs -I{} ln -s {} l; diff -r l x", "cd /tmp && python3 -c \"import subprocess; subprocess.run(['ln','-s','/h/.claude','l'])\"; diff -r l x",
                     "cd /tmp && python3 -c \"import os; os.system('ln -s ~/.claude l')\"; diff -r l x", "cd /tmp && find . -exec ln -s ~/.claude l \\; ; diff -r l x"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+        # security review of 265c7ece: a path-qualified, backslashed or option-prefixed link maker, and a hard link by name
+        for cmd in ("cd /tmp && /bin/ln -s ~/.claude l; diff -r l x", "cd /tmp && \\ln -s ~/.claude l; diff -r l x", "cd /tmp && sudo -u root ln -s ~/.claude l; diff -r l x",
+                    "cd /tmp && /usr/bin/cp -rs ~/.claude l; diff -r l x", "cd /tmp && python3 -c \"import pathlib; pathlib.Path('l').hardlink_to('/h/.claude')\"; diff -r l x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
         self.assertEqual(sg.sensitive_in("git diff ~/.claude/settings.json /tmp/x"), ".claude/settings.json")
         # a function, alias or trap beside the loop keeps the loop from being expanded
         for pre in ("diff() { command diff -r ~/.claude \"$@\"; }; ", "alias diff='diff -r'; ", "trap 'f=..' DEBUG; "):

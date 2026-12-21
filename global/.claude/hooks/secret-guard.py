@@ -401,13 +401,13 @@ def _single_cd_target(text):
     # "the install line" in a heredoc body is not mistaken for a command.
     # Security review of 1b3d38df: nothing may run before the cd (a shell or interpreter `-c` text, a function or an earlier command could have made a link the denylist below
     # cannot see), and a hard link or `os.link` call is a link too. The target is resolved physically (realpath) so a folder that is itself a link is followed.
-    if text[:found[0].start(2)].strip() or re.search(r"os\.link|\.symlink|\blink\(", text):
+    if text[:found[0].start(2)].strip() or re.search(r"os\.link|\.symlink|\blink\(|hardlink|/(?:ln|link|cp|mv|install|rsync|ditto|bindfs)(?=[\s;|&)`'\"]|$)", text):
         return None
     # Security review of 39b57953: a shell, eval, xargs, find or env anywhere can run a link-making text the words below cannot see, and a quoted file-making word (a python
     # subprocess list, an os.system text) counts as a command word.
     if re.search(r"(^|[\s;|&(`])(sh|bash|zsh|dash|ksh|busybox|eval|xargs|find|env)(?=[\s;|&)`]|$)", text):
         return None
-    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+)*(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
+    if re.search(r"CDPATH|symlink", text) or re.search(r"(^|[;|&(`\n'\"\[])[ \t]*(?:(?:sudo|command|env|exec|nohup|xargs|time|do|then|else|!|\{)[ \t]+(?:-\S+[ \t]+(?:[\w.-]+[ \t]+)?)*)*(?:\\|/?(?:[\w.-]+/)*)?(ln|link|mv|cp|install|rsync|tar|unzip|ditto|mount|bindfs)(?=[\s;|&)`'\",\]]|$)", text):
         return None
     m = re.match(r"[ \t]+([/~][^\s;|&()<>$`\\\"'*?\[\]{}]*)(?=[\s;|&)]|$)", text[found[0].end():])
     resolved = _resolved_word(m.group(1)) if m else None
