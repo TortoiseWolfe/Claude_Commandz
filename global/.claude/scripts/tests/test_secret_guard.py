@@ -9552,11 +9552,14 @@ class ThrowawayHomeSettingsFile(Base):
         for cmd in ("diff -r /tmp/x $D", "diff -r /tmp/x ${D}/y", "diff -r /tmp/x ~someone", "diff -r /tmp/x `pwd`", "cd ~ && diff -r . /tmp/x", "cd ~; diff -r /tmp/x ."):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
         # fourth review round: the same fail-closed rule holds for a compare that is not recursive, because `diff FILE DIR` reads DIR/<name of FILE>
-        for cmd in ("diff /tmp/x $D", "diff /tmp/x `pwd`", "diff /tmp/x $(pwd)", "cd /tmp && diff /tmp/x y", "cd; diff /tmp/x .", "cd\ndiff /tmp/x .", "(cd ~) ; diff /tmp/x y",
+        for cmd in ("diff /tmp/x $D", "diff /tmp/x `pwd`", "diff /tmp/x $(pwd)", "cd; diff /tmp/x .","cd\ndiff /tmp/x .", "(cd ~) ; diff /tmp/x y",
                     "pushd ~ >/dev/null; diff /tmp/x .", "popd; diff /tmp/x y", "cd ~ && diff /tmp/x .claude",
                     "diff --from-file=~/.claude /tmp/x", "diff --to-file=$HOME/.claude /tmp/x", "diff --from-file=$D /tmp/x"):
             self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
         self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x /tmp/y"))  # absolute words after a cd are placed as they are
+        # 20 Dec 2026 (guard-328): this one was refused before (`y` is relative after a cd). One cd to a plain folder places it: /tmp/y is no claude folder, so it passes. A cd that cannot be
+        # placed (a variable, `cd`, `cd ~` with a second cd, pushd, popd) still refuses, in the list above.
+        self.assertIsNone(sg.sensitive_in("cd /tmp && diff /tmp/x y"))
         self.assertIsNone(sg.sensitive_in("diff --from-file=/tmp/x /tmp/y"))
         # a variable folder followed by a plain last name names a file, not a folder (a real loop compares $S/f-main.txt with $S/f-br.txt); a bare variable, a trailing slash, .. and .claude do not
         self.assertIsNone(sg.sensitive_in("diff $S/f-main.txt $S/f-br.txt"))
@@ -9690,6 +9693,68 @@ class ThrowawayHomeSettingsFile(Base):
                 self.assertEqual(sg.sensitive_in("cat " + path), ".claude/settings.json", sub)
                 self.assertEqual(sg.sensitive_in("cat ~/.claude/state/lanes/%s/.claude/settings.json" % sub), ".claude/settings.json", sub)
                 self.assertFalse(sg._throwaway_settings(path), sub)
+
+
+class RuleBPlainCompareWordsFalseRefusals(Base):
+    """20 Dec 2026 (lane guard-328): three Bash commands were refused with the settings-file label though none names a settings file or prints a credential. Each held a
+    compare word (`diff`) where the compare check could not place a word: `git -C DIR diff` (git's own diff, with an option between), a relative word after a `cd` to a plain
+    folder, and a `$f` bound by a `for f in a b` loop. The fixes place the word instead of refusing it; every real read of the folder keeps its refusal."""
+
+    def _home(self):
+        return os.path.expanduser("~")
+
+    def test_git_options_between_git_and_diff_are_still_gits_own_diff(self):
+        for cmd in ("git -C ~/repos diff --stat hub/lane-rules/apply.md", "cd ~/repos && git -C ~/repos diff --stat hub/lane-rules/apply.md",
+                    "git -c core.pager=cat diff --stat a.md", "git --no-pager diff a.md b.md", "git --git-dir=/tmp/x/.git --work-tree=/tmp/x diff"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+            self.allowed(cmd)
+
+    def test_git_diff_that_reads_the_real_claude_folder_is_still_refused(self):
+        # --no-index makes git compare two plain folders and print their files: it was never git's own diff in the sense this exemption means (found beside the fix; it passed before)
+        for cmd in ("git diff --no-index ~/.claude /tmp/x", "git -C ~/repos diff --no-index -- ~/.claude /tmp/x", "git diff --no-i ~/.claude /tmp/x", "git -C ~/repos diff --no-index -r ~/.claude /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_relative_word_after_one_cd_to_a_plain_folder_is_placed_not_refused(self):
+        for cmd in ("cd ~/.claude/state && diff notes-a.md notes-b.md", "cd ~/repos && diff hub/a.md hub/b.md", "cd /tmp/x && diff -r a b",
+                    "cd ~/.claude/state && python3 - note.md <<'EOF'\nprint('the diff of the guard stays a plain compare; the diff of lanes/x.txt is empty')\nEOF"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+
+    def test_a_relative_word_that_walks_back_into_the_real_claude_folder_is_still_refused(self):
+        for cmd in ("cd ~/.claude/state && diff -r .. /tmp/x", "cd ~/.claude/state && diff -r ../ /tmp/x", "cd ~/.claude && diff -r . /tmp/x", "cd ~/.claude && diff . /tmp/x",
+                    "cd ~/.claude/state && diff ../settings.json /tmp/x", "cd ~/.claude && diff settings.json /tmp/x", "cd ~/.claude/state && diff -r ../../.claude /tmp/x",
+                    "cd ~ && diff -r .claude /tmp/x", "cd ~ && diff -r . /tmp/x"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_cd_that_cannot_be_placed_keeps_failing_closed(self):
+        for cmd in ("cd $D && diff a b", "cd - && diff a b", "cd ~/repos && cd x && diff a b", "pushd ~/repos && diff a b", "cd && diff a b", "cd ~/repos/* && diff a b",
+                    "cd \"$X\" && diff a b", "cd ~/repos && popd && diff a b"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_for_loop_variable_bound_to_plain_names_is_placed(self):
+        for cmd in ("for f in a.py b.sh; do diff ~/.claude/hooks/$f /tmp/old-$f | head -30; done",
+                    "cd ~/repos/x && for f in a.py b.sh; do echo \"== $f\"; diff ~/.claude/hooks/${f} /tmp/old-$f; done",
+                    "for f in a.py b.sh\ndo\n diff ~/.claude/hooks/$f /tmp/old-$f\ndone"):
+            self.assertIsNone(sg.sensitive_in(cmd), cmd)
+
+    def test_a_for_loop_variable_that_could_hold_anything_keeps_failing_closed(self):
+        for cmd in ("for f in $(ls); do diff ~/.claude/hooks/$f /tmp/x; done", "for f in *.py; do diff ~/.claude/hooks/$f /tmp/x; done", "for f in ../settings.json; do diff ~/.claude/hooks/$f /tmp/x; done",
+                    "for f in a.py b.sh; do f=../settings.json; diff ~/.claude/hooks/$f /tmp/x; done", "for f in a.py b.sh; do read f; diff ~/.claude/hooks/$f /tmp/x; done",
+                    "for f in a.py ..; do diff ~/.claude/hooks/$f /tmp/x; done", "for f in a.py b.sh; do diff ~/.claude/hooks/$g /tmp/x; done",
+                    "for f in .. a.py; do diff -r ~/.claude/hooks/$f /tmp/x; done", "for f in a.py b.sh; do diff -r ~/.claude/$f /tmp/x; done; diff ~/.claude /tmp/y"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_a_loop_that_walks_the_claude_folder_itself_is_still_refused(self):
+        for cmd in ("for f in a b; do diff -r ~/.claude /tmp/$f; done", "for d in x y; do diff ~/.claude /tmp/$d; done",
+                    "for f in settings.local.json a; do diff ~/.claude/$f /tmp/x; done", "for f in a b; do diff -r ~/.claude/$f/.. /tmp/x; done"):
+            self.assertEqual(sg.sensitive_in(cmd), ".claude/settings.json", cmd)
+
+    def test_reads_of_the_settings_file_next_to_the_new_allowances_stay_refused(self):
+        s = "~/.claude/settings.json"
+        for cmd in ("cat " + s, "head -5 " + s, "sed -n 1,5p " + s, "less " + s, "cmp -l %s /tmp/x" % s, "diff %s /tmp/x" % s, "cd ~/repos && diff a b; cat " + s,
+                    "git -C ~/repos diff --stat a.md; cat " + s, "for f in a b; do diff ~/.claude/hooks/$f /tmp/x; done; cat " + s,
+                    "cd ~/repos && python3 - <<'EOF'\nprint(open('%s').read())\nEOF" % s,
+                    "cd ~/.claude/state && python3 - <<'EOF'\nimport os; print(open(os.path.expanduser('%s')).read())\nEOF" % s):
+            self.blocked(cmd)
 
 
 if __name__ == "__main__":
