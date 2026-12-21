@@ -26,7 +26,12 @@ folder, never through a symlink, never a dotfile folder such as .git or a .env f
 json, csv) with the first bytes checked (a text file goes through secret_scrubber, and is not copied at all if the scrubber is missing).
 The copied report.md goes through secret_scrubber first and is not copied at all if the scrubber is missing. Set LANE_BOARD_HOME to run
 against a made-up home.
+Nothing is copied (issue 550) when the source, or what it resolves to, is on the no-AI list (read with the wall's own reader); when the lane
+that names it, or the lane folder or repository it lives in, is a co-op or client one (blocked_lanes.is_client, and anything under
+~/repos/CD); or when the list or a lane's kind cannot be read. Copies made earlier are neither updated nor removed for such a lane.
+A listed lane file is not read for the cards either.
 """
+import importlib.util
 import json
 import os
 import re
@@ -252,6 +257,97 @@ def load_drafts(wanted, now, runner=None):
     return fresh
 
 
+# ---- what may never be copied (issue 550) ----
+
+_WALL = {}
+
+
+def wall_module():
+    """The no-AI wall's own reader, from the places lane.sh looks in the same order (the root install first); None when there is none."""
+    if "module" not in _WALL:
+        _WALL["module"] = None
+        for folder in (Path("/usr/local/lib/afa-wall"), Path.home() / ".claude" / "no-ai-wall", HERE.parent / "no-ai-wall"):
+            path = folder / "no_ai_wall.py"
+            if not path.is_file():
+                continue
+            try:
+                spec = importlib.util.spec_from_file_location("no_ai_wall", path)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _WALL["module"] = mod
+            except Exception:  # noqa: BLE001 - no reader, no copy
+                pass
+            break
+    return _WALL["module"]
+
+
+def client_marker():
+    """blocked_lanes.is_client, the fleet's one mark for a co-op or client lane; None when it cannot be loaded."""
+    try:
+        sys.path.insert(0, str(HERE))
+        import blocked_lanes
+        return blocked_lanes.is_client
+    except Exception:  # noqa: BLE001 - no marker, no copy
+        return None
+    finally:
+        if sys.path and sys.path[0] == str(HERE):
+            sys.path.pop(0)
+
+
+class Gate:
+    """Says whether a file may be copied for the board. Every doubt is a no."""
+
+    def __init__(self, root):
+        self.base = Path(os.path.realpath(root))
+        wall = wall_module()
+        try:
+            self.paths = wall.load_paths() if wall else None
+        except Exception:  # noqa: BLE001
+            self.paths = None
+        self.marker = client_marker()
+        self.folders = {}   # lane folder -> (lane name, repo), from every row of the lane index
+        for line in read(Path(root) / ".claude" / "state" / "lanes" / "index.tsv", 4 * 1024 * 1024).splitlines():
+            p = line.split("\t")
+            folder = lane_folder(p) if len(p) > 6 and p[1] else ""
+            if folder:
+                self.folders[os.path.realpath(folder)] = (p[1], p[2])
+
+    def listed(self, path):
+        """True when path is on the no-AI list, or the list is there but cannot be read."""
+        wall = wall_module()
+        if self.paths is None:
+            return True
+        return self.paths.status == "bad" or bool(wall and self.paths.match(str(path)))
+
+    def _repo_is_client(self, repo):
+        """Any folder of this path below ~/repos is a co-op or client checkout or worktree."""
+        repos = self.base / "repos"
+        path = Path(os.path.realpath(repo))
+        if repos not in path.parents:
+            return self.marker("", path.name.split("--")[0])
+        parts = path.relative_to(repos).parts
+        return parts[0] == "CD" or any((part == "CD" or self.marker("", part.split("--")[0])) for part in parts)
+
+    def lane_may_copy(self, name, repo):
+        """True only for a lane known to be neither co-op nor client."""
+        if self.marker is None or not name or repo in ("", "-", None):
+            return False
+        return not (self.marker(name, os.path.basename(repo.rstrip("/")).split("--")[0]) or self._repo_is_client(repo))
+
+    def may_copy(self, path, name, repo):
+        """path as lane NAME (in REPO) asks for it; path may be a symlink, the list is asked about both ends."""
+        if self.paths is None or self.paths.status != "ok" or self.listed(path) or not self.lane_may_copy(name, repo):
+            return False
+        real = Path(os.path.realpath(path))
+        lanes = self.base / ".claude" / "state" / "lanes"
+        if lanes in real.parents:   # another lane's folder: that lane's kind counts too
+            owner = self.folders.get(str(lanes / real.relative_to(lanes).parts[0]))
+            return bool(owner) and self.lane_may_copy(*owner)
+        if self.base / "repos" in real.parents:
+            return not self._repo_is_client(real.parent)
+        return True
+
+
 # ---- the copies served read-only ----
 
 def scrubber():
@@ -296,8 +392,8 @@ def allowed_roots(folder, root=None, repo=""):
     return [r.resolve() for r in roots if r]
 
 
-def copy_file(src, dest_dir, roots, scrub=None, taken=None):
-    """Copy one file a report names so the board can serve it. Never follows a symlink (the path, and every folder on it, must be
+def copy_file(src, dest_dir, roots, scrub=None, taken=None, allow=None):
+    """Copy one file a report names so the board can serve it. Nothing is copied unless allow(path) says yes (see Gate). Never follows a symlink (the path, and every folder on it, must be
     what it says), only takes a regular file whose extension is on the list and whose first bytes agree (pictures and PDFs by their
     signature, text by having no NUL byte and going through the secret scrubber), and names the copy from its own name.
     Returns the name of the copy, or ''."""
@@ -305,6 +401,8 @@ def copy_file(src, dest_dir, roots, scrub=None, taken=None):
         if src.startswith("~/"):
             src = str(home() / src[2:])
         path = Path(os.path.abspath(src))
+        if allow is None or not allow(path):
+            return ""
         ext = path.suffix.lower()
         if (ext not in IMAGE_MAGIC and ext not in TEXT_EXTS) or os.path.realpath(path) != str(path):
             return ""
@@ -438,11 +536,13 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
     rows = index_rows(root)
     lanes = [l for l in model.get("lanes", []) if l.get("name") and wanted_lane(l, now)]
     scrub = scrubber()
+    gate = Gate(root)
     # a report's text, read once: its drafts are looked up with the rest, its files and links come from all of it
     reports = {}
     for lane in lanes:
         folder = lane_folder(rows.get(lane["name"], []))
-        text = read(Path(folder) / "report.md", REPORT_MAX) if folder else ""
+        report = Path(folder) / "report.md" if folder else None
+        text = read(report, REPORT_MAX) if report and not gate.listed(report) else ""
         reports[lane["name"]] = scrub(text, 2)[0] if (text and scrub) else ""
     drafts = load_drafts(draft_ids([l.get("report_line1") for l in lanes] + [nextinfo.get(l["name"], {}).get("next") for l in lanes]
                                    + list(reports.values())), now, mail)
@@ -453,7 +553,7 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
         name = lane["name"]
         row = rows.get(name, [])
         folder = lane_folder(row)
-        prompt_text = read(Path(folder) / "prompt.md") if folder else ""
+        prompt_text = read(Path(folder) / "prompt.md") if folder and not gate.listed(Path(folder) / "prompt.md") else ""
         title = purpose(prompt_text)
         repo = owner_repo(row[2] if len(row) > 2 else "", git)
         served, pics, taken = {}, [], {}
@@ -461,7 +561,18 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
         masked = reports.get(name, "")
         info = nextinfo.get(name) or {}
         texts = [lane.get("report_line1") or "", info.get("next") or "", masked]
-        if masked:
+        lane_repo = row[2] if len(row) > 2 else ""
+        refused = []
+
+        def allow(path, name=name, lane_repo=lane_repo):
+            ok = gate.may_copy(path, name, lane_repo)
+            if not ok:
+                refused.append(path)
+            return ok
+
+        if folder and not allow(Path(folder) / "report.md"):
+            keep.add(name)   # copy nothing, and leave what an earlier run copied as it is: removing it is a person's call
+        elif masked:
             dest = files_root / name
             dest.mkdir(parents=True, exist_ok=True)
             tmp = dest / ".report.md.tmp"
@@ -476,21 +587,21 @@ def build(model, web, root=None, nextinfo=None, now=None, git=None, mail=None):
                 for m in TOKEN.finditer(text):
                     src = m.group("path")
                     if src and src not in served and len(served) < SERVED_MAX:
-                        got = copy_file(src, dest, roots, scrub, taken)
+                        got = copy_file(src, dest, roots, scrub, taken, allow)
                         if got:
                             served[src] = "data/files/%s/%s" % (name, got)
                             pics.append({"name": got, "url": served[src]})
             # a copy of a file the report no longer names is removed
             wanted_names = {"report.md"} | {p["name"] for p in pics}
             for child in dest.iterdir():
-                if child.is_file() and child.name not in wanted_names:
+                if child.is_file() and child.name not in wanted_names and not refused:
                     try:
                         child.unlink()
                     except OSError:
                         pass
         entry = {
             "for": title or "does not say",
-            "now": doing(read(Path(folder) / "status.md")) if folder else "",
+            "now": doing(read(Path(folder) / "status.md")) if folder and not gate.listed(Path(folder) / "status.md") else "",
             "started": started_at(folder, row[0] if row else ""),
             "hands": hands(prompt_text) or "does not say",
             "repo_full": repo,
