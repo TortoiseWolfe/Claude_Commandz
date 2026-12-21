@@ -494,6 +494,16 @@ class LaneOwnsIssue(unittest.TestCase):
         refs, _ = self.ready([self.lane("he-auth-225", group="idle"), self.lane("he-playback-232", group="waiting")])
         self.assertEqual(refs, ["#225", "#232", "#238"])
 
+    def test_a_blocked_stopped_or_windowless_lane_never_owns_an_issue(self):
+        # Jonathan, 21 Dec 2026: "a stopped lane never counts as working on a card". The group alone is not enough: each lane here says "working".
+        for extra in ({"window": False}, {"report_line1": "BLOCKED | waits on a person"}, {"state": "stopped"}, {"state": "no window"},
+                      {"state": "done"}, {"state": "exit1"}):
+            refs, _ = self.ready([dict(self.lane("he-auth-225"), **extra)])
+            self.assertEqual(refs, ["#225", "#232", "#238"], extra)
+        for extra in ({"window": True, "state": "idle", "report_line1": "WORKING | on it"}, {"window": None, "state": "working"}):
+            refs, _ = self.ready([dict(self.lane("he-auth-225"), **extra)])
+            self.assertEqual(refs, ["#232", "#238"], extra)
+
     def test_start_wake_does_not_name_an_owned_issue(self):
         _, out = self.ready([self.lane("he-auth-225"), self.lane("he-playback-232")])
         with TemporaryDirectory() as folder:
