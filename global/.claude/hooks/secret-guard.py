@@ -5857,7 +5857,7 @@ def _blank_data_args(cmd, arith=False):
                 i += 1
             elif ch in ";&|\n":
                 end_word()
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == "(":
@@ -5865,7 +5865,7 @@ def _blank_data_args(cmd, arith=False):
                 end_word()
                 depth += 1
                 groups.append(plain_group)
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == ")":
@@ -5877,7 +5877,7 @@ def _blank_data_args(cmd, arith=False):
                     return None
                 depth -= 1
                 groups.pop()
-                first, cmd_word, lane_state = True, None, 0
+                first, cmd_word, lane_state, py_state = True, None, 0, None  # (issue 50: a python command that ends in -c has no program; the next statement's own word is not it)
                 out.append(ch)
                 i += 1
             elif ch == "#" and not in_word:
