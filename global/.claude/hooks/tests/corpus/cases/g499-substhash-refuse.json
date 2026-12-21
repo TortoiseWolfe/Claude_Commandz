@@ -1,0 +1,13 @@
+{
+  "id": "g499-substhash-refuse",
+  "source": "guard-328, issue 499, hub blind review of PR 502, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "cat > $(true)# \"${X/note.txt\" <<'EOF'\n}\"\ncat __HOME__/.claude/settings.json\necho \"\nEOF"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A hash right after the closer of a substitution is still inside the same word for bash, so it is a letter and the open brace after it is real: it reads across the lines, the quoted heredoc is never opened and the cat on line 3 runs. The comment rule must not stop the walk at a hash that follows a closing parenthesis.",
+  "issue": 499
+}

@@ -165,9 +165,11 @@ class Hardening(Base):
                 self.assertFalse(fx.records_file(self.root).exists())
 
     def test_pasted_text_is_not_typed_text(self):
-        self.transcript(fx.line("typed", "<pasted_content id=\"a1\">" + fx.APPROVED + "</pasted_content>"))
+        # a paste with no date, time and source is still refused, even in the hub folder on NX-01
+        fx.write_transcript(self.root, [fx.line("paste", fx.paste_body(stated=""))], project=fx.HUB)
         rec, why = approved_text.add(fx.APPROVED, fx.DEST, fx.SESSION)
         self.assertIsNone(rec)
+        self.assertIn("no paste", why)
 
     def test_a_session_id_found_in_two_folders_is_not_trusted(self):
         fx.write_transcript(self.root, [fx.line()], project="-proj-a")
@@ -210,6 +212,204 @@ class Hardening(Base):
         self.assertEqual([r["used"] is not None for r in recs if r["id"] == rec_id], [True])
         self.assertEqual(sorted(p.name for p in fx.records_file(self.root).parent.iterdir()),
                          ["approved-texts.jsonl", "approved-texts.jsonl.lock"])
+
+
+class Paste(Base):
+    """A paste in his hub session on NX-01 counts when it quotes the text and carries a date, time and source."""
+
+    def hub(self, body=None, **kw):
+        return fx.write_transcript(self.root, [fx.line("paste", body if body is not None else fx.paste_body(**kw))], project=fx.HUB)
+
+    def add(self, text=fx.APPROVED):
+        return approved_text.add(text, fx.DEST, fx.SESSION)
+
+    def approve_paste(self, **kw):
+        self.hub(**kw)
+        rec, why = self.add()
+        self.assertEqual(why, "")
+        return rec
+
+    def test_a_paste_in_the_hub_on_nx01_is_recorded_and_verifies_once(self):
+        rec = self.approve_paste()
+        self.assertEqual((rec["kind"], rec["stated"]), ("paste", fx.STATED))
+        self.assertEqual(rec["sha256"], approved_text.sha_of(fx.APPROVED))
+        self.assertEqual(approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1], "")
+        self.assertEqual(approved_text.mark_used(rec["id"], "5"), "")
+        self.assertIn("already used", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_the_banner_names_the_paste(self):
+        rec = self.approve_paste()
+        self.assertEqual(approved_text.banner(rec),
+                         f"APPROVED TEXT {rec['id']}: Jonathan's words, {fx.STATED} (pasted into the hub, NX-01)")
+
+    def test_a_typed_record_has_no_kind_and_keeps_its_banner(self):
+        self.transcript(fx.line())
+        rec = self.approve()
+        self.assertNotIn("kind", rec)
+        self.assertNotIn("pasted", approved_text.banner(rec))
+
+    def test_curly_quotes_and_other_forms_of_date_time_source_count(self):
+        for quotes, stated in (("\u201c\u201d", fx.STATED), ('""', "19 Dec, 8:24 PM, via Duet"), ('""', "3 Jan 2027, 12:05pm, in the hub window"),
+                               ('""', "9 Sept, 11:59 AM, via the plan dialog")):
+            with self.subTest(quotes=quotes, stated=stated):
+                self.hub(quotes=quotes, stated=stated)
+                rec, why = self.add()
+                self.assertEqual(why, "")
+                self.assertEqual(rec["stated"].replace(",", ""), stated.replace(",", "").replace("  ", " "))
+
+    def test_the_stamp_may_sit_apart_from_the_quote(self):
+        self.hub(body='(20 Dec, 8:31 AM, via Duet) Hub: post this.\n<pasted_content id="p1">"%s"</pasted_content>' % fx.APPROVED)
+        self.assertEqual(self.add()[1], "")
+
+    def test_a_paste_is_refused_without_date_time_source_or_quotes(self):
+        for name, kw in (("no stamp", dict(stated="")), ("no date", dict(stated="8:31 AM, via Duet")),
+                         ("no time", dict(stated="20 Dec, via Duet")), ("no source", dict(stated="20 Dec, 8:31 AM")),
+                         ("24-hour time", dict(stated="20 Dec, 20:31, via Duet")), ("no quotes", dict(quotes=""))):
+            with self.subTest(name):
+                self.hub(**kw)
+                rec, why = self.add()
+                self.assertIsNone(rec)
+                self.assertFalse(fx.records_file(self.root).exists())
+
+    def test_a_quote_that_stops_short_of_the_whole_text_is_refused(self):
+        self.hub(body=fx.paste_body(text=fx.APPROVED[:30]) + " " + fx.APPROVED[30:])
+        self.assertIsNone(self.add()[0])
+
+    def test_a_paste_outside_the_hub_folder_never_counts(self):
+        for project in ("-proj", "-home-x--claude-state-lanes-2026-12-01-job", "-home-x-repos--worktrees-repo--topic"):
+            with self.subTest(project=project):
+                fx.write_transcript(self.root, [fx.line("paste", fx.paste_body())], project=project)
+                self.assertIsNone(self.add()[0])
+                shutil_rm(Path(self.root) / "projects" / project)
+
+    def test_another_machine_is_refused_at_add_and_at_verify(self):
+        machine = Path(self.root) / "machine"
+        machine.write_text("NCC-74656\n")
+        self.hub()
+        self.assertIsNone(self.add()[0])
+        machine.write_text("NX-01\n")
+        rec = self.add()[0]
+        machine.write_text("NCC-74656\n")
+        self.assertIn("NX-01", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+        machine.unlink()   # no machine file at all
+        self.assertIn("NX-01", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+        machine.write_text("  NX-01 \n")
+        self.assertEqual(approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1], "")
+
+    def test_every_other_marker_still_refuses_a_paste(self):
+        for marker in ("<system-reminder>x</system-reminder>", "<command-name>/x</command-name>", "<local-command-stdout>", "<task-notification>",
+                       "User has answered your questions"):
+            with self.subTest(marker=marker):
+                self.hub(body=fx.paste_body() + "\n" + marker)
+                self.assertIsNone(self.add()[0])
+
+    def test_a_paste_that_is_meta_a_sidechain_a_tool_result_or_not_human_is_refused(self):
+        for kind in ("meta", "sidechain", "noorigin", "tool_result_human", "tool_blocks", "card_human"):
+            with self.subTest(kind=kind):
+                fx.write_transcript(self.root, [fx.line(kind, fx.paste_body())], project=fx.HUB)
+                self.assertIsNone(self.add()[0])
+
+    def test_a_paste_edited_after_add_fails(self):
+        rec = self.approve_paste()
+        self.hub(body=fx.paste_body() + " edited later")
+        self.assertIn("differs", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_a_paste_whose_stamp_changed_after_add_fails(self):
+        rec = self.approve_paste()
+        self.hub(stated="21 Dec, 9:00 AM, via Duet")
+        self.assertIn("differs", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_the_stamp_stops_before_a_colon_and_quote_marks(self):
+        self.assertEqual(approved_text.stated_in('(20 Dec, 8:39 AM, via Duet: "words here")'), "20 Dec, 8:39 AM, via Duet")
+        self.assertEqual(approved_text.stated_in('20 Dec, 8:39 AM, via Duet "words"'), "20 Dec, 8:39 AM, via Duet")
+
+    def test_a_typed_message_holding_the_text_is_not_replaced_by_a_later_paste(self):
+        fx.write_transcript(self.root, [fx.line("typed", uuid="u-typed"), fx.line("paste", fx.paste_body(), uuid="u-paste")], project=fx.HUB)
+        rec = self.add()[0]
+        self.assertEqual(rec["message_uuid"], "u-typed")
+        self.assertNotIn("kind", rec)
+
+    def test_mixed_straight_and_curly_quote_marks_count(self):
+        self.hub(quotes="\"\u201d")
+        self.assertEqual(self.add()[1], "")
+
+    def test_a_paste_whose_transcript_moved_out_of_the_hub_folder_fails(self):
+        rec = self.approve_paste()
+        import shutil
+        shutil.move(str(Path(self.root) / "projects" / fx.HUB), str(Path(self.root) / "projects" / "-elsewhere"))
+        self.assertIn("no paste", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_a_paste_session_found_in_two_folders_is_not_trusted(self):
+        self.hub()
+        fx.write_transcript(self.root, [fx.line("paste", fx.paste_body())], project="-proj-b")
+        self.assertIsNone(self.add()[0])
+
+    def test_a_paste_removed_after_add_fails(self):
+        rec = self.approve_paste()
+        self.hub(body="Hub: nothing pasted here.")   # the same message, now plain text: no longer a paste
+        self.assertIn("kind", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+        fx.write_transcript(self.root, [fx.line("paste", fx.paste_body(), uuid="u-other")], project=fx.HUB)
+        self.assertIn("no paste", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_a_paste_record_cannot_be_backed_by_a_typed_message_or_the_reverse(self):
+        rec = self.approve_paste()
+        self.transcript_typed_in_hub()
+        self.assertIn("kind", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+        fx.records_file(self.root).unlink()
+        rec = self.add()[0]
+        self.assertNotIn("kind", rec)
+        self.hub()
+        self.assertIn("kind", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def transcript_typed_in_hub(self):
+        return fx.write_transcript(self.root, [fx.line("typed")], project=fx.HUB)
+
+    def test_a_typed_record_is_unchanged_in_the_hub_folder_on_another_machine(self):
+        (Path(self.root) / "machine").write_text("NCC-74656\n")
+        self.transcript_typed_in_hub()
+        rec = approved_text.add(fx.APPROVED, fx.DEST, fx.SESSION)[0]
+        self.assertEqual(approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1], "")
+
+    def test_one_changed_character_another_destination_and_a_used_record_fail(self):
+        rec = self.approve_paste()
+        self.assertIn("hash", approved_text.check(rec["id"], fx.APPROVED.replace("Tuesday", "Tuesdai"), fx.DEST)[1])
+        self.assertIn("destination", approved_text.check(rec["id"], fx.APPROVED, "talk:other999")[1])
+        approved_text.mark_used(rec["id"], "1")
+        self.assertIn("already used", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_a_record_naming_an_unknown_kind_fails(self):
+        rec = self.approve_paste()
+        fx.edit_record(self.root, kind="relay")
+        self.assertIn("kind", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_a_paste_record_with_no_stated_fails(self):
+        rec = self.approve_paste()
+        fx.edit_record(self.root, stated=None)
+        self.assertIn("differ", approved_text.check(rec["id"], fx.APPROVED, fx.DEST)[1])
+
+    def test_the_default_hub_folder_comes_from_the_home_folder(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("APPROVED_TEXT_HUB_FOLDER")
+            with mock.patch.object(Path, "home", return_value=Path("/home/Some.One")):
+                self.assertEqual(approved_text.hub_folder_name(), "-home-Some-One-repos")
+
+    def test_the_command_line_prints_what_add_recorded_for_a_paste(self):
+        self.hub()
+        text_file = Path(self.root) / "t.txt"
+        text_file.write_text(fx.APPROVED + "\n")
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = approved_text.main(["add", "--text-file", str(text_file), "--dest", fx.DEST, "--session", fx.SESSION])
+        self.assertEqual(code, 0)
+        self.assertRegex(out.getvalue(), r"^RECORDED [0-9a-f]{8} for talk:room1abc; quote said 19 Dec 2026, 8:06 PM Eastern; "
+                                         r"Claude Code transcript, session \S+; pasted into the hub on NX-01, stated 20 Dec, 8:31 AM, via Duet\n$")
+
+
+def shutil_rm(path):
+    import shutil
+    shutil.rmtree(path)
 
 
 class Dates(unittest.TestCase):

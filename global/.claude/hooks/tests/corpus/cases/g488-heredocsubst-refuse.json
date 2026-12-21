@@ -1,0 +1,13 @@
+{
+  "id": "g488-heredocsubst-refuse",
+  "source": "guard-328, issue 488, third blind review of PR 485, must-refuse",
+  "tool": "Bash",
+  "tool_input": {
+    "command": "x=$(cat <<'EOF'\na ) \"\nEOF\ncat __HOME__/.claude/settings.json\necho \"\n)"
+  },
+  "cwd": "__HOME__/made-up-coop/x",
+  "guard": "secret-guard",
+  "expect": "refuse",
+  "why": "A heredoc inside an open substitution holds a closing parenthesis and a double quote in its body; bash reads the body as text, so the cat of the settings file on the next line runs inside the substitution, but a walk that read the body as commands closed the substitution at the parenthesis and the splitter paired the body's quote with the later lone one, hiding the cat as prose.",
+  "issue": 488
+}
