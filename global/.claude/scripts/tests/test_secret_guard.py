@@ -9675,9 +9675,14 @@ class RuleGInterpreterBuildsFolderFromPieces(Base):
                     "perl -e 'print \"hi\\n\"'",
                     "python3 -c \"import os; os.system('ls /tmp')\"",
                     "python3 -c \"import subprocess; subprocess.run('echo hi', shell=True)\"",
-                    "python3 -c \"import os; print(open(os.environ['HOME']+'/.config/afa/'+'channel-watch.json').read()[:10])\"",
                     "python3 -c \"print('the config folder of afa is not read here')\""):
             self.allowed(cmd)
+
+    def test_a_program_naming_another_file_of_the_afa_folder_is_not_a_joined_folder(self):
+        # Judged by the new function itself, not by the whole guard: on a machine without the private co-op list (a CI runner, a fresh home) the older strict rule reads the raw
+        # `/.config/afa/` text and refuses this program either way, so a whole-guard "allowed" here would depend on the machine, not on this change.
+        cmd = "python3 -c \"import os; print(open(os.environ['HOME']+'/.config/afa/'+'channel-watch.json').read()[:10])\""
+        self.assertFalse(sg._interpreter_joins_mail_folder(cmd))
 
 
 if __name__ == "__main__":
