@@ -228,6 +228,22 @@ CASES = [
     ("S75-git-log-oneline", "Bash", H + "/repos", dict(command="git log --oneline -5"), None, None),
     ("S76-curl-output-elsewhere", "Bash", H + "/repos", dict(command="curl -sS -o out.html https://example.com"), None, None),
     ("S77-tar-list-from-wall-name", "Bash", H + "/repos", dict(command="tar -tf in.tar"), None, None),
+    # issue 52, third round, review of PR 584: a recorded write may never run, positionals move with set and shift, bundled xargs flags, short long-options, old-style tar
+    ("S78-written-script-in-clause-disk-e", "Bash", H + "/repos", dict(command="printf 'e\\n' > s.sed; if false; then echo p > s.sed; fi; sed -f s.sed in.txt"), "W8", None),
+    ("S79-written-script-only-in-clause", "Bash", H + "/repos", dict(command="if false; then echo 'w ~/.claude/no-ai-wall/x' > s.sed; fi; sed -f s.sed in.txt"), "W8", None),
+    ("S80-set-without-dashes", "Bash", H + "/repos", dict(command="set 'w ~/.claude/no-ai-wall/x'; sed -n \"$1\" x.txt"), "W8", None),
+    ("S81-shift-moves-the-script", "Bash", H + "/repos", dict(command="set -- p 'w ~/.claude/no-ai-wall/x'; shift; sed -n \"$1\" x.txt"), "W8", None),
+    ("S82-shift-in-function", "Bash", H + "/repos", dict(command="f() { shift; sed -n \"$1\" x.txt; }; f p e"), "W8", None),
+    ("S83-shift-leaves-harmless", "Bash", H + "/repos", dict(command="set -- 'w ~/.claude/no-ai-wall/x' p; shift; sed -n \"$1\" x.txt"), None, None),
+    ("S84-eval-calls-function", "Bash", H + "/repos", dict(command="f() { sed -n \"$1\" x.txt; }; eval \"f e\""), "W8", None),
+    ("S85-xargs-bundled-I", "Bash", H + "/repos", dict(command="echo e | xargs -tI{} sed {} in.txt"), "W8", None),
+    ("S86-xargs-bundled-n-then-I", "Bash", H + "/repos", dict(command="echo e | xargs -rI X sed X in.txt"), "W8", None),
+    ("S87-xargs-bundled-value-letter", "Bash", H + "/repos", dict(command="ls | xargs -rn1 sed -n p"), None, None),
+    ("S88-sort-short-long-option", "Bash", H + "/repos", dict(command="sort --out=~/.claude/no-ai-wall/x in.txt"), "W8", None),
+    ("S89-git-short-long-option", "Bash", H + "/repos", dict(command="git log --out=~/.claude/no-ai-wall/x"), "W8", None),
+    ("S90-tar-old-style-verbose", "Bash", H + "/repos", dict(command="tar cvf ~/.claude/no-ai-wall/x.tar a"), "W8", None),
+    ("S91-tar-old-style-f-first", "Bash", H + "/repos", dict(command="tar cfv ~/.claude/no-ai-wall/x.tar a"), "W8", None),
+    ("S92-tar-old-style-extract", "Bash", H + "/repos", dict(command="tar xvf in.tar"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 

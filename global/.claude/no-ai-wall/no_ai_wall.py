@@ -654,8 +654,8 @@ def output_options(prog, args):
     if prog == "uniq":
         return ops[1:]
     if prog == "tar":
-        if ops and args[0] == ops[0] and re.fullmatch(r"[cru][A-Za-z]*f[A-Za-z]*", args[0]) and len(ops) > 1:
-            return [ops[1]]  # the old style: tar cf FILE ...
+        if ops and args[0] == ops[0] and re.fullmatch(r"[A-Za-z]+", args[0]) and set("cru") & set(args[0]) and "f" in args[0]:
+            return [ops[1:][[ch for ch in args[0] if ch in "fb"].index("f")]] if len(ops) > [ch for ch in args[0] if ch in "fb"].index("f") + 1 else []  # the old style: tar cvf FILE ...
         if any(a in ("--create", "--append", "--update") or (re.match(r"-[A-Za-z]*[cru]", a) and not a.startswith("--")) for a in args):
             letters, longs = "f", ("--file",)  # only a tar that makes or adds to an archive writes the -f file
     k = 0
@@ -665,7 +665,7 @@ def output_options(prog, args):
             break
         if a.startswith("--") and len(a) > 2:
             name, eq, val = a.partition("=")
-            if any(name == opt or (len(name) > 4 and opt.startswith(name)) for opt in longs):
+            if any(opt.startswith(name) and len(name) >= 3 for opt in longs):
                 if not eq and k < len(args):
                     val, k = args[k], k + 1
                 out.append(val)
@@ -700,12 +700,15 @@ def xargs_command(words):
                 repl = val or "{}"
             elif name in _XARGS_LONG and not eq and words:
                 words = words[1:]
-        elif a[1] == "I":
-            repl, words = (a[2:], words) if a[2:] else ((words[0], words[1:]) if words else ("{}", words))
-        elif a[1] == "i":
-            repl = a[2:] or "{}"
-        elif a[1] in _XARGS_VALUE and len(a) == 2 and words:
-            words = words[1:]
+        else:
+            for j, ch in enumerate(a[1:], 1):  # flags run together (-tI{}, -rn1, -rI X), taken letter by letter as getopt does
+                if ch in "Ii" + "".join(_XARGS_VALUE):
+                    val = a[j + 1:]
+                    if not val and ch != "i" and words:
+                        val, words = words[0], words[1:]
+                    if ch in "Ii":
+                        repl = val or "{}"
+                    break
     return words, repl
 
 
@@ -926,8 +929,12 @@ class Shell:
                 if re.fullmatch(r"[A-Za-z_]\w*", a):
                     self.vars[a] = None
             return None
-        if prog == "set" and "--" in plain:  # set -- A B: the words $1, $2 ... the commands after it read
-            self.set_positionals([self.word(a) for a in plain[plain.index("--") + 1:]])
+        if prog == "set" and ("--" in plain or any(not a.startswith(("-", "+")) for a in plain)):  # set -- A B, set A B: the words $1, $2 ... the commands after it read
+            self.set_positionals([self.word(a) for a in (plain[plain.index("--") + 1:] if "--" in plain else [a for a in plain if not a.startswith(("-", "+"))])])
+        elif prog == "shift":
+            if (self.vars.get("#") or "").isdigit():  # positionals this command set: the first n go; with none known, $1 stays unknown
+                cur = [self.vars.get(str(n)) for n in range(1, min(int(self.vars["#"]), 9) + 1)]
+                self.set_positionals(cur[int(plain[0]) if plain[:1] and plain[0].isdigit() else 1:])
         v = self.code_strings(prog, plain)
         if v:
             return v
@@ -1005,7 +1012,7 @@ class Shell:
             return sub.scan(" ".join(a for a in rest if a not in ("Enter", "C-m")))
         if code is not None:
             sub = Shell(self.paths, self.cwd, self.locked, self.depth + 1)
-            sub.vars = dict(self.vars)
+            sub.vars, sub.funcs, sub.written = dict(self.vars), self.funcs, self.written
             return sub.scan(code)
         flag = CODE_FLAGS.get(base)
         if flag and flag in args[:-1]:
@@ -1082,20 +1089,14 @@ class Shell:
         elif prog == "printf" and data and "%" not in data[0]:
             text = ansi_c(" ".join(data))
         for name, append in made:
-            p = self.path(name)
-            if not p:
-                continue
-            if text is None or (append and p not in self.written and os.path.lexists(p)):
-                self.written[p] = None
-            else:
-                prior = self.written.get(p) if append else ""
-                self.written[p] = None if prior is None and append and p in self.written else (prior + "\n" if prior else "") + text
+            if p := self.path(name):  # every text the file may hold: a write may sit in a clause, a function body or a failing path, so none replaces another
+                self.written.setdefault(p, []).append(None if text is None else text)
         ops = [d for d in data if not d.startswith("-") or d == "-"]
         unknown = ops if prog == "tee" else ops[-1:] if prog in ("cp", "mv", "install", "ln", "rsync") else []
         unknown += output_options(prog, data) if prog in _OUT_SHORT or prog in _OUT_LONG or prog in ("find", "tar", "uniq") else []
         for name in unknown + [a[3:] for a in data if prog == "dd" and a.startswith("of=")]:
             if p := self.path(name):
-                self.written[p] = None
+                self.written.setdefault(p, []).append(None)
 
     def sed_script(self, plain, via=None):
         """Issue 52. W4 for an r or R file that is listed; W8 (until the kernel lock stands in) for a w or W file that is guarded, for an e command,
@@ -1114,13 +1115,12 @@ class Shell:
                     return ("W8", "sed -f " + f, None)
                 continue
             p = self.path(f)
-            if p in self.written:  # made earlier in this command: read what was put in it, not what the disk holds
-                if self.written[p] is None:
+            if p in self.written:  # made earlier in this command: every text it may hold is read, with what the disk holds
+                if None in self.written[p]:
                     if not self.locked:
                         return ("W8", "sed -f " + f, None)
                 else:
-                    texts.append(self.written[p])
-                continue
+                    texts += self.written[p]
             if not p or not os.path.lexists(p):  # unknown variable or a file not made yet: nothing to read, as everywhere in this module
                 continue
             try:
