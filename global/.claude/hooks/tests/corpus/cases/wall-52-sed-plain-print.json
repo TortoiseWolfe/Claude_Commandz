@@ -1,0 +1,1 @@
+{"id": "wall-52-sed-plain-print", "source": "issue 52, 21 Dec 2026", "tool": "Bash", "tool_input": {"command": "sed -n '1,5p;/e/p' in.txt"}, "cwd": "__HOME__/repos", "guard": "wall", "expect": "allow", "why": "A plain print script with the letter e inside a pattern.", "issue": 52}

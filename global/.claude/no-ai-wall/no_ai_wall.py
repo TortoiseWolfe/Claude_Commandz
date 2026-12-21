@@ -21,6 +21,7 @@ Three layers keep it, each with one job:
      Until the kernel lock is installed (kernel_locked() is False) two more rules stand in for it, and step aside by themselves after:
        W7  a recursive search or pack (grep -r, rg, tar, zip -r, rsync, cp -r) whose root holds a listed folder
        W8  a write, move or delete of the wall's folder, the list or a home settings file
+           (also a sed script's w file, its e command, or a script read from stdin; a script's r file is judged as W4)
 Each refusal names its rule id and the word that matched, and the list position ("entry N"), never the listed path.
 One log line per refusal: time, tool, "<rule> entry N", command shape (program names from a fixed set, flags, operand classes).
 
@@ -430,6 +431,117 @@ def text_names_listed_path(text, paths):
     return None
 
 
+# ---- a sed script (issue 52) -------------------------------------------------------------------------------------------
+
+def sed_script_actions(text):
+    """The file and shell commands a sed script holds: ("r"|"w", file name) for r R w W and the w flag of s///, ("e", "") for an e command or an
+    s///e flag. Read command by command, so a letter inside a pattern, a replacement or an appended line is not mistaken for a command."""
+    out, i, n = [], 0, len(text)
+
+    def eol(j):
+        k = text.find("\n", j)
+        return n if k < 0 else k
+
+    def skip_part(j, d):  # past the next unescaped d
+        while j < n and text[j] != d:
+            j += 2 if text[j] == "\\" else 1
+        return j + 1
+
+    while i < n:
+        if text[i] in " \t\n;{}":
+            i += 1
+            continue
+        if text[i] == "#":
+            i = eol(i)
+            continue
+        while i < n:  # the address: numbers, $, first~step, +N, a /regex/ or \cregexc with its I and M flags, a comma
+            ch = text[i]
+            if ch in "0123456789$,+~ \t":
+                i += 1
+            elif ch in "/\\" and i + 1 < n:
+                d = text[i + 1] if ch == "\\" else "/"
+                i = skip_part(i + (2 if ch == "\\" else 1), d)
+                while i < n and text[i] in "IM":
+                    i += 1
+            else:
+                break
+        while i < n and text[i] in " \t!":
+            i += 1
+        if i >= n:
+            break
+        c = text[i]
+        i += 1
+        if c in "sy" and i < n:
+            d = text[i]
+            i = skip_part(skip_part(i + 1, d), d)
+            while c == "s" and i < n and text[i] not in ";\n}#":
+                if text[i] == "w":
+                    out.append(("w", text[i + 1:eol(i)].strip()))
+                    i = eol(i)
+                    break
+                if text[i] == "e":
+                    out.append(("e", ""))
+                i += 1
+        elif c in "rRwW":
+            out.append((c.lower(), text[i:eol(i)].strip()))
+            i = eol(i)
+        elif c == "e":
+            out.append(("e", ""))
+            i = eol(i)
+        elif c in "aic":  # text to the end of the line, on past a line that ends in a backslash
+            while True:
+                k = eol(i)
+                if k < n and k > i and text[k - 1] == "\\":
+                    i = k + 1
+                else:
+                    i = k
+                    break
+        elif c == ":" or c in "btT":
+            while i < n and text[i] not in ";\n" + ("}" if c != ":" else ""):
+                i += 1
+        elif c in "lLqQ":
+            while i < n and text[i].isdigit():
+                i += 1
+    return out
+
+
+def sed_scripts(args):
+    """The scripts a sed command line carries: (inline script texts, script file names). -e and -f, --expression and --file (any prefix of
+    either, as sed takes them), flags run together (-ne, -nf), else the first operand."""
+    texts, files, ops, k = [], [], [], 0
+    while k < len(args):
+        a = args[k]
+        k += 1
+        if a == "--":
+            ops += args[k:]
+            break
+        if a.startswith("--") and len(a) > 2:
+            name, eq, val = a.partition("=")
+            kind = texts if "--expression".startswith(name) and len(name) > 2 else files if "--file".startswith(name) else None
+            if "--line-length".startswith(name) and len(name) > 2 and not eq:
+                k += 1  # --line-length N: the number is not the script
+            if kind is not None:
+                if not eq and k < len(args):
+                    val, k = args[k], k + 1
+                kind.append(val)
+        elif a.startswith("-") and a != "-":
+            for j, ch in enumerate(a[1:], 1):
+                if ch in "efl":
+                    val = a[j + 1:]
+                    if not val and k < len(args):
+                        val, k = args[k], k + 1
+                    if ch != "l":
+                        (texts if ch == "e" else files).append(val)
+                    break
+                if ch == "i":
+                    break
+        else:
+            ops.append(a)
+    if not texts and not files and ops:
+        texts.append(ops[0])
+    return texts, files
+
+
 # ---- reading a shell command ------------------------------------------------------------------------------------------
 
 _OPS = "();<>|&\n"
@@ -679,6 +791,10 @@ class Shell:
                 if v:
                     return v
                 break
+        if prog in ("sed", "gsed") or (prog == "busybox" and plain[:1] == ["sed"]):
+            v = self.sed_script(plain[1:] if prog == "busybox" else plain)
+            if v:
+                return v
         if not self.locked:
             v = self.bridge(prog, words, plain)
             if v:
@@ -798,6 +914,38 @@ class Shell:
             h = p and (self.paths.match(p) or self.paths.contains(p))
             if h:
                 return ("W5", s, h)
+        return None
+
+    def sed_script(self, plain):
+        """Issue 52. W4 for an r or R file that is listed; W8 (until the kernel lock stands in) for a w or W file that is guarded, for an e command,
+        and for a script read from stdin, which cannot be read here. A script file that exists is read like an inline script."""
+        texts, files = sed_scripts(plain)
+        for f in files:
+            if f == "-" or f.startswith(("/dev/", "/proc/")):
+                if not self.locked:
+                    return ("W8", "sed -f " + f, None)
+                continue
+            p = self.path(f)
+            if not p or not os.path.lexists(p):  # unknown variable or a file not made yet: nothing to read, as everywhere in this module
+                continue
+            try:
+                if not os.path.isfile(p) or os.path.getsize(p) > 262144:
+                    raise OSError
+                with open(p, errors="replace") as fh:
+                    texts.append(fh.read())
+            except OSError:  # there, but not a plain file we can read whole: it cannot be judged
+                if not self.locked:
+                    return ("W8", "sed -f " + f, None)
+        for text in texts:
+            for kind, name in sed_script_actions(text):
+                if kind == "r" and name and (h := self.hit(name)):
+                    return ("W4", name, h)
+                if self.locked:
+                    continue
+                if kind == "e":
+                    return ("W8", "e", None)
+                if kind == "w" and name and (g := (p := self.path(name)) and guarded(p)):
+                    return ("W8", name, g)
         return None
 
     def bridge(self, prog, words, plain):
@@ -928,6 +1076,7 @@ MESSAGES = {
     "W6": "no-ai wall W6: the %(tool)s call names %(word)s, a path on the no-AI list (%(entry)s). That tool runs outside the sandbox.",
     "W7": "no-ai wall W7: this would search or pack %(word)s, which holds a folder on the no-AI list (%(entry)s). Narrow the root so it leaves that folder out (the kernel lock does this once it is installed).",
     "W8": "no-ai wall W8: this would change %(word)s, which is the wall, its list or a settings file. A person makes that change outside the model.",
+    "W8F": "no-ai wall W8: sed's %(word)s runs or loads text the wall cannot read, so it cannot tell what it would change. Give the script inline with -e, without the e command, and not from stdin.",
 }
 
 
@@ -939,7 +1088,9 @@ def evaluate(payload, paths=None):
         return None
     rule, word, entry = v
     tool = payload.get("tool_name") or "?"
-    if rule == "W8":
+    if rule == "W8" and entry is None:
+        label = "W8 a sed script"
+    elif rule == "W8":
         where = "the wall's files" if WALL_FOLDER in entry or entry == LOCKED_DIR else "a settings file" if "settings" in entry else "the list"
         label = "W8 %s" % where
     else:
