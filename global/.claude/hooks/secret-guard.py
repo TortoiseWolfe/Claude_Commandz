@@ -7471,6 +7471,73 @@ def _names_send_in_any_reading(cmd):
         return True
 
 
+def _link_word_globs(w, name):
+    """Issue 55: True when the word w starts with the name of a link made by the same call (name None: any name) and has a glob character in it, as q/*/a*/g* does for q."""
+    if not w or w[0] in "/~$-" or "/" not in w or not re.search(r"[*?\[]", w):
+        return False
+    first = w.split("/")[0]
+    return name is None or fnmatch.fnmatchcase(name, first) or first == name
+
+
+def _link_made_then_glob(cmd):
+    """Issue 55: True when one call makes a symbolic link (ln -s, cp -s, an interpreter that calls symlink) whose target is, or could be, the home folder, the config
+    folder, the mail token folder or any folder above or inside it, and a LATER word of the call walks through the link's name with a glob character (q/*/a*/g*/t*,
+    q/.c*/a*), or a later cd goes into it with a glob word after that. The link is not on disk yet when the hook runs, so the on-disk reading of a relative glob word
+    (realpath) finds no folder behind q and passes; here the call's own text is read: the link's name comes from the ln line, its target from the same line (a literal
+    path read through realpath; a variable, a substitution, a glob, a relative path or an interpreter's code is unknown and counts as reaching the folder). Prose that
+    only mentions ln (an echo, a heredoc note) makes no link: only a segment whose command word is ln or cp, or an interpreter's segment, is a maker. Fails closed
+    on anything it cannot read."""
+    if not re.search(r"(?<![\w.-])(?:ln|cp)(?![\w-])|symlink", cmd, re.I):
+        return False  # no word that can make a link: nothing to read (and the common call costs one search)
+    try:
+        code = split_data_heredocs(_join_continuations(cmd))[0]
+        segs = split_segments(code)
+    except Exception:
+        return True
+    folder = os.path.realpath(os.path.expanduser("~/.config/afa/gmail"))
+    makers = []  # (segment index, link name or None, wanted: True when the target reaches the folder or cannot be told)
+    parsed = []
+    for k, seg in enumerate(segs):
+        try:
+            words = shlex.split(seg, posix=True)
+        except ValueError:
+            words = seg.split()
+        while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+            words.pop(0)
+        parsed.append(words)
+        if not words:
+            continue
+        head = os.path.basename(words[0])
+        flags = [w for w in words[1:] if w.startswith("-") and w != "--"]
+        pos = [w for w in words[1:] if not w.startswith("-")]
+        if head in ("ln", "cp") and any(re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*|--symbolic(?:-link)?", f) for f in flags):
+            if any(f in ("-t", "--target-directory") or f.startswith("--target-directory=") for f in flags) or len(pos) not in (1, 2):
+                makers.append((k, None, True))
+                continue
+            target = pos[0]
+            name = pos[1] if len(pos) == 2 else os.path.basename(target.rstrip("/"))
+            if os.path.isdir(os.path.expanduser(name)) and len(pos) == 2:
+                name = None  # ln -s TARGET EXISTING_FOLDER makes the link inside that folder, under the target's own name
+            if re.search(r"[$`*?\[{}\\]", target) or not (target.startswith("/") or target.startswith("~")):
+                reaches = True
+            else:
+                real = os.path.realpath(os.path.expanduser(target)).rstrip(os.sep)
+                reaches = real == folder or folder.startswith(real + os.sep) or real.startswith(folder + os.sep)
+            if reaches:
+                makers.append((k, name.rstrip("/") if name else None, True))
+        elif re.fullmatch(r"python[\d.]*|node|perl|ruby", head) and re.search(r"symlink", seg, re.I):
+            makers.append((k, None, True))
+    for k, name, _ in makers:
+        for words in parsed[k + 1:]:
+            for j, w in enumerate(words):
+                if _link_word_globs(w, name):
+                    return True
+                if w in ("cd", "pushd") and j + 1 < len(words) and (name is None or fnmatch.fnmatchcase(name, words[j + 1].rstrip("/")) or words[j + 1].rstrip("/") == name):
+                    if any(re.search(r"[*?\[]", x) for later in parsed[k + 1:] for x in later):
+                        return True
+    return False
+
+
 def gmail_credential_use(cmd, cwd=None, _blind=False):
     """Return "folder" or "send" when cmd would touch the mail token's folder or names a Gmail send address; else None."""
     if not _blind and "<<" not in cmd:  # (a command with a heredoc is read as typed, as before; its bodies are covered where they are read)
@@ -9037,17 +9104,22 @@ def evaluate(payload):
             return "A", ("secret-guard: rule A, this command contains a literal secret (%s). "
                          "Never put secrets inline in commands; read them from a file or env var "
                          "inside a script, and reference them as $VAR." % s)
+        # issue 55: a link made by this same call is not on disk yet, so a glob through it was read as reaching nothing; no later reading may lift the refusal either.
+        # Read before gmail_credential_use so that the refusing function is still among the last true returns the report of a refused call names (issue 414 test)
+        linked = _link_made_then_glob(cmd)
         g = gmail_credential_use(_blank_plain_date(cmd), payload.get("cwd"))
-        if g and g != "send":
+        if linked and not g:
+            g = "folder"
+        if g and g != "send" and not linked:
             # 7 Dec 2026, hub refusal 9da78c21: the double-quoted message of the installed lane.sh --send NAME "text" is typed into another session and read by no shell here, so the
             # words in it (tmux, read, a \$) are not commands. The refusal is judged again with each such message emptied; every other word of the command still counts, and a
             # "send" verdict above never gets this second look.
             blanked = _without_lane_messages(cmd)
             if blanked != cmd and not gmail_credential_use(_blank_plain_date(blanked), payload.get("cwd")):
                 g = None
-        if g and g != "send" and _resolver_allows(cmd, payload.get("cwd")):
+        if g and g != "send" and not linked and _resolver_allows(cmd, payload.get("cwd")):
             g = None  # the command's own files were resolved and none is the mail token's folder (secret_resolve.py); rules B and E still look below
-        if g and g != "send" and _kernel_lifts_mail_rule(cmd):
+        if g and g != "send" and not linked and _kernel_lifts_mail_rule(cmd):
             # gmail_credential_use answers "folder" from its early branches, before it looks for a send address, so a command that names both would lose
             # the send refusal here: look at the whole text for one (strict on purpose; only a command that was refused already gets this look)
             if _names_send_in_any_reading(cmd):

@@ -1,0 +1,51 @@
+"""test_secret_guard_link_glob.py: direct tests of secret-guard's _link_made_then_glob (issue 55).
+
+Use when: you change how rule G reads a glob word that goes through a link made by the same call. The corpus (test_guard_corpus.py) proves the whole
+hook; these prove each shape on its own. The link is not on disk when the hook runs, so the on-disk reading of `q/*/a*/g*/t*` found nothing behind q.
+"""
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+HOOK = Path(__file__).resolve().parents[1] / "secret-guard.py"
+_spec = importlib.util.spec_from_file_location("secret_guard_under_test_linkglob", HOOK)
+sg = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sg)
+
+
+@pytest.mark.parametrize("cmd", [
+    "ln -s ~ q; shopt -s dotglob; cat q/*/a*/g*/t*",
+    "ln -s ~ q; cat q/.c*/a*/g*/t*",
+    "ln -s ~/.config q && cat q/a*/g*/t*",
+    "ln -sfn ~ q && cat q/.c*/a*/g*/t*",
+    "ln -s $HOME q && cat q/.c*/a*/g*/t*",  # a variable target cannot be told, so it may be the home folder
+    "ln -s \"$(echo ~)\" q; cat q/.c*/a*/g*/t*",
+    "ln --symbolic ~ q; cat q/.c*/a*/g*/t*",
+    "ln -s ~ q; ls q/*",
+    "cp -rs ~ q; cat q/.c*/a*/g*/t*",
+    "ln -s ~ q; cd q; cat .c*/a*/g*/t*",
+    "ln -s ~ q\ncat q/.c*/a*/g*/t*",
+    "python3 -c 'import os; os.symlink(os.path.expanduser(\"~\"), \"q\")'; cat q/.c*/a*/g*/t*",
+    "ln -s ~ -t d; cat d/.c*/a*/g*/t*",  # -t: the link's name is not on the line
+    "ln -s ~/.config/afa q; cat q/g*/t*",
+    "ln -s / q; cat q/h*/*/.c*/a*/g*/t*",
+    "ln -s ~ qq; cat q?/.c*/a*/g*/t*",  # the glob in the first part matches the link's name
+])
+def test_a_glob_through_a_link_the_call_makes_is_read(cmd):
+    assert sg._link_made_then_glob(cmd) is True
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'use ln -s to make a link, then cat link/*.md'",
+    "ln -s ~/repos/Claude_Commandz/docs notes && ls notes/*.md",  # the target is a folder that is neither above nor inside the token folder
+    "ln -s ~ q; cat q/notes.md",  # a link, but no glob word through it
+    "ln -s ~ q; cat other/*.md",  # a glob, but not through the link
+    "ls q/*/a*",  # a glob word and no link made
+    "cat <<'EOF' > n.md\nln -s ~ q\ncat q/*/a*\nEOF",  # a note that mentions ln
+    "git log --oneline -3 && ls docs/*.md",
+    "ln -s /usr/share/doc d && ls d/*/copyright",
+    "ln x y",  # a hard link
+])
+def test_prose_and_harmless_links_are_not_read(cmd):
+    assert sg._link_made_then_glob(cmd) is False
