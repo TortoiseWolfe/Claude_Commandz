@@ -293,7 +293,7 @@ def mask_messages(command):
 
 # Text-only commands: echo and printf print their words, lane.sh --send types a message into a lane's window (a model reads it, no shell does), and
 # muse_poll_record.sh inbox-self appends its one line to the hub inbox (a printf into a file, 18 Dec 2026: a Job line that described a refused merge was itself refused).
-INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf|(?:\S*/)?lane\.sh\s+--send|(?:(?:~|" + re.escape(os.path.expanduser("~")) + r")/\.claude/scripts/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
+INERT_START = re.compile(r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:echo|printf(?!\s+-v)|(?:\S*/)?lane\.sh\s+--send|(?:(?:~|" + re.escape(os.path.expanduser("~")) + r")/\.claude/scripts/)?muse_poll_record\.sh\s+inbox-self)(?=\s|$)")
 # Anything in a command that could hand text to a shell or another interpreter, or expand into a command: such a command keeps every quoted string readable.
 RUNNER = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|eval|source|exec|xargs|env|sudo|su|ssh|tmux|watch|parallel|nohup|timeout|script|find"
                     r"|python[\d.]*|perl|ruby|node|php|lua|awk|gawk|make|ninja|just|rake|npm|npx|deno|bun)(?![\w.-])|\$\(|`|<\(|>\(|(?<![\w.-])\.\s+\S")
@@ -343,6 +343,12 @@ ASSIGN_ONLY = re.compile(r"\s*(?:[A-Za-z_]\w*=(?:'[^']*'|\"(?:\\.|[^\"\\])*\")[ 
 VARIABLE_ESCAPES = re.compile(r"(?<![\w.-])(?:export|declare|typeset|readonly|local|set|setenv|env)(?![\w.-])")
 # Read on the text with its quotes (`echo "${msg@P}"` expands a prompt string, which runs a $( ) in the value).
 VARIABLE_EXPANSIONS = re.compile(r"\$\{!|\$\{[\w@*#]*@")
+# Only a plain lowercase name is a message holder: an upper-case one is often an environment or shell variable a program reads (GIT_PAGER, PAGER, EDITOR, BASH_ENV, PS4),
+# and these two are lower-case shell variables bash itself reads.
+MESSAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
+SHELL_READS_LOWER = frozenset({"auto_resume", "histchars"})
+# A quote glued to a word (e'v'al, "$m"s'g') or a backslash outside a string can spell a command name or a variable name we cannot read; the marker is NUL.
+GLUED_QUOTE = re.compile(r"[\w.\\-]\x00|\x00[\w.\\-]|\\")
 
 
 def blank_inert_text(masked):
@@ -360,24 +366,33 @@ def blank_inert_text(masked):
         if text[0] == '"' and ("$(" in text or "`" in text):
             return text
         return "Q" * len(text)
+    glued = GLUED_QUOTE.search(QUOTED.sub(lambda m: "\x00" * len(m.group(0)), masked))
     out, last, assigns = [], 0, []
     for sep in list(SEPARATOR.finditer(plain)) + [None]:
         end = sep.start() if sep else len(plain)
         seg = masked[last:end]
         inert = INERT_START.match(plain[last:end]) or (MATCHER_START.match(plain[last:end]) and matcher_segment_ok(seg))
-        if not inert and ASSIGN_ONLY.fullmatch(seg) and not VARIABLE_ESCAPES.search(plain) and not VARIABLE_EXPANSIONS.search(masked):
+        if (not inert and not glued and ASSIGN_ONLY.fullmatch(seg) and not VARIABLE_ESCAPES.search(plain)
+                and not VARIABLE_EXPANSIONS.search(masked)):
             assigns.append(len(out))  # issue 521: `msg="text"` on its own is text, if the variable only ever lands in blanked text (checked below)
         out.append(QUOTED.sub(keep_or_blank, seg) if inert else seg)
         if sep:
             out.append(masked[end:sep.end()])
         last = sep.end() if sep else end
+    before = list(out)
     for i in assigns:
-        names = re.findall(r"([A-Za-z_]\w*)=", QUOTED.sub(lambda m: "Q" * len(m.group(0)), out[i]))
-        rest = "".join(p for j, p in enumerate(out) if j not in assigns)
-        # every other use of the variable must already be blanked (inside a lane.sh --send, echo or printf string): a bare $msg, ${msg}, "$msg" as a
-        # command word or inside a segment that runs something stays in the text, and then the assignment stays readable
-        if not any(re.search(r"\$\{?" + re.escape(n) + r"(?![\w])", rest) for n in names):
-            out[i] = QUOTED.sub(keep_or_blank, out[i])
+        seg = before[i]
+        names = re.findall(r"([A-Za-z_]\w*)=", QUOTED.sub(lambda m: "Q" * len(m.group(0)), seg))
+        if "$" in seg or "`" in seg:
+            continue  # a value that expands or runs something (a[$(cmd)] read as arithmetic, ${v@P}) is never text
+        if not all(MESSAGE_NAME.fullmatch(n) and n not in SHELL_READS_LOWER and n not in os.environ for n in names):
+            continue
+        # The variable's name may stand nowhere in the rest of the command, other assignments included (b="$a" hands a's text on): every use must already
+        # be inside a blanked lane.sh --send, echo or printf string. A bare $msg, ${msg}, (( msg )), "$msg" as a command word, or a use in a segment that
+        # runs something, stays in the text, and then the assignment stays readable.
+        rest = "".join(p for j, p in enumerate(before) if j != i)
+        if not any(re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", rest) for n in names):
+            out[i] = QUOTED.sub(keep_or_blank, seg)
     return "".join(out)
 
 

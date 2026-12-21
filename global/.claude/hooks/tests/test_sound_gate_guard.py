@@ -269,7 +269,17 @@ class Merges(Base):
                     "msg='gh pr merge 7 -R %s'; n=msg; echo \"${!n}\"; ${!n}" % STAGE,
                     "msg=\"$(gh pr merge 7 -R %s)\"; lane.sh --send made-up-lane \"$msg\"" % STAGE,
                     "msg='gh pr merge 7 -R %s' gh pr merge 7 -R %s" % (STAGE, STAGE),
-                    "msg='x'; gh pr merge 7 -R %s; lane.sh --send made-up-lane \"$msg\"" % STAGE):
+                    "msg='x'; gh pr merge 7 -R %s; lane.sh --send made-up-lane \"$msg\"" % STAGE,
+                    # security review of the first commit: a second variable hands the text on, the name is spelled in pieces, the value runs inside arithmetic,
+                    # a variable a program reads, a name used as a bare word
+                    "a='gh pr merge 7 -R %s'; b=\"$a\"; lane.sh --send made-up-lane \"$a\"; $b" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; e'v'al \"\\$m\"s'g'" % STAGE,
+                    "s'e't -a; msg='gh pr merge 7 -R %s'; ./made-up-script.sh" % STAGE,
+                    "msg='a[$(gh pr merge 7 -R %s)]'; echo \"$((msg))\"" % STAGE,
+                    "msg='a[$(gh pr merge 7 -R %s)]'; lane.sh --send made-up-lane 'x'; (( msg ))" % STAGE,
+                    "GIT_PAGER='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; git log" % STAGE,
+                    "msg='gh pr merge 7 -R %s'; lane.sh --send made-up-lane 'x'; declare -n r=msg; $r" % STAGE,
+                    "printf -v x '%%s' 'gh pr merge 7 -R %s'; $x" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
