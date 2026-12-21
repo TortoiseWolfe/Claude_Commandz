@@ -3,7 +3,7 @@
 #
 #   opencode_lane.sh <dir> <hand-off-folder> <model> <prompt-file>
 #
-# <model> is OpenCode's provider/model form (google/gemini-3-flash-preview, openrouter/nvidia/nemotron-3-ultra-550b-a55b:free); lane.sh passes
+# <model> is OpenCode's provider/model form (google/gemini-3-flash-preview, openrouter/recursive/flint-v1.1:free); lane.sh passes
 # the default when the lane was given a Claude alias. Providers run in a fixed order, the requested model first: when one reports its free
 # quota or rate limit (an "Error:" line about quota, 429 or tokens per minute) the run is stopped and the next provider takes the same prompt
 # against whatever the first one already changed. When none is left the last line says "opencode: free quota exhausted", which is what the
@@ -48,8 +48,18 @@ dir="$1"; hand="$2"; want="$3"; prompt_file="$4"
 
 # The third is OpenCode's own free tier (Zen): it needs no key, so a day on which the Gemini key (20 requests a day) and OpenRouter's free models
 # (a daily cap) are both spent still has a provider left (proved 6 Nov 2026: with both out, opencode/big-pickle answered and edited a file).
-DEFAULT_MODELS=(google/gemini-3-flash-preview openrouter/nvidia/nemotron-3-ultra-550b-a55b:free opencode/big-pickle)
+DEFAULT_MODELS=(google/gemini-3-flash-preview openrouter/recursive/flint-v1.1:free opencode/big-pickle)
 LIMIT="${OPENCODE_LANE_TIMEOUT:-7200}"
+# Issue 542 (21 Dec 2026): openrouter/nvidia/nemotron-3-ultra-550b-a55b:free, the second default, died at its start on every try with
+# "Specified function ... is not found" (the vendor stopped serving it; it is still in OpenRouter's list), and a lane that reached it ended there.
+# A model whose run ends within OPENCODE_START_FAIL_SECS (default 60) on an "Error:" line that is not a quota line is a START FAILURE: the wrapper
+# writes one record for it in OPENCODE_BAD_MODEL_DIR (default ~/.claude/state/opencode-bad-models; lane.sh reads the same folder), says why in one
+# line, and goes on to the next model. A recorded model is skipped, with a line saying why, for OPENCODE_BAD_MODEL_TTL seconds (default 86400);
+# a model that then runs without failing clears its record. When no model starts, the last line is "opencode: no free model started (...)" and
+# the exit is 75, which lane_quota_fallback.sh answers by moving the lane to Claude Sonnet.
+BAD_DIR="${OPENCODE_BAD_MODEL_DIR:-$HOME/.claude/state/opencode-bad-models}"
+BAD_TTL="${OPENCODE_BAD_MODEL_TTL:-86400}"
+START_FAIL_SECS="${OPENCODE_START_FAIL_SECS:-60}"
 
 # nvm's node is not always on PATH in a bare tmux window.
 OPENCODE_BIN="${OPENCODE_BIN:-opencode}"
@@ -152,6 +162,25 @@ write_stamp() {  # <provider>: a per-day refusal; yesterday's stamps for it are 
   date '+%F %T' >"$(stamp_file "$1")" 2>/dev/null || true
 }
 
+# The record of a model that failed its start. One file per model, "<epoch> <reason>"; a name has no / or : so it is one path segment.
+bad_file() { echo "$BAD_DIR/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }  # <model>
+bad_reason() {  # <model>: the recorded reason when the record is fresh, else nothing (exit 1)
+  local f t now; f="$(bad_file "$1")"; [ -r "$f" ] || return 1
+  t="$(cut -d' ' -f1 -- "$f" 2>/dev/null)"; now="$(date +%s)"
+  case "$t" in ''|*[!0-9]*) return 1 ;; esac
+  [ $((now - t)) -lt "$BAD_TTL" ] || return 1
+  cut -d' ' -f2- -- "$f" 2>/dev/null
+}
+# The first "Error:" line of a run's log, as one short line: quotes and what is inside them (ids, account names) are dropped, colour codes removed.
+start_error_line() {  # <log file>
+  sed -E 's/\x1b\[[0-9;]*m//g' -- "$1" | grep -m 1 -E '^Error: ' | sed -E "s/'[^']*'/'...'/g; s/^Error: //" | cut -c1-160
+}
+write_bad() {  # <model> <reason>
+  mkdir -p -- "$BAD_DIR" 2>/dev/null || return 0
+  printf '%s %s\n' "$(date +%s)" "$2" >"$(bad_file "$1")" 2>/dev/null || true
+}
+bad_n=0; bad_list=""
+
 prompt="$(cat -- "$prompt_file")" || exit 2
 scrub_known() {  # <file or folder>: best effort, never fails the run; a file written in the last two minutes is skipped unless the run is over
   local s="$HOME/.claude/scripts/scrub_known_secrets.py"
@@ -187,11 +216,17 @@ for m in "${models[@]}"; do
     echo "opencode: $provider hit its daily limit earlier today (stamp $(stamp_file "$provider")); skipping $m"
     last=75; continue
   fi
+  if why="$(bad_reason "$m")"; then
+    echo "opencode: skipping $m: it failed its last start ($why); it is tried again after $((BAD_TTL / 3600)) hours or when the record in $BAD_DIR is removed"
+    bad_n=$((bad_n + 1)); bad_list="$bad_list $m"
+    last=75; continue
+  fi
   retries=0
   while :; do
     echo "opencode: model $m"
     : >"$log"
     # In the background so a loop on a rate-limit error (OpenCode retries and compacts forever) is caught while it runs, not after the time limit.
+    t0=$SECONDS
     timeout "$LIMIT" "$OPENCODE_BIN" run --model "$m" --auto --log-level ERROR --dir "$dir" "$prompt" >"$log" 2>&1 &
     pid=$!
     hit=0
@@ -210,7 +245,15 @@ for m in "${models[@]}"; do
       last=75
       break
     fi
+    if [ "$hit" = 0 ] && [ "$last" != 0 ] && [ $((SECONDS - t0)) -lt "$START_FAIL_SECS" ] && why="$(start_error_line "$log")" && [ -n "$why" ]; then
+      write_bad "$m" "$why"
+      echo "opencode: $m failed at its start ($why); recorded in $BAD_DIR, so the next start skips it; trying the next model"
+      bad_n=$((bad_n + 1)); bad_list="$bad_list $m"
+      last=75
+      break
+    fi
     if [ "$hit" != 1 ]; then
+      [ "$last" != 0 ] || rm -f -- "$(bad_file "$m")" 2>/dev/null   # it ran: whatever failed before is over
       [ "$last" = 0 ] || fail_report "$last" "the run ended on $m without writing a report"
       exit "$last"
     fi
@@ -237,6 +280,11 @@ for m in "${models[@]}"; do
     break
   done
 done
+if [ "$bad_n" -gt 0 ]; then
+  echo "opencode: no free model started (${models[*]}); failed at start or recorded as failed:$bad_list"
+  fail_report "$last" "no free model started (${models[*]}); failed at start:$bad_list"
+  exit "$last"
+fi
 echo "opencode: free quota exhausted on every provider (${models[*]})"
 fail_report "$last" "free quota exhausted on every provider (${models[*]})"
 exit "$last"
