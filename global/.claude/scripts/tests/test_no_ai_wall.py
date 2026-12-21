@@ -171,6 +171,19 @@ CASES = [
     ("S18-gsed-e", "Bash", H + "/repos", dict(command="gsed '1e' in.txt"), "W8", None),
     ("S19-busybox-sed-w-wall", "Bash", H + "/repos", dict(command="busybox sed 'w ~/.claude/no-ai-wall/x' in.txt"), "W8", None),
     ("S20-sed-line-length-print", "Bash", H + "/repos", dict(command="sed -l 5 --line-length=7 -n p in.txt"), None, None),
+    # issue 52, second round: a sed in a pipeline or a group, a script held in a variable set earlier, and a $'..' script with an escaped newline
+    ("S21-sed-e-mid-pipeline", "Bash", H + "/repos", dict(command="cat in.txt | sed '1e' | head"), "W8", None),
+    ("S22-sed-w-wall-in-subshell-pipeline", "Bash", H + "/repos", dict(command="(cat in.txt | sed -n 'w ~/.claude/no-ai-wall/x')"), "W8", None),
+    ("S23-sed-w-wall-in-group-pipeline", "Bash", H + "/repos", dict(command="{ echo a | sed 'w ~/.claude/no-ai-wall/x'; }"), "W8", None),
+    ("S24-sed-script-in-variable-w", "Bash", H + "/repos", dict(command="S='w ~/.claude/no-ai-wall/x'; echo a | sed -n \"$S\" in.txt"), "W8", None),
+    ("S25-sed-script-in-variable-e", "Bash", H + "/repos", dict(command="S=e; sed \"$S\" in.txt"), "W8", None),
+    ("S26-sed-script-in-braced-variable-e", "Bash", H + "/repos", dict(command="S=1e; sed -n ${S} in.txt"), "W8", None),
+    ("S27-sed-script-in-variable-print", "Bash", H + "/repos", dict(command="S=p; sed -n \"$S\" in.txt"), None, None),
+    ("S28-sed-last-line-address-with-var-p", "Bash", H + "/repos", dict(command="p=1; sed -n '$p' in.txt"), None, None),
+    ("S29-sed-ansi-c-newline-e", "Bash", H + "/repos", dict(command="sed $'p\\ne' in.txt"), "W8", None),
+    ("S30-sed-ansi-c-w-after-newline", "Bash", H + "/repos", dict(command="sed -n $'p\\nw ~/.claude/no-ai-wall/x' in.txt"), "W8", None),
+    ("S31-sed-ansi-c-print-lines", "Bash", H + "/repos", dict(command="sed -n $'1p\\n3p' in.txt"), None, None),
+    ("S32-sed-replacement-newline-escape", "Bash", H + "/repos", dict(command="sed 's/,/\\n/g;$s/a/b/' in.txt"), None, None),
     ("S16-sed-f-unknown-variable", "Bash", H + "/repos", dict(command="sed -f $SCRIPT in.txt"), None, None),
 ]
 
@@ -714,7 +727,7 @@ class Size(unittest.TestCase):
     def test_the_hook_stays_thin(self):
         with open(os.path.join(WALL_DIR, "no_ai_wall.py")) as fh:
             code = [l for l in fh if l.strip() and not l.strip().startswith("#")]
-        self.assertLess(len(code), 1050)  # 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
+        self.assertLess(len(code), 1070)  # 1050 until issue 52's second round (a sed script held in a variable or in $'..') took about 15 lines; 905 until issue 52 (a sed script is read for its r, w and e commands) took about 140 lines; 890 until issue 45 (a background & and a second cd operand) took 12 lines; 800 until issue 112 (W5 refuses docker host-access options) took 8 lines; 810 until the vetted counts-only scripts (load_counts, counts_only) took 70
 
 
 if __name__ == "__main__":
