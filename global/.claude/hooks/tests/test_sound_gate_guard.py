@@ -306,7 +306,11 @@ class Merges(Base):
                     "echo 'gh pr merge 7 -R %s'; d=declare; \"$d\" -n r=_; $r" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; \\declare -n r=_; $r" % STAGE,
                     "echo 'gh pr merge 7 -R %s'; d=declare; command $d -n r=_; $r" % STAGE,
-                    "echo 'gh pr merge 7 -R %s'; builtin declare -n r=_; $r" % STAGE):
+                    "echo 'gh pr merge 7 -R %s'; builtin declare -n r=_; $r" % STAGE,
+                    # seventh review: the built word after ( or a time option, and any unquoted $ in the call
+                    "echo 'gh pr merge 7 -R %s'; d=declare; ( $d -n r=_; ( $r ) )" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; d=declare; time -p $d -n r=_; $r" % STAGE,
+                    "echo 'gh pr merge 7 -R %s'; coproc ${d:-declare} -n r=_; $r" % STAGE):
             with self.subTest(cmd=cmd):
                 self.blocked(self.run_hook(cmd))
 
